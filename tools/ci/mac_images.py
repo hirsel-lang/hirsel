@@ -12,22 +12,13 @@ import subprocess
 import tempfile
 
 BUCK = Path(".buck2/bin/buck2")
-HARNESS = "root//:hirsel-core-driver-unittest-harness"
 KIT = "root//tools/buck2/native-toolchain:kit"
-RUNTIME = "root//:core-cranelift-runtime-fixtures[aarch64-apple-darwin]"
-COMPILER = "root//:hirsel-cli-bin-hirsel"
+RUNTIME = "root//:core-scripted-runtime-archives[aarch64-apple-darwin]"
+COMPILER = "root//:hirsel-native"
 MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
 CONTAINED = "contained_simd_and_trap"
-ARCHIVE = "libcore_cranelift_fixture.a"
-LAW_COUNTS = {
-    "a_patched_macho_link_is_the_lld_link_of_the_edited_objects": 5,
-    "an_edited_weak_copy_is_not_patched_over_the_copy_lld_kept": 1,
-    "an_edited_weak_copy_under_a_strong_definition_falls_back": 4,
-    "an_edited_static_patches_a_macho_image": 1,
-    "a_function_body_edit_patches_a_macho_image": 3,
-}
+ARCHIVE = "libhirsel_core_rt.a"
 PARTS = {
-    "resident": (LAW_COUNTS, (HARNESS, KIT)),
     "contained": ({CONTAINED: 1}, (COMPILER, MAC_RUNTIME, KIT, RUNTIME)),
 }
 
@@ -89,13 +80,6 @@ def export_contained(root, compiler, runtime, kit):
         raise ValueError(f"{image}: expected one 64 KiB-aligned __TEXT,__text artifact: {rows}")
 
 
-def export_resident(root, built):
-    prefix = Path("tools/buck2/toolchains/llvm-files").resolve()
-    env = dict(os.environ, LLVM_SYS_231_PREFIX=str(prefix),
-               HIRSEL_LINK_KIT=str(Path(built[KIT]).resolve()), HIRSEL_EXPORT_DARWIN_IMAGES=str(root))
-    subprocess.run([built[HARNESS], "resident_link::tests::"], check=True, env=env)
-
-
 def manifest(root, part, images_only):
     counts, _ = PARTS[part]
     paths = images(root, counts)
@@ -112,12 +96,9 @@ def export(root, part, images_only=False):
     built = json.loads(subprocess.check_output(
         [BUCK, "build", "-j4", "--show-json-output", *targets], text=True,
     ))
-    if part == "resident":
-        export_resident(root, built)
-    else:
-        export_contained(root, *(Path(built[key]).resolve() for key in (COMPILER, MAC_RUNTIME, KIT)))
-        if not images_only:
-            shutil.copyfile(built[RUNTIME], root / ARCHIVE)
+    export_contained(root, *(Path(built[key]).resolve() for key in (COMPILER, MAC_RUNTIME, KIT)))
+    if not images_only:
+        shutil.copyfile(built[RUNTIME], root / ARCHIVE)
     rows = manifest(root, part, images_only)
     (root / f"sha256-{part}.json").write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
 
@@ -140,7 +121,7 @@ def verify(root, images_only=False):
 
 def run(root):
     failed = set()
-    for source in images(root, {CONTAINED: 1, **LAW_COUNTS}):
+    for source in images(root, {CONTAINED: 1}):
         law = source.parent.name
         name, status = source.stem.rsplit(".", 1)
         with tempfile.TemporaryDirectory(prefix="hirsel-mac-law-") as scratch:

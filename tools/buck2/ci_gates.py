@@ -20,12 +20,12 @@ import format_printer
 DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 
 
-OPENAT2_SUITE = 'root//:core-driver-static-pie-openat2'
-COMPILER = 'root//:hirsel-cli-bin-hirsel'
+OPENAT2_SUITE = 'root//:hirsel-core-rt-unittest-openat2'
+COMPILER = 'root//:hirsel-native'
 RUNTIME_PIC = 'root//:runtime-contained-pic'
 
 
-LAUNCH_SETTINGS_PATHS = ('crates/hirsel-cli/src/request/dispatch.rs', 'crates/hirsel-cli-launcher/src/launch_settings.rs',
+LAUNCH_SETTINGS_PATHS = ('tools/self-hosting/prepared_cli.hirsel', 'crates/hirsel-cli-launcher/src/launch_settings.rs',
                          'docs/launch-settings.md', 'core/tools/settings_reference.py')
 # `--libraries core` reads core and std whole; the scripts read the std API contracts and index there.
 COMPILER_METADATA_PATHS = ('core/core', 'core/std', 'core/tools/std_api_index.py',
@@ -157,7 +157,7 @@ def main(argv=None):
     try:
         # Metadata and settings share the compiler. Buck caches its targets across runs.
         build = cache(build_executable)
-        launch, operator = (True, True) if 'settings' in selected else settings_selection(paths)
+        launch, operator = (True, True) if 'settings' in selected else settings_selection(paths if args.changed else [])
         checks = (
             ('ci-reach', 'ci-reach' in selected, lambda: int(not check_ci_reach(ROOT))),
             ('heavy', 'heavy' in selected, run_heavy),

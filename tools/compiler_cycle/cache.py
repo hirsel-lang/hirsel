@@ -145,6 +145,7 @@ def stage_hirsel(
     cache_rel: str = "target/hirsel-cache",
     refresh_units: bool = True,
     tasks_shell: bytes | None = None,
+    seed: Path | None = None,
 ) -> dict:
     """Stage standalone `hirsel` and its sibling `toolchain/` via native `hirsel self-host stage`."""
     target = staged_hirsel_dir(root) if dest is None else dest
@@ -152,7 +153,8 @@ def stage_hirsel(
         out_rel = str(target.resolve().relative_to(root.resolve()))
     except ValueError as exc:
         raise Refused(f"staging destination {target} must lie inside checkout {root}") from exc
-    seed = find_hirsel_seed(root)
+    if seed is None:
+        seed = find_hirsel_seed(root)
     cmd = [str(seed), "self-host", "stage", "--cache", cache_rel, "--out", out_rel]
     if not refresh_units:
         cmd.append("--no-refresh-units")

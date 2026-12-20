@@ -61,7 +61,7 @@ from generated import write
 import prepare
 import rust_environment
 import supply_chain
-from cargo_units import CARGO_ONLY_BUILD_SCRIPTS, PlatformValue, Resolution, configured, executable_target_prefix, native_deps, reindeer_config, relocate
+from cargo_units import CARGO_ONLY_BUILD_SCRIPTS, Resolution, configured, native_deps, reindeer_config, relocate
 from distribution_gates import apple_metadata_gate, archive_slots, crate_archives, distribution_gates, native_toolchain_pins, runtime_product_bzl
 from runner_gates import runner_gates
 from python_gates import python_gates
@@ -70,7 +70,7 @@ from starlark_emit import (
     Raw,
     call,
     emit_core_and_tool_script_gates,
-    emit_native_driver_and_llvm_gates,
+    emit_native_driver_and_arm_gates,
     execution_sizes_bzl,
     starlark,
     static_archive_rule as _static_archive_rule,
@@ -343,8 +343,6 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     expression = f"glob({starlark([path for path in paths if path not in labels], 4)})"
     if labels:
         expression += f" + {starlark(labels, 4)}"
-    if binary == "hirsel-core-driver-test-layering":
-        expression += ' + ["//tools/buck2:workspace-metadata.json"]'
     own = target_dir(package_dir, src)
     if own != package_dir / "tests":
         directory = relative(own)
@@ -372,8 +370,13 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:platforms.bzl", "default_budget", "special_budget")\n',
         'load("//tools/buck2:rust_rules.bzl", "suite")\n',
         'load("//tools/buck2:guest_install.bzl", "hirsel_guest_check")\n',
-        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_binary", "hirsel_build_script", "hirsel_compiler_identity", "hirsel_core_llvm_native_test", "hirsel_core_driver_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_store_retain", "hirsel_data_decode_component", "hirsel_release_zstd_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
+        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_store_retain", "hirsel_data_decode_component", "hirsel_release_zstd_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
     ]
+    out.append("\n" + call("hirsel_native_tool", name="hirsel-native", path="hirsel-native", visibility=["PUBLIC"]))
+    # The serving host and private law compiler are independent host executables.
+    # Neither is a member of the self-hosted CLI's toolchain/ tree.
+    for name in ("hirsel-pack-host", "hirsel-fault-laws"):
+        out.append("\n" + call("alias", name=name, actual="toolchains//:" + name, visibility=["PUBLIC"]))
     out.append(apple_metadata_gate(READS, starlark))
     out.append("\n" + call("cxx_library", name="native-fault", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/fault.c"],
@@ -492,7 +495,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     for member in sorted(members, key=lambda i: packages[i]["name"]):
         package = packages[member]
         name = package["name"]
-        target_prefix = executable_target_prefix(name)
+        target_prefix = name
         package_dir = pathlib.Path(package["manifest_path"]).parent
         manifest_dir = relative(package_dir)
         features = sorted(nodes[member]["features"])
@@ -505,23 +508,21 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         common = {"manifest_dir": manifest_dir, "package_name": name, "version": package["version"], "edition": package["edition"]}
 
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
-            sdk_manifest = binary == "hirsel-cli-test-sdk_manifest"
             files_env = ({
                               "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                               "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
-                              "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+                              "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-native",
                               "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
                               "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:runtime-observed-pic",
                               "HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE": "//:hirsel-core-rt-observed-record-archives[x86_64]",
                               "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
                               "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
                               "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
-                          } if binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest")
-                          else {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"} if sdk_manifest
+                          } if binary == "hirsel-cli-launcher-unittest"
                           else None)
             return dict(data=test_data(binary, name, package_dir, src),
                         files_env=(files_env or {}) | TEST_FILES_ENV.get(binary, {}) or None,
-                        native_tools=True if sdk_manifest or binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest", "hirsel-cli-operator-unittest") else None)
+                        native_tools=True if binary == "hirsel-cli-launcher-unittest" else None)
         lib = next((t for t in package["targets"] if set(t["kind"]) & {"lib", "rlib", "staticlib"}), None)
         build = next((t for t in package["targets"] if t["kind"] == ["custom-build"]), None)
         build_script = None
@@ -601,29 +602,10 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                 }
                 out.append("\n" + call("hirsel_test", name=f"{target_prefix}-test-{target['name']}", deps=own + test_deps, bin_exes=binaries,
                                           **test_attrs(f"{target_prefix}-test-{target['name']}", src), **attrs))
-    cli = next(m for m in members if packages[m]["name"] == "hirsel-cli-bin")
-    id_globs, id_exclude, id_files, id_groups = compiler_source.identity_inputs(
-        READS, ROOT, cli, nodes, packages, members)
-
-    def render_platform(value):
-        return Raw(f"cargo_platforms({starlark(value.values, 4)})") if isinstance(value, PlatformValue) else value
-
-    out.append("\n" + call(
-        "hirsel_compiler_identity",
-        name="compiler-identity",
-        x86_closure_name="compiler-x86-closure",
-        inputs=Raw(f"glob({starlark(id_globs, 4)}, exclude = {starlark(id_exclude, 4)})"),
-        input_files=id_files,
-        input_groups=id_groups,
-        lists="//tools/buck2:compiler_source.toml",
-        operator_wire="//:operator-wire",
-        bundled=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-bundled")),
-        foreign_x86_closure="//:foreign-x86-closure",
-    ))
     core_gates(out, call, Raw, READS, fixture_deps, json.loads(READS.text(HERE / "test-sizes.json")),
                json.loads(READS.text(HERE / "action-sizes.json"))["special_requests"])
     std_schema_vectors = std_schema_vector_expr()
-    emit_native_driver_and_llvm_gates(out, std_schema_vectors)
+    emit_native_driver_and_arm_gates(out, std_schema_vectors)
     runtime_fixtures(out, call, Raw, fixture_deps, resolution.runtime_deps)
     if unguarded:
         raise SystemExit("these binary and test roots do not install the memory guard; add "

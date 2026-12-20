@@ -56,14 +56,6 @@ class GitRepoMixin:
 
 
 class SanitizerRunnerTests(unittest.TestCase):
-    def test_cli_dx_uses_the_binary_package_for_both_sanitizers(self):
-        suites = [suite for suite in sanitizers_run.SUITES if suite.target_args == ("--test", "cli_dx")]
-        self.assertCountEqual([suite.tool for suite in suites], ["asan", "tsan"])
-        for suite in suites:
-            with self.subTest(tool=suite.tool):
-                self.assertEqual(suite.crate, "hirsel-cli")
-                self.assertEqual((suite.package, suite.cwd_rel), ("hirsel-cli-bin", "crates/hirsel-cli-bin"))
-
     def test_empty_selection_exits_nonzero(self):
         for argv in (
             ["run.py", "miri", "--crates", "hirsel-cli-args"],

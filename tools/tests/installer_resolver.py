@@ -83,6 +83,6 @@ def check(driver, root, client):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         compiler, runtime = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-        flags = ["--backend", "llvm", "--runtime", runtime,
+        flags = ["--backend", "direct", "--runtime", runtime,
                  "--libraries", install.ROOT / "core", "--source-core", "--source-std"]
         check((compiler, flags), Path(tmp), install.ROOT / "core/net_client")

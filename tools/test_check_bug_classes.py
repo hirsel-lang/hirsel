@@ -37,7 +37,7 @@ class BugClasses(unittest.TestCase):
                   '    let c = Group::decode(bytes, &DecodeBudget::fixture().debit());\n'
                   '}\n')
         found = [line for _, line, _, _ in check_bug_classes.unbounded_violations(
-            'crates/hirsel-core-driver/src/place_members.rs', source)]
+            'crates/hirsel-code-admission/src/receive.rs', source)]
         self.assertEqual(found, [6, 7])
 
     def test_place_never_waits_on_a_child_inbox(self):

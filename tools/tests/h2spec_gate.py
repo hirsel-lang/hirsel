@@ -135,7 +135,7 @@ def evaluate_results(passed, failed, skipped):
 def build(compiler, runtime, cc, output):
     command = [str(compiler), 'build', str(ROOT / 'core/programs/wire'), '--libraries', str(ROOT / 'core'),
                '--source-core', '--store', str(output / 'store'), '--entry', 'hirsel.ai/wire@1/h2spec/serve',
-               '--backend', 'cranelift', '--runtime', str(runtime), '--set', 'build.root_limit=268435456',
+               '--backend', 'direct', '--runtime', str(runtime), '--set', 'build.root_limit=268435456',
                '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Random',
                '--grant', 'Tasks', '--grant', 'Net=Listen 127.0.0.0/8 0-65535', '-o', str(output / 'h2spec-serve')]
     if cc:

@@ -57,7 +57,7 @@ def build(work, port, compiler, runtime, libraries):
     package = fixture(work, port)
     binary = work / "hirsel"
     cmd = [compiler, "build", package, "--libraries", libraries, "--source-core", "--source-std",
-           "--backend", "llvm", "-o", binary]
+           "--backend", "direct", "-o", binary]
     env = dict(os.environ, HIRSEL_HOME=str(work / "home"))
     missing = subprocess.run(cmd, env=env, capture_output=True)
     assert missing.returncode == 2 and not binary.exists() and not missing.stdout, missing

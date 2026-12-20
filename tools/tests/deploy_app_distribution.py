@@ -17,7 +17,7 @@ from deploy_e2e_golden_path import (
 )
 
 
-FIXTURE = Path("crates/hirsel-core-driver/src/app/distribution/permissions/fixture")
+FIXTURE = Path("tools/tests/fixtures/permissions")
 
 
 def check_permissions(hirsel, work, env):
@@ -303,7 +303,7 @@ def stage_release(hirsel, work, env, name, key, version):
         package = f"local/{member}"
         recipe, _ = run_cli(
             hirsel, product_env(env), "build", directory, "--entry", f"{package}@1/main/main",
-            "--emit", "recipe", "--backend", "cranelift", "--code-store", work / "code",
+            "--emit", "recipe", "--backend", "direct", "--code-store", work / "code",
             "--offline", cwd=work,
         )
         print("local recipe", member, version, flush=True)
@@ -330,7 +330,7 @@ def lifecycle(hirsel, work, env, data, phase):
     consent = work / "check-consent"
     if phase == "personal":
         source = shutil.copytree(FIXTURE_ROOT / "consent", work / "consent")
-        run_cli(hirsel, env, "build", source, "--offline", "--backend", "cranelift", "-o", consent, cwd=work)
+        run_cli(hirsel, env, "build", source, "--offline", "--backend", "direct", "-o", consent, cwd=work)
 
     def run(*args, expected=0):
         return run_json(hirsel, env, *args, "--json", expected_code=expected)

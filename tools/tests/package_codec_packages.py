@@ -267,7 +267,7 @@ def run_packages_policy(law, law_bytes, make_host) -> None:
     write(host.path("app/hirsel.hcfg"), law("pkgp-file", "gcodec.app.hcfg", enc_root))
     write(host.path("app/main.hirsel"), law("pkgp-file", "gcodec.app.main"))
     host.cli_pass("check", "app")
-    host.cli_pass("run", "app", "--backend", "cranelift")
+    host.cli_pass("run", "app", "--backend", "direct")
     write(host.path("app/main.hirsel"), law("pkgp-file", "gcodec.app.bad"))
     res = host.cli("check", "app")
     law_bytes("pkgp-check", "gcodec-unbound", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
@@ -428,14 +428,14 @@ def run_packages_policy(law, law_bytes, make_host) -> None:
     write(host.path("guest_test/hirsel.hcfg"), law("pkgp-file", "guest_test.hcfg"))
     write(host.path("guest_test/main.hirsel"), law("pkgp-file", "guest_test.main"))
     host.cli_pass(
-        "test", "--all", "guest_test", "--source-core", "--backend", "cranelift",
+        "test", "--all", "guest_test", "--source-core", "--backend", "direct",
         "--set", "host.registry.check.cpu_seconds=20",
         "--set", "host.registry.check.wall_ms=20000",
         "--set", "host.registry.check.memory_bytes=536870912",
         "--set", "host.registry.check.raw_bytes=4096",
     )
     res = host.cli(
-        "test", "--all", "guest_test", "--source-core", "--backend", "cranelift",
+        "test", "--all", "guest_test", "--source-core", "--backend", "direct",
         "--set", "host.registry.check.cpu_seconds=0",
     )
     law_bytes("pkgp-check", "guest-test-zero-cpu", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))

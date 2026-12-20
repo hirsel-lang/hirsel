@@ -48,19 +48,21 @@ def assert_inputs(case, profile, name, prefix, helpers):
         'source_tool', 'source_registration',
     ]
     case.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                          ['symlinked_dir', *native_dirs, *source_tools, 'place_assemble', 'place_images', 'rustc'] +
+                          ['symlinked_dir', *native_dirs, *source_tools, 'place_assemble', 'place_images'] +
                           ['toolchain_helper'] * (len(helpers) - 1))
     assembly, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
     case.assertIn(f'__{prefix}-images__', assembly)
     case.assertEqual([Path(arg).name for arg in assembly.strip('[]').split(', ')[4:6]], ['prefix', 'prefix'])
-    case.assertIn('__hirsel-cli-bin-hirsel-pack-host__', assembly)
+    case.assertIn('/hirsel-native/toolchain/libexec/hirsel/pack_host', assembly)
     case.assertCountEqual(assembly.strip('[]').split(', ')[6::2], helpers)
     case.assertTrue(all(f'//tools/buck2:{profile}#' in key for key in actions))
     for stage in ('products', 'images'):
         depth = 1 if stage == 'products' else 2
         deps = case.actions(profile, f'deps("//:{prefix}-{stage}", {depth})')
-        compiler = 'checked-fault-laws' if prefix == 'place-fault' else profile
-        case.assertTrue(any(f'hirsel-cli-bin-hirsel (root//tools/buck2:{compiler}#' in k for k in deps))
+        case.assertTrue(any(f'toolchains//:hirsel-native (root//tools/buck2:{profile}#' in k for k in deps))
+        product, = [v['cmd'] for v in deps.values() if v.get('category') == 'place_test_install']
+        compiler = 'toolchain/libexec/hirsel/hirsel-fault-laws' if prefix == 'place-fault' else 'hirsel-native'
+        case.assertIn('/hirsel-native/' + compiler, product)
         case.assertFalse(any('toolchain-helpers' in k or 'pack-host' in k for k in deps))
         if stage == 'products':
             runtime = 'fault' if prefix == 'place-fault' else 'contained'

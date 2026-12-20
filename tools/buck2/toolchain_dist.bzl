@@ -79,7 +79,7 @@ _core_image = rule(
 
 def hirsel_core_image(name, **kwargs):
     compiler = name + "-compiler"
-    native.configured_alias(name = compiler, actual = "//:hirsel-cli-bin-hirsel", platform = "root//tools/buck2:checked")
+    native.configured_alias(name = compiler, actual = "//:hirsel-native", platform = "root//tools/buck2:checked")
     _product_rule(_core_image, "precheck", name = name, compiler = ":" + compiler,
                   visibility = ["PUBLIC"], **kwargs)
 
@@ -239,7 +239,7 @@ def _dev_fixture_cache_impl(ctx):
             ("release-{}".format(r), base, str(r), ["executable", "module"])
             for r in range(1, 4)
         ] + [
-            ("llvm-2", base, "2", ["llvm"]),
+            ("optimized-2", base, "2", ["optimized"]),
             # UdpBind selects an executable before dev publishes a module.
             ("diff", diff, "diff", ["module", "dedicated"]),
             ("watch", diff, "watch", ["module", "dedicated"]),
@@ -285,7 +285,7 @@ def hirsel_dev_fixture_cache(name, install, runtime, dedicated = False):
         libraries += native.glob(["core/programs/{}/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
     libraries += native.glob(["core/programs/runner/tests/*.hirsel", "core/programs/runner/fixtures/**/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/store/refusals/*.hirsel"])
     libraries += native.glob(["core/programs/runner/observe/*.hirsel"])
-    testdata = ["crates/hirsel-cli/src/testdata/" + file for file in ["dev_diff_entries.hirsel", "dev_diff_fixture.sh", "dev_fixture.sh", "dev_place.hirsel"]]
+    testdata = ["core/tools/edit_latency/fixtures/" + file for file in ["dev_diff_entries.hirsel", "dev_diff_fixture.sh", "dev_fixture.sh", "dev_place.hirsel"]]
     _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, install = install, runtime = runtime,
                   dedicated = dedicated, libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
 
@@ -704,7 +704,7 @@ def hirsel_toolchain_images(name, base, toolchain_packages):
         "toolchain_images",
         name = name,
         base = base,
-        host_hirsel = _arm_cross_option("//:hirsel-cli-bin-hirsel"),
+        host_hirsel = _arm_cross_option("//:hirsel-native"),
         host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
         toolchain_packages = _arm_cross_dep(toolchain_packages),
         fault_inputs = _fault_inputs([base, toolchain_packages]),

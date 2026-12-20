@@ -667,7 +667,7 @@ if __name__ == "__main__":
         fixture = "fleet-seat"
         shutil.copytree(Path("tools/tests/fixtures") / fixture, package)
         code = work / "code"
-        build = [hirsel, "build", package, "--backend", "cranelift", "--code-store", code,
+        build = [hirsel, "build", package, "--backend", "direct", "--code-store", code,
                  "--set", "build.root_limit=2147483648", "--set", "place.n_place=1048576", "--dir", "proof"]
         # Stdin forces a dedicated executor: this drill tests standalone Fleet seat credentials without a journal.
         for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr", "Stdin"]:

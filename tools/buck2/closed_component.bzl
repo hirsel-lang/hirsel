@@ -2,7 +2,7 @@
 
 load("@root//tools/toolchain-dist:product.bzl", "EMBED_RUNTIME_TARGETS", "RUNTIME_TARGETS")
 load(":runtime_archives.bzl", "runtime_target_key")
-load(":rust_rules.bzl", "SCRATCH_SH", "component_target")
+load(":rust_rules.bzl", "SCRATCH_SH")
 load(":toolchain_dist.bzl", "PRODUCT_MEMORY_LIMIT")
 
 def _closed_component_impl(ctx):
@@ -43,7 +43,7 @@ _closed_component = rule(
 
 def hirsel_data_decode_component(hirsel, **kwargs):
     _closed_component(
-        hirsel = (component_target(hirsel), "root//tools/buck2:checked"),
+        hirsel = (hirsel, "root//tools/buck2:checked"),
         component = "data_decode_component",
         script = "root//tools/toolchain-dist:data_decode_component.py",
         triples = RUNTIME_TARGETS.keys() + EMBED_RUNTIME_TARGETS.keys(),
@@ -52,7 +52,7 @@ def hirsel_data_decode_component(hirsel, **kwargs):
 
 def hirsel_release_zstd_component(**kwargs):
     _closed_component(
-        hirsel = ("root//:hirsel-release-zstd-bootstrap", "root//tools/buck2:checked"),
+        hirsel = ("root//:hirsel-native", "root//tools/buck2:checked"),
         component = "release_zstd",
         script = "root//tools/toolchain-dist:release_zstd_component.py",
         triples = RUNTIME_TARGETS.keys(),

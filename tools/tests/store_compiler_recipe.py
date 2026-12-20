@@ -26,7 +26,7 @@ def published(hirsel, work, package, *grants):
     recipe = subprocess.check_output([
         hirsel, "build", work / package, "--entry", f"hirsel.ai/{package}@1/main/main",
         *(arg for grant in grants for arg in ("--grant", grant)),
-        "--backend", "cranelift", "--code-store", code, "--emit", "recipe",
+        "--backend", "direct", "--code-store", code, "--emit", "recipe",
     ], cwd=work, text=True).strip()
     raw = (code / "recipes" / recipe).read_bytes()
     if package == "ffi_laws":
@@ -76,7 +76,7 @@ def main():
         name = "store@1/store/compiler_recipe"
         run = subprocess.run([
             "timeout", "120", hirsel, "test", "--all", store, "--libraries", libraries, "--offline",
-            "--backend", "cranelift", "--exact", name, "--rerun", "--json",
+            "--backend", "direct", "--exact", name, "--rerun", "--json",
         ], text=True, stdout=subprocess.PIPE)
         if run.returncode:
             print(run.stdout)

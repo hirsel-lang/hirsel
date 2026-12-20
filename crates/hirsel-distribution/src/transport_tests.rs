@@ -13,13 +13,13 @@ use std::{
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const ARTIFACT: &[u8] = b"synthetic compressed bytes";
 
-const TRUSTED_CA: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/ca.pem");
-const TRUSTED_CERT: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/good.pem");
-const TRUSTED_KEY: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/leaf.key");
-const STRANGER_CERT: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/untrusted.pem");
-const STRANGER_KEY: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/untrusted.key");
-const EXPIRED_CERT: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/expired.pem");
-const WRONG_NAME_CERT: &[u8] = include_bytes!("../../hirsel-cli/tests/native_roots/wrong_name.pem");
+const TRUSTED_CA: &[u8] = include_bytes!("../testdata/native_roots/ca.pem");
+const TRUSTED_CERT: &[u8] = include_bytes!("../testdata/native_roots/good.pem");
+const TRUSTED_KEY: &[u8] = include_bytes!("../testdata/native_roots/leaf.key");
+const STRANGER_CERT: &[u8] = include_bytes!("../testdata/native_roots/untrusted.pem");
+const STRANGER_KEY: &[u8] = include_bytes!("../testdata/native_roots/untrusted.key");
+const EXPIRED_CERT: &[u8] = include_bytes!("../testdata/native_roots/expired.pem");
+const WRONG_NAME_CERT: &[u8] = include_bytes!("../testdata/native_roots/wrong_name.pem");
 
 #[derive(Clone, Copy)]
 enum Scenario {

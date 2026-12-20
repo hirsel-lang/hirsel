@@ -46,7 +46,7 @@ def hirsel_test():
     pass
 ''')
         with (self.root / 'BUCK').open('a') as buck:
-            buck.write('hirsel_core_llvm_native_test(binary="example", selection=["outer::other::shared_name", "--ignored", "--exact"])\n')
+            buck.write('rust_test(name="native", test_binary="example", args=["outer::other::shared_name", "--ignored", "--exact"])\n')
         self.assertEqual(runners.problems(self.root), [
             'crates/example/src/outer/laws/cases.rs::outer::inner::shared_name (ignored, no runner passes --ignored)',
         ])
@@ -105,8 +105,8 @@ subprocess.run([harness, '--exact', 'installed', '--ignored'], check=True)
         self.write('crates/example/src/lib.rs', '#[test]\n#[ignore]\nfn selected_body() {}\n')
         self.write('tools/buck2/defs.bzl', 'def hirsel_core_llvm_native_test(selection):\n    _rust_test(args=selection)\n')
         with (self.root / 'BUCK').open('a') as buck:
-            buck.write('hirsel_core_llvm_native_test(name="native", binary="example", '
-                       'selection=["selected_body", "--ignored", "--exact"])\n')
+            buck.write('rust_test(name="native", test_binary="example", '
+                       'args=["selected_body", "--ignored", "--exact"])\n')
         sha = 'a' * 40
         check_output = subprocess.check_output
 

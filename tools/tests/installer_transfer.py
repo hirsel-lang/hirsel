@@ -44,7 +44,7 @@ def transfer(driver, root):
 
 if __name__ == "__main__":
     compiler, runtime, libraries = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-    flags = ["--backend", "llvm", "--runtime", runtime, "--libraries", libraries,
+    flags = ["--backend", "direct", "--runtime", runtime, "--libraries", libraries,
              "--source-core", "--source-std"]
     with tempfile.TemporaryDirectory() as tmp:
         transfer((compiler, flags), Path(tmp))

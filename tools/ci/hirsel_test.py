@@ -9,7 +9,6 @@ labels, and refuses zero-selection or incomplete runs.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -57,9 +56,21 @@ RUST_PRODUCER_MARKERS = (
     b"libstd-",
     b"_Unwind_Resume",
 )
-STORE_S1_BACKENDS = ("cranelift", "llvm", "llvm-release")
-RUNNER_FRONT_PR = ("h2", "h3", "route", "edge", "edge-idle", "fairness", "row", "h3-early")
-RUNNER_FRONT_ALL = (*runner_rest.FRONT_FILES, "edge-idle")
+NATIVE_BACKENDS = ("direct", "direct-release")
+RUNNER_FRONT_PR_LEAVES = (
+    "runner-front-h2-direct",
+    "runner-front-h3-direct",
+    "runner-front-route-direct",
+    "runner-front-edge-direct",
+    "runner-front-edge-idle-direct",
+    "runner-front-fairness-direct",
+    "runner-front-row-direct",
+    "runner-front-h3-early-direct",
+)
+RUNNER_FRONT_ALL_LEAVES = (
+    *(f"runner-front-{name}-direct" for name in runner_rest.FRONT_FILES),
+    "runner-front-edge-idle-direct",
+)
 SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
@@ -78,7 +89,6 @@ class SuiteSpec:
     require_places_harness: bool = False
     jobs: int | None = None
     seed: int | None = None
-    laws: bool = False
     repeat: int = 1
     check_crash_sim_trace: bool = False
     force_rerun: bool = False
@@ -228,41 +238,41 @@ def _extract_crash_sim_trace(row: dict) -> tuple[str, str]:
 def resolve_suite(root: Path, name: str) -> SuiteSpec:
     """Resolve one declarative CI suite name into package, backend and selection."""
     direct = {
-        "store-s1-llvm-release-smoke": SuiteSpec(
-            name, "core/programs/store", "llvm-release", exact=tuple(store_tests.RELEASE_SMOKE),
+        "store-s1-direct-release-smoke": SuiteSpec(
+            name, "core/programs/store", "direct-release", exact=tuple(store_tests.RELEASE_SMOKE),
         ),
-        "store-crash-cranelift": SuiteSpec(
-            name, "core/programs/store-crash", "cranelift", require_places_harness=True,
+        "store-crash-direct": SuiteSpec(
+            name, "core/programs/store-crash", "direct", require_places_harness=True,
         ),
         "store-crash-sim": SuiteSpec(
-            name, "core/programs/store", "cranelift", exact=(STORE_CRASH_SIM_DEF,),
-            seed=0, laws=True, repeat=2, check_crash_sim_trace=True, force_rerun=True,
+            name, "core/programs/store", "direct", exact=(STORE_CRASH_SIM_DEF,),
+            seed=0, repeat=2, check_crash_sim_trace=True, force_rerun=True,
         ),
-        "runner-cranelift": SuiteSpec(
-            name, "core/programs/runner", "cranelift", require_places_harness=True, jobs=2,
+        "runner-direct": SuiteSpec(
+            name, "core/programs/runner", "direct", require_places_harness=True, jobs=2,
         ),
-        "runner-app-http-cranelift": SuiteSpec(
-            name, "core/programs/runner", "cranelift", filters=(RUNNER_APP_HTTP_FILTER,),
+        "runner-app-http-direct": SuiteSpec(
+            name, "core/programs/runner", "direct", filters=(RUNNER_APP_HTTP_FILTER,),
             require_places_harness=True, jobs=2,
         ),
-        "runner-front-watch-cranelift": SuiteSpec(
-            name, "core/programs/runner", "cranelift", exact=(RUNNER_FRONT_WATCH_DEF,), require_places_harness=True,
+        "runner-front-watch-direct": SuiteSpec(
+            name, "core/programs/runner", "direct", exact=(RUNNER_FRONT_WATCH_DEF,), require_places_harness=True,
         ),
-        "runner-app-http-sse-llvm-release": SuiteSpec(
-            name, "core/programs/runner", "llvm-release", exact=(RUNNER_APP_HTTP_SSE_DEF,), require_places_harness=True,
+        "runner-app-http-sse-direct-release": SuiteSpec(
+            name, "core/programs/runner", "direct-release", exact=(RUNNER_APP_HTTP_SSE_DEF,), require_places_harness=True,
         ),
-        "runner-operate-budgets-llvm-release": SuiteSpec(
-            name, "core/programs/runner", "llvm-release", exact=(RUNNER_OPERATE_BUDGETS_DEF,), require_places_harness=True,
+        "runner-operate-budgets-direct-release": SuiteSpec(
+            name, "core/programs/runner", "direct-release", exact=(RUNNER_OPERATE_BUDGETS_DEF,), require_places_harness=True,
         ),
     }
     if name in direct:
         return direct[name]
-    if name == "runner-generation-cranelift":
+    if name == "runner-generation-direct":
         return SuiteSpec(
-            name, "core/programs/runner", "cranelift",
+            name, "core/programs/runner", "direct",
             exact=_runner_file_laws(root, RUNNER_GENERATION_FILES), require_places_harness=True, jobs=2,
         )
-    for backend in STORE_S1_BACKENDS:
+    for backend in NATIVE_BACKENDS:
         prefix = f"store-s1-{backend}-"
         if name.startswith(prefix):
             tail = name.removeprefix(prefix)
@@ -273,50 +283,43 @@ def resolve_suite(root: Path, name: str) -> SuiteSpec:
                     backend=backend,
                     shard=(int(tail), store_tests.S1_NATIVE_SHARDS),
                 )
-    if name.startswith("runner-front-"):
-        rest = name.removeprefix("runner-front-")
-        leaf, _, backend = rest.rpartition("-")
-        if backend in ("cranelift", "direct") and leaf in RUNNER_FRONT_ALL:
-            # Both native engines use the complete partition, including the separate idle law.
-            selected = runner_rest.front_selection(root, "front-" + leaf, None, "cranelift")
-            if not selected:
-                raise Refused(f"suite {name!r} selected zero Front laws")
-            return SuiteSpec(
-                name=name,
-                package="core/programs/runner",
-                backend=backend,
-                exact=tuple(f"runner@1/runner/{law}" for _, law in selected),
-                require_places_harness=(leaf == "route"),
-                jobs=2,
-            )
+    if name in RUNNER_FRONT_ALL_LEAVES:
+        part = name.removeprefix("runner-").removesuffix("-direct")
+        selected = runner_rest.front_selection(root, part, None, "direct")
+        if not selected:
+            raise Refused(f"suite {name!r} selected zero Front laws")
+        return SuiteSpec(
+            name=name,
+            package="core/programs/runner",
+            backend="direct",
+            exact=tuple(f"runner@1/runner/{law}" for _, law in selected),
+            require_places_harness=(part == "front-route"),
+            jobs=2,
+        )
     raise Refused(f"unknown CI suite {name!r}")
 
 
-def resolve_suite_group(name: str, *, front_backend: str = "cranelift") -> tuple[str, ...]:
-    front_all = tuple(f"runner-front-{leaf}-{front_backend}" for leaf in RUNNER_FRONT_ALL)
-    store_cranelift = tuple(f"store-s1-cranelift-{i}" for i in range(1, store_tests.S1_NATIVE_SHARDS + 1))
-    store_llvm = tuple(f"store-s1-llvm-{i}" for i in range(1, store_tests.S1_NATIVE_SHARDS + 1))
-    store_release = tuple(f"store-s1-llvm-release-{i}" for i in range(1, store_tests.S1_NATIVE_SHARDS + 1))
+def resolve_suite_group(name: str) -> tuple[str, ...]:
+    store_direct = tuple(f"store-s1-direct-{i}" for i in range(1, store_tests.S1_NATIVE_SHARDS + 1))
+    store_release = tuple(f"store-s1-direct-release-{i}" for i in range(1, store_tests.S1_NATIVE_SHARDS + 1))
     groups = {
-        "runner-front-pr": tuple(f"runner-front-{leaf}-{front_backend}" for leaf in RUNNER_FRONT_PR),
-        "runner-front-all": front_all,
-        "store-s1-cranelift": store_cranelift,
-        "store-s1-llvm": store_llvm,
-        "store-s1-llvm-release": store_release,
-        "store-s1-all": (*store_cranelift, *store_llvm, *store_release, "store-s1-llvm-release-smoke"),
-        "store-crash-all": ("store-crash-cranelift", "store-crash-sim"),
+        "runner-front-pr": RUNNER_FRONT_PR_LEAVES,
+        "runner-front-all": RUNNER_FRONT_ALL_LEAVES,
+        "store-s1-direct": store_direct,
+        "store-s1-direct-release": store_release,
+        "store-s1-all": (*store_direct, *store_release, "store-s1-direct-release-smoke"),
+        "store-crash-all": ("store-crash-direct", "store-crash-sim"),
         "store-runner-nightly": (
-            *store_cranelift,
-            *store_llvm,
+            *store_direct,
             *store_release,
-            "store-s1-llvm-release-smoke",
-            "store-crash-cranelift",
+            "store-s1-direct-release-smoke",
+            "store-crash-direct",
             "store-crash-sim",
-            *front_all,
-            "runner-generation-cranelift",
-            "runner-app-http-cranelift",
-            "runner-app-http-sse-llvm-release",
-            "runner-operate-budgets-llvm-release",
+            *RUNNER_FRONT_ALL_LEAVES,
+            "runner-generation-direct",
+            "runner-app-http-direct",
+            "runner-app-http-sse-direct-release",
+            "runner-operate-budgets-direct-release",
         ),
     }
     if name not in groups:
@@ -334,39 +337,23 @@ def slice_part(items: tuple[str, ...], part: tuple[int, int]) -> tuple[str, ...]
 
 def _base_command(
     hirsel: Path,
-    root: Path,
     package_dir: Path,
+    cwd: Path,
     *,
     backend: str,
-    runtime: Path | None,
     locked: bool,
-    source_libs: bool,
     package_store: Path | None,
-    store_dir: Path | None,
-    test_cache: Path | None,
-    core_product: Path | None,
 ) -> list[str]:
-    cli_backend = "llvm" if backend == "llvm-release" else backend
-    cmd = [str(hirsel), "test", "--all", str(package_dir)]
-    if (root / "core").is_dir():
-        cmd += ["--libraries", str(root / "core")]
-    if source_libs:
-        cmd += ["--source-core", "--source-std"]
-    cmd += ["--backend", cli_backend]
-    if backend == "llvm-release":
+    if backend not in NATIVE_BACKENDS:
+        raise Refused(f"unsupported native CI backend {backend!r}")
+    cmd = [str(hirsel), "test", str(package_dir.relative_to(cwd)), "--all"]
+    cmd += ["--backend", "direct"]
+    if backend == "direct-release":
         cmd.append("--release")
     if locked:
-        cmd += ["--locked", "--offline"]
+        cmd.append("--frozen")
     if package_store is not None:
-        cmd += ["--package-store", str(package_store)]
-    if runtime is not None:
-        cmd += ["--runtime", str(runtime)]
-    if store_dir is not None:
-        cmd += ["--store", str(store_dir)]
-    if test_cache is not None:
-        cmd += ["--test-cache", str(test_cache)]
-    if core_product is not None:
-        cmd += ["--core-product", str(core_product)]
+        cmd += ["--package-store", os.path.relpath(package_store, cwd)]
     return cmd
 
 
@@ -452,18 +439,11 @@ def run_selection(
     filters: tuple[str, ...] = (),
     rerun: bool = False,
     locked: bool = True,
-    source_libs: bool = True,
-    runtime: Path | None = None,
-    record_runtime: Path | None = None,
     package_store: Path | None = None,
     cache_dir: Path | None = None,
-    store_dir: Path | None = None,
-    test_cache: Path | None = None,
-    core_product: Path | None = None,
     test_timeout: int = 300,
     jobs: int | None = None,
     seed: int | None = None,
-    laws: bool = False,
     repeat: int = 1,
     check_crash_sim_trace: bool = False,
     known_reds_path: Path | None = None,
@@ -489,31 +469,15 @@ def run_selection(
     if cache_dir is not None:
         env["HIRSEL_CACHE_DIR"] = str(cache_dir.resolve())
 
-    cwd = root
-    if backend == "direct":
-        if any((runtime, record_runtime, store_dir, test_cache, core_product)):
-            raise Refused("Direct uses the staged runtime and cache. Use --cache-dir for its cache.")
-        cwd = package_dir.parent if (package_dir.parent / "hirsel.hcfg").is_file() else package_dir
-        base_cmd = [str(hirsel), "test", str(package_dir.relative_to(cwd)), "--all", "--backend", "direct"]
-        if locked:
-            base_cmd.append("--frozen")
-        if package_store:
-            base_cmd += ["--package-store", os.path.relpath(package_store.resolve(), cwd)]
-    else:
-        effective_runtime = record_runtime if (laws and record_runtime is not None) else runtime
-        base_cmd = _base_command(
-            hirsel,
-            root,
-            package_dir,
-            backend=backend,
-            runtime=effective_runtime.resolve() if effective_runtime else None,
-            locked=locked,
-            source_libs=source_libs,
-            package_store=package_store.resolve() if package_store else None,
-            store_dir=store_dir.resolve() if store_dir else None,
-            test_cache=test_cache.resolve() if test_cache else None,
-            core_product=core_product.resolve() if core_product else None,
-        )
+    cwd = package_dir.parent if (package_dir.parent / "hirsel.hcfg").is_file() else package_dir
+    base_cmd = _base_command(
+        hirsel,
+        package_dir,
+        cwd,
+        backend=backend,
+        locked=locked,
+        package_store=package_store.resolve() if package_store else None,
+    )
 
     selected, selection_mode = select_definitions(
         base_cmd, cwd, env, shard=shard, exact=exact, filters=filters
@@ -525,7 +489,7 @@ def run_selection(
             "producer": producer,
             "package": package_rel,
             "backend": backend,
-            "release": backend == "llvm-release",
+            "release": backend == "direct-release",
             "selection_mode": selection_mode,
             "selected_count": len(selected),
             "selected_definitions": selected,
@@ -541,8 +505,6 @@ def run_selection(
         run_cmd.append("--rerun")
     if seed is not None:
         run_cmd += ["--seed", str(seed)]
-    if laws and backend != "direct":
-        run_cmd.append("--laws")
     if selection_mode != "package":
         for definition in selected:
             run_cmd += ["--exact", definition]
@@ -574,14 +536,9 @@ def run_selection(
             run_env = pkg_env | env
             report_file = Path(report_dir) / "report.jsonl"
             stderr_file = Path(report_dir) / "stderr.log"
-            report_file.write_bytes(b"")
-            if backend != "direct":
-                run_env["HIRSEL_LAW_REPORT"] = str(report_file)
             started = time.monotonic_ns()
-            with stderr_file.open("w", encoding="utf-8") as log, (
-                report_file.open("w", encoding="utf-8") if backend == "direct" else nullcontext(log)
-            ) as output:
-                proc = subprocess.run(run_cmd, cwd=cwd, env=run_env, stdout=output, stderr=log, check=False)
+            with report_file.open("w") as report, stderr_file.open("w") as log:
+                proc = subprocess.run(run_cmd, cwd=cwd, env=run_env, stdout=report, stderr=log, check=False)
             wall_ns = time.monotonic_ns() - started
             total_wall_ns += wall_ns
             iter_stderr_tail = stderr_file.read_text(encoding="utf-8", errors="replace")[-4000:]
@@ -715,7 +672,7 @@ def run_selection(
         "producer": producer,
         "package": package_rel,
         "backend": backend,
-        "release": backend == "llvm-release",
+        "release": backend == "direct-release",
         "selection_mode": selection_mode,
         "rerun": rerun,
         "cli_exit": cli_exit,
@@ -742,8 +699,6 @@ def run_selection(
     }
     if seed is not None:
         receipt["seed"] = seed
-    if laws:
-        receipt["laws"] = True
     if repeat > 1:
         receipt["repeat"] = repeat
     if first_trace is not None:
@@ -793,30 +748,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hirsel-sha256", help="Expected 64-hex SHA-256 of --hirsel")
     parser.add_argument("--expect-producer", choices=("rust-built", "rust-free"))
     parser.add_argument("--require-places-harness", action="store_true")
-    parser.add_argument("--runtime", type=Path, default=None)
-    parser.add_argument("--record-runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_RECORD_ARCHIVE") or None)
 
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--package", help="Package directory (e.g. core/programs/store)")
     target.add_argument("--suite", action="append", help="Declarative CI suite name (repeatable)")
     target.add_argument("--suite-group", help="Declarative CI suite group (e.g. runner-front-pr)")
 
-    parser.add_argument("--backend", choices=("cranelift", "llvm", "llvm-release", "direct"), default="cranelift")
+    parser.add_argument("--backend", choices=NATIVE_BACKENDS, default="direct")
     parser.add_argument("--shard", type=parse_shard, metavar="I/N")
     parser.add_argument("--part", type=parse_shard, metavar="I/N", help="1-based slice I/N of --suite-group")
     parser.add_argument("--exact", action="append", default=[])
     parser.add_argument("--exact-file", type=Path)
     parser.add_argument("--filter", action="append", default=[])
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--laws", action="store_true")
     parser.add_argument("--rerun", action="store_true")
     parser.add_argument("--no-locked", action="store_true")
-    parser.add_argument("--no-source-libs", action="store_true")
     parser.add_argument("--package-store", type=Path)
     parser.add_argument("--cache-dir", type=Path)
-    parser.add_argument("--store", type=Path)
-    parser.add_argument("--test-cache", type=Path)
-    parser.add_argument("--core-product", type=Path)
     parser.add_argument("--test-timeout", type=int, default=300)
     parser.add_argument("-j", "--jobs", type=int, default=None)
     parser.add_argument("--known-reds", type=Path, default=None)
@@ -865,9 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("--suite / --suite-group cannot be combined with --exact, --filter or --shard")
             if args.part is not None and not args.suite_group:
                 raise Refused("--part requires --suite-group")
-            front_backend = "direct" if args.backend == "direct" else "cranelift"
-            names = (resolve_suite_group(args.suite_group, front_backend=front_backend)
-                     if args.suite_group else tuple(args.suite))
+            names = resolve_suite_group(args.suite_group) if args.suite_group else tuple(args.suite)
             if args.part is not None:
                 names = slice_part(names, args.part)
             specs = [resolve_suite(root, name) for name in names]
@@ -903,18 +849,11 @@ def main(argv: list[str] | None = None) -> int:
                 filters=tuple(args.filter) if args.filter else spec.filters,
                 rerun=args.rerun or spec.force_rerun,
                 locked=not args.no_locked,
-                source_libs=not args.no_source_libs,
-                runtime=args.runtime,
-                record_runtime=Path(args.record_runtime) if args.record_runtime else None,
                 package_store=args.package_store,
                 cache_dir=args.cache_dir,
-                store_dir=args.store,
-                test_cache=args.test_cache,
-                core_product=args.core_product,
                 test_timeout=args.test_timeout,
                 jobs=args.jobs if args.jobs is not None else spec.jobs,
                 seed=args.seed if args.seed is not None else spec.seed,
-                laws=args.laws or spec.laws,
                 repeat=spec.repeat,
                 check_crash_sim_trace=spec.check_crash_sim_trace,
                 known_reds_path=known_reds,

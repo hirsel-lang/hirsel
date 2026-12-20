@@ -892,7 +892,7 @@ def cli_dev_restores_subscription():
         source = server / 'main.hirsel'
         shutil.copyfile(root / 'core/programs/wire/dev.hirsel', source)
         shutil.copyfile(root / 'core/programs/runner/fixtures/ingress.hirsel', server / 'ingress_fixture.hirsel')
-        command = [CLI['compiler'], 'dev', str(server), '--backend', 'cranelift',
+        command = [CLI['compiler'], 'dev', str(server), '--backend', 'direct',
                    '--set', 'place.n_place=1048576']
         if host := os.environ.get('HIRSEL_PLACE_TEST_HOST'):
             command.extend(['--platform-host', str(Path(host).resolve() / 'platform_main')])

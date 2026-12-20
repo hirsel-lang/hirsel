@@ -17,7 +17,7 @@ from check_doc_refs import CODE_SPAN
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = Path('skills/hirsel/SKILL.md')
-SCAFFOLD = Path('crates/hirsel-cli/src/scaffold/AGENTS.md')
+SCAFFOLD = Path('tools/self-hosting/scaffold/AGENTS.md')
 CAPABILITIES = Path('core/std/CAPABILITIES.md')
 BUDGETS = {
     SKILL: 3500,

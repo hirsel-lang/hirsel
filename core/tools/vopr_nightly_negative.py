@@ -44,7 +44,7 @@ def run_controls(log, checks):
 def store_control(args, name):
     libraries = staged_libraries(args.manifest.parent)
     law = STORE_CONTROLS[name]
-    result = run([args.compiler, "test", "--all", "--backend", "cranelift", "--runtime", args.runtime,
+    result = run([args.compiler, "test", "--all", "--backend", "direct", "--runtime", args.runtime,
                   "--libraries", libraries, "--store", args.work / "store-objects",
                   "--json", "--exact", law, libraries / "programs" / "store"], cwd=args.work)
     if result.returncode:
@@ -57,7 +57,7 @@ def store_control(args, name):
 def w2_control(args):
     executable = compile_damage(
         argparse.Namespace(compiler=args.compiler, runtime=args.crash_runtime),
-        args.work / "w2", "disk", "cranelift",
+        args.work / "w2", "disk", "direct",
     )
     env = dict(os.environ)
     clean = run_fixture([executable, "genesis", "0"], launch=run, env=env, cwd=args.work)

@@ -229,18 +229,10 @@ def ignored_buck_runners(root, rules):
             args = literal(attrs, 'args', []) or []
             if any(flag in args for flag in IGNORED):
                 runners[binary].append((literal(attrs, 'name'), args))
-        if rule == 'hirsel_core_driver_native_test' and passes_ignored(macros[rule]):
-            if delegated := literal(attrs, 'delegated_cgroup', []):
-                args = [*delegated, '--ignored', '--exact']
-            else:
-                args = [literal(attrs, 'case_filter', 'native::tests::'), '--ignored']
-            for excluded in literal(attrs, 'exclude', []):
-                args.extend(['--skip', excluded])
-            owner = literal(attrs, 'owner', 'hirsel-core-driver')
-            runners[literal(attrs, 'harness', f'{owner}-unittest')].append((literal(attrs, 'name'), args))
-        if rule == 'hirsel_core_llvm_native_test':
-            runners[literal(attrs, 'binary', 'hirsel-llvm-unittest')].append(
-                (literal(attrs, 'name'), literal(attrs, 'selection') or []))
+        if rule == 'hirsel_launcher_native_test' and passes_ignored(macros[rule]):
+            delegated = literal(attrs, 'delegated_cgroup', [])
+            args = [*delegated, '--ignored', '--exact'] if delegated else [literal(attrs, 'case_filter'), '--ignored']
+            runners['hirsel-cli-launcher-unittest'].append((literal(attrs, 'name'), args))
     return runners
 
 
@@ -457,8 +449,8 @@ def requirement_problems(root, rules, inventories):
     exec(compile(path.read_text(), str(path), 'exec'), namespace)
     suites = dict(inventories)
     for rule, attrs in rules:
-        if rule == 'hirsel_core_driver_native_test':
-            harness = literal(attrs, 'harness', f"{literal(attrs, 'owner', 'hirsel-core-driver')}-unittest")
+        if rule == 'hirsel_launcher_native_test':
+            harness = 'hirsel-cli-launcher-unittest'
             suites[literal(attrs, 'name')] = inventories.get(harness)
     for requirement in REQUIREMENT_LISTS:
         for suite, cases in sorted(namespace.get(requirement, {}).items()):
@@ -510,7 +502,7 @@ def cargo_hirsel_tests(root):
         if not isinstance(pkg, dict) or 'name' not in pkg:
             continue
         name = pkg['name']
-        prefix = 'hirsel-cli' if name == 'hirsel-cli-bin' else name
+        prefix = name
         lib = data.get('lib')
         if lib is None and pkg.get('autolib', True) and (pkg_dir / 'src/lib.rs').is_file():
             lib = {'path': 'src/lib.rs'}

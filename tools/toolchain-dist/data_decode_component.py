@@ -33,7 +33,7 @@ def build(compiler, sources, llvm_ar, output, target, work):
         objects = directory / 'objects'
         objects.mkdir()
         subprocess.run([compiler, '--emit-closed-component', workspace / 'hirsel-guest-eval',
-                        '--emit', 'module', '--backend', 'cranelift', '--target', target,
+                        '--emit', 'module', '--backend', 'llvm', '--target', target,
                         '--source-core', '--source-std', '--libraries', staged,
                         '--store', directory / 'cas', '-o', objects / MEMBER],
                        stdout=subprocess.DEVNULL, check=True)

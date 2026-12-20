@@ -107,6 +107,7 @@ Follow the [PowerShell and Ubuntu steps](FAQ.md#ubuntu-on-wsl2).
 ### Build a local toolchain with Cargo
 
 Run the installer from a source checkout on Linux x86_64 or macOS 26+ on Apple Silicon.
+Set `HIRSEL_BIN` to the native compiler or put `hirsel` on the path.
 
 ```sh
 tools/install-cargo-toolchain.sh --prefix "$HOME/.local/share/hirsel-cargo"
@@ -120,69 +121,18 @@ or the Xcode command line tools on macOS). On Linux with Python 3.12 or 3.13,
 use libzstd or the `zstd` command to read the pinned C++ header packages.
 
 The installer downloads and verifies the pinned LLVM and link inputs, then
-builds and registers the compiler, core and std images, and the base PIC runtime
+uses the native compiler to install core and std images and builds the base PIC runtime
 for the host target. You can use the prefix outside the checkout for
 `hirsel check`, `hirsel test` and `hirsel build`. It requires neither Buck2 nor
 Debian package tools. Use `buck2 build //:hirsel-toolchain` for the host bundle
 with toolchain packages, or `buck2 build //:hirsel-toolchain-dist` for the
 distribution bundle with cross-target runtimes.
 
-Checked compilers read internal developer diagnostics. For a release-profile
-compiler used in diagnostic measurements, pass `-c hirsel.dev_diagnostics=true`<!-- doc-ref: external -->
-to Buck2. Standard release builds ignore these developer environment variables.
-To exercise the compiler panic report, set `HIRSEL_DEBUG_FORCE_ICE` to
-`parse`, `resolve`, `front`, `ir`, `layout`, `cranelift`, `llvm`, or `link` in a
-build with developer diagnostics enabled.
-
 ### Compiler identity
 
-The compiler identity is what the compiler is, not where it was built or linked: two
-builds of one source tree with the same pins are one compiler on every host, so a
-Linux-built cross compiler and a Mac-built native one emit the same bytes for the same
-Mac program. The identity keys native objects, the image root and the product caches.
-
-It is a SHA-256 the driver's build script computes over:
-
-- the pins: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` (the Rust release),
-  `tools/native-toolchain/llvm-23.lock` and `tools/native-toolchain/native.lock.json`
-  (the LLVM tree and the link kit), and the toolchain product manifest;
-- every file of the driver's crate closure (its path dependencies, normal and build, on
-  every target), except each crate's `tests`, `benches` and `examples`;
-- hirsel-llvm's C++ bridge, which hirsel-llvm-lazy compiles;
-- the generated operator bindings and the bundle for the compiler's target. The bundle
-  includes the `core`, `std`, `store` and `runner` sources, the Frame schema, and the
-  toolchain package and host settings.
-
-The **checker identity** is the same hash over the bundle every compiler host shares,
-without a host's own additions (a Mac compiler's bundle also names its LLVM library). The
-checker reads nothing a host adds, so toolchain and package images record the checker
-identity and one image key names the same bytes on every host (PKG §10).
-
-It leaves out:
-
-- the build profile (opt level, debug assertions, overflow checks), host C++ compiler
-  flags and the Buck or Cargo recipes. These preserve semantics: an assertion either
-  holds or stops the compiler, so they change whether it finishes, never what it emits;
-- Cargo features. Every first-party feature is a test-only or runtime option
-  (`tools/buck2/production-features.json`), and the installed driver enables none;
-- the release version. It is not in the binary: the bundle's `hirsel-build.json` stamps
-  it, and only `--version`, `hirsel env`, `hirsel version` and documentation links read it;
-- the host's libm. The compile-time evaluator uses only `sqrt`, which IEEE 754 rounds
-  exactly on every host.
-
-The LLVM engine library and each target's runtime archive are keyed by their own
-identities, beside this one. The engine library's key is the content of its file, which
-differs by host, so what LLVM lowers (the release std, LLVM units and objects) is cached
-per host. When Buck cross-builds the ARM64 Linux distribution, the native x86_64 compiler
-generates the release std for both Linux targets. The distribution prebuild uses the
-pinned ARM64 engine's file to name the packs the ARM64 installation will read.
-A linked program takes no byte of that key: a program's source bindings hash the
-std's points, which are all the source note takes from it, not the std's key. A Mach-O's
-debug rows name each function. An ELF's debug rows name a part by an alias symbol,
-`__hirsel_debug_<key>_<section>`, whose key derives from content the engine file never
-enters (what a part's bitcode records, or the instance an object is emitted for), so no
-executable differs by the engine file. A resident compiler (`hirsel serve`) is still named by its
-executable's link ID, because a client must talk to the same file it would run.
+The native compiler stages its launcher and companion toolchain together.
+The self-host stage records the source and shell digests in `record.json`.
+Runtime archives and the LLVM engine have separate identities.
 
 A Mach-O's `LC_UUID` is ld64.lld's digest of the linked image and the ad-hoc code
 signature hashes its pages, so both follow from the bytes.

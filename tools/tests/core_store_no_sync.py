@@ -180,7 +180,7 @@ class StoreNoSync(unittest.TestCase):
                     "pub fn main() -> Result[(), Exit] { Error(Exit(status: 7)) }\n"
                 )
                 code = root / "code"
-                published = cli("build", app, "--emit", "recipe", "--libraries", ROOT / "core", "--backend", "cranelift",
+                published = cli("build", app, "--emit", "recipe", "--libraries", ROOT / "core", "--backend", "direct",
                                 "--store", root / "publish-store", "--code-store", code)
                 self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
                 recipe = published.stdout.strip()
@@ -227,7 +227,7 @@ class StoreNoSync(unittest.TestCase):
         app = root / "client"
         app.mkdir()
         tape = root / "run.tape"
-        common = [app, "--libraries", ROOT / "core", "--backend", "cranelift",
+        common = [app, "--libraries", ROOT / "core", "--backend", "direct",
                   "--cc", linker, "--runtime", recording]
         with Server(("127.0.0.1", 0), Peer) as server:
             port = server.server_address[1]
@@ -418,7 +418,7 @@ assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
                 "--entry",
                 "local/app@1/main/main",
                 "--backend",
-                "cranelift",
+                "direct",
                 "--store",
                 store,
             ]

@@ -15,7 +15,7 @@ from tools.lib.hashutil import sha256_bytes, sha256_file
 from tools.tests.resolver_build_cache import CORE, SOURCES, STD
 
 HERE = row.HERE
-NSS = row.ROOT / "crates/hirsel-core-driver/src/testdata/resolver_nss.c"
+NSS = row.ROOT / "tools/self-hosting/resolver_nss.c"
 IMPORTS = row.ROOT / "crates/hirsel-core-layout/src/stack/resolver.c"
 
 

@@ -16,7 +16,7 @@ from contract_exec import fixture_source, library_sources  # noqa: E402
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler')
-    parser.add_argument('--backend', default='eval,cranelift,llvm')
+    parser.add_argument('--backend', default='direct')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()

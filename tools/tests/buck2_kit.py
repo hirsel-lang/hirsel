@@ -12,19 +12,19 @@ class NativeKitAliases(unittest.TestCase):
     def test_execution_units_stay_on_the_producer(self):
         platforms = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
         graph = Resolution.__new__(Resolution)
-        graph.preferred = {'hirsel-core-driver': 'driver', 'hirsel-code': 'loader'}
+        graph.preferred = {'hirsel-code-admission-host': 'admission', 'hirsel-code': 'loader'}
         graph.runtime_unit = lambda features: 'base'
         graph.label = lambda key: '//:' + key
-        graph.units = {'base': {'variants': {}}, 'driver': {'variants': {}}}
+        graph.units = {'base': {'variants': {}}, 'admission': {'variants': {}}}
         for platform, arch in platforms.items():
             graph.units['base']['variants'][platform] = dict(edges=[
                 ('hirsel_rt_host', 'provider-' + arch), ('hirsel_rt_kernel', 'kernel-' + arch)])
-            graph.units['driver']['variants'][platform] = dict(edges=[
-                ('cranelift_codegen', 'cranelift-' + arch), ('hirsel_core_contained', 'contained-' + arch)])
+            graph.units['admission']['variants'][platform] = dict(edges=[
+                ('hirsel_core_contained', 'contained-' + arch)])
             graph.units['provider-' + arch] = {'variants': {
                 platform: dict(edges=[('hirsel_compiler', 'supervisor-' + arch)])}}
             graph.units['contained-' + arch] = {'variants': {
-                platform: dict(edges=[('wasmtime', 'wasm-' + arch)])}}
+                platform: dict(edges=[('cranelift_codegen', 'cranelift-' + arch), ('wasmtime', 'wasm-' + arch)])}}
         for graph.host_platform, arch in platforms.items():
             rules = {}
             for _, call, attrs in calls('\n'.join(graph.native_kit_aliases())):

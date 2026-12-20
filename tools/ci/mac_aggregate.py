@@ -114,7 +114,7 @@ def plan(scope, release_cut, control, public, *, workflow=WORKFLOW):
     images = scope in ("fast", "images", "release")
     native = scope in ("fast", "host-laws", "release")
     apfs = public and scope in ("fast", "apfs-cycle") and control == "none"
-    parts = ["resident", "contained"] if images else ["apfs"] if apfs else []
+    parts = ["contained"] if images else ["apfs"] if apfs else []
     if not parts:
         required.discard("cross")
     reason = f"The {scope} plan does not include this job."

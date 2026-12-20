@@ -43,7 +43,7 @@ class HostWallTimeTest(unittest.TestCase):
         self.assertNotIn('host_partition =', result)
 
     def test_store_requires_a_real_shard_even_if_the_monolith_is_renamed(self):
-        for backend in ('llvm', 'llvm-release'):
+        for backend in ('direct', 'direct-release'):
             attrs = dict(name='store-all-' + backend, script='core/tools/store_tests.py', host=True)
             args = ['--backend', backend, '--no-checker']
             for selection in ([], ['--native-shard', '1/1'], ['--native-shard', '3/2']):
@@ -186,12 +186,7 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(len(covered), len(set(covered)), "duplicate R1 coverage across Buck targets")
         self.assertEqual(set(covered), set(expected), "Buck R1 targets miss or add laws")
 
-    def test_front_buck_targets_are_retired_and_evaluator_grants_match_model(self):
-        # Runner Front leaves moved off Buck to tools/ci/hirsel_test.py (partition checked in
-        # tools/ci/test_hirsel_test.py). Keep evaluator grant parity checked against test_eval.rs.
-        from runner_rest import EVALUATOR_GRANTS
-        model = re.search(r'const MODEL_GRANTS: [^=]*= \[(.*?)\];', (ROOT / 'crates/hirsel-core-driver/src/test_eval.rs').read_text(), re.S)
-        self.assertEqual(EVALUATOR_GRANTS, frozenset(re.findall(r'\("core@1/core/\w+", "(\w+)"\)', model[1])))
+    def test_front_buck_targets_are_retired(self):
         self.assertFalse(hasattr(runner_gates, "RUNNER_FRONT_SPLITS"))
         emitted = []
         runner_gates.runner_gates(emitted)
@@ -217,7 +212,7 @@ class RunnerPartitionTest(unittest.TestCase):
         targets = [gate for gate in gates if "--compiler" in gate["args"] and "--checker-only" not in gate["args"]]
         by_name = {target["name"]: target for target in targets}
         expected_names = []
-        for backend in ("cranelift", "llvm", "llvm-release"):
+        for backend in ("direct", "direct-release"):
             name = f"core-store-s1-{backend}-schedules"
             expected_names.append(name)
             self.assertEqual(by_name[name]["args"][2:], ["--backend", backend, "--no-checker", "--schedules-only"])
@@ -235,9 +230,9 @@ class RunnerPartitionTest(unittest.TestCase):
         import aarch64
         from std_native import Contract
         with patch.object(starlark_emit, "emit") as emit:
-            starlark_emit.emit_native_driver_and_llvm_gates([], "")
+            starlark_emit.emit_native_driver_and_arm_gates([], "")
         targets = {call.kwargs["name"]: call.kwargs for call in emit.call_args_list}
-        leaves = targets["core-llvm-aarch64-std"]["tests"]
+        leaves = targets["core-direct-aarch64-std"]["tests"]
         contracts = [Contract(Path("test.hirsel"), i, f"law_{i}()", "true", False)
                      for i in range(len(leaves) * 2 + 1)]
         contracts.append(Contract(Path("test.hirsel"), 100, "eval()", "true", False, evaluator_only="evaluator"))
@@ -251,7 +246,7 @@ class RunnerPartitionTest(unittest.TestCase):
             gate = targets[label.removeprefix(":")]
             args = gate["args"]
             self.assertEqual(args[args.index("--phase") + 1], "std")
-            self.assertNotIn("--facts", args)  # both modes
+            self.assertNotIn("--profile", args)  # both profiles
             kernel = "--kernel-laws" in args
             if kernel:
                 self.assertIn("HIRSEL_ARM_WORKER", gate["files_env"])
@@ -267,13 +262,13 @@ class RunnerPartitionTest(unittest.TestCase):
             covered.extend(selected)
         self.assertCountEqual(covered, contracts)
 
-    def test_native_llvm_suite_covers_each_native_law_and_ffi_once(self):
+    def test_native_direct_suite_covers_each_native_law_and_ffi_once(self):
         import gate_native_laws
         from std_native import Contract
         with patch.object(starlark_emit, "emit") as emit:
             starlark_emit.emit_core_and_tool_script_gates([], "", lambda: None, lambda: None)
         targets = {call.kwargs["name"]: call.kwargs for call in emit.call_args_list}
-        leaves = targets["core-native-laws-llvm"]["tests"]
+        leaves = targets["core-native-laws-direct"]["tests"]
         native = [Contract(Path("test.hirsel"), i, f"law_{i}()", "true", False)
                   for i in range(len(leaves) * 2 + 1)]
         discovered = [*native, Contract(Path("test.hirsel"), 100, "eval()", "true", False,
@@ -281,7 +276,7 @@ class RunnerPartitionTest(unittest.TestCase):
         covered, sizes = [], []
         for label in leaves:
             args = targets[label.removeprefix(":")]["args"]
-            self.assertEqual(args[args.index("--backend") + 1], "llvm")
+            self.assertEqual(args[args.index("--backend") + 1], "direct")
             shard = gate_native_laws.parse_shard(args[args.index("--shard") + 1])
             selected, ffi = gate_native_laws.select_laws(discovered, shard)
             sizes.append(len(selected))

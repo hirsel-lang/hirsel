@@ -1616,9 +1616,7 @@ bytes it returns on an idle instance.
 The laws below hold for every compute artifact. A trace may consist of call
 entries only, on an artifact with or without a state type, so one artifact
 can be exercised and measured both through its machine and through its call
-entries. Their cases live in
-the `matrix` and `abi` selectors of the `wasm_compute` example of
-`crates/hirsel-core-driver`. A *twin* is a second instance of the same module
+entries. A *twin* is a second instance of the same module
 opened by a restore from a snapshot of the machine under test.
 
 | Law | Statement | Bug it catches | Oracle |

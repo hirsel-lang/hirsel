@@ -48,7 +48,7 @@ def python_gates(out, reads, root):
         if part == "runner":
             files["HIRSEL_RUNNER_TEST_INSTALL"] = RUNNER_PLACES_ENV["HIRSEL_RUNNER_TEST_INSTALL"]
         else:
-            files["HIRSEL_HTTP_COMPILER"] = "//:hirsel-cli-bin-hirsel"
+            files["HIRSEL_HTTP_COMPILER"] = "//:hirsel-native"
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/runner_http_delivery_test.py",
                                 host=True, native_tools=True, args=args, files_env=files,
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
@@ -67,20 +67,16 @@ def python_gates(out, reads, root):
     )] + product + ["tools/native-toolchain/llvm_lock.py", "tools/check_boundaries.py", "tools/check_file_lengths.py"]
     out.append("\n" + call("hirsel_script_test", name="test-buck2-preparation", script="tools/tests/buck2_preparation.py",
                             data=sync_test_sources + ["//tools/buck2/preparation:action.py"], needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="test-compiler-source-identity", script="tools/tests/compiler_source_identity.py",
-                            data=["//tools/buck2:compiler_source.py", "//tools/buck2:generated.py",
-                                  "//tools/buck2:compiler_source.toml"], needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-native-scratch-tools", script="tools/tests/buck2_sync.py",
                             args=["AtomicScratch", "ProductionFeatures", "CargoUnits", "ExecutorConfiguration", "ProjectionStamp", "AppleTargetRecords"],
                             data=sync_test_sources + ["tools/native-toolchain/apple-targets.json",
-                                                      "//tools/buck2:compiler_source.toml",
                                                       "//third-party:reindeer.toml"], files_env=exporter))
     out.append("\n" + call("hirsel_script_test", name="test-toolchain-std-closure", script="tools/tests/buck2_toolchain.py",
                             args=["ToolchainStdClosure.test_only_the_bundle_targets_contribute_release_std"], needs_llvm=False,
                             data=sync_test_sources + ["BUCK", "//third-party:reindeer.toml"], files_env=exporter))
     out.append("\n" + call("filegroup", name="perf-native-sources", copy=False,
                             visibility=["//bench/perf-canary:"], srcs={
-        "hirsel": "//:hirsel-cli-bin-hirsel",
+        "hirsel": "//:hirsel-native",
         "runtime.a": "//:hirsel-core-rt-archives-host[x86_64]",
         # publish_product reads the sealed decode component beside the runtime.
         "libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
@@ -152,12 +148,12 @@ def python_gates(out, reads, root):
     # Runs the driver against a loopback TLS proxy whose CA openssl creates on the host.
     out.append("\n" + call("hirsel_script_test", name="test-upgrade-read", script="tools/tests/upgrade_read.py",
                            host=True, needs_llvm=False, data=[],
-                           files_env={"HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-cli-bin-hirsel"}))
+                           files_env={"HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native"}))
     out.append("\n" + call("hirsel_script_test", name="test-upgrade-apply", script="tools/tests/upgrade_apply.py",
                            host=True, needs_llvm=False,
                            data=product + ["tools/tests/upgrade_read.py", "tools/tests/upgrade_launcher.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
                                            "//tools/toolchain-dist:install.sh.in", "//tools/toolchain-dist:validate-install"],
-                           files_env={**exporter, "HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+                           files_env={**exporter, "HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native",
                                       "HIRSEL_UPGRADE_TEST_WORKER": "//:hirsel-distribution-bin-hirsel-install",
                                       "HIRSEL_UPGRADE_TEST_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",
                                       "HIRSEL_UPGRADE_TEST_FAULT_WORKER": "//:hirsel-distribution-example-fault-worker"}))
@@ -259,8 +255,7 @@ def python_gates(out, reads, root):
           "//tools/buck2:action_sizes_from_log.py", "//tools/buck2:cargo_units.py",
           "//tools/buck2:test_inputs.py", "//tools/buck2:rust_environment.py"] + std_inputs
          + [f"core/programs/runner/runner-front-{name}-law.hirsel"
-            for name in ("h2", "h3", "route", "edge", "fairness", "row", "h3-early", "link")]
-         + ["crates/hirsel-core-driver/src/test_eval.rs"]),
+            for name in ("h2", "h3", "route", "edge", "fairness", "row", "h3-early", "link")]),
     ]
     for target, script, inputs in python_units:
         files_env = exporter if product[0] in inputs else {}

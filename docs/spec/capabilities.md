@@ -527,7 +527,7 @@ used ([runner](../../core/std/api/runner.md#store-triggers)).
 needs controlled inputs. On the evaluator it is the whole host: `Args`, `Stdout`,
 `Stderr`, a virtual `Clock`, `Dir` and its files, a seeded `Random` and a `Net` that grants
 nothing until a harness supplies its rules and sockets, each capability parameter of a law or
-case bound to a fresh one (`crates/hirsel-core-eval/src/world.rs`). `hirsel test` evaluates
+case bound to a fresh one. `hirsel test` evaluates
 only tests whose parameters are `Clock`, `Random` and `Tasks`
 ([test engines](cli.md#test-engines)). A test that needs a simulated network serves one
 itself with `provide.net` ([`std.sim.net`](../../core/std/api/sim/net.md)), on any engine.
@@ -554,18 +554,18 @@ bytes, a type argument or a constant's initialiser, carries no capability that d
 from one of these three. So a function's authority is what its arguments hold (CAP-3).
 
 Each rule below closes one path by which a capability could appear anywhere else. Each is
-checked before any code runs, at the cited checker:
+checked before any code runs.
 
-| rule | the path it closes | checker |
-|---|---|---|
-| [CAP-2](#cap-2-capabilities-are-opaque), [PROG-2](programs.md#prog-2-visibility) | building or opening a capability outside its module: a capability type is opaque | `crates/hirsel-core-front/src/body/values.rs:611`, `crates/hirsel-core-front/src/body/places.rs:538` |
-| [CAP-1](#cap-1-authority-is-explicit), calls | reaching the world without a capability: a call that leaves its capability argument out is refused | `crates/hirsel-core-front/src/body/calls/diagnostics.rs:178` |
-| CAP-1, constants | a capability in a top-level constant, which code could read without receiving it: a constant whose type holds a capability at any depth, `Option[Dir]` included, is refused at its type | `crates/hirsel-core-front/src/constants.rs:114` |
-| [PROG-3](programs.md#prog-3-entry) | authority entering at the entry other than by grant: `main`'s parameters are unmarked capability types or `Args` | `crates/hirsel-core-front/src/body/mod.rs:805` |
-| [LANG-14](language.md#lang-14-captures) | a callable value holding authority of its own: an owning closure that captures a value holding a capability is refused | `crates/hirsel-core-front/src/body/closures/capture_record.rs:11` |
-| [OWN-4](ownership.md#own-4-bounds) with OWN-2's holds sets | a capability hidden inside a type from the rules here: each type's holds set is computed from its fields, and a type parameter holds what its bounds allow, so a `T` without `inert` or `codec` may hold one and every check above sees it | `crates/hirsel-core-front/src/decls/holds.rs:166`, `crates/hirsel-core-front/src/decls/holds.rs:12` |
-| the `codec` and `inert` bounds (OWN-4, [SEM-10](semantics.md#sem-10-codecs)) | a capability built from bytes: `codec` implies `inert`, an empty holds set, so no capability and no type holding one has a codec, a codec type's field that holds one is refused, and no decode (store, wire, tape or `via`) builds authority | `crates/hirsel-core-front/src/decls.rs:1508`, `crates/hirsel-core-front/src/decls.rs:1776` |
-| LANG-20's closed list ([language](language.md#lang-20-constants)) | a capability made at compile time: an initialiser has no parameter, so a call that needs a capability is refused by CAP-1, and reaching a `provide` function, or any other function on the closed list, stops the constant's run and refuses it | `crates/hirsel-core-ir/src/ir/closed.rs:1`, `crates/hirsel-core-eval/src/pure.rs:648` |
+| rule | the path it closes |
+|---|---|
+| [CAP-2](#cap-2-capabilities-are-opaque), [PROG-2](programs.md#prog-2-visibility) | building or opening a capability outside its module: a capability type is opaque |
+| [CAP-1](#cap-1-authority-is-explicit), calls | reaching the world without a capability: a call that leaves its capability argument out is refused |
+| CAP-1, constants | a capability in a top-level constant, which code could read without receiving it: a constant whose type holds a capability at any depth, `Option[Dir]` included, is refused at its type |
+| [PROG-3](programs.md#prog-3-entry) | authority entering at the entry other than by grant: `main`'s parameters are unmarked capability types or `Args` |
+| [LANG-14](language.md#lang-14-captures) | a callable value holding authority of its own: an owning closure that captures a value holding a capability is refused |
+| [OWN-4](ownership.md#own-4-bounds) with OWN-2's holds sets | a capability hidden inside a type from the rules here: each type's holds set is computed from its fields, and a type parameter holds what its bounds allow, so a `T` without `inert` or `codec` may hold one and every check above sees it |
+| the `codec` and `inert` bounds (OWN-4, [SEM-10](semantics.md#sem-10-codecs)) | a capability built from bytes: `codec` implies `inert`, an empty holds set, so no capability and no type holding one has a codec, a codec type's field that holds one is refused, and no decode (store, wire, tape or `via`) builds authority |
+| LANG-20's closed list ([language](language.md#lang-20-constants)) | a capability made at compile time: an initialiser has no parameter, so a call that needs a capability is refused by CAP-1, and reaching a `provide` function, or any other function on the closed list, stops the constant's run and refuses it |
 
 `runtime.root_limit` (`core/core/runtime.hirsel:2`) is the named exception to CAP-6: it takes
 no capability and reads the run's root limit, a number the run's configuration sets. It

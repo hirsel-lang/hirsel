@@ -68,7 +68,7 @@ def build(compiler, runtime, work, only=None):
             continue
         command = [str(compiler), 'build', str(ROOT / 'core/programs/wire'), '--libraries', str(ROOT / 'core'),
                    '--source-core',
-                   '--entry', 'hirsel.ai/wire@1/edge/' + entry, '--backend', 'cranelift', '--runtime', str(runtime),
+                   '--entry', 'hirsel.ai/wire@1/edge/' + entry, '--backend', 'direct', '--runtime', str(runtime),
                    '--set', f'build.root_limit={root_limit}', '--cc', str(CC), '-o', str(work / entry)]
         for grant in grants:
             command += ['--grant', grant]
@@ -633,7 +633,7 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
     code = work / 'feed-code'
     recipe_cmd = [
         str(hirsel), 'build', str(package), '--entry', 'hirsel.ai/recovery_drill@1/main/main',
-        '--emit', 'recipe', '--backend', 'cranelift', '--code-store', str(code),
+        '--emit', 'recipe', '--backend', 'direct', '--code-store', str(code),
         '--dir', '.', '--set', 'build.root_limit=2147483648', '--set', 'place.n_place=1048576',
     ]
     if not (hirsel.parent / 'core-packages' / 'runner-1.hpkg').is_file():

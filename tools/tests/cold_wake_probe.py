@@ -223,7 +223,7 @@ def measure(hirsel, idle_ms, work, *, wake_phases=False, json_out=None, cold_rep
     shutil.copytree("tools/tests/fixtures/store-recovery-release", package)
     code = work / "code"
     args = [hirsel, "build", package, "--entry", "hirsel.ai/recovery_drill@1/main/main",
-            "--emit", "recipe", "--backend", "cranelift", "--code-store", code,
+            "--emit", "recipe", "--backend", "direct", "--code-store", code,
             "--dir", ".", "--set", "build.root_limit=2147483648", "--set", "place.n_place=1048576"]
     for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr"]:
         args.extend(["--grant", grant])

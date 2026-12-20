@@ -3,7 +3,7 @@
 set -euo pipefail
 
 output=$1
-driver=//:hirsel-cli-bin-hirsel
+driver=//:hirsel-native
 runtime='//:core-disk-fault-runtime-archives[aarch64-apple-darwin]'
 kit=//tools/buck2/native-toolchain:kit
 outputs=$(.buck2/bin/buck2 build -j4 --show-json-output "$driver" "$runtime" "$kit")

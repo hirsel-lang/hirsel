@@ -54,6 +54,37 @@ def inputs_for(manifest, entry, root):
 
 
 
+def stage_packages(workspace, inputs):
+    """Expose the selected M1 modules as local packages using the staged core and std."""
+    members = []
+    for package in inputs['packages']:
+        name = package['package']['name']
+        if name in ('core', 'std'):
+            continue
+        if not re.fullmatch('[a-z][a-z0-9_]*', name):
+            raise ValueError(f'invalid M1 package name: {name}')
+        directory = workspace / name
+        directory.mkdir()
+        members.append(name)
+        sources = []
+        for source in package['sources']:
+            path = Path(source['file'])
+            shutil.copyfile(path, directory / path.name)
+            sources.append(f'({json.dumps(path.name)}, {json.dumps(".".join(source["modules"]))})')
+        deps = []
+        for dependency in package['dependencies']:
+            dep = dependency['name']
+            if dep == 'std':
+                deps.append('("std", Toolchain(package: "std", major: 1, authority: []))')
+            elif dep != 'core':
+                authority = 'Stdout, Dir, Args' if dep == 'm1' else ''
+                deps.append(f'("{dep}", Path(package: "local/{dep}", major: 1, path: "../{dep}", authority: [{authority}]))')
+        (directory / 'hirsel.hcfg').write_text(
+            f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
+            f'sources: [{", ".join(sources)}], dependencies: [{", ".join(deps)}])\n')
+    (workspace / 'hirsel.hcfg').write_text(f'pkg_v1.Workspace(members: {json.dumps(members)})\n')
+
+
 def installed(root, core, name):
     return {'package': core if name == 'core' else {'name': 'std', 'version': '1'},
             'dependencies': [] if name == 'core' else [core],
@@ -86,7 +117,7 @@ def grant_args(entry):
 
 def first_stop(product, entry):
     prefix = f"{entry['package']['name']}@{entry['package']['version']}/"
-    rows = [(d, d['rule']) for d in product.get('diagnostics', [])]
+    rows = [(d, d.get('rule', d.get('code', 'refusal'))) for d in product.get('diagnostics', []) if d.get('primary')]
     rows += [(d, 'checker gap') for d in product.get('incomplete', [])]
     rows.sort(key=lambda row: not row[0]['primary']['module'].startswith(prefix))
     if rows:
@@ -216,7 +247,7 @@ def compare_case(binary, directory, case, scratch, timeout=None, runner=(), engi
     return None
 
 
-def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=None, case_timeouts=None, include_libraries=True, target=None, emulator=None, sysroot=None, debug_lines=None):
+def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=None, case_timeouts=None, include_libraries=True, target=None, emulator=None, sysroot=None, debug_lines=None, release=True):
     runner = [str(emulator), "-L", str(sysroot)] if emulator else []
     manifest = load_manifest(manifest_path, root)
     entries = [e for e in manifest['entries'] if not only or e['workload'] in only]
@@ -233,8 +264,6 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                 raise ValueError(f'entry has no applicable cases: {entry}')
             selected_inputs = inputs_for(manifest, entry, root)
             grants = grant_args(entry)
-            build_dir = store / entry['workload'] / entry['variant']
-            build_dir.mkdir(parents=True, exist_ok=True)
             files = {}
             for package in selected_inputs['packages']:
                 for source in package['sources']:
@@ -247,29 +276,33 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                 name = f"{entry['workload']}-{entry['variant']}-{engine}"
                 scratch = temp / name
                 scratch.mkdir()
-                inputs = scratch / 'inputs.json'
-                inputs.write_text(json.dumps(selected_inputs))
+                stage_packages(scratch, selected_inputs)
                 names = {os.path.relpath(file, scratch): module_bytes for file, module_bytes in files.items()}
                 sources = {name: data for name, (_, data) in names.items()}
                 modules = {name: module for name, (module, _) in names.items()}
                 binary = scratch / 'program'
                 path = entry['package']
-                entry_path = f"{path['name']}@{path['version']}/{entry['module']}/{entry['function']}"
-                command = [str(compiler), 'build', '--inputs', str(inputs), '--entry', entry_path,
-                           '--backend', engine, '--runtime', str(runtime), *grants, '--json', '-o', str(binary)]
-                if engine == 'llvm':
-                    command.extend(['--release', '--set', 'build.root_limit=67108864'])
+                entry_path = f"local/{path['name']}@{path['version']}/{entry['module']}/{entry['function']}"
+                command = [str(compiler), 'build', path['name'], '--entry', entry_path,
+                           '--backend', engine, *grants, '--json', '-o', binary.name]
+                command.extend(['--set', 'build.root_limit=67108864'])
+                if release:
+                    command.append('--release')
                 if debug_lines is not None:
                     command.extend(['--debug-lines', debug_lines])
                 if target:
                     command.extend(['--target', target])
-                if cc:
+                if cc and target:
                     command.extend(['--cc', str(cc)])
-                build = run_case(f'{name}:build', engine, command, cwd=build_dir, capture_output=True)
                 row = dict(program=entry['workload'], variant=entry['variant'], engine=engine,
                            checked=False, artifact_linked=False, built=False, passed=0, cases=len(cases), first_failure=None,
                            stopped=None, case_outcomes=[])
                 rows.append(row)
+                locked = run_case(f'{name}:lock', engine, [str(compiler), 'lock'], cwd=scratch, capture_output=True)
+                if locked.returncode:
+                    row['stopped'] = f'lock tool: exit {locked.returncode}: {locked.stderr.decode(errors="replace").strip()}'
+                    continue
+                build = run_case(f'{name}:build', engine, command, cwd=scratch, capture_output=True)
                 try:
                     product = build_result(build.stdout)
                 except (ValueError, UnicodeDecodeError):
@@ -277,14 +310,14 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                     continue
                 row['diagnostics'] = product.get('diagnostics', [])
                 row['incomplete'] = product.get('incomplete', [])
-                row['gap_sites'] = gap_sites(row['incomplete'], sources, product.get('reachable', {}).get('first_stops', []), modules)
+                row['gap_sites'] = gap_sites(row['incomplete'], sources, (product.get('reachable') or {}).get('first_stops', []), modules)
                 row['checked'] = product['accepted']
                 row['native'] = product.get('native')
                 row['artifact_linked'] = build.returncode == 0 and bool(row['native'])
-                row['census'] = product.get('reachable', {}).get('census', {})
-                row['first_stops'] = product.get('reachable', {}).get('first_stops', [])
-                row['reachable_bodies'] = product.get('reachable', {}).get('bodies')
-                row['reachable_declarations'] = product.get('reachable', {}).get('declarations')
+                row['census'] = (product.get('reachable') or {}).get('census', {})
+                row['first_stops'] = (product.get('reachable') or {}).get('first_stops', [])
+                row['reachable_bodies'] = (product.get('reachable') or {}).get('bodies')
+                row['reachable_declarations'] = (product.get('reachable') or {}).get('declarations')
                 if build.returncode or not product.get('native'):
                     row['stopped'] = first_stop(product, entry)
                     continue
@@ -318,23 +351,31 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                     else:
                         row['passed'] += 1
         if include_libraries:
-            library_manifest = temp / 'library-inputs.json'
-            library_manifest.write_text(json.dumps(library_inputs(root, manifest['core'])))
+            lib_workspace = temp / 'canonical-library-check'
+            lib_workspace.mkdir()
+            (lib_workspace / 'lib.hirsel').write_text('pub fn ok() -> u64 { 1u64 }\n')
+            (lib_workspace / 'hirsel.hcfg').write_text(
+                'pkg_v1.Package(name: "local/library_check", version: "1.0.0", min_hirsel: "0.6.0", '
+                'charge: ChargeV1, sources: [("lib.hirsel", "lib")], '
+                'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))])\n')
         for engine in engines if include_libraries else ():
-            command = [str(compiler), 'image', '--inputs', str(library_manifest), '--store',
-                       str(store / 'canonical-image'), '--json']
-            result = run_case('canonical-library-image', engine, command, cwd=root, capture_output=True)
-            row = dict(program='core + std fully checked; canonical image accepted', variant='libraries', engine=engine,
+            row = dict(program='core + std fully checked; canonical library accepted', variant='libraries', engine=engine,
                        checked=False, built=False, passed=0, cases=0, first_failure=None, stopped=None)
             rows.append(row)
+            locked = run_case('canonical-library-check:lock', engine, [str(compiler), 'lock'], cwd=lib_workspace, capture_output=True)
+            if locked.returncode:
+                row['stopped'] = f'lock tool: exit {locked.returncode}: {locked.stderr.decode(errors="replace").strip()}'
+                continue
+            command = [str(compiler), 'check', '.', '--json']
+            result = run_case('canonical-library-check', engine, command, cwd=lib_workspace, capture_output=True)
             try:
                 product = build_result(result.stdout)
-                row['checked'] = product['accepted']
-                row['built'] = result.returncode == 0 and bool(product.get('image'))
+                row['checked'] = bool(product.get('accepted'))
+                row['built'] = result.returncode == 0 and row['checked']
                 if not row['built']:
                     row['stopped'] = first_stop(product, {'package': manifest['core']})
             except (ValueError, UnicodeDecodeError):
-                row['stopped'] = f'image tool: exit {result.returncode}: {result.stderr.decode(errors="replace").strip()}'
+                row['stopped'] = f'check tool: exit {result.returncode}: {result.stderr.decode(errors="replace").strip()}'
     return rows
 
 
@@ -471,8 +512,8 @@ def darwin_table(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'), required='HIRSEL_CORE_RT_ARCHIVE' not in os.environ)
-    parser.add_argument('--backend', choices=['cranelift', 'llvm', 'both'], default='both')
+    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
+    parser.add_argument('--backend', choices=['direct'], default='direct')
     parser.add_argument('--manifest', type=Path, default=ROOT / 'core/programs/m1/manifest.json')
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--store', type=Path)
@@ -490,6 +531,8 @@ def main():
     darwin = args.target == DARWIN_TARGET
     if darwin and (args.emulator or args.sysroot or args.timeout_case):
         parser.error('Darwin link-only mode does not accept execution options')
+    if darwin and not args.runtime:
+        parser.error('Darwin link-only mode requires --runtime')
     if darwin and args.manifest != ROOT / 'core/programs/m1/manifest.json':
         parser.error('Darwin link-only mode selects packages from the Mac-day harvest')
     if darwin and args.only and (unknown := set(args.only) - set(DARWIN_HARVEST)):
@@ -504,7 +547,7 @@ def main():
         case_timeouts[name] = float(seconds)
         if case_timeouts[name] <= 0:
             parser.error('--timeout-case needs a positive duration')
-    engines = ['cranelift', 'llvm'] if args.backend == 'both' else [args.backend]
+    engines = [args.backend]
     with tempfile.TemporaryDirectory(prefix='hirsel-m1-store-') as store:
         store = args.store.resolve() if args.store else Path(store)
         cc = args.cc.resolve() if args.cc else None
@@ -513,7 +556,7 @@ def main():
             rows = darwin_links(args.compiler.resolve(), args.runtime.resolve(), engines,
                                 args.root.resolve(), store, packages, cc, args.debug_lines)
         else:
-            rows = run(args.compiler.resolve(), args.runtime.resolve(), engines, args.manifest.resolve(),
+            rows = run(args.compiler.resolve(), args.runtime, engines, args.manifest.resolve(),
                        args.root.resolve(), store, cc, args.only, case_timeouts, not args.programs_only,
                        args.target, args.emulator.resolve() if args.emulator else None,
                        args.sysroot.resolve() if args.sysroot else None, args.debug_lines)

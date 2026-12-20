@@ -59,7 +59,7 @@ class RecordedIncidentsAndControls(unittest.TestCase):
         detector = stall_watch.StallDetector(
             lane='driver-check-cut-w2',
             wrapper='test-filter',
-            command=['tools/test-filter', 'hirsel-core-driver-unittest', '--', 'wait4_records_child_pid_and_peak'],
+            command=['tools/test-filter', 'hirsel-cli-launcher-unittest', '--', 'wait4_records_child_pid_and_peak'],
             cwd='/tmp/worktree-driver',
             pid=3565180,
             confirm_samples=2,
@@ -158,7 +158,7 @@ class RecordedIncidentsAndControls(unittest.TestCase):
         detector = stall_watch.StallDetector(
             lane='compiler-scalar-p2',
             wrapper='test-filter',
-            command=['tools/test-filter', '//:hirsel-cli-unittest', '--',
+            command=['tools/test-filter', '//:hirsel-cli-launcher-unittest', '--',
                      'native::tests::workspace_test_grants_contained_foreign_and_explicit_exec', '--exact'],
             cwd='/tmp/worktree-cli',
             pid=4012567,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the fixed G-17 Fleet handoff on the Cranelift simulation scheduler."""
+"""Run the fixed G-17 Fleet handoff on the Direct simulation scheduler."""
 
 import json
 import os
@@ -19,7 +19,7 @@ def main():
         str(Path(os.environ["HIRSEL_RUNNER_TEST_INSTALL"]) / "hirsel"), "test", "--all", "core/programs/fleet", "--libraries", "core",
         "--runtime", os.environ["HIRSEL_CORE_RT_ARCHIVE"],
         "--cc", str(Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin/clang"),
-        "--backend", "cranelift", "--exact", LAW, "--seed", str(SEED),
+        "--backend", "direct", "--exact", LAW, "--seed", str(SEED),
         "--locked", "--offline", "--rerun", "--test-timeout", "300", "--json",
     ]
     done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
@@ -28,15 +28,15 @@ def main():
             report = json.loads(done.stdout)["result"]
             row, = report["tests"]
             if (report["passed"] is True and all(report["summary"][key] == count for key, count in SUMMARY.items())
-                    and row["definition"] == LAW and row["engine"] == "cranelift" and row["seed"] == SEED
+                    and row["definition"] == LAW and row["engine"] == "direct" and row["seed"] == SEED
                     and row["source"] == "executed" and row["status"] == 0
                     and row["passed"] is True and row["timed_out"] is False and row.get("not_run") is not True):
-                print(f"pass executed {LAW} (Cranelift seed {SEED}, one body, zero cached)")
+                print(f"pass executed {LAW} (Direct seed {SEED}, one body, zero cached)")
                 return 0
         except (KeyError, TypeError, ValueError):
             pass
     print(done.stdout, file=sys.stderr, end="")
-    print(f"Fleet handoff seed {SEED} requires one fresh passing Cranelift body (hirsel exit {done.returncode})",
+    print(f"Fleet handoff seed {SEED} requires one fresh passing Direct body (hirsel exit {done.returncode})",
           file=sys.stderr)
     return 1
 

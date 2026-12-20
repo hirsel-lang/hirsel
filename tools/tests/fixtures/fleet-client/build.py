@@ -19,7 +19,7 @@ def build(kit, out, runner):
     fixture = Path(__file__).resolve().parent
     out.mkdir(mode=0o700)
     package(fixture.with_name('fleet-holder'), out / 'holder')
-    hirsel('build', out / 'holder', '--backend', 'cranelift', '--entry', 'local/holder@1/main/main',
+    hirsel('build', out / 'holder', '--backend', 'direct', '--entry', 'local/holder@1/main/main',
            '--dir', 'live', '--grant', 'Clock', '--grant', 'Random', '--grant', 'Tasks', '-o', out / 'place')
     workspace = out / 'workspace'
     workspace.mkdir()
@@ -27,7 +27,7 @@ def build(kit, out, runner):
     package(fixture, workspace / 'client')
     (workspace / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["place_sdk", "client"])\n')
     client = out / 'fleet-client'
-    hirsel('build', workspace / 'client', '--backend', 'cranelift', '-o', client)
+    hirsel('build', workspace / 'client', '--backend', 'direct', '-o', client)
     # Detect accidental restaging. Compiler checks the independent receipt.
     with client.open('rb') as binary:
         digest = hashlib.file_digest(binary, 'sha256').hexdigest()

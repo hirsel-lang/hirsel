@@ -142,7 +142,7 @@ class BuckClient(ClientCheckout):
         inputs_hex = cc_cache.diag_inputs_fingerprint(self.root)
 
         staged.write_bytes(b'bogus\n')
-        refused = self.run_client('build', '//:hirsel-core-diag')
+        refused = self.run_client('build', '//:compiler-source-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('malformed diagnostic catalogue', refused.stderr)
         self.assertFalse(self.called.exists())
@@ -151,7 +151,7 @@ class BuckClient(ClientCheckout):
         examples = '0\n0\n'
         stale_hex = '0' * 64
         staged.write_text(f'hirsel-diag-v1\ninputs {stale_hex}\n{len(rules)}\n{rules}\n{len(examples)}\n{examples}\n')
-        refused = self.run_client('build', '//:hirsel-core-diag')
+        refused = self.run_client('build', '//:compiler-source-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('stale diagnostic catalogue', refused.stderr)
         self.assertFalse(self.called.exists())
@@ -160,7 +160,7 @@ class BuckClient(ClientCheckout):
         other = self.root / 'elsewhere.dat'
         other.write_text(f'hirsel-diag-v1\ninputs {inputs_hex}\n{len(rules)}\n{rules}\n{len(examples)}\n{examples}\n')
         staged.symlink_to(other)
-        refused = self.run_client('build', '//:hirsel-core-diag')
+        refused = self.run_client('build', '//:compiler-source-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('symlinked diagnostic catalogue', refused.stderr)
         self.assertFalse(self.called.exists())
@@ -168,7 +168,7 @@ class BuckClient(ClientCheckout):
         staged.unlink()
         staged.write_bytes(other.read_bytes())
         staged.chmod(0o444)
-        ok = self.run_client('build', '//:hirsel-core-diag')
+        ok = self.run_client('build', '//:compiler-source-laws')
         self.assertEqual(ok.returncode, 17, ok.stderr)
         self.assertTrue(self.called.exists())
 

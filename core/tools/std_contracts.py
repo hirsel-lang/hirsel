@@ -155,7 +155,7 @@ def direct_suites(root, compiler, work, contracts, wrappers):
         yield package, entries
 
 
-def direct_tests(compiler, package, entries, timeout, progress):
+def direct_tests(compiler, package, entries, timeout, progress, profile):
     from contract_exec import command_envelope
 
     locked = progress.run([str(compiler), 'lock'], cwd=package, capture_output=True)
@@ -163,6 +163,8 @@ def direct_tests(compiler, package, entries, timeout, progress):
         raise ValueError(f'hirsel lock failed: {locked.stderr!r} {locked.stdout!r}')
     command = [str(compiler), 'test', '.', '--all', '--backend', 'direct', '--frozen', '--rerun',
                '--test-timeout', str(timeout), '--json']
+    if profile == 'release':
+        command.append('--release')
     for entry in entries:
         command.extend(['--exact', entry])
     result = progress.run(command, cwd=package, capture_output=True)

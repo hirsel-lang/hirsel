@@ -76,7 +76,7 @@ def law(driver, root, fault_runtime=None):
     run(local, "new", app)
     run(local, "lock", app)
     code_store = root / "code"
-    recipe = run(local, "build", app, "--backend", "cranelift", "--emit", "recipe",
+    recipe = run(local, "build", app, "--backend", "direct", "--emit", "recipe",
                  "--code-store", code_store)
     (body,) = list((code_store / "bodies").iterdir())
     cached = state / "code" / body.relative_to(code_store)
@@ -188,7 +188,7 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
     if fault_runtime is not None:
         image = root / "local-law-client"
         # `build` links the archive into a standalone executable; `run` starts a development slab.
-        run(local, "build", app, "--backend", "cranelift", "--runtime", fault_runtime,
+        run(local, "build", app, "--backend", "direct", "--runtime", fault_runtime,
             "--debug-lines", "on", "--output", image, timeout=300)
         assert has_fault_hooks(image), "local --runtime did not select the law archive"
     with socket.socket() as reservation:
@@ -380,7 +380,7 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
     model.mkdir()
     for filename in ("hirsel.hcfg", "main.hirsel"):
         shutil.copyfile(fixture / filename, model / filename)
-    run(local, "run", model, "--backend", "cranelift", input=json.dumps(trace), timeout=120)
+    run(local, "run", model, "--backend", "direct", input=json.dumps(trace), timeout=120)
     print(f"operator lifecycle: {len(trace)} checked observations", flush=True)
 
 

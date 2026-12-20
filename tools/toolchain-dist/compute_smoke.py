@@ -911,7 +911,7 @@ def check_sizes(compiler, work):
     with tempfile.TemporaryDirectory(prefix='compute-size-', dir=work) as temporary:
         scratch = Path(temporary)
         env = {'PATH': '', 'HOME': str(scratch), 'TMPDIR': str(scratch), 'HIRSEL_JOBS': '1'}
-        documents = ('docs', 'crates/hirsel-core-driver/examples/wasm_compute/docs.hirsel',
+        documents = ('docs', 'tools/toolchain-dist/fixtures/docs.hirsel',
                      'apply_patch', (doc_binding().strip().removesuffix(','), STD), 726)
         for name, source, entry, deps, kib in (*FIXTURES, documents):
             package = scratch / name
@@ -961,17 +961,6 @@ if __name__ == '__main__':
             parity(root / 'hirsel', scratch, env)
             check_machine_sdk(root / 'hirsel', scratch, env, node)
             raise SystemExit(0)
-        packet_oracle = Path(os.environ['HIRSEL_WASM_PACKET_ORACLE']).resolve()
-        subprocess.run([packet_oracle, root / 'compute'], env=env, check=True)
-        packet_fixture = Path(os.environ['HIRSEL_COMPUTE_PACKET_FIXTURE']).resolve()
-        fixture = subprocess.run([packet_fixture, '--exact', 'packet_fixture::packet_boundary',
-                                  '--ignored', '--nocapture'],
-                                 env={**env, 'HIRSEL_PACKET_FIXTURE_KIT': str(root / 'compute'),
-                                      'HIRSEL_PACKET_FIXTURE_SOURCE': str(ROOT / 'tools/toolchain-dist/fixtures/compute-packet.hirsel')},
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(fixture.stdout.decode(), flush=True)
-        fixture.check_returncode()
-        assert b'1 passed' in fixture.stdout, fixture.stdout
         check_packet_sdk(root / 'hirsel', scratch, env, node)
         if case == 'packet_sdk':
             raise SystemExit(0)

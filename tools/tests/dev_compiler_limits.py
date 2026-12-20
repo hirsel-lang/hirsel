@@ -37,7 +37,7 @@ def setup(prefix, work):
 }
 ''')
     recipe = subprocess.check_output(
-        [prefix / "hirsel", "build", "checks", "--emit", "recipe", "--backend", "cranelift",
+        [prefix / "hirsel", "build", "checks", "--emit", "recipe", "--backend", "direct",
          "--code-store", work / "code"], cwd=root, text=True,
     ).strip()
     with socket.socket() as sock:
@@ -52,7 +52,7 @@ def exercise(prefix, work, phase):
     direct = phase.startswith("direct")
     restart = phase.endswith("restart")
     command = [hirsel, "dev", "direct.hirsel" if direct else "app.hirsel",
-               "--backend", "cranelift", "--json", "--no-reload", "--port", str(port)]
+               "--backend", "direct", "--json", "--no-reload", "--port", str(port)]
     platform = prefix / "libexec/hirsel/platform_main"
     if platform.is_file():
         command.extend(["--platform-host", platform])

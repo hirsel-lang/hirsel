@@ -132,7 +132,7 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
 CALLS = ('atomic_migration', 'serve_bounded_and_settled', 'duplicate_own_reply', 'release_digest', 'ready_after_activation', 'drain_answers_once', 'drain_reopened', 'lag_window', 'calls_two_streams', 'calls_group_version', 'calls_joiners', 'calls_duplicate', 'anonymous_fresh', 'granted_copied', 'bind_granted', 'calls_refusals',
          'calls_runs_once', 'calls_session_charge', 'calls_store_refusal', 'calls_one_outcome_per_send', 'calls_deadline_held', 'calls_deadline_hung', 'calls_held_head', 'calls_retired_head', 'calls_session_mismatch', 'subs_wired', 'query_as_caller', 'publisher_never_blocks', 'repair_delivered',
          'local_one_head', 'local_route_during_unload', 'local_idle_unload', 'local_reopen_keeps')
-NATIVE_ENGINES = ('cranelift', 'llvm')
+NATIVE_ENGINES = ('direct',)
 ADMISSION_STATE_LAWS = ('unread_client', 'hello_and_slots', 'join_cleanup', 'full_head_waits')
 ADMISSION_DURABLE_LAWS = ('gone_slot_v5', 'request_mismatch_wire', 'history_below_latest',
                           'reply_over_done_max', 'wire_replacement_generation')
@@ -164,13 +164,13 @@ R1_CRASH_LAWS = {
     'activation': 'atomic_activation',
 }
 FRONT_FILES = ('h2', 'h3', 'route', 'edge', 'fairness', 'row', 'h3-early', 'link')
-FRONT_ENGINES = ('evaluator', 'cranelift')
+FRONT_ENGINES = ('evaluator', 'direct')
 EVALUATOR_GRANTS = frozenset({'Clock', 'Random', 'Tasks'})
 FRONT_GROUPS = {
     ('h3', 'threads', 'evaluator'): ('front_h3_edge_cold_stream_wave',),
     ('edge', 'threads', 'evaluator'): ('edge_slim_idle_connections_and_cap',),
     ('edge', 'idle', 'evaluator'): ('edge_h2_serves_10000_idle_connections',),
-    ('edge', 'idle', 'cranelift'): ('edge_h2_serves_10000_idle_connections',),
+    ('edge', 'idle', 'direct'): ('edge_h2_serves_10000_idle_connections',),
 }
 EVAL_ONLY_PARTS = frozenset({
     'r0-eval', 'r0-eval-session', 'r0-eval-laws', 'r0-eval-l12', 'r0-eval-l10',
@@ -238,11 +238,11 @@ def build_partitions(session_laws, laws, subs, calls, persistent_calls, counts, 
         **{part: tuple(('evaluator', name) for name in names) for part, names in subs_parts.items()},
         **{part: tuple(('evaluator', name) for name in names) for part, names in EVAL_CALL_PARTS.items()},
         'r1-calls-persistent': (*(('evaluator', name) for name in r1_persistent),
-                                *(('cranelift', name) for name in r1_persistent if name in placement_observers)),
+                                *(('direct', name) for name in r1_persistent if name in placement_observers)),
         'r1-calls-counts': tuple((eng, name) for eng in NATIVE_ENGINES for name in r1_counts),
         'r1-calls-placement': tuple(
             (eng, name) for eng in NATIVE_ENGINES for name in r1_placement
-            if not (eng == 'cranelift' and name in persistent_calls)
+            if not (eng == 'direct' and name in persistent_calls)
         ),
         'idle-stop-core': tuple((eng, 'idle_stop_core') for eng in NATIVE_ENGINES),
         'wake-report': tuple((eng, 'wake_report') for eng in NATIVE_ENGINES),

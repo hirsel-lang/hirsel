@@ -299,7 +299,7 @@ rollback all reject direct `--approve` options.
 
 ### Static Place permission offers
 
-Expose a named Runner endpoint with `app.expose(app.endpoint(place, "numbers", app.Runner))`. The owning package can declare one `fn app_permissions() -> List[runner.PermissionOffer]` with a literal list as its entire body. The compiler reads the checked declaration without calling the function. Omission gives that member an empty list. The [two-Place example](../../crates/hirsel-core-driver/src/app/distribution/permissions/fixture/api/main.hirsel) binds an offer to a registered operation.
+Expose a named Runner endpoint with `app.expose(app.endpoint(place, "numbers", app.Runner))`. The owning package can declare one `fn app_permissions() -> List[runner.PermissionOffer]` with a literal list as its entire body. The compiler reads the checked declaration without calling the function. Omission gives that member an empty list. The [two-Place example](../../tools/tests/fixtures/permissions/api/main.hirsel) binds an offer to a registered operation.
 
 The identity expression is `clone(code.identity(code.describe(operation)))`. The other fields are literals or Runner variants. Use the complete exported codec fingerprints. The checker compares them against the checked operation, including the result wrapper. It verifies the member, interface, kind, recovery and registered reply bound. It rejects registrations or schema expressions it cannot resolve statically. Review text must be nonblank, at most 512 UTF-8 bytes and free of ASCII controls.
 

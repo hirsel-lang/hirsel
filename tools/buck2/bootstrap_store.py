@@ -15,7 +15,7 @@ ignores (`vendor`) is a symlink into the store.
 A `private` tree is never hardlinked: a hardlink is one inode for every checkout,
 so creating, syncing or deleting any checkout moves that inode's ctime and link
 count under all the others. The LLVM tree is private, because the compiler
-trusts its files by stat (crates/hirsel-core-driver/src/tool_inputs.rs) and a
+trusts its files by stat and a
 moved ctime sends each one back to be re-read in every checkout that shares it.
 
 `HIRSEL_BUCK2_STORE` names the store directory, or `off`. It defaults to

@@ -63,7 +63,7 @@ hirsel_ios_gate_inputs = rule(
     attrs = {
         "sources": attrs.list(attrs.source()),
         "script": attrs.source(),
-        "_driver": attrs.source(default = "//:hirsel-cli-bin-hirsel"),
+        "_driver": attrs.source(default = "//:hirsel-native"),
         "_kit": attrs.source(default = "//tools/buck2/native-toolchain:kit"),
         "_llvm": attrs.source(default = "//tools/buck2/native-toolchain:llvm"),
         "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),

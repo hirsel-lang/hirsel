@@ -1,51 +1,18 @@
-"""Native driver, archive, and LLVM test macros."""
+"""Native launcher laws."""
 
 load(":platforms.bzl", "budget_constraint")
-load(":test_requirements.bzl", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "host_case_target", "without_dev_caches")
-load(":rust_rules.bzl", "TESTS_ON_HOST", "native_tool_inputs", _request = "request", _rust_test = "rust_test", _suite = "suite", _test_platform = "test_platform")
+load(":rust_rules.bzl", "TESTS_ON_HOST", "request", "suite", "test_platform", _rust_test = "rust_test")
 
-def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", delegated_cgroup = [], harness = None, cwd = None, owner = "hirsel-core-driver", included = [], files_env = None, exclude = [], included_pool = [], shard = True):
-    harness = harness or owner + "-unittest"
-    cwd = cwd or "crates/" + owner
-    if files_env == None:
-        files_env = {
-            "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-            "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
-            "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
-            "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
-            # A runtime that writes the logical charge report.
-            "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:runtime-observed-pic",
-            "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
-            "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
-            "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
-        }
-        if case_filter == "native::tests::":
-            files_env["HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE"] = "//:hirsel-core-rt-observed-record-archives[x86_64]"
-            files_env["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"] = "//:core-scripted-runtime-pic"
-            files_env["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"] = "//:core-scripted-record-runtime-pic"
-            files_env["HIRSEL_DEV_TEST_DRIVER"] = "//:hirsel-cli-bin-hirsel"
-            if owner == "hirsel-cli":
-                files_env["HIRSEL_DEV_TEST_CACHE"] = "//:dev-fixture-cache"
-    if owner == "hirsel-cli" and not delegated_cgroup:
-        files_env["HIRSEL_PLACE_TEST_NODE"] = "//tools/buck2:sdk-node[bin/node]"
-        files_env["HIRSEL_PLACE_TEST_INSTALL"] = "//:place-test-install"
-        files_env["HIRSEL_PLACE_TEST_HOST"] = "//:toolchain-helpers[platform_main]"
-        files_env["HIRSEL_PLACE_FAULT_INSTALL"] = "//:place-fault-install"
-        files_env["HIRSEL_DEV_FAULT_CACHE"] = "//:dev-fault-cache"
-        files_env["HIRSEL_DEV_FAULT_RUNTIME"] = "//:runtime-fault-pic"
-    if delegated_cgroup:
-        files_env = {"HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]"}
-    if owner == "hirsel-cli":
-        files_env["HIRSEL_TEST_SUPERVISOR"] = "//:toolchain-helpers[supervisor]"
-    cases = OPENAT2_TEST_CASES.get(name, [])
+def hirsel_launcher_native_test(name, delegated_cgroup = [], case_filter = None, files_env = None, data = []):
+    harness = "hirsel-cli-launcher-unittest"
     common = dict(
         harness = "//:" + harness + "-harness",
         data = data,
-        files_env = files_env,
-        cwd = cwd,
+        files_env = files_env if files_env != None else {"HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]"},
+        cwd = "crates/hirsel-cli-launcher",
         llvm = "root//tools/buck2/native-toolchain:llvm",
         llvm_libraries = "toolchains//:llvm-libraries",
-        request = _request(harness),
+        request = request(harness),
         visibility = ["PUBLIC"],
     )
     if delegated_cgroup:
@@ -60,68 +27,20 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
             **common
         )
         return
-    # The shape of hirsel_test's host-routed suites, so tools/test-filter and
-    # tools/consumers find this suite's shards and inventory by name.
-    skips = [arg for case in cases + exclude for arg in ["--skip", case]]
-    # The shard runs only ignored bodies; no dev law is ignored.
-    shard_targets = []
-    if shard:
-        _rust_test(
-            name = name + "-shard-1",
-            args = [case_filter, "--ignored"] + skips,
-            extra_env = {"HIRSEL_TEST_SUITE_ARG_COUNT": str(2 + len(skips))},
-            exec_compatible_with = _test_platform(harness),
-            pool = not TESTS_ON_HOST,
-            test_binary = name,
-            **without_dev_caches(common)
-        )
-        shard_targets.append(":" + name + "-shard-1")
+    _rust_test(
+        name = name + "-shard-1",
+        args = [case_filter, "--ignored"],
+        extra_env = {"HIRSEL_TEST_SUITE_ARG_COUNT": "2"},
+        exec_compatible_with = test_platform(harness),
+        pool = not TESTS_ON_HOST,
+        test_binary = name,
+        **common
+    )
     _rust_test(
         name = name + "-inventory",
         args = ["--list"],
-        exec_compatible_with = _test_platform(harness),
+        exec_compatible_with = test_platform(harness),
         pool = not TESTS_ON_HOST,
-        **without_dev_caches(common)
+        **common
     )
-    host_targets = []
-    for case in cases:
-        case_common = without_dev_caches(common, case)
-        target = host_case_target(name, "openat2", case)
-        environment = {"HIRSEL_TEST_DEDICATED_CASE": case}
-        if case in NATIVE_EXEC_TEST_CASES:
-            environment["HIRSEL_TEST_NATIVE_EXEC"] = "1"
-        host_targets.append(":" + target)
-        _rust_test(
-            name = target,
-            args = ["--include-ignored", "--exact", case],
-            labels = ["local-execution", "requires-openat2"],
-            exec_compatible_with = [budget_constraint("host")],
-            pool = False,
-            extra_env = environment,
-            test_binary = name,
-            **case_common
-        )
-    if cases or included:
-        _suite(name = name + "-openat2", tests = host_targets + [target + "-openat2" for target in included],
-               labels = ["local-execution", "requires-openat2"])
-    _suite(name = name, tests = shard_targets + host_targets + included + included_pool)
-
-def hirsel_core_llvm_native_test(name, data, selection = None, runtime = "//:core-native-runtime-fixture-pic", binary = "hirsel-llvm-unittest", cwd = "crates/hirsel-llvm", extra_env = {}):
-    """CoreIR executable agreement uses the core runtime, with no old std products."""
-    _rust_test(
-        name = name,
-        harness = "//:" + binary + "-harness",
-        data = data + [cwd + "/Cargo.toml"],
-        files_env = {"HIRSEL_CORE_RT_ARCHIVE": runtime},
-        args = selection if selection != None else ["core::", "context::probe_tests::"],
-        extra_env = extra_env,
-        native_tools = native_tool_inputs(),
-        cwd = cwd,
-        test_binary = binary,
-        llvm = "root//tools/buck2/native-toolchain:llvm",
-        llvm_libraries = "toolchains//:llvm-libraries",
-        request = _request(binary),
-        exec_compatible_with = _test_platform(binary),
-        pool = not TESTS_ON_HOST,
-        visibility = ["PUBLIC"],
-    )
+    suite(name = name, tests = [":" + name + "-shard-1"])

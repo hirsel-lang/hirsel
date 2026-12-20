@@ -13,7 +13,7 @@ def compile_reader(kit, out, runner=()):
     for name in ('hirsel.hcfg', 'main.hirsel'):
         shutil.copyfile(Path(__file__).with_name(name), source / name)
     reader = out / 'fleet-receipt'
-    subprocess.run([*runner, kit / 'hirsel', 'build', source, '--backend', 'cranelift', '-o', reader],
+    subprocess.run([*runner, kit / 'hirsel', 'build', source, '--backend', 'direct', '-o', reader],
                    cwd=out, check=True)
     return reader
 

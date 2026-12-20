@@ -725,9 +725,9 @@ if __name__ == "__main__":
     parser.add_argument("--network-client", type=Path, default=ROOT / "core/net_client")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        flags = ["--backend", "cranelift"]
+        flags = ["--backend", "direct"]
         if args.runtime:
-            flags = ["--backend", "llvm", "--runtime", args.runtime.resolve(strict=True),
+            flags = ["--backend", "direct", "--runtime", args.runtime.resolve(strict=True),
                      "--libraries", ROOT / "core", "--source-core", "--source-std"]
         driver = args.driver.resolve(strict=True), flags
         if args.case == "retained":

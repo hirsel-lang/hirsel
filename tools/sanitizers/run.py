@@ -6,7 +6,6 @@ Target crates:
   - hirsel-core-rt (lib, with stackful fiber ASan/TSan annotations)
   - hirsel-core-net (lib)
   - hirsel-rt-reactor (lib)
-  - hirsel-core-driver (lib pure-Rust/concurrency subsets, mimalloc off)
 
 All runs use `--locked` and never touch `rust-toolchain.toml` or `~/.cargo`.
 Exits 75 (`EX_TEMPFAIL`) on `--check-toolchain` or `--defer-if-missing` when
@@ -36,8 +35,6 @@ DEFAULT_CRATES = (
     "hirsel-rt-reactor",
     "hirsel-pack",
     "hirsel-core-rt",
-    "hirsel-core-driver",
-    "hirsel-cli",
     "hirsel-cli-args",
 )
 EX_DEFERRED = 75
@@ -218,16 +215,6 @@ SUITES: tuple[Suite, ...] = (
     ),
     Suite(
         tool="asan",
-        crate="hirsel-cli",
-        name="hirsel-cli-bin::cli_dx",
-        package="hirsel-cli-bin",
-        target_args=("--test", "cli_dx"),
-        no_default_features=True,
-        needs_llvm_symlink=True,
-        cwd_rel="crates/hirsel-cli-bin",
-    ),
-    Suite(
-        tool="asan",
         crate="hirsel-store",
         name="hirsel-store::lib",
         package="hirsel-store",
@@ -245,35 +232,6 @@ SUITES: tuple[Suite, ...] = (
                 "Requires Buck2-provisioned store fixture paths.",
             ),
         ),
-    ),
-    Suite(
-        tool="asan",
-        crate="hirsel-core-driver",
-        name="hirsel-core-driver::lib (working sets, code store and installation)",
-        package="hirsel-core-driver",
-        target_args=("--lib",),
-        no_default_features=True,
-        needs_llvm_symlink=True,
-        filters=(
-            "working_sets::",
-            "code_store::",
-            "image_index::",
-            "source_delta::",
-            "installation::version_and_spec_url_resolution_handles_release_tags_and_prereleases",
-            "reuse::",
-        ),
-        exclusions=(
-            Exclusion(
-                "code_admission::code_store::m8_bounds_and_releases_every_reservation",
-                "intentional-leak",
-                "Intentionally calls std::mem::forget(reservation) at code_store.rs:957 to simulate crash recovery.",
-            ),
-        ),
-    ),
-    Suite(
-        tool="asan", crate="hirsel-cli", name="hirsel-cli::lib (command presentation)",
-        package="hirsel-cli", target_args=("--lib",), no_default_features=True,
-        needs_llvm_symlink=True, filters=("cli_tools::", "describe::", "release_manifest::"),
     ),
     Suite(
         tool="asan", crate="hirsel-cli-args", name="hirsel-cli-args::lib",
@@ -400,26 +358,6 @@ SUITES: tuple[Suite, ...] = (
         ),
     ),
     Suite(
-        tool="tsan",
-        crate="hirsel-cli",
-        name="hirsel-cli-bin::cli_dx",
-        package="hirsel-cli-bin",
-        target_args=("--test", "cli_dx"),
-        no_default_features=True,
-        needs_llvm_symlink=True,
-        cwd_rel="crates/hirsel-cli-bin",
-    ),
-    Suite(
-        tool="tsan",
-        crate="hirsel-core-driver",
-        name="hirsel-core-driver::lib (concurrent store, working sets and code store)",
-        package="hirsel-core-driver",
-        target_args=("--lib",),
-        no_default_features=True,
-        needs_llvm_symlink=True,
-        filters=("store::", "working_sets::", "code_store::"),
-    ),
-    Suite(
         tool="miri",
         crate="hirsel-core-net",
         name="hirsel-core-net::lib (pure-Rust grant/class/address/rule suites)",
@@ -465,29 +403,6 @@ SUITES: tuple[Suite, ...] = (
             Exclusion("region_tests::region_cache_retires_backing_after_two_smaller_uses", "miri-combinatorial-timeout", "Allocates and memsets 8 MiB region chunks across 11 iterations under Miri; covered by ASan+LSan and TSan."),
             Exclusion("fiber/units/tasks/io_uring/tls/contained", "fiber-asm-syscall-ffi", "Assembly stack switches, sigaction/mprotect fault handlers, io_uring, ring/wasmtime FFI are unsupported by Miri."),
         ),
-    ),
-    Suite(
-        tool="miri",
-        crate="hirsel-core-driver",
-        name="hirsel-core-driver::lib (pure in-memory index/manifest/reuse/encoding suites)",
-        package="hirsel-core-driver",
-        target_args=("--lib",),
-        no_default_features=True,
-        timeout_s=1800,
-        filters=(
-            "image_index::tests::queries_encode_as_their_stored_keys",
-            "reuse::tests::",
-            "encoding_laws::",
-        ),
-        exclusions=(
-            Exclusion("native::/pack/llvm/cranelift/launcher/store/tempfile", "jit-ffi-subprocess", "Invokes libLLVM C++ FFI, Cranelift JIT execution, clang/lld, host subprocesses, or host filesystem tempdirs unsupported under isolated Miri."),
-        ),
-    ),
-    Suite(
-        tool="miri", crate="hirsel-cli", name="hirsel-cli::release_manifest",
-        package="hirsel-cli", target_args=("--lib",), no_default_features=True,
-        filters=("release_manifest::tests::executable_is_named_not_truncated",),
-        timeout_s=1800,
     ),
 )
 

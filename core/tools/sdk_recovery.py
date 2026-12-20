@@ -75,7 +75,7 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None, *, start
         source = place / 'main.hirsel'
         shutil.copyfile(tests / 'client_reload_place.hirsel', source)
         shutil.copyfile(tests.parent / 'fixtures/ingress.hirsel', place / 'ingress_fixture.hirsel')
-        command = [compiler, 'dev', '.', '--member', 'board', '--backend', 'cranelift',
+        command = [compiler, 'dev', '.', '--member', 'board', '--backend', 'direct',
                    '--set', 'place.n_place=1048576', '--json']
         if startup_only:
             subprocess.run([compiler, 'check', place], cwd=work, check=True)
@@ -110,7 +110,7 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--node', type=Path, required=True)
-    parser.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
+    parser.add_argument('--backend', choices=['direct'], default='direct')
     parser.add_argument('--exact', help='run one named client recovery law')
     parser.add_argument('--case', choices=['dev_streamed', 'dev_reload', 'chromium_reload'],
                         help='run a hosted startup or reload law with an installed --compiler')

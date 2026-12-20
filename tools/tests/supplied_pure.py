@@ -135,7 +135,7 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
     (hub_dir / "main.hirsel").write_text(hub + (FIXTURE / "publish.hirsel").read_text() + fixture_functions)
     hub_code = work / "code-hub"
     hub_recipe, _ = run_cli(
-        hirsel, checked, "build", hub_dir, "--emit", "recipe", "--backend", "cranelift",
+        hirsel, checked, "build", hub_dir, "--emit", "recipe", "--backend", "direct",
         "--code-store", hub_code, "--dir", ".",
         *(arg for grant in [*GRANTS, "Stdin", "Stderr", f"Secret:api_key=sealed:{SECRET_NAME} mac"]
           for arg in ("--grant", grant)),
@@ -175,7 +175,7 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
     log = work / "launcher.log"
     settings = (
         "host.places.publish.memory_bytes=2147483648",
-        # Cranelift's edit-density module includes capacity for subsequent edits.
+        # The edit-density module includes capacity for subsequent edits.
         "host.places.image_bytes=536870912",
     )
     with running_launcher(hirsel, state, env, log, extra_args=("--platform-host", str(platform_host)),
@@ -208,7 +208,7 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
             assert call(0) == before
             assert call(3) == "Invalid: inline vendor/packages is unsupported; stage package roots"
             assert not any((state / "assets/blobs").glob("*"))
-            print("G-138 L7 passed on Cranelift", flush=True)
+            print("G-138 L7 passed on Direct", flush=True)
 
             for i, condition, member, detail in (
                 (1, "FunctionBoundary", "replace", "parameter x has unsupported mode Mut"),
@@ -229,7 +229,7 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
             [module] = set(modules.iterdir()) - initial_modules
             version = ws_query(hirsel, env, module, f"ws://{addr}{reach.path}", "main/version")
             assert version == "mixed:1123", version
-            print("G-138 mixed workspace publish, cold birth and call passed on Cranelift", flush=True)
+            print("G-138 mixed workspace publish, cold birth and call passed on Direct", flush=True)
         except Exception as error:
             error.add_note(log.read_text(errors="replace")[-6000:])
             raise

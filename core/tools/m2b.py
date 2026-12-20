@@ -15,7 +15,7 @@ from case_progress import Case, run_case
 from std_native import library_sources
 
 ROOT = Path(__file__).resolve().parents[2]
-ENGINES = ('cranelift', 'llvm')
+ENGINES = ('direct', 'direct-release')
 
 
 def inputs(root, manifest, workload):
@@ -107,14 +107,14 @@ def evaluate(evaluator, manifest_file, entry, case):
 def build(compiler, runtime, cc, manifest_file, entry, engine, scratch, spool=None):
     binary = scratch / f'program-{engine}'
     path = f"{PROBE}@1/main/main"
-    command = [str(compiler), 'build', '--inputs', str(manifest_file), '--entry', path, '--backend', engine,
+    command = [str(compiler), 'build', '--inputs', str(manifest_file), '--entry', path, '--backend', 'direct',
                '--runtime', str(runtime), '--grant', 'Stdout', '--store', str(scratch / f'store-{engine}'),
                '--json', '-o', str(binary)]
     for grant in entry.get('grants', []):
         command.extend(['--grant', grant])
     if entry.get('dir'):
         command.extend(['--dir', str(spool)])
-    if engine == 'llvm':
+    if engine == 'direct-release':
         command.extend(['--release', '--set', 'build.root_limit=67108864'])
     if cc:
         command.extend(['--cc', str(cc)])
@@ -152,28 +152,28 @@ def mixed_store(args, entry, selected, scratch, cases, with_probe):
         return [f"mixed: {spec['file']} is not a source of {spec['copy']}"]
     manifest_file = with_probe(selected, work)
     failures = []
-    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'cranelift', shared)
+    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', shared)
     if stop:
         return [f'mixed first build: {stop}']
     text = edited.read_text()
     if spec['from'] not in text:
         return [f"mixed: the edit's text is not in {spec['file']}"]
     edited.write_text(text.replace(spec['from'], spec['to'], 1))
-    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'cranelift', shared)
+    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', shared)
     if stop:
         return [f'mixed second build: {stop}']
-    second = json.loads((shared / 'build-cranelift.json').read_text())['result']
+    second = json.loads((shared / 'build-direct.json').read_text())['result']
     counts = (second['rechecked'], second['native']['compiled'])
     if counts != (spec['rechecked'], spec['compiled']):
         failures.append(f"mixed second build rechecked {counts[0]} and compiled {counts[1]}, "
                         f"expected {spec['rechecked']} and {spec['compiled']}")
-    oracle, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'cranelift', fresh)
+    oracle, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', fresh)
     if stop:
         return failures + [f'mixed fresh build: {stop}']
     if binary.read_bytes() != oracle.read_bytes():
         failures.append("mixed: the same-store executable is not the fresh store's")
     for case in cases:
-        if 'cranelift' not in case.get('red', {}):
+        if 'direct' not in case.get('red', {}):
             failure = native(binary, case)
             if failure:
                 failures.append(f"mixed {case['name']}: {failure}")
@@ -186,7 +186,7 @@ def empty(spool):
         spool.mkdir()
 
 
-def native(binary, case, spool=None, engine='cranelift'):
+def native(binary, case, spool=None, engine='direct'):
     empty(spool)
     run = run_case(case['name'], engine, [str(binary), case['name']], capture_output=True)
     words = run.stdout.decode(errors='replace').split()
@@ -285,13 +285,13 @@ def main():
         for workload in workloads:
             scratch, entry, manifest_file = prepare(workload)
             cases = json.loads((args.root / 'core/corpus/m2b' / workload / 'cases.json').read_text())
-            if entry.get('mixed') and 'cranelift' in engines:
+            if entry.get('mixed') and 'direct' in engines:
                 _, _, _, selected, with_probe = prepared[workload]
                 failures = mixed_store(args, entry, json.loads(json.dumps(selected)), scratch, cases, with_probe)
-                unexpected.extend(f'{workload} cranelift {f}' for f in failures)
+                unexpected.extend(f'{workload} direct {f}' for f in failures)
                 if not failures:
                     passed += 1
-                    print(f'pass {workload}/mixed-store cranelift')
+                    print(f'pass {workload}/mixed-store direct')
             for engine in engines:
                 if entry.get('pair') and engine == 'evaluator':
                     continue

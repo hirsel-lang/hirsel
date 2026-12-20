@@ -653,7 +653,7 @@ if __name__ == "__main__":
 
         def build(entry, extra):
             args = [hirsel, "build", package, "--entry", f"hirsel.ai/recovery_drill@1/main/{entry}",
-                    "--emit", "recipe", "--backend", "cranelift", "--code-store", code,
+                    "--emit", "recipe", "--backend", "direct", "--code-store", code,
                     "--dir", "live", '--set', 'build.root_limit=2147483648', '--set', 'place.n_place=1048576']
             for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr"]:
                 args.extend(["--grant", grant])

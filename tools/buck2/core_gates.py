@@ -32,28 +32,14 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
         out.append("\n" + call("configured_alias", name=target, actual=":" + target + "-bin",
                                 platform=platform))
 
-    out.append("\n" + call(
-        "hirsel_binary", name="foreign-kit-key", bin_name="foreign-kit-key", crate="foreign_kit",
-        crate_root="core/tools/foreign_kit.rs",
-        srcs=["core/tools/foreign_kit.rs", "crates/hirsel-core-driver/src/tool_inputs/kit_identity.rs"],
-        features=[], deps=["//:hirsel-core-ids", "//:hirsel-core-layout", "//:hirsel-native-link",
-                           "//third-party:serde", "//third-party:serde_json"],
-        manifest_dir=".", package_name="foreign-kit-key", version="0.0.0", edition="2024",
-    ))
-    out.append("\n" + call(
-        "genrule", name="foreign-x86-closure", out="closure.sha256", remote=True,
-        cmd='"$(exe :foreign-kit-key)" "$(location //tools/buck2/native-toolchain:kit)" '
-            '"$(location :hirsel-core-rt-archives-linux[x86_64])" "$OUT"',
-    ))
-
-    lsp = "crates/hirsel-cli/src/lsp_laws"
+    lsp = "core/tools/edit_latency"
     out.append("\n" + call(
         "hirsel_binary", name="edit-latency", bin_name="edit-latency", crate="edit_latency",
         crate_root="core/tools/edit_latency.rs",
         srcs=["core/tools/edit_latency.rs", "core/tools/edit_latency/dev.rs",
               "core/tools/edit_latency/resources.rs",
               "core/tools/edit_latency/editor.rs", f"{lsp}/file_uri.rs", f"{lsp}/stdio_client.rs",
-              "crates/hirsel-cli/src/testdata/dev_place.hirsel"],
+              "core/tools/edit_latency/fixtures/dev_place.hirsel"],
         features=[], deps=["//:hirsel-guard", "//:hirsel-host-tools", "//:hirsel-mod",
                            "//third-party:serde_json", "//third-party:tempfile"],
         manifest_dir=".", package_name="edit-latency", version="0.0.0", edition="2024",
@@ -78,18 +64,16 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     out.append("\n" + call("hirsel_toolchain_images", name="driver-image-install",
                             base=":hirsel-toolchain-base", toolchain_packages=":place-starter-packages"))
 
-    out.append("\n" + call("configured_alias", name="hirsel-cli-fault-laws", actual="//:hirsel-cli-bin-hirsel",
-                           platform="//tools/buck2:checked-fault-laws"))
     dev = ["supervisor", "local_bucket", "fleet_control", "fleet_janitor"]
     starter = [*dev, "store_desk"]
     for name, compiler, runtime, installs in (
-        ("place-test", "//:hirsel-cli-bin-hirsel", "//:runtime-contained-pic",
+        ("place-test", "//:hirsel-native", "//:runtime-contained-pic",
          {"place-test-install": [*starter, "places_harness", "store_tool"], "board-served-install": [*dev, "places_harness", "platform_main"]}),
-        ("place-fault", "//:hirsel-cli-fault-laws", "//:runtime-fault-pic",
+        ("place-fault", "//:hirsel-fault-laws", "//:runtime-fault-pic",
          {"place-fault-install": starter}),
     ):
         out.append("\n" + call("hirsel_place_test_install", name=name, hirsel=compiler, runtime=runtime,
-                               packages=":place-starter-packages", pack_host="//:hirsel-cli-bin-hirsel-pack-host",
+                               packages=":place-starter-packages", pack_host="//:hirsel-pack-host",
                                installs=installs))
 
     out.append("\n" + call(
@@ -98,7 +82,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
             './hirsel-core-toolchain.json ./core-packages/prepared',
     ))
 
-    for backend in ("llvm", "cranelift"):
+    for backend in ("direct",):
         name = "hirsel-starter-module-" + backend
         out.append("\n" + call(
             "hirsel_script_test", name=name, script="core/tools/starter_module.py",
@@ -108,16 +92,12 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                        "HIRSEL_PLACE_PACKAGES": "//:place-starter-packages"},
         ))
 
-    # In-memory object files; ignored only because the retired archive laws ran it.
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-archive-audit",
-        case_filter="native::archive::tests::audit_only_exempts_optional_imports_from_the_runtime",
-        data=["crates/hirsel-core-driver/Cargo.toml"], files_env={}, shard=True))
     out.append("\n" + call("hirsel_script_test", name="test-core-m1-runner", script="core/tools/test_m1.py",
                             data=Raw('glob(["core/programs/*/hirsel.hcfg"]) + ["core/tools/m1.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
     # host: the installed-prefix case runs a program that opens a Dir, which needs the host's openat2.
     out.append("\n" + call("hirsel_script_test", name="core-library-modes", script="core/tools/gate_library_modes.py", host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-library-modes/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                                        "HIRSEL_CORE_RT_ARCHIVES": "//:hirsel-core-rt-archives",
                                        "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain",
@@ -125,15 +105,15 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                        "HIRSEL_TOOLCHAIN_ARM": "//tools/buck2/native-toolchain:arm",
                                        "HIRSEL_TOOLCHAIN_QEMU": "//tools/buck2/native-toolchain:qemu"},
                             data=Raw('glob(["core/core/**", "core/std/**", "docs/spec/**"]) + ["core/tools/contract_exec.py", "core/tools/case_progress.py", "core/programs/realtime_cohort/hirsel.hcfg", "docs/FIRST-DAY.md", "docs/COOKBOOK.md"]')))
-    # Every @test in core/std/tests, on the evaluator, Cranelift and LLVM in one run.
+    # Every @test in core/std/tests, on Direct in one run.
     out.append("\n" + call("hirsel_script_test", name="core-std-tests", script="core/tools/std_tests.py",
                             args=["buck-out/tmp/cargo-bin-exe/core-std-tests/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**"]) + ["core/tools/contract_exec.py", "core/tools/case_progress.py"]')))
     out.append("\n" + call("hirsel_script_test", name="core-package-codec", script="tools/tests/package_codec.py",
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-package-codec/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                                        "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
                                        "HIRSEL_PACKAGE_CODEC_TOOL": "toolchains//:package-codec-law"},
@@ -147,13 +127,12 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                      '"core/programs/platform/operator.hirsel"]')))
     out.append("\n" + call("hirsel_script_test", name="core-command-laws", script="tools/tests/command_laws.py",
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-command-laws/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             native_tools=True,
                             files_env={
                                 "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                                 "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
                                 "HIRSEL_COMMAND_LAWS_TOOL": "toolchains//:command-laws-law",
-                                "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
                                 "HIRSEL_PROF_IMAGE_HELPER": "//:toolchain-helpers[prof-image]",
                                 "HIRSEL_PANIC_FIXTURE": "//:panic-fixture",
                                 "HIRSEL_PANIC_ORDINARY": "//:panic-ordinary",
@@ -189,7 +168,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     else:
         out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
                                 args=["--compiler", "buck-out/tmp/cargo-bin-exe/compiler-source-laws/hirsel", *compiler_members],
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                                bin_exes={"hirsel": "//:hirsel-native"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "compiler/**/*.hirsel", "compiler/**/*.hcfg", "compiler/*.lock"])')))
     # Two seeded executions of the Store crash law with observed transitions now run directly via
@@ -203,55 +182,51 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     out.append("\n" + call("hirsel_script_test", name="core-fleet-n3-prefix-sweep",
                             script="tools/tests/fleet_n3_sweep.py",
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-fleet-n3-prefix-sweep/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-record-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", "core/programs/hirsel.hcfg", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**", "core/tools/*.py"]) + ["tools/sim-campaign", "tools/loopback_peer.py", "//tools/toolchain-dist:hcfg.py"]')))
-    for engine in ("cranelift", "llvm"):
+    for engine in ("direct",):
         name = "core-upgrade-origin-" + engine
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/std_native.py",
                                 args=["--compiler", "buck-out/tmp/cargo-bin-exe/" + name + "/hirsel",
                                       "--backend", engine, "--timeout", "300",
                                       "--filter", "websocket_upgrade:socket_origin_admission",
                                       "--filter", "http_connection_request:default_websocket_refusal_names_upgrades_max"],
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                                bin_exes={"hirsel": "//:hirsel-native"},
                                 data=Raw('glob(["core/core/**", "core/std/**"]) + ["core/tools/std_native_owners.json", "core/tools/std_contracts.py", "core/tools/contract_exec.py", "core/tools/case_progress.py", "tools/loopback_peer.py"]')))
         # host: the files program's cases open a Dir, which needs the host's openat2.
         out.append("\n" + call("hirsel_script_test", name="core-m1-" + engine, script="core/tools/m1.py", host=True,
                                 args=["--backend", engine, "--compiler", "buck-out/tmp/cargo-bin-exe/core-m1-" + engine + "/hirsel"],
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                                bin_exes={"hirsel": "//:hirsel-native"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/programs/m1/**", "core/corpus/m1/**", "crates/hirsel-core-rt/include/**"]) + ["core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
         # host: the host fixtures open a Dir, which needs the host's openat2.
         out.append("\n" + call("hirsel_script_test", name="core-front-native-" + engine, script="core/tools/front_native.py", host=True,
                                 args=["--backend", engine, "--dev", "--compiler", "buck-out/tmp/cargo-bin-exe/core-front-native-" + engine + "/hirsel"],
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                                bin_exes={"hirsel": "//:hirsel-native"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/front/runtime/**", "core/front/cases/*.hirsel", "core/front/cases/body/**", "core/front/fixtures/**"]) + ["core/tools/case_progress.py", "//tools/lib:__init__.py", "//tools/lib:hcfg.py"]')))
     # core-m2b-host runs the workloads with a spool directory on the invoking host.
     for name, host in (("core-m2b", False), ("core-m2b-host", True)):
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/m2b.py",
                                 **({"host": True} if host else {}),
                                 args=["--compiler", "buck-out/tmp/cargo-bin-exe/" + name + "/hirsel"] + (["--host"] if host else []),
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                                bin_exes={"hirsel": "//:hirsel-native"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/programs/m2b/**", "core/corpus/m2b/**", "crates/hirsel-core-rt/include/**"]) + ["core/front/cases/body/callable-generic-fit.hirsel", "core/front/cases/body/callable-static-mut.hirsel", "core/front/cases/body/type-recursion-finite.hirsel"] + ["core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
     out.append("\n" + call("hirsel_script_test", name="core-recursive-instances", script="core/tools/recursive_instances.py", host=True, production=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-recursive-instances/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            bin_exes={"hirsel": "//:hirsel-native"},
                             extra_env={"HIRSEL_TEST_DELEGATED_CGROUP": "1"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                                        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
                                        "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/platform/*.hirsel"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/platform/hirsel.hcfg", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/std_contracts.py", "core/tools/contract_exec.py", "tools/loopback_peer.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "tools/capped", "core/tools/case_progress.py"]')))
-    out.append("\n" + call("hirsel_script_test", name="core-driver-comptime-native", script="core/tools/front_native.py",
-                           args=["--backend", "cranelift,llvm", "--dev", "--only", "body/constant-computed-static",
-                                 "--compiler", "buck-out/tmp/cargo-bin-exe/core-driver-comptime-native/hirsel"],
-                           bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                           files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+    out.append("\n" + call("hirsel_script_test", name="core-driver-comptime-direct", script="core/tools/front_native.py",
+                           args=["--backend", "direct", "--dev", "--only", "body/constant-computed-static",
+                                 "--compiler", "buck-out/tmp/cargo-bin-exe/core-driver-comptime-direct/hirsel"],
+                           bin_exes={"hirsel": "//:hirsel-native"},
                            data=Raw('glob(["core/core/**"]) + ["core/front/cases/body/constant-computed-static.hirsel", "core/tools/case_progress.py"]')))
     # The exact laws that need a delegated cgroup; CI's launcher-cgroup job runs this target.
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-cgroup", owner="hirsel-cli-launcher", data=[], delegated_cgroup=[
+    out.append("\n" + call("hirsel_launcher_native_test", name="core-driver-cgroup", delegated_cgroup=[
         "launcher::laws::cgroup_lifecycle",
         "launcher::laws::workload_exit_counters_survive_group_removal",
     ]))
@@ -298,7 +273,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     # host: compiles and runs a real Hirsel runner place on disk with openat2, dir_bases, and durability crash tests.
     out.append("\n" + call("hirsel_script_test", name="core-embed-place-laws", script="tools/tests/core_embed_place_laws.py", host=True,
         args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-embed-place-laws/hirsel"],
-        bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+        bin_exes={"hirsel": "//:hirsel-native"},
         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                    "HIRSEL_EMBED_RT_ARCHIVE": "//:core-embed-runtime-pic"},
         data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "crates/hirsel-core-rt/include/**", "crates/hirsel-core-rt/testdata/embed_place/**"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/testdata/embed_place_host.c", "crates/hirsel-core-rt/testdata/embed_inputs_law.h", "crates/hirsel-core-rt/testdata/pipe_peer.h"]')))
@@ -328,14 +303,9 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
         out.append("\n" + call("hirsel_library", name=name, crate="hirsel_core_rt", crate_root="crates/hirsel-core-rt/src/lib.rs",
             srcs=Raw('glob(["crates/hirsel-core-rt/src/**"])'), features=features, deps=runtime_deps(features),
             manifest_dir="crates/hirsel-core-rt", package_name="hirsel-core-rt", version="0.1.0", edition="2024"))
-    out.append("\n" + call("hirsel_library", name="core-llvm-runtime-fixture",
-        crate="core_llvm_runtime_fixture", crate_root="crates/hirsel-llvm/tests/core_runtime/lib.rs",
-        srcs=["crates/hirsel-llvm/tests/core_runtime/lib.rs"], features=[], deps=fixture_deps("hirsel-core-rt-native-fixture", NATIVE_RUNTIME_FIXTURES["hirsel-core-rt-native-fixture"], "hirsel_rt_kernel"),
-        manifest_dir="crates/hirsel-llvm", package_name="hirsel-llvm", version="0.1.0", edition="2024"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-runtime-pic", library=":hirsel-core-rt-native-fixture"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-record-runtime-pic", library=":hirsel-core-rt-record-native-fixture"))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-scripted-runtime-archives", library=":hirsel-core-rt-native-fixture", archive_name="libhirsel_core_rt.a", role="program", shipped=False))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-native-runtime-fixture-pic", library=":core-llvm-runtime-fixture"))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt", [], fixture_deps))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt-contained", ["contained"], fixture_deps))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt-native-fixture", _NATIVE, fixture_deps))
@@ -369,4 +339,3 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-sim-without-identity-pic",
                            library=":hirsel-core-rt-sim-without-identity-native-host", fault_laws=True))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-observed-pic", library=":hirsel-core-rt-standalone-observed-native-host"))
-    out.append("\n" + call("hirsel_core_runtime_archives", name="core-cranelift-runtime-fixtures", library=":core-llvm-runtime-fixture", archive_name="libcore_cranelift_fixture.a", role="program", shipped=False))

@@ -4,37 +4,18 @@
 # real operator's does, so they need an operator-owned fixture root and loopback isolation.
 # In-process laws need neither: their walk stops at their own scratch root
 # (crates/hirsel-cli-launcher/src/operator_cli/test_root.rs), so they run on the pool.
-OPERATOR_COMMAND_ROOT_TEST_CASES = [
-    "operator_cli::laws::slice1_resolve_identify_read",
-    "operator_cli::laws::slice1_ready_age_survives_backward_wall_step",
-    "operator_cli::laws::slice1_builtin_certs_group_parity_across_ps_status_and_logs",
-    "operator_cli::slice2_law::attested_submission_filters_grants_and_new_group_requires_trusted_flag",
-    "operator_cli::slice2_law::op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric",
-]
-
 LAUNCHER_OPERATOR_ROOT_TEST_CASES = [
     "launcher::cli::tests::operator_quota_survives_catalog_restart",
     "launcher::spawn::tests::socket_activation_works_without_operator_listen_and_refuses_unlistened",
     "sealed_laws::secret_status_manifest_reconciliation",
 ]
 
-CLI_OPERATOR_ROOT_TEST_CASES = [
-    "native::tests::foreign_deploy_and_recording_registration_refuse_before_payloads",
-    "native::tests::exec_test_and_deploy_require_the_exact_profile_approval",
-]
-
-OPERATOR_ROOT_TEST_CASES = (
-    OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES
-)
+OPERATOR_ROOT_TEST_CASES = LAUNCHER_OPERATOR_ROOT_TEST_CASES
 
 HOST_TEST_BINARIES = []
 
 # Split ordinary compiled test names. Dedicated cases keep their owners.
-PARALLEL_TEST_SHARDS = {
-    # One unmeasured 1-CPU shard of about 330 cases outran the executor's
-    # 3600 s action limit on the pool (OP 91f45f11, 2026-12-16).
-    "hirsel-cli-unittest": 4,
-}
+PARALLEL_TEST_SHARDS = {}
 
 # File ring laws, and the shared-receive laws that compare io_uring with
 # epoll, need native io_uring. The runtime laws also require a filesystem
@@ -66,10 +47,6 @@ FILE_RING_TEST_CASES = {
 
 # These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
-    "hirsel-cli-unittest": [
-        "request::dispatch::internal::check_app::check_app_reopens_two_places_with_tested_and_selected_libraries",
-        "request::dispatch::internal::check_app::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
-    ],
     "hirsel-compiler-unittest": [
         "tests::check_library_reply::a_new_revision_needs_its_own_root_and_authority_card",
         "tests::check_library_reply::check_library_worker_reply_matches_strict_reader",
@@ -134,24 +111,17 @@ POOL_TEST_CASES = {
 
 PERF_TEST_CASES = {}
 
-# L42 uses strace inside Linux user and network namespaces.
-NAMESPACE_TEST_CASES = {
-    "hirsel-cli-unittest": [
-        "native::tests::package_l42_frozen_makes_no_connection",
-    ],
-}
+NAMESPACE_TEST_CASES = {}
 
 # These laws exercise native Exec child spawning, subreaping, and dumpability
 # checks on the host without bwrap loopback isolation.
 NATIVE_EXEC_TEST_CASES = [
-    "test_run::tests::shared_harness_keeps_test_grants_limits_and_verdicts_separate",
     "provider_tests::exec_supervisor_preserves_inputs_and_only_reaps_its_children",
     "provider_tests::exec_helper_releases_groups_on_caller_death",
     "provider_tests::exec_provider_tests::exec_provider_runs_in_place_and_uses_directional_pipes",
     "provider_tests::exec_provider_tests::exec_provider_refuses_post_launch_modification_replacement_and_symlink_swap",
     "provider_tests::exec_provider_tests::exec_provider_runs_system_shells_and_origin_tools",
     "provider_tests::exec_provider_tests::exec_install_tests::exec_installed_helper_runs_after_the_installation_moves",
-    "native::tests::exec_child_records_its_own_replayable_output",
 ] + [
     # `hirsel-native` runs each App composition from a sealed memfd, which bwrap's AppArmor profile refuses.
     "operator_cli::config::lower_law::" + case
@@ -163,72 +133,6 @@ NATIVE_EXEC_TEST_CASES = [
         "settings_name_declared_places_and_the_host_target",
     ]
 ]
-
-DEV_FAULT_CASES = ["native::tests::dev_laws::" + case for case in [
-    "package_dev_releases_held_runs",
-    "package_dev_s1_recovers_after_store_install",
-    "package_dev_s1_recovers_before_state_publication_and_after_refused_edits",
-    "package_dev_s1_recovers_before_store_install",
-]]
-
-DEV_SEEDED_CASES = ["native::tests::dev_laws::" + case for case in [
-    "epochs::package_dev_cold_index_upgrade",
-    "commit_law::dev_save_pack_commit_budget",
-    "checkpoint_law::package_dev_checkpoint_restore_round_trip",
-    "dedicated_first_build_skips_packed_publication",
-    "diff_law::package_dev_store_diff_last_and_out_of_window_refusal",
-    "loopback_law::exec_law::deployed_place_with_exec_grant_describes_serves_in_dev_and_generates_sdk_ts",
-    "loopback_law::package_dev_loopback_serves_a_streamed_store",
-    "receipt_law::packed_dev_denies_effect_dependent_grants_without_running_startup",
-    "package_dev_public_identity_vectors",
-    "package_dev_s1_excludes_conflicting_store_supervisors",
-    "package_dev_s1_persistence_and_fencing",
-    "package_dev_s1_store_ownership",
-    "package_dev_takes_grants_from_program",
-    "package_dev_wait_reports_failed_edit_and_serving_predecessor",
-    "package_dev_watch_reports_progress_until_first_release_serves",
-]]
-
-DEV_STAGE_CASE = "native::tests::dev_laws::stage_law::package_dev_packed_stage_recovers_misreported_answers"
-
-# Dev builds launch a Place with a real Dir. The process must use openat2
-# even when the fixture's input and content stores come from the pool.
-DEV_TEST_CASES = DEV_FAULT_CASES + DEV_SEEDED_CASES + [DEV_STAGE_CASE] + ["native::tests::dev_laws::" + case for case in [
-    "calls_law::dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits",
-    "place_starter::app_secrets_provision_before_first_boot",
-    "place_starter::dev_compiles_guest_after_dependency_edit",
-    "place_starter::dev_place_assets_bind_only_the_declared_read_only_subtree",
-    "place_starter::dev_serves_new_mapped_asset_after_edit",
-    "place_starter::generated_place_serves_authenticated_rows",
-    "place_starter::nested_exec_dies_with_its_caller",
-    "loopback_law::package_dev_recovers_after_controller_and_bucket_loss",
-    "place_starter::packed_dev_keeps_the_selected_store_on_a_body_edit",
-    "place_starter::workspace_serves_edits_and_restarts",
-    "place_starter::public_relay_serves_sequential_writes",
-    "place_starter::old_sdk_places_entries_after_contract_update",
-    "place_starter::public_proxy_recovers_a_slot_after_refusal",
-    "zero_drop::dev_channel_css_error_overlay_loopback_token_and_no_reload",
-    "zero_drop::dev_leaf_edit_and_signature_change_zero_drop_laws",
-]]
-
-# Fault cases have dedicated leaves. Ordinary CLI shards still run packed
-# and dedicated dev laws against the normal installation.
-DEV_FAULT_FILES = ["HIRSEL_PLACE_FAULT_INSTALL", "HIRSEL_DEV_FAULT_CACHE", "HIRSEL_DEV_FAULT_RUNTIME"]
-
-def without_dev_caches(common, case = None, ordinary = False):
-    files = common["files_env"]
-    if "HIRSEL_DEV_FAULT_CACHE" not in files and "HIRSEL_DEV_TEST_CACHE" not in files:
-        return common
-    if case == DEV_STAGE_CASE:
-        inputs = ["HIRSEL_PLACE_FAULT_INSTALL", "HIRSEL_PLACE_TEST_HOST", "HIRSEL_PLACE_TEST_NODE"]
-        return dict(common, files_env = {key: files[key] for key in inputs})
-    if case in DEV_FAULT_CASES:
-        omit = ["HIRSEL_DEV_TEST_CACHE"]
-    elif ordinary or case in DEV_SEEDED_CASES:
-        omit = DEV_FAULT_FILES
-    else:
-        omit = DEV_FAULT_FILES + ["HIRSEL_DEV_TEST_CACHE"]
-    return dict(common, files_env = {key: value for key, value in files.items() if key not in omit})
 
 def host_case_target(suite, requirement, case):
     """A host-routed case's leaf: `<suite>-<requirement>.<case path with :: as .>`.
@@ -242,10 +146,6 @@ def host_case_target(suite, requirement, case):
 # only on the invoking host; each body executes the shared fail-loud precondition.
 # The key is the owning test suite.
 OPENAT2_TEST_CASES = {
-    # The native closure trace must open SQLite's WAL through the real Linux VFS.
-    "core-driver-static-pie": [
-        "tool_inputs::tests::static_pie::closure_review::audited_closures_match_traced_launch",
-    ],
     "hirsel-core-rt-unittest": [
         "entry_tests::c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv",
         "host::entry::startup_host_tests::dir_views::live_grants_preserve_dir_authority_and_deny_before_delivery",
@@ -292,28 +192,4 @@ OPENAT2_TEST_CASES = {
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [
         case for case in NATIVE_EXEC_TEST_CASES if case.startswith("operator_cli::")
     ],
-    "hirsel-cli-operator-unittest": OPERATOR_COMMAND_ROOT_TEST_CASES,
-    "hirsel-cli-unittest": DEV_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES + [
-        "native::tests::exec_child_records_its_own_replayable_output",
-    ],
-    "hirsel-core-driver-unittest": [
-        "secret_prompt_fixture::a_line_becomes_a_secret_and_is_not_echoed",
-        "secret_prompt_fixture::b_terminating_signals_restore_the_modes",
-        "secret_prompt_fixture::c_the_stop_relay_keeps_the_first_signal",
-        "secret_prompt_fixture::cli_prompts_follow_the_terminal_contract",
-        "secret_prompt_fixture::d_a_timeout_restores_the_modes",
-        "secret_prompt_fixture::f_the_recording_holds_no_secret",
-        "secret_prompt_fixture::g_not_a_terminal_reads_nothing",
-        "secret_prompt_fixture::h_nothing_reaches_a_read_queued_behind",
-        "secret_prompt_fixture::supervised::e_sigttou_during_restore_does_not_stop_the_run",
-        "secret_prompt_fixture::supervised::e2_a_background_read_changes_nothing",
-        "terminal_fixture::terminal_bits_follow_each_granted_descriptor",
-        "terminal_fixture::terminal_size_follows_each_granted_descriptor",
-        "terminal_fixture::terminal_size_replays_from_the_tape_and_a_pipe_records_none",
-    ],
-    "cli-native": [
-        "native::tests::desk_replays_retained_http_release",
-        "native::tests::telemetry_replay_regenerates_live_records",
-        "native::tests::telemetry_export_preserves_journal_and_checkpoint_bytes",
-    ] + DEV_TEST_CASES + ["native::tests::exec_child_records_its_own_replayable_output"],
 }

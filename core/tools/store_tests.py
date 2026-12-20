@@ -453,7 +453,7 @@ def main():
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME'))
     p.add_argument('--cc', type=Path)
-    p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
+    p.add_argument('--backend', action='append', choices=['evaluator', 'direct', 'direct-release'])
     p.add_argument('--no-checker', action='store_true', help='skip checker_controls when covered by another target')
     p.add_argument('--checker-only', action='store_true', help='run only checker_controls')
     p.add_argument('--eval-shard', type=parse_eval_shard, help='run 1-based shard I/N of evaluator BYTE_LAWS')
@@ -464,7 +464,7 @@ def main():
     p.add_argument('--report', type=Path)
     p.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = p.parse_args()
-    engines = () if args.checker_only else (args.backend or ['evaluator', 'cranelift', 'llvm', 'llvm-release'])
+    engines = () if args.checker_only else (args.backend or ['evaluator', 'direct', 'direct-release'])
     if (args.native_shard or args.schedules_only or args.smoke) and (len(engines) != 1 or 'evaluator' in engines):
         p.error('select one native backend for --native-shard, --schedules-only or --smoke')
     if not os.environ.get('HIRSEL_CONFIG_EXPORTER'):
@@ -498,9 +498,9 @@ def main():
                     p.error('native backends require --compiler and --runtime')
                 package = [str(args.compiler.resolve()), 'test', '--all', str(args.root.resolve() / 'core/programs/store'),
                            '--libraries', str(args.root.resolve() / 'core'), '--source-core', '--source-std',
-                           '--backend', 'llvm' if engine == 'llvm-release' else engine,
+                           '--backend', 'direct' if engine == 'direct-release' else engine,
                            '--store', str(work / engine), '--json']
-                if engine == 'llvm-release':
+                if engine == 'direct-release':
                     package.append('--release')
                 if args.cc:
                     package += ['--cc', str(args.cc.resolve())]

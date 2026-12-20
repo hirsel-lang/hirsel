@@ -64,7 +64,7 @@ def compile_law(compiler: Path, runtime: Path, work: Path, env: dict[str, str]) 
         "--store",
         str(store_dir),
         "--backend",
-        "cranelift",
+        "direct",
         "-o",
         str(out_dir),
         "--exact",

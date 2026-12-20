@@ -124,11 +124,11 @@ def main():
         echo = args.echo
         if args.compiler:
             built = subprocess.run([sys.executable, str(TESTS/'wire_build.py'), '--compiler', str(args.compiler),
-                                    '--runtime', str(args.runtime), '--backend', 'llvm', '--output', tmp])
+                                    '--runtime', str(args.runtime), '--backend', 'direct', '--release', '--output', tmp])
             if built.returncode:
                 print('WIRE AUTOBAHN build: FAILED', flush=True)
                 return 1
-            echo = Path(tmp)/'main-llvm'
+            echo = Path(tmp)/'main-direct'
             # The gate owns its network namespace (HIRSEL_TEST_OWNS_NETNS): run the echo and
             # the suite in a private loopback namespace, never beside host loopback probes.
             cases = [arg for pattern in args.cases or [] for arg in ('--cases', pattern)]

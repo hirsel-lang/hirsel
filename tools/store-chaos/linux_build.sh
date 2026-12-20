@@ -5,7 +5,7 @@ set -euo pipefail
 output=$1
 host=$(uname -m)
 arch=${2:-$host}
-driver=//:hirsel-cli-bin-hirsel
+driver=//:hirsel-native
 runtime="//:core-disk-fault-runtime-archives[$arch]"
 production="//:hirsel-core-rt-archives[$host]"
 kit=//tools/buck2/native-toolchain:kit

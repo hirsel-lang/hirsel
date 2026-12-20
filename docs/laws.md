@@ -374,8 +374,7 @@ suite misses, so the board compares full runs only.
 ## Laws for this phase
 
 Each law's expected value is derived by hand from the `std.prop` text and this document.
-Cases go in `crates/hirsel-core-driver/src/test_run_native.rs`, the package-law harness
-that already runs `hirsel test` on small packages.
+Run the cases with `hirsel test` on small packages.
 
 | # | Package test | Expected row | Bug it catches |
 |---|---|---|---|

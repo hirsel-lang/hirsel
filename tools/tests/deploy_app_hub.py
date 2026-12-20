@@ -239,7 +239,7 @@ def host_manager(hirsel, work, env, data):
     hub = work / "a1/hub"
     recipe, _ = run_cli(
         hirsel, product_env(env), "build", hub, "--entry", "local/hub@1/main/main",
-        "--emit", "recipe", "--backend", "cranelift", "--code-store", work / "code", "--offline", cwd=work,
+        "--emit", "recipe", "--backend", "direct", "--code-store", work / "code", "--offline", cwd=work,
     )
     recipe = recipe.strip()
     assert len(bytes.fromhex(recipe)) == 32

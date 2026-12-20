@@ -19,9 +19,9 @@ def _worker(ctx, sources, compiler, target, runtime):
                  'bin="$(pwd)/$4"; manifest="$(pwd)/$5"; providers="$(pwd)/$6"; src="$7"; shift 7; ' +
                  'target="$1"; receipt="$(pwd)/$2"; shift 2; ' +
                  'if [ "$#" -gt 0 ]; then export PATH="$LLVM_SYS_231_PREFIX/bin:$PATH"; ' +
-                 'set -- --backend llvm --cc "$(pwd)/$1"; else set -- --backend cranelift; fi; cd "$src"; ' +
+                 'set -- --cc "$(pwd)/$1"; fi; cd "$src"; ' +
                  'python3 -B tools/self-hosting/guest_install.py stage "$target" "$scratch/worker" "$manifest" "$providers"; ' +
-                 '"$cli" build "$scratch/worker/hirsel-compiler" --offline --frozen --no-debug-bundle --target "$target" "$@" ' +
+                 '"$cli" build "$scratch/worker/hirsel-compiler" --offline --frozen --no-debug-bundle --backend direct --target "$target" "$@" ' +
                  '--runtime "$runtime" --libraries "$(pwd)/core" --store "$scratch/store" -o "$bin" > /dev/null; ' +
                  'sha256sum "$bin" "$manifest" "$providers" > "$scratch/digests"; ' +
                  'echo "$target" > "$receipt"; cut -d" " -f1 "$scratch/digests" >> "$receipt"', "sh",

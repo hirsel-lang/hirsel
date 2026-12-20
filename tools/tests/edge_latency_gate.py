@@ -19,7 +19,7 @@ Modes:
     the full JSON + summary report without failing on target thresholds (baseline capture).
   - `gate`: exits 1 for a measured budget miss and 2 for an invalid or unsupported arm.
 
-Timed modes require the pinned `--nginx` peer and `--backend llvm`. Use `--nginx-help`
+Timed modes require the pinned `--nginx` peer and `--backend direct-release`. Use `--nginx-help`
 for the source pins and build command. Use `--json-out` to retain samples and failures.
 
 The `--protocol h3` arm exercises live `runner.serve_edge_h3` on the same
@@ -204,8 +204,8 @@ def build_server(
         '--libraries', str(ROOT / 'core'),
         '--source-core',
         '--entry', 'hirsel.ai/wire@1/edge_latency/serve',
-        '--backend', backend,
-        *(('--release',) if backend == 'llvm' else ()),
+        '--backend', 'direct',
+        *(('--release',) if backend == 'direct-release' else ()),
         '--runtime', str(runtime),
         '--set', 'build.root_limit=536870912',
         '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Random',
@@ -749,7 +749,7 @@ def main() -> int:
     parser.add_argument('--cc', type=Path, default=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang')
     parser.add_argument('--chrome', type=Path, default=DEFAULT_CHROME)
     parser.add_argument('--chromedriver', type=Path, default=DEFAULT_CHROMEDRIVER)
-    parser.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
+    parser.add_argument('--backend', choices=['direct', 'direct-release'], default='direct')
     parser.add_argument('--protocol', choices=['h2', 'h3'], default='h2')
     parser.add_argument('--rtt-ms', type=float, default=DEFAULT_RTT_MS)
     parser.add_argument('--runs', type=int, default=5)
@@ -770,8 +770,8 @@ def main() -> int:
             args.cc.resolve() if args.cc.exists() else None,
             backend=args.backend,
         )
-    if args.nginx is None or args.backend != 'llvm':
-        parser.error('timed modes require --nginx and --backend llvm')
+    if args.nginx is None or args.backend != 'direct-release':
+        parser.error('timed modes require --nginx and --backend direct-release')
     if args.runs <= 0 or not math.isfinite(args.rtt_ms) or args.rtt_ms <= 0:
         parser.error('use a positive pair count and RTT')
     if args.mode == 'gate' and args.rtt_ms != DEFAULT_RTT_MS:

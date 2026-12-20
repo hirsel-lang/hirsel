@@ -8,7 +8,7 @@ from unittest.mock import patch
 import check_target
 
 
-def rules(source, path='crates/hirsel-llvm/src/core/x.rs'):
+def rules(source, path='crates/hirsel-compiler/src/core/x.rs'):
     return sorted(check_target.source_violations(path, source))
 
 
@@ -96,7 +96,7 @@ class TargetDecisions(unittest.TestCase):
             with self.subTest(source):
                 self.assertEqual(rules(source), [])
         seam = 'let s = std::fs::read_to_string("/proc/self/statm");'
-        self.assertEqual(rules(seam, 'crates/hirsel-core-check/src/host/linux/mod.rs'), [])
+        self.assertEqual(rules(seam, 'crates/hirsel-compiler/src/host/linux/mod.rs'), [])
 
 
 class ChangedPaths(unittest.TestCase):

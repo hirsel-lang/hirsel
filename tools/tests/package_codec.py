@@ -137,11 +137,11 @@ def run_codec_source(law, make_host) -> None:
         host = make_host(f"codec-seed-{seed}")
         write(host.path("first/hirsel.hcfg"), law("manifest-first"))
         write(host.path("first/main.hirsel"), law("first", seed))
-        first = host.cli_pass("run", "first", "--backend", "cranelift", "--grant", "Stdout")
+        first = host.cli_pass("run", "first", "--backend", "direct", "--grant", "Stdout")
         write(host.path("second/hirsel.hcfg"), law("manifest-second"))
         write(host.path("second/desk.hirsel"), law("desk"))
         write(host.path("second/main.hirsel"), law("second", stdin=first))
-        second = host.cli_pass("run", "second", "--backend", "cranelift", "--grant", "Stdout")
+        second = host.cli_pass("run", "second", "--backend", "direct", "--grant", "Stdout")
         law("check-fingerprints", stdin=first + SEPARATOR + second)
         print(f"codec_source seed {seed}: PASS", flush=True)
 
@@ -153,7 +153,7 @@ def run_codec_projection(law, make_host) -> None:
     write(host.path("doc/doc.hirsel"), law("doc"))
     write(host.path("app/hirsel.hcfg"), law("manifest-app"))
     write(host.path("app/main.hirsel"), law("app"))
-    host.cli_pass("run", "app", "--backend", "cranelift")
+    host.cli_pass("run", "app", "--backend", "direct")
     write(host.path("app/main.hirsel"), law("app-bad"))
     bad = host.cli("check", "app")
     law("check-refusal", str(bad.returncode), stdin=bad.stderr)
@@ -334,9 +334,9 @@ def run_class_policy(law, law_bytes, make_host) -> None:
     ]
     write(host.path("app/hirsel.hcfg"), law("cp-file", "policy.app.hcfg"))
     write(host.path("app/main.hirsel"), law_bytes("cp-generate-app", stdin=frame_bytes(*inputs)).decode("utf-8"))
-    host.cli_pass("run", "app", "--backend", "cranelift")
+    host.cli_pass("run", "app", "--backend", "direct")
     for grant_name in ("Hub", "ChildCall"):
-        res = host.cli("run", "app", "--backend", "cranelift", "--grant", grant_name)
+        res = host.cli("run", "app", "--backend", "direct", "--grant", grant_name)
         law_bytes("cp-check-unmasked", grant_name, stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     print("class_policy_literals_match_the_compiled_value_codec: PASS", flush=True)
 

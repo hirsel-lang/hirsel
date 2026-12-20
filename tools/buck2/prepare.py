@@ -4,6 +4,8 @@ files, and the execution configuration.
 
     prepare.py           the remote-execution pool, or fail saying why
     prepare.py --local   every action on this host (`hirsel.execution = local`)
+    prepare.py --stage-sim   bind the Linux Sim shell after preparing the bootstrap CLI
+    prepare.py --native-only   stage the pinned host CLI and helpers and print HIRSEL_BIN
 
 Stages the native CLI from a local seed or a pinned download on a fresh
 Linux x86-64 runner, provisions the exporter before the client,
@@ -28,8 +30,10 @@ Buck2 itself is installed at `.buck2/bin/buck2`, not on PATH; on success
 prepare.py prints that path and an example invocation.
 """
 from pathlib import Path
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -46,10 +50,12 @@ import rust_environment
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tools/buck2'
+sys.path.insert(0, str(ROOT))
 LOCAL_CONFIG = ('# Every action runs on this host (tools/buck2/prepare.py --local).\n'
                 '[hirsel]\nexecution = local\n')
 
 
+NATIVE_HELPERS = ('pack_host', 'hirsel-fault-laws')
 NATIVE_SEEDS = {
     ('linux', 'x86_64'): {
         'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-bdb0cbd7/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
@@ -59,16 +65,18 @@ NATIVE_SEEDS = {
 }
 
 
-def prepare_native_cli(state):
+def prepare_native_cli(state, *, native_only=False):
     from tools.compiler_cycle import cache as cc_cache
 
-    if cc_cache.stage_native_cli(ROOT) is not None:
-        return
     host = (sys.platform, os.uname().machine)
-    pin = NATIVE_SEEDS.get(host)
-    if not pin or not pin.get('url') or not all(
-            re.fullmatch('[a-f0-9]{64}', pin.get(key, '')) for key in ('archive_sha256', 'executable_sha256')):
-        raise ValueError(f'no pinned native Hirsel seed for {host}. Set HIRSEL_BIN to a self-hosting compiler.')
+    variable = f'HIRSEL_SEED_{host[0]}_{host[1]}'.upper()
+    supplied = os.environ.get(variable)
+    if not supplied and not native_only and cc_cache.stage_native_cli(ROOT) is not None:
+        return
+    pin = json.loads(supplied) if supplied else NATIVE_SEEDS.get(host)
+    if not isinstance(pin, dict) or not isinstance(pin.get('url'), str) or not pin['url'] or not all(
+            isinstance(pin.get(key), str) and re.fullmatch('[a-f0-9]{64}', pin[key]) for key in ('archive_sha256', 'executable_sha256')):
+        raise ValueError(f'no pinned native Hirsel seed for {host}. Set {variable} to the host seed pin.')
 
     def fetch(tree):
         tree.mkdir()
@@ -92,12 +100,27 @@ def prepare_native_cli(state):
         seed = Path(work) / 'hirsel'
         if seed.is_symlink() or bootstrap.digest(seed) != pin['executable_sha256']:
             raise ValueError('native Hirsel executable checksum mismatch')
-        destination = cc_cache.native_cli_dir(ROOT).relative_to(ROOT)
-        # Restaging without the seed's Tasks shell would drop it from the staged CLI.
-        tasks_shell = (Path(work) / 'toolchain/tasks-shell').resolve().relative_to(ROOT.resolve())
-        subprocess.run([seed, 'self-host', 'stage', '--cache', 'target/hirsel-cache',
-                        '--out', destination, '--no-refresh-units', '--tasks-shell', tasks_shell],
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        destination = cc_cache.native_cli_dir(ROOT)
+        helpers = seed.parent / 'toolchain/libexec/hirsel'
+        for name in NATIVE_HELPERS:
+            path = helpers / name
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f'{variable} archive lacks executable toolchain/libexec/hirsel/{name}')
+        tasks = None
+        if host == ('linux', 'x86_64'):
+            tasks = (seed.parent / 'toolchain/tasks-shell').read_bytes()
+        try:
+            cc_cache.stage_hirsel(destination, root=ROOT, refresh_units=False, tasks_shell=tasks, seed=seed)
+        except cc_cache.Refused as error:
+            raise ValueError(str(error)) from error
+        staged = destination / 'hirsel'
+        if not staged.is_file() or not os.access(staged, os.X_OK) or not (destination / 'toolchain/launcher-shell').is_file():
+            raise ValueError(f'incomplete native CLI stage in {destination}')
+        output = destination / 'libexec/hirsel'
+        output.mkdir(parents=True, exist_ok=True)
+        for name in NATIVE_HELPERS:
+            shutil.copy2(helpers / name, output / name)
+        return staged
 
 
 def remote_hook():
@@ -142,14 +165,44 @@ def configure_test_executor(root):
     return True
 
 
+def stage_sim(state):
+    from tools.compiler_cycle import cache as cc_cache
+
+    # The shell's runtime needs the bootstrap CLI for the decode component.
+    # Resolve it before taking the preparation lock shared with the Buck client.
+    label = '//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]'
+    shell = subprocess.check_output([state / 'bin/buck2', 'build', '--show-simple-output', label],
+                                    cwd=ROOT, text=True).strip()
+    key = 'HIRSEL_TARGET_SHELL_X86_64'
+    previous = os.environ.get(key)
+    try:
+        os.environ[key] = str(ROOT / shell)
+        with bootstrap.preparation_lock(state):
+            if cc_cache.stage_native_cli(ROOT) is None:
+                raise ValueError('prepare the native CLI before staging the Linux Sim shell')
+    except cc_cache.Refused as error:
+        raise ValueError(str(error)) from error
+    finally:
+        if previous is None:
+            del os.environ[key]
+        else:
+            os.environ[key] = previous
+
+
 def main(arguments=None, *, projection_output=None):
     arguments = sys.argv[1:] if arguments is None else arguments
-    if arguments not in ([], ['--local']):
+    if arguments not in ([], ['--local'], ['--native-only'], ['--stage-sim']):
         print(__doc__, file=sys.stderr)
         return 2
     state = ROOT / '.buck2'
     try:
+        if arguments == ['--stage-sim']:
+            stage_sim(state)
+            return 0
         with bootstrap.preparation_lock(state) as lock_fd:
+            if arguments == ['--native-only']:
+                print(prepare_native_cli(state, native_only=True))
+                return 0
             configure(state, lock_fd, bool(arguments), projection_output)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f'prepare: {error}', file=sys.stderr)

@@ -17,7 +17,7 @@ ROUTES = {
     "images": {"plan", "cross", "mac"},
     "host-laws": {"plan", "mac"},
     "apfs-cycle": {"plan", "cross", "mac"},
-    "packed-places": {"plan", "mac_driver_inputs", "packed_places"},
+    "packed-places": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "packed_places"},
     "driver": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "mac_driver"},
 }
 COMMON = {"platform", "hygiene"}

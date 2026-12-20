@@ -13,15 +13,8 @@ from check_bug_classes import code_part, production_paths
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = (
     "hirsel-core-ids",
-    "hirsel-core-syntax",
-    "hirsel-core-resolve",
-    "hirsel-core-front",
     "hirsel-core-ir",
     "hirsel-core-layout",
-    "hirsel-core-check",
-    "hirsel-core-driver",
-    "hirsel-cranelift",
-    "hirsel-llvm",
 )
 UNREACHABLE = re.compile(
     r'\bunreachable\s*!\s*[(\[{]\s*(?:"((?:[^"\\]|\\.)*)"\s*,?\s*)?[)\]}]'

@@ -281,7 +281,7 @@ def run_durable_counts(compiler, logs, compiler_scratch):
             with package_environment(package, compiler_scratch) as env, \
                     removed(compiler_scratch / package) as store:
                 command = [compiler, "test", "--all", WORKSPACE / package, "--libraries", ROOT / "core",
-                           "--locked", "--backend", "cranelift", "--json", "--rerun", "--test-timeout", "300",
+                           "--locked", "--backend", "direct", "--json", "--rerun", "--test-timeout", "300",
                            "--store", store]
                 for case in expected:
                     command += ["--exact", case]
@@ -300,7 +300,7 @@ def run_durable_counts(compiler, logs, compiler_scratch):
     failed = [case for case, status in cases.items() if status == "failed"]
     counts = {"executed_cases": len(cases) - sum(status == "incomplete" for status in cases.values()),
               "failed_cases": len(failed)}
-    row = {"workload": "cranelift", "cases": cases, "counts": counts}
+    row = {"workload": "direct", "cases": cases, "counts": counts}
     if incomplete:
         problems.append(f"missing executed verdicts for {', '.join(incomplete)}")
     if failed:

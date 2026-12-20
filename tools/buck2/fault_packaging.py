@@ -23,7 +23,7 @@ RELEASE = '//:hirsel-core-rt-archives[x86_64]'
 LAW = '//:core-std-host-runtime[x86_64]'
 LLVM = '//tools/buck2/native-toolchain:llvm'
 CASES = {
-    '//:hirsel-toolchain-fault-refusal-cli': 'hirsel-cli-bin',
+    '//:hirsel-toolchain-fault-refusal-cli': 'hirsel-fault-laws',
     '//:hirsel-toolchain-fault-refusal-runtime': 'hirsel-rt-host',
     '//:hirsel-toolchain-fault-refusal-fixture': 'hirsel-rt-host',
 }

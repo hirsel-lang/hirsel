@@ -122,7 +122,7 @@ def charged(args, root, work, engine, module, modes, figure, cc=None, entry=None
         # L4 compares whole-run peaks exactly; parallel workers let the client's socket read
         # overlap the head's transaction in some runs and not others.
         command += ['--set', 'build.workers=1']
-    if engine == 'llvm':
+    if engine == 'direct':
         command.extend(['--release', '--set', 'build.root_limit=67108864'])
     if cc or args.cc:
         command += ['--cc', str(cc or args.cc.resolve())]
@@ -537,7 +537,7 @@ def l12_native_values(args, engine, root, work, variants):
                '--entry', 'runner@1/runner_l12/l12_probe_main', '--backend', engine,
                '--runtime', str(args.runtime.resolve()), '--store', str(work / f'store-l12-probe-{engine}'),
                '--grant', 'Stdout', '-o', str(exe)]
-        if engine == 'llvm':
+        if engine == 'direct':
             cmd.append('--release')
         if args.cc:
             cmd += ['--cc', str(args.cc.resolve())]
@@ -570,7 +570,7 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
         command += ['--dir', str(dir_for(store))]
     if output is not None:
         command += ['-o', str(output)]
-    if engine == 'llvm':
+    if engine == 'direct':
         command.append('--release')
     if fault is None and (cc or args.cc):
         command += ['--cc', str(cc or args.cc.resolve())]
@@ -636,7 +636,7 @@ def main():
                    if 'HIRSEL_CORE_RT_OBSERVED_ARCHIVES' in os.environ else None)
     p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
-    p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm'])
+    p.add_argument('--backend', action='append', choices=['evaluator', 'direct'])
     p.add_argument('--stop-case', choices=STOP_CASES)
     p.add_argument('--case', action='append', help='run only these laws of --part (`buck2 test -- --filter`)')
     p.add_argument('--host-law', choices=HOST_LAWS)
@@ -690,7 +690,7 @@ def main():
     do_r1_rc1_jwt = r1_all or part in ('rc1', 'rc1-jwt')
     active_crashes = {k: v for k, v in R1_CRASH_LAWS.items()
                       if r1_all or part == k or (part == 'r1-crash' and k in ('deadline', 'activation'))}
-    default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['cranelift', 'llvm']
+    default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['direct']
     engines = args.backend or default_engines
     natives = [e for e in engines if e != 'evaluator']
     needs_eval = (do_r0_eval_session or do_r0_eval_laws or do_r0_eval_l12 or do_r0_eval_l10
@@ -825,7 +825,7 @@ def main():
                                      'runner@1/runner_p19/law_p19_place_twice')
             row(engine='evaluator', law='p19_place_twice', passed=value == 1, result=report)
         launch_pairs = {}
-        launch_engine = natives[0] if natives else 'cranelift'
+        launch_engine = natives[0] if natives else 'direct'
         if 'evaluator' in engines and (do_r1_calls_eval or do_r1_calls_persistent):
             eval_calls = [n for n in selected_calls if n not in NATIVE_ONLY_CALLS
                           and ((do_r1_calls_eval and n not in PERSISTENT_PLACE_CALLS)
@@ -897,7 +897,7 @@ def main():
                     n for n in selected_calls
                     if (do_r1_calls_counts and n in COUNTS)
                     or (do_r1_calls_placement and n in PLACEMENT_OBSERVERS
-                        and not (part == 'r1-calls-placement' and engine == 'cranelift' and n in PERSISTENT_PLACE_CALLS))
+                        and not (part == 'r1-calls-placement' and engine == 'direct' and n in PERSISTENT_PLACE_CALLS))
                     or (part == 'r1-calls-persistent' and engine == launch_engine
                         and (n in launch_pairs or 'evaluator' not in engines) and n in PLACEMENT_OBSERVERS)
                 ]

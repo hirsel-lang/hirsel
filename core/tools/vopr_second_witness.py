@@ -37,7 +37,7 @@ def replay(compiler, package, inputs, tape, work, *, diagnose=False):
     flags = ["--diagnose"] if diagnose else []
     completed = subprocess.run([
         compiler, "tape", "replay", *([package] if package else []), *inputs,
-        "--tape", tape, "--backend", "llvm",
+        "--tape", tape, "--backend", "direct",
         *flags,
     ], cwd=work, capture_output=True, text=True)
     verdicts = [line for line in completed.stderr.splitlines() if line.startswith("replay: ")]
@@ -61,7 +61,7 @@ def check(compiler, runtime, work):
               "--runtime", runtime, "--cc", ROOT / "tools/buck2/toolchains/llvm-files/bin/hirsel-clang",
               "--store", work / "cas", '--set', 'build.root_limit=1073741824']
     recorded = subprocess.run([
-        compiler, "run", package, *inputs, "--backend", "cranelift", "--record", tape,
+        compiler, "run", package, *inputs, "--backend", "direct", "--record", tape,
         "--grant", "Clock", "--grant", "Random", "--grant", "Stdout",
     ], cwd=work, stdout=subprocess.PIPE, check=True)
     if recorded.stdout != (42).to_bytes(8, "little"):
@@ -97,7 +97,7 @@ def runner_events(compiler, runtime, work):
               "--store", work / "cas", "--set", "build.root_limit=1073741824"]
     original = source.read_text()
     candidate.write_text(original)
-    command = [compiler, "run", *inputs, "--backend", "cranelift", "--grant", "Stdout",
+    command = [compiler, "run", *inputs, "--backend", "direct", "--grant", "Stdout",
                "--grant", "Stderr", "--grant", "Tasks"]
     tape = work / "events.tape"
     repeat_tape = work / "repeat.tape"

@@ -52,10 +52,10 @@ def main():
                 for flag in ['--help', '-h']:
                     shown = cli(command, flag)
                     self.assertEqual((shown.returncode, shown.stdout), (0, expected.stdout))
-            for arguments in [('check', '--safe'), ('check', '--backend', 'llvm'), ('new', '--watch'), ('unknown',)]:
+            for arguments in [('check', '--safe'), ('check', '--backend', 'direct'), ('new', '--watch'), ('unknown',)]:
                 self.assertEqual(cli(*arguments).returncode, 2)
 
-        def test_new_scaffolds_check_build_and_run_on_both_engines(self):
+        def test_new_scaffolds_check_build_and_run_on_direct(self):
             runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
             with tempfile.TemporaryDirectory(prefix='hirsel-new-') as temporary:
                 work = Path(temporary)
@@ -77,7 +77,7 @@ def main():
                     self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
                     self.assertIn('test_answer' if library else 'test_twice', test.stdout)
                     expected = b'' if library else b'Hello, Hirsel!\n'
-                    for engine in ['cranelift', 'llvm']:
+                    for engine in ['direct']:
                         build = self.progress.run([str(compiler), 'build', str(app), '--runtime', str(runtime),
                                                 '--backend', engine, '-o', str(work / 'program'), '--json'],
                                                cwd=ROOT, capture_output=True, text=True)
@@ -97,7 +97,7 @@ def main():
                 app = work / 'app'
                 created = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT, capture_output=True)
                 self.assertEqual(created.returncode, 0)
-                for engine in ['cranelift', 'llvm']:
+                for engine in ['direct']:
                     for release in [False, True]:
                         seen = set()
                         for choice, expected in [(None, False), ('off', False), ('on', True)]:
@@ -143,7 +143,7 @@ def main():
                     + 'with open(' + repr(str(calls)) + ',"a") as log: log.write(json.dumps(args)+"\\n")\n'
                     + 'os.execv(' + repr(str(real_cc)) + ',[' + repr(str(real_cc)) + ',*args])\n')
                 cc.chmod(0o755)
-                for engine in ['cranelift', 'llvm']:
+                for engine in ['direct']:
                     result = self.progress.run([str(compiler), 'build', str(app), '--runtime', str(runtime),
                         '--backend', engine, '--cc', str(cc), '--store', str(work / engine),
                         '-o', str(work / 'program'), '--json'], cwd=ROOT, capture_output=True, text=True)
@@ -188,7 +188,7 @@ def main():
                 self.assertTrue(product['accepted'])
                 self.assertEqual(product['files'], 2)
                 self.assertEqual(envelope['diagnostics'], [])
-                for engine in ['cranelift', 'llvm']:
+                for engine in ['direct']:
                     built = json.loads(invoke(installed, 'build', str(app), '--backend', engine,
                                               '--json', '-o', str(work / 'program')).stdout)['result']
                     self.assertIsNotNone(built['native'])
@@ -287,7 +287,7 @@ def main():
                 host_machine, = struct.unpack_from('<H', installed.read_bytes(), 18)
                 invoke('fmt', '--check', str(app))
                 self.assertTrue(json.loads(invoke('check', str(app), '--json').stdout)['result']['accepted'])
-                for engine in ['cranelift', 'llvm']:
+                for engine in ['direct']:
                     for profile in [[], ['--release']]:
                         flags = ['--backend', engine, *profile, *limit]
                         program = work / ('program-' + engine + ''.join(profile))
@@ -296,48 +296,35 @@ def main():
                         check_directory_grants(*flags)
                         invoke('test', '--all', str(app), '--backend', engine, *profile, '--set', 'tests.root_limit=67108864')
                 trace = work / 'loader'
-                traced = self.progress.run([str(installed), 'build', str(app), '--backend', 'llvm', '--release', *limit, '--dir', str(work / 'data'),
+                traced = self.progress.run([str(installed), 'build', str(app), '--backend', 'direct', '--release', *limit, '--dir', str(work / 'data'),
                                          '--store', str(work / 'traced-store'), '-o', str(work / 'traced'), '--json'],
                                         cwd=work, env=clean | {'LD_DEBUG': 'libs', 'LD_DEBUG_OUTPUT': str(trace)},
                                         capture_output=True, text=True)
                 self.assertEqual(traced.returncode, 0, traced.stdout + traced.stderr)
                 loaded = {Path(line.split('calling init: ', 1)[1].strip()).resolve()
                           for log in work.glob('loader.*') for line in log.read_text().splitlines() if 'calling init: ' in line}
-                self.assertIn((root / 'lib/libLLVM.so.23.1').resolve(), loaded)
+                self.assertFalse([p for p in loaded if p.name.startswith('libLLVM')])
                 self.assertEqual([p for p in loaded if re.match(r'lib(z3|icu|xml2|edit|ffi|zstd|bsd)', p.name)], [])
                 flat_compiler = root / 'bin/hirsel'
                 shutil.copy2(installed, flat_compiler)
-                stock = ROOT / 'tools/buck2/toolchains/llvm-files/lib/libLLVM.so.23.1'
-                flat_env = clean | {'LD_LIBRARY_PATH': str(stock.parent), 'HIRSEL_NO_RESIDENT': '1'}
+                flat_env = clean | {'HIRSEL_NO_RESIDENT': '1'}
                 flat_app = work / 'flat-app'
                 invoke('new', str(flat_app))
                 def flat_build():
                     return self.progress.run([
-                        str(flat_compiler), 'build', str(flat_app), '--backend', 'llvm', '--release', *limit,
+                        str(flat_compiler), 'build', str(flat_app), '--backend', 'direct', '--release', *limit,
                         '--store', str(work / 'flat-store'), '-o', str(work / 'flat-program'),
                     ], cwd=work, env=flat_env, capture_output=True, text=True)
                 built = flat_build()
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                 flat_run = self.progress.run([str(work / 'flat-program')], cwd=work, capture_output=True)
                 self.assertEqual(flat_run.returncode, 0, flat_run.stderr)
-                bundled = root / 'lib/libLLVM.so.23.1'
-                original = bundled.with_suffix('.saved')
-                bundled.rename(original)
-                bundled.symlink_to(stock)
-                refused = flat_build()
-                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-                self.assertIn('wrong build ID', refused.stdout + refused.stderr)
-                bundled.unlink()
-                refused = flat_build()
-                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-                self.assertIn('pinned LLVM engine missing', refused.stdout + refused.stderr)
-                original.rename(bundled)
                 arm = Path(os.environ['HIRSEL_TOOLCHAIN_ARM']).resolve()
                 qemu = Path(os.environ['HIRSEL_TOOLCHAIN_QEMU']).resolve() / 'qemu-aarch64'
                 cross = Path(os.environ['HIRSEL_CORE_RT_ARCHIVES']).resolve() / 'aarch64-unknown-linux-gnu/libhirsel_core_rt.a'
                 invoke('std-product', '--install', str(root), '--runtime', str(cross), '--target', 'aarch64-unknown-linux-gnu',
                        '--link-kit', str(kit))
-                for engine in ['cranelift', 'llvm']:
+                for engine in ['direct']:
                     aarch64 = ['--backend', engine, '--release', *limit, '--target', 'aarch64-unknown-linux-gnu']
                     program = work / ('program-aarch64-' + engine)
                     self.assertTrue(json.loads(invoke('build', str(app), *aarch64, '--dir', str(work / 'data'), '-o', str(program), '--json').stdout)['result']['native']['linked'])
@@ -589,7 +576,7 @@ def main():
                                         + 'exec ' + shlex.quote(str(qemu)) + ' "$@"\n')
                     emulator.chmod(0o755)
                 wrapper('')
-                command = [str(compiler), 'run', str(app), '--backend', 'llvm', '--target', 'aarch64-unknown-linux-gnu',
+                command = [str(compiler), 'run', str(app), '--backend', 'direct', '--target', 'aarch64-unknown-linux-gnu',
                            '--runtime', str(runtime), '--cc', str(arm / 'bin/aarch64-none-linux-gnu-gcc'),
                            '--emulator', str(emulator), '--sysroot', str(selected_root), '--json', '-o', str(work / 'program')]
                 def run():

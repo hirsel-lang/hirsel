@@ -239,8 +239,10 @@ class Preparation(unittest.TestCase):
             tools.mkdir()
             (tools / 'shell').write_bytes(b'shell')
             (tools / 'shell').chmod(0o400)
-            (tools / 'tasks-shell').write_bytes(b'tasks')
+            (tools / 'tasks-shell').write_bytes(b'sim')
             output.add(tools, 'toolchain')
+            for name in prepare.NATIVE_HELPERS:
+                output.add(binary, 'toolchain/libexec/hirsel/' + name)
         host = (sys.platform, os.uname().machine)
         pin = dict(url=archive.as_uri(), archive_sha256=prepare.bootstrap.digest(archive),
                    executable_sha256=prepare.bootstrap.digest(binary))
@@ -258,19 +260,31 @@ class Preparation(unittest.TestCase):
             run.assert_not_called()
 
             def check_modes(command, **kwargs):
-                seed = command[0]
+                seed = Path(command[0])
                 self.assertEqual(seed.stat().st_mode & 0o777, 0o500)
                 self.assertEqual((seed.parent / 'toolchain').stat().st_mode & 0o777, 0o700)
                 self.assertEqual((seed.parent / 'toolchain/shell').stat().st_mode & 0o777, 0o400)
-                tasks_shell = command[command.index('--tasks-shell') + 1]
-                self.assertFalse(tasks_shell.is_absolute())
-                self.assertEqual((kwargs['cwd'] / tasks_shell).read_bytes(), b'tasks')
+                dest = root / command[command.index('--out') + 1]
+                generated.write(dest / 'toolchain/launcher-shell', 'shell')
+                generated.write(dest / 'hirsel', 'compiler')
+                (dest / 'hirsel').chmod(0o500)
+                if host == ('linux', 'x86_64'):
+                    tasks_arg = Path(command[command.index('--tasks-shell') + 1])
+                    self.assertFalse(tasks_arg.is_absolute())
+                    source = root / tasks_arg
+                    self.assertEqual(source.read_bytes(), b'sim')
+                    generated.write(dest / 'toolchain/tasks-shell', 'sim')
+                    digest = hashlib.sha256(b'sim').hexdigest()
+                    generated.write(dest / 'record.json', json.dumps(dict(tasks_shell_digest=digest)))
+                return prepare.subprocess.CompletedProcess(command, 0, '{}')
 
             run.side_effect = check_modes
             prepare.prepare_native_cli(root)
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0][1:3], ['self-host', 'stage'])
-            self.assertIn(Path('tools/buck2/toolchains/hirsel-native'), run.call_args.args[0])
+            self.assertIn('tools/buck2/toolchains/hirsel-native', run.call_args.args[0])
+            for name in prepare.NATIVE_HELPERS:
+                self.assertTrue(os.access(root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name, os.X_OK))
 
     def test_native_cli_passes_materialized_tasks_shell_and_checks_the_native_record(self):
         import prepare
@@ -307,6 +321,73 @@ class Preparation(unittest.TestCase):
             for staged, pin in (('live', '0' * 64), ('wrong', digest)):
                 with self.subTest(staged=staged), self.assertRaisesRegex(cache.Refused, 'staged Tasks shell'):
                     cache.stage_native_cli(root)
+
+    def test_sim_stage_uses_the_linux_shell_for_the_native_cli(self):
+        import prepare
+        from tools.compiler_cycle import cache
+
+        root = self.directory()
+        state = root / '.buck2'
+        shell = root / 'buck-out/sim shell'
+
+        def stage(checkout):
+            self.assertEqual(checkout, root)
+            self.assertEqual(os.environ['HIRSEL_TARGET_SHELL_X86_64'], str(shell))
+            return cache.native_cli_dir(root)
+
+        with patch.object(prepare, 'ROOT', root), \
+             patch.object(prepare.subprocess, 'check_output', return_value=str(shell) + '\n') as resolve, \
+             patch.object(cache, 'stage_native_cli', side_effect=stage) as bind:
+            self.assertEqual(prepare.main(['--stage-sim']), 0)
+            bind.assert_called_once_with(root)
+            resolve.assert_called_once_with([state / 'bin/buck2', 'build', '--show-simple-output',
+                                             '//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]'],
+                                            cwd=root, text=True)
+
+    def test_native_only_requires_both_verified_host_helpers_and_companion(self):
+        import prepare
+
+        root = self.directory()
+        seed = root / 'hirsel'
+        seed.write_bytes(b'compiler')
+        seed.chmod(0o500)
+        archive = root / 'host.tar.gz'
+        destination = root / 'tools/buck2/toolchains/hirsel-native'
+        variable = f'HIRSEL_SEED_{sys.platform}_{os.uname().machine}'.upper()
+
+        def pin(*helpers):
+            with tarfile.open(archive, 'w:gz') as output:
+                output.add(seed, 'hirsel')
+                for helper in helpers:
+                    output.add(seed, 'toolchain/libexec/hirsel/' + helper)
+                output.add(seed, 'toolchain/tasks-shell')
+            os.environ[variable] = json.dumps(dict(
+                url=archive.as_uri(), archive_sha256=prepare.bootstrap.digest(archive),
+                executable_sha256=prepare.bootstrap.digest(seed)))
+
+        with patch.object(prepare, 'ROOT', root), patch.object(prepare.subprocess, 'run') as run, \
+             patch.dict(os.environ, {'HOME': str(root), 'CI': 'true'}, clear=True):
+            for helper in ('pack_host', 'hirsel-fault-laws'):
+                pin(helper)
+                with self.assertRaisesRegex(ValueError, 'archive lacks executable'):
+                    prepare.prepare_native_cli(root, native_only=True)
+            run.assert_not_called()
+            pin('pack_host', 'hirsel-fault-laws')
+            run.return_value = prepare.subprocess.CompletedProcess([], 0, '{}')
+            generated.write(destination / 'toolchain/tasks-shell', 'compiler')
+            generated.write(destination / 'record.json', json.dumps(dict(tasks_shell_digest=prepare.bootstrap.digest(seed))))
+            with self.assertRaisesRegex(ValueError, 'incomplete native CLI stage'):
+                prepare.prepare_native_cli(root, native_only=True)
+            generated.write(destination / 'toolchain/launcher-shell', 'shell')
+            staged = destination / 'hirsel'
+            staged.write_bytes(b'staged')
+            staged.chmod(0o500)
+            self.assertEqual(prepare.prepare_native_cli(root, native_only=True), staged)
+            for name in ('pack_host', 'hirsel-fault-laws'):
+                helper = destination / 'libexec/hirsel' / name
+                self.assertEqual(helper.read_bytes(), seed.read_bytes())
+                self.assertTrue(os.access(helper, os.X_OK))
+                self.assertFalse((destination / 'toolchain/libexec/hirsel' / name).exists())
 
     def test_prepare_stages_diag_unit_before_source_tools(self):
         import prepare

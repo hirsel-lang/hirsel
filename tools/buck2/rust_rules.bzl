@@ -15,8 +15,7 @@ CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 load(":operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
-load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
-load(":evaluator.bzl", "evaluator_packages")
+load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
 load(":pool_execution.bzl", "POOL_LEAF_TIMEOUT_CEILING_S")
@@ -164,12 +163,7 @@ def _release_codegen_units(name):
     # Core request measurements favor one unit: all 18 product requests save
     # 2.92-4.17K instructions/line; both all-source controls improve. This
     # release-only exception retains the measured compile reservations.
-    # The four support libraries add 0.05-0.15K savings per product line.
-    # The driver is not in it: its one unit cost a 7:25 RE rlib compile at the
-    # head of every driver-changing build, and reservation-sized units take
-    # 4:06 while the paired product requests change -0.15..+0.08% marginal
-    # instructions/token and the M1 and std corpora -0.1%.
-    if name in ["hirsel-core-front", "hirsel-core-materialize", "hirsel-core-ir", "hirsel-core-syntax", "hirsel-core-resolve", "hirsel-core-ids", "hirsel-core-layout"]:
+    if name in ["hirsel-core-ir", "hirsel-core-ids", "hirsel-core-layout"]:
         return ["-Ccodegen-units=1"]
     if name not in COMPILE_REQUESTS["release"] and not (PROBE_CPUS and name in COMPILE_CLASSES["release"]):
         return []
@@ -200,7 +194,7 @@ def _codegen_flags(name):
 _FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
 _DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
 _FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
-_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-core-rt", "hirsel-launch", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform", "hirsel-test-runner"]
+_FAULT_PACKAGES = ["hirsel-cli-launcher", "hirsel-core-rt", "hirsel-launch", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform"]
 
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
     if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -209,10 +203,6 @@ def _flags(manifest_dir, extra = [], host_code = False, target = None):
         extra = extra + ["--check-cfg=cfg(hirsel_fault_laws)"] + select({
             _FAULT_CFG: ["--cfg=hirsel_fault_laws"], "DEFAULT": [],
         })
-    if manifest_dir in ["crates/hirsel-llvm", "crates/hirsel-llvm-lazy"]:
-        extra = extra + ["--check-cfg=cfg(hirsel_lazy_core)"]
-    if manifest_dir == "crates/hirsel-llvm-lazy":
-        extra = extra + ["--cfg=hirsel_lazy_core"]
     return ["-Zunstable-options", _env_set("CARGO_MANIFEST_DIR", _from_package(manifest_dir, manifest_dir))] + extra + workspace_profile_flags(host_code) + (_codegen_flags(target) if target else []) + runtime_profile_flags(manifest_dir.split("/")[-1].replace("-", "_"))
 
 def _compile_env(package_name, crate, version, build_script):
@@ -225,8 +215,6 @@ def _compile_env(package_name, crate, version, build_script):
             value = read_root_config("host.net", key)
             if value != None:
                 env[variable] = value
-    if package_name == "hirsel-llvm-lazy":
-        env["OUT_DIR"] = "$(location //crates/hirsel-llvm-lazy/bridge:image)"
     if build_script != None:
         env = selects.apply(build_script, lambda script: env | ({"OUT_DIR": "$(location {})".format(script)} if script else {}))
     return env
@@ -245,49 +233,14 @@ CLIPPY_TWINS = read_root_config("hirsel", "clippy", "false") == "true"
 RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host", "hirsel_rt_kernel"]
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
-def component_target(label):
-    return label + "-component"
-
-def _check_identity_deps(deps):
-    identities = [dep for dep in deps if dep == "//:hirsel-compiler-id" or dep.startswith("//:hirsel-compiler-id-features-")]
-    if len(identities) != 1:
-        fail("expected exactly one compiler identity")
-    return [component_target(dep) if dep == identities[0] else dep for dep in deps]
-
-_PACKAGE_PROGRAMS = {
-    "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
-    "crates/hirsel-core-driver/src/lib.rs": ["archive-object", "module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
-    "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-consent"],
-    "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compiler-flags-plan", "sim-flags", "release-manifest", "test-report"],
-}
-
-_COMPILER_ID_MAPPED_SRCS = {
-    "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
-    "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
-    "//:compiler-x86-closure": "crates/hirsel-compiler-id/x86-closure.digest",
-}
-
-_EVAL_MAPPED_SRCS = {
-    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
-    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
-    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
-}
 _EXTRA_MAPPED_SRCS = {
-    "crates/hirsel-core-driver/src/lib.rs": {"toolchains//:baseline-fma": "crates/hirsel-core-driver/baseline-fma.o"},
-    "crates/hirsel-core-diag/src/lib.rs": {"toolchains//:core-diag-catalogue": "crates/hirsel-core-diag/catalogue.dat"},
     "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
-    "crates/hirsel-cli/src/lib.rs": {"//:schema-sources": "crates/hirsel-cli/schema-sources.json"},
 }
 GENERATED_MAPPED_SRCS = {
-    root.split("/src/")[0] + "/" + program + extension: "//:" + program + "-package" + suffix
-    for root, programs in _PACKAGE_PROGRAMS.items()
-    for program in programs
-    for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
-} | {dest: target for target, dest in (_COMPILER_ID_MAPPED_SRCS | _EVAL_MAPPED_SRCS).items()} | {
     dest: target for mapping in _EXTRA_MAPPED_SRCS.values() for target, dest in mapping.items()
 }
 
-def _rust(rule, name, component = None, **attrs):
+def _rust(rule, name, **attrs):
     if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
         attrs["labels"] = attrs.get("labels", []) + ["hirsel_fault_laws"]
     elif attrs.get("crate_root", "").split("/")[1:2] in [[package] for package in _FAULT_PACKAGES]:
@@ -299,30 +252,11 @@ def _rust(rule, name, component = None, **attrs):
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
     root = attrs.get("crate_root", "")
-    programs = _PACKAGE_PROGRAMS.get(root)
-    if programs:
-        directory = root.split("/src/")[0]
-        attrs["mapped_srcs"] = {
-            "//:" + program + "-package" + suffix: directory + "/" + program + extension
-            for program in programs
-            for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
-        }
     extra = _EXTRA_MAPPED_SRCS.get(root)
     if extra:
         attrs["mapped_srcs"] = attrs.get("mapped_srcs", {}) | extra
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-source/witness.hirsel"]
-    if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":
-        attrs["mapped_srcs"] = _COMPILER_ID_MAPPED_SRCS
-    if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
-        attrs["mapped_srcs"] = select({
-            "root//tools/buck2:eval_generator": {},
-            "DEFAULT": _EVAL_MAPPED_SRCS,
-        })
-        attrs["rustc_flags"] = attrs["rustc_flags"] + select({
-            "root//tools/buck2:eval_generator": ["--cfg=eval_package_producer"],
-            "DEFAULT": [],
-        })
     if attrs.get("crate") == "hirsel_core_ids":
         attrs["features"] = attrs.get("features", []) + select({
             "root//tools/buck2:front_observer_enabled": ["front-observer"], "DEFAULT": [],
@@ -334,8 +268,6 @@ def _rust(rule, name, component = None, **attrs):
                 "root//tools/buck2:dev_diagnostics_enabled": ["dev-diagnostics"], "DEFAULT": [],
             })
     rule(name = name, **attrs)
-    if component != None:
-        rule(name = component_target(name), **(attrs | component | {"visibility": []}))
     if CLIPPY_TWINS:
         twin = attrs | dict(exec_compatible_with = [budget_constraint(pool_budget_name(*CLIPPY_REQUEST))], visibility = ["PUBLIC"])
         twin["srcs"] = selects.apply(attrs["srcs"], lambda paths: paths + ["clippy.toml"])
@@ -370,39 +302,6 @@ def dist_link_probe(name, crate_root, srcs):
         visibility = ["PUBLIC"],
     )
 
-def _release_zstd_bootstrap(deps):
-    name = "hirsel-release-zstd-bootstrap"
-    source = "release_zstd_bootstrap.rs"
-    native.rust_binary(
-        name = name,
-        crate = "release_zstd_bootstrap",
-        crate_root = source,
-        mapped_srcs = {"//tools/buck2:" + source: source},
-        edition = "2024",
-        deps = _check_identity_deps([dep for dep in deps if dep.split("-features-")[0] in [
-            "//:hirsel-core-driver", "//:hirsel-core-ids", "//:hirsel-core-resolve", "//:hirsel-compiler-id", "//:hirsel-guard",
-        ]]),
-        rustc_flags = _flags("tools/buck2", LLVM_RPATH + EXECUTABLE_LINK_FLAGS, target = name),
-        exec_compatible_with = _compile_constraints(name),
-    )
-
-def _eval_producer(deps):
-    source = "crates/hirsel-core-check/tools/evaluator.rs"
-    native.rust_binary(
-        name = "eval-package-producer",
-        crate = "eval_package_producer",
-        crate_root = source,
-        srcs = [source],
-        edition = "2024",
-        deps = [":hirsel-core-check"] + [dep for dep in deps if dep.startswith((
-            "//:hirsel-core-ids-", "//:hirsel-core-ir-", "//:hirsel-core-layout-", "//:hirsel-core-resolve-", "//:hirsel-core-eval-",
-        ))],
-        rustc_flags = _flags("crates/hirsel-core-check", EXECUTABLE_LINK_FLAGS),
-        exec_compatible_with = _compile_constraints("eval-package-producer"),
-        target_compatible_with = ["root//tools/buck2:eval_generator"],
-    )
-    evaluator_packages(SCRATCH_SH)
-
 def _pool_opener_impl(ctx):
     rust = ctx.attrs._rust_toolchain[RustToolchainInfo]
     obj = ctx.actions.declare_output("hirsel_pack_open_pool.o")
@@ -435,16 +334,9 @@ _pool_opener = rule(
 def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None, staticlib = False, doctests = False):
     """A workspace library. With `doctests` it is also the test of its
     documentation examples, as `cargo test` runs them (label `doctest`)."""
-    if name == "hirsel-core-check":
-        _eval_producer(deps)
     if name == "hirsel-cli-launcher":
         operator_wire()
-    if package_name == "hirsel-core-driver":
-        driver_srcs = srcs
-        srcs = selects.apply(features, lambda enabled: driver_srcs if "native-test-fixtures" in enabled else [
-            path for path in driver_srcs if not path.startswith("crates/hirsel-core-driver/tests/support/")
-        ])
-    elif package_name == "hirsel-native-host":
+    if package_name == "hirsel-native-host":
         deps = deps + [":pool-opener"]
     elif package_name == "hirsel-core-rt":
         if name == "hirsel-core-rt":
@@ -474,23 +366,13 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         srcs = selects.apply(features, lambda enabled: runtime_srcs if "standalone" in enabled else [
             path for path in runtime_srcs if path != "crates/hirsel-core-rt/src/standalone_allocator.rs"
         ])
-    if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-launch", "hirsel-pkg", "hirsel-rt-host", "hirsel-test-runner"]:
+    if package_name in ["hirsel-cli-launcher", "hirsel-launch", "hirsel-pkg", "hirsel-rt-host"]:
         deps = deps + select({_FAULT_CFG: ["//:hirsel-test-platform"], "DEFAULT": []})
     if package_name == "hirsel-rt-host":
         deps = deps + select({_FAULT_CFG: ["//:hirsel-client"], "DEFAULT": []})
-    component = None
-    if package_name == "hirsel-compiler-id":
-        component = {
-            "mapped_srcs": {
-                "//:compiler-identity[checker]": "crates/hirsel-compiler-id/checker.digest",
-                "//:compiler-identity[darwin-aarch64]": "crates/hirsel-compiler-id/darwin-aarch64.digest",
-            },
-            "rustc_flags": _flags(manifest_dir, target = name) + ["--cfg=hirsel_check_identity"],
-        }
     _rust(
         native.rust_library,
         name = name,
-        component = component,
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,
@@ -509,26 +391,18 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
 def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None):
     if name == _DISTRIBUTION_FAULT_WORKER:
         deps = deps + ["//:" + _FAULT_PROTOCOL]
-    link_flags = DIST_COMPILER_LINK_FLAGS if name == "hirsel-cli-bin-hirsel" else []
-    if bin_name == "hirsel-pack-host" or package_name == "hirsel-pack":
+    link_flags = []
+    if package_name == "hirsel-pack":
         link_flags = link_flags + _DECODE_LINK
-    rpath = [] if package_name == "hirsel-distribution" or bin_name == "hirsel-pack-host" else LLVM_RPATH
+    rpath = [] if package_name == "hirsel-distribution" else LLVM_RPATH
     env = selects.apply(
         _compile_env(package_name, crate, version, build_script),
         lambda env: env | {"CARGO_BIN_NAME": bin_name},
     )
     flags = _flags(manifest_dir, rpath + EXECUTABLE_LINK_FLAGS + link_flags, target = name)
-    component = None
-    if name == "hirsel-cli-bin-hirsel":
-        _release_zstd_bootstrap(deps)
-        # Only the bootstrap compiler must interpret validation rules. It emits
-        # the archive that the shipped compiler links and includes in its identity.
-        component = {"deps": _check_identity_deps(deps), "rustc_flags": flags}
-        flags = flags + ["--cfg=hirsel_native_settings"] + _DECODE_LINK
     _rust(
         native.rust_binary,
         name = name,
-        component = component,
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,
@@ -583,7 +457,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     _rust(
         native.rust_binary,
         name = harness,
-        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
+        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli-launcher", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,
@@ -699,7 +573,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = test_platform(name),
             pool = not (TESTS_ON_HOST or name in HOST_TEST_BINARIES),
             extra_env = shard_env,
-            **without_dev_caches(common, ordinary = True)
+            **common
         )
     isolated_common = {key: value for key, value in common.items() if key != "args"}
     # Both pool and delegated workspace laws can require a specific installation.
@@ -712,7 +586,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             labels = [],
             exec_compatible_with = test_platform(name),
             pool = not TESTS_ON_HOST,
-            **{key: value for key, value in without_dev_caches(without_place).items() if key != "test_binary"}
+            **{key: value for key, value in without_place.items() if key != "test_binary"}
         )
     pool_targets = []
     for index, case in enumerate(pool_cases):
@@ -726,7 +600,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = test_platform(name),
             pool = not TESTS_ON_HOST,
             extra_env = {"HIRSEL_TEST_DEDICATED_CASE": case},
-            **without_dev_caches(case_inputs, case)
+            **case_inputs
         )
     host_targets = []
     openat2_targets = []
@@ -762,7 +636,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = [budget_constraint("host")],
             pool = False,
             extra_env = environment,
-            **without_dev_caches(installs.get(case, without_place if requirement == "user-scope" else isolated_common), case)
+            **installs.get(case, without_place if requirement == "user-scope" else isolated_common)
         )
     if openat2_targets:
         suite(name = name + "-openat2", tests = openat2_targets, labels = ["local-execution", "requires-openat2"])

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -325,6 +326,20 @@ def distribution_build():
 
 
 class DistributionBuild(unittest.TestCase):
+    @staticmethod
+    def compiler_image(host):
+        header = struct.pack('<IiiIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 1, 152, 0, 0)
+        size = 184 + len(host)
+        segment = struct.pack('<II16sQQQQIIII', 0x19, 152, b'__TEXT', 0, size, 0, size, 5, 5, 1, 0)
+        section = struct.pack('<16s16sQQIIIIIIII', b'__hirsel_host', b'__TEXT', 0, len(host),
+                              184, 0, 0, 0, 0, 0, 0, 0)
+        return header + segment + section + host
+
+    def test_truncated_platform_host_is_refused(self):
+        import darwin_host
+        with self.assertRaisesRegex(ValueError, 'invalid embedded platform host'):
+            darwin_host.load_commands(self.compiler_image(b'platform')[:-1])
+
     def test_source_registration_is_for_the_shipped_target_and_executable(self):
         check = distribution_build().check_reader
         target = 'x86_64-unknown-linux-gnu'
@@ -385,30 +400,41 @@ class DistributionBuild(unittest.TestCase):
             self.assertEqual(exported.returncode, 0, exported.stderr)
 
             installed = []
+            compiler = root / 'hirsel'
+            compiler.write_bytes(self.compiler_image(b'platform'))
+            pack = root / 'libexec/hirsel/pack_host'
+            pack.parent.mkdir(parents=True)
+            pack.write_bytes(b'pack')
+            (root / 'compiler/hirsel-pin-source').mkdir(parents=True)
+            (root / 'core').symlink_to(ROOT / 'core', target_is_directory=True)
 
             def run(command, **options):
-                if command[:2] == ['cargo', 'rustc']:
-                    compiler = work / 'target/dist' / command[command.index('--bin') + 1]
-                    compiler.parent.mkdir(parents=True, exist_ok=True)
-                    compiler.touch()
-                elif command[:2] == ['cargo', 'build'] and '--bin' in command:
+                if command[:2] == ['cargo', 'build'] and '--bin' in command:
                     binary = work / 'target' / target / 'dist' / command[command.index('--bin') + 1]
                     binary.parent.mkdir(parents=True, exist_ok=True)
                     binary.touch()
+                elif command[:2] == [mac / 'hirsel', 'build']:
+                    command[command.index('-o') + 1].touch()
+                elif command[2:3] == ['helpers']:
+                    command[-2].write_bytes(b'platform')
                 elif command[1] == 'std-product':
+                    self.assertEqual(command[0], compiler)
                     archives = {slot: Path(command[command.index(f'--{slot}') + 1]).read_bytes()
                                 for slot in flavours}
                     installed.extend(install(mac, archives))
+                    shutil.copy2(compiler, mac / 'hirsel')
                     (mac / 'libexec/hirsel').mkdir(parents=True)
 
             args = [str(DIST / 'build'), '--host', target, '--output', str(mac),
                     '--work', str(work), '--runtime-archives', str(transfer)]
-            with (patch.object(sys, 'argv', args), patch.dict(os.environ, RELEASE_TAG='v0.0.0-test'),
+            with (patch.object(sys, 'argv', args), patch.object(darwin_host, 'ROOT', root),
+                  patch.dict(os.environ, RELEASE_TAG='v0.0.0-test', HIRSEL_BIN=str(compiler)),
                   patch.object(darwin_host, 'require_host'), patch.object(darwin_host, 'run', side_effect=run),
                   patch.object(darwin_host, 'link_kit_tree', return_value=work / 'kit'),
                   patch.object(darwin_host.darwin_foreign, 'install', side_effect=lambda output, *_: output.mkdir(parents=True)),
                   patch.object(darwin_host, 'check'), patch.object(build, 'manifest')):
                 build.main()
+            self.assertEqual((mac / 'libexec/hirsel/pack_host').read_bytes(), pack.read_bytes())
 
             compared = product('compare-runtimes', target, mac, transfer)
             self.assertEqual(compared.returncode, 0, compared.stderr)

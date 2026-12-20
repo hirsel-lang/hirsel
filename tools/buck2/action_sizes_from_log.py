@@ -87,10 +87,6 @@ MAX_CPUS = 2
 # ones, which matters only for these. A row routes every action of its target.
 CPU_CLASSES = {
     "dev": {
-        "hirsel-cli": "fast",
-        "hirsel-core-driver": "fast",
-        "hirsel-core-driver-unittest-harness": "fast",
-        "hirsel-core-front": "fast",
         "hirsel-core-ir": "fast",
     },
     "release": {},
@@ -104,14 +100,6 @@ CPU_CLASSES = {
 # runs per arm on the pool, the four crates' roots edited per run.
 CALIBRATED_CPUS = {
     "dev": {
-        "hirsel-cli": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
-                       "median_wall_seconds": {1: 164.5, 4: 39.3}},
-        "hirsel-core-driver": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
-                               "median_wall_seconds": {1: 190.4, 4: 54.5}},
-        "hirsel-core-driver-unittest-harness": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
-                                                "median_wall_seconds": {1: 178.4, 4: 76.0}},
-        "hirsel-core-front": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
-                              "median_wall_seconds": {1: 72.5, 4: 39.6}},
         "hirsel-core-ir": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
                            "median_wall_seconds": {1: 37.4, 4: 21.7}},
     },

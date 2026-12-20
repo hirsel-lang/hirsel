@@ -36,7 +36,7 @@ build and its observable result in `// program:` lines:
     // program: core-append map path     append a repo-relative file to a copy of core.<module>
     // program: run-lines                synthesize main from // expect: run and // native: run lines
     // program: refuse                   expect build refusal matching the file's // expect: refuse rules
-    // program: also-release llvm        on that backend also build and run the release profile
+    // program: also-release direct        on that backend also build and run the release profile
 """
 import argparse
 import json
@@ -275,7 +275,7 @@ def check(result, declared):
 
 
 def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=None, only=None, report=None,
-        backend='llvm', optimize=True):
+        backend='direct', optimize=True):
     available = fixtures(root)
     names = [name for name in available if only is None or name in only]
     if not names or only and set(only) - set(names):
@@ -310,40 +310,52 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         source += '\npub fn main() -> Result[(), Exit] { Ok(()) }\n'
                     program = scratch / 'main.hirsel'
                     program.write_text(source)
-                    core = {'name': 'core', 'version': '1'}
-                    packages = [{'package': core, 'dependencies': [],
-                                 'sources': core_sources(root, name, declared, scratch)}]
-                    for line in source.splitlines():
-                        if line.startswith('// fixture: package '):
-                            pkg_name, pkg_rel = line.removeprefix('// fixture: package ').split(' ', 1)
-                            pkg_dir = root / 'core' / pkg_rel
-                            pkg_sources = [{'file': str(f.resolve()), 'modules': [f.stem], 'signatures': False}
-                                           for f in sorted(pkg_dir.glob('*.hirsel'))]
-                            packages.append({'package': {'name': pkg_name, 'version': '1'},
-                                             'dependencies': [core], 'sources': pkg_sources})
-                    if declared['std']:
-                        sys.path.insert(0, str(ROOT))
-                        from tools.lib.hcfg import library_sources
-                        std = {'name': 'std', 'version': '1'}
-                        std_sources = library_sources(root / 'core/std', False, compiler=compiler)
-                        for rel, mods in declared['std_test']:
-                            std_sources.append({'file': str((root / rel).resolve()), 'modules': mods,
-                                                'signatures': False})
-                        packages.append({'package': std, 'dependencies': [core], 'sources': std_sources})
-                    inputs = scratch / 'inputs.json'
-                    if declared['entry'].startswith('app@1/'):
-                        all_packages = packages + [
-                            {'package': {'name': 'app', 'version': '1'}, 'dependencies': [p['package'] for p in packages],
-                             'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]
-                    else:
-                        all_packages = packages
-                    inputs.write_text(json.dumps({'core': core, 'packages': all_packages}))
                     binary = scratch / 'program'
                     store_dir = scratch / 'store' if declared['private_store'] else work / 'store'
-                    base_command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
-                                    '--entry', declared['entry'], '--backend', backend,
-                                    '--runtime', str(runtime), '--store', str(store_dir),
-                                    '--set', f'build.root_limit={declared["limit"]}', '--json']
+                    # Plain run-line cases use the installed compiler's package API.
+                    # Fixtures that replace core or add modules need their explicit source graph.
+                    standalone = (declared['run_lines'] and declared['entry'] == 'app@1/main/main'
+                                  and not any(declared[k] for k in ('core', 'core_append', 'std', 'std_test', 'steps'))
+                                  and '// fixture: package ' not in source)
+                    if standalone:
+                        (scratch / 'hirsel.hcfg').write_text(
+                            'pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", '
+                            'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])\n')
+                        base_command = [str(compiler), 'build', '.', '--entry', 'local/app@1/main/main',
+                                        '--backend', backend, '--set', f'build.root_limit={declared["limit"]}', '--json']
+                    else:
+                        core = {'name': 'core', 'version': '1'}
+                        packages = [{'package': core, 'dependencies': [],
+                                     'sources': core_sources(root, name, declared, scratch)}]
+                        for line in source.splitlines():
+                            if line.startswith('// fixture: package '):
+                                pkg_name, pkg_rel = line.removeprefix('// fixture: package ').split(' ', 1)
+                                pkg_dir = root / 'core' / pkg_rel
+                                pkg_sources = [{'file': str(f.resolve()), 'modules': [f.stem], 'signatures': False}
+                                               for f in sorted(pkg_dir.glob('*.hirsel'))]
+                                packages.append({'package': {'name': pkg_name, 'version': '1'},
+                                                 'dependencies': [core], 'sources': pkg_sources})
+                        if declared['std']:
+                            sys.path.insert(0, str(ROOT))
+                            from tools.lib.hcfg import library_sources
+                            std = {'name': 'std', 'version': '1'}
+                            std_sources = library_sources(root / 'core/std', False, compiler=compiler)
+                            for rel, mods in declared['std_test']:
+                                std_sources.append({'file': str((root / rel).resolve()), 'modules': mods,
+                                                    'signatures': False})
+                            packages.append({'package': std, 'dependencies': [core], 'sources': std_sources})
+                        inputs = scratch / 'inputs.json'
+                        if declared['entry'].startswith('app@1/'):
+                            all_packages = packages + [
+                                {'package': {'name': 'app', 'version': '1'}, 'dependencies': [p['package'] for p in packages],
+                                 'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]
+                        else:
+                            all_packages = packages
+                        inputs.write_text(json.dumps({'core': core, 'packages': all_packages}))
+                        base_command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
+                                        '--entry', declared['entry'], '--backend', backend,
+                                        '--store', str(store_dir),
+                                        '--set', f'build.root_limit={declared["limit"]}', '--json']
                     if declared['instances'] is not None:
                         base_command += ['--set', f'build.native.instance_limit={declared["instances"]}']
                     if release:
@@ -373,7 +385,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     def run_cli_cmd(cmd_grants, cmd_net_rules, cmd_dirs):
                         cmd = [str(compiler), 'run', '--source-core', '--inputs', str(inputs),
                                '--entry', declared['entry'], '--backend', backend,
-                               '--runtime', str(runtime), '--store', str(store_dir),
+                               '--store', str(store_dir),
                                '--set', f'build.root_limit={declared["limit"]}']
                         if declared['instances'] is not None:
                             cmd += ['--set', f'build.native.instance_limit={declared["instances"]}']
@@ -391,7 +403,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             cmd += ['--grant', 'Net=' + ';'.join(cmd_net_rules)]
                         return cmd
 
-                    command = build_cmd(grants, declared['net_rules'], binary)
+                    command = build_cmd(grants, declared['net_rules'], binary.name if standalone else binary)
                     with Case(case, backend) as progress:
                         if declared['run_no_grant'] is not None and not emulator:
                             no_code, no_err = declared['run_no_grant']
@@ -419,7 +431,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 raise ValueError(
                                     f'no-grant error {no_err!r} missing {declared["no_grant_refuse"]!r}')
                         if not declared['steps_only']:
-                            built = progress.run(command, cwd=root, capture_output=True)
+                            built = progress.run(command, cwd=scratch if standalone else root, capture_output=True)
                             reply = json.loads(built.stdout)
                             product = reply['result'] or {}
                         else:
@@ -445,12 +457,13 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         else:
                             if not declared['steps_only']:
                                 if built.returncode or not product.get('accepted') or not product.get('native'):
-                                    stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
+                                    stop = (product.get('reachable') or {}).get('first_stops') or reply.get('diagnostics') or reply.get('error')
                                     raise ValueError(f'build exit {built.returncode}: {stop}; '
                                                      f'{built.stderr.decode(errors="replace")}')
                                 if declared['relink_net'] and not product['native'].get('linked'):
                                     raise ValueError('primary build before relink-net did not link')
-                                prev_identity = product['native']['identity']
+                                if declared['relink_net']:
+                                    prev_identity = product['native']['identity']
                                 row['built'] = True
                                 run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
                                                + [str(binary), *declared['argv']])
@@ -689,11 +702,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'),
-                        required='HIRSEL_CORE_RT_ARCHIVE' not in os.environ)
+    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--backend', default='llvm',
-                        help='llvm, cranelift, or a comma-separated list of both')
+    parser.add_argument('--backend', choices=['direct'], default='direct')
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--target')
     parser.add_argument('--emulator', type=Path)
@@ -703,16 +714,10 @@ def main():
     args = parser.parse_args()
     if bool(args.emulator) != bool(args.sysroot):
         parser.error('--emulator and --sysroot must be supplied together')
-    backends = args.backend.split(',')
-    if not backends or any(b not in ('llvm', 'cranelift') for b in backends):
-        parser.error(f'invalid --backend {args.backend!r}: expected llvm, cranelift, or comma-separated list')
-    runtime = args.runtime if args.runtime.is_absolute() else args.root / args.runtime
-    rows = []
-    for backend in backends:
-        rows.extend(run(args.compiler.resolve(), runtime.resolve(), args.root.resolve(),
-                        args.cc.resolve() if args.cc else None, args.target,
-                        args.emulator.resolve() if args.emulator else None,
-                        args.sysroot.resolve() if args.sysroot else None, args.only, None, backend, not args.dev))
+    rows = run(args.compiler.resolve(), args.runtime, args.root.resolve(),
+               args.cc.resolve() if args.cc else None, args.target,
+               args.emulator.resolve() if args.emulator else None,
+               args.sysroot.resolve() if args.sysroot else None, args.only, None, args.backend, not args.dev)
     if args.report:
         args.report.write_text(json.dumps(rows, indent=2) + '\n')
     print(f'{sum(r["ran"] for r in rows)} ran; {sum(r["passed"] for r in rows)}/{len(rows)} passed')

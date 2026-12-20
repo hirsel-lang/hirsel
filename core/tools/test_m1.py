@@ -46,16 +46,26 @@ class Milestone(unittest.TestCase):
             'entries': [{'workload': 'example', 'variant': 'idiomatic',
                          'package': {'name': 'example', 'version': '1'}, 'module': 'main', 'function': 'main',
                          'parameters': []}]}
+        for filename in ('main.hirsel', 'matched.hirsel'):
+            (self.root / filename).write_text('pub fn main() {}')
         self.path = self.root / 'manifest.json'
         self.path.write_text(json.dumps(self.manifest))
         self.compiler = self.root / 'compiler'
         self.compiler.write_text('''#!/usr/bin/env python3
 import json, pathlib, sys
 args=sys.argv
-if args[1]=='image':
-    print(json.dumps({'result':{'accepted':True, 'image':'canonical'}}))
+if args[1]=='lock':
+    assert pathlib.Path('hirsel.hcfg').is_file()
     raise SystemExit(0)
+if args[1]=='check':
+    assert pathlib.Path('hirsel.hcfg').is_file()
+    print(json.dumps({'result':{'accepted':True}}))
+    raise SystemExit(0)
+assert args[1:5] == ['build', 'example', '--entry', 'local/example@1/main/main']
+assert args[args.index('--backend')+1] == 'direct' and '--inputs' not in args
+assert 'matched.hirsel' in pathlib.Path('example/hirsel.hcfg').read_text()
 output=pathlib.Path(args[args.index('-o')+1])
+assert not output.is_absolute(), output
 pathlib.Path(__file__).with_suffix('.count').open('a').write('build\\n')
 output.write_text("#!/usr/bin/env python3\\nimport os,pathlib,sys\\nprint(pathlib.Path(sys.argv[1]).read_text().strip()+os.environ['M1_CASE'])\\npathlib.Path('result').write_bytes(b'done')\\nsys.exit(7)\\n")
 output.chmod(0o755)
@@ -75,7 +85,7 @@ print(json.dumps({'result':{'accepted':True, 'native':{'executable':str(output)}
         (self.corpus / 'cases.json').write_text(json.dumps(cases))
 
     def rows(self):
-        return run(self.compiler, self.root / 'runtime.a', ['cranelift'], self.path,
+        return run(self.compiler, self.root / 'runtime.a', ['direct'], self.path,
                    self.root, self.root / 'store')
 
     def test_darwin_reports_links_and_keeps_going_after_a_failed_package(self):
@@ -99,7 +109,8 @@ if args[:2] == ['config', 'export']:
 assert args[0] == 'test'
 assert '--link-only' in args
 assert args[args.index('--target')+1] == 'aarch64-apple-darwin'
-package = pathlib.Path(args[1]).name
+assert args[:2] == ['test', '--all']
+package = pathlib.Path(args[2]).name
 linked = package == 'jwtbind'
 print(json.dumps({'v': 2, 'command': 'test', 'exit': 0 if linked else 1, 'result': {'linked': linked, 'tests': [
     {'definition': f'hirsel.ai/{package}@1/tests/law', 'linked': linked,
@@ -113,15 +124,14 @@ raise SystemExit(not linked)
              '--runtime', str(self.root / 'runtime.a'), '--root', str(self.root),
              '--target', 'aarch64-apple-darwin', '--only', 'ffi_laws', 'jwtbind',
              '--report', str(artifact)], capture_output=True, text=True,
-            env=dict(os.environ, HIRSEL_CONFIG_EXPORTER=str(self.root / 'unavailable-exporter')))
+            env=dict(os.environ, HIRSEL_CONFIG_EXPORTER=''))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(
             [(row['program'], row['engine'], row['linked']) for row in json.loads(artifact.read_text())],
-            [('ffi_laws', 'cranelift', False), ('ffi_laws', 'llvm', False),
-             ('jwtbind', 'cranelift', True), ('jwtbind', 'llvm', True)],
+            [('ffi_laws', 'direct', False), ('jwtbind', 'direct', True)],
         )
         self.assertIn('hirsel.ai/ffi_laws@1/tests/law: undefined symbol _fixture', result.stdout)
-        self.assertIn('| jwtbind | llvm | 1/1 |', result.stdout)
+        self.assertIn('| jwtbind | direct | 1/1 |', result.stdout)
 
     def test_darwin_harvest_packages_exist_in_core_or_realtime_cohort(self):
         realtime_manifest = (ROOT / 'core/programs/realtime_cohort/hirsel.hcfg').read_text()
@@ -137,6 +147,7 @@ raise SystemExit(not linked)
     def test_darwin_links_reports_called_process_error_without_aborting(self):
         good = self.root / 'core/programs/jwtbind'
         good.mkdir(parents=True)
+        (good.parent / 'departed').mkdir()
         (good / 'hirsel.hcfg').write_text('pkg_v1.Package(name: "local/jwtbind", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [])\n')
         self.compiler.write_text('''#!/usr/bin/env python3
 import json, pathlib, sys
@@ -151,15 +162,16 @@ if args[:2] == ['config', 'export']:
         'tests': {'case': 'Some', 'fields': [{'sources': [], 'grants': []}]},
     }}))
     raise SystemExit(0)
-package = pathlib.Path(args[1]).name
+assert args[:2] == ['test', '--all']
+package = pathlib.Path(args[2]).name
 print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': True, 'tests': [
     {'definition': f'hirsel.ai/{package}@1/tests/law', 'linked': True, 'stopped': None}
 ]}}))
 ''')
         previous = os.environ.get('HIRSEL_CONFIG_EXPORTER')
-        os.environ['HIRSEL_CONFIG_EXPORTER'] = str(self.root / 'unavailable-exporter')
+        os.environ['HIRSEL_CONFIG_EXPORTER'] = ''
         try:
-            rows = darwin_links(self.compiler, self.root / 'runtime.a', ['cranelift', 'llvm'],
+            rows = darwin_links(self.compiler, self.root / 'runtime.a', ['direct'],
                                 self.root, self.root / 'store', ['departed', 'jwtbind'])
         finally:
             if previous is None:
@@ -168,10 +180,9 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
                 os.environ['HIRSEL_CONFIG_EXPORTER'] = previous
         self.assertEqual(
             [(row['program'], row['engine'], row['linked']) for row in rows],
-            [('departed', 'cranelift', False), ('departed', 'llvm', False),
-             ('jwtbind', 'cranelift', True), ('jwtbind', 'llvm', True)],
+            [('departed', 'direct', False), ('jwtbind', 'direct', True)],
         )
-        for row in rows[:2]:
+        for row in rows[:1]:
             self.assertIsNone(row['definition'])
             self.assertIn('exit status 2', row['stopped'])
 
@@ -179,7 +190,7 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
         original = self.compiler.read_text()
         self.compiler.write_text(original.replace("output=pathlib.Path",
             "assert args[args.index('--debug-lines')+1] == 'on'\noutput=pathlib.Path"))
-        rows = run(self.compiler, self.root / 'runtime.a', ['cranelift'], self.path,
+        rows = run(self.compiler, self.root / 'runtime.a', ['direct'], self.path,
                    self.root, self.root / 'store', debug_lines='on')
         self.assertTrue(all(row['built'] for row in rows), rows)
 
@@ -204,41 +215,27 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
         (self.corpus / 'EXPECTED/first.files/result').write_bytes(b'wrong')
         self.assertIn('files differ', self.rows()[0]['stopped'])
 
-    def test_refused_contract_tests_are_excluded_but_library_refusals_fail(self):
-        core = self.root / 'core/core'
-        std = self.root / 'core/std'
-        core.mkdir()
-        (std / 'tests').mkdir(parents=True)
-        (core / 'tests').mkdir()
-        (core / 'tests/refused.hirsel').write_text('// expected refusal OWN-9')
-        (core / 'core.hirsel').write_text('pub fn identity(x: u64) -> u64 { x }')
-        (std / 'hirsel.hcfg').write_text(
-            'pkg_v1.Package(name: "std", version: "1.0.0", charge: ChargeV1, '
-            'sources: [("values.hirsel", "values")], dependencies: [])')
-        source = std / 'values.hirsel'
-        source.write_text('pub fn value() -> u64 { 7u64 }')
-        (std / 'tests/refused.hirsel').write_text('// expected refusal OWN-9')
+    def test_library_check_refusals_fail_and_m1_dep_grants_authority(self):
         original = self.compiler.read_text()
-        image = """    inputs=json.loads(pathlib.Path(args[args.index('--inputs')+1]).read_text())
-    sources=[s for p in inputs['packages'] for s in p['sources']]
-    for source in sources:
-        if 'expected refusal' in pathlib.Path(source['file']).read_text():
-            print(json.dumps({'result':{'accepted':False,'diagnostics':[{'rule':'OWN-9','message':'refused source','primary':{'module':'std@1/values','span':{'start':0,'end':1}}}]}}))
-            raise SystemExit(2)
-    assert sorted(pathlib.Path(s['file']).name for s in sources)==['core.hirsel','values.hirsel']
-    print(json.dumps({'result':{'accepted':True, 'image':'canonical'}}))"""
-        self.compiler.write_text(original.replace("    print(json.dumps({'result':{'accepted':True, 'image':'canonical'}}))", image))
+        fail_check = """    print(json.dumps({'result':{'accepted':False,'diagnostics':[{'rule':'OWN-9','message':'refused source','primary':{'module':'std@1/values','span':{'start':0,'end':1}}}]}}))
+    raise SystemExit(2)"""
         row = self.rows()[1]
         self.assertTrue(row['checked'])
         self.assertTrue(row['built'])
-        source.write_text('// expected refusal OWN-9')
+        self.compiler.write_text(original.replace("    print(json.dumps({'result':{'accepted':True}}))\n    raise SystemExit(0)", fail_check))
         row = self.rows()[1]
         self.assertFalse(row['checked'])
         self.assertFalse(row['built'])
         self.assertIn('OWN-9', row['stopped'])
-        source.write_text('pub fn value() -> u64 { 7u64 }')
-        (core / 'core.hirsel').write_text('// expected refusal OWN-9')
-        self.assertIn('OWN-9', self.rows()[1]['stopped'])
+        self.compiler.write_text(original)
+        from m1 import stage_packages
+        ws = self.root / 'stage-auth'
+        ws.mkdir()
+        stage_packages(ws, {'packages': [
+            {'package': {'name': 'm1', 'version': '1'}, 'dependencies': [], 'sources': [{'file': str(self.root / 'main.hirsel'), 'modules': ['support']}]},
+            {'package': {'name': 'app', 'version': '1'}, 'dependencies': [{'name': 'm1', 'version': '1'}], 'sources': [{'file': str(self.root / 'matched.hirsel'), 'modules': ['main']}]},
+        ]})
+        self.assertIn('authority: [Stdout, Dir, Args]', (ws / 'app/hirsel.hcfg').read_text())
 
     def test_empty_output_and_wrapper_only_closures_are_not_built(self):
         original = self.compiler.read_text()
@@ -284,7 +281,7 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
             ({'accepted': False, 'incomplete': [{'primary': {'module': 'example@1/main', 'span': {'start': 1, 'end': 2}}, 'message': 'generic body'}]}, 'checker gap'),
             ({'accepted': True, 'stopped': 'emit main: unsupported instruction'}, 'unsupported instruction'),
             ({'accepted': True, 'stopped': 'link: undefined symbol'}, 'undefined symbol')]:
-            self.compiler.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps(' + repr({'result': product}) + '))\nraise SystemExit(2)\n')
+            self.compiler.write_text('#!/usr/bin/env python3\nimport json, sys\nif sys.argv[1] == \"lock\": sys.exit(0)\nprint(json.dumps(' + repr({'result': product}) + '))\nraise SystemExit(2)\n')
             row = self.rows()[0]
             self.assertFalse(row['built'])
             self.assertEqual((row['passed'], row['cases']), (0, 2))
@@ -294,7 +291,7 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
         self.assertFalse(row['built'])
         self.assertIn('exit 101', row['stopped'])
         self.assertIn('census unavailable', census_table([row]))
-        self.assertIn('| cranelift | ? |', gap_table([row]))
+        self.assertIn('| direct | ? |', gap_table([row]))
         self.assertNotIn('| 0 |', gap_table([row]))
         selected = inputs_for(self.manifest, self.manifest['entries'][0], self.root)
         self.assertEqual([p['package']['name'] for p in selected['packages']], ['example'])
@@ -306,14 +303,14 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
         first = gap('resource literals are not built', 5)
         later = gap('generic definitions are not built', 12)
         another = gap('generic definitions are not built', 20)
-        rows = [dict(program='example', variant='idiomatic', engine='cranelift', checked=False, built=False,
+        rows = [dict(program='example', variant='idiomatic', engine='direct', checked=False, built=False,
                      passed=0, cases=2, reachable_bodies=2, reachable_declarations=3,
                      census={'resource literals are not built': 1},
                      incomplete=[first, later, later, another], diagnostics=[])]
         self.assertEqual([s['slice'] for s in gap_sites(rows[0]['incomplete'])], ['A1', 'B', 'B'])
         self.assertIn('resource literals are not built | 1 | 1 |', census_table(rows))
         self.assertIn('generic definitions are not built | 0 | 2 |', census_table(rows))
-        self.assertIn('| cranelift | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |', gap_table(rows))
+        self.assertIn('| direct | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |', gap_table(rows))
         for expression, owner in [('list.len(xs)', 'A1'), ('channel.try_send(tx, x)', 'writers/sequences/regions/tasks')]:
             operation = gap('this generic core operation is not built', 0)
             operation['primary']['span']['end'] = len(expression)
@@ -351,7 +348,7 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
 
     def test_empty_selection_is_not_success(self):
         with self.assertRaisesRegex(ValueError, 'no entries'):
-            run(self.compiler, self.root / 'runtime.a', ['llvm'], self.path, self.root, self.root / 'store', only=['absent'])
+            run(self.compiler, self.root / 'runtime.a', ['direct'], self.path, self.root, self.root / 'store', only=['absent'])
         (self.corpus / 'cases.json').write_text('[]')
         with self.assertRaisesRegex(ValueError, 'no applicable cases'):
             self.rows()

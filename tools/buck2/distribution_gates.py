@@ -88,10 +88,8 @@ def compute_kit_gate(out, call, Raw, host):
                                   "//tools/toolchain-dist:fixtures/compute-packet.hirsel",
                                   "core/front/fixtures/unwrap-abort.hirsel",
                                   "tools/tests/native_compute/fixtures/digest/targets.hirsel"],
-                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-cli-bin-hirsel",
+                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-native",
                                        "HIRSEL_COMPUTE_KIT": kit,
-                                       "HIRSEL_WASM_PACKET_ORACLE": "//:hirsel-core-driver-example-wasm_packet",
-                                       "HIRSEL_COMPUTE_PACKET_FIXTURE": "//:hirsel-core-driver-test-compute_admission-harness",
                                        "HIRSEL_RESERVATION_PACKAGE": "//:toolchain-package-reservation",
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
                                        "HIRSEL_NATIVE_RUNTIME": "//:runtime-contained-pic",
@@ -101,7 +99,7 @@ def compute_kit_gate(out, call, Raw, host):
     out.append("\n" + call("hirsel_script_test", name="test-native-compute",
                             script="tools/tests/native_compute/test.py",
                             data=Raw('glob(["tools/tests/native_compute/**"], exclude = ["**/__pycache__/**"])'),
-                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-cli-bin-hirsel",
+                            files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-native",
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
                                        "HIRSEL_NATIVE_RUNTIME": "//:runtime-contained-pic"},
@@ -163,7 +161,7 @@ def crate_archives(buck, lock, registry, call):
 
 def apple_metadata_gate(reads, starlark):
     product = release_product(reads)
-    apple = {'aarch64-apple-darwin': ['--workspace', '--tests', '--exclude', 'hirsel-llvm']}
+    apple = {'aarch64-apple-darwin': ['--workspace', '--tests']}
     for triple in ('aarch64-apple-ios', 'aarch64-apple-ios-sim'):
         (slot_name,) = product['runtime_targets'][triple]['slots']
         slot = product['runtime_slots'][slot_name]
@@ -277,8 +275,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
                                      '"//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
-    out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
-                            owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",
+    out.append("\n" + call("hirsel_launcher_native_test", name="installed-native-kits",
+                            case_filter="native_kit::installed::laws::real_",
                             data=["crates/hirsel-cli-launcher/Cargo.toml"], files_env=kit_files))
     out.append("\n" + call("export_file", name="system-library-registry", src="tools/native-toolchain/system-libraries.json", mode="reference", visibility=["PUBLIC"]))
     for family in ("darwin", "ios", "linux"):
@@ -305,7 +303,7 @@ def distribution_gates(out, call, Raw, reads, slots):
         archive, deps, example = toolchain_package(reads, package, packages)
         package_deps[package] = deps
         out.append("\n" + call("hirsel_toolchain_package", name=f"toolchain-package-{package}",
-                                hirsel="//:hirsel-cli-bin-hirsel", package=package, archive=archive,
+                                hirsel="//:hirsel-native", package=package, archive=archive,
                                 deps=[f":toolchain-package-{dep}" for dep in deps],
                                 **({"closed_example": example} if example else {})))
     out.append("\n" + call("hirsel_toolchain_packages", name="toolchain-packages",
@@ -318,10 +316,10 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=Raw('glob(["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/programs/**/hirsel.hcfg", '
                                      '"core/programs/hirsel.lock", "core/hosts/**/hirsel.hcfg", "core/hosts/**/hirsel.lock", "core/vendor/**"], '
                                      'exclude = ["core/std/tests/**"]) + glob(["core/programs/runner_driver/**/*.hirsel"]) + ["//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", '
-                                     '"core/programs/toolchain-packages.hcfg", "core/tools/toolchain_pins.py", "crates/hirsel-cli-package/src/registry_publish/laws/verify/hirsel.hcfg", '
+                                     '"core/programs/toolchain-packages.hcfg", "core/tools/toolchain_pins.py", '
                                      '"tools/self-hosting/toolchain_lock_data.py", "tools/self-hosting/prepared_dep_edit_hcfg.hirsel", '
                                      '"//bench/perf-canary:doc-hirsel.hcfg", "//bench/perf-canary:doc-hirsel.lock"]'),
-                            files_env={"HIRSEL_PACK_COMPILER": "//:hirsel-cli-bin-hirsel",
+                            files_env={"HIRSEL_PACK_COMPILER": "//:hirsel-native",
                                        "HIRSEL_PACK_PROGRAMS": "//tools/toolchain-dist:toolchain_programs.py",
                                        # runner_driver's closed toolchain inputs, for its closed-example stage.
                                        "HIRSEL_DRIVER_INPUTS": "//:place-starter-packages",
@@ -331,7 +329,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                 for flag, slot in slots.items()}
     for package in [None, *packages]:
         out.append("\n" + call("hirsel_repro_install", name=f"hirsel-repro-{package}" if package else "hirsel-repro",
-                                hirsel="//:hirsel-cli-bin-hirsel", runtime=runtimes["runtime"] + "-host",
+                                hirsel="//:hirsel-native", runtime=runtimes["runtime"] + "-host",
                                 packages=[f":toolchain-package-{package}"] if package else []))
     # Check native host compilation in every shipped standalone runtime profile.
     out.append("\n" + call("filegroup", name="native-host-release-archives", copy=False,
@@ -367,7 +365,7 @@ def distribution_gates(out, call, Raw, reads, slots):
         for pattern in ("*.hirsel", "hirsel.hcfg")
     ]
     direct_sources = Raw(f'glob({direct_patterns!r}, exclude = ["core/std/tests/**"])')
-    out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-cli-bin-hirsel",
+    out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-native",
                             receiver="//:hirsel-store-retain", sources=retain_sources, direct_sources=direct_sources, visibility=["PUBLIC"]))
     libraries = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     release_sources = libraries + ["compiler/hirsel-release-zstd/component.hirsel", "compiler/hirsel-release-zstd/hirsel.hcfg"]
@@ -380,7 +378,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     ]
     component_sources = Raw(f'glob({component_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')
     out.append("\n" + call("hirsel_data_decode_component", name="hirsel-data-decode-component",
-                            hirsel="//:hirsel-cli-bin-hirsel", sources=component_sources, visibility=["PUBLIC"]))
+                            hirsel="//:hirsel-native", sources=component_sources, visibility=["PUBLIC"]))
     out.append("\n" + call("genrule", name="darwin-sysroot-headers",
                             srcs=["tools/native-toolchain/darwin/prepare-inputs.py",
                                   "tools/native-toolchain/darwin/zig-headers.lock.json"],
@@ -400,10 +398,10 @@ def distribution_gates(out, call, Raw, reads, slots):
             continue
         name = f"std-release-{triple}"
         std_release[triple] = f"//:{name}"
-        out.append("\n" + call("hirsel_std_release", name=name, triple=triple, hirsel="//:hirsel-cli-bin-hirsel"))
+        out.append("\n" + call("hirsel_std_release", name=name, triple=triple, hirsel="//:hirsel-native"))
     host = buck_host_triple(reads)
     compute_kit = compute_kit_gate(out, call, Raw, host)
-    out.append("\n" + call("hirsel_toolchain_base", name="hirsel-toolchain-dist-base", hirsel="//:hirsel-cli-bin-hirsel",
+    out.append("\n" + call("hirsel_toolchain_base", name="hirsel-toolchain-dist-base", hirsel="//:hirsel-native",
                             runtimes=runtimes,
                             embed_runtime="//:hirsel-core-rt-ios-embed-archives",
                             foreign_kit="//:darwin-foreign-kit",
@@ -415,7 +413,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     ):
         is_dist = name.endswith("-dist")
         scope = "-linux" if is_dist else "-host"
-        out.append("\n" + call("hirsel_toolchain_base", name=f"{name}-base", hirsel="//:hirsel-cli-bin-hirsel",
+        out.append("\n" + call("hirsel_toolchain_base", name=f"{name}-base", hirsel="//:hirsel-native",
                                 runtimes={flag: archive + scope for flag, archive in runtimes.items()},
                                 exec_helpers="//:hirsel-exec-helpers" + scope,
                                 std_release={target: std_release[target] for target in choices},
@@ -423,9 +421,9 @@ def distribution_gates(out, call, Raw, reads, slots):
     # tools/buck2/fault_packaging.py analyses these: a law compiler, then a law runtime archive, in a release package.
     host_runtimes = {flag: archive + "-host" for flag, archive in runtimes.items()}
     for case, hirsel, law_runtimes in (
-        ("cli", "//:hirsel-cli-fault-laws", {}),
-        ("runtime", "//:hirsel-cli-bin-hirsel", {next(iter(host_runtimes)): "//:runtime-fault-pic"}),
-        ("fixture", "//:hirsel-cli-bin-hirsel", {next(iter(host_runtimes)): "//:core-std-host-runtime[x86_64]"}),
+        ("cli", "//:hirsel-fault-laws", {}),
+        ("runtime", "//:hirsel-native", {next(iter(host_runtimes)): "//:runtime-fault-pic"}),
+        ("fixture", "//:hirsel-native", {next(iter(host_runtimes)): "//:core-std-host-runtime[x86_64]"}),
     ):
         out.append("\n" + call("hirsel_toolchain_base", name=f"hirsel-toolchain-fault-refusal-{case}", hirsel=hirsel,
                                 runtimes={**host_runtimes, **law_runtimes},
@@ -440,7 +438,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                 explain_sources=explain_sources))
         out.append("\n" + call("hirsel_toolchain_bundle", name=name, base=f"//:{name}-base",
                                 helpers=f"//:{helpers}",
-                                pack_host="//:hirsel-cli-bin-hirsel-pack-host",
+                                pack_host="//:hirsel-pack-host",
                                 retain_helper="//:store-retain-dist" if name.endswith("-dist") else "//:store-retain",
                                 prof_helper="//:hirsel-prof-bin-hirsel-prof",
                                 toolchain_packages="//:toolchain-packages",

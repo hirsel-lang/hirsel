@@ -85,7 +85,7 @@ def fixture(work, compiler, cc, runtime):
     binary = work / "restart"
     run([
         compiler, "build", source, "--entry", "runner@1/runner/l15_process",
-        "--backend", "cranelift", "--libraries", libraries, "--source-std",
+        "--backend", "direct", "--libraries", libraries, "--source-std",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
         *runtime, "-o", binary,
@@ -103,7 +103,7 @@ def keyed_claim_rebuild(work, compiler, runtime, engine, cc):
     directory.mkdir()
     command = [
         compiler, "build", source, "--entry", "runner@1/runner/keyed_http_claim_deploy",
-        "--backend", engine, "--libraries", libraries, "--source-std", "--set", "build.recording=true",
+        "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--libraries", libraries, "--source-std", "--set", "build.recording=true",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
     ]
@@ -264,7 +264,7 @@ def keyed_replay(compiler, runtime, engine, cc, work, part):
         if part not in ("all", package):
             continue
         command = [compiler, "test", "--all", RUNNER.parent / package, "--libraries", ROOT / "core",
-                   "--backend", engine, "--source-std", "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
+                   "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--source-std", "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
                    "--test-timeout", "300", "--test-outputs", work / "test-outputs" / package]
         if runtime is not None:
             command.extend(["--runtime", runtime])
@@ -318,7 +318,7 @@ def main():
             cc = keyed_clock_linker(Path(temp))
             with ThreadPoolExecutor(max_workers=2) as pool:
                 jobs = [pool.submit(keyed_replay, compiler, runtime, engine, cc, Path(temp) / engine, args.keyed_replay)
-                        for engine in ("cranelift", "llvm")]
+                        for engine in ("direct", "direct-release")]
                 errors = [error for job in jobs if (error := job.exception())]
                 if errors:
                     raise ExceptionGroup("keyed replay failed", errors)
@@ -330,7 +330,7 @@ def main():
         work = Path(temp)
         cc = delivery_linker(work)
         verdict = run([
-            compiler, "test", "--all", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            compiler, "test", "--all", RUNNER, "--backend", "direct", "--source-std", *runtime,
             "--libraries", ROOT / "core", "--exact", "runner@1/runner/test_l15", "--cc", cc,
             "-o", work / "l15-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l15-outputs",
@@ -340,7 +340,7 @@ def main():
             raise RuntimeError(f"L15 trace missing from test verdict {verdict}")
         print("L15 | 3 body runs, bounded expiry and retirement")
         joined = run([
-            compiler, "test", "--all", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            compiler, "test", "--all", RUNNER, "--backend", "direct", "--source-std", *runtime,
             "--libraries", ROOT / "core", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
             "-o", work / "l17-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l17-outputs",

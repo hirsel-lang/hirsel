@@ -6,15 +6,13 @@ Rule families live in cohesive sibling `.bzl` modules under `tools/buck2/`:
 - `toolchain_dist.bzl`: Core images, fixture caches, and toolchain bundles.
 - `compiler_pair.bzl`: The Buck-built hirsel with its workers and guest producer.
 - `runtime_archives.bzl`: PIC staticlibs, runtime archives, and Darwin archive laws.
-- `native_tests.bzl`: Native driver, archive, and LLVM test macros.
+- `native_tests.bzl`: Launcher native laws.
 - `ios_gate.bzl`: iOS SDK gate package and symbol fixture rules.
 """
 
-load(":evaluator.bzl", _hirsel_compiler_identity = "hirsel_compiler_identity")
 load(":ios_gate.bzl", _hirsel_ios_gate_inputs = "hirsel_ios_gate_inputs")
 load(":native_tests.bzl",
-     _hirsel_core_driver_native_test = "hirsel_core_driver_native_test",
-     _hirsel_core_llvm_native_test = "hirsel_core_llvm_native_test",
+     _hirsel_launcher_native_test = "hirsel_launcher_native_test",
 )
 load(":runtime_archives.bzl",
      _hirsel_core_runtime_archives = "hirsel_core_runtime_archives",
@@ -96,11 +94,9 @@ cargo_platforms = _cargo_platforms
 dist_link_probe = _dist_link_probe
 hirsel_binary = _hirsel_binary
 hirsel_build_script = _hirsel_build_script
-hirsel_compiler_identity = _hirsel_compiler_identity
 hirsel_compiler_pair = _hirsel_compiler_pair
-hirsel_core_driver_native_test = _hirsel_core_driver_native_test
+hirsel_launcher_native_test = _hirsel_launcher_native_test
 hirsel_core_image = _hirsel_core_image
-hirsel_core_llvm_native_test = _hirsel_core_llvm_native_test
 hirsel_core_runtime_archives = _hirsel_core_runtime_archives
 hirsel_darwin_foreign_kit = _hirsel_darwin_foreign_kit
 hirsel_dev_fixture_cache = _hirsel_dev_fixture_cache
@@ -127,3 +123,17 @@ hirsel_toolchain_package = _hirsel_toolchain_package
 hirsel_toolchain_packages = _hirsel_toolchain_packages
 native_tool_inputs = _native_tool_inputs
 runtime_target_key = _runtime_target_key
+
+def _native_tool(ctx):
+    tree = ctx.attrs.installation[DefaultInfo].default_outputs[0]
+    binary = tree.project(ctx.attrs.path)
+    return [DefaultInfo(default_output = binary, other_outputs = [tree]), RunInfo(args = cmd_args(binary, hidden = tree))]
+
+hirsel_native_tool = rule(
+    impl = _native_tool,
+    attrs = {
+        "installation": attrs.dep(default = "toolchains//:hirsel-native"),
+        "path": attrs.string(),
+        "labels": attrs.list(attrs.string(), default = []),
+    },
+)

@@ -18,7 +18,6 @@ except ModuleNotFoundError:
 PROGRAMS = ROOT / "core/programs"
 VENDOR = ROOT / "core/vendor"
 DOC_CANARY = ROOT / "bench/perf-canary/doc"
-PINNED_FIXTURES = [ROOT / "crates/hirsel-cli-package/src/registry_publish/laws/verify/hirsel.hcfg"]
 
 
 class PinError(Exception):
@@ -45,7 +44,7 @@ def toolchain_manifests(compiler, helpers):
 
 def pins(compiler, manifests):
     found = {}
-    manifests = [*manifests, DOC_CANARY / "hirsel.hcfg", *PINNED_FIXTURES]
+    manifests = [*manifests, DOC_CANARY / "hirsel.hcfg"]
     packages = [(manifest, hcfg.read(manifest, "pkg_v1.Package", compiler)) for manifest in manifests]
     for manifest, package in packages:
         tests = hcfg.option(package["tests"])

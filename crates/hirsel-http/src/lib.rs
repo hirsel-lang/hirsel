@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn unusable_certificates_are_counted_and_refuse_alone() {
         let ca = CertificateDer::from_pem_slice(include_bytes!(
-            "../../hirsel-cli/tests/native_roots/ca.pem"
+            "../../hirsel-distribution/testdata/native_roots/ca.pem"
         ))
         .unwrap();
         let junk = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);

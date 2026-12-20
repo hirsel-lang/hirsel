@@ -16,7 +16,7 @@ import tempfile
 from std_native import wait_load
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER_TARGET = '//:hirsel-cli-bin-hirsel'
+COMPILER_TARGET = '//:hirsel-native'
 RUNTIME_TARGET = '//:hirsel-core-rt-archives'
 ALLOCATION_RUNTIME_TARGET = '//:hirsel-core-rt-allocation-count-archives'
 PLATFORM = f'{platform.machine()}-unknown-linux-gnu'

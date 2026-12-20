@@ -282,7 +282,7 @@ if mode == "run":
     sys.stderr.write('runner event witness: timed-out disconnect session=3 row=651\\n')
     sys.exit(0)
 if mode == "tape" and args[1] == "replay":
-    assert "--backend" in args and args[args.index("--backend") + 1] == "llvm"
+    assert "--backend" in args and args[args.index("--backend") + 1] == "direct"
     tape = Path(args[args.index("--tape") + 1])
     inputs = json.loads(Path(args[args.index("--inputs") + 1]).read_text())
     candidate = next(
@@ -469,7 +469,7 @@ sys.exit(2)
             self.assertIn("BUILD FAILED", receipt["stderr_tail"])
 
             log = root / "build.log"
-            log.write_text("error: could not compile `hirsel-core-driver`\n")
+            log.write_text("error: could not compile `hirsel-core-rt`\n")
             self.assertEqual(verdict(root / "night-hosted-build-red", [], 8, "a" * 40, log, False), 2)
             receipt = json.loads((root / "receipts.ndjson").read_text().splitlines()[-1])
             self.assertEqual((receipt["phase"], receipt["status"], receipt["build_log"]), ("build", 2, "build.log"))

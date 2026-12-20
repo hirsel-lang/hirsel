@@ -65,7 +65,7 @@ class ToolchainStdClosure(unittest.TestCase):
                 expected = closure(root) & packages if root in packages else set()
                 reached = closure(name)
                 self.assertEqual(reached & packages, expected)
-                self.assertIn('hirsel-cli-bin-hirsel', reached)
+                self.assertIn('hirsel-native', reached)
                 self.assertEqual(ast.literal_eval(rules[name][1]['runtime']), '//:hirsel-core-rt-archives-host')
                 self.assertFalse(reached & {'hirsel-toolchain', 'place-test-install', 'toolchain-helpers',
                                             'toolchain-packages', 'hirsel-toolchain-base'})
@@ -90,61 +90,19 @@ class ToolchainActions(unittest.TestCase):
             [buck, 'aquery', '--target-platforms', f'//tools/buck2:{profile}', query,
              '--json', '-a', '^category$|^cmd$'], cwd=sync.ROOT))
 
-    def test_decode_producer_shares_checked_libraries_except_compiler_identity(self):
-        buck = sync.ROOT / '.buck2/bin/buck2'
-        cli = 'root//:hirsel-cli-bin-hirsel'
-        archive = 'root//:hirsel-data-decode-component'
-        graph = json.loads(subprocess.check_output([
-            buck, 'cquery', f'deps({cli} + {archive})', '--json', '-a', r'^(buck\.deps|deps)$',
-        ], cwd=sync.ROOT))
-
-        def one(labels, prefix):
-            matches = [label for label in labels if label.startswith(prefix)]
-            self.assertEqual(len(matches), 1, (prefix, matches))
-            return matches[0]
-
-        shipped = one(graph, cli + ' (')
-        component = one(graph, archive + ' (')
-        producer = one(graph[component]['buck.deps'], cli + '-component (')
-        self.assertIn('(root//tools/buck2:checked#', shipped)
-        self.assertEqual(producer, shipped.replace(cli, cli + '-component'))
-        shipped_id, producer_id = [one(graph[binary]['deps'], 'root//:hirsel-compiler-id')
-                                   for binary in (shipped, producer)]
-        self.assertNotEqual(shipped_id, producer_id)
-        self.assertEqual(graph[producer]['deps'], [
-            producer_id if dep == shipped_id else dep for dep in graph[shipped]['deps']
-        ])
-        self.assertEqual(graph[shipped_id]['deps'], graph[producer_id]['deps'])
-        one(graph[producer_id]['deps'], 'root//:hirsel-core-ids')
-        for label in graph:
-            self.assertFalse(label.startswith('root//:hirsel-compiler-id-build-script'), label)
-
-        shipped_identity = one(set(graph[shipped_id]['buck.deps']), 'root//:compiler-identity (')
-        producer_identity = one(set(graph[producer_id]['buck.deps']), 'root//:compiler-identity (')
-        self.assertEqual(shipped_identity, producer_identity)
-        closure = one(graph[shipped_id]['buck.deps'], 'root//:compiler-x86-closure (')
-        one(graph[closure]['buck.deps'], 'root//:foreign-x86-closure (')
-        self.assertFalse(any(dep.startswith('root//:compiler-x86-closure (') for dep in graph[producer_id]['buck.deps']))
-
-        for profile in ('checked-fault-laws', 'release', 'dist-aarch64'):
-            with self.subTest(profile=profile):
-                deps = subprocess.check_output([
-                    buck, 'cquery', '--target-platforms', f'//tools/buck2:{profile}', f'deps({archive}, 1)',
-                ], cwd=sync.ROOT, text=True).splitlines()
-                self.assertIn(producer, deps)
-
     def test_repro_installs_only_its_transitive_archives_and_checks_on_demand(self):
         for name, archives in [('hirsel-repro', []), ('hirsel-repro-runner', ['claim_rule', 'runner', 'store'])]:
             with self.subTest(name=name):
                 actions = self.actions('checked', f'deps("//:{name}", 1)')
                 self.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                                      ['repro_install', 'rustc', 'core_runtime_parts', 'link_kit'] +
+                                      ['repro_install', 'symlinked_dir', 'symlinked_dir', 'link_kit'] +
                                       ['toolchain_packages'] * len(archives))
                 command, = [row['cmd'] for row in actions.values() if row.get('category') == 'repro_install']
                 self.assertIn('core-product --install "$root" --runtime', command)
                 self.assertIn('--link-kit', command)
-                self.assertIn('root//tools/buck2:checked#', next(key for key, row in actions.items()
-                                                                 if row.get('category') == 'rustc'))
+                self.assertIn('/hirsel-native/hirsel-native', command)
+                self.assertTrue(any('toolchains//:hirsel-native (root//tools/buck2:checked#' in key for key in actions))
+                self.assertTrue(any('root//:hirsel-core-rt-archives-host ' in key for key in actions))
                 self.assertIn('std-product --install "$root"', command)
                 self.assertEqual(command.count('--runtime'), 1)
                 self.assertNotIn('toolchain-images', command)
@@ -154,7 +112,7 @@ class ToolchainActions(unittest.TestCase):
     def test_dev_fixture_stages_extend_one_store_per_installation(self):
         normal = [('0', 'executable'), ('0', 'module')]
         normal += [(str(r), 'executable', 'module') for r in range(1, 4)]
-        normal += [('2', 'llvm'), ('diff', 'module', 'dedicated'), ('watch', 'module', 'dedicated')]
+        normal += [('2', 'optimized'), ('diff', 'module', 'dedicated'), ('watch', 'module', 'dedicated')]
         fault = [(str(r), 'fault') for r in range(5)]
         for target, install, runtime, expected in [
                 ('dev-fixture-cache', 'place-test-install', 'runtime-contained-pic', normal),
@@ -178,26 +136,6 @@ class ToolchainActions(unittest.TestCase):
                 self.assertEqual(output, "cache")
                 self.assertFalse(stages)
 
-    def test_dev_laws_only_depend_on_their_own_fixture(self):
-        dev = 'hirsel-cli-unittest-openat2.native.tests.dev_laws.'
-        normal = {'root//:dev-fixture-cache'}
-        fault = {'root//:dev-fault-cache'}
-        cases = {
-            'hirsel-cli-unittest-shard-1': normal,
-            'hirsel-cli-unittest-inventory': set(),
-            dev + 'commit_law.dev_save_pack_commit_budget': normal,
-            dev + 'package_dev_s1_recovers_before_store_install': fault,
-            dev + 'place_starter.workspace_serves_edits_and_restarts': set(),
-            dev + 'calls_law.dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits': set(),
-        }
-        targets = ['//:' + name for name in cases]
-        graph = json.loads(subprocess.check_output([
-            sync.ROOT / '.buck2/bin/buck2', 'uquery', 'set(' + ' '.join(targets) + ')',
-            '--json', '-a', r'^buck\.deps$'], cwd=sync.ROOT))
-        for name, expected in cases.items():
-            deps = set(graph['root//:' + name]['buck.deps'])
-            self.assertEqual(deps & (normal | fault), expected, name)
-
     def test_place_invalidation(self):
         from _support.place_install import target_hashes
 
@@ -210,7 +148,7 @@ class ToolchainActions(unittest.TestCase):
         self.assertEqual(baseline.keys(), targets)
         for path, changed in [('core/programs/platform/places-harness.hirsel', installs),
                               ('core/programs/jwtbind/jwtbind.hirsel', images | installs),
-                              ('crates/hirsel-cli-bin/src/main.rs', targets)]:
+                              ('tools/buck2/toolchains/hirsel-native/hirsel', targets)]:
             with self.subTest(path=path):
                 after = target_hashes(sync.ROOT, targets, path)
                 self.assertEqual(after.keys(), targets)

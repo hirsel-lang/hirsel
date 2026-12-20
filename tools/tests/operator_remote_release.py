@@ -42,7 +42,7 @@ def main(driver, out):
             (app / "main.hirsel").write_text(text)
             store = out / f"code-{version}"
             recipes[version] = subprocess.run(
-                [driver, "build", app, "--locked", "--backend", "cranelift", "--emit", "recipe",
+                [driver, "build", app, "--locked", "--backend", "direct", "--emit", "recipe",
                  "--code-store", store], check=True, cwd=work, env=env, text=True,
                 stdout=subprocess.PIPE).stdout.strip()
             # Assemble the dedicated executable once to leave its objects in the store.

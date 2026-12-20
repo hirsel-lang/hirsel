@@ -30,7 +30,8 @@ def main():
     parser.add_argument('--fault-install', type=Path,
                         help='private installation for the socket and admission laws')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--backend', choices=['cranelift', 'llvm'], required=True)
+    parser.add_argument('--backend', choices=['direct'], required=True)
+    parser.add_argument('--release', action='store_true')
     parser.add_argument('--cc', type=Path)
     parser.add_argument('--session-only', action='store_true')
     parser.add_argument('--admission-only', action='store_true')
@@ -70,7 +71,7 @@ def main():
         if mode == 'migration':
             command.extend(['--grant', 'Random', '--grant', 'Process', '--grant', 'Stderr',
                             '--dir', str(output / 'migration-store')])
-        if args.backend == 'llvm':
+        if args.release:
             command.append('--release')
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         (output / (stem + '.json')).write_text(result.stdout)

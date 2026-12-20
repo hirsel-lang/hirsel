@@ -19,9 +19,7 @@ enabling the runner. Shard laws need a regular executable `/bin/cat`,
 account's lingering systemd user manager. The shard moves its shell inside
 that tree and runs user scopes without elevation. Apply host resource limits to
 the runner account's user slice so they also cover the shard and its scopes.
-Restrict the runner group to `hirsel-lang/hirsel` and the `linux-full.yml` and
-`lean-extract.yml` workflows at `refs/heads/main`. The reusable Lean build
-accepts self-hosted labels only from Linux full's `main` dispatch. Tier N then
+Restrict the runner group to `hirsel-lang/hirsel` and the `linux-full.yml` workflow at `refs/heads/main`. Tier N then
 prepares its Buck jobs without `--local`; missing remote configuration fails
 instead of falling back.
 Clear the variable to return to hosted local execution. Strict release calls,
@@ -35,7 +33,6 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
 - `darwin-antirot.yml`: dispatched by the host cadence timer (`tools/ci/cadence.py`) when a landing touches a Darwin path, and daily at 04:15Z.
 - `release-validate.yml`: daily at 05:17Z (and via `release.yml`).
 - `formal-proofs.yml`: `proofs-tla`, one matrix cell per Store, Runner and Fleet model module (`proofs/cells.py`): real TLC with its mutants, holes, witnesses and traces, the Store Python models and Veil. Called by Linux CI (`proofs-tla`, cells with inputs changed since TESTED) and by Linux full (every cell, nightly); dispatchable with an optional `base`. It reports `gate:tla-<cell>`.
-- `lean-extract.yml`: `proofs-lean-extract`, `tools/lean/check.py` (extraction, Lean proofs, evaluator differentials) on the compiler and evaluator its `build` job compiles. Called by Linux CI when `tools/lean`, an extracted source (`core/programs/{runner,store}`, `core/std/omap.hirsel`), the extractor or the evaluator changes since TESTED (`build` skips the compile otherwise) and by Linux full every night without the path gate. It reports `gate:lean-build` and `gate:proofs-lean-extract`.
 - `rust-advisories.yml`: weekly on Mondays at 05:17Z.
 - `qns-http3.yml`: weekly on Mondays at 03:37Z. Dispatch on the target ref with
   `peer=both`, `peer=quiche`, or `peer=quinn` for changes to QUIC or HTTP/3.
@@ -50,8 +47,6 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
   real red is its own `//:core-h3spec-<slug>` leaf with a known-reds entry.
 
 `perf-budget.yml` runs on pull requests and pushes to `main` that touch `core/`, `crates/`, the core-std or AWFY Hirsel benchmarks or `bench/perf-canary/`, and on dispatch with a `base`. It builds the core-std kit and the AWFY original-14 harness at the base and at HEAD on one runner, then fails when `core/programs/elf_census` finds `.text` grew more than 2% or the stripped harness exceeds 514,720 bytes, or when `core/programs/core_std_bench compare` finds Callgrind `Ir` grew more than 1.5% on the utf8, zstd, flate or http1 cases.
-
-`arm-pair.yml` runs only on manual dispatch from `main` in the public repository: one targeted run of the synthetic AArch64 post-link binding cases on `ubuntu-24.04-arm` and `macos-26` (`tools/ci/arm_pair.py`). It refuses a commit origin/main does not contain, any non-empty `protected.components` or `protected.qualified`, an empty case set and emulated execution. A case expected to execute passes only when it prints `hirsel-native-executed: <triple>` for its runner. The report states it cannot qualify private or unpublished code and marks host timing, PMU, live pages, hardware breakpoints and physical provenance as not observed.
 
 `store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA.
 

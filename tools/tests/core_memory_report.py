@@ -72,7 +72,7 @@ pub fn caught() -> Result[(), Exit] {
 ''')
             caught_balances = {}
             caught_main_balances = {}
-            for engine in ['llvm', 'cranelift']:
+            for engine in ['direct-release', 'direct']:
                 for entry, limit, expected, peak in [
                     ('main', 4096, 0, 288), ('code', 4096, 7, 288),
                     ('main', 0, 2, 0), ('caught', 4096, 0, 320),
@@ -84,9 +84,9 @@ pub fn caught() -> Result[(), Exit] {
                         archive = Path(os.environ[archive_env]).resolve() / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
                         binary, report_path = scratch / key, scratch / (key + '.json')
                         args = [str(compiler), 'build', str(source), '--entry', 'local/app@1/main/' + entry,
-                                '--backend', engine, '--set', f'build.root_limit={limit}', '--runtime', str(archive),
+                                '--backend', 'direct', '--set', f'build.root_limit={limit}', '--runtime', str(archive),
                                 '--cc', str(cc), '--store', str(scratch / 'store'), '--json', '-o', str(binary)]
-                        if engine == 'llvm':
+                        if engine == 'direct-release':
                             args.append('--release')
                         if observed:
                             args += ['--logical-charge-report', str(report_path)]
@@ -119,14 +119,14 @@ pub fn caught() -> Result[(), Exit] {
                                 self.assertEqual(report['charged_bytes'], 0)
                     self.assertEqual(outcomes[0], outcomes[1])
 
-            self.assertEqual(caught_balances, {'cranelift': 0, 'llvm': 0})
+            self.assertEqual(caught_balances, {'direct': 0, 'direct-release': 0})
             # The startup cell was refunded with the caught chain. Main still
             # owns its task record and the replacement cell at this checkpoint.
-            self.assertEqual(caught_main_balances, {'cranelift': 288, 'llvm': 288})
+            self.assertEqual(caught_main_balances, {'direct': 288, 'direct-release': 288})
 
     def test_each_report_path_is_written_from_one_store(self):
         """The charge-report path is a link-plan input the environment does not
-        cover: two Cranelift development requests that differ only in it share
+        cover: two Direct development requests that differ only in it share
         every instance and entry record, and each executable writes its own
         path. A plan key without the path links the first request's executable
         again, which writes the first path."""
@@ -141,7 +141,7 @@ pub fn caught() -> Result[(), Exit] {
             for name in ['one', 'two']:
                 binary, report_path = scratch / name, scratch / (name + '.json')
                 build = subprocess.run([str(compiler), 'build', str(source), '--entry', 'local/app@1/main/main',
-                                        '--backend', 'cranelift', '--runtime', str(archive), '--cc', str(cc),
+                                        '--backend', 'direct', '--runtime', str(archive), '--cc', str(cc),
                                         '--store', str(scratch / 'store'), '--json', '-o', str(binary),
                                         '--logical-charge-report', str(report_path)], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

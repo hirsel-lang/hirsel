@@ -26,7 +26,6 @@ import tomllib
 
 import bootstrap_client as bootstrap
 import bootstrap_config_exporter
-from compiler_source import LISTS
 import generated
 import project_config
 import rust_environment
@@ -65,7 +64,7 @@ def reads_contents(name):
     config manifests, the third-party fixups and notices, and the tools' own
     code, pins and measurements. It only tests whether any other file exists."""
     path = PurePosixPath(name)
-    return (name in (DOC_REGISTRY, LISTS, 'core/langarena/rust/crates.tsv',
+    return (name in (DOC_REGISTRY, 'core/langarena/rust/crates.tsv',
                      'core/langarena/rust-matched/sources.tsv', 'bench/wire/control.json',
                      'bench/core-std/control.json')
             or path.name in CARGO_FILES or path.suffix in ('.rs', '.hcfg')
@@ -275,4 +274,3 @@ def run(executable, env, exporter, *, destination=None, sync=None):
             install_sync(ROOT, ROOT / outputs['root' + BUILD_INPUTS], observations)
     finally:
         shutil.rmtree(scratch)
-

@@ -10,28 +10,27 @@ RUNNER = 'core/tools/runner_tests.py'
 SPLIT_REPORT = 'split-slow-local-targets-5242/REPORT.md'
 S1_REPORT = 'm1b2/30248/REPORT.md'
 
-# One current shard already exceeds the ceiling, so regenerating its full backend
+# Carry the old budgets forward until Direct is measured. One historical shard
+# already exceeds the ceiling, so regenerating its full backend
 # as a single action would exceed it too. The unsplit Store S1 target reached
 # the 89-minute stop.
 STORE_SHARD_SECONDS = {
-    ('llvm', '1/16'): 462.0,
-    ('llvm', '2/16'): 564.7,
-    ('llvm-release', '1/16'): 1539.9,
-    ('llvm-release', '2/16'): 1486.3,
+    ('direct', '1/16'): 462.0,
+    ('direct', '2/16'): 564.7,
+    ('direct-release', '1/16'): 1539.9,
+    ('direct-release', '2/16'): 1486.3,
 }
-STORE_BACKEND_FLOOR = {'cranelift': (5400, 'm1b2/run-store-cranelift-compile-stall-30076.md'),
-                       'llvm': (462.0, S1_REPORT), 'llvm-release': (1539.9, S1_REPORT)}
+STORE_BACKEND_FLOOR = {'direct': (462.0, S1_REPORT), 'direct-release': (1539.9, S1_REPORT)}
 
 # Measured after splitting the Runner aggregates.
 # Each except persistent calls selects one named law on one backend. The
 # persistent-call partition keeps the evaluator and placement checks for two laws.
 RUNNER_SECONDS = {
-    ('r1-calls-persistent', ('cranelift',)): 372,
-    ('idle-stop-core', ('llvm',)): 432,
-    ('wake-report', ('cranelift',)): 372,
-    ('wake-report', ('llvm',)): 588,
-    ('deadline', ('llvm',)): 318,
-    ('activation', ('llvm',)): 366,
+    ('r1-calls-persistent', ('direct',)): 372,
+    ('idle-stop-core', ('direct',)): 432,
+    ('wake-report', ('direct',)): 588,
+    ('deadline', ('direct',)): 318,
+    ('activation', ('direct',)): 366,
 }
 
 # Historical aggregate labels stay refused if a generator accidentally emits them.

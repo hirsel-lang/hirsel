@@ -311,7 +311,7 @@ def setup(prefix, work):
     stage(root, hirsel)
     roots = {
         key: subprocess.check_output(
-            [hirsel, "build", key, "--emit", "recipe", "--backend", "cranelift", "--code-store", store],
+            [hirsel, "build", key, "--emit", "recipe", "--backend", "direct", "--code-store", store],
             cwd=root, text=True,
         ).strip()
         for key in PINS
@@ -327,7 +327,7 @@ def exercise(prefix, work, phase):
     hirsel = prefix / "hirsel"
     root, store = work / "workspace", work / "code"
     roots, fixed = json.loads((work / "inputs.json").read_text())
-    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "cranelift", "--no-reload", "--code-store", store, "--port", str(fixed),
+    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "direct", "--no-reload", "--code-store", store, "--port", str(fixed),
                "--set", "host.places.image_bytes=536870912", "--set", "host.places.publish.memory_bytes=2147483648"]
     platform = prefix / "libexec/hirsel/platform_main"
     if platform.is_file():

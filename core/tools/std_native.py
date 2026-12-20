@@ -427,7 +427,7 @@ def test_row_observation(case, test, entry, outputs, *, engine, replay=False, ex
         return True, 'native test execution timed out'
     if exit_code is not None and exit_code != int(not test['passed']):
         return False, f'test aggregate disagrees with its outcome: exit {exit_code}, {test!r}'
-    if engine == 'direct':
+    if engine == 'direct' and outputs is None:
         if type(test.get('status')) is not int or not all(isinstance(test.get(k), str) for k in ('stdout', 'stderr')):
             return False, f'{entry}: invalid Direct test output'
         if not test['passed'] and test['status'] == 0:
@@ -496,7 +496,7 @@ def evaluator_observation(case, result):
     return True, None
 
 
-AGREE_BUILDS = (('cranelift', 'dev'), ('llvm', 'dev'), ('llvm', 'release'))
+AGREE_BUILDS = (('direct', 'dev'), ('direct', 'release'))
 
 
 def determined(case):
@@ -533,7 +533,7 @@ def save_row(rows, row, output):
         output.write_text(json.dumps(rows, indent=2) + '\n')
 
 
-def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, timeout=30, evaluator=None, target=None, emulator=None, sysroot=None, compare_revisions=False, typescript=None, node='node', schedule_runtime=None, record_runtime=None, llvm_profile='release', replay=False, agree=False, probe_native_only=False):
+def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, timeout=30, evaluator=None, target=None, emulator=None, sysroot=None, compare_revisions=False, typescript=None, node='node', schedule_runtime=None, record_runtime=None, direct_profile='release', replay=False, agree=False, probe_native_only=False):
     rows = []
     contracts = list(reviewed_cases(root, contracts))
     requested_engines = set(engines)
@@ -548,21 +548,23 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
     if any(c.evaluator_only for c in contracts) and 'evaluator' not in engines:
         engines.insert(0, 'evaluator')
     if ('evaluator' in engines or agree) and evaluator is None:
-        raise ValueError('evaluator laws require --evaluator <hirsel-core-contract-eval>')
+        raise ValueError('evaluator laws require --evaluator')
     with (tempfile.TemporaryDirectory(prefix='hirsel-std-native-') as temporary,
           contextlib.ExitStack() as processes, contextlib.ExitStack() as active):
         work = Path(temporary)
         protocol_codec = None
         resident = processes.enter_context(Evaluator(evaluator)) if ('evaluator' in engines or agree or (frame_codegen and evaluator is not None)) else None
-        builds = AGREE_BUILDS if agree else [(e, None if e == 'evaluator' else llvm_profile if e == 'llvm' else 'dev') for e in engines]
+        profiles_by_engine = {'evaluator': None, 'direct': direct_profile}
+        builds = AGREE_BUILDS if agree else [(e, profiles_by_engine[e]) for e in engines]
         for engine, profile in builds:
             started = time.monotonic()
-            if engine == 'direct':
+            package_tests = engine == 'direct' and runtime is None
+            if package_tests:
                 if replay or target or emulator or compare_revisions:
                     raise ValueError('Direct package tests require a native host without replay or revision comparison')
                 for package, entries in direct_suites(root, compiler, work, contracts, direct_wrappers):
                     with Case(package.name, engine) as progress:
-                        results = direct_tests(compiler, package, entries, timeout, progress)
+                        results = direct_tests(compiler, package, entries, timeout, progress, profile)
                     for entry, case in entries.items():
                         test = results[entry]
                         ran, cause = test_row_observation(case, test, entry, None, engine=engine)
@@ -572,7 +574,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                                    owner=owner(cause, owners) if cause else None, native_only=False,
                                    source=test.get('source'), seconds=(test.get('wall_ms') or 0) / 1000, bound=timeout)
                         save_row(rows, row, output)
-            for index, case in enumerate(contracts if engine != 'direct' else ()):
+            for index, case in enumerate(() if package_tests else contracts):
                 active.close()
                 if engine == 'evaluator' and 'evaluator' not in requested_engines and not case.evaluator_only:
                     continue
@@ -755,7 +757,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                         grants = [capability for capability in ('Tasks', 'Clock', 'Compiler')
                                   if simulated and capability == 'Tasks' or not simulated and ':' + capability in host_parameter(case)[0]]
                         directory = host if not simulated and ':Dir' in host_parameter(case)[0] else None
-                        built = native_build(compiler, runtime, inputs, entry, 'cranelift', work / 'revision-store',
+                        built = native_build(compiler, runtime, inputs, entry, 'direct', work / 'revision-store',
                                              scratch / 'revision-program', limit=case.root_limit, grants=grants,
                                              directory=directory, cc=cc, cwd=host, progress=progress)
                         try:
@@ -784,7 +786,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                 if emulator:
                     cross.extend(['--emulator', str(emulator), '--sysroot', str(sysroot)])
                 command.extend(cross)
-                if engine == 'llvm' and profile == 'release':
+                if profile == 'release':
                     command.append('--release')
                 coverage_out = scratch / 'coverage.json' if agree and determined(case) else None
                 if coverage_out:
@@ -937,8 +939,8 @@ def main():
     parser.add_argument('--schedule-runtime', type=Path)
     parser.add_argument('--evaluator', type=Path, help='test-only hirsel-core-contract-eval backend')
     parser.add_argument('--root', type=Path, default=ROOT)
-    parser.add_argument('--backend', choices=['all', 'evaluator', 'both', 'cranelift', 'llvm', 'direct'], default='both')
-    parser.add_argument('--llvm-profile', choices=['dev', 'release'], default='release')
+    parser.add_argument('--backend', choices=['all', 'evaluator', 'direct'], default='direct')
+    parser.add_argument('--direct-profile', choices=['dev', 'release'], default='dev')
     parser.add_argument('--engines-agree', action='store_true',
                         help='check coverage and MEM-30 on all native builds with --evaluator and a testing runtime')
     parser.add_argument('--filter', action='append', default=[])
@@ -956,14 +958,11 @@ def main():
     root = args.root.resolve()
     contracts = discover(root, args.filter)
     owners = json.loads(Path(__file__).with_name('std_native_owners.json').read_text())
-    engines = ['evaluator', 'cranelift', 'llvm'] if args.backend == 'all' else ['cranelift', 'llvm'] if args.backend == 'both' else [args.backend]
-    if args.backend == 'direct':
-        if args.compiler is None:
-            parser.error('direct requires --compiler')
-        if args.engines_agree or args.replay:
-            parser.error('direct does not support --engines-agree or --replay')
-    elif args.backend != 'evaluator' and (args.compiler is None or args.runtime is None):
-        parser.error('native backends require --compiler and --runtime')
+    engines = ['evaluator', 'direct'] if args.backend == 'all' else [args.backend]
+    if 'direct' in engines and args.compiler is None:
+        parser.error('Direct requires --compiler')
+    if 'direct' in engines and args.runtime is None and (args.backend == 'all' or args.engines_agree or args.replay):
+        parser.error('Combined, agreement and replay checks require --runtime')
     if args.engines_agree and (args.replay or args.backend in ('all', 'evaluator')):
         parser.error('--engines-agree runs the native engines without --replay')
     if args.engines_agree and args.evaluator is None:
@@ -979,7 +978,7 @@ def main():
                typescript=args.typescript, node=args.node,
                schedule_runtime=args.schedule_runtime.resolve() if args.schedule_runtime else None,
                record_runtime=args.record_runtime.resolve() if args.record_runtime else None,
-               llvm_profile=args.llvm_profile, replay=args.replay, agree=args.engines_agree)
+               direct_profile=args.direct_profile, replay=args.replay, agree=args.engines_agree)
     ran = {(row.get('cohort', row['test']), row['file']) for row in rows if row['ran']}
     empty = [selector for selector in args.filter
              if not any(matches_filter(root, case, selector) and

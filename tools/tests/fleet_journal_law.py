@@ -93,7 +93,7 @@ def build_cell_place(hirsel, work, env, *, packed=False, **kwargs):
             os.chown(path, kwargs["user"], kwargs["group"])
     entry = 'packed' if packed else 'main'
     build = [hirsel, "build", package, "--entry", f"hirsel.ai/fleet_journal_law@1/main/{entry}",
-             "--emit", "recipe", "--backend", "cranelift", "--code-store", code,
+             "--emit", "recipe", "--backend", "direct", "--code-store", code,
              "--set", "build.root_limit=2147483648", "--set", "place.n_place=1048576"]
     for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry",
                   "Tasks", "Process", "Stderr"]:

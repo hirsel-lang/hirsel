@@ -30,15 +30,12 @@ case "$(uname -s):$(uname -m)" in
         target=x86_64-unknown-linux-gnu
         runtime_profile=release
         runtime_flags=(--locked)
-        # The Linux publisher rewrites DT_RPATH when it copies the compiler.
-        driver_flags=(-- -C link-arg=-Wl,--disable-new-dtags -C 'link-arg=-Wl,-rpath,$ORIGIN/lib:$ORIGIN/../lib')
         ;;
     Darwin:arm64)
         target=aarch64-apple-darwin
         # Use the shipped runtime profile to remove unused framework references.
         runtime_profile=dist
         runtime_flags=(--locked --config 'profile.dist.panic="abort"')
-        driver_flags=(--)
         ;;
     *)
         printf 'Cargo installation supports Linux x86_64 and macOS arm64.\n' >&2
@@ -87,7 +84,8 @@ fi
 python3 -B tools/buck2/bootstrap_llvm.py
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-cargo rustc --locked --release --target "$target" -p hirsel-cli-bin --bin hirsel "${driver_flags[@]}"
+compiler=${HIRSEL_BIN:-$(command -v hirsel)}
+test -x "$compiler"
 cargo rustc "${runtime_flags[@]}" --profile "$runtime_profile" --target "$target" -p hirsel-core-rt --lib --features standalone \
     --crate-type staticlib -- -C relocation-model=pic
 
@@ -148,9 +146,8 @@ else:
     subprocess.run(command, check=True)
 PY
 
-build="$target_dir/$target/release"
-"$build/hirsel" core-product --install "$stage"
-"$build/hirsel" std-product --install "$stage" --target "$target" \
+"$compiler" core-product --install "$stage"
+"$compiler" std-product --install "$stage" --target "$target" \
     --runtime "$target_dir/$target/$runtime_profile/libhirsel_core_rt.a" --link-kit "$work/kit"
 python3 -B - "$stage" "$work/packs" <<'PY_PACKAGES'
 from pathlib import Path

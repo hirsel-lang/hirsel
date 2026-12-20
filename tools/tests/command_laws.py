@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core/tools"))
 from scratch_xdg import scratch_xdg  # noqa: E402
 
-CHILD_MARK = b"\x01request-child\n"
 
 
 def resolve_input(raw: str) -> str:
@@ -377,9 +376,8 @@ def run_registry(law_bytes, compiler: str, work: Path, base_env: dict[str, str],
     print("registry_admin_completes_without_stdin_or_a_terminal: PASS", flush=True)
 
 
-def tape_request(harness: str, args: list[str], cwd: Path, base_env: dict[str, str]) -> tuple[int, str, str]:
+def tape_request(compiler: str, args: list[str], cwd: Path, base_env: dict[str, str]) -> tuple[int, str, str]:
     env = dict(base_env)
-    env["REQUEST_CHILD_ARGS"] = json.dumps(args)
     for key in ("HIRSEL_PROF_HELPER", "HIRSEL_PROF_IMAGE_HELPER"):
         if key in env:
             resolved = Path(resolve_input(env[key]))
@@ -387,19 +385,12 @@ def tape_request(harness: str, args: list[str], cwd: Path, base_env: dict[str, s
                 resolved = resolved / "prof-image"
             env[key] = str(resolved)
     res = subprocess.run(
-        [harness, "--exact", "native::tests::process::request_child", "--ignored", "--nocapture", "--test-threads=1"],
-        cwd=cwd, env=env, capture_output=True,
+        [compiler, *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
     )
-    def after(b: bytes) -> str:
-        idx = b.find(CHILD_MARK)
-        if idx < 0:
-            raise AssertionError(f"request child did not start (rc={res.returncode}): {b!r}")
-        return b[idx + len(CHILD_MARK):].decode("utf-8", errors="replace")
-    return res.returncode, after(res.stdout), after(res.stderr)
+    return res.returncode, res.stdout, res.stderr
 
 
 def run_panic_trace(law, law_bytes, compiler: str, work: Path, base_env: dict[str, str]) -> None:
-    harness = resolve_input(base_env["HIRSEL_REQUEST_TEST_HARNESS"])
     cwd = work / "panic"
     cwd.mkdir()
 
@@ -414,7 +405,7 @@ def run_panic_trace(law, law_bytes, compiler: str, work: Path, base_env: dict[st
         return fixture, res.stderr.decode("utf-8")
 
     def symbolize(log: str, image: str) -> tuple[int, str, str]:
-        return tape_request(harness, ["prof", "symbolize", log, image], cwd, base_env)
+        return tape_request(compiler, ["prof", "symbolize", log, image], cwd, base_env)
 
     for key in ("HIRSEL_PANIC_ORDINARY", "HIRSEL_PANIC_FIXTURE"):
         fixture, _ = capture(key)

@@ -23,17 +23,16 @@ for pkg in media_bits jwtbind; do
   if [ "$pkg" = media_bits ]; then
     package="$realtime/$pkg"
   fi
-  for mode in dev llvm release; do
+  for mode in dev release; do
     case "$mode" in
-      dev) flags=(--backend cranelift) ;;
-      llvm) flags=(--backend llvm) ;;
+      dev) flags=() ;;
       release) flags=(--release) ;;
     esac
     cache="$out/$pkg-$mode"
     mkdir "$cache"
     cache=$(cd "$cache" && pwd)
     if ! XDG_CACHE_HOME="$cache" XDG_STATE_HOME="$scratch/state-$pkg-$mode" TMPDIR="$scratch" \
-      "$hirsel" test --all "$package" --libraries core --target aarch64-apple-darwin \
+      "$hirsel" test --all "$package" --backend direct --target aarch64-apple-darwin \
       "${flags[@]}" --link-only --json > "$cache/tests.json"; then
       cat "$cache/tests.json"
       exit 1

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::time::Duration;
 
-const PLACE: &str = include_str!("../../../crates/hirsel-cli/src/testdata/dev_place.hirsel");
+const PLACE: &str = include_str!("fixtures/dev_place.hirsel");
 
 struct Dev {
     child: Child,
@@ -359,7 +359,7 @@ fn start_dev(
     let store = workspace.join("store");
     let log = workspace.join("dev.log");
     let mut command = run.command(project);
-    command.args(["dev", "--json", "--backend", "cranelift"]);
+    command.args(["dev", "--json", "--backend", "llvm"]);
     if serving {
         command.arg("--store").arg(&store);
         if let Some(host) = std::env::var_os("HIRSEL_EDIT_LATENCY_PLATFORM_HOST") {
@@ -420,7 +420,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
     if let Some(resources) = &mut resources {
         begin_phase("dev_initial", resources, None);
     }
-    let fixture = run.repository.join("crates/hirsel-cli/src/testdata");
+    let fixture = run.repository.join("core/tools/edit_latency/fixtures");
     let scratch = tempfile::Builder::new()
         .prefix("edit-latency-dev-")
         .tempdir_in(&run.dev_scratch)

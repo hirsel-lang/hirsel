@@ -1,6 +1,5 @@
 """Offline Cargo metadata checks using the released Apple standard libraries."""
 
-load("@prelude//:artifacts.bzl", "ArtifactGroupInfo")
 load("//tools/buck2:platforms.bzl", "special_budget")
 load("//tools/buck2:rust_rules.bzl", "GENERATED_MAPPED_SRCS")
 
@@ -44,8 +43,7 @@ def _check(ctx):
         ctx.attrs.check_args,
         hidden = (
             ctx.attrs.srcs +
-            list(ctx.attrs.mapped_srcs.values()) +
-            [f for dep in ctx.attrs.filegroups for f in dep[ArtifactGroupInfo].artifacts]
+            list(ctx.attrs.mapped_srcs.values())
         ),
     )
     ctx.actions.run(command, category = "apple_metadata_check", identifier = ctx.attrs.triple)
@@ -56,7 +54,6 @@ apple_metadata_check = rule(impl = _check, attrs = {
     "check_args": attrs.list(attrs.string()),
     "srcs": attrs.list(attrs.source()),
     "mapped_srcs": attrs.dict(attrs.string(), attrs.source(), default = {}),
-    "filegroups": attrs.list(attrs.dep(providers = [ArtifactGroupInfo])),
     "sysroot": attrs.exec_dep(),
     "_cargo": attrs.source(default = "root//tools/buck2:cargo-check-tool[bin/cargo]"),
     "_clang": attrs.exec_dep(default = "toolchains//:clang"),
@@ -118,10 +115,6 @@ def apple_metadata_checks(targets):
             mapped_srcs = GENERATED_MAPPED_SRCS | ({
                 "crates/hirsel-distribution/libhirsel_release_zstd.a": "//:hirsel-release-zstd-component[aarch64-apple-darwin]",
             } if triple == "aarch64-apple-darwin" else {}),
-            filegroups = [
-                "//crates/hirsel-llvm/bridge:compiler-source",
-                "//crates/hirsel-llvm-lazy/bridge:compiler-source",
-            ],
             sysroot = "toolchains//:" + name,
             exec_compatible_with = [special_budget("apple_metadata_check")],
         )

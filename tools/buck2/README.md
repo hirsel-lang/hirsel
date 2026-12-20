@@ -5,6 +5,30 @@ remote-execution pool (for example NativeLink, with a shared content-addressed
 cache). Cargo manifests and `Cargo.lock` stay the source of truth: `sync.py`
 derives every Buck2 build file from them, and `cargo build` keeps working.
 
+## Native host inputs
+
+Linux x86-64 uses the release URL and digests in `prepare.py`'s
+`NATIVE_SEEDS` by default. `HIRSEL_SEED_LINUX_X86_64` overrides that pin.
+Apple Silicon needs `HIRSEL_SEED_DARWIN_ARM64` until it has a built-in pin.
+Each override is a JSON object with `url`, `archive_sha256` and
+`executable_sha256`. The archive contains top-level `hirsel`, its companion
+`toolchain/` and the executable helpers `pack_host` and `hirsel-fault-laws`
+under `toolchain/libexec/hirsel/`. The Linux archive also supplies
+`toolchain/tasks-shell`. Staging verifies the shell against the native record.
+
+`python3 tools/buck2/prepare.py --native-only` prints the staged compiler
+path for `HIRSEL_BIN` without provisioning Buck. The CLI's `self-host stage`
+produces the compiler and its companion directory. Preparation copies the
+host helpers separately so that the private fault compiler stays outside
+the shipped companion tree. Ordinary Linux preparation can still use a
+local compiler for targets that do not need either helper.
+
+For Linux x86-64 Direct tests, run `python3 tools/buck2/prepare.py --stage-sim`
+after preparation. The bootstrap CLI builds the decode component needed by
+`//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]`. The second stage
+passes that shell to `self-host stage --tasks-shell` and checks the installed
+bytes before `//:hirsel-native` projects the compiler and its toolchain.
+
 ## Generated files
 
 No lane commits a generated file, so no rebase can conflict on one
@@ -306,9 +330,9 @@ commands, profile provenance, interleaved measurements and the declined BOLT tri
 ```sh
 export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 build //:hirsel-repro --show-full-output  # installed host CLI with std
-.buck2/bin/buck2 test //:hirsel-core-syntax-unittest       # one crate's unit tests
-.buck2/bin/buck2 test -c hirsel.tests=focus //:hirsel-core-front-unittest -- --test-arg=tests::m1_program_manifest --test-arg=--exact
-.buck2/bin/buck2 test //:core-driver-native-openat2   # bodies that need the host's openat2, on this host
+.buck2/bin/buck2 test //:hirsel-pkg-unittest       # one crate's unit tests
+tools/test-filter //:hirsel-sdk-unittest -- tests::sdk_compute_loader_fits_release_ceiling --exact
+.buck2/bin/buck2 test //:hirsel-core-rt-unittest-openat2   # bodies that need the host's openat2, on this host
 tools/affected                                    # every target the change can affect
 python3 tools/buck2/fmt.py                       # format changed Rust
 ```
@@ -385,7 +409,7 @@ outside any source workspace.
 ```sh
 prefix="$(.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:place-test-images --show-full-simple-output)"
 touch build.jsonl
-HIRSEL_LAW_REPORT="$PWD/build.jsonl" "$prefix/hirsel" build "$client" --release --backend llvm "$@"
+HIRSEL_LAW_REPORT="$PWD/build.jsonl" "$prefix/hirsel" build "$client" --release --backend direct "$@"
 ```
 
 The report appends a begin record and a completion record per phase. Match
@@ -725,7 +749,7 @@ executor journal supplies memory-kill records.
 python3 tools/buck2/test_sizes_from_usage.py --usage /tmp/usage-*.log \
   --pss /tmp/trace-*.jsonl --kills /tmp/kills.txt
 # Refresh selected binaries without discarding other measurements:
-python3 tools/buck2/test_sizes_from_usage.py --only hirsel-core-driver-unittest \
+python3 tools/buck2/test_sizes_from_usage.py --only hirsel-core-rt-unittest \
   --usage /tmp/usage-*.log --pss /tmp/trace-*.jsonl
 ```
 

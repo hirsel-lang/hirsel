@@ -184,7 +184,7 @@ class CpuRequests(unittest.TestCase):
         for mode in ('pool', 'focus'):
             module = self.platforms(mode)
             # A per-case binary's undeclared cases keep its measured request.
-            for binary in ('hirsel-rt-test-it', 'unknown-test', 'hirsel-cli-test-cli'):
+            for binary in ('hirsel-rt-test-it', 'unknown-test', 'hirsel-cli-launcher-unittest'):
                 measured = module['TEST_REQUESTS'].get(binary, module['DEFAULT_TEST_REQUEST'])
                 request = module['test_request'](binary)
                 self.assertEqual(request, [1 if mode == 'focus' else measured[0], *measured[1:]])

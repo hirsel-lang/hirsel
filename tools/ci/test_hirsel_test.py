@@ -120,7 +120,7 @@ class ProducerIdentityTest(unittest.TestCase):
 
 class SuiteResolutionTest(unittest.TestCase):
     def test_store_s1_suites_cover_all_backends_shards_and_smoke(self):
-        for backend in ("cranelift", "llvm", "llvm-release"):
+        for backend in ("direct", "direct-release"):
             group = hirsel_test.resolve_suite_group(f"store-s1-{backend}")
             self.assertEqual(len(group), store_tests.S1_NATIVE_SHARDS)
             for idx, name in enumerate(group, 1):
@@ -129,83 +129,78 @@ class SuiteResolutionTest(unittest.TestCase):
                 self.assertEqual(spec.backend, backend)
                 self.assertEqual(spec.shard, (idx, store_tests.S1_NATIVE_SHARDS))
 
-        smoke = hirsel_test.resolve_suite(ROOT, "store-s1-llvm-release-smoke")
-        self.assertEqual(smoke.backend, "llvm-release")
+        smoke = hirsel_test.resolve_suite(ROOT, "store-s1-direct-release-smoke")
+        self.assertEqual(smoke.backend, "direct-release")
         self.assertEqual(smoke.exact, tuple(store_tests.RELEASE_SMOKE))
 
-        crash = hirsel_test.resolve_suite(ROOT, "store-crash-cranelift")
+        crash = hirsel_test.resolve_suite(ROOT, "store-crash-direct")
         self.assertEqual(crash.package, "core/programs/store-crash")
         self.assertTrue(crash.require_places_harness)
 
         sim = hirsel_test.resolve_suite(ROOT, "store-crash-sim")
         self.assertEqual(sim.package, "core/programs/store")
-        self.assertEqual(sim.backend, "cranelift")
+        self.assertEqual(sim.backend, "direct")
         self.assertEqual(sim.exact, (hirsel_test.STORE_CRASH_SIM_DEF,))
         self.assertEqual(sim.seed, 0)
-        self.assertTrue(sim.laws)
         self.assertEqual(sim.repeat, 2)
         self.assertTrue(sim.check_crash_sim_trace)
         self.assertTrue(sim.force_rerun)
 
     def test_runner_direct_suites_cover_generation_app_http_watch_budgets_and_package(self):
-        gen = hirsel_test.resolve_suite(ROOT, "runner-generation-cranelift")
+        gen = hirsel_test.resolve_suite(ROOT, "runner-generation-direct")
         self.assertEqual(gen.package, "core/programs/runner")
-        self.assertEqual(gen.backend, "cranelift")
+        self.assertEqual(gen.backend, "direct")
         self.assertTrue(gen.require_places_harness)
         self.assertEqual(len(gen.exact), 22)
         self.assertIn("runner@1/runner/resident_head_switches_generation", gen.exact)
         self.assertIn("runner@1/runner/switched_http_route_answers_from_successor", gen.exact)
 
-        app_http = hirsel_test.resolve_suite(ROOT, "runner-app-http-cranelift")
+        app_http = hirsel_test.resolve_suite(ROOT, "runner-app-http-direct")
         self.assertEqual(app_http.package, "core/programs/runner")
-        self.assertEqual(app_http.backend, "cranelift")
+        self.assertEqual(app_http.backend, "direct")
         self.assertEqual(app_http.filters, (hirsel_test.RUNNER_APP_HTTP_FILTER,))
         self.assertTrue(app_http.require_places_harness)
 
-        watch = hirsel_test.resolve_suite(ROOT, "runner-front-watch-cranelift")
+        watch = hirsel_test.resolve_suite(ROOT, "runner-front-watch-direct")
         self.assertEqual(watch.exact, (hirsel_test.RUNNER_FRONT_WATCH_DEF,))
         self.assertTrue(watch.require_places_harness)
-        # Front row Cranelift already covers front_watch in both PR and nightly groups.
-        front_row = hirsel_test.resolve_suite(ROOT, "runner-front-row-cranelift")
+        front_row = hirsel_test.resolve_suite(ROOT, "runner-front-row-direct")
         self.assertIn(hirsel_test.RUNNER_FRONT_WATCH_DEF, front_row.exact)
 
-        sse_rel = hirsel_test.resolve_suite(ROOT, "runner-app-http-sse-llvm-release")
-        self.assertEqual(sse_rel.backend, "llvm-release")
+        sse_rel = hirsel_test.resolve_suite(ROOT, "runner-app-http-sse-direct-release")
+        self.assertEqual(sse_rel.backend, "direct-release")
         self.assertEqual(sse_rel.exact, (hirsel_test.RUNNER_APP_HTTP_SSE_DEF,))
         self.assertTrue(sse_rel.require_places_harness)
 
-        budget_rel = hirsel_test.resolve_suite(ROOT, "runner-operate-budgets-llvm-release")
-        self.assertEqual(budget_rel.backend, "llvm-release")
+        budget_rel = hirsel_test.resolve_suite(ROOT, "runner-operate-budgets-direct-release")
+        self.assertEqual(budget_rel.backend, "direct-release")
         self.assertEqual(budget_rel.exact, (hirsel_test.RUNNER_OPERATE_BUDGETS_DEF,))
         self.assertTrue(budget_rel.require_places_harness)
 
-        full_runner = hirsel_test.resolve_suite(ROOT, "runner-cranelift")
+        full_runner = hirsel_test.resolve_suite(ROOT, "runner-direct")
         self.assertEqual(full_runner.package, "core/programs/runner")
-        self.assertEqual(full_runner.backend, "cranelift")
+        self.assertEqual(full_runner.backend, "direct")
         self.assertEqual(full_runner.exact, ())
         self.assertEqual(full_runner.filters, ())
         self.assertTrue(full_runner.require_places_harness)
 
-    def test_runner_front_suites_partition_every_front_law_once_per_engine(self):
+    def test_runner_front_suites_partition_every_front_law_once_on_direct(self):
         all_names = hirsel_test.resolve_suite_group("runner-front-all")
         self.assertEqual(len(all_names), 9)
         pr_names = hirsel_test.resolve_suite_group("runner-front-pr")
         self.assertEqual(len(pr_names), 8)
-        self.assertTrue(set(pr_names) < set(all_names))
+        self.assertEqual(set(pr_names), set(all_names) - {"runner-front-link-direct"})
+        with self.assertRaises(hirsel_test.Refused):
+            hirsel_test.resolve_suite(ROOT, "runner-front-h2-eval")
 
         covered = []
-        direct_names = hirsel_test.resolve_suite_group("runner-front-all", front_backend="direct")
-        for name, direct in zip(all_names, direct_names, strict=True):
+        for name in all_names:
             spec = hirsel_test.resolve_suite(ROOT, name)
             self.assertEqual(spec.package, "core/programs/runner")
             self.assertTrue(spec.exact, name)
-            if name == "runner-front-route-cranelift":
+            if name == "runner-front-route-direct":
                 self.assertTrue(spec.require_places_harness)
-            self.assertEqual(spec.backend, "cranelift")
-            native = hirsel_test.resolve_suite(ROOT, direct)
-            self.assertEqual(native.backend, "direct")
-            self.assertEqual(native.exact, spec.exact)
-            self.assertEqual(native.require_places_harness, spec.require_places_harness)
+            self.assertEqual(spec.backend, "direct")
             for definition in spec.exact:
                 self.assertTrue(definition.startswith("runner@1/runner/"), definition)
                 covered.append(definition.removeprefix("runner@1/runner/"))
@@ -217,21 +212,19 @@ class SuiteResolutionTest(unittest.TestCase):
             for law in runner_rest.front_laws(ROOT, file_name)
         }
         self.assertEqual(set(covered), expected)
-        with self.assertRaisesRegex(hirsel_test.Refused, "unknown CI suite"):
-            hirsel_test.resolve_suite(ROOT, "runner-front-edge-eval")
 
-    def test_nightly_group_partitions_all_store_and_runner_suites(self):
+    def test_nightly_group_partitions_all_48_store_and_runner_suites(self):
         nightly = hirsel_test.resolve_suite_group("store-runner-nightly")
-        self.assertEqual(len(nightly), 64)
-        self.assertEqual(len(set(nightly)), 64)
+        self.assertEqual(len(nightly), 48)
+        self.assertEqual(len(set(nightly)), 48)
         self.assertTrue(set(hirsel_test.resolve_suite_group("runner-front-all")) <= set(nightly))
         for required in (
-            "store-crash-cranelift",
+            "store-crash-direct",
             "store-crash-sim",
-            "runner-generation-cranelift",
-            "runner-app-http-cranelift",
-            "runner-app-http-sse-llvm-release",
-            "runner-operate-budgets-llvm-release",
+            "runner-generation-direct",
+            "runner-app-http-direct",
+            "runner-app-http-sse-direct-release",
+            "runner-operate-budgets-direct-release",
         ):
             self.assertIn(required, nightly)
         partitioned = [
@@ -241,7 +234,7 @@ class SuiteResolutionTest(unittest.TestCase):
         ]
         self.assertCountEqual(partitioned, nightly)
         with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
-            hirsel_test.slice_part(nightly, (65, 65))
+            hirsel_test.slice_part(nightly, (49, 49))
 
 
 class SelectionAndVerdictTest(unittest.TestCase):
@@ -317,7 +310,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
 
             def fake_run(report_body: str, returncode: int = 0):
                 def _runner(cmd, cwd=None, env=None, stdout=None, stderr=None, check=False):
-                    Path(env["HIRSEL_LAW_REPORT"]).write_text(report_body)
+                    stdout.write(report_body)
                     return unittest.mock.Mock(returncode=returncode)
                 return _runner
 
@@ -329,7 +322,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
                 rc, receipt = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/ok_exec", "store@1/store/ok_cached"),
                     known_reds_path=known,
                 )
@@ -343,7 +336,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
                 rc, receipt = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/ok_exec", "store@1/store/ok_cached"),
                     rerun=True, known_reds_path=known,
                 )
@@ -357,13 +350,13 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(known_red_report, 1)):
                 rc_strict, receipt_strict = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/bad_known",),
                     known_reds_path=known, allow_known_reds=False,
                 )
                 rc_allow, receipt_allow = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/bad_known",),
                     known_reds_path=known, allow_known_reds=True,
                 )
@@ -380,7 +373,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(new_red_report, 1)):
                 rc_new, receipt_new = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/bad_new",),
                     known_reds_path=known, allow_known_reds=True,
                 )
@@ -394,21 +387,20 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
                 rc_mis, receipt_mis = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=("store@1/store/ok_exec",),
                     known_reds_path=known,
                 )
             self.assertEqual(rc_mis, 1)
             self.assertTrue(any("selection mismatch" in p for p in receipt_mis["problems"]))
 
-    def test_store_crash_sim_repeats_checks_traces_and_uses_record_runtime(self):
+    def test_store_crash_sim_repeats_and_checks_native_traces(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             hirsel, producer = self._setup_pkg(root)
-            contained = root / "libcontained.a"
-            record = root / "librecord.a"
-            contained.write_bytes(b"")
-            record.write_bytes(b"")
+            (root / "core/vendor").mkdir()
+
+            (root / "core/programs/hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["store"])\n')
 
             def make_report(trace: str, fault: str, *, seed: int = 0) -> str:
                 return _report_envelope([
@@ -433,24 +425,25 @@ class SelectionAndVerdictTest(unittest.TestCase):
             ]
 
             def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, check=False):
+                self.assertEqual(cwd, root / "core/programs")
                 seen_cmds.append(list(cmd))
-                Path(env["HIRSEL_LAW_REPORT"]).write_text(responses.pop(0))
+                stdout.write(responses.pop(0))
                 return unittest.mock.Mock(returncode=0)
 
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
                 rc, receipt = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
-                    rerun=True, runtime=contained, record_runtime=record,
-                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                    rerun=True,
+                    seed=0, repeat=2, check_crash_sim_trace=True,
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(len(seen_cmds), 2)
             for cmd in seen_cmds:
-                self.assertIn(str(record.resolve()), cmd)
-                self.assertNotIn(str(contained.resolve()), cmd)
-                self.assertIn("--laws", cmd)
+                self.assertEqual(cmd[1:6], ["test", "store", "--all", "--backend", "direct"])
+                self.assertEqual(cmd[cmd.index("--package-store") + 1], "../vendor")
+                self.assertNotIn("--runtime", cmd)
                 self.assertIn("--seed", cmd)
                 self.assertIn("--rerun", cmd)
             self.assertEqual(receipt["counts"]["selected"], 2)
@@ -468,10 +461,10 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
                 rc_diff, receipt_diff = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
-                    rerun=True, runtime=contained, record_runtime=record,
-                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                    rerun=True,
+                    seed=0, repeat=2, check_crash_sim_trace=True,
                 )
             self.assertEqual(rc_diff, 1)
             self.assertTrue(any("nondeterministic crash sim trace" in p for p in receipt_diff["problems"]))
@@ -484,10 +477,10 @@ class SelectionAndVerdictTest(unittest.TestCase):
             with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
                 rc_seed, receipt_seed = hirsel_test.run_selection(
                     root=root, hirsel=hirsel, producer=producer,
-                    package="core/programs/store", backend="cranelift",
+                    package="core/programs/store", backend="direct",
                     exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
-                    rerun=True, runtime=contained, record_runtime=record,
-                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                    rerun=True,
+                    seed=0, repeat=2, check_crash_sim_trace=True,
                 )
             self.assertEqual(rc_seed, 1)
             self.assertTrue(any("seed mismatch" in p for p in receipt_seed["problems"]))

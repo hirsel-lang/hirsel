@@ -3,9 +3,9 @@
     tools/toolchain-dist/build --host aarch64-apple-darwin --output DIR --runtime-archives DIR [--work DIR]
     tools/toolchain-dist/build --host aarch64-apple-darwin --check-fresh PREFIX
 
-The Mac builds the compiler and Exec helper with Cargo and packages:
+The Mac uses the native HIRSEL_BIN installation and builds the Exec helper with Cargo. It packages:
 
-- the compiler, Cargo's `dist` profile against the pinned LLVM tree
+- the native compiler with its signed platform host and pinned LLVM tree
   (tools/buck2/bootstrap_llvm.py), whose ld.lld and libLLVM.23.1.dylib ship;
 - the Darwin runtime archives built for the release commit;
 - the Darwin link kit, the text stubs link_kit.py makes from Hirsel's allowlists
@@ -25,7 +25,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shlex
 import shutil
 import struct
 import subprocess
@@ -107,6 +106,11 @@ def load_commands(data):
                 section = at + 72 + 80 * index
                 sectname = data[section:section + 16].rstrip(b'\0').decode()
                 length, = struct.unpack_from('<Q', data, section + 40)
+                if name == '__TEXT' and sectname == '__hirsel_host':
+                    offset, = struct.unpack_from('<I', data, section + 48)
+                    if 'embedded_host' in facts or not length or offset + length > len(data):
+                        raise ValueError('invalid embedded platform host')
+                    facts['embedded_host'] = data[offset:offset + length]
                 flags, = struct.unpack_from('<I', data, section + 64)
                 if (flags & 0xff in (S_MOD_INIT_FUNC_POINTERS, S_INIT_FUNC_OFFSETS)
                         or sectname in ('__mod_init_func', '__init_offsets')) and length:
@@ -174,9 +178,9 @@ def file_class(relative):
         return dict(filetype=MH_DYLIB, dylibs={LIBSYSTEM, LIBCXX, LIBZ}, rpaths=[], init=None, id=LIBLLVM_ID)
     if relative.startswith('libexec/hirsel/') or relative.startswith('witness/'):
         # A program the bundle's compiler links: the link policy of
-        # hirsel-native-link's native_debug::macho_structure (the kit's system
-        # libraries only, no search path, no initializers), which the driver's
-        # laws hold for the images they link. The bundle's other files have
+        # the kit's system
+        # libraries only, no search path, no initializers. The driver's
+        # laws cover the images it links. The bundle's other files have
         # their own rules, so this check reads every class here.
         return dict(filetype=MH_EXECUTE, dylibs=set(SYSTEM.values()), subset=True, rpaths=[], init=[])
     return None
@@ -301,192 +305,18 @@ def link_kit_tree(work):
     return kit
 
 
-_RELINK_WRAPPER = """#!{python}
-import json
-import os
-from pathlib import Path
-import shlex
-import shutil
-import subprocess
-import sys
-
-relink = Path(os.environ['HIRSEL_RELINK_DIR']).resolve()
-raw_tmp = os.environ['HIRSEL_RUSTC_TMP']
-tmp = Path(raw_tmp).resolve()
-args = sys.argv[1:]
-saved_tmp = relink / 'tmp'
-saved_objs = relink / 'objs'
-if saved_tmp.exists():
-    shutil.rmtree(saved_tmp)
-if saved_objs.exists():
-    shutil.rmtree(saved_objs)
-if tmp.exists():
-    shutil.copytree(tmp, saved_tmp)
-else:
-    saved_tmp.mkdir(parents=True)
-saved_objs.mkdir(parents=True)
-
-tmp_prefixes = tuple(dict.fromkeys([str(tmp), raw_tmp]))
-saved_tmp_str = str(saved_tmp)
-copied = {{}}
-
-
-def rewrite_tmp(text):
-    for prefix in tmp_prefixes:
-        if prefix in text:
-            text = text.replace(prefix, saved_tmp_str)
-    return text
-
-
-def preserve(path_text):
-    rewritten = rewrite_tmp(path_text)
-    if rewritten != path_text:
-        return rewritten
-    if path_text in copied:
-        return copied[path_text]
-    candidate = Path(path_text)
-    if candidate.is_file() and (
-        candidate.suffix in ('.o', '.a', '.rlib')
-        or any(part.startswith('rustc') for part in candidate.parts)
-    ):
-        target = saved_objs / f'{{len(copied)}}-' / candidate.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(candidate, target)
-        copied[path_text] = str(target)
-        return copied[path_text]
-    return path_text
-
-
-def save_aux_file(path):
-    rewritten = rewrite_tmp(str(path))
-    if rewritten != str(path):
-        return Path(rewritten)
-    key = str(path)
-    if key in copied:
-        return Path(copied[key])
-    saved = saved_objs / f'aux-{{len(copied)}}-' / path.name
-    saved.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, saved)
-    copied[key] = str(saved)
-    return saved
-
-
-def rewrite_filelist(path):
-    lines = path.read_text(encoding='utf-8').splitlines()
-    path.write_text('\\n'.join(preserve(line) for line in lines) + ('\\n' if lines else ''), encoding='utf-8')
-
-
-def rewrite_response_file(path):
-    raw = path.read_text(encoding='utf-8')
-    tokens = shlex.split(raw)
-    rewritten = []
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token == '-filelist' and index + 1 < len(tokens):
-            saved = save_aux_file(Path(tokens[index + 1]))
-            if saved.is_file():
-                rewrite_filelist(saved)
-            rewritten.extend([token, str(saved)])
-            index += 2
-            continue
-        if token.startswith('-Wl,-filelist,'):
-            saved = save_aux_file(Path(token.split(',', 2)[2]))
-            if saved.is_file():
-                rewrite_filelist(saved)
-            rewritten.append('-Wl,-filelist,' + str(saved))
-            index += 1
-            continue
-        rewritten.append(preserve(token))
-        index += 1
-    path.write_text('\\n'.join(shlex.quote(token) for token in rewritten) + '\\n', encoding='utf-8')
-
-
-rewritten_args = []
-for arg in args:
-    if arg.startswith('@'):
-        saved_resp = save_aux_file(Path(arg[1:]))
-        if saved_resp.is_file():
-            rewrite_response_file(saved_resp)
-        rewritten_args.append('@' + str(saved_resp))
-    elif arg.startswith('-Wl,@'):
-        saved_resp = save_aux_file(Path(arg[5:]))
-        if saved_resp.is_file():
-            rewrite_response_file(saved_resp)
-        rewritten_args.append('-Wl,@' + str(saved_resp))
-    elif arg.startswith('-Wl,-filelist,'):
-        saved_list = save_aux_file(Path(arg.split(',', 2)[2]))
-        if saved_list.is_file():
-            rewrite_filelist(saved_list)
-        rewritten_args.append('-Wl,-filelist,' + str(saved_list))
-    else:
-        rewritten_args.append(preserve(arg))
-
-(relink / 'link.json').write_text(
-    json.dumps({{'argv': rewritten_args, 'cwd': os.getcwd()}}, indent=2) + '\\n',
-    encoding='utf-8',
-)
-raise SystemExit(subprocess.run(['cc', *args]).returncode)
-"""
-
-
-def _replace_output_arg(argv, destination):
-    """Replace `-o <path>` in argv (or inside an @response file) and return the new argv."""
-    result = list(argv)
-    for index, token in enumerate(result):
-        if token == '-o' and index + 1 < len(result):
-            result[index + 1] = str(destination)
-            return result
-        if token.startswith('-o') and len(token) > 2:
-            result[index] = '-o' + str(destination)
-            return result
-    for index, token in enumerate(result):
-        if not token.startswith('@'):
-            continue
-        resp = Path(token[1:])
-        tokens = shlex.split(resp.read_text(encoding='utf-8'))
-        for inner, item in enumerate(tokens):
-            if item == '-o' and inner + 1 < len(tokens):
-                tokens[inner + 1] = str(destination)
-                patched = resp.with_name(resp.name + '.relink')
-                patched.write_text('\n'.join(shlex.quote(t) for t in tokens) + '\n', encoding='utf-8')
-                result[index] = '@' + str(patched)
-                return result
-    raise ValueError('captured linker command had no -o output argument')
-
-
-def _relink_with_host(relink_dir, host, destination, env):
-    record = json.loads((relink_dir / 'link.json').read_text(encoding='utf-8'))
-    argv = _replace_output_arg(record['argv'], destination)
-    argv.extend(['-Wl,-sectcreate,__TEXT,__hirsel_host', '-Xlinker', str(host)])
-    run(['cc', *argv], cwd=record['cwd'], env=env)
-    if not destination.is_file():
-        raise RuntimeError(f'relink did not produce {destination}')
-
-
 def build(output, work, archives):
     require_host()
     work.mkdir(parents=True, exist_ok=True)
     llvm = work / 'llvm'
     run([sys.executable, ROOT / 'tools/buck2/bootstrap_llvm.py', '--output', llvm], cwd=ROOT)
     env = cargo_env(work, llvm)
-    cli = ['--locked', '--profile', 'dist', '-p', 'hirsel-cli-bin']
-    driver = [*cli, '--bin', 'hirsel']
-    # The libc crate asks for libiconv on Apple targets and the compiler uses no
-    # name from it; the linker drops each library the image does not use.
-    unused_dylibs = ['-C', 'link-arg=-Wl,-dead_strip_dylibs']
-    relink_dir = (work / 'relink').resolve()
-    rustc_tmp = (work / 'rustc-tmp').resolve()
-    for path in (relink_dir, rustc_tmp):
-        if path.exists():
-            shutil.rmtree(path)
-        path.mkdir(parents=True)
-    wrapper = relink_dir / 'hirsel-cc-wrapper'
-    wrapper.write_text(_RELINK_WRAPPER.format(python=sys.executable), encoding='utf-8')
-    wrapper.chmod(0o755)
-    driver_env = dict(env, TMPDIR=str(rustc_tmp), HIRSEL_RELINK_DIR=str(relink_dir),
-                      HIRSEL_RUSTC_TMP=str(rustc_tmp))
-    run(['cargo', 'rustc', *driver, '--', *unused_dylibs, '-C', f'linker={wrapper}'], cwd=ROOT, env=driver_env)
+    if not env.get("HIRSEL_BIN"):
+        raise SystemExit("Set HIRSEL_BIN to the staged Apple Silicon compiler with its native helpers")
+    compiler = Path(env["HIRSEL_BIN"]).resolve(strict=True)
+    pack = (compiler.parent / 'libexec/hirsel/pack_host').resolve(strict=True)
+    for binary in (compiler, pack):
+        run(['/usr/bin/codesign', '--verify', '--strict', binary])
     helper = 'hirsel-exec-helper'
     run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', TARGET,
          '--jobs', '8', '-p', helper, '--bin', helper], cwd=ROOT, env=env)
@@ -499,7 +329,6 @@ def build(output, work, archives):
     profiler_image = work / 'target' / TARGET / 'dist' / profiler
     run(['/usr/bin/codesign', '--force', '--sign', '-', profiler_image])
     kit = link_kit_tree(work)
-    compiler = work / 'target/dist/hirsel'
     scratch = work / 'install'
     if scratch.exists():
         shutil.rmtree(scratch)
@@ -527,10 +356,8 @@ def build(output, work, archives):
              '-o', program], env=install, stdout=subprocess.DEVNULL)
     with reader.open('rb') as source, reader.with_suffix(f'.{TARGET}.pin').open('wb') as pin:
         run([binder, str(reader.stat().st_size)], stdin=source, stdout=pin, env=install)
-    run(['cargo', 'rustc', *cli, '--bin', 'hirsel-pack-host', '--', *unused_dylibs],
-        cwd=ROOT, env=env)
     pack_host = output / 'libexec/hirsel/pack_host'
-    shutil.copy2(work / 'target/dist/hirsel-pack-host', pack_host)
+    shutil.copy2(pack, pack_host)
     run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])
     programs = ROOT / 'tools/toolchain-dist/toolchain_programs.py'
     packages = hcfg.read(ROOT / 'core/programs/toolchain-packages.hcfg', 'toolchain_v1.Packages')['packages']
@@ -550,18 +377,9 @@ def build(output, work, archives):
     run([sys.executable, programs, 'helpers', Path(__file__).with_name('product.hcfg'),
          output, ROOT / 'core/programs/platform', scratch, host, retain], env=install)
     run(['/usr/bin/codesign', '-v', '--strict', host])
-    # Embed the platform host into the signed compiler image. Reuse the
-    # captured link inputs from the first pass to avoid a second fat-LTO pass.
-    if (relink_dir / 'link.json').is_file():
-        relinked = relink_dir / 'hirsel'
-        _relink_with_host(relink_dir, host, relinked, env)
-        shutil.copy2(relinked, output / 'hirsel')
-    else:
-        run(['cargo', 'rustc', *driver, '--', *unused_dylibs, '-C', 'link-arg=-Wl,-sectcreate,__TEXT,__hirsel_host',
-             '-C', 'link-arg=-Xlinker', '-C', f'link-arg={host}'], cwd=ROOT, env=env)
-        shutil.copy2(compiler, output / 'hirsel')
-    shutil.rmtree(relink_dir, ignore_errors=True)
-    shutil.rmtree(rustc_tmp, ignore_errors=True)
+    installed = (output / 'hirsel').read_bytes()
+    if load_commands(installed).get('embedded_host') != host.read_bytes():
+        raise ValueError('the installed compiler does not embed the platform host built from this checkout')
     return llvm
 
 

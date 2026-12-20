@@ -725,7 +725,7 @@ def runner_wake_report(args, work, engine, row, base, store, dir_for):
                '--grant', 'Net=Listen 127.0.0.0/8 0-65535', '-o', str(child)]
     for capability in ('Clock', 'Tasks', 'Random', 'Telemetry', 'Process', 'Stderr'):
         command += ['--grant', capability]
-    if engine == 'llvm':
+    if engine == 'direct':
         command.append('--release')
     if args.cc:
         command += ['--cc', str(args.cc.resolve())]
@@ -742,7 +742,7 @@ def runner_wake_report(args, work, engine, row, base, store, dir_for):
                '--set', 'build.root_limit=268435456', '-o', str(catalog)]
     for grant in ('Clock', 'Random', 'Tasks', 'Stdin'):
         command += ['--grant', grant]
-    if engine == 'llvm':
+    if engine == 'direct':
         command.append('--release')
     if args.cc:
         command += ['--cc', str(args.cc.resolve())]

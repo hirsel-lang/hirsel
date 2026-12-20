@@ -125,10 +125,6 @@ class InstallCargoToolchainDarwin(unittest.TestCase):
                 '    print(json.dumps({"target_directory": str(target_dir)}))\n'
                 '    raise SystemExit(0)\n'
                 'if sys.argv[1] == "rustc":\n'
-                '    driver = target_dir / "aarch64-apple-darwin/release/hirsel"\n'
-                '    driver.parent.mkdir(parents=True, exist_ok=True)\n'
-                f'    driver.write_text({hirsel_wrapper!r}, encoding="utf-8")\n'
-                '    driver.chmod(0o755)\n'
                 '    runtime = target_dir / "aarch64-apple-darwin/dist/libhirsel_core_rt.a"\n'
                 '    runtime.parent.mkdir(parents=True, exist_ok=True)\n'
                 '    runtime.write_bytes(b"!<arch>\\n")\n'
@@ -179,6 +175,7 @@ class InstallCargoToolchainDarwin(unittest.TestCase):
 
             env = os.environ.copy()
             env['PATH'] = f'{fake_bin}{os.pathsep}{env.get("PATH", os.defpath)}'
+            env['HIRSEL_BIN'] = str(tmp / 'hirsel-wrapper')
             env['TMPDIR'] = str(tmp)
             env['HIRSEL_CONFIG_PROJECTIONS'] = env.get('HIRSEL_CONFIG_PROJECTIONS') or str(
                 ROOT / '.buck2/config-projections.json'

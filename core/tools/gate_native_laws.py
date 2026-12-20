@@ -99,14 +99,14 @@ def main():
     parser.add_argument('--record-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_RECORD_ARCHIVE'))
     parser.add_argument('--cc', type=Path, default=(Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang')
                         if 'LLVM_SYS_231_PREFIX' in os.environ else None)
-    parser.add_argument('--backend', action='append', choices=['cranelift', 'llvm'])
+    parser.add_argument('--backend', action='append', choices=['direct'])
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--filter', action='append', default=[])
     parser.add_argument('--shard', type=parse_shard, default=(1, 1),
                         help='run shard I/N of native-runnable laws; shard 1 also runs FFI')
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = parser.parse_args()
-    engines = args.backend or ['cranelift', 'llvm']
+    engines = args.backend or ['direct']
 
     class Laws(unittest.TestCase):
         def test_every_native_runnable_law(self):

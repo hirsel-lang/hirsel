@@ -28,7 +28,8 @@ import bootstrap_store
 
 ROOT = Path(__file__).resolve().parents[2]
 PINS = json.loads(Path(__file__).with_name('pins.json').read_text())
-PIN = bootstrap_store.host_pin(PINS, 'buck2')
+# Apple Silicon runs prepare.py --native-only without a Linux Buck client.
+PIN = None if sys.platform == 'darwin' else bootstrap_store.host_pin(PINS, 'buck2')
 OVERLAY = ROOT / 'tools/buck2/prelude_overlay.py'
 
 
@@ -83,6 +84,8 @@ def prepare_tool(name, lock_fd, env):
 
 
 def prepare_client(state, lock_fd):
+    if PIN is None:
+        raise ValueError("no Buck2 client for macOS; use prepare.py --native-only")
     destination = state / 'bin'
     if destination.is_symlink():
         raise SystemExit('Refusing a symlinked executable directory')

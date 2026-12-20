@@ -341,7 +341,7 @@ def _emit_cp_recipe(hirsel, pkg_dir, code_dir, env, *, frozen=False, seated=Fals
     args = [str(hirsel), "build", str(pkg_dir), "--emit", "recipe",
             "--code-store", str(code_dir)]
     if not default_backend:
-        args.extend(["--backend", "cranelift"])
+        args.extend(["--backend", "direct"])
     if seated:
         args.extend([
             "--dir", ".",

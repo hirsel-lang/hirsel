@@ -741,8 +741,8 @@ The URL cannot contain user information, a query or fragment, percent escapes,
 backslashes, or empty, `.` or `..` path components. See
 [Git sources](packages.md#git-sources) for when a route can be used.
 
-[input]: ../../crates/hirsel-core-syntax/src/parser/borrowed.rs
-[data-parser]: ../../crates/hirsel-core-syntax/src/parser/document.rs
+[input]: ../../compiler/hirsel-source/lex.hirsel
+[data-parser]: ../../compiler/hirsel-source/hcfg.hirsel
 [scalar-reader]: ../../crates/hirsel-data/src/scalar.rs
 [data-reader]: ../../crates/hirsel-data/src/read.rs
 [data-limits]: ../../crates/hirsel-data/src/lib.rs

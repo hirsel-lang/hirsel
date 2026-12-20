@@ -42,8 +42,8 @@ class Sweep(unittest.TestCase):
     def test_zero_and_ignored_only_selections_are_red(self):
         for name, details in (
             ('cli-native', 'test skipped ... ignored\n'),
-            ('core-native-laws-cranelift', 'Ran 0 tests in 0.0s\nOK\n'),
-            ('core-native-laws-cranelift', 'Ran 1 test in 0.0s\nOK (skipped=1)\n'),
+            ('core-native-laws-direct', 'Ran 0 tests in 0.0s\nOK\n'),
+            ('core-native-laws-direct', 'Ran 1 test in 0.0s\nOK (skipped=1)\n'),
         ):
             with self.subTest(name=name, details=details):
                 row = SWEEP['summarize']([(name, result(details))], name)
@@ -58,10 +58,10 @@ class Sweep(unittest.TestCase):
         self.assertEqual(row['targets'][0]['details'], details)
 
     def test_missing_results_and_wrong_suite_are_red(self):
-        self.assertEqual(SWEEP['summarize']([], 'core-native-laws-cranelift')['errors'], ['core-native-laws-cranelift: no test results'])
+        self.assertEqual(SWEEP['summarize']([], 'core-native-laws-direct')['errors'], ['core-native-laws-direct: no test results'])
         self.assertTrue(SWEEP['summarize']([('other', result(RUST))], 'cli-native')['errors'])
 
-    def test_only_native_receives_the_serial_libtest_argument(self):
+    def test_script_gates_receive_no_libtest_argument(self):
         execute = SWEEP['execute']
         with tempfile.TemporaryDirectory() as directory, patch.dict(execute.__globals__, wait_load=lambda: 0), \
              patch('subprocess.run', return_value=SimpleNamespace(returncode=0)):
@@ -71,7 +71,7 @@ class Sweep(unittest.TestCase):
                                          [(target, result(PYTHON if target in SWEEP['UNITTEST_SUITES'] else RUST))])
                 row = execute(suite, Path(directory) / 'result', logger)
                 self.assertEqual(row['errors'], [])
-                self.assertEqual('--test-arg=--test-threads=1' in row['command'], target == 'cli-native')
+                self.assertNotIn('--test-arg=--test-threads=1', row['command'])
                 self.assertIn('//:' + target, row['command'])
 
     def test_a_red_does_not_prevent_the_other_suite_and_the_dated_report(self):
@@ -82,7 +82,7 @@ class Sweep(unittest.TestCase):
                 descriptor, path = tempfile.mkstemp(suffix='.json', dir=directory)
                 def execute(suite, base, logger):
                     return dict(suite=suite[1], bodies=1, duration_seconds=1.0, log='log',
-                                errors=['native red'] if red and suite[0] == 'cli-native' else [])
+                                errors=['native red'] if red and suite[0] == 'laws-direct' else [])
                 with patch.dict(main.__globals__, ROOT=directory, wait_load=lambda: 0, execute=execute), \
                      patch.dict(sys.modules, event_logs=SimpleNamespace()), \
                      patch.object(sys, 'argv', ['sweep']), \

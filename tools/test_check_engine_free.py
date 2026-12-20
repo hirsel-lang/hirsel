@@ -25,7 +25,7 @@ class EngineFree(unittest.TestCase):
             root = Path(directory)
             (root / 'Cargo.toml').write_text('[workspace]\nmembers = ["crates/*"]\n\n'
                                              '[workspace.dependencies]\nlexer = { version = "2" }\n')
-            crate(root, 'hirsel-compiler-worker', '[dependencies]\nhirsel-check = { path = "../hirsel-check" }\n')
+            crate(root, 'hirsel-compiler', '[dependencies]\nhirsel-check = { path = "../hirsel-check" }\n')
             crate(root, 'hirsel-check',
                   '[target.\'cfg(unix)\'.dependencies]\nlexer = { workspace = true }\n'
                   '[build-dependencies]\nhirsel-core-driver = { path = "../hirsel-core-driver" }\n'
@@ -34,7 +34,7 @@ class EngineFree(unittest.TestCase):
             crate(root, 'hirsel-cranelift')
             (root / 'Cargo.lock').write_text(
                 'version = 4\n\n'
-                + locked('hirsel-compiler-worker', '0.1.0', ['hirsel-check'])
+                + locked('hirsel-compiler', '0.1.0', ['hirsel-check'])
                 + locked('hirsel-check', '0.1.0', ['hirsel-core-driver', 'hirsel-cranelift', 'lexer 2.0.0'])
                 + locked('hirsel-core-driver', '0.1.0', [])
                 + locked('hirsel-cranelift', '0.1.0', [])
@@ -42,7 +42,7 @@ class EngineFree(unittest.TestCase):
                 + locked('lexer', '2.0.0', ['regalloc2'], registry=True)
                 + locked('regalloc2', '0.13.0', [], registry=True))
             self.assertEqual(check_engine_free.violations(root),
-                             ['hirsel-compiler-worker -> hirsel-check -> lexer -> regalloc2'])
+                             ['hirsel-compiler -> hirsel-check -> lexer -> regalloc2'])
 
 
 if __name__ == '__main__':

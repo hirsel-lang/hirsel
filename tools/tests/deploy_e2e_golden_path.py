@@ -273,7 +273,7 @@ def build_recipe(hirsel, env, work, fixture_name, entry, grants):
         "--emit",
         "recipe",
         "--backend",
-        "cranelift",
+        "direct",
         "--code-store",
         local_code,
         "--dir",

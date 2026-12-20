@@ -76,8 +76,8 @@ class Consumers(unittest.TestCase):
         selected = consumers.select(ROOT, ['crates/hirsel-core-rt/src/lib.rs'], graph, {},
                                     {'root//:hirsel-core-rt': 'direct source owner'})
         self.assertIn(law, selected)
-        selected = consumers.select(ROOT, ['crates/hirsel-core-syntax/src/lexer.rs'], graph, {},
-                                    {'root//:hirsel-core-syntax': 'direct source owner'})
+        selected = consumers.select(ROOT, ['crates/hirsel-guard/src/lib.rs'], graph, {},
+                                    {'root//:hirsel-guard': 'direct source owner'})
         self.assertNotIn(law, selected)
 
     def test_the_cap_keeps_the_nearest_owner_and_reports_the_cut(self):

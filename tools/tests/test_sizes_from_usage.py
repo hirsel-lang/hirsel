@@ -88,16 +88,16 @@ class NativeSizes(unittest.TestCase):
             retained = {'cpu_count': 1, 'memory_kb': 4194304, 'cpu_class': '', 'fallback_from': 'gate-native-full'}
             (root / 'test-sizes.json').write_text(json.dumps({'gate-agree-native-full': retained}))
             usage = root / 'usage.log'
-            usage.write_text('10\ttest=run:-:root//:hirsel-cli-test-cli\top=abc\twall_ms=1000\t'
+            usage.write_text('10\ttest=run:-:root//:hirsel-cli-launcher-unittest\top=abc\twall_ms=1000\t'
                              'cpu_usec=1200000\trequested_cpu=1\trequested_kb=524288\n')
             trace = root / 'trace.jsonl'
             trace.write_text(json.dumps(dict(event='usage', operation='abc', sampled=True, peak_memory_kb=2000000)))
             with patch.object(sizes, 'HERE', root), patch.object(sys, 'argv', [
-                    'sizes', '--usage', str(usage), '--pss', str(trace), '--only', 'hirsel-cli-test-cli']):
+                    'sizes', '--usage', str(usage), '--pss', str(trace), '--only', 'hirsel-cli-launcher-unittest']):
                 sizes.main()
             rows = json.loads((root / 'test-sizes.json').read_text())
             self.assertEqual(rows['gate-agree-native-full'], retained)
-            self.assertEqual(rows['hirsel-cli-test-cli']['memory_kb'], 2424832)
+            self.assertEqual(rows['hirsel-cli-launcher-unittest']['memory_kb'], 2424832)
             self.assertIn('"gate-agree-native-full": [1, 4194304, ""]', sizes.requests_bzl(rows))
             before = (root / 'test-sizes.json').read_bytes()
             with patch.object(sizes, 'HERE', root), patch.object(sys, 'argv', [
@@ -142,9 +142,9 @@ class NativeSizes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'test-sizes.json').write_text(json.dumps(
-                {'hirsel-cli-test-cli': {'cpu_count': 2, 'memory_kb': 1048576, 'cpu_class': ''}}))
+                {'hirsel-cli-launcher-unittest': {'cpu_count': 2, 'memory_kb': 1048576, 'cpu_class': ''}}))
             (root / 'guard-stops.json').write_text(json.dumps({
-                'hirsel-cli-test-cli': [{'reserved_kb': 1048576}],
+                'hirsel-cli-launcher-unittest': [{'reserved_kb': 1048576}],
                 'hirsel-intern-unittest': [{'reserved_kb': 524288, 'needed_kb': 4194304}],
                 'hirsel-driver-test-it-precheck': [{'reserved_kb': 2883584, 'cpu_count': 2}],
             }))
@@ -158,8 +158,8 @@ class NativeSizes(unittest.TestCase):
                 sizes.main()
             rows = json.loads((root / 'test-sizes.json').read_text())
         # 1.75x the stopped run's reservation, rounded up to 64 MiB.
-        self.assertEqual(rows['hirsel-cli-test-cli']['memory_kb'], 1048576)
-        self.assertEqual(rows['hirsel-cli-test-cli']['guard_limit_kb'], 3670016)
+        self.assertEqual(rows['hirsel-cli-launcher-unittest']['memory_kb'], 1048576)
+        self.assertEqual(rows['hirsel-cli-launcher-unittest']['guard_limit_kb'], 3670016)
         self.assertEqual(rows['hirsel-driver-test-it-precheck'],
                          dict(cpu_count=1, memory_kb=131072, guard_limit_kb=10092544, cpu_class='', runs=0, pss_runs=0, memory_kills=0))
         self.assertEqual(rows['hirsel-lir-test-it']['memory_kb'], 131072)

@@ -2067,7 +2067,7 @@ tree, or that does not check, refuses the command.
 
 ## 13. Verification
 
-The [fixture oracles](../../crates/hirsel-cli-package/src/package_add/VERIFICATION.md)
+The [fixture oracles](package-verification.md)
 give the input bytes and expected results. Each law links to its fixture owner.
 
 | Law | Rule | Fixture |
@@ -2114,7 +2114,7 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L39 | §5 | Major-zero floors and rechecking consumers |
 | L40 | §6 | Packing a checked, publishable member |
 | L41 | §11 | Per-binding authority and witness paths |
-| L42 | §8 | [Frozen network and DNS isolation][test_run_namespace_native] |
+| L42 | §8 | Frozen network and DNS isolation |
 | L43 | §7 | Fresh checkout checks offline across a displaced floor |
 | L44 | §7 | Exported store contains exactly the effective workspace roots |
 | L45 | §10 | A second workspace selecting the same roots checks no dependency body |
@@ -2141,6 +2141,5 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L67 | §5, GIT-12 | A vendored root answers a Git binding only for its recorded commit: an edited rev is fetched and refused, or refused offline |
 | PKG-UX-1 | §12 | Member reachability, shortest paths and introducing edges |
 
-[test_run_namespace_native]: ../../crates/hirsel-cli/src/test_run_namespace_native.rs
 
 Multi-member development, packaging, sites, and hosted releases are authored in `app.hirsel` ([APP-1](app.md#app-1-one-value-in-ordinary-hirsel), [APP-8](app.md#app-8-hosted-release-and-durable-identity)). A single standalone Place requires no `app.hirsel`.

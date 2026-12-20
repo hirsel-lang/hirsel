@@ -85,7 +85,7 @@ def main(command_prefix):
         manifest = runner / "hirsel.hcfg"
         manifest.write_text(manifest.read_text().replace("runs: [", f'runs: [("{LAW}", TestRun(root_limit: Some(536870912))),', 1))
         command = [*command_prefix, "test", "--all", runner, "--libraries", root, "--offline", "--exact", LAW,
-                   "--backend", "cranelift", "--test-timeout", "300", "--rerun", "--json"]
+                   "--backend", "direct", "--test-timeout", "300", "--rerun", "--json"]
         with tempfile.TemporaryFile(mode="w+") as output, subprocess.Popen(command, stdout=output) as process:
             while process.poll() is None:
                 try:

@@ -7,7 +7,7 @@ that SDK. It accepts an optional `--runner PATH` prefix for each CLI command.
 
 ```sh
 python3 tools/tests/fixtures/fleet-client/build.py "$KIT" "$BUILD"
-"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend cranelift --exact local/fleet_client@1/main/work_log
+"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend direct --exact local/fleet_client@1/main/work_log
 ```
 
 Set `client` in the harness's `launch.json` to the absolute path of
@@ -74,7 +74,7 @@ runtime available.
 python3 tools/tests/fixtures/fleet-client/native/stage.py "$IROH" "$BUILD/workspace/place_sdk" "$WS"
 hirsel lock "$WS" --offline --package-store "$PWD/core/vendor"
 hirsel build "$WS/native" --offline --frozen --package-store "$PWD/core/vendor" \
-  --backend cranelift --entry local/fleet_native@1/native/main \
+  --backend direct --entry local/fleet_native@1/native/main \
   --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout \
   --grant 'Net=UdpBind 10.77.0.3/32 7340-7340;UdpBind 10.77.0.1/32 7339-7339;UdpBind 10.77.0.2/32 7339-7339;UdpSend 10.77.0.1/32 7339-7339;UdpSend 10.77.0.2/32 7339-7339;UdpSend 10.77.0.3/32 7340-7340' \
   -o "$WS/wire-probe"

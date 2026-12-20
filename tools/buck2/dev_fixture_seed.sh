@@ -53,22 +53,21 @@ esac
 net="Net=Listen 127.0.0.1/32 0-65535"
 udp="$net;UdpBind 127.0.0.1/32 32000-32000"
 build() {
-    backend=$1
-    grant=$2
-    shift 2
+    grant=$1
+    shift
     "$compiler" build "$work/workspace/runner" --dir "$dev/stores/1/app" \
-        --backend "$backend" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries" \
+        --backend direct --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries" \
         --set build.root_limit=1610612736 --set place.n_place=8388608 \
         --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "$grant" \
         "$@" --output "$work/place" > /dev/null
 }
 for mode do
     case "$mode" in
-        executable) build cranelift "$net" ;;
-        module) build cranelift "$net" --emit module --code-store "$dev/code" ;;
-        llvm) build llvm "$net" ;;
-        fault) build cranelift "$udp" ;;
-        dedicated) build cranelift "$udp;Resolve localhost" ;;
+        executable) build "$net" ;;
+        module) build "$net" --emit module --code-store "$dev/code" ;;
+        optimized) build "$net" --release ;;
+        fault) build "$udp" ;;
+        dedicated) build "$udp;Resolve localhost" ;;
         *) exit 2 ;;
     esac
 done

@@ -39,7 +39,7 @@ def directory_route(compiler, runtime, directory):
                                       prefix='hirsel-route-cache-') as cache,
           tempfile.TemporaryDirectory(dir=socket_root, prefix='hirsel-route-') as sockets):
         command.extend(['--store', Path(cache) / 'checked', '--test-cache', Path(cache) / 'tests'])
-        observed = run_case(law, 'cranelift', command, capture_output=True, text=True,
+        observed = run_case(law, 'direct', command, capture_output=True, text=True,
                             env=os.environ | {'HIRSEL_MEMORY_LIMIT': '2G', 'HIRSEL_JOBS': '1',
                                               'TMPDIR': sockets, 'XDG_CACHE_HOME': cache})
     if observed.returncode:
@@ -86,9 +86,9 @@ def main():
             command = [str(ROOT / 'tools/capped'), str(args.compiler), 'build' if build else 'check',
                        '--inputs', str(inputs), '--store', str(directory / (name + '-store')), '--json']
             if build:
-                command += ['--entry', 'growth@1/types/main', '--backend', 'cranelift',
+                command += ['--entry', 'growth@1/types/main', '--backend', 'direct',
                             '--runtime', str(args.runtime), '-o', str(directory / 'unused-program')]
-            observed = run_case(name, 'cranelift' if build else 'checker', command, capture_output=True, env=os.environ | {
+            observed = run_case(name, 'direct' if build else 'checker', command, capture_output=True, env=os.environ | {
                 'HIRSEL_MEMORY_LIMIT': '256M', 'HIRSEL_JOBS': '1'}, cwd=ROOT)
             stdout, stderr = observed.stdout.decode(), observed.stderr.decode()
             print(name, 'exit', observed.returncode, stderr.strip(), flush=True)

@@ -25,37 +25,18 @@ import sys
 
 args = sys.argv[1:]
 binary = os.path.basename(sys.argv[0])
-if args == ["--list"] and binary == "fault-cli":
-    for case in FAULT_CASES:
-        print(f"{case}: test")
-    print()
-    print(f"{len(FAULT_CASES)} tests, 0 benchmarks")
-elif args == ["--list"] and binary in ("launcher", "operator", "package"):
-    print(f"{binary}_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list", "--ignored"] and binary in ("launcher", "operator", "package"):
-    print("0 tests, 0 benchmarks")
-elif args == ["--list"] and os.getcwd().endswith("hirsel-test-runner"):
-    print("runner_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"] and os.getcwd().endswith("hirsel-cli-args"):
+if args == ["--list"] and os.getcwd().endswith("hirsel-cli-args"):
     print("grammar_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"] and os.getcwd().endswith("hirsel-cli"):
-    print("cli_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"]:
     print("first: test\\nsecond: test\\nopt_in: test\\n\\n3 tests, 0 benchmarks")
-elif args == ["--list", "--ignored"] and os.getcwd().endswith(("hirsel-cli", "hirsel-cli-args", "hirsel-test-runner")):
+elif args == ["--list", "--ignored"] and os.getcwd().endswith("hirsel-cli-args"):
     print("0 tests, 0 benchmarks")
 elif args == ["--list", "--ignored"]:
     print("opt_in: test\\n\\n1 test, 0 benchmarks")
 else:
     flag, case, threads = args
     assert flag == "--exact" and threads == "--test-threads=1"
-    if binary == "fault-cli":
-        assert case in FAULT_CASES
-        assert os.path.isfile(os.environ["HIRSEL_DEV_FAULT_RUNTIME"])
-        assert os.path.isdir(os.environ["HIRSEL_DEV_FAULT_CACHE"])
-        assert os.path.isdir(os.environ["HIRSEL_PLACE_FAULT_INSTALL"])
-    else:
-        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
+    assert case in ("first", "second", "grammar_case")
     assert os.environ["HIRSEL_JOBS"] == "1"
     for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
                              ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
@@ -84,8 +65,7 @@ class NativeDriverTest(unittest.TestCase):
         self.harness.chmod(0o755)
         self.binaries = work / "binaries"
         self.binaries.mkdir()
-        for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner",
-                     "compiler_identity", "fault-cli"):
+        for name in ("launcher", "grammar"):
             (self.binaries / name).symlink_to(self.harness)
         for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
             (self.binaries / name).touch()
@@ -113,8 +93,7 @@ class NativeDriverTest(unittest.TestCase):
         summary = self.output.getvalue()
         self.assertIn("PASS first\n", summary)
         self.assertIn("PASS second\n", summary)
-        self.assertIn("PASS a_link_id_is_not_the_compiler\n", summary)
-        self.assertIn("13/13 default driver tests passed (shard 1/1, inventory 13).", summary)
+        self.assertIn("3/3 default driver tests passed (shard 1/1, inventory 3).", summary)
         self.assertIn("1 explicitly ignored driver tests\nopt_in\n", summary)
         self.assertIn("launcher::laws::cgroup_lifecycle (Linux cgroups)", summary)
 
@@ -122,7 +101,7 @@ class NativeDriverTest(unittest.TestCase):
         with patch.dict(os.environ, SKIP_CASE="first"):
             self.assertTrue(mac_native.run_driver(self.binaries, self.inputs))
         self.assertIn("FAIL first (exit 0)", self.output.getvalue())
-        self.assertIn("12/13 default driver tests passed (shard 1/1, inventory 13).", self.output.getvalue())
+        self.assertIn("2/3 default driver tests passed (shard 1/1, inventory 3).", self.output.getvalue())
 
     def test_cli_summary_does_not_count_as_a_libtest_summary(self):
         with patch.dict(os.environ, CLI_SUMMARY_CASE="first"):
@@ -154,9 +133,7 @@ class NativeDriverTest(unittest.TestCase):
         for shard in range(2):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
-        for case in ("first", "second", "cli_case", "grammar_case", "runner_case",
-                     "launcher_case", "operator_case", "package_case",
-                     "a_link_id_is_not_the_compiler", *mac_native.FAULT_DEV_CASES):
+        for case in ("first", "second", "grammar_case"):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
     def test_absent_scripted_record_runtime_fails_before_running_tests(self):
@@ -168,7 +145,7 @@ class NativeDriverTest(unittest.TestCase):
     def test_list_count_must_match_the_parsed_cases(self):
         with patch.object(mac_native.subprocess, "check_output",
                           return_value="first: test\n2 tests, 0 benchmarks\n"):
-            with self.assertRaisesRegex(SystemExit, "Invalid hirsel-core-driver inventory"):
+            with self.assertRaisesRegex(SystemExit, "Invalid hirsel-cli-launcher inventory"):
                 mac_native.driver_cases(self.harness, {})
 
     def test_wrong_platform_and_empty_default_partition_are_rejected(self):
@@ -214,7 +191,7 @@ class NativeDriverTest(unittest.TestCase):
                 self.assertIn("FAIL first (exit 101)", summary)
                 self.assertIn(f"JIT first: {attribution}", summary)
                 self.assertNotIn("JIT second", summary)
-                self.assertIn("12/13 default driver tests passed", summary)
+                self.assertIn("2/3 default driver tests passed", summary)
 
     def test_logs_darwin_jit_probe_result_before_running_cases(self):
         probe = {
@@ -324,15 +301,34 @@ class DriverBuildTest(unittest.TestCase):
         else:
             target = command[8]
         self.commands.append((self.part, target))
-        path = self.root / self.part / target
+        path = self.root / self.part / "checked" / target
+        path.parent.mkdir(exist_ok=True)
         path.write_text(f"{self.part} {target}")
         return str(path)
+
+    def test_missing_native_helpers_stop_before_cargo(self):
+        compiler = self.root / "hirsel"
+        compiler.write_text("compiler")
+        compiler.chmod(0o500)
+        for part in ("tools", "fault"):
+            with self.subTest(part=part), patch.object(subprocess, "run") as run:
+                with self.assertRaisesRegex(SystemExit, "pack_host"):
+                    mac_native.driver_cargo_outputs(part, {"HIRSEL_BIN": str(compiler)})
+                run.assert_not_called()
 
     def test_cold_parts_supply_the_exact_driver_and_native_assembly_inputs(self):
         @contextmanager
         def patched(_env):
-            yield {"CARGO_HOME": "patched", "RUSTFLAGS": "rpath", "LLVM_SYS_231_PREFIX": str(self.root)}
+            yield {"CARGO_HOME": "patched", "RUSTFLAGS": "rpath", "LLVM_SYS_231_PREFIX": str(self.root),
+                   "HIRSEL_BIN": str(self.root / "hirsel"), "CARGO_TARGET_DIR": str(self.root / self.part)}
 
+        (self.root / "libexec/hirsel").mkdir(parents=True)
+        for name in ("hirsel", "libexec/hirsel/pack_host", "libexec/hirsel/hirsel-fault-laws"):
+            (self.root / name).write_text(name)
+            (self.root / name).chmod(0o500)
+        (self.root / "toolchain").mkdir()
+        (self.root / "toolchain/launcher-shell").write_text("shell")
+        self.enterContext(patch.dict(os.environ, HIRSEL_BIN=str(self.root / "hirsel")))
         run = subprocess.run
 
         def execute(command, **kwargs):
@@ -361,12 +357,9 @@ class DriverBuildTest(unittest.TestCase):
                 with patch.object(sys, "argv", ["mac_native", "build-driver-part", str(path), "--part", part]):
                     self.assertEqual(mac_native.main(), 0)
         expected = {
-            "unit": {"harness": "hirsel-core-driver", "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
-                     "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args"},
-            "tools": {"compiler_identity": "compiler_identity", "compiler": "hirsel", "pack_host": "hirsel-pack-host",
-                      "scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
-            "fault": {"package": "hirsel-cli-package", "fault-cli": "hirsel-cli", "fault-compiler": "hirsel",
-                      "fault-runtime.a": "libhirsel_core_rt.a"},
+            "unit": {"launcher": "hirsel-cli-launcher", "grammar": "hirsel-cli-args"},
+            "tools": {"scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
+            "fault": {"fault-runtime.a": "libhirsel_core_rt.a"},
         }
         self.assertCountEqual(self.commands, [(part, target) for part, files in expected.items()
                                               for target in files.values()])
@@ -434,6 +427,8 @@ class DriverBuildTest(unittest.TestCase):
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
         files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
                  if name != "libhirsel_store_retain.a"}
+        files.update({"toolchain/launcher-shell": "shell", "compiler": "hirsel", "pack_host": "libexec/hirsel/pack_host",
+                      "fault-compiler": "libexec/hirsel/hirsel-fault-laws"})
         files.update({name: f"pinned {name}" for name in llvm})
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
@@ -452,7 +447,7 @@ class DriverBuildTest(unittest.TestCase):
                                 "dev-cache/", "fault-dev-cache/")):
                 continue
             self.assertEqual(os.access(self.bundle / name, os.X_OK),
-                             name not in ("fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))
+                             name not in ("toolchain/launcher-shell", "fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))
 
     def test_stale_mixed_or_damaged_parts_fail_before_assembly(self):
         for part, files in mac_native.DRIVER_PARTS.items():
@@ -764,9 +759,9 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
 
         self.assertEqual(missing_selectors(mac_native.FAST_SUITES), [])
         self.assertEqual(missing_selectors(mac_native.SUITES), [])
-        stale = {"hirsel-cli": ("--lib", ("launcher::supervision_laws::slow_exec_does_not_block_unrelated_start",))}
+        stale = {"hirsel-cli-launcher": ("--lib", ("launcher::supervision_laws::missing_selector",))}
         self.assertEqual(missing_selectors(stale), [
-            ("hirsel-cli", "--lib", "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start"),
+            ("hirsel-cli-launcher", "--lib", "launcher::supervision_laws::missing_selector"),
         ])
         self.assertFalse(mac_native.one_pass(
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 428 filtered out; finished in 0.00s\n"

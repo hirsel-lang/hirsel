@@ -45,7 +45,7 @@ def main(backend, reservation_kib):
             "over_reservation": peak > reservation_kib, "capped": statistics,
             "memory_limit_bytes": 2 * 1024**3,
         }), flush=True)
-        if backend == "cranelift" and peak > reservation_kib:
+        if backend == "direct" and peak > reservation_kib:
             raise AssertionError(f"{backend} starter used {peak} KiB, reserved {reservation_kib} KiB")
 
 

@@ -18,7 +18,7 @@ python3 tools/tests/fixtures/fleet-witness/stage.py "$IROH" "$ARCHIVE" "$PACKAGE
 "$HIRSEL" lock "$DEST" --offline --package-store "$DEST/packages"
 "$HIRSEL" test --all "$DEST/witness" --libraries "$PWD/core" --source-core --source-std \
     --offline --package-store "$DEST/packages" --rerun --no-cache-write \
-    --backend cranelift --runtime "$RUNTIME" --cc "$CC" -j2 --test-timeout 300 \
+    --backend direct --runtime "$RUNTIME" --cc "$CC" -j2 --test-timeout 300 \
     --test-outputs "$DEST/results" \
     --exact local/fleet_witness@1/laws/independent \
     --exact local/fleet_witness@1/laws/shared_relay \

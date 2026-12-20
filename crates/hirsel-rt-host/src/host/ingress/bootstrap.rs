@@ -196,7 +196,9 @@ impl Receiver {
 /// # Safety
 /// No other thread exists, and the launcher transferred the designated descriptors.
 pub unsafe fn bootstrap() -> io::Result<()> {
-    use hirsel_core_net::ingress::{FLEET_STREAM_ENV, FLEET_STREAM_FD, FLEET_UDP_ENV, FLEET_UDP_FD};
+    use hirsel_core_net::ingress::{
+        FLEET_STREAM_ENV, FLEET_STREAM_FD, FLEET_UDP_ENV, FLEET_UDP_FD,
+    };
     let names = [INGRESS_ENV, TELEMETRY_ENV, FLEET_UDP_ENV, JOURNAL_ENV];
     let designated = names.map(std::env::var_os);
     let stream = std::env::var_os(FLEET_STREAM_ENV);
@@ -208,9 +210,11 @@ pub unsafe fn bootstrap() -> io::Result<()> {
         [None, None, udp, None] => {
             // SAFETY: getppid has no preconditions.
             let parent = unsafe { libc::getppid() };
-            if [&udp, &stream].into_iter().flatten().any(|pid| {
-                pid.to_str().and_then(|s| s.parse::<i32>().ok()) != Some(parent)
-            }) {
+            if [&udp, &stream]
+                .into_iter()
+                .flatten()
+                .any(|pid| pid.to_str().and_then(|s| s.parse::<i32>().ok()) != Some(parent))
+            {
                 return Err(refusal());
             }
             if udp.is_some() {
@@ -222,9 +226,8 @@ pub unsafe fn bootstrap() -> io::Result<()> {
             if stream.is_some() {
                 *FLEET_STREAM
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
-                    checked_stream(crate::entry::take_inherited(FLEET_STREAM_FD)?)?.into(),
-                );
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(checked_stream(crate::entry::take_inherited(FLEET_STREAM_FD)?)?.into());
             }
             return Ok(());
         }
