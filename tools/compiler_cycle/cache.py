@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -143,6 +144,7 @@ def stage_hirsel(
     root: Path = ROOT,
     cache_rel: str = "target/hirsel-cache",
     refresh_units: bool = True,
+    tasks_shell: bytes | None = None,
 ) -> dict:
     """Stage standalone `hirsel` and its sibling `toolchain/` via native `hirsel self-host stage`."""
     target = staged_hirsel_dir(root) if dest is None else dest
@@ -154,10 +156,24 @@ def stage_hirsel(
     cmd = [str(seed), "self-host", "stage", "--cache", cache_rel, "--out", out_rel]
     if not refresh_units:
         cmd.append("--no-refresh-units")
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    with ExitStack() as staging:
+        if tasks_shell is not None:
+            # Native staging requires a checkout-relative regular file even for external Buck outputs.
+            work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".tasks-shell-"))
+            local = Path(work) / "shell"
+            local.write_bytes(tasks_shell)
+            cmd.extend(["--tasks-shell", str(local.relative_to(root))])
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     doc = json.loads(proc.stdout)
+    if tasks_shell is not None:
+        digest = sha256_bytes(tasks_shell)
+        record = json.loads(_read_regular_nofollow(target / "record.json"))
+        if (record.get("tasks_shell_digest") != digest
+                or sha256_bytes(_read_regular_nofollow(target / "toolchain/tasks-shell", max_bytes=64 << 20)) != digest):
+            raise Refused("staged Tasks shell does not match the requested shell and record.json")
+        doc["tasks_shell_digest"] = digest
     doc["hit"] = bool(doc.get("launcher_hit"))
     return doc
 
@@ -379,6 +395,25 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
     return {name: pair[0] for name, pair in pairs.items()}
 
 
+def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return None
+    # Buck calls stage_native_cli before each build. Consume the materialized
+    # //tools/target-shell:sim-shells[x86_64-unknown-linux-gnu] output without starting Buck recursively.
+    if shell := os.environ.get("HIRSEL_TARGET_SHELL_X86_64"):
+        return _read_regular_nofollow((root / shell).resolve(strict=True), max_bytes=64 << 20)
+    record = dest / "record.json"
+    if not record.is_file():
+        return None
+    digest = json.loads(_read_regular_nofollow(record)).get("tasks_shell_digest")
+    if digest is None:
+        return None
+    data = _read_regular_nofollow(dest / "toolchain/tasks-shell", max_bytes=64 << 20)
+    if sha256_bytes(data) != digest:
+        raise Refused("cached Tasks shell does not match record.json")
+    return data
+
+
 def stage_native_cli(root: Path = ROOT) -> Path | None:
     """Ensure tools/buck2/toolchains/hirsel-native holds the staged native CLI and toolchain/."""
     dest = native_cli_dir(root)
@@ -386,12 +421,13 @@ def stage_native_cli(root: Path = ROOT) -> Path | None:
         raise Refused(f"symlinked hirsel-native directory: {dest}")
     full_repo = (root / "tools/self-hosting/prepared_cli.hirsel").is_file() and (root / "core/std/hirsel.hcfg").is_file()
     if full_repo:
+        shell = _native_tasks_shell(root, dest)
         try:
-            hirsel = find_hirsel_seed(root, checkout_native=False)
+            hirsel = find_hirsel_seed(root, checkout_native=shell is not None)
         except Refused:
             hirsel = None
         if hirsel is not None:
-            stage_hirsel(dest, root=root, refresh_units=False)
+            stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell)
             return dest
     if not dest.exists():
         return None

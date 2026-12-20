@@ -268,6 +268,42 @@ class Preparation(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:3], ['self-host', 'stage'])
             self.assertIn(Path('tools/buck2/toolchains/hirsel-native'), run.call_args.args[0])
 
+    def test_native_cli_passes_materialized_tasks_shell_and_checks_the_native_record(self):
+        import prepare
+        from tools.compiler_cycle import cache
+
+        root = self.directory()
+        for rel in ('tools/self-hosting/prepared_cli.hirsel', 'core/std/hirsel.hcfg'):
+            generated.write(root / rel, 'source')
+        dest = cache.native_cli_dir(root)
+        shell = self.directory() / 'hirsel-target-shell'
+        shell.write_bytes(b'live')
+        digest = hashlib.sha256(shell.read_bytes()).hexdigest()
+
+        def stage(command, **kwargs):
+            arg = Path(command[command.index('--tasks-shell') + 1])
+            self.assertFalse(arg.is_absolute())
+            self.assertEqual((root / arg).read_bytes(), b'live')
+            generated.write(dest / 'toolchain/tasks-shell', staged)
+            generated.write(dest / 'record.json', json.dumps(dict(tasks_shell_digest=pin)))
+            return prepare.subprocess.CompletedProcess(command, 0, '{}')
+
+        with patch.dict(os.environ, {'HIRSEL_TARGET_SHELL_X86_64': str(shell)}), \
+                patch.object(cache.sys, 'platform', 'linux'), \
+                patch.object(cache.platform, 'machine', return_value='x86_64'), \
+                patch.object(cache, 'find_hirsel_seed', return_value=root / 'hirsel'), \
+                patch.object(cache.subprocess, 'run', side_effect=stage):
+            staged, pin = 'live', digest
+            self.assertEqual(cache.stage_native_cli(root), dest)
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(cache.stage_native_cli(root), dest)
+                generated.write(dest / 'toolchain/tasks-shell', 'changed')
+                with self.assertRaisesRegex(cache.Refused, 'cached Tasks shell'):
+                    cache.stage_native_cli(root)
+            for staged, pin in (('live', '0' * 64), ('wrong', digest)):
+                with self.subTest(staged=staged), self.assertRaisesRegex(cache.Refused, 'staged Tasks shell'):
+                    cache.stage_native_cli(root)
+
     def test_prepare_stages_diag_unit_before_source_tools(self):
         import prepare
         from tools.compiler_cycle import cache as cc_cache

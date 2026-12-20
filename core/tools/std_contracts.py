@@ -58,6 +58,130 @@ def masked_source(source):
                     lambda m: ' ' * len(m[0]), source, flags=re.S)
 
 
+def network_case(case):
+    return '(network)' in case.call
+
+
+def simulated_network_case(case, evaluating=False):
+    return network_case(case) and (evaluating or (case.net_grants is None and case.call != 'net_parity(network)'))
+
+
+REFUSAL_CONTRACTS = {'codec_refusals:value_determined', 'http_connection_request:http_serving_grant',
+                     'json:json_compact_helpers'}
+
+
+def direct_std_names(root, compiler, sources):
+    """Std tests move outside std. Qualify std exports, leaving core operations such as net.split alone."""
+    from contract_exec import library_sources
+
+    refs = re.compile(r'(?<![\w.])([a-z]\w*)\.(\w+)')
+    modules = {module for source in sources.values() for module, _ in refs.findall(masked_source(source))}
+    exports = set()
+    for row in library_sources(root / 'core/std', False, compiler=compiler):
+        module, *nested = row['modules']
+        if module not in modules:
+            continue
+        if nested:
+            exports.add((module, nested[0]))
+        else:
+            public = re.findall(r'^pub (?:\w+ )*(?:fn|type|const) (\w+)', Path(row['file']).read_text(), re.M)
+            exports.update((module, name) for name in public)
+    for file, source in sources.items():
+        parts, start = [], 0
+        for match in refs.finditer(masked_source(source)):
+            if match.groups() in exports:
+                parts.extend((source[start:match.start()], 'std.'))
+                start = match.start()
+        sources[file] = ''.join(parts) + source[start:]
+
+
+def direct_grants(case):
+    if (case.test_of or case.package != 'std' or case.schedule or case.first_write is not None
+            or case.arc_releases_after_capacity is not None or case.dir_fixture or case.run_env
+            or case.env_fixture or case.reviewed_id or case.requires_compiler_worker
+            or case.evaluator_only or case.name in REFUSAL_CONTRACTS
+            or case.call.startswith(('ts_codec_', 'ts_hirsel_'))):
+        raise ValueError(f'{case.name}: Direct cannot run this contract fixture')
+    if simulated_network_case(case):
+        return ('Tasks',)
+    parameters, _ = host_parameter(case)
+    grants = []
+    for parameter in parameters.split(',') if parameters else ():
+        kind = parameter.split(':')[1]
+        if kind == 'Net' and case.net_grants:
+            for rule in case.net_grants.split(';'):
+                match = re.fullmatch(r'(Connect|Listen) (127\.[\d.]+/\d+) (\d+)-(\d+)', rule)
+                if not match:
+                    raise ValueError(f'{case.name}: unsupported Direct Net grant {rule!r}')
+                op, cidr, low, high = match.groups()
+                grants.append(f'Net({op}(cidr: "{cidr}", first_port: {low}, last_port: {high}))')
+        elif kind in ('Tasks', 'Stdout', 'Stderr', 'Clock', 'Random'):
+            grants.append(kind)
+        else:
+            raise ValueError(f'{case.name}: unsupported Direct capability {kind}')
+    return tuple(grants)
+
+
+def direct_suites(root, compiler, work, contracts, wrappers):
+    """The native driver requires identical grants and root limits for a test batch."""
+    from contract_exec import fixture_source
+
+    groups, sources = {}, {}
+    for case in contracts:
+        key = case.root_limit, direct_grants(case)
+        groups.setdefault(key, {}).setdefault(case.file, []).append(case)
+        if case.file not in sources:
+            sources[case.file] = fixture_source(case.file)
+    direct_std_names(root, compiler, sources)
+    for index, ((limit, grants), files) in enumerate(groups.items()):
+        package = work / f'direct-{index}'
+        package.mkdir()
+        units, entries = [], {}
+        for file, cases in files.items():
+            units.append(f'("{file.name}", "{file.stem}")')
+            definitions = {}
+            for case in cases:
+                name = case.call.partition('(')[0] + '_law'
+                entry = f'local/contracts@1/{file.stem}/{name}'
+                if entry in entries:
+                    raise ValueError(f'duplicate Direct contract {entry}')
+                entries[entry] = case
+                definitions[name] = case
+            (package / file.name).write_text(sources[file] + wrappers(definitions))
+        (package / 'hirsel.hcfg').write_text(
+            'pkg_v1.Package(name: "local/contracts", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
+            f'sources: [{", ".join(units)}], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], '
+            f'tests: Some(Tests(sources: [], grants: [{", ".join(grants)}], root_limit: Some({limit}), runs: [])))\n')
+        yield package, entries
+
+
+def direct_tests(compiler, package, entries, timeout, progress):
+    from contract_exec import command_envelope
+
+    locked = progress.run([str(compiler), 'lock'], cwd=package, capture_output=True)
+    if locked.returncode:
+        raise ValueError(f'hirsel lock failed: {locked.stderr!r} {locked.stdout!r}')
+    command = [str(compiler), 'test', '.', '--all', '--backend', 'direct', '--frozen', '--rerun',
+               '--test-timeout', str(timeout), '--json']
+    for entry in entries:
+        command.extend(['--exact', entry])
+    result = progress.run(command, cwd=package, capture_output=True)
+    envelope = command_envelope(result, 'test')
+    report = envelope.get('result') or {}
+    tests = report.get('tests')
+    if not isinstance(tests, list) or not all(
+            isinstance(t, dict) and isinstance(t.get('definition'), str) and isinstance(t.get('passed'), bool)
+            for t in tests):
+        raise ValueError((envelope.get('error') or {}).get('message') or 'invalid Direct test report')
+    indexed = {t.get('definition'): t for t in tests}
+    if len(indexed) != len(tests) or indexed.keys() != entries.keys():
+        raise ValueError(f'Direct selection mismatch: expected {list(entries)}, received {list(indexed)}')
+    passed = all(t.get('passed') is True for t in tests)
+    if report.get('passed') is not passed or result.returncode != int(not passed):
+        raise ValueError('Direct aggregate disagrees with reported test outcomes')
+    return indexed
+
+
 def declared_names(source):
     masked = masked_source(source)
     depth = 0
@@ -376,8 +500,7 @@ def contract_dir_fixture(case, host, scratch):
 def native_compiler_contract(name, compiler, runtime, root, scratch, run, cc, engine, profile, cross):
     if name == 'core.compiler:admission':
         return authority_contract(compiler, runtime, root / 'core', scratch, run, cc, engine, profile, cross)
-    if name not in {'codec_refusals:value_determined', 'http_connection_request:http_serving_grant',
-                    'json:json_compact_helpers'}:
+    if name not in REFUSAL_CONTRACTS:
         return None
 
     from contract_exec import source_manifest

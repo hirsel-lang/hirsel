@@ -21,7 +21,8 @@ import tempfile
 import time
 import tomllib
 
-from std_contracts import (Contract, NativeOnly, discover, evaluator_meter, host_parameter, matches_filter,
+from std_contracts import (Contract, NativeOnly, discover, direct_suites, direct_tests, evaluator_meter, host_parameter,
+                           matches_filter, network_case, simulated_network_case,
                            native_meter, reached_sites, test_module, contract_dir_fixture, native_compiler_contract)
 from case_progress import Case
 # library_sources and wait_load are re-exported for the bench scripts.
@@ -94,10 +95,10 @@ fn start_seeded_simulation(tasks: Tasks, window: u64, seed: u64) -> (Net, Clock,
 """
 
 
-def network_adapter(call, expected, module):
-    return simulation_support(module) + f"""
+def network_adapter(call, expected, module, *, name='native_contract', support=True):
+    return (simulation_support(module) if support else '') + f"""
 @test
-pub fn native_contract(tasks: Tasks) -> Result[(), ()] waits {{
+pub fn {name}(tasks: Tasks) -> Result[(), ()] waits {{
     let (network, time, server, driver) = start_contract_simulation(tasks, 8)
     let verdict = {call}
     result.unwrap(task.join(take server))
@@ -105,14 +106,6 @@ pub fn native_contract(tasks: Tasks) -> Result[(), ()] waits {{
     if verdict == {expected} {{ Ok(()) }} else {{ Error(()) }}
 }}
 """
-
-
-def network_case(case):
-    return '(network)' in case.call
-
-
-def simulated_network_case(case, evaluating=False):
-    return network_case(case) and (evaluating or (case.net_grants is None and case.call != 'net_parity(network)'))
 
 
 def loopback_grants(case):
@@ -290,7 +283,7 @@ def entry_observation(case, result, guest_output):
     return True, observation(case, subprocess.CompletedProcess([], status, *guest_output))
 
 
-def wrapper(case, port=None, metering=False):
+def wrapper(case, port=None, metering=False, *, name='native_contract'):
     call = 'reviewed_input()' if case.reviewed_id is not None else case.call
     call = call.replace('(dir)', '(native_dir)').replace('(out)', '(native_out)').replace('(err)', '(native_err)').replace('(clock)', '(native_clock)').replace('(tasks)', '(native_tasks)')
     call = call.replace('(dir, tasks)', '(native_dir,native_tasks)').replace('(network)', '(native_net,native_clock,native_tasks)').replace('(env)', '(native_env)')
@@ -316,7 +309,20 @@ def wrapper(case, port=None, metering=False):
                 + 'let native_contract_meter_value: Result[(),()] = {\n' + body
                 + '\n}\nnative_contract_meter_value\n}\nmatch native_contract_meter_scope {'
                 + ' Ok(native_contract_meter_result) => native_contract_meter_result, Error(_) => Error(()) }')
-    return f'\n@test\npub fn native_contract({parameters})->Result[(),()]{effect} {{\n{body}\n}}\n'
+    return f'\n@test\npub fn {name}({parameters})->Result[(),()]{effect} {{\n{body}\n}}\n'
+
+
+def direct_wrappers(definitions):
+    parts = []
+    support = True
+    for name, case in definitions.items():
+        if simulated_network_case(case):
+            call = case.call.replace('(network)', '(network,time,tasks)')
+            parts.append(network_adapter(call, case.expected, 'std.sim', name=name, support=support))
+            support = False
+        else:
+            parts.append(wrapper(case, name=name))
+    return ''.join(parts)
 
 
 def simulated_case(root, case, source, adapted, scratch):
@@ -407,7 +413,10 @@ def test_observation(case, result, entry, outputs, *, engine, replay=False):
             or not isinstance(tests[0], dict) or tests[0].get('definition') != entry):
         refusal = (envelope.get('error') or {}).get('message')
         return False, refusal or f'test discovery must execute exactly {entry}: {product!r}'
-    test = tests[0]
+    return test_row_observation(case, tests[0], entry, outputs, engine=engine, replay=replay, exit_code=result.returncode)
+
+
+def test_row_observation(case, test, entry, outputs, *, engine, replay=False, exit_code=None):
     if test.get('engine') != engine:
         return False, f"{entry}: expected {engine} execution, reported {test.get('engine')!r}"
     if (failure := test.get('failure') or {}).get('kind') == 'stopped':
@@ -416,12 +425,19 @@ def test_observation(case, result, entry, outputs, *, engine, replay=False):
         return False, f"{entry}: test body did not execute: {test!r}"
     if test.get('timed_out'):
         return True, 'native test execution timed out'
-    if result.returncode != int(not test['passed']):
-        return False, f'test aggregate disagrees with its outcome: exit {result.returncode}, {test!r}'
+    if exit_code is not None and exit_code != int(not test['passed']):
+        return False, f'test aggregate disagrees with its outcome: exit {exit_code}, {test!r}'
+    if engine == 'direct':
+        if type(test.get('status')) is not int or not all(isinstance(test.get(k), str) for k in ('stdout', 'stderr')):
+            return False, f'{entry}: invalid Direct test output'
+        if not test['passed'] and test['status'] == 0:
+            return True, f'{entry}: failed test with zero exit status'
+        output = subprocess.CompletedProcess([], test['status'], test['stdout'].encode(), test['stderr'].encode())
+        return True, observation(case, output, engine=engine)
     stem = outputs / entry
     stdout = stem.with_name(stem.name + '.stdout').read_bytes()
     stderr = stem.with_name(stem.name + '.stderr').read_bytes()
-    if replay and (result.returncode != 0 or test['status'] != 0):
+    if replay and (exit_code != 0 or test['status'] != 0):
         return True, f"replay did not seal: test exited {test['status']}: {stderr!r}"
     if (wanted := case.arc_releases_after_capacity) is not None:
         observed = re.search(rb'Arc releases after (\d+) capacity refusals: ([01]*)\n\Z', stderr)
@@ -541,7 +557,22 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
         builds = AGREE_BUILDS if agree else [(e, None if e == 'evaluator' else llvm_profile if e == 'llvm' else 'dev') for e in engines]
         for engine, profile in builds:
             started = time.monotonic()
-            for index, case in enumerate(contracts):
+            if engine == 'direct':
+                if replay or target or emulator or compare_revisions:
+                    raise ValueError('Direct package tests require a native host without replay or revision comparison')
+                for package, entries in direct_suites(root, compiler, work, contracts, direct_wrappers):
+                    with Case(package.name, engine) as progress:
+                        results = direct_tests(compiler, package, entries, timeout, progress)
+                    for entry, case in entries.items():
+                        test = results[entry]
+                        ran, cause = test_row_observation(case, test, entry, None, engine=engine)
+                        row = dict(test=case.name, file=str(case.file.relative_to(root)), line=case.line,
+                                   engine=engine, profile=profile, call=case.call, expected=case.expected,
+                                   ran=ran, passed=ran and cause is None, applicable=True, cause=cause,
+                                   owner=owner(cause, owners) if cause else None, native_only=False,
+                                   source=test.get('source'), seconds=(test.get('wall_ms') or 0) / 1000, bound=timeout)
+                        save_row(rows, row, output)
+            for index, case in enumerate(contracts if engine != 'direct' else ()):
                 active.close()
                 if engine == 'evaluator' and 'evaluator' not in requested_engines and not case.evaluator_only:
                     continue
@@ -906,7 +937,7 @@ def main():
     parser.add_argument('--schedule-runtime', type=Path)
     parser.add_argument('--evaluator', type=Path, help='test-only hirsel-core-contract-eval backend')
     parser.add_argument('--root', type=Path, default=ROOT)
-    parser.add_argument('--backend', choices=['all', 'evaluator', 'both', 'cranelift', 'llvm'], default='both')
+    parser.add_argument('--backend', choices=['all', 'evaluator', 'both', 'cranelift', 'llvm', 'direct'], default='both')
     parser.add_argument('--llvm-profile', choices=['dev', 'release'], default='release')
     parser.add_argument('--engines-agree', action='store_true',
                         help='check coverage and MEM-30 on all native builds with --evaluator and a testing runtime')
@@ -926,7 +957,12 @@ def main():
     contracts = discover(root, args.filter)
     owners = json.loads(Path(__file__).with_name('std_native_owners.json').read_text())
     engines = ['evaluator', 'cranelift', 'llvm'] if args.backend == 'all' else ['cranelift', 'llvm'] if args.backend == 'both' else [args.backend]
-    if args.backend != 'evaluator' and (args.compiler is None or args.runtime is None):
+    if args.backend == 'direct':
+        if args.compiler is None:
+            parser.error('direct requires --compiler')
+        if args.engines_agree or args.replay:
+            parser.error('direct does not support --engines-agree or --replay')
+    elif args.backend != 'evaluator' and (args.compiler is None or args.runtime is None):
         parser.error('native backends require --compiler and --runtime')
     if args.engines_agree and (args.replay or args.backend in ('all', 'evaluator')):
         parser.error('--engines-agree runs the native engines without --replay')

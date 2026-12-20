@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +46,80 @@ def backend(command):
 
 
 class Walker(unittest.TestCase):
+    def test_direct_batches_by_grant_without_runtime_and_requires_fresh_bodies(self):
+        import std_native
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / 'core/std/tests'
+            tests.mkdir(parents=True)
+            (tests / 'relay.hirsel').write_text(
+                '// expect: run simulated(network) = true\nfn simulated(n: Net, c: Clock, t: Tasks) -> bool waits { true }\n'
+                '// expect: run clocked(tasks) = true\nfn clocked(t: Tasks) -> bool waits { true }\n'
+                '// test-net: Connect 127.0.0.0/8 1-65535\n// test-net: Listen 127.0.0.0/8 1-65535\n'
+                '// expect: run live(network) = true\nfn live(n: Net, c: Clock, t: Tasks) -> bool waits { true }\n')
+            argv = ['std_native.py', '--root', str(root), '--compiler', str(root / 'hirsel'),
+                    '--backend', 'direct', '--filter', 'relay']
+            reports = []
+
+            def invoke(progress, command, *, cwd, capture_output):
+                if command[1] == 'lock':
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(command[1:6], ['test', '.', '--all', '--backend', 'direct'])
+                self.assertIn('--rerun', command)
+                self.assertEqual(command[command.index('--test-timeout') + 1], '30')
+                self.assertFalse(set(command) & {'--runtime', '--inputs', '--source-core', '--test-outputs'})
+                entries = [command[i + 1] for i, word in enumerate(command) if word == '--exact']
+                manifest = (cwd / 'hirsel.hcfg').read_text()
+                source = (cwd / 'relay.hirsel').read_text()
+                live = any(name.endswith('/live_law') for name in entries)
+                self.assertEqual('Net(Connect(' in manifest, live)
+                self.assertEqual('Net(Listen(' in manifest, live)
+                self.assertEqual('provide.net(' in source, not live)
+                self.assertIn('root_limit: Some(67108864)', manifest)
+                rows = [dict(definition=name, passed=True, source='executed', status=0,
+                             stdout='', stderr='', engine='direct') for name in reversed(entries)]
+                if fault == 'missing':
+                    rows.pop()
+                elif fault == 'duplicate':
+                    rows.append(rows[0])
+                elif fault == 'cached':
+                    rows[0]['source'] = 'cached'
+                elif fault == 'timeout':
+                    rows[0].update(timed_out=True, passed=False)
+                elif fault == 'failed':
+                    rows[0].update(status=1, passed=False)
+                reports.append(rows)
+                passed = all(row['passed'] for row in rows)
+                return cli_result('test', dict(passed=passed, tests=rows), int(not passed))
+
+            with patch.dict(os.environ, {}, clear=True), patch.object(sys, 'argv', argv), \
+                    patch('contract_exec.library_sources', return_value=[]), patch.object(std_native.Case, 'run', invoke):
+                fault = None
+                self.assertEqual(std_native.main(), 0)
+                self.assertEqual([len(rows) for rows in reports], [2, 1])
+                for fault in ('cached', 'timeout', 'failed'):
+                    with self.subTest(fault=fault):
+                        self.assertEqual(std_native.main(), 1)
+                for fault in ('missing', 'duplicate'):
+                    with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, 'selection mismatch'):
+                        std_native.main()
+                with patch.object(sys, 'argv', [*argv[:-3], 'llvm', '--filter', 'relay']):
+                    with self.assertRaises(SystemExit):
+                        std_native.main()
+
+    def test_direct_qualifies_exports_without_mutating_core_calls_or_literals(self):
+        from std_contracts import direct_std_names
+
+        with tempfile.TemporaryDirectory() as tmp:
+            net = Path(tmp) / 'net.hirsel'
+            net.write_text('pub fn send_all() {}\n')
+            sources = {'law': 'net.send_all() net.split() std.net.send_all() "net.send_all()" // net.send_all()\n'}
+            with patch('contract_exec.library_sources', return_value=[dict(file=net, modules=['net'])]):
+                direct_std_names(Path(tmp), None, sources)
+            self.assertEqual(sources['law'],
+                             'std.net.send_all() net.split() std.net.send_all() "net.send_all()" // net.send_all()\n')
+
     def test_exec_policy_terminal_digest_vectors(self):
         from std_native import exec_fixture_digest
 
