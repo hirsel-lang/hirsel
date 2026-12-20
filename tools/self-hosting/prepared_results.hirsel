@@ -102,19 +102,43 @@ resource type ActiveTest {
     index: u64,
     name: String,
     start_ns: u64,
+    body_ns: u64,
     out: HostFile,
     err: HostFile,
 }
 
-fn spawn_test(p: Prepared, index: u64, name: String, argv: List[Bytes]) -> Result[(Proc, ActiveTest), ExecError] waits {
+fn spawn_test(
+    p: Prepared,
+    index: u64,
+    name: String,
+    argv: List[Bytes],
+    mut progress: Progress,
+    id: u64,
+) -> Result[(Proc, ActiveTest), ExecError] waits {
+    event(mut progress, id, "started")?
     let start_ns = sample_time()
+    phase(mut progress, "worker_process", start_ns, None, Some(id))?
     let (take proc, take out, take err) = if list.is_empty(p.fixtures) {
         issue_test(p.images[0], p.device, p.inode, p.workspace, argv)?
     } else {
         let fx = view p.fixtures[0]
         issue_test_fixture(p.images[0], p.workspace, argv, fx.fd, [p.device, p.inode, fx.device, fx.inode])?
     }
-    match ActiveTest(index: index, name: clone(name), start_ns: start_ns, out: take out, err: take err) {
+    let body_ns = if progress.pid == 0 {
+        start_ns
+    } else {
+        sample_time()
+    }
+    phase(mut progress, "worker_startup", start_ns, Some(body_ns), Some(id))?
+    phase(mut progress, "body", body_ns, None, Some(id))?
+    match ActiveTest(
+        index: index,
+        name: clone(name),
+        start_ns: start_ns,
+        body_ns: body_ns,
+        out: take out,
+        err: take err,
+    ) {
         Ok(take active) => Ok((take proc, take active)),
         Error(_) => Error(Other(12)),
     }
@@ -123,11 +147,24 @@ fn spawn_test(p: Prepared, index: u64, name: String, argv: List[Bytes]) -> Resul
 fn finish_active(
     take slot: ActiveTest,
     status: Termination,
-    elapsed_ns: u64,
+    end_ns: u64,
     timed_out: bool,
     timeout_secs: u64,
+    mut progress: Progress,
+    id: u64,
 ) -> Result[evaluator.test_report.TestResult, ExecError] waits {
-    let ActiveTest(index: _, name: take name, start_ns: _, out: take out, err: take err) = take slot
+    let ActiveTest(
+        index: _,
+        name: take name,
+        start_ns,
+        body_ns,
+        out: take out,
+        err: take err,
+    ) = take slot
+    phase(mut progress, "body", body_ns, Some(end_ns), Some(id))?
+    phase(mut progress, "worker_process", start_ns, Some(end_ns), Some(id))?
+    event(mut progress, id, "executed")?
+    let elapsed_ns = end_ns - start_ns
     let mut row = evaluator.test_report.TestResult(
         witnessed: None,
         refusal: None, cached: false, seed: None,
@@ -178,9 +215,57 @@ fn test_argv(
 
 pub type Progress {
     stopped: bool,
+    pid: u64,
+    next: u64,
+    failed: bool,
 }
 
-pub fn progress() -> Progress { Progress(stopped: false) }
+pub fn progress(pid: u64) -> Progress {
+    Progress(stopped: false, pid: pid, next: 1, failed: false)
+}
+
+fn append_line(mut progress: Progress, line: String) -> Result[(), ExecError] waits {
+    if !generation_platform.append_report(line) {
+        progress.failed = true
+        return Error(Other(5))
+    }
+    Ok(())
+}
+
+pub fn phase(
+    mut progress: Progress,
+    name: String,
+    start: u64,
+    end: Option[u64],
+    id: Option[u64],
+) -> Result[(), ExecError] waits {
+    if progress.pid == 0 {
+        return Ok(())
+    }
+    let line = evaluator.test_report.phase(progress.pid, name, start, end, id)
+    append_line(mut progress, line)
+}
+
+fn event(mut progress: Progress, id: u64, kind: String) -> Result[(), ExecError] waits {
+    if progress.pid == 0 {
+        return Ok(())
+    }
+    append_line(mut progress, evaluator.test_report.task_event(id, kind))
+}
+
+fn schedule(
+    mut progress: Progress,
+    names: List[String],
+    seed: Option[u64],
+) -> Result[u64, ExecError] waits {
+    if progress.pid == 0 {
+        return Ok(0)
+    }
+    let first = progress.next
+    append_line(mut progress, evaluator.test_report.schedule(first, names, seed))?
+    progress.next += list.len(names)
+    Ok(first)
+}
 
 fn observed(mut row: evaluator.test_report.TestResult, opts: driver.TestOptions, mut progress: Progress) {
     if opts.inputs.laws { evaluator.test_report.observe_laws(mut row) }
@@ -204,6 +289,7 @@ fn dispatch_suite(
     if watching && cancel() {
         return Ok(None)
     }
+    let first = schedule(mut progress, names, seed)?
     let mut limit = match jobs {
         Some(n) => if n == 0 {
             1u64
@@ -240,17 +326,22 @@ fn dispatch_suite(
             let idx = next
             next += 1
             if progress.stopped {
+                event(mut progress, first + idx, "not_run")?
                 let _ = list.set(mut slots, idx, Some(evaluator.test_report.not_run(names[idx], seed)))
                 continue
             }
             if let Some(store) = view p.store {
                 if let Some(take hit) = cached_pass(store, names[idx], opts.inputs.laws, timeout_secs)? {
+                    event(mut progress, first + idx, "cached")?
                     let _ = list.set(mut slots, idx, Some(take hit))
                     continue
                 }
             }
             let argv = test_argv(p, names, idx, seed)?
-            let (take proc, take item) = spawn_test(p, idx, names[idx], argv)?
+            let (
+                take proc,
+                take item,
+            ) = spawn_test(p, idx, names[idx], argv, mut progress, first + idx)?
             list.push(mut procs, take proc)
             list.push(mut active, take item)
         }
@@ -295,9 +386,16 @@ fn dispatch_suite(
             let Some(take slot) = list.pop(mut active) else { return Error(Other(5)) }
             let mut child = take proc
             let status = exec.wait(mut child, Never)?
-            let elapsed_ns = sample_time() - slot.start_ns
             let idx = slot.index
-            let mut row = finish_active(take slot, status, elapsed_ns, false, 0)?
+            let mut row = finish_active(
+                take slot,
+                status,
+                sample_time(),
+                false,
+                0,
+                mut progress,
+                first + idx,
+            )?
             observed(mut row, opts, mut progress)
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
@@ -322,9 +420,16 @@ fn dispatch_suite(
                     let Some(take slot) = list.pop(mut active) else { return Error(Other(5)) }
                     // Dropping `proc` kills its process group and reaps the leader via exec_drop.
                     let _ = take proc
-                    let elapsed_ns = now - slot.start_ns
                     let idx = slot.index
-                    let mut row = finish_active(take slot, Signalled(9u8), elapsed_ns, true, timeout_label)?
+                    let mut row = finish_active(
+                        take slot,
+                        Signalled(9u8),
+                        sample_time(),
+                        true,
+                        timeout_label,
+                        mut progress,
+                        first + idx,
+                    )?
                     observed(mut row, opts, mut progress)
                     let _ = list.set(mut slots, idx, Some(take row))
                 } else {
@@ -375,7 +480,7 @@ pub fn run_tests_watching(
 }
 
 pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
-    let mut state = progress()
+    let mut state = progress(0)
     run_tests(take p, stdio, mut state, None, None)
 }
 
@@ -456,15 +561,41 @@ fn run_suite_inner(
     for round in 0u64 .. evaluator.remote_test_client_plan.rounds(opts.runs) {
         let seed = evaluator.remote_test_client_plan.round_seed(opts.runs, round)
         if let Some(plan) = view p.cases {
+            let mut cases: List[String] = []
+            if progress.pid != 0 {
+                for (path, _) in plan.inputs {
+                    list.push(mut cases, clone(path))
+                }
+            }
+            let mut next = schedule(mut progress, cases, seed)?
             for (path, data) in plan.inputs {
                 if watching && cancel() { return Ok(None) }
+                let id = next
+                next += 1
                 if progress.stopped {
+                    event(mut progress, id, "not_run")?
                     list.push(mut rows, evaluator.test_report.not_run(path, seed))
                     continue
                 }
-                let failures = match check_case(plan.parent, path, data, plan.standard, plan.shell) {
+                event(mut progress, id, "started")?
+                let start = if progress.pid == 0 {
+                    0u64
+                } else {
+                    sample_time()
+                }
+                let failures = match check_case(
+                    plan.parent,
+                    path,
+                    data,
+                    plan.standard,
+                    plan.shell,
+                ) {
                     Ok(take issues) => take issues,
                     Error(take why) => [take why],
+                }
+                if progress.pid != 0 {
+                    phase(mut progress, "refusal_cases", start, Some(sample_time()), Some(id))?
+                    event(mut progress, id, "checked")?
                 }
                 let mut row = checked_case(path, take failures)
                 if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) { progress.stopped = true }
