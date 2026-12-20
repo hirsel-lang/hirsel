@@ -3,6 +3,7 @@ struct StatOutcome { outcome: Outcome, inode: u64 }
 extern fn hirsel_core_served_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_serve(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, reply: u64, clock: u64, deadline: u64, site: u64) -> u8 noalloc
 extern fn hirsel_core_kernel_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
+extern fn hirsel_core_telemetry_io(handle: u64, args: u64, mode: u8) -> Outcome noalloc
 extern fn hirsel_core_dest_id() -> u64 noalloc
 extern fn hirsel_core_mldsa65_keygen(seed: u64, pk: u64, sk: u64) noalloc
 extern fn hirsel_core_mldsa65_sign_ctx(sk: u64, rnd: u64, msg: u64, n: u64, ctx: u64, len: u64, sig: u64) -> u64 noalloc

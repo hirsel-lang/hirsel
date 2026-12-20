@@ -128,6 +128,29 @@ contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
 
+## Telemetry on Direct
+
+The global function `hirsel_core_telemetry_io` marks support for
+`hirsel_core_host_io(ctx, 235, 0, operand, mode, site)`. Every operand
+points to borrowed u64 words, including the single word for open.
+Zero-extend the u32 event name and the u32 cell index for add.
+Data is a byte pointer, writable for drain. Dispatch allocates nothing.
+
+| Mode | Operation | Operand words in order | Outcome.value |
+|---|---|---|---|
+| 0 | emit | name, data, len | 0 |
+| 1 | open | span | 0 |
+| 2 | close | span, name, data, len | 0 |
+| 3 | add | cell, n | 0 |
+| 4 | drain | region_id, at, data, cap | bytes drained |
+| 5 | cell | region_id, at, cell | u64 cell value |
+
+A nonzero handle, null operand, unknown mode, oversized u32 field or
+nonempty null or wrapping byte range returns error 1 without calling
+the observer. All other outcome fields are zero except the values shown
+above. Without an observer, operations return zero except for the clock
+query (cell 1 in region `UINT64_MAX`).
+
 ## Direct host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
