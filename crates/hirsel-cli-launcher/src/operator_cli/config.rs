@@ -183,10 +183,15 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
         delegation: class.policy.delegation.as_ref().map(|grant| {
             use crate::operator::{Delegation, PlaceRight};
             use hirsel_core_driver::app::PlaceRight as Right;
+            // A delegation is a set of rights: lower it in one canonical order however declared.
+            let rights = grant
+                .rights
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
             Delegation {
-                rights: grant
-                    .rights
-                    .iter()
+                rights: rights
+                    .into_iter()
                     .map(|right| match right {
                         Right::Ensure => PlaceRight::Ensure,
                         Right::List => PlaceRight::List,

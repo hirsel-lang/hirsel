@@ -254,20 +254,6 @@ impl Declaration {
                 {
                     return Err(format!("duplicate reviewed slot {key}.{}", fact.slot).into());
                 }
-                if fact.kind == Kind::Class {
-                    let path = Path::new(&fact.selector).join("hirsel.hcfg");
-                    let dir = hirsel_pkg::package_files::open_directory(&capture.root)?;
-                    let live = hirsel_pkg::package_files::walk(&dir, &path)
-                        .and_then(|file| file.read(4 << 20))
-                        .map_err(|why| why.explain("workspace", "a template manifest"))?;
-                    if live.bytes.as_ref() != capture.manifest(&fact.selector)?.as_ref() {
-                        return Err(format!(
-                            "APP-STALE: class ceiling changed for {}",
-                            fact.selector
-                        )
-                        .into());
-                    }
-                }
                 lower(&mut root, fact, plan, &manifest)?;
             }
             roots.push(root);

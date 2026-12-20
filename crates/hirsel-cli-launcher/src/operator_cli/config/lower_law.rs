@@ -155,26 +155,27 @@ fn manifest_only_ceiling_uses_the_revalidated_bytes() {
             .unwrap();
     settle(&mut plan).unwrap();
     let capture = evaluator.revalidate(&plan).unwrap();
-    let group = Declaration::from_plan(&plan, &capture, &[])
-        .unwrap()
-        .group("hub")
-        .unwrap();
-    let sites = group
-        .registration
-        .classes
-        .iter()
-        .find(|line| line.param == "sites")
-        .unwrap();
-    assert_eq!(sites.ceiling.lines().collect::<Vec<_>>(), ["Clock"]);
+    let ceiling = |capture| {
+        let group = Declaration::from_plan(&plan, capture, &[])
+            .unwrap()
+            .group("hub")
+            .unwrap();
+        let sites = group
+            .registration
+            .classes
+            .into_iter()
+            .find(|line| line.param == "sites");
+        sites.unwrap().ceiling
+    };
+    assert_eq!(ceiling(&capture).lines().collect::<Vec<_>>(), ["Clock"]);
+    // An edit after review never reaches the lowered ceiling, and the next revalidation refuses it.
     fs::write(&path, reviewed.replace("[Clock]", "[Clock, Random]")).unwrap();
-    let error = Declaration::from_plan(&plan, &capture, &[]).err().unwrap();
-    assert_eq!(
-        error.to_string(),
-        "APP-STALE: class ceiling changed for site"
-    );
+    assert_eq!(ceiling(&capture).lines().collect::<Vec<_>>(), ["Clock"]);
+    let error = evaluator.revalidate(&plan).err().unwrap();
+    assert!(error.to_string().contains("APP-STALE"), "{error}");
     fs::write(&path, reviewed).unwrap();
     let restored = evaluator.revalidate(&plan).unwrap();
-    Declaration::from_plan(&plan, &restored, &[]).unwrap();
+    assert_eq!(ceiling(&restored).lines().collect::<Vec<_>>(), ["Clock"]);
 }
 
 /// A Hub with two Published classes, each its own template and ceiling, and optionally a Pinned
@@ -243,6 +244,7 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
 
 fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
     use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
+    hirsel_core_eval::validate::install();
     let store = tempfile::tempdir().unwrap();
     let Discovery::Composition(capture) = discover(root, Path::new(".")).unwrap() else {
         panic!("no composition");
