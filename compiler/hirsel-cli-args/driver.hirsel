@@ -8,8 +8,14 @@ type Fixture {
     path: String
 }
 
+// `cwd` resolves the metrics path.
+type CheckReport {
+    cwd: Dir,
+    metrics: Option[String]
+}
+
 type Goal =
-    Check(bool, Option[String])
+    Check(bool, Option[String], CheckReport)
     | Build(Dir, bool, compiler_flags_core.PackageBuild)
     | InvalidBuild(render.Output)
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
@@ -451,24 +457,34 @@ fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Opti
     }
     if !list.is_empty(request.arguments) { return None }
     if name == "check" {
-        let mut json = false
+        let json = parse.has_option(commands, request, "--json")
         let mut pkg_store: Option[String] = None
+        let mut metrics: Option[String] = None
         for option in request.options {
             let flag = view commands[request.command].options[option.option].names[0]
-            if flag == "--json" {
-                json = true
-            } else if flag == "--workspace" || flag == "--store" || flag == "--libraries" || flag == "--source-core" {
+            // Core is compiled into this toolchain, so a published core product cache is never read.
+            if flag == "--json" || flag == "--workspace" || flag == "--store" || flag == "--libraries"
+                || flag == "--source-core" || flag == "--core-product" {
                 continue
             } else if flag == "--package-store" {
                 let Some(path) = option.value else { return None }
                 pkg_store = Some(clone(path))
+            } else if flag == "--metrics" {
+                let Some(given) = view option.value else { return None }
+                let Some(take path) = compiler_flags_core.normalize_rel(given) else {
+                    return Some(InvalidBuild(compiler_flags_core.invalid_output("check", "read", json, Some("request"), "expected a relative metrics path")))
+                }
+                metrics = Some(take path)
             } else if flag == "--frozen" || flag == "--locked" || flag == "--offline" {
                 continue
             } else {
                 return None
             }
         }
-        return Some(Check(json, take pkg_store))
+        if metrics != None && parse.has_option(commands, request, "--workspace") {
+            return Some(InvalidBuild(compiler_flags_core.invalid_output("check", "read", json, Some("arguments"), "--workspace cannot be combined with --metrics")))
+        }
+        return Some(Check(json, take pkg_store, CheckReport(cwd: cwd, metrics: take metrics)))
     }
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
@@ -601,7 +617,7 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
         }
         if flag == "--grant" {
             let Some(spec) = view option.value else { return None }
-            if !list.contains(["Exec", "Net", "Fs", "Dir", "Clock", "Random", "Telemetry", "Compiler", "Tasks", "Stdin", "Stdout", "Stderr"], spec)
+            if !list.contains(["Exec", "Net", "Fs", "Dir", "Clock", "Random", "Telemetry", "Compiler", "Tasks", "Env", "Stdin", "Stdout", "Stderr"], spec)
                 && !string.starts_with(spec, "Exec=") && !string.starts_with(spec, "Net=") && !check.test_credential_flag(spec) {
                 invalid = Some("invalid test grant \(spec)")
             }
@@ -1092,11 +1108,11 @@ fn compile(
     mut cache: driver_call.WatchCheckCache,
 ) -> Served waits {
     let pkg_json = match goal {
-        Check(json, _) | Build(_, json, ..) => json,
+        Check(json, ..) | Build(_, json, ..) => json,
         _ => false,
     }
     let (purpose, take pkg_store) = match view goal {
-        Check(_, store) => (driver_call.Analysis, clone(store)),
+        Check(_, store, _) => (driver_call.Analysis, clone(store)),
         Build(_, _, opts) => (driver_call.Production, clone(opts.package_store)),
         _ => (driver_call.Program, None),
     }
@@ -1188,7 +1204,27 @@ fn compile(
             Failed(status, take why) => Shown(package_error("build", "execute", status, why, pkg_json)),
         }
     }
+    if let Check(_, _, report) = view goal {
+        if let Some(path) = view report.metrics {
+            if let Error(out) = write_metrics(report.cwd, path, outcome, pkg_json) { return Shown(take out) }
+        }
+    }
     Shown(check_output(take outcome, pkg_json))
+}
+
+// The measured phases of a check that read its sources, as `{"phases":[...]}`.
+fn write_metrics(cwd: Dir, path: String, outcome: driver_call.PackageOutcome, json: bool) -> Result[(), render.Output] waits {
+    let measured = compiler_flags_core.Report(phases: true, frames: false)
+    let (_, phases) = match outcome {
+        Accepted(c, _) => report_json(c, measured),
+        Refused(c, _) => report_json(c, measured),
+        Failed(..) => return Ok(()),
+    }
+    let text = "{\(string.slice(phases, 1, string.byte_len(phases)))}\n"
+    if let Error(_) = std.file.write(cwd, clone(path), string.as_bytes(text)) {
+        return Error(package_error("check", "read", 65, "hirsel: cannot write --metrics \(path)", json))
+    }
+    Ok(())
 }
 
 fn package_error(command: String, contract: String, status: u8, why: String, json: bool) -> render.Output {
@@ -1294,7 +1330,7 @@ fn workspace(
 
 fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
     match chosen {
-        Check(true, _) => json_from_output("check", "read", take o),
+        Check(true, ..) => json_from_output("check", "read", take o),
         Build(_, true, ..) => json_from_output("build", "execute", take o),
         Tested(_, _, _, _, true, _, _, _) => json_test_from_output(take o, "execute"),
         _ => take o,
@@ -1367,7 +1403,7 @@ pub fn check_member_for_publish(
     pkg_store: Option[String],
 ) -> Result[(), String] waits {
     let mut cache = driver_call.watch_check_cache()
-    match compile(d, t, e, member_dir, Check(false, clone(pkg_store)), mut cache) {
+    match compile(d, t, e, member_dir, Check(false, clone(pkg_store), CheckReport(cwd: d, metrics: None)), mut cache) {
         Shown(out) => {
             if out.status == 0 {
                 return Ok(())
@@ -1417,7 +1453,7 @@ pub fn serve(
         if escapes(given) && !(name == "test" && compiler_flags_core.absolute_test_package(given)) {
             let message = "package path \(given) escapes the workspace"
             match chosen {
-                Check(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
+                Check(true, ..) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Build(_, true, ..) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Tested(_, _, _, _, true, _, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
@@ -1526,7 +1562,7 @@ pub fn serve(
             }
         }
         match view chosen {
-            Check(true, _) => {
+            Check(true, ..) => {
                 let names = match members(d, mut diagnostic) {
                     Ok(take n) => take n,
                     Error(take o) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
@@ -1546,7 +1582,7 @@ pub fn serve(
         }
     }
     if root_given {
-        if let Check(false, _) = chosen { return Shown(workspace(d, t, e, ".", chosen, mut cache)) }
+        if let Check(false, ..) = chosen { return Shown(workspace(d, t, e, ".", chosen, mut cache)) }
     }
     let Some(selected) = member(request) else { return Shown(render.unserved(name)) }
     let mut cwd_manifest: Bytes = list.new()
@@ -1556,8 +1592,8 @@ pub fn serve(
             if let Ok(()) = std.file.read(sub_dir, mut sub_raw, "hirsel.hcfg") {
                 match driver_call.root_workspace_members(sub_raw) {
                     Ok(Some(_)) => match view chosen {
-                        Check(false, _) => return Shown(workspace(sub_dir, t, e, ".", chosen, mut cache)),
-                        Check(true, _) => {
+                        Check(false, ..) => return Shown(workspace(sub_dir, t, e, ".", chosen, mut cache)),
+                        Check(true, ..) => {
                             let names = match members(sub_dir, mut diagnostic) {
                                 Ok(take n) => take n,
                                 Error(take o) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
