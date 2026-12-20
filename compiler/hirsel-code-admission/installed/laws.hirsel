@@ -1,0 +1,197 @@
+// test-runner: compiler/hirsel-code-admission/installed/test.sh
+@test
+fn publication_installed_entry(
+    installed: Compiler,
+    input: Stdin,
+    engine: Exec,
+) -> Result[(), String] waits {
+    let root = Key(kind: 7, digest: [3; 32])
+    for (c, k) in [(1u8, 1u8), (2u8, 2u8), (1u8, 2u8)] {
+        let binding = PublicationBinding(
+            compiler_pin: [1; 32],
+            checker_pin: [2; 32],
+            running: reader.content.Release(major: 0, minor: 6, patch: 0),
+        )
+        let verdict = admit_installed_publication(
+            installed,
+            take binding,
+            engine,
+            67108864,
+            hex_pin([c; 32]),
+            hex_pin([k; 32]),
+            input,
+            root,
+            sc_control_limits(),
+        )
+        match (c == 1 && k == 2, take verdict) {
+            (false, Error(Binding(s))) => assert(s == "installed compiler or checker identity"),
+            (true, Error(Unsupported(s))) => assert(s == "Store retain root kind"),
+            (_, Error(e)) => return Error(publication_error(e)),
+            (_, Ok(_)) => return Error("unexpected handoff"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn publication_bound_index(installed: Compiler) -> Result[(), String] waits {
+    let service = TargetService(precompile: no_engine)
+    let mut f = sc_leaf_fixture()
+    for missing in [false, true, false] {
+        if missing {
+            f.recipe.prepared = [[7u8; 32]]
+        } else {
+            f.recipe.prepared = []
+        }
+        let (root, wire) = publication_fixture(f)
+        let mut reads = 0u64
+        {
+            let read = scoped fn(mut chunk: Bytes) -> Result[u64, stdin.StdinError] waits {
+                reads += 1
+                if reads == 1 {
+                    list.append(mut chunk, wire)
+                }
+                Ok(list.len(chunk))
+            }
+            let receive = scoped fn(
+                receiver: PublicationReceiver,
+            ) -> Result[AdmittedPublication, AdmissionError] waits {
+                let limits = sc_control_limits()
+                let Error(
+                    Binding(why),
+                ) = admit_stream(
+                    receiver,
+                    hex_pin([2; 32]),
+                    hex_pin([2; 32]),
+                    read,
+                    root,
+                    limits,
+                ) else {
+                    fail("wrong compiler accepted")
+                }
+                assert(why == "installed compiler or checker identity")
+                admit_stream(receiver, hex_pin([1; 32]), hex_pin([2; 32]), read, root, limits)
+            }
+            let binding = PublicationBinding(
+                compiler_pin: [1; 32],
+                checker_pin: [2; 32],
+                running: reader.content.Release(major: 0, minor: 6, patch: 0),
+            )
+            let verdict = with_publication_receiver(installed, take binding, service, receive)
+            match (missing, take verdict) {
+                (false, Ok(p)) => assert(publication_root(p) == root),
+                (true, Error(Binding(s))) => assert(s == "prepared library digest"),
+                (_, Error(e)) => return Error(publication_error(e)),
+                (_, Ok(_)) => return Error("missing installed evidence accepted"),
+            }
+        }
+        assert(reads == 2)
+    }
+    Ok(())
+}
+
+fn live_compile(
+    engine: Exec,
+    memory: u64,
+    triple: String,
+    raw: Bytes,
+) -> Result[(), AdmissionError] waits {
+    let target = TargetService(
+        precompile: scoped fn(plan: TargetPlan, checked: Bytes) -> Result[(), TargetError] waits {
+            bounded_precompile(engine, memory, plan, checked)
+        },
+    )
+    precompile(target, triple, raw)
+}
+
+@test
+fn publication_engine_real(engine: Exec) -> Result[(), String] waits {
+    let raw =
+        b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x0a\x06\x01\x04\x00\x41\x07\x0b"
+    let x86 = "x86_64-unknown-linux-gnu"
+    for triple in [clone(x86), "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        live_compile(engine, 67108864, triple, raw) ?=> |e| publication_error(e)
+    }
+    for ios in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
+        let Error(Refused(s)) = live_compile(engine, 0, ios, raw) else {
+            fail("accepted iOS")
+        }
+        assert(s == "FFI-10: no contained foreign code for \(ios)")
+    }
+    let Error(Refused(reason)) = live_compile(engine, 67108864, x86, b"bad") else {
+        return Error("precompile error missing")
+    }
+    assert(reason == "FFI-15: failed to parse WebAssembly module")
+    let mut large = clone(raw)
+    list.truncate(mut large, 19)
+    // A valid function with a large live expression, not a malformed header.
+    let mut body: Bytes = b"\x00\x41\x01"
+    for _ in 0u64 .. 50000 {
+        list.append(mut body, b"\x41\x02\x6a")
+    }
+    list.push(mut body, 11)
+    let mut section: Bytes = [1]
+    wasm_leb(mut section, list.len(body))
+    list.append(mut section, body)
+    list.push(mut large, 10)
+    wasm_leb(mut large, list.len(section))
+    list.append(mut large, section)
+    let seat = 16842752u64
+    let recovered = bound bytes seat {
+        {
+            let Error(Refused(s)) = live_compile(engine, 8388608, x86, large) else {
+                return Error("precompiler escaped its memory limit")
+            }
+            if s != "FFI-15: precompiler memory limit" {
+                return Error(string.from(s))
+            }
+        }
+        result.is_ok(
+            bound bytes seat {
+                true
+            },
+        )
+    }
+    let Ok(true) = recovered else {
+        return Error("precompiler charge leaked")
+    }
+    live_compile(engine, 67108864, x86, raw) ?=> |e| publication_error(e)
+    Ok(())
+}
+
+fn held_engine(take job: (Exec, Sender[()])) -> bool waits {
+    let (engine, take ready) = take job
+    let Ok(take owner) = EngineRun(child: None, ended: false) else {
+        fail("owner")
+    }
+    let mut run = take owner
+    let (take input, take output) = result.unwrap(start_engine(engine, 67108864, mut run))
+    result.unwrap(channel.send(ready, ()))
+    let _ = engine_reply(take output)
+    let _ = take input
+    false
+}
+
+@test
+fn publication_engine_cancel(engine: Exec, tasks: Tasks) -> Result[(), String] waits {
+    let (ready, started): (Sender[()], Receiver[()]) = channel.new(1)
+    let room = 68157440u64
+    let seat = option.unwrap(charge.task(1, room))
+    let joined = bound bytes seat {
+        let worker = task.spawn(tasks, bytes room, (engine, take ready), held_engine)
+        result.unwrap(channel.receive(started))
+        let cancelled = match std.task.cancel_join(take worker) {
+            Error(Cancelled(_)) => true,
+            Error(Failed(causes)) => return Error(std.task.causes_text(causes)),
+            Ok(_) => return Error("precompiler returned during cancellation"),
+        }
+        let freed = bound bytes seat {
+            true
+        }
+        cancelled && result.is_ok(freed)
+    }
+    let Ok(true) = joined else {
+        return Error("cancel did not return the seat")
+    }
+    Ok(())
+}

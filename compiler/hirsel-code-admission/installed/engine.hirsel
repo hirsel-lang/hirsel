@@ -1,0 +1,129 @@
+// Finalization is cancellation-shielded. Keep the Proc and its charge until
+// the pinned helper has terminated, even during a pipe write or read.
+resource type EngineRun grant bytes 4096 {
+    child: Option[Proc],
+    ended: bool,
+} drop(run) {
+    if !run.ended {
+        if let Some(mut child) = run.child {
+            let _ = exec.signal(mut child, SigKill)
+            let _ = exec.wait(mut child, Never)
+        }
+    }
+}
+
+fn start_engine(
+    engine: Exec,
+    memory: u64,
+    mut run: EngineRun,
+) -> Result[(WriteHalf, ReadHalf), TargetError] waits {
+    let launch = core.Launch(
+        program: "hirsel-precompile",
+        args: [],
+        env: [("HIRSEL_MEMORY_LIMIT", string.into_bytes("\(memory)"))],
+        dir: "installation",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Ok(Spawned(take child, take input, take output, _)) = exec.spawn(engine, launch) else {
+        task.check_cancel()
+        return Error(EngineError("precompiler launch refused"))
+    }
+    run.child = Some(take child)
+    Ok((option.unwrap(take input), option.unwrap(take output)))
+}
+
+fn engine_reply(take output: ReadHalf) -> Result[Bytes, TargetError] waits {
+    let mut reader = take output
+    let mut reply: Bytes = list.new()
+    loop {
+        if list.capacity(reply) - list.len(reply) < 4096 {
+            list.try_reserve(mut reply, 4096) ?=> |_| EngineError("precompiler reply capacity")
+        }
+        let received = host.recv_bounded(mut reader, mut reply, 4096, Never)
+        task.check_cancel()
+        let n = received ?=> |_| EngineError("precompiler reply failed")
+        if n == 0 {
+            break
+        }
+    }
+    Ok(take reply)
+}
+
+fn engine_call(
+    engine: Exec,
+    memory: u64,
+    plan: TargetPlan,
+    checked: Bytes,
+) -> Result[(), TargetError] waits {
+    let Ok(take owner) = EngineRun(child: None, ended: false) else {
+        return Error(EngineError("precompiler capacity"))
+    }
+    let mut run = take owner
+    let mut header: Bytes = [
+        match plan {
+            X86LinuxV2 => 0,
+            ArmLinux => 1,
+            ArmDarwin => 2,
+        },
+    ]
+    list.put_word_le(mut header, memory)
+    let (take input, take output) = start_engine(engine, memory, mut run)?
+    let sent = {
+        let mut writer = take input
+        std.net.send_all(mut writer, header, checked, Never)
+    }
+    task.check_cancel()
+    let reply = engine_reply(take output)?
+    let status = match run.child {
+        Some(mut proc) => exec.wait(mut proc, Never),
+        None => fail("missing precompiler"),
+    }
+    task.check_cancel()
+    let Ok(termination) = status else {
+        return Error(EngineError("precompiler wait failed"))
+    }
+    run.ended = true
+    match termination {
+        Exited(71) => return Error(EngineError("precompiler memory limit")),
+        Exited(0) => (),
+        _ => return Error(EngineError("precompiler terminated")),
+    }
+    if !result.is_ok(sent) {
+        return Error(EngineError("precompiler input failed"))
+    }
+    if reply == b"\x00" {
+        return Ok(())
+    }
+    if list.len(reply) > 1 && reply[0] == 1 {
+        let text = clone(list.slice(reply, 1, list.len(reply)))
+        if let Ok(take message) = string.from_utf8(take text) {
+            return Error(EngineError(take message))
+        }
+    }
+    Error(EngineError("invalid precompiler reply"))
+}
+
+fn bounded_precompile(
+    engine: Exec,
+    memory: u64,
+    plan: TargetPlan,
+    checked: Bytes,
+) -> Result[(), TargetError] waits {
+    // The inner budget cannot spend the child's reservation. Its unused
+    // balance returns only after the pipes and process have been released.
+    let parent = int.saturating_add(memory, 65536)
+    let seat = int.saturating_add(parent, memory)
+    if seat - parent != memory || memory == 0 {
+        return Error(EngineError("precompiler capacity"))
+    }
+    let result = bound bytes seat {
+        bound bytes parent {
+            engine_call(engine, memory, plan, checked)
+        }
+    }
+    match take result {
+        Ok(Ok(take verdict)) => take verdict,
+        _ => Error(EngineError("precompiler capacity")),
+    }
+}

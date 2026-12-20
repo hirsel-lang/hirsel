@@ -76,7 +76,7 @@ fn end(status: libc::c_int) -> ! {
 
 enum Request {
     Spawn { id: u64, input: SpawnInput },
-    Signal { id: u64, signal: Signal },
+    Control { id: u64, signal: Option<Signal> },
     Release { id: u64 },
 }
 
@@ -124,9 +124,13 @@ fn parse(inbox: &mut Inbox, tag: u8, bytes: &[u8]) -> io::Result<Request> {
                 },
             }
         }
-        wire::SIGNAL => Request::Signal {
+        wire::SIGNAL => Request::Control {
             id: fields.u64()?,
-            signal: super::signal_of(fields.u8()?).ok_or_else(invalid)?,
+            signal: Some(super::signal_of(fields.u8()?).ok_or_else(invalid)?),
+        },
+        wire::JOIN => Request::Control {
+            id: fields.u64()?,
+            signal: None,
         },
         wire::RELEASE => Request::Release { id: fields.u64()? },
         _ => return Err(invalid()),
@@ -221,11 +225,19 @@ fn serve(socket: OwnedFd) {
                         break 'serve;
                     }
                 }
-                Ok(Some(Request::Signal { id, signal })) => {
-                    let result = children
-                        .get_mut(&id)
-                        .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))
-                        .and_then(|(process, _)| process.signal(signal));
+                Ok(Some(Request::Control { id, signal })) => {
+                    let result = if let Some(signal) = signal {
+                        children
+                            .get_mut(&id)
+                            .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))
+                            .and_then(|(process, _)| process.signal(signal))
+                    } else {
+                        let Some((process, true)) = children.remove(&id) else {
+                            break 'serve;
+                        };
+                        drop(process);
+                        Ok(())
+                    };
                     let errno = result
                         .err()
                         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));

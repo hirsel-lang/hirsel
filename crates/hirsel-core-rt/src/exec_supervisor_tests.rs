@@ -221,8 +221,8 @@ fn exec_supervisor_law(image: &std::path::Path) {
         pinned
     }
     let observed = check(&supervisor, make("literal *", [true; 3]));
-    drop(supervisor);
     reaped(&observed);
+    drop(supervisor);
     let original = [0, 1, 2].map(|fd| hirsel_rt_host::entry::duplicate(fd).unwrap());
     let close_standard = || {
         // SAFETY: this isolated run owns all three standard fd slots.
@@ -332,7 +332,9 @@ fn exec_supervisor_law(image: &std::path::Path) {
         wait(&mut signalled.process),
         Termination::Signalled(libc::SIGTERM as u8)
     );
+    let killed = hirsel_rt_host::entry::duplicate(signalled.process.pidfd()).unwrap();
     drop(signalled);
+    reaped(&killed);
 
     let orphaning = supervisor
         .spawn(make("orphan", [false, true, false]))

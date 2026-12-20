@@ -259,11 +259,7 @@ impl Supervisor {
                 .spawn_slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut registry = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut registry = self.shared.registry();
             if registry.gone {
                 return Err(SpawnError::gone());
             }
@@ -282,9 +278,7 @@ impl Supervisor {
     #[cfg(all(feature = "unit-check", target_os = "linux"))]
     pub fn child_pids(&self) -> Vec<libc::pid_t> {
         self.shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registry()
             .children
             .iter()
             .map(|c| c.identity.pid)
@@ -292,23 +286,13 @@ impl Supervisor {
     }
     #[cfg(all(feature = "unit-check", target_os = "linux"))]
     pub fn orphan_checks(&self) -> Vec<(libc::pid_t, bool)> {
-        self.shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .adopted
-            .checks
-            .clone()
+        self.shared.registry().adopted.checks.clone()
     }
 }
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopping = true;
+        self.shared.registry().stopping = true;
         self.shared.change.wake();
         #[expect(
             clippy::unwrap_used,
@@ -339,11 +323,7 @@ impl Process {
     }
 
     pub(crate) fn wait_or_park(&mut self, token: Option<u64>) -> io::Result<Option<Termination>> {
-        let mut registry = self
-            .shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut registry = self.shared.registry();
         let child = registry.owned(self.lease.id)?;
         match child.observe() {
             Ok(None) => {
@@ -368,9 +348,7 @@ impl Process {
     pub(crate) fn withdraw_wait(&self) {
         let waiter = self
             .shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registry()
             .owned(self.lease.id)
             .ok()
             .and_then(|child| child.waiter.take());
@@ -378,11 +356,7 @@ impl Process {
     }
 
     pub fn signal(&mut self, signal: Signal) -> io::Result<()> {
-        let mut registry = self
-            .shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut registry = self.shared.registry();
         let child = registry.owned(self.lease.id)?;
         child.signal(signal)
     }
@@ -390,6 +364,16 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // WNOWAIT retained the observed leader for post-wait group signals.
+        // Consume its status before returning the caller's process charge.
+        if let Ok(child) = self.shared.registry().owned(self.lease.id)
+            && matches!(child.phase, Phase::Owned(Some(_)))
+        {
+            child.release();
+            if !matches!(child.advance(false), Ok(false)) {
+                run_stop::record(run_stop::Stop::from_static(b"ExecCustody"));
+            }
+        }
         self.lease.released.store(true, Ordering::Release);
         self.shared.change.wake();
     }
@@ -480,11 +464,7 @@ struct Gone<'a>(&'a Shared);
 
 impl Drop for Gone<'_> {
     fn drop(&mut self) {
-        let mut registry = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut registry = self.0.registry();
         registry.gone = true;
         drop(registry.spawn.take());
         let waiters: Vec<_> = registry
@@ -501,6 +481,12 @@ impl Drop for Gone<'_> {
 }
 
 impl Shared {
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn run(self: Arc<Self>) {
         let _gone = Gone(&self);
         let mut timeout = None;
@@ -523,10 +509,7 @@ impl Shared {
                 // then stops its own run with `ExecObserve`.
                 Err(_) => return,
             };
-            let mut registry = self
-                .registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut registry = self.registry();
             for event in &events[..count] {
                 if event.token() == 0 {
                     self.change.reset();
@@ -543,10 +526,7 @@ impl Shared {
                 }
                 drop(registry);
                 let result = self.start_launch(input, failure);
-                registry = self
-                    .registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry = self.registry();
                 if let Some(result) = result {
                     registry.result = Some(result);
                     self.completed.notify_one();
@@ -625,10 +605,7 @@ impl Shared {
         input: SpawnInput,
         failure: Option<SetupStep>,
     ) -> Option<Result<Spawned, SpawnError>> {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut registry = self.registry();
         if registry.children.try_reserve(1).is_err() {
             return Some(Err(io::Error::from_raw_os_error(libc::ENOMEM).into()));
         }
@@ -701,11 +678,7 @@ impl Shared {
                 None
             }
         };
-        self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .children
-            .push(child);
+        self.registry().children.push(child);
         result
     }
 }

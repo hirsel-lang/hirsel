@@ -13,6 +13,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 pub(super) const SPAWN: u8 = 1;
 pub(super) const SIGNAL: u8 = 2;
 pub(super) const RELEASE: u8 = 3;
+pub(super) const JOIN: u8 = 4;
 // Helper to embedder.
 pub(super) const READY: u8 = 0x81;
 pub(super) const REFUSED: u8 = 0x82;

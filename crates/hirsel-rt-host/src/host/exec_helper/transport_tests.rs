@@ -60,15 +60,16 @@ pub fn check_transport() {
             released: entry.released.clone(),
             writer: writer.thread().clone(),
             termination: None,
+            join: id == 62,
         });
-        shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .procs
-            .insert(id, entry);
+        shared.state().procs.insert(id, entry);
     }
     let mut proc = children.pop().unwrap();
+    let mut join = children.remove(61);
+    assert_eq!(
+        join.wait_or_park(None).unwrap(),
+        Some(Termination::Exited(23))
+    );
     let (progress, ready) = mpsc::channel();
     let caller = thread::spawn(move || {
         drop(children);
@@ -103,22 +104,14 @@ pub fn check_transport() {
     let fd = peer.as_raw_fd();
     let mut inbox = Inbox::new(fd);
     let mut released = Vec::new();
-    for _ in 1..64 {
+    for _ in 1..63 {
         let (tag, fields) = inbox.next().unwrap().unwrap();
         assert_eq!(tag, wire::RELEASE);
         released.push(Fields(&fields).u64().unwrap());
     }
     released.sort_unstable();
-    assert_eq!(released, (1..64).collect::<Vec<_>>());
-    assert_eq!(
-        shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .procs
-            .len(),
-        1
-    );
+    assert_eq!(released, (1..64).filter(|id| *id != 62).collect::<Vec<_>>());
+    let mut join = Some(join);
     for signal in [Signal::Term, Signal::Kill] {
         let (tag, fields) = inbox.next().unwrap().unwrap();
         let mut fields = Fields(&fields);
@@ -127,6 +120,19 @@ pub fn check_transport() {
             (wire::SIGNAL, 64, super::super::signal_code(signal))
         );
         if matches!(signal, Signal::Term) {
+            let proc = join.take().unwrap();
+            let joined = thread::spawn(move || drop(proc));
+            let (tag, fields) = inbox.next().unwrap().unwrap();
+            assert_eq!((tag, Fields(&fields).u64().unwrap()), (wire::JOIN, 62));
+            assert!(!joined.is_finished());
+            Frame::new(wire::SIGNAL_RESULT)
+                .u64(62)
+                .u64(0)
+                .send(fd, &[])
+                .unwrap();
+            joined.joined();
+            assert_eq!(shared.state().procs.len(), 1);
+
             Frame::new(wire::SIGNAL_RESULT)
                 .u64(64)
                 .u64(libc::EPERM as u64)

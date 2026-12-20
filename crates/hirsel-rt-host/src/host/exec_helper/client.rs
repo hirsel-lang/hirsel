@@ -34,15 +34,10 @@ struct Entry {
 struct State {
     next: u64,
     procs: HashMap<u64, Entry>,
-    outbound: VecDeque<Outbound>,
+    outbound: VecDeque<(Frame, Option<OwnedFd>)>,
     spawning: Option<(u64, [bool; 3])>,
     reply: Option<Reply>,
     lost: bool,
-}
-
-enum Outbound {
-    Spawn(Frame, OwnedFd),
-    Signal(u64, Signal),
 }
 
 struct Shared {
@@ -52,11 +47,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn spawn_reply(&self, id: u64, reply: Reply) -> io::Result<()> {
-        let mut state = self
-            .state
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn spawn_reply(&self, id: u64, reply: Reply) -> io::Result<()> {
+        let mut state = self.state();
         let Some((pending, expected)) = state.spawning else {
             return Err(io::Error::from_raw_os_error(libc::EPROTO));
         };
@@ -162,11 +160,7 @@ impl Helper {
         let reader = match reader {
             Ok(reader) => reader,
             Err(error) => {
-                shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .lost = true;
+                shared.state().lost = true;
                 writer.thread().unpark();
                 #[expect(
                     clippy::disallowed_methods,
@@ -200,11 +194,7 @@ impl Helper {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.shared.state();
             if state.lost {
                 return Err(io::Error::from_raw_os_error(libc::EIO).into());
             }
@@ -218,6 +208,8 @@ impl Helper {
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
             state.next
         };
+        let join = input.pin.is_some()
+            && matches!(input.argv.as_slice(), [name] if name.as_bytes() == b"hirsel-precompile");
         let [mode, b, c] = input.io.words();
         let mut frame = Frame::new(wire::SPAWN).u64(id).u8(mode as u8).u64(b).u64(c);
         frame = match input.pin {
@@ -236,11 +228,7 @@ impl Helper {
         }
         let entry = Entry::default();
         let released = entry.released.clone();
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.shared.state();
         state
             .outbound
             .try_reserve(1)
@@ -254,7 +242,7 @@ impl Helper {
         };
         state.spawning = Some((id, expected));
         state.procs.insert(id, entry);
-        state.outbound.push_back(Outbound::Spawn(frame, input.cwd));
+        state.outbound.push_back((frame, Some(input.cwd)));
         #[expect(clippy::unwrap_used, reason = "a live Helper holds its writer thread")]
         self.writer.as_ref().unwrap().thread().unpark();
         state = self
@@ -277,6 +265,7 @@ impl Helper {
                     released,
                     writer: self.writer.as_ref().unwrap().thread().clone(),
                     termination: None,
+                    join,
                 },
             )),
             Reply::Failed(error) => {
@@ -371,10 +360,7 @@ fn read(shared: &Shared, mut inbox: Inbox, closing: &AtomicBool, generation: Opt
     // to the helper and waking a writer blocked in sendmsg.
     unsafe { libc::shutdown(shared.socket.as_raw_fd(), libc::SHUT_RDWR) };
     let waiters: Vec<_> = {
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = shared.state();
         state.lost = true;
         state
             .procs
@@ -429,10 +415,7 @@ fn route(shared: &Shared, inbox: &mut Inbox, (tag, bytes): (u8, Vec<u8>)) -> io:
         wire::SIGNAL_RESULT => {
             let id = fields.u64()?;
             let errno = fields.u64()? as i32;
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = shared.state();
             let entry = state
                 .procs
                 .get_mut(&id)
@@ -454,10 +437,7 @@ fn route(shared: &Shared, inbox: &mut Inbox, (tag, bytes): (u8, Vec<u8>)) -> io:
                 Err(fields.u64()? as i32)
             };
             let waiter = {
-                let mut state = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = shared.state();
                 state.procs.get_mut(&id).and_then(|entry| {
                     entry.ended = Some(ended);
                     entry.waiter.take()
@@ -477,6 +457,7 @@ pub(crate) struct Proc {
     shared: Arc<Shared>,
     id: u64,
     termination: Option<Termination>,
+    join: bool,
     released: Arc<AtomicBool>,
     writer: thread::Thread,
 }
@@ -486,20 +467,14 @@ impl Proc {
         if self.termination.is_some() {
             return Ok(self.termination);
         }
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.shared.state();
         let lost = state.lost;
         let entry = state
             .procs
             .get_mut(&self.id)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
         match entry.ended {
-            Some(Ok(status)) => {
-                self.termination = Some(status);
-            }
+            Some(Ok(status)) => self.termination = Some(status),
             Some(Err(errno)) => return Err(io::Error::from_raw_os_error(errno)),
             None if lost => return Err(io::Error::from_raw_os_error(libc::EIO)),
             None => {
@@ -517,9 +492,7 @@ impl Proc {
     pub(super) fn withdraw_wait(&self) {
         let waiter = self
             .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
             .procs
             .get_mut(&self.id)
             .and_then(|entry| entry.waiter.take());
@@ -531,12 +504,13 @@ impl Proc {
         signal: Signal,
         cancelled: impl FnOnce() -> bool,
     ) -> io::Result<bool> {
+        let tag = super::signal_code(signal);
+        self.control(Frame::new(wire::SIGNAL).u64(self.id).u8(tag), cancelled)
+    }
+
+    fn control(&mut self, frame: Frame, cancelled: impl FnOnce() -> bool) -> io::Result<bool> {
         // An exclusive Proc borrow permits exactly one outstanding reply for id.
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.shared.state();
         if state.lost {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
@@ -547,15 +521,11 @@ impl Proc {
         if cancelled() {
             return Ok(false);
         }
-        state.outbound.push_back(Outbound::Signal(self.id, signal));
+        state.outbound.push_back((frame, None));
         drop(state);
         self.writer.unpark();
         hirsel_rt_kernel::units::off_slot(hirsel_rt_kernel::units::HostCall::Bounded, || {
-            let state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = self.shared.state();
             let mut state = self
                 .shared
                 .replied
@@ -578,6 +548,16 @@ impl Proc {
 
 impl Drop for Proc {
     fn drop(&mut self) {
+        if self.join && self.termination.is_some() {
+            if self
+                .control(Frame::new(wire::JOIN).u64(self.id), || false)
+                .is_ok()
+            {
+                self.shared.state().procs.remove(&self.id);
+                return;
+            }
+            hirsel_rt_kernel::run_stop::record(Stop::from_static(b"ExecCustody"));
+        }
         self.released.store(true, Ordering::Release);
         self.writer.unpark();
     }
@@ -585,10 +565,7 @@ impl Drop for Proc {
 
 fn write_controls(shared: &Shared) {
     loop {
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = shared.state();
         if state.lost {
             return;
         }
@@ -603,13 +580,7 @@ fn write_controls(shared: &Shared) {
             (Frame::new(wire::RELEASE).u64(id), None)
         } else {
             match state.outbound.pop_front() {
-                Some(Outbound::Signal(id, signal)) => (
-                    Frame::new(wire::SIGNAL)
-                        .u64(id)
-                        .u8(super::signal_code(signal)),
-                    None,
-                ),
-                Some(Outbound::Spawn(frame, cwd)) => (frame, Some(cwd)),
+                Some(message) => message,
                 None => {
                     drop(state);
                     thread::park();
