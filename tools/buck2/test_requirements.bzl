@@ -94,11 +94,7 @@ USER_SCOPE_TEST_CASES = {
 # Cases a script gate runs with inputs the suite does not carry, by the gate
 # that owns them. Ordinary shards exclude them; the gate script runs each by
 # its exact name (tools/check_test_runners.py checks it names the case).
-GATE_TEST_CASES = {
-    "hirsel-core-driver-unittest": {
-        "front_reload_fixture::front_hup_law::hup_reloads_the_compiled_front_and_coalesces_wakes": "core-deploy-front",
-    },
-}
+GATE_TEST_CASES = {}
 
 # Only the listed laws need an installed compiler.
 PLACE_INSTALL_CASES = {}

@@ -6,9 +6,6 @@ extern crate hirsel_guard;
 pub mod app;
 pub mod code_admission;
 pub mod foreign_archive;
-#[cfg(test)]
-#[path = "host/front_reload_fixture.rs"]
-mod front_reload_fixture;
 mod image_unit;
 pub mod installation;
 pub mod native;

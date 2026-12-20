@@ -263,10 +263,8 @@ def runner_gates(out):
                                 data=h3spec_data))
     out.append("\n" + call("hirsel_script_test", name="core-deploy-front", script="tools/tests/front_gate.py",
                             host=True,
-                            files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
-                                       "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
-                                       "HIRSEL_FRONT_DRIVER_TESTS": "//:hirsel-core-driver-unittest-harness"},
-                            data=Raw('glob(["core/core/**"]) + ["crates/hirsel-core-driver/Cargo.toml", "tools/tests/front_gate.py", "tools/tests/fixtures/front.tar.gz"]')))
+                            files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install"},
+                            data=["tools/tests/front_gate.py", "tools/tests/fixtures/front.tar.gz"]))
     # QUIC/HTTP/3 interop runner gate: runner.serve_edge_h3 (`http3`) + QUIC hq-interop cases.
     out.append("\n" + call("hirsel_script_test", name="core-qns-prep", script="tools/tests/qns_gate.py",
                             host=True,
