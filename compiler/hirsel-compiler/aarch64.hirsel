@@ -887,30 +887,101 @@ pub fn branch(mut a: Asm, t: Toward, l: u64) -> Result[(), Placed] {
     }
 }
 
-// The code's bytes, little-endian, once every branch reaches its label.
-pub fn finish(a: Asm) -> Result[List[u8], Placed] {
-    let mut words: List[u32] = ir.dup(a.words)
-    for k in 0u64 .. list.len(a.fixups) {
-        let f = a.fixups[k]
+// Original byte offsets of branches with a second word. The first word
+// stays at the label, so only insertions strictly before a PC move it.
+pub fn relocated(wide: List[u64], pc: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(wide)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if wide[mid] < pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    pc + 4 * lo
+}
+
+// Inserting a word can only increase the distance between two original
+// PCs. Recompute from the previous complete layout until no new site grows.
+fn stretch(a: Asm) -> Result[List[u64], Placed] {
+    let mut wide: List[u64] = []
+    loop {
+        let mut next: List[u64] = []
+        for f in a.fixups {
+            let Some(to) = a.labels[f.label] else {
+                return Error(Placed(at: f.at, fault: Unbound))
+            }
+            let reach = match f.toward {
+                Jump | Link | IfCond(Al) => continue,
+                IfBit(..) => 32768u64,
+                IfCond(_) | IfZero(..) => 1048576u64,
+            }
+            let from = relocated(wide, f.at * 4)
+            let target = relocated(wide, to * 4)
+            if target >= from + reach || from > target + reach {
+                if (list.len(a.words) + list.len(next) + 1) * 4 > LIMIT {
+                    return Error(Placed(at: f.at, fault: Full))
+                }
+                ir.push(mut next, f.at * 4)
+            }
+        }
+        if list.len(next) == list.len(wide) {
+            return Ok(take wide)
+        }
+        wide = take next
+    }
+}
+
+// Return the little-endian code and its PC map for references and execution metadata.
+pub fn finish_layout(a: Asm) -> Result[(Bytes, List[u64]), Placed] {
+    let wide = stretch(a)?
+    let mut out: Bytes = list.with_capacity((list.len(a.words) + list.len(wide)) * 4)
+    let mut cursor = 0u64
+    let mut index = 0u64
+    for f in a.fixups {
+        for k in cursor .. f.at {
+            ir.put_word_le(mut out, a.words[k])
+        }
         let Some(to) = a.labels[f.label] else {
             return Error(Placed(at: f.at, fault: Unbound))
         }
-        let target: i64 = int.narrow(to)
-        let from: i64 = int.narrow(f.at)
-        match encode(toward(f.toward, (target - from) * 4)) {
-            Ok(w) => {
-                words[f.at] = w
+        let target: i64 = int.narrow(relocated(wide, to * 4))
+        let mut t = f.toward
+        if index < list.len(wide) && wide[index] == f.at * 4 {
+            // Invert the condition (bit 0) or zero test (bit 24) and skip
+            // the B. Branch placeholders have a zero displacement.
+            let invert = match t {
+                IfCond(_) => 1u32,
+                _ => 0x01000000u32,
             }
+            ir.put_word_le(mut out, (a.words[f.at] ^ invert) | (2 << 5))
+            index += 1
+            t = Jump
+        }
+        let from: i64 = int.narrow(list.len(out))
+        match encode(toward(t, target - from)) {
+            Ok(w) => ir.put_word_le(mut out, w),
+            // Both AL and NV always branch. Use B directly when AL is far.
+            Error(Range) if t == IfCond(Al) => {
+                let w = encode(Branch(offset: target - from))
+                    ?=> |fault| Placed(at: f.at, fault: fault)
+                ir.put_word_le(mut out, w)
+            },
             Error(fault) => return Error(Placed(at: f.at, fault: fault)),
         }
+        cursor = f.at + 1
     }
-    let mut out: List[u8] = list.new()
-    for k in 0u64 .. list.len(words) {
-        for j in 0u32 .. 4 {
-            ir.push(mut out, int.truncate(words[k] >> (j * 8)))
-        }
+    for k in cursor .. list.len(a.words) {
+        ir.put_word_le(mut out, a.words[k])
     }
-    Ok(out)
+    Ok((take out, take wide))
+}
+
+pub fn finish(a: Asm) -> Result[Bytes, Placed] {
+    let (take code, _) = finish_layout(a)?
+    Ok(take code)
 }
 
 // The field a layout patches once addresses are known: a branch's 26-, 19- or 14-bit word
