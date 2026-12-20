@@ -209,7 +209,7 @@ def check_keyed_clock(test, stderr):
 def keyed_clock_linker(work):
     obj = work / "clock.o"
     run(["cc", "-c", "-fPIC", RUNNER / "tests/http_keyed_clock_trace.c",
-         "-I", ROOT / "crates/hirsel-core-rt/include", "-o", obj])
+         "-I", ROOT / "runtime/include", "-o", obj])
     linker = os.environ.get("CC", "cc")
     wrapper = work / "cc-clock"
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(linker))} "$@" {shlex.quote(str(obj))}'
@@ -244,13 +244,12 @@ def delivery_linker(work):
     obj = work / "trace.o"
     run([
         "cc", "-c", "-fPIC", RUNNER / "tests/http_delivery_trace.c",
-        "-I", ROOT / "crates/hirsel-core-rt/include", "-o", obj,
+        "-I", ROOT / "runtime/include", "-o", obj,
     ])
     cc = work / "cc"
     cc.write_text('#!/bin/sh\nexec cc "$@" ' + shlex.quote(str(obj)) +
-                  " -Wl,--wrap=hirsel_core_os_run_with_sources"
-                  " -Wl,--wrap=hirsel_core_os_run_without_digest"
-                  " -Wl,--wrap=hirsel_core_os_run_with_units\n")
+                  " -Wl,--wrap=hirsel_core_channel_new"
+                  " -Wl,--wrap=hirsel_core_try_send\n")
     cc.chmod(0o755)
     return cc
 
@@ -284,28 +283,19 @@ def main():
     runtime = ["--runtime", args.runtime.resolve()] if args.runtime else []
     with tempfile.TemporaryDirectory(prefix="hirsel-http-l15-") as temp:
         work = Path(temp)
-        cc = delivery_linker(work)
-        verdict = run([
-            compiler, "test", "--all", RUNNER.relative_to(ROOT), "--backend", "direct", *runtime,
-            "--package-store", "core/vendor", "--exact", "runner@1/runner/test_l15", "--cc", cc,
-            "-j", "2", "--json", "--rerun", "--test-timeout", "300",
-            "--test-outputs", work / "l15-outputs",
-        ], expected=3, json_output=True)
-        test, = executed_laws(verdict, {"runner@1/runner/test_l15"})
-        if "L15 body runs: 3\n" not in test_stderr(work / "l15-outputs", test):
-            raise RuntimeError(f"L15 trace missing from test verdict {verdict}")
-        print("L15 | 3 body runs, bounded expiry and retirement")
-        joined = run([
-            compiler, "test", "--all", RUNNER.relative_to(ROOT), "--backend", "direct", *runtime,
-            "--package-store", "core/vendor", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
-            "-j", "2", "--json", "--rerun", "--test-timeout", "300",
-            "--test-outputs", work / "l17-outputs",
-        ], expected=2, json_output=True)
-        test, = executed_laws(joined, {"runner@1/runner/keyed_http_join_on_cold_read"})
-        if "L15 body runs: 2\n" not in test_stderr(work / "l17-outputs", test):
-            raise RuntimeError(f"L17 trace missing from test verdict {joined}")
-        print("L17 | 2 body runs, one per claim")
-        fixture(work, compiler, cc, runtime)
+        for law, owner, runs in (("test_l15", "l15_body", 3), ("keyed_http_join_on_cold_read", "keyed_join_body", 2)):
+            test = f"runner@1/runner/{law}"
+            verdict = run([
+                compiler, "test", "--all", RUNNER.relative_to(ROOT), "--backend", "direct", *runtime,
+                "--package-store", "core/vendor", "--exact", test,
+                "--grant", "Dir", "--grant", "Tasks", "--grant", "Random", "--grant", "Telemetry", "--grant", NET,
+                *(["--grant", "Clock"] if law == "test_l15" else []),
+                "--expect-try-sends", f"runner@1/runner/{owner}={37 * runs}",
+                "-j", "2", "--json", "--rerun", "--test-timeout", "300",
+            ], json_output=True)
+            executed_laws(verdict, {test})
+            print(f"{law} | {runs} body runs")
+        fixture(work, compiler, delivery_linker(work), runtime)
 
 
 if __name__ == "__main__":

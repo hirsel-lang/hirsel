@@ -124,30 +124,6 @@ def linked_crates(graph, root):
     return {name: sorted(targets) for name, targets in sorted(crates.items())}
 
 
-def cargo_linked_crates(metadata, root):
-    """Walk the normal dependency edges in Cargo's platform-filtered graph."""
-    packages = {package['id']: package for package in metadata['packages']}
-    nodes = {node['id']: node for node in metadata['resolve']['nodes']}
-    (root_id,) = (package_id for package_id in metadata['workspace_members']
-                  if packages[package_id]['name'] == root)
-    seen, pending, crates = set(), [root_id], {}
-    while pending:
-        package_id = pending.pop()
-        if package_id in seen:
-            continue
-        seen.add(package_id)
-        package = packages[package_id]
-        if any('proc-macro' in target['kind'] for target in package['targets']):
-            continue
-        if package['source']:
-            crates[package['name'] + '-' + package['version']] = [root]
-        pending.extend(dep['pkg'] for dep in nodes[package_id]['deps']
-                       if any(kind['kind'] is None for kind in dep['dep_kinds']))
-    if not crates:
-        raise ValueError(f'empty linked crate inventory for {root}')
-    return crates
-
-
 def crate_texts(archive, checksum, package, required=(), allow_empty=False):
     if sha256(archive) != checksum:
         raise ValueError(f'{package}: crate archive checksum mismatch')
@@ -413,12 +389,8 @@ def render(recorded, darwin_scope=None):
         else:
             notices = 'Hirsel'
         out.append(f'| `{entry["path"]}` | {entry["contents"]} | {notices} |')
-    out += ['', '## Rust crates', '']
-    if darwin_scope:
-        out += ['Registry crates that supply the compiler, runtime and Exec helper link inputs in Cargo\'s Darwin dependency graph.',
-                '', '| Crate | License | Linked into | Cargo.lock checksum |',
-                '|---|---|---|---|']
-    else:
+    if recorded['crates']:
+        out += ['', '## Rust crates', '']
         out += [
             'Every registry package in Cargo.lock that the shipped files\' workspace packages reach, by any '
             'dependency kind and for any platform. "Linked into" names the shipped files whose link inputs '
@@ -578,7 +550,7 @@ def check_bundle(bundle, sources, inventory, llvm_tree=None, *, bootstrap_tree=N
         if files.get(row['path']) != digest or (bundle / row['path']).stat().st_size != size:
             raise ValueError(f'{row["path"]} is not the llvm-23.lock {row["lock"]} pin its notices cover')
     for pattern, entry in sources['files'].items():
-        if 'crates' in entry and not any(fnmatch.fnmatchcase(path, pattern) for path in files):
+        if ('crates' in entry or entry.get('required')) and not any(fnmatch.fnmatchcase(path, pattern) for path in files):
             raise ValueError(f'no shipped file matches {pattern}')
     return files
 
@@ -592,8 +564,9 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
         written, text = recorded(root, sources.get('notice_record', NOTICES))
         checked = inventory(root, sources, written)
     else:
-        linked = {pattern: cargo_linked_crates(metadata, entry['package'])
-                  for pattern, entry in sources['files'].items() if 'crates' in entry}
+        if any('crates' in entry for entry in sources['files'].values()):
+            raise NoticeRefusal('Darwin bundle declares a Rust crate without a link graph')
+        linked = {}
         checked = inventory(root, sources)
     before = check_bundle(bundle, sources, checked, llvm_tree, bootstrap_tree=bootstrap_tree)
     if bootstrap_tree is not None:
@@ -606,7 +579,6 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
         native = native_texts(archive or llvm_archive(pins), sources)
     current = inventory(root, sources, linked=linked, metadata=metadata, texts=native)
     if llvm_tree is not None:
-        current['crates'] = [crate for crate in current['crates'] if crate['linked']]
         text = render(current, darwin_scope=sources['scope'])
     else:
         stale = stale_diff(current, written, text)
@@ -690,6 +662,8 @@ def facts(mode='off', target=None):
     """The link graph of every `crates` root and Cargo's metadata: the inputs only Buck and Cargo know."""
     sources, _ = notice_sources(target)
     roots = [entry['crates'] for entry in sources['files'].values() if 'crates' in entry]
+    if not roots:
+        return LinkGraph([], {}), {'packages': []}
     # `dist` is the host's CPU; another Linux host's record is configured for its own CPU.
     platform = '//tools/buck2:dist' if target in (None, host_target()) else '//tools/buck2:dist-' + target.split('-')[0]
     buck = str(ROOT / '.buck2/bin/buck2')
@@ -724,18 +698,6 @@ def collect(bundle, mode, target=None):
     return generate(bundle, *facts(mode, target), sources=notice_sources(target)[0], bootstrap_tree=bootstrap)
 
 
-def darwin_metadata():
-    from darwin_host import PRODUCT, TARGET
-    from product import runtime_slots
-
-    features = sorted({feature for slot in runtime_slots(PRODUCT, TARGET).values()
-                       for feature in slot['features']})
-    return json.loads(subprocess.check_output([
-        os.environ.get('CARGO', 'cargo'), 'metadata', '--locked', '--format-version', '1',
-        '--filter-platform', TARGET, '--features', ','.join('hirsel-core-rt/' + feature for feature in features)],
-        cwd=ROOT))
-
-
 def collect_darwin(bundle, llvm_tree):
     from darwin_host import TARGET
 
@@ -752,12 +714,12 @@ def collect_darwin(bundle, llvm_tree):
     files[llvm] = dict(native='darwin_llvm', contents="the compiler's LLVM library")
     files['libexec/hirsel/*.dSYM/*'] = dict(contents='detached debug information for the platform executables')
     sources.update(
-        scope='Apple Silicon macOS installation prefix. Crate notices cover the compiler, runtime and Exec helper link inputs.',
+        scope='Apple Silicon macOS installation prefix. The runtime and Exec helper are built from Hirsel sources.',
         rust_lock='rust-toolchain.toml',
         host_runtimes={},
         external=[dict(component='macOS libSystem, CoreFoundation, Security, libiconv, libc++ and libz',
                        status='System dependencies. The bundle supplies Hirsel-generated link stubs for programs.')])
-    return generate(bundle, None, darwin_metadata(), sources=sources, llvm_tree=llvm_tree)
+    return generate(bundle, None, {'packages': []}, sources=sources, llvm_tree=llvm_tree)
 
 
 def check_crates():
@@ -771,11 +733,6 @@ def check_crates():
         if diff := stale_diff(current, written, text):
             print(diff, end='')
             stale = True
-    entries = {pattern: entry for pattern, entry in sources['files'].items() if 'crates' in entry}
-    mac_metadata = darwin_metadata()
-    darwin = {pattern: cargo_linked_crates(mac_metadata, entry['package']) for pattern, entry in entries.items()}
-    counts = [bool(record.get('archive_omission')) for _, record, _ in crate_notices(darwin, mac_metadata, sources)]
-    print(f'Darwin: verified {len(counts)} crate archives, {sum(counts)} upstream license fallbacks')
     if stale:
         raise NoticeRefusal('the checked-in notice records are stale')
 

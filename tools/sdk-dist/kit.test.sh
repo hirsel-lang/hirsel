@@ -12,7 +12,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 tag=v2.3.4
-forbidden='rust_eh_personality|__rust_(alloc|dealloc)|core::panicking|std::rt::|_RN.*hirsel_core_rt|lib(ssl|crypto|curl|sqlite3|node)\.|(^|[^a-zA-Z])_?(SSL_|EVP_|OPENSSL_|curl_easy_|sqlite3_|node_module_register)'
+forbidden='rust_eh_personality|__rust_(alloc|dealloc)|core::panicking|std::rt::|_RN.*hirsel|lib(ssl|crypto|curl|sqlite3|node)\.|(^|[^a-zA-Z])_?(SSL_|EVP_|OPENSSL_|curl_easy_|sqlite3_|node_module_register)'
 audit() {
     local tool=$1 host=$2
     test -x "$tool"

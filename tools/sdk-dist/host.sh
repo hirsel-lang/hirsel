@@ -11,19 +11,9 @@ case $arch in
     darwin-arm64) triple=aarch64-apple-darwin; target=$arch ;;
     *) exit 64 ;;
 esac
-src=crates/hirsel-core-rt/pack-ops
 launcher=runtime/hirsel-launcher-shell
 mkdir "$pack"
-# Only expose the descriptor, publication and probe operations to distribution.
-sed -n '1,/^pub type Role: key =/ { /^pub type Role: key =/!p; }
-    /^pub opaque type Descriptor:/,/^}/p
-    /^pub fn directory(/,/^pub fn checked_file(/ { /^pub fn checked_file(/!p; }
-    /^pub fn read_at(/,/^}/p
-    /^pub opaque type Image:/,/^pub fn gid(/ { /^pub fn gid(/!p; }' "$src/pack.hirsel" > "$pack/pack.hirsel"
-echo 'pub type Role: key = Workdir | Input' >> "$pack/pack.hirsel"
-cat tools/sdk-dist/beneath.hirsel >> "$pack/pack.hirsel"
-sed -n '/^pub fn close(/p; /^pub fn directory(/,/^pub fn uid(/p' "$src/native.hirsel" > "$pack/native.hirsel"
-cat tools/sdk-dist/native.hirsel >> "$pack/native.hirsel"
+cp tools/sdk-dist/{pack,native}.hirsel "$pack/"
 manifest() {
     sed "s/@HASH@/$1/; s/x86_64-unknown-linux-gnu/$triple/" tools/sdk-dist/host.hcfg.in > "$pack/hirsel.hcfg"
 }

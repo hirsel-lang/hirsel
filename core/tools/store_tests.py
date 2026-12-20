@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 
 try:
     from tools.lib import hcfg
@@ -124,7 +125,7 @@ def _vendored_corpus(root, hex_digest):
         dest = dest_root / rel
         if not dest.is_file() or dest.read_bytes() != body:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(dest.suffix + f'.{os.getpid()}.tmp')
+            tmp = dest.with_suffix(dest.suffix + f'.{os.getpid()}.{threading.get_ident()}.tmp')
             tmp.write_bytes(body)
             os.replace(tmp, dest)
         sources.append({'file': str(dest), 'modules': mod, 'signatures': False})

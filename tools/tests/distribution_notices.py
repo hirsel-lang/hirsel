@@ -180,6 +180,21 @@ class Notices(unittest.TestCase):
             self.generate()
         self.assertFalse((self.bundle / 'notices').exists())
 
+    def test_native_runtime_is_required_without_a_crate_graph(self):
+        pattern = 'runtime/*/*/libhirsel_core_rt.a'
+        sources, _ = notices.notice_sources()
+        self.assertNotIn('crates', sources['files'][pattern])
+        self.assertNotIn('package', sources['files'][pattern])
+        self.sources['files'][pattern] = sources['files'][pattern]
+        self.sources['bundle_entries'].append('runtime')
+        archive = self.bundle / 'runtime/x86_64-unknown-linux-gnu' / ('a' * 64) / 'libhirsel_core_rt.a'
+        archive.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'no shipped file matches runtime/'):
+            notices.check_bundle(self.bundle, self.sources, {'native': []})
+        archive.write_bytes(b'!<arch>\n')
+        self.assertIn(archive.relative_to(self.bundle).as_posix(),
+                      notices.check_bundle(self.bundle, self.sources, {'native': []}))
+
     def test_uninventoried_native_bundle_refuses(self):
         (self.bundle / 'libLLVM.so').write_bytes(b'extra code')
         with self.assertRaisesRegex(ValueError, 'uninventoried bundle entries'):

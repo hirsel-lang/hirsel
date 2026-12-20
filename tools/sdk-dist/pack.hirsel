@@ -1,0 +1,203 @@
+pub opaque type Host {}
+
+pub opaque type Handle {}
+
+resource type Owner: send {
+    f: Foreign[Host],
+    h: foreign.Ptr[Handle],
+} drop(o) {}
+
+fn owned(f: Foreign[Host], handle: Option[foreign.Ptr[Handle]]) -> Result[Owner, ()] waits {
+    let Some(h) = handle else {
+        return Error(())
+    }
+    match Owner(f: f, h: h) {
+        Ok(take o) => Ok(take o),
+        Error(_) => {
+            native.close(f, h)
+            Error(())
+        },
+    }
+}
+
+pub opaque type Descriptor: send {
+    owner: Owner,
+}
+
+pub fn directory(f: Foreign[Host], path: Bytes) -> Result[Descriptor, ()] waits {
+    Ok(Descriptor(owner: owned(f, native.directory(f, path))?))
+}
+
+pub fn open(dir: Descriptor, leaf: Bytes) -> Result[Descriptor, ()] waits {
+    let f = dir.owner.f
+    Ok(Descriptor(owner: owned(f, native.open(f, dir.owner.h, leaf))?))
+}
+
+pub type Identity: key {
+    device: u64,
+    inode: u64
+}
+
+pub type Metadata {
+    identity: Identity,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    size: u64,
+    read_only: bool,
+}
+
+pub fn stat(d: Descriptor) -> Result[Metadata, ()] waits {
+    let mut out: List[u64] = [0, 0, 0, 0, 0, 0, 0]
+    if native.stat(d.owner.f, d.owner.h, mut out) != 0 {
+        return Error(())
+    }
+    Ok(Metadata(
+        identity: Identity(device: out[0], inode: out[1]),
+        uid: int.narrow(out[2]),
+        gid: int.narrow(out[3]),
+        mode: int.narrow(out[4]),
+        size: out[5],
+        read_only: out[6] != 0,
+    ))
+}
+
+pub fn read_at(d: Descriptor, offset: u64, mut data: Bytes) -> Result[u64, ()] waits {
+    let n = native.read(d.owner.f, d.owner.h, offset, mut data)
+    if n < 0 {
+        Error(())
+    } else {
+        Ok(int.narrow(n))
+    }
+}
+
+pub opaque type Image: send {
+    owner: Owner
+}
+
+pub fn seal(f: Foreign[Host], verified: Bytes) -> Result[Image, ()] waits {
+    Ok(Image(owner: owned(f, native.seal(f, verified))?))
+}
+
+/// The spawn operation borrows this exact fd on Linux or the checked private clone path on Darwin.
+pub fn consume_image[T](
+    take image: Image,
+    spawn: scoped fn(i32, Bytes) -> T waits,
+) -> Result[T, ()] waits {
+    let mut path: Bytes = list.with_capacity(96)
+    list.fill(mut path, 96, 0)
+    let fd = native.image(image.owner.f, image.owner.h, mut path)
+    if fd < 0 {
+        return Error(())
+    }
+    let mut length = 0u64
+    while length < list.len(path) && path[length] != 0 {
+        length += 1
+    }
+    list.truncate(mut path, length)
+    Ok(spawn(fd, path))
+}
+
+pub type Publication: key = Published | Exists | PublishedUnsynced
+
+pub fn publish(
+    dir: Descriptor,
+    leaf: Bytes,
+    data: Bytes,
+    mode: u32,
+) -> Result[Publication, ()] waits {
+    match native.publish(dir.owner.f, dir.owner.h, leaf, data, mode) {
+        0 => Ok(Published),
+        1 => Ok(Exists),
+        2 => Ok(PublishedUnsynced),
+        _ => Error(()),
+    }
+}
+
+pub fn sync(dir: Descriptor) -> Result[(), ()] waits {
+    if native.sync(dir.owner.f, dir.owner.h) == 0 {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+pub fn uid(f: Foreign[Host]) -> u32 {
+    native.uid(f)
+}
+
+pub fn beneath(f: Foreign[Host], path: Bytes) -> Result[Descriptor, ()] waits {
+    Ok(Descriptor(owner: owned(f, native.beneath(f, path))?))
+}
+
+pub fn symlink(dir: Descriptor, leaf: Bytes, target: Bytes) -> Result[(), ()] waits {
+    let fd = native.descriptor(dir.owner.f, dir.owner.h)
+    if native.link_at(dir.owner.f, fd, leaf, target) != 0 {
+        return Error(())
+    }
+    sync(dir)
+}
+
+pub fn readlink(dir: Descriptor, leaf: Bytes) -> Result[String, ()] waits {
+    let mut raw: Bytes = []
+    list.fill(mut raw, 4096, 0)
+    let fd = native.descriptor(dir.owner.f, dir.owner.h)
+    let n = native.read_link_at(dir.owner.f, fd, leaf, mut raw)
+    if n <= 0 {
+        return Error(())
+    }
+    list.truncate(mut raw, int.narrow(n))
+    Ok(string.from_utf8(take raw) ?=> |_| ())
+}
+
+pub fn cwd(f: Foreign[Host]) -> Result[String, ()] waits {
+    let mut raw: Bytes = []
+    list.fill(mut raw, 4096, 0)
+    let n = native.cwd(f, mut raw)
+    if n <= 0 {
+        return Error(())
+    }
+    list.truncate(mut raw, int.narrow(n))
+    Ok(string.from_utf8(take raw) ?=> |_| ())
+}
+
+pub fn probe(
+    candidate: Descriptor,
+    sealed: i32,
+    scratch: Descriptor,
+    report: u32,
+) -> Result[String, String] waits {
+    let mut output: Bytes = []
+    list.fill(mut output, 65537, 0)
+    let n = native.probe(
+        candidate.owner.f,
+        candidate.owner.h,
+        sealed,
+        scratch.owner.h,
+        report,
+        mut output,
+    )
+    if n <= 0 || n > 65536 {
+        return Error("candidate smoke failed")
+    }
+    list.truncate(mut output, int.narrow(n))
+    Ok(string.from_utf8(take output) ?=> |_| "invalid candidate output")
+}
+
+pub fn stage_current(dir: Descriptor, target: Bytes) -> Result[(), String] waits {
+    let fd = native.descriptor(dir.owner.f, dir.owner.h)
+    if native.current(dir.owner.f, fd, target, 0) != 0 {
+        return Error("occupied manager path or cannot prepare current")
+    }
+    Ok(())
+}
+
+pub fn finish_current(dir: Descriptor, publish: bool) -> Result[(), String] waits {
+    let fd = native.descriptor(dir.owner.f, dir.owner.h)
+    let replace = if publish { 1u32 } else { 0u32 }
+    if native.current(dir.owner.f, fd, b"", replace) != 0 {
+        return Error("cannot update current, retry activation")
+    }
+    sync(dir) ?=> |_| "current updated but not synced"
+    Ok(())
+}

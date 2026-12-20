@@ -43,17 +43,13 @@ def python_gates(out, reads, root):
     for part in ("delivery", "runner", "store", "deploy"):
         name = "core-runner-http-" + ("delivery" if part == "delivery" else f"keyed-{part}")
         args = [] if part == "delivery" else ["--keyed-replay", part]
-        files = ({"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"} if part == "delivery" else
-                 {"HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic"})
-        if part == "runner":
-            files["HIRSEL_RUNNER_TEST_INSTALL"] = RUNNER_PLACES_ENV["HIRSEL_RUNNER_TEST_INSTALL"]
-        else:
-            files["HIRSEL_HTTP_COMPILER"] = "//:hirsel-native"
+        files = ({"HIRSEL_RUNNER_TEST_INSTALL": RUNNER_PLACES_ENV["HIRSEL_RUNNER_TEST_INSTALL"]}
+                 if part == "runner" else {"HIRSEL_HTTP_COMPILER": "//:hirsel-native"})
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/runner_http_delivery_test.py",
                                 host=True, native_tools=True, args=args, files_env=files,
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
                                          '"core/programs/runner/tests/http_*_trace.c", '
-                                         '"crates/hirsel-core-rt/include/**", ' + WORKSPACE + '])')))
+                                         '"runtime/include/hirsel_rt.h", "runtime/hirsel-rt-tls/native/pq.h", ' + WORKSPACE + '])')))
     exporter = {"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}
     inventory = "tools/sdk-dist/host-inventory-v1.hcfg"
     product = ["//tools/toolchain-dist:product.py", "//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", inventory]

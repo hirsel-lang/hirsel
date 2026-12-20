@@ -1,55 +1,47 @@
-#include "hirsel_core_rt.h"
-#include "hirsel_core_rt_host.h"
-#include "hirsel_core_rt_sites.h"
-#include <stdint.h>
+#include "hirsel_rt.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { BODY_SENDS = 37, OBJECTS = 65536 };
-static uint32_t sends[OBJECTS];
+typedef struct { uint64_t size, align, logical, clean; } Layout;
+typedef struct { uint64_t sender, receiver, available; uint8_t status; } Channel;
+extern Channel __real_hirsel_core_channel_new(void *, uint64_t, Layout, uint64_t);
+extern uint8_t __real_hirsel_core_try_send(uint64_t, uint64_t);
 
-static void observe(void *state, HirselCoreEvent event) {
-    (void)state;
-    if (event.kind != HIRSEL_CORE_EVENT_TRY_SEND) return;
-    if (event.object >= OBJECTS) abort();
-    sends[event.object]++;
+enum { BODY_SENDS = 37, OBJECTS = 65536 };
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t sender, sends; } bodies[OBJECTS];
+static unsigned count;
+
+Channel __wrap_hirsel_core_channel_new(void *ctx, uint64_t capacity, Layout item, uint64_t site) {
+    Channel channel = __real_hirsel_core_channel_new(ctx, capacity, item, site);
+    if (!channel.sender) return channel;
+    pthread_mutex_lock(&lock);
+    // A channel allocation can reuse a previous body's sender address.
+    for (unsigned i = 0; i < count; ++i) {
+        if (bodies[i].sender == channel.sender) bodies[i].sender = 0;
+    }
+    if (capacity == BODY_SENDS) {
+        if (count == OBJECTS) abort();
+        bodies[count++].sender = channel.sender;
+    }
+    pthread_mutex_unlock(&lock);
+    return channel;
 }
 
-static uint8_t run_observed(const HirselCoreOsConfig *source, const HirselCoreSourceTable *sources,
-                            HirselCoreEntry entry, bool units) {
-    HirselCoreOpenProcess opened = hirsel_core_os_process_new(source);
-    if (!opened.process) return 103;
-    hirsel_core_os_process_set_sources(opened.process, sources);
-    HirselCoreProcessConfig config = *hirsel_core_os_process_config(opened.process);
-    config.scheduler.event = observe;
-    uint8_t status = units
-        ? hirsel_core_os_run_config_with_units(source, &config, entry, NULL)
-        : hirsel_core_run(&config, entry);
-    hirsel_core_os_process_free(opened.process);
-    if (status) return status;
+uint8_t __wrap_hirsel_core_try_send(uint64_t sender, uint64_t data) {
+    pthread_mutex_lock(&lock);
+    for (unsigned i = 0; i < count; ++i) {
+        if (bodies[i].sender == sender) bodies[i].sends++;
+    }
+    pthread_mutex_unlock(&lock);
+    return __real_hirsel_core_try_send(sender, data);
+}
+
+__attribute__((destructor)) static void report(void) {
     unsigned runs = 0;
-    for (size_t i = 0; i < OBJECTS; i++) runs += sends[i] == BODY_SENDS;
+    for (unsigned i = 0; i < count; ++i) runs += bodies[i].sends == BODY_SENDS;
     fprintf(stderr, "L15 body runs: %u\n", runs);
     const char *expected = getenv("HIRSEL_L15_BODY_RUNS");
-    return expected && runs == strtoul(expected, NULL, 10) ? 0 : 1;
-}
-
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *source,
-    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry) {
-    (void)names;
-    return run_observed(source, sources, entry, false);
-}
-
-uint8_t __wrap_hirsel_core_os_run_without_digest(const HirselCoreOsConfig *source,
-    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry) {
-    (void)names;
-    return run_observed(source, sources, entry, false);
-}
-
-uint8_t __wrap_hirsel_core_os_run_with_units(const HirselCoreOsConfig *source,
-    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry,
-    bool omit_digest) {
-    (void)names;
-    (void)omit_digest;
-    return run_observed(source, sources, entry, true);
+    if (!expected || runs != strtoul(expected, NULL, 10)) _Exit(1);
 }

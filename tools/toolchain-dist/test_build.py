@@ -118,6 +118,9 @@ class BuildRecordTest(unittest.TestCase):
                 source = 'ARM_SOURCE' if cross else 'SOURCE'
                 shutil.copy(os.environ[f'{source}_WORKER'], helpers)
                 shutil.copy(os.environ[f'{source}_PIN'], helpers)
+                precompile = helpers / 'hirsel-precompile'
+                precompile.touch()
+                precompile.chmod(0o755)
                 record_path = output / 'hirsel-build.json'
                 docs = output / 'share/hirsel/docs/manifest.v1'
                 pack = output / 'core-packages/platform/release.hpack'
@@ -162,6 +165,7 @@ class BuildRecordTest(unittest.TestCase):
                                    docs_signing_key=output / 'signing-key' if signed_docs else None)
 
                 self.assertEqual(commands, ['toolchain-docs', 'platform-pack'] if signed_docs else ['platform-pack'])
+                self.assertEqual(precompile.stat().st_mode & 0o777, 0o555)
                 record = json.loads(record_path.read_text())
                 self.assertEqual(record['version'], record['embedded_version'])
                 self.assertTrue(record['linux_only'])

@@ -164,6 +164,8 @@ def apple_metadata_gate(reads, starlark):
     for triple in ('aarch64-apple-ios', 'aarch64-apple-ios-sim'):
         (slot_name,) = product['runtime_targets'][triple]['slots']
         slot = product['runtime_slots'][slot_name]
+        if 'crate_name' not in slot:
+            continue
         apple[triple] = ['--package', slot['crate_name'], '--no-default-features']
         if slot['features']:
             apple[triple].extend(('--features', ','.join(slot['features'])))

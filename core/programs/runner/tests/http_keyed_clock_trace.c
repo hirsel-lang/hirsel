@@ -1,4 +1,4 @@
-#include "hirsel_core_rt_host.h"
+#include "hirsel_rt.h"
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -9,13 +9,13 @@ static uint64_t clocks[16];
 static size_t count;
 static int trace_pack_reads;
 
-HirselCoreHostOutcome __real_hirsel_core_provide_clock(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome __real_hirsel_core_host_clock(HirselCoreContext *, uint8_t, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t);
-HirselCoreHostOutcome __real_hirsel_core_host_sleep_until(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+hirsel_outcome __real_hirsel_core_provide_clock(void *, uint64_t, uint64_t, uint64_t);
+hirsel_outcome __real_hirsel_core_host_clock(void *, uint8_t, uint64_t, uint64_t, uint8_t, uint64_t);
+hirsel_outcome __real_hirsel_core_host_sleep_until(void *, uint64_t, uint64_t, uint64_t);
 
-HirselCoreHostOutcome __wrap_hirsel_core_provide_clock(
-    HirselCoreContext *context, uint64_t mono, uint64_t wall, uint64_t site) {
-    HirselCoreHostOutcome result = __real_hirsel_core_provide_clock(context, mono, wall, site);
+hirsel_outcome __wrap_hirsel_core_provide_clock(
+    void *context, uint64_t mono, uint64_t wall, uint64_t site) {
+    hirsel_outcome result = __real_hirsel_core_provide_clock(context, mono, wall, site);
     if (result.status == 0) {
         if (count == sizeof(clocks) / sizeof(clocks[0])) abort();
         fprintf(stderr, "provided %zu %" PRIu64 "\n", count, wall);
@@ -25,10 +25,10 @@ HirselCoreHostOutcome __wrap_hirsel_core_provide_clock(
     return result;
 }
 
-HirselCoreHostOutcome __wrap_hirsel_core_host_clock(
-    HirselCoreContext *context, uint8_t op, uint64_t handle,
-    HirselCoreBuffer *operand, uint8_t mode, uint64_t site) {
-    HirselCoreHostOutcome result = __real_hirsel_core_host_clock(context, op, handle, operand, mode, site);
+hirsel_outcome __wrap_hirsel_core_host_clock(
+    void *context, uint8_t op, uint64_t handle,
+    uint64_t operand, uint8_t mode, uint64_t site) {
+    hirsel_outcome result = __real_hirsel_core_host_clock(context, op, handle, operand, mode, site);
     if (op == WALL_MS || op == MONO_NS) {
         for (size_t clock = 0; clock < count; ++clock) {
             if (clocks[clock] == handle) {
@@ -39,8 +39,8 @@ HirselCoreHostOutcome __wrap_hirsel_core_host_clock(
     return result;
 }
 
-HirselCoreHostOutcome __wrap_hirsel_core_host_sleep_until(
-    HirselCoreContext *context, uint64_t handle, uint64_t due, uint64_t site) {
+hirsel_outcome __wrap_hirsel_core_host_sleep_until(
+    void *context, uint64_t handle, uint64_t due, uint64_t site) {
     for (size_t clock = 0; clock < count; ++clock) {
         if (clocks[clock] == handle) {
             fprintf(stderr, "sleep %zu %" PRIu64 "\n", clock, due);
@@ -50,12 +50,12 @@ HirselCoreHostOutcome __wrap_hirsel_core_host_sleep_until(
 }
 
 
-HirselCoreHostOutcome __real_hirsel_core_host_at(
-    HirselCoreContext *, uint8_t, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t);
+hirsel_outcome __real_hirsel_core_host_at(
+    void *, uint8_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-HirselCoreHostOutcome __wrap_hirsel_core_host_at(
-    HirselCoreContext *context, uint8_t op, uint64_t handle, uint64_t offset,
-    HirselCoreBuffer *operand, uint64_t site) {
+hirsel_outcome __wrap_hirsel_core_host_at(
+    void *context, uint8_t op, uint64_t handle, uint64_t offset,
+    uint64_t operand, uint64_t site) {
     if (trace_pack_reads && op == 37) fputs("read_at\n", stderr);
     return __real_hirsel_core_host_at(context, op, handle, offset, operand, site);
 }
