@@ -1,0 +1,291 @@
+// Fixed, small request/reply exchanges. Close stdin before reading the reply.
+fn exchange(b: Build, cmd: tool.command.Command, input: String) -> Result[String, String] waits {
+    let mut launch = tool.command.launch(cmd)
+    launch.io = Streams(stdin: Piped, stdout: Piped, stderr: Discard)
+    let spawned = exec.spawn(b.tools, launch) ?=> |_| "cannot start \(cmd.program)"
+    let Spawned(take child, Some(take writer), Some(take reader), _) = take spawned else {
+        return Error("missing pipes")
+    }
+    let mut proc = take child
+    let mut tx = take writer
+    std.net.send_all(mut tx, string.as_bytes(input), b"", Never) ?=> |_| "cannot send \(input)"
+    drop(take tx)
+    let mut rx = take reader
+    let mut data: Bytes = list.with_capacity(65536)
+    while true {
+        let room = 65536u64 - list.len(data)
+        tool.verdict.expect(room > 0, "oversize reply from \(cmd.program)")?
+        let n = host.recv_bounded(mut rx, mut data, room, Never) ?=> |_| "cannot receive reply"
+        if n == 0 {
+            break
+        }
+    }
+    let status = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(cmd.program)"
+    tool.verdict.expect(tool.command.status(status) == 0, "\(cmd.program) failed for \(input)")?
+    let text = string.from_utf8(take data) ?=> |_| "invalid reply from \(cmd.program)"
+    Ok(take text)
+}
+
+fn absent(root: Dir, name: String) -> Result[(), String] waits {
+    let Error(NotFound) = std.dir.stat(root, name) else {
+        return Error("expected \(name) to be absent")
+    }
+    Ok(())
+}
+
+fn invoke(
+    b: Build,
+    path: String,
+    words: List[String],
+    code: u64,
+) -> Result[tool.command.Text, String] waits {
+    let mut args: List[String] = ["--", "./pack-host"]
+    add_flags(mut args, words)
+    let reply = tool.command.run(
+        b.tasks,
+        b.tools,
+        command("live-host", path, args),
+        tool.command.Limits(stdout: 1048576, stderr: 1048576),
+        Never,
+    )?
+    tool.verdict.expect(
+        reply.code
+            == code, "\(words[0]): expected \(code), got \(reply.code): \(reply.err) \(reply.out)",
+    )?
+    Ok(take reply)
+}
+
+fn live_package(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    leaf_package(tmp)?
+    let args: List[String] = ["pack", "lib", "-o", "one.hpkg", "--json"]
+    let packed = invoke(b, path, args, 0)?
+    tool.verdict.expect(
+        string.contains(packed.out, "\"contract\":\"execute\""),
+        "missing pack result",
+    )?
+    let _ = invoke(b, path, args, 2)?
+    let _ = capture(
+        b,
+        command("host-cli", path, ["pack", "lib", "-o", "reference.hpkg", "--json"]),
+    )?
+    tool.verdict.expect(
+        artifact(tmp, "one.hpkg")?.sha256 == artifact(tmp, "reference.hpkg")?.sha256,
+        "package differs",
+    )?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            path,
+            [
+                "prepare-closure",
+                "one.hpkg",
+                "-o",
+                "unpack",
+                "--max-bytes",
+                "1048576",
+                "--max-packages",
+                "1",
+            ],
+        ),
+    )?
+    Ok(())
+}
+
+fn live_tape(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    std.file.write(tmp, "test.tape", fixture(true, [10, 0, 0, 0, 0, 0])) ?=> |_| "cannot write tape"
+    let verified = invoke(b, path, ["tape", "verify", "test.tape", "--json"], 0)?
+    tool.verdict.expect(
+        string.contains(verified.out, "\"kind\":\"Consistent\""),
+        "tape inconsistent",
+    )?
+    for op in ["inspect", "prune"] {
+        let _ = invoke(b, path, ["tape", clone(op), "test.tape", "--out", "refused"], 2)?
+        absent(tmp, "refused")?
+    }
+    let _ = invoke(
+        b,
+        path,
+        ["tape", "inspect", "test.tape", "--include-credentials", "--out", "details"],
+        0,
+    )?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            path,
+            ["tape", "inspect", "test.tape", "--include-credentials", "--out", "reference-details"],
+        ),
+    )?
+    tool.verdict.expect(
+        artifact(tmp, "details")?.sha256 == artifact(tmp, "reference-details")?.sha256,
+        "tape details differ",
+    )?
+    let pruned = invoke(
+        b,
+        path,
+        ["tape", "prune", "test.tape", "--out", "out.tape", "--keep-last-epochs", "1", "--json"],
+        0,
+    )?
+    tool.verdict.expect(string.contains(pruned.out, "\"blobs_dropped\":1"), "wrong prune count")?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            path,
+            ["tape", "prune", "test.tape", "--out", "reference.tape", "--keep-last-epochs", "1"],
+        ),
+    )?
+    tool.verdict.expect(
+        artifact(tmp, "out.tape")?.sha256 == artifact(tmp, "reference.tape")?.sha256,
+        "pruned tapes differ",
+    )?
+    let check = capture(b, command("host-cli", path, ["tape", "verify", "out.tape", "--json"]))?
+    tool.verdict.expect(
+        string.contains(string.lossy_utf8(check), "\"verdict\":\"Consistent\""),
+        "pruned tape inconsistent",
+    )?
+    let mut data: Bytes = []
+    std.file.read(tmp, mut data, "out.tape") ?=> |_| "cannot read tape"
+    list.push(mut data, 120)
+    std.file.write(tmp, "out.tape", data) ?=> |_| "cannot corrupt tape"
+    let _ = invoke(b, path, ["tape", "verify", "out.tape", "--json"], 2)?
+    Ok(())
+}
+
+fn live_settings(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let settings = invoke(b, path, ["build", "--show-settings", "--json"], 0)?
+    tool.verdict.expect(
+        string.contains(settings.out, "\"output_kind\":\"exe\""),
+        "missing output kind",
+    )?
+    let launch = invoke(b, path, ["settings", "describe", "launch"], 0)?
+    tool.verdict.expect(!string.is_empty(launch.out), "missing launch settings")?
+    let id = "0123456789abcdef0123456789abcdef"
+    write(
+        tmp,
+        "plan", "{\"v\":2,\"exit\":0,\"contract\":\"plan\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"command\":\"deploy\",\"operation\":{\"id\":\"host/\(id)/\(id)\"},\"result\":{\"domain\":\"hirsel.host.deploy.plan.v2\",\"plan_digest\":\"\(id)\(id)\"}}\n",
+    )?
+    let observed = invoke(b, path, ["op", "inspect", "@plan", "--json"], 0)?
+    tool.verdict.expect(string.contains(observed.out, "\"Observed\""), "plan not observed")?
+    std.dir.create_dir(tmp, "pinned") ?=> |_| "cannot stage pin"
+    write(
+        tmp,
+        "pinned/hirsel.hcfg", "pkg_v1.Workspace(members:[],toolchain:Some(ToolchainPin(request:\"pre\",release:\"1.0.0-pre.2\",record_sha256:\"\(id)\(id)\")))\n",
+    )?
+    let mut cmd = command(
+        "live-host", "\(path)/pinned",
+        ["--", "../pack-host", "toolchain", "show", "--json"],
+    )
+    cmd.env = [("XDG_CACHE_HOME", "/absolute/cache"), ("XDG_STATE_HOME", "relative")]
+    let selection = string.lossy_utf8(capture(b, cmd)?)
+    tool.verdict.expect(
+        string.contains(selection, "\"cache\":\"/absolute/cache\"")
+            && string.contains(selection, "\"state\":\"\(b.home)/.local/state\""),
+        "wrong toolchain directories",
+    )
+}
+
+fn live(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let runtime = "\(b.base)/.build/ordinary.a"
+    let build_dir = std.dir.create_dir_all(tmp, "build") ?=> |_| "cannot stage host"
+    copy_workspace(b.root, build_dir)?
+    let workspace = "\(path)/build"
+    let _ = capture(b, command("host-cli", workspace, ["lock", "--offline"]))?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            workspace,
+            [
+                "build",
+                "host",
+                "--runtime",
+                clone(runtime),
+                "--frozen",
+                "--backend",
+                "cranelift",
+                "--cc",
+                "/usr/bin/cc",
+                "-o",
+                "pack-host",
+            ],
+        ),
+    )?
+    host.rename(tmp, "build/pack-host", "pack-host") ?=> |_| "cannot install host"
+    std.dir.create_dir(tmp, "child") ?=> |_| "cannot stage child"
+    write(tmp, "hirsel.hcfg", "pkg_v1.Workspace(members:[\"child\",\"lib\"])\n")?
+    write(
+        tmp,
+        "child/hirsel.hcfg",
+        "pkg_v1.Package(name:\"local/child\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,sources:[(\"main.hirsel\",\"main\")],dependencies:[],program:Some(Program(module:Some(\"main\"),grants:Some([Dir(\".\")]))))\n",
+    )?
+    write(
+        tmp,
+        "child/main.hirsel",
+        "pub fn main(argv: Args, d: Dir) -> Result[(), Exit] waits {\n    let Some(a) = args.get(argv,0) else { return Error(Exit(status:42)) }\n    let mut f = host.open(d,\"seen\",CreateNew) ?=> |_| Exit(status:41)\n    let _ = host.write(mut f,string.as_bytes(a)) ?=> |_| Exit(status:40)\n    Error(Exit(status:23))\n}\n",
+    )?
+    live_package(b, tmp, path)?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            path,
+            [
+                "build",
+                "child",
+                "--cc",
+                "/usr/bin/cc",
+                "--runtime",
+                take runtime,
+                "-o",
+                "child-bin",
+                "--backend",
+                "cranelift",
+            ],
+        ),
+    )?
+    write(
+        tmp,
+        "host.hcfg",
+        "host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled:Some(true))))\n",
+    )?
+    let _ = invoke(
+        b,
+        path,
+        ["launcher", "run", "./child-bin", "--", "--hirsel-registry-host-settings=host.hcfg"],
+        23,
+    )?
+    tool.verdict.expect(
+        read(tmp, "seen")? == "--registry-readiness-flight=1000,65536,60000",
+        "wrong child argument",
+    )?
+    let _ = capture(b, command("chmod", path, ["600", "child-bin"]))?
+    let denied = invoke(b, path, ["launcher", "run", "child-bin"], 1)?
+    tool.verdict.expect(string.contains(denied.err, "executable mode"), "wrong launch refusal")?
+    write(
+        tmp,
+        "serve.hcfg",
+        "host_v1.ResidentSession(host:ResidentHost(compiler:Some(ResidentCompiler(resident:Some(ResidentSettings(idle_exit:Some(5)))))))\n",
+    )?
+    let _ = invoke(
+        b,
+        path,
+        ["serve", "--settings", "serve.hcfg", "--set", "host.compiler.resident.idle_exit=8"],
+        2,
+    )?
+    let session = exchange(
+        b,
+        command("live-host", path, ["--", "./pack-host", "serve", "--settings", "serve.hcfg"]),
+        "session v1\nrequest check 25\npub fn a() -> u64 { 42 }\nrequest check 25\npub fn a() -> u64 { 42 }\n",
+    )?
+    tool.verdict.expect(
+        string.contains(session, "\"request\":1,\"checked\":1")
+            && string.contains(
+                session,
+                "\"request\":2,\"checked\":0,\"reused\":1",
+            ), "no session reuse: \(session)",
+    )?
+    live_tape(b, tmp, path)?
+    live_settings(b, tmp, path)
+}

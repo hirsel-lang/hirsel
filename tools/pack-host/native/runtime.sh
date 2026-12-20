@@ -4,7 +4,17 @@ step=system
 platform=linux-x86_64
 extra=()
 case ${1:?expected rt-build or check} in
-    kernel|static|retire) step=$1 ;;
+    kernel|static|retire|live) step=$1 ;;
+    density)
+        step=$1
+        density_host=$(realpath -e "${2:?pack-host binary}")
+        workdir=$(realpath -e "${3:?compiled cohort fixtures}")
+        case ${4:-} in
+            arm64) platform=linux-arm64 ;;
+            "") ;;
+            *) exit 2 ;;
+        esac
+        extra=("$density_host") ;;
     loaded) step=$1; extra=("${2:-cranelift}") ;;
     embedded) step=$1; extra=("$(realpath -e "${2:?helper}")" "${3:?expected digest}" "${DELEGATED_PARENT:-/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)}") ;;
     place_laws) step=$1; extra=("$(realpath -e "${2:?fixture directory}")") ;;
@@ -28,6 +38,11 @@ section=objcopy
 work=$PWD
 caller=
 case $step in
+    density)
+        work=$workdir
+        names=(nc fuser readlink ls cat getconf)
+        if [[ $platform == linux-arm64 ]]; then names+=(qemu); else names+=(density-host); fi ;;
+    live) names=(host-cli live-host chmod) ;;
     loaded) names=(host-cli cc archive); caller=',("PLACE_FIXTURE",Caller)' ;;
     embedded) names=(host-cli install); caller=',("EMB_FIXTURE",Caller),("EMB_PARENT",Caller),("EMB_DIGEST",Caller)' ;;
     place_laws) names=(host-cli); caller=',("PLACE_FIXTURE",Caller)' ;;
@@ -85,7 +100,7 @@ case $step in
         ;;
 esac
 mkdir -p "$out/driver" "$out/distribution/programs"
-cp native/driver/*.hirsel mod/rows.hirsel "$out/driver/"
+cp native/driver/*.hirsel mod/rows.hirsel host/tests/tape_fixture.hirsel "$out/driver/"
 cp native/driver/hirsel.hcfg.in "$out/driver/hirsel.hcfg"
 cp -R ../ci/{tooling,projection} "$out/"
 cp ../distribution/{hirsel.hcfg,*.hirsel} "$out/distribution/"
@@ -108,6 +123,10 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
             cross) binary=aarch64-linux-gnu-gcc ;;
             hirsel) binary=$H ;;
             qemu) binary=${QEMU_AARCH64:-qemu-aarch64-static} ;;
+            density-host) binary=$density_host ;;
+            live-host) binary="env"; args='[[Lit("--"),Lit("./pack-host"),Rest],[Lit("--"),Lit("../pack-host"),Rest]]'; env=',("XDG_CACHE_HOME",Caller),("XDG_STATE_HOME",Caller)' ;;
+            nc) args='[[Lit("-N"),Lit("-U"),Lit("places.sock")]]'; binary=nc ;;
+            fuser) args='[[Lit(".")]]'; binary="fuser" ;;
             host) binary=$PWD/.build/pack-host-static ;;
             fixture) binary="env"; args='[[Lit("-i"),Lit("--"),Lit("./frames")],[Lit("-i"),Lit("--"),Lit("./probe")]]' ;;
             *) binary=$name ;;
