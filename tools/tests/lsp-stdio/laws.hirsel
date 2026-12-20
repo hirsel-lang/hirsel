@@ -1,0 +1,174 @@
+// Drives an installed `hirsel lsp` over framed stdio the way an editor does.
+// The Exec policy `lsp-kit.hcfg` names the candidate kit's `hirsel` by digest
+// and gives it an empty scratch `work` dir, so no development build can stand
+// in for the kit. Documents live under `/own7`, which exists nowhere on disk:
+// the server works from the open buffers alone.
+
+const OWN7_URI: String = "file:///own7/main.hirsel"
+
+fn own7_round_trip(mut w: WriteHalf, mut r: ReadHalf, enc: String) -> Result[(), String] waits {
+    let mut wire = Wire(buf: list.new(), next: 1)
+    let mut seen: List[Published] = list.new()
+    let init = request(
+        mut w,
+        mut r,
+        mut wire,
+        "initialize", "{\"processId\":null,\"rootUri\":\"file:///own7\",\"capabilities\":{\"general\":{\"positionEncodings\":[\"\(enc)\"]}}}",
+        OWN7_URI,
+        mut seen,
+    )?
+    if !std.string.contains(init, "\"positionEncoding\":\"\(enc)\"") {
+        return Error("the server did not take \(enc)")
+    }
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
+
+    // A non-BMP comment and CRLF line ends ahead of the declaration: columns
+    // on line 1 match bytes in both encodings, and line 0 is not counted in.
+    let refused = "// 🚲 scratch\r\npub fn edit(mut xs: List[u64]) { list.clear(xs) }\r\n"
+    let fixed = "// 🚲 scratch\r\npub fn edit(mut xs: List[u64]) { list.clear(mut xs) }\r\n"
+    send(mut w, did_open(OWN7_URI, refused))?
+    let symbols = "{\"textDocument\":{\"uri\":\"\(OWN7_URI)\"}}"
+
+    // OWN-7, clear, OWN-7, each paced by its own version's diagnostics. The
+    // CLI places the refusal at bytes [44,46) of the declaration's line, and
+    // the declaration spans the whole line before its CRLF.
+    let mut replies: List[String] = list.new()
+    for (
+        version,
+        src,
+        end,
+    ) in [
+        (1i64, clone(refused), 49u64),
+        (2i64, clone(fixed), 53u64),
+        (3i64, clone(refused), 49u64),
+    ] {
+        if version == 2 {
+            send_fragmented(mut w, did_change(OWN7_URI, version, src))?
+        } else if version == 3 {
+            send(mut w, did_change(OWN7_URI, version, src))?
+        }
+        let p = diagnostics_for(mut r, mut wire, OWN7_URI, version, mut seen)?
+        if src == refused {
+            if list.len(p.rows) != 1 || p.rows[0] != ("OWN-7", 44u64, 46u64) {
+                return Error("version \(version) lacks the OWN-7 refusal at [44,46)")
+            }
+        } else if !list.is_empty(p.rows) {
+            return Error("version \(version) still has diagnostics")
+        }
+        let raw = request(
+            mut w,
+            mut r,
+            mut wire,
+            "textDocument/documentSymbol",
+            symbols,
+            OWN7_URI,
+            mut seen,
+        )?
+        let (rs, re, ss, se) = symbol_bounds(raw, 1)?
+        if rs != 0 || re != end || ss != 7 || se != 11 {
+            return Error("version \(version) symbol is [\(rs),\(re)) selecting [\(ss),\(se))")
+        }
+        list.push(mut replies, take raw)
+    }
+    if replies[0] != replies[2] {
+        return Error("the undone revision answers differently")
+    }
+
+    // A burst may coalesce: only the final version's diagnostics must appear.
+    for version in 4i64 .. 8i64 {
+        send(
+            mut w,
+            did_change(
+                OWN7_URI,
+                version,
+                if version % 2 == 0 {
+                    fixed
+                } else {
+                    refused
+                },
+            ),
+        )?
+    }
+    let last = diagnostics_for(mut r, mut wire, OWN7_URI, 7, mut seen)?
+    if list.len(last.rows) != 1 || last.rows[0] != ("OWN-7", 44u64, 46u64) {
+        return Error("the burst's final version lacks OWN-7")
+    }
+
+    // A cancelled request still gets exactly one lawful reply, and the server
+    // keeps answering afterwards.
+    let id = wire.next
+    wire.next += 1
+    send(
+        mut w, "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"textDocument/documentSymbol\",\"params\":\(symbols)}",
+    )?
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\(id)}}")?
+    match reply(mut r, mut wire, id, OWN7_URI, mut seen)? {
+        Ok(raw) => if raw != replies[0] {
+            return Error("a cancelled request answered differently")
+        },
+        Error(code) => if code != -32800 {
+            return Error("a cancelled request failed with \(code)")
+        },
+    }
+    let after = request(
+        mut w,
+        mut r,
+        mut wire,
+        "textDocument/documentSymbol",
+        symbols,
+        OWN7_URI,
+        mut seen,
+    )?
+    if after != replies[0] {
+        return Error("symbols changed after cancellation")
+    }
+
+    let down = request(mut w, mut r, mut wire, "shutdown", "null", OWN7_URI, mut seen)?
+    if down != "null" {
+        return Error("shutdown answered \(down)")
+    }
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+}
+
+// Spawns the policy's `hirsel lsp` in its `work` dir, runs the session over its
+// stdio and requires a clean exit afterwards.
+fn serve(x: Exec, enc: String) -> Result[(), String] waits {
+    let launch = Launch(
+        program: "hirsel",
+        args: [b"lsp"],
+        env: list.new(),
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), _),
+    ) = exec.spawn(x, launch) else {
+        return Error("cannot launch the kit's hirsel lsp (is it the policy's `hirsel` profile?)")
+    }
+    let mut proc = take child
+    let mut w = take input
+    let mut r = take output
+    let run = own7_round_trip(mut w, mut r, enc)
+    let _ = take w
+    if let Error(take why) = take run {
+        let _ = exec.signal(mut proc, SigKill)
+        let _ = exec.wait(mut proc, Never)
+        return Error(why)
+    }
+    match exec.wait(mut proc, Never) {
+        Ok(Exited(0)) => Ok(()),
+        Ok(_) => Error("the server did not exit cleanly after shutdown"),
+        Error(_) => Error("cannot wait for the server"),
+    }
+}
+
+@test
+fn installed_lsp_keeps_own7_symbol_ranges_over_framed_stdio(x: Exec) -> Result[(), String] waits {
+    for enc in ["utf-16", "utf-8"] {
+        if let Error(why) = serve(x, enc) {
+            return Error("\(enc): \(why)")
+        }
+    }
+    Ok(())
+}

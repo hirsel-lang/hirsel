@@ -1,0 +1,363 @@
+// A minimal editor-side LSP client over a child's stdio. It frames and reads
+// messages itself, so a framing bug in the server cannot hide behind shared
+// code.
+
+// Bytes from the server not yet consumed as frames, and the next request id.
+type Wire {
+    buf: Bytes,
+    next: u64
+}
+
+// One publishDiagnostics for a document: its version and each diagnostic's
+// code with its single-line range.
+type Published {
+    version: i64,
+    rows: List[(String, u64, u64)]
+}
+
+fn frame(body: String) -> Bytes {
+    let mut out = string.into_bytes("Content-Length: \(string.byte_len(body))\r\n\r\n")
+    list.append(mut out, string.as_bytes(body))
+    take out
+}
+
+// The Content-Length of the header block `buf[0, head)`.
+fn content_length(buf: Bytes, head: u64) -> Result[u64, String] {
+    let key = b"content-length:"
+    let mut found: Option[u64] = None
+    let mut at = 0u64
+    while at < head {
+        let mut eol = at
+        while eol < head && buf[eol] != b'\n' {
+            eol += 1
+        }
+        let mut same = eol - at > list.len(key)
+        if same {
+            for i in 0u64 .. list.len(key) {
+                let c = buf[at + i]
+                let lower = if c >= b'A' && c <= b'Z' {
+                    c + 32u8
+                } else {
+                    c
+                }
+                if lower != key[i] {
+                    same = false
+                }
+            }
+        }
+        if same {
+            if found != None {
+                return Error("duplicate Content-Length")
+            }
+            let mut n = 0u64
+            let mut digits = 0u64
+            for i in at + list.len(key) .. eol {
+                let c = buf[i]
+                if c >= b'0' && c <= b'9' {
+                    n = n * 10 + int.widen::[u8, u64](c - b'0')
+                    digits += 1
+                } else if c != b' ' && c != b'\r' {
+                    return Error("malformed Content-Length")
+                }
+            }
+            if digits == 0 {
+                return Error("empty Content-Length")
+            }
+            found = Some(n)
+        }
+        at = eol + 1
+    }
+    let Some(n) = found else {
+        return Error("frame without Content-Length")
+    }
+    Ok(n)
+}
+
+fn sent(take r: Result[(), std.net.SendError]) -> Result[(), String] {
+    match r {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot write to the server"),
+    }
+}
+
+fn send(mut w: WriteHalf, body: String) -> Result[(), String] waits {
+    sent(std.net.send_all(mut w, frame(body), list.new(), Never))
+}
+
+// Writes one frame in pieces cut inside the header and the body.
+fn send_fragmented(mut w: WriteHalf, body: String) -> Result[(), String] waits {
+    let whole = frame(body)
+    let n = list.len(whole)
+    for (lo, hi) in [(0u64, 7u64), (7u64, 21u64), (21u64, n / 2), (n / 2, n)] {
+        sent(std.net.send_all(mut w, clone(list.slice(whole, lo, hi)), list.new(), Never))?
+    }
+    Ok(())
+}
+
+// The next complete frame body, read through Content-Length.
+fn receive(mut r: ReadHalf, mut wire: Wire) -> Result[String, String] waits {
+    loop {
+        let n = list.len(wire.buf)
+        let mut end: Option[u64] = None
+        if n >= 4 {
+            for i in 0u64 .. n - 3 {
+                if list.slice(wire.buf, i, i + 4) == b"\r\n\r\n" {
+                    end = Some(i + 4)
+                    break
+                }
+            }
+        }
+        if let Some(head) = end {
+            let len = content_length(wire.buf, head - 2)?
+            if n >= head + len {
+                let body = clone(list.slice(wire.buf, head, head + len))
+                wire.buf = clone(list.slice(wire.buf, head + len, n))
+                let Ok(text) = string.from_utf8(body) else {
+                    return Error("frame body is not UTF-8")
+                }
+                return Ok(text)
+            }
+        }
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let got = host.recv_bounded(mut r, mut chunk, 65536, Never)
+        let Ok(count) = got else {
+            return Error("cannot read from the server")
+        }
+        if count == 0 {
+            return Error("server closed its output")
+        }
+        list.append(mut wire.buf, chunk)
+    }
+}
+
+fn field(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+fn position_part(x: std.json.Json, outer: String, inner: String) -> Option[u64] {
+    let Obj(ms) = x else {
+        return None
+    }
+    let Obj(ins) = std.json.find(ms, outer)? else {
+        return None
+    }
+    std.json.as_u64(std.json.find(ins, inner)?)
+}
+
+fn range_of(x: std.json.Json) -> Option[(u64, u64, u64, u64)] {
+    let (
+        Some(sl),
+        Some(sc),
+        Some(el),
+        Some(ec),
+    ) = (
+        position_part(x, "start", "line"),
+        position_part(x, "start", "character"),
+        position_part(x, "end", "line"),
+        position_part(x, "end", "character"),
+    ) else {
+        return None
+    }
+    Some((sl, sc, el, ec))
+}
+
+// The diagnostics `msg` publishes for `uri`, if it publishes them.
+fn published(msg: String, uri: String) -> Result[Option[Published], String] {
+    region reg {
+        let Ok(doc) = std.json.parse(reg, msg) else {
+            return Error("server sent invalid JSON")
+        }
+        let Some(m) = field(doc, "method") else {
+            return Ok(None)
+        }
+        if std.json.as_text(m) != Some("textDocument/publishDiagnostics") {
+            return Ok(None)
+        }
+        let Some(p) = field(doc, "params") else {
+            return Error("diagnostics without params")
+        }
+        let Some(u) = field(p, "uri") else {
+            return Error("diagnostics without a uri")
+        }
+        let Some(ut) = std.json.as_text(u) else {
+            return Error("uri is not text")
+        }
+        if ut != uri {
+            return Ok(None)
+        }
+        let Some(vv) = field(p, "version") else {
+            return Error("diagnostics without a version")
+        }
+        let Some(version) = std.json.as_i64(vv) else {
+            return Error("diagnostics for a closed document")
+        }
+        let Some(Arr(xs)) = field(p, "diagnostics") else {
+            return Error("diagnostics are not a list")
+        }
+        let mut rows: List[(String, u64, u64)] = list.new()
+        let mut i = 0u64
+        loop {
+            let Some(d) = indexed.get(xs, i) else {
+                break
+            }
+            i += 1
+            let Some(cv) = field(d, "code") else {
+                return Error("diagnostic without a code")
+            }
+            let Some(code) = std.json.as_text(cv) else {
+                return Error("diagnostic code is not text")
+            }
+            let Some(rv) = field(d, "range") else {
+                return Error("diagnostic without a range")
+            }
+            let Some((sl, sc, el, ec)) = range_of(rv) else {
+                return Error("malformed diagnostic range")
+            }
+            if sl != el {
+                return Error("diagnostic spans lines")
+            }
+            list.push(mut rows, (clone(code), sc, ec))
+        }
+        Ok(Some(Published(version: version, rows: take rows)))
+    }
+}
+
+// The raw result of the reply to `id`. Diagnostics for `uri` read on the way
+// are kept, so pacing never loses one.
+fn reply(
+    mut r: ReadHalf,
+    mut wire: Wire,
+    id: u64,
+    uri: String,
+    mut seen: List[Published],
+) -> Result[Result[String, i64], String] waits {
+    loop {
+        let msg = receive(mut r, mut wire)?
+        if let Some(take p) = published(msg, uri)? {
+            list.push(mut seen, take p)
+            continue
+        }
+        region reg {
+            let Ok(doc) = std.json.parse(reg, msg) else {
+                return Error("server sent invalid JSON")
+            }
+            let Some(iv) = field(doc, "id") else {
+                continue
+            }
+            if std.json.as_u64(iv) != Some(id) {
+                return Error("reply to an unexpected id")
+            }
+            if let Some(ev) = field(doc, "error") {
+                let Some(cv) = field(ev, "code") else {
+                    return Error("error without a code")
+                }
+                let Some(code) = std.json.as_i64(cv) else {
+                    return Error("error code is not an integer")
+                }
+                return Ok(Error(code))
+            }
+            let Some(_) = field(doc, "result") else {
+                return Error("reply without a result")
+            }
+        }
+        let Some(at) = std.string.find(msg, 0, "\"result\":") else {
+            return Error("reply without a result")
+        }
+        let raw = string.slice(msg, at + 9, string.byte_len(msg) - 1)
+        return Ok(Ok(string.from(raw)))
+    }
+}
+
+fn request(
+    mut w: WriteHalf,
+    mut r: ReadHalf,
+    mut wire: Wire,
+    method: String,
+    params: String,
+    uri: String,
+    mut seen: List[Published],
+) -> Result[String, String] waits {
+    let id = wire.next
+    wire.next += 1
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"\(method)\",\"params\":\(params)}")?
+    match reply(mut r, mut wire, id, uri, mut seen)? {
+        Ok(take raw) => Ok(raw),
+        Error(code) => Error("\(method) refused with \(code)"),
+    }
+}
+
+// Reads until the diagnostics for `uri` at `version` arrive. Earlier versions
+// may be coalesced away; a later one first means the server ran ahead.
+fn diagnostics_for(
+    mut r: ReadHalf,
+    mut wire: Wire,
+    uri: String,
+    version: i64,
+    mut seen: List[Published],
+) -> Result[Published, String] waits {
+    loop {
+        for p in seen {
+            if p.version == version {
+                return Ok(clone(p))
+            }
+            if p.version > version {
+                return Error("diagnostics for version \(p.version) before \(version)")
+            }
+        }
+        let msg = receive(mut r, mut wire)?
+        if let Some(take p) = published(msg, uri)? {
+            if p.version < version {
+                continue
+            }
+            list.push(mut seen, take p)
+        }
+    }
+}
+
+fn did_open(uri: String, text: String) -> String {
+    let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"\(uri)\",\"languageId\":\"hirsel\",\"version\":1,\"text\":"
+    std.json.push_quoted(mut out, text)
+    string.push(mut out, "}}}")
+    take out
+}
+
+fn did_change(uri: String, version: i64, text: String) -> String {
+    let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"\(uri)\",\"version\":\(version)},\"contentChanges\":[{\"text\":"
+    std.json.push_quoted(mut out, text)
+    string.push(mut out, "}]}}")
+    take out
+}
+
+// The one symbol's full range and selection columns, which must lie on `line`.
+fn symbol_bounds(raw: String, line: u64) -> Result[(u64, u64, u64, u64), String] {
+    region reg {
+        let Ok(doc) = std.json.parse(reg, raw) else {
+            return Error("symbols are not JSON")
+        }
+        let Arr(xs) = doc else {
+            return Error("symbols are not a list")
+        }
+        let Some(s) = indexed.get(xs, 0) else {
+            return Error("no symbols")
+        }
+        if let Some(_) = indexed.get(xs, 1) {
+            return Error("more than one symbol")
+        }
+        let (Some(rv), Some(sv)) = (field(s, "range"), field(s, "selectionRange")) else {
+            return Error("symbol without ranges")
+        }
+        let (
+            Some((rsl, rsc, rel, rec)),
+            Some((ssl, ssc, sel, sec)),
+        ) = (range_of(rv), range_of(sv)) else {
+            return Error("malformed symbol range")
+        }
+        if rsl != line || rel != line || ssl != line || sel != line {
+            return Error("symbol range left line \(line)")
+        }
+        Ok((rsc, rec, ssc, sec))
+    }
+}
