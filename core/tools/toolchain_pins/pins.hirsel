@@ -1,0 +1,319 @@
+// The pure half of toolchain_pins: which manifests carry the toolchain's pins, the one root each
+// published package major is pinned to, the cohort package that vendors them, the Git records a
+// lock adds to the store, and how a fresh store differs from core/vendor. Inputs are the JSON
+// `hirsel config export --json` prints.
+
+/// One published package major and the archive root the in-tree manifests pin it to.
+pub type Pin {
+    package: String,
+    major: u64,
+    root: String
+}
+
+fn text(x: std.json.Json) -> String {
+    match std.json.as_text(x) {
+        Some(s) => string.from(s),
+        None => string.new(),
+    }
+}
+
+fn case_of(x: std.json.Json) -> String {
+    match std.json.field(x, "case") {
+        Some(c) => text(c),
+        None => string.new(),
+    }
+}
+
+fn value_root(doc: std.json.Json) -> String {
+    let Some(result) = std.json.field(doc, "result") else {
+        return string.new()
+    }
+    let Some(root) = std.json.field(result, "root") else {
+        return string.new()
+    }
+    text(root)
+}
+
+fn push_unique(mut xs: List[String], s: String) {
+    if !list.contains(xs, s) {
+        list.push(mut xs, clone(s))
+    }
+}
+
+fn strings(x: std.json.Json) -> List[String] {
+    let mut out: List[String] = []
+    let n = option.unwrap_or(std.json.array_len(x), 0)
+    for i in 0 .. n {
+        list.push(mut out, text(option.unwrap(std.json.array_get(x, i))))
+    }
+    take out
+}
+
+/// The core/programs members whose manifests carry pins (the workspace members, the toolchain
+/// package inventory and the helper packages), and the standalone helper packages below core/.
+/// Both sorted and without repeats.
+pub fn manifests(
+    workspace: String,
+    inventory: String,
+    product: String,
+) -> Result[(List[String], List[String]), String] {
+    let mut names: List[String] = []
+    let mut standalone: List[String] = []
+    region r {
+        let ws = std.json.parse(r, workspace) ?=> |_| "invalid workspace export"
+        let inv = std.json.parse(r, inventory) ?=> |_| "invalid inventory export"
+        let prod = std.json.parse(r, product) ?=> |_| "invalid product export"
+        if value_root(ws) != "pkg_v1.Workspace"
+            || value_root(inv) != "toolchain_v1.Packages"
+            || value_root(prod) != "product_v1.Product" {
+            return Error("unexpected config roots")
+        }
+        let members = option
+            .unwrap(std.json.field(
+            option.unwrap(std.json.field(option.unwrap(std.json.field(ws, "result")), "value")),
+            "members",
+        ))
+        for m in strings(members) {
+            push_unique(mut names, m)
+        }
+        let packages = option
+            .unwrap(std.json.field(
+            option.unwrap(std.json.field(option.unwrap(std.json.field(inv, "result")), "value")),
+            "packages",
+        ))
+        for p in strings(packages) {
+            push_unique(mut names, p)
+        }
+        let Some(
+            helpers,
+        ) = std.json.field(
+            option.unwrap(std.json.field(option.unwrap(std.json.field(prod, "result")), "value")),
+            "helpers",
+        ) else {
+            return Error("product has no helpers")
+        }
+        let count = option.unwrap_or(std.json.array_len(helpers), 0)
+        for i in 0 .. count {
+            let pair = option.unwrap(std.json.array_get(helpers, i))
+            let Some(row) = std.json.array_get(pair, 1) else {
+                return Error("invalid helper row")
+            }
+            if let Some(package) = some_text(row, "package") {
+                push_unique(mut names, package)
+            }
+            if let Some(source) = some_text(row, "source_package") {
+                push_unique(mut standalone, source)
+            }
+        }
+    }
+    list.sort_ordered(mut names)
+    list.sort_ordered(mut standalone)
+    Ok((take names, take standalone))
+}
+
+/// The text of an `Option[String]` field when it is Some.
+fn some_text(row: std.json.Json, key: String) -> Option[String] {
+    let field = std.json.field(row, key)?
+    if case_of(field) != "Some" {
+        return None
+    }
+    let fields = std.json.field(field, "fields")?
+    Some(text(std.json.array_get(fields, 0)?))
+}
+
+// Adds deps' published bindings to found, refusing a second root for a package major.
+fn bindings(
+    manifest: String,
+    deps: std.json.Json,
+    mut found: List[(Pin, String)],
+) -> Result[(), String] {
+    let n = option.unwrap_or(std.json.array_len(deps), 0)
+    for i in 0 .. n {
+        let pair = option.unwrap(std.json.array_get(deps, i))
+        let alias = text(option.unwrap(std.json.array_get(pair, 0)))
+        let binding = option.unwrap(std.json.array_get(pair, 1))
+        if case_of(binding) != "Published" {
+            continue
+        }
+        let fields = option.unwrap(std.json.field(binding, "fields"))
+        let pin = Pin(
+            package: text(option.unwrap(std.json.field(fields, "package"))),
+            major: option.unwrap_or(
+                std.json.as_u64(option.unwrap(std.json.field(fields, "major"))),
+                0,
+            ),
+            root: text(option.unwrap(std.json.field(fields, "root"))),
+        )
+        let mut known = false
+        for (held, source) in found {
+            if held.package == pin.package && held.major == pin.major {
+                if held.root != pin.root {
+                    return Error(
+                        "\(manifest): \(alias) pins \(pin.root), but \(source) pins \(held.root) for \(pin.package)@\(pin.major); pin one root",
+                    )
+                }
+                known = true
+            }
+        }
+        if !known {
+            list.push(mut found, (take pin, clone(manifest)))
+        }
+    }
+    Ok(())
+}
+
+/// The one root each published package major is pinned to across the exported manifests, given
+/// as (manifest path, export JSON), sorted by package and major. Two roots for one package major
+/// are an error naming both manifests.
+pub fn collect(exports: List[(String, String)]) -> Result[List[Pin], String] {
+    let mut found: List[(Pin, String)] = []
+    for (manifest, json) in exports {
+        region r {
+            let doc = std.json.parse(r, json) ?=> |_| "\(manifest): invalid config export"
+            if value_root(doc) != "pkg_v1.Package" {
+                return Error("\(manifest): not a pkg_v1.Package")
+            }
+            let package = option
+                .unwrap(std.json.field(option.unwrap(std.json.field(doc, "result")), "value"))
+            if let Some(deps) = std.json.field(package, "dependencies") {
+                bindings(manifest, deps, mut found)?
+            }
+            if let Some(tests) = std.json.field(package, "tests") {
+                if case_of(tests) == "Some" {
+                    let row = option
+                        .unwrap(std.json.array_get(
+                        option.unwrap(std.json.field(tests, "fields")),
+                        0,
+                    ))
+                    if let Some(deps) = std.json.field(row, "dependencies") {
+                        if case_of(deps) == "Some" {
+                            let inner = option
+                                .unwrap(std.json.array_get(
+                                option.unwrap(std.json.field(deps, "fields")),
+                                0,
+                            ))
+                            bindings(manifest, inner, mut found)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut pins: List[Pin] = []
+    for (pin, _) in found {
+        list.push(mut pins, clone(pin))
+    }
+    list.sort_stable(
+        mut pins,
+        fn(a: Pin, b: Pin) -> Order {
+            match order.compare(a.package, b.package) {
+                Equal => order.compare(a.major, b.major),
+                other => other,
+            }
+        },
+    )
+    Ok(take pins)
+}
+
+/// The manifest of the package that binds every pin, so `hirsel vendor` exports their closure.
+pub fn cohort(pins: List[Pin]) -> String {
+    let mut out =
+        "pkg_v1.Package(\n    name: \"local/toolchain_pins\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"pins.hirsel\", \"pins\")],\n    dependencies: [\n"
+    for i in 0 .. list.len(pins) {
+        let p = view pins[i]
+        string.push(
+            mut out, "        (\"pin\(i)\", Published(package: \"\(p.package)\", major: \(p.major), root: \"\(p.root)\", locator: Store, authority: [])),\n",
+        )
+    }
+    string.push(mut out, "    ],\n)\n")
+    take out
+}
+
+/// The cohort's single source file.
+pub const COHORT_SOURCE: String = "// The toolchain's pins: hirsel.hcfg holds them.\n"
+
+/// The store records a workspace lock adds for its Git-sourced published packages: the path
+/// `git/<sha256 of the source spelling>` and the archive root's bytes.
+pub fn git_records(lock: String) -> Result[List[(String, Bytes)], String] {
+    let mut out: List[(String, Bytes)] = []
+    region r {
+        let doc = std.json.parse(r, lock) ?=> |_| "invalid lock export"
+        if value_root(doc) != "pkg_v1.Lock" {
+            return Error("not a pkg_v1.Lock")
+        }
+        let value = option
+            .unwrap(std.json.field(option.unwrap(std.json.field(doc, "result")), "value"))
+        let rows = option.unwrap(std.json.field(value, "packages"))
+        let n = option.unwrap_or(std.json.array_len(rows), 0)
+        for i in 0 .. n {
+            let row = option
+                .unwrap(std.json.array_get(option.unwrap(std.json.array_get(rows, i)), 1))
+            let kind = option.unwrap(std.json.field(row, "kind"))
+            if case_of(kind) != "Published" {
+                continue
+            }
+            let fields = option.unwrap(std.json.field(kind, "fields"))
+            let source = option.unwrap(std.json.field(fields, "source"))
+            if case_of(source) != "Git" {
+                continue
+            }
+            let git = option.unwrap(std.json.field(source, "fields"))
+            let mut spelling = "git:\(text(option.unwrap(std.json.field(git, "url"))))#\(text(option.unwrap(std.json.field(git, "rev"))))"
+            if let Some(dir) = some_text(git, "dir") {
+                string.push(mut spelling, "/\(dir)")
+            }
+            let root = text(option.unwrap(std.json.field(fields, "root")))
+            let hex = match string.strip_prefix(root, "sha256:") {
+                Some(rest) => string.from(rest),
+                None => clone(root),
+            }
+            let digest = std.hex.decode_string(hex) ?=> |_| "invalid root \(root)"
+            list.push(mut out, ("git/\(std.sha256.hex(string.as_bytes(spelling)))", take digest))
+        }
+    }
+    Ok(take out)
+}
+
+/// How core/vendor (held) differs from the store the pins vendor (fresh), both as sorted
+/// (path, bytes) lists: unreachable entries, then missing entries, then entries with other bytes.
+pub fn drift(fresh: List[(String, Bytes)], held: List[(String, Bytes)]) -> List[String] {
+    let mut extra: List[String] = []
+    let mut lacks: List[String] = []
+    let mut differs: List[String] = []
+    for (name, data) in held {
+        let mut seen = false
+        for (other, content) in fresh {
+            if other == name {
+                seen = true
+                if content != data {
+                    list.push(mut differs, "holds other content as \(name)")
+                }
+            }
+        }
+        if !seen {
+            list.push(mut extra, "holds \(name), which no in-tree pin reaches")
+        }
+    }
+    for (name, _) in fresh {
+        let mut seen = false
+        for (other, _) in held {
+            if other == name {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut lacks, "lacks \(name)")
+        }
+    }
+    list.sort_ordered(mut extra)
+    list.sort_ordered(mut lacks)
+    list.sort_ordered(mut differs)
+    let mut out = take extra
+    for s in lacks {
+        list.push(mut out, clone(s))
+    }
+    for s in differs {
+        list.push(mut out, clone(s))
+    }
+    take out
+}
