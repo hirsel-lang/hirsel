@@ -8,9 +8,16 @@ app="$work/cli"
 pack="$work/pack-ops"
 mkdir "$app"
 cp -RL crates/hirsel-core-rt/pack-ops "$pack"
+cp -RL core/net_client "$work/net_client"
+if [[ ${2:-} == hirsel-release ]]; then
+    echo 'pkg_v1.Workspace(members: ["cli", "net_client", "pack-ops"])' > "$work/hirsel.hcfg"
+    cp tools/sdk-dist/release.hcfg "$app/hirsel.hcfg"
+    cp tools/sdk-dist/{release,release_docs}.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
+        tools/distribution/archive.hirsel tools/self-hosting/hirsel_install_{catalog,statements}.hirsel "$app/"
+    exit 0
+fi
 cp -RL compiler/hirsel-macho-input "$work/"
 cat tools/sdk-dist/macho.hirsel >> "$work/hirsel-macho-input/archive.hirsel"
-cp -RL core/net_client "$work/net_client"
 cat tools/sdk-dist/native.hirsel >> "$pack/native.hirsel"
 cat tools/sdk-dist/beneath.hirsel >> "$pack/pack.hirsel"
 "$hirsel" inspect "$pack" --foreign-header local/pack_ops@0/native > "$work/native.h"

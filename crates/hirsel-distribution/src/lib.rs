@@ -39,7 +39,7 @@ mod transport;
 mod tree;
 pub mod worker;
 
-pub use archive::{ArchiveLimits, Member, MemberKind, extract, verify_archive};
+pub use archive::{ArchiveLimits, Member, MemberKind, extract};
 pub use install::{
     Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path, installed_archive,
 };

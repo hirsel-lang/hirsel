@@ -374,7 +374,7 @@ def python_gates(out, reads, root):
                                   "//tools/toolchain-dist:fixtures/verification.py",
                                   "tools/native-toolchain/apple-targets.json",
                                   "crates/hirsel-distribution/src/statements/fixtures/corpus.json"],
-                            files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-distribution-bin-hirsel-release"},
+                            files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-release"},
                             needs_llvm=False))
     # These tests still use host services or a host checkout. List their
     # source and fixture inputs independently of the host launcher's bind.

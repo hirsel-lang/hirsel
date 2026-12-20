@@ -21,6 +21,9 @@ bounded tools/sdk-dist/stage.sh "$work/source"
 bounded "$HIRSEL" build "$pkg" -o "$cli"
 bounded tools/sdk-dist/test.sh "$pkg"
 bounded "$HIRSEL" test "$pkg" --exact local/sdk_dist@1/sdk_describe/rust_kernel_publication --test-timeout 300 -j 2
+bounded tools/sdk-dist/stage.sh "$work/release" hirsel-release
+bounded "$HIRSEL" build "$work/release/cli" --no-debug-bundle -o "$work/hirsel-release"
+bounded node tools/sdk-dist/release.test.mjs "$work/hirsel-release"
 ```
 
 To run the Buck corpus gates, prepare the checkout and select the installed
@@ -29,7 +32,13 @@ matching core sources from the Git commit recorded in its hirsel-build.json.
 
 ```bash
 .buck2/bin/buck2 test -c hirsel.sdk_compiler="$(realpath "$HIRSEL")" //:core-client-corpus //:core-client-corpus-rust
+.buck2/bin/buck2 test -c hirsel.sdk_compiler="$(realpath "$HIRSEL")" //:test-release-catalog
 ```
+
+The standalone `hirsel-release` tool signs and verifies [release statements](../../docs/spec/release-statements.md)
+and documentation manifests. Use a raw 32-byte root public key and an owner-only
+Ed25519 PKCS#8 DER file for signing. The tool reads regular files and refuses symlinks
+at the input filename. Archive verification streams the signed host's exact bytes.
 
 ## Commands
 

@@ -86,7 +86,7 @@ fn mode_is_zero(mode: &u32) -> bool {
     *mode == 0
 }
 
-pub fn verify_archive(file: &mut File, expected: Digest, limits: ArchiveLimits) -> Result<()> {
+fn verify_archive(file: &mut File, expected: Digest, limits: ArchiveLimits) -> Result<()> {
     let read_error = |error| Failure::filesystem("read compressed archive", error);
     let meta = file.metadata().map_err(read_error)?;
     if !meta.is_file() {

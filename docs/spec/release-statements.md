@@ -248,7 +248,7 @@ authorization. Re-sign retained payloads under a surviving grant before planned 
 An offline reader applies its last known authorization until it obtains an authenticated update.
 A publisher retaining grants across updates preserves the validity of historical records.
 
-The shared decoder, signer and verifier are in `hirsel-distribution::statements`. The catalog
+The release tool uses the Hirsel SDK catalog decoder, signer and verifier. The catalog
 producer invokes `hirsel-release inspect-record ROOT_PUB KEYS TAG RECORD` to obtain the
 verified record and its original payload digest. Use `verify-record` with an expected digest
 for a pinned lookup. Use `inspect-pointer` with the caller's pointer checkpoint to discover the
@@ -376,7 +376,7 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    inventory. A stable release fails on any red. For a stable tag, wait for `validate / repro` to pass. `sign-release` requires the stable rebuild to match the
    published archive. Stable promotion rechecks the completed green Release workflow
    and its attested qualification receipt against the served Linux inventory.
-3. For a stable tag, build `//:hirsel-distribution-bin-hirsel-release` and run
+3. For a stable tag, build `//:hirsel-release` and run
    `tools/toolchain-dist/sign-release` as shown above. Keep the key on that host and pass
    its path as `--key`. Keep the signed output for the next step.
 4. On the signing host, make Python `botocore` available and provision the catalog's R2

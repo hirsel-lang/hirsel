@@ -7,6 +7,9 @@ hirsel=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
 tsc=$(realpath "$(command -v "${TSC:-tsc}")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+tools/sdk-dist/stage.sh "$work/release" hirsel-release
+"$hirsel" build "$work/release/cli" --no-debug-bundle -o "$work/hirsel-release"
+node tools/sdk-dist/release.test.mjs "$work/hirsel-release"
 node tools/sdk-dist/install.test.mjs "$cli"
 cp -R tools/sdk-dist/http "$work"
 cp -R tools/tests/native_compute/fixtures/digest "$work"

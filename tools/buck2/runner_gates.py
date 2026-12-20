@@ -155,18 +155,26 @@ def runner_gates(out):
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
-    out.append("\n" + call("genrule", name="hirsel-sdk-dist", out="hirsel-sdk-dist",
-                            exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
-                            env={"HIRSEL": sdk_compiler},
-                            srcs=Raw('glob(["tools/sdk-dist/*", "tools/sdk-bindings/*.hirsel", '
-                                     '"tools/sdk-compute/*.hirsel", "tools/distribution/*.hirsel", '
-                                     '"tools/self-hosting/prepared_sdk_*.hirsel", "tools/self-hosting/hirsel_install_*.hirsel", '
-                                     '"core/programs/runner/runner-manifest.hirsel", "core/net_client/**", '
-                                     '"compiler/hirsel-guest-eval/*.hirsel", "compiler/hirsel-macho-input/**", '
-                                     '"crates/hirsel-core-rt/pack-ops/**"])'),
-                            cmd='set -eu; work=`mktemp -d`; trap \'rm -rf "$work"\' EXIT; '
-                                '"$SRCDIR/tools/sdk-dist/stage.sh" "$work/source"; '
-                                '"$HIRSEL" build "$work/source/cli" -o "$OUT"'))
+    shared = ["tools/sdk-dist/stage.sh", "tools/self-hosting/hirsel_install_catalog.hirsel",
+              "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**",
+              "crates/hirsel-core-rt/pack-ops/**"]
+    for name, sources in {
+        "hirsel-sdk-dist": ["tools/sdk-dist/*", "tools/sdk-bindings/*.hirsel", "tools/sdk-compute/*.hirsel",
+                            "tools/distribution/*.hirsel", "tools/self-hosting/prepared_sdk_*.hirsel",
+                            "tools/self-hosting/hirsel_install_transaction.hirsel",
+                            "core/programs/runner/runner-manifest.hirsel", "compiler/hirsel-guest-eval/*.hirsel",
+                            "compiler/hirsel-macho-input/**"],
+        "hirsel-release": ["tools/sdk-dist/release*.hirsel", "tools/sdk-dist/release.hcfg",
+                           "tools/distribution/archive.hirsel", "compiler/hirsel-cli-args/ed25519_core.hirsel"],
+    }.items():
+        out.append("\n" + call("genrule", name=name, out=name,
+                                exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
+                                env={"HIRSEL": sdk_compiler},
+                                srcs=Raw(f'glob({shared + sources!r})'),
+                                cmd='set -eu; work=`mktemp -d`; trap \'rm -rf "$work"\' EXIT; '
+                                    'export PATH="$PATH:$HOME/.hirsel/bin"; '
+                                    '"$SRCDIR/tools/sdk-dist/stage.sh" "$work/source" ' + name + '; '
+                                    '"$HIRSEL" build "$work/source/cli" --no-debug-bundle -o "$OUT"'))
     corpus_data = ('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", '
                    '"core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", '
                    '"core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", '

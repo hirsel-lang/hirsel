@@ -10,12 +10,6 @@ const POINTER: &[u8] = b"hirsel.release.pointer.v2\0";
 const KEYS: &[u8] = b"hirsel.release.keys.v2\0";
 const CHANNEL_AND_SERIES: &str = "channel-and-series";
 
-mod docs;
-pub use docs::{
-    DOCS_MANIFEST_DOMAIN, DOCS_MAX_ENTRY_BYTES, DOCS_MAX_SECTIONS, DOCS_MAX_TOTAL_BYTES, DocsBlob,
-    DocsManifest, DocsSection, sign_docs_manifest,
-};
-
 fn require(condition: bool, reason: &'static str) -> Result<()> {
     if condition {
         Ok(())
@@ -374,7 +368,8 @@ impl Class {
 }
 
 /// No two tagged records may share a MAJOR.MINOR.PATCH core because `min_hirsel` compares cores.
-pub fn distinct_core<'a>(tag: &Tag, tagged: impl IntoIterator<Item = &'a Tag>) -> Result<()> {
+#[cfg(test)]
+fn distinct_core<'a>(tag: &Tag, tagged: impl IntoIterator<Item = &'a Tag>) -> Result<()> {
     if Class::of_tag(tag).is_rolling() {
         return Ok(());
     }
@@ -646,22 +641,6 @@ pub fn sign_record(
     )?;
     let envelope = seal(RECORD, key, bytes)?;
     trust.record(&envelope, tag, None)?;
-    Ok(envelope)
-}
-
-pub fn sign_pointer(
-    trust: &Trust,
-    key: &Ed25519KeyPair,
-    bytes: &[u8],
-    selector: &str,
-    now: u64,
-    previous_sequence: u64,
-    record: &[u8],
-) -> Result<Vec<u8>> {
-    let envelope = seal(POINTER, key, bytes)?;
-    trust
-        .pointer(&envelope, selector, now, previous_sequence)?
-        .record(trust, record)?;
     Ok(envelope)
 }
 

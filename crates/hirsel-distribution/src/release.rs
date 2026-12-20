@@ -21,7 +21,8 @@ impl Tag {
         self.0.cmp_precedence(&other.0)
     }
 
-    pub fn cmp_catalog(&self, other: &Self) -> Ordering {
+    #[cfg(test)]
+    pub(crate) fn cmp_catalog(&self, other: &Self) -> Ordering {
         self.cmp_precedence(other)
             .then_with(|| self.canonical().cmp(&other.canonical()))
     }

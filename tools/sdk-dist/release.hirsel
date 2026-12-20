@@ -1,0 +1,276 @@
+fn canonical(text: String) -> Result[Tag, String] {
+    let Some(tag) = parse_canonical_tag(text) else {
+        return Error("invalid release tag")
+    }
+    if !valid_tag(tag) {
+        return Error("invalid release tag")
+    }
+    Ok(take tag)
+}
+
+fn sign_envelope(key: Bytes, domain: Bytes, payload: Bytes) -> Result[String, String] {
+    let v2 = list.len(key) == 83 && list.slice(key, 0, 16)
+        == b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20"
+        && list.slice(key, 48, 51) == b"\x81\x21\x00"
+    if !v2 && (list.len(key) != 48
+        || list.slice(key, 0, 16)
+            != b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20") {
+        return Error("expected an Ed25519 PKCS#8 private key")
+    }
+    let seed = clone(list.slice(key, 16, 48))
+    let pubkey = ed25519_core.ed25519_public_key(seed)
+    if v2 && list.slice(key, 51, 83) != pubkey { return Error("private key mismatch") }
+    let id = hex32(std.sha256.hash(pubkey))
+    let mut message = clone(domain)
+    list.extend(mut message, payload)
+    let signature = std.base64.encode_string(ed25519_core.ed25519_sign(seed, pubkey, message))
+    let body = std.base64.encode_string(payload)
+    Ok("{\"key_id\":\"\(id)\",\"payload\":\"\(body)\",\"signature\":\"\(signature)\"}")
+}
+
+pub fn sign_record(
+    trust: ReleaseTrust,
+    key: Bytes,
+    tag: Tag,
+    payload: Bytes,
+) -> Result[String, String] {
+    let wire = sign_envelope(key, b"hirsel.release.record.v2\0", payload)?
+    let (
+        record,
+        _,
+    ) = open_record(trust, string.as_bytes(wire), tag, None)
+        ?=> |_| "invalid or unauthorized record"
+    if record.schema != 3 {
+        return Error("only schema 3 can be signed")
+    }
+    Ok(take wire)
+}
+
+fn payload_text(raw: Bytes) -> Result[String, String] {
+    let env = read_envelope(raw) ?=> |_| "invalid envelope"
+    let data = b64(env.payload) ?=> |_| "invalid envelope payload"
+    Ok(string.from_utf8(take data) ?=> |_| "invalid payload text")
+}
+
+fn regular(f: Foreign[ops.pack.Host], path: String) -> Result[ops.pack.Descriptor, String] waits {
+    let base = match std.path.parent(path) {
+        Some(p) => if p == "" { "/" } else { clone(p) },
+        None => ".",
+    }
+    let dir = ops.pack.directory(f, string.as_bytes(base)) ?=> |_| "cannot open input directory"
+    Ok(ops.pack.open(dir, string.as_bytes(std.path.name(path))) ?=> |_| "expected regular file")
+}
+
+fn read_input(f: Foreign[ops.pack.Host], path: String, private_key: bool) -> Result[Bytes, String] waits {
+    let file = regular(f, path)?
+    let m = ops.pack.stat(file) ?=> |_| "cannot inspect release input"
+    if private_key && (m.uid != ops.pack.uid(f) || m.mode & 63u32 != 0 || m.size > 1024) {
+        return Error("expected an owner-only signing key")
+    }
+    if m.size > ENVELOPE_LIMIT { return Error("input exceeds release size limit") }
+    let mut data: Bytes = []
+    list.fill(mut data, m.size + 1, 0)
+    if ops.pack.read_at(file, 0, mut data) != Ok(m.size) {
+        return Error("release input changed or unreadable")
+    }
+    list.truncate(mut data, m.size)
+    Ok(take data)
+}
+
+fn input(f: Foreign[ops.pack.Host], path: String) -> Result[Bytes, String] waits {
+    read_input(f, path, false)
+}
+
+fn private(f: Foreign[ops.pack.Host], path: String) -> Result[Bytes, String] waits {
+    read_input(f, path, true)
+}
+
+pub fn authorization(root: Bytes, keys: Bytes) -> Result[ReleaseTrust, String] {
+    if list.len(root) != 32 {
+        return Error("invalid trust root")
+    }
+    let mut key: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        key[i] = root[i]
+    }
+    Ok(trust_update(key, keys, 0) ?=> |_| "invalid release authorization")
+}
+
+fn pointer_command(
+    d: Foreign[ops.pack.Host],
+    trust: ReleaseTrust,
+    args: List[String],
+) -> Result[String, String] waits {
+    let signing = args[0] == "sign-pointer"
+    let offset = if signing {
+        4u64
+    } else {
+        3u64
+    }
+    let selector = view args[offset]
+    let now: u64 = int.parse(args[offset + 1]) ?=> |_| "invalid clock"
+    let old: u64 = int.parse(args[offset + 2]) ?=> |_| "invalid sequence"
+    let raw = input(d, args[offset + 3])?
+    let wire = if signing {
+        string.into_bytes(sign_envelope(private(d, args[3])?, b"hirsel.release.pointer.v2\0", raw)?)
+    } else {
+        take raw
+    }
+    let ptr = open_pointer(trust, wire, selector, now, old)
+        ?=> |_| "invalid or unauthorized pointer"
+    if args[0] == "inspect-pointer" {
+        return payload_text(wire)
+    }
+    let record = input(d, args[offset + 4])?
+    let (
+        rec,
+        _,
+    ) = open_record(trust, record, ptr.tag, Some(ptr.record_sha256))
+        ?=> |_| "pointer record mismatch"
+    let sel = parse_selector(selector) ?=> |_| "invalid selector"
+    if !selector_matches(sel, rec.tag, rec.commit) {
+        return Error("pointer selector mismatch")
+    }
+    if signing {
+        Ok(string.from_utf8(take wire) ?=> |_| "invalid envelope")
+    } else {
+        payload_text(wire)
+    }
+}
+
+fn command(d: Foreign[ops.pack.Host], words: List[String]) -> Result[String, String] waits {
+    let n = list.len(words)
+    if n >= 2 && words[0] == "check-core" {
+        let tag = canonical(words[1])?
+        for i in 2u64 .. n {
+            let other = canonical(words[i])?
+            if tag.canonical != other.canonical && !is_rolling(class_of_tag(tag))
+                && !is_rolling(class_of_tag(other)) && tag.major == other.major
+                && tag.minor == other.minor && tag.patch == other.patch {
+                return Error("repeated tagged core")
+            }
+        }
+        return Ok("")
+    }
+    if n < 3 {
+        return Error("expected a release command and inputs")
+    }
+    let cmd = view words[0]
+    if cmd == "compare-tags" && n == 3 {
+        let a = canonical(words[1])?
+        let b = canonical(words[2])?
+        let precedence = cmp_precedence(a, b)
+        let order = if precedence == 0 { cmp_str(a.canonical, b.canonical) } else { precedence }
+        return Ok("\(order)")
+    }
+    if cmd == "authorize" && n == 3 {
+        let key = private(d, words[1])?
+        let payload = input(d, words[2])?
+        let wire = sign_envelope(key, b"hirsel.release.keys.v2\0", payload)?
+        let root = ed25519_core.ed25519_public_key(list.slice(key, 16, 48))
+        let trust = authorization(root, string.as_bytes(wire))?
+        let format: std.json.Format[RawKeys] = result.unwrap(std.json.interop(RejectUnknown))
+        let text = string.from_utf8(take payload) ?=> |_| "invalid key authorization"
+        let keys = std.json.from_string_in_scope(format, text) ?=> |_| "invalid key authorization"
+        if list.len(keys.keys) != list.len(trust.grants) { return Error("invalid key scope") }
+        return Ok(take wire)
+    }
+    let trust = authorization(input(d, words[1])?, input(d, words[2])?)?
+    match (cmd, n) {
+        ("sign-docs", 5) => {
+            let wire = sign_envelope(private(d, words[3])?, string.as_bytes(DOCS_DOMAIN), input(d, words[4])?)?
+            let _ = docs_manifest(trust, string.as_bytes(wire), None)?
+            Ok(take wire)
+        },
+        ("verify-docs", 6) => docs_manifest(trust, input(d, words[5])?, Some((clone(words[3]), clone(words[4])))),
+        ("verify-record", 6) | ("verify-archive", 8) => {
+            let Some(pin) = parse_hex32(words[4]) else { return Error("invalid record digest") }
+            let wire = input(d, words[5])?
+            let (_, _) = open_record(trust, wire, canonical(words[3])?, Some(pin)) ?=> |_| "invalid release record"
+            let payload = payload_text(wire)?
+            if cmd == "verify-record" { return Ok(take payload) }
+            let format: std.json.Format[RawRecord] = result.unwrap(std.json.interop(RejectUnknown))
+            let record = std.json.from_string_in_scope(format, payload) ?=> |_| "invalid record"
+            for entry in record.hosts {
+                if entry.host == words[6] {
+                    return verify_asset(regular(d, words[7])?, entry)
+                }
+            }
+            Error("requested host absent from signed record")
+        },
+        ("inspect-keys", 3) => Ok("\(trust.sequence)"),
+        (
+            "sign-record",
+            6
+        ) => sign_record(trust, private(d, words[3])?, canonical(words[4])?, input(d, words[5])?),
+        ("inspect-record", 5) | ("compare-records", 6) => {
+            let tag = canonical(words[3])?
+            let raw = input(d, words[4])?
+            let (
+                before,
+                digest,
+            ) = open_record(trust, raw, tag, None) ?=> |_| "invalid release record"
+            if cmd == "compare-records" {
+                let (
+                    after,
+                    _,
+                ) = open_record(trust, input(d, words[5])?, tag, None) ?=> |_| "invalid successor"
+                return Ok(
+                    if record_appends(after, before) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+            }
+            let payload = payload_text(raw)?
+            let id = hex32(digest)
+            Ok("{\"record\":\(payload),\"record_sha256\":\"\(id)\"}")
+        },
+        ("inspect-pointer", 7)
+            | ("verify-pointer", 8)
+            | ("sign-pointer", 9) => pointer_command(d, trust, words),
+        _ => Error("unknown release command or invalid arguments"),
+    }
+}
+
+pub fn main(a: Args, out: Stdout, err: Stderr, d: Foreign[ops.pack.Host]) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(a) {
+        list.push(mut words, clone(option.unwrap(args.get(a, i))))
+    }
+    match command(d, words) {
+        Ok(value) => stdout.write(out, value) ?=> |_| Exit(status: 74),
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    Ok(())
+}
+
+fn verify_asset(file: ops.pack.Descriptor, entry: RawHost) -> Result[String, String] waits {
+    let meta = ops.pack.stat(file) ?=> |_| "cannot inspect archive"
+    if meta.size != entry.size || meta.size > archive.DEFAULT.compressed {
+        return Error("compressed archive size differs from signed record")
+    }
+    let mut hash = std.sha256.start()
+    let mut data: Bytes = []
+    list.fill(mut data, 65536, 0)
+    let mut at = 0u64
+    loop {
+        let n = ops.pack.read_at(file, at, mut data) ?=> |_| "cannot read archive"
+        if n == 0 { break }
+        if n > entry.size - at { return Error("archive grew during verification") }
+        std.sha256.add(mut hash, data, 0, n)
+        at += n
+    }
+    if at != entry.size || Some(std.sha256.finish(hash)) != parse_hex32(entry.sha256) {
+        return Error("archive differs from signed release")
+    }
+    let mut json = string.new()
+    let mut scratch: Bytes = []
+    std.json.push_typed(mut json, result.unwrap(std.json.interop(RejectUnknown)), entry, mut scratch)
+        ?=> |_| "cannot serialize host"
+    Ok(take json)
+}

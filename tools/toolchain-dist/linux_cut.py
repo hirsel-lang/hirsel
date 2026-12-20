@@ -18,7 +18,7 @@ HELPERS = {
     '//:hirsel-distribution-bin-hirsel-install': 'hirsel-install',
     '//:hirsel-distribution-bin-hirsel-launcher': 'hirsel-launcher',
     '//:hirsel-distribution-example-fault-worker': 'fault-worker',
-    '//:hirsel-distribution-bin-hirsel-release': 'hirsel-release',
+    '//:hirsel-release': 'hirsel-release',
 }
 # A stock Ubuntu host with its system CA roots: the installer refuses an empty trust store.
 SMOKE_RECIPE = '''FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
