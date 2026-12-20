@@ -65,30 +65,64 @@ fn patch_forward(mut code: Bytes, at: u64) {
     list.set_word_le(mut code, at, offset)
 }
 
-fn c_call(mut code: Bytes, base: u64, count: u64) -> u64 {
-    let stack = int.saturating_sub(count, 6)
-    if stack % 2 != 0 {
-        list.append(mut code, b"\x48\x83\xec\x08")
+fn fp_binary(mut code: Bytes, op: u8, k: Kind) -> Result[Kind, String] {
+    xmm_move(mut code, 0, true)
+    list.append(mut code, b"\x66\x48\x0f\x6e\xc9")
+    if op >= source.syntax.EQ && op <= source.syntax.GE {
+        if k == Double {
+            list.push(mut code, 0x66)
+        }
+        list.append(mut code, b"\x0f\x2e\xc1\x0f")
+        let cc: Bytes = [0x94, 0x95, 0x92, 0x96, 0x97, 0x93]
+        list.push(mut code, cc[int.widen::[u8, u64](op - source.syntax.EQ)])
+        if op == source.syntax.NE {
+            list.append(mut code, b"\xc0\x0f\x9a\xc1\x08\xc8")
+        } else {
+            list.append(mut code, b"\xc0\x0f\x9b\xc1\x20\xc8")
+        }
+        list.append(mut code, b"\x0f\xb6\xc0")
+        return Ok(Truth)
     }
-    for i in 0u64 .. stack {
-        restore(mut code, base + count - 1 - i, 0)
-        list.push(mut code, 0x50)
+    let opcode = if op == source.syntax.ADD {
+        0x58u8
+    } else if op == source.syntax.SUB {
+        0x5cu8
+    } else if op == source.syntax.MUL {
+        0x59u8
+    } else if op == source.syntax.DIV {
+        0x5eu8
+    } else {
+        return Error("unsupported floating operator")
     }
-    for i in 0u64 .. count - stack {
-        restore(mut code, base + i, argument_reg(i))
-    }
-    list.append(mut code, b"\x31\xc0\xe8")
-    let at = hole(mut code)
-    if stack != 0 {
-        list.append(mut code, b"\x48\x81\xc4")
-        list.put_word_le(mut code, int.narrow::[u64, u32]((stack + stack % 2) * 8))
-    }
-    at
+    list.push(
+        mut code,
+        if k == Double {
+            0xf2u8
+        } else {
+            0xf3u8
+        },
+    )
+    list.push(mut code, 0x0f)
+    list.push(mut code, opcode)
+    list.push(mut code, 0xc1)
+    xmm_move(mut code, 0, false)
+    normalize(mut code, k)
+    Ok(k)
 }
 
-fn binary(mut code: Bytes, op: u8) -> Result[Kind, String] {
+fn binary(mut code: Bytes, op: u8, k: Kind) -> Result[Kind, String] {
+    if floating(k) {
+        return fp_binary(mut code, op, k)
+    }
+    if !integer(k) && !(k == Truth && (op == source.syntax.EQ || op == source.syntax.NE)) {
+        return Error("invalid runtime operands")
+    }
     if op >= source.syntax.EQ && op <= source.syntax.GE {
-        let conditions: Bytes = [0x94, 0x95, 0x92, 0x96, 0x97, 0x93]
+        let conditions: Bytes = if signed(k) {
+            [0x94, 0x95, 0x9c, 0x9e, 0x9f, 0x9d]
+        } else {
+            [0x94, 0x95, 0x92, 0x96, 0x97, 0x93]
+        }
         list.append(mut code, b"\x48\x39\xc8\x0f")
         list.push(mut code, conditions[int.widen::[u8, u64](op - source.syntax.EQ)])
         list.append(mut code, b"\xc0\x0f\xb6\xc0")
@@ -108,13 +142,16 @@ fn binary(mut code: Bytes, op: u8) -> Result[Kind, String] {
         b"\x48\x31\xc8"
     } else if op == source.syntax.SHL {
         b"\x48\xd3\xe0"
+    } else if op == source.syntax.SHR && signed(k) {
+        b"\x48\xd3\xf8"
     } else if op == source.syntax.SHR {
         b"\x48\xd3\xe8"
     } else {
         return Error("unsupported runtime operator")
     }
     list.append(mut code, insn)
-    Ok(Word)
+    normalize(mut code, k)
+    Ok(k)
 }
 
 fn ordered(name: String) -> bool {
@@ -177,11 +214,37 @@ fn intrinsic(mut code: Bytes, name: String, count: u64, order: String) -> Result
         list.append(mut code, b"\x0f\x05")
         return Ok(Word)
     }
+    if name == "fp_reset" && count == 0 {
+        list.append(mut code, b"\xdb\xe3\x68\x80\x1f\x00\x00\x0f\xae\x14\x24\x58")
+        return Ok(Void)
+    }
+    if name == "cpuid" && count == 2 {
+        // CPUID(leaf, 0) into four consecutive u32 words. Preserve RBX.
+        list.append(
+            mut code,
+            b"\x53\x89\xf8\x31\xc9\x0f\xa2\x89\x06\x89\x5e\x04\x89\x4e\x08\x89\x56\x0c\x5b",
+        )
+        return Ok(Void)
+    }
     if name == "copy" && count == 3 {
         list.append(mut code, b"\x48\x89\xd1\xf3\xa4")
         return Ok(Void)
     }
-    if name == "zero" && count == 2 {
+    if name == "switch_stack" && count == 2 {
+        // A suspended frame resumes through the call's return address.
+        list.append(mut code, b"\xe8\x05\x00\x00\x00\xe9")
+        let skip = hole(mut code)
+        list.append(mut code, b"\x53\x55\x41\x54\x41\x55\x41\x56\x41\x57")
+        list.append(mut code, b"\x48\x89\x27\x48\x89\xf4")
+        list.append(mut code, b"\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5d\x5b\xc3")
+        patch_forward(mut code, skip)
+        return Ok(Void)
+    }
+    if name == "sys_errno" && count == 1 {
+        list.append(mut code, b"\x31\xc0\x48\x81\xff\x01\xf0\xff\xff\x48\x0f\x43\xc7\x48\xf7\xd8")
+        return Ok(Word)
+    }
+    if (name == "zero" || name == "wipe" || name == "zero_volatile") && count == 2 {
         list.append(mut code, b"\x48\x89\xf1\x31\xc0\xf3\xaa")
         return Ok(Void)
     }

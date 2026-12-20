@@ -72,3 +72,39 @@ for input in runtime.o runtime.a; do
     ./caller
 done
 echo '50 symbols, 50 ordinary refusals, both C links and executions passed'
+
+for expr in 'rt.wipe(p,x)' 'rt.zero_volatile(p,x)' 'rt.stack_alloc(16,8)' \
+    'rt.errno()' 'rt.sys_errno(x)' 'rt.tls_get()' 'rt.tls_set(x)' 'rt.switch_stack(p,x)' \
+    'rt.len(p)' 'rt.ptr(p)' 'rt.span(p,x)' 'rt.mut_span(p,x)' 'rt.borrow(p,x)' \
+    'rt.borrow_mut(p,x)' 'rt.size_of(p)' 'rt.align_of(p)' 'rt.offset_of(p,x)' \
+    'rt.i32(x)' 'c.fail_call(x)'; do
+    refuse_ordinary "$expr"
+done
+cp -R "$here/package" .
+if "$tool" --emit=archive package >bad.a 2>log; then exit 1; fi
+test ! -s bad.a
+grep -Fq -- '--runtime-build' log
+if "$tool" --runtime-build --emit=archive package ordinary.hirsel >bad.a 2>log; then exit 1; fi
+test ! -s bad.a
+grep -Fq 'invalid or duplicate runtime function' log
+"$tool" --runtime-build --emit=archive ./package/ >abi.a
+"$tool" --runtime-build --emit=archive package/native/{entry,types}.hirsel >files.a
+cmp abi.a files.a
+nm --print-armap abi.a >abi.symbols
+grep -Fq 'hirsel_core_cross in runtime.o' abi.symbols
+grep -Fq ' t apply' abi.symbols
+if grep -Fq 'apply in runtime.o' abi.symbols; then exit 1; fi
+objdump -dr abi.a >abi.disassembly
+for instruction in 'call   *%r11' 'R_X86_64_TPOFF32' 'rep stos'; do
+    grep -Fq "$instruction" abi.disassembly
+done
+cc -std=c11 -O2 -Wall -Wextra -Werror -pthread "$here/abi.c" abi.a -o abi
+./abi
+echo 'package and file archives agree, runtime-only calls refused, SysV ABI execution passed'
+
+"$tool" --runtime-build --emit=archive <"$here/unwind.hirsel" >unwind.a
+readelf --debug-dump=frames unwind.a >frames
+test "$(grep -c ' FDE ' frames)" = 3
+grep -Fq 'DW_CFA_restore: r6 (rbp)' frames
+cc -std=c11 -O2 -fomit-frame-pointer -Wall -Wextra -Werror "$here/unwind.c" unwind.a -o unwind
+./unwind

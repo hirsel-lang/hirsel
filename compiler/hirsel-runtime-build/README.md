@@ -1,57 +1,172 @@
-# Bare Linux runtime objects
+# Bare runtime objects
 
-This compiler is a separate tool for trusted kernel, host and simulator sources.
-It reads one Hirsel source unit from stdin (up to 4 MiB) and writes either
-an x86-64 ELF relocatable object or an indexed SysV archive to stdout.
-The archive contains that same object as `runtime.o`. There is no entry point,
-task shell, allocator, stack probe, unwinder or implicit runtime import.
-
-From the repository root, build and exercise the tool with the pinned seed.
+`hirsel-runtime-build` compiles trusted runtime sources into an x86-64 ELF
+object or SysV archive by default (`--target=linux-x86_64`). Select
+`--target=linux-arm64` for AArch64 ELF or `--target=darwin-arm64` for a Mach-O
+object or BSD archive. Each archive contains one deterministic `runtime.o`.
+The compiler and machine-code emitter are Hirsel. Only the ABI tests use a C
+compiler. There is no implicit allocator, entry point, task shell or unwinder.
 
 ```sh
 cd compiler
 H=$HOME/.cache/hirsel/self-host/hirsel
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 "$H" build hirsel-runtime-build -o rt-build
-./rt-build --runtime-build --emit=obj < hirsel-runtime-build/tests/fixture.hirsel > rt.o
-./rt-build --runtime-build --emit=archive < hirsel-runtime-build/tests/fixture.hirsel > rt.a
+"$H" test hirsel-runtime-build -j 2 --test-timeout 300 --rerun
 bash hirsel-runtime-build/tests/consumer.sh ./rt-build "$H"
+./rt-build --runtime-build --emit=obj < hirsel-runtime-build/tests/fixture.hirsel > rt.o
+./rt-build --runtime-build --emit=archive hirsel-runtime-build/tests/package > libhirsel_rt.a
 ```
 
-Use one invocation per translation unit. Concatenate source files with a
-newline between them to put multiple units' functions in a single object.
-The tool accepts only explicitly marked public definitions. The normal Hirsel
-checker rejects private kernel bodies. No program grant selects this mode.
-Only link output from trusted runtime builds. Raw addresses, call signatures,
-synchronization, syscall choices, and stack capacity are the runtime author's
-responsibility.
+Pass any number of files and package directories beneath the working directory.
+For a package with `bare/` or `native/`, the tool selects the direct
+`.hirsel` files in those subdirectories. Otherwise it selects the direct
+`.hirsel` files in the given directory. Directory contents are sorted by
+path. With no paths the tool reads one unit from stdin. The combined input
+limit is 4 MiB. Arguments retain their own source boundaries and share one
+declaration namespace. Syntax, signature and lowering errors refuse the
+whole output before any bytes are written.
 
-See the [compiled fixture](tests/fixture.hirsel) for complete functions.
-The [consumer check](tests/consumer.sh) adds every sized operation, including
-`rt.atomic_fetch_add64(p, x, Relaxed)`, and tests both linkage formats.
+The ordinary checker rejects private kernel bodies. No program grant selects
+this lowering. Runtime authors are responsible for raw address validity,
+exclusivity, pinning and release, stack capacity, callback and import
+prototypes, orderings and syscall choices. Never link untrusted runtime code.
 
-## Source and ABI
+## Objects and linkage
 
-* Export each function as `@private_kernel pub fn hirsel_core_NAME(...) -> u64 noalloc`.
-  Omit the result or write `-> ()` for void. Use ASCII C identifiers.
-  Up to 64 plain `u64` arguments follow System V AMD64, including stack
-  arguments. Pass addresses as words. Results use RAX. The frame holds up
-  to 64 KiB of locals and temporaries. There is no automatic stack growth.
-* Use direct calls for functions in the same unit. `c.name(args...)` imports a
-  word-returning C function and `c_void.name(args...)` imports a void one.
-  A symbol must have one consistent signature throughout the unit. Bindings
-  cannot shadow each other or the reserved names `rt`, `c`, `c_void`.
-  Pass structs by address. Floating-point, aggregate and indirect calls
-  are outside this first ABI.
-* The supported body subset includes word literals, `let`, `let mut`,
-  assignment, blocks, tail results, `if`, `while`, unsigned comparisons,
-  bitwise AND, OR and XOR, logical shifts (low six count bits), and
-  wrapping word addition, subtraction and multiplication. Arguments evaluate
-  left to right. Unsupported syntax or signatures refuse the entire output.
-* `rt.syscall(number, args...)` takes zero through six Linux syscall
-  arguments and returns the raw word, including negative errno in two's
-  complement. It uses RAX for the number and RDI, RSI, RDX, R10, R8, R9
-  for the arguments.
+The runtime namespace includes `hirsel_core_*`, `hirsel_embed_*`,
+`hirsel_data_decode_*`, `__hirsel_settings_install`, `__hirsel_decode_bound`
+and `__hirsel_default_embed`. A bare `const` gives a named, addressable
+object in writable ELF or Mach-O data. Initialize a `u8` or `u64` with an unsigned
+literal, or an `Inline[u64,N]` with N words or function names. The latter
+use absolute 64-bit data relocations. Use `rt.global(name)` for the
+object address and `rt.ptr(callback)` for a function pointer. These forms
+are specific to trusted runtime sources. Their owners must synchronize writes.
+
+Prefix `pub const` or `pub fn` with `@weak` to allow a strong definition
+in another object to win at link time. A function still needs
+`@private_kernel`. Archive indexes include both strong and weak exports.
+For incompatible homonyms, pass `--rename=old:new` with a path input to
+change a public function or C import in the emitted object and archive index.
+Rename both sides of that interface. Each name must be in the runtime
+namespace and the replacement must be unused.
+
+`rt.cpuid(leaf, dst)` writes EAX, EBX, ECX and EDX as four successive
+32-bit words. The subleaf is zero. On x86-64, `rt.fp_reset()` resets
+the x87 and MXCSR state. `rt.process_word()` returns the address of a
+zero-initialized word shared by threads in the same object.
+
+## Declarations and calls
+
+See the [entry points](tests/package/native/entry.hirsel), [declarations](tests/package/native/types.hirsel)
+and [Linux C consumer](tests/abi.c) for runnable examples.
+
+* Export `@private_kernel pub fn hirsel_core_NAME(...) -> u64 noalloc`.
+  Helpers use `@private_kernel fn name(...) noalloc` with local binding.
+  Only exports enter the archive index. Omit the result or write `-> ()` for
+  void. All bodies require the marker and `noalloc`, including helpers.
+* Direct calls can reference later definitions in any input. A typed import
+  such as `extern fn read(fd: i32, buf: u64, n: u64) -> i64 noalloc` has no body.
+  Call via `c.read(fd, buf, n)`, or `c_void.name(...)` for void. Undeclared
+  C imports use the word ABI with one consistent signature. References to
+  exports via `c` or `c_void` resolve within the same compilation.
+* Function names are values. Declare a callback as `fn(i32) -> i32` and call
+  it with `f(x)` or `table.run(x)`. Fixed signatures support up to 64 arguments
+  and left-to-right evaluation. There is no closure environment. See the Darwin
+  exceptions below for direct variadic calls.
+* System V AMD64 assigns integer arguments to six registers and scalar
+  `f32` and `f64` arguments independently to eight XMM registers. Remaining
+  arguments go on the stack. Integer-class aggregates up to 16 bytes use
+  one or two integer registers when available and return in RAX and RDX.
+  Larger aggregates and aggregates containing unaligned fields pass in
+  memory and use a hidden result pointer. Pass small floating aggregates
+  by pointer. The compiler refuses them by value.
+* Use `u8`, `u16`, `u32`, `u64`, their signed `i` counterparts, and `bool`.
+  Unsuffixed positive integers default to u64, negative integers to i64,
+  and floats to f64. Use literal suffixes for other widths. Integer casts
+  such as `rt.i32(x)` truncate and extend according to the destination.
+  The body subset includes local bindings, assignment, blocks, tail results,
+  `if`, `while`, short-circuit booleans, comparisons, bitwise operations,
+  shifts, wrapping integer addition, subtraction and multiplication, and
+  scalar floating arithmetic.
+
+## Storage and layouts
+
+* `struct` and Hirsel `type` records have natural C layout. Use `@repr(C)`
+  explicitly or `@packed` for byte alignment. A `union` overlays all members.
+  `Inline[T, N]` and `Array[T, N]` store fixed-size arrays inline. Construct
+  records in field order, unions with one named member, and arrays with
+  `[a,b]` or `[value; count]`. Use `bytes[T]`, `rt.size_of(T)`,
+  `rt.align_of(T)` and `rt.offset_of(T, field)` for layout constants.
+* `type State = Closed | Ready(u64) | Failed(i32)` uses a zero-based u32 tag
+  followed by a naturally aligned payload union. Constructors and exhaustive
+  `match` with one arm per variant need no heap. Aggregates have value semantics.
+* `rt.borrow(T, address)` and `rt.borrow_mut(T, address)` produce `Ptr[T]` and
+  `MutPtr[T]` for record access. `rt.span(address, length)` and
+  `rt.mut_span(address, length)` describe borrowed bytes as `Span` and
+  `MutSpan`. Use `rt.ptr(value)` for an address and `rt.len(value)` for a span
+  or array count. Array and span indexing traps on out-of-bounds access.
+  Raw word conversion leaves the checked access path.
+* `rt.stack_alloc(48, 64)` reserves an uninitialized function-local buffer.
+  Both arguments must be positive static extents (literal or `bytes[T]`),
+  alignment a power of two. Each site reuses its buffer across loop iterations.
+  The 64 KiB fixed frame includes buffers, locals, copies and temporaries.
+  No automatic stack growth or probing occurs. Never let a stack address escape.
+
+## Linux arm64
+
+Run the following from the compiler directory after building the tool.
+
+```sh
+bash hirsel-runtime-build/tests/linux-arm64.sh ./rt-build /tmp/hirsel-linux-arm64
+```
+
+The test checks ELF relocations and links a PIE with `aarch64-linux-gnu-gcc`.
+It runs `_Unwind_Backtrace` through three emitted frames under
+`qemu-aarch64-static` (override with `QEMU_AARCH64`). If the checkout contains
+`runtime/hirsel-rt-host` and `runtime/hirsel-rt-contained`, it also compares
+the archive map with the source exports, checks instructions and matches
+every supervisor and runtime FDE to its symbol in both static and PIE links.
+Pass a checkout root as the third argument to require these integration checks
+using runtime sources from that checkout.
+
+The ELF emitter writes CALL26, page/low-12, GOT, local-exec TLS and ABS64
+data relocations directly. FDEs use `DW_EH_PE_pcrel | DW_EH_PE_sdata8`
+with `R_AARCH64_PREL64` for the initial PC. The shared arm64 encoder uses LSE
+for atomic updates. Linux uses AAPCS64 eight-byte stack slots and fixed
+signatures. The Darwin stack packing and variadic exceptions do not apply.
+
+Linux runtime sources use x86-64 syscall IDs. On arm64 the compiler maps
+known literal IDs through `linux_arm64.hirsel`, rejecting unknown or dynamic
+IDs. It loads x8 and x0–x5, emits `svc #0` and keeps the raw x0 result.
+Use `rt.linux_arm64()` for UAPI layout differences such as epoll events.
+New syscall mappings require an argument and structure layout check.
+
+For a freestanding Linux executable pass `--entry=hirsel_core_NAME` after
+the emit and target options. Pass that same symbol to `ld -e`. The named
+public function takes no arguments, returns void and must exit the process.
+Its FDE marks the return column undefined. This stops profiling at the
+process root. On x86-64 the compiler also aligns the incoming stack for
+ordinary calls. Leave this option off for library functions.
+
+## Linux operations
+
+* `rt.syscall(number, args...)` sign-extends signed operands, clears unused
+  registers and returns the raw word. `rt.sys_errno(word)` returns a positive
+  errno only for -4095 through -1 and zero otherwise. Call `rt.errno()`
+  immediately after a libc sentinel to read thread-local errno through
+  `__errno_location`. Only this helper adds that libc dependency.
+* `rt.wipe(p, n)` and `rt.zero_volatile(p, n)` emit unconditional REP STOSB
+  in source order, including for stack storage with no later reads.
+* `rt.tls_set(word)` and `rt.tls_get()` use one initially zero, local-exec
+  ELF TLS slot per runtime object and thread. Link into an executable with
+  initialized TLS. A freestanding launcher must establish its thread pointer.
+* `rt.switch_stack(save_sp_ptr, next_sp)` saves the current stack pointer to
+  the first address, switches to the second, restores R15, R14, R13, R12,
+  RBP and RBX from successive words, then returns through the seventh word.
+  A fresh stack must leave RSP at 8 modulo 16 on entry and provide a valid
+  continuation or a nonreturning entry. Both stacks must stay live. The
+  primitive does not change TLS, signal masks or floating-point control state.
 
 ## Memory
 
@@ -77,3 +192,46 @@ preserves instruction order. On x86 TSO, aligned loads and non-SC stores
 use MOV, SC stores use XCHG, SC fences use MFENCE, and the weaker fences
 need no instruction. Locked operations give full ordering including on
 CAS failure.
+
+## Frames and Darwin arm64
+
+All three targets emit DWARF CFI for every definition including local helpers.
+The Linux x86-64 archive uses R_X86_64_PC32 fixups in .rela.eh_frame. The C
+consumer checks the push, frame pointer and leave rules with readelf and
+unwinds a three-function chain via _Unwind_Backtrace. The CFI describes
+an ordinary call stack. It cannot connect independently switched stacks.
+
+For the Darwin integration test, set `RUNTIME_ROOT` to a checkout containing
+`runtime/hirsel-rt-host-darwin`. From the compiler directory after the build, run
+
+```sh
+bash hirsel-runtime-build/tests/darwin.sh ./rt-build "$H" /tmp/hirsel-darwin "$RUNTIME_ROOT"
+```
+
+This emits both formats for the ABI and LSE fixtures and the Darwin host,
+checks the archive map against the exports, disassembles each input and
+compares linked unwind PCs with text symbols. It runs the Mach-O reader
+laws with the resulting directory as a read-only fixture. LLVM tools
+default to suffix `-21`. Set `LLVM_SUFFIX=` for unsuffixed tools. The
+cross-link allows unresolved SDK imports. Native execution requires macOS.
+
+* Mach-O uses the project's macOS 26 target, arm64 with LSE, and the C
+  leading underscore. Code references use branch, page, GOT or TLV
+  relocations. Unwind references use subtractor/unsigned pairs. The
+  [Hirsel reader](../hirsel-macho-input/input.hirsel) checks every output,
+  including the sorted BSD ranlib and its runtime member.
+* Scalar integers and addresses use x0–x7, scalar floats use v0–v7.
+  Fixed stack arguments use natural alignment. Integer records through
+  16 bytes use up to two registers, including packed records. Larger
+  arguments use private copies and larger results use x8. Pass records
+  containing floating fields by pointer.
+* Direct imports of open, openat, fcntl and ioctl put trailing promoted
+  integers and addresses on the stack. Declare one concrete signature per
+  import. Other C calls require a fixed prototype. The errno helper calls
+  __error. BSD syscall numbers go in x16 with up to six arguments in x0–x5.
+  Carry indicates a returned errno which becomes a negative word.
+* Ordered memory operations use LDAR/STLR, acquire-release LSE RMWs
+  and DMB ISH. This strengthens relaxed orders. The runtime context uses
+  a Mach-O thread-local variable. A suspended stack stores 16-byte pairs
+  in ascending address order starting with x27/x28 through x19/x20,
+  then x29/resume PC and d14/d15 through d8/d9. Keep SP 16-byte aligned.

@@ -1,12 +1,22 @@
-// A separate stdin/stdout compiler. No ordinary package checker, worker,
-// manifest field or program grant can select this lowering.
 const SOURCE_LIMIT: u64 = 4194304
 
-fn compile_runtime(mode: String, format: String, take input: Bytes) -> Result[Bytes, String] {
+type Target: plain + key = LinuxX86 | LinuxArm | DarwinArm
+
+fn compile_target(
+    mode: String,
+    format: String,
+    take units: Sources,
+    target: Target,
+    entry: String,
+) -> Result[Bytes, String] {
     if mode != "--runtime-build" || (format != "--emit=obj" && format != "--emit=archive") {
         return Error("expected --runtime-build --emit=obj|--emit=archive")
     }
-    let m = source.syntax.read(take input, SOURCE_LIMIT)
+    let Sources(raw, names, owners, ends, attrs, bindings, ..) = take units
+    let packages: List[
+        source.syntax.Package,
+    ] = [source.syntax.Package(id: "runtime", root: "", aliases: [])]
+    let m = source.syntax.read_units(take raw, names, owners, ends, take packages, 2 * SOURCE_LIMIT)
         ?=> |fault| match fault {
             source.syntax.Lexical(_) => "invalid runtime source",
             source.syntax.Syntax(
@@ -14,7 +24,31 @@ fn compile_runtime(mode: String, format: String, take input: Bytes) -> Result[By
                 span: span,
             ) => "at byte \(span.start): \(source.syntax.fault_text(code))",
         }
-    let image = lower(m)?
+    let mut image = lower(m, attrs, target, entry)?
+    for (old, new) in bindings {
+        if option.is_some(map.get(image.globals, new))
+            || option.is_some(map.get(image.names, new)) {
+            return Error("duplicate binding \(new)")
+        }
+        let Some(i) = named_value(image.names, old) else {
+            return Error("unknown symbol \(old)")
+        }
+        if i < list.len(image.defs) {
+            if !image.defs[i].public || image.defs[i].name != old {
+                return Error("invalid binding \(old)")
+            }
+            image.defs[i].name = clone(new)
+        } else {
+            if image.imports[i - list.len(image.defs)] != old {
+                return Error("invalid binding \(old)")
+            }
+            image.imports[i - list.len(image.defs)] = clone(new)
+        }
+        map.insert(mut image.names, clone(new), i)
+    }
+    if target == DarwinArm {
+        return darwin(image, format == "--emit=archive")
+    }
     let obj = elf(image)
     if format == "--emit=archive" {
         return Ok(archive(image.defs, obj))
@@ -22,33 +56,84 @@ fn compile_runtime(mode: String, format: String, take input: Bytes) -> Result[By
     Ok(take obj)
 }
 
-pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    if args.len(argv) != 2 || option.unwrap(args.get(argv, 0)) != "--runtime-build" {
-        let _ = stderr.write(
-            err,
-            "usage: hirsel-runtime-build --runtime-build --emit=obj|--emit=archive\n",
-        )
-        return Error(Exit(status: 64))
+fn read_input(argv: Args, input: Stdin, d: Dir, start: u64) -> Result[Sources, String] waits {
+    if args.len(argv) > start {
+        return read_paths(d, argv, start)
     }
     let mut raw: Bytes = []
     let mut chunk: Bytes = list.with_capacity(65536)
     loop {
         list.clear(mut chunk)
-        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| "stdin read failed"
         if n == 0 {
             break
         }
         if n > SOURCE_LIMIT - list.len(raw) {
-            let _ = stderr.write(err, "runtime input exceeds 4 MiB\n")
-            return Error(Exit(status: 65))
+            return Error("runtime input exceeds 4 MiB")
         }
         list.append(mut raw, list.slice(chunk, 0, n))
     }
-    let result = compile_runtime(
-        option.unwrap(args.get(argv, 0)),
-        option.unwrap(args.get(argv, 1)),
-        take raw,
-    )
+    let mut units = sources()
+    add_unit(mut units, "stdin", raw)?
+    Ok(take units)
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+    if args.len(argv) < 2 || option.unwrap(args.get(argv, 0)) != "--runtime-build" {
+        let _ = stderr.write(
+            err,
+            "usage: hirsel-runtime-build --runtime-build [--target=linux-x86_64|linux-arm64|darwin-arm64] --emit=obj|--emit=archive [--entry=NAME] [source.hirsel|directory ...]\n",
+        )
+        return Error(Exit(status: 64))
+    }
+    let first = option.unwrap(args.get(argv, 1))
+    let before = string.starts_with(first, "--target=")
+    let second = args.get(argv, 2)
+    let after = if let Some(s) = second {
+        string.starts_with(s, "--target=")
+    } else {
+        false
+    }
+    let mut start = if before || after {
+        3u64
+    } else {
+        2u64
+    }
+    if args.len(argv) < start || (before && after) {
+        return Error(Exit(status: 64))
+    }
+    let option_text = if before {
+        clone(first)
+    } else if after {
+        clone(option.unwrap(second))
+    } else {
+        "--target=linux-x86_64"
+    }
+    let target = match option_text {
+        "--target=linux-x86_64" => LinuxX86,
+        "--target=linux-arm64" => LinuxArm,
+        "--target=darwin-arm64" => DarwinArm,
+        _ => return Error(Exit(status: 64)),
+    }
+    let format = if before {
+        clone(option.unwrap(second))
+    } else {
+        clone(first)
+    }
+    let mut entry = ""
+    if let Some(s) = args.get(argv, start) {
+        if string.starts_with(s, "--entry=") {
+            entry = clone(string.slice(s, 8, string.byte_len(s)))
+            if !symbol(entry) {
+                return Error(Exit(status: 64))
+            }
+            start += 1
+        }
+    }
+    let result = match read_input(argv, input, d, start) {
+        Ok(take units) => compile_target("--runtime-build", format, take units, target, entry),
+        Error(why) => Error(clone(why)),
+    }
     match take result {
         Ok(take obj) => stdout.write_bytes(out, obj) ?=> |_| Exit(status: 74),
         Error(why) => {

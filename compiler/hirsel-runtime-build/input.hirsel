@@ -1,0 +1,264 @@
+type Sources {
+    raw: Bytes,
+    names: List[String],
+    owners: List[source.syntax.Owner],
+    ends: List[u64],
+    attrs: Map[String, String],
+    total: u64,
+    bindings: List[(String, String)],
+}
+
+fn sources() -> Sources {
+    Sources(raw: [], names: [], owners: [], ends: [], attrs: map.new(), total: 0, bindings: [])
+}
+
+fn token_is(raw: Bytes, tokens: List[source.lex.Token], i: u64, text: String) -> bool {
+    i < list.len(tokens) && source.lex.spelled(raw, tokens[i].span, text)
+}
+
+fn attr(mut units: Sources, raw: Bytes, t: source.lex.Token, kind: String) -> Result[(), String] {
+    let name = result
+        .unwrap(string
+        .from_utf8(clone(list.slice(raw, int.widen(t.span.start), source.lex.end(t.span)))))
+    if option.is_some(map.get(units.attrs, name)) {
+        return Error("duplicate runtime declaration \(name)")
+    }
+    map.insert(mut units.attrs, take name, clone(kind))
+    Ok(())
+}
+
+// Only the runtime reader recognizes C declarations. The shared parser still
+// reads each body and signature, with a separate EOF for every input file.
+fn add_unit(mut units: Sources, name: String, raw: Bytes) -> Result[(), String] {
+    units.total += list.len(raw)
+    if units.total > SOURCE_LIMIT {
+        return Error("runtime input exceeds 4 MiB")
+    }
+    let tokens = source.lex.scan_source(raw, SOURCE_LIMIT) ?=> |_| "invalid source in \(name)"
+    let mut i = 0u64
+    let mut at = 0u64
+    let mut depth = 0u64
+    while i + 1 < list.len(tokens) {
+        let t = tokens[i]
+        if t.kind == source.lex.LBRACE {
+            depth += 1
+        }
+        if t.kind == source.lex.RBRACE {
+            depth = int.saturating_sub(depth, 1)
+        }
+        if depth != 0
+            && token_is(raw, tokens, i, "process_word")
+            && token_is(raw, tokens, i + 1, "(") {
+            map.insert(mut units.attrs, ".process_word", "storage")
+        }
+        if depth != 0 {
+            i += 1
+            continue
+        }
+        if token_is(raw, tokens, i, "@") && token_is(raw, tokens, i + 1, "weak") {
+            if !token_is(raw, tokens, i + 2, "pub")
+                || !(token_is(raw, tokens, i + 3, "fn") || token_is(raw, tokens, i + 3, "const"))
+                || i + 4 >= list.len(tokens) {
+                return Error("weak requires a public runtime definition")
+            }
+            attr(mut units, raw, tokens[i + 4], "weak")?
+            list.append(mut units.raw, list.slice(raw, at, int.widen(t.span.start)))
+            at = source.lex.end(tokens[i + 1].span)
+            i += 2
+            continue
+        }
+        if token_is(raw, tokens, i, "extern") && token_is(raw, tokens, i + 1, "fn") {
+            attr(mut units, raw, tokens[i + 2], "extern")?
+            list.append(mut units.raw, list.slice(raw, at, int.widen(t.span.start)))
+            at = source.lex.end(t.span)
+            i += 3
+            let mut level = 0u64
+            while i < list.len(tokens) {
+                if tokens[i].kind == source.lex.LBRACE {
+                    return Error("extern declaration has a body")
+                }
+                if tokens[i].kind == source.lex.LPAREN {
+                    level += 1
+                }
+                if tokens[i].kind == source.lex.RPAREN {
+                    level = int.saturating_sub(level, 1)
+                }
+                if level == 0 && token_is(raw, tokens, i, "noalloc") {
+                    break
+                }
+                i += 1
+            }
+            if i >= list.len(tokens) {
+                return Error("expected extern fn ... noalloc")
+            }
+            let end = source.lex.end(tokens[i].span)
+            list.append(mut units.raw, list.slice(raw, at, end))
+            list.append(mut units.raw, b" {}")
+            at = end
+        } else {
+            let begin = i
+            let mut packed = false
+            let mut repr = false
+            while token_is(raw, tokens, i, "@") {
+                if !packed && token_is(raw, tokens, i + 1, "packed") {
+                    packed = true
+                    i += 2
+                } else if !repr
+                    && token_is(raw, tokens, i + 1, "repr")
+                    && token_is(raw, tokens, i + 2, "(")
+                    && token_is(raw, tokens, i + 3, "C")
+                    && token_is(raw, tokens, i + 4, ")") {
+                    repr = true
+                    i += 5
+                } else {
+                    break
+                }
+            }
+            let public = token_is(raw, tokens, i, "pub")
+            let item = if public {
+                i + 1
+            } else {
+                i
+            }
+            let union = token_is(raw, tokens, item, "union")
+            if i != begin || union || token_is(raw, tokens, item, "struct") {
+                if !union
+                    && !token_is(raw, tokens, item, "struct")
+                    && !token_is(raw, tokens, item, "type") {
+                    return Error("layout attribute requires a record")
+                }
+                let mode = if packed {
+                    if union {
+                        "packed_union"
+                    } else {
+                        "packed"
+                    }
+                } else if union {
+                    "union"
+                } else {
+                    "C"
+                }
+                attr(mut units, raw, tokens[item + 1], mode)?
+                list.append(mut units.raw, list.slice(raw, at, int.widen(t.span.start)))
+                if public {
+                    list.append(mut units.raw, b"pub ")
+                }
+                list.append(mut units.raw, b"type")
+                at = source.lex.end(tokens[item].span)
+                i = item
+            }
+        }
+        i += 1
+    }
+    list.append(mut units.raw, list.slice(raw, at, list.len(raw)))
+    list.push(mut units.ends, list.len(units.raw))
+    list.push(mut units.names, clone(name))
+    list.push(mut units.owners, source.syntax.Owner(package: 0, module: []))
+    Ok(())
+}
+
+fn path_order(a: String, b: String) -> Order {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn directory_files(
+    d: Dir,
+    path: String,
+    package: bool,
+    mut files: List[String],
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    let root: Option[String] = if path == "." {
+        None
+    } else {
+        Some(clone(path))
+    }
+    std.dir.list(d, mut entries, root) ?=> |_| "cannot list \(path)"
+    let prefix = if path == "." {
+        ""
+    } else {
+        "\(path)/"
+    }
+    let mut selected = false
+    if package {
+        for entry in entries {
+            if let Directory = entry.kind {
+                if entry.name == "bare" || entry.name == "native" {
+                    selected = true
+                    directory_files(d, "\(prefix)\(entry.name)", false, mut files)?
+                }
+            }
+        }
+    }
+    if !selected {
+        for entry in entries {
+            if string.ends_with(entry.name, ".hirsel") {
+                if let File = entry.kind {
+                    list.push(mut files, "\(prefix)\(entry.name)")
+                } else {
+                    return Error("expected regular source \(prefix)\(entry.name)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_paths(d: Dir, argv: Args, first: u64) -> Result[Sources, String] waits {
+    let mut units = sources()
+    for i in first .. args.len(argv) {
+        let given = option.unwrap(args.get(argv, i))
+        if string.starts_with(given, "--rename=") {
+            let raw = string.as_bytes(given)
+            let mut j = 9u64
+            while j < list.len(raw) && raw[j] != b':' {
+                j += 1
+            }
+            if j == list.len(raw) {
+                return Error("expected --rename=symbol:replacement")
+            }
+            let old = string.slice(given, 9, j)
+            let new = string.slice(given, j + 1, list.len(raw))
+            if !symbol(old) || !symbol(new) || !runtime_symbol(old) || !runtime_symbol(new) {
+                return Error("invalid runtime symbol binding")
+            }
+            list.push(mut units.bindings, (clone(old), clone(new)))
+            continue
+        }
+        let mut start = 0u64
+        let mut end = string.byte_len(given)
+        while end >= start + 2
+            && string.as_bytes(given)[start] == 46
+            && string.as_bytes(given)[start + 1] == 47 {
+            start += 2
+        }
+        while end > start && string.as_bytes(given)[end - 1] == 47 {
+            end -= 1
+        }
+        if string.is_empty(given) || string.starts_with(given, "/") {
+            return Error("expected relative runtime path")
+        }
+        let path = if start == end {
+            "."
+        } else {
+            clone(string.slice(given, start, end))
+        }
+        let mut files: List[String] = []
+        if string.ends_with(path, ".hirsel") {
+            list.push(mut files, clone(path))
+        } else {
+            directory_files(d, path, true, mut files)?
+            if list.is_empty(files) {
+                return Error("no runtime sources in \(path)")
+            }
+            list.sort_stable(mut files, path_order)
+        }
+        for file in files {
+            let mut content: Bytes = []
+            std.file.read_bounded(d, mut content, file, SOURCE_LIMIT - units.total)
+                ?=> |_| "cannot read \(file) within runtime input limit"
+            add_unit(mut units, file, content)?
+        }
+    }
+    Ok(take units)
+}

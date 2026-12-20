@@ -1,0 +1,308 @@
+fn arm_classify(
+    types: Types,
+    sig: Signature,
+    fixed: u64,
+    linux: bool,
+) -> Result[Convention, String] {
+    let mut plan = Convention(
+        args: [],
+        hidden: size_of_kind(types, sig.result) > 16,
+        stack: 0,
+        xmm: 0,
+    )
+    let mut gp = 0u64
+    for i in 0u64 .. list.len(sig.params) {
+        let k = sig.params[i]
+        let size = size_of_kind(types, k)
+        if i >= fixed && !(integer(k) && (size == 4 || size == 8)) {
+            return Error("expected promoted Darwin variadic integer or address")
+        }
+        let indirect = size > 16
+        let words = if indirect {
+            1u64
+        } else {
+            (size + 7) / 8
+        }
+        let fp = floating(k)
+        if let Data(id) = k {
+            if types.layouts[id].floats {
+                return Error("pass floating aggregates by pointer")
+            }
+        }
+        let stack = i >= fixed
+            || (
+                if fp {
+                    plan.xmm == 8
+                } else {
+                    gp + words > 8
+                }
+            )
+        let start = if stack {
+            if !fp {
+                gp = 8
+            }
+            let word = linux || indirect || i >= fixed
+            let align = if word {
+                8u64
+            } else {
+                alignment(types, k)
+            }
+            let at = rounded(plan.stack, align)
+            plan.stack = at
+                + (
+                    if word {
+                        8 * words
+                    } else {
+                        size
+                    }
+                )
+            at
+        } else if fp {
+            plan.xmm += 1
+            plan.xmm - 1
+        } else {
+            gp += words
+            gp - words
+        }
+        list.push(mut plan.args, Location(start: start, words: words, stack: stack, xmm: fp))
+    }
+    if let Data(id) = sig.result {
+        if types.layouts[id].floats {
+            return Error("return floating aggregates by pointer")
+        }
+    }
+    Ok(take plan)
+}
+
+fn arm_stack_address(mut code: Bytes, offset: u64, incoming_arg: bool) {
+    arm_constant(mut code, 12, offset)
+    arm_op(
+        mut code,
+        if incoming_arg {
+            0x8b0c03acu64
+        } else {
+            0x8b2c63ecu64
+        },
+    )
+}
+
+fn arm_entry(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    mut image: Image,
+    mut frame: Frame,
+    sig: Signature,
+    plan: Convention,
+) -> Result[u64, String] {
+    arm_op(mut image.code, 0xa9bf7bfd)
+    arm_op(mut image.code, 0x910003fd)
+    let patch = list.len(image.code)
+    list.fill(mut image.code, 8, 0)
+    if plan.hidden {
+        let _ = reserve(mut frame, 1)?
+        arm_spill(mut image.code, 0, 8, false)
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        let k = sig.params[i]
+        let p = m.params[int.widen::[u32, u64](f.params.start) + i]
+        let slot = bind(mut frame, spelling(m, p.name), false, k)?
+        let loc = plan.args[i]
+        let size = size_of_kind(image.types, k)
+        if let Data(_) = k {
+            if size <= 16 {
+                let end = reserve(mut frame, loc.words)? + loc.words - 1
+                arm_slot(mut image.code, end, 9)
+                arm_spill(mut image.code, slot, 9, false)
+                if loc.stack {
+                    arm_stack_address(mut image.code, loc.start + 16, true)
+                    arm_op(mut image.code, 0xaa0c03eb)
+                    arm_copy_value(mut image.code, size, true)
+                } else {
+                    for j in 0u64 .. loc.words {
+                        arm_spill(mut image.code, end - j, loc.start + j, false)
+                    }
+                }
+                continue
+            }
+        }
+        if loc.stack {
+            arm_stack_address(mut image.code, loc.start + 16, true)
+            arm_access(mut image.code, true, size, 12, 9)
+        } else if loc.xmm {
+            arm_float(mut image.code, loc.start, false)
+        } else {
+            arm_op(mut image.code, 0xaa0003e9 + loc.start * 65536)
+        }
+        arm_normalize(mut image.code, k)
+        arm_spill(mut image.code, slot, 9, false)
+    }
+    Ok(patch)
+}
+
+fn arm_finish(mut image: Image, frame: Frame, k: Kind, locals: u64, patch: u64) {
+    if let Data(id) = k {
+        let size = image.types.layouts[id].size
+        if size > 16 {
+            arm_op(mut image.code, 0xaa0903eb)
+            arm_spill(mut image.code, 0, 9, true)
+            arm_copy_value(mut image.code, size, false)
+        } else {
+            if size > 8 {
+                arm_op(mut image.code, 0xf9400521)
+            }
+            arm_op(mut image.code, 0xf9400120)
+        }
+    } else if floating(k) {
+        arm_float(mut image.code, 0, true)
+    } else if k != Void {
+        arm_op(mut image.code, 0xaa0903e0)
+    }
+    for (at, offset) in frame.patches {
+        arm_frame_at(mut image.code, at, 9, locals + offset)
+    }
+    arm_frame_at(mut image.code, patch, 31, rounded(locals + frame.storage, 16))
+    arm_op(mut image.code, 0x910003bf)
+    arm_op(mut image.code, 0xa8c17bfd)
+    arm_op(mut image.code, 0xd65f03c0)
+}
+
+fn arm_link(mut image: Image, index: u64, kind: u32, op: u64) {
+    list.push(mut image.calls, Relocation(at: list.len(image.code), index: index, kind: kind))
+    arm_op(mut image.code, op)
+}
+
+fn arm_address(mut image: Image, index: u64) {
+    if index < list.len(image.defs) {
+        arm_link(mut image, index, 3, 0x90000009)
+        arm_link(mut image, index, 4, 0x91000129)
+    } else {
+        arm_link(mut image, index, 5, 0x90000009)
+        arm_link(mut image, index, 6, 0xf9400129)
+    }
+}
+
+fn arm_tls(mut image: Image, mut frame: Frame, count: u64) -> Result[Kind, String] {
+    if image.target == LinuxArm {
+        // Local-exec TLS. Preserve the value in x9 while forming the address.
+        arm_op(mut image.code, 0xd53bd040)
+        arm_link(mut image, 0, 549, 0x91400000)
+        arm_link(mut image, 0, 551, 0x91000000)
+        arm_access(mut image.code, count == 0, 8, 0, 9)
+        return Ok(
+            if count == 1 {
+                Void
+            } else {
+                Word
+            },
+        )
+    }
+    let slot = reserve(mut frame, count)?
+    if count == 1 {
+        arm_spill(mut image.code, slot, 9, false)
+    }
+    arm_link(mut image, 0, 8, 0x90000000)
+    arm_link(mut image, 0, 9, 0xf9400000)
+    arm_op(mut image.code, 0xf9400008)
+    arm_op(mut image.code, 0xd63f0100)
+    if count == 1 {
+        arm_spill(mut image.code, slot, 9, true)
+        frame.slots = slot
+        arm_op(mut image.code, 0xf9000009)
+        return Ok(Void)
+    }
+    arm_op(mut image.code, 0xf9400009)
+    Ok(Word)
+}
+
+// Apple's unnamed arguments start at the next eight-byte stack slot.
+fn arm_fixed(image: Image, target: Option[u64]) -> u64 {
+    if image.target == LinuxArm {
+        return 64
+    }
+    if let Some(i) = target {
+        if i >= list.len(image.defs) {
+            return match image.imports[i - list.len(image.defs)] {
+                "open" | "fcntl" | "ioctl" => 2,
+                "openat" => 3,
+                _ => 64,
+            }
+        }
+    }
+    64
+}
+
+fn arm_call(
+    mut image: Image,
+    mut frame: Frame,
+    sig: Signature,
+    base: u64,
+    target: Option[u64],
+) -> Result[Kind, String] {
+    let plan = arm_classify(image.types, sig, arm_fixed(image, target), image.target == LinuxArm)?
+    let output = reserve(mut frame, 1)?
+    if let Data(id) = sig.result {
+        buffer(true, mut frame, mut image.code, image.types.layouts[id].size, 16)?
+        arm_spill(mut image.code, output, 9, false)
+        if plan.hidden {
+            arm_op(mut image.code, 0xaa0903e8)
+        }
+    }
+    let stack_size = rounded(plan.stack, 16)
+    if stack_size != 0 {
+        arm_op(mut image.code, 0xd10003ff + stack_size * 1024)
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        let loc = plan.args[i]
+        let k = sig.params[i]
+        let size = size_of_kind(image.types, k)
+        arm_spill(mut image.code, base + i, 9, true)
+        if loc.stack {
+            arm_stack_address(mut image.code, loc.start, false)
+            if let Data(_) = k {
+                if size <= 16 {
+                    arm_op(mut image.code, 0xaa0903eb)
+                    arm_constant(mut image.code, 14, size)
+                    arm_loop(mut image.code, false)
+                    continue
+                }
+            }
+            arm_access(mut image.code, false, size, 12, 9)
+        } else if loc.xmm {
+            arm_float(mut image.code, loc.start, true)
+        } else {
+            if let Data(_) = k {
+                if size <= 16 {
+                    for j in 0u64 .. loc.words {
+                        arm_op(mut image.code, 0xf9400120 + j * 1024 + loc.start + j)
+                    }
+                    continue
+                }
+            }
+            arm_op(mut image.code, 0xaa0903e0 + loc.start)
+        }
+    }
+    if let Some(index) = target {
+        arm_link(mut image, index, 2, 0x94000000)
+    } else {
+        arm_spill(mut image.code, base - 1, 16, true)
+        arm_op(mut image.code, 0xd63f0200)
+    }
+    if stack_size != 0 {
+        arm_op(mut image.code, 0x910003ff + stack_size * 1024)
+    }
+    if let Data(id) = sig.result {
+        arm_spill(mut image.code, output, 9, true)
+        if !plan.hidden {
+            arm_op(mut image.code, 0xf9000120)
+            if image.types.layouts[id].size > 8 {
+                arm_op(mut image.code, 0xf9000521)
+            }
+        }
+    } else if floating(sig.result) {
+        arm_float(mut image.code, 0, false)
+    } else if sig.result != Void {
+        arm_op(mut image.code, 0xaa0003e9)
+    }
+    arm_normalize(mut image.code, sig.result)
+    Ok(sig.result)
+}

@@ -1,0 +1,289 @@
+type Location {
+    start: u64,
+    words: u64,
+    stack: bool,
+    xmm: bool,
+}
+
+type Convention {
+    args: List[Location],
+    hidden: bool,
+    stack: u64,
+    xmm: u64,
+}
+
+fn memory_class(types: Types, kind: Kind) -> Result[bool, String] {
+    if let Data(id) = kind {
+        let layout = view types.layouts[id]
+        if layout.size > 16 || layout.memory {
+            return Ok(true)
+        }
+        if layout.floats {
+            return Error("pass small floating aggregates by pointer")
+        }
+    }
+    Ok(false)
+}
+
+fn classify(types: Types, sig: Signature) -> Result[Convention, String] {
+    let hidden = memory_class(types, sig.result)?
+    let mut gp = if hidden {
+        1u64
+    } else {
+        0u64
+    }
+    let mut plan = Convention(args: [], hidden: hidden, stack: 0, xmm: 0)
+    for k in sig.params {
+        let words = (size_of_kind(types, k) + 7) / 8
+        let xmm = floating(k)
+        let stack = memory_class(types, k)?
+            || (
+                if xmm {
+                    plan.xmm == 8
+                } else {
+                    gp + words > 6
+                }
+            )
+        let start = if stack {
+            plan.stack
+        } else if xmm {
+            plan.xmm
+        } else {
+            gp
+        }
+        if stack {
+            plan.stack += words
+        } else if xmm {
+            plan.xmm += 1
+        } else {
+            gp += words
+        }
+        if plan.stack > 8192 {
+            return Error("runtime stack arguments exceed 64 KiB")
+        }
+        list.push(mut plan.args, Location(start: start, words: words, stack: stack, xmm: xmm))
+    }
+    Ok(take plan)
+}
+
+fn immediate(mut code: Bytes, value: u64) {
+    list.append(mut code, b"\x48\xb8")
+    list.put_word_le(mut code, value)
+}
+
+fn pointer_offset(mut code: Bytes, offset: u64) {
+    if offset != 0 {
+        list.append(mut code, b"\x48\xb9")
+        list.put_word_le(mut code, offset)
+        list.append(mut code, b"\x48\x01\xc8")
+    }
+}
+
+// Buffers outlive block temporaries and argument slots. Patch their base
+// once the peak spill area is known. Each allocation site has one buffer.
+fn buffer(
+    arm: bool,
+    mut frame: Frame,
+    mut code: Bytes,
+    size: u64,
+    align: u64,
+) -> Result[(), String] {
+    if size == 0 || size > 65536 || align == 0 || align > 65536 || (align & (align - 1)) != 0 {
+        return Error("invalid stack allocation")
+    }
+    frame.storage += rounded(size, 16)
+    if align > 16 {
+        frame.storage += align - 16
+    }
+    if frame.storage > 65536 {
+        return Error("runtime frame exceeds 64 KiB")
+    }
+    if arm {
+        arm_buffer(mut frame, mut code, align)
+        return Ok(())
+    }
+    list.append(mut code, b"\x48\x8d\x85")
+    list.push(mut frame.patches, (hole(mut code), frame.storage))
+    if align > 16 {
+        list.append(mut code, b"\x48\x05")
+        list.put_word_le(mut code, int.narrow::[u64, u32](align - 1))
+        list.append(mut code, b"\x48\x25")
+        list.put_word_le(mut code, -int.narrow::[u64, i32](align))
+    }
+    Ok(())
+}
+
+fn xmm_move(mut code: Bytes, i: u64, to_float: bool) {
+    list.append(mut code, b"\x66\x48\x0f")
+    list.push(
+        mut code,
+        if to_float {
+            0x6eu8
+        } else {
+            0x7eu8
+        },
+    )
+    list.push(mut code, 0xc0 + int.narrow::[u64, u8](i * 8))
+}
+
+fn normalize(mut code: Bytes, kind: Kind) {
+    if let Integer(n) = kind {
+        if source.number.signed(n) {
+            match source.number.bits(n) {
+                8 => list.append(mut code, b"\x48\x0f\xbe\xc0"),
+                16 => list.append(mut code, b"\x48\x0f\xbf\xc0"),
+                32 => list.append(mut code, b"\x48\x63\xc0"),
+                _ => (),
+            }
+        } else {
+            extend(mut code, int.narrow(source.number.bits(n)))
+        }
+    } else if kind == Truth {
+        extend(mut code, 8)
+    } else if kind == Single {
+        extend(mut code, 32)
+    }
+}
+
+fn receive(
+    mut code: Bytes,
+    mut frame: Frame,
+    loc: Location,
+    kind: Kind,
+    slot: u64,
+) -> Result[(), String] {
+    let mut end = slot
+    if let Data(_) = kind {
+        let base = reserve(mut frame, loc.words)?
+        end = base + loc.words - 1
+        list.append(mut code, b"\x48\x8d\x85")
+        list.put_word_le(mut code, -int.narrow::[u64, i32](8 + end * 8))
+        save(mut code, slot)
+    }
+    for i in 0u64 .. loc.words {
+        if loc.stack {
+            incoming(mut code, loc.start + i + 6)
+        } else if loc.xmm {
+            xmm_move(mut code, loc.start, false)
+        } else {
+            incoming(mut code, loc.start + i)
+        }
+        normalize(mut code, kind)
+        save(mut code, end - i)
+    }
+    Ok(())
+}
+
+fn finish(mut code: Bytes, types: Types, plan: Convention, kind: Kind) {
+    if floating(kind) {
+        xmm_move(mut code, 0, true)
+    }
+    if let Data(id) = kind {
+        let size = types.layouts[id].size
+        if plan.hidden {
+            list.append(mut code, b"\x48\x89\xc6")
+            restore(mut code, 0, 7)
+            list.append(mut code, b"\xb9")
+            list.put_word_le(mut code, int.narrow::[u64, u32](size))
+            list.append(mut code, b"\xf3\xa4")
+            restore(mut code, 0, 0)
+        } else {
+            if size > 8 {
+                list.append(mut code, b"\x48\x8b\x50\x08")
+            }
+            list.append(mut code, b"\x48\x8b\x00")
+        }
+    }
+}
+
+fn relocation(mut image: Image, index: u64, kind: u32) {
+    let at = hole(mut image.code)
+    list.push(mut image.calls, Relocation(at: at, index: index, kind: kind))
+}
+
+fn send_call(
+    mut image: Image,
+    mut frame: Frame,
+    sig: Signature,
+    base: u64,
+    target: Option[u64],
+) -> Result[Kind, String] {
+    let plan = classify(image.types, sig)?
+    let output = reserve(mut frame, 1)?
+    if let Data(id) = sig.result {
+        buffer(false, mut frame, mut image.code, image.types.layouts[id].size, 16)?
+        save(mut image.code, output)
+        if plan.hidden {
+            list.append(mut image.code, b"\x48\x89\xc7")
+        }
+    }
+    if plan.stack % 2 != 0 {
+        list.append(mut image.code, b"\x48\x83\xec\x08")
+    }
+    for j in 0u64 .. list.len(plan.args) {
+        let i = list.len(plan.args) - 1 - j
+        let loc = plan.args[i]
+        if loc.stack {
+            restore(mut image.code, base + i, 0)
+            if let Data(_) = sig.params[i] {
+                for n in 0u64 .. loc.words {
+                    list.append(mut image.code, b"\xff\xb0")
+                    list.put_word_le(
+                        mut image.code,
+                        int.narrow::[u64, u32](8 * (loc.words - 1 - n)),
+                    )
+                }
+            } else {
+                list.push(mut image.code, 0x50)
+            }
+        } else if loc.xmm {
+            restore(mut image.code, base + i, 0)
+            xmm_move(mut image.code, loc.start, true)
+        } else if let Data(_) = sig.params[i] {
+            restore(mut image.code, base + i, 0)
+            for n in 0u64 .. loc.words {
+                let reg = argument_reg(loc.start + n)
+                list.push(
+                    mut image.code,
+                    if reg >= 8 {
+                        0x4cu8
+                    } else {
+                        0x48u8
+                    },
+                )
+                list.push(mut image.code, 0x8b)
+                list.push(mut image.code, 0x40 + (reg % 8) * 8)
+                list.push(mut image.code, int.narrow::[u64, u8](n * 8))
+            }
+        } else {
+            restore(mut image.code, base + i, argument_reg(loc.start))
+        }
+    }
+    list.push(mut image.code, 0xb8)
+    list.put_word_le(mut image.code, int.narrow::[u64, u32](plan.xmm))
+    if let Some(index) = target {
+        list.push(mut image.code, 0xe8)
+        relocation(mut image, index, 4)
+    } else {
+        restore(mut image.code, base - 1, 11)
+        list.append(mut image.code, b"\x41\xff\xd3")
+    }
+    if plan.stack != 0 {
+        list.append(mut image.code, b"\x48\x81\xc4")
+        list.put_word_le(mut image.code, int.narrow::[u64, u32](rounded(plan.stack, 2) * 8))
+    }
+    if let Data(id) = sig.result {
+        restore(mut image.code, output, 1)
+        if !plan.hidden {
+            list.append(mut image.code, b"\x48\x89\x01")
+            if image.types.layouts[id].size > 8 {
+                list.append(mut image.code, b"\x48\x89\x51\x08")
+            }
+        }
+        list.append(mut image.code, b"\x48\x89\xc8")
+    } else if floating(sig.result) {
+        xmm_move(mut image.code, 0, false)
+    }
+    normalize(mut image.code, sig.result)
+    Ok(sig.result)
+}

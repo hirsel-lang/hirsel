@@ -1,0 +1,395 @@
+fn apple(text: String, lib: bool) -> Result[Bytes, String] {
+    let mut units = sources()
+    add_unit(mut units, "arm.hirsel", string.as_bytes(text))?
+    let format = if lib {
+        "--emit=archive"
+    } else {
+        "--emit=obj"
+    }
+    compile_target("--runtime-build", format, take units, DarwinArm, "")
+}
+
+fn word_at(raw: Bytes, at: u64) -> u64 {
+    int.widen::[u32, u64](list.word_le(raw, at))
+}
+
+@test
+fn linux_cfa_tracks_push_frame_and_leave_with_and_without_tls() -> Result[(), String] {
+    for (body, tls) in [("p", 0u64), ("rt.tls_get()", 1u64)] {
+        let obj = build(wrapper(body), "--emit=obj")?
+        let sh: u64 = list.word_le(obj, 40)
+        let eh = sh + 64 * (6 + tls)
+        let start: u64 = list.word_le(obj, eh + 24)
+        let reloc: u64 = list.word_le(obj, eh + 64 + 24)
+        let size: u64 = list.word_le(obj, sh + 64 + 32)
+        assert(word_at(obj, start) == 20 && word_at(obj, start + 24) == 36)
+        assert(
+            list.slice(obj, start + 8, start + 22)
+                == b"\x01zR\x00\x01\x78\x10\x01\x1b\x0c\x07\x08\x90\x01",
+        )
+        assert(word_at(obj, start + 28) == 28 && word_at(obj, start + 36) == size)
+        assert(list.slice(obj, start + 41, start + 50) == b"\x41\x0e\x10\x86\x02\x43\x0d\x06\x04")
+        assert(word_at(obj, start + 50) == size - 5)
+        assert(list.slice(obj, start + 54, start + 58) == b"\x0c\x07\x08\xc6")
+        assert(list.word_le::[u64](obj, reloc) == 32 && word_at(obj, reloc + 8) == 2)
+        assert(word_at(obj, reloc + 12) == 1 + tls && word_at(obj, eh + 64 + 44) == 6 + tls)
+    }
+    Ok(())
+}
+
+@test
+fn arm64_ordered_access_widths_and_lse_old_values() -> Result[(), String] {
+    for (
+        suffix,
+        bits,
+    ) in [("8", 0u64), ("16", 0x40000000u64), ("32", 0x80000000u64), ("64", 0xc0000000u64)] {
+        for (
+            name,
+            arity,
+            order,
+            opcode,
+        ) in [
+            ("load", 1u64, "Acquire", 0x08dffc09u64),
+            ("store", 2u64, "Release", 0x089ffc01u64),
+            ("cas", 3u64, "AcqRel", 0x08e1fc02u64),
+            ("exchange", 2u64, "SeqCst", 0x38e18009u64),
+            ("fetch_add", 2u64, "Relaxed", 0x38e10009u64),
+            ("fetch_sub", 2u64, "Acquire", 0x38e10009u64),
+            ("fetch_and", 2u64, "AcqRel", 0x38e11009u64),
+            ("fetch_xor", 2u64, "Release", 0x38e12009u64),
+            ("fetch_or", 2u64, "SeqCst", 0x38e13009u64),
+        ] {
+            let mut code: Bytes = []
+            let _ = arm_intrinsic(mut code, "atomic_\(name)\(suffix)", arity, order, 0, false)?
+            let last = list.len(code) - 4
+            if name == "cas" {
+                assert(
+                    word_at(code, last - 4) == bits + opcode && word_at(code, last) == 0xaa0103e9,
+                )
+            } else {
+                assert(word_at(code, last) == bits + opcode)
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn arm64_refuses_illegal_orders_and_bad_stack_extents() {
+    for body in [
+        "rt.atomic_load64(p,Release)",
+        "rt.atomic_store8(p,x,Acquire)\nx",
+        "rt.atomic_cas64(p,x,SeqCst)",
+        "rt.fence(Relaxed)\nx",
+        "rt.stack_alloc(65537,16)",
+        "rt.syscall(1,2,3,4,5,6,7,8)",
+    ] {
+        assert(!result.is_ok(apple(wrapper(body), false)))
+    }
+}
+
+@test
+fn apple_large_frames_traps_and_supervisor_call() -> Result[(), String] {
+    let obj = apple(
+        wrapper(
+            "let a = rt.stack_alloc(4096,64)\nlet s = rt.span(a,4096)\nrt.syscall(4,p,x,rt.u64(s[0]))",
+        ),
+        false,
+    )?
+    let file = mach.input.parse(obj)?
+    let text = option.unwrap(mach.input.content(obj, file.sections[0]))
+    assert(word_at(text, 0) == 0xa9bf7bfd && word_at(text, 4) == 0x910003fd)
+    assert(word_at(text, 8) == 0xd14007bf)
+    assert(
+        word_at(text, list.len(text) - 8) == 0xa8c17bfd
+            && word_at(text, list.len(text) - 4) == 0xd65f03c0,
+    )
+    for opcode in [0xd4001001u64, 0xda803409u64, 0xd4200000u64, 0x8a2c0129u64] {
+        let mut found = false
+        for i in 0u64 .. list.len(text) / 4 {
+            if word_at(text, i * 4) == opcode {
+                found = true
+            }
+        }
+        assert(found)
+    }
+    Ok(())
+}
+
+fn callback_unit() -> String {
+    "@private_kernel\nfn inc(x:u64) -> u64 noalloc { x + 1 }\n\(wrapper("let f = inc\nc.observe(f(x))"))"
+}
+
+@test
+fn macho_sections_symbols_fixups_and_cfa() -> Result[(), String] {
+    let obj = apple(callback_unit(), false)?
+    let file = mach.input.parse(obj)?
+    assert(file.cpu == 0x100000c && file.kind == 1 && file.subtype == 0)
+    assert(file.commands[3].kind == 0x32 && word_at(obj, file.commands[3].offset + 12) == 0x1a0000)
+    assert(
+        list.len(file.commands) == 4
+            && file.commands[0].kind == 25
+            && file.commands[1].kind == 2
+            && file.commands[2].kind == 11,
+    )
+    assert(
+        list.len(file.sections) == 4
+            && file.sections[1].name == b"__data"
+            && file.sections[2].name == b"__bss",
+    )
+    assert(option.is_none(mach.input.content(obj, file.sections[2])))
+    let text = view file.sections[0]
+    assert(text.segment == b"__TEXT" && text.name == b"__text" && text.count == 3)
+    let r = text.relocations
+    assert(
+        word_at(obj, r + 4) == 0x2d000003
+            && word_at(obj, r + 12) == 0x4c000001
+            && word_at(obj, r + 20) == 0x3d000001,
+    )
+    assert(word_at(obj, text.offset + word_at(obj, r)) == 0x94000000)
+    let eh = view file.sections[3]
+    assert(eh.name == b"__eh_frame" && eh.count == 4 && eh.size == 120)
+    assert(
+        word_at(obj, eh.relocations + 4) == 0x1e000000
+            && word_at(obj, eh.relocations + 12) == 0x0e000002,
+    )
+    assert(
+        list.slice(obj, eh.offset + 49, eh.offset + 59)
+            == b"\x44\x0e\x10\x9d\x02\x9e\x01\x44\x0d\x1d",
+    )
+    assert(file.symbols[1].name == b"_inc" && !mach.input.defines(file.symbols[1]))
+    assert(file.symbols[2].name == b"_hirsel_core_test" && mach.input.defines(file.symbols[2]))
+    assert(file.symbols[3].name == b"_observe" && mach.input.imports(file.symbols[3]))
+    Ok(())
+}
+
+@test
+fn macho_checked_spans_reject_corrupt_rows() -> Result[(), String] {
+    let obj = apple(callback_unit(), false)?
+    let file = mach.input.parse(obj)?
+    let sym = file.commands[1].offset
+    for pos in [
+        0u64,
+        16u64,
+        20u64,
+        36u64,
+        96u64,
+        144u64,
+        152u64,
+        160u64,
+        164u64,
+        sym + 8,
+        sym + 12,
+        sym + 16,
+        sym + 20,
+        word_at(obj, sym + 8),
+        file.sections[0].relocations + 4,
+    ] {
+        let mut bad = clone(obj)
+        list.set_word_le(mut bad, pos, 0xffffffffu32)
+        assert(!result.is_ok(mach.input.parse(bad)))
+    }
+    for end in [0u64, 31u64, 32u64, 103u64, 512u64, list.len(obj) - 1u64] {
+        assert(!result.is_ok(mach.input.parse(list.slice(obj, 0, end))))
+    }
+    Ok(())
+}
+
+@test
+fn darwin_ranlib_sorts_only_definitions() -> Result[(), String] {
+    let raw = apple("\(callback_unit())\n@private_kernel\npub fn hirsel_core_a() noalloc {}", true)?
+    let file = mach.input.archive(raw)?
+    assert(word_at(raw, 88) == 16 && word_at(raw, 96) == word_at(raw, 104))
+    assert(list.slice(raw, 112, 127) == b"_hirsel_core_a\x00")
+    assert(list.len(mach.input.definitions(file)) == 2)
+    Ok(())
+}
+
+@test
+fn apple_compact_stack_and_independent_register_files() -> Result[(), String] {
+    let mut units = sources()
+    add_unit(mut units, "s", string.as_bytes(wrapper("x")))?
+    let Sources(raw, attrs, ..) = take units
+    let Ok(m) = source.syntax.read(take raw, SOURCE_LIMIT) else {
+        return Error("syntax")
+    }
+    let types = layouts(m, attrs)?
+    let k = Integer(source.number.U8)
+    let sig = Signature(
+        params: [Word, Word, Word, Word, Word, Word, Word, Word, k, k, Single, Double, Word],
+        result: Word,
+    )
+    let plan = arm_classify(types, sig, 64, false)?
+    assert(plan.args[7].start == 7 && plan.args[8].stack && plan.args[9].start == 1)
+    assert(plan.args[10].xmm && plan.args[10].start == 0 && plan.args[11].start == 1)
+    assert(plan.args[12].start == 8 && plan.stack == 16)
+    let linux = arm_classify(types, sig, 64, true)?
+    assert(linux.args[9].start == 8 && linux.args[12].start == 16 && linux.stack == 24)
+    let k32 = Integer(source.number.I32)
+    assert(
+        !result
+            .is_ok(arm_classify(types, Signature(params: [Word, Word, k], result: Word), 2, false)),
+    )
+    let varargs = arm_classify(
+        types,
+        Signature(params: [Word, Word, k32, k32], result: Word),
+        2,
+        false,
+    )?
+    assert(varargs.args[2].stack && varargs.args[3].start == 8)
+    Ok(())
+}
+
+@test
+fn apple_variadic_imports_require_direct_calls_and_promoted_values() -> Result[(), String] {
+    let source_text = "extern fn fcntl(fd:i32,cmd:i32,arg:i32) -> i32 noalloc\n"
+    let indirect = wrapper("let f = fcntl\nrt.u64(f(0i32,1i32,2i32))")
+    assert(!result.is_ok(apple("\(source_text)\(indirect)", false)))
+    let narrow = "extern fn open(path:u64,flags:i32,mode:u16) -> i32 noalloc\n"
+    assert(!result.is_ok(apple("\(narrow)\(wrapper("rt.u64(c.open(p,0i32,1u16))"))", false)))
+    let direct = wrapper("rt.u64(c.fcntl(rt.i32(p),2i32,rt.i32(x)))")
+    let obj = apple("\(source_text)\(direct)", false)?
+    let file = mach.input.parse(obj)?
+    let section = view file.sections[0]
+    let at = section.offset + word_at(obj, section.relocations)
+    assert(word_at(obj, at - 8) == 0x8b2c63ec && word_at(obj, at - 4) == 0xb9000189)
+    assert(word_at(obj, at) == 0x94000000 && word_at(obj, at + 4) == 0x910043ff)
+    Ok(())
+}
+
+fn linux_object(text: String, target: Target, entry: String) -> Result[Bytes, String] {
+    let mut units = sources()
+    add_unit(mut units, "linux.hirsel", string.as_bytes(text))?
+    compile_target("--runtime-build", "--emit=obj", take units, target, entry)
+}
+
+@test
+fn arm_linux_rela_and_pc_relative_frames() -> Result[(), String] {
+    let obj = linux_object(callback_unit(), LinuxArm, "")?
+    assert(list.word_le::[u16](obj, 18) == 183)
+    let sh: u64 = list.word_le(obj, 40)
+    let rel: u64 = list.word_le(obj, sh + 152)
+    assert(list.word_le::[u64](obj, sh + 160) == 72)
+    for (
+        offset,
+        kind,
+        symbol,
+    ) in [(0u64, 275u64, 1u64), (24u64, 277u64, 1u64), (48u64, 283u64, 3u64)] {
+        assert(word_at(obj, rel + offset + 8) == kind)
+        assert(word_at(obj, rel + offset + 12) == symbol)
+        assert(list.word_le::[u64](obj, rel + offset + 16) == 0)
+    }
+    let eh: u64 = list.word_le(obj, sh + 408)
+    let fix: u64 = list.word_le(obj, sh + 472)
+    assert(list.slice(obj, eh + 12, eh + 20) == b"\x01\x78\x1e\x01\x1c\x0c\x1f\x00")
+    for i in 0u64 .. 2 {
+        let fde = eh + 24 + i * 48
+        assert(word_at(obj, fde) == 44 && word_at(obj, fde + 4) == fde + 4 - eh)
+        assert(list.slice(obj, fde + 25, fde + 35) == b"\x44\x0e\x10\x9d\x02\x9e\x01\x44\x0d\x1d")
+        assert(word_at(obj, fde + 36) + 12 == list.word_le::[u64](obj, fde + 16))
+        assert(list.slice(obj, fde + 40, fde + 45) == b"\x0c\x1f\x00\xdd\xde")
+        let r = fix + i * 24
+        assert(list.word_le::[u64](obj, r) == 32 + 48 * i)
+        assert(word_at(obj, r + 8) == 260 && word_at(obj, r + 12) == i + 1)
+        assert(list.word_le::[u64](obj, r + 16) == 0)
+    }
+    Ok(())
+}
+
+@test
+fn arm_linux_syscalls_and_local_exec_tls() -> Result[(), String] {
+    let obj = linux_object(
+        wrapper("rt.tls_set(p)\nrt.syscall(9,0,x,3,34,0-1,rt.tls_get())"),
+        LinuxArm,
+        "",
+    )?
+    let sh: u64 = list.word_le(obj, 40)
+    let rel: u64 = list.word_le(obj, sh + 152)
+    for i in 0u64 .. 2 {
+        assert(word_at(obj, rel + 48 * i + 8) == 549 && word_at(obj, rel + 48 * i + 32) == 551)
+        assert(word_at(obj, rel + 48 * i + 12) == 1)
+    }
+    for op in [
+        0xd2801bc9u64,
+        0xf94001a8u64,
+        0xf94001a5u64,
+        0xd4000001u64,
+        0xaa0003e9u64,
+        0xd53bd040u64,
+    ] {
+        let mut found = false
+        for i in 16u64 .. rel / 4 {
+            let insn = word_at(obj, i * 4)
+            assert(insn != 0xd4001001)
+            if insn == op {
+                found = true
+            }
+        }
+        assert(found)
+    }
+    assert(linux_number(39) == Ok(172) && linux_number(435) == Ok(435))
+    for (
+        id,
+        arm,
+    ) in [
+        (5u64, 80u64),
+        (10u64, 226u64),
+        (202u64, 98u64),
+        (16u64, 29u64),
+        (56u64, 220u64),
+        (59u64, 221u64),
+        (118u64, 148u64),
+        (125u64, 90u64),
+        (262u64, 79u64),
+        (281u64, 22u64),
+        (441u64, 441u64),
+        (298u64, 241u64),
+        (434u64, 434u64),
+    ] {
+        assert(linux_number(id) == Ok(arm))
+    }
+    let _ = linux_object(wrapper("rt.syscall(56,0x1011,0,p)"), LinuxArm, "")?
+    for bad in ["rt.syscall(999)", "rt.syscall(x)", "rt.syscall(56,0x1011,0,p,x)"] {
+        assert(!result.is_ok(linux_object(wrapper(bad), LinuxArm, "")))
+    }
+    Ok(())
+}
+
+@test
+fn linux_process_entry_has_no_caller() -> Result[(), String] {
+    let source_text =
+        "@private_kernel pub fn hirsel_core_start() noalloc { let rc = rt.syscall(231,0) }"
+    for (target, column) in [(LinuxX86, 16u8), (LinuxArm, 30u8)] {
+        let obj = linux_object(source_text, target, "hirsel_core_start")?
+        let sh: u64 = list.word_le(obj, 40)
+        let eh: u64 = list.word_le(obj, sh + 408)
+        let pc = if target == LinuxX86 {
+            41u64
+        } else {
+            49u64
+        }
+        assert(obj[eh + pc] == 7 && obj[eh + pc + 1] == column)
+        assert(!result.is_ok(linux_object(wrapper("x"), target, "hirsel_core_test")))
+        assert(!result.is_ok(linux_object(source_text, target, "hirsel_core_unknown")))
+    }
+    Ok(())
+}
+
+@test
+fn arm_callback_tables_relocate_data_without_extra_frames() -> Result[(), String] {
+    let source_text = "pub const hirsel_embed_ops: Inline[u64,2] = [hirsel_core_test,7]\n\(wrapper("rt.global(hirsel_embed_ops)"))"
+    let obj = linux_object(source_text, LinuxArm, "")?
+    let sh: u64 = list.word_le(obj, 40)
+    let data: u64 = list.word_le(obj, sh + 6 * 64 + 24)
+    let rel: u64 = list.word_le(obj, sh + 7 * 64 + 24)
+    assert(list.word_le::[u64](obj, data + 8) == 7)
+    assert(word_at(obj, rel + 8) == 257 && list.word_le::[u64](obj, rel) == 0)
+    assert(list.word_le::[u64](obj, sh + 8 * 64 + 32) == 72)
+    let darwin = apple(source_text, false)?
+    let file = mach.input.parse(darwin)?
+    let storage = view file.sections[1]
+    assert(storage.size == 16 && storage.count == 1 && file.sections[3].size == 72)
+    assert(word_at(darwin, storage.relocations) == 0)
+    assert(list.word_le::[u64](darwin, storage.offset + 8) == 7)
+    Ok(())
+}

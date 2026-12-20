@@ -1,0 +1,461 @@
+fn literal(
+    arm64: bool,
+    m: source.syntax.Module,
+    n: u32,
+    negative: bool,
+    mut code: Bytes,
+) -> Result[Kind, String] {
+    let token = source.syntax.token(m, n)
+    if token.kind == source.lex.BOOL && !negative {
+        emit_immediate(
+            arm64,
+            mut code,
+            if spelling(m, n) == "true" {
+                1u64
+            } else {
+                0u64
+            },
+        )
+        return Ok(Truth)
+    }
+    if token.kind == source.lex.FLOAT {
+        let text = spelling(m, n)
+        let single = string.ends_with(text, "f32")
+        let end = if single || string.ends_with(text, "f64") {
+            string.byte_len(text) - 3
+        } else {
+            string.byte_len(text)
+        }
+        let raw = string.slice(text, 0, end)
+        if single {
+            let v = std.float.parse32(raw) ?=> |_| "invalid f32"
+            emit_immediate(
+                arm64,
+                mut code,
+                int.widen(float.to_bits32(
+                    if negative {
+                        -v
+                    } else {
+                        v
+                    },
+                )),
+            )
+            return Ok(Single)
+        }
+        let v = std.float.parse64(raw) ?=> |_| "invalid f64"
+        emit_immediate(
+            arm64,
+            mut code,
+            float.to_bits64(
+                if negative {
+                    -v
+                } else {
+                    v
+                },
+            ),
+        )
+        return Ok(Double)
+    }
+    let suffix = source.number.suffix_type(m.source, token.span)
+    let ty = if suffix == 0 {
+        if negative {
+            source.number.I64
+        } else {
+            source.number.U64
+        }
+    } else {
+        suffix
+    }
+    let v = source.number.integer(m.source, token, ty, negative) ?=> |_| "invalid runtime literal"
+    emit_immediate(arm64, mut code, v.magnitude)
+    if negative {
+        instruction(arm64, mut code, b"\x48\xf7\xd8", 0xcb0903e9)
+    }
+    Ok(numeric(ty))
+}
+
+fn snapshot(mut frame: Frame, mut image: Image, k: Kind) -> Result[(), String] {
+    if let Data(id) = k {
+        let size = image.types.layouts[id].size
+        instruction(image.arm, mut image.code, b"\x48\x89\xc6", 0xaa0903eb)
+        buffer(image.arm, mut frame, mut image.code, size, 16)?
+        if image.arm {
+            arm_copy_value(mut image.code, size, true)
+            return Ok(())
+        }
+        if size % 8 != 0 {
+            list.append(mut image.code, b"\x48\xc7\x80")
+            list.put_word_le(mut image.code, int.narrow::[u64, u32](size / 8 * 8))
+            list.put_word_le(mut image.code, 0u32)
+        }
+        list.append(mut image.code, b"\x48\x89\xc7\xb9")
+        list.put_word_le(mut image.code, int.narrow::[u64, u32](size))
+        list.append(mut image.code, b"\xf3\xa4")
+    }
+    Ok(())
+}
+
+fn read_value(mut image: Image, k: Kind) {
+    if let Data(_) = k {
+        return
+    }
+    if image.arm {
+        arm_access(mut image.code, true, size_of_kind(image.types, k), 9, 9)
+        arm_normalize(mut image.code, k)
+        return
+    }
+    list.append(mut image.code, b"\x48\x89\xc7")
+    load(mut image.code, int.narrow(size_of_kind(image.types, k) * 8))
+    normalize(mut image.code, k)
+}
+
+fn write_value(mut image: Image, k: Kind, slot: u64, offset: u64) {
+    instruction(image.arm, mut image.code, b"\x48\x89\xc6", 0xaa0903eb)
+    emit_restore(image.arm, mut image.code, slot, 0)
+    emit_pointer_offset(image.arm, mut image.code, offset)
+    let size = size_of_kind(image.types, k)
+    if image.arm {
+        if let Data(_) = k {
+            arm_copy_value(mut image.code, size, false)
+        } else {
+            arm_access(mut image.code, false, size, 9, 11)
+        }
+        return
+    }
+    list.append(mut image.code, b"\x48\x89\xc7")
+    if let Data(_) = k {
+        list.push(mut image.code, 0xb9)
+        list.put_word_le(mut image.code, int.narrow::[u64, u32](size))
+        list.append(mut image.code, b"\xf3\xa4")
+    } else {
+        memory_op(mut image.code, int.narrow(size * 8), false, false, 0x88, 0x37)
+    }
+}
+
+fn member(types: Types, id: u64, name: String) -> Result[Member, String] {
+    for f in types.layouts[id].fields {
+        if f.name == name {
+            return Ok(clone(f))
+        }
+    }
+    Error("unknown field \(name)")
+}
+
+fn place(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    write: bool,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Name(token: n) => {
+            let name = spelling(m, n)
+            let (slot, k) = lookup(frame, name, false)?
+            if let Pointer(_, mutable) = k {
+                if write && !mutable {
+                    return Error("read-only pointer")
+                }
+            } else if write && k != Data(1) {
+                let _ = lookup(frame, name, true)?
+            }
+            emit_restore(image.arm, mut image.code, slot, 0)
+            Ok(k)
+        },
+        source.syntax.Field(base: b, name: n) => {
+            let base = place(m, b, write, mut frame, mut image)?
+            let id = match base {
+                Pointer(i, mutable) => {
+                    if write && !mutable {
+                        return Error("read-only pointer")
+                    }
+                    match source.syntax.expr(m, b) {
+                        source.syntax.Field(..)
+                            | source.syntax.Index(..) => read_value(mut image, base),
+                        _ => (),
+                    }
+                    i
+                },
+                Data(i) => i,
+                _ => return Error("field requires a record"),
+            }
+            let f = member(image.types, id, spelling(m, n))?
+            emit_pointer_offset(image.arm, mut image.code, f.offset)
+            Ok(f.kind)
+        },
+        source.syntax.Index(base: b, index: idx, ..) => {
+            let Data(id) = place(m, b, write, mut frame, mut image)? else {
+                return Error("expected fixed array or span")
+            }
+            let slot = reserve(mut frame, 1)?
+            emit_save(image.arm, mut image.code, slot)
+            if expression(m, idx, mut frame, mut image)? != Word {
+                return Error("expected word index")
+            }
+            emit_restore(image.arm, mut image.code, slot, 1)
+            frame.slots = slot
+            if id < 2 {
+                if write && id == 0 {
+                    return Error("read-only span")
+                }
+                if image.arm {
+                    arm_index(mut image.code, 0, 1)
+                } else {
+                    list.append(mut image.code, b"\x48\x3b\x41\x08\x72\x02\x0f\x0b\x48\x03\x01")
+                }
+                return Ok(Integer(source.number.U8))
+            }
+            let layout = view image.types.layouts[id]
+            if layout.count == 0 {
+                return Error("not a fixed array")
+            }
+            if image.arm {
+                arm_index(mut image.code, layout.count, size_of_kind(image.types, layout.element))
+            } else {
+                list.push(mut image.code, 0xba)
+                list.put_word_le(mut image.code, int.narrow::[u64, u32](layout.count))
+                list.append(mut image.code, b"\x48\x39\xd0\x72\x02\x0f\x0b\xba")
+                list.put_word_le(
+                    mut image.code,
+                    int.narrow::[u64, u32](size_of_kind(image.types, layout.element)),
+                )
+                list.append(mut image.code, b"\x48\x0f\xaf\xc2\x48\x01\xc8")
+            }
+            Ok(layout.element)
+        },
+        _ => {
+            if write {
+                return Error("invalid assignment target")
+            }
+            expression(m, e, mut frame, mut image)
+        },
+    }
+}
+
+fn construct(
+    m: source.syntax.Module,
+    id: u64,
+    tag: Option[u64],
+    args: source.syntax.Range,
+    positional: bool,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let size = image.types.layouts[id].size
+    let union = image.types.layouts[id].union
+    let fields = if let Some(t) = tag {
+        clone(image.types.layouts[id].variants[t].fields)
+    } else {
+        clone(image.types.layouts[id].fields)
+    }
+    let count: u64 = int.widen(args.len)
+    if count
+        != (
+            if union {
+                1u64
+            } else {
+                list.len(fields)
+            }
+        )
+        || (option.is_none(tag) && !list.is_empty(image.types.layouts[id].variants)) {
+        return Error("invalid constructor arity")
+    }
+    let slot = reserve(mut frame, 1)?
+    buffer(image.arm, mut frame, mut image.code, size, 16)?
+    emit_save(image.arm, mut image.code, slot)
+    if image.arm {
+        arm_zero_value(mut image.code, size)
+    } else {
+        list.append(mut image.code, b"\x48\x89\xc7\x31\xc0\xb9")
+        list.put_word_le(mut image.code, int.narrow::[u64, u32](size))
+        list.append(mut image.code, b"\xf3\xaa")
+    }
+    let mut offset = 0u64
+    if let Some(t) = tag {
+        offset = image.types.layouts[id].align
+        emit_immediate(image.arm, mut image.code, t)
+        write_value(mut image, Integer(source.number.U32), slot, 0)
+    }
+    for i in 0u64 .. count {
+        let a = m.args[int.widen::[u32, u64](args.start) + i]
+        let label = if a.label == source.syntax.NO_TOKEN {
+            ""
+        } else {
+            spelling(m, a.label)
+        }
+        let field = if union {
+            member(image.types, id, label)?
+        } else {
+            clone(fields[i])
+        }
+        if a.mode != source.syntax.PLAIN
+            || (!positional && field.name != label)
+            || (positional && label != "") {
+            return Error("expected declared field order and labels")
+        }
+        if expression(m, a.value, mut frame, mut image)? != field.kind {
+            return Error("constructor field type mismatch")
+        }
+        write_value(mut image, field.kind, slot, offset + field.offset)
+    }
+    emit_restore(image.arm, mut image.code, slot, 0)
+    frame.slots = slot
+    Ok(Data(id))
+}
+
+fn match_value(
+    m: source.syntax.Module,
+    subject: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let Data(id) = expression(m, subject, mut frame, mut image)? else {
+        return Error("expected tagged sum")
+    }
+    let count = list.len(image.types.layouts[id].variants)
+    if count == 0 || count != int.widen(arms.len) {
+        return Error("expected exhaustive match")
+    }
+    let slot = reserve(mut frame, 1)?
+    emit_save(image.arm, mut image.code, slot)
+    let mut seen: Map[u64, bool] = map.new()
+    let mut jumps: List[u64] = []
+    let mut result = Void
+    for i in 0u64 .. count {
+        let arm = m.arms[int.widen::[u32, u64](arms.start) + i]
+        if option.is_some(arm.guard) {
+            return Error("unsupported guard")
+        }
+        let (name, fields) = match source.syntax.pattern_of(m, arm.pattern) {
+            source.syntax.Bind(
+                name: n,
+                mutable: false,
+            ) => (spelling(m, n), source.syntax.Range(start: 0, len: 0)),
+            source.syntax.Ctor(
+                module: module,
+                name: n,
+                fields: f,
+                rest: false,
+            ) if module == source.syntax.NO_TOKEN => (spelling(m, n), f),
+            _ => return Error("expected variant"),
+        }
+        let Some((owner, tag)) = named_value(image.types.cases, name) else {
+            return Error("unknown variant")
+        }
+        if owner != id || option.is_some(map.get(seen, tag)) {
+            return Error("wrong or repeated variant")
+        }
+        map.insert(mut seen, tag, true)
+        let payload = clone(image.types.layouts[id].variants[tag].fields)
+        if list.len(payload) != int.widen(fields.len) {
+            return Error("wrong pattern arity")
+        }
+        emit_restore(image.arm, mut image.code, slot, 0)
+        let skip = if image.arm {
+            arm_op(mut image.code, 0xb940012a)
+            arm_constant(mut image.code, 9, tag)
+            arm_op(mut image.code, 0xeb09015f)
+            arm_op(mut image.code, 0x54000040)
+            hole(mut image.code)
+        } else {
+            list.append(mut image.code, b"\x81\x38")
+            list.put_word_le(mut image.code, int.narrow::[u64, u32](tag))
+            list.append(mut image.code, b"\x0f\x85")
+            hole(mut image.code)
+        }
+        let locals = list.len(frame.locals)
+        for j in 0u64 .. list.len(payload) {
+            let f = m.pat_fields[int.widen::[u32, u64](fields.start) + j]
+            let label = if f.label == source.syntax.NO_TOKEN {
+                ""
+            } else {
+                spelling(m, f.label)
+            }
+            if label != payload[j].name {
+                return Error("wrong pattern label")
+            }
+            match source.syntax.pattern_of(m, f.pattern) {
+                source.syntax.Wild(..) => (),
+                source.syntax.Bind(name: n, mutable: false) => {
+                    let k = payload[j].kind
+                    let dest = bind(mut frame, spelling(m, n), false, k)?
+                    emit_restore(image.arm, mut image.code, slot, 0)
+                    emit_pointer_offset(
+                        image.arm,
+                        mut image.code,
+                        image.types.layouts[id].align + payload[j].offset,
+                    )
+                    read_value(mut image, k)
+                    emit_save(image.arm, mut image.code, dest)
+                },
+                _ => return Error("expected payload binding"),
+            }
+        }
+        let k = expression(m, arm.body, mut frame, mut image)?
+        if i != 0 && result != k {
+            return Error("match results differ")
+        }
+        result = k
+        list.truncate(mut frame.locals, locals)
+        frame.slots = slot + 1
+        list.push(mut jumps, jump(image.arm, mut image.code))
+        emit_patch_forward(image.arm, mut image.code, skip)
+    }
+    instruction(image.arm, mut image.code, b"\x0f\x0b", 0xd4200000)
+    for at in jumps {
+        emit_patch_forward(image.arm, mut image.code, at)
+    }
+    frame.slots = slot
+    Ok(result)
+}
+
+fn array_value(
+    m: source.syntax.Module,
+    items: source.syntax.Range,
+    repeat: Option[source.syntax.ExprId],
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let count: u64 = int.widen(items.len)
+    if count == 0 {
+        return Error("empty array")
+    }
+    let start: u64 = int.widen(items.start)
+    let first = if let Some(v) = repeat {
+        v
+    } else {
+        m.args[start].value
+    }
+    let elem = expression(m, first, mut frame, mut image)?
+    let size = size_of_kind(image.types, elem)
+    let k = array(mut image.types, elem, count)?
+    let slot = reserve(mut frame, 2)?
+    emit_save(image.arm, mut image.code, slot + 1)
+    buffer(image.arm, mut frame, mut image.code, size * count, 16)?
+    emit_save(image.arm, mut image.code, slot)
+    emit_restore(image.arm, mut image.code, slot + 1, 0)
+    write_value(mut image, elem, slot, 0)
+    if option.is_some(repeat) && count > 1 {
+        emit_restore(image.arm, mut image.code, slot, 6)
+        emit_restore(image.arm, mut image.code, slot, 0)
+        emit_pointer_offset(image.arm, mut image.code, size)
+        if image.arm {
+            arm_copy_value(mut image.code, size * (count - 1), false)
+        } else {
+            list.append(mut image.code, b"\x48\x89\xc7\xb9")
+            list.put_word_le(mut image.code, int.narrow::[u64, u32](size * (count - 1)))
+            list.append(mut image.code, b"\xf3\xa4")
+        }
+    } else {
+        for i in 1u64 .. count {
+            if expression(m, m.args[start + i].value, mut frame, mut image)? != elem {
+                return Error("array type mismatch")
+            }
+            write_value(mut image, elem, slot, i * size)
+        }
+    }
+    emit_restore(image.arm, mut image.code, slot, 0)
+    frame.slots = slot
+    Ok(k)
+}

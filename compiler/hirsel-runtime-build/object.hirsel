@@ -37,36 +37,132 @@ fn align8(mut out: Bytes) {
     }
 }
 
+// A strong override can move the public symbol, never the weak body or its unwind row.
+fn frame_reference(mut out: Bytes, first: u64, index: u64, def: Definition) {
+    if def.weak {
+        list.put_word_le(mut out, int.narrow::[u64, u32](first - 1))
+        list.put_word_le(mut out, def.start)
+    } else {
+        list.put_word_le(mut out, int.narrow::[u64, u32](first + index))
+        list.put_word_le(mut out, 0u64)
+    }
+}
+
 fn elf(image: Image) -> Bytes {
     let mut table: Bytes = [0]
     let text = intern(mut table, ".text")
     let rel = intern(mut table, ".rela.text")
     let sym = intern(mut table, ".symtab")
     let strings = intern(mut table, ".strtab")
+    let data = intern(mut table, ".data")
+    let pointers = intern(mut table, ".rela.data")
     let stack = intern(mut table, ".note.GNU-stack")
+    let frames = intern(mut table, ".eh_frame")
+    let frel = intern(mut table, ".rela.eh_frame")
+    let tls = if image.tls {
+        1u64
+    } else {
+        0u64
+    }
+    let tbss = if image.tls {
+        intern(mut table, ".tbss")
+    } else {
+        0u32
+    }
     let mut out: Bytes = b"\x7fELF\x02\x01\x01"
     list.fill(mut out, 57, 0)
     list.set_word_le(mut out, 16, 1u16)
-    list.set_word_le(mut out, 18, 62u16)
+    list.set_word_le(
+        mut out,
+        18,
+        if image.arm {
+            183u16
+        } else {
+            62u16
+        },
+    )
     list.set_word_le(mut out, 20, 1u32)
     list.set_word_le(mut out, 52, 64u16)
     list.set_word_le(mut out, 58, 64u16)
-    list.set_word_le(mut out, 60, 6u16)
+    let extra = if list.is_empty(image.data) {
+        0u64
+    } else {
+        2u64
+    }
+    let mut defs = 1 + tls
+    for def in image.defs {
+        if def.weak && !def.object {
+            defs += 1
+            break
+        }
+    }
+    list.set_word_le(mut out, 60, int.narrow::[u64, u16](8 + extra + tls))
     list.set_word_le(mut out, 62, 4u16)
     list.append(mut out, image.code)
     align8(mut out)
     let reloc = list.len(out)
     for r in image.calls {
         list.put_word_le(mut out, r.at)
-        list.put_word_le(mut out, 4u32) // R_X86_64_PLT32
-        list.put_word_le(mut out, int.narrow::[u64, u32](r.index + 1))
-        list.put_word_le(mut out, -4i64)
+        list.put_word_le(
+            mut out,
+            if image.arm {
+                arm_relocation(r.kind)
+            } else {
+                r.kind
+            },
+        )
+        if r.kind == 23 || r.kind == 549 || r.kind == 551 {
+            list.put_word_le(mut out, 1u32)
+            list.put_word_le(mut out, 0i64)
+        } else {
+            list.put_word_le(mut out, int.narrow::[u64, u32](r.index + defs))
+            list.put_word_le(
+                mut out,
+                if image.arm {
+                    0i64
+                } else {
+                    -4i64
+                },
+            )
+        }
     }
     let symbols = list.len(out)
     list.fill(mut out, 24, 0)
+    let mut first = 1u32
+    if image.tls {
+        list.put_word_le(mut out, intern(mut table, "runtime_context"))
+        list.put_word_le(mut out, 0x60006u32 + (int.narrow::[u64, u32](extra) << 16))
+        list.put_word_le(mut out, 0u64)
+        list.put_word_le(mut out, 8u64)
+        first += 1
+    }
+    if defs > 1 + tls {
+        list.put_word_le(mut out, 0u32)
+        list.put_word_le(mut out, 0x10003u32)
+        list.fill(mut out, 16, 0)
+        first += 1
+    }
     for def in image.defs {
+        if !def.public {
+            first += 1
+        }
         list.put_word_le(mut out, intern(mut table, def.name))
-        list.put_word_le(mut out, 0x10012u32)
+        let binding = if def.weak {
+            32u32
+        } else if def.public {
+            16u32
+        } else {
+            0u32
+        }
+        list.put_word_le(
+            mut out,
+            binding
+                + if def.object {
+                    0x60001u32
+                } else {
+                    0x10002u32
+                },
+        )
         list.put_word_le(mut out, def.start)
         list.put_word_le(mut out, def.size)
     }
@@ -78,14 +174,57 @@ fn elf(image: Image) -> Bytes {
     let names = list.len(out)
     list.append(mut out, table)
     align8(mut out)
+    let storage = list.len(out)
+    list.append(mut out, image.data)
+    align8(mut out)
+    let records = list.len(out)
+    for (at, index) in image.pointers {
+        list.put_word_le(mut out, at)
+        list.put_word_le(
+            mut out,
+            if image.arm {
+                257u32
+            } else {
+                1u32
+            },
+        )
+        list.put_word_le(mut out, int.narrow::[u64, u32](index + defs))
+        list.put_word_le(mut out, 0u64)
+    }
+    let eh = list.len(out)
+    let fixups = if image.arm {
+        arm_frames(mut out, image.defs, defs)
+    } else {
+        elf_frames(mut out, image.defs, defs)
+    }
     let headers = list.len(out)
     list.set_word_le(mut out, 40, headers)
     list.fill(mut out, 64, 0)
     section(mut out, text, 1, 6, 64, list.len(image.code), 0, 0, 16, 0)
     section(mut out, rel, 4, 0x40, reloc, symbols - reloc, 3, 1, 8, 24)
-    section(mut out, sym, 2, 0, symbols, names - symbols, 4, 1, 8, 24)
+    section(mut out, sym, 2, 0, symbols, names - symbols, 4, first, 8, 24)
     section(mut out, strings, 3, 0, names, list.len(table), 0, 0, 1, 0)
     section(mut out, stack, 1, 0, headers, 0, 0, 0, 1, 0)
+    if extra != 0 {
+        section(mut out, data, 1, 3, storage, list.len(image.data), 0, 0, 8, 0)
+        section(mut out, pointers, 4, 0x40, records, eh - records, 3, 6, 8, 24)
+    }
+    if image.tls {
+        section(mut out, tbss, 8, 0x403, headers, 8, 0, 0, 8, 0)
+    }
+    section(mut out, frames, 1, 2, eh, fixups - eh, 0, 0, 8, 0)
+    section(
+        mut out,
+        frel,
+        4,
+        0x40,
+        fixups,
+        headers - fixups,
+        3,
+        int.narrow::[u64, u32](6 + extra + tls),
+        8,
+        24,
+    )
     take out
 }
 
@@ -102,19 +241,30 @@ fn member_header(mut out: Bytes, name: String, size: u64) {
 // SysV ar index: big-endian offsets point to the member header, not its
 // body. All public symbols select the same deterministic runtime.o.
 fn archive(defs: List[Definition], obj: Bytes) -> Bytes {
-    let count = list.len(defs)
+    let mut count = 0u64
+    for def in defs {
+        if def.public {
+            count += 1
+        }
+    }
     let mut size = 4 + 4 * count
     for def in defs {
+        if !def.public {
+            continue
+        }
         size += string.byte_len(def.name) + 1
     }
     let offset: u32 = int.narrow(68 + size + size % 2)
     let mut out: Bytes = b"!<arch>\n"
     member_header(mut out, "/", size)
     list.put_word_be(mut out, int.narrow::[u64, u32](count))
-    for _ in defs {
+    for _ in 0u64 .. count {
         list.put_word_be(mut out, offset)
     }
     for def in defs {
+        if !def.public {
+            continue
+        }
         list.append(mut out, string.as_bytes(def.name))
         list.push(mut out, 0)
     }
@@ -127,4 +277,47 @@ fn archive(defs: List[Definition], obj: Bytes) -> Bytes {
         list.push(mut out, 10)
     }
     take out
+}
+
+// DW_EH_PE_pcrel | DW_EH_PE_sdata4. The FDE location is relative to
+// its own field, so the linker can place code and frames independently.
+fn elf_frames(mut out: Bytes, defs: List[Definition], first: u64) -> u64 {
+    let base = list.len(out)
+    list.append(
+        mut out,
+        b"\x14\x00\x00\x00\x00\x00\x00\x00\x01zR\x00\x01\x78\x10\x01\x1b\x0c\x07\x08\x90\x01\x00\x00",
+    )
+    for def in defs {
+        if def.object {
+            continue
+        }
+        list.put_word_le(mut out, 36u32)
+        let cie: u32 = int.narrow(list.len(out) - base)
+        list.put_word_le(mut out, cie)
+        list.put_word_le(mut out, 0u32)
+        list.put_word_le(mut out, int.narrow::[u64, u32](def.size))
+        if def.entry {
+            // No caller at process start. Do not unwind into argc.
+            list.append(mut out, b"\x00\x07\x10")
+            list.fill(mut out, 21, 0)
+            continue
+        }
+        // push rbp, mov rbp,rsp, then leave at size - 2
+        list.append(mut out, b"\x00\x41\x0e\x10\x86\x02\x43\x0d\x06\x04")
+        list.put_word_le(mut out, int.narrow::[u64, u32](def.size - 5))
+        list.append(mut out, b"\x0c\x07\x08\xc6")
+        list.fill(mut out, 6, 0)
+    }
+    let rela = list.len(out)
+    let mut pos = 32u64
+    for i in 0u64 .. list.len(defs) {
+        if defs[i].object {
+            continue
+        }
+        list.put_word_le(mut out, pos)
+        pos += 40
+        list.put_word_le(mut out, 2u32)
+        frame_reference(mut out, first, i, defs[i])
+    }
+    rela
 }

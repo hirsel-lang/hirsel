@@ -134,3 +134,198 @@ fn x86_ordering_preserves_the_store_load_barrier() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn archive_indexes_only_exports_and_resolves_forward_units() -> Result[(), String] {
+    let mut units = sources()
+    add_unit(mut units, "a.hirsel", string.as_bytes(wrapper("apply(increment,x)")))?
+    add_unit(
+        mut units,
+        "b.hirsel",
+        b"@private_kernel\nfn apply(f: fn(u64) -> u64, x: u64) -> u64 noalloc { f(x) }\n@private_kernel\nfn increment(x: u64) -> u64 noalloc { x + 1 }\n",
+    )?
+    let lib = compile_units("--runtime-build", "--emit=archive", take units)?
+    assert(list.word_be::[u32](lib, 68) == 1)
+    assert(list.slice(lib, 76, 93) == b"hirsel_core_test\x00")
+    let at = int.widen::[u32, u64](list.word_be(lib, 72)) + 60
+    let sh = at + list.word_le::[u64](lib, at + 40)
+    let sym = at + list.word_le::[u64](lib, sh + 3 * 64 + 24)
+    assert(list.word_le::[u32](lib, sh + 3 * 64 + 44) == 3)
+    assert(list.word_le::[u32](lib, sym + 28) == 0x10002)
+    assert(list.word_le::[u32](lib, sym + 52) == 0x10002)
+    assert(list.word_le::[u32](lib, sym + 76) == 0x10012)
+    Ok(())
+}
+
+@test
+fn multi_unit_syntax_and_markers_are_checked_per_file() -> Result[(), String] {
+    for pair in [
+        ("@private_kernel\n", "pub fn hirsel_core_plain() noalloc {}"),
+        (
+            "@private_kernel\npub fn hirsel_core_f() noalloc {}",
+            "fn helper() noalloc { rt.wipe(0,0) }",
+        ),
+        (
+            "@private_kernel\npub fn hirsel_core_f() noalloc {}",
+            "@private_kernel\npub fn hirsel_core_f() noalloc {}",
+        ),
+        (
+            "@private_kernel\npub fn hirsel_core_f() noalloc {}",
+            "extern fn f() noalloc {rt.wipe(0,0)}",
+        ),
+    ] {
+        let (a, b) = pair
+        let mut units = sources()
+        add_unit(mut units, "one", string.as_bytes(a))?
+        if let Error(_) = add_unit(mut units, "two", string.as_bytes(b)) {
+            continue
+        }
+        let Error(_) = compile_units("--runtime-build", "--emit=archive", take units) else {
+            return Error("accepted broken runtime unit \(b)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn layout_distinguishes_packed_arrays_unions_and_natural_padding() -> Result[(), String] {
+    let mut units = sources()
+    add_unit(
+        mut units,
+        "layouts",
+        b"@repr(C) struct Packet { a: u8, b: Inline[Event, 2], c: WordPair }\n@packed type Event { flags: u32, data: u64 }\nunion WordPair { x: u64, y: Inline[u32, 2] }\n",
+    )?
+    let Sources(raw, attrs, ..) = take units
+    let Ok(m) = source.syntax.read(take raw, SOURCE_LIMIT) else {
+        return Error("invalid record")
+    }
+    let types = layouts(m, attrs)?
+    let packet = option.unwrap(map.get(types.named, "Packet"))
+    let event = option.unwrap(map.get(types.named, "Event"))
+    assert(types.layouts[event].size == 12 && types.layouts[event].align == 1)
+    assert(member(types, event, "data")?.offset == 4)
+    assert(member(types, packet, "b")?.offset == 1 && member(types, packet, "c")?.offset == 32)
+    assert(types.layouts[packet].size == 40 && types.layouts[packet].align == 8)
+    Ok(())
+}
+
+@test
+fn stack_sums_and_wipes_require_no_imports() -> Result[(), String] {
+    let body = wrapper(
+        "let buf = rt.stack_alloc(bytes[Inline[u64,8]],64)\nrt.store64(buf,x)\nlet state = if p == 0 { Empty } else { Full(rt.load64(buf)) }\nrt.wipe(buf,64)\nmatch state { Empty => 0, Full(v) => v }",
+    )
+    let obj = build("type State = Empty | Full(u64)\n\(body)", "--emit=obj")?
+    let sh: u64 = list.word_le(obj, 40)
+    assert(list.word_le::[u64](obj, sh + 3 * 64 + 32) == 48)
+    assert(list.word_le::[u64](obj, sh + 2 * 64 + 32) == 0)
+    for name in ["wipe", "zero_volatile"] {
+        let mut code: Bytes = []
+        let _ = intrinsic(mut code, name, 2, "")?
+        assert(code == b"\x48\x89\xf1\x31\xc0\xf3\xaa")
+    }
+    Ok(())
+}
+
+@test
+fn invalid_layout_stack_memory_and_call_contracts_refuse() -> Result[(), String] {
+    for body in [
+        "rt.stack_alloc(0,8)",
+        "rt.stack_alloc(16,3)",
+        "rt.stack_alloc(x,8)",
+        "rt.stack_alloc(65536,8)",
+        "rt.stack_alloc(65537,16)",
+        "rt.wipe(p)\nx",
+        "rt.zero_volatile(p,x,1)\nx",
+        "rt.switch_stack(p)\nx",
+        "rt.tls_set(p,x)\nx",
+        "rt.tls_get(x)",
+        "let mut s = rt.span(p,x)\ns[0] = 1u8\nx",
+        "let f: fn(u64) -> u64 = hirsel_core_test\nf(x)",
+        "let f = hirsel_core_test\nf(p,1i32)",
+        "let f = hirsel_core_test\nf(p)",
+        "let data = [1u8,2u16]\nx",
+        "rt.unknown(x)",
+    ] {
+        let Error(_) = build(wrapper(body), "--emit=archive") else {
+            return Error("accepted \(body)")
+        }
+    }
+    for text in [
+        "struct A { a: A }\n",
+        "@repr(Rust) struct A { a: u32 }\n",
+        "struct A { a: Inline[u64,0] }\n",
+        "struct A { a: u32, a: i32 }\n",
+        "union U { a: u64, b: Unknown }\n",
+        "extern fn f(a: i32) -> i32 noalloc\nextern fn f(a: u64) -> u64 noalloc\n",
+    ] {
+        let Error(_) = build("\(text)\(wrapper("x"))", "--emit=obj") else {
+            return Error("accepted \(text)")
+        }
+    }
+    for body in ["match Full(x) { Full(v) => v }", "match Full(x) { Full(v) => v, Full(w) => w }"] {
+        let Error(
+            _,
+        ) = build("type State = Empty | Full(u64)\n\(wrapper(body))", "--emit=obj") else {
+            return Error("bad match")
+        }
+    }
+    Ok(())
+}
+
+fn compile_units(mode: String, format: String, take units: Sources) -> Result[Bytes, String] {
+    compile_target(mode, format, take units, LinuxX86, "")
+}
+
+fn compile_runtime(mode: String, format: String, take input: Bytes) -> Result[Bytes, String] {
+    let mut units = sources()
+    add_unit(mut units, "stdin", input)?
+    compile_units(mode, format, take units)
+}
+
+@test
+fn data_binding_and_callback_relocations() -> Result[(), String] {
+    let source_text = "@weak pub const hirsel_core_level: u8 = 2\npub const hirsel_embed_ops: Inline[u64,2] = [read_byte,7]\n@private_kernel\nfn read_byte() -> u64 noalloc { rt.load8(rt.global(hirsel_core_level)) }\n\(wrapper("rt.global(hirsel_embed_ops)"))"
+    let obj = build(source_text, "--emit=obj")?
+    let sh: u64 = list.word_le(obj, 40)
+    let sym: u64 = list.word_le(obj, sh + 3 * 64 + 24)
+    let data: u64 = list.word_le(obj, sh + 6 * 64 + 24)
+    let rel: u64 = list.word_le(obj, sh + 7 * 64 + 24)
+    assert(list.word_le::[u32](obj, sym + 48 + 4) == 0x60021)
+    assert(list.word_le::[u32](obj, sym + 72 + 4) == 0x60011)
+    assert(list.word_le::[u64](obj, sym + 72 + 16) == 16)
+    assert(obj[data] == 2 && list.word_le::[u64](obj, data + 16) == 7)
+    assert(list.word_le::[u64](obj, rel) == 8 && list.word_le::[u64](obj, rel + 8) == 0x100000001)
+    let lib = build(source_text, "--emit=archive")?
+    assert(list.word_be::[u32](lib, 68) == 3)
+    Ok(())
+}
+
+@test
+fn runtime_storage_refuses_invalid_initializers() -> Result[(), String] {
+    for decl in [
+        "const b: u8 = 256",
+        "const b: Inline[u64,2] = [0]",
+        "const b: Inline[u64,1] = [absent]",
+        "@weak const b: u64 = 0",
+        "pub const user_data: u64 = 0",
+        "pub const hirsel_core_test: u64 = 0",
+    ] {
+        let Error(_) = build("\(decl)\n\(wrapper("x"))", "--emit=obj") else {
+            return Error("unexpected storage \(decl)")
+        }
+    }
+    let Error(_) = build(wrapper("rt.global(missing)"), "--emit=obj") else {
+        return Error("unknown object")
+    }
+    Ok(())
+}
+
+@test
+fn runtime_renaming_updates_the_archive_index() -> Result[(), String] {
+    let mut units = sources()
+    add_unit(mut units, "clock", string.as_bytes(wrapper("x")))?
+    list.push(mut units.bindings, ("hirsel_core_test", "hirsel_core_clock"))
+    let lib = compile_target("--runtime-build", "--emit=archive", take units, LinuxX86, "")?
+    assert(list.slice(lib, 76, 94) == b"hirsel_core_clock\x00")
+    Ok(())
+}

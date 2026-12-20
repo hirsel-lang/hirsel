@@ -1,0 +1,377 @@
+fn import_word(mut image: Image, name: String, count: u64, result: Kind) -> Result[u64, String] {
+    if let Some(index) = named_value(image.names, name) {
+        let sig = option.unwrap(map.get(image.signatures, name))
+        if list.len(sig.params) != count || sig.result != result {
+            return Error("C signature mismatch for \(name)")
+        }
+        return Ok(index)
+    }
+    let mut params: List[Kind] = []
+    list.fill(mut params, count, Word)
+    let id = list.len(image.defs) + list.len(image.imports)
+    map.insert(mut image.names, clone(name), id)
+    map.insert(mut image.signatures, clone(name), Signature(params: take params, result: result))
+    list.push(mut image.imports, clone(name))
+    Ok(id)
+}
+
+fn call(
+    m: source.syntax.Module,
+    callee: source.syntax.ExprId,
+    a: source.syntax.Range,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let count: u64 = int.widen(a.len)
+    let start: u64 = int.widen(a.start)
+    if count > 64 {
+        return Error("oversized call")
+    }
+    let (space, name) = match source.syntax.expr(m, callee) {
+        source.syntax.Name(token: n) => ("", spelling(m, n)),
+        source.syntax.Field(base: b, name: n) => {
+            if let source.syntax.Name(token: t) = source.syntax.expr(m, b) {
+                (spelling(m, t), spelling(m, n))
+            } else {
+                ("indirect", "")
+            }
+        },
+        _ => ("indirect", ""),
+    }
+    if space == "" {
+        if let Some(id) = named_value(image.types.named, name) {
+            return construct(m, id, None, a, false, mut frame, mut image)
+        }
+        if let Some((id, tag)) = named_value(image.types.cases, name) {
+            return construct(m, id, Some(tag), a, false, mut frame, mut image)
+        }
+    }
+    for i in start .. start + count {
+        if m.args[i].label != source.syntax.NO_TOKEN || m.args[i].mode != source.syntax.PLAIN {
+            return Error("expected plain positional arguments")
+        }
+    }
+    if space == "rt" {
+        return runtime_call(m, name, a, mut frame, mut image)
+    }
+    let bottom = frame.slots
+    let mut target: Option[u64] = None
+    if space == "c" || space == "c_void" {
+        if !symbol(name) || option.is_some(map.get(image.globals, name)) {
+            return Error("invalid C name")
+        }
+        if let Some(index) = named_value(image.names, name) {
+            if (option.unwrap(map.get(image.signatures, name)).result == Void)
+                != (space == "c_void") {
+                return Error("inconsistent void call")
+            }
+            target = Some(index)
+        } else {
+            target = Some(
+                import_word(
+                    mut image,
+                    name,
+                    count,
+                    if space == "c_void" {
+                        Void
+                    } else {
+                        Word
+                    },
+                )?,
+            )
+        }
+    } else if space == "" && !result.is_ok(lookup(frame, name, false)) {
+        if let Some(index) = named_value(image.names, name) {
+            if index >= list.len(image.defs) {
+                return Error("call imports through c or c_void")
+            }
+            target = Some(index)
+        } else {
+            return Error("unknown function \(name)")
+        }
+    }
+    let sig = if option.is_some(target) {
+        clone(option.unwrap(map.get(image.signatures, name)))
+    } else {
+        let Callback(id) = expression(m, callee, mut frame, mut image)? else {
+            return Error("expected a function pointer")
+        }
+        let slot = reserve(mut frame, 1)?
+        emit_save(image.arm, mut image.code, slot)
+        clone(image.types.callbacks[id])
+    }
+    if count != list.len(sig.params) {
+        return Error("wrong argument count for \(name)")
+    }
+    let base = reserve(mut frame, count)?
+    for i in 0u64 .. count {
+        let k = expression(m, m.args[start + i].value, mut frame, mut image)?
+        if k != sig.params[i] {
+            return Error("argument \(i) type mismatch for \(name)")
+        }
+        snapshot(mut frame, mut image, k)?
+        emit_save(image.arm, mut image.code, base + i)
+    }
+    let result = if image.arm {
+        arm_call(mut image, mut frame, sig, base, target)?
+    } else {
+        send_call(mut image, mut frame, sig, base, target)?
+    }
+    frame.slots = bottom
+    Ok(result)
+}
+
+fn name_arg(m: source.syntax.Module, i: u64) -> Result[String, String] {
+    let source.syntax.Name(token: n) = source.syntax.expr(m, m.args[i].value) else {
+        return Error("expected static name")
+    }
+    Ok(spelling(m, n))
+}
+
+fn static_size(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut types: Types,
+) -> Result[u64, String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Literal(token: n) => number(m, n),
+        source.syntax.SizeOf(ty: t, ..) => {
+            let k = resolve(m, t, mut types)?
+            Ok(size_of_kind(types, k))
+        },
+        _ => Error("expected constant stack extent"),
+    }
+}
+
+fn runtime_call(
+    m: source.syntax.Module,
+    name: String,
+    a: source.syntax.Range,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let mut count: u64 = int.widen(a.len)
+    let start: u64 = int.widen(a.start)
+    if (name == "global" && count == 1) || (name == "process_word" && count == 0) {
+        let key = if count == 0 {
+            ".process_word"
+        } else {
+            name_arg(m, start)?
+        }
+        let Some(index) = named_value(image.globals, key) else {
+            return Error("unknown runtime object")
+        }
+        if image.arm {
+            arm_address(mut image, index)
+            return Ok(Word)
+        }
+        list.append(mut image.code, b"\x48\x8d\x05")
+        relocation(mut image, index, 2)
+        return Ok(Word)
+    }
+    if name == "stack_alloc" && count == 2 {
+        let size = static_size(m, m.args[start].value, mut image.types)?
+        let align = static_size(m, m.args[start + 1].value, mut image.types)?
+        buffer(image.arm, mut frame, mut image.code, size, align)?
+        return Ok(Word)
+    }
+    if (name == "span" || name == "mut_span") && count == 2 {
+        return construct(
+            m,
+            if name == "span" {
+                0u64
+            } else {
+                1u64
+            },
+            None,
+            a,
+            true,
+            mut frame,
+            mut image,
+        )
+    }
+    if ((name == "size_of" || name == "align_of") && count == 1)
+        || (name == "offset_of" && count == 2)
+        || ((name == "borrow" || name == "borrow_mut") && count == 2) {
+        let layout = name_arg(m, start)?
+        let Some(id) = named_value(image.types.named, layout) else {
+            return Error("unknown layout \(layout)")
+        }
+        if name == "borrow" || name == "borrow_mut" {
+            if expression(m, m.args[start + 1].value, mut frame, mut image)? != Word {
+                return Error("expected address")
+            }
+            return Ok(Pointer(id, name == "borrow_mut"))
+        }
+        let value = if name == "size_of" {
+            image.types.layouts[id].size
+        } else if name == "align_of" {
+            image.types.layouts[id].align
+        } else {
+            member(image.types, id, name_arg(m, start + 1)?)?.offset
+        }
+        emit_immediate(image.arm, mut image.code, value)
+        return Ok(Word)
+    }
+    if count == 1 && (name == "ptr" || name == "len") {
+        let kind = expression(m, m.args[start].value, mut frame, mut image)?
+        if let Callback(_) = kind {
+            if name == "ptr" {
+                return Ok(Word)
+            }
+        }
+        if let Pointer(_, _) = kind {
+            if name == "ptr" {
+                return Ok(Word)
+            }
+        }
+        let Data(id) = kind else {
+            return Error("expected span or aggregate")
+        }
+        if id < 2 {
+            if name == "len" {
+                emit_pointer_offset(image.arm, mut image.code, 8)
+            }
+            read_value(mut image, Word)
+        } else if name == "len" {
+            let n = image.types.layouts[id].count
+            if n == 0 {
+                return Error("expected span or array")
+            }
+            emit_immediate(image.arm, mut image.code, n)
+        }
+        return Ok(Word)
+    }
+    if let Some(dest) = scalar(name) {
+        if count != 1 || floating(dest) {
+            return Error("invalid cast")
+        }
+        let k = expression(m, m.args[start].value, mut frame, mut image)?
+        if !integer(k) && k != Truth {
+            return Error("expected integer cast")
+        }
+        if dest == Truth {
+            if image.arm {
+                arm_op(mut image.code, 0xf100013f)
+                arm_op(mut image.code, 0x9a9f07e9)
+            } else {
+                list.append(mut image.code, b"\x48\x85\xc0\x0f\x95\xc0")
+            }
+        }
+        emit_normalize(image.arm, mut image.code, dest)
+        return Ok(dest)
+    }
+    if (name == "linux_arm64" || name == "arm64") && count == 0 {
+        emit_immediate(
+            image.arm,
+            mut image.code,
+            if image.target == LinuxArm || (image.arm && name == "arm64") {
+                1
+            } else {
+                0
+            },
+        )
+        return Ok(Word)
+    }
+    if name == "errno" && count == 0 {
+        if image.arm {
+            let symbol = if image.target == LinuxArm {
+                "__errno_location"
+            } else {
+                "__error"
+            }
+            let index = import_word(mut image, symbol, 0, Word)?
+            arm_link(mut image, index, 2, 0x94000000)
+            arm_op(mut image.code, 0xb9400009)
+            return Ok(Word)
+        }
+        let index = import_word(mut image, "__errno_location", 0, Word)?
+        list.push(mut image.code, 0xe8)
+        relocation(mut image, index, 4)
+        list.append(mut image.code, b"\x8b\x00")
+        return Ok(Word)
+    }
+    if (name == "tls_get" && count == 0) || (name == "tls_set" && count == 1) {
+        image.tls = true
+        if image.arm {
+            if count == 1 && expression(m, m.args[start].value, mut frame, mut image)? != Word {
+                return Error("expected context word")
+            }
+            return arm_tls(mut image, mut frame, count)
+        }
+        if count == 1 {
+            if expression(m, m.args[start].value, mut frame, mut image)? != Word {
+                return Error("expected context word")
+            }
+            list.append(mut image.code, b"\x64\x48\x89\x04\x25")
+        } else {
+            list.append(mut image.code, b"\x64\x48\x8b\x04\x25")
+        }
+        relocation(mut image, 0, 23)
+        return Ok(
+            if count == 1 {
+                Void
+            } else {
+                Word
+            },
+        )
+    }
+    let mut ordering = ""
+    if ordered(name) {
+        if count == 0 {
+            return Error("atomic order required")
+        }
+        count -= 1
+        ordering = name_arg(m, start + count)?
+    }
+    if count > 7 || (name != "syscall" && count > 6) {
+        return Error("too many intrinsic arguments")
+    }
+    let base = reserve(mut frame, count)?
+    for i in 0u64 .. count {
+        if i == 0 && name == "syscall" && image.target == LinuxArm {
+            let source.syntax.Literal(token: n) = source.syntax.expr(m, m.args[start].value) else {
+                return Error("Linux arm64 requires a known Linux syscall literal")
+            }
+            let id = number(m, n)?
+            // Linux swaps child_tid and TLS on arm64.
+            if id == 56 && count > 4 {
+                return Error("arm64 clone accepts only flags, stack and parent_tid")
+            }
+            arm_constant(mut image.code, 9, linux_number(id)?)
+            emit_save(true, mut image.code, base)
+            continue
+        }
+        let k = expression(m, m.args[start + i].value, mut frame, mut image)?
+        if !integer(k) && k != Truth {
+            return Error("expected integer intrinsic argument")
+        }
+        emit_save(image.arm, mut image.code, base + i)
+    }
+    frame.slots = base
+    if image.arm {
+        return arm_intrinsic(mut image.code, name, count, ordering, base, image.target == LinuxArm)
+    }
+    for i in 0u64 .. count {
+        restore(
+            mut image.code,
+            base + i,
+            if name == "syscall" {
+                syscall_reg(i)
+            } else {
+                argument_reg(i)
+            },
+        )
+    }
+    if name == "syscall" {
+        for i in count .. 7u64 {
+            let reg = syscall_reg(i)
+            if reg >= 8 {
+                list.push(mut image.code, 0x41)
+            }
+            list.push(mut image.code, 0xb8 + reg % 8)
+            list.put_word_le(mut image.code, 0u32)
+        }
+    }
+    intrinsic(mut image.code, name, count, ordering)
+}
