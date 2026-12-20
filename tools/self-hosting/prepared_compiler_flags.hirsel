@@ -235,6 +235,16 @@ fn serve_assemble_recipe(
             "selected runtime cannot link this recipe",
         )
     }
+    save_native(output_path, image, linked, json, save_exe)
+}
+
+fn save_native(
+    output_path: String,
+    image: Bytes,
+    linked: bool,
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
     if let Error(msg) = save_exe(clone(output_path), clone(image)) {
         if json {
             return driver.json_build_write_refused(output_path)
@@ -314,6 +324,17 @@ pub fn capture_sources(
     path: String,
     store: Option[String],
 ) -> Result[(Bytes, String, Bytes), String] waits {
+    captures(d, t, launcher, path, store, driver_call.Production)
+}
+
+fn captures(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    path: String,
+    store: Option[String],
+    purpose: driver_call.CapturePurpose,
+) -> Result[(Bytes, String, Bytes), String] waits {
     let dir = if path == "." || path == "./" {
         d
     } else {
@@ -330,7 +351,7 @@ pub fn capture_sources(
         ws,
         launcher,
         member,
-        driver_call.Production,
+        purpose,
         store,
         mut diagnostic,
         mut files,
@@ -902,6 +923,30 @@ pub fn serve(
     }
     match take decision {
         compiler_flags_core.Finish(take out) => Some(take out),
+        compiler_flags_core.RemoteBuild => Some(serve_remote(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            host_target,
+            None,
+            json,
+            save_exe,
+        )),
+        compiler_flags_core.RemoteTest(
+            take plan,
+        ) => Some(serve_remote(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            host_target,
+            Some(take plan),
+            json,
+            save_exe,
+        )),
         compiler_flags_core.AssembleRecipe(
             recipe_root: take root,
             code_store: take store_dir,
@@ -993,4 +1038,213 @@ pub fn serve(
             None
         },
     }
+}
+
+type Partition {
+    root: Inline[u8, 32],
+    output: String,
+    unit: bool,
+    exit_status: bool,
+}
+
+fn remote_build(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    target: String,
+) -> Result[(Bytes, Option[Partition]), String] waits {
+    if target != "x86_64-unknown-linux-gnu" {
+        return Error("remote release requires x86-64 Linux")
+    }
+    let build = compiler_flags_core.package_build(commands, request, check.ENTRY_CHARGE)?
+    if !list.is_empty(build.grants)
+        || build.single_worker
+        || build.instance_limit != None
+        || !list.is_empty(request.arguments) {
+        return Error("remote release requires one grant-free executable")
+    }
+    let path = option.unwrap_or(clone(request.positional), ".")
+    let (capture, member, standard) = capture_sources(d, t, launcher, path, build.package_store)?
+    let options = release.Options(
+        target: clone(target),
+        entry: clone(build.entry),
+        grants: [],
+        root_limit: build.root_limit,
+        n_place: None,
+    )
+    let plan = release.prepare(capture, member, standard, options)?
+    if option.is_some(plan.policy)
+        || !list.is_empty(plan.origin.settings.foreign)
+        || !list.is_empty(plan.c.signatures[int.widen(plan.entry)].params) {
+        return Error("remote release refuses host grants and foreign code")
+    }
+    let launch = release.launch(plan, b"")?
+    let groups = closed.normalized_program(plan.m, plan.c, plan.entry)?
+    let pubn = release.emit_recipe_from_normalized(plan, take groups, b"")?
+    let mut batch = b"HIRBUILD\x01"
+    list.append(mut batch, driver_call.compiler_pin_bytes())
+    list.append(mut batch, release.closure(pubn))
+    if list.len(batch) > 33554432 {
+        return Error("build batch exceeds 32 MiB")
+    }
+    Ok((
+        take batch,
+        Some(Partition(
+            root: pubn.root,
+            output: clone(build.output),
+            unit: launch.unit,
+            exit_status: launch.exit_status,
+        )),
+    ))
+}
+
+fn remote_test(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    request: parse.Request,
+    plan: evaluator.remote_test_client_plan.ClientPlan,
+) -> Result[(Bytes, Option[Partition]), String] waits {
+    if plan.failed
+        || plan.test_cache != None
+        || plan.store != None
+        || !list.is_empty(plan.fixtures) {
+        return Error("remote test requires a self-contained snapshot")
+    }
+    let path = option.unwrap_or(clone(request.positional), ".")
+    let (frames, take member, _) = captures(d, t, launcher, path, None, driver_call.Tests(true))?
+    let mut files: List[(String, Bytes)] = []
+    let mut at = 0u64
+    while at < list.len(frames) {
+        let Some((take name, take data, next)) = driver.captured_file(frames, at) else {
+            return Error("invalid captured test file")
+        }
+        list.push(mut files, (take name, take data))
+        at = next
+    }
+    let mut options = clone(plan.options)
+    if plan.json {
+        list.push(mut options, "--json")
+    }
+    let snapshot = evaluator.remote_test_client_plan.Snapshot(
+        member: take member,
+        options: take options,
+        files: take files,
+    )
+    Ok((
+        evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())?,
+        None,
+    ))
+}
+
+fn serve_remote(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    target: String,
+    plan: Option[evaluator.remote_test_client_plan.ClientPlan],
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    let role = view commands[request.command].name
+    let mut origin = ""
+    let mut kept: List[parse.Given] = []
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--remote" {
+            origin = option.unwrap_or(clone(opt.value), "")
+        } else if flag == "--opt-goal"
+            || flag == "--debug-report-bytes"
+            || flag == "--store"
+            || flag == "--metrics" {
+            return compiler_flags_core.invalid_output(
+                role,
+                "execute",
+                json,
+                Some("arguments"), "unsupported remote option \(flag)",
+            )
+        } else {
+            list.push(mut kept, clone(opt))
+        }
+    }
+    let Ok(take client) = prepared_run.remote_client(launcher) else {
+        return compiler_flags_core.blocked_remote_output(
+            role,
+            json,
+            "no trusted remote client installed",
+        )
+    }
+    let local = parse.Request(
+        command: request.command,
+        options: take kept,
+        positional: clone(request.positional),
+        arguments: clone(request.arguments),
+    )
+    let prepared = if let Some(test) = view plan {
+        remote_test(d, t, launcher, local, test)
+    } else {
+        remote_build(d, t, launcher, commands, local, target)
+    }
+    let (take payload, take build) = match take prepared {
+        Ok(take pair) => take pair,
+        Error(
+            why,
+        ) => return compiler_flags_core.invalid_output(role, "execute", json, Some("request"), why),
+    }
+    let Ok(
+        (status, false, take data, err),
+    ) = prepared_run.run_remote(launcher, client, role, origin, payload) else {
+        return compiler_flags_core.blocked_remote_output(role, json, "remote transport failed")
+    }
+    if status != 0 {
+        let message = if let Some(text) = string.view_utf8(err) {
+            clone(string.trim_ascii(text))
+        } else {
+            "remote transport failed"
+        }
+        if status == 2 {
+            return compiler_flags_core.invalid_output(
+                role,
+                "execute",
+                json,
+                Some("request"),
+                message,
+            )
+        }
+        return compiler_flags_core.blocked_remote_output(role, json, message)
+    }
+    if let Some(link) = view build {
+        let image = match packed.assemble_dedicated.link_partition(
+            link.root,
+            link.unit,
+            link.exit_status,
+            data,
+        ) {
+            Ok(take image) => take image,
+            Error(why) => return compiler_flags_core.blocked_remote_output(role, json, why),
+        }
+        return save_native(link.output, image, true, json, save_exe)
+    }
+    let Ok(
+        take result,
+    ) = evaluator.remote_test_client_plan.terminal(data, std.sha256.hash(payload)) else {
+        return compiler_flags_core.blocked_remote_output(role, json, "wrong test result identity")
+    }
+    let evaluator.remote_test_client_plan.Outcome(
+        status: code,
+        out: take out,
+        err: take errors,
+        ..,
+    ) = take result
+    let Ok(take stdout_text) = string.from_utf8(take out) else {
+        return compiler_flags_core.blocked_remote_output(role, json, "invalid test output")
+    }
+    let Ok(take stderr_text) = string.from_utf8(take errors) else {
+        return compiler_flags_core.blocked_remote_output(role, json, "invalid test diagnostics")
+    }
+    render.Output(status: code, out: take stdout_text, err: take stderr_text)
 }
