@@ -25,6 +25,20 @@ unpack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(unpack)
 
 
+def llvm_prefix(required_tool):
+    if prefix := os.environ.get('LLVM_SYS_231_PREFIX'):
+        return Path(prefix).resolve()
+    prepared = NATIVE.parent / 'buck2/toolchains/llvm-files'
+    if prepared.is_dir():
+        return prepared.resolve()
+    for driver in ('clang', 'clang-23', 'clang-21'):
+        if executable := shutil.which(driver):
+            tools = Path(executable).resolve().parent
+            if all(os.access(tools / name, os.X_OK) for name in ('clang', 'llvm-ar', required_tool)):
+                return tools.parent
+    raise FileNotFoundError(f'set LLVM_SYS_231_PREFIX to an LLVM installation with clang, llvm-ar and {required_tool}')
+
+
 class ArchiveLinks(unittest.TestCase):
     def test_absolute_usrmerge_loader_comes_from_the_archive(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -59,7 +73,7 @@ class ComputeArchive(unittest.TestCase):
     def test_archive_bytes_survive_relocation(self):
         tools = Path(__file__).resolve().parents[1]
         repo = tools.parent
-        llvm = Path(os.environ.get('LLVM_SYS_231_PREFIX', tools / 'buck2/toolchains/llvm-files')).resolve()
+        llvm = llvm_prefix('ld.lld')
         wasm32 = tools / 'native-toolchain/wasm32'
         kits = []
         with tempfile.TemporaryDirectory() as raw:
@@ -89,7 +103,7 @@ class RuntimeArchiveRole(unittest.TestCase):
 
     def run_parts(self, role):
         tools = Path(__file__).resolve().parents[1]
-        llvm = Path(os.environ.get('LLVM_SYS_231_PREFIX', tools / 'buck2/toolchains/llvm-files')).resolve()
+        llvm = llvm_prefix('llvm-objcopy')
         environment = {'LD_LIBRARY_PATH': str(llvm / 'lib'), 'PATH': '/usr/bin:/bin'}
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

@@ -10,11 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 from tools.lib import atomic, hashutil, hcfg
 from tools.tests._support import harness
-
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 class ToolsLibTests(unittest.TestCase):
@@ -37,7 +36,7 @@ class ToolsLibTests(unittest.TestCase):
         self.assertTrue(atomic.utc_now().endswith("Z"))
         self.assertEqual(atomic.utc_from_timestamp(0), "1970-01-01T00:00:00.000000+00:00")
 
-    def test_hashutil_sha256_and_reindeer_single_read(self):
+    def test_hashutil_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             sample = directory / "sample.bin"
@@ -49,10 +48,14 @@ class ToolsLibTests(unittest.TestCase):
             self.assertEqual(hashutil.sha256_json({"x": 1}, compact=True),
                              hashlib.sha256(b'{"x":1}').hexdigest())
 
-            sys.path.insert(0, str(ROOT / "tools/buck2"))
+    def test_reindeer_checks_binary_against_a_single_digest_read(self):
+        with patch.object(sys, "path", [str(ROOT / "tools/buck2"), *sys.path]):
             import bootstrap_reindeer
 
-            binary = directory / "reindeer"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "reindeer"
+            data = b"pinned binary"
+            expected = hashlib.sha256(data).hexdigest()
             binary.write_bytes(data)
             digest_file = binary.with_suffix(".sha256")
             digest_file.write_text(expected + "\n", encoding="ascii")
@@ -68,6 +71,8 @@ class ToolsLibTests(unittest.TestCase):
             with patch.object(Path, "read_text", counting_read_text):
                 self.assertTrue(bootstrap_reindeer.current(binary, lock))
             self.assertEqual(len(reads), 1, "digest file must be read once, not twice")
+            binary.write_bytes(b"changed")
+            self.assertFalse(bootstrap_reindeer.current(binary, lock))
 
     def test_hcfg_option_and_workspace(self):
         self.assertEqual(hcfg.option({"case": "Some", "fields": [42]}), 42)

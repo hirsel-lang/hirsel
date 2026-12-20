@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise canonical Hirsel native self-host cache reuse and Buck staging."""
+"""Exercise checkout projections, native self-host cache reuse and Buck staging."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,20 +9,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.lib import atomic, hcfg
+
+
 SOURCE = 'compiler/source.hirsel'
 SCHEMA = 'core/programs/platform/host-settings.hirsel'
-TOOLS = ('tools/buck2/bootstrap_config_exporter.py', 'tools/lib/__init__.py', 'tools/lib/hashutil.py')
+BOOTSTRAP = 'tools/buck2/bootstrap_config_exporter.py'
 FAKE_HIRSEL = f'''#!{sys.executable}
 import argparse, fcntl, hashlib, json, os, shutil, sys
 from pathlib import Path
 
 assert sys.argv[1:3] == ['self-host', 'stage-config-export'], sys.argv
 parser = argparse.ArgumentParser()
-parser.add_argument('--cache', default='target/hirsel-cache')
-parser.add_argument('--out', default='.buck2/hirsel-config-export')
+parser.add_argument('--cache', required=True)
+parser.add_argument('--out', required=True)
 parser.add_argument('--sources-only', action='store_true')
 args = parser.parse_args(sys.argv[3:])
 cache = os.environ.get('HIRSEL_CACHE_DIR', '')
@@ -94,6 +100,26 @@ finally:
 '''
 
 
+class CheckoutProjections(unittest.TestCase):
+    def test_ci_reads_only_current_manifest_bytes_and_observes_replacement(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                os.environ, HOME=home, CI='1', HIRSEL_CONFIG_PROJECTIONS='', HIRSEL_CONFIG_EXPORTER=''):
+            directory = Path(home) / 'package'
+            directory.mkdir()
+            manifest = directory / 'hirsel.hcfg'
+            projections = hcfg.default_projection_path()
+            schema = 'pkg_v1.Workspace'
+            for name, refusal in (('one', 'cannot read config projections'), ('two', 'stale config projections')):
+                hcfg.workspace(directory, [name])
+                with self.assertRaisesRegex(hcfg.ProjectionUnavailable, refusal):
+                    hcfg.read(manifest, schema)
+                key = hcfg.projection_key('--auto', manifest.read_bytes())
+                value = {'members': [name]}
+                record = json.dumps({'version': 1, 'root': schema, 'value': value})
+                atomic.atomic_write_json(projections, {key: {'status': 0, 'stdout': record, 'stderr': ''}})
+                self.assertEqual(hcfg.read(manifest, schema), value)
+
+
 class ConfigExporterCache(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -113,9 +139,8 @@ class ConfigExporterCache(unittest.TestCase):
             output = root / path
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(content)
-        for path in TOOLS:
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / path, root / path)
+        (root / BOOTSTRAP).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / BOOTSTRAP, root / BOOTSTRAP)
         return root
 
     def prepare(self, root, **changes):
@@ -124,7 +149,7 @@ class ConfigExporterCache(unittest.TestCase):
             'HIRSEL_CACHE_DIR': str(self.cache), 'HIRSEL_CONFIG_EXPORTER': '/unused',
             'HIRSEL_BIN': str(self.fake_seed),
         } | changes
-        return subprocess.run([sys.executable, TOOLS[0]], cwd=root, env=env, capture_output=True, text=True)
+        return subprocess.run([sys.executable, BOOTSTRAP], cwd=root, env=env, capture_output=True, text=True)
 
     def verify(self, result, value):
         self.assertEqual(result.returncode, 0, result.stderr)

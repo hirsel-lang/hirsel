@@ -29,11 +29,12 @@ class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name) / 'checkout'
+        self.root.mkdir()
         self.git('init', '-q', '-b', 'main')
         self.git('config', 'user.name', 'test')
         self.git('config', 'user.email', 'test@example.invalid')
-        self.write('.gitignore', '.buck2/\n')
+        self.write('.gitignore', 'target/\n')
         self.write('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nedition = "2024"\n')
         self.write('crates/example/Cargo.toml', '[package]\nname = "example"\nedition = "2021"\n')
         self.write('crates/example/src/lib.rs', 'fn old() {}\n')
@@ -41,8 +42,8 @@ class Fixture(unittest.TestCase):
         self.write('core/front/cases/case.hirsel', 'fn f() -> u64 {\n    1\n}\n')
         self.write('core/front/cases/deleted.hirsel', 'fn f() {}\n')
         self.write('core/front/cases/legacy.hirsel', 'fn old() {}\n')
-        self.printer_log = self.root / '.buck2/printer-invocations.jsonl'
-        printer = self.write('.buck2/bin/direct-printer', f'''#!/usr/bin/env python3
+        self.printer_log = self.root / 'target/printer-invocations.jsonl'
+        printer = self.write('target/bin/direct-printer', f'''#!/usr/bin/env python3
 # The fixture's Direct printer: it refuses unbalanced parentheses and otherwise spaces `){{`,
 # collapses mid-line doubled spaces and ends with a newline. Selection is what these tests check.
 import json, re, sys
@@ -55,11 +56,14 @@ text = re.sub(r'(\\S)  +', r'\\1 ', data.replace('){{', ') {{'))
 sys.stdout.write(text if text.endswith('\\n') else text + '\\n')
 ''')
         printer.chmod(0o755)
-        self.projections = self.write('fixture-projections.json', '{}')
-        compiler = self.write('.buck2/bin/hirsel', '#!/bin/sh\nexit 0\n')
+        with patch.object(Path, 'home', return_value=Path(self.temp.name)):
+            self.projections = format_cases.hcfg.default_projection_path(self.root)
+        self.projections.parent.mkdir(parents=True)
+        self.projections.write_text('{}')
+        compiler = self.write('target/bin/hirsel', '#!/bin/sh\nexit 0\n')
         compiler.chmod(0o755)
-        self.buck_log = self.root / '.buck2/buck.jsonl'
-        buck = self.write('.buck2/bin/buck2', f'''#!/usr/bin/env python3
+        self.buck_log = self.root / 'target/buck.jsonl'
+        buck = self.write('target/bin/buck2', f'''#!/usr/bin/env python3
 import json, os, sys
 with open({str(self.buck_log)!r}, 'a') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
@@ -334,7 +338,7 @@ if __name__ == '__main__':
             'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
         }}
         key = format_cases.hcfg.projection_key('--auto', manifest.read_bytes())
-        self.write('fixture-projections.json', json.dumps({
+        self.projections.write_text(json.dumps({
             key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''},
         }))
         self.write(path, 'pub fn f(x: u64) -> u64\n')
@@ -558,7 +562,7 @@ class CorpusInventory(Fixture):
         import fmt_corpus
         import format_printer
 
-        binary = self.root / '.buck2/bin/direct'
+        binary = self.root / 'target/bin/direct'
         report = self.write('report.json', 'previous')
         original = b'\x7fELFprinter'
         inputs = [('format.hirsel', 'format', 'first')]
@@ -607,7 +611,7 @@ class CorpusInventory(Fixture):
         import fmt_corpus
 
         log = self.root / 'corpus-printer.jsonl'
-        printer = self.write('.buck2/bin/printer', f"""#!/usr/bin/env python3
+        printer = self.write('target/bin/printer', f"""#!/usr/bin/env python3
 import json, sys
 data = sys.stdin.buffer.read()
 with open({str(log)!r}, 'a') as out:
