@@ -39,7 +39,7 @@ sed -i '
     s/root_limit: Some(16777216)/root_limit: Some(268435456)/
     s/grants: \[Tasks\]/grants: [Tasks, Compiler, Stdin, Exec(policy: "engine.hcfg", profiles: ["hirsel-precompile"])]/
 ' hirsel-code-admission/hirsel.hcfg
-"$hirsel" test hirsel-code-admission --fixture "wasm_laws=$root/core/programs/wasm_laws" \
+"$hirsel" test hirsel-code-admission --all --grant Compiler --grant Stdin --grant Tasks \
     --exact local/hirsel_code_admission@0/publication/publication_installed_entry \
     --exact local/hirsel_code_admission@0/publication/publication_installation_is_not_caller_data \
     --exact local/hirsel_code_admission@0/publication/publication_bound_index \
