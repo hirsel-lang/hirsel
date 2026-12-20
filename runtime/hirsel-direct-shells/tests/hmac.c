@@ -1,0 +1,126 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { unsigned char *data; Word len, cap; } Buffer;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Outcome hirsel_core_secret_seal(Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
+extern void hirsel_core_secret_drop(Word, Word);
+extern Outcome hirsel_core_secret_derive_hmac_sha256(Word, Word, Buffer *, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_secret_jws_hmac_sign(Word, Word, Buffer *, unsigned char *, Word, Word);
+extern Outcome hirsel_core_secret_jws_hmac_verify(Word, Word, Buffer *, Buffer *, Word, Word);
+extern Word *hirsel_core_causes_take(Word);
+extern void hirsel_core_causes_drop(Word *);
+
+#define TEXT(s) {(unsigned char *)(s), sizeof(s) - 1, 0}
+static Buffer mac = TEXT("mac"), verify = TEXT("verify"), kdf = TEXT("kdf");
+static Buffer msg = TEXT("header.payload"), empty = {0};
+
+static Word ok(Outcome r) {
+    assert(!r.error && !r.status && !r.written);
+    return r.value;
+}
+
+static void refused(Outcome r, Word error) {
+    assert(r.error == error && !r.status && !r.value && !r.written);
+}
+
+static Word seal(Word ctx, Word n, Buffer *uses) {
+    unsigned char bytes[64];
+    for (Word i = 0; i < n; ++i) bytes[i] = i;
+    Buffer input = {bytes, n, 0};
+    Word id = ok(hirsel_core_secret_seal(ctx, &input, uses, 0));
+    assert(id);
+    return id;
+}
+
+static void signed_tag(Word ctx, Word id, Word alg, unsigned char *out, const char *hex) {
+    unsigned char expected[64] = {0};
+    assert(strlen(hex) == 2 * (32 + 16 * alg));
+    for (Word i = 0; hex[2*i]; ++i) assert(sscanf(hex + 2*i, "%2hhx", expected + i) == 1);
+    memset(out, 0xaa, 64);
+    assert(!ok(hirsel_core_secret_jws_hmac_sign(ctx, id, &msg, out, alg, 0)));
+    assert(!memcmp(out, expected, 64));
+}
+
+static void jws(Word ctx, Word alg, const char *hex) {
+    Word size = 32 + 16 * alg;
+    Word id = seal(ctx, size, &mac);
+    Word limited = ok(hirsel_core_secret_narrow(ctx, id, &verify, 0));
+    unsigned char out[64], untouched[64];
+    Buffer tag = {out, size, 0};
+    signed_tag(ctx, id, alg, out, hex);
+    assert(ok(hirsel_core_secret_jws_hmac_verify(ctx, id, &msg, &tag, alg, 0)) == 1);
+    assert(ok(hirsel_core_secret_jws_hmac_verify(ctx, limited, &msg, &tag, alg, 0)) == 1);
+    out[size - 1] ^= 1;
+    assert(!ok(hirsel_core_secret_jws_hmac_verify(ctx, limited, &msg, &tag, alg, 0)));
+    out[size - 1] ^= 1;
+    tag.len--;
+    assert(!ok(hirsel_core_secret_jws_hmac_verify(ctx, id, &msg, &tag, alg, 0)));
+    tag.len++;
+    memset(untouched, 0x55, sizeof untouched);
+    refused(hirsel_core_secret_jws_hmac_sign(ctx, limited, &msg, untouched, alg, 0), 1);
+    refused(hirsel_core_secret_jws_hmac_sign(ctx, limited, &msg, untouched, 3, 0), 1);
+    Word small = seal(ctx, size - 1, &mac);
+    refused(hirsel_core_secret_jws_hmac_sign(ctx, small, &msg, untouched, alg, 0), 2);
+    refused(hirsel_core_secret_jws_hmac_verify(ctx, small, &msg, &tag, alg, 0), 2);
+    for (Word i = 0; i < 64; ++i) assert(untouched[i] == 0x55);
+    hirsel_core_secret_drop(ctx, small);
+    hirsel_core_secret_drop(ctx, limited);
+    hirsel_core_secret_drop(ctx, id);
+}
+
+static void derive(Word ctx, Word parent, Word n, const char *hex) {
+    unsigned char bytes[199], out[64];
+    for (Word i = 0; i < n; ++i) bytes[i] = i;
+    Buffer prefix = {bytes, n, 0}, date = TEXT("date"), region = TEXT("region");
+    Buffer combined = TEXT("verify kdf");
+    Word first = ok(hirsel_core_secret_derive_hmac_sha256(ctx, parent, &prefix, &date, &combined, 0));
+    refused(hirsel_core_secret_jws_hmac_sign(ctx, first, &msg, out, 0, 0), 1);
+    Word next = ok(hirsel_core_secret_derive_hmac_sha256(ctx, first, &empty, &region, &mac, 0));
+    hirsel_core_secret_drop(ctx, first);
+    refused(hirsel_core_secret_derive_hmac_sha256(ctx, next, &empty, &region, &mac, 0), 1);
+    signed_tag(ctx, next, 0, out, hex);
+    hirsel_core_secret_drop(ctx, next);
+}
+
+static uint8_t exercise(Word ctx, Word cfg, Word result) {
+    (void)cfg;
+    (void)result;
+    jws(ctx, 0, "0c0be2fb1f7591da03ebb53a1e6ad2f4c897023f506629e34bea9be40596b824");
+    jws(ctx, 1, "8de301eb7911c55d4ab2018c78d51bf134cc9a2654f09b7ebefcd53125b7aa3f"
+                "0887b269b6468569d455524e38497698");
+    jws(ctx, 2, "6de45ce5771becd58c7faafe9ee2214f14e83b4815ff2699d223f6e144e4577f"
+                "d2fa0e8363e2dbcee4f8383e5bd115a5a7ed4e36b38aee935afd31604d6942b4");
+    Word parent = seal(ctx, 32, &kdf);
+    refused(hirsel_core_secret_jws_hmac_verify(ctx, parent, &msg, &empty, 0, 0), 1);
+    Buffer bad[] = {TEXT("wrap"), TEXT("nonce(aes256-gcm)"), TEXT("sign(p256)"),
+                    TEXT("mac verify"), TEXT("kdf kdf"), TEXT("mac  kdf"), TEXT(""),
+                    TEXT("mac wrap"), TEXT("open(aes128-gcm) aead(aes256-gcm)")};
+    for (Word i = 0; i < sizeof bad / sizeof *bad; ++i)
+        refused(hirsel_core_secret_derive_hmac_sha256(ctx, parent, &empty, &msg, bad + i, 0), 1);
+    derive(ctx, parent, 4, "5e2d7e5619c2b75cc6813b13338ca9a0ed4426d9508828a5f81234cccacfb424");
+    derive(ctx, parent, 32, "701e6b913bfd9ee4d85a94cabe70edee7b28f211a90d193affc1c21e03900696");
+    derive(ctx, parent, 33, "839e3a654b2a566499581257a709d3ec2f2cc8a8ff0f4bed2cf94e3e5fa98131");
+    derive(ctx, parent, 199, "27e7c60971b0bc79166dd1850ec848096d7318e41726e1c81e0978713f653bc7");
+    hirsel_core_secret_drop(ctx, parent);
+    Word id = seal(ctx, 32, &verify);
+    assert(!hirsel_core_causes_take(ctx));
+    assert(hirsel_core_secret_jws_hmac_verify(ctx, id, &msg, &empty, UINT64_MAX, 42).status == 1);
+    Word *cause = hirsel_core_causes_take(ctx);
+    assert(cause && cause[2] == (UINT64_C(1) << 63) + 1 && cause[3] == 42 && !cause[4]);
+    hirsel_core_causes_drop(cause);
+    hirsel_core_secret_drop(ctx, id);
+    return 0;
+}
+
+int main(void) {
+    Word input[40] = {1048576};
+    assert(!hirsel_core_os_run(input, 0, exercise));
+    puts("Chained HMAC derivation, JWS HS256/384/512, policy, key length and Bounds passed");
+}
