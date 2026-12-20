@@ -34,16 +34,16 @@ slots() {
     address=$(llvm-nm "$symbols" | awk '$3 ~ /^_?hirsel_launcher_abi$/ {print $1}')
     [[ $address =~ ^[0-9a-f]{16}$ ]]
     offset=$((16#$address - base))
-    test "$(dd if="$image" bs=1 skip="$offset" count=16 status=none)" = HIRSEL_LSH_ABI01
-    test "$(od -An -v -tu8 -j $((offset+16)) -N16 "$image" | xargs)" = '1 31'
+    test "$(dd if="$image" bs=1 skip="$offset" count=16 status=none)" = HIRSEL_LSH_ABI02
+    test "$(od -An -v -tu8 -j $((offset+16)) -N16 "$image" | xargs)" = '1 35'
     order=$(sed -nE '/^    let specs:/,/^    \]$/s/^        \([012], "([a-z_]+)", (true|false)\),$/hirsel_core_\1/p' "$here/prepared_link.hirsel")
-    test "$(wc -l <<<"$order")" = 31
+    test "$(wc -l <<<"$order")" = 35
     pointers=$(llvm-nm "$symbols" | awk 'NR==FNR {name[++n]=$1;next}
         $2=="T" {sub(/^_/,"",$3); addr[$3]=$1}
         END {for(i=1;i<=n;i++) {if (!addr[name[i]]) exit 1; print addr[name[i]]}}' <(echo "$order") -)
-    test "$(sort -u <<<"$pointers" | wc -l)" = 31
-    od -An -v -w8 -tx8 -j $((offset+56)) -N248 "$image" | tr -d ' ' | diff -u <(echo "$pointers") -
-    echo "$image ABI v1 at 0x$address, 31/31 slot addresses"
+    test "$(sort -u <<<"$pointers" | wc -l)" = 35
+    od -An -v -w8 -tx8 -j $((offset+56)) -N280 "$image" | tr -d ' ' | diff -u <(echo "$pointers") -
+    echo "$image ABI v2 at 0x$address, 35/35 slot addresses"
 }
 
 file hirsel
@@ -108,7 +108,7 @@ for image in "${images[@]}"; do
     if grep -E '^_?hirsel_' <<<"$imports"; then exit 1; fi
     echo "$image $(grep -c . <<<"$imports" || true) imports, 0 unresolved Hirsel symbols"
     # Also scan stripped images and static archives for embedded linkage markers.
-    markers='lib(crypto|ssl)\.(a|so|dylib)|__rust_|rust_eh_personality|core::panicking|_ZN.*17h[0-9a-f]{16}E|\.rlib\b|/rustc/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_)'
+    markers='lib(crypto|ssl|curl|sqlite3|pqclean)\.(a|so|dylib)|__rust_|rust_eh_personality|core::panicking|_ZN.*17h[0-9a-f]{16}E|\.rlib\b|/rustc/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_|PQCLEAN_|curl_easy_|sqlite3_)'
     strings -a "$image" | markers="$markers" awk '$0 ~ ENVIRON["markers"] {print; bad=1} END {exit bad}'
 done
 echo "$target $count unique runtime exports, no Rust or OpenSSL linkage markers"

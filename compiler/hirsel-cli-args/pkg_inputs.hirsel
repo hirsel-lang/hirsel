@@ -1,0 +1,579 @@
+fn guest_declarations(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    deps: List[DepEntry],
+    sources: List[(String, List[String])],
+    tests: List[(String, List[String])],
+    assets: List[String],
+) -> Result[List[(String, String)], String] {
+    let Some(
+        field,
+    ) = source.hcfg.field(doc, node, "guest_archives") ?=> |_| "duplicate guest_archives" else {
+        return Ok([])
+    }
+    if dep_edit_core.dep_cfg_is(doc, field, source.hcfg.NAME, "None") {
+        return Ok([])
+    }
+    let Some(items) = dep_edit_core.dep_cfg_some(doc, field) else {
+        return Error("invalid guest_archives")
+    }
+    let rows = source.hcfg.node(doc, items)
+    if rows.kind != source.hcfg.LIST {
+        return Error("expected guest_archives list")
+    }
+    let mut modules: Map[String, bool] = map.new()
+    let mut paths: Map[String, pkg_archive_core.PathTreeEntry] = map.new()
+    for (path, parts) in sources {
+        map.insert(mut modules, clone(parts[0]), true)
+        pkg_archive_core.path_tree_insert(mut paths, path)?
+    }
+    for (path, parts) in tests {
+        map.insert(mut modules, clone(parts[0]), true)
+        pkg_archive_core.path_tree_insert(mut paths, path)?
+    }
+    for path in assets {
+        pkg_archive_core.path_tree_insert(mut paths, path)?
+    }
+    let mut result: List[(String, String)] = []
+    for i in 0u32 .. rows.count {
+        let pair = source.hcfg.child(doc, items, i)
+        let p = source.hcfg.node(doc, pair)
+        if p.kind != source.hcfg.TUPLE || p.count != 2 {
+            return Error("invalid guest archive declaration")
+        }
+        let Some(
+            take name,
+        ) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
+            return Error("invalid guest module")
+        }
+        let Some(
+            take alias,
+        ) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, pair, 1)) else {
+            return Error("invalid guest dependency")
+        }
+        if !pkg_archive_core.is_ident_segment(name) || map.contains(modules, name) {
+            return Error("guest_archives: invalid or already declared module \(name)")
+        }
+        let mut found = false
+        for edge in deps {
+            if edge.alias == alias {
+                if !pkg_archive_core.is_scoped_name(edge.package_name)
+                    || edge.kind != DEP_KIND_PATH && edge.kind != DEP_KIND_PUBLISHED {
+                    return Error("guest_archives.\(name) requires a packable scoped package")
+                }
+                found = true
+            }
+        }
+        if !found {
+            return Error("guest_archives.\(name): undeclared dependency \(alias)")
+        }
+        pkg_archive_core.path_tree_insert(mut paths, "\(name).hirsel")?
+        map.insert(mut modules, clone(name), true)
+        list.push(mut result, (take name, take alias))
+    }
+    Ok(take result)
+}
+
+pub fn guest_source(
+    id: String,
+    head: Inline[u8, 32],
+    entries: List[(Inline[u8, 32], Bytes)],
+    pins: Map[String, Inline[u8, 32]],
+) -> Result[Bytes, String] {
+    let mut index: Map[Inline[u8, 32], u64] = map.new()
+    for i in 0u64 .. list.len(entries) {
+        if map.contains(index, entries[i].0) {
+            return Error("duplicate guest archive root")
+        }
+        map.insert(mut index, entries[i].0, i)
+    }
+    let mut pending: List[(String, Inline[u8, 32])] = [(clone(id), head)]
+    let mut seen: Map[Inline[u8, 32], String] = map.new()
+    let mut closure: List[(Inline[u8, 32], Bytes)] = []
+    let mut total = 0u64
+    while let Some((take name, root)) = list.pop(mut pending) {
+        if let Some(old) = map.get(seen, root) {
+            if old != name {
+                return Error("guest archive binds \(name) to \(old)")
+            }
+            continue
+        }
+        if let Some(chosen) = option.copied(map.get(pins, name)) {
+            if chosen != root {
+                return Error(
+                    "guest archive binds \(name) to \(pkg_archive_core.root_display(root)), but the workspace selects \(pkg_archive_core.root_display(chosen))",
+                )
+            }
+        }
+        let Some(at) = option.copied(map.get(index, root)) else {
+            return Error("missing guest archive content for \(name)")
+        }
+        let raw = view entries[at].1
+        total += list.len(raw)
+        if total > pkg_archive_core.CONTENT_LIMIT / 4
+            || list.len(closure) >= pkg_archive_core.PACKAGE_LIMIT {
+            return Error("guest archive exceeds package limits")
+        }
+        let content = pkg_archive_core.decode_content(raw, root)?
+        if content.id != name {
+            return Error("guest archive expected \(name), found \(content.id)")
+        }
+        for edge in content.bindings {
+            if let Some(pin) = edge.root {
+                list.push(mut pending, (clone(edge.id), pin))
+            }
+        }
+        map.insert(mut seen, root, take name)
+        list.push(mut closure, (root, clone(raw)))
+    }
+    let archive = pkg_archive_core.encode_library_archive(head, closure, None)
+    let prefix = b"pub fn archive() -> Bytes { b\""
+    let suffix = b"\" }\n"
+    let size = list.len(prefix) + 4 * list.len(archive) + list.len(suffix)
+    if size > pkg_archive_core.CONTENT_LIMIT {
+        return Error("guest archive module exceeds the package content limit")
+    }
+    let hex = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(size)
+    list.append(mut out, prefix)
+    for byte in archive {
+        let i: u64 = int.widen(byte)
+        list.append(mut out, [b'\\', b'x', hex[i >> 4], hex[i & 15]])
+    }
+    list.append(mut out, suffix)
+    Ok(take out)
+}
+
+pub fn supplied_entry(
+    expected: String,
+    member: DepMember,
+    installed: List[ToolchainLockEntry],
+) -> Result[ToolchainLockEntry, String] {
+    let mut known: Map[String, bool] = map.new()
+    for item in installed {
+        if map.contains(known, item.id) {
+            return Error("duplicate toolchain supplier for \(item.id)")
+        }
+        map.insert(mut known, clone(item.id), true)
+    }
+    if expected != member.id || !map.contains(known, expected) || expected == "std@1" {
+        return Error("cannot supply \(expected) from \(member.id)")
+    }
+    let mut bindings: List[ToolchainLockBinding] = []
+    let mut client = false
+    for edge in member.deps {
+        if edge.kind == DEP_KIND_OPEN {
+            if client {
+                return Error("\(expected): a driver has one Open client")
+            }
+            client = true
+            continue
+        }
+        let id = "\(edge.package_name)@\(edge.major)"
+        let mut root = ""
+        if edge.kind == DEP_KIND_PUBLISHED {
+            let Some(pin) = edge.root else {
+                return Error("missing supplied pin for \(id)")
+            }
+            root = pkg_archive_core.hex_of(pin)
+        } else if edge.alias != edge.package_name
+            || !map.contains(known, id)
+            || edge.kind == DEP_KIND_PATH && edge.path != "../\(edge.alias)"
+            || edge.kind == DEP_KIND_TOOLCHAIN && edge.authority_mask != 0
+            || edge.kind != DEP_KIND_TOOLCHAIN && edge.kind != DEP_KIND_PATH {
+            return Error("dependencies.\(edge.alias): invalid installed binding \(id)")
+        }
+        list.push(mut bindings, ToolchainLockBinding(id: take id, root: take root))
+    }
+    Ok(ToolchainLockEntry(
+        id: clone(expected),
+        version: clone(member.version_str),
+        root: "",
+        bindings: take bindings,
+    ))
+}
+
+pub fn expand_guests(
+    guests: List[(String, String)],
+    deps: List[publish_core.PublishDepSpec],
+    entries: List[(Inline[u8, 32], Bytes)],
+    pins: Map[String, Inline[u8, 32]],
+    mut sources: List[publish_core.PublishSourceSpec],
+) -> Result[(), String] {
+    for (name, alias) in guests {
+        let mut found = false
+        for edge in deps {
+            if edge.alias != alias {
+                continue
+            }
+            let Some(root) = edge.root else {
+                return Error("guest_archives.\(name) has no archive head")
+            }
+            let id = "\(edge.package_name)@\(edge.major)"
+            let data = guest_source(id, root, entries, pins)?
+            list.push(
+                mut sources,
+                publish_core.PublishSourceSpec(
+                    rel_path: "\(name).hirsel",
+                    mod_parts: [clone(name)],
+                    data: take data,
+                ),
+            )
+            found = true
+            break
+        }
+        if !found {
+            return Error("guest_archives.\(name): unresolved dependency \(alias)")
+        }
+    }
+    Ok(())
+}
+
+pub fn supply(
+    d: Dir,
+    libraries: String,
+    ws: DepWorkspace,
+    installed: List[ToolchainLockEntry],
+    tests: bool,
+    grant: fn(String) -> Option[u32],
+) -> Result[List[ToolchainLockEntry], String] waits {
+    let Some(base) = dep_edit_core.dep_norm_dir_rel(libraries) else {
+        return Error("library root must be under the granted directory")
+    }
+    let programs = dep_edit_core.dep_join_rel(base, "programs")
+    let mut table = clone(installed)
+    let mut index: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(table) {
+        if map.contains(index, table[i].id) {
+            return Error("duplicate toolchain supplier for \(table[i].id)")
+        }
+        map.insert(mut index, clone(table[i].id), i)
+    }
+    let mut todo: List[String] = []
+    for i in reachable_members(ws, tests)? {
+        for edge in ws.members[i].deps {
+            if edge.kind == DEP_KIND_TOOLCHAIN {
+                list.push(mut todo, "\(edge.package_name)@\(edge.major)")
+            }
+        }
+        if tests {
+            for edge in ws.members[i].test_deps {
+                if edge.kind == DEP_KIND_TOOLCHAIN {
+                    list.push(mut todo, "\(edge.package_name)@\(edge.major)")
+                }
+            }
+        }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    while let Some(take id) = list.pop(mut todo) {
+        if id == "std@1" || map.contains(seen, id) {
+            continue
+        }
+        map.insert(mut seen, clone(id), true)
+        let Some(i) = option.copied(map.get(index, id)) else {
+            return Error("toolchain does not supply \(id)")
+        }
+        let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+            return Error("invalid toolchain id \(id)")
+        }
+        if !pkg_archive_core.is_ident_segment(name) {
+            return Error("invalid toolchain name \(name)")
+        }
+        let dir = dep_edit_core.dep_join_rel(programs, name)
+        let path = dep_edit_core.dep_join_rel(dir, "hirsel.hcfg")
+        let syntax = dep_edit_core.dep_hcfg_limits()
+        let raw = dep_read_optional(d, map.new(), path, syntax.bytes)?
+        if let Some(take data) = take raw {
+            let doc = source.hcfg.read(take data, syntax) ?=> |_| "\(path): invalid manifest"
+            if dep_edit_core.dep_manifest_root_kind(doc) != 1 {
+                return Error("\(path): expected a package")
+            }
+            let node = source.hcfg.root()
+            let declared = pkg_archive_core.required_text(doc, node, "name")?
+            let version = pkg_archive_core.required_text(doc, node, "version")?
+            let parsed = source.hcfg.package_version(version)?
+            let Ok(Some(charge)) = source.hcfg.field(doc, node, "charge") else {
+                return Error("\(path): missing charge")
+            }
+            if !dep_edit_core.dep_cfg_is(doc, charge, source.hcfg.NAME, "ChargeV1") {
+                return Error("\(path): expected ChargeV1")
+            }
+            let mut minimum = (0u32, 0u32, 0u32)
+            if let Some(
+                _,
+            ) = source.hcfg.field(doc, node, "min_hirsel") ?=> |_| "duplicate min_hirsel" {
+                let v = pkg_archive_core.required_text(doc, node, "min_hirsel")?
+                if !string.is_empty(v) {
+                    minimum = source.hcfg.core_version(v)?
+                }
+            }
+            source.hcfg.check_minimum_hirsel(minimum, true)?
+            let m = member(
+                doc,
+                node,
+                dir,
+                path,
+                [],
+                programs,
+                false,
+                take declared,
+                take version,
+                take parsed,
+                minimum,
+                grant,
+            )?
+            table[i] = supplied_entry(id, m, installed)?
+        } else {
+            match host.stat(d, dir) {
+                Ok(_) => return Error("\(dir) has no package manifest"),
+                Error(NotFound) => {},
+                Error(e) => return Error("\(dir): \(pkg_archive_core.io_message(e))"),
+            }
+        }
+        for binding in table[i].bindings {
+            if string.is_empty(binding.root) {
+                list.push(mut todo, clone(binding.id))
+            }
+        }
+    }
+    Ok(take table)
+}
+
+pub type Edit = (String, Option[Bytes], Bytes)
+
+fn restore_edit(d: Dir, edit: Edit) -> Result[(), String] waits {
+    let (path, before, after) = view edit
+    let current = dep_read_optional(d, map.new(), path, dep_edit_core.dep_hcfg_limits().bytes)?
+    if current == before {
+        return Ok(())
+    }
+    if current != Some(clone(after)) {
+        return Error("\(path) changed during rollback")
+    }
+    if let Some(data) = before {
+        return dep_atomic_write(d, path, data)
+    }
+    host.remove(d, path) ?=> |e| "\(path): \(pkg_archive_core.io_message(e))"
+    Ok(())
+}
+
+pub fn commit_edits(d: Dir, edits: List[Edit]) -> Result[List[String], String] waits {
+    let limit = dep_edit_core.dep_hcfg_limits().bytes
+    let mut seen: Map[String, bool] = map.new()
+    for (path, before, after) in edits {
+        if map.contains(seen, path) || pkg_archive_core.norm_file_rel(path) != Some(clone(path)) {
+            return Error("duplicate or invalid edit path \(path)")
+        }
+        map.insert(mut seen, clone(path), true)
+        if list.len(after) > limit {
+            return Error("\(path): exceeds size limit")
+        }
+        if dep_read_optional(d, map.new(), path, limit)? != before {
+            return Error("\(path) changed during resolution")
+        }
+    }
+    let mut committed: List[String] = []
+    for i in 0u64 .. list.len(edits) {
+        let (path, before, after) = view edits[i]
+        let current = dep_read_optional(d, map.new(), path, limit)
+        let mut count = i
+        let result = match current {
+            Ok(raw) if raw == before => {
+                count += 1
+                dep_atomic_write(d, path, after)
+            },
+            Ok(_) => Error("\(path) changed during resolution"),
+            Error(take why) => Error(take why),
+        }
+        if let Error(take why) = take result {
+            let mut reason = take why
+            while count > 0 {
+                count -= 1
+                if let Error(problem) = restore_edit(d, edits[count]) {
+                    string.push(mut reason, "\nrollback failed: \(problem)")
+                }
+            }
+            return Error(take reason)
+        }
+        list.push(mut committed, clone(path))
+    }
+    Ok(take committed)
+}
+
+pub type Vendor {
+    packages: List[ToolchainLockEntry],
+    records: Map[Inline[u8, 32], Inline[u8, 32]],
+}
+
+fn listing(d: Dir) -> Result[List[std.dir.Entry], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list vendored directory"
+    Ok(take entries)
+}
+
+pub fn vendor(d: Dir) -> Result[Vendor, String] waits {
+    let mut packages: List[ToolchainLockEntry] = []
+    let mut records: Map[Inline[u8, 32], Inline[u8, 32]] = map.new()
+    let mut present: Map[Inline[u8, 32], bool] = map.new()
+    for shard in listing(d)? {
+        let Directory = shard.kind else {
+            return Error("\(shard.name): not a store shard")
+        }
+        let dir = std.dir.narrow(d, shard.name) ?=> |e| pkg_archive_core.io_message(e)
+        if shard.name == "git" {
+            for entry in listing(dir)? {
+                let Some(source) = pkg_archive_core.parse_hex32(entry.name) else {
+                    return Error("invalid commit record name")
+                }
+                let data = dep_read_regular(dir, map.new(), entry.name, 32)?
+                let mut at = 0u64
+                let pin = pkg_archive_core.read_digest(data, mut at)?
+                map.insert(mut records, source, pin)
+            }
+            continue
+        }
+        if string.byte_len(shard.name) != 2 || !publish_core.pub_is_lower_hex(shard.name) {
+            return Error("\(shard.name): not a store shard")
+        }
+        for entry in listing(dir)? {
+            let hex = "\(shard.name)\(entry.name)"
+            let Some(pin) = pkg_archive_core.parse_hex32(hex) else {
+                return Error("invalid store entry \(hex)")
+            }
+            let Some(content) = pkg_archive_core.store_read(d, pin)? else {
+                return Error("missing vendor entry \(hex)")
+            }
+            let mut bindings: List[ToolchainLockBinding] = []
+            for edge in content.bindings {
+                let bound = match edge.root {
+                    Some(root) => pkg_archive_core.hex_of(root),
+                    None => "",
+                }
+                list.push(mut bindings, ToolchainLockBinding(id: clone(edge.id), root: take bound))
+            }
+            map.insert(mut present, pin, true)
+            list.push(
+                mut packages,
+                ToolchainLockEntry(
+                    id: clone(content.id),
+                    version: clone(content.version),
+                    root: take hex,
+                    bindings: take bindings,
+                ),
+            )
+        }
+    }
+    for (_, pin) in records {
+        if !map.contains(present, pin) {
+            return Error("commit record lacks a vendored root")
+        }
+    }
+    Ok(Vendor(packages: take packages, records: take records))
+}
+
+pub fn bundle_digest(standard: bool, files: List[(String, String, Bytes)]) -> Inline[u8, 32] {
+    let mut hash = std.sha256.start()
+    let prefix = if standard {
+        b"hirsel.bundled-library.v2STD_SOURCES"
+    } else {
+        b"hirsel.bundled-library.v2SOURCES"
+    }
+    std.sha256.add(mut hash, prefix, 0, list.len(prefix))
+    for (path, module, data) in files {
+        bundle_part(mut hash, string.as_bytes(path))
+        bundle_part(mut hash, string.as_bytes(module))
+        bundle_part(mut hash, data)
+    }
+    std.sha256.finish(hash)
+}
+
+fn bundle_part(mut hash: std.sha256.Sha256, data: Bytes) {
+    let mut size: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut size, 0, list.len(data))
+    std.sha256.add(mut hash, bytebuf.view_inline(size, 0, 8), 0, 8)
+    std.sha256.add(mut hash, data, 0, list.len(data))
+}
+
+pub fn standard_digest(
+    policy: Inline[u8, 32],
+    core: Inline[u8, 32],
+    standard: Inline[u8, 32],
+) -> Inline[u8, 32] {
+    let mut data: Bytes = b"hirsel.bundled-core-std.v2"
+    for digest in [policy, core, standard] {
+        pkg_archive_core.write_digest(mut data, digest)
+    }
+    std.sha256.hash(data)
+}
+
+pub fn supplied_vendor(
+    d: Dir,
+    libraries: String,
+    fallback: List[ToolchainLockEntry],
+) -> Result[List[ToolchainLockEntry], String] waits {
+    let Some(base) = dep_edit_core.dep_norm_dir_rel(libraries) else {
+        return Error("library root must be under the granted directory")
+    }
+    let path = dep_edit_core.dep_join_rel(base, "vendor")
+    let dir = match std.dir.narrow(d, path) {
+        Ok(value) => value,
+        Error(NotFound) => return Ok(clone(fallback)),
+        Error(e) => return Error("\(path): \(pkg_archive_core.io_message(e))"),
+    }
+    let inventory = vendor(dir)?
+    Ok(clone(inventory.packages))
+}
+
+fn check_guest_pins(
+    ws: DepWorkspace,
+    tests: bool,
+    rows: Map[String, pkg_archive_core.LockRow],
+) -> Result[(), String] {
+    let mut pending: List[String] = []
+    for idx in reachable_members(ws, tests)? {
+        let m = view ws.members[idx]
+        for (_, alias) in m.guests {
+            for dep in m.deps {
+                if dep.alias == alias {
+                    list.push(mut pending, "\(dep.package_name)@\(dep.major)")
+                }
+            }
+        }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    while let Some(take id) = list.pop(mut pending) {
+        if map.contains(seen, id) {
+            continue
+        }
+        map.insert(mut seen, clone(id), true)
+        if let Some(i) = option.copied(map.get(ws.by_id, id)) {
+            for dep in ws.members[i].deps {
+                if dep.kind == DEP_KIND_PATH || dep.kind == DEP_KIND_PUBLISHED {
+                    list.push(mut pending, "\(dep.package_name)@\(dep.major)")
+                }
+            }
+        } else if let Some(row) = map.get(rows, id) {
+            for (bound, pin) in row.tested {
+                let Some(child) = map.get(rows, bound) else {
+                    return Error("missing guest library \(bound)")
+                }
+                let Some(chosen) = child.root else {
+                    return Error("missing guest pin \(bound)")
+                }
+                if chosen != pin {
+                    return Error(
+                        "guest archive binds \(bound) to \(pkg_archive_core.root_display(pin)), but the workspace selects \(pkg_archive_core.root_display(chosen))",
+                    )
+                }
+            }
+            for child in row.edges {
+                if map.contains(rows, child) {
+                    list.push(mut pending, clone(child))
+                }
+            }
+        } else {
+            return Error("missing guest dependency \(id)")
+        }
+    }
+    Ok(())
+}

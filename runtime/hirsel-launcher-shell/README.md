@@ -15,7 +15,7 @@ SDK symbols are resolved only on a native link. The ARM entry placeholders
 are literal addresses. The x86 binder uses a pool immediate and a rel32 jump.
 
 The second command takes a trusted prepared x86-64 ELF and its sibling
-toolchain. The test extractor verifies the 31 jumps against the old table,
+toolchain. The test extractor verifies the 35 jumps against the source table,
 restores the compiler's trap slots, and passes the code, pool and identity to
 the repository's Hirsel ELF binder. No code from the old launcher enters the
 shell. The test toolchain contains just the core program shell, descriptor,

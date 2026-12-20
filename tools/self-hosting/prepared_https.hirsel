@@ -1,0 +1,646 @@
+type Channel {
+    fd: u64,
+    deadline: u64
+}
+
+type Traffic {
+    key: Bytes,
+    iv: Bytes,
+    seq: u64,
+    aes: bool
+}
+
+fn hash32(b: Bytes) -> Bytes {
+    let v = std.sha256.hash(b)
+    clone(bytebuf.view_inline(v, 0, 32))
+}
+
+fn mac32(key: Bytes, b: Bytes) -> Bytes {
+    let v = std.hmac.sha256(key, b)
+    clone(bytebuf.view_inline(v, 0, 32))
+}
+
+// RFC 8446 section 7.1. All requested lengths fit in one SHA-256 block.
+fn expand(secret_key: Bytes, label: Bytes, context: Bytes, n: u8) -> Bytes {
+    let mut info: Bytes = [0, n, int.narrow(6 + list.len(label))]
+    list.append(mut info, b"tls13 ")
+    list.append(mut info, label)
+    list.push(mut info, int.narrow(list.len(context)))
+    list.append(mut info, context)
+    list.push(mut info, 1)
+    let block = mac32(secret_key, info)
+    clone(list.slice(block, 0, int.widen(n)))
+}
+
+fn traffic(key: Bytes, aes: bool) -> Traffic {
+    Traffic(
+        key: expand(
+            key,
+            b"key",
+            b"",
+            if aes {
+                16u8
+            } else {
+                32u8
+            },
+        ),
+        iv: expand(key, b"iv", b"", 12),
+        seq: 0,
+        aes,
+    )
+}
+
+fn nonce(mut state: Traffic) -> Bytes {
+    let mut result = clone(state.iv)
+    for i in 0u64 .. 8 {
+        result[11 - i] ^= int.truncate(state.seq >> (i * 8))
+    }
+    state.seq += 1
+    take result
+}
+
+fn send_wire(ch: Channel, data: Bytes) -> Result[(), String] waits {
+    let mut empty: Bytes = []
+    if registry_io(mut empty, 1, ch.fd, data, ch.deadline) != 1 {
+        return Error("TLS write failed")
+    }
+    Ok(())
+}
+
+fn read_wire(ch: Channel, n: u64) -> Result[Bytes, String] waits {
+    let mut result: Bytes = list.with_capacity(n)
+    if registry_io(mut result, 2, ch.fd, b"", ch.deadline) != 1 || list.len(result) != n {
+        return Error("incomplete TLS record")
+    }
+    Ok(take result)
+}
+
+fn send_record(ch: Channel, mut state: Traffic, kind: u8, data: Bytes) -> Result[(), String] waits {
+    let mut plain: Bytes = list.with_capacity(list.len(data) + 1)
+    list.append(mut plain, data)
+    list.push(mut plain, kind)
+    let mut frame: Bytes = []
+    std.tls_record.encode_outer_header(list.len(plain) + 16, mut frame) ?=> |_| "invalid TLS length"
+    let iv = nonce(mut state)
+    let sealed = if state.aes {
+        std.tls_aead.aes_gcm_seal(state.key, iv, frame, plain)
+    } else {
+        std.tls_aead.chacha20_poly1305_seal(state.key, iv, frame, plain)
+    }
+    let ciphertext = sealed ?=> |_| "cannot seal TLS record"
+    list.append(mut frame, ciphertext)
+    send_wire(ch, frame)
+}
+
+fn read_record(ch: Channel, mut state: Traffic, ccs: bool) -> Result[(u8, Bytes), String] waits {
+    loop {
+        let header = read_wire(ch, 5)?
+        let n: u64 = int.widen(list.word_be::[u16](header, 3))
+        if header[1] != 3 || header[2] != 3 || n > std.tls_record.MAX_CIPHERTEXT {
+            return Error("invalid TLS record")
+        }
+        let wire = read_wire(ch, n)?
+        if header[0] == 20 && std.tls_record.valid_ccs(wire, ccs, false) {
+            continue
+        }
+        if list.is_empty(state.key) && header[0] == 22 && n <= 16384 {
+            return Ok((22, take wire))
+        }
+        if header[0] != 23 || list.is_empty(state.key) {
+            return Error("unexpected TLS record")
+        }
+        let iv = nonce(mut state)
+        let opened = if state.aes {
+            std.tls_aead.aes_gcm_open(state.key, iv, header, wire)
+        } else {
+            std.tls_aead.chacha20_poly1305_open(state.key, iv, header, wire)
+        }
+        let plain = opened ?=> |_| "TLS record authentication failed"
+        let inner = std.tls_record.unpad_inner(plain) ?=> |_| "bad inner plaintext"
+        return Ok((inner.content_type, clone(list.slice(plain, 0, inner.length))))
+    }
+}
+
+fn message(
+    ch: Channel,
+    mut state: Traffic,
+    mut pending: std.tls_record.HandshakeBuffer,
+    mut transcript: std.tls_handshake.Transcript,
+    expected: u8,
+) -> Result[Bytes, String] waits {
+    loop {
+        if let Some(
+            msg,
+        ) = (std.tls_record.handshake_next(mut pending) ?=> |_| "bad TLS handshake") {
+            if msg.msg_type != expected {
+                return Error("unexpected TLS handshake message")
+            }
+            if expected != 2 {
+                let mut header: Bytes = []
+                std.tls_handshake.encode_handshake_header(expected, list.len(msg.body), mut header)
+                std.tls_handshake.transcript_record(mut transcript, header)
+                std.tls_handshake.transcript_record(mut transcript, msg.body)
+            }
+            return Ok(clone(msg.body))
+        }
+        let allow = !std.tls_record.handshake_pending(pending)
+        let (kind, chunk) = read_record(ch, mut state, allow)?
+        if kind != 22 {
+            return Error("expected TLS handshake")
+        }
+        std.tls_record.handshake_push(mut pending, chunk) ?=> |_| "invalid TLS fragment"
+    }
+}
+
+fn send_hello(
+    ch: Channel,
+    hello: std.tls_handshake.ClientHello,
+    mut transcript: std.tls_handshake.Transcript,
+) -> Result[(), String] waits {
+    let mut wire: Bytes = []
+    std.tls_handshake.encode_client_hello(hello, mut wire) ?=> |_| "cannot encode ClientHello"
+    std.tls_handshake.transcript_record(mut transcript, wire)
+    let mut flight: Bytes = []
+    std.tls_record.encode_plaintext_record(22, wire, mut flight) ?=> |_| "bad TLS hello"
+    send_wire(ch, flight)
+}
+
+fn negotiate(
+    ch: Channel,
+    mut hello: std.tls_handshake.ClientHello,
+    mut pending: std.tls_record.HandshakeBuffer,
+    mut transcript: std.tls_handshake.Transcript,
+) -> Result[std.tls_handshake.ServerHello, String] waits {
+    let mut clear = Traffic(key: [], iv: [], seq: 0, aes: false)
+    let mut retry: Option[u16] = None
+    loop {
+        send_hello(ch, hello, mut transcript)?
+        let server = message(ch, mut clear, mut pending, mut transcript, 2)?
+        let sh = std.tls_handshake.decode_server_hello(server) ?=> |_| "invalid ServerHello"
+        if std.tls_record.handshake_pending(pending)
+            || !list.is_empty(sh.legacy_session_id_echo)
+            || (sh.suite != 0x1301 && sh.suite != 0x1303)
+            || (retry != None && retry != Some(sh.suite)) {
+            return Error("unsupported ServerHello")
+        }
+        let mut wire: Bytes = []
+        std.tls_handshake.encode_handshake_header(2, list.len(server), mut wire)
+        list.append(mut wire, server)
+        if !sh.is_retry {
+            std.tls_handshake.transcript_record(mut transcript, wire)
+            return Ok(take sh)
+        }
+        // Both groups already have shares. RFC 8446 section 4.2.8 forbids
+        // asking for either again. Only a cookie can change the second hello.
+        if retry != None || sh.retry_group != None || option.is_none(sh.cookie) {
+            return Error("invalid HelloRetryRequest")
+        }
+        retry = Some(sh.suite)
+        hello.cookie = clone(sh.cookie)
+        std.tls_handshake.transcript_retry(mut transcript, sh.suite, wire)
+    }
+}
+
+fn shared_key(
+    peer: std.tls_handshake.ServerHello,
+    scalar: Bytes,
+    mut state: Bytes,
+) -> Result[Bytes, String] {
+    let Some(share) = peer.key_share else {
+        return Error("missing key share")
+    }
+    if share.group == std.tls_record.GROUP_X25519_MLKEM768 && list.len(share.exchange) == 1120 {
+        let mut out = list.filled(64, 0u8)
+        if hybrid_share(mut out, mut state, share.exchange) != 1 {
+            return Error("invalid hybrid key share")
+        }
+        return Ok(take out)
+    }
+    if share.group == std.tls_record.GROUP_X25519 && list.len(share.exchange) == 32 {
+        if let Some(take dh) = secret_x25519.x25519(scalar, share.exchange) {
+            return Ok(take dh)
+        }
+    }
+    Error("invalid peer key share")
+}
+
+fn handshake(
+    ch: Channel,
+    clock: Clock,
+    random: Random,
+    name: String,
+    roots: std.x509_key.AnchorSet,
+) -> Result[(Traffic, Traffic), String] waits {
+    let mut scalar: Bytes = list.with_capacity(32)
+    let mut draw: Bytes = list.with_capacity(32)
+    host.random(random, mut scalar)
+    host.random(random, mut draw)
+    let Some(take point) = secret_x25519.x25519_public(scalar) else {
+        return Error("invalid key share")
+    }
+    let mut hybrid = list.filled(1216, 0u8)
+    let mut kem = list.filled(2432, 0u8)
+    let mut seed: Bytes = list.with_capacity(96)
+    host.random(random, mut seed)
+    let offered = hybrid_share(mut hybrid, mut kem, seed)
+    secret_x25519.zero_bytes(mut seed)
+    if offered != 1 {
+        return Error("cannot generate hybrid key share")
+    }
+    let mut hello = std.tls_handshake.ClientHello(
+        random: take draw,
+        legacy_session_id: b"",
+        suites: [0x1303, 0x1301],
+        server_name: if name == "127.0.0.1" {
+            None
+        } else {
+            Some(clone(string.as_bytes(name)))
+        },
+        groups: [std.tls_record.GROUP_X25519_MLKEM768, std.tls_record.GROUP_X25519],
+        signature_algorithms: [0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806],
+        alpn: [b"http/1.1"],
+        key_shares: [
+            std.tls_handshake.KeyShareEntry(
+                group: std.tls_record.GROUP_X25519_MLKEM768,
+                exchange: take hybrid,
+            ),
+            std.tls_handshake.KeyShareEntry(
+                group: std.tls_record.GROUP_X25519,
+                exchange: take point,
+            ),
+        ],
+        cookie: None,
+        supports_tls13: true,
+    )
+    let mut transcript = std.tls_handshake.transcript()
+    let mut pending = std.tls_record.handshake_buffer()
+    let negotiated = negotiate(ch, mut hello, mut pending, mut transcript)
+    let result = match negotiated {
+        Ok(peer) => shared_key(peer, scalar, mut kem),
+        Error(why) => Error(clone(why)),
+    }
+    secret_x25519.zero_bytes(mut kem)
+    secret_x25519.zero_bytes(mut scalar)
+    let mut dh = result?
+    let sh = negotiated?
+    let zero: Bytes = list.filled(32, 0u8)
+    let empty = hash32(b"")
+    let hs = mac32(expand(mac32(zero, zero), b"derived", empty, 32), dh)
+    secret_x25519.zero_bytes(mut dh)
+    let h = std.tls_handshake.transcript_hash(transcript, sh.suite)
+    let server_key = expand(hs, b"s hs traffic", h, 32)
+    let client_key = expand(hs, b"c hs traffic", h, 32)
+    let aes = sh.suite == 0x1301
+    let mut rx = traffic(server_key, aes)
+    let ee = message(ch, mut rx, mut pending, mut transcript, 8)?
+    let extensions = std.tls_handshake.decode_encrypted_extensions(ee)
+        ?=> |_| "invalid TLS extensions"
+    if extensions.alpn != None && extensions.alpn != Some(b"http/1.1") {
+        return Error("invalid ALPN")
+    }
+    let chain = message(ch, mut rx, mut pending, mut transcript, 11)?
+    let cert = std.tls_handshake.decode_certificate(chain) ?=> |_| "invalid TLS certificate"
+    if !list.is_empty(cert.context) {
+        return Error("unexpected certificate context")
+    }
+    std.x509_key.verify_chain(cert.chain, roots, ServerName(clone(name)), host.wall_ms(clock))
+        ?=> |_| "invalid certificate chain"
+    let before = std.tls_handshake.transcript_hash(transcript, sh.suite)
+    let proof = message(ch, mut rx, mut pending, mut transcript, 15)?
+    let cv = std.tls_handshake.decode_certificate_verify(proof) ?=> |_| "invalid CertificateVerify"
+    if !std.tls_handshake.verify_certificate_verify(cert.chain[0], cv, before, true) {
+        return Error("invalid TLS signature")
+    }
+    let expected = mac32(
+        expand(server_key, b"finished", b"", 32),
+        std.tls_handshake.transcript_hash(transcript, sh.suite),
+    )
+    let check = message(ch, mut rx, mut pending, mut transcript, 20)?
+    if std.tls_record.handshake_pending(pending) || !std.hmac.equal(expected, check) {
+        return Error("invalid server Finished")
+    }
+    let digest = std.tls_handshake.transcript_hash(transcript, sh.suite)
+    let mut finish: Bytes = []
+    std.tls_handshake.encode_finished(
+        mac32(expand(client_key, b"finished", b"", 32), digest),
+        mut finish,
+    )
+        ?=> |_| "bad Finished"
+    let mut tx = traffic(client_key, aes)
+    send_record(ch, mut tx, 22, finish)?
+    let master = mac32(expand(hs, b"derived", empty, 32), zero)
+    Ok((
+        traffic(expand(master, b"c ap traffic", digest, 32), aes),
+        traffic(expand(master, b"s ap traffic", digest, 32), aes),
+    ))
+}
+
+type Reply {
+    location: Option[String],
+    payload: Bytes
+}
+
+type Destination {
+    host_name: String,
+    authority: String,
+    target: String,
+    port: u64
+}
+
+fn destination(url: String, local: bool) -> Result[Destination, String] {
+    if string.byte_len(url) >= 8192 || !string.starts_with(url, "https://") {
+        return Error("connection denied: HTTPS required")
+    }
+    let uri = std.uri.parse(url) ?=> |_| "invalid HTTPS URL"
+    let Some(Name(span)) = uri.host else {
+        return Error("invalid HTTPS host")
+    }
+    if uri.userinfo != None || uri.fragment != None {
+        return Error("invalid HTTPS authority or fragment")
+    }
+    let name = string.slice(url, span.start, span.end)
+    let authority = string.slice(url, span.start, uri.path.start)
+    let port = if local {
+        let Some(n) = std.uri.port_number(url, uri) else {
+            return Error("missing loopback port")
+        }
+        if n == 0 || authority != "127.0.0.1:\(n)" {
+            return Error("connection denied outside loopback")
+        }
+        int.widen(n)
+    } else {
+        if (
+            name != "pkg.hirsel.ai"
+                && name != "github.com"
+                && name != "release-assets.githubusercontent.com"
+                && name != "objects.githubusercontent.com"
+        )
+            || (authority != name && authority != "\(name):443") {
+            return Error("connection denied outside release origins")
+        }
+        0u64
+    }
+    let tail = string.slice(url, uri.path.start, string.byte_len(url))
+    let target = if uri.path.start == uri.path.end {
+        "/\(tail)"
+    } else {
+        clone(tail)
+    }
+    Ok(Destination(host_name: clone(name), authority: clone(authority), target: take target, port))
+}
+
+fn redirect_url(base: String, location: String) -> Result[String, String] {
+    if string.is_empty(location) || string.byte_len(location) >= 8192 {
+        return Error("invalid Location")
+    }
+    let from = std.uri.parse(base) ?=> |_| "invalid HTTPS URL"
+    let reference = std.uri.parse(location) ?=> |_| "invalid Location"
+    let mut next = string.new()
+    let _ = std.uri.resolve(base, from, location, reference, mut next) ?=> |_| "invalid Location"
+    if !string.starts_with(next, "https://") {
+        return Error("redirect requires HTTPS")
+    }
+    Ok(take next)
+}
+
+fn response_location(
+    b: Bytes,
+    head: std.http1.Head,
+    method: String,
+) -> Result[Option[String], String] {
+    match head.status {
+        200 => return Ok(None),
+        301 | 302 | 303 | 307 | 308 => {},
+        _ => return Error("HTTP \(head.status)"),
+    }
+    if method != "GET" && method != "HEAD" {
+        return Error("refusing mutation redirect")
+    }
+    let mut location: Option[String] = None
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        if std.http1.equal_ascii(list.slice(b, f.name.start, f.name.end), b"location") {
+            if option.is_some(location) {
+                return Error("duplicate Location")
+            }
+            let Some(text) = string.view_utf8(list.slice(b, f.value.start, f.value.end)) else {
+                return Error("invalid Location")
+            }
+            location = Some(clone(text))
+        }
+    }
+    if option.is_none(location) {
+        return Error("missing Location")
+    }
+    Ok(take location)
+}
+
+fn response(
+    ch: Channel,
+    mut rx: Traffic,
+    limit: u64,
+    mut method: String,
+) -> Result[Reply, String] waits {
+    let mut buffer: Bytes = []
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.response_cursor()
+    let mut pending = std.tls_record.handshake_buffer()
+    let mut decoder = std.http.decoder(Empty, head, limit, std.http1.HEAD_MAX)
+    let mut headers = true
+    let mut location: Option[String] = None
+    let mut payload: Bytes = []
+    loop {
+        let (kind, data) = read_record(ch, mut rx, false)?
+        if kind == 22 {
+            std.tls_record.handshake_push(mut pending, data) ?=> |_| "invalid TLS control"
+            while let Some(
+                ticket,
+            ) = (std.tls_record.handshake_next(mut pending) ?=> |_| "bad ticket") {
+                if ticket.msg_type != 4 {
+                    return Error("unexpected TLS control")
+                }
+            }
+            continue
+        }
+        if kind != 23 || std.tls_record.handshake_pending(pending) {
+            return Error("truncated HTTP response")
+        }
+        list.append(mut buffer, data)
+        let mut at = 0u64
+        if headers {
+            match std.http1.resume(buffer, mut head, mut cursor) {
+                Partial => continue,
+                Complete => {},
+                _ => return Error("invalid HTTP response"),
+            }
+            let frame = std.http.response_framing(buffer, view head, method == "HEAD", limit)
+                ?=> |_| "invalid HTTP framing or response too large"
+            if frame == CloseDelimited {
+                return Error("missing HTTP length or chunked encoding")
+            }
+            location = response_location(buffer, head, method)?
+            if head.status == 303 {
+                method = "GET"
+            }
+            decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
+            headers = false
+            at = head.end
+        }
+        loop {
+            let progress = std.http.decode(mut decoder, list.slice(buffer, at, list.len(buffer)))
+            match progress {
+                Data(span) => {
+                    list.append(mut payload, list.slice(buffer, at + span.start, at + span.end))
+                    at += decoder.used
+                },
+                Done => {
+                    if at + decoder.used != list.len(buffer) {
+                        return Error("excess HTTP data")
+                    }
+                    return Ok(Reply(location: take location, payload: take payload))
+                },
+                More => break,
+                Failed(e) => {
+                    if e.status == 413 {
+                        return Error("chunked response too large")
+                    }
+                    return Error("invalid chunked response")
+                },
+            }
+        }
+        list.clear(mut buffer)
+    }
+}
+
+fn http_exchange(
+    ch: Channel,
+    clock: Clock,
+    random: Random,
+    roots: std.x509_key.AnchorSet,
+    dest: Destination,
+    mut method: String,
+    bearer: Bytes,
+    body: Bytes,
+    limit: u64,
+) -> Result[Reply, String] waits {
+    let (
+        take send,
+        take recv,
+    ) = handshake(ch, clock, random, dest.host_name, roots)
+        ?=> |why| "TLS verification failed for \(dest.authority): \(why)"
+    let mut tx = take send
+    let mut rx = take recv
+    let head = "\(method) \(dest.target) HTTP/1.1\r\nHost: \(dest.authority)\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: \(list.len(body))\r\n"
+    let mut wire = clone(string.as_bytes(head))
+    if !list.is_empty(bearer) {
+        list.append(mut wire, b"Authorization: Bearer ")
+        list.append(mut wire, bearer)
+        list.append(mut wire, b"\r\n")
+    }
+    list.append(mut wire, b"\r\n")
+    send_record(ch, mut tx, 23, wire)?
+    let mut at = 0u64
+    while at < list.len(body) {
+        let end = order.min(at + 16384, list.len(body))
+        send_record(ch, mut tx, 23, list.slice(body, at, end))?
+        at = end
+    }
+    response(ch, mut rx, limit, mut method)
+}
+
+pub fn registry_request(
+    clock: Clock,
+    random: Random,
+    roots: Option[Bytes],
+    url: String,
+    body: Bytes,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] waits {
+    let method = if list.is_empty(body) {
+        "GET"
+    } else {
+        "POST"
+    }
+    https_request(clock, random, roots, url, method, b"", body, limit, deadline)
+}
+
+pub fn https_request(
+    clock: Clock,
+    random: Random,
+    roots: Option[Bytes],
+    url: String,
+    verb: String,
+    bearer: Bytes,
+    body: Bytes,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] waits {
+    if list.len(bearer) > 4096 {
+        return Error("bearer token too long")
+    }
+    for c in bearer {
+        if c <= 32 || c >= 127 {
+            return Error("invalid bearer token")
+        }
+    }
+    let local = option.is_some(roots)
+    let mut dest = destination(url, local)?
+    let trust = if let Some(pem) = roots {
+        std.x509_key.anchors_from_pem(pem) ?=> |_| "TLS verification failed: invalid roots"
+    } else {
+        let mut bundle: Bytes = list.with_capacity(4194304)
+        if registry_io(mut bundle, 4, 0, b"", deadline) != 1 {
+            return Error("cannot read trust roots")
+        }
+        let (take parsed, _) = std.x509_key.anchors_from_pem_parsable(bundle)
+        take parsed
+    }
+    let mut method = clone(verb)
+    let mut current = clone(url)
+    let mut seen: List[String] = []
+    let mut remaining = limit
+    let mut authorized = true
+    loop {
+        for previous in seen {
+            if previous == current {
+                return Error("redirect loop")
+            }
+        }
+        if list.len(seen) > 5 {
+            return Error("too many redirects")
+        }
+        list.push(mut seen, clone(current))
+        let mut empty: Bytes = []
+        let fd = registry_io(mut empty, 0, dest.port, string.as_bytes(dest.host_name), deadline)
+        if fd == 0 {
+            return Error("cannot fetch from \(dest.authority)")
+        }
+        let token = if authorized {
+            clone(bearer)
+        } else {
+            b""
+        }
+        let result = http_exchange(
+            Channel(fd, deadline),
+            clock,
+            random,
+            trust,
+            dest,
+            mut method,
+            token,
+            body,
+            remaining,
+        )
+        let _ = registry_io(mut empty, 3, fd, b"", deadline)
+        let Reply(take location, take payload) = result?
+        let Some(next) = location else {
+            return Ok(take payload)
+        }
+        remaining -= list.len(payload)
+        current = redirect_url(current, next)?
+        let target = destination(current, local)?
+        authorized = authorized && target.authority == dest.authority
+        dest = take target
+    }
+}

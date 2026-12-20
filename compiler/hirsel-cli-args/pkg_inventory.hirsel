@@ -1,0 +1,327 @@
+pub fn standard_table() -> List[ToolchainLockEntry] {
+    [ToolchainLockEntry(id: "std@1", version: "1.0.0", root: "", bindings: [])]
+}
+
+fn program(d: Dir, base: String, dir: String) -> Result[DepMember, String] waits {
+    if string.contains(dir, "/")
+        || string.is_empty(dir)
+        || dep_edit_core.dep_norm_dir_rel(dir) != Some(clone(dir)) {
+        return Error("bad program directory")
+    }
+    let path = dep_edit_core.dep_join_rel(base, dir)
+    let doc = read_doc(d, map.new(), dep_edit_core.dep_join_rel(path, "hirsel.hcfg"))?
+    read_member(doc, source.hcfg.root(), path, base, [], false, false)
+}
+
+pub fn installed_table(
+    d: Dir,
+    libraries: String,
+) -> Result[List[ToolchainLockEntry], String] waits {
+    let base = dep_edit_core.dep_join_rel(libraries, "programs")
+    let doc = read_doc(d, map.new(), dep_edit_core.dep_join_rel(base, "toolchain-packages.hcfg"))?
+    let items = field_node(doc, source.hcfg.root(), "packages")?
+    let n = source.hcfg.node(doc, items)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected toolchain packages")
+    }
+    let mut table = standard_table()
+    let mut members: List[DepMember] = []
+    let mut seen: Map[String, bool] = map.new()
+    for i in 0u32 .. n.count {
+        let Some(name) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, items, i)) else {
+            return Error("bad package name")
+        }
+        if name == "std" || map.contains(seen, name) {
+            return Error("duplicate toolchain package \(name)")
+        }
+        map.insert(mut seen, clone(name), true)
+        let m = program(d, base, name)?
+        if m.name != name {
+            return Error("expected toolchain package \(name), found \(m.name)")
+        }
+        list.push(
+            mut table,
+            ToolchainLockEntry(
+                id: clone(m.id),
+                version: clone(m.version_str),
+                root: "",
+                bindings: [],
+            ),
+        )
+        list.push(mut members, take m)
+    }
+    for i in 0u64 .. list.len(members) {
+        let entry = supplied_entry(members[i].id, members[i], table)?
+        table[i + 1] = take entry
+    }
+    Ok(take table)
+}
+
+pub fn triple(target: String) -> Result[String, String] {
+    match target {
+        "linux-x86_64" => Ok("x86_64-unknown-linux-gnu"),
+        "linux-arm64" => Ok("aarch64-unknown-linux-gnu"),
+        "darwin-arm64" => Ok("aarch64-apple-darwin"),
+        _ => Error("unsupported bundle target \(target)"),
+    }
+}
+
+fn product_rows(
+    doc: source.hcfg.Document,
+    label: String,
+) -> Result[List[(String, source.hcfg.NodeId)], String] {
+    let items = field_node(doc, source.hcfg.root(), label)?
+    let n = source.hcfg.node(doc, items)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected \(label)")
+    }
+    let mut out: List[(String, source.hcfg.NodeId)] = []
+    for i in 0u32 .. n.count {
+        let pair = source.hcfg.child(doc, items, i)
+        let p = source.hcfg.node(doc, pair)
+        if p.kind != source.hcfg.TUPLE || p.count != 2 {
+            return Error("invalid product entry")
+        }
+        let Some(key) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
+            return Error("invalid product key")
+        }
+        list.push(mut out, (take key, source.hcfg.child(doc, pair, 1)))
+    }
+    Ok(take out)
+}
+
+pub fn host_library(doc: source.hcfg.Document, target: String) -> Result[String, String] {
+    let host_id = triple(target)?
+    let mut found: Option[String] = None
+    for (name, node) in product_rows(doc, "hosts")? {
+        if name == host_id {
+            if option.is_some(found) {
+                return Error("duplicate host \(name)")
+            }
+            found = Some(pkg_archive_core.required_text(doc, node, "llvm_library")?)
+        }
+    }
+    let Some(take library) = take found else {
+        return Error("unregistered host \(host_id)")
+    }
+    Ok(take library)
+}
+
+fn source_files(d: Dir, standard: bool) -> Result[List[(String, String, Bytes)], String] waits {
+    let base = if standard {
+        "core/std"
+    } else {
+        "core/core"
+    }
+    let mut paths: List[(String, String)] = []
+    if standard {
+        let doc = read_doc(d, map.new(), "core/std/hirsel.hcfg")?
+        let items = field_node(doc, source.hcfg.root(), "sources")?
+        for (path, parts) in dep_parse_sources(doc, items)? {
+            let mut module = ""
+            std.string.join(mut module, parts, "/")
+            list.push(mut paths, (clone(path), take module))
+        }
+    } else {
+        let mut dirs: List[String] = [""]
+        let mut modules: List[String] = []
+        while let Some(take rel) = list.pop(mut dirs) {
+            let path = if string.is_empty(rel) {
+                clone(base)
+            } else {
+                dep_edit_core.dep_join_rel(base, rel)
+            }
+            let dir = std.dir.narrow(d, path) ?=> |e| pkg_archive_core.io_message(e)
+            for item in listing(dir)? {
+                let name = dep_edit_core.dep_join_rel(rel, item.name)
+                match item.kind {
+                    Directory => if name != "tests" {
+                        list.push(mut dirs, take name)
+                    },
+                    File => if let Some(module) = std.string.strip_suffix(name, ".hirsel") {
+                        list.push(mut modules, clone(module))
+                    },
+                    _ => {},
+                }
+            }
+        }
+        dep_edit_core.dep_sort_strings(mut modules)
+        for module in modules {
+            list.push(mut paths, ("\(module).hirsel", clone(module)))
+        }
+    }
+    let mut files: List[(String, String, Bytes)] = []
+    for (path, module) in paths {
+        let data = dep_read_regular(
+            d,
+            map.new(),
+            dep_edit_core.dep_join_rel(base, path),
+            pkg_archive_core.CONTENT_LIMIT,
+        )?
+        list.push(mut files, (clone(path), clone(module), take data))
+    }
+    Ok(take files)
+}
+
+pub fn inventory(d: Dir, target: String) -> Result[String, String] waits {
+    let doc = read_doc(d, map.new(), "tools/toolchain-dist/product.hcfg")?
+    let library = host_library(doc, target)?
+    let sockets = field_node(doc, source.hcfg.root(), "sockets")?
+    let launcher = pkg_archive_core.required_text(doc, sockets, "launcher")?
+    let operator = pkg_archive_core.required_text(doc, sockets, "operator")?
+    let mut out = "target \(triple(target)?)\nllvm \(library)\nsockets \(launcher) \(operator)\n"
+    let std_doc = read_doc(d, map.new(), "core/std/hirsel.hcfg")?
+    let policy = policy_digest(envelope(std_doc, source.hcfg.root())?)
+    let mut digests: List[Pin] = []
+    for standard in [false, true] {
+        let files = source_files(d, standard)?
+        let label = if standard {
+            "std"
+        } else {
+            "core"
+        }
+        let digest = bundle_digest(standard, files)
+        list.push(mut digests, digest)
+        string.push(
+            mut out, "\(label) \(list.len(files)) \(pkg_archive_core.root_display(digest))\n",
+        )
+    }
+    let combined = standard_digest(policy, digests[0], digests[1])
+    string.push(mut out, "standard \(pkg_archive_core.root_display(combined))\n")
+    let frame = dep_read_regular(
+        d,
+        map.new(),
+        "core/programs/runner/frame-schema.bin",
+        pkg_archive_core.CONTENT_LIMIT,
+    )?
+    string.push(mut out, "frame \(pkg_archive_core.root_display(std.sha256.hash(frame)))\n")
+    let mut table = installed_table(d, "core")?
+    let mut helpers: List[String] = []
+    for (_, node) in product_rows(doc, "helpers")? {
+        if option.is_some(optional_node(doc, node, "source_workspace")?) {
+            continue
+        }
+        if let Some(inner) = optional_node(doc, node, "package")? {
+            let Some(name) = dep_edit_core.dep_cfg_text(doc, inner) else {
+                return Error("bad helper package")
+            }
+            list.push(mut helpers, take name)
+        }
+    }
+    dep_edit_core.dep_sort_strings(mut helpers)
+    for name in dep_edit_core.dep_dedup_sorted(take helpers) {
+        let m = program(d, "core/programs", name)?
+        let mut known = clone(table)
+        list.push(
+            mut known,
+            ToolchainLockEntry(
+                id: clone(m.id),
+                version: clone(m.version_str),
+                root: "",
+                bindings: [],
+            ),
+        )
+        let entry = supplied_entry(m.id, m, known)?
+        string.push(mut out, "helper \(name) \(m.id)\n")
+        list.push(mut table, take entry)
+    }
+    let directory = std.dir.narrow(d, "core/vendor") ?=> |e| pkg_archive_core.io_message(e)
+    let verified = vendor(directory)?
+    let vendored = view verified.packages
+    let mut pinned: List[String] = []
+    for item in vendored {
+        list.push(mut pinned, "vendor sha256:\(item.root) \(item.id) \(item.version)\n")
+    }
+    for (source_id, root) in verified.records {
+        list.push(
+            mut pinned, "commit \(pkg_archive_core.root_display(source_id)) \(pkg_archive_core.root_display(root))\n",
+        )
+    }
+    dep_edit_core.dep_sort_strings(mut pinned)
+    for line in pinned {
+        string.push(mut out, line)
+    }
+    let mut pins: Map[String, String] = map.new()
+    for entry in table {
+        let mut bindings: List[String] = []
+        for binding in entry.bindings {
+            if !string.is_empty(binding.root) {
+                if let Some(old) = map.get(pins, binding.id) {
+                    if old != binding.root {
+                        return Error("conflicting roots for \(binding.id)")
+                    }
+                }
+                let mut present = false
+                for item in vendored {
+                    if item.id == binding.id && item.root == binding.root {
+                        present = true
+                    }
+                }
+                if !present {
+                    return Error("missing vendor pin for \(binding.id)")
+                }
+                map.insert(mut pins, clone(binding.id), clone(binding.root))
+            }
+            list.push(mut bindings, "\(binding.id)=\(binding.root)")
+        }
+        dep_edit_core.dep_sort_strings(mut bindings)
+        string.push(mut out, "package \(entry.id) ")
+        std.string.join(mut out, bindings, " ")
+        string.push(mut out, "\n")
+    }
+    Ok(take out)
+}
+
+fn count_field(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    name: String,
+) -> Result[u64, String] {
+    let n = source.hcfg.node(doc, field_node(doc, node, name)?)
+    if n.kind != source.hcfg.LITERAL {
+        return Error("expected an integer for \(name)")
+    }
+    let token = source.hcfg.token(doc, n.token)
+    if token.kind != source.lex.INTEGER {
+        return Error("expected an integer for \(name)")
+    }
+    let value = source.number.integer(doc.source, token, source.number.U64, false)
+        ?=> |_| "invalid \(name)"
+    Ok(int.narrow(value.magnitude))
+}
+
+fn envelope(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+) -> Result[publish_core.PublishBudget, String] {
+    let Some(c) = optional_node(doc, node, "comptime")? else {
+        return Ok(publish_core.default_publish_budget())
+    }
+    let Some(
+        activations,
+    ) = dep_edit_core.dep_cfg_u32(doc, field_node(doc, c, "activations")?) else {
+        return Error("invalid activation limit")
+    }
+    Ok(publish_core.PublishBudget(
+        steps: count_field(doc, c, "steps")?,
+        bytes: count_field(doc, c, "bytes")?,
+        activations,
+        package_steps: count_field(doc, c, "package_steps")?,
+    ))
+}
+
+pub fn policy_digest(budget: publish_core.PublishBudget) -> Inline[u8, 32] {
+    let mut hash = std.sha256.start()
+    bundle_part(mut hash, b"hirsel.comptime-envelope.v1")
+    bundle_part(mut hash, b"mem30-mem24-mem34.v1")
+    let mut b: Bytes = []
+    list.put_word_le(mut b, budget.steps)
+    list.put_word_le(mut b, budget.bytes)
+    list.put_word_le(mut b, budget.activations)
+    list.put_word_le(mut b, budget.package_steps)
+    bundle_part(mut hash, list.slice(b, 0, 8))
+    bundle_part(mut hash, list.slice(b, 8, 16))
+    bundle_part(mut hash, list.slice(b, 16, 20))
+    bundle_part(mut hash, list.slice(b, 20, 28))
+    std.sha256.finish(hash)
+}

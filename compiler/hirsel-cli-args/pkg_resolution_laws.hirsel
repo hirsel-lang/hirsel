@@ -1,0 +1,903 @@
+const ORIGIN: String = "https://registry.example"
+
+const ID: String = "example.test/lib@1"
+
+fn digest_bytes(d: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = []
+    pkg_archive_core.write_digest(mut out, d)
+    take out
+}
+
+fn fixture_key(seed: Bytes, name: String, kind: u8) -> (String, Bytes, Bytes) {
+    let key = ed25519_core.ed25519_public_key(seed)
+    let mut tagged: Bytes = [kind]
+    list.append(mut tagged, key)
+    let mut raw = clone(string.as_bytes(name))
+    list.push(mut raw, b'\n')
+    list.append(mut raw, tagged)
+    let d = std.sha256.hash(raw)
+    let hex = pkg_archive_core.hex_of(d)
+    (
+        "\(name)+\(string.slice(hex,0,8))+\(std.base64.encode_string(tagged))",
+        take key,
+        [d[0], d[1], d[2], d[3]],
+    )
+}
+
+fn signature(seed: Bytes, name: String, body: String, time: Option[u8]) -> String {
+    let kind = if option.is_some(time) {
+        4u8
+    } else {
+        1u8
+    }
+    let (_, key, id) = fixture_key(seed, name, kind)
+    let mut data = take id
+    let mut input = clone(body)
+    if let Some(t) = time {
+        list.append(mut data, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, t])
+        input = "cosignature/v1\ntime \(t)\n\(body)"
+    }
+    list.append(mut data, ed25519_core.ed25519_sign(seed, key, string.as_bytes(input)))
+    "— \(name) \(std.base64.encode_string(data))\n"
+}
+
+fn note(prefix: String, size: u64, root: Inline[u8, 32]) -> Bytes {
+    let body = "registry.example/\(prefix)\n\(size)\n\(std.base64.encode_string(digest_bytes(root)))\n"
+    let signed = signature(digest_bytes([1u8; 32]), "registry.example", body, None)
+    string.into_bytes("\(body)\n\(signed)")
+}
+
+fn row(version: String, root: Inline[u8, 32], minimum: String, time: u64) -> Bytes {
+    release_row(ID, version, root, minimum, time)
+}
+
+fn release_row(
+    id: String,
+    version: String,
+    root: Inline[u8, 32],
+    minimum: String,
+    time: u64,
+) -> Bytes {
+    let hex = pkg_archive_core.hex_of(root)
+    let key = std.base64.encode_string(digest_bytes([3u8; 32]))
+    let mut sig = digest_bytes([4u8; 32])
+    list.append(mut sig, digest_bytes([5u8; 32]))
+    let proof = std.base64.encode_string(sig)
+    string.into_bytes(
+        "[\"release\",\"\(id)\",\"\(version)\",\"\(minimum)\",\"\(hex)\",\"lib\",null,\"\(time)\",\"1\",\"\(hex)\",\"\(hex)\",\"1\",[[\"ed25519\",\"\(key)\"],\"\(hex)\",null,\"\(proof)\"]]",
+    )
+}
+
+fn bundle(rows: List[Bytes]) -> Bytes {
+    let mut out: Bytes = []
+    for r in rows {
+        list.push(mut out, int.truncate(list.len(r) >> 8u64))
+        list.push(mut out, int.truncate(list.len(r)))
+        list.append(mut out, r)
+    }
+    take out
+}
+
+fn leaf(row: Bytes) -> Inline[u8, 32] {
+    let mut data: Bytes = [0u8]
+    list.append(mut data, row)
+    std.sha256.hash(data)
+}
+
+fn node(left: Inline[u8, 32], right: Inline[u8, 32]) -> Inline[u8, 32] {
+    let mut data: Bytes = [1u8]
+    list.append(mut data, digest_bytes(left))
+    list.append(mut data, digest_bytes(right))
+    std.sha256.hash(data)
+}
+
+fn trust() -> pkg_registry.Trust {
+    let (key, _, _) = fixture_key(digest_bytes([1u8; 32]), "registry.example", 1u8)
+    pkg_registry.Trust(
+        origin: ORIGIN,
+        release_key: clone(key),
+        status_key: take key,
+        legal_key: [0u8; 32],
+        witnesses: None,
+        freshness: 60,
+    )
+}
+
+fn query() -> pkg_registry.Query {
+    pkg_registry.Query(
+        id: ID,
+        exact: None,
+        current: None,
+        minimum: (0u32, 6u32, 0u32),
+        age: 10,
+        constraints: [],
+    )
+}
+
+fn unexpected(url: String, _limit: u64) -> Result[Bytes, String] waits {
+    fail("unexpected transport \(url)")
+}
+
+@test
+fn signed_history_selection_and_verified_cache(store: Dir) -> Result[(), String] waits {
+    let (
+        raw,
+        root,
+    ) = pkg_archive_core.encode_content_v7(
+        "example.test/lib",
+        1u32,
+        10u32,
+        0u32,
+        "",
+        (0u32, 6u32, 0u32),
+        [],
+        [("lib.hirsel", ["lib"], b"pub fn ok() -> bool { true }\n")],
+        [],
+    )
+    let a = row("1.10.0", root, "0.6.0", 10)
+    let b = row("1.9.9", [2u8; 32], "0.5.0", 20)
+    let c = row("1.11.0", [3u8; 32], "0.7.0", 30)
+    let d = row("1.12.0", [4u8; 32], "0.6.0", 99)
+    let log = note("log", 4, node(node(leaf(a), leaf(b)), node(leaf(c), leaf(d))))
+    let entries = bundle([clone(a), clone(b), clone(c), clone(d)])
+    let status = note("status", 0, std.sha256.hash(b""))
+    let policy = trust()
+    let history = pkg_registry.refresh(
+        policy,
+        None,
+        100,
+        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+            if url == "\(ORIGIN)/log/checkpoint" && limit == 131072 {
+                return Ok(clone(log))
+            }
+            if url == "\(ORIGIN)/status/checkpoint" {
+                return Ok(clone(status))
+            }
+            if url == "\(ORIGIN)/log/tile/entries/000.p/4" {
+                return Ok(clone(entries))
+            }
+            Error("wrong registry request \(url)")
+        },
+    )?
+    let mut q = query()
+    assert(pkg_registry.select_release(history, q, 100)? == ("1.10.0", root))
+    q.exact = Some("1.12.0")
+    assert(pkg_registry.select_release(history, q, 100)? == ("1.12.0", [4u8; 32]))
+    q.exact = None
+    q.current = Some([5u8; 32])
+    assert(
+        pkg_registry.select_release(history, q, 100)
+            == Error("current root lacks verified release inclusion"),
+    )
+    q.current = None
+    let Error(missing) = pkg_registry.fetch(history, q, 100, store, true, unexpected) else {
+        fail("offline miss accepted")
+    }
+    assert(missing == "\(ID) is missing from the offline package store")
+    let Error(
+        _,
+    ) = pkg_registry.fetch(
+        history,
+        q,
+        100,
+        store,
+        false,
+        scoped fn(_url: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(pkg_archive_core.zstd_raw_frame(b"wrong"))
+        },
+    ) else {
+        fail("wrong frame installed")
+    }
+    let Ok(None) = pkg_archive_core.store_read(store, root) else {
+        fail("wrote on refusal")
+    }
+    let read = scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+        if url != "\(ORIGIN)/c/\(pkg_archive_core.hex_of(root)).zst" {
+            return Error("wrong frame path")
+        }
+        Ok(pkg_archive_core.zstd_raw_frame(raw))
+    }
+    let dep = published(root, "Registry(\"\(ORIGIN)\")")
+    let mut ws = workspace([member("local/app", "app", dep, "")?], 1)
+    ws.members[0].minimum = (0u32, 5u32, 0u32)
+    let Error(
+        _,
+    ) = pkg_resolve.resolve_registry(
+        store,
+        ws,
+        store,
+        [],
+        [],
+        false,
+        history,
+        100,
+        false,
+        read,
+    ) else {
+        fail("accepted incompatible closure")
+    }
+    let Ok(None) = pkg_archive_core.store_read(store, root) else {
+        fail("cached failed workspace")
+    }
+    ws.members[0].minimum = (0u32, 6u32, 0u32)
+    let resolution = pkg_resolve.resolve_registry(
+        store,
+        ws,
+        store,
+        [],
+        [],
+        false,
+        history,
+        100,
+        false,
+        read,
+    )?
+    let rows = pkg_archive_core.parse_lock_rows(resolution.lock)?
+    assert(rows[0].source_display == "registry:\(ORIGIN)" && rows[0].root == Some(root))
+    let off = pkg_resolve.resolve_registry(
+        store,
+        ws,
+        store,
+        [],
+        [],
+        false,
+        history,
+        100,
+        true,
+        unexpected,
+    )?
+    assert(off.lock == resolution.lock)
+    assert(pkg_registry.fetch(history, q, 100, store, true, unexpected)?.raw == raw)
+    ws.members[0].deps[0].locator_arg = "https://other.example"
+    let Error(
+        why,
+    ) = pkg_resolve.resolve_registry(
+        store,
+        ws,
+        store,
+        [],
+        [],
+        false,
+        history,
+        100,
+        true,
+        unexpected,
+    ) else {
+        fail("reused history for another origin")
+    }
+    assert(why == "untrusted registry origin https://other.example")
+    let Error(
+        rollback,
+    ) = pkg_registry.refresh(
+        policy,
+        Some(clone(history)),
+        100,
+        scoped fn(_url: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(note("log", 1, leaf(a)))
+        },
+    ) else {
+        fail("accepted rollback")
+    }
+    assert(rollback == "registry log conflict")
+    let Error(
+        why,
+    ) = pkg_registry.refresh(
+        policy,
+        None,
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            if url == "\(ORIGIN)/log/checkpoint" {
+                return Ok(clone(log))
+            }
+            Ok(bundle([clone(b), clone(a), clone(c), clone(d)]))
+        },
+    ) else {
+        fail("accepted reordered entries")
+    }
+    assert(why == "registry Merkle root mismatch")
+    Ok(())
+}
+
+fn grant(name: String) -> Option[u32] {
+    if name == "Clock" {
+        Some(1u32)
+    } else {
+        None
+    }
+}
+
+fn member(
+    name: String,
+    dir: String,
+    deps: String,
+    tests: String,
+) -> Result[pkg_resolve.DepMember, String] {
+    let data = "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [], dependencies: [\(deps)], tests: Some(Tests(sources: [],dependencies: Some([\(tests)]))))"
+    let doc = source.hcfg.read(string.into_bytes(take data), source.hcfg.limits())
+        ?=> |_| "invalid fixture"
+    pkg_resolve.member(
+        doc,
+        source.hcfg.root(),
+        dir,
+        dep_edit_core.dep_join_rel(dir, "hirsel.hcfg"),
+        [],
+        "",
+        true,
+        clone(name),
+        "1.0.0",
+        (1u32, 0u32, 0u32, ""),
+        (0u32, 6u32, 0u32),
+        grant,
+    )
+}
+
+fn workspace(take members: List[pkg_resolve.DepMember], declared: u64) -> pkg_resolve.DepWorkspace {
+    let mut by_id: Map[String, u64] = map.new()
+    let mut by_dir: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(members) {
+        map.insert(mut by_id, clone(members[i].id), i)
+        map.insert(mut by_dir, clone(members[i].dir_rel), i)
+    }
+    pkg_resolve.DepWorkspace(
+        root_bytes: b"pkg_v1.Workspace(members: [\"app\"])",
+        declared,
+        is_workspace: true,
+        has_root_package: false,
+        root_rel: "",
+        root_manifest_rel: "hirsel.hcfg",
+        selected_idx: None,
+        workspace_deps: [],
+        members: take members,
+        by_id: take by_id,
+        by_dir: take by_dir,
+    )
+}
+
+fn path(alias: String) -> String {
+    "(\"\(alias)\",Path(package: \"local/\(alias)\",major: 1,path: \"../\(alias)\",authority: []))"
+}
+
+fn published(root: Inline[u8, 32], locator: String) -> String {
+    "(\"lib\",Published(package: \"example.test/lib\",major: 1,root: \"\(pkg_archive_core.root_display(root))\",locator: \(locator),authority: []))"
+}
+
+@test
+fn workspace_test_isolation_cycles_and_reconciliation() -> Result[(), String] {
+    let ws = workspace(
+        [
+            member("local/app", "app", path("lib"), path("testkit"))?,
+            member("local/lib", "lib", "", "")?,
+            member("local/testkit", "testkit", "", "")?,
+        ],
+        1,
+    )
+    let (prod, _, _) = pkg_resolve.dep_build_lock_bytes(ws, [], "hirsel.lock", false)?
+    let (tests, _, _) = pkg_resolve.dep_build_lock_bytes(ws, [], "hirsel.test.lock", true)?
+    let rows = pkg_archive_core.parse_lock_rows(prod)?
+    assert(list.len(rows) == 2 && rows[0].id == "local/app@1" && rows[0].edges == ["local/lib@1"])
+    let all = pkg_archive_core.parse_lock_rows(tests)?
+    assert(list.len(all) == 3 && all[0].edges == ["local/lib@1", "local/testkit@1"])
+    assert(!pkg_archive_core.reconcile_lock("hirsel.lock", Some(clone(prod)), prod, true, true)?)
+    assert(
+        pkg_archive_core.reconcile_lock("hirsel.lock", None, prod, true, true)
+            == Error("hirsel.lock is missing under --frozen"),
+    )
+    assert(
+        pkg_archive_core.reconcile_lock("hirsel.lock", Some(clone(tests)), prod, true, false)
+            == Error("hirsel.lock is out of date under --locked"),
+    )
+    assert(pkg_archive_core.reconcile_lock("hirsel.lock", Some(clone(tests)), prod, false, true)?)
+    let Error(
+        _,
+    ) = pkg_archive_core.reconcile_lock(
+        "hirsel.lock",
+        Some(b"version = 1\n"),
+        prod,
+        false,
+        false,
+    ) else {
+        fail("rewrote TOML")
+    }
+    let cycle = workspace(
+        [
+            member("local/app", "app", path("lib"), "")?,
+            member("local/lib", "lib", path("app"), "")?,
+        ],
+        1,
+    )
+    let Error(reason) = pkg_resolve.dep_build_lock_bytes(cycle, [], "hirsel.lock", false) else {
+        fail("accepted cycle")
+    }
+    assert(reason == "dependency cycle involving local/app@1")
+    let Error(_) = member("local/app", "app", published([0u8; 32], "Unknown"), "") else {
+        fail("unknown locator became Store")
+    }
+    let Error(
+        _,
+    ) = member(
+        "local/app",
+        "app",
+        published([0u8; 32], "Registry(\"http://bad.example\")"),
+        "",
+    ) else {
+        fail("insecure registry")
+    }
+    Ok(())
+}
+
+@test
+fn workspace_fetch_checks_both_graphs_before_writes(d: Dir) -> Result[(), String] waits {
+    let (
+        raw,
+        root,
+    ) = pkg_archive_core.encode_content_v7(
+        "example.test/lib",
+        1u32,
+        2u32,
+        3u32,
+        "",
+        (0u32, 6u32, 0u32),
+        [],
+        [("lib.hirsel", ["lib"], b"pub fn ok() -> bool { true }\n")],
+        [],
+    )
+    let archive = pkg_archive_core.encode_library_archive(root, [(root, clone(raw))], None)
+    result.unwrap(std.file.write(d, "lib.hpkg", archive))
+    let dep = published(root, "Archive(\"../lib.hpkg\")")
+    let other = published([7u8; 32], "Store")
+    let conflict = workspace(
+        [member("local/app", "app", dep, "")?, member("local/tests", "tests", "", other)?],
+        2,
+    )
+    let Error(
+        reason,
+    ) = pkg_resolve.sync_locks(d, conflict, None, [], [], Some("cache"), false, true) else {
+        fail("accepted conflicting pins")
+    }
+    assert(reason == "\(ID) is bound to more than one root")
+    assert(pkg_resolve.dep_read_optional(d, map.new(), "hirsel.lock", 8192)? == None)
+    let Error(NotFound) = host.stat(d, "cache") else {
+        fail("installed before test resolution")
+    }
+    let ws = workspace([member("local/app", "app", dep, "")?], 1)
+    pkg_resolve.sync_locks(d, ws, None, [], [], Some("cache"), false, true)?
+    let cache = result.unwrap(host.open_dir(d, "cache"))
+    let Some(content) = pkg_archive_core.store_read(cache, root)? else {
+        fail("archive was not installed")
+    }
+    assert(content.version == "1.2.3" && content.raw == raw)
+    let lock = pkg_resolve.dep_read_regular(d, map.new(), "hirsel.lock", 8192)?
+    let rows = pkg_archive_core.parse_lock_rows(lock)?
+    assert(rows[0].source_display == "archive:lib.hpkg" && rows[0].root == Some(root))
+    let before = result.unwrap(host.stat(d, "hirsel.lock"))
+    pkg_resolve.sync_locks(d, ws, Some(cache), [], [], None, true, true)?
+    assert(result.unwrap(host.stat(d, "hirsel.lock")).inode == before.inode)
+    Ok(())
+}
+
+fn witnessed(prefix: String, second: bool) -> Bytes {
+    let empty = std.base64.encode_string(digest_bytes(std.sha256.hash(b"")))
+    let body = "registry.example/\(prefix)\n0\n\(empty)\n"
+    let signed = signature(digest_bytes([1u8; 32]), "registry.example", body, None)
+    let first = signature(digest_bytes([2u8; 32]), "one.example", body, Some(40u8))
+    let last = if second {
+        signature(digest_bytes([3u8; 32]), "two.example", body, Some(99u8))
+    } else {
+        ""
+    }
+    string.into_bytes("\(body)\n\(signed)\(first)\(last)")
+}
+
+@test
+fn witness_quorum_origin_and_freshness() -> Result[(), String] waits {
+    let mut policy = trust()
+    let (a, _, _) = fixture_key(digest_bytes([2u8; 32]), "one.example", 4u8)
+    let (b, _, _) = fixture_key(digest_bytes([3u8; 32]), "two.example", 4u8)
+    policy.witnesses = Some((take a, take b))
+    let log = witnessed("log", true)
+    let status = witnessed("status", true)
+    let supply = scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+        if url == "\(ORIGIN)/log/checkpoint" {
+            return Ok(clone(log))
+        }
+        Ok(clone(status))
+    }
+    let history = pkg_registry.refresh(policy, None, 100, supply)?
+    assert(pkg_registry.select_release(history, query(), 101) == Error("stale registry witness"))
+    let Error(stale) = pkg_registry.refresh(policy, None, 101, supply) else {
+        fail("accepted expired witness")
+    }
+    assert(stale == "stale registry witness")
+    let Error(
+        quorum,
+    ) = pkg_registry.refresh(
+        policy,
+        None,
+        100,
+        scoped fn(_url: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(witnessed("log", false))
+        },
+    ) else {
+        fail("accepted a single witness")
+    }
+    assert(quorum == "missing checkpoint signatures")
+    let Error(
+        wrong,
+    ) = pkg_registry.refresh(
+        policy,
+        None,
+        100,
+        scoped fn(_url: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(clone(status))
+        },
+    ) else {
+        fail("accepted status signatures on release log")
+    }
+    assert(wrong == "wrong checkpoint origin")
+    Ok(())
+}
+
+@test
+fn retirement_history_is_chained_to_the_selected_root() -> Result[(), String] waits {
+    let pin = [8u8; 32]
+    let release = row("1.0.0", pin, "0.6.0", 10)
+    let hex = pkg_archive_core.hex_of(pin)
+    let key = std.base64.encode_string(digest_bytes([8u8; 32]))
+    let mut sig = digest_bytes([4u8; 32])
+    list.append(mut sig, digest_bytes([5u8; 32]))
+    let proof = std.base64.encode_string(sig)
+    let auth = "[[\"ed25519\",\"\(key)\"],\"\(hex)\",null,\"\(proof)\"]"
+    let retire = string.into_bytes(
+        "[\"retire\",\"\(hex)\",null,\"other\",\"retired\",\"11\",\(auth)]",
+    )
+    let previous = pkg_archive_core.hex_of(leaf(retire))
+    let reinstate = string.into_bytes(
+        "[\"reinstate\",\"\(hex)\",\"\(previous)\",\"restored\",\"12\",\(auth)]",
+    )
+    let log = note("log", 1, leaf(release))
+    let policy = trust()
+    let initial = pkg_registry.refresh(
+        policy,
+        None,
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            if url == "\(ORIGIN)/log/checkpoint" {
+                return Ok(clone(log))
+            }
+            if url == "\(ORIGIN)/log/tile/entries/000.p/1" {
+                return Ok(bundle([clone(release)]))
+            }
+            if url == "\(ORIGIN)/status/checkpoint" {
+                return Ok(note("status", 1, leaf(retire)))
+            }
+            Ok(bundle([clone(retire)]))
+        },
+    )?
+    assert(
+        pkg_registry.select_release(initial, query(), 100) == Error("no eligible release of \(ID)"),
+    )
+    let restored = pkg_registry.refresh(
+        policy,
+        Some(clone(initial)),
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            if url == "\(ORIGIN)/log/checkpoint" {
+                return Ok(clone(log))
+            }
+            if url == "\(ORIGIN)/log/tile/entries/000.p/1" {
+                return Ok(bundle([clone(release)]))
+            }
+            if url == "\(ORIGIN)/status/checkpoint" {
+                return Ok(note("status", 2, node(leaf(retire), leaf(reinstate))))
+            }
+            Ok(bundle([clone(retire), clone(reinstate)]))
+        },
+    )?
+    assert(pkg_registry.select_release(restored, query(), 100)? == ("1.0.0", pin))
+    Ok(())
+}
+
+@test
+fn selected_floor_preserves_tested_root_and_rejects_exact(d: Dir) -> Result[(), String] waits {
+    let files: List[
+        (String, List[String], Bytes),
+    ] = [("lib.hirsel", ["lib"], b"pub fn ok() -> bool { true }\n")]
+    let minimum = (0u32, 6u32, 0u32)
+    let (
+        old,
+        tested,
+    ) = pkg_archive_core.encode_content_v7(
+        "example.test/child",
+        1,
+        2,
+        3,
+        "",
+        minimum,
+        [],
+        files,
+        [],
+    )
+    let (
+        newer,
+        selected,
+    ) = pkg_archive_core.encode_content_v7(
+        "example.test/child",
+        1,
+        3,
+        0,
+        "",
+        minimum,
+        [],
+        files,
+        [],
+    )
+    let _ = pkg_archive_core.store_install(d, selected, newer)?
+    for tag in [2u8, 1u8] {
+        let binding = publish_core.PublishDepSpec(
+            alias: "child",
+            package_name: "example.test/child",
+            major: 1,
+            tag,
+            root: Some(tested),
+            minor: 2,
+            patch: 3,
+        )
+        let (
+            raw,
+            root,
+        ) = publish_core.pub_encode_v7_content_pure(
+            ID,
+            "example.test/lib",
+            1,
+            0,
+            0,
+            "",
+            minimum,
+            publish_core.default_publish_budget(),
+            [take binding],
+            [
+                publish_core.PublishSourceSpec(
+                    rel_path: "lib.hirsel",
+                    mod_parts: ["lib"],
+                    data: clone(files[0].2),
+                ),
+            ],
+            [],
+            false,
+        )?
+        let archive = pkg_archive_core.encode_library_archive(
+            root,
+            [(root, take raw), (tested, clone(old))],
+            None,
+        )
+        result.unwrap(std.file.write(d, "parent.hpkg", archive))
+        let mut ws = workspace(
+            [member("local/app", "app", published(root, "Archive(\"../parent.hpkg\")"), "")?],
+            1,
+        )
+        ws
+            .root_bytes = string.into_bytes(
+            "pkg_v1.Workspace(members: [\"app\"], selections: Some([(\"example.test/child@1\",Selection(root: \"\(pkg_archive_core.root_display(selected))\",locator: Store))]))",
+        )
+        let got = pkg_resolve.resolve(d, ws, Some(d), [], [], false)
+        if tag == 1 {
+            let Error(reason) = got else {
+                fail("exact root displaced")
+            }
+            assert(reason == "selected example.test/child@1 1.3.0 violates a dependency constraint")
+            continue
+        }
+        let result = got?
+        let rows = pkg_archive_core.parse_lock_rows(result.lock)?
+        assert(list.len(rows) == 3 && rows[0].root == Some(selected))
+        assert(rows[1].tested == [("example.test/child@1", tested)])
+        let (rebuilt, _, _) = pkg_resolve.dep_build_lock_bytes(ws, rows, "hirsel.lock", false)?
+        assert(rebuilt == result.lock)
+        ws.members[0].guests = [("guest", "lib")]
+        let Error(reason) = pkg_resolve.resolve(d, ws, Some(d), [], [], false) else {
+            fail("guest archive silently rebound to the selected child")
+        }
+        assert(
+            reason
+                == "guest archive binds example.test/child@1 to \(pkg_archive_core.root_display(tested)), but the workspace selects \(pkg_archive_core.root_display(selected))",
+        )
+        ws.members[0].guests = []
+        ws.members[0].minimum = (0u32, 5u32, 0u32)
+        let Error(reason) = pkg_resolve.resolve(d, ws, Some(d), [], [], false) else {
+            fail("lost transitive minimum")
+        }
+        assert(
+            reason
+                == "local/app@1 declares min_hirsel 0.5.0, but the dependency closure requires Hirsel 0.6.0",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn invalid_lock_pins_and_publication_edges_are_refused() {
+    let m = publish_core.PublishTopoMember(id: "local/app@1", path_dep_indices: [1u64])
+    assert(
+        publish_core.pub_topological_order_graph([clone(m)], Some(1u64), false)
+            == Error("invalid selected workspace member"),
+    )
+    assert(
+        publish_core.pub_topological_order_graph([clone(m)], None, true)
+            == Error("invalid workspace path dependency"),
+    )
+    let pin = pkg_archive_core.root_display([7u8; 32])
+    let unknown = "Published(version: \"1.0.0\",root: \"\(pin)\",source: Store,tested: Some([TestedOverride(edge: \"example.test/missing@1\",root: \"\(pin)\")]))"
+    for kind in [take unknown, "Member(version: \"1.0.0\",dir: \".\",exact_root: \"bad\")"] {
+        let bad = string.into_bytes(
+            "pkg_v1.Lock(packages: [(\"\(ID)\", LockRow(kind: \(kind),edges: []))])",
+        )
+        let Error(_) = pkg_archive_core.parse_lock_rows(bad) else {
+            fail("accepted malformed lock pin")
+        }
+    }
+}
+
+@test
+fn cached_advisory_requires_canonical_osv_and_signed_consistency(
+    store: Dir,
+) -> Result[(), String] waits {
+    let root = [8u8; 32]
+    let release = row("1.2.3", root, "0.6.0", 10)
+    let hex = pkg_archive_core.hex_of(root)
+    let key = std.base64.encode_string(digest_bytes([8u8; 32]))
+    let mut sig = digest_bytes([4u8; 32])
+    list.append(mut sig, digest_bytes([5u8; 32]))
+    let proof = std.base64.encode_string(sig)
+    let auth = "[[\"ed25519\",\"\(key)\"],\"\(hex)\",null,\"\(proof)\"]"
+    let doc =
+        "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"example.test/lib\"},\"ranges\":[{\"events\":[{\"fixed\":\"1.3.0\"},{\"introduced\":\"1.1.0+build\"}],\"type\":\"SEMVER\"}]}],\"id\":\"OSV-1\",\"modified\":\"2026-01-01\"}"
+    let log = note("log", 1, leaf(release))
+    let policy = trust()
+    for valid in [false, true] {
+        let data = if valid {
+            clone(doc)
+        } else {
+            " \(doc)"
+        }
+        let hash = pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(data)))
+        let event = string.into_bytes(
+            "[\"advise\",\"\(hex)\",null,\"OSV-1\",\"\(hash)\",\"11\",\(auth)]",
+        )
+        let got = pkg_registry.cached_history(
+            policy,
+            store,
+            100,
+            false,
+            scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+                if url == "\(ORIGIN)/log/checkpoint" {
+                    return Ok(clone(log))
+                }
+                if url == "\(ORIGIN)/log/tile/entries/000.p/1" {
+                    return Ok(bundle([clone(release)]))
+                }
+                if url == "\(ORIGIN)/status/checkpoint" {
+                    return Ok(note("status", 1, leaf(event)))
+                }
+                if url == "\(ORIGIN)/status/tile/entries/000.p/1" {
+                    return Ok(bundle([clone(event)]))
+                }
+                if url == "\(ORIGIN)/e/\(hash)" {
+                    return Ok(clone(string.as_bytes(data)))
+                }
+                Error("unplanned registry request")
+            },
+        )
+        if !valid {
+            let Error(reason) = got else {
+                fail("noncanonical advisory accepted")
+            }
+            assert(reason == "noncanonical or mismatched OSV document")
+            let Error(_) = pkg_registry.cached_history(policy, store, 100, true, unexpected) else {
+                fail("cached failed replay")
+            }
+        } else {
+            let history = got?
+            assert(map.len(pkg_registry.advisories(history, root)?) == 1)
+        }
+    }
+    let Error(
+        reason,
+    ) = pkg_registry.cached_history(
+        policy,
+        store,
+        101,
+        false,
+        scoped fn(_url: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(note("log", 0, std.sha256.hash(b"")))
+        },
+    ) else {
+        fail("overwrote cache with rollback")
+    }
+    assert(reason == "registry log conflict")
+    let cached = pkg_registry.cached_history(policy, store, 101, true, unexpected)?
+    let entries = pkg_registry.advisories(cached, root)?
+    let Some(evidence) = map.get(entries, "OSV-1") else {
+        fail("missing advisory after replay")
+    }
+    assert(evidence == string.as_bytes(doc))
+    Ok(())
+}
+
+@test
+fn installed_archive_requires_registered_identity_and_edges() -> Result[(), String] {
+    let (
+        raw,
+        root,
+    ) = pkg_archive_core.encode_content_v7(
+        "claim_rule",
+        1,
+        0,
+        0,
+        "",
+        (0u32, 0u32, 0u32),
+        [("std", "std", 1u32, None)],
+        [("lib.hirsel", ["lib"], b"pub fn ok() -> bool { true }\n")],
+        [],
+    )
+    let archive = pkg_archive_core.encode_library_archive(root, [(root, take raw)], None)
+    let id = "claim_rule@1"
+    let mut entry = pkg_resolve.ToolchainLockEntry(
+        id: clone(id),
+        version: "",
+        root: "",
+        bindings: [pkg_resolve.ToolchainLockBinding(id: "std@1", root: "")],
+    )
+    assert(pkg_resolve.registered_archive(id, archive, [clone(entry)])?.head == root)
+    let Error(_) = pkg_resolve.registered_archive(id, archive, []) else {
+        fail("missing supplier")
+    }
+    let Error(_) = pkg_resolve.registered_archive("wrong@1", archive, [clone(entry)]) else {
+        fail("wrong registration")
+    }
+    entry.bindings[0].root = pkg_archive_core.hex_of([0u8; 32])
+    let Error(_) = pkg_resolve.registered_archive(id, archive, [clone(entry)]) else {
+        fail("wrong registered pin")
+    }
+    entry.bindings = []
+    let Error(_) = pkg_resolve.registered_archive(id, archive, [clone(entry)]) else {
+        fail("extra binding")
+    }
+    entry.id = "other@1"
+    let Error(_) = pkg_resolve.registered_archive("other@1", archive, [clone(entry)]) else {
+        fail("substituted archive")
+    }
+    Ok(())
+}
+
+@test
+fn registry_specifiers_and_zero_major_constraints() -> Result[(), String] {
+    let minimum = (0u32, 6u32, 0u32)
+    let name = pkg_registry.query("example.test/lib", minimum, 60)?
+    assert(name.id == "example.test/lib" && option.is_none(name.exact))
+    let major = pkg_registry.query("example.test/lib@1", minimum, 60)?
+    assert(major.id == ID && option.is_none(major.exact))
+    let exact = pkg_registry.query("example.test/lib@1.2.3-rc.2", minimum, 60)?
+    assert(exact.id == ID && exact.exact == Some("1.2.3-rc.2"))
+    for spec in ["example.test/lib@01", "example.test/lib@1.2", "example.test/lib@", "bare@1"] {
+        let Error(_) = pkg_registry.query(spec, minimum, 60) else {
+            fail("accepted invalid registry request")
+        }
+    }
+    let edge = pkg_archive_core.DecodedBinding(
+        alias: "lib",
+        id: "example.test/lib@0",
+        name: "example.test/lib",
+        major: 0,
+        tag: 2,
+        root: Some([1u8; 32]),
+        floor_minor: 2,
+        floor_patch: 3,
+    )
+    assert(pkg_archive_core.accepts_binding(edge, [2u8; 32], (0u32, 2u32, 4u32, "")))
+    assert(!pkg_archive_core.accepts_binding(edge, [2u8; 32], (0u32, 3u32, 0u32, "")))
+    assert(!pkg_archive_core.accepts_binding(edge, [2u8; 32], (0u32, 2u32, 4u32, "rc")))
+    let Error(_) = pkg_archive_core.parse_lock_rows(b"pkg_v1.Package(packages: [])") else {
+        fail("wrong lock type")
+    }
+    Ok(())
+}

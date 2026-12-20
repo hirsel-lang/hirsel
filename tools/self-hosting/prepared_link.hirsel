@@ -5,6 +5,7 @@ fn import_slot_mode(
     owner: u32,
     name: String,
     waits: bool,
+    target: member.Target,
 ) -> Result[member.Member, String] {
     let f = view m.functions[int.widen(id)]
     if f.unit != owner
@@ -13,7 +14,11 @@ fn import_slot_mode(
         || !check.spelled(m, f.name, name) {
         return Error("unexpected launcher declaration")
     }
-    let mut slot = routine(id, b"\x0f\x0b", None)?
+    let mut slot = match target {
+        X86_64Linux => routine(id, b"\x0f\x0b", None)?,
+        Aarch64Linux => arm_member(id, b"\x40\x00\x20\xd4", None, 0)?,
+        Aarch64Darwin => arm_darwin_member(id, b"\x40\x00\x20\xd4", None, 0, [])?,
+    }
     slot.header.origin = member.Function(id)
     slot.defs[0].symbol = member.Function(id)
     Ok(take slot)
@@ -25,13 +30,15 @@ fn import_slot(
     owner: u32,
     name: String,
 ) -> Result[member.Member, String] {
-    import_slot_mode(m, id, owner, name, true)
+    import_slot_mode(m, id, owner, name, true, member.X86_64Linux)
 }
 
 pub fn launcher_object(
     mut m: source.syntax.Module,
     c: check.Checked,
     grants: List[Grant],
+    target: member.Target,
+    identity: String,
 ) -> Result[Bytes, String] {
     if !m.staged[0]
         || m.units[0].package != check.CORE_PACKAGE
@@ -67,6 +74,10 @@ pub fn launcher_object(
         (0, "open_default_store", true),
         (0, "issue_piped", true),
         (0, "write_staged_file", true),
+        (0, "registry_io", true),
+        (0, "release_file", true),
+        (0, "release_probe", true),
+        (0, "hybrid_share", false),
         (1, "dir_view_create_executable", true),
         (1, "dir_view_restrict", true),
         (1, "dir_view_descend", true),
@@ -84,9 +95,9 @@ pub fn launcher_object(
     let mut slots: List[member.Member] = list.new()
     for i in 0u64 .. list.len(specs) {
         let spec = view specs[i]
-        list.push(mut slots, import_slot_mode(m, int.narrow(i), spec.0, spec.1, spec.2)?)
+        list.push(mut slots, import_slot_mode(m, int.narrow(i), spec.0, spec.1, spec.2, target)?)
     }
-    linked_launcher(m, c, grants, take slots, false)
+    linked_launcher(m, c, grants, take slots, false, target, identity)
 }
 
 fn linked_launcher(
@@ -95,24 +106,31 @@ fn linked_launcher(
     grants: List[Grant],
     take slots: List[member.Member],
     publication: bool,
+    target: member.Target,
+    identity: String,
 ) -> Result[Bytes, String] {
     check_layouts(m, c, true)?
     let Some(entry) = c.entry else {
         return Error("missing launcher entry")
     }
     let mut pool: Bytes = list.new()
+    let shift = if target == member.Aarch64Darwin {
+        DARWIN_DYNAMIC
+    } else {
+        0u64
+    }
     let args = grant_data(
         mut pool,
         grants,
         check.STATIC_ROOM - check.static_size(list.len(c.statics), c.static_count),
-        0,
+        shift,
     )?
     let root = 0xFFFFFFFEu32
-    let wrapper = lower.host_entry(m, c, entry, args)?
-    let mut boot = compile(wrapper, root)?
+    let wrapper = lower.host_entry_with_shift(m, c, entry, args, shift)?
+    let mut boot = compile_target(wrapper, root, target)?
     let mut rows: List[
         member.Member,
-    ] = [start(root, true, true, Some(list.len(pool)), member.X86_64Linux, c.root_limit, 0)?]
+    ] = [start(root, true, true, Some(list.len(pool)), target, c.root_limit, 0)?]
     if publication {
         // Only the entry wrapper may acquire the one anchored scratch view.
         let mut bound = false
@@ -134,7 +152,14 @@ fn linked_launcher(
         list.push(mut rows, routine(0xFFFFFFFD, b"\x0f\x0b", None)?)
     }
     let n = list.len(c.signatures)
-    let mut p = lower.program(m, c)
+    let mut marks = check.type_marks(c)
+    let mut probes = lower.probes()
+    let state = if member.is_arm64(target) {
+        BASE
+    } else {
+        STATE
+    }
+    let mut p = lower.planned_for(m, c, None, state, shift, lower.probes(), mut probes, mut marks)
     if let Error(why) = view p.admission {
         return Error(clone(why))
     }
@@ -150,17 +175,15 @@ fn linked_launcher(
     let end = list.len(rows)
     let mut pending: List[u32] = list.new()
     enqueue(mut seen, mut pending, entry)?
-    let mut unused = Batch(
-        target: member.X86_64Linux, next: inputs(false), shared: list.new(), marks: unmarked(),
-    )
+    let mut unused = Batch(target: target, next: inputs(false), shared: list.new(), marks: unmarked())
     compile_waves(
         m,
         c,
         mut p,
         mut seen,
         mut pending,
-        member.X86_64Linux,
-        has_compiler_units(m),
+        target,
+        target == member.X86_64Linux && has_compiler_units(m),
         true,
         mut rows,
         mut unused,
@@ -168,30 +191,34 @@ fn linked_launcher(
     )?
     let features = required_cpu_features(rows)
     if features != 0 {
-        rows[
-            0
-        ] = start(
-            root,
-            true,
-            true,
-            Some(list.len(pool)),
-            member.X86_64Linux,
-            c.root_limit,
-            features,
-        )?
+        rows[0] = start(root, true, true, Some(list.len(pool)), target, c.root_limit, features)?
     }
-    // The pinned, untaped publication program uses Arc for its JSON plans.
-    // These private members add no import slots or entry capabilities.
-    if publication {
-        count_routines(mut rows, member.X86_64Linux, true, false)?
+    let mut imports: Map[member.Symbol, String] = map.new()
+    if member.is_arm64(target) {
+        launcher_imports(mut rows, target, mut imports)?
     }
-    host_routines(mut rows, false)?
-    routines(mut rows)?
-    if let Error((bad, _)) = direct_check.references(rows, 0) {
-        return Error("invalid launcher reference in member \(bad)")
+    count_routines(mut rows, target, true, false)?
+    match target {
+        Aarch64Linux => arm_routines(mut rows, false, false)?,
+        Aarch64Darwin => arm_darwin_routines(mut rows, false, false)?,
+        X86_64Linux => {
+            host_routines(mut rows, false)?
+            routines(mut rows)?
+        },
     }
-    let linked = layout.link(layout.Plan(cell: 64, fill: 0xcc), take rows)
-        ?=> |_| "launcher layout refused"
+    if let Error((bad, fault)) = direct_check.references(rows, 0) {
+        return Error(direct_error.member_ref_error("launcher", rows, bad, fault))
+    }
+    let fill = if member.is_arm64(target) {
+        0u8
+    } else {
+        0xccu8
+    }
+    let linked = layout.link(layout.Plan(cell: 64, fill: fill), take rows)
+        ?=> |f| direct_error.link_error("launcher", Some(target), false, f)
+    if member.is_arm64(target) {
+        return arm_launcher(take linked, rodata(c, pool), end, target, identity, imports)
+    }
     let mut obj: Bytes = list.new()
     list.put_word_le(mut obj, linked.starts[2])
     list.put_word_le(mut obj, linked.starts[end])
@@ -199,4 +226,273 @@ fn linked_launcher(
     list.append(mut obj, linked.image)
     list.append(mut obj, rodata(c, pool))
     Ok(take obj)
+}
+
+fn launcher_imports(
+    mut rows: List[member.Member],
+    target: member.Target,
+    mut imports: Map[member.Symbol, String],
+) -> Result[(), String] {
+    let host = direct.host_names()
+    let mut bound: Map[u32, member.Symbol] = map.new()
+    let n = list.len(rows)
+    for i in 0u64 .. n {
+        for j in 0u64 .. list.len(rows[i].refs) {
+            let member.Runtime(id) = rows[i].refs[j].target else {
+                continue
+            }
+            if let Some(sym) = option.copied(map.get(bound, id)) {
+                rows[i].refs[j].target = sym
+                continue
+            }
+            let name = if target == member.Aarch64Darwin && direct.count_op(id) {
+                let counters = ["arc_decrement", "arc_init", "arc_share", "latest_handle"]
+                clone(counters[int.widen(id - direct.COUNT_FIRST)])
+            } else if id == direct.FIRST_RUNTIME + 6 {
+                if direct.runtime_names()[6] != "same_bytes" {
+                    return Error("unexpected comparison ABI")
+                }
+                "same_bytes"
+            } else {
+                if id < direct.HOST_FIRST || int.widen(id - direct.HOST_FIRST) >= list.len(host) {
+                    continue
+                }
+                let op = view host[int.widen(id - direct.HOST_FIRST)]
+                match op {
+                    "exec_wait"
+                        | "wall_ms"
+                        | "exec_drop"
+                        | "dir_rename"
+                        | "name_check"
+                        | "dir_mkdir"
+                        | "dir_remove_tree"
+                        | "dir_mktemp"
+                        | "dir_rename_file"
+                        | "dir_remove"
+                        | "file_read_at"
+                        | "file_flock"
+                        | "file_sync"
+                        | "dir_sync" => {},
+                    "dir_grant" | "dir_open" | "dir_entries" if target == member.Aarch64Linux => {},
+                    _ => continue,
+                }
+                clone(op)
+            }
+            let key: u32 = 0xffffff00 + int.narrow(map.len(bound))
+            let sym = member.Function(key)
+            let mut slot = if target == member.Aarch64Darwin {
+                arm_darwin_member(key, b"\x40\x00\x20\xd4", None, 0, [])?
+            } else {
+                arm_member(key, b"\x40\x00\x20\xd4", None, 0)?
+            }
+            slot.header.origin = sym
+            slot.defs[0].symbol = sym
+            list.push(mut rows, take slot)
+            map.insert(mut bound, id, sym)
+            map.insert(mut imports, sym, "hirsel_core_launcher_\(name)")
+            rows[i].refs[j].target = sym
+        }
+    }
+    Ok(())
+}
+
+fn launcher_page(mut refs: List[archive_object.Fixup], at: u64, index: u64) {
+    list.push(mut refs, archive_object.Fixup(at: at, kind: Page21, symbol: index))
+    list.push(mut refs, archive_object.Fixup(at: at + 4, kind: PageOff12, symbol: index))
+}
+
+fn arm_launcher(
+    take linked: layout.Link,
+    take data: Bytes,
+    end: u64,
+    target: member.Target,
+    identity: String,
+    bindings: Map[member.Symbol, String],
+) -> Result[Bytes, String] {
+    if string.byte_len(identity) != 64 {
+        return Error("missing launcher compiler identity")
+    }
+    let Some(digest) = decode_pin_hex(string.as_bytes(identity), 0) else {
+        return Error("invalid launcher compiler identity")
+    }
+    let mut link = take linked
+    let mut code = replace(mut link.image, [])
+    let mut pool = take data
+    let first = link.starts[2]
+    if end != 37
+        || link.starts[end] != first + 35 * 64
+        || list.word_le::[u32](code, 0) != 0xd4200040
+        || list.word_le::[u32](code, 4) != 0x91000210 {
+        return Error("invalid ARM64 launcher layout")
+    }
+    let mut names: List[
+        archive_object.Name,
+    ] = [
+        archive_object.Name(name: "hirsel_launcher_code", location: Text(0)),
+        archive_object.Name(name: "hirsel_launcher_pool", location: Constant(0)),
+        archive_object.Name(
+            name: "generation_compiler_identity",
+            location: Constant(list.len(pool)),
+        ),
+        archive_object.Name(name: "hirsel_launcher_abi", location: Import),
+    ]
+    list.append(mut pool, digest)
+    let mut refs: List[archive_object.Fixup] = []
+    list.set_word_le(mut code, 0, 0x90000010u32)
+    launcher_page(mut refs, 0, 1)
+    let darwin = target == member.Aarch64Darwin
+    let region_index = list.len(names)
+    if darwin {
+        list.push(mut names, archive_object.Name(name: "__hirsel_region", location: ZeroFill(0)))
+    }
+    let imports = darwin_imports()
+    for i in 0u64 .. list.len(link.members) {
+        let at = link.starts[i]
+        if i >= 2 && i < end {
+            if at != first + (i - 2) * 64 || list.word_le::[u32](code, at) != 0xd4200040 {
+                return Error("invalid ARM64 launcher slot")
+            }
+            // x16 is IP0. Tail dispatch preserves LR, argument registers and stack arguments.
+            let index: u32 = int.narrow(7 + i - 2)
+            list.set_word_le(mut code, at, 0x90000010u32)
+            list.set_word_le(mut code, at + 4, 0x91000210u32)
+            list.set_word_le(mut code, at + 8, 0xf9400210u32 | (index << 10))
+            list.set_word_le(mut code, at + 12, 0xd61f0200u32)
+            launcher_page(mut refs, at, 3)
+            continue
+        }
+        let origin = link.members[i].header.origin
+        if let Some(name) = map.get(bindings, origin) {
+            if list.word_le::[u32](code, at) != 0xd4200040 {
+                return Error("invalid ARM64 host import")
+            }
+            list.set_word_le(mut code, at, 0x14000000u32)
+            list.push(mut refs, archive_object.Fixup(at: at, kind: Jump26, symbol: list.len(names)))
+            list.push(mut names, archive_object.Name(name: clone(name), location: Import))
+            continue
+        }
+        let member.Runtime(id) = origin else {
+            continue
+        }
+        if id == DARWIN_REGION {
+            continue
+        }
+        if id >= DARWIN_IMPORT_FIRST {
+            let name = {
+                let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
+                if !darwin
+                    || idx >= list.len(imports)
+                    || list.word_le::[u32](code, at) != 0x14000000 {
+                    return Error("invalid launcher import")
+                }
+                clone(imports[idx])
+            }
+            list.set_word_le(mut code, at, 0x14000000u32)
+            list.push(mut refs, archive_object.Fixup(at: at, kind: Jump26, symbol: list.len(names)))
+            list.push(mut names, archive_object.Name(name: take name, location: Import))
+        } else if darwin {
+            for r in link.members[i].refs {
+                if r.target != member.Runtime(DARWIN_REGION) {
+                    continue
+                }
+                let pos = at + r.field
+                let word: u32 = list.word_le(code, pos)
+                let (kind, mask) = match r.kind {
+                    member.Page21 => (archive_object.Page21, 0x9f00001fu32),
+                    member.Low12Add => (archive_object.PageOff12, 0xffc003ffu32),
+                    _ => return Error("invalid launcher region reference"),
+                }
+                list.set_word_le(mut code, pos, word & mask)
+                list.push(mut refs, archive_object.Fixup(at: pos, kind: kind, symbol: region_index))
+            }
+        }
+    }
+    if darwin {
+        return Ok(
+            archive_object.object_darwin(
+                "aarch64-apple-darwin",
+                code,
+                pool,
+                DARWIN_REGION_BYTES,
+                names,
+                refs,
+                14,
+            )
+                ?=> |_| "invalid Darwin launcher object",
+        )
+    }
+    launcher_elf_object(code, pool, names, refs)
+}
+
+fn launcher_elf_object(
+    code: Bytes,
+    pool: Bytes,
+    names: List[archive_object.Name],
+    refs: List[archive_object.Fixup],
+) -> Result[Bytes, String] {
+    let mut strings: Bytes = [0]
+    let text = add_name(mut strings, ".text")
+    let data = add_name(mut strings, ".rodata")
+    let rela = add_name(mut strings, ".rela.text")
+    let sym = add_name(mut strings, ".symtab")
+    let strtab = add_name(mut strings, ".strtab")
+    let stack = add_name(mut strings, ".note.GNU-stack")
+    let mut table: Bytes = []
+    symbol(mut table, 0, 0, 0, 0)
+    for name in names {
+        let idx = add_name(mut strings, name.name)
+        match name.location {
+            Text(0) => symbol(mut table, idx, 0x12, 1, list.len(code)),
+            Constant(at) => {
+                symbol(mut table, idx, 0x11, 2, 0)
+                let off = list.len(table) - 16
+                list.set_word_le(mut table, off, at)
+            },
+            Import => symbol(mut table, idx, 0x10, 0, 0),
+            _ => return Error("invalid launcher ELF symbol"),
+        }
+    }
+    let mut out: Bytes = list.with_capacity(8192 + list.len(code) + list.len(pool))
+    list.fill(mut out, 4096, 0)
+    list.copy_from_slice(mut out, 0, b"\x7fELF\x02\x01\x01")
+    list.set_word_le(mut out, 16, 1u16)
+    list.set_word_le(mut out, 18, 183u16)
+    list.set_word_le(mut out, 20, 1u32)
+    list.set_word_le(mut out, 52, 64u16)
+    list.set_word_le(mut out, 58, 64u16)
+    list.set_word_le(mut out, 60, 7u16)
+    list.set_word_le(mut out, 62, 5u16)
+    list.append(mut out, code)
+    let pool_at = list.len(out)
+    list.append(mut out, pool)
+    let rel = list.len(out)
+    for r in refs {
+        let kind = match r.kind {
+            Page21 => 275u32,
+            PageOff12 => 277u32,
+            Jump26 => 282u32,
+            Call26 => 283u32,
+        }
+        list.put_word_le(mut out, r.at)
+        list.put_word_le(mut out, kind)
+        list.put_word_le(mut out, int.narrow::[u64, u32](r.symbol + 1))
+        list.put_word_le(mut out, 0u64)
+    }
+    let symbols = list.len(out)
+    list.append(mut out, table)
+    let strs = list.len(out)
+    list.append(mut out, strings)
+    while list.len(out) % 8 != 0 {
+        list.push(mut out, 0)
+    }
+    let headers = list.len(out)
+    list.set_word_le(mut out, 40, headers)
+    list.fill(mut out, 64, 0)
+    section(mut out, text, 1, 6, 4096, list.len(code), 0, 0, 4096, 0)
+    section(mut out, data, 1, 2, pool_at, list.len(pool), 0, 0, 8, 0)
+    section(mut out, rela, 4, 0, rel, symbols - rel, 4, 1, 8, 24)
+    section(mut out, sym, 2, 0, symbols, list.len(table), 5, 1, 8, 24)
+    section(mut out, strtab, 3, 0, strs, list.len(strings), 0, 0, 1, 0)
+    section(mut out, stack, 1, 0, rel, 0, 0, 0, 1, 0)
+    Ok(take out)
 }

@@ -29,7 +29,7 @@ def run_worker_suite(install, driver, root, client):
         ("hirsel_install_download", "installer"),
         ("hirsel_install_provenance", "provenance"),
         ("hirsel_install_statements", "catalog"),
-        ("hirsel_install_catalog", "catalog"),
+        ("hirsel_install_catalog", "catalog"), ("hirsel_install_online", "catalog"),
         ("hirsel_install_worker", "worker"),
         ("hirsel_install_worker_laws", "main"),
     ]
@@ -245,7 +245,7 @@ def run_worker_suite(install, driver, root, client):
         ("hirsel_install", "installer"),
         ("hirsel_install_download", "installer"),
         ("hirsel_install_statements", "catalog"),
-        ("hirsel_install_catalog", "catalog"),
+        ("hirsel_install_catalog", "catalog"), ("hirsel_install_online", "catalog"),
         ("hirsel_install_worker", "worker"),
         ("installer_resolver", "main"),
         ("hirsel_install_parent_laws", "main"),

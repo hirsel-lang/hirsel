@@ -1,0 +1,735 @@
+pub type Upgrade {
+    resolution: ResolvedPublished,
+    roots: Map[String, Pin],
+    changes: List[Change],
+}
+
+type Decision {
+    origin: String,
+    id: String,
+    choices: List[Pin],
+    at: u64,
+}
+
+fn advance(mut steps: List[Decision]) -> bool {
+    while !list.is_empty(steps) {
+        let last = list.len(steps) - 1
+        steps[last].at += 1
+        if steps[last].at < list.len(steps[last].choices) {
+            return true
+        }
+        let _ = list.pop(mut steps)
+    }
+    false
+}
+
+fn apply_roots(mut deps: List[DepEntry], chosen: Map[String, Pin]) {
+    for i in 0u64 .. list.len(deps) {
+        if deps[i].locator_kind == "registry" {
+            let id = "\(deps[i].package_name)@\(deps[i].major)"
+            if let Some(root) = option.copied(map.get(chosen, id)) {
+                deps[i].root = Some(root)
+            }
+        }
+    }
+}
+
+pub fn upgrade(
+    d: Dir,
+    ws: DepWorkspace,
+    store: Dir,
+    packages: List[ToolchainLockEntry],
+    bundled: List[ToolchainLockEntry],
+    tests: bool,
+    history: pkg_registry.History,
+    origin: String,
+    prior: Option[Bytes],
+    targets: Map[String, Option[String]],
+    minimum: (u32, u32, u32),
+    age: u64,
+    now: u64,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Upgrade, String] waits {
+    let mut histories: Map[String, pkg_registry.History] = map.new()
+    map.insert(mut histories, clone(origin), clone(history))
+    upgrade_mixed(
+        d,
+        ws,
+        store,
+        packages,
+        bundled,
+        tests,
+        histories,
+        prior,
+        targets,
+        minimum,
+        age,
+        now,
+        offline,
+        read,
+    )
+}
+
+pub fn upgrade_mixed(
+    d: Dir,
+    ws: DepWorkspace,
+    store: Dir,
+    packages: List[ToolchainLockEntry],
+    bundled: List[ToolchainLockEntry],
+    tests: bool,
+    histories: Map[String, pkg_registry.History],
+    prior: Option[Bytes],
+    targets: Map[String, Option[String]],
+    minimum: (u32, u32, u32),
+    age: u64,
+    now: u64,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Upgrade, String] waits {
+    let mut locked: Map[String, Pin] = map.new()
+    if let Some(raw) = prior {
+        for row in pkg_archive_core.parse_lock_rows(raw)? {
+            if let Some(root) = row.root {
+                map.insert(mut locked, clone(row.id), root)
+            }
+        }
+    }
+    let fixed = selections(ws)?
+    let mut routes: Map[String, String] = map.new()
+    let mut limits: Map[String, (u32, u32, u32)] = map.new()
+    for (id, choice) in fixed {
+        if choice.kind == "registry" {
+            map.insert(mut routes, clone(id), clone(choice.arg))
+        }
+    }
+    let mut direct: Map[String, Pin] = map.new()
+    let mut initial: List[String] = []
+    for idx in reachable_members(ws, tests)? {
+        let m = view ws.members[idx]
+        let mut deps = clone(m.deps)
+        if tests {
+            for dep in m.test_deps {
+                list.push(mut deps, clone(dep))
+            }
+        }
+        for dep in deps {
+            if dep.locator_kind != "registry" {
+                continue
+            }
+            let id = "\(dep.package_name)@\(dep.major)"
+            if let Some(other) = map.get(routes, id) {
+                if other != dep.locator_arg {
+                    return Error(
+                        "conflicting registries for \(id): \(other) and \(dep.locator_arg) in \(m.id)",
+                    )
+                }
+            }
+            map.insert(mut routes, clone(id), clone(dep.locator_arg))
+            let limit = option.unwrap_or(option.copied(map.get(limits, id)), minimum)
+            if pkg_archive_core.core_less(m.minimum, limit) {
+                map.insert(mut limits, clone(id), m.minimum)
+            }
+            let Some(pin) = dep.root else {
+                return Error("missing pin for \(id)")
+            }
+            if let Some(old) = option.copied(map.get(direct, id)) {
+                if old != pin {
+                    return Error("incompatible direct pins for \(id)")
+                }
+                continue
+            }
+            map.insert(mut direct, clone(id), pin)
+            list.push(mut initial, take id)
+        }
+    }
+    if list.is_empty(initial) {
+        return Error("no registry dependencies")
+    }
+    dep_sort_ids_by_name(mut initial)
+    let mut cache: Map[Pin, pkg_archive_core.DecodedContent] = map.new()
+    let mut steps: List[Decision] = []
+    let mut reason = "no consistent registry resolution"
+    loop {
+        let mut chosen: Map[String, Pin] = map.new()
+        let mut needs = clone(initial)
+        let mut constraints: Map[String, List[pkg_archive_core.DecodedBinding]] = map.new()
+        let mut owners: Map[String, String] = map.new()
+        let mut failed = false
+        let mut sources = clone(routes)
+        for step in steps {
+            let origin = view step.origin
+            let Some(history) = map.get(histories, origin) else {
+                return Error("missing trusted history for \(origin)")
+            }
+            let root = step.choices[step.at]
+            map.insert(mut chosen, clone(step.id), root)
+            let _ = pkg_registry.verify_pin(history, origin, step.id, root, now)?
+            if !map.contains(cache, root) {
+                let content = pkg_registry.load_pin(
+                    history,
+                    origin,
+                    step.id,
+                    root,
+                    now,
+                    store,
+                    offline,
+                    read,
+                )?
+                map.insert(mut cache, root, take content)
+            }
+            let Some(item) = map.get(cache, root) else {
+                return Error("missing verified content")
+            }
+            for edge in item.bindings {
+                let Some(pin) = edge.root else {
+                    continue
+                }
+                if edge.tag == 2 {
+                    let version = pkg_registry.verify_pin(history, origin, edge.id, pin, now)?
+                    if version != "\(edge.major).\(edge.floor_minor).\(edge.floor_patch)" {
+                        return Error("unverified floor for \(edge.id)")
+                    }
+                }
+                if !map.contains(routes, edge.id) {
+                    if let Some(other) = map.get(sources, edge.id) {
+                        if other != origin {
+                            reason = "ambiguous registry for \(edge.id): \(other) and \(origin), declare a selection"
+                            failed = true
+                            break
+                        }
+                    }
+                    map.insert(mut sources, clone(edge.id), clone(origin))
+                }
+                let mut incoming = option.unwrap_or(map.remove(mut constraints, edge.id), [])
+                if list.is_empty(incoming) && !map.contains(direct, edge.id) {
+                    list.push(mut needs, clone(edge.id))
+                }
+                list.push(mut incoming, clone(edge))
+                map.insert(mut constraints, clone(edge.id), take incoming)
+                let mut names = option.unwrap_or(map.remove(mut owners, edge.id), "")
+                if !string.is_empty(names) {
+                    string.push(mut names, ", ")
+                }
+                string.push(mut names, "\(step.id) tested \(pkg_archive_core.root_display(pin))")
+                map.insert(mut owners, clone(edge.id), take names)
+            }
+        }
+        if failed {
+            if !advance(mut steps) {
+                return Error(take reason)
+            }
+            continue
+        }
+        let mut extended = false
+        for id in needs {
+            let Some(origin) = map.get(sources, id) else {
+                return Error("no registry route for \(id)")
+            }
+            let Some(history) = map.get(histories, origin) else {
+                return Error("missing trusted history for \(origin)")
+            }
+            let incoming = option.unwrap_or(map.remove(mut constraints, id), [])
+            let mut current = option.copied(map.get(direct, id))
+            if option.is_none(current) {
+                current = option.copied(map.get(locked, id))
+            }
+            let mut exact: Option[String] = None
+            if let Some(v) = map.get(targets, id) {
+                exact = clone(v)
+            }
+            let mut required: Option[Pin] = None
+            if !map.contains(targets, id) && map.contains(direct, id) {
+                required = current
+            }
+            if let Some(f) = map.get(fixed, id) {
+                if f.kind != "store" && (f.kind != "registry" || f.arg != origin) {
+                    return Error("selection for \(id) belongs to a different source")
+                }
+                if option.is_some(required) && required != Some(f.root) {
+                    return Error("selection conflicts with direct pin for \(id)")
+                }
+                required = Some(f.root)
+            }
+            let mut choices: List[Pin] = []
+            if let Some(pin) = option.copied(map.get(chosen, id)) {
+                let Some(content) = map.get(cache, pin) else {
+                    return Error("missing verified candidate")
+                }
+                let parsed = source.hcfg.package_version(content.version)?
+                let mut fits = true
+                for binding in incoming {
+                    if !pkg_archive_core.accepts_binding(binding, pin, parsed) {
+                        fits = false
+                    }
+                }
+                if fits {
+                    continue
+                }
+            } else {
+                let q = pkg_registry.Query(
+                    id: clone(id),
+                    exact: take exact,
+                    current,
+                    minimum: option.unwrap_or(option.copied(map.get(limits, id)), minimum),
+                    age,
+                    constraints: clone(incoming),
+                )
+                let options = pkg_registry.candidates(history, origin, q, now)?
+                let mut preferred = current
+                if option.is_none(preferred) && !list.is_empty(incoming) {
+                    preferred = incoming[0].root
+                }
+                for pin in options {
+                    if option.is_some(required) && required != Some(pin) {
+                        continue
+                    }
+                    list.push(mut choices, pin)
+                    if !map.contains(targets, id) && preferred == Some(pin) {
+                        let j = list.len(choices) - 1
+                        for i in 0u64 .. j {
+                            choices[j - i] = choices[j - i - 1]
+                        }
+                        choices[0] = pin
+                    }
+                }
+            }
+            if list.is_empty(choices) {
+                let detail = option.unwrap_or(map.remove(mut owners, id), "workspace")
+                let limit = option.unwrap_or(option.copied(map.get(limits, id)), minimum)
+                reason = "no compatible release of \(id) for \(detail) from \(origin) (min_hirsel \(limit.0).\(limit.1).\(limit.2), cooldown \(age)s)"
+                failed = true
+            } else {
+                if list.len(steps) >= pkg_archive_core.PACKAGE_LIMIT {
+                    return Error("registry closure exceeds package limit")
+                }
+                list.push(
+                    mut steps,
+                    Decision(origin: clone(origin), id: clone(id), choices: take choices, at: 0),
+                )
+                extended = true
+            }
+            break
+        }
+        if extended {
+            continue
+        }
+        if !failed {
+            for (id, _) in targets {
+                if !map.contains(chosen, id) {
+                    reason = "upgrade target \(id) is not reachable"
+                    failed = true
+                }
+            }
+        }
+        if !failed {
+            let mut trial = clone(ws)
+            for i in 0u64 .. list.len(trial.members) {
+                apply_roots(mut trial.members[i].deps, chosen)
+                if tests {
+                    apply_roots(mut trial.members[i].test_deps, chosen)
+                }
+            }
+            let mut selected = clone(fixed)
+            let mut pool: Map[String, pkg_archive_core.DecodedContent] = map.new()
+            let mut roots: List[Pin] = []
+            for id in needs {
+                let Some(pin) = option.copied(map.get(chosen, id)) else {
+                    return Error("missing upgrade choice")
+                }
+                let Some(item) = map.get(cache, pin) else {
+                    return Error("missing upgrade content")
+                }
+                list.push(mut roots, pin)
+                map.insert(mut pool, pkg_archive_core.hex_of(pin), clone(item))
+                if !map.contains(direct, id) && !map.contains(fixed, id) {
+                    map.insert(
+                        mut selected,
+                        clone(id),
+                        Selection(root: pin, kind: "store", arg: "", display: "store"),
+                    )
+                }
+            }
+            match resolve_pool(
+                Some(d),
+                trial,
+                Some(store),
+                packages,
+                bundled,
+                tests,
+                take pool,
+                take roots,
+                selected,
+            ) {
+                Ok(take resolution) => {
+                    let changes = lock_changes(prior, resolution.lock)?
+                    return Ok(Upgrade(
+                        resolution: take resolution,
+                        roots: take chosen,
+                        changes: take changes,
+                    ))
+                },
+                Error(take why) => {
+                    reason = take why
+                },
+            }
+        }
+        if !advance(mut steps) {
+            return Error(take reason)
+        }
+    }
+}
+
+pub fn upgrade_majors(
+    ws: DepWorkspace,
+    histories: Map[String, pkg_registry.History],
+    requests: List[String],
+    now: u64,
+) -> Result[Bytes, String] {
+    let Some(idx) = ws.selected_idx else {
+        return Error("major upgrades require a root package")
+    }
+    let member = view ws.members[idx]
+    let mut raw = clone(ws.root_bytes)
+    let mut changed: Map[String, bool] = map.new()
+    for spec in requests {
+        let Some((alias, version)) = std.string.rsplit_once(spec, "@") else {
+            return Error("expected ALIAS@VERSION")
+        }
+        let (major, _, _, _) = source.hcfg.package_version(version)?
+        if map.contains(changed, alias) {
+            return Error("duplicate major upgrade for \(alias)")
+        }
+        for dep in member.deps {
+            if dep.alias != alias {
+                continue
+            }
+            if dep.inherited || dep.locator_kind != "registry" || major <= dep.major {
+                return Error("expected a direct registry binding and a higher major for \(alias)")
+            }
+            let Some(history) = map.get(histories, dep.locator_arg) else {
+                return Error("untrusted registry origin \(dep.locator_arg)")
+            }
+            let query = pkg_registry.query(
+                "\(dep.package_name)@\(version)",
+                member.minimum,
+                259200,
+            )?
+            let (_, root) = pkg_registry.select_release(history, query, now)?
+            raw = edit_pin(raw, false, false, dep, root, Some(major))?
+            map.insert(mut changed, clone(alias), true)
+            break
+        }
+        if !map.contains(changed, alias) {
+            return Error("unknown dependency \(alias)")
+        }
+    }
+    dep_edit_core.hcfg_format_and_verify(take raw)
+}
+
+fn edit_pin(
+    raw: Bytes,
+    workspace: bool,
+    tests: bool,
+    edge: DepEntry,
+    root: Pin,
+    major: Option[u32],
+) -> Result[Bytes, String] {
+    let doc = source.hcfg.read(clone(raw), dep_edit_core.dep_hcfg_limits())
+        ?=> |_| "invalid manifest"
+    let mut node = source.hcfg.root()
+    if !workspace {
+        node = dep_edit_core.hcfg_package_container(doc)?
+    }
+    if tests {
+        let Ok(Some(value)) = source.hcfg.field(doc, node, "tests") else {
+            return Error("missing tests")
+        }
+        let Some(inner) = dep_edit_core.dep_cfg_some(doc, value) else {
+            return Error("missing test table")
+        }
+        node = inner
+    }
+    let Ok(Some(value)) = source.hcfg.field(doc, node, "dependencies") else {
+        return Error("missing dependencies")
+    }
+    let rows = option.unwrap_or(dep_edit_core.dep_cfg_some(doc, value), value)
+    let list_node = source.hcfg.node(doc, rows)
+    if list_node.kind != source.hcfg.LIST {
+        return Error("invalid dependencies")
+    }
+    for i in 0u32 .. list_node.count {
+        let entry = source.hcfg.child(doc, rows, i)
+        let pair = source.hcfg.node(doc, entry)
+        if pair.kind != source.hcfg.TUPLE || pair.count != 2 {
+            return Error("invalid dependency pair")
+        }
+        if dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, entry, 0))
+            != Some(clone(edge.alias)) {
+            continue
+        }
+        let binding = source.hcfg.child(doc, entry, 1)
+        let Ok(Some(pin)) = source.hcfg.field(doc, binding, "root") else {
+            return Error("missing published pin")
+        }
+        let original = pkg_archive_core.required_text(doc, binding, "root")?
+        if pkg_archive_core.parse_root_str(original) != edge.root {
+            return Error("pin changed for \(edge.alias)")
+        }
+        let span = source.hcfg.node(doc, pin).span
+        let mut edits: List[
+            (source.lex.Span, String),
+        ] = [(span, "\"\(pkg_archive_core.root_display(root))\"")]
+        if let Some(value) = major {
+            let Ok(Some(number)) = source.hcfg.field(doc, binding, "major") else {
+                return Error("missing published major")
+            }
+            let field = source.hcfg.node(doc, number).span
+            if field.start > span.start {
+                list.insert(mut edits, 0, (field, "\(value)"))
+            } else {
+                list.push(mut edits, (field, "\(value)"))
+            }
+        }
+        let mut result = clone(raw)
+        for (at, replacement) in edits {
+            result = dep_edit_core.hcfg_splice(
+                result,
+                int.widen(at.start),
+                int.widen(source.lex.end(at)),
+                string.as_bytes(replacement),
+            )
+        }
+        return Ok(take result)
+    }
+    Error("missing dependency \(edge.alias)")
+}
+
+fn edit_selection(raw: Bytes, id: String, root: Pin) -> Result[Bytes, String] {
+    let doc = source.hcfg.read(clone(raw), dep_edit_core.dep_hcfg_limits())
+        ?=> |_| "invalid workspace"
+    let node = source.hcfg.root()
+    let rhs = "Selection(root: \"\(pkg_archive_core.root_display(root))\", locator: Store)"
+    let value = "Some([(\(dep_edit_core.dep_quote_hcfg(id)), \(rhs))])"
+    let Some(
+        field,
+    ) = source.hcfg.field(doc, node, "selections") ?=> |_| "duplicate selections" else {
+        return Ok(dep_edit_core.hcfg_insert_field(raw, doc, node, "selections", value))
+    }
+    if let Some(items) = dep_edit_core.dep_cfg_some(doc, field) {
+        return dep_edit_core.hcfg_upsert_in_list(raw, doc, items, id, rhs)
+    }
+    let span = source.hcfg.node(doc, field).span
+    Ok(dep_edit_core.hcfg_splice(
+        raw,
+        int.widen(span.start),
+        int.widen(source.lex.end(span)),
+        string.as_bytes(value),
+    ))
+}
+
+pub fn upgrade_edits(
+    ws: DepWorkspace,
+    origin: String,
+    plan: Upgrade,
+    tests: bool,
+    prior: Option[Bytes],
+) -> Result[List[Edit], String] {
+    for i in reachable_members(ws, tests)? {
+        for dep in ws.members[i].deps {
+            if dep.locator_kind == "registry" && dep.locator_arg != origin {
+                return Error("mixed upgrade requires all registry histories")
+            }
+        }
+    }
+    mixed_edits(ws, plan, tests, prior)
+}
+
+pub fn mixed_edits(
+    ws: DepWorkspace,
+    plan: Upgrade,
+    tests: bool,
+    prior: Option[Bytes],
+) -> Result[List[Edit], String] {
+    let mut originals: Map[String, Bytes] = map.new()
+    let mut staged: Map[String, Bytes] = map.new()
+    let mut paths: List[String] = []
+    map.insert(mut originals, clone(ws.root_manifest_rel), clone(ws.root_bytes))
+    map.insert(mut staged, clone(ws.root_manifest_rel), clone(ws.root_bytes))
+    list.push(mut paths, clone(ws.root_manifest_rel))
+    for idx in reachable_members(ws, tests)? {
+        let m = view ws.members[idx]
+        if !map.contains(originals, m.manifest_rel) {
+            map.insert(mut originals, clone(m.manifest_rel), clone(m.doc.source))
+            map.insert(mut staged, clone(m.manifest_rel), clone(m.doc.source))
+            list.push(mut paths, clone(m.manifest_rel))
+        }
+        let mut deps = clone(m.deps)
+        if tests {
+            for dep in m.test_deps {
+                list.push(mut deps, clone(dep))
+            }
+        }
+        for i in 0u64 .. list.len(deps) {
+            let edge = view deps[i]
+            if edge.locator_kind != "registry" || edge.inherited {
+                continue
+            }
+            let id = "\(edge.package_name)@\(edge.major)"
+            let Some(pin) = option.copied(map.get(plan.roots, id)) else {
+                return Error("missing upgrade for \(id)")
+            }
+            if edge.root == Some(pin) {
+                continue
+            }
+            let Some(take raw) = map.remove(mut staged, m.manifest_rel) else {
+                return Error("missing staged manifest")
+            }
+            let edited = edit_pin(raw, false, i >= list.len(m.deps), edge, pin, None)?
+            map.insert(mut staged, clone(m.manifest_rel), take edited)
+        }
+    }
+    let Some(take raw) = map.remove(mut staged, ws.root_manifest_rel) else {
+        return Error("missing root manifest")
+    }
+    let mut manifest = take raw
+    for edge in ws.workspace_deps {
+        if edge.locator_kind != "registry" {
+            continue
+        }
+        let id = "\(edge.package_name)@\(edge.major)"
+        if let Some(pin) = option.copied(map.get(plan.roots, id)) {
+            if edge.root != Some(pin) {
+                manifest = edit_pin(manifest, true, false, edge, pin, None)?
+            }
+        }
+    }
+    let fixed = selections(ws)?
+    let mut needed: List[String] = []
+    for row in pkg_archive_core.parse_lock_rows(plan.resolution.lock)? {
+        for (edge, _) in row.tested {
+            if !map.contains(fixed, edge) && map.contains(plan.roots, edge) {
+                list.push(mut needed, clone(edge))
+            }
+        }
+    }
+    dep_sort_ids_by_name(mut needed)
+    for id in dep_edit_core.dep_dedup_sorted(take needed) {
+        let Some(pin) = option.copied(map.get(plan.roots, id)) else {
+            return Error("missing selection")
+        }
+        manifest = edit_selection(manifest, id, pin)?
+    }
+    map.insert(mut staged, clone(ws.root_manifest_rel), take manifest)
+    dep_edit_core.dep_sort_strings(mut paths)
+    let mut edits: List[Edit] = []
+    for path in paths {
+        let Some(take before) = map.remove(mut originals, path) else {
+            return Error("missing original manifest")
+        }
+        let Some(take after) = map.remove(mut staged, path) else {
+            return Error("missing staged manifest")
+        }
+        if before != after {
+            list.push(
+                mut edits,
+                (clone(path), Some(take before), dep_edit_core.hcfg_format_and_verify(take after)?),
+            )
+        }
+    }
+    let name = if tests {
+        "hirsel.test.lock"
+    } else {
+        "hirsel.lock"
+    }
+    if prior != Some(clone(plan.resolution.lock)) {
+        list.push(
+            mut edits,
+            (
+                dep_edit_core.dep_join_rel(ws.root_rel, name),
+                clone(prior),
+                clone(plan.resolution.lock),
+            ),
+        )
+    }
+    Ok(take edits)
+}
+
+pub fn apply_upgrade(
+    d: Dir,
+    store: Dir,
+    ws: DepWorkspace,
+    origin: String,
+    plan: Upgrade,
+    tests: bool,
+    prior: Option[Bytes],
+    check: scoped fn(List[Edit], ResolvedPublished) -> Result[(), String] waits,
+) -> Result[List[String], String] waits {
+    let edits = upgrade_edits(ws, origin, plan, tests, prior)?
+    check(edits, plan.resolution)?
+    for pin in plan.resolution.pool_roots {
+        let Some(content) = map.get(plan.resolution.pool, pkg_archive_core.hex_of(pin)) else {
+            return Error("missing verified content for \(pkg_archive_core.root_display(pin))")
+        }
+        let _ = pkg_archive_core.store_install(store, pin, content.raw)?
+    }
+    commit_edits(d, edits)
+}
+
+pub fn commit_upgrade(
+    d: Dir,
+    store: Dir,
+    ws: DepWorkspace,
+    packages: List[ToolchainLockEntry],
+    bundled: List[ToolchainLockEntry],
+    plan: Upgrade,
+    tests: bool,
+    prior: Option[Bytes],
+) -> Result[List[String], String] waits {
+    let mut edits = mixed_edits(ws, plan, tests, prior)?
+    let mut staged: Map[String, Bytes] = map.new()
+    for (path, _, data) in edits {
+        map.insert(mut staged, clone(path), clone(data))
+    }
+    let trial = capture(d, ws.root_rel, staged, true)?
+    for test in [false, true] {
+        if test && !tests {
+            continue
+        }
+        let checked = resolve_pool(
+            Some(d),
+            trial,
+            Some(store),
+            packages,
+            bundled,
+            test,
+            clone(plan.resolution.pool),
+            clone(plan.resolution.pool_roots),
+            selections(trial)?,
+        )?
+        validate_sources(compiler_sources(d, trial, test || !tests, staged, checked)?)?
+        if test == tests {
+            if checked.lock != plan.resolution.lock {
+                return Error("edited manifest does not reproduce planned lock")
+            }
+        } else {
+            let path = dep_edit_core.dep_join_rel(ws.root_rel, "hirsel.lock")
+            let before = dep_read_optional(
+                d,
+                map.new(),
+                path,
+                dep_edit_core.dep_hcfg_limits().bytes,
+            )?
+            if before != Some(clone(checked.lock)) {
+                list.push(mut edits, (take path, take before, clone(checked.lock)))
+            }
+        }
+    }
+    for pin in plan.resolution.pool_roots {
+        let Some(item) = map.get(plan.resolution.pool, pkg_archive_core.hex_of(pin)) else {
+            return Error("missing upgrade content")
+        }
+        let _ = pkg_archive_core.store_install(store, pin, item.raw)?
+    }
+    commit_edits(d, edits)
+}

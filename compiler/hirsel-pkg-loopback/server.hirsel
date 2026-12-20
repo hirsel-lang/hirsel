@@ -1,0 +1,127 @@
+fn tls(random: Random, clock: Clock, d: Dir) -> std.https.Server waits {
+    let now = host.wall_ms(clock) / 1000 * 1000
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        random,
+        "Registry test CA",
+        option.unwrap(std.time.from_unix_ms(now - 3600000)),
+        option.unwrap(std.time.from_unix_ms(now + 86400000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    result.unwrap(std.file.write(d, "ca.pem", roots))
+    let identity = result
+        .unwrap(std.https.issue(mut ca, random, "127.0.0.1", [Address(V4(127, 0, 0, 1))]))
+    option.unwrap(std.https.server([take identity]))
+}
+
+fn request(mut reader: ReadHalf, until: Until) -> Result[(String, String, Bytes), String] waits {
+    let mut input: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        let n = host.recv_bounded(
+            mut reader,
+            mut input,
+            std.http1.HEAD_MAX - list.len(input),
+            until,
+        )
+            ?=> |_| "read failed"
+        if n == 0 {
+            return Error("incomplete request")
+        }
+        match std.http1.resume(input, mut head, mut cursor) {
+            Complete => break,
+            Partial => continue,
+            _ => return Error("bad request"),
+        }
+    }
+    let method = string.from_utf8(clone(list.slice(input, head.method.start, head.method.end)))
+        ?=> |_| "bad method"
+    let path = string.from_utf8(clone(list.slice(input, head.target.start, head.target.end)))
+        ?=> |_| "bad path"
+    let mut length: Option[u64] = None
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        let name = list.slice(input, f.name.start, f.name.end)
+        if std.http1.equal_ascii(name, b"transfer-encoding") {
+            return Error("expected fixed body")
+        }
+        if std.http1.equal_ascii(name, b"content-length") {
+            if option.is_some(length) {
+                return Error("duplicate length")
+            }
+            length = Some(
+                int.parse_decimal_span(input, f.value.start, f.value.end, 1048576)
+                    ?=> |_| "bad length",
+            )
+        }
+    }
+    let end = head.end + option.unwrap_or(length, 0)
+    if list.len(input) > end
+        || (std.net.read_exact_to(mut reader, mut input, end, until) ?=> |_| "body read failed")
+            != Complete {
+        return Error("bad body")
+    }
+    Ok((take method, take path, clone(list.slice(input, head.end, end))))
+}
+
+fn respond(mut writer: WriteHalf, status: String, data: Bytes, until: Until) waits {
+    let head = "HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: \(list.len(data))\r\n\r\n"
+    result.unwrap(std.net.send_all(mut writer, string.as_bytes(head), data, until))
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    net: Net,
+) -> Result[(), Exit] waits {
+    let args = cli.main.words(argv)
+    let server = tls(random, clock, d)
+    let (take owned, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let mut listener = take owned
+    let origin_port = if list.len(args) == 2 {
+        result.unwrap(int.parse::[u16](args[1]))
+    } else {
+        address.port
+    }
+    let mut registry = result.unwrap(start(d, args[0], origin_port))
+    result
+        .unwrap(stdout.write(
+        out, "https://127.0.0.1:\(address.port) \(registry.trust.release_key) \(registry.trust.status_key) \(cli.pkg_archive_core.hex_of(registry.trust.legal_key))\n",
+    ))
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 240000)
+    loop {
+        let until = At(clock, end)
+        let (take socket, _) = result.unwrap(host.accept(mut listener, until))
+        if result.is_ok(host.stat(d, "stop")) {
+            break
+        }
+        // A bare TCP connection (for example a readiness probe) is not
+        // a registry request. Only dispatch a completed TLS handshake.
+        let Ok((take r, take w)) = std.https.handshake(take socket, server, until) else {
+            result.unwrap(stderr.write(err, "rejected non-TLS connection\n"))
+            continue
+        }
+        let mut reader = take r
+        let mut writer = take w
+        // The peer can reject the server certificate after our handshake
+        // returns. Never dispatch a partial request or stop serving other peers.
+        let Ok((method, path, body)) = request(mut reader, until) else {
+            result.unwrap(stderr.write(err, "rejected incomplete registry request\n"))
+            continue
+        }
+        match dispatch(mut registry, d, method, path, body) {
+            Ok(data) => respond(mut writer, "200 OK", data, until),
+            Error(why) => {
+                result.unwrap(stderr.write(err, "\(method) \(path): \(why)\n"))
+                respond(mut writer, "400 Bad Request", string.as_bytes(why), until)
+            },
+        }
+    }
+    Ok(())
+}

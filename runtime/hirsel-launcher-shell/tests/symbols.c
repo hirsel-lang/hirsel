@@ -25,5 +25,5 @@ int main(int argc, char **argv) {
         assert(found);
         count++;
     }
-    assert(count == 34);
+    assert(count == 38);
 }

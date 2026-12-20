@@ -13,4 +13,4 @@ cat "$out/imports" tests/slots.hirsel |
     "$builder" --runtime-build --target="$t" --emit=obj >"$out/$t.laws.o"
 test "$(llvm-nm -u "$out/$t.laws.o" | wc -l)" = 31
 "$cc" -std=gnu17 -Wall -Wextra -Werror -static -DHARNESS tests/consumer.c entry.S \
-    "$out/host/$t.o" "$out/$t.laws.o" "$@" -o "$out/$t.consumer"
+    "$out/host/$t.o" "$out/host/$t.host.o" "$out/host/$t.hybrid.o" "$out/$t.laws.o" "$@" -o "$out/$t.consumer"

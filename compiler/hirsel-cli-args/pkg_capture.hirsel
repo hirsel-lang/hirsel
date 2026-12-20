@@ -1,0 +1,696 @@
+pub fn grant_mask(name: String) -> Option[u32] {
+    let names: List[
+        String,
+    ] = [
+        "Dir",
+        "Net",
+        "Clock",
+        "Random",
+        "Stdout",
+        "Stderr",
+        "Stdin",
+        "Env",
+        "Process",
+        "Tasks",
+        "Args",
+        "Secret",
+        "Foreign",
+        "Exec",
+        "Cred",
+        "Compiler",
+        "Loader",
+        "Places",
+        "Seed",
+        "Telemetry",
+        "TelemetrySource",
+        "Hub",
+        "ChildCall",
+        "Cores",
+        "Handover",
+    ]
+    for i in 0u64 .. list.len(names) {
+        if names[i] == name {
+            let n: u32 = int.narrow(i)
+            return Some(1u32 << n)
+        }
+    }
+    None
+}
+
+fn read_doc(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    path: String,
+) -> Result[source.hcfg.Document, String] waits {
+    let syntax = dep_edit_core.dep_hcfg_limits()
+    let raw = dep_read_regular(d, overrides, path, syntax.bytes)?
+    Ok(source.hcfg.read(take raw, syntax) ?=> |_| "\(path): invalid manifest")
+}
+
+fn field_node(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    name: String,
+) -> Result[source.hcfg.NodeId, String] {
+    let Ok(Some(value)) = source.hcfg.field(doc, node, name) else {
+        return Error("missing or duplicate \(name)")
+    }
+    Ok(value)
+}
+
+fn optional_node(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    name: String,
+) -> Result[Option[source.hcfg.NodeId], String] {
+    let Some(value) = source.hcfg.field(doc, node, name) ?=> |_| "duplicate \(name)" else {
+        return Ok(None)
+    }
+    if dep_edit_core.dep_cfg_is(doc, value, source.hcfg.NAME, "None") {
+        return Ok(None)
+    }
+    let Some(inner) = dep_edit_core.dep_cfg_some(doc, value) else {
+        return Error("expected Some for \(name)")
+    }
+    Ok(Some(inner))
+}
+
+fn read_member(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    dir: String,
+    base: String,
+    inherited: List[DepEntry],
+    has_charge: bool,
+    tests: bool,
+) -> Result[DepMember, String] {
+    let path = dep_edit_core.dep_join_rel(dir, "hirsel.hcfg")
+    if node == source.hcfg.root() && dep_edit_core.dep_manifest_root_kind(doc) != 1 {
+        return Error("\(path): expected Package")
+    }
+    let charge = field_node(doc, node, "charge")?
+    if dep_edit_core.dep_cfg_is(doc, charge, source.hcfg.NAME, "WorkspaceCharge") {
+        if !has_charge {
+            return Error("\(path): package.charge: the workspace declares no charge")
+        }
+    } else if !dep_edit_core.dep_cfg_is(doc, charge, source.hcfg.NAME, "ChargeV1") {
+        return Error("\(path): invalid charge")
+    }
+    if (node != source.hcfg.root() || dir != base)
+        && option.is_some(optional_node(doc, node, "toolchain")?) {
+        return Error("\(path): declare toolchain on the workspace")
+    }
+    let _ = field_node(doc, node, "sources")?
+    let _ = field_node(doc, node, "dependencies")?
+    let _ = optional_node(doc, node, "assets")?
+    let _ = optional_node(doc, node, "tests")?
+    let name = pkg_archive_core.required_text(doc, node, "name")?
+    let bare = !string.contains(name, "/")
+    if bare && !pkg_archive_core.is_ident_segment(name)
+        || !bare && !pkg_archive_core.is_scoped_name(name) {
+        return Error("invalid package name \(name)")
+    }
+    let ver = pkg_archive_core.required_text(doc, node, "version")?
+    let parsed = source.hcfg.package_version(ver)?
+    let mut minimum = (0u32, 0u32, 0u32)
+    if !bare
+        || option.is_some(
+            source.hcfg.field(doc, node, "min_hirsel") ?=> |_| "duplicate min_hirsel",
+        ) {
+        let v = pkg_archive_core.required_text(doc, node, "min_hirsel")?
+        if !bare || !string.is_empty(v) {
+            minimum = source.hcfg.core_version(v)?
+        }
+    }
+    source.hcfg.check_minimum_hirsel(minimum, bare)?
+    member(
+        doc,
+        node,
+        dir,
+        path,
+        inherited,
+        base,
+        tests,
+        take name,
+        take ver,
+        take parsed,
+        minimum,
+        grant_mask,
+    )
+}
+
+pub fn capture(
+    d: Dir,
+    given: String,
+    overrides: Map[String, Bytes],
+    tests: bool,
+) -> Result[DepWorkspace, String] waits {
+    capture_manifests(Some(d), given, overrides, tests)
+}
+
+fn manifest_input(
+    d: Option[Dir],
+    overrides: Map[String, Bytes],
+    path: String,
+) -> Result[source.hcfg.Document, String] waits {
+    if let Some(dir) = d {
+        return read_doc(dir, overrides, path)
+    }
+    let Some(raw) = map.get(overrides, path) else {
+        return Error("\(path): does not exist")
+    }
+    Ok(
+        source.hcfg.read(clone(raw), dep_edit_core.dep_hcfg_limits())
+            ?=> |_| "\(path): invalid manifest",
+    )
+}
+
+fn capture_manifests(
+    d: Option[Dir],
+    given: String,
+    overrides: Map[String, Bytes],
+    tests: bool,
+) -> Result[DepWorkspace, String] waits {
+    let Some(base) = dep_edit_core.dep_norm_dir_rel(given) else {
+        return Error("workspace escapes directory")
+    }
+    let path = dep_edit_core.dep_join_rel(base, "hirsel.hcfg")
+    let doc = manifest_input(d, overrides, path)?
+    let root = source.hcfg.root()
+    let kind = dep_edit_core.dep_manifest_root_kind(doc)
+    let mut inherited: List[DepEntry] = []
+    let mut dirs: List[String] = []
+    let mut root_node = Some(root)
+    let mut has_charge = false
+    if kind == 2 {
+        if let Some(charge) = optional_node(doc, root, "charge")? {
+            if !dep_edit_core.dep_cfg_is(doc, charge, source.hcfg.NAME, "ChargeV1") {
+                return Error("a workspace cannot inherit its own charge policy")
+            }
+            has_charge = true
+        }
+        root_node = optional_node(doc, root, "root_package")?
+        if let Some(node) = root_node {
+            if !dep_edit_core.dep_cfg_is(doc, node, source.hcfg.CALL, "Package") {
+                return Error("invalid root package")
+            }
+        }
+        if let Some(deps) = optional_node(doc, root, "dependencies")? {
+            inherited = dep_parse_dep_list(doc, deps, [], base, base, grant_mask)?
+        }
+        let items = field_node(doc, root, "members")?
+        let n = source.hcfg.node(doc, items)
+        if n.kind != source.hcfg.LIST {
+            return Error("expected member directories")
+        }
+        for i in 0u32 .. n.count {
+            let Some(dir) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, items, i)) else {
+                return Error("invalid member directory")
+            }
+            if string.is_empty(dir)
+                || dep_edit_core.dep_norm_dir_rel(dir) != Some(clone(dir))
+                || string.contains(dir, "\\") {
+                return Error("invalid member directory \(dir)")
+            }
+            manifest_path(dir, "")?
+            list.push(mut dirs, dep_edit_core.dep_join_rel(base, dir))
+        }
+    } else if kind != 1 {
+        return Error("expected Package or Workspace")
+    }
+    let mut ws = DepWorkspace(
+        root_bytes: clone(doc.source),
+        declared: 0,
+        is_workspace: kind == 2,
+        has_root_package: option.is_some(root_node),
+        root_rel: clone(base),
+        root_manifest_rel: take path,
+        selected_idx: None,
+        workspace_deps: take inherited,
+        members: [],
+        by_id: map.new(),
+        by_dir: map.new(),
+    )
+    if let Some(node) = root_node {
+        let m = read_member(doc, node, base, base, ws.workspace_deps, has_charge, tests)?
+        register(mut ws, take m)?
+        ws.selected_idx = Some(0)
+    }
+    for dir in dirs {
+        let child = manifest_input(d, overrides, dep_edit_core.dep_join_rel(dir, "hirsel.hcfg"))?
+        let m = read_member(child, root, dir, base, ws.workspace_deps, has_charge, tests)?
+        register(mut ws, take m)?
+    }
+    ws.declared = list.len(ws.members)
+    if option.is_none(d) {
+        let _ = reachable_members(ws, tests)?
+        return Ok(take ws)
+    }
+    let mut cursor = 0u64
+    while cursor < list.len(ws.members) {
+        let parent = clone(ws.members[cursor].dir_rel)
+        let mut edges = clone(ws.members[cursor].deps)
+        for edge in ws.members[cursor].test_deps {
+            list.push(mut edges, clone(edge))
+        }
+        for edge in edges {
+            if edge.kind != DEP_KIND_PATH {
+                continue
+            }
+            let Some(dir) = dep_edit_core.dep_resolve_rel_from(parent, edge.path) else {
+                return Error("path dependency \(edge.path) escapes cwd")
+            }
+            if !map.contains(ws.by_dir, dir) {
+                let child = manifest_input(
+                    d,
+                    overrides,
+                    dep_edit_core.dep_join_rel(dir, "hirsel.hcfg"),
+                )?
+                let m = read_member(child, root, dir, base, ws.workspace_deps, has_charge, false)?
+                register(mut ws, take m)?
+            }
+        }
+        cursor += 1
+    }
+    let _ = reachable_members(ws, tests)?
+    Ok(take ws)
+}
+
+fn register(mut ws: DepWorkspace, take m: DepMember) -> Result[(), String] {
+    let idx = list.len(ws.members)
+    if idx >= pkg_archive_core.PACKAGE_LIMIT {
+        return Error("workspace exceeds package limit")
+    }
+    if map.contains(ws.by_dir, m.dir_rel) {
+        return Error("duplicate member directory \(m.dir_rel)")
+    }
+    if map.contains(ws.by_id, m.id) {
+        return Error("duplicate package \(m.id)")
+    }
+    map.insert(mut ws.by_dir, clone(m.dir_rel), idx)
+    map.insert(mut ws.by_id, clone(m.id), idx)
+    list.push(mut ws.members, take m)
+    Ok(())
+}
+
+pub type CompilerSources = Map[String, List[publish_core.PublishSourceSpec]]
+
+fn capture_file(
+    d: Dir,
+    m: DepMember,
+    path: String,
+    parts: List[String],
+    overrides: Map[String, Bytes],
+) -> Result[publish_core.PublishSourceSpec, String] waits {
+    pkg_archive_core.path_check_basic(path, ".hirsel")?
+    let rel = dep_edit_core.dep_join_rel(m.dir_rel, path)
+    let data = dep_read_regular(d, overrides, rel, 16777216)?
+    Ok(publish_core.PublishSourceSpec(
+        rel_path: clone(path),
+        mod_parts: clone(parts),
+        data: take data,
+    ))
+}
+
+pub fn compiler_sources(
+    d: Dir,
+    ws: DepWorkspace,
+    tests: bool,
+    overrides: Map[String, Bytes],
+    resolved: ResolvedPublished,
+) -> Result[CompilerSources, String] waits {
+    let mut files: CompilerSources = map.new()
+    let mut entries: List[(Pin, Bytes)] = []
+    let mut pins: Map[String, Pin] = map.new()
+    for row in pkg_archive_core.parse_lock_rows(resolved.lock)? {
+        if let Some(pin) = row.root {
+            map.insert(mut pins, clone(row.id), pin)
+        }
+    }
+    for pin in resolved.pool_roots {
+        let Some(content) = map.get(resolved.pool, pkg_archive_core.hex_of(pin)) else {
+            return Error("missing resolved content")
+        }
+        list.push(mut entries, (pin, clone(content.raw)))
+    }
+    let indices = reachable_members(ws, tests)?
+    let mut needed: Map[String, bool] = map.new()
+    let mut pending: List[String] = []
+    for idx in indices {
+        let m = view ws.members[idx]
+        for (_, alias) in m.guests {
+            for dep in m.deps {
+                if dep.alias == alias && dep.kind == DEP_KIND_PATH {
+                    list.push(mut pending, "\(dep.package_name)@\(dep.major)")
+                }
+            }
+        }
+    }
+    while let Some(take id) = list.pop(mut pending) {
+        if map.contains(needed, id) {
+            continue
+        }
+        let Some(i) = option.copied(map.get(ws.by_id, id)) else {
+            return Error("unknown guest \(id)")
+        }
+        for edge in ws.members[i].deps {
+            if edge.kind == DEP_KIND_PATH {
+                list.push(mut pending, "\(edge.package_name)@\(edge.major)")
+            }
+        }
+        map.insert(mut needed, take id, true)
+    }
+    while map.len(files) < list.len(indices) {
+        let prior = map.len(files)
+        for idx in indices {
+            let m = view ws.members[idx]
+            if map.contains(files, m.id) {
+                continue
+            }
+            let mut ready = true
+            let mut guest_deps: List[publish_core.PublishDepSpec] = []
+            for dep in m.deps {
+                let id = "\(dep.package_name)@\(dep.major)"
+                let mut pin = dep.root
+                if dep.kind == DEP_KIND_PATH {
+                    if !map.contains(files, id) {
+                        ready = false;
+                        break
+                    }
+                    pin = option.copied(map.get(pins, id))
+                }
+                if map.contains(needed, m.id)
+                    && dep.kind != DEP_KIND_TOOLCHAIN
+                    && option.is_none(pin) {
+                    return Error("unbound guest dependency \(id)")
+                }
+                list.push(
+                    mut guest_deps,
+                    publish_core.PublishDepSpec(
+                        alias: clone(dep.alias),
+                        package_name: clone(dep.package_name),
+                        major: dep.major,
+                        tag: if dep.kind == DEP_KIND_TOOLCHAIN {
+                            0u8
+                        } else {
+                            1u8
+                        },
+                        root: pin,
+                        minor: 0,
+                        patch: 0,
+                    ),
+                )
+            }
+            if !ready {
+                continue
+            }
+            let mut sources: List[publish_core.PublishSourceSpec] = []
+            for (path, parts) in m.sources {
+                list.push(mut sources, capture_file(d, m, path, parts, overrides)?)
+            }
+            expand_guests(m.guests, guest_deps, entries, pins, mut sources)?
+            if map.contains(needed, m.id) {
+                if option.is_some(optional_node(m.doc, m.node, "foreign")?) {
+                    return Error("cannot pack foreign guest \(m.id)")
+                }
+                let mut assets: List[publish_core.PublishAssetSpec] = []
+                for asset in m.assets {
+                    pkg_archive_core.path_check_basic(asset, "")?
+                    let data = dep_read_regular(
+                        d,
+                        overrides,
+                        dep_edit_core.dep_join_rel(m.dir_rel, asset),
+                        pkg_archive_core.CONTENT_LIMIT,
+                    )?
+                    list.push(
+                        mut assets,
+                        publish_core.PublishAssetSpec(rel_path: clone(asset), data: take data),
+                    )
+                }
+                let (
+                    data,
+                    head,
+                ) = publish_core.pub_encode_v7_content_pure(
+                    m.id,
+                    m.name,
+                    m.major,
+                    m.minor,
+                    m.patch,
+                    m.pre,
+                    m.minimum,
+                    envelope(m.doc, m.node)?,
+                    guest_deps,
+                    sources,
+                    assets,
+                    false,
+                )?
+                if let Some(chosen) = option.copied(map.get(pins, m.id)) {
+                    if chosen != head {
+                        return Error("guest root disagrees with locked \(m.id)")
+                    }
+                }
+                map.insert(mut pins, clone(m.id), head)
+                list.push(mut entries, (head, take data))
+            }
+            if tests {
+                for (path, parts) in m.test_sources {
+                    list.push(mut sources, capture_file(d, m, path, parts, overrides)?)
+                }
+            }
+            map.insert(mut files, clone(m.id), take sources)
+        }
+        if map.len(files) == prior {
+            return Error("cyclic path dependencies")
+        }
+    }
+    Ok(take files)
+}
+
+pub opaque type SourceChecks {
+    checked: working_sets.Resident[Pin, Bytes],
+}
+
+pub fn source_checks() -> SourceChecks {
+    SourceChecks(checked: working_sets.new())
+}
+
+pub fn evict_checks(mut state: SourceChecks) {
+    working_sets.forget(mut state.checked)
+}
+
+pub fn validate_source(id: String, item: publish_core.PublishSourceSpec) -> Result[(), String] {
+    let _ = source.syntax.read(clone(item.data), pkg_archive_core.CONTENT_LIMIT)
+        ?=> |_| "\(id)/\(item.rel_path): invalid Hirsel source"
+    Ok(())
+}
+
+// One-shot CLI commands have no resident worker or in-flight constructions.
+pub fn validate_sources(inputs: CompilerSources) -> Result[(), String] {
+    for (id, files) in inputs {
+        for item in files {
+            validate_source(id, item)?
+        }
+    }
+    Ok(())
+}
+
+pub fn check_sources(
+    mut state: SourceChecks,
+    root: String,
+    inputs: CompilerSources,
+) -> Result[u64, String] {
+    working_sets.begin(mut state.checked, Package(clone(root), None))
+    let parsed = cell.new(0u64)
+    for (id, files) in inputs {
+        for item in files {
+            let result = working_sets.fresh_or_replace(
+                mut state.checked,
+                Frontend,
+                std.sha256.hash(item.data),
+                scoped fn(verified: Bytes) -> bool {
+                    verified == item.data
+                },
+                scoped fn() -> Result[Bytes, String] {
+                    validate_source(id, item)?
+                    cell.set(parsed, cell.get(parsed) + 1)
+                    Ok(clone(item.data))
+                },
+                scoped fn(_verified: Bytes) -> () {
+                    ()
+                },
+            )
+            if let Error(take why) = take result {
+                working_sets.release_current(mut state.checked)
+                return Error(take why)
+            }
+        }
+    }
+    working_sets.settle(mut state.checked)
+    Ok(cell.get(parsed))
+}
+
+fn manifest_path(path: String, suffix: String) -> Result[(), String] {
+    pkg_archive_core.path_check_basic(path, suffix)?
+    if string.byte_len(path) > 1024 {
+        return Error("path over 1024 bytes")
+    }
+    let mut size = 0u64
+    for b in string.as_bytes(path) {
+        if b == b'/' {
+            size = 0
+            continue
+        }
+        if !(
+            b >= b'0' && b <= b'9'
+                || b >= b'A' && b <= b'Z'
+                || b >= b'a' && b <= b'z'
+                || b == b'_'
+                || size > 0 && (b == b'-' || b == b'.')
+        ) {
+            return Error("bad path \(path)")
+        }
+        size += 1
+        if size > 255 {
+            return Error("component over 255 bytes")
+        }
+    }
+    Ok(())
+}
+
+fn captured_paths(m: DepMember) -> Result[List[String], String] {
+    let mut tree: Map[String, pkg_archive_core.PathTreeEntry] = map.new()
+    let mut paths: List[String] = []
+    for (name, _) in m.guests {
+        pkg_archive_core.path_tree_insert(mut tree, "\(name).hirsel")?
+    }
+    for (path, _) in m.sources {
+        list.push(mut paths, clone(path))
+    }
+    for (path, _) in m.test_sources {
+        list.push(mut paths, clone(path))
+    }
+    if let Some(tests) = optional_node(m.doc, m.node, "tests")? {
+        if let Some(items) = optional_node(m.doc, tests, "refusals")? {
+            let n = source.hcfg.node(m.doc, items)
+            if n.kind != source.hcfg.LIST {
+                return Error("expected tests.refusals list")
+            }
+            for i in 0u32 .. n.count {
+                let Some(
+                    path,
+                ) = dep_edit_core.dep_cfg_text(m.doc, source.hcfg.child(m.doc, items, i)) else {
+                    return Error("invalid refusal path")
+                }
+                list.push(mut paths, take path)
+            }
+        }
+    }
+    for path in paths {
+        manifest_path(path, ".hirsel")?
+        pkg_archive_core.path_tree_insert(mut tree, path)?
+    }
+    if list.len(m.assets) > pkg_archive_core.ASSET_LIMIT {
+        return Error("over the limit of 64 assets")
+    }
+    for asset in m.assets {
+        manifest_path(asset, pkg_archive_core.admit_asset_suffix(asset, m.minimum)?)?
+        pkg_archive_core.path_tree_insert(mut tree, asset)?
+    }
+    Ok(take paths)
+}
+
+// Supplied input is closed. No directory grant is available for a missing file.
+pub fn from_files(
+    files: Map[String, Bytes],
+    selected: String,
+    limit: u64,
+) -> Result[DepWorkspace, String] waits {
+    let mut ws = capture_manifests(None, "", files, true)?
+    if ws.declared > limit {
+        return Error("too many workspace packages")
+    }
+    for (path, _) in files {
+        if let Some(dir) = std.string.strip_suffix(path, "/hirsel.hcfg") {
+            if !map.contains(ws.by_dir, dir) || string.is_empty(dir) {
+                return Error("\(path) is not a workspace member")
+            }
+        }
+    }
+    let Some(i) = option.copied(map.get(ws.by_dir, selected)) else {
+        return Error("\(selected) is not a package in this workspace")
+    }
+    ws.selected_idx = Some(i)
+    let _ = selections(ws)?
+    let mut rows: Map[String, LockRowSpec] = map.new()
+    let mut ids: List[String] = []
+    for m in ws.members {
+        if list.is_empty(m.sources) {
+            return Error("sources: a package lists at least one source")
+        }
+        if option.is_some(optional_node(m.doc, m.node, "foreign")?) {
+            return Error("supplied foreign module requires archive admission")
+        }
+        for file in captured_paths(m)? {
+            let path = dep_edit_core.dep_join_rel(m.dir_rel, file)
+            if !map.contains(files, path) {
+                return Error("\(path): does not exist")
+            }
+        }
+        let mut remaining = pkg_archive_core.ASSET_BYTES_LIMIT
+        for file in m.assets {
+            let path = dep_edit_core.dep_join_rel(m.dir_rel, file)
+            let Some(data) = map.get(files, path) else {
+                return Error("\(path): does not exist")
+            }
+            if list.len(data) > remaining {
+                return Error("over the limit of 1048576 asset bytes")
+            }
+            remaining -= list.len(data)
+        }
+        let mut edges: List[String] = []
+        for edge in m.deps {
+            if edge.kind == DEP_KIND_PATH {
+                list.push(mut edges, "\(edge.package_name)@\(edge.major)")
+            }
+        }
+        list.push(mut ids, clone(m.id))
+        map.insert(
+            mut rows,
+            clone(m.id),
+            LockRowSpec(
+                id: clone(m.id),
+                kind: pkg_archive_core.LOCK_MEMBER,
+                version: clone(m.version_str),
+                dir: clone(m.dir_rel),
+                root_hex: "",
+                source_hcfg: "",
+                tested: [],
+                edges: take edges,
+            ),
+        )
+    }
+    validate_graph(ws, rows, ids, map.new())?
+    Ok(take ws)
+}
+
+pub fn capture_supplied(
+    d: Dir,
+    selected: String,
+    mut files: Map[String, Bytes],
+) -> Result[DepWorkspace, String] waits {
+    let ws = capture(d, "", files, true)?
+    map.insert(mut files, "hirsel.hcfg", clone(ws.root_bytes))
+    for member in ws.members {
+        map.insert(mut files, clone(member.manifest_rel), clone(member.doc.source))
+        let mut paths = captured_paths(member)?
+        for asset in member.assets {
+            list.push(mut paths, clone(asset))
+        }
+        for file in paths {
+            let path = dep_edit_core.dep_join_rel(member.dir_rel, file)
+            let data = dep_read_regular(d, files, path, pkg_archive_core.CONTENT_LIMIT)?
+            map.insert(mut files, take path, take data)
+        }
+    }
+    from_files(files, selected, pkg_archive_core.PACKAGE_LIMIT)
+}

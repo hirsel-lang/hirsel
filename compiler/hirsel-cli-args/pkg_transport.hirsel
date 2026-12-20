@@ -1,0 +1,217 @@
+fn deny_redirect(_hop: std.http_client.RedirectHop) -> bool {
+    false
+}
+
+pub fn download(
+    client: std.http_client.Client,
+    url: String,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] waits {
+    let request = std.http_client.Fetch(method: "GET", url: clone(url), headers: [], body: [])
+    exchange(client, request, limit, deadline)
+}
+
+fn exchange(
+    client: std.http_client.Client,
+    request: std.http_client.Fetch,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] waits {
+    let url = view request.url
+    let mut response = std.http_client.fetch_checked(
+        client,
+        request,
+        std.http_client.timing(deadline, None, None),
+        true,
+        deny_redirect,
+    )
+        ?=> |e| match e {
+            Resolve(Denied) => "resolver denied \(url)",
+            Resolve(_) => "cannot resolve \(url)",
+            Http(Connect(Denied)) => "connection denied for \(url)",
+            Http(Connect(Tls(_))) => "TLS verification failed for \(url)",
+            Http(Connect(_)) => "cannot connect to \(url)",
+            _ => "cannot fetch \(url)"
+        }
+    let status = std.http_client.status(std.http_client.fetch_head(response))
+    if status != 200 {
+        return Error("\(url): HTTP \(status)")
+    }
+    let mut out: Bytes = []
+    loop {
+        let remain = limit - list.len(out)
+        let mut chunk: Bytes = list.with_capacity(
+            if remain < 65536 {
+                remain + 1
+            } else {
+                65536u64
+            },
+        )
+        let n = std.http_client.fetch_read(mut response, mut chunk) ?=> |_| "cannot read \(url)"
+        if n == 0 {
+            break
+        }
+        if n > remain {
+            return Error("\(url) exceeds \(limit) bytes")
+        }
+        list.append(mut out, chunk)
+    }
+    Ok(take out)
+}
+
+pub fn resolve_online(
+    client: std.http_client.Client,
+    trust: Trust,
+    query: Query,
+    store: Dir,
+    now: u64,
+    deadline_ns: u64,
+) -> Result[(History, pkg_archive_core.DecodedContent), String] waits {
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        download(client, url, limit, deadline_ns)
+    }
+    let history = cached_history(trust, store, now, false, read)?
+    let content = fetch(history, query, now, store, false, read)?
+    Ok((take history, take content))
+}
+
+pub fn workspace_online(
+    client: std.http_client.Client,
+    trust: Trust,
+    d: Dir,
+    ws: pkg_resolve.DepWorkspace,
+    store: Dir,
+    packages: List[pkg_resolve.ToolchainLockEntry],
+    bundled: List[pkg_resolve.ToolchainLockEntry],
+    tests: bool,
+    now: u64,
+    deadline_ns: u64,
+) -> Result[pkg_resolve.ResolvedPublished, String] waits {
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        download(client, url, limit, deadline_ns)
+    }
+    let history = cached_history(trust, store, now, false, read)?
+    pkg_resolve.resolve_registry(d, ws, store, packages, bundled, tests, history, now, false, read)
+}
+
+pub fn registry_pool(
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    roots: Option[Bytes],
+) -> Result[std.http_client.Pool, String] {
+    let mut limits = std.http_client.limits(pkg_archive_core.ARCHIVE_LIMIT)
+    limits.decode = false
+    limits.redirects = Return
+    let trust = match roots {
+        Some(pem) => Roots(clone(pem)),
+        None => System,
+    }
+    let pool = std.http_client.pool(net, clock, tasks, take trust, PublicWeb1, limits)
+        ?=> |_| "cannot open registry HTTPS session"
+    Ok(take pool)
+}
+
+pub fn upgrade_online(
+    client: std.http_client.Client,
+    clock: Clock,
+    trust: Trust,
+    d: Dir,
+    store: Dir,
+    ws: pkg_resolve.DepWorkspace,
+    packages: List[pkg_resolve.ToolchainLockEntry],
+    bundled: List[pkg_resolve.ToolchainLockEntry],
+    tests: bool,
+    targets: Map[String, Option[String]],
+    minimum: CoreVersion,
+    age: u64,
+    deadline: u64,
+    check: scoped fn(
+        List[pkg_resolve.Edit],
+        pkg_resolve.ResolvedPublished,
+    ) -> Result[(), String] waits,
+) -> Result[List[String], String] waits {
+    let now = host.wall_ms(clock) / 1000
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        download(client, url, limit, deadline)
+    }
+    let history = cached_history(trust, store, now, false, read)?
+    let name = if tests {
+        "hirsel.test.lock"
+    } else {
+        "hirsel.lock"
+    }
+    let path = dep_edit_core.dep_join_rel(ws.root_rel, name)
+    let prior = pkg_resolve.dep_read_optional(
+        d,
+        map.new(),
+        path,
+        dep_edit_core.dep_hcfg_limits().bytes,
+    )?
+    let plan = pkg_resolve.upgrade(
+        d,
+        ws,
+        store,
+        packages,
+        bundled,
+        tests,
+        history,
+        trust.origin,
+        prior,
+        targets,
+        minimum,
+        age,
+        now,
+        false,
+        read,
+    )?
+    pkg_resolve.apply_upgrade(d, store, ws, trust.origin, plan, tests, prior, check)
+}
+
+pub fn online_history(
+    trust: Trust,
+    client: std.http_client.Client,
+    store: Dir,
+    now: u64,
+    deadline: u64,
+) -> Result[History, String] waits {
+    cached_history(
+        trust,
+        store,
+        now,
+        false,
+        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+            download(client, url, limit, deadline)
+        },
+    )
+}
+
+pub fn request(
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    roots: Option[Bytes],
+    url: String,
+    data: Bytes,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] waits {
+    let pool = registry_pool(net, clock, tasks, roots)?
+    let client = std.http_client.handle(pool)
+    if list.is_empty(data) {
+        return download(client, url, limit, deadline)
+    }
+    let post = std.http_client.Fetch(
+        method: "POST",
+        url: clone(url),
+        headers: [
+            std.http_client.Header(
+                name: "Content-Type",
+                value: Public(b"application/octet-stream"),
+            ),
+        ],
+        body: [Plain(clone(data))],
+    )
+    exchange(client, post, limit, deadline)
+}

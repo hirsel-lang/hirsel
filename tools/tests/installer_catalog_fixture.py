@@ -139,7 +139,7 @@ def build_synthetic_authority(archive_sha: str, size: int, launcher_sha: str):
 
 def run_catalog_suite(install, driver, root, client):
     units = [("hirsel_install_statements", "catalog"),
-             ("hirsel_install_catalog", "catalog"),
+             ("hirsel_install_catalog", "catalog"), ("hirsel_install_online", "catalog"),
              ("hirsel_install_catalog_laws", "main")]
     off_dir = root / "cat-off"
     off_dir.mkdir()

@@ -1,0 +1,387 @@
+fn report_ok(
+    raw: String,
+    root: String,
+    version: String,
+    target_name: String,
+) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid toolchain report"
+        if std.json.u64_field(doc, "v") == Ok(2) {
+            let Some(payload) = std.json.field(doc, "result") else {
+                return Error("missing toolchain report")
+            }
+            validate_report(payload, root, version, target_name)
+        } else {
+            validate_report(doc, root, version, target_name)
+        }
+    }
+}
+
+fn validate_report(
+    report: std.json.Json,
+    root: String,
+    version: String,
+    target_name: String,
+) -> Result[(), String] {
+    if std.json.text_field(report, "version") != Ok(clone(version))
+        || std.json.text_field(report, "target") != Ok(clone(target_name))
+        || std.json.text_field(report, "installed_root") != Ok(clone(root)) {
+        return Error("candidate reports a different installation")
+    }
+    let Some(products) = std.json.field(report, "products") else {
+        return Error("missing products")
+    }
+    for name in ["core", "std"] {
+        let Some(product) = std.json.field(products, name) else {
+            return Error("missing \(name)")
+        }
+        if std.json.bool_field(product, "registered") != Ok(true) {
+            return Error("unregistered \(name)")
+        }
+    }
+    Ok(())
+}
+
+fn probe_candidate(
+    stage: Dir,
+    home: Dir,
+    prefix: String,
+    base: String,
+    version: String,
+    target_name: String,
+    image: Bytes,
+) -> Result[(), String] waits {
+    let mut temp = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".smoke-")
+    let scratch = host.mkdtemp(home, mut temp) ?=> |_| "cannot create smoke directory"
+    let check = scoped fn() -> Result[(), String] waits {
+        let banner = prepared_run.probe(stage, scratch, image, false)?
+        let end = option.unwrap_or(string.find(banner, 0, "\n"), string.byte_len(banner))
+        if string.slice(banner, 0, end) != "hirsel \(version)" {
+            return Error("candidate version mismatch")
+        }
+        report_ok(
+            prepared_run.probe(stage, scratch, image, true)?, "\(prefix)/\(base)",
+            version,
+            target_name,
+        )
+    }
+    let answer = check()
+    host.remove_tree(home, temp) ?=> |_| "cannot clean smoke directory"
+    take answer
+}
+
+type Mirror = Directory(Dir) | Online(String, Option[Bytes], Bytes, u64)
+
+fn fetch_statement(
+    mirror: Mirror,
+    clock: Clock,
+    random: Random,
+    lookup: dist.catalog.Lookup,
+) -> Result[Bytes, String] waits {
+    match mirror {
+        Directory(dir) => {
+            let Some(
+                take raw,
+            ) = (dist.catalog.mirror_statement(dir, lookup) ?=> |_| "cannot read statement") else {
+                return Error("missing release statement")
+            }
+            Ok(take raw)
+        },
+        Online(base, roots, bearer, deadline) => {
+            let (path, slot) = dist.catalog.published_path(lookup)
+            prepared_run.https_request(
+                clock,
+                random,
+                roots, "\(base)/\(path).json",
+                "GET",
+                bearer,
+                b"",
+                dist.catalog.statement_limit(clone(slot)),
+                deadline,
+            )
+        },
+    }
+}
+
+fn selection(
+    clock: Clock,
+    random: Random,
+    root: String,
+    mirror: Mirror,
+    tag: String,
+    target: String,
+) -> Result[(dist.catalog.Authority, dist.catalog.Release), String] waits {
+    let Some(key) = dist.catalog.parse_hex32(root) else {
+        return Error("invalid root public key")
+    }
+    let Some(version) = dist.catalog.parse_canonical_tag(tag) else {
+        return Error("expected a canonical tag")
+    }
+    let keys = fetch_statement(mirror, clock, random, Authorization)?
+    let trust = dist.catalog.trust_update(key, keys, 0) ?=> |_| "invalid release authorization"
+    let raw = fetch_statement(mirror, clock, random, TagKey(clone(tag)))?
+    let (
+        record,
+        digest,
+    ) = dist.catalog.open_record(trust, raw, version, None) ?=> |_| "invalid release record"
+    let selected = dist.catalog.host_release(record, digest, target, [clone(target)], raw)
+        ?=> |_| "unsupported release host"
+    let authority = dist.catalog.Authority(
+        root: key,
+        keys: take keys,
+        host: clone(target),
+        targets: [clone(target)],
+    )
+    Ok((take authority, take selected))
+}
+
+fn fetch_archive(
+    d: Dir,
+    mirror: Mirror,
+    clock: Clock,
+    random: Random,
+    name: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    match mirror {
+        Directory(_) => pkg_resolve.dep_read_regular(d, map.new(), name, limit),
+        Online(base, bundle, bearer, deadline) => {
+            if !std.path.is_name(name) {
+                return Error("invalid archive name")
+            }
+            prepared_run.https_request(
+                clock,
+                random,
+                bundle, "\(base)/\(name)",
+                "GET",
+                bearer,
+                b"",
+                limit,
+                deadline,
+            )
+        },
+    }
+}
+
+fn manager(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    words: List[String],
+    take roots: Option[Bytes],
+    take bearer: Bytes,
+    ml_key: Option[Bytes],
+) -> Result[String, String] waits {
+    let verb = view words[1]
+    let n = list.len(words)
+    let needed = match verb {
+        "verify-catalog" => 6u64,
+        "install" | "rollback" | "activate" => 8u64,
+        "gc" => 7u64,
+        _ => return Error("unknown dist command"),
+    }
+    if n != needed {
+        return Error("expected ROOT_HEX MIRROR TAG HOST [HOME [ARCHIVE|EXPECTED]]")
+    }
+    let mirror: Mirror = if string.starts_with(words[3], "https://") {
+        Online(
+            clone(words[3]),
+            take roots,
+            take bearer,
+            int.saturating_add(host.mono_ns(clock), 60000000000u64),
+        )
+    } else {
+        if !list.is_empty(bearer) {
+            return Error("--bearer-file requires HTTPS")
+        }
+        if option.is_some(roots) {
+            return Error("--roots requires HTTPS")
+        }
+        Directory(host.open_dir(d, words[3]) ?=> |_| "cannot open catalog")
+    }
+    let (authority, release) = selection(clock, random, words[2], mirror, words[4], words[5])?
+    let id = dist.catalog.hex32(release.record)
+    if verb == "verify-catalog" {
+        return Ok("verified \(id)")
+    }
+    let name = view words[6]
+    if !std.path.is_name(name) {
+        return Error("expected a manager directory name")
+    }
+    let home = host.open_dir(d, name) ?=> |_| "cannot open manager"
+    let prefix = prepared_run.prefix(home)?
+    let action = match verb {
+        "install" => {
+            let limit = order.min(release.size, dist.archive.DEFAULT.compressed)
+            let raw = fetch_archive(d, mirror, clock, random, words[7], limit)?
+            if list.len(raw) != release.size || std.sha256.hash(raw) != release.archive {
+                return Error("archive differs from signed release")
+            }
+            if let Some(key) = ml_key {
+                let signature = fetch_archive(d, mirror, clock, random, "\(words[7]).sig", 3309)?
+                if !evaluator.ml_verify.verify(key, raw, signature) {
+                    return Error("invalid ML-DSA-65 archive signature")
+                }
+            }
+            let _ = dist.archive.initialize(home, prefix, "", random)?
+            dist.archive.Install(take raw)
+        },
+        "gc" => dist.archive.Collect(dry: false, quiescent: false),
+        "activate" if words[7] == "-" => dist.archive.Activate(None),
+        _ => {
+            let Some(_) = dist.catalog.parse_hex32(words[7]) else {
+                return Error("invalid expected record")
+            }
+            if verb == "activate" {
+                dist.archive.Activate(Some(clone(words[7])))
+            } else {
+                dist.archive.Rollback(clone(words[7]))
+            }
+        },
+    }
+    let effect = dist.catalog.install_transaction(
+        home,
+        prefix,
+        authority,
+        release,
+        action,
+        scoped fn(
+            stage: Dir,
+            base: String,
+            version: String,
+            target_name: String,
+            image: Bytes,
+        ) -> Result[(), String] waits {
+            probe_candidate(stage, home, prefix, base, version, target_name, image)
+        },
+        scoped fn(
+            dir: Dir,
+            _base: String,
+            path: String,
+            op: dist.archive.FileOp,
+            data: Bytes,
+        ) -> Result[dist.archive.FileInfo, String] waits {
+            prepared_run.access_file(dir, path, op, data, true)
+        },
+        scoped fn(change: dist.archive.Current) -> Result[(), String] waits {
+            match change {
+                Stage(target) => prepared_run.stage_current(home, target),
+                Discard => prepared_run.finish_current(home, false),
+                Publish => {
+                    prepared_run.finish_current(home, true)?
+                    host.sync_dir(home) ?=> |_| "current replaced but not synced"
+                    Ok(())
+                },
+            }
+        },
+    )?
+    match effect {
+        Installed => Ok("installed \(id)"),
+        Activated => Ok("activated \(id)"),
+        AlreadyActive => Ok("already active \(id)"),
+        Retained(reason) => Ok("retained \(reason)"),
+        Eligible => Ok("eligible \(id)"),
+        Collected => Ok("collected \(id)"),
+    }
+}
+
+fn assemble_host(d: Dir, words: List[String]) -> Result[String, String] waits {
+    let base = view words[3]
+    if !std.path.is_valid(base) || !std.path.is_name(words[5]) {
+        return Error("invalid assembly directory or output name")
+    }
+    let dir = host.open_dir(d, base) ?=> |_| "cannot open release directory"
+    let raw = dist.archive.assemble_at(
+        dir,
+        words[2],
+        words[4],
+        dist.archive.DEFAULT,
+        base,
+        scoped fn(
+            root: Dir,
+            _base: String,
+            path: String,
+            op: dist.archive.FileOp,
+            data: Bytes,
+        ) -> Result[dist.archive.FileInfo, String] waits {
+            prepared_run.access_file(root, path, op, data, false)
+        },
+    )?
+    prepared_run.publish_archive(d, words[5], raw)?
+    Ok("published")
+}
+
+pub fn lifecycle(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    verb: String,
+    request: parse.Request,
+    cmd: table.Command,
+) -> Result[String, String] waits {
+    let Some(first) = request.positional else {
+        return Error("missing release operand")
+    }
+    let mut words: List[String] = ["dist", clone(verb), clone(first)]
+    for arg in request.arguments {
+        list.push(mut words, clone(arg))
+    }
+    if verb == "assemble" {
+        return assemble_host(d, words)
+    }
+    let mut roots: Option[Bytes] = None
+    let mut ml_key: Option[Bytes] = None
+    let mut bearer: Bytes = []
+    for given in request.options {
+        if cmd.options[given.option].names[0] == "--ml-dsa-key" {
+            let Some(path) = given.value else {
+                return Error("missing public key file")
+            }
+            let key = pkg_resolve.dep_read_regular(d, map.new(), path, 1952)?
+            if list.len(key) != 1952 {
+                return Error("invalid ML-DSA-65 public key")
+            }
+            ml_key = Some(take key)
+        }
+        if cmd.options[given.option].names[0] == "--bearer-file" {
+            let Some(path) = given.value else {
+                return Error("missing bearer file")
+            }
+            bearer = pkg_resolve.dep_read_regular(d, map.new(), path, 4098)?
+            if !list.is_empty(bearer) && bearer[list.len(bearer) - 1] == 10 {
+                let _ = list.pop(mut bearer)
+                if !list.is_empty(bearer) && bearer[list.len(bearer) - 1] == 13 {
+                    let _ = list.pop(mut bearer)
+                }
+            }
+            if list.is_empty(bearer) {
+                return Error("empty bearer file")
+            }
+        }
+        if cmd.options[given.option].names[0] == "--roots" {
+            let Some(path) = given.value else {
+                return Error("missing PEM file")
+            }
+            roots = Some(pkg_resolve.dep_read_regular(d, map.new(), path, 1048576)?)
+        }
+    }
+    manager(d, clock, random, words, take roots, take bearer, ml_key)
+}
+
+pub fn distribute(
+    d: Dir, clock: Clock, random: Random, commands: List[table.Command], request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let json = parse.has_option(commands, request, "--json")
+    let verb = option.unwrap(string.strip_prefix(cmd.name, "dist "))
+    let effect = match lifecycle(d, clock, random, verb, request, cmd) {
+        Ok(take msg) => {
+            let changed = !string.starts_with(msg, "retained ")
+                && !string.starts_with(msg, "already active ")
+            Ok(("\(msg)\n", changed))
+        },
+        Error(take why) => Error(take why),
+    }
+    render.edit_result(cmd, json, "data_invalid", effect)
+}

@@ -7,7 +7,12 @@
 #endif
 .text
 #ifndef HARNESS
-#ifdef HIRSEL_ARCHIVE
+#ifdef HIRSEL_ARM64_MAIN
+.globl main
+main:
+    stp x0, x1, [sp, #-16]!
+    mov x0, x2
+#elif defined(HIRSEL_ARCHIVE)
 .globl main
 main:
     push %rdi
@@ -54,12 +59,18 @@ entry_address:
     adrp x2, compiler_identity
     add x2, x2, :lo12:compiler_identity
 #endif
+#ifndef HIRSEL_ARM64_MAIN
     ldr x0, [sp]
     add x0, sp, x0, lsl #3
     add x0, x0, #16
+#endif
     bl SYM(hirsel_core_boot)
+#ifdef HIRSEL_ARM64_MAIN
+    ldp x0, x1, [sp], #16
+#else
     ldr x0, [sp]
     add x1, sp, #8
+#endif
     ldr x19, pool_address
     ldr x16, entry_address
     br x16
@@ -106,8 +117,8 @@ compiler_identity:
     .zero 32
 .globl SYM(hirsel_launcher_abi)
 SYM(hirsel_launcher_abi):
-    .ascii "HIRSEL_LSH_ABI01"
-    .quad 1, 31, pool_address, entry_address, compiler_identity
+    .ascii "HIRSEL_LSH_ABI02"
+    .quad 1, 35, pool_address, entry_address, compiler_identity
     .quad SYM(hirsel_core_seal_run)
     .quad SYM(hirsel_core_issue_run)
     .quad SYM(hirsel_core_issue_test)
@@ -126,6 +137,10 @@ SYM(hirsel_launcher_abi):
     .quad SYM(hirsel_core_open_default_store)
     .quad SYM(hirsel_core_issue_piped)
     .quad SYM(hirsel_core_write_staged_file)
+    .quad SYM(hirsel_core_registry_io)
+    .quad SYM(hirsel_core_release_file)
+    .quad SYM(hirsel_core_release_probe)
+    .quad SYM(hirsel_core_hybrid_share)
     .quad SYM(hirsel_core_dir_view_create_executable)
     .quad SYM(hirsel_core_dir_view_restrict)
     .quad SYM(hirsel_core_dir_view_descend)

@@ -1,0 +1,517 @@
+type Digest = Inline[u8, 32]
+
+pub type Trust: key {
+    origin: String,
+    release_key: String,
+    status_key: String,
+    legal_key: Inline[u8, 32],
+    witnesses: Option[(String, String)],
+    freshness: u64,
+}
+
+type NoteKey {
+    name: String,
+    id: Bytes,
+    public_key: Bytes,
+}
+
+type Head {
+    size: u64,
+    root: Digest,
+    witnessed: u64,
+    oldest: u64,
+}
+
+type Log {
+    head: Head,
+    entries: List[Bytes],
+}
+
+fn decimal(s: String) -> Result[u64, String] {
+    let n = string.byte_len(s)
+    if n == 0 || n > 1 && string.starts_with(s, "0") {
+        return Error("invalid decimal")
+    }
+    Ok(
+        int.parse_decimal_span(string.as_bytes(s), 0, n, 18446744073709551615)
+            ?=> |_| "invalid decimal",
+    )
+}
+
+fn decode64(s: String) -> Result[Bytes, String] {
+    Ok(std.base64.decode_to_bytes(s) ?=> |_| "invalid base64")
+}
+
+fn key_name(name: String) -> bool {
+    if string.is_empty(name) {
+        return false
+    }
+    for ch in string.as_bytes(name) {
+        if ch <= 32 || ch >= 127 || ch == b'+' {
+            return false
+        }
+    }
+    true
+}
+
+fn note_key(s: String, kind: u8) -> Result[NoteKey, String] {
+    let Some(at) = string.find(s, 0, "+") else {
+        return Error("invalid note key")
+    }
+    let Some(end) = string.find(s, at + 1, "+") else {
+        return Error("invalid note key")
+    }
+    let name = string.slice(s, 0, at)
+    let data = decode64(string.slice(s, end + 1, string.byte_len(s)))?
+    if !key_name(name) || list.len(data) != 33 || data[0] != kind {
+        return Error("invalid note key")
+    }
+    let mut input = clone(string.as_bytes(name))
+    list.push(mut input, b'\n')
+    list.append(mut input, data)
+    let digest = std.sha256.hash(input)
+    let hex = pkg_archive_core.hex_of(digest)
+    if string.slice(s, at + 1, end) != string.slice(hex, 0, 8) {
+        return Error("invalid note key id")
+    }
+    Ok(NoteKey(
+        name: clone(name),
+        id: [digest[0], digest[1], digest[2], digest[3]],
+        public_key: clone(list.slice(data, 1, 33)),
+    ))
+}
+
+fn operator(name: String) -> String {
+    let end = option.unwrap_or(string.find(name, 0, "/"), string.byte_len(name))
+    pkg_archive_core.ascii_lower(string.slice(name, 0, end))
+}
+
+fn signature_keys(trust: Trust, status: bool) -> Result[List[NoteKey], String] {
+    let signer = if status {
+        note_key(trust.status_key, 1)?
+    } else {
+        note_key(trust.release_key, 1)?
+    }
+    let mut keys: List[NoteKey] = [take signer]
+    if let Some((a, b)) = trust.witnesses {
+        for pin in [clone(a), clone(b)] {
+            let key = note_key(pin, 4)?
+            for prior in keys {
+                if prior.public_key == key.public_key
+                    || operator(prior.name) == operator(key.name) {
+                    return Error("registry witnesses must be independent")
+                }
+            }
+            list.push(mut keys, take key)
+        }
+    }
+    Ok(take keys)
+}
+
+fn authenticate(trust: Trust, status: bool, raw: Bytes, now: u64) -> Result[Head, String] {
+    if list.len(raw) > 131072 {
+        return Error("checkpoint too large")
+    }
+    for b in raw {
+        if b < 32 && b != b'\n' {
+            return Error("invalid checkpoint")
+        }
+    }
+    let text = string.from_utf8(clone(raw)) ?=> |_| "invalid checkpoint"
+    let mut lines: List[String] = []
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'\n' {
+            list.push(mut lines, clone(string.slice(text, start, i)))
+            start = i + 1
+        }
+    }
+    if start != list.len(raw) || list.len(lines) < 5 || !string.is_empty(lines[3]) {
+        return Error("invalid checkpoint")
+    }
+    let prefix = if status {
+        "status"
+    } else {
+        "log"
+    }
+    let authority = discovery_cli_core.disc_origin_authority(trust.origin)
+    if lines[0] != "\(authority)/\(prefix)" {
+        return Error("wrong checkpoint origin")
+    }
+    let size = decimal(lines[1])?
+    let root_bytes = decode64(lines[2])?
+    if list.len(root_bytes) != 32 {
+        return Error("invalid checkpoint root")
+    }
+    let mut at = 0u64
+    let root = pkg_archive_core.read_digest(root_bytes, mut at)?
+    if size == 0 && root != std.sha256.hash(b"") {
+        return Error("invalid empty log")
+    }
+    let body = "\(lines[0])\n\(lines[1])\n\(lines[2])\n"
+    let keys = signature_keys(trust, status)?
+    let mut seen: Map[(String, Bytes), bool] = map.new()
+    let mut signed = 0u64
+    let mut witnessed = 0u64
+    let mut oldest = now
+    for i in 4u64 .. list.len(lines) {
+        let Some(line) = string.strip_prefix(lines[i], "— ") else {
+            return Error("invalid signature line")
+        }
+        let Some(space) = string.find(line, 0, " ") else {
+            return Error("invalid signature line")
+        }
+        let name = string.slice(line, 0, space)
+        let data = decode64(string.slice(line, space + 1, string.byte_len(line)))?
+        if !key_name(name) || list.len(data) <= 4 {
+            return Error("invalid signature line")
+        }
+        let id = list.slice(data, 0, 4)
+        let identity = (clone(name), clone(id))
+        if map.contains(seen, identity) {
+            return Error("duplicate signature")
+        }
+        map.insert(mut seen, take identity, true)
+        for k in 0u64 .. list.len(keys) {
+            let key = view keys[k]
+            if key.name != name || key.id != id {
+                continue
+            }
+            let mut input = clone(body)
+            let mut from = 4u64
+            if k != 0 {
+                if list.len(data) != 76 {
+                    return Error("invalid witness signature")
+                }
+                let mut time = 0u64
+                for j in 4u64 .. 12 {
+                    time = (time << 8u64) | int.widen(data[j])
+                }
+                if time > now || now - time > trust.freshness {
+                    return Error("stale registry witness")
+                }
+                if time < oldest {
+                    oldest = time
+                }
+                if time > witnessed {
+                    witnessed = time
+                }
+                input = "cosignature/v1\ntime \(time)\n\(body)"
+                from = 12
+            }
+            if !ed25519.verify(
+                key.public_key,
+                string.as_bytes(input),
+                list.slice(data, from, list.len(data)),
+            ) {
+                return Error("invalid checkpoint signature")
+            }
+            signed += 1
+        }
+    }
+    if signed != list.len(keys) {
+        return Error("missing checkpoint signatures")
+    }
+    Ok(Head(size, root, witnessed, oldest))
+}
+
+fn branch(left: Digest, right: Digest) -> Digest {
+    let mut raw: Bytes = [1u8]
+    pkg_archive_core.write_digest(mut raw, left)
+    pkg_archive_core.write_digest(mut raw, right)
+    std.sha256.hash(raw)
+}
+
+fn leaf(raw: Bytes) -> Digest {
+    let mut data: Bytes = [0u8]
+    list.append(mut data, raw)
+    std.sha256.hash(data)
+}
+
+fn merkle(entries: List[Bytes], from: u64, size: u64) -> Digest {
+    if size == 0 {
+        return std.sha256.hash(b"")
+    }
+    if size == 1 {
+        return leaf(entries[from])
+    }
+    let mut split = 1u64
+    while split <= (size - 1) / 2 {
+        split *= 2
+    }
+    branch(merkle(entries, from, split), merkle(entries, from + split, size - split))
+}
+
+fn group(n: u64) -> String {
+    if n < 10 {
+        return "00\(n)"
+    }
+    if n < 100 {
+        return "0\(n)"
+    }
+    "\(n)"
+}
+
+fn tile(index: u64, width: u64) -> String {
+    let mut path = group(index % 1000)
+    let mut i = index / 1000
+    while i != 0 {
+        path = "x\(group(i % 1000))/\(path)"
+        i /= 1000
+    }
+    if width < 256 {
+        return "\(path).p/\(width)"
+    }
+    take path
+}
+
+fn read_log(
+    trust: Trust,
+    status: bool,
+    previous: Option[Head],
+    mut recording: Recording,
+    now: u64,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Log, String] waits {
+    let prefix = if status {
+        "status"
+    } else {
+        "log"
+    }
+    let note = recorded(mut recording, read, "\(trust.origin)/\(prefix)/checkpoint", 131072)?
+    let head = authenticate(trust, status, note, now)?
+    if let Some(prior) = previous {
+        if head.size < prior.size || head.size == prior.size && head.root != prior.root {
+            return Error("registry log conflict")
+        }
+    }
+    let mut entries: List[Bytes] = []
+    while list.len(entries) < head.size {
+        let index = list.len(entries) / 256
+        let remaining = head.size - list.len(entries)
+        let width = if remaining < 256 {
+            remaining
+        } else {
+            256u64
+        }
+        let bundle = recorded(
+            mut recording,
+            read, "\(trust.origin)/\(prefix)/tile/entries/\(tile(index,width))",
+            16777472,
+        )?
+        let mut at = 0u64
+        let mut count = 0u64
+        while at < list.len(bundle) {
+            if list.len(bundle) - at < 2 || count == 256 {
+                return Error("invalid registry bundle")
+            }
+            let high: u64 = int.widen(bundle[at])
+            let length = high * 256 + int.widen(bundle[at + 1])
+            at += 2
+            if length > list.len(bundle) - at {
+                return Error("truncated registry entry")
+            }
+            if count < width {
+                list.push(mut entries, clone(list.slice(bundle, at, at + length)))
+            }
+            at += length
+            count += 1
+        }
+        if count != width && count != 256 {
+            return Error("wrong registry bundle width")
+        }
+    }
+    if merkle(entries, 0, head.size) != head.root {
+        return Error("registry Merkle root mismatch")
+    }
+    if let Some(prior) = previous {
+        if merkle(entries, 0, prior.size) != prior.root {
+            return Error("registry log conflict")
+        }
+    }
+    Ok(Log(head: take head, entries: take entries))
+}
+
+// Save only the signed inputs. Rebuild derived release, status and advisory
+// state through exactly the same verifier on every cache read.
+type Recording {
+    enabled: bool,
+    data: Bytes,
+}
+
+fn recorded(
+    mut recording: Recording,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    url: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    let data = read(url, limit)?
+    if list.len(data) > limit {
+        return Error("registry response exceeds \(limit) bytes")
+    }
+    if recording.enabled {
+        pkg_archive_core.write_text(mut recording.data, url)
+        pkg_archive_core.write_frame(mut recording.data, data)
+        if list.len(recording.data) > pkg_archive_core.ARCHIVE_LIMIT {
+            return Error("registry cache exceeds size limit")
+        }
+    }
+    Ok(take data)
+}
+
+fn restore(trust: Trust, raw: Bytes, now: u64, offline: bool) -> Result[History, String] waits {
+    let mut at = 0u64
+    let mut responses: Map[String, Bytes] = map.new()
+    while at < list.len(raw) {
+        let url = pkg_archive_core.read_text(raw, mut at)?
+        let data = pkg_archive_core.read_frame(raw, mut at)?
+        if let Some(old) = map.get(responses, url) {
+            if old != data {
+                return Error("conflicting registry cache entries")
+            }
+        }
+        map.insert(mut responses, take url, take data)
+    }
+    // A previous signed checkpoint can still constrain a new one after its
+    // freshness window expires. It may never authorize an offline selection.
+    let mut policy = clone(trust)
+    if !offline {
+        policy.freshness = 18446744073709551615
+    }
+    let mut restored = refresh(
+        policy,
+        None,
+        now,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            let Some(value) = map.get(responses, url) else {
+                return Error("incomplete registry cache")
+            }
+            Ok(clone(value))
+        },
+    )?
+    restored.trust = clone(trust)
+    Ok(take restored)
+}
+
+pub fn cached_history(
+    trust: Trust,
+    store: Dir,
+    now: u64,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[History, String] waits {
+    let key = pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(trust.origin)))
+    let path = "registry-\(key)-\(pkg_archive_core.hex_of(trust_digest(trust))).history"
+    let raw = pkg_resolve.dep_read_optional(store, map.new(), path, pkg_archive_core.ARCHIVE_LIMIT)?
+    let mut prior: Option[History] = None
+    if let Some(snapshot) = raw {
+        let history = restore(trust, snapshot, now, offline)?
+        if offline {
+            return Ok(take history)
+        }
+        prior = Some(take history)
+    } else if offline {
+        return Error("no authenticated offline registry history")
+    }
+    let mut recording = Recording(enabled: true, data: [])
+    let history = replay(trust, prior, now, mut recording, read)?
+    if raw
+        != pkg_resolve.dep_read_optional(store, map.new(), path, pkg_archive_core.ARCHIVE_LIMIT)? {
+        return Error("registry history changed during refresh")
+    }
+    pkg_resolve.dep_atomic_write(store, path, recording.data)?
+    Ok(take history)
+}
+
+// A change to the quorum or any pinned key starts a separate history.
+// Freshness is checked on replay and must not reset rollback protection.
+pub fn trust_digest(trust: Trust) -> Inline[u8, 32] {
+    let mut legal: Bytes = []
+    pkg_archive_core.write_digest(mut legal, trust.legal_key)
+    let mut keys: List[
+        String,
+    ] = [clone(trust.release_key), clone(trust.status_key), std.base64.encode_string(legal)]
+    let mut quorum = 0u8
+    if let Some((a, b)) = trust.witnesses {
+        let mut witnesses: List[String] = [clone(a), clone(b)]
+        dep_edit_core.dep_sort_strings(mut witnesses)
+        for key in witnesses {
+            list.push(mut keys, clone(key))
+        }
+        quorum = 2
+    }
+    let mut raw = b"hirsel.registry-trust.v1"
+    for field in keys {
+        list.put_word_be(mut raw, string.byte_len(field))
+        list.append(mut raw, string.as_bytes(field))
+    }
+    list.push(mut raw, quorum)
+    std.sha256.hash(raw)
+}
+
+pub opaque type Routes {
+    pins: Map[String, Trust],
+}
+
+// Only the invoking user's trusted configuration may supply these entries.
+pub fn routes(entries: List[(String, Trust)]) -> Result[Routes, String] {
+    let mut pins: Map[String, Trust] = map.new()
+    let mut digests: Map[String, Digest] = map.new()
+    let mut rows = clone(entries)
+    let mut global = false
+    for (prefix, _) in entries {
+        if string.is_empty(prefix) {
+            global = true
+        }
+    }
+    if !global {
+        list.push(mut rows, ("", public_trust()?))
+    }
+    for (scope, policy) in rows {
+        if !string.is_empty(scope) && !publish_core.pub_valid_registry_scope(scope) {
+            return Error("invalid registry prefix \(scope)")
+        }
+        if map.contains(pins, scope) {
+            return Error("duplicate registry prefix \(scope)")
+        }
+        if !string.starts_with(policy.origin, "https://")
+            || discovery_cli_core.disc_parse_registry_origin(Some(clone(policy.origin)))?
+                != policy.origin {
+            return Error("expected canonical HTTPS registry origin")
+        }
+        let _ = signature_keys(policy, false)?
+        let _ = signature_keys(policy, true)?
+        let digest = trust_digest(policy)
+        if let Some(previous) = option.copied(map.get(digests, policy.origin)) {
+            if previous != digest {
+                return Error("contradictory registry trust for \(policy.origin)")
+            }
+        }
+        map.insert(mut digests, clone(policy.origin), digest)
+        map.insert(mut pins, clone(scope), clone(policy))
+    }
+    Ok(Routes(pins: take pins))
+}
+
+pub fn route_for(table: Routes, name: String, pin: Option[String]) -> Result[Trust, String] {
+    if !publish_core.pub_is_scoped_name(name) {
+        return Error("invalid scoped name \(name)")
+    }
+    let Some((scope, _)) = std.string.rsplit_once(name, "/") else {
+        return Error("missing scope")
+    }
+    let end = option.unwrap_or(string.find(scope, 0, "/"), string.byte_len(scope))
+    for prefix in [clone(scope), clone(string.slice(scope, 0, end)), ""] {
+        if let Some(policy) = map.get(table.pins, prefix) {
+            if let Some(origin) = pin {
+                if origin != policy.origin {
+                    return Error(
+                        "\(name) is pinned to \(origin) but its route selects \(policy.origin)",
+                    )
+                }
+            }
+            return Ok(clone(policy))
+        }
+    }
+    Error("missing global registry")
+}

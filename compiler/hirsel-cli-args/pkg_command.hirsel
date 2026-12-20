@@ -1,0 +1,567 @@
+type Settings {
+    routes: pkg_registry.Routes,
+    roots: Option[Bytes],
+}
+
+fn publish(
+    d: Dir,
+    words: List[String],
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+    settings: Settings,
+) -> Result[String, String] waits {
+    let retire = words[0] == "yank"
+    if retire && list.len(words) != 7 {
+        return Error("yank GENERATION SEED_FILE ID ROOT REASON MESSAGE")
+    }
+    if !retire && list.len(words) != 5 {
+        return Error("publish GENERATION SEED_FILE ARCHIVE DESCRIPTION")
+    }
+    let generation = std.int.parse_uint(words[1], 10) ?=> |_| "invalid generation"
+    let seed = pkg_resolve.dep_read_regular(d, map.new(), words[2], 32)?
+    if list.len(seed) != 32 {
+        return Error("expected a 32-byte Ed25519 seed")
+    }
+    let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+    let now = host.wall_ms(clock) / 1000
+    let store = pkg_archive_core.store_directory(d, ".hirsel-packages")?
+    let archive = if retire {
+        b""
+    } else {
+        pkg_resolve.dep_read_regular(d, map.new(), words[3], pkg_archive_core.ARCHIVE_LIMIT)?
+    }
+    let name = if retire {
+        let Some((package, _)) = pkg_archive_core.split_pkg_id(words[3]) else {
+            return Error("invalid retirement identity")
+        }
+        take package
+    } else {
+        let verified = pkg_archive_core.verify_package_archive(
+            archive,
+            pkg_archive_core.ARCHIVE_LIMIT,
+            pkg_archive_core.PACKAGE_LIMIT,
+        )?
+        let mut package = ""
+        for (root, item) in verified.entries {
+            if root == verified.head {
+                package = clone(item.name)
+            }
+        }
+        take package
+    }
+    let policy = pkg_registry.route_for(settings.routes, name, None)?
+    let history = pkg_registry.cached_history(
+        policy,
+        store,
+        now,
+        false,
+        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+            exchange(settings.roots, url, b"", limit, deadline)
+        },
+    )?
+    let plan = if retire {
+        let Some(pin) = pkg_archive_core.parse_root_str(words[4]) else {
+            return Error("invalid retirement root")
+        }
+        pkg_registry.retirement(history, words[3], pin, generation, words[5], words[6], now)?
+    } else {
+        pkg_registry.publication(
+            history,
+            archive,
+            generation,
+            words[4],
+            map.new(),
+            pkg_resolve.grant_mask,
+            now,
+        )?
+    }
+    let public = ed25519_core.ed25519_public_key(seed)
+    let authority = pkg_registry.signing_authority(history, plan, public, now)?
+    let (key, body) = pkg_registry.signed_submission(plan, seed)?
+    let _ = pkg_registry.receive(history, authority, body, pkg_resolve.grant_mask, now)?
+    let _ = pkg_registry.submit(
+        scoped fn(url: String, data: Bytes, limit: u64) -> Result[Bytes, String] waits {
+            exchange(settings.roots, url, data, limit, deadline)
+        },
+        clock,
+        history,
+        plan,
+        key,
+        body,
+    )?
+    Ok("verified registry inclusion\n")
+}
+
+fn edit(
+    d: Dir,
+    words: List[String],
+    ws: pkg_resolve.DepWorkspace,
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+    settings: Settings,
+) -> Result[Bytes, String] waits {
+    let raw = view ws.root_bytes
+    if words[0] == "remove" {
+        if list.len(words) != 2 {
+            return Error("remove ALIAS")
+        }
+        let (
+            data,
+            changed,
+        ) = dep_edit_core.hcfg_edit_remove_binding(raw, dep_edit_core.TABLE_PACKAGE, words[1])?
+        if !changed {
+            return Error("unknown dependency \(words[1])")
+        }
+        return dep_edit_core.hcfg_format_and_verify(take data)
+    }
+    if list.len(words) != 3 || !dep_edit_core.dep_valid_alias(words[1]) {
+        return Error("add ALIAS PATH")
+    }
+    if string.contains(words[2], "@") {
+        let Some(idx) = ws.selected_idx else {
+            return Error("add requires a root package")
+        }
+        let query = pkg_registry.query(words[2], ws.members[idx].minimum, 259200)?
+        let store = pkg_archive_core.store_directory(d, ".hirsel-packages")?
+        let now = host.wall_ms(clock) / 1000
+        let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+        let Some((name, major)) = pkg_archive_core.split_pkg_id(query.id) else {
+            return Error("add expects a package major or version")
+        }
+        let policy = pkg_registry.route_for(settings.routes, name, None)?
+        let history = pkg_registry.cached_history(
+            policy,
+            store,
+            now,
+            false,
+            scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                exchange(settings.roots, url, b"", limit, deadline)
+            },
+        )?
+        let (_, pin) = pkg_registry.select_release(history, query, now)?
+        let rhs = "Published(package: \(dep_edit_core.dep_quote_hcfg(name)),major: \(major),root: \"\(pkg_archive_core.root_display(pin))\",locator: Registry(\"\(policy.origin)\"),authority: [])"
+        let data = dep_edit_core.hcfg_edit_set_binding(
+            raw,
+            dep_edit_core.TABLE_PACKAGE,
+            words[1],
+            rhs,
+        )?
+        return dep_edit_core.hcfg_format_and_verify(take data)
+    }
+    pkg_local.add(d, raw, words[1], words[2])
+}
+
+pub type Outcome =
+    Output(String)
+    | AuditFindings(String)
+    | Edited(String, bool)
+    | Rendered(render.Output)
+
+fn configuration(d: Dir, args: List[String]) -> Result[(u64, Settings), String] waits {
+    let mut at = 0u64
+    let mut roots: Option[Bytes] = None
+    let mut entries: List[(String, pkg_registry.Trust)] = []
+    while at < list.len(args) {
+        if args[at] == "--registry" {
+            if list.len(args) - at < 6 {
+                return Error("--registry SCOPE ORIGIN RELEASE_KEY STATUS_KEY LEGAL_HEX")
+            }
+            let Some(legal) = pkg_archive_core.parse_hex32(args[at + 5]) else {
+                return Error("invalid registry legal key")
+            }
+            let trust = pkg_registry.Trust(
+                origin: clone(args[at + 2]),
+                release_key: clone(args[at + 3]),
+                status_key: clone(args[at + 4]),
+                legal_key: legal,
+                witnesses: None,
+                freshness: 86400,
+            )
+            list.push(mut entries, (clone(args[at + 1]), take trust))
+            at += 6
+        } else if args[at] == "--roots" {
+            if list.len(args) - at < 2 || option.is_some(roots) {
+                return Error("expected one --roots PEM_FILE")
+            }
+            roots = Some(pkg_resolve.dep_read_regular(d, map.new(), args[at + 1], 1048576)?)
+            at += 2
+        } else {
+            break
+        }
+    }
+    let settings = Settings(routes: pkg_registry.routes(entries)?, roots: take roots)
+    Ok((at, take settings))
+}
+
+pub fn serve(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let json = parse.has_option(commands, request, "--json")
+    let mut args: List[String] = []
+    for given in request.options {
+        let flag = view cmd.options[given.option].names[0]
+        if let Some(value) = given.value {
+            if flag == "--registry" {
+                list.push(mut args, clone(flag))
+                let mut at = 0u64
+                while let Some((part, next)) = string.next_split(value, at, ",") {
+                    list.push(mut args, clone(part))
+                    at = next
+                }
+            } else if flag == "--roots" {
+                list.push(mut args, clone(flag))
+                list.push(mut args, clone(value))
+            }
+        }
+    }
+    let settings = match configuration(d, args) {
+        Ok((n, take config)) if n == list.len(args) => take config,
+        _ => return render.invalid_operands(cmd, json),
+    }
+    serve_with(d, commands, request, clock, exchange, settings)
+}
+
+fn serve_with(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+    settings: Settings,
+) -> render.Output waits {
+    let command = view commands[request.command]
+    let json = parse.has_option(commands, request, "--json")
+    let Some(verb) = string.strip_prefix(command.name, "pkg ") else {
+        return render.invalid_operands(command, json)
+    }
+    let mut words: List[String] = [
+        if verb == "resolve" {
+            "lock"
+        } else {
+            clone(verb)
+        },
+    ]
+    if parse.has_option(commands, request, "--major") {
+        list.push(mut words, "--major")
+    }
+    if let Some(first) = request.positional {
+        list.push(mut words, clone(first))
+    }
+    for arg in request.arguments {
+        list.push(mut words, clone(arg))
+    }
+    let code = if verb == "publish"
+        || verb == "yank"
+        || verb == "upgrade"
+        || parse.has_option(commands, request, "--registry")
+        || (verb == "add" && string.contains(words[2], "@")) {
+        "registry_check_failed"
+    } else {
+        "package_check_failed"
+    }
+    let output = match execute(d, words, clock, exchange, settings) {
+        Ok(
+            Output(take text),
+        ) => render.result_output(command, json, "registry_check_failed", Ok(take text)),
+        Ok(
+            AuditFindings(take report),
+        ) => render.result_output(command, json, "audit_findings", Error(take report)),
+        Error(take why) => render.result_output(command, json, code, Error(take why)),
+        Ok(
+            Edited(take text, changed),
+        ) => render.edit_result(command, json, "package_check_failed", Ok((take text, changed))),
+        Ok(Rendered(take rendered)) => take rendered,
+    }
+    output
+}
+
+fn execute(
+    d: Dir,
+    words: List[String],
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+    settings: Settings,
+) -> Result[Outcome, String] waits {
+    if list.is_empty(words) {
+        return Error(
+            "expected add, remove, update, lock, publish, yank, audit, verify, cache, supplied, guest or inventory",
+        )
+    }
+    let cmd = view words[0]
+    if cmd == "inventory" && list.len(words) == 2 {
+        return Ok(Output(pkg_resolve.inventory(d, words[1])?))
+    }
+    if cmd == "publish" || cmd == "yank" {
+        return Ok(Output(publish(d, words, clock, exchange, settings)?))
+    }
+    if cmd == "cache" && list.len(words) == 2 {
+        let Some(pin) = pkg_archive_core.parse_root_str(words[1]) else {
+            return Error("cache expects a sha256 root")
+        }
+        let dir = std.dir.narrow(d, ".hirsel-packages") ?=> |e| pkg_archive_core.io_message(e)
+        let Some(item) = pkg_archive_core.store_read(dir, pin)? else {
+            return Error("cache miss")
+        }
+        return Ok(Output("\(item.id) \(item.version) \(words[1])\n"))
+    }
+    let major = cmd == "upgrade" && list.len(words) >= 3 && words[1] == "--major"
+    let editing = cmd == "add" || cmd == "remove"
+    let supplied = cmd == "supplied" && (list.len(words) == 2 || list.len(words) == 3)
+    let guest = cmd == "guest" && list.len(words) == 3
+    if !major
+        && !editing
+        && !guest
+        && !supplied
+        && (
+            list.len(words) != 1
+                || !list.contains(["verify", "lock", "audit", "update", "upgrade"], cmd)
+        ) {
+        return Error("invalid pkg command or arguments")
+    }
+    let mut overrides: Map[String, Bytes] = map.new()
+    let mut edits: List[pkg_resolve.Edit] = []
+    if editing {
+        let original = pkg_resolve.capture(d, "", overrides, true)?
+        let data = edit(d, words, original, clock, exchange, settings)?
+        map.insert(mut overrides, "hirsel.hcfg", clone(data))
+        list.push(mut edits, ("hirsel.hcfg", Some(clone(original.root_bytes)), take data))
+    }
+    let captured = if supplied {
+        let selected = if list.len(words) == 3 {
+            clone(words[2])
+        } else {
+            ""
+        }
+        pkg_resolve.capture_supplied(d, selected, mut overrides)?
+    } else {
+        pkg_resolve.capture(d, "", overrides, true)?
+    }
+    let mut table = pkg_resolve.standard_table()
+    let mut bundled: List[pkg_resolve.ToolchainLockEntry] = []
+    if supplied {
+        table = pkg_resolve.installed_table(d, words[1])?
+        bundled = pkg_resolve.supplied_vendor(d, words[1], [])?
+    }
+    let store = match std.dir.narrow(d, ".hirsel-packages") {
+        Ok(dir) => Some(dir),
+        Error(NotFound) => None,
+        Error(e) => return Error(pkg_archive_core.io_message(e)),
+    }
+    let mut tested = false
+    for m in captured.members {
+        if !list.is_empty(m.test_deps) {
+            tested = true
+        }
+    }
+    let mut policies = pkg_resolve.selection_policies(captured, settings.routes)?
+    let mut targets: Map[String, Option[String]] = map.new()
+    for m in captured.members {
+        let mut deps = clone(m.deps)
+        for edge in m.test_deps {
+            list.push(mut deps, clone(edge))
+        }
+        for edge in deps {
+            if cmd == "audit"
+                && list.contains(["archive", "url", "git", "store"], edge.locator_kind) {
+                let policy = pkg_registry.route_for(settings.routes, edge.package_name, None)?
+                map.insert(mut policies, clone(policy.origin), take policy)
+            }
+            if edge.locator_kind == "registry" {
+                let policy = pkg_registry.route_for(
+                    settings.routes,
+                    edge.package_name,
+                    Some(clone(edge.locator_arg)),
+                )?
+                map.insert(mut policies, clone(policy.origin), take policy)
+                map.insert(mut targets, "\(edge.package_name)@\(edge.major)", None)
+            }
+        }
+    }
+    let mut histories: Map[String, pkg_registry.History] = map.new()
+    if !map.is_empty(policies) {
+        let cache = pkg_archive_core.store_directory(d, ".hirsel-packages")?
+        let now = host.wall_ms(clock) / 1000
+        let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+        for (origin, policy) in policies {
+            let history = pkg_registry.cached_history(
+                policy,
+                cache,
+                now,
+                false,
+                scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                    exchange(settings.roots, url, b"", limit, deadline)
+                },
+            )?
+            map.insert(mut histories, clone(origin), take history)
+        }
+    }
+    let ws = if major {
+        let data = pkg_resolve.upgrade_majors(
+            captured,
+            histories,
+            list.slice(words, 2, list.len(words)),
+            host.wall_ms(clock) / 1000,
+        )?
+        map.insert(mut overrides, "hirsel.hcfg", clone(data))
+        list.push(mut edits, ("hirsel.hcfg", Some(clone(captured.root_bytes)), take data))
+        pkg_resolve.capture(d, "", overrides, true)?
+    } else {
+        take captured
+    }
+    if !major && !map.is_empty(targets) && (cmd == "update" || cmd == "upgrade") {
+        let cache = pkg_archive_core.store_directory(d, ".hirsel-packages")?
+        let now = host.wall_ms(clock) / 1000
+        let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+        let path = if tested {
+            "hirsel.test.lock"
+        } else {
+            "hirsel.lock"
+        }
+        let prior = pkg_resolve.dep_read_optional(
+            d,
+            overrides,
+            path,
+            dep_edit_core.dep_hcfg_limits().bytes,
+        )?
+        let plan = pkg_resolve.upgrade_mixed(
+            d,
+            ws,
+            cache,
+            table,
+            bundled,
+            tested,
+            histories,
+            prior,
+            targets,
+            (0, 6, 0),
+            259200,
+            now,
+            false,
+            scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                exchange(settings.roots, url, b"", limit, deadline)
+            },
+        )?
+        let changed = pkg_resolve.commit_upgrade(d, cache, ws, table, bundled, plan, tested, prior)?
+        return Ok(Output(
+            "\(list.len(plan.changes)) lock changes, \(list.len(changed)) files updated\n",
+        ))
+    }
+    let mut out = ""
+    for tests in [false, true] {
+        if tests && !tested {
+            continue
+        }
+        let path = if tests {
+            "hirsel.test.lock"
+        } else {
+            "hirsel.lock"
+        }
+        let prior = pkg_resolve.dep_read_optional(
+            d,
+            overrides,
+            path,
+            dep_edit_core.dep_hcfg_limits().bytes,
+        )?
+        let result = if !map.is_empty(targets) && cmd != "audit" {
+            let cache = pkg_archive_core.store_directory(d, ".hirsel-packages")?
+            let now = host.wall_ms(clock) / 1000
+            let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+            pkg_resolve.resolve_registries(
+                d,
+                ws,
+                cache,
+                table,
+                bundled,
+                tests,
+                histories,
+                prior,
+                now,
+                false,
+                scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                    exchange(settings.roots, url, b"", limit, deadline)
+                },
+            )?
+        } else {
+            pkg_resolve.resolve(d, ws, store, table, bundled, tests)?
+        }
+        let inputs = pkg_resolve.compiler_sources(d, ws, tests || !tested, overrides, result)?
+        pkg_resolve.validate_sources(inputs)?
+        let locked = guest || cmd == "verify" || cmd == "audit"
+        let changed = pkg_archive_core.reconcile_lock(path, prior, result.lock, locked, false)?
+        if guest {
+            let Some(i) = option.copied(map.get(ws.by_id, words[1])) else {
+                return Error("unknown member \(words[1])")
+            }
+            let Some(files) = map.get(inputs, words[1]) else {
+                return Error("no inputs for \(words[1])")
+            }
+            let member = view ws.members[i]
+            for j in 0u64 .. list.len(member.guests) {
+                if member.guests[j].0 == words[2] {
+                    let source = view files[list.len(member.sources) + j]
+                    return Ok(Output(
+                        string.from_utf8(clone(source.data)) ?=> |_| "invalid guest module",
+                    ))
+                }
+            }
+            return Error("unknown guest module \(words[2])")
+        }
+        let rows = pkg_archive_core.parse_lock_rows(result.lock)?
+        if cmd == "audit" {
+            let findings = pkg_registry.audit_mixed(
+                histories,
+                result.lock,
+                host.wall_ms(clock) / 1000,
+            )?
+            if !list.is_empty(findings) {
+                let mut report = ""
+                for item in findings {
+                    string.push(mut report, "audit finding for \(item.id) \(item.version)")
+                    if item.retired {
+                        string.push(mut report, " retired")
+                    }
+                    if item.taken_down {
+                        string.push(mut report, " taken down")
+                    }
+                    for advisory in item.advisories {
+                        string.push(mut report, " \(advisory)")
+                    }
+                    string.push_char(mut report, '\n')
+                }
+                return Ok(AuditFindings(take report))
+            }
+        }
+        let changes = pkg_resolve.lock_changes(prior, result.lock)?
+        string.push(mut out, "\(path) \(list.len(rows)) packages, \(list.len(changes)) changes\n")
+        if changed {
+            list.push(mut edits, (clone(path), take prior, clone(result.lock)))
+        }
+    }
+    let changed = pkg_resolve.commit_edits(d, edits)?
+    Ok(Edited(take out, !list.is_empty(changed)))
+}
+
+pub fn run(
+    d: Dir,
+    args: List[String],
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> Result[Outcome, String] waits {
+    let (at, settings) = configuration(d, args)?
+    if at < list.len(args) && args[at] == "pkg" {
+        let commands = table.table()
+        let reply = main.answer(commands, clone(list.slice(args, at, list.len(args))))
+        let request = match take reply {
+            Done(take output) => return Ok(Rendered(take output)),
+            Package(take parsed) => take parsed,
+            _ => return Error("expected a package command"),
+        }
+        return Ok(Rendered(serve_with(d, commands, request, clock, exchange, settings)))
+    }
+    execute(d, list.slice(args, at, list.len(args)), clock, exchange, settings)
+}

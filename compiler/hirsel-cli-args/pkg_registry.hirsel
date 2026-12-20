@@ -1,0 +1,743 @@
+type CoreVersion = (u32, u32, u32)
+
+type Version = (u32, u32, u32, String)
+
+type Release {
+    id: String,
+    version: String,
+    parsed: Version,
+    root: Digest,
+    minimum: CoreVersion,
+    time: u64,
+    retired: bool,
+    taken_down: bool,
+    advisories: Map[String, Bytes],
+}
+
+pub opaque type History {
+    scopes: Map[String, ScopeGrants],
+    trust: Trust,
+    log: Head,
+    status: Head,
+    releases: List[Release],
+    by_root: Map[Digest, u64],
+    release_index: Map[Digest, u64],
+    last: Map[Digest, Digest],
+    events: Map[(bool, u64), (Digest, Digest)],
+}
+
+pub type Query {
+    id: String,
+    exact: Option[String],
+    current: Option[Inline[u8, 32]],
+    minimum: (u32, u32, u32),
+    age: u64,
+    constraints: List[pkg_archive_core.DecodedBinding],
+}
+
+pub fn query(spec: String, minimum: (u32, u32, u32), age: u64) -> Result[Query, String] {
+    let n = string.byte_len(spec)
+    let at = option.unwrap_or(string.find(spec, 0, "@"), n)
+    let name = string.slice(spec, 0, at)
+    if !publish_core.pub_is_scoped_name(name) {
+        return Error("expected a scoped registry package")
+    }
+    let mut id = clone(name)
+    let mut exact: Option[String] = None
+    if at < n {
+        let version = string.slice(spec, at + 1, n)
+        if option.is_some(string.find(version, 0, ".")) {
+            let (major, _, _, _) = source.hcfg.package_version(version)?
+            id = "\(name)@\(major)"
+            exact = Some(clone(version))
+        } else {
+            let major = source.hcfg.version_number(string.as_bytes(version))?
+            id = "\(name)@\(major)"
+        }
+    }
+    Ok(Query(id: take id, exact: take exact, current: None, minimum, age, constraints: []))
+}
+
+fn matches_id(spec: String, item: Release) -> bool {
+    spec == item.id || item.id == "\(spec)@\(item.parsed.0)"
+}
+
+fn json_raw(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+    Ok(clone(std.json.read_raw(s, mut c)?))
+}
+
+fn json_array(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+    let mut fields: List[String] = []
+    std.json.list_of(mut fields, s, mut c, json_raw)?
+    Ok(take fields)
+}
+
+fn fields(s: String) -> Result[List[String], String] {
+    let parts = std.json.decode(s, json_array) ?=> |_| "invalid registry array"
+    let mut canonical = "["
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut canonical, ',')
+        }
+        string.push(mut canonical, parts[i])
+    }
+    string.push_char(mut canonical, ']')
+    if canonical != s {
+        return Error("noncanonical registry array")
+    }
+    Ok(take parts)
+}
+
+fn json_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+    let mut value = string.new()
+    std.json.read_string(mut value, s, mut c)?
+    Ok(take value)
+}
+
+fn text(s: String) -> Result[String, String] {
+    let value = std.json.decode(s, json_text) ?=> |_| "invalid registry string"
+    let mut canonical = string.new()
+    std.json.push_quoted(mut canonical, value)
+    if canonical != s {
+        return Error("noncanonical registry string")
+    }
+    Ok(take value)
+}
+
+fn digest(s: String) -> Result[Digest, String] {
+    let Some(value) = pkg_archive_core.parse_hex32(text(s)?) else {
+        return Error("invalid registry digest")
+    }
+    Ok(value)
+}
+
+fn auth(s: String) -> Result[(), String] {
+    let row = fields(s)?
+    if list.len(row) != 4 {
+        return Error("invalid registry authentication")
+    }
+    let subject = fields(row[0])?
+    let _ = digest(row[1])?
+    if list.len(subject) < 2 {
+        return Error("invalid registry subject")
+    }
+    let kind = text(subject[0])?
+    if kind == "oidc" && list.len(subject) == 5 {
+        let issuer = text(subject[1])?
+        let uri = std.uri.parse(issuer) ?=> |_| "invalid issuer"
+        let repo = text(subject[2])?
+        let workflow = text(subject[3])?
+        let _ = digest(row[2])?
+        if !string.starts_with(issuer, "https://")
+            || option.is_none(uri.host)
+            || option.is_some(uri.userinfo)
+            || option.is_some(uri.fragment)
+            || string.is_empty(repo)
+            || string.starts_with(repo, "0")
+            || string.is_empty(workflow)
+            || string.starts_with(workflow, "/")
+            || (subject[4] != "null" && string.is_empty(text(subject[4])?))
+            || row[3] != "null" {
+            return Error("invalid registry OIDC subject")
+        }
+        for b in string.as_bytes(repo) {
+            if b < b'0' || b > b'9' {
+                return Error("invalid repository id")
+            }
+        }
+        return Ok(())
+    }
+    if row[2] != "null" {
+        return Error("unexpected registry token")
+    }
+    let key = decode64(text(subject[1])?)?
+    let sig = decode64(text(row[3])?)?
+    let ssh = list.len(sig) >= 6 && list.len(sig) != 64 && list.slice(sig, 0, 6) == b"SSHSIG"
+    if kind == "ed25519"
+        && list.len(subject) == 2
+        && list.len(key) == 32
+        && (list.len(sig) == 64 || ssh)
+        || kind == "sk-ed25519"
+            && list.len(subject) == 3
+            && list.len(key) == 32
+            && ssh
+            && !string.is_empty(text(subject[2])?)
+        || kind == "ml-dsa-65"
+            && list.len(subject) == 2
+            && list.len(key) == 1952
+            && list.len(sig) == 3309 {
+        return Ok(())
+    }
+    Error("invalid registry authentication")
+}
+
+fn release(row: List[String]) -> Result[Release, String] {
+    if list.len(row) != 13 {
+        return Error("invalid registry release")
+    }
+    let id = text(row[1])?
+    let Some((name, major)) = pkg_archive_core.split_pkg_id(id) else {
+        return Error("invalid registry identity")
+    }
+    let version = text(row[2])?
+    let parsed = source.hcfg.package_version(version)?
+    let minimum = source.hcfg.core_version(text(row[3])?)?
+    if !publish_core.pub_is_scoped_name(name)
+        || id != "\(name)@\(major)"
+        || major != parsed.0
+        || pkg_archive_core.core_less(minimum, (0u32, 4u32, 4u32)) {
+        return Error("invalid registry release identity")
+    }
+    let root = digest(row[4])?
+    let _ = text(row[5])?
+    if row[6] != "null" && !pkg_archive_core.git_revision(text(row[6])?) {
+        return Error("invalid source commit")
+    }
+    let time = decimal(text(row[7])?)?
+    if decimal(text(row[8])?)? == 0 || decimal(text(row[11])?)? == 0 {
+        return Error("invalid release metadata")
+    }
+    let _ = digest(row[9])?
+    let _ = digest(row[10])?
+    auth(row[12])?
+    Ok(Release(
+        id: take id,
+        version: take version,
+        parsed: take parsed,
+        root,
+        minimum,
+        time,
+        retired: false,
+        taken_down: false,
+        advisories: map.new(),
+    ))
+}
+
+fn status_event(
+    mut history: History,
+    mut last: Map[Digest, Digest],
+    entry: Bytes,
+    index: u64,
+    mut recording: Recording,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
+    let row = fields(string.from_utf8(clone(entry)) ?=> |_| "invalid status entry")?
+    let n = list.len(row)
+    if n < 6 || n > 7 {
+        return Error("invalid registry status")
+    }
+    let root = digest(row[1])?
+    let Some(i) = option.copied(map.get(history.by_root, root)) else {
+        return Error("status for unknown release")
+    }
+    let previous = if row[2] == "null" {
+        None
+    } else {
+        Some(digest(row[2])?)
+    }
+    if option.copied(map.get(last, root)) != previous || history.releases[i].taken_down {
+        return Error("invalid registry status transition")
+    }
+    let _ = decimal(text(row[n - 2])?)?
+    auth(row[n - 1])?
+    let action = text(row[0])?
+    let reason = text(row[3])?
+    if n == 7 {
+        let _ = text(row[4])?
+    }
+    if n == 7
+        && action == "retire"
+        && !history.releases[i].retired
+        && (
+            reason == "security"
+                || reason == "deprecated"
+                || reason == "invalid"
+                || reason == "renamed"
+                || reason == "other"
+        ) {
+        history.releases[i].retired = true
+    } else if n == 6 && action == "reinstate" && history.releases[i].retired {
+        history.releases[i].retired = false
+    } else if n == 7 && action == "advise" {
+        let hash = digest(row[4])?
+        let evidence = recorded(
+            mut recording,
+            read, "\(history.trust.origin)/e/\(pkg_archive_core.hex_of(hash))",
+            1048576,
+        )?
+        if std.sha256.hash(evidence) != hash {
+            return Error("OSV evidence digest mismatch")
+        }
+        if withdrawn(evidence, reason, history.releases[i])? {
+            let _ = map.remove(mut history.releases[i].advisories, reason)
+        } else {
+            map.insert(mut history.releases[i].advisories, take reason, take evidence)
+        }
+    } else if n == 7 && action == "takedown" {
+        let auth_row = fields(row[6])?
+        let subject = fields(auth_row[0])?
+        let key = decode64(text(subject[1])?)?
+        let signature = decode64(text(auth_row[3])?)?
+        let mut at = 0u64
+        if text(subject[0])? != "ed25519"
+            || pkg_archive_core.read_digest(key, mut at)? != history.trust.legal_key {
+            return Error("untrusted registry takedown")
+        }
+        let hash = digest(auth_row[1])?
+        let evidence = recorded(
+            mut recording,
+            read, "\(history.trust.origin)/e/\(pkg_archive_core.hex_of(hash))",
+            1048576,
+        )?
+        let id = clone(history.releases[i].id)
+        let mut slash = 0u64
+        for j in 0u64 .. string.byte_len(id) {
+            if string.as_bytes(id)[j] == b'/' {
+                slash = j
+            }
+        }
+        let scope = string.slice(id, 0, slash)
+        let intent = "[\"hirsel-intent-v1\",\"\(history.trust.origin)\",\"takedown\",\"\(scope)\",\"0\",\(row[1]),[\(row[2]),[\(row[3]),\(row[4])]]]"
+        if std.sha256.hash(evidence) != hash
+            || evidence != string.as_bytes(intent)
+            || !ed25519.verify(key, evidence, signature) {
+            return Error("invalid registry takedown")
+        }
+        history.releases[i].taken_down = true
+    } else {
+        return Error("unverified registry status event \(action)")
+    }
+    map.insert(mut history.events, (true, index), (root, digest(fields(row[n - 1])?[1])?))
+    map.insert(mut last, root, leaf(entry))
+    Ok(())
+}
+
+pub fn refresh(
+    trust: Trust,
+    previous: Option[History],
+    now: u64,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[History, String] waits {
+    let mut recording = Recording(enabled: false, data: [])
+    replay(trust, previous, now, mut recording, read)
+}
+
+fn replay(
+    trust: Trust,
+    previous: Option[History],
+    now: u64,
+    mut recording: Recording,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[History, String] waits {
+    if !string.starts_with(trust.origin, "https://")
+        || discovery_cli_core.disc_parse_registry_origin(Some(clone(trust.origin)))?
+            != trust.origin {
+        return Error("expected canonical HTTPS registry origin")
+    }
+    let mut prior_log: Option[Head] = None
+    let mut prior_status: Option[Head] = None
+    if let Some(old) = previous {
+        if old.trust != trust {
+            return Error("registry trust changed")
+        }
+        prior_log = Some(clone(old.log))
+        prior_status = Some(clone(old.status))
+    }
+    replay_heads(trust, prior_log, prior_status, now, mut recording, read)
+}
+
+// Supplied proofs have no network or disk fallback. Older authenticated heads
+// constrain the prefix, but only the new checkpoints can establish freshness.
+pub fn supplied_history(
+    trust: Trust,
+    objects: Map[String, Bytes],
+    now: u64,
+) -> Result[History, String] waits {
+    if option.is_none(trust.witnesses) {
+        return Error("offline registry proofs require witnesses")
+    }
+    if !string.starts_with(trust.origin, "https://")
+        || discovery_cli_core.disc_parse_registry_origin(Some(clone(trust.origin)))?
+            != trust.origin {
+        return Error("expected canonical HTTPS registry origin")
+    }
+    let mut previous = clone(trust)
+    previous.freshness = 18446744073709551615
+    let mut log: Option[Head] = None
+    let mut status: Option[Head] = None
+    if let Some(raw) = map.get(objects, "log/previous") {
+        log = Some(authenticate(previous, false, raw, now)?)
+    }
+    if let Some(raw) = map.get(objects, "status/previous") {
+        status = Some(authenticate(previous, true, raw, now)?)
+    }
+    let mut recording = Recording(enabled: false, data: [])
+    replay_heads(
+        trust,
+        log,
+        status,
+        now,
+        mut recording,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            let Some(path) = string.strip_prefix(url, "\(trust.origin)/") else {
+                return Error("wrong proof origin")
+            }
+            let key = match string.strip_prefix(path, "e/") {
+                Some(hash) => "evidence/\(hash)",
+                None => clone(path),
+            }
+            let Some(raw) = map.get(objects, key) else {
+                return Error("missing supplied registry object \(path)")
+            }
+            Ok(clone(raw))
+        },
+    )
+}
+
+fn replay_heads(
+    trust: Trust,
+    prior_log: Option[Head],
+    prior_status: Option[Head],
+    now: u64,
+    mut recording: Recording,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[History, String] waits {
+    let log = read_log(trust, false, prior_log, mut recording, now, read)?
+    let status = read_log(trust, true, prior_status, mut recording, now, read)?
+    let mut history = History(
+        scopes: map.new(),
+        trust: clone(trust),
+        log: clone(log.head),
+        status: clone(status.head),
+        releases: [],
+        by_root: map.new(),
+        release_index: map.new(),
+        last: map.new(),
+        events: map.new(),
+    )
+    let mut versions: Map[(String, String), bool] = map.new()
+    for index in 0u64 .. list.len(log.entries) {
+        let entry = view log.entries[index]
+        let row = fields(string.from_utf8(clone(entry)) ?=> |_| "invalid registry entry")?
+        if list.is_empty(row) {
+            return Error("empty registry entry")
+        }
+        if row[0] == "\"scope-bind\"" || row[0] == "\"scope-rebind\"" {
+            replay_grants(mut history, row, row[0] == "\"scope-bind\"", now)?
+            continue
+        }
+        if text(row[0])? != "release" {
+            continue
+        }
+        let item = release(row)?
+        let key = (clone(item.id), clone(item.version))
+        if map.contains(versions, key) || map.contains(history.by_root, item.root) {
+            return Error("conflicting registry release")
+        }
+        map.insert(mut versions, take key, true)
+        map.insert(mut history.by_root, item.root, list.len(history.releases))
+        map.insert(mut history.release_index, item.root, index)
+        map.insert(mut history.events, (false, index), (item.root, digest(fields(row[12])?[1])?))
+        list.push(mut history.releases, take item)
+    }
+    let mut last: Map[Digest, Digest] = map.new()
+    for index in 0u64 .. list.len(status.entries) {
+        let entry = view status.entries[index]
+        status_event(mut history, mut last, entry, index, mut recording, read)?
+    }
+    history.last = take last
+    Ok(take history)
+}
+
+fn numeric(s: String) -> bool {
+    for b in string.as_bytes(s) {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+    }
+    true
+}
+
+fn earlier(a: Version, b: Version) -> bool {
+    let x = (a.0, a.1, a.2)
+    let y = (b.0, b.1, b.2)
+    if x != y {
+        return pkg_archive_core.core_less(x, y)
+    }
+    if string.is_empty(a.3) {
+        return false
+    }
+    if string.is_empty(b.3) {
+        return true
+    }
+    let mut at = 0u64
+    let an = string.byte_len(a.3)
+    let bn = string.byte_len(b.3)
+    while at < an && at < bn {
+        let ai = option.unwrap_or(string.find(a.3, at, "."), an)
+        let bi = option.unwrap_or(string.find(b.3, at, "."), bn)
+        let ax = string.slice(a.3, at, ai)
+        let bx = string.slice(b.3, at, bi)
+        if ax != bx {
+            if numeric(ax) != numeric(bx) {
+                return numeric(ax)
+            }
+            if numeric(ax) && ai != bi {
+                return ai < bi
+            }
+            return pkg_archive_core.str_lt(ax, bx)
+        }
+        at = ai + 1
+    }
+    an < bn
+}
+
+fn check_fresh(history: History, now: u64) -> Result[(), String] {
+    for head in [clone(history.log), clone(history.status)] {
+        if option.is_some(history.trust.witnesses)
+            && (head.witnessed > now || now - head.oldest > history.trust.freshness) {
+            return Error("stale registry witness")
+        }
+    }
+    Ok(())
+}
+
+fn eligible_indices(history: History, query: Query, now: u64) -> Result[List[u64], String] {
+    check_fresh(history, now)?
+    let mut before: Option[u64] = None
+    if let Some(root) = query.current {
+        let Some(i) = option.copied(map.get(history.by_root, root)) else {
+            return Error("current root lacks verified release inclusion")
+        }
+        if !matches_id(query.id, history.releases[i]) {
+            return Error("current root is a different package")
+        }
+        before = Some(i)
+    }
+    let mut selected: List[u64] = []
+    for i in 0u64 .. list.len(history.releases) {
+        let item = view history.releases[i]
+        if !matches_id(query.id, item)
+            || item.retired
+            || item.taken_down
+            || pkg_archive_core.core_less(query.minimum, item.minimum) {
+            continue
+        }
+        if let Some(exact) = query.exact {
+            if item.version != exact {
+                continue
+            }
+        } else if before != Some(i) && !string.is_empty(item.parsed.3) {
+            continue
+        }
+        if let Some(j) = before {
+            let old = view history.releases[j]
+            if item.id != old.id
+                || earlier(item.parsed, old.parsed)
+                || old.parsed.0 == 0 && item.parsed.1 != old.parsed.1 {
+                continue
+            }
+        }
+        let mut fits = true
+        for edge in query.constraints {
+            if item.id != edge.id
+                || !pkg_archive_core.accepts_binding(edge, item.root, item.parsed) {
+                fits = false
+            }
+        }
+        if !fits {
+            continue
+        }
+        if item.time > now {
+            return Error("registry publication is in the future")
+        }
+        if option.is_none(query.exact)
+            && before != Some(i)
+            && (
+                now - item.time < query.age
+                    || option.is_some(history.trust.witnesses)
+                        && now - history.log.witnessed < query.age
+            ) {
+            continue
+        }
+        let mut at = list.len(selected)
+        list.push(mut selected, i)
+        while at > 0 && earlier(history.releases[selected[at - 1]].parsed, item.parsed) {
+            selected[at] = selected[at - 1]
+            at -= 1
+        }
+        selected[at] = i
+    }
+    Ok(take selected)
+}
+
+pub fn candidates(
+    history: History,
+    origin: String,
+    query: Query,
+    now: u64,
+) -> Result[List[Inline[u8, 32]], String] {
+    if history.trust.origin != origin {
+        return Error("untrusted registry origin \(origin)")
+    }
+    let mut roots: List[Inline[u8, 32]] = []
+    for i in eligible_indices(history, query, now)? {
+        list.push(mut roots, history.releases[i].root)
+    }
+    Ok(take roots)
+}
+
+fn select_index(history: History, query: Query, now: u64) -> Result[u64, String] {
+    let indices = eligible_indices(history, query, now)?
+    if list.is_empty(indices) {
+        return Error("no eligible release of \(query.id)")
+    }
+    Ok(indices[0])
+}
+
+pub fn select_release(
+    history: History,
+    query: Query,
+    now: u64,
+) -> Result[(String, Inline[u8, 32]), String] {
+    let i = select_index(history, query, now)?
+    Ok((clone(history.releases[i].version), history.releases[i].root))
+}
+
+pub fn fetch(
+    history: History,
+    query: Query,
+    now: u64,
+    store: Dir,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[pkg_archive_core.DecodedContent, String] waits {
+    let i = select_index(history, query, now)?
+    let item = view history.releases[i]
+    let content = load_frame(history, item, store, offline, read)?
+    if !offline {
+        let _ = pkg_archive_core.store_install(store, item.root, content.raw)?
+    }
+    Ok(take content)
+}
+
+pub fn verify_pin(
+    history: History,
+    origin: String,
+    id: String,
+    root: Inline[u8, 32],
+    now: u64,
+) -> Result[String, String] {
+    pin_version(history, origin, id, root, now, None)
+}
+
+pub fn pin_version(
+    history: History,
+    origin: String,
+    id: String,
+    root: Digest,
+    now: u64,
+    locked: Option[String],
+) -> Result[String, String] {
+    if history.trust.origin != origin {
+        return Error("untrusted registry origin \(origin)")
+    }
+    let Some(i) = option.copied(map.get(history.by_root, root)) else {
+        return Error("missing release inclusion for \(id)")
+    }
+    let item = view history.releases[i]
+    if item.id != id
+        || item.retired && locked != Some(clone(item.version))
+        || item.taken_down
+        || item.time > now {
+        return Error("ineligible registry pin for \(id)")
+    }
+    check_fresh(history, now)?
+    Ok(clone(item.version))
+}
+
+pub fn load_pin(
+    history: History,
+    origin: String,
+    id: String,
+    root: Inline[u8, 32],
+    now: u64,
+    store: Dir,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[pkg_archive_core.DecodedContent, String] waits {
+    load_locked(history, origin, id, root, now, None, store, offline, read)
+}
+
+pub fn load_locked(
+    history: History,
+    origin: String,
+    id: String,
+    root: Digest,
+    now: u64,
+    locked: Option[String],
+    store: Dir,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[pkg_archive_core.DecodedContent, String] waits {
+    let _ = pin_version(history, origin, id, root, now, locked)?
+    let Some(i) = option.copied(map.get(history.by_root, root)) else {
+        return Error("missing release inclusion")
+    }
+    load_frame(history, history.releases[i], store, offline, read)
+}
+
+fn load_frame(
+    history: History,
+    item: Release,
+    store: Dir,
+    offline: bool,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[pkg_archive_core.DecodedContent, String] waits {
+    let content = match pkg_archive_core.store_read(store, item.root)? {
+        Some(take cached) => take cached,
+        None => {
+            if offline {
+                return Error("\(item.id) is missing from the offline package store")
+            }
+            let hex = pkg_archive_core.hex_of(item.root)
+            let frame = read(
+                "\(history.trust.origin)/c/\(hex).zst",
+                pkg_archive_core.ARCHIVE_LIMIT,
+            )?
+            let mut used = 0u64
+            let raw = pkg_archive_core.decode_zstd_single_frame(
+                frame,
+                mut used,
+                pkg_archive_core.CONTENT_LIMIT,
+            )?
+            pkg_archive_core.decode_content(raw, item.root)?
+        },
+    }
+    if content.id != item.id
+        || content.version != item.version
+        || content.min_hirsel != item.minimum {
+        return Error("package frame disagrees with verified registry release")
+    }
+    Ok(take content)
+}
+
+pub fn check_supplied(
+    history: History,
+    origin: String,
+    id: String,
+    root: Digest,
+    content: pkg_archive_core.DecodedContent,
+    now: u64,
+) -> Result[(), String] {
+    let version = verify_pin(history, origin, id, root, now)?
+    let Some(i) = option.copied(map.get(history.by_root, root)) else {
+        return Error("missing supplied release")
+    }
+    if content.id != id
+        || content.version != version
+        || content.min_hirsel != history.releases[i].minimum {
+        return Error("supplied content disagrees with verified registry release")
+    }
+    Ok(())
+}

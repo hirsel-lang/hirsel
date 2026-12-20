@@ -1,0 +1,306 @@
+type Digest = Inline[u8, 32]
+
+type Registry {
+    trust: cli.pkg_registry.Trust,
+    owner: cli.pkg_registry.Authority,
+    releases: List[Bytes],
+    status: List[Bytes],
+    files: Map[String, Bytes],
+}
+
+const TIME: u64 = 1700000000
+
+fn bytes_of(d: Digest) -> Bytes {
+    let mut out: Bytes = []
+    cli.pkg_archive_core.write_digest(mut out, d)
+    take out
+}
+
+fn note_key(name: String, seed: Bytes) -> (String, Bytes) {
+    let mut tagged: Bytes = [1]
+    list.append(mut tagged, cli.ed25519_core.ed25519_public_key(seed))
+    let mut raw = string.into_bytes("\(name)\n")
+    list.append(mut raw, tagged)
+    let id = std.sha256.hash(raw)
+    let hex = cli.pkg_archive_core.hex_of(id)
+    (
+        "\(name)+\(string.slice(hex,0,8))+\(std.base64.encode_string(tagged))",
+        [id[0], id[1], id[2], id[3]],
+    )
+}
+
+fn signature(seed: Bytes, body: String) -> Bytes {
+    cli.ed25519_core.ed25519_sign(
+        seed,
+        cli.ed25519_core.ed25519_public_key(seed),
+        string.as_bytes(body),
+    )
+}
+
+fn tree(entries: List[Bytes]) -> Digest {
+    let count = list.len(entries)
+    if count == 0 {
+        return std.sha256.hash(b"")
+    }
+    if count == 1 {
+        let mut leaf: Bytes = [0]
+        list.append(mut leaf, entries[0])
+        return std.sha256.hash(leaf)
+    }
+    let mut split = 1u64
+    while split * 2 < count {
+        split *= 2
+    }
+    let mut branch: Bytes = [1]
+    cli.pkg_archive_core.write_digest(mut branch, tree(list.slice(entries, 0, split)))
+    cli.pkg_archive_core.write_digest(mut branch, tree(list.slice(entries, split, count)))
+    std.sha256.hash(branch)
+}
+
+fn checkpoint(
+    mut files: Map[String, Bytes],
+    origin: String,
+    kind: String,
+    entries: List[Bytes],
+    seed: Bytes,
+) {
+    let name = "fixture.test/\(kind)"
+    let (_, id) = note_key(name, seed)
+    let size = list.len(entries)
+    let authority = cli.discovery_cli_core.disc_origin_authority(origin)
+    let body = "\(authority)/\(kind)\n\(size)\n\(std.base64.encode_string(bytes_of(tree(entries))))\n"
+    let mut signed = take id
+    list.append(mut signed, signature(seed, body))
+    map.insert(
+        mut files, "/\(kind)/checkpoint",
+        string.into_bytes("\(body)\n— \(name) \(std.base64.encode_string(signed))\n"),
+    )
+    let mut tile: Bytes = []
+    for entry in entries {
+        let n: u16 = int.narrow(list.len(entry))
+        list.put_word_be(mut tile, n)
+        list.append(mut tile, entry)
+    }
+    map.insert(mut files, "/\(kind)/tile/entries/000.p/\(size)", take tile)
+}
+
+fn snapshot(
+    mut r: Registry,
+    prior: Option[cli.pkg_registry.History],
+) -> Result[cli.pkg_registry.History, String] waits {
+    checkpoint(mut r.files, r.trust.origin, "log", r.releases, bytes_of([1; 32]))
+    checkpoint(mut r.files, r.trust.origin, "status", r.status, bytes_of([2; 32]))
+    cli.pkg_registry.refresh(
+        r.trust,
+        prior,
+        TIME,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
+            let Some(path) = string.strip_prefix(url, r.trust.origin) else {
+                return Error("wrong origin")
+            }
+            let Some(data) = map.get(r.files, path) else {
+                return Error("missing snapshot file")
+            }
+            Ok(clone(data))
+        },
+    )
+}
+
+fn evidence(subject: String, intent: String, proof: String) -> String {
+    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(intent)))
+    "[\(subject),\"\(hash)\",null,\(proof)]"
+}
+
+fn signed(owner: cli.pkg_registry.Authority, intent: String) -> String {
+    let subject = "[\"ed25519\",\"\(std.base64.encode_string(owner.key))\"]"
+    let proof = std.base64.encode_string(signature(bytes_of([42; 32]), intent))
+    evidence(subject, intent, "\"\(proof)\"")
+}
+
+fn start(d: Dir, scope: String, port: u16) -> Result[Registry, String] waits {
+    let (release_key, _) = note_key("fixture.test/log", bytes_of([1; 32]))
+    let (status_key, _) = note_key("fixture.test/status", bytes_of([2; 32]))
+    let trust = cli.pkg_registry.Trust(
+        origin: "https://127.0.0.1:\(port)",
+        release_key: take release_key,
+        status_key: take status_key,
+        legal_key: [3; 32],
+        witnesses: None,
+        freshness: 86400,
+    )
+    let seed = bytes_of([42; 32])
+    result.unwrap(std.file.write(d, "seed", seed))
+    let owner = cli.pkg_registry.Authority(
+        scope: clone(scope),
+        generation: 1,
+        key: cli.ed25519_core.ed25519_public_key(seed),
+        role: Owner,
+    )
+    let subject = "[\"ed25519\",\"\(std.base64.encode_string(owner.key))\"]"
+    let grants = "[[\"owner\",\(subject)]]"
+    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(grants)))
+    let auth = signed(owner, grants)
+    let entry = string.into_bytes(
+        "[\"scope-bind\",\"\(scope)\",\(grants),\"\(hash)\",\"\(TIME)\",\(auth)]",
+    )
+    let mut r = Registry(
+        trust: take trust,
+        owner: take owner,
+        releases: [take entry],
+        status: [],
+        files: map.new(),
+    )
+    let _ = snapshot(mut r, None)?
+    for (release, major, minor) in [(0u32, 1u32, 0u32), (1u32, 1u32, 1u32), (2u32, 2u32, 0u32)] {
+        let (
+            raw,
+            root,
+        ) = cli.pkg_archive_core.encode_content_v7(
+            "\(scope)/lib",
+            major,
+            minor,
+            0,
+            "",
+            (0, 6, 0),
+            [],
+            [
+                (
+                    "lib.hirsel",
+                    ["lib"],
+                    string.into_bytes("pub fn version() -> u32 { \(release) }\n"),
+                ),
+            ],
+            [],
+        )
+        let archive = cli.pkg_archive_core.encode_library_archive(root, [(root, take raw)], None)
+        result.unwrap(std.file.write(d, "\(release).hpkg", archive))
+        result
+            .unwrap(std.file.write(
+            d, "\(release).root",
+            string.as_bytes(cli.pkg_archive_core.root_display(root)),
+        ))
+    }
+    Ok(take r)
+}
+
+fn field(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+    Ok(clone(std.json.read_raw(s, mut c)?))
+}
+
+fn array(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+    let mut parts: List[String] = []
+    std.json.list_of(mut parts, s, mut c, field)?
+    Ok(take parts)
+}
+
+fn parts(s: String) -> List[String] {
+    result.unwrap(std.json.decode(s, array))
+}
+
+fn advise(mut r: Registry, hex: String) {
+    let name = "\(r.owner.scope)/lib"
+    let osv = string.into_bytes(
+        "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"\(name)\"},\"versions\":[\"1.0.0\"]}],\"id\":\"TEST-001\",\"modified\":\"2023-11-14T22:13:20Z\"}",
+    )
+    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(osv))
+    map.insert(mut r.files, "/e/\(hash)", take osv)
+    let intent = "[\"hirsel-intent-v1\",\"\(r.trust.origin)\",\"advise\",\"\(r.owner.scope)\",\"1\",\"\(hex)\",[null,[\"TEST-001\",\"\(hash)\"]]]"
+    let auth = signed(r.owner, intent)
+    list.push(
+        mut r.status,
+        string.into_bytes(
+            "[\"advise\",\"\(hex)\",null,\"TEST-001\",\"\(hash)\",\"\(TIME)\",\(auth)]",
+        ),
+    )
+}
+
+fn submit(mut r: Registry, raw: Bytes) -> Result[Bytes, String] waits {
+    let history = snapshot(mut r, None)?
+    let received = cli.pkg_registry.receive(
+        history,
+        r.owner,
+        raw,
+        cli.pkg_resolve.grant_mask,
+        TIME,
+    )?
+    let _ = cli.pkg_registry.signing_authority(history, received.plan, r.owner.key, TIME)?
+    let size: u64 = int.widen(list.word_be::[u32](raw, 0))
+    let row = parts(result.unwrap(string.from_utf8(clone(list.slice(raw, 4, 4 + size)))))
+    let intent = parts(row[0])
+    let auth = evidence(row[1], row[0], row[2])
+    let payload = parts(intent[6])
+    let mut next = clone(r)
+    let mut kind = "status"
+    let mut index = list.len(r.status)
+    if let Some(archive) = received.archive {
+        let verified = cli.pkg_archive_core.verify_package_archive(archive, 1048576, 1)?
+        let hex = cli.pkg_archive_core.hex_of(verified.head)
+        let content = view verified.entries[0].1
+        let frame = cli.pkg_archive_core.zstd_raw_frame(content.raw)
+        let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(frame))
+        let entry = "[\"release\",\(payload[1]),\(payload[2]),\(payload[3]),\"\(hex)\",\(payload[4]),null,\"\(TIME)\",\"\(r.owner.generation)\",\"\(hex)\",\"\(hash)\",\"\(list.len(frame))\",\(auth)]"
+        list.push(mut next.releases, string.into_bytes(take entry))
+        map.insert(mut next.files, "/c/\(hex).zst", take frame)
+        if content.version == "1.0.0" && r.owner.scope == "one.test" {
+            advise(mut next, hex)
+        }
+        kind = "log"
+        index = list.len(r.releases)
+    } else {
+        let reason = parts(payload[1])
+        let event = "[\"retire\",\(intent[5]),\(payload[0]),\(reason[0]),\(reason[1]),\"\(TIME)\",\(auth)]"
+        list.push(mut next.status, string.into_bytes(take event))
+    }
+    let authority = cli.discovery_cli_core.disc_origin_authority(r.trust.origin)
+    let receipt = string.into_bytes(
+        "[\"\(authority)/\(kind)\",\"\(index)\",\"\(index+1)\",\(intent[5])]",
+    )
+    let updated = snapshot(mut next, Some(take history))?
+    cli.pkg_registry.confirm(updated, received.plan, receipt, TIME)?
+    r = take next
+    Ok(take receipt)
+}
+
+fn dispatch(
+    mut r: Registry,
+    d: Dir,
+    method: String,
+    path: String,
+    body: Bytes,
+) -> Result[Bytes, String] waits {
+    if method == "POST" && path == "/v1/submit" {
+        let mut data = clone(body)
+        if result.is_ok(host.stat(d, "tamper")) && !list.is_empty(data) {
+            let last = list.len(data) - 1
+            data[last] ^= 1
+        }
+        if result.is_ok(host.stat(d, "forge")) {
+            let size: u64 = int.widen(list.word_be::[u32](data, 0))
+            let meta = result.unwrap(string.from_utf8(clone(list.slice(data, 4, 4 + size))))
+            let Some(pos) = string.find(meta, 0, "first") else {
+                return Error("missing description")
+            }
+            data[4 + pos] = b'F'
+        }
+        return submit(mut r, data)
+    }
+    if method == "GET" {
+        if let Some(data) = map.get(r.files, path) {
+            let mut answer = clone(data)
+            if path == "/log/checkpoint" && result.is_ok(host.stat(d, "bad-signature")) {
+                let i = list.len(answer) - 10
+                answer[i] = if answer[i] == b'A' {
+                    b'B'
+                } else {
+                    b'A'
+                }
+            }
+            if string.starts_with(path, "/c/") && result.is_ok(host.stat(d, "corrupt")) {
+                let last = list.len(answer) - 1
+                answer[last] ^= 1
+            }
+            return Ok(take answer)
+        }
+    }
+    Error("unknown endpoint")
+}

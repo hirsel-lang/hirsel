@@ -30,3 +30,100 @@ mismatch fails the run.
 `hirsel self-host stage` also accepts `--fresh`. Its receipt, like those of
 `stage-toolchain` and `stage-config-export`, reports `driver_fixpoint` as
 `reused` or `compared`.
+
+## Prepared HTTPS launcher
+
+Use a prepared seed that understands the 35-slot launcher ABI and a native
+`hirsel-runtime-build` executable. The runtime builder compiles the hybrid
+share operation with the same Hirsel sources as the companion PQ archive.
+The host supplies socket I/O, system trust roots, randomness and time.
+
+```sh
+set -eu
+t=tools/self-hosting
+mkdir -p target
+"$t/launcher-shell.sh" target/shell "$RT_BUILD"
+pin=$(sha256sum target/shell | cut -d' ' -f1)
+"$SEED" self-host stage --launcher-shell target/shell "$pin" --out target/kit
+for os in linux darwin; do
+    triple=aarch64-unknown-linux-gnu
+    if test "$os" = darwin; then triple=aarch64-apple-darwin; fi
+    program=target/$os-shell
+    "$SEED" self-host stage --no-refresh-units --out "target/kit/$os-arm64" \
+        --launcher-shell target/shell "$pin" --emit-launcher-object "$triple" \
+        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
+    "$t/link-prepared-arm64.sh" "$os-arm64" "target/kit/$os-arm64" \
+        "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
+done
+```
+
+Supply the Linux ARM64 Direct empty shell as `target/linux-shell` and the Darwin
+program stub as `target/darwin-shell`. Set `ARCHIVES` to the [runtime archive
+directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the LLVM-compatible
+macOS 26 SDK stub. Linux linking requires the GNU AArch64 cross tools. Darwin
+linking uses Clang 21, Zig and ld64.lld-21.
+
+The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
+AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first
+ClientHello, so a single cookie-only HelloRetryRequest is allowed. The
+launcher builds the FIPS 203 and X25519 kernels under `runtime/hirsel-rt-tls/pq` with
+`prepared-hybrid.sh`. The client checks the chain, name, time, signature
+and Finished on each connection. The host supplies the clock, randomness,
+system CA bundle, DNS and socket I/O.
+
+Use `--roots FILE` for loopback HTTPS on 127.0.0.1 with an explicit port.
+System trust admits pkg.hirsel.ai, github.com, release-assets.githubusercontent.com
+and objects.githubusercontent.com on port 443. Redirects stay within the
+chosen trust policy. HTTP/1.1 responses require Content-Length or chunked
+framing. The decoder rejects ambiguous lengths and forbidden trailers.
+GET and HEAD follow up to five 301, 302, 303, 307 or 308 redirects. A 303
+selects GET. Mutations never follow redirects. All hops share the deadline
+and decoded body limit, including discarded responses. Serve empty redirect
+bodies for exact-size downloads. No proxy is used.
+
+For online distribution commands, `--bearer-file FILE` reads a single
+visible ASCII token of up to 4096 bytes with an optional final LF or CRLF.
+The client sends it to the initial origin and drops it permanently on
+a change of authority. No cookies or proxy credentials are forwarded.
+`dist install --ml-dsa-key FILE` additionally requires a raw 1952-byte
+ML-DSA-65 public key and a 3309-byte detached signature at `ARCHIVE.sig`
+over the exact compressed archive with empty context. A missing or invalid
+signature stops installation before staging. This supplements the signed
+Ed25519 release record and SHA-256 archive check.
+
+Registry commands accept repeated
+`--registry SCOPE,ORIGIN,LOG_KEY,STATUS_KEY,LEGAL_HEX` options after the verb.
+`dist install ROOT_HEX MIRROR TAG HOST HOME ARCHIVE` accepts a directory
+or HTTPS mirror. An HTTPS mirror must serve keys.json, tags/TAG.json and
+the named archive. Supply `--roots FILE` after the verb for loopback.
+Installation verifies the signed record and archive before staging.
+`dist activate ROOT_HEX MIRROR TAG HOST HOME EXPECTED` accepts `-` for the
+first activation or the current signed record digest for a change. Rollback
+takes the prior release coordinates and the current digest. The manager
+publishes the head under lock and atomically renames the relative current
+symlink. Repeat an interrupted activation to repair the link. GC retains
+active, prior and leased generations.
+
+The integration fixtures use a development kit on PATH, Node.js, the
+openssl command for a disposable server certificate, clang-21, jq and flock.
+For ARM64, append `--qemu` to each command with static QEMU 11 on PATH.
+
+```sh
+compiler/hirsel-pkg-loopback/test.sh target/kit/hirsel ""
+node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
+node tools/self-hosting/dist-install.test.mjs target/kit/hirsel
+```
+
+
+To exercise both TLS groups with two HTTPS redirects and chunked downloads,
+use Node with OpenSSL 3.5 and ML-DSA support. The last fixture also uses
+the system OpenSSL stateless TLS server for a cookie retry.
+
+```sh
+tools/self-hosting/test-prepared-https.sh target/kit/hirsel
+for group in X25519MLKEM768 X25519; do
+    HIRSEL_TEST_GROUP=$group compiler/hirsel-pkg-loopback/test.sh target/kit/hirsel ""
+    HIRSEL_TEST_GROUP=$group node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
+done
+node tools/self-hosting/transport.test.mjs target/kit/hirsel
+```

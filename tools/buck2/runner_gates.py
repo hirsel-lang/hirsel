@@ -155,6 +155,7 @@ def runner_gates(out):
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
     shared = ["tools/sdk-dist/stage.sh", "tools/self-hosting/hirsel_install_catalog.hirsel",
+              "tools/self-hosting/hirsel_install_online.hirsel",
               "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**",
               "crates/hirsel-core-rt/pack-ops/**"]
     for name, sources in {

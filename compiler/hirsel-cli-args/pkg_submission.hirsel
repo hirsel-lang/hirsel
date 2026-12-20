@@ -1,0 +1,809 @@
+pub type Finding {
+    id: String,
+    version: String,
+    retired: bool,
+    taken_down: bool,
+    advisories: List[String],
+}
+
+pub fn audit(history: History, lock: Bytes, now: u64) -> Result[List[Finding], String] {
+    let mut histories: Map[String, History] = map.new()
+    map.insert(mut histories, clone(history.trust.origin), clone(history))
+    audit_mixed(histories, lock, now)
+}
+
+pub fn origin(history: History) -> String {
+    clone(history.trust.origin)
+}
+
+pub fn lock_origins(rows: List[pkg_archive_core.LockRow]) -> Result[Map[String, String], String] {
+    let mut origins: Map[String, String] = map.new()
+    let mut via: Map[String, String] = map.new()
+    for row in rows {
+        if row.source_kind == "registry" {
+            map.insert(mut origins, clone(row.id), clone(row.source_arg))
+        } else if row.source_kind == "via" {
+            map.insert(mut via, clone(row.id), clone(row.source_arg))
+        }
+    }
+    for (id, _) in via {
+        let mut current = clone(id)
+        let mut path: List[String] = []
+        while !map.contains(origins, current) {
+            let Some(parent) = map.get(via, current) else {
+                break
+            }
+            if list.len(path) >= map.len(via) {
+                return Error("cycle in lock sources for \(id)")
+            }
+            list.push(mut path, clone(current))
+            current = clone(parent)
+        }
+        let origin = match map.get(origins, current) {
+            Some(value) => clone(value),
+            None => "",
+        }
+        for item in path {
+            map.insert(mut origins, clone(item), clone(origin))
+        }
+    }
+    Ok(take origins)
+}
+
+pub fn audit_mixed(
+    histories: Map[String, History],
+    lock: Bytes,
+    now: u64,
+) -> Result[List[Finding], String] {
+    let mut findings: List[Finding] = []
+    let rows = pkg_archive_core.parse_lock_rows(lock)?
+    let origins = lock_origins(rows)?
+    for row in rows {
+        if row.kind != pkg_archive_core.LOCK_PUBLISHED {
+            continue
+        }
+        let Some(pin) = row.root else {
+            return Error("missing lock pin for \(row.id)")
+        }
+        let mut selected = ""
+        if let Some(value) = map.get(origins, row.id) {
+            selected = clone(value)
+        }
+        if string.is_empty(selected) {
+            for (url, history) in histories {
+                if map.contains(history.by_root, pin) {
+                    if !string.is_empty(selected) {
+                        return Error("ambiguous registry for \(row.id)")
+                    }
+                    selected = clone(url)
+                }
+            }
+            if string.is_empty(selected) {
+                return Error("missing release inclusion for \(row.id)")
+            }
+        }
+        let Some(history) = map.get(histories, selected) else {
+            return Error("untrusted registry origin \(selected)")
+        }
+        check_fresh(history, now)?
+        let Some(i) = option.copied(map.get(history.by_root, pin)) else {
+            return Error("missing release inclusion for \(row.id)")
+        }
+        let item = view history.releases[i]
+        if item.id != row.id || item.version != row.version || item.time > now {
+            return Error("lock disagrees with verified release \(row.id)")
+        }
+        let mut ids: List[String] = []
+        for (id, _) in item.advisories {
+            list.push(mut ids, clone(id))
+        }
+        if item.retired || item.taken_down || !list.is_empty(ids) {
+            dep_edit_core.dep_sort_strings(mut ids)
+            list.push(
+                mut findings,
+                Finding(
+                    id: clone(row.id),
+                    version: clone(row.version),
+                    retired: item.retired,
+                    taken_down: item.taken_down,
+                    advisories: take ids,
+                ),
+            )
+        }
+    }
+    Ok(take findings)
+}
+
+pub opaque type Submission {
+    intent: String,
+    roots: String,
+    hints: String,
+    parts: List[Bytes],
+    origin: String,
+    root: Digest,
+    status: bool,
+}
+
+fn scoped_intent(
+    history: History,
+    id: String,
+    generation: u64,
+    root: Digest,
+    action: String,
+    body: String,
+) -> Result[String, String] {
+    let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+        return Error("invalid package identity")
+    }
+    if generation == 0 || !publish_core.pub_is_scoped_name(name) {
+        return Error("expected registered package scope")
+    }
+    let mut slash = 0u64
+    for i in 0u64 .. string.byte_len(name) {
+        if string.as_bytes(name)[i] == b'/' {
+            slash = i
+        }
+    }
+    let scope = string.slice(name, 0, slash)
+    Ok(
+        "[\"hirsel-intent-v1\",\"\(history.trust.origin)\",\"\(action)\",\"\(scope)\",\"\(generation)\",\"\(pkg_archive_core.hex_of(root))\",\(body)]",
+    )
+}
+
+pub fn retirement(
+    history: History,
+    id: String,
+    root: Digest,
+    generation: u64,
+    reason: String,
+    message: String,
+    now: u64,
+) -> Result[Submission, String] {
+    let _ = verify_pin(history, history.trust.origin, id, root, now)?
+    if reason != "security"
+        && reason != "deprecated"
+        && reason != "invalid"
+        && reason != "renamed"
+        && reason != "other" {
+        return Error("invalid retirement reason")
+    }
+    let prior = match option.copied(map.get(history.last, root)) {
+        Some(pin) => "\"\(pkg_archive_core.hex_of(pin))\"",
+        None => "null",
+    }
+    let body = "[\(prior),[\"\(reason)\",\(watch_cli.json_quoted(message))]]"
+    let intent = scoped_intent(history, id, generation, root, "retire", body)?
+    Ok(Submission(
+        intent: take intent,
+        roots: "[]",
+        hints: "[]",
+        parts: [],
+        origin: clone(history.trust.origin),
+        root,
+        status: true,
+    ))
+}
+
+pub fn publication(
+    history: History,
+    archive: Bytes,
+    generation: u64,
+    description: String,
+    allowances: Map[String, List[String]],
+    grant: fn(String) -> Option[u32],
+    now: u64,
+) -> Result[Submission, String] {
+    check_fresh(history, now)?
+    let verified = pkg_archive_core.verify_package_archive(
+        archive,
+        pkg_archive_core.ARCHIVE_LIMIT,
+        pkg_archive_core.PACKAGE_LIMIT,
+    )?
+    let root = verified.head
+    let docs = view verified.docs
+    let mut parts: List[Bytes] = []
+    let mut roots = "[\"\(pkg_archive_core.hex_of(root))\""
+    let mut hints = "["
+    let mut intent = ""
+    for (pin, content) in verified.entries {
+        if pin != root {
+            continue
+        }
+        let mut ceilings = "["
+        let mut names: List[String] = []
+        for edge in content.bindings {
+            if option.is_none(edge.root) {
+                continue
+            }
+            list.push(mut names, clone(edge.alias))
+        }
+        dep_edit_core.dep_sort_strings(mut names)
+        let mut remaining = clone(allowances)
+        for name in names {
+            if ceilings != "[" {
+                string.push_char(mut ceilings, ',')
+            }
+            string.push(mut ceilings, "[\(watch_cli.json_quoted(name)),[")
+            let mut kinds = option.unwrap_or(map.remove(mut remaining, name), [])
+            dep_edit_core.dep_sort_strings(mut kinds)
+            for i in 0u64 .. list.len(kinds) {
+                if option.is_none(grant(kinds[i])) || i > 0 && kinds[i - 1] == kinds[i] {
+                    return Error("invalid or duplicate authority for \(name)")
+                }
+                if i > 0 {
+                    string.push_char(mut ceilings, ',')
+                }
+                string.push(mut ceilings, watch_cli.json_quoted(kinds[i]))
+            }
+            string.push(mut ceilings, "]]")
+        }
+        if !map.is_empty(remaining) {
+            return Error("authority on unknown or toolchain binding")
+        }
+        for binding in content.bindings {
+            if binding.tag == 2 {
+                let Some(tested) = binding.root else {
+                    return Error("missing release floor")
+                }
+                if verify_pin(history, history.trust.origin, binding.id, tested, now)?
+                    != "\(binding.major).\(binding.floor_minor).\(binding.floor_patch)" {
+                    return Error("unverified floor for \(binding.id)")
+                }
+            }
+        }
+        string.push_char(mut ceilings, ']')
+        let mut doc = "null"
+        if let Some(payload) = docs {
+            let hash = pkg_archive_core.docs_digest(payload)
+            pkg_archive_core.verify_docs(hash, root, payload)?
+            doc = "\"\(pkg_archive_core.root_display(hash))\""
+        }
+        let m = content.min_hirsel
+        let body = "[\"publish-v4\",\"\(content.id)\",\"\(content.version)\",\"\(m.0).\(m.1).\(m.2)\",\(watch_cli.json_quoted(description)),null,null,\(ceilings),\(doc)]"
+        intent = scoped_intent(history, content.id, generation, root, "publish", body)?
+        list.push(mut parts, pkg_archive_core.zstd_raw_frame(content.raw))
+    }
+    for (pin, content) in verified.entries {
+        if pin == root {
+            continue
+        }
+        let version = verify_pin(history, history.trust.origin, content.id, pin, now)?
+        if version != content.version {
+            return Error("published child differs from release")
+        }
+        let Some(i) = option.copied(map.get(history.release_index, pin)) else {
+            return Error("missing release hint")
+        }
+        let hex = pkg_archive_core.hex_of(pin)
+        string.push(mut roots, ",\"\(hex)\"")
+        if hints != "[" {
+            string.push_char(mut hints, ',')
+        }
+        string.push(mut hints, "[\"\(content.id)\",\"\(version)\",\"\(hex)\",\"\(i)\"]")
+        list.push(mut parts, pkg_archive_core.zstd_raw_frame(content.raw))
+    }
+    string.push_char(mut roots, ']')
+    string.push_char(mut hints, ']')
+    if let Some(payload) = docs {
+        list.push(mut parts, clone(payload))
+    }
+    Ok(Submission(
+        intent: take intent,
+        roots: take roots,
+        hints: take hints,
+        parts: take parts,
+        origin: clone(history.trust.origin),
+        root,
+        status: false,
+    ))
+}
+
+fn put_part(mut out: Bytes, data: Bytes) {
+    let size: u32 = int.narrow(list.len(data))
+    list.put_word_be(mut out, size)
+    list.append(mut out, data)
+}
+
+fn get_part(raw: Bytes, mut at: u64, limit: u64) -> Result[Bytes, String] {
+    if list.len(raw) - at < 4 {
+        return Error("truncated submission length")
+    }
+    let size: u32 = list.word_be(raw, at)
+    let n: u64 = int.widen(size)
+    at += 4
+    if n > limit || n > list.len(raw) - at {
+        return Error("invalid submission length")
+    }
+    at += n
+    Ok(clone(list.slice(raw, at - n, at)))
+}
+
+pub fn encode_submission(
+    plan: Submission,
+    key: Bytes,
+    sign: scoped fn(Bytes) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+    let proof = sign(string.as_bytes(plan.intent))?
+    if list.len(key) != 32
+        || list.len(proof) != 64
+        || !ed25519.verify(key, string.as_bytes(plan.intent), proof) {
+        return Error("invalid submission signature")
+    }
+    let metadata = "[\(plan.intent),[\"ed25519\",\"\(std.base64.encode_string(key))\"],\"\(std.base64.encode_string(proof))\",\(plan.roots),\(plan.hints)]"
+    if string.byte_len(metadata) > 1048576 {
+        return Error("submission metadata exceeds 1 MiB")
+    }
+    let mut out: Bytes = []
+    put_part(mut out, string.as_bytes(metadata))
+    for part in plan.parts {
+        put_part(mut out, part)
+    }
+    Ok(take out)
+}
+
+pub fn verify_submission(
+    plan: Submission,
+    authorized_key: Bytes,
+    raw: Bytes,
+) -> Result[(), String] {
+    let mut at = 0u64
+    let metadata = string.from_utf8(get_part(raw, mut at, 1048576)?)
+        ?=> |_| "invalid submission metadata"
+    let row = fields(metadata)?
+    if list.len(row) != 5 || row[0] != plan.intent || row[3] != plan.roots || row[4] != plan.hints {
+        return Error("submission differs from expected intent or closure")
+    }
+    let proof = decode64(text(row[2])?)?
+    if list.len(authorized_key) != 32
+        || row[1] != "[\"ed25519\",\"\(std.base64.encode_string(authorized_key))\"]"
+        || list.len(proof) != 64
+        || !ed25519.verify(authorized_key, string.as_bytes(plan.intent), proof) {
+        return Error("unauthorized submission")
+    }
+    for part in plan.parts {
+        if get_part(raw, mut at, list.len(part))? != part {
+            return Error("wrong submission payload")
+        }
+    }
+    if at != list.len(raw) {
+        return Error("trailing submission bytes")
+    }
+    Ok(())
+}
+
+pub fn receipt(plan: Submission, raw: Bytes) -> Result[(u64, u64), String] {
+    if list.len(raw) > 4096 {
+        return Error("oversized submission receipt")
+    }
+    let row = fields(string.from_utf8(clone(raw)) ?=> |_| "invalid receipt")?
+    let prefix = if plan.status {
+        "status"
+    } else {
+        "log"
+    }
+    if list.len(row) != 4
+        || text(row[0])? != "\(discovery_cli_core.disc_origin_authority(plan.origin))/\(prefix)"
+        || digest(row[3])? != plan.root {
+        return Error("wrong registry submission receipt")
+    }
+    let index = decimal(text(row[1])?)?
+    let size = decimal(text(row[2])?)?
+    if size <= index {
+        return Error("receipt does not cover leaf")
+    }
+    Ok((index, size))
+}
+
+pub fn confirm(history: History, plan: Submission, raw: Bytes, now: u64) -> Result[(), String] {
+    check_fresh(history, now)?
+    let (index, size) = receipt(plan, raw)?
+    let head = if plan.status {
+        history.status.size
+    } else {
+        history.log.size
+    }
+    let expected = (plan.root, std.sha256.hash(string.as_bytes(plan.intent)))
+    if history.trust.origin != plan.origin
+        || head < size
+        || option.copied(map.get(history.events, (plan.status, index))) != Some(expected) {
+        return Error("receipt lacks signed inclusion of the submitted intent")
+    }
+    Ok(())
+}
+
+pub fn submit(
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    clock: Clock,
+    history: History,
+    plan: Submission,
+    key: Bytes,
+    body: Bytes,
+) -> Result[History, String] waits {
+    if history.trust.origin != plan.origin {
+        return Error("wrong submission origin")
+    }
+    let _ = signing_authority(history, plan, key, host.wall_ms(clock) / 1000)?
+    verify_submission(plan, key, body)?
+    let reply = exchange("\(plan.origin)/v1/submit", body, 4096)?
+    let _ = receipt(plan, reply)?
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        exchange(url, b"", limit)
+    }
+    let now = host.wall_ms(clock) / 1000
+    let updated = refresh(history.trust, Some(clone(history)), now, read)?
+    confirm(updated, plan, reply, now)?
+    Ok(take updated)
+}
+
+pub type Role = Owner | Publisher(Option[List[String]])
+
+pub type Authority {
+    scope: String,
+    generation: u64,
+    key: Bytes,
+    role: Role,
+}
+
+pub type Received {
+    plan: Submission,
+    archive: Option[Bytes],
+    allowances: Map[String, List[String]],
+}
+
+fn read_ceilings(raw: String) -> Result[Map[String, List[String]], String] {
+    let mut result: Map[String, List[String]] = map.new()
+    for entry in fields(raw)? {
+        let pair = fields(entry)?
+        if list.len(pair) != 2 {
+            return Error("invalid ceiling")
+        }
+        let name = text(pair[0])?
+        if map.contains(result, name) {
+            return Error("duplicate ceiling")
+        }
+        let mut grants: List[String] = []
+        for kind in fields(pair[1])? {
+            list.push(mut grants, text(kind)?)
+        }
+        map.insert(mut result, take name, take grants)
+    }
+    Ok(take result)
+}
+
+fn read_publication(
+    history: History,
+    authority: Authority,
+    raw: Bytes,
+    mut at: u64,
+    row: List[String],
+    intent: List[String],
+    grant: fn(String) -> Option[u32],
+    now: u64,
+) -> Result[Received, String] {
+    let body = fields(intent[6])?
+    if list.len(body) != 9
+        || text(body[0])? != "publish-v4"
+        || body[5] != "null"
+        || body[6] != "null" {
+        return Error("unsupported publish body")
+    }
+    let Some((name, _)) = pkg_archive_core.split_pkg_id(text(body[1])?) else {
+        return Error("invalid package identity")
+    }
+    let Some(package) = string.strip_prefix(name, "\(authority.scope)/") else {
+        return Error("role")
+    }
+    if option.is_some(string.find(package, 0, "/")) {
+        return Error("role")
+    }
+    if let Publisher(Some(allowed)) = authority.role {
+        let mut ok = false
+        for item in allowed {
+            if item == package {
+                ok = true
+            }
+        }
+        if !ok {
+            return Error("role")
+        }
+    }
+    let allowances = read_ceilings(body[7])?
+    let roots = fields(row[3])?
+    let head = digest(intent[5])?
+    if list.is_empty(roots)
+        || list.len(roots) > pkg_archive_core.PACKAGE_LIMIT
+        || digest(roots[0])? != head {
+        return Error("invalid frame roots")
+    }
+    let mut entries: List[(Digest, Bytes)] = []
+    let mut total = 0u64
+    for value in roots {
+        let root = digest(value)?
+        let frame = get_part(raw, mut at, pkg_archive_core.ARCHIVE_LIMIT)?
+        let data = pkg_archive_core.decode_zstd_single_frame(
+            frame,
+            mut total,
+            pkg_archive_core.ARCHIVE_LIMIT,
+        )?
+        list.push(mut entries, (root, take data))
+    }
+    let mut docs: Option[Bytes] = None
+    if body[8] != "null" {
+        docs = Some(get_part(raw, mut at, pkg_archive_core.DOCS_LIMIT)?)
+    }
+    let archive = pkg_archive_core.encode_library_archive(head, entries, docs)
+    let plan = publication(
+        history,
+        archive,
+        authority.generation,
+        text(body[4])?,
+        allowances,
+        grant,
+        now,
+    )?
+    Ok(Received(plan: take plan, archive: Some(take archive), allowances: take allowances))
+}
+
+// The current grant comes from the registry, never from the wire subject.
+pub fn receive(
+    history: History,
+    authority: Authority,
+    raw: Bytes,
+    grant: fn(String) -> Option[u32],
+    now: u64,
+) -> Result[Received, String] {
+    if list.len(raw) > pkg_archive_core.ARCHIVE_LIMIT + 1048580 {
+        return Error("oversized submission")
+    }
+    let mut at = 0u64
+    let metadata = string.from_utf8(get_part(raw, mut at, 1048576)?)
+        ?=> |_| "invalid submission metadata"
+    let row = fields(metadata)?
+    if list.len(row) != 5 {
+        return Error("invalid submission")
+    }
+    let intent = fields(row[0])?
+    if list.len(intent) != 7
+        || text(intent[0])? != "hirsel-intent-v1"
+        || text(intent[1])? != history.trust.origin
+        || text(intent[3])? != authority.scope {
+        return Error("authority")
+    }
+    let proof = decode64(text(row[2])?)?
+    if list.len(authority.key) != 32
+        || row[1] != "[\"ed25519\",\"\(std.base64.encode_string(authority.key))\"]"
+        || list.len(proof) != 64
+        || !ed25519.verify(authority.key, string.as_bytes(row[0]), proof) {
+        return Error("authority")
+    }
+    if decimal(text(intent[4])?)? != authority.generation {
+        return Error("stale-generation")
+    }
+    let action = text(intent[2])?
+    let received = if action == "publish" {
+        read_publication(history, authority, raw, mut at, row, intent, grant, now)?
+    } else if action == "retire" {
+        let Owner = authority.role else {
+            return Error("role")
+        }
+        let pin = digest(intent[5])?
+        let Some(i) = option.copied(map.get(history.by_root, pin)) else {
+            return Error("unknown retirement root")
+        }
+        let body = fields(intent[6])?
+        if list.len(body) != 2 {
+            return Error("invalid retirement")
+        }
+        let payload = fields(body[1])?
+        if list.len(payload) != 2 {
+            return Error("invalid retirement payload")
+        }
+        let plan = retirement(
+            history,
+            history.releases[i].id,
+            pin,
+            authority.generation,
+            text(payload[0])?,
+            text(payload[1])?,
+            now,
+        )?
+        Received(plan: take plan, archive: None, allowances: map.new())
+    } else {
+        return Error("unsupported submission action")
+    }
+    if at != list.len(raw)
+        || row[0] != received.plan.intent
+        || row[3] != received.plan.roots
+        || row[4] != received.plan.hints {
+        return Error("submission disagrees with verified inputs")
+    }
+    Ok(take received)
+}
+
+pub fn public_trust() -> Result[Trust, String] {
+    let legal = std.base64.decode_to_bytes("rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=")
+        ?=> |_| "invalid legal key"
+    let mut at = 0u64
+    let trust = Trust(
+        origin: discovery_cli_core.DEFAULT_DISCOVERY_ORIGIN,
+        release_key: "pkg.hirsel.ai/log+ee71224e+AQK3oOLh5Of7WBgCTTtOqAmo3l9ze3UvDU93B+IMUNLm",
+        status_key: "pkg.hirsel.ai/status+a062169c+AQXYpltyNmd9BNMXU0j8/ZBVYdDsh9mL5FRNcfV+3L0d",
+        legal_key: pkg_archive_core.read_digest(legal, mut at)?,
+        witnesses: None,
+        freshness: 86400,
+    )
+    Ok(take trust)
+}
+
+pub fn signed_submission(plan: Submission, seed: Bytes) -> Result[(Bytes, Bytes), String] {
+    if list.len(seed) != 32 {
+        return Error("expected a 32-byte Ed25519 seed")
+    }
+    let key = ed25519_core.ed25519_public_key(seed)
+    let wire = encode_submission(
+        plan,
+        key,
+        scoped fn(intent: Bytes) -> Result[Bytes, String] {
+            Ok(ed25519_core.ed25519_sign(seed, key, intent))
+        },
+    )?
+    Ok((take key, take wire))
+}
+
+type ScopeGrants {
+    generation: u64,
+    roles: Map[String, Role],
+}
+
+fn replay_grants(
+    mut history: History,
+    row: List[String],
+    initial: bool,
+    now: u64,
+) -> Result[(), String] {
+    if list.len(row) != 6 || decimal(text(row[4])?)? > now {
+        return Error("invalid grant event")
+    }
+    let scope = text(row[1])?
+    if !publish_core.pub_valid_registry_scope(scope) {
+        return Error("invalid grant scope")
+    }
+    auth(row[5])?
+    let evidence = fields(row[5])?
+    let mut generation = 1u64
+    let mut index = 2u64
+    if initial {
+        if map.contains(history.scopes, scope) {
+            return Error("duplicate scope bind")
+        }
+        let _ = digest(row[3])?
+    } else {
+        let Some(old) = map.get(history.scopes, scope) else {
+            return Error("unknown grant scope")
+        }
+        if old.generation != decimal(text(row[2])?)? {
+            return Error("stale-generation")
+        }
+        let Some(Owner) = map.get(old.roles, evidence[0]) else {
+            return Error("role")
+        }
+        generation = old.generation + 1
+        index = 3
+    }
+    let mut owner = false
+    let mut roles: Map[String, Role] = map.new()
+    let mut previous = ""
+    for item in fields(row[index])? {
+        let grant = fields(item)?
+        if list.len(grant) < 2 || !dep_edit_core.dep_str_lt(previous, grant[1]) {
+            return Error("invalid grant order")
+        }
+        previous = clone(grant[1])
+        let subject = fields(grant[1])?
+        if list.len(subject) < 2 {
+            return Error("invalid grant subject")
+        }
+        let kind = text(subject[0])?
+        if kind != "oidc" {
+            let key = decode64(text(subject[1])?)?
+            if !(
+                kind == "ed25519" && list.len(subject) == 2 && list.len(key) == 32
+                    || kind == "sk-ed25519"
+                        && list.len(subject) == 3
+                        && list.len(key) == 32
+                        && !string.is_empty(text(subject[2])?)
+                    || kind == "ml-dsa-65" && list.len(subject) == 2 && list.len(key) == 1952
+            ) {
+                return Error("invalid grant key")
+            }
+        } else if list.len(subject) != 5 {
+            return Error("invalid grant subject")
+        }
+        let role = text(grant[0])?
+        if role == "owner" && list.len(grant) == 2 {
+            if kind == "oidc" {
+                return Error("owner-must-be-key")
+            }
+            map.insert(mut roles, clone(grant[1]), Owner)
+            owner = true
+        } else if role == "publisher" && list.len(grant) == 4 {
+            if grant[3] != "[\"publish\"]" && grant[3] != "[\"advise\",\"publish\"]" {
+                return Error("invalid publisher actions")
+            }
+            let mut allow: Option[List[String]] = None
+            if grant[2] != "null" {
+                let mut packages: List[String] = []
+                for raw in fields(grant[2])? {
+                    let name = text(raw)?
+                    if !pkg_archive_core.is_ident_segment(name) || list.contains(packages, name) {
+                        return Error("invalid publisher package")
+                    }
+                    list.push(mut packages, take name)
+                }
+                if list.is_empty(packages) {
+                    return Error("empty publisher packages")
+                }
+                allow = Some(take packages)
+            }
+            map.insert(mut roles, clone(grant[1]), Publisher(take allow))
+        } else {
+            return Error("invalid registry role")
+        }
+    }
+    if !owner {
+        return Error("no-owner")
+    }
+    if initial && !map.contains(roles, evidence[0]) {
+        return Error("authority")
+    }
+    map.insert(mut history.scopes, take scope, ScopeGrants(generation, roles: take roles))
+    Ok(())
+}
+
+pub fn signing_authority(
+    history: History,
+    plan: Submission,
+    key: Bytes,
+    now: u64,
+) -> Result[Authority, String] {
+    check_fresh(history, now)?
+    if history.trust.origin != plan.origin || list.len(key) != 32 {
+        return Error("authority")
+    }
+    let intent = fields(plan.intent)?
+    let name = text(intent[3])?
+    let Some(scope) = map.get(history.scopes, name) else {
+        return Error("unclaimed scope")
+    }
+    if decimal(text(intent[4])?)? != scope.generation {
+        return Error("stale-generation")
+    }
+    let subject = "[\"ed25519\",\"\(std.base64.encode_string(key))\"]"
+    let Some(role) = map.get(scope.roles, subject) else {
+        return Error("authority")
+    }
+    if let Publisher(allow) = role {
+        if plan.status {
+            return Error("role")
+        }
+        if let Some(packages) = allow {
+            let body = fields(intent[6])?
+            let id = text(body[1])?
+            let Some((package, _)) = pkg_archive_core.split_pkg_id(id) else {
+                return Error("invalid package identity")
+            }
+            let Some((_, leaf)) = std.string.rsplit_once(package, "/") else {
+                return Error("unscoped package")
+            }
+            if !list.contains(packages, leaf) {
+                return Error("role")
+            }
+        }
+    }
+    Ok(Authority(
+        scope: take name,
+        generation: scope.generation,
+        key: clone(key),
+        role: clone(role),
+    ))
+}

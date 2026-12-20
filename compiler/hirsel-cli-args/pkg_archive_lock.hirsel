@@ -141,7 +141,12 @@ pub fn encode_library_archive(
     list.push(mut out, HPKG_VERSION)
     list.push(mut out, KIND_LIBRARY)
     write_digest(mut out, head_root)
-    let count = n + if option.is_some(docs_payload) { 1u64 } else { 0u64 }
+    let count = n
+        + if option.is_some(docs_payload) {
+            1u64
+        } else {
+            0u64
+        }
     write_uleb(mut out, count)
     for item in sorted {
         let (root, raw) = view item
@@ -198,8 +203,16 @@ fn verify_archive(
     package_limit: u64,
     installed: bool,
 ) -> Result[DecodedPackageArchive, String] {
-    let eff_bytes = if byte_limit < ARCHIVE_LIMIT { byte_limit } else { ARCHIVE_LIMIT }
-    let eff_pkgs = if package_limit < PACKAGE_LIMIT { package_limit } else { PACKAGE_LIMIT }
+    let eff_bytes = if byte_limit < ARCHIVE_LIMIT {
+        byte_limit
+    } else {
+        ARCHIVE_LIMIT
+    }
+    let eff_pkgs = if package_limit < PACKAGE_LIMIT {
+        package_limit
+    } else {
+        PACKAGE_LIMIT
+    }
     if list.len(raw) > eff_bytes {
         return Error("over the limit of \(eff_bytes) bytes")
     }
@@ -229,7 +242,7 @@ fn verify_archive(
     let mut has_prev = false
     let mut prev_kind = 0u8
     let mut prev_digest: Inline[u8, 32] = [0u8; 32]
-    let mut saw_docs = false
+    let mut documents: Option[Bytes] = None
     let mut total_inflated = 0u64
     let mut entries: List[(Inline[u8, 32], DecodedContent)] = list.new()
     let mut by_hex: Map[String, u64] = map.new()
@@ -256,17 +269,21 @@ fn verify_archive(
         let payload = list.slice(raw, at, at + payload_len)
         at += payload_len
         if kind == KIND_DOCS {
-            if saw_docs {
+            if option.is_some(documents) {
                 return Error("more than one docs entry")
             }
-            saw_docs = true
+            documents = Some(clone(payload))
             verify_docs(digest, head, clone(payload))?
             continue
         }
         if list.len(entries) == eff_pkgs {
             return Error("over the limit of \(eff_pkgs) packages")
         }
-        let encoded = match decode_zstd_single_frame(clone(payload), mut total_inflated, eff_bytes) {
+        let encoded = match decode_zstd_single_frame(
+            clone(payload),
+            mut total_inflated,
+            eff_bytes,
+        ) {
             Ok(take data) => take data,
             Error(take why) => return Error("bad compressed entry \(index): \(why)"),
         }
@@ -278,7 +295,7 @@ fn verify_archive(
         return Error("trailing bytes at \(at)")
     }
     check_library_closure(head, entries, by_hex)?
-    Ok(DecodedPackageArchive(head: head, entries: take entries))
+    Ok(DecodedPackageArchive(docs: take documents, head: head, entries: take entries))
 }
 
 pub fn encode_lock_archive(
@@ -399,6 +416,9 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
         Error(_) => return Error("invalid hirsel.lock"),
     }
     let root = source.hcfg.root()
+    if !dep_edit_core.package_document(doc, "Lock") || source.hcfg.node(doc, root).count != 1 {
+        return Error("expected pkg_v1.Lock")
+    }
     let Ok(Some(pkgs_id)) = source.hcfg.field(doc, root, "packages") else {
         return Error("invalid hirsel.lock: missing packages")
     }
@@ -406,6 +426,7 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
     if pn.kind != source.hcfg.LIST {
         return Error("invalid hirsel.lock: packages must be a list")
     }
+    let mut seen: Map[String, bool] = map.new()
     let mut rows: List[LockRow] = list.new()
     for i in 0u32 .. pn.count {
         let pair = source.hcfg.child(doc, pkgs_id, i)
@@ -419,6 +440,10 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
         if option.is_none(split_pkg_id(id)) {
             return Error("invalid package identity \"\(id)\"")
         }
+        if map.contains(seen, id) {
+            return Error("duplicate lock row \(id)")
+        }
+        map.insert(mut seen, clone(id), true)
         let rv = source.hcfg.child(doc, pair, 1)
         if !dep_edit_core.dep_cfg_is(doc, rv, source.hcfg.CALL, "LockRow") {
             return Error("invalid hirsel.lock: expected LockRow")
@@ -435,8 +460,13 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
         }
         let mut edges: List[String] = list.new()
         for k in 0u32 .. en.count {
-            let Some(take eid) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, ev, k)) else {
+            let Some(
+                take eid,
+            ) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, ev, k)) else {
                 return Error("invalid hirsel.lock: bad edge")
+            }
+            if option.is_none(split_pkg_id(eid)) {
+                return Error("invalid edge \(eid)")
             }
             list.push(mut edges, take eid)
         }
@@ -452,6 +482,7 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
                     source_kind: "toolchain",
                     source_arg: "",
                     source_display: "toolchain",
+                    tested: [],
                     edges: take edges,
                 ),
             )
@@ -465,20 +496,19 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
             let Some(take ver) = dep_edit_core.dep_cfg_text(doc, vn) else {
                 return Error("invalid Member version")
             }
+            let (major, _, _, _) = source.hcfg.package_version(ver)?
+            if !string.ends_with(id, "@\(major)") {
+                return Error("version does not match \(id)")
+            }
             let Some(mdir) = dep_edit_core.dep_cfg_text(doc, dn) else {
                 return Error("invalid Member dir")
             }
             let mut exact: Option[Inline[u8, 32]] = None
-            if let Ok(Some(enode)) = source.hcfg.field(doc, kv, "exact_root") {
-                if let Some(inner) = dep_edit_core.dep_cfg_some(doc, enode) {
-                    let Some(rtxt) = dep_edit_core.dep_cfg_text(doc, inner) else {
-                        return Error("invalid exact_root")
-                    }
-                    let Some(rd) = parse_root_str(rtxt) else {
-                        return Error("invalid exact_root")
-                    }
-                    exact = Some(rd)
+            if let Some(pin) = optional_text(doc, kv, "exact_root")? {
+                let Some(rd) = parse_root_str(pin) else {
+                    return Error("invalid exact_root")
                 }
+                exact = Some(rd)
             }
             list.push(
                 mut rows,
@@ -491,6 +521,7 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
                     source_kind: "member",
                     source_arg: clone(mdir),
                     source_display: "member:\(mdir)",
+                    tested: [],
                     edges: take edges,
                 ),
             )
@@ -507,78 +538,18 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
             let Some(take ver) = dep_edit_core.dep_cfg_text(doc, vn) else {
                 return Error("invalid Published version")
             }
+            let (major, _, _, _) = source.hcfg.package_version(ver)?
+            if !string.ends_with(id, "@\(major)") {
+                return Error("version does not match \(id)")
+            }
             let Some(rtxt) = dep_edit_core.dep_cfg_text(doc, rn) else {
                 return Error("invalid Published root")
             }
             let Some(rd) = parse_root_str(rtxt) else {
                 return Error("\(id): invalid root \"\(rtxt)\"")
             }
-            let mut skind = string.new()
-            let mut sarg = string.new()
-            let mut sdisp = string.new()
-            if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.NAME, "Store") {
-                skind = "store"
-                sdisp = "store"
-            } else if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.CALL, "Archive")
-                && source.hcfg.node(doc, sn).count == 1 {
-                let Some(a) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
-                    return Error("invalid Archive source")
-                }
-                skind = "archive"
-                sarg = clone(a)
-                sdisp = "archive:\(a)"
-            } else if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.CALL, "Via")
-                && source.hcfg.node(doc, sn).count == 1 {
-                let Some(v) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
-                    return Error("invalid Via source")
-                }
-                skind = "via"
-                sarg = clone(v)
-                sdisp = "via:\(v)"
-            } else if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.CALL, "Registry")
-                && source.hcfg.node(doc, sn).count == 1 {
-                let Some(u) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
-                    return Error("invalid Registry source")
-                }
-                skind = "registry"
-                sarg = clone(u)
-                sdisp = "registry:\(u)"
-            } else if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.CALL, "Url")
-                && source.hcfg.node(doc, sn).count == 1 {
-                let Some(u) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
-                    return Error("invalid Url source")
-                }
-                skind = "url"
-                sarg = clone(u)
-                sdisp = "url:\(u)"
-            } else if dep_edit_core.dep_cfg_is(doc, sn, source.hcfg.CALL, "Git") {
-                let Ok(Some(un)) = source.hcfg.field(doc, sn, "url") else {
-                    return Error("invalid Git source")
-                }
-                let Ok(Some(revn)) = source.hcfg.field(doc, sn, "rev") else {
-                    return Error("invalid Git source")
-                }
-                let Some(url) = dep_edit_core.dep_cfg_text(doc, un) else {
-                    return Error("invalid Git url")
-                }
-                let Some(rev) = dep_edit_core.dep_cfg_text(doc, revn) else {
-                    return Error("invalid Git rev")
-                }
-                let mut gdir: Option[String] = None
-                if let Ok(Some(dn)) = source.hcfg.field(doc, sn, "dir") {
-                    if let Some(inner) = dep_edit_core.dep_cfg_some(doc, dn) {
-                        gdir = dep_edit_core.dep_cfg_text(doc, inner)
-                    }
-                }
-                skind = "git"
-                sdisp = match gdir {
-                    Some(gd) => "git:\(url)#\(rev)/\(gd)",
-                    None => "git:\(url)#\(rev)",
-                }
-                sarg = clone(sdisp)
-            } else {
-                return Error("invalid hirsel.lock: unsupported source")
-            }
+            let (skind, sarg, sdisp) = locator(doc, sn, false)?
+            let tested = tested_overrides(doc, kv, edges)?
             list.push(
                 mut rows,
                 LockRow(
@@ -590,6 +561,7 @@ pub fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
                     source_kind: take skind,
                     source_arg: take sarg,
                     source_display: take sdisp,
+                    tested: take tested,
                     edges: take edges,
                 ),
             )
@@ -657,7 +629,11 @@ pub fn decode_lock_archive(raw: Bytes) -> Result[DecodedLockArchive, String] {
         let payload = list.slice(raw, at, at + payload_len)
         at += payload_len
         if kind == KIND_LIBRARY {
-            let encoded = match decode_zstd_single_frame(clone(payload), mut total_inflated, ARCHIVE_LIMIT) {
+            let encoded = match decode_zstd_single_frame(
+                clone(payload),
+                mut total_inflated,
+                ARCHIVE_LIMIT,
+            ) {
                 Ok(take data) => take data,
                 Error(take why) => return Error("bad compressed entry \(index): \(why)"),
             }
@@ -742,9 +718,7 @@ pub fn dist_valid_site_key(key: String) -> bool {
     }
     for i in 0u64 .. n {
         let c = b[i]
-        let ok = (c >= b'a' && c <= b'z')
-            || (c >= b'0' && c <= b'9')
-            || (i > 0u64 && c == b'-')
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || (i > 0u64 && c == b'-')
         if !ok {
             return false
         }

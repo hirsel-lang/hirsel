@@ -38,6 +38,10 @@
     slot open_default_store
     slot issue_piped
     slot write_staged_file
+    slot registry_io
+    slot release_file
+    slot release_probe
+    slot hybrid_share
     slot dir_view_create_executable
     slot dir_view_restrict
     slot dir_view_descend

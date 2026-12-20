@@ -28,38 +28,43 @@ int main(int argc, char **argv) {
     size_t n, size;
     unsigned char *stage = read_file(argv[1], &n), *shell = read_file(argv[2], &size);
     Elf64_Ehdr *e = (void *)stage;
-    assert(e->e_machine == EM_X86_64 && e->e_phnum == 7);
+    assert(e->e_machine == EM_X86_64 && e->e_phnum >= 7);
     Elf64_Phdr *ph = (void *)(stage + e->e_phoff);
-    Elf64_Phdr text = ph[4], pool = ph[5], ro = ph[2];
+    Elf64_Phdr text = {0}, pool = {0}, ro = {0};
+    for (size_t i = 0; i < e->e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_flags == (PF_R | PF_X)) text = ph[i];
+        if (ph[i].p_flags == PF_R) { ro = pool; pool = ph[i]; }
+    }
     assert(text.p_flags == (PF_R | PF_X) && pool.p_flags == PF_R);
     assert(text.p_offset + text.p_filesz <= pool.p_offset && pool.p_offset + pool.p_filesz == n);
-    uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI01", 16);
-    assert(abi && abi[2] == 1 && abi[3] == 31);
+    uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI02", 16);
+    assert(abi && abi[2] == 1 && abi[3] == 35);
     assert(abi[6] >= ro.p_vaddr && abi[6] + 32 <= ro.p_vaddr + ro.p_filesz);
     unsigned char *code = stage + text.p_offset;
     uint64_t first = 0;
-    for (size_t i = 64; i + 31 * 64 < text.p_filesz; i += 64) {
+    for (size_t i = 64; i + 35 * 64 < text.p_filesz; i += 64) {
         size_t j = 0;
-        for (; j < 31; j++) {
+        for (; j < 35; j++) {
             size_t off = i + 64 * j;
             int32_t rel;
             memcpy(&rel, code + off + 1, 4);
             if (code[off] != 0xe9 || text.p_vaddr + off + 5 + rel != abi[7 + j]) break;
             for (int k = 5; k < 64; ++k) assert(code[off + k] == 0xcc);
         }
-        if (j == 31) {
+        if (j == 35) {
             assert(!first);
             first = i;
         }
     }
     assert(first);
-    for (size_t i = 0; i < 31; ++i) {
+    for (size_t i = 0; i < 35; ++i) {
         unsigned char *slot = code + first + i * 64;
         slot[0] = 15;
         slot[1] = 11;
         memset(slot + 2, 0xcc, 62);
     }
-    uint64_t header[] = {first, first + 31 * 64, text.p_filesz};
+    uint64_t header[] = {first, first + 35 * 64, text.p_filesz};
     emit(&size, 8);
     emit(stage + ro.p_offset + abi[6] - ro.p_vaddr, 32);
     emit(shell, size);

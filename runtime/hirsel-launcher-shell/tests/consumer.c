@@ -19,7 +19,7 @@ typedef Reply (*Slot)();
 extern struct {
     char magic[16];
     W version, count, pool, code, id;
-    Slot slot[31];
+    Slot slot[35];
 } hirsel_launcher_abi;
 extern void hirsel_core_boot(char **, void *, void *);
 extern W hirsel_core_slot_laws(void);
@@ -36,14 +36,17 @@ static W invoke(int i, W *v) {
     used |= 1UL << i;
     Reply ret;
     switch (i) {
+    case 18: case 20: ret = fn(v[0],v[1],v[2],v[3],v[4]); break;
+    case 19: ret = fn(v[0],v[1],v[2],v[3],v[4],v[5]); break;
+    case 21: ret = fn(v[0],v[1],v[2]); break;
     case 3: case 11: ret = fn(); break;
-    case 24: case 25: ret = fn(v[0]); break;
+    case 28: case 29: ret = fn(v[0]); break;
     case 4: case 15: ret = fn(ARG(r)); break;
-    case 0: case 5: case 13: case 22: case 23: case 26: case 30:
+    case 0: case 5: case 13: case 26: case 27: case 30: case 34:
         ret = fn(ARG(r),v[0]); break;
-    case 12: case 14: case 18: case 19: case 20: case 27: case 28: case 29:
+    case 12: case 14: case 22: case 23: case 24: case 31: case 32: case 33:
         ret = fn(ARG(r),v[0],v[1]); break;
-    case 7: case 21: ret = fn(ARG(r),v[0],v[1],v[2]); break;
+    case 7: case 25: ret = fn(ARG(r),v[0],v[1],v[2]); break;
     case 8: case 17: ret = fn(ARG(r),v[0],v[1],v[2],v[3]); break;
     default: ret = fn(ARG(r),v[0],v[1],v[2],v[3],v[4]); break;
     }
@@ -170,9 +173,9 @@ static void processes(W dir, Result fixture) {
 int main(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
-    assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI01",16));
-    assert(hirsel_launcher_abi.count == 31 && hirsel_launcher_abi.version == 1);
-    for (int i=0;i<31;i++) assert(hirsel_launcher_abi.slot[i]);
+    assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI02",16));
+    assert(hirsel_launcher_abi.count == 35 && hirsel_launcher_abi.version == 1);
+    for (int i=0;i<35;i++) assert(hirsel_launcher_abi.slot[i]);
     char stamp[128] = {7}, digest[32] = {42};
     W failures = hirsel_core_slot_laws();
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
@@ -184,19 +187,24 @@ int main(int argc, char **argv, char **envp) {
     W cpus = CALL(11);
     assert(cpus >= 1 && cpus <= 32);
     List empty = {0};
+    List *dst = &empty;
+    assert(!CALL(18,ARG(dst),2,0,ARG(empty),0));
+    assert(!CALL(19,ARG(dst),0,ARG(empty),1,ARG(empty),0));
+    assert(!CALL(20,ARG(dst),-1,0,ARG(empty),0));
+    assert(!CALL(21,ARG(dst),ARG(dst),ARG(empty)));
     CALL(12,ARG(empty),1);
     assert(!ok());
     char bytes[4096];
     List buf = {bytes,4096,4096}, *b = &buf;
-    assert(CALL(24,ARG(b)) == 128 && !memcmp(bytes,stamp,128));
-    assert(CALL(25,ARG(b)) == 32 && !memcmp(bytes,digest,32));
-    CALL(22,ARG(b));
+    assert(CALL(28,ARG(b)) == 128 && !memcmp(bytes,stamp,128));
+    assert(CALL(29,ARG(b)) == 32 && !memcmp(bytes,digest,32));
+    CALL(26,ARG(b));
     buf.n = ok();
-    CALL(23,ARG(buf));
+    CALL(27,ARG(buf));
     assert(ok() == 1);
     bytes[buf.n] = 0;
     buf.n = strrchr(bytes,'/')-bytes;
-    CALL(26,ARG(buf));
+    CALL(30,ARG(buf));
     if (r.tag && r.a == 4 && r.b == 38) {
         fprintf(stderr,"startup_home: openat2 ENOSYS, table mask %#lx\n",used);
         return 77;
@@ -217,22 +225,22 @@ int main(int argc, char **argv, char **envp) {
     assert(r.tag == 1 && r.a == 1 && access("data",F_OK));
     CALL(17,(int)root,ARG(leaf),ARG(data),0400);
     assert(!ok());
-    CALL(27,root,ARG(leaf));
+    CALL(31,root,ARG(leaf));
     W file = ok(), fields[3];
     assert(pread((int)file,bytes,7,0) == 7 && !memcmp(bytes,"payload",7));
     List meta = {fields,3,3}, *m = &meta;
-    CALL(28,ARG(m),root);
+    CALL(32,ARG(m),root);
     assert(!ok() && fields[0] && S_ISDIR(fields[1]));
-    CALL(29,ARG(file),ARG(m));
+    CALL(33,ARG(file),ARG(m));
     assert(!ok() && !fchmod((int)file, 0600));
-    CALL(30,ARG(file));
+    CALL(34,ARG(file));
     assert(r.tag == 1 && r.a == 1 && fcntl((int)file,F_GETFD) == FD_CLOEXEC);
     assert(!fchmod((int)file, 0400));
-    CALL(29,ARG(file),ARG(m));
+    CALL(33,ARG(file),ARG(m));
     assert(!ok() && fields[0] && fields[1] == (S_IFREG | 0400) && fields[2] == 1);
-    CALL(30,ARG(file));
+    CALL(34,ARG(file));
     assert(!ok() && !fcntl((int)file,F_GETFD));
-    CALL(30,ARG(file));
+    CALL(34,ARG(file));
     assert(r.tag == 1 && r.a == 1);
     close((int)file);
     CALL(4);
@@ -240,27 +248,27 @@ int main(int argc, char **argv, char **envp) {
     List sub = TEXT("lsp");
     List link = TEXT("link");
     assert(!symlink("lsp","link"));
-    CALL(20,view,ARG(link));
+    CALL(24,view,ARG(link));
     assert(r.tag == 1 && r.a == 1);
     CALL(5,ARG(link));
     assert(r.tag == 1 && r.a == 1);
-    CALL(20,view,ARG(sub));
+    CALL(24,view,ARG(sub));
     W child = ok();
-    CALL(19,child,0);
+    CALL(23,child,0);
     W limited = ok();
     List from = TEXT("new"), to = TEXT("published");
-    CALL(18,limited,ARG(from));
+    CALL(22,limited,ARG(from));
     assert(r.tag == 1 && !r.a && r.b == 4 && r.c == 13 && access("lsp/new",F_OK));
-    CALL(18,child,ARG(from));
+    CALL(22,child,ARG(from));
     close((int)ok());
-    CALL(18,child,ARG(from));
+    CALL(22,child,ARG(from));
     assert(r.tag == 1 && !r.a && r.b == 2);
-    CALL(21,child,ARG(from),ARG(to));
+    CALL(25,child,ARG(from),ARG(to));
     assert(!ok() && !stat("lsp/published",&st) && st.st_mode == (S_IFREG|0700));
     CALL(5,ARG(sub));
     Result fixture = r;
     assert(ok() >= 3);
     processes(root,fixture);
-    assert(used == 0x7fffffff);
-    puts("31/31 table entries exercised");
+    assert(used == 0x7ffffffffUL);
+    puts("35/35 table entries exercised");
 }

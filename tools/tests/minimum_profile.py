@@ -16,7 +16,7 @@ from installer_catalog_fixture import TARGET, build_synthetic_authority, make_ho
 UNITS = [
     ("cli_generation", "generation"), ("hirsel_install", "installer"),
     ("hirsel_install_download", "installer"), ("hirsel_install_provenance", "provenance"),
-    ("hirsel_install_statements", "catalog"), ("hirsel_install_catalog", "catalog"),
+    ("hirsel_install_statements", "catalog"), ("hirsel_install_catalog", "catalog"), ("hirsel_install_online", "catalog"),
     ("hirsel_install_worker", "worker"), ("cli_publish_minimum", "minimum"),
     ("minimum_profile", "worker"), ("minimum_profile_laws", "worker"),
     ("minimum_tagged_law", "main"), ("minimum_profile_entry", "main"),
@@ -33,11 +33,9 @@ def direct_units(repo):
         return (sources / (stem + ".hirsel")).read_bytes()
 
     catalog = read("hirsel_install_catalog")
-    catalog = (catalog[:catalog.index(b"fn encode_plus(")]
-               + catalog[catalog.index(b"fn extract_statement("):catalog.index(b"/// Fetch one catalog statement")]
-               + catalog[catalog.index(b"fn open_relative_regular("):])
+    catalog += (repo / "tools/distribution/regular.hirsel").read_bytes()
     worker = read("hirsel_install_worker")
-    refusal = (repo / "core/net_client/release_download.hirsel").read_bytes().split(b"pub type Plan:", 1)[0]
+    refusal = (repo / "core/net_client/release_refusal.hirsel").read_bytes()
     # Use the complete std modules, including the compiler-recognized codec
     # sources. The catalog belongs to its own package for codec derivation.
     std = {
