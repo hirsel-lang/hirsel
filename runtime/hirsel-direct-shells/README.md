@@ -252,6 +252,31 @@ pointers. TLS keys are borrowed Secret designations.
 | 240 | 3 | places.link_accept | room, out* | link status | 0 |
 | 240 | 4 | places.link_open | net, target*, base*, room, out* | link status | 0 |
 | 241 | 0 | net.denials | nine writable u64 words | 0 | 0 |
+| 242 | 1 | launcher_take_listener | role | Listener or 0 | 0 |
+| 242 | 2 | launcher_take_stream | role | Socket or 0 | 0 |
+| 242 | 3 | launcher_take_udp | role | UdpSocket or 0 | 0 |
+
+The global ELF function `hirsel_core_launcher_right_io` marks op 242 for
+trusted Runner calls on Linux. Pass the index in `handle` and the scalar
+role in `operand`. Zero means None. Each nonzero result moves one socket
+into Runner. A second take returns zero. The normal socket drop applies.
+
+| Role | Index | Right |
+|---|---|---|
+| 0 | 0 | Ingress or Journal control session |
+| 1 | transfer | Start ingress attachment (optional listener) or Journal triple (data stream) |
+| 2 | transfer | Place stream or Journal control stream |
+| 3 | 0, 1 (listener mode) | HTTPS, HTTP |
+| 3 | transfer (stream mode) | Journal object stream |
+| 4 | 0, 1 | Edge UDP, Fleet UDP |
+| 7 | 0 or transfer | Inherited Fleet route or transferred route |
+| 16, 17 | transfer | Fork Place, optional code stream |
+
+Start each transfer with a strictly increasing nonzero index. Take its
+remaining streams in order before starting the next transfer. The runtime
+validates the entire datagram before releasing any right. A listenerless
+attachment still needs the role 2 take. Ingress and Fleet require Net.
+Journal passes connected streams only and supplies bucket authority separately.
 
 The global ELF function `hirsel_core_net_denials_io` marks op 241. It snapshots
 the underlying provider's counters across all its narrowed Nets without

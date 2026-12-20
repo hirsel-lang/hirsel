@@ -1,0 +1,304 @@
+// Run-local launcher custody. Inherited slots hold fd + 1. Transfer tails hold
+// already-adopted handles so a partial registration cannot escape to Runner.
+extern fn getpid() -> i32 noalloc
+extern fn geteuid() -> u32 noalloc
+
+// HIRSEL_INGRESS, HIRSEL_JOURNAL, HIRSEL_FLEET_UDP and HIRSEL_FLEET_STREAM.
+const ingress_env: Inline[u64,2] = [0x495f4c4553524948, 0x53534552474e]
+const journal_env: Inline[u64,2] = [0x4a5f4c4553524948, 0x4c414e52554f]
+const fleet_udp_env: Inline[u64,3] = [0x465f4c4553524948, 0x5044555f5445454c, 0]
+const fleet_stream_env: Inline[u64,3] = [0x465f4c4553524948, 0x5254535f5445454c, 0x4d4145]
+
+struct LauncherRights {
+    channel: u64, session: u64, https: u64, http: u64, edge_udp: u64, fleet_udp: u64,
+    route: u64, journal: u64, latest: u64, pending: u64, second: u64, third: u64,
+    nonce: Inline[u64,2], busy: u64
+}
+
+// Exact canonical PPID, optionally followed by the fixed descriptor list.
+// 0 absent, 1 plain, 2 ingress, 3 HTTP, 4 TLS, 5 journal, 6 malformed.
+@private_kernel
+fn launcher_designation(key: u64) -> u64 noalloc {
+    let p = c.getenv(key)
+    let mut kind = 0
+    if p != 0 {
+        let mut i = 0
+        let mut parent = 0
+        while i < 10 && rt.load8(p + i) >= 48 && rt.load8(p + i) <= 57 {
+            parent = parent * 10 + rt.load8(p + i) - 48
+            i = i + 1
+        }
+        let suffix = p + i
+        let mut n = 0
+        while n <= 10 && rt.load8(suffix + n) != 0 { n = n + 1 }
+        kind = if rt.load8(p) == 48 || parent == 0 || parent != rt.u64(c.getppid()) { 6 }
+            else if n == 0 { 1 }
+            else if n == 4 && rt.load32(suffix) == 0x343a333a { 2 }
+            else if n == 6 && rt.load32(suffix) == 0x343a333a && rt.load16(suffix + 4) == 0x363a { 3 }
+            else if n == 10 && rt.load64(suffix) == 0x363a353a343a333a && rt.load16(suffix + 8) == 0x373a { 4 }
+            else if n == 4 && rt.load32(suffix) == 0x363a333a { 5 }
+            else { 6 }
+        if c.unsetenv(key) != 0i32 { kind = 6 }
+    }
+    kind
+}
+
+@private_kernel
+fn launcher_option(fd: u64, key: u64, expected: u64) -> bool noalloc {
+    let buf = rt.stack_alloc(8, 8)
+    rt.store32(buf, 4)
+    c.hirsel_core_host_getsockopt(fd, 1, key, buf + 4, buf) == 0
+        && rt.load32(buf) == 4 && rt.load32(buf + 4) == expected
+}
+
+@private_kernel
+fn launcher_socket(fd: u64, kind: u64) -> bool noalloc {
+    let addr = rt.stack_alloc(136, 8)
+    let size = addr + 128
+    rt.store32(size, 128)
+    let mut ok = resolver_fcntl(fd, 2, 1) == 0 && c.hirsel_core_host_getsockname(fd, addr, size) == 0
+    if ok && (kind == 1 || kind == 3) {
+        ok = (rt.load16(addr) == 2 || rt.load16(addr) == 10) && rt.load16(addr + 2) != 0
+        if kind == 1 {
+            ok = ok && launcher_option(fd, 3, 1) && launcher_option(fd, 38, 6) && launcher_option(fd, 30, 1)
+        } else {
+            ok = ok && launcher_option(fd, 3, 2) && launcher_option(fd, 38, 17)
+                && rt.sys_errno(c.hirsel_core_host_getpeername(fd, addr, size)) == 107
+        }
+    } else if ok && kind == 2 {
+        ok = rt.load16(addr) == 1 && c.hirsel_core_host_peer(fd, addr) == 0
+    } else if ok {
+        // An unnamed datagram pair made by this process's same-UID parent.
+        ok = rt.load32(size) == 2 && rt.load16(addr) == 1 && launcher_option(fd, 3, 2)
+            && c.hirsel_core_host_getpeername(fd, addr, size) == 0
+            && rt.load32(size) == 2 && rt.load16(addr) == 1
+        rt.store32(size, 12)
+        ok = ok && c.hirsel_core_host_getsockopt(fd, 1, 17, addr, size) == 0
+            && rt.load32(size) == 12 && rt.load32(addr) == rt.u64(c.getppid())
+            && rt.load32(addr + 4) == rt.u64(c.geteuid())
+    }
+    let flags = resolver_fcntl(fd, 3, 0)
+    ok && rt.sys_errno(flags) == 0 && resolver_fcntl(fd, 4, flags | 2048) == 0
+}
+
+@private_kernel
+fn launcher_capture(state: u64, places: u64) -> bool noalloc {
+    let s = rt.borrow_mut(LauncherRights, state)
+    let ingress = launcher_designation(rt.global(ingress_env))
+    let journal = launcher_designation(rt.global(journal_env))
+    let udp = launcher_designation(rt.global(fleet_udp_env))
+    let route = launcher_designation(rt.global(fleet_stream_env))
+    // Control FD 4 and edge FDs 5/6/7 belong to ingress. Journal uses
+    // FD 6 for control. Separate Fleet helpers take UDP 3 and/or route 6.
+    let mut ok = true
+    if ingress != 0 || journal != 0 || udp != 0 || route != 0 {
+        if ingress >= 2 && ingress <= 4 && journal == 0 && udp == 0 && route == 0 {
+            s.channel = 4
+            s.session = 5
+            if ingress >= 3 { s.http = 7 }
+            if ingress == 4 {
+                s.https = 6
+                s.edge_udp = 8
+            }
+        } else if journal == 5 && ingress == 0 && udp == 0 && route == 0 {
+            s.journal = 1
+            s.channel = 4
+            s.session = 7
+        } else if ingress == 0 && journal == 0 && udp <= 1 && route <= 1 {
+            if udp == 1 { s.fleet_udp = 4 }
+            if route == 1 { s.route = 7 }
+        } else { ok = false }
+        ok = ok && !apple()
+        let mut i = 0
+        while i < 7 {
+            let slot = state + i * 8
+            let owned = rt.load64(slot)
+            if owned != 0 {
+                let kind = if i == 0 { 0 } else if i == 1 || i == 6 { 2 }
+                    else if i < 4 { 1 } else { 3 }
+                if owned - 1 == places {
+                    rt.store64(slot, 0)
+                    ok = false
+                } else { ok = ok && launcher_socket(owned - 1, kind) }
+            }
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn launcher_close(state: u64) noalloc {
+    let mut i = 0
+    while i < 7 {
+        let held = rt.load64(state + 8 * i)
+        if held != 0 { let closed = c.hirsel_core_host_close(held - 1) }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn launcher_confirm(state: u64, net: bool) -> bool noalloc {
+    let s = rt.borrow(LauncherRights, state)
+    // Journal only hands out connected streams. Its bucket grants come from
+    // the seat, whereas every UDP right needs the program's scoped Net.
+    let mut ok = net || s.journal == 1 || (s.channel == 0 && s.fleet_udp == 0 && s.route == 0)
+    if ok && s.channel != 0 {
+        let fd = s.channel - 1
+        let record = rt.stack_alloc(24, 8)
+        let msg = rt.stack_alloc(224, 8)
+        let poll = rt.stack_alloc(8, 8)
+        rt.store64(poll, fd | (1 << 32))
+        ok = c.hirsel_core_host_poll(poll, 1, 10000) == 1
+        if ok {
+            let n = c.hirsel_core_host_receive(fd, record, 22, msg)
+            ok = n == 22 && (rt.load32(msg + 48) & 40) == 0 && rt.load64(msg + 152) == 0
+                && rt.load16(record) == 0x201 && rt.load32(record + 2) == rt.u64(c.getpid())
+            if n <= 22 { helper_dispose(msg + 152) }
+            if ok {
+                rt.copy(state + rt.offset_of(LauncherRights, nonce), record + 6, 16)
+                rt.store8(record + 1, 3)
+                ok = c.hirsel_core_host_send(fd, record, 22, 0, 0, msg) == 22
+            }
+        }
+    }
+    ok
+}
+
+// The kernel helper collects all installed descriptors even on truncation.
+// Journal offers abandoned by the catalog may precede the requested transfer.
+@private_kernel
+fn launcher_receive(state: u64, index: u64, msg: u64) -> bool noalloc {
+    let s = rt.borrow(LauncherRights, state)
+    let record = rt.stack_alloc(32, 8)
+    let mut more = true
+    let mut ok = false
+    while more {
+        more = false
+        let n = c.hirsel_core_host_receive(s.channel - 1, record, 26, msg)
+        if n <= 26 {
+            if n == 26 && (rt.load32(msg + 48) & 40) == 0 && rt.load16(record) == 0x101
+                && same(record + 2, state + rt.offset_of(LauncherRights, nonce), 16) {
+                let seq = rt.load64(record + 18)
+                more = s.journal == 1 && seq < index
+                ok = seq == index
+            }
+            if !ok { helper_dispose(msg + 152) }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn launcher_forget(ctx: u64, state: u64) noalloc {
+    let s = rt.borrow_mut(LauncherRights, state)
+    if s.second != 0 { hirsel_core_live_socket_drop(ctx, s.second) }
+    if s.third != 0 { hirsel_core_live_socket_drop(ctx, s.third) }
+    s.second = 0
+    s.third = 0
+    s.pending = 0
+}
+
+// Ingress starts an attachment by claiming its optional listener. Journal
+// slots and forks start with a required stream. Register every delivered
+// end before allowing the first one out, even for an optional fork code link.
+@private_kernel
+fn launcher_batch(ctx: u64, state: u64, index: u64, role: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(LauncherRights, state)
+    let msg = rt.stack_alloc(224, 8)
+    let mut value = 0
+    if index > s.latest && launcher_receive(state, index, msg) {
+        launcher_forget(ctx, state)
+        s.latest = index
+        let count = rt.load64(msg + 152)
+        let group = role == 1 && s.journal == 0
+        let mut ok = if role == 7 { count == 1 }
+            else if group || role == 16 { count == 1 || count == 2 }
+            else { count == 3 }
+        let mut i = 0
+        let handles = rt.stack_alloc(24, 8)
+        rt.zero(handles, 24)
+        while i < count {
+            let fd = rt.load32(msg + 160 + i * 4)
+            let kind = if group && count == 2 && i == 0 { 1 } else { 2 }
+            if ok && launcher_socket(fd, kind) {
+                let r = adopt(ctx, fd, kind)
+                ok = r.value != 0
+                let pos = if group && count == 1 { 1 } else { i }
+                rt.store64(handles + pos * 8, r.value)
+            } else {
+                let closed = c.hirsel_core_host_close(fd)
+                ok = false
+            }
+            i = i + 1
+        }
+        if ok {
+            value = rt.load64(handles)
+            s.second = rt.load64(handles + 8)
+            s.third = rt.load64(handles + 16)
+            s.pending = role
+        } else {
+            i = 0
+            while i < 3 {
+                let key = rt.load64(handles + i * 8)
+                if key != 0 { hirsel_core_live_socket_drop(ctx, key) }
+                i = i + 1
+            }
+        }
+    }
+    value
+}
+
+@private_kernel
+fn launcher_claim(ctx: u64, state: u64, index: u64, role: u64, mode: u8) -> u64 noalloc {
+    let s = rt.borrow_mut(LauncherRights, state)
+    let mut value = 0
+    let slot = if role == 0 && index == 0 && mode == 2u8 { state + rt.offset_of(LauncherRights, session) }
+        else if role == 3 && index < 2 && mode == 1u8 { state + rt.offset_of(LauncherRights, https) + index * 8 }
+        else if role == 4 && index < 2 && mode == 3u8 { state + rt.offset_of(LauncherRights, edge_udp) + index * 8 }
+        else if role == 7 && index == 0 && mode == 2u8 { state + rt.offset_of(LauncherRights, route) }
+        else { 0 }
+    if slot != 0 {
+        let held = rt.load64(slot)
+        if held != 0 {
+            rt.store64(slot, 0)
+            let r = adopt_scoped(ctx, held - 1, rt.u64(mode), if mode == 3u8 { 2 } else { 0 })
+            value = r.value
+        }
+    } else if s.channel != 0 && index != 0 {
+        if (s.journal == 0 && ((role == 1 && mode == 1u8) || (role == 7 && mode == 2u8)))
+            || (s.journal == 1 && mode == 2u8 && (role == 1 || role == 16)) {
+            value = launcher_batch(ctx, state, index, role)
+        } else if mode == 2u8 && index == s.latest {
+            if (role == 2 && s.pending == 1) || (role == 17 && s.pending == 16) {
+                value = s.second
+                s.second = 0
+            } else if role == 3 && s.pending == 1 && s.journal == 1 && s.second == 0 {
+                value = s.third
+                s.third = 0
+            }
+        }
+    }
+    value
+}
+
+// Feature marker for Direct host_io 242. The scalar operand names a closed
+// protocol role, never an address or descriptor. Zero is an absent right.
+@private_kernel
+pub fn hirsel_core_launcher_right_io(ctx: u64, index: u64, role: u64, mode: u8, site: u64) -> Outcome noalloc {
+    let mut value = 0
+    let cfg = if ctx != 0 { config_of(ctx) } else { 0 }
+    // Only os_run publishes its entry and the verified table. A kernel-only
+    // configuration has no adapter extension beyond its first 256 bytes.
+    if cfg != 0 && !apple() && rt.load64(cfg + 152) != 0 {
+        let state = rt.load64(cfg + 328)
+        if state != 0 {
+            let lock = state + rt.offset_of(LauncherRights, busy)
+            if rt.atomic_cas64(lock, 0, 1, Acquire) == 0 {
+                value = launcher_claim(ctx, state, index, role, mode)
+                rt.atomic_store64(lock, 0, Release)
+            }
+        }
+    }
+    result(value, 0, 0)
+}
