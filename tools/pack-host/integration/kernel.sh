@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 H=${HIRSEL:-$HOME/.hirsel/bin/hirsel}
+(cd .build && "$HOME/.cache/hirsel/self-host/hirsel" test driver --all -j2)
 dest=$(mktemp -d)
 trap 'rm -rf -- "$dest"' EXIT
 nm -g --defined-only .build/pack-host-static >"$dest/symbols"

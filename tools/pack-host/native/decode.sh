@@ -7,7 +7,7 @@ target=${1:-x86_64-unknown-linux-gnu}
 out=${2:-.build}
 prefix=${3:-}
 source_commit=393fe6973673e474d962f101a0bd6185a92e8ca9
-dir=$(mktemp -d)
+dir=$(mktemp -d "$PWD/.build/decode.XXXXXXXX")
 trap 'rm -rf -- "$dir"' EXIT
 git -C ../.. archive "$source_commit" core/core core/std compiler/{hirsel-guest-eval,hirsel-source} \
     crates/hirsel-core-rt/src/data_decode/entry.c | tar -x -C "$dir"
