@@ -35,6 +35,43 @@ with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`
 with `HIRSEL_CONFIG_PROJECTIONS` set to the configuration export. The latter
 selects 20 simulated and two live TCP laws and requires uncached execution.
 
+## Cross-building executables on Linux x86-64
+
+Use a prepared host CLI with a current host Tasks shell. For a Linux
+arm64 Sim shell, derive the **descriptor** with the guest builder. The
+descriptor covers the ELF image, ABI and layout. A file hash alone will
+fail. From the checkout, with absolute paths for the kit and inputs:
+
+```sh
+cli=$kit/hirsel
+python3 -B tools/self-hosting/guest_install.py driver "$out/guest/compiler"
+(cd "$out/guest" && "$cli" lock compiler/hirsel-compiler --offline &&
+    "$cli" build compiler/hirsel-compiler --frozen -o builder)
+arm=$kit/toolchain/targets/aarch64-unknown-linux-gnu
+mkdir -p "$arm"
+install -m400 "$linux_arm64_sim" "$arm/tasks-shell"
+"$out/guest/builder" < "$arm/tasks-shell" | xxd -p -c32 > "$arm/descriptor"
+chmod 400 "$arm/descriptor"
+```
+
+For Darwin use the output of `darwin.sh` below, the original Zig stub
+pinned in `tools/native-toolchain/native.lock.json`, and the host
+`static_lld` from `tools/native-toolchain/llvm-23.lock`. The stage includes
+the Sim archive, both import stubs and the verified Linux linker.
+
+```sh
+"$shells/stage-darwin.sh" "$kit" "$out/mac" "$zig_tbd" "$lld"
+"$shells/tests/cross-build.sh" "$cli" "$arm/tasks-shell" "$out/mac/network.shell"
+"$cli" build my-package --target aarch64-unknown-linux-gnu --backend direct -o linux
+"$cli" build my-package --target aarch64-apple-darwin --backend direct -o mac
+```
+
+`--runtime FILE` selects a regular shell file. An installed target descriptor
+must match it. Without an installed descriptor, an unregistered Linux cross
+shell needs the guest builder's hex digest in `FILE.descriptor`. Darwin
+checks the complete slot object against its built-in inventory and still
+uses the installed link inputs. Host execution and recipe pins are unchanged.
+
 ## Logical charge reports
 
 For `--logical-charge-report FILE`, call

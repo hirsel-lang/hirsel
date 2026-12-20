@@ -147,6 +147,8 @@ pub type PackageTarget =
 pub fn build_target(
     cwd: Dir,
     tools: Dir,
+    target: Option[String],
+    runtime: Option[String],
     specs: List[String],
     entry: Option[String],
     root_limit: Option[u64],
@@ -187,18 +189,7 @@ pub fn build_target(
         if live { live_shell = true }
         list.push(mut grants, take grant)
     }
-    let input = if live_shell {
-        let pin = tasks_shell_pin()
-        if list.is_empty(pin) { return Error("program grants require a staged live target shell") }
-        let mut live: Bytes = []
-        std.file.read(tools, mut live, "tasks-shell") ?=> |_| "cannot read staged Tasks shell"
-        if standalone.sha256_bytes(live) != pin { return Error("untrusted Tasks shell") }
-        let parsed = standalone.read_shell(standalone.shell_target(live), live) ?=> |_| "invalid Tasks shell"
-        ShellInput(bytes: take live, descriptor: clone(parsed.descriptor_digest))
-    } else {
-        let (take shell, pin) = prepared_run.load_shell(tools) ?=> |_| "untrusted development shell"
-        ShellInput(bytes: take shell, descriptor: pin)
-    }
+    let input = build_shell(cwd, tools, target, runtime, live_shell)?
     Ok(BuildMember(
         shell: take input,
         grants: take grants,
@@ -210,6 +201,78 @@ pub fn build_target(
         report_reach: report_reach,
         census: census,
     ))
+}
+
+fn build_shell(
+    cwd: Dir, tools: Dir, target: Option[String], runtime: Option[String], live: bool,
+) -> Result[ShellInput, String] waits {
+    let (take host_shell, pin) = prepared_run.load_shell(tools) ?=> |_| "untrusted development shell"
+    let local = standalone.shell_triple(host_shell)
+    let triple = option.unwrap_or(clone(target), clone(local))
+    let cross = triple != local
+    let dir = "targets/\(triple)"
+    let raw = if let Some(path) = view runtime {
+        compiler_flags_cli.read_build_runtime(cwd, path)?
+    } else if cross {
+        let mut data: Bytes = []
+        std.file.read_bounded(tools, mut data, "\(dir)/tasks-shell", 33554432)
+            ?=> |_| "no staged target shell for \(triple); supply --runtime or stage toolchain/\(dir)/tasks-shell"
+        take data
+    } else if live {
+        let mut data: Bytes = []
+        std.file.read_bounded(tools, mut data, "tasks-shell", 33554432) ?=> |_| "cannot read staged Tasks shell"
+        take data
+    } else {
+        return Ok(ShellInput(bytes: take host_shell, descriptor: take pin))
+    }
+    let actual = standalone.shell_triple(raw)
+    if actual != triple { return Error("target shell for \(actual) does not match --target \(triple)") }
+    let parsed = standalone.read_shell(standalone.shell_target(raw), raw)
+        ?=> |f| "invalid target shell for \(triple): \(standalone.fault_text(f))"
+    if live && !standalone.has_task_exports(parsed) { return Error("expected a live Tasks shell for \(triple)") }
+    let staged = cross && (runtime == None || match host.stat(tools, "\(dir)/descriptor") {
+        Error(NotFound) => false, _ => true,
+    })
+    // An installed target pin takes precedence even with --runtime. A
+    // caller-supplied pair is data for cross builds only, never a host
+    // executable, run/test shell or recipe authority.
+    let descriptor = if staged {
+        let mut data: Bytes = []
+        std.file.read_bounded(tools, mut data, "\(dir)/descriptor", 65)
+            ?=> |_| "missing staged descriptor for \(triple)"
+        Some(take data)
+    } else if cross {
+        let Some(path) = view runtime else { return Error("missing target shell for \(triple)") }
+        // read_shell reconstructs the entire pinned Darwin slot object.
+        if parsed.target == member.Aarch64Darwin || packed.assemble_dedicated.pinned_recipe_shell(raw) {
+            None
+        } else {
+            Some(compiler_flags_cli.read_build_descriptor(cwd, path)?)
+        }
+    } else {
+        if !verify_runtime_shell(raw) {
+            return Error("target shell does not match the pinned native Direct target shell for \(triple)")
+        }
+        None
+    }
+    if let Some(take data) = take descriptor {
+        let Ok(hex) = string.from_utf8(take data) else { return Error("invalid descriptor for \(triple)") }
+        let digest = std.hex.encode(parsed.descriptor_digest)
+        if hex != digest && hex != "\(digest)\n" {
+            return Error("target shell descriptor mismatch for \(triple)")
+        }
+    }
+    Ok(ShellInput(bytes: take raw, descriptor: clone(parsed.descriptor_digest)))
+}
+
+pub fn finish_build(cwd: Dir, tools: Dir, target: Option[String], take image: Bytes) -> Result[Bytes, String] waits {
+    let triple = standalone.shell_triple(image)
+    if let Some(want) = view target && triple != want { return Error("unexpected output target \(triple), expected \(want)") }
+    let exe = if triple == "aarch64-apple-darwin" {
+        self_host.link_darwin_build(cwd, tools, image)?
+    } else { take image }
+    if !compiler_flags_core.executable_header(triple, exe) { return Error("invalid \(triple) executable header") }
+    Ok(take exe)
 }
 
 fn select_program(mut input: check.MemberInput, path: String) -> Result[(), String] {
@@ -629,7 +692,18 @@ fn compile_input(
     } else {
         false
     }
-    let shell = if use_runtime {
+    let darwin_plain = if let Some(s) = view shell {
+        standalone.shell_triple(s.bytes) == "aarch64-apple-darwin" && !lower.task_root(checked) && !lower.scoped_root(checked)
+    } else { false }
+    let shell = if darwin_plain {
+        // A non-Tasks object binds its imports directly against libSystem.
+        let mut stub: Bytes = []
+        if let Error(_) = std.file.read_bounded(tools, mut stub, "targets/aarch64-apple-darwin/program.tbd", 16777216) {
+            return Failed(65, "missing staged arm64 Darwin program.tbd")
+        }
+        let digest = standalone.sha256_bytes(stub)
+        Some(ShellInput(bytes: take stub, descriptor: take digest))
+    } else if use_runtime {
         let pin = tasks_shell_pin()
         if list.is_empty(pin) {
             return Failed(65, "program requires a staged live target shell")
@@ -646,6 +720,9 @@ fn compile_input(
         }
         let Ok(parsed) = standalone.read_shell(standalone.shell_target(live), live) else {
             return Failed(65, "invalid Tasks shell")
+        }
+        if let Some(selected) = view shell && parsed.target != standalone.shell_target(selected.bytes) {
+            return Failed(65, "staged Tasks shell does not match the program target")
         }
         Some(ShellInput(bytes: take live, descriptor: clone(parsed.descriptor_digest)))
     } else {
