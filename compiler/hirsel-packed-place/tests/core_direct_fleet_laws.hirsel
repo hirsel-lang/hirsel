@@ -1,0 +1,634 @@
+@test
+fn rotate_masks_both_shifts_and_extends_the_result() {
+    let v = hcompiler.ir.ValueId(id: LEFT)
+    let w = hcompiler.ir.ValueId(id: RIGHT)
+    let dst = hcompiler.ir.ValueId(id: RESULT)
+    for ty in [
+        hcompiler.ir.U8,
+        hcompiler.ir.I8,
+        hcompiler.ir.U16,
+        hcompiler.ir.U32,
+        hcompiler.ir.U64,
+    ] {
+        let n = hcompiler.direct.width_of(ty)
+        let (
+            ops,
+            _,
+        ) = core_direct.binary_words(14, ty, v, w, dst, 4, Some(hcompiler.ir.BlockId(id: 1)))
+        let top = if ty == hcompiler.ir.I8 {
+            ~127u64
+        } else {
+            1u64 << (n - 1)
+        }
+        assert(ran(ops, top, n).0 == top)
+        assert(ran(ops, top, n + 1).0 == 1)
+        assert(ran(ops, 1, ~0u64).0 == top)
+    }
+    let mut raw = twice_body()
+    raw[TWICE_OP] = 14
+    let g = checked_graph(raw)
+    let mut state = Run(vals: map.new(), faults: 0)
+    map.insert(mut state.vals, 0, 3)
+    for i in past_stack_check(g) {
+        step(mut state, i)
+    }
+    assert(at(state, hcompiler.ir.ValueId(id: 1)) == 24)
+}
+
+fn float_ops(source: u8, target: u8) -> List[hcompiler.ir.Inst] {
+    let flag = if target < 10 {
+        Some(hcompiler.ir.ValueId(id: FLAG))
+    } else {
+        None
+    }
+    let Ok(
+        (take ops, _),
+    ) = core_direct.float_convert(
+        source,
+        target,
+        hcompiler.ir.ValueId(id: LEFT),
+        hcompiler.ir.ValueId(id: RESULT),
+        flag,
+        4,
+        Some(hcompiler.ir.BlockId(id: 1)),
+    ) else {
+        fail("conversion refused")
+    }
+    take ops
+}
+
+@test
+fn integer_to_float_rounds_ties_and_preserves_signed_minimum() {
+    let single = float_ops(9, 10)
+    let double = float_ops(9, 11)
+    assert(ran(single, 16777217, 0).0 == 0x4b800000)
+    assert(ran(single, 16777219, 0).0 == 0x4b800002)
+    assert(ran(double, ~0u64, 0).0 == 0x43f0000000000000)
+    assert(ran(double, 0, 0).0 == 0)
+    assert(ran(float_ops(5, 11), 1u64 << 63, 0).0 == 0xc3e0000000000000)
+}
+
+@test
+fn float_to_int_truncates_before_checking_and_distinguishes_nan() {
+    let byte = float_ops(11, 6)
+    assert(ran(byte, float.to_bits64(-0.75), 0) == (0u64, Some(0u64)))
+    assert(ran(byte, float.to_bits64(255.99), 0) == (255u64, Some(0u64)))
+    for x in [float.to_bits64(-1.0), float.to_bits64(256.0), 0x7ff0000000000000] {
+        assert(ran(byte, x, 0) == (0u64, Some(2u64)))
+    }
+    assert(ran(byte, 0x7ff0000000000001, 0) == (0u64, Some(1u64)))
+    let signed = float_ops(10, 2)
+    assert(ran(signed, 0xc3008000, 0) == (~127u64, Some(0u64)))
+    assert(ran(signed, 0xc3010000, 0) == (0u64, Some(2u64)))
+    assert(ran(float_ops(11, 9), 0x43efffffffffffff, 0) == (0xfffffffffffff800u64, Some(0u64)))
+}
+
+@test
+fn float_resize_rounds_subnormals_and_preserves_negative_zero() {
+    let small = float_ops(11, 10)
+    let big = float_ops(10, 11)
+    assert(ran(small, 0x8000000000000000, 0).0 == 0x80000000)
+    assert(ran(small, 0x3690000000000000, 0).0 == 0)
+    assert(ran(small, 0x3690000000000001, 0).0 == 1)
+    assert(ran(small, 0x7fefffffffffffff, 0).0 == 0x7f800000)
+    assert(ran(big, 0xff800001, 0).0 == 0x7ff8000000000000)
+    for x in [1u64, 0x007fffff, 0x00800000, 0x3f800000, 0xff7fffff, 0xff800000] {
+        assert(ran(small, ran(big, x, 0).0, 0).0 == x)
+    }
+}
+
+@test
+fn float_scaling_agrees_with_scalar_multiply_and_divide() {
+    let left = hcompiler.ir.ValueId(id: LEFT)
+    let right = hcompiler.ir.ValueId(id: RIGHT)
+    let result = hcompiler.ir.ValueId(id: RESULT)
+    let fail = Some(hcompiler.ir.BlockId(id: 1))
+    let (mul, _) = core_direct.float_product(false, 11, left, right, result, 4, fail)
+    let (div, _) = core_direct.float_product(true, 11, left, right, result, 4, fail)
+    for x in [
+        0u64,
+        1,
+        0x0010000000000000,
+        0x7fefffffffffffff,
+        0x7ff0000000000000,
+        0xbff5555555555555,
+    ] {
+        for y in [
+            0u64,
+            0x4008000000000000,
+            0x3fe0000000000000,
+            0x7ff0000000000000,
+            0xc020000000000001,
+        ] {
+            let a = float.from_bits64(x)
+            let b = float.from_bits64(y)
+            assert(ran(mul, x, y).0 == float.to_bits64(a * b))
+            assert(ran(div, x, y).0 == float.to_bits64(a / b))
+        }
+    }
+}
+
+@test
+fn packet_splat_and_bitmask_use_the_element_width() {
+    for lane in [13u8, 14, 15] {
+        let mut raw = clone(list.slice(twice_body(), 0, 62))
+        let scalar = lane - 6
+        raw[15] = scalar
+        list.append(
+            mut raw,
+            [
+                3u8,
+                49,
+                0,
+                41,
+                1,
+                6,
+                0,
+                0,
+                0,
+                41,
+                2,
+                11,
+                1,
+                0,
+                0,
+                3,
+                1,
+                2,
+                0,
+                3,
+                0,
+                scalar,
+                2,
+                lane,
+                0,
+                9,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        let g = checked_graph(raw)
+        let stride = 1u64 << int.widen::[u8, u64](lane - 12)
+        let top = 1u64 << (8 * stride - 1)
+        let mut r = Run(vals: map.new(), faults: 0)
+        map.insert(mut r.vals, 0, top)
+        let mut written = 0u64
+        for inst in past_stack_check(g) {
+            match inst {
+                hcompiler.ir.Store(address: a, value: v) => {
+                    let row = g.addresses[int.widen(a.id)]
+                    assert(
+                        g.steps[int.widen(row.steps.start)]
+                            == hcompiler.ir.Lane(
+                                offset: int.narrow(written),
+                                width: int.narrow(stride),
+                                signed: false,
+                            ),
+                    )
+                    assert(at(r, v) == top)
+                    written += stride
+                },
+                hcompiler.ir.Read(result: v, address: a) => {
+                    let row = g.addresses[int.widen(a.id)]
+                    let hcompiler.ir.Lane(
+                        offset: i,
+                        width: w,
+                        signed: false,
+                    ) = g.steps[int.widen(row.steps.start)] else {
+                        fail("wrong lane")
+                    }
+                    assert(int.widen::[u8, u64](w) == stride)
+                    map.insert(
+                        mut r.vals,
+                        v.id,
+                        if int.widen(i) == stride {
+                            top
+                        } else {
+                            top - 1
+                        },
+                    )
+                },
+                hcompiler.ir.Place(..) | hcompiler.ir.Locate(..) => {},
+                _ => step(mut r, inst),
+            }
+        }
+        assert(written == 32 && r.faults == 0 && at(r, hcompiler.ir.ValueId(id: 2)) == 2)
+    }
+}
+
+@test
+fn shared_handles_have_runtime_owner_kinds_and_descriptors_have_none() {
+    for (tag, kind) in [(4u8, 4u64), (8, 2), (10, 1), (12, 6), (13, 128), (17, 129), (18, 130)] {
+        let mut raw = record_body([0, 2, 1, 97, 12, tag, 1, 98, 28, 0], [2, 11, 0, 0, 17, 0], 9)
+        list.truncate(mut raw, list.len(raw) - 18)
+        list.append(
+            mut raw,
+            [
+                3u8,
+                1,
+                1,
+                0,
+                3,
+                1,
+                0,
+                0,
+                9,
+                0,
+                9,
+                0,
+                1,
+                1,
+                0,
+                0,
+                1,
+                0,
+                1,
+                2,
+                72,
+                0,
+                0,
+                2,
+                1,
+                0,
+                0,
+                0,
+                2,
+                1,
+                2,
+                0,
+                0,
+            ],
+        )
+        let g = checked_graph(raw)
+        let mut state = Run(vals: map.new(), faults: 0)
+        let mut stored: List[u64] = []
+        for inst in g.insts {
+            match inst {
+                hcompiler.ir.Place(..) | hcompiler.ir.Call(..) => {},
+                hcompiler.ir.Locate(result: v, ..) => map.insert(mut state.vals, v.id, 1000),
+                hcompiler.ir.Store(value: v, ..) => list.push(mut stored, at(state, v)),
+                _ => step(mut state, inst),
+            }
+        }
+        assert(stored == [16u64, 1040, 1, 0, 16, 0, kind, 0, 0])
+    }
+}
+
+// Replace nth's parameter with a static [[u32; 3]; 2]. Project its field
+// and use the same dynamic index twice, with distinct bounds and strides.
+@test
+fn static_nested_elements_keep_both_bounds_and_strides() {
+    let source = nth_body()
+    let mut raw = clone(list.slice(source, 0, 32))
+    let mut array: Bytes = [7]
+    list.append(mut array, list.slice(source, 32, 43))
+    list.put_word_le(mut array, 2u64)
+    list.append(mut raw, array)
+    list.push(mut raw, 1)
+    list.append(mut raw, array)
+    list.append(mut raw, list.slice(source, 55, 68))
+    list.push(mut raw, 1)
+    list.append(mut raw, list.slice(source, 73, 84))
+    list.append(mut raw, [4u8, 0, 1, 1, 0, 1, 0, 2])
+    for i in 0u64 .. 2 {
+        list.append(mut raw, [1u8, 0, 3])
+        for j in 0u64 .. 3 {
+            list.push(mut raw, 0)
+            list.put_word_le(mut raw, i * 3 + j)
+        }
+    }
+    list.append(mut raw, list.slice(source, 88, 123))
+    list.append(
+        mut raw,
+        [
+            1u8,
+            0,
+            4,
+            49,
+            0,
+            1,
+            1,
+            0,
+            11,
+            0,
+            0,
+            12,
+            2,
+            0,
+            0,
+            3,
+            1,
+            2,
+            0,
+            3,
+            0,
+            9,
+            1,
+            0,
+            0,
+            8,
+            0,
+            1,
+            1,
+            1,
+            3,
+            1,
+            0,
+            4,
+            0,
+            4,
+            0,
+            0,
+            0,
+            8,
+            0,
+            0,
+        ],
+    )
+    let graph = checked_graph(raw)
+    let mut constants: Map[u32, u64] = map.new()
+    let mut bounds: List[u64] = []
+    let mut strides: List[u64] = []
+    for inst in graph.insts {
+        match inst {
+            hcompiler.ir.Const(result: v, bits: n) => map.insert(mut constants, v.id, n),
+            hcompiler.ir.Compare(
+                op: hcompiler.ir.Ge,
+                right: v,
+                ..,
+            ) => list.push(
+                mut bounds,
+                option.unwrap_or(option.copied(map.get(constants, v.id)), 0),
+            ),
+            hcompiler.ir.Binary(
+                op: hcompiler.ir.Mul,
+                right: v,
+                ..,
+            ) => list.push(
+                mut strides,
+                option.unwrap_or(option.copied(map.get(constants, v.id)), 0),
+            ),
+            _ => {},
+        }
+    }
+    assert(bounds == [2u64, 3] && strides == [12u64, 4])
+}
+
+fn allocation_args(g: hcompiler.ir.Body, name: String) -> List[u64] {
+    let mut state = Run(vals: map.new(), faults: 0)
+    map.insert(mut state.vals, 0, 120)
+    for inst in g.insts {
+        match inst {
+            hcompiler.ir.Place(..) => {},
+            hcompiler.ir.Locate(result: v, ..) => map.insert(mut state.vals, v.id, 1000),
+            hcompiler.ir.Call(call: c) => {
+                let row = g.calls[int.widen(c.id)]
+                let hcompiler.ir.Import(row: id, context: true, indirect: true) = row.callee else {
+                    fail("allocator ABI")
+                }
+                assert(rows.table()[int.widen(id)].symbol == name && row.results.len == 3)
+                let mut args: List[u64] = []
+                for i in int.widen::[u32, u64](row.args.start) .. hcompiler.ir.end(row.args) {
+                    let hcompiler.ir.ByValue(v) = g.args[i] else {
+                        fail("allocator argument")
+                    }
+                    list.push(mut args, at(state, v))
+                }
+                return take args
+            },
+            _ => step(mut state, inst),
+        }
+    }
+    fail("no allocation")
+}
+
+@test
+fn resource_alloc_subtracts_the_header_and_grant_from_charge() {
+    let source = boxed_body()
+    let mut raw = clone(list.slice(source, 0, 113))
+    raw[15] = 1
+    raw[31] = 64
+    raw[54] = 1
+    raw[98] = 2
+    list.push(mut raw, 3)
+    list.put_word_le(mut raw, 64u64)
+    list.append(mut raw, list.slice(source, 115, 129))
+    list.append(mut raw, list.slice(source, 147, 160))
+    list.append(mut raw, [0u8, 0, 0, 0])
+    let g = checked_graph(raw)
+    assert(allocation_args(g, "hirsel_core_resource_alloc") == [8u64, 8, 24, 64])
+}
+
+@test
+fn lent_frame_alloc_passes_the_address_capacity_charge_and_overflow() {
+    let source = boxed_body()
+    let mut raw = clone(list.slice(source, 0, 53))
+    list.append(mut raw, [3u8, 3, 0, 6])
+    list.append(mut raw, list.slice(source, 56, 98))
+    list.append(mut raw, [3u8, 11, 0, 0])
+    list.append(mut raw, list.slice(source, 99, 114))
+    list.append(mut raw, [3u8, 0, 6, 4, 0, 0, 0, 1, 1])
+    list.append(mut raw, list.slice(source, 121, 129))
+    list.append(mut raw, list.slice(source, 147, 161))
+    list.append(mut raw, [1u8, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+    let g = checked_graph(raw)
+    assert(allocation_args(g, "hirsel_core_admit_lent_frame") == [1000u64, 8, 120, 0])
+}
+
+@test
+fn ordered_booleans_compare_as_unsigned_bytes() {
+    let mut raw = twice_body()
+    for i in [15u64, 19, 77, 79] {
+        raw[i] = 0
+    }
+    raw[65] = 6
+    raw[TWICE_OP] = 2
+    let mut op = clone(list.slice(raw, 0, 70))
+    list.append(mut op, list.slice(raw, 71, list.len(raw)))
+    raw = take op
+    let g = checked_graph(raw)
+    let hcompiler.ir.Compare(
+        op: hcompiler.ir.Lt,
+        ty: hcompiler.ir.U8,
+        ..,
+    ) = past_stack_check(g)[0] else {
+        fail("missing bool compare")
+    }
+}
+
+@test
+fn packet_storage_snapshots_all_four_words_before_the_next_store() {
+    let mut raw = clone(list.slice(twice_body(), 0, 62))
+    // Splat, store to a vector slot, read it back, then take the mask.
+    list.append(
+        mut raw,
+        [
+            7u8,
+            49,
+            0,
+            41,
+            1,
+            6,
+            0,
+            0,
+            0,
+            14,
+            0,
+            11,
+            0,
+            0,
+            13,
+            0,
+            1,
+            12,
+            2,
+            0,
+            0,
+            41,
+            3,
+            11,
+            2,
+            0,
+            0,
+            3,
+            1,
+            3,
+            0,
+            4,
+            0,
+            9,
+            2,
+            15,
+            2,
+            15,
+            0,
+            9,
+            1,
+            0,
+            2,
+            15,
+            1,
+            0,
+            0,
+            0,
+            0,
+            2,
+            15,
+            0,
+            0,
+        ],
+    )
+    let g = checked_graph(raw)
+    assert(g.slot_words == [4u32, 4, 4])
+    let mut copies = 0u64
+    for call in g.calls {
+        let hcompiler.ir.Import(row: row, ..) = call.callee else {
+            fail("unexpected call")
+        }
+        if rows.table()[int.widen(row)].symbol != "memmove" {
+            continue
+        }
+        copies += 1
+        let hcompiler.ir.ByValue(size) = g.args[hcompiler.ir.end(call.args) - 1] else {
+            fail("copy length")
+        }
+        assert(list.contains(g.insts, hcompiler.ir.Const(result: size, bits: 32)))
+    }
+    assert(copies == 2)
+}
+
+@test
+fn packet_madd_uses_pairs_of_signed_halfwords_and_stores_word_sums() {
+    let mut raw = clone(list.slice(twice_body(), 0, 62))
+    raw[15] = 3
+    list.append(
+        mut raw,
+        [
+            4u8,
+            49,
+            0,
+            41,
+            1,
+            6,
+            0,
+            0,
+            0,
+            41,
+            2,
+            20,
+            1,
+            1,
+            1,
+            0,
+            41,
+            3,
+            11,
+            2,
+            0,
+            0,
+            3,
+            1,
+            3,
+            0,
+            4,
+            0,
+            3,
+            2,
+            9,
+            2,
+            10,
+            0,
+            9,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    let g = checked_graph(raw)
+    let mut state = Run(vals: map.new(), faults: 0)
+    map.insert(mut state.vals, 0, 0)
+    let mut sums = 0u64
+    for inst in past_stack_check(g) {
+        match inst {
+            hcompiler.ir.Read(result: v, address: a) => {
+                let row = g.addresses[int.widen(a.id)]
+                let hcompiler.ir.Lane(
+                    offset: offset,
+                    width: width,
+                    signed: signed,
+                ) = g.steps[int.widen(row.steps.start)] else {
+                    fail("lane read")
+                }
+                if width == 2 {
+                    assert(signed)
+                }
+                map.insert(
+                    mut state.vals,
+                    v.id,
+                    if offset % 4 == 0 {
+                        ~1u64
+                    } else {
+                        3
+                    },
+                )
+            },
+            hcompiler.ir.Store(address: a, value: v) => {
+                let row = g.addresses[int.widen(a.id)]
+                if let hcompiler.ir.Lane(
+                    offset: i,
+                    width: 4,
+                    ..,
+                ) = g.steps[int.widen(row.steps.start)] {
+                    assert(int.widen(i) == sums * 4 && at(state, v) == 13)
+                    sums += 1
+                }
+            },
+            hcompiler.ir.Place(..) | hcompiler.ir.Locate(..) => {},
+            _ => step(mut state, inst),
+        }
+    }
+    assert(sums == 8 && state.faults == 0)
+}

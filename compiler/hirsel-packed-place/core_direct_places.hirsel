@@ -1,0 +1,1078 @@
+// The lane a place holds, or None for a layout place.
+fn place_lane(raw: Bytes, at: u64) -> Option[u8] {
+    if raw[at] != 0 {
+        return None
+    }
+    match raw[at + 1] {
+        0 => Some(raw[at + 2]),
+        1 => Some(12u8),
+        2 => Some(13u8 + raw[at + 2]),
+        _ => None,
+    }
+}
+
+fn word_lane(lane: u8) -> bool {
+    lane == 5 || lane == 9 || lane == 11 || lane == 12
+}
+
+// The Direct step that reaches a place of `lane` `offset` bytes past its base: a
+// narrow lane is read at its width and extension, a word or word-aligned layout place
+// is the address of its whole words.
+fn place_step(lane: Option[u8], offset: u64) -> Result[hcompiler.ir.Step, String] {
+    if offset > 2147483647 {
+        return Error("place offset \(offset)")
+    }
+    let word = match lane {
+        None => true,
+        Some(x) => word_lane(x) || x > 12,
+    }
+    if word {
+        if offset % 8 != 0 {
+            return Error("word or layout place at byte offset \(offset)")
+        }
+        return Ok(hcompiler.ir.Field(int.narrow(offset / 8)))
+    }
+    let Some(x) = lane else {
+        return Error("layout place")
+    }
+    let (width, signed) = match x {
+        0 | 6 => (1u8, false),
+        2 => (1u8, true),
+        3 => (2u8, true),
+        7 => (2u8, false),
+        4 => (4u8, true),
+        1 | 8 | 10 => (4u8, false),
+        _ => return Error("vector place"),
+    }
+    Ok(hcompiler.ir.Lane(offset: int.narrow(offset), width: width, signed: signed))
+}
+
+pkg fn leb(raw: Bytes, mut at: u64) -> u64 {
+    let mut v = 0u64
+    let mut shift = 0u64
+    loop {
+        let x = raw[at]
+        at += 1
+        v = v | (int.widen(x & 127) << shift)
+        if x < 128 {
+            return v
+        }
+        shift += 7
+    }
+}
+
+fn kind_of(raw: Bytes, shapes: Shapes, t: u32) -> At {
+    let r = repr(raw, shapes[int.widen(t)])
+    if r == 1 || r == 2 {
+        Pointer(t)
+    } else {
+        Declared(t)
+    }
+}
+
+// The kind of a place whose type is encoded at `at`.
+fn place_kind(raw: Bytes, shapes: Shapes, at: u64) -> At {
+    let mut i = at + 2
+    if raw[at] == 0 {
+        return if raw[at + 1] == 1 {
+            PtrVal(int.narrow(leb(raw, mut i)))
+        } else {
+            Other
+        }
+    }
+    i = at + 1
+    kind_of(raw, shapes, int.narrow(leb(raw, mut i)))
+}
+
+// The kind a field of the type at `start` projects to. A view or mutable field is its
+// referent unless that is an inline compact shape. An array's length is the word that
+// ends its encoding at `end`, when that is known.
+fn field_kind(raw: Bytes, shapes: Shapes, start: u64, end: Option[u64]) -> At {
+    let mut at = start
+    if raw[at] == 11 || raw[at] == 30 {
+        let mut i = at + 2
+        if !(raw[at + 1] == 1 && repr(raw, shapes[leb(raw, mut i)]) == 3) {
+            at += 1
+        }
+    }
+    let tag = raw[at]
+    let mut i = at + 1
+    match tag {
+        1 => kind_of(raw, shapes, int.narrow(leb(raw, mut i))),
+        2 => Boxed(int.narrow(leb(raw, mut i))),
+        4 | 5 | 21 => Counted(int.narrow(leb(raw, mut i))),
+        27 | 31 => PtrVal(int.narrow(leb(raw, mut i))),
+        7 => {
+            let tail = if let Some(e) = end {
+                e - 8
+            } else {
+                field_end(raw, at + 1)
+            }
+            Array(element: at + 1, n: list.word_le(raw, tail))
+        },
+        3 | 13 | 22 => Carrier(at),
+        20 => Words,
+        _ => Other,
+    }
+}
+
+// The kind of the place pointee `pt` names.
+fn pointee_kind(raw: Bytes, m: admission.publication.Module, pt: u32) -> At {
+    let shapes = view m.tables.shapes
+    let row = view m.tables.pointees[int.widen(pt)]
+    match raw[row.start] {
+        0 => place_kind(raw, shapes, row.place_at),
+        1 => match raw[row.start + 1] {
+            1 => Declared(row.refs[0].id),
+            2 => kind_of(raw, shapes, row.refs[0].id),
+            4 | 5 | 21 => Node(row.refs[0].id),
+            _ => Other,
+        },
+        2 => Env(row.refs[0].id),
+        4 => {
+            let data = view m.statics[int.widen(row.refs[0].id)].row
+            match raw[data.start] {
+                1 => Declared(data.refs[0].id),
+                2 => field_kind(
+                    raw,
+                    shapes,
+                    data.field_ranges[0].start,
+                    Some(data.field_ranges[0].end),
+                ),
+                _ => Beyond("a byte literal"),
+            }
+        },
+        _ => Other,
+    }
+}
+
+// The kind a pointer value gives an address based on it with `steps` steps and place
+// type at `place`: a storage pointer's place only when the address does not move.
+fn value_kind(
+    raw: Bytes,
+    m: admission.publication.Module,
+    lb: Admission,
+    v: u32,
+    steps: u64,
+    place: u64,
+) -> At {
+    let i: u64 = int.widen(v)
+    if lb.lanes[i] != 12 {
+        return Other
+    }
+    let pt = lb.values[i].refs[0].id
+    if raw[m.tables.pointees[int.widen(pt)].start] != 3 {
+        return pointee_kind(raw, m, pt)
+    }
+    if steps == 0 && raw[place] != 0 {
+        place_kind(raw, m.tables.shapes, place)
+    } else {
+        Other
+    }
+}
+
+// A declared own or scoped record of one field stands for that field when dereferenced.
+fn unwrapped(raw: Bytes, shapes: Shapes, from: At) -> At {
+    let mut kind = clone(from)
+    while let Declared(t) = kind {
+        let row = view shapes[int.widen(t)]
+        let r = repr(raw, row)
+        if row.is_variant || (r != 0 && r != 4) || list.len(row.field_ranges) != 1 {
+            break
+        }
+        kind = field_kind(raw, shapes, row.field_ranges[0].start, Some(row.field_ranges[0].end))
+    }
+    kind
+}
+
+fn kind_name(k: At) -> String {
+    match k {
+        Declared(t) => "t\(t)",
+        Pointer(_) => "a block pointer",
+        Boxed(_) => "a box",
+        Counted(_) => "a counted field",
+        Node(_) => "a counted node",
+        Env(_) => "an environment",
+        PtrVal(_) => "a pointer",
+        Carrier(_) => "a carrier",
+        Storage(_) => "carrier storage",
+        Region(..) => "a storage region",
+        MapEntry(_) => "a map entry",
+        Array(..) => "an array",
+        Words => "frozen bytes",
+        Other => "an opaque place",
+        Beyond(why) => clone(why),
+    }
+}
+
+// The constant byte offsets `n` steps encoded from `start` move a place of kind `from`
+// between the cuts that end them, and the kind they reach, as hirsel-llvm projects them.
+// A dereference loads a pointer; an Index, Element or Byte step moves by a value, an
+// index zero-extended and a byte offset a whole word. A step's stride is its element's
+// size, or the size of the place at `place` when nothing projected names an element.
+fn walk(
+    raw: Bytes,
+    m: admission.publication.Module,
+    lb: Admission,
+    placements: Placements,
+    start: u64,
+    n: u64,
+    from: At,
+    place: u64,
+) -> Result[(List[u64], List[Cut], At), String] {
+    let shapes = view m.tables.shapes
+    let mut at = start
+    let mut kind = clone(from)
+    let mut offset = 0u64
+    let mut segments: List[u64] = list.new()
+    let mut cuts: List[Cut] = list.new()
+    for _ in 0u64 .. n {
+        let tag = raw[at]
+        at += 1
+        if tag == 0 {
+            list.push(mut segments, offset)
+            offset = 0
+            let inner = unwrapped(raw, shapes, kind)
+            list.push(
+                mut cuts,
+                Load(
+                    data: match inner {
+                        Carrier(_) => true,
+                        _ => false
+                    },
+                ),
+            )
+            kind = match inner {
+                Pointer(t) => Declared(t),
+                Boxed(t) => kind_of(raw, shapes, t),
+                Counted(t) => {
+                    offset = 8
+                    kind_of(raw, shapes, t)
+                },
+                PtrVal(pt) => pointee_kind(raw, m, pt),
+                Carrier(ft) => Storage(ft),
+                Beyond(why) => return Error("dereference of \(why)"),
+                _ => Other,
+            }
+            continue
+        }
+        if tag == 6 {
+            let w: u64 = int.widen(raw[at])
+            at += 1
+            offset += w * 8
+            kind = Other
+            continue
+        }
+        if tag >= 3 && tag <= 5 {
+            let v = leb(raw, mut at)
+            let lane = lb.lanes[v]
+            let index = hcompiler.ir.ValueId(id: int.narrow(v))
+            let (stride, bound, next): (u64, Option[(hcompiler.ir.Int, u64)], At) = match tag {
+                5 => {
+                    if lane != 5 && lane != 9 && lane != 11 {
+                        return Error("Byte step by lane \(lane)")
+                    }
+                    (1u64, None, place_kind(raw, shapes, place))
+                },
+                3 => {
+                    if !unsigned_index(lane) {
+                        return Error("Index step by lane \(lane)")
+                    }
+                    match kind {
+                        Array(
+                            element: e,
+                            ..,
+                        ) => (
+                            element_size(raw, shapes, placements, e)?,
+                            None,
+                            field_kind(raw, shapes, e, None),
+                        ),
+                        Region(ft: ft, field: f) if raw[ft] == 22 => {
+                            let e = column(raw, shapes, ft, f)?
+                            (
+                                element_size(raw, shapes, placements, e)?,
+                                None,
+                                field_kind(raw, shapes, e, Some(field_end(raw, e))),
+                            )
+                        },
+                        Region(ft: ft, field: f) if raw[ft] == 13 => match f {
+                            0 => (
+                                map_entry(raw, shapes, placements, ft)?.stride,
+                                None,
+                                MapEntry(ft),
+                            ),
+                            1 => (8u64, None, Other),
+                            _ => (1u64, None, Other),
+                        },
+                        Storage(
+                            ft,
+                        ) if raw[ft]
+                            == 3 => (
+                            element_size(raw, shapes, placements, ft + 1)?,
+                            None,
+                            field_kind(raw, shapes, ft + 1, None),
+                        ),
+                        _ => {
+                            let (size, _) = place_layout(raw, shapes, placements, place)?
+                            (size, None, place_kind(raw, shapes, place))
+                        },
+                    }
+                },
+                _ => {
+                    if !unsigned_index(lane) {
+                        return Error("Element step by lane \(lane)")
+                    }
+                    let Array(element: e, n: len) = kind else {
+                        return Error("Element step into \(kind_name(kind))")
+                    }
+                    let (ty, max) = match lane {
+                        0 | 6 => (hcompiler.ir.U8, 255u64),
+                        7 => (hcompiler.ir.U16, 65535u64),
+                        1 | 8 | 10 => (hcompiler.ir.U32, 4294967295u64),
+                        _ => (hcompiler.ir.U64, 18446744073709551615u64),
+                    }
+                    if len > max {
+                        return Error("array of \(len) beyond its index lane \(lane)")
+                    }
+                    (
+                        element_size(raw, shapes, placements, e)?,
+                        Some((ty, len)),
+                        field_kind(raw, shapes, e, None),
+                    )
+                },
+            }
+            list.push(mut segments, offset)
+            offset = 0
+            list.push(mut cuts, Scale(index: index, stride: stride, bound: bound))
+            kind = next
+            continue
+        }
+        let case = if tag == 2 {
+            leb(raw, mut at)
+        } else {
+            0
+        }
+        let field = leb(raw, mut at)
+        match kind {
+            Declared(t) => {
+                let Some(p) = placements[int.widen(t)] else {
+                    return Error("projection into unplaced t\(t)")
+                }
+                if case >= list.len(p.cases) || field >= list.len(p.cases[case]) {
+                    return Error("t\(t) has no field \(case).\(field)")
+                }
+                offset += p.cases[case][field]
+                let row = view shapes[int.widen(t)]
+                let range = row.field_ranges[row.cases[case].start + field]
+                kind = field_kind(raw, shapes, range.start, Some(range.end))
+            },
+            Storage(ft) if tag == 1 => {
+                if field != 0 {
+                    list.push(mut segments, offset)
+                    list.push(mut cuts, RegionOffset(ft: ft, field: field))
+                    offset = 0
+                }
+                kind = Region(ft: ft, field: field)
+            },
+            MapEntry(ft) if tag == 1 => {
+                if field > 2 {
+                    return Error("map entry field out of range")
+                }
+                let entry = map_entry(raw, shapes, placements, ft)?
+                offset += entry.offsets[field]
+                let e = if field == 1 {
+                    entry.key_at
+                } else {
+                    entry.value_at
+                }
+                kind = if field == 0 {
+                    Other
+                } else {
+                    field_kind(raw, shapes, e, Some(field_end(raw, e)))
+                }
+            },
+            Node(_) if tag == 1 && field == 0 => {
+                kind = Other
+            },
+            Node(t) if tag == 1 && field == 1 => {
+                offset += 8
+                kind = kind_of(raw, shapes, t)
+            },
+            Env(t) if tag == 1 && field == 1 => {
+                offset += 8
+                kind = Declared(t)
+            },
+            Words if tag == 1 => {
+                offset += field * 8
+                kind = Other
+            },
+            k => return Error("projection into \(kind_name(k))"),
+        }
+    }
+    list.push(mut segments, offset)
+    Ok((take segments, take cuts, take kind))
+}
+
+// An index lane hirsel-llvm zero-extends to the same word Direct holds: an unsigned
+// narrow lane or a whole word.
+fn unsigned_index(lane: u8) -> bool {
+    lane == 0
+        || lane == 6
+        || lane == 7
+        || lane == 1
+        || lane == 8
+        || lane == 10
+        || lane == 5
+        || lane == 9
+        || lane == 11
+}
+
+fn field_end(raw: Bytes, start: u64) -> u64 {
+    let mut at = start + 1
+    match raw[start] {
+        3 | 11 | 15 | 16 | 17 | 19 | 22 | 30 | 32 => field_end(raw, at),
+        13 => field_end(raw, field_end(raw, at)),
+        7 => field_end(raw, at) + 8,
+        0 | 12 | 23 => at + 1,
+        14 | 20 | 24 | 25 => at,
+        _ => {
+            let _ = leb(raw, mut at)
+            at
+        },
+    }
+}
+
+fn field_layout(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    at: u64,
+) -> Result[(u64, u64), String] {
+    match raw[at] {
+        0 => lane_layout(raw[at + 1]),
+        1 => {
+            let mut i = at + 1
+            let t = leb(raw, mut i)
+            if repr(raw, shapes[t]) == 1 {
+                return Ok((8, 8))
+            }
+            let Some(p) = view placements[t] else {
+                return Error("element of unplaced t\(t)")
+            }
+            Ok((p.size, p.align))
+        },
+        7 => {
+            let (size, align) = field_layout(raw, shapes, placements, at + 1)?
+            let n: u64 = list.word_le(raw, field_end(raw, at + 1))
+            let Some(extent) = int.checked_mul(size, n) else {
+                return Error("array size overflow")
+            }
+            Ok((extent, align))
+        },
+        9 | 10 => Ok((16, 8)),
+        3 | 13 | 20 | 22 | 30 => Ok((24, 8)),
+        19 => Ok((32, 8)),
+        32 => Ok((64, 8)),
+        23 => {
+            let v = raw[at + 1]
+            let wide = (v >= 8 && v < 16) || v == 17 || v == 19
+            let align = if v >= 18 {
+                8u64
+            } else if v >= 16 {
+                4u64
+            } else {
+                1u64 << int.widen::[u8, u64](v % 4)
+            }
+            Ok((
+                if wide {
+                    32
+                } else {
+                    16
+                },
+                align,
+            ))
+        },
+        11 => {
+            let mut i = at + 2
+            if raw[at + 1] == 1 && repr(raw, shapes[leb(raw, mut i)]) == 3 {
+                return Ok((32, 8))
+            }
+            field_layout(raw, shapes, placements, at + 1)
+        },
+        14 | 15 | 16 | 17 | 18 => Error("compact field outside a blob"),
+        _ => Ok((8, 8)),
+    }
+}
+
+fn element_size(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    at: u64,
+) -> Result[u64, String] {
+    Ok(field_layout(raw, shapes, placements, at)?.0)
+}
+
+type Entry {
+    stride: u64,
+    offsets: List[u64],
+    key_at: u64,
+    value_at: u64,
+}
+
+fn map_entry(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64) -> Result[Entry, String] {
+    let key = ft + 1
+    let val = field_end(raw, key)
+    let (ks, ka) = field_layout(raw, shapes, placements, key)?
+    let (vs, va) = field_layout(raw, shapes, placements, val)?
+    let mut fields: List[(u64, u64, u64)] = [(8u64, 8u64, 0u64), (ka, ks, 1u64), (va, vs, 2u64)]
+    list.sort_stable(
+        mut fields,
+        fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+            if a.0 != b.0 {
+                return order.compare(b.0, a.0)
+            }
+            order.compare(b.1, a.1)
+        },
+    )
+    let mut offsets: List[u64] = [0u64, 0u64, 0u64]
+    let mut end = 0u64
+    for (_, size, i) in fields {
+        offsets[i] = end
+        let Some(next) = int.checked_add(end, size) else {
+            return Error("map entry size overflow")
+        }
+        end = next
+    }
+    let Some(padded) = int.checked_add(end, 7) else {
+        return Error("map stride overflow")
+    }
+    Ok(Entry(stride: padded & ~7u64, offsets: take offsets, key_at: key, value_at: val))
+}
+
+fn column(raw: Bytes, shapes: Shapes, ft: u64, field: u64) -> Result[u64, String] {
+    if raw[ft + 1] == 1 {
+        let mut i = ft + 2
+        let row = view shapes[leb(raw, mut i)]
+        if !row.is_variant && !list.is_empty(row.field_ranges) {
+            if field >= list.len(row.field_ranges) {
+                return Error("column out of range")
+            }
+            return Ok(row.field_ranges[field].start)
+        }
+    }
+    if field != 0 {
+        return Error("column out of range")
+    }
+    Ok(ft + 1)
+}
+
+fn region_strides(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    ft: u64,
+    field: u64,
+) -> Result[List[u64], String] {
+    if raw[ft] == 13 {
+        if field > 2 {
+            return Error("map region out of range")
+        }
+        return Ok([map_entry(raw, shapes, placements, ft)?.stride])
+    }
+    if raw[ft] != 22 {
+        return Error("region of a sequence")
+    }
+    let _ = column(raw, shapes, ft, field)?
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. field {
+        list.push(mut out, element_size(raw, shapes, placements, column(raw, shapes, ft, i)?)?)
+    }
+    Ok(take out)
+}
+
+fn carrier_kind(raw: Bytes, shapes: Shapes, lb: Admission, r: Reference) -> At {
+    unwrapped(raw, shapes, place_kind(raw, shapes, lb.addresses[int.widen(r.id)].place_at))
+}
+
+fn carrier_words(
+    index: u32,
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    lb: Admission,
+    refs: List[Reference],
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[List[hcompiler.ir.ValueId], String] {
+    let k = raw[refs[0].end]
+    if k == 1 {
+        return Ok([value(refs[1]), value(refs[2]), value(refs[3])])
+    }
+    if k == 0 || k == 9 {
+        let zero = constant(mut b, mut out, 0)
+        if k == 9 {
+            return Ok([constant(mut b, mut out, 1), zero, zero])
+        }
+        if let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[0]) {
+            if raw[ft] == 3 && element_size(raw, shapes, placements, ft + 1)? == 0 {
+                return Ok([zero, zero, constant(mut b, mut out, 0xffffffffffffffff)])
+            }
+        }
+        return Ok([zero, zero, zero])
+    }
+    if k == 4 || k == 5 || k == 13 {
+        let p = fresh(mut out)
+        symbol(mut b, hcompiler.ir.DataBase(index), p)
+        if k == 4 {
+            let len: u64 = list.word_le(raw, refs[1].end)
+            return Ok([p, constant(mut b, mut out, len), constant(mut b, mut out, 0)])
+        }
+        let len = load_word(mut b, mut out, p, 0)
+        let by = constant(
+            mut b,
+            mut out,
+            if k == 5 {
+                8
+            } else {
+                16
+            },
+        )
+        let payload = wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
+        if k == 5 {
+            let data = unless_zero(mut b, mut out, len, payload)
+            return Ok([data, len, constant(mut b, mut out, 0)])
+        }
+        let at: u64 = list.word_le(raw, refs[1].end)
+        return Ok([payload, len, constant(mut b, mut out, at), load_word(mut b, mut out, p, 8)])
+    }
+    if k == 6 || k == 7 {
+        let d = value(refs[1])
+        let (p, len, offset) = if k == 6 {
+            (d, load_word(mut b, mut out, d, 8), 24u64)
+        } else {
+            let rel = load_word(mut b, mut out, d, 16)
+            let rev = wrapping(mut b, mut out, hcompiler.ir.Add, d, rel)
+            (rev, load_word(mut b, mut out, rev, 0), 8u64)
+        }
+        let by = constant(mut b, mut out, offset)
+        let payload = wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
+        let data = unless_zero(mut b, mut out, len, payload)
+        return Ok([data, len, constant(mut b, mut out, 0)])
+    }
+    let from = locate(mut b, mut out, address(refs[1]))
+    if k == 8 {
+        return Ok([from, value(refs[2]), value(refs[3])])
+    }
+    let source = carrier_kind(raw, shapes, lb, refs[1])
+    if k == 2 {
+        let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[0]) else {
+            return Error("slice without a sequence")
+        }
+        let lo = value(refs[2])
+        let len = wrapping(mut b, mut out, hcompiler.ir.Sub, value(refs[3]), lo)
+        let stride = constant(mut b, mut out, element_size(raw, shapes, placements, ft + 1)?)
+        let by = wrapping(mut b, mut out, hcompiler.ir.Mul, lo, stride)
+        let p = match source {
+            Carrier(_) => {
+                let base = load_word(mut b, mut out, from, 0)
+                let shifted = wrapping(mut b, mut out, hcompiler.ir.Add, base, by)
+                unless_zero(mut b, mut out, base, shifted)
+            },
+            Array(..) => wrapping(mut b, mut out, hcompiler.ir.Add, from, by),
+            _ => return Error("slice of unsupported storage"),
+        }
+        return Ok([p, len, len])
+    }
+    let data = load_word(mut b, mut out, from, 0)
+    let len = load_word(mut b, mut out, from, 8)
+    if k == 12 {
+        return Ok([data, len, len])
+    }
+    let cap = load_word(mut b, mut out, from, 16)
+    if k == 11 {
+        let fail = propagate(b, mut out)
+        let (insts, next, words) = frozen_view(data, len, cap, fail, out.fresh)
+        list.append(mut b.insts, insts)
+        out.fresh = next
+        return Ok(take words)
+    }
+    let Carrier(ft) = source else {
+        return Error("missing map or columns source")
+    }
+    let mut at = refs[1].end
+    let field = if k == 10 {
+        2u64
+    } else {
+        leb(raw, mut at)
+    }
+    let strides = region_strides(raw, shapes, placements, ft, field)?
+    let (insts, next, off) = region_offset(cap, strides, k == 10, k == 10, out.fresh)
+    list.append(mut b.insts, insts)
+    out.fresh = next
+    if k == 10 {
+        let fail = propagate(b, mut out)
+        let (ops, end, p, size) = map_groups(data, cap, off, fail, out.fresh)
+        list.append(mut b.insts, ops)
+        out.fresh = end
+        return Ok([p, size, size])
+    }
+    let shifted = wrapping(mut b, mut out, hcompiler.ir.Add, data, off)
+    let p = unless_zero(mut b, mut out, data, shifted)
+    Ok([p, len, len])
+}
+
+// The size and alignment of a scalar lane.
+fn lane_layout(lane: u8) -> Result[(u64, u64), String] {
+    match lane {
+        0 | 2 | 6 => Ok((1, 1)),
+        3 | 7 => Ok((2, 2)),
+        1 | 4 | 8 | 10 => Ok((4, 4)),
+        5 | 9 | 11 | 12 => Ok((8, 8)),
+        v if v > 12 => Ok((packet_size(v)?, packet_width(v))),
+        _ => Error("vector place"),
+    }
+}
+
+// The size and alignment of a place of the type encoded at `at`, as hirsel-llvm's
+// place layout gives them: a resource or region is held by its block pointer.
+fn place_layout(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    at: u64,
+) -> Result[(u64, u64), String] {
+    if let Some(lane) = place_lane(raw, at) {
+        return lane_layout(lane)
+    }
+    if raw[at] == 0 {
+        return Error("place of storage kind \(raw[at + 1])")
+    }
+    let mut i = at + 1
+    let t = leb(raw, mut i)
+    if let Pointer(_) = kind_of(raw, shapes, int.narrow(t)) {
+        return Ok((8, 8))
+    }
+    let Some(p) = placements[t] else {
+        return Error("place of unplaced t\(t)")
+    }
+    Ok((p.size, p.align))
+}
+
+// The address rows, one more per slot for zeroing it, then one per pointer an address
+// loads; the lane of each place. An address is its base moved by the constant offsets
+// of its steps, loading a pointer at each dereference. A place based on another
+// address or, past it, on a slot is that place located into a fresh value when it is
+// projected. Each loaded pointer but a carrier's data word, and a base pointer that may
+// be null, stops the run when it is null, as hirsel-llvm's projection and
+// hirsel-core-ir's null guard say.
+// `base` moved by `offset` bytes and then by `index` times `stride`, wrapping as
+// hirsel-llvm's pointer arithmetic does: Direct wraps a word Binary without a failure
+// block, which keeps the same low 64 bits signed or not.
+fn moved(
+    mut prelude: List[Piece],
+    mut out: Out,
+    base: hcompiler.ir.ValueId,
+    offset: u64,
+    index: hcompiler.ir.ValueId,
+    stride: u64,
+) -> hcompiler.ir.ValueId {
+    let mut p = base
+    if offset != 0 {
+        let c = fresh(mut out)
+        list.push(mut prelude, Emit(hcompiler.ir.Const(result: c, bits: offset)))
+        p = add_word(mut prelude, mut out, p, c)
+    }
+    if stride == 0 {
+        return p
+    }
+    let mut by = index
+    if stride != 1 {
+        let c = fresh(mut out)
+        list.push(mut prelude, Emit(hcompiler.ir.Const(result: c, bits: stride)))
+        by = fresh(mut out)
+        list.push(
+            mut prelude,
+            Emit(hcompiler.ir.Binary(
+                op: hcompiler.ir.Mul,
+                ty: hcompiler.ir.I64,
+                result: by,
+                left: index,
+                right: c,
+                fail: None,
+            )),
+        )
+    }
+    add_word(mut prelude, mut out, p, by)
+}
+
+fn add_word(
+    mut prelude: List[Piece],
+    mut out: Out,
+    left: hcompiler.ir.ValueId,
+    right: hcompiler.ir.ValueId,
+) -> hcompiler.ir.ValueId {
+    let r = fresh(mut out)
+    list.push(
+        mut prelude,
+        Emit(hcompiler.ir.Binary(
+            op: hcompiler.ir.Add,
+            ty: hcompiler.ir.I64,
+            result: r,
+            left: left,
+            right: right,
+            fail: None,
+        )),
+    )
+    r
+}
+
+fn places(
+    raw: Bytes,
+    m: admission.publication.Module,
+    lb: Admission,
+    placements: Placements,
+    addressed: Bytes,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[List[Option[u8]], String] {
+    let shapes = view m.tables.shapes
+    let mut lanes: List[Option[u8]] = list.new()
+    let mut kinds: List[At] = list.new()
+    let mut loads: List[hcompiler.ir.AddressRow] = list.new()
+    let first_load = out.slot_address + count(list.len(lb.slots))
+    for row in lb.addresses {
+        let refs = view row.refs
+        let mut at = refs[0].end
+        let n = leb(raw, mut at)
+        let lane = place_lane(raw, row.place_at)
+        let kind = match raw[row.start] {
+            0 => place_kind(raw, shapes, lb.slots[int.widen(refs[0].id)].place_at),
+            1 => value_kind(raw, m, lb, refs[0].id, n, row.place_at),
+            _ => {
+                let p: u64 = int.widen(refs[0].id)
+                if p >= list.len(kinds) {
+                    return Error("an address before its base")
+                }
+                clone(kinds[p])
+            },
+        }
+        let (segments, cuts, reached) = walk(raw, m, lb, placements, at, n, kind, row.place_at)?
+        list.push(mut kinds, take reached)
+        list.push(mut lanes, lane)
+        let mut prelude: List[Piece] = list.new()
+        if raw[row.start] == 0 && n == 0 {
+            list.push(mut out.preludes, take prelude)
+            list.push(
+                mut b.addresses,
+                hcompiler.ir.AddressRow(
+                    base: hcompiler.ir.SlotBase(hcompiler.ir.SlotId(id: refs[0].id)),
+                    steps: hcompiler.ir.Range(start: 0, len: 0),
+                ),
+            )
+            continue
+        }
+        let mut base = match raw[row.start] {
+            1 => {
+                let v = value(refs[0])
+                if addressed[int.widen(refs[0].id)] == 0 && guarded_origin(raw, m, lb, refs[0].id) {
+                    list.push(mut prelude, Stop(v))
+                }
+                v
+            },
+            kind => {
+                let v = fresh(mut out)
+                let parent = if kind == 0 {
+                    hcompiler.ir.AddressId(id: out.slot_address + refs[0].id)
+                } else {
+                    address(refs[0])
+                }
+                if kind == 0 {
+                    list.push(mut prelude, Emit(hcompiler.ir.Place(address: parent, fail: None)))
+                }
+                list.push(mut prelude, Emit(hcompiler.ir.Locate(result: v, address: parent)))
+                v
+            },
+        }
+        let last = list.len(segments) - 1
+        let mut capacity: Option[hcompiler.ir.ValueId] = None
+        for i in 0u64 .. last {
+            match cuts[i] {
+                Load(data: data) => {
+                    if segments[i] % 8 != 0 {
+                        return Error("pointer at byte offset \(segments[i])")
+                    }
+                    let a = hcompiler.ir.AddressId(id: first_load + count(list.len(loads)))
+                    let step = count(list.len(b.steps))
+                    list.push(mut b.steps, place_step(None, segments[i])?)
+                    list.push(
+                        mut loads,
+                        hcompiler.ir.AddressRow(
+                            base: hcompiler.ir.ValueBase(base),
+                            steps: hcompiler.ir.Range(start: step, len: 1),
+                        ),
+                    )
+                    let loaded = fresh(mut out)
+                    list.push(mut prelude, Emit(hcompiler.ir.Place(address: a, fail: None)))
+                    list.push(mut prelude, Emit(hcompiler.ir.Read(result: loaded, address: a)))
+                    if !data {
+                        list.push(mut prelude, Stop(loaded))
+                    }
+                    if data && i + 1 < last {
+                        if let RegionOffset(..) = cuts[i + 1] {
+                            let cap = fresh(mut out)
+                            let ca = hcompiler.ir.AddressId(id: first_load + count(list.len(loads)))
+                            let cs = hcompiler.ir.Range(start: count(list.len(b.steps)), len: 1)
+                            list.push(mut b.steps, place_step(None, segments[i] + 16)?)
+                            list.push(
+                                mut loads,
+                                hcompiler.ir.AddressRow(
+                                    base: hcompiler.ir.ValueBase(base),
+                                    steps: cs,
+                                ),
+                            )
+                            list.push(
+                                mut prelude,
+                                Emit(hcompiler.ir.Place(address: ca, fail: None)),
+                            )
+                            list.push(
+                                mut prelude,
+                                Emit(hcompiler.ir.Read(result: cap, address: ca)),
+                            )
+                            capacity = Some(cap)
+                        }
+                    }
+                    base = loaded
+                },
+                RegionOffset(ft: ft, field: field) => {
+                    let Some(cap) = capacity else {
+                        return Error("region without carrier capacity")
+                    }
+                    let strides = region_strides(raw, shapes, placements, ft, field)?
+                    let map_storage = raw[ft] == 13
+                    let (
+                        insts,
+                        next,
+                        off,
+                    ) = region_offset(
+                        cap,
+                        strides,
+                        map_storage,
+                        map_storage && field == 2,
+                        out.fresh,
+                    )
+                    out.fresh = next
+                    for inst in insts {
+                        list.push(mut prelude, Emit(inst))
+                    }
+                    base = moved(mut prelude, mut out, base, segments[i], off, 1)
+                },
+                Scale(index: v, stride: stride, bound: bound) => {
+                    if let Some((ty, len)) = bound {
+                        list.push(mut prelude, Bounded(index: v, ty: ty, n: len))
+                    }
+                    base = moved(mut prelude, mut out, base, segments[i], v, stride)
+                },
+            }
+        }
+        let step = count(list.len(b.steps))
+        if (lane == None || option.unwrap_or(lane, 0) > 12) && segments[last] % 8 != 0 {
+            let offset = fresh(mut out)
+            list.push(mut prelude, Emit(hcompiler.ir.Const(result: offset, bits: segments[last])))
+            list.push(mut b.steps, hcompiler.ir.Byte(offset))
+        } else {
+            list.push(mut b.steps, place_step(lane, segments[last])?)
+        }
+        list.push(mut out.preludes, take prelude)
+        list.push(
+            mut b.addresses,
+            hcompiler.ir.AddressRow(
+                base: hcompiler.ir.ValueBase(base),
+                steps: hcompiler.ir.Range(start: step, len: 1),
+            ),
+        )
+    }
+    for s in 0u64 .. list.len(lb.slots) {
+        let place = lb.slots[s].place_at
+        let lane = place_lane(raw, place)
+        let words = match lane {
+            Some(l) if l > 12 => packet_size(l)? / 8,
+            Some(_) => 1u64,
+            None => {
+                let (size, align) = place_layout(raw, shapes, placements, place)?
+                if align > 8 {
+                    return Error("slot aligned to \(align)")
+                }
+                if size > hcompiler.x86_64.FRAME_LIMIT {
+                    return Error("slot of \(size) bytes")
+                }
+                if size == 0 {
+                    1
+                } else {
+                    (size + 7) / 8
+                }
+            },
+        }
+        list.push(mut b.slot_words, int.narrow(words))
+        list.push(mut lanes, lane)
+        list.push(
+            mut b.addresses,
+            hcompiler.ir.AddressRow(
+                base: hcompiler.ir.SlotBase(hcompiler.ir.SlotId(id: count(s))),
+                steps: hcompiler.ir.Range(start: 0, len: 0),
+            ),
+        )
+    }
+    while list.len(b.slot_words) > 0 && b.slot_words[list.len(b.slot_words) - 1] == 1 {
+        let _ = list.pop(mut b.slot_words)
+    }
+    for r in loads {
+        list.push(mut lanes, Some(12u8))
+        list.push(mut b.addresses, r)
+    }
+    Ok(take lanes)
+}
+
+// Whether pointer value `v` points at a place, node, environment, static, descriptor or
+// pack, whose pointers may be null.
+fn guarded_origin(raw: Bytes, m: admission.publication.Module, lb: Admission, v: u32) -> bool {
+    let i: u64 = int.widen(v)
+    if lb.lanes[i] != 12 {
+        return false
+    }
+    let tag = raw[m.tables.pointees[int.widen(lb.values[i].refs[0].id)].start]
+    tag == 0 || tag == 1 || tag == 2 || tag == 4 || tag == 6 || tag == 7
+}
+
+// The values that are addresses and never null: the destination and address
+// parameters of the entry block, and every Pointer result.
+fn address_values(
+    m: admission.publication.Module,
+    f: admission.publication.Function,
+    lb: Admission,
+) -> Bytes {
+    let mut out = list.filled(list.len(lb.values), 0u8)
+    let sig = view m.tables.signatures[int.widen(f.signature)]
+    if !list.is_empty(lb.blocks) {
+        let entry = view lb.blocks[0].params.refs
+        let skip: u64 = if sig.dest != None {
+            1
+        } else {
+            0
+        }
+        if skip == 1 && !list.is_empty(entry) {
+            out[int.widen(entry[0].id)] = 1
+        }
+        for i in 0u64 .. list.len(sig.params) {
+            if sig.params[i].mode == 1 && skip + i < list.len(entry) {
+                out[int.widen(entry[skip + i].id)] = 1
+            }
+        }
+    }
+    for inst in lb.instructions {
+        if inst.opcode == 18 {
+            out[int.widen(inst.operands.refs[0].id)] = 1
+        }
+    }
+    out
+}

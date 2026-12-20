@@ -1,0 +1,308 @@
+// Contained graphs have integer words and no standalone runtime symbols.
+// Normalize finite magnitudes to bit 63 and keep the unbiased exponent as
+// a signed word. Only packing rounds, including underflow into subnormals.
+type WordId = hcompiler.ir.ValueId
+
+type FloatParts {
+    sign: WordId,
+    exponent: WordId,
+    fraction: WordId,
+    zero: WordId,
+    infinite: WordId,
+    nan: WordId,
+}
+
+fn plus(mut e: Emit, a: WordId, b: WordId) -> WordId {
+    wrap(mut e, hcompiler.ir.Add, a, b, None)
+}
+
+fn minus(mut e: Emit, a: WordId, b: WordId) -> WordId {
+    wrap(mut e, hcompiler.ir.Sub, a, b, None)
+}
+
+fn either(mut e: Emit, a: WordId, b: WordId) -> WordId {
+    bits(mut e, hcompiler.ir.BitOr, a, b, None)
+}
+
+fn both(mut e: Emit, a: WordId, b: WordId) -> WordId {
+    bits(mut e, hcompiler.ir.BitAnd, a, b, None)
+}
+
+fn scale_up(mut e: Emit, x: WordId, n: u64) -> WordId {
+    let factor = word(mut e, 1u64 << n)
+    wrap(mut e, hcompiler.ir.Mul, x, factor, None)
+}
+
+fn normalize(mut e: Emit, x: WordId, power: WordId) -> (WordId, WordId) {
+    let mut sig = x
+    let mut exp = power
+    for by in [32u64, 16, 8, 4, 2, 1] {
+        let threshold = word(mut e, 1u64 << (64 - by))
+        let small = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, sig, threshold, None)
+        let amount = word(mut e, by)
+        let shift = wrap(mut e, hcompiler.ir.Mul, small, amount, None)
+        let fail = e.fail
+        sig = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, sig, shift, fail, None)
+        exp = minus(mut e, exp, shift)
+    }
+    (sig, exp)
+}
+
+fn float_format(lane: u8) -> (u64, u64, u64) {
+    if lane == 10 {
+        (23, 127, 31)
+    } else {
+        (52, 1023, 63)
+    }
+}
+
+fn unpack_float(mut e: Emit, x: WordId, lane: u8) -> FloatParts {
+    let (p, bias, top) = float_format(lane)
+    let zero = word(mut e, 0)
+    let sign = shift_right(mut e, x, top)
+    let mask = word(mut e, (1u64 << top) - 1)
+    let abs = both(mut e, x, mask)
+    let inf = word(mut e, (2 * bias + 1) << p)
+    let field = shift_right(mut e, abs, p)
+    let normal = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, field, zero, None)
+    let hidden = scale_up(mut e, normal, p)
+    let low = word(mut e, (1u64 << p) - 1)
+    let tail = both(mut e, abs, low)
+    let sig = either(mut e, hidden, tail)
+    let delta = word(mut e, bias + p - 64)
+    let power = minus(mut e, field, delta)
+    let initial = minus(mut e, power, normal)
+    let (fraction, exponent) = normalize(mut e, sig, initial)
+    FloatParts(
+        sign: sign,
+        fraction: fraction,
+        exponent: exponent,
+        zero: cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, zero, None),
+        infinite: cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, inf, None),
+        nan: cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, abs, inf, None),
+    )
+}
+
+// Retain the high bits and round to nearest, breaking ties by the retained
+// low bit. A shift by 64 can still round up to the smallest subnormal.
+fn rounded_fraction(mut e: Emit, sig: WordId, shift: WordId) -> WordId {
+    let one = word(mut e, 1)
+    let max = word(mut e, 63)
+    let wide = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, shift, max, None)
+    let safe = choose(mut e, wide, max, shift, None)
+    let fail = e.fail
+    let high = op(mut e, hcompiler.ir.Shr, hcompiler.ir.U64, sig, safe, fail, None)
+    let back = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, high, safe, fail, None)
+    let rem = minus(mut e, sig, back)
+    let below = minus(mut e, safe, one)
+    let half = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, one, below, fail, None)
+    let gt = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, rem, half, None)
+    let tie = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, rem, half, None)
+    let odd = both(mut e, high, one)
+    let odd_tie = both(mut e, tie, odd)
+    let up = either(mut e, gt, odd_tie)
+    let rounded = plus(mut e, high, up)
+    let limit = word(mut e, 64)
+    let last = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, shift, limit, None)
+    let midpoint = word(mut e, 1u64 << 63)
+    let above = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, sig, midpoint, None)
+    let tiny = both(mut e, last, above)
+    choose(mut e, wide, tiny, rounded, None)
+}
+
+fn pack_float(mut e: Emit, f: FloatParts, lane: u8, dst: WordId) {
+    let (p, bias, top) = float_format(lane)
+    let zero = word(mut e, 0)
+    let offset = word(mut e, bias - 1)
+    let exp = plus(mut e, f.exponent, offset)
+    let under = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, exp, zero, None)
+    let field = choose(mut e, under, zero, exp, None)
+    let extra = minus(mut e, field, exp)
+    let by = word(mut e, 63 - p)
+    let shift = plus(mut e, by, extra)
+    let rounded = rounded_fraction(mut e, f.fraction, shift)
+    let base = scale_up(mut e, field, p)
+    let raw = plus(mut e, base, rounded)
+    let max = word(mut e, bias)
+    let large = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.I64, f.exponent, max, None)
+    let inf = word(mut e, (2 * bias + 1) << p)
+    let overflow = either(mut e, large, f.infinite)
+    let finite = choose(mut e, overflow, inf, raw, None)
+    let magnitude = choose(mut e, f.zero, zero, finite, None)
+    let sign = scale_up(mut e, f.sign, top)
+    let result = either(mut e, magnitude, sign)
+    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let _ = choose(mut e, f.nan, quiet, result, Some(dst))
+}
+
+fn truncate_float(mut e: Emit, f: FloatParts, ty: hcompiler.ir.Int, dst: WordId, status: WordId) {
+    let zero = word(mut e, 0)
+    let top = word(mut e, 63)
+    let small = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, f.exponent, zero, None)
+    let large = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.I64, f.exponent, top, None)
+    let distance = minus(mut e, top, f.exponent)
+    let shift = both(mut e, distance, top)
+    let fail = e.fail
+    let truncated = op(mut e, hcompiler.ir.Shr, hcompiler.ir.U64, f.fraction, shift, fail, None)
+    let magnitude = choose(mut e, small, zero, truncated, None)
+    let positive = word(mut e, max_of(ty))
+    let negative = word(mut e, int.wrapping_sub(0u64, min_of(ty)))
+    let limit = choose(mut e, f.sign, negative, positive, None)
+    let over = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, magnitude, limit, None)
+    let bad = either(mut e, over, large)
+    let neg = minus(mut e, zero, magnitude)
+    let integer = choose(mut e, f.sign, neg, magnitude, None)
+    let _ = choose(mut e, bad, zero, integer, Some(dst))
+    let range = plus(mut e, bad, bad)
+    let one = word(mut e, 1)
+    let _ = choose(mut e, f.nan, one, range, Some(status))
+}
+
+pkg fn float_convert(
+    source: u8,
+    target: u8,
+    src: WordId,
+    dst: WordId,
+    status: Option[WordId],
+    next: u32,
+    fail: Option[hcompiler.ir.BlockId],
+) -> Result[(List[hcompiler.ir.Inst], u32), String] {
+    let mut e = Emit(insts: [], next: next, fail: fail)
+    if source == 10 || source == 11 {
+        let f = unpack_float(mut e, src, source)
+        if let Some(flag) = status {
+            let Some(ty) = int_lane(target) else {
+                return Error("float conversion target")
+            }
+            truncate_float(mut e, f, ty, dst, flag)
+        } else {
+            if target != 10 && target != 11 {
+                return Error("float resize target")
+            }
+            pack_float(mut e, f, target, dst)
+        }
+    } else {
+        let Some(ty) = int_lane(source) else {
+            return Error("integer conversion source")
+        }
+        if target != 10 && target != 11 {
+            return Error("integer conversion target")
+        }
+        let zero = word(mut e, 0)
+        let sign = if signed(ty) {
+            shift_right(mut e, src, 63)
+        } else {
+            zero
+        }
+        let neg = minus(mut e, zero, src)
+        let abs = choose(mut e, sign, neg, src, None)
+        let top = word(mut e, 63)
+        let (fraction, exponent) = normalize(mut e, abs, top)
+        let empty = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, zero, None)
+        pack_float(
+            mut e,
+            FloatParts(
+                sign: sign,
+                fraction: fraction,
+                exponent: exponent,
+                zero: empty,
+                infinite: zero,
+                nan: zero,
+            ),
+            target,
+            dst,
+        )
+    }
+    done(take e)
+}
+
+// Five base-2048 quotient digits retain the guard and round bits of a
+// double. The remainder is below the 53-bit denominator before each shift.
+fn divide_significands(mut e: Emit, a: WordId, b: WordId) -> (WordId, WordId) {
+    let mut rem = shift_right(mut e, a, 11)
+    let denominator = shift_right(mut e, b, 11)
+    let mut result = word(mut e, 0)
+    let fail = e.fail
+    for _ in 0u64 .. 5 {
+        let n = scale_up(mut e, rem, 11)
+        let digit = op(mut e, hcompiler.ir.Div, hcompiler.ir.U64, n, denominator, fail, None)
+        let product = wrap(mut e, hcompiler.ir.Mul, digit, denominator, None)
+        rem = minus(mut e, n, product)
+        let high = scale_up(mut e, result, 11)
+        result = either(mut e, high, digit)
+    }
+    (scale_up(mut e, result, 8), rem)
+}
+
+pkg fn float_product(
+    divide: bool,
+    lane: u8,
+    left: WordId,
+    right: WordId,
+    dst: WordId,
+    next: u32,
+    fail: Option[hcompiler.ir.BlockId],
+) -> (List[hcompiler.ir.Inst], u32) {
+    let mut e = Emit(insts: [], next: next, fail: fail)
+    let a = unpack_float(mut e, left, lane)
+    let b = unpack_float(mut e, right, lane)
+    let sign = bits(mut e, hcompiler.ir.BitXor, a.sign, b.sign, None)
+    let (sig, tail, power) = if divide {
+        let unit = word(mut e, 1u64 << 63)
+        let safe = choose(mut e, b.zero, unit, b.fraction, None)
+        let (q, rem) = divide_significands(mut e, a.fraction, safe)
+        (q, rem, minus(mut e, a.exponent, b.exponent))
+    } else {
+        let high = product_high(mut e, a.fraction, b.fraction, None)
+        let low = wrap(mut e, hcompiler.ir.Mul, a.fraction, b.fraction, None)
+        let sum = plus(mut e, a.exponent, b.exponent)
+        let one = word(mut e, 1)
+        (high, low, plus(mut e, sum, one))
+    }
+    // A nonzero normalized product or quotient starts at bit 62 or 63.
+    let top = shift_right(mut e, sig, 63)
+    let twice = plus(mut e, sig, sig)
+    let normal = choose(mut e, top, sig, twice, None)
+    let one = word(mut e, 1)
+    let shift = minus(mut e, one, top)
+    let exponent = minus(mut e, power, shift)
+    let none = word(mut e, 0)
+    let sticky = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, tail, none, None)
+    let fraction = either(mut e, normal, sticky)
+    let zero = either(
+        mut e,
+        a.zero,
+        if divide {
+            b.infinite
+        } else {
+            b.zero
+        },
+    )
+    let infinite = either(
+        mut e,
+        a.infinite,
+        if divide {
+            b.zero
+        } else {
+            b.infinite
+        },
+    )
+    let invalid = both(mut e, zero, infinite)
+    let input_nan = either(mut e, a.nan, b.nan)
+    let nan = either(mut e, invalid, input_nan)
+    pack_float(
+        mut e,
+        FloatParts(
+            sign: sign,
+            exponent: exponent,
+            fraction: fraction,
+            zero: zero,
+            infinite: infinite,
+            nan: nan,
+        ),
+        lane,
+        dst,
+    )
+    let Emit(insts, next, ..) = take e
+    (take insts, next)
+}
