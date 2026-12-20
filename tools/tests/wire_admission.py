@@ -79,24 +79,12 @@ ENTRIES = {
     'unknown': (b'unknown', 0, 0, None),
 }
 CREDENTIAL = bytes(16)
-# Store versions are derived, never copied from a run. Each law starts its own
-# fixture process over a fresh memory Store. STORE-SPEC "Create the base": the
-# genesis MANIFEST puts main at version 0. The fixture declares with Migrate, and
-# `seal` in Migrate is "the one schema commit" at version + 1. The fixture's
-# `store.admit` only reserves: "The reservation consumes no branch version"
-# (STORE-SPEC S7). So every law begins at BASE.
+# Genesis is version 0. Migrate seals one schema commit. Admission only reserves (STORE-SPEC S7).
 BASE = 1
-# Commits per call, RUNNER-SPEC §1.3: a recovered transact `Returned` is "effect
-# and reply in one commit", and a `Failed` (byte exhaustion after entry, `Gone`) a
-# "reply-only commit at p": one each. A `Refused` and a compute call record
-# nothing. A V1 refusal carries the session's last sent version (0 before any
-# batch); V3 answers (`Duplicate`, `RequestMismatch`, `HistoryUnavailable`) carry
-# the publisher's base, here the newest commit.
+# RUNNER-SPEC §1.3 charges one commit for a recovered effect and reply or a failed reply alone.
+# Refused and compute calls commit nothing. V1 reports the last sent version, V3 the newest commit.
 COMMIT = 1
-# A published Row.key is the data-tree key: the table id as u32 big-endian, then the key
-# codec bytes (RUNNER-SPEC F10, L16). The fixture declares one table, "data", and the
-# first id `next_table` issues is 1 (STORE-SPEC: "the first id issued is 1"). Its key
-# codec is key_u64, big-endian so that bytes order as numbers.
+# RUNNER-SPEC F10/L16 orders keys by big-endian table ID then key_u64. The only table gets ID 1.
 DATA_TABLE = 1
 data_key = lambda k: struct.pack('>IQ', DATA_TABLE, k)
 TEST_BIRTH = time.time_ns() // 1000000
@@ -890,21 +878,7 @@ def cli_dev_restores_subscription():
         work = Path(tmp)
         server = work / 'board'
         server.mkdir()
-        (server / 'hirsel.hcfg').write_text(
-            '''pkg_v1.Package(
-    name: "local/board",
-    version: "1.0.0",
-    min_hirsel: "0.6.0",
-    charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("ingress_fixture.hirsel", "ingress_fixture")],
-    dependencies: [
-        ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Toolchain(package: "store", major: 1, authority: [])),
-        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-    ],
-    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]))),
-)
-''')
+        shutil.copyfile(root / 'tools/tests/fixtures/wire-board.hcfg', server / 'hirsel.hcfg')
         source = server / 'main.hirsel'
         shutil.copyfile(root / 'core/programs/wire/dev.hirsel', source)
         shutil.copyfile(root / 'core/programs/runner/fixtures/ingress.hirsel', server / 'ingress_fixture.hirsel')
