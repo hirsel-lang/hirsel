@@ -192,3 +192,168 @@ pub fn hirsel_core_exec_drop(proc: u64) -> Reply noalloc {
     }
     scalar(0)
 }
+
+@private_kernel
+fn dot_name(p: u64) -> bool noalloc {
+    rt.load8(p) == 46 && (rt.load8(p + 1) == 0 || (rt.load8(p + 1) == 46 && rt.load8(p + 2) == 0))
+}
+
+@private_kernel
+fn writable_parent(dir: u64, path: u64, buf: u64) -> u64 noalloc {
+    let n = rt.load64(path + 8)
+    if (dir & 0x100000000) != 0 { 0 - 13 } else if n >= 4096 { 0 - 36 } else {
+        let start = buf + 8
+        let end = start + n
+        rt.copy(start, rt.load64(path), n)
+        rt.store8(end, 0)
+        let mut p = start
+        let mut leaf = start
+        let mut valid = true
+        while p < end && valid {
+            let b = rt.load8(p)
+            if b == 47 {
+                rt.store8(p, 0)
+                valid = p != leaf && !dot_name(leaf)
+                rt.store8(p, 47)
+                leaf = p + 1
+            } else { valid = b != 0 }
+            p = p + 1
+        }
+        rt.store64(buf, leaf)
+        if !valid || leaf == end || dot_name(leaf) { 0 - 13 } else if leaf == start {
+            dir & 0xffffffff
+        } else {
+            rt.store8(leaf - 1, 0)
+            open_parent(dir & 0xffffffff, start)
+        }
+    }
+}
+
+@private_kernel
+fn release_parent(dir: u64, fd: u64) noalloc {
+    if fd != (dir & 0xffffffff) { close_fd(fd) }
+}
+
+@private_kernel
+fn unlink_entry(fd: u64, p: u64) -> u64 noalloc {
+    let rc = unlink_name(fd, p, false)
+    if rc == 0 - 21 || rc == 0 - 1 {
+        let removed = unlink_name(fd, p, true)
+        if removed == 0 - 20 { rc } else { removed }
+    } else { rc }
+}
+
+@private_kernel
+pub fn hirsel_core_dir_remove(dir: u64, path: u64) -> Reply noalloc {
+    let buf = rt.stack_alloc(4104, 8)
+    let fd = writable_parent(dir, path, buf)
+    if failed(fd) { scalar(fd) } else {
+        let rc = unlink_entry(fd, rt.load64(buf))
+        release_parent(dir, fd)
+        scalar(rc)
+    }
+}
+
+// Each frame keeps the parent, its own fd and the name in its parent's still-live buffer.
+@private_kernel
+fn push_directory(parent: u64, fd: u64, name: u64) -> u64 noalloc {
+    let child = open_directory(fd, name)
+    if failed(child) { child } else {
+        let frame = allocate(4096)
+        if failed(frame) { close_fd(child) } else {
+            rt.store64(frame, parent)
+            rt.store64(frame + 8, child)
+            rt.store64(frame + 16, name)
+        }
+        frame
+    }
+}
+
+@private_kernel
+fn pop_directory(frame: u64) -> u64 noalloc {
+    let parent = rt.load64(frame)
+    close_fd(rt.load64(frame + 8))
+    unmap(frame, 4096)
+    parent
+}
+
+@private_kernel
+fn remove_tree(fd: u64, name: u64) -> u64 noalloc {
+    let root = push_directory(0, fd, name)
+    if failed(root) { root } else {
+        let mut frame = root
+        let mut rc = 0
+        while frame != 0 && rc == 0 {
+            let here = rt.load64(frame + 8)
+            let entry = first_entry(here, frame + 24)
+            if failed(entry) { rc = entry } else if entry == 0 {
+                let leaf = rt.load64(frame + 16)
+                frame = pop_directory(frame)
+                let parent = if frame == 0 { fd } else { rt.load64(frame + 8) }
+                rc = unlink_name(parent, leaf, true)
+            } else {
+                let child = push_directory(frame, here, entry)
+                if child == 0 - 20 || child == 0 - 40 {
+                    rc = unlink_entry(here, entry)
+                } else if failed(child) { rc = child } else { frame = child }
+            }
+        }
+        while frame != 0 { frame = pop_directory(frame) }
+        rc
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_dir_remove_tree(dir: u64, path: u64) -> Reply noalloc {
+    let buf = rt.stack_alloc(4104, 8)
+    let fd = writable_parent(dir, path, buf)
+    if failed(fd) { scalar(fd) } else {
+        let rc = remove_tree(fd, rt.load64(buf))
+        release_parent(dir, fd)
+        scalar(rc)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_dir_rename_file(dir: u64, src: u64, dst: u64) -> Reply noalloc {
+    let a = rt.stack_alloc(4104, 8)
+    let b = rt.stack_alloc(4104, 8)
+    let from = writable_parent(dir, src, a)
+    if failed(from) { scalar(from) } else {
+        let to = writable_parent(dir, dst, b)
+        let mut rc = to
+        if !failed(to) {
+            rc = regular_file(from, rt.load64(a))
+            if rc == 0 {
+                rc = regular_file(to, rt.load64(b))
+                if rc == 0 || rc == 0 - 2 { rc = move_file(from, rt.load64(a), to, rt.load64(b)) }
+            }
+            release_parent(dir, to)
+        }
+        release_parent(dir, from)
+        scalar(rc)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_file_flock(file: u64, op: u64) -> Reply noalloc {
+    let rc = lock_file(file & 0xffffffff, op)
+    scalar(if rc == 0 - 11 { 0 } else if failed(rc) { rc } else { 1 })
+}
+
+@private_kernel
+pub fn hirsel_core_file_sync(file: u64) -> Reply noalloc {
+    scalar(sync_fd(file & 0xffffffff, false))
+}
+
+@private_kernel
+pub fn hirsel_core_dir_sync(dir: u64) -> Reply noalloc {
+    let dot = rt.stack_alloc(8, 8)
+    rt.store64(dot, 46)
+    let fd = open_directory(dir & 0xffffffff, dot)
+    if failed(fd) { scalar(fd) } else {
+        let rc = sync_fd(fd, true)
+        close_fd(fd)
+        scalar(rc)
+    }
+}
