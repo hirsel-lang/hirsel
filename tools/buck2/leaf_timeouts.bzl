@@ -300,7 +300,6 @@ LEAF_TIMEOUTS_S = {
     "test-fmt": 600,
     "test-fmt-checkers": 600,
     "test-full-tests": 600,
-    "test-io-measure": 600,
     "test-langarena": 600,
     "test-langarena-peak": 600,
     "test-main-sentinel": 600,

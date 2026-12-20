@@ -52,9 +52,7 @@ def inputs(root, module, source=None):
 
 
 def grant_args(module, directory):
-    grants = ['--grant', 'Stdout']
-    if module != 'tests/io/write':
-        grants.extend(['--dir', str(directory)])
+    grants = ['--grant', 'Stdout', '--dir', str(directory)]
     if module in ('suite', 'matmul', 'tests/waiting'):
         grants.extend(['--grant', 'Tasks'])
     return grants

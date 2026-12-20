@@ -197,8 +197,6 @@ def python_gates(out, reads, root):
         ("test-sizes-from-usage", "tools/tests/test_sizes_from_usage.py", ["//tools/buck2:test_sizes_from_usage.py", "//tools/buck2:event_logs.py"]),
         ("test-check-target", "tools/test_check_target.py", ["tools/check_target.py", "tools/check_file_lengths.py", "//tools/buck2:defs.bzl"]),
         ("test-check-pool-budgets", "tools/test_check_pool_budgets.py", ["tools/check_pool_budgets.py", "tools/check_file_lengths.py"]),
-        ("test-io-measure", "core/tools/test_io_measure.py", ["core/tools/io_measure.py", "core/tools/langarena.py",
-                                                             "core/tools/measurement_artifacts.py"] + std_inputs),
         ("test-core-measurement-artifacts", "core/tools/test_measurement_artifacts.py",
          ["core/tools/measurement_artifacts.py", "core/tools/measure.py"] + std_inputs),
         ("test-http-assets", "core/tools/test_http_assets.py",

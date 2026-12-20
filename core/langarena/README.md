@@ -143,14 +143,3 @@ and the diagnostic compiler/runtime identities. MEM-19 reservation includes
 bounds, task reservations, finalizer grants and startup; it excludes physical
 chunk slack and engine bookkeeping. It is distinct from peak RSS. Observed
 execution counters and timings never enter performance ratios or geomeans.
-
-For M2 I/O, stage the frozen [Hirsel](https://github.com/hirsel-lang/hirsel) control once from a full clone. Set `CONTROL` to a new path outside the checkout. The driver verifies its SHA-256 offline before applying the write count. Use release artifacts from `measurement_artifacts.py` and pinned rustc 1.99.
-
-```sh
-git show 2bd86a539189f30bdc28da84b23731736bc2ec6e:core/langarena/tests/io/rust.rs > "$CONTROL"
-python3 core/tools/io_measure.py --rust-control "$CONTROL" --compiler COMPILER --runtime RUNTIME --rustc RUSTC --out NEW_DIRECTORY
-```
-
-`--write-lines 16777216` extends both loops to 1 GiB. Every byte and the total length are checked in bounded chunks.
-
-To reuse completed Rust samples, pass `--reuse-rust REFERENCES.json`. The object has keys `cranelift/read/rust`, `llvm/read/rust`, `cranelift/write/rust` and `llvm/write/rust`. Each row must contain positive integer `instructions`, matching `input_bytes` and `rust_opt_level` (0 for Cranelift, 3 for LLVM); retain the original source/profile/parity provenance beside it. This option measures only Hirsel and records the reuse explicitly. Read parity still runs on both Hirsel engines. Each result records the release compiler and shipping runtime identities.
