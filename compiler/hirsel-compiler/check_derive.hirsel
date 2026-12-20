@@ -85,8 +85,15 @@ fn call_instance(
         types.OptionOf(e) => (f.unit, "of_option", [e]),
         types.ResultOf(ok: a, err: b) => (f.unit, "of_result", [a, b]),
         types.MapOf(k: a, v: b) => (f.unit, "of_map", [a, b]),
-        types.InlineOf(element: e, count: k) if e == types.BOOL || types.is_integer(e) || types.is_float(e) =>
-            (f.unit, "codec_of_inline_\(text(m, c, e))_\(k)", []),
+        types.InlineOf(element: e, count: k) => {
+            if e == types.BOOL || types.is_integer(e) || types.is_float(e) {
+                let scalar = "codec_of_inline_\(text(m, c, e))_\(k)"
+                if map.contains(m.symbols, string.as_bytes(scalar)) { (f.unit, scalar, []) }
+                else { (f.unit, "codec_of_items_\(k)", [e]) }
+            } else {
+                (f.unit, "codec_of_items_\(k)", [e])
+            }
+        },
         types.SimdOf(lane: e, count: k) => (f.unit, "codec_of_inline_simd_\(text(m, c, e))_\(k)", []),
         types.TupleOf(..) => {
             let items = tuple_items(c, ty)
@@ -169,6 +176,66 @@ pub fn widest_tuple(m: source.syntax.Module, least: u64) -> u64 {
         }
     }
     most
+}
+
+fn read_items(read: String, n: u64) -> String {
+    let mut items = "["
+    for i in 0u64 .. n {
+        if i > 0 { string.push(mut items, ", ") }
+        string.push(mut items, read)
+    }
+    string.push(mut items, "]")
+    items
+}
+
+// A literal passed to a generic function can infer Inline[T, N] without
+// spelling that type. Only the extent is needed until the maker is specialized.
+fn inline_items(mut out: String, q: String, n: u64) {
+    let a = "Inline[T, \(n)]"
+    string.push(mut out, "fn codec_items_put_\(n)[T: codec](x: \(a), out: \(q)Sink) -> Result[(), \(q)EncodeError] {\n")
+    let element = "    let c: \(q)Codec[T] = \(q)of()\n"
+    string.push(mut out, element)
+    string.push(mut out, "    for i in 0u64 .. \(n)u64 { \(q)emit_with(x[i], c, out)? }\n    Ok(())\n}\n")
+    string.push(mut out, "fn codec_items_get_\(n)[T: codec](b: Bytes, mut at: u64) -> Result[\(a), \(q)DecodeError] {\n")
+    string.push(mut out, element)
+    string.push(mut out, "    let x: \(a) = ")
+    string.push(mut out, read_items("\(q)take_with(b, mut at, c)?", n))
+    string.push(mut out, "\n    Ok(take x)\n}\n")
+    string.push(mut out, "fn codec_items_schema_\(n)[T: codec](mut s: \(q)Schema, _c: \(q)Codec[\(a)]) -> Result[(), \(q)EncodeError] {\n")
+    string.push(mut out, element)
+    string.push(mut out, "    \(q)schema_tuple(mut s, \(n)u64)?\n    for _ in 0u64 .. \(n)u64 { \(q)schema_of(mut s, c)? }\n    Ok(())\n}\n")
+    string.push(mut out, "fn codec_of_items_\(n)[T: codec]() -> \(q)Codec[\(a)] noalloc {\n")
+    string.push(mut out, element)
+    string.push(mut out, "    \(q)storage_make(codec_items_put_\(n), codec_items_get_\(n), codec_items_schema_\(n), \(n)u64 * \(q)least(c), \(n)u64 != 0 && \(q)is_empty(c))\n}\n")
+}
+
+fn inline_items_source(m: source.syntax.Module, q: String, max_bytes: u64) -> String {
+    let mut sizes: Map[u64, bool] = map.new()
+    for i in 0u64 .. source.syntax.expr_count(m) {
+        match source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(i))) {
+            Elements(items: a, ..) if a.len > 0 => map.insert(mut sizes, int.widen(a.len), true),
+            Repeat(count: k, ..) => {
+                if let Some(n) = repeat_count(m, k) { map.insert(mut sizes, n, true) }
+            }
+            _ => {}
+        }
+    }
+    for ty in m.types {
+        let Named(name: t, args: a) = ty else { continue }
+        if a.len != 2 || !spelled(m, t, "Inline") { continue }
+        let Ok(n) = inline_length(m, t, m.type_args[low(a) + 1]) else { continue }
+        let Some(e) = type_spelling(m, m.type_args[low(a)]) else { continue }
+        if !listed(" bool u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 ", e) { map.insert(mut sizes, n, true) }
+    }
+    let mut out = string.new()
+    let width = string.byte_len("\(q)take_with(b, mut at, c)?, ")
+    for (n, _) in sizes {
+        // Decoding owning elements needs a distinct read for each slot. Never expand
+        // a literal count whose reads alone would exceed the source budget.
+        if string.byte_len(out) >= max_bytes || n > (max_bytes - string.byte_len(out)) / width { continue }
+        inline_items(mut out, q, n)
+    }
+    out
 }
 
 // The element types of tuple type `t`, in order.
@@ -592,6 +659,7 @@ fn append_codecs(
     document: bool,
     frozen_std: bool,
     original_end: u64,
+    max_bytes: u64,
 ) {
     if derived {
         if grant {
@@ -607,6 +675,7 @@ fn append_codecs(
     if derived {
         derive_units(user, mut generated, mut visits, mut every, mut held, mut stops)
         tuples = widest_tuple(user, 0)
+        inline = inline_items_source(user, "", max_bytes)
         if grant {
             source.syntax.drop_projection(mut user, mut next.rows)
         }
@@ -618,10 +687,10 @@ fn append_codecs(
         list.push(mut held, library_owner("std.codec"))
         list.push(mut stops, list.len(user.source) + list.len(generated))
         if frozen_std {
-            derive_tuple_unit(user, mut generated, mut every, mut held, mut stops)
+            derive_tuple_unit(user, max_bytes, mut generated, mut every, mut held, mut stops)
         } else {
             tuples = widest_tuple(user, TUPLE_CODEC_LEAST_MOST)
-            inline = inline_codec_source(user, "", "codec_sink.")
+            inline = inline_codec_source(user, "", "codec_sink.", max_bytes)
         }
     }
     source.syntax.note_derivation(
