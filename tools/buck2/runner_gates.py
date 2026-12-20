@@ -174,7 +174,8 @@ def runner_gates(out):
                                 cmd='set -eu; work=`mktemp -d`; trap \'rm -rf "$work"\' EXIT; '
                                     'export PATH="$PATH:$HOME/.hirsel/bin"; '
                                     '"$SRCDIR/tools/sdk-dist/stage.sh" "$work/source" ' + name + '; '
-                                    '"$HIRSEL" build "$work/source/cli" --no-debug-bundle -o "$OUT"'))
+                                    '(cd "$work/source" && "$HIRSEL" build cli --no-debug-bundle -o program); '
+                                    'mv "$work/source/program" "$OUT"'))
     corpus_data = ('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", '
                    '"core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", '
                    '"core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", '

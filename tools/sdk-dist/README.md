@@ -11,19 +11,22 @@ export HIRSEL=$HOME/.hirsel/bin/hirsel
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 work=$(mktemp -d "$HOME/.cache/hirsel-scratch/sdk-dist.XXXXXXXX")
 export TMPDIR=$work
-cli=$work/hirsel-sdk-dist
-pkg=$work/source/cli
+repo=$PWD
+cli=$work/source/hirsel-sdk-dist
 bounded() {
-    tools/host/run-consumer-bounded/run-consumer-bounded --stats -- env \
+    "$repo/tools/host/run-consumer-bounded/run-consumer-bounded" --stats -- env \
         PATH="$PATH" HIRSEL="$HIRSEL" TMPDIR="$TMPDIR" HIRSEL_CACHE_DIR="$HIRSEL_CACHE_DIR" "$@"
 }
 bounded tools/sdk-dist/stage.sh "$work/source"
-bounded "$HIRSEL" build "$pkg" -o "$cli"
-bounded tools/sdk-dist/test.sh "$pkg"
-bounded "$HIRSEL" test "$pkg" --exact local/sdk_dist@1/sdk_describe/rust_kernel_publication --test-timeout 300 -j 2
+(
+    cd "$work/source"
+    bounded "$HIRSEL" build cli --no-debug-bundle -o hirsel-sdk-dist
+    bounded "$repo/tools/sdk-dist/test.sh" cli
+    bounded "$HIRSEL" test cli --exact local/sdk_dist@1/sdk_describe/rust_kernel_publication --test-timeout 300 -j 2
+)
 bounded tools/sdk-dist/stage.sh "$work/release" hirsel-release
-bounded "$HIRSEL" build "$work/release/cli" --no-debug-bundle -o "$work/hirsel-release"
-bounded node tools/sdk-dist/release.test.mjs "$work/hirsel-release"
+(cd "$work/release" && bounded "$HIRSEL" build cli --no-debug-bundle -o hirsel-release)
+bounded node tools/sdk-dist/release.test.mjs "$work/release/hirsel-release"
 ```
 
 To run the Buck corpus gates, prepare the checkout and select the installed
