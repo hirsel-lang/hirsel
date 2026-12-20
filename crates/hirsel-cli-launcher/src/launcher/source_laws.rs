@@ -529,7 +529,6 @@ fn published_child_uses_only_the_submitted_workspace() {
     let workspace = r#"pkg_v1.Workspace(members: ["hub"])"#;
     let hub = r#"pkg_v1.Package(name:"local/hub",version:"1.0.0",min_hirsel:"0.6.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[])"#;
     let main = "pub fn main() -> Result[(), Exit] { Ok(()) }";
-    fs::write(dir.path().join("hirsel.hcfg"), workspace).unwrap();
     fs::create_dir(dir.path().join("hub")).unwrap();
     fs::write(dir.path().join("hub/hirsel.hcfg"), hub).unwrap();
     fs::write(dir.path().join("hub/main.hirsel"), main).unwrap();
@@ -541,7 +540,10 @@ fn published_child_uses_only_the_submitted_workspace() {
         include_str!("../testdata/packed_describe.hirsel"),
     )
     .unwrap();
-    hirsel_pkg_registry::package_lock::scaffold(&child).unwrap();
+    let compiler = test_installation::path().join("hirsel");
+    crate::fixtures::lock_workspace(&compiler, &child, &dir.path().join("packages"));
+    // Add the enclosing workspace only after locking the independent submission.
+    fs::write(dir.path().join("hirsel.hcfg"), workspace).unwrap();
     let lock = fs::read(child.join("hirsel.lock")).unwrap();
     let approvals = Approvals {
         packages: hirsel_pkg::package_lock::pinned_roots(&lock)
@@ -551,7 +553,6 @@ fn published_child_uses_only_the_submitted_workspace() {
             .collect(),
         ..Default::default()
     };
-    let compiler = test_installation::path().join("hirsel");
     let ordinary = Command::new(&compiler)
         .current_dir(&child)
         .args(["build", "--emit", "recipe", ".", "--frozen", "--code-store"])

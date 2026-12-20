@@ -1,8 +1,7 @@
 use super::*;
 use hirsel_pkg::package_content::{Content, Id, Source as PackageSource};
-use hirsel_pkg::package_workspace::Workspace;
+use hirsel_pkg::package_store::PackageStore;
 use hirsel_pkg::root_evidence::{PinRow, PinUse};
-use hirsel_pkg_registry::{package_resolve::Resolution, package_sources::PackageSources};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -30,7 +29,11 @@ fn cold_hosted_place_publishes_within_one_gib() {
         include_bytes!("../testdata/hosted_open_place/main.hirsel"),
     )
     .unwrap();
-    hirsel_pkg_registry::package_lock::scaffold(&app).unwrap();
+    crate::fixtures::lock_workspace(
+        &test_installation::path().join("hirsel"),
+        &app,
+        &dir.join("packages"),
+    );
     let lock = fs::read(app.join("hirsel.lock")).unwrap();
     let tree = Tree {
         package: ".".into(),
@@ -136,8 +139,8 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         extension: Default::default(),
     };
     let (root, bytes) = guest.inventory().unwrap().encode().unwrap();
-    let sealed = PackageSources::new(Some(dir.join("packages"))).unwrap();
-    sealed.cache.install_entry(root, &bytes).unwrap();
+    let sealed = PackageStore::new(Some(dir.join("packages"))).unwrap();
+    sealed.install_entry(root, &bytes).unwrap();
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::from([
         ("hirsel.hcfg".into(), include_str!("../testdata/hosted_open_place/hirsel.hcfg")
             .replace("Dir(\".\"), Clock, Random, Tasks", "Clock")
@@ -150,17 +153,10 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
-    let resolve = || {
-        Resolution::resolve(
-            Workspace::discover_standalone(&source).unwrap(),
-            sealed.clone(),
-            true,
-        )
-        .unwrap()
-    };
-    let lock =
-        hirsel_pkg::package_lock::encode(&hirsel_pkg_registry::package_lock::make_rows(&resolve()));
-    files.insert("hirsel.lock".into(), lock.into_bytes());
+    crate::fixtures::lock_workspace(&install.join("hirsel"), &source, sealed.path());
+    let lock = fs::read(source.join("hirsel.lock")).unwrap();
+    let pins = hirsel_pkg::package_lock::pinned_roots(&lock).unwrap();
+    files.insert("hirsel.lock".into(), lock);
     let tree = Tree {
         package: ".".into(),
         files: files.into_iter().collect(),
@@ -196,9 +192,9 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     let expected_toolchain: [u8; 32] = Sha256::digest(&green.toolchain).into();
 
     let approvals = Approvals {
-        packages: hirsel_pkg_registry::package_lock::make_rows(&resolve())
-            .values()
-            .filter_map(|row| row.root().filter(|pin| *pin != root).map(|pin| pin.0))
+        packages: pins
+            .into_iter()
+            .filter_map(|(_, pin, _)| (pin != root).then_some(pin.0))
             .collect(),
         ..Default::default()
     };

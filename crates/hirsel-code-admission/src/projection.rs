@@ -58,7 +58,7 @@ pub(super) fn export_groups(
         && prepared.is_some()
         && cache_scratch.remaining_bytes() >= CACHE_HEADROOM
         && charge_rows::<Option<Option<Vec<usize>>>>(&cache_scratch, out.len()).is_ok())
-    .then(|| vec![None; out.len()]);
+    .then(|| vec![None::<Option<Vec<usize>>>; out.len()]);
     for (row, root) in roots.into_iter().enumerate() {
         let mut reached = Vec::new();
         let mut add = |group: usize| -> Result<bool, AdmissionError> {

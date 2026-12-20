@@ -211,7 +211,6 @@ fn publication_receipt_requires_pin_provenance_and_approval() {
 fn publication_cli_names_the_refused_pin_and_boundary() {
     use super::super::super::stores::Stores;
     use super::super::compiler_at;
-    use hirsel_pkg_registry::{package_resolve::Resolution, package_sources::PackageSources};
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
@@ -231,7 +230,7 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
         Default::default(),
     )
     .unwrap()
-    .compile_with(compiler_at(compiler));
+    .compile_with(compiler_at(compiler.clone()));
     for (name, library_source, allowance, condition, member, detail) in [
         (
             "mutable",
@@ -279,18 +278,13 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
         fs::create_dir(&source).unwrap();
         fs::write(source.join("hirsel.hcfg"), manifest).unwrap();
         fs::write(source.join("main.hirsel"), main).unwrap();
-        let packages = PackageSources::new(Some(dir.path().join("fixture-packages"))).unwrap();
-        packages.cache.install_entry(root, &bytes).unwrap();
-        let workspace =
-            hirsel_pkg::package_workspace::Workspace::discover_standalone(&source).unwrap();
-        let resolution = Resolution::resolve(workspace, packages, true).unwrap();
-        tree.files[1].1 =
-            package_lock::encode(&hirsel_pkg_registry::package_lock::make_rows(&resolution))
-                .into_bytes();
-        PackageStore::new(Some(dir.path().join("packages")))
+        let packages = dir.path().join("packages");
+        PackageStore::new(Some(packages.clone()))
             .unwrap()
             .install_entry(root, &bytes)
             .unwrap();
+        crate::fixtures::lock_workspace(&compiler, &source, &packages);
+        tree.files[1].1 = fs::read(source.join("hirsel.lock")).unwrap();
         let refused = super::super::publish(
             &ad,
             &tree,

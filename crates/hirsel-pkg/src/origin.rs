@@ -1,5 +1,5 @@
+use http::Uri;
 use std::fmt;
-use ureq::http::Uri;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Origin(String);

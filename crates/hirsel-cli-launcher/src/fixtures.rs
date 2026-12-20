@@ -446,21 +446,9 @@ pub fn check_static_pie(path: &Path, machine: object::elf::Machine, stripped: bo
         );
     }
 }
-pub fn pin_library(
-    workspace: &Path,
-    member: &str,
-    store: &Path,
-) -> hirsel_pkg::package_content::Root {
-    // Reading and locking the workspace validates its settings; the process owns the engine.
-    crate::install_settings_validator();
-    use hirsel_pkg::{
-        package_content::{Content, Id, Source},
-        package_lock::Mode,
-        package_workspace::Workspace,
-    };
-    use hirsel_pkg_registry::{
-        package_lock::Lock, package_resolve::Resolution, package_sources::PackageSources,
-    };
+pub fn pin_library(workspace: &Path, member: &str, store: &Path) {
+    use hirsel_pkg::package_content::{Content, Id, Source};
+    use hirsel_pkg::package_store::PackageStore;
 
     let content = Content {
         id: Id {
@@ -484,8 +472,10 @@ pub fn pin_library(
         extension: Default::default(),
     };
     let (root, bytes) = content.inventory().unwrap().encode().unwrap();
-    let sources = PackageSources::new(Some(store.to_owned())).unwrap();
-    sources.cache.install_entry(root, &bytes).unwrap();
+    PackageStore::new(Some(store.to_owned()))
+        .unwrap()
+        .install_entry(root, &bytes)
+        .unwrap();
     let path = workspace.join(member).join("hirsel.hcfg");
     let text = std::fs::read_to_string(&path).unwrap();
     let pin = format!(
@@ -493,11 +483,18 @@ pub fn pin_library(
     );
     assert!(text.contains("dependencies: []"));
     std::fs::write(path, text.replace("dependencies: []", &pin)).unwrap();
-    let workspace = Workspace::discover_for(workspace, false).unwrap().unwrap();
-    let resolved = Resolution::resolve(workspace, sources, true).unwrap();
-    Lock::compare(&resolved, Mode::UPDATE)
-        .unwrap()
-        .commit(&resolved.workspace)
+}
+
+pub fn lock_workspace(compiler: &Path, workspace: &Path, store: &Path) {
+    let output = std::process::Command::new(compiler)
+        .current_dir(workspace)
+        .args(["lock", ".", "--offline", "--package-store"])
+        .arg(store)
+        .output()
         .unwrap();
-    root
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

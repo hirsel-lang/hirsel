@@ -95,7 +95,6 @@ def apple_metadata_checks(targets):
         "Cargo.lock",
         "Cargo.toml",
         "rust-toolchain.toml",
-        "crates/hirsel-pkg-registry/src/public_registry.json",
         "tools/native-toolchain/llvm-23.lock",
         "tools/native-toolchain/native.lock.json",
         "tools/native-toolchain/wasm32/rt/compute-rt.json",

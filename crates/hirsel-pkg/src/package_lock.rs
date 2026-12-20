@@ -45,14 +45,6 @@ impl Mode {
         }
     }
 
-    pub fn transport(self) -> crate::package_store::Transport {
-        use crate::package_store::Transport;
-        match self.offline {
-            true => Transport::offline(),
-            false => Transport::online(),
-        }
-    }
-
     pub fn require_workspace(self, input: &str) -> Result<(), String> {
         if let Some(flag) = self.flag() {
             return Err(format!("{flag} needs a workspace lock; {input} has none"));

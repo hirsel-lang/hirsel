@@ -1,6 +1,6 @@
 use super::distribution::{
     AppRoot, DeclarationDigest, Input, Output, Publication, ReleaseStatement, SiteBindings,
-    archive::HEADER, permissions::Members,
+    permissions::Members,
 };
 use super::{CheckedPlan, Command, Diagnostic, Span};
 use hirsel_core_ids::hex;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 const MAGIC: &[u8] = b"HIRAPPRV\x01";
+const HEADER: usize = 8 << 20;
 const PLAN_LIMIT: usize = 32 << 20;
 const REVIEW: u8 = 1;
 const REVALIDATE: u8 = 2;
