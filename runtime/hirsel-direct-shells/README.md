@@ -259,6 +259,38 @@ pointers. TLS keys are borrowed Secret designations.
 | 243 | 1 | launch_word | index | launch word or 0 | 0 |
 | 243 | 2 | launch_emit | byte count | 1 on complete write, 0 on failure | 0 |
 | 244 | 0 | provide.secret | zero-based secret index | shared Secret handle | 0 |
+| 245 | 0 | host.listen_with | writable address, backlog, five option words | Listener | 0 |
+
+The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
+Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable
+little-endian u64 words in `operand`. Success replaces bytes 0–31 with
+the bound address, including the assigned port. Failure leaves the block
+unchanged. Use zero for absent fields. Each pair below packs the first
+u32 in the low half and the second in the high half.
+
+| Byte offset | Contents |
+|---|---|
+| 0, 8, 16, 24 | family (0 IPv4, 1 IPv6), IP high, IP low, port (u16) |
+| 32 | backlog (u16) |
+| 40 | bits 0–3 respectively select nodelay, quick_ack, keepalive present, stamps present |
+| 48 | recv_bytes, send_bytes |
+| 56 | user_timeout_ms, notsent_lowat |
+| 64 | busy_poll_us, keepalive.idle_s |
+| 72 | keepalive.interval_s, keepalive.count |
+
+The default option words are `[1, 0, 0, 0, 0]`. For a paced listener
+with `notsent_lowat = 16384`, set the word at 56 to `16384 << 32`.
+Live listeners apply options before bind and keep a copy for each accept.
+Served Net receives `ListenWith` (tag 32) with all five option words.
+
+The error word follows the ordinary Net encoding. Invalid mode, malformed
+address block or denied authority returns 1. Invalid option scalars return
+`Other(22)` (`0x1600000008`). Stamps, unsupported socket options and
+Darwin quick ACK, user timeout or busy polling return
+`Other(net.OPTION_UNSUPPORTED)` (`0x4000000200000008`). Linux Direct has
+the default zero busy-poll allowance. Exceeding it or receiving less than
+the requested kernel buffer returns `Exhausted` (13). A failed option
+closes the newly opened descriptor, leaving an existing listener usable.
 
 The global ELF function `hirsel_core_call_secret_io` marks op 244. Pass
 the held call ID in `handle` and the index in `operand`. Drop the returned
