@@ -3,7 +3,7 @@
 
 The fixture is core/programs/wire/qns_h3.hirsel in `server-h3spec` mode: live
 `runner.serve_edge_h3` on 127.0.0.1 for `localhost`, with a fleet ticket key so 0-RTT cases run.
-h3spec (kazu-yamamoto/h3spec 0.1.15, pinned by sha256 as //tools/buck2:h3spec) is the oracle:
+h3spec (kazu-yamamoto/h3spec 0.1.15) is the oracle:
 every case names the RFC 9000/9001/9114/9204 error the server must send. h3spec validates the
 fixture's certificate against the fixture's own CA, so no case runs unverified.
 
@@ -24,6 +24,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
 import qns_gate
+from _support.harness import hirsel_argument
 from wire_process import start_listening, stop_process
 
 # h3spec 0.1.15: 44 QUIC server cases and 42 HTTP/3 server cases.
@@ -48,7 +49,7 @@ UPSTREAM_H3SPEC_0_1_15_BUGS = {
 CA_NEGATIVE_CONTROL = 'HTTP/3 servers/MUST accept TE with trailers [HTTP/3 4.2]'
 
 # Real Front reds, each a //:core-h3spec-<slug> leaf with a tools/ci/known-reds.toml entry. The fix
-# that turns one green deletes it here, its leaf in tools/buck2/runner_gates.py and its entry, so
+# that turns one green deletes it here, its gate and its entry, so
 # the case rejoins //:core-h3spec.
 REAL_REDS = {}
 RED_RUNS = 20
@@ -226,13 +227,15 @@ def verify_negative_ca_control(h3spec, port, hq, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--compiler', type=Path, required=True)
+    hirsel_argument(parser)
     parser.add_argument('--runtime', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--h3spec', type=Path, default=os.environ.get('HIRSEL_H3SPEC'))
     parser.add_argument('--red', choices=sorted(REAL_REDS), help='run this one real red alone')
     args = parser.parse_args()
+    if args.compiler is None:
+        parser.error("pass --hirsel or set HIRSEL_BIN")
     if args.h3spec is None:
-        parser.error('pass --h3spec or set HIRSEL_H3SPEC (//tools/buck2:h3spec)')
+        parser.error('pass --h3spec or set HIRSEL_H3SPEC')
     label = f'H3SPEC GATE ({args.red})' if args.red else 'H3SPEC GATE'
     with tempfile.TemporaryDirectory(prefix='h3spec-gate-') as tmp:
         out = Path(tmp)

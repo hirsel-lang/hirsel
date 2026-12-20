@@ -13,10 +13,12 @@ import subprocess
 import sys
 import time
 
+from _support.harness import hirsel_argument
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = "core/programs/store"
-LIBRARIES_DIR = "core"
+PACKAGE_STORE = "core/vendor"
 TEST_DEFINITION = "store@1/store/test_store_crash_sim"
 DEFAULT_SEED = 0
 SEED_ENV = "HIRSEL_CRASH_SIM_SEED"
@@ -77,13 +79,13 @@ def repro_line(seed: int, backend: str | None = None) -> str:
     ]
     if backend:
         words.extend(["--backend", backend])
-    words.extend(["--libraries", LIBRARIES_DIR])
+    words.extend(["--package-store", PACKAGE_STORE, "--grant", "Tasks"])
     return " ".join(shlex.quote(word) for word in words)
 
 
 def build_command(
     compiler: Path,
-    runtime: Path,
+    runtime: Path | None,
     seed: int,
     *,
     backend: str | None = None,
@@ -93,20 +95,19 @@ def build_command(
         str(compiler),
         "test", "--all",
         PACKAGE_DIR,
-        "--libraries",
-        LIBRARIES_DIR,
+        "--package-store",
+        PACKAGE_STORE,
         "--exact",
         TEST_DEFINITION,
         "--seed",
         str(seed),
-        "--runtime",
-        str(runtime),
+        *(("--runtime", str(runtime)) if runtime else ()),
+        "--grant", "Tasks",
         "--frozen",
         "--rerun",
         "--test-timeout",
         str(timeout_seconds),
         "--json",
-        "--laws",
     ]
     if backend:
         command.extend(["--backend", backend])
@@ -158,6 +159,9 @@ def evaluate_report(
         return False, f"incomplete test report: invalid JSON ({error})", None
     report = envelope.get("result") if isinstance(envelope, dict) else None
     if not isinstance(report, dict):
+        error = envelope.get("error") if isinstance(envelope, dict) else None
+        if returncode and isinstance(error, dict) and error.get("message"):
+            return False, f"hirsel test refused: {error['message']}", None
         return False, "incomplete test report: missing result object", None
     tests = report.get("tests")
     if not isinstance(tests, list):
@@ -227,15 +231,6 @@ def append_step_summary(
         handle.write("\n".join(lines) + "\n")
 
 
-def child_environment(root: Path, env: dict[str, str]) -> dict[str, str]:
-    updated = dict(env)
-    if not updated.get("LLVM_SYS_231_PREFIX"):
-        llvm_prefix = root / "tools/buck2/toolchains/llvm-files"
-        if llvm_prefix.is_dir():
-            updated["LLVM_SYS_231_PREFIX"] = str(llvm_prefix)
-    return updated
-
-
 def trace_receipt(stdout: str) -> tuple[str, str]:
     row = executed_body(json.loads(stdout)["result"]["tests"])
     witnessed = [
@@ -257,19 +252,19 @@ def run_gate(argv: list[str] | None = None, env: dict[str, str] | None = None) -
     active_env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=[TEST_DEFINITION])
-    parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, default=active_env.get("HIRSEL_CORE_RT_ARCHIVE"))
+    hirsel_argument(parser, active_env)
+    parser.add_argument("--runtime", type=Path)
     parser.add_argument("--seed", help=f"explicit u64 seed (overrides {SEED_ENV} and CI derivation)")
     parser.add_argument("--head-sha", help="commit SHA whose low bits feed deterministic CI seed derivation")
     parser.add_argument("--run-number", help="workflow run number paired with --head-sha")
-    parser.add_argument("--backend", choices=["cranelift", "llvm"])
+    parser.add_argument("--backend", choices=["direct", "cranelift", "llvm"])
     parser.add_argument("--test-timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--step-summary", type=Path, default=None)
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
+    if args.compiler is None:
+        parser.error("pass --hirsel or set HIRSEL_BIN")
 
-    if args.runtime is None:
-        parser.error("pass --runtime or set HIRSEL_CORE_RT_ARCHIVE")
     if args.test_timeout <= 0:
         parser.error("--test-timeout must be positive")
     try:
@@ -281,7 +276,7 @@ def run_gate(argv: list[str] | None = None, env: dict[str, str] | None = None) -
     repro = repro_line(seed, args.backend)
     command = build_command(
         args.compiler.resolve(),
-        args.runtime.resolve(),
+        args.runtime.resolve() if args.runtime else None,
         seed,
         backend=args.backend,
         timeout_seconds=args.test_timeout,
@@ -293,7 +288,7 @@ def run_gate(argv: list[str] | None = None, env: dict[str, str] | None = None) -
     trace = None
     reached_fault = None
     for run in (1, 2):
-        result = subprocess.run(command, cwd=root, env=child_environment(root, active_env),
+        result = subprocess.run(command, cwd=root, env=active_env,
                                 capture_output=True, text=True)
         passed, reason, test_wall_ms = evaluate_report(result.returncode, result.stdout, seed)
         if passed:
@@ -334,7 +329,7 @@ def run_gate(argv: list[str] | None = None, env: dict[str, str] | None = None) -
     if args.case:
         print("HIRSEL_SCENARIO " + json.dumps(dict(
             case=TEST_DEFINITION, verdict="pass" if passed else "fail", seed=seed,
-            checkpoint=reached_fault or "crash trace comparison", backend=args.backend or "cranelift",
+            checkpoint=reached_fault or "crash trace comparison", backend=args.backend or "direct",
             expected="one freshly executed body per run and two identical traces",
             observed="two identical traces" if passed else reason,
         )), flush=True)

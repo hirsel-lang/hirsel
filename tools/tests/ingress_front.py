@@ -29,6 +29,7 @@ import threading
 import time
 
 from qns_gate import _build_hq_binary
+from _support.harness import build_wire, hirsel_argument
 from wire_process import in_docker_loopback, start_listening, stop_process
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +41,6 @@ from fleet_deploy_delivery import until
 ANCHOR = 'nginx:1.31.4-alpine'
 CLIENT = '127.0.0.5'  # not the edge's address, so a direct dial is untrusted
 FRONT = ('127.0.0.1', 443)
-CC = ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang'
 # RFC 8555 §8.3's example token, and its key authorisation under RFC 7638 §3.1's thumbprint.
 TOKEN = 'evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA'
 AUTHORIZATION = TOKEN + '.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs'
@@ -66,16 +66,12 @@ def build(compiler, runtime, work, only=None):
     for entry, grants, dirs, root_limit in specs:
         if only is not None and entry != only:
             continue
-        command = [str(compiler), 'build', str(ROOT / 'core/programs/wire'), '--libraries', str(ROOT / 'core'),
-                   '--source-core',
-                   '--entry', 'hirsel.ai/wire@1/edge/' + entry, '--backend', 'direct', '--runtime', str(runtime),
-                   '--set', f'build.root_limit={root_limit}', '--cc', str(CC), '-o', str(work / entry)]
+        flags = ['--set', f'build.root_limit={root_limit}']
         for grant in grants:
-            command += ['--grant', grant]
+            flags += ['--grant', grant]
         for directory in dirs:
-            command += ['--dir', directory]
-        subprocess.run(command, cwd=ROOT, check=True)
-        built[entry] = work / entry
+            flags += ['--dir', directory]
+        built[entry] = build_wire(compiler, 'edge/' + entry, work / entry, flags, runtime=runtime)
     return built
 
 
@@ -632,12 +628,10 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
     shutil.copytree(ROOT / 'tools/tests/fixtures/store-recovery-release', package)
     code = work / 'feed-code'
     recipe_cmd = [
-        str(hirsel), 'build', str(package), '--entry', 'hirsel.ai/recovery_drill@1/main/main',
+        str(hirsel), 'build', '.', '--entry', 'hirsel.ai/recovery_drill@1/main/main',
         '--emit', 'recipe', '--backend', 'direct', '--code-store', str(code),
         '--dir', '.', '--set', 'build.root_limit=2147483648', '--set', 'place.n_place=1048576',
     ]
-    if not (hirsel.parent / 'core-packages' / 'runner-1.hpkg').is_file():
-        recipe_cmd += ['--libraries', str(ROOT / 'core')]
     for grant in ['Net=Listen 127.0.0.0/8 0-65535', 'Clock', 'Random', 'Telemetry', 'Tasks', 'Process', 'Stderr']:
         recipe_cmd += ['--grant', grant]
     recipe = subprocess.check_output(recipe_cmd, cwd=package, env=env, text=True).strip()
@@ -654,9 +648,8 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
         '--platform-host', str(host_bin),
         '--hirsel-wake-phases',
     ]
-    activate = ROOT / 'crates/hirsel-cli-launcher/src/launcher/fixtures/socket_activation.py'
     with log.open('wb') as output:
-        launcher = subprocess.Popen([sys.executable, activate, front[0], str(http_port), str(front[1]), *launcher_cmd],
+        launcher = subprocess.Popen([sys.executable, __file__, '--activate', front[0], str(http_port), str(front[1]), *launcher_cmd],
                                     cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
     catalog_stopped = False
     catalog_pid = None
@@ -844,22 +837,45 @@ def build_h3_client(compiler, work, h3_src, quic_src, bitpack_src):
     ), downloads
 
 
+def activate(address, http_port, https_port, *command):
+    def bind(kind, port):
+        sock = socket.socket(socket.AF_INET, kind)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((address, int(port)))
+        if kind == socket.SOCK_STREAM:
+            sock.listen()
+        return sock
+
+    https = bind(socket.SOCK_STREAM, https_port)
+    http = bind(socket.SOCK_STREAM, http_port)
+    quic = bind(socket.SOCK_DGRAM, https.getsockname()[1])
+    sockets = [quic, http, https]
+    copies = [fcntl.fcntl(sock, fcntl.F_DUPFD_CLOEXEC, 10) for sock in sockets]
+    for sock in sockets:
+        sock.close()
+    for slot, fd in enumerate(copies, 3):
+        os.dup2(fd, slot, inheritable=True)
+        os.close(fd)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS='3', LISTEN_FDNAMES='quic:http:https')
+    os.execv(command[0], command)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
+    hirsel_argument(parser)
+    parser.add_argument('--runtime', type=Path)
     parser.add_argument('--toolchain', type=Path, help='installed hirsel binary for launcher assembly')
     parser.add_argument('--h3-src', type=Path, default=os.environ.get('HIRSEL_QNS_H3_SRC'))
     parser.add_argument('--quic-src', type=Path, default=os.environ.get('HIRSEL_QNS_QUIC_SRC'))
     parser.add_argument('--bitpack-src', type=Path, default=os.environ.get('HIRSEL_QNS_BITPACK_SRC'))
     parser.add_argument('--only', choices=['wildcard_default_group', 'edge_feed_follows_catalog'])
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
+    if args.compiler is None:
+        parser.error("pass --hirsel or set HIRSEL_BIN")
     if args.only == 'wildcard_default_group':
         with tempfile.TemporaryDirectory(prefix='ingress-front-') as scratch:
             work = Path(scratch)
-            host = build(args.compiler.resolve(), args.runtime.resolve(), work, only='host')['host']
+            host = build(args.compiler.resolve(), args.runtime, work, only='host')['host']
             wildcard_default_group(host, work)
             wildcard_default_group(host, work, tls=True)
         return 0
@@ -868,7 +884,7 @@ def main():
     bundle = os.environ.get('HIRSEL_TOOLCHAIN_BUNDLE')
     compiler = args.compiler.resolve()
     hirsel = args.toolchain.resolve() if args.toolchain else (Path(bundle).resolve() / 'hirsel' if bundle else compiler)
-    runtime = args.runtime.resolve()
+    runtime = args.runtime
     h3_sources = tuple(source.resolve() for source in (args.h3_src, args.quic_src, args.bitpack_src))
     operator_root = os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')
     if args.only == 'edge_feed_follows_catalog':
@@ -905,7 +921,7 @@ def main():
             stop_process(listener)
         wildcard_default_group(built['host'], work)
         wildcard_default_group(built['host'], work, tls=True)
-        if (hirsel.parent / 'hirsel-core-toolchain.json').is_file():
+        if (hirsel.parent / 'hirsel-core-toolchain.json').is_file() or (hirsel.parent / 'toolchain').is_dir():
             h3, downloads = build_h3_client(compiler, work, *h3_sources)
             edge_feed_follows_catalog(hirsel, built['host'], work, h3, downloads)
         else:
@@ -917,4 +933,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--activate']:
+        activate(*sys.argv[2:])
     raise SystemExit(main())

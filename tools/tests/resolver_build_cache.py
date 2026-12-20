@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
-from tools.compiler_cycle.development import PIN, check_image
+from tools.compiler_cycle.development import check_image
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.session import cached_driver, fresh_layout
 from tools.compiler_cycle.seed import hcfg_list
@@ -38,20 +38,20 @@ STD_ROW = b'''        ("std@1", LockRow(
         )),'''
 
 
-def component(root, suite):
+def component(root, suite, compiler):
     units = [("std." + stem.partition("-")[0], CORE / "std" / (stem + ".hirsel")) for stem in STD]
     units.extend(("resolver_host", root / (stem + ".hirsel")) for stem in SOURCES)
     units.append(("laws", root / (suite + ".hirsel")))
     units.append(("manifest", root / "hirsel.hcfg"))
     units.extend((name, root.parent / name) for name in WORKSPACE)
-    return ComponentSpec("resolver-host." + suite + ".v2", tuple(units))
+    return ComponentSpec("resolver-host." + suite + ".v2", tuple(units), deps=(("compiler", compiler.digest),))
 
 
 def tests_in(data):
     return re.findall(rb"^@test\nfn (\w+)\(", data, re.MULTILINE)
 
 
-def layout(producer, units, work):
+def layout(producer, units, work, *, driver, compiler):
     # The standalone producer needs a single entry in the private source unit.
     # Preserve the law bodies, reporting each name only after it returns Ok.
     (_, tests), (_, manifest), (_, workspace), (_, lock) = units[-4:]
@@ -69,8 +69,8 @@ def layout(producer, units, work):
     sources = [data for name, data in units if name == "resolver_host"]
     source = b"\n".join([*sources, tests.replace(b"@test\n", b""), entry + b"    Ok(())\n}\n"])
     path = work / "laws"
-    result = fresh_layout(producer["path"], producer["kit"], [*units[:len(STD)], ("resolver_host", source)],
-                          path, expected_sha256=producer["record"]["producer_sha256"])
+    result = fresh_layout(driver, producer["kit"], [*units[:len(STD)], ("resolver_host", source)],
+                          path, expected_sha256=compiler.digest)
     if result["rc"]:
         raise Refused(result["stderr"])
     check_image(producer["kit"], path, "resolver laws")
@@ -193,7 +193,13 @@ class ResolverCacheTest(unittest.TestCase):
             shutil.copytree(CORE / "hosts/resolver", root, symlinks=True)
             for name in WORKSPACE:
                 shutil.copyfile(CORE / "hosts" / name, work / name, follow_symlinks=False)
-            print("producer", PIN, flush=True)
+            driver = work / "driver"
+            with NativeBuildCache.open() as cache:
+                compiler = cached_driver(cache, CORE.parent / "compiler", driver)
+            print("resolver compiler", compiler.digest, flush=True)
+
+            def emit(producer, units, stage):
+                return layout(producer, units, stage, driver=driver, compiler=compiler)
 
             def run(label, misses, broken=False):
                 results = {}
@@ -202,8 +208,8 @@ class ResolverCacheTest(unittest.TestCase):
                         path = work / label / suite
                         expected = tests_in((root / (suite + ".hirsel")).read_bytes())
                         self.assertEqual(len(set(expected)), count)
-                        builder = Mock(wraps=layout)
-                        result = cache.build_component(component(root, suite), builder=builder, materialize=path)
+                        builder = Mock(wraps=emit)
+                        result = cache.build_component(component(root, suite, compiler), builder=builder, materialize=path)
                         self.assertEqual(builder.call_count, int(suite in misses))
                         self.assertEqual(result.hit, suite not in misses)
                         self.assertEqual(path.read_bytes(), result.data)
@@ -237,7 +243,7 @@ class ResolverCacheTest(unittest.TestCase):
             self.assertEqual(run("revert", ()), cold)
 
             with NativeBuildCache.open(work / "cache", create=False) as cache:
-                spec = component(root, "stream_laws")
+                spec = component(root, "stream_laws", compiler)
                 dest = work / "refused"
                 lookup = cache.lookup
 
@@ -249,7 +255,7 @@ class ResolverCacheTest(unittest.TestCase):
                     self.assertEqual(saved.count(old), 1)
                     path.write_bytes(saved.replace(old, new))
                     with self.assertRaisesRegex(Refused, "resolver source inventory or lock changed"):
-                        cache.build_component(spec, builder=layout, materialize=dest)
+                        cache.build_component(spec, builder=emit, materialize=dest)
                     self.assertFalse(dest.exists())
                     path.write_bytes(saved)
 
@@ -261,11 +267,11 @@ class ResolverCacheTest(unittest.TestCase):
 
                 with patch.object(cache, "lookup", side_effect=change_after_lookup):
                     with self.assertRaisesRegex(Refused, "sources changed during lookup"):
-                        cache.build_component(spec, builder=layout, materialize=dest)
+                        cache.build_component(spec, builder=emit, materialize=dest)
                 self.assertFalse(dest.exists())
                 stream.unlink()
                 with self.assertRaisesRegex(Refused, "stream_laws.hirsel"):
-                    cache.build_component(spec, builder=layout, materialize=dest)
+                    cache.build_component(spec, builder=emit, materialize=dest)
                 self.assertFalse(dest.exists())
 
 

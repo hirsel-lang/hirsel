@@ -3,7 +3,7 @@
 
 The fixture is core/programs/wire/h2spec.hirsel: the TLS edge (ALPN h2, http/1.1) for
 `localhost` on 127.0.0.1, handing connections to a Front group whose Place serves `GET /`
-and `POST /`. h2spec (summerwind/h2spec 2.6.0, pinned by sha256 as //tools/buck2:h2spec) is the
+and `POST /`. h2spec (summerwind/h2spec 2.6.0) is the
 oracle: the gate requires all 147 strict cases to execute with zero skips, all 145 non-excluded
 cases passing, and only the two documented upstream h2spec 2.6.0 hardcoded-4096 bugs failing.
 """
@@ -17,9 +17,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
+from _support.harness import build_wire, hirsel_argument
 from wire_process import start_listening, stop_process
 
-# h2spec 2.6.0 in strict mode (pinned as //tools/buck2:h2spec): RFC 9113 generic and section
+# h2spec 2.6.0 in strict mode: RFC 9113 generic and section
 # cases plus RFC 7541.
 STRICT_CASES = 147
 
@@ -133,36 +134,28 @@ def evaluate_results(passed, failed, skipped):
 
 
 def build(compiler, runtime, cc, output):
-    command = [str(compiler), 'build', str(ROOT / 'core/programs/wire'), '--libraries', str(ROOT / 'core'),
-               '--source-core', '--store', str(output / 'store'), '--entry', 'hirsel.ai/wire@1/h2spec/serve',
-               '--backend', 'direct', '--runtime', str(runtime), '--set', 'build.root_limit=268435456',
-               '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Random',
-               '--grant', 'Tasks', '--grant', 'Net=Listen 127.0.0.0/8 0-65535', '-o', str(output / 'h2spec-serve')]
-    if cc:
-        command += ['--cc', str(cc)]
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    if result.returncode or not (output / 'h2spec-serve').is_file():
-        print(result.stdout + result.stderr)
-        raise SystemExit('H2SPEC GATE build: FAILED')
-    return output / 'h2spec-serve'
+    return build_wire(compiler, 'h2spec/serve', output / 'h2spec-serve', [
+        '--set', 'build.root_limit=268435456',
+        '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Random',
+        '--grant', 'Tasks', '--grant', 'Net=Listen 127.0.0.0/8 0-65535',
+    ], runtime=runtime, cc=cc)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--cc', type=Path, default=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang')
+    hirsel_argument(parser)
+    parser.add_argument('--runtime', type=Path)
+    parser.add_argument('--cc', type=Path)
     parser.add_argument('--h2spec', type=Path, default=os.environ.get('HIRSEL_H2SPEC'))
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
+    if args.compiler is None:
+        parser.error("pass --hirsel or set HIRSEL_BIN")
     if args.h2spec is None:
-        parser.error('pass --h2spec or set HIRSEL_H2SPEC (//tools/buck2:h2spec[h2spec])')
+        parser.error('pass --h2spec or set HIRSEL_H2SPEC')
     with tempfile.TemporaryDirectory(prefix='h2spec-gate-') as tmp:
         out = Path(tmp)
         h2spec = args.h2spec.resolve()
-        server = build(args.compiler.resolve(), args.runtime.resolve(),
-                       args.cc.resolve() if args.cc.exists() else None, out)
+        server = build(args.compiler.resolve(), args.runtime, args.cc, out)
         process, port = start_listening(server, stderr=subprocess.DEVNULL)
         try:
             # The 2.6.0 release binary is Go 1.12, which offers TLS 1.3 only on request.

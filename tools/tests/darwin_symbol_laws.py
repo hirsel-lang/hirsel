@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """Run against a synthetic floor SDK and the exact Zig TBD used to build the kit."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 from unittest.mock import patch
+import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools/buck2/native-toolchain'))
+sys.path.insert(0, str(ROOT / 'tools/tests'))
+from _support.harness import hirsel_argument
+
+TOOLCHAIN = ROOT / 'tools/native-toolchain'
+PIN = json.loads((TOOLCHAIN / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
+CACHE = Path(os.environ.get('HIRSEL_CACHE_DIR', Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'hirsel'))
+ZIG_TBD = Path(os.environ.get('HIRSEL_ZIG_TBD', CACHE / 'native-kit/downloads' / PIN['sha256']))
+sys.path.insert(0, os.environ.get('HIRSEL_DARWIN_TOOLS', str(ROOT / 'tools/buck2/native-toolchain')))
 if 'HIRSEL_YAML_WHEEL' in os.environ:
     sys.path.insert(0, os.environ['HIRSEL_YAML_WHEEL'])
 import darwin_symbols as generator
@@ -76,7 +85,7 @@ class DarwinSymbols(unittest.TestCase):
             kit = sdk / 'kit'
             kit.mkdir()
             apple = {'family': 'macos', 'triple': 'aarch64-apple-darwin', 'floor': '26.0', 'platform_version_name': 'macos', 'llvm_triple': 'arm64-apple-macos26.0'}
-            manifest = link_kit.darwin_kit(kit, allowlists, Path(os.environ['HIRSEL_ZIG_TBD']).read_text(), apple, registry)
+            manifest = link_kit.darwin_kit(kit, allowlists, ZIG_TBD.read_text(), apple, registry)
             self.assertEqual(set(manifest['system']), libs.keys())
             generated, = generator.documents(kit / apple['triple'] / 'Foundation.tbd')
             self.assertEqual(generated[1][0]['_tls']['binding'], 'thread_local')
@@ -104,9 +113,8 @@ class DarwinSymbols(unittest.TestCase):
                 run()
 
     def test_pinned_libsystem(self):
-        path = Path(os.environ['HIRSEL_ZIG_TBD'])
-        pin = json.loads((generator.TOOLCHAIN / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), pin['sha256'])
+        path = ZIG_TBD
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), PIN['sha256'])
         sdk = generator.SDK(path.parent)
         sdk.loaded.update(generator.documents(path))
         names, forwarded = sdk.exports('/usr/lib/libSystem.B.dylib', libsystem=True)
@@ -114,9 +122,22 @@ class DarwinSymbols(unittest.TestCase):
         self.assertTrue(required <= (names.keys() | forwarded.keys()))
         curated = json.loads((generator.TOOLCHAIN / 'darwin/libSystem.symbols').read_text())['symbols']
         self.assertTrue(required <= curated.keys())
+        if HIRSEL:
+            with tempfile.TemporaryDirectory() as work:
+                output = Path(work) / 'libSystem.tbd'
+                output.write_bytes(subprocess.check_output(
+                    [HIRSEL, 'self-host', 'darwin-tbd', '--zig-tbd', path.resolve()], cwd=ROOT))
+                system, = generator.documents(output)
+                self.assertEqual(system[1][0].keys(), curated.keys())
         self.assertEqual(curated['_log1p'], {'kind': 'function'})
         self.assertFalse({'_sprintf', '_strcpy', '_strcat', '_strtok', '_strtok_r', '_fseeko', '_ftello', '_vfprintf'} & curated.keys())
 
 
+parser = argparse.ArgumentParser(add_help=False)
+hirsel_argument(parser)
 if __name__ == '__main__':
-    unittest.main()
+    args, rest = parser.parse_known_args()
+    HIRSEL = args.compiler.resolve() if args.compiler else None
+    unittest.main(argv=sys.argv[:1] + rest)
+else:
+    HIRSEL = parser.parse_args([]).compiler

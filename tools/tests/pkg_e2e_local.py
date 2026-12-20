@@ -2,8 +2,7 @@
 """pkg-e2e-local: the shipped CLI against a real registry on loopback (plan Tier A, §3.3).
 
 The registry is `hirsel-lang/registry`'s local-boot release tarball (the writer and Front with the
-toolchain the writer compiles uploads with), pinned by sha256 as //tools/buck2:registry-local-boot;
-Buck verifies the digest before it unpacks the archive. Its `boot` serves HTTPS on 127.0.0.1 at an
+toolchain the writer compiles uploads with). Its `boot` serves HTTPS on 127.0.0.1 at an
 ephemeral port with a CA, signing keys and a state directory made for the run, prints one JSON line
 (`url`, `ca`, `release_key`, `status_key`, `legal_key`, `state`), and on SIGTERM stops both
 processes and removes the state directory. Each client is a separate user (HOME, ssh key, config,
@@ -58,6 +57,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from _support.harness import hirsel_argument
 
 VERSION = "1.0.0"
 # A3: the client wait for the floating add that succeeds, in seconds. Steps between the alpha publish
@@ -552,15 +553,10 @@ def stop(boot, registry, deadline):
     print("ok stop", flush=True)
 
 
-def install_minimum(release, work):
-    """Admit the real signed catalog record and host archive once for the publishing clients.
-
-    The one remaining Rust edge in this test: `toolchain setup install --offline` stays on the Rust
-    launcher until Network U10's Hirsel offline install into a test home lands (it waits on
-    Compiler's Dir successor). Selection and lease of the installed minimum go through
-    worker.tagged_compiler (tools/self-hosting/hirsel_install_worker.hirsel)."""
+def install_minimum(hirsel, release, work):
+    """Admit the signed catalog record and host archive once for the publishing clients."""
     tag, = (release / "tags").glob("*.json")
-    setup = [release / "launcher", "toolchain", "setup"]
+    setup = [hirsel, "toolchain", "setup"]
     env = dict(os.environ, HIRSEL_HOME=str(work / "toolchains"), TMPDIR=str(work))
     resolved = subprocess.run([*setup, "resolve", "--version", tag.stem, "--catalog", release, "--json"],
                               cwd=work, env=env, check=True, stdout=subprocess.PIPE, timeout=STEP_SECONDS)
@@ -571,15 +567,14 @@ def install_minimum(release, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--hirsel", type=Path, default=os.environ.get("HIRSEL_TOOLCHAIN_BUNDLE") and
-                        Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel")
+    hirsel_argument(parser)
     parser.add_argument("--registry", type=Path, default=os.environ.get("HIRSEL_REGISTRY_BOOT"),
-                        help="the unpacked local-boot tarball (//tools/buck2:registry-local-boot)")
+                        help="the unpacked local-boot tarball")
     parser.add_argument("--minimum", type=Path, default=os.environ.get("HIRSEL_PKG_E2E_MINIMUM"),
-                        help="signed minimum compiler fixture (//tools/buck2:pkg-e2e-minimum)")
+                        help="signed minimum compiler fixture")
     args = parser.parse_args()
-    if not args.hirsel or not args.registry:
-        parser.error("pass --hirsel and --registry, or set HIRSEL_TOOLCHAIN_BUNDLE and HIRSEL_REGISTRY_BOOT")
+    if not args.compiler or not args.registry:
+        parser.error("pass --hirsel and --registry, or set HIRSEL_BIN and HIRSEL_REGISTRY_BOOT")
     # The release ships linux-x86_64 only; any other host is a red, never a silent pass.
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         sys.exit(f"pkg-e2e-local: the registry local-boot tarball is linux-x86_64 only, not {platform.system()} {platform.machine()}")
@@ -587,9 +582,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pkg-e2e-", dir=os.environ.get("XDG_CACHE_HOME")) as directory:
         work = Path(directory)
         if args.minimum:
-            install_minimum(args.minimum.resolve(), work)
+            install_minimum(args.compiler.resolve(), args.minimum.resolve(), work)
             os.environ["HIRSEL_HOME"] = str(work / "toolchains")
-        run_registry(args.hirsel.resolve(), args.registry.resolve(), work)
+        run_registry(args.compiler.resolve(), args.registry.resolve(), work)
 
 
 def run_registry(hirsel, registry_boot, work):

@@ -44,11 +44,11 @@ class StoreCrashSimGateTest(unittest.TestCase):
     def test_repro_line_matches_cli_spec(self):
         self.assertEqual(
             gate.repro_line(42),
-            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 42 --libraries core",
+            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 42 --package-store core/vendor --grant Tasks",
         )
         self.assertEqual(
             gate.repro_line(7, "llvm"),
-            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 7 --backend llvm --libraries core",
+            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 7 --backend llvm --package-store core/vendor --grant Tasks",
         )
 
     def test_seed_resolution_precedence_and_validation(self):
@@ -133,17 +133,38 @@ class StoreCrashSimGateTest(unittest.TestCase):
             self.assertIn("identical_traces=2, reached_fault=power cut@2", out)
             logged = json.loads(args_log.read_text())
             self.assertEqual(logged[:10], [
-                "test", "--all", "core/programs/store", "--libraries", "core",
+                "test", "--all", "core/programs/store", "--package-store", "core/vendor",
                 "--exact", gate.TEST_DEFINITION, "--seed", "17", "--runtime",
             ])
             self.assertIn("--rerun", logged)
             self.assertIn("--frozen", logged)
             self.assertIn("--json", logged)
-            self.assertIn("--laws", logged)
+            self.assertEqual(logged[10], str(runtime))
             summary_text = summary.read_text()
             self.assertIn("`PASS`", summary_text)
             self.assertIn("`17`", summary_text)
             self.assertIn(expected_repro, summary_text)
+
+    def test_native_kit_uses_seeded_witnesses_without_a_runtime_override(self):
+        row = dict(definition=gate.TEST_DEFINITION, passed=True, source="executed", seed=5, status=0,
+                   laws=[dict(callee="sometimes", witnessed={"crash sim trace world=5": 1,
+                                                            "crash sim reached fault disk": 1})])
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            compiler, log = write_fake_compiler(work, exit_code=0, stdout_text=encode_verdict(
+                dict(passed=True, tests=[row])))
+            compiler = compiler.rename(work / "hirsel")
+            for flags, env in [([], {"HIRSEL_BIN": str(compiler), "HIRSEL_CORE_RT_ARCHIVE": "/unused.a"}),
+                               ([], {"HIRSEL_TOOLCHAIN_BUNDLE": str(work)}),
+                               (["--hirsel", str(compiler)], {"HIRSEL_BIN": "/unused"})]:
+                with self.subTest(flags=flags, env=env), contextlib.redirect_stdout(io.StringIO()):
+                    log.unlink(missing_ok=True)
+                    self.assertEqual(gate.run_gate([*flags, "--seed", "5", "--root", tmp], env=env), 0)
+                    self.assertEqual(json.loads(log.read_text()), [
+                        "test", "--all", gate.PACKAGE_DIR, "--package-store", "core/vendor",
+                        "--exact", gate.TEST_DEFINITION, "--seed", "5", "--grant", "Tasks", "--frozen", "--rerun",
+                        "--test-timeout", "300", "--json",
+                    ])
 
     def test_refusal_checks_are_counted_separately_from_the_executed_body(self):
         refusal = dict(definition="refusals/index-rows-tree.hirsel", source="checked",

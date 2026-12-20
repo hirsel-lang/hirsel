@@ -51,6 +51,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
 from edge_latency_fixture import MODULE_COUNT, build_fixture  # noqa: E402
+from _support.harness import build_wire, hirsel_argument
 from wire_process import read_port, stop_process  # noqa: E402
 
 TARGET_WARM_MS = 110.0
@@ -183,7 +184,7 @@ def _spki_sha256_base64(leaf_der: Path) -> str:
 
 def build_server(
     compiler: Path,
-    runtime: Path,
+    runtime: Path | None,
     cc: Path | None,
     assets_dir: Path,
     meta_dir: Path,
@@ -194,28 +195,14 @@ def build_server(
 ) -> Path:
     out_dir.mkdir()
     binary = out_dir / 'edge-latency-serve'
-    cmd = [
-        str(compiler), 'build', str(ROOT / 'core/programs/wire'),
-        '--libraries', str(ROOT / 'core'),
-        '--source-core',
-        '--entry', 'hirsel.ai/wire@1/edge_latency/serve',
-        '--backend', 'direct',
+    return build_wire(compiler, 'edge_latency/serve', binary, [
         *(('--release',) if backend == 'direct-release' else ()),
-        '--runtime', str(runtime),
         '--set', 'build.root_limit=536870912',
         '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Random',
         '--grant', 'Tasks',
         '--grant', f'Net=Listen {net_cidr} 0-65535;UdpBind {net_cidr} 0-65535;UdpSend {net_cidr} 0-65535',
         '--dir', str(assets_dir), '--dir', str(meta_dir),
-        '-o', str(binary),
-    ]
-    if cc is not None:
-        cmd += ['--cc', str(cc)]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-    if res.returncode or not binary.is_file():
-        print(res.stdout[-12000:] + res.stderr[-12000:])
-        raise SystemExit('EDGE LATENCY GATE build: FAILED')
-    return binary
+    ], runtime=runtime, cc=cc)
 
 
 def _http_get_tls_check(port: int, path: str, *, accept_encoding: str = 'gzip') -> tuple[int, dict[str, str], bytes]:
@@ -451,7 +438,7 @@ def _measure_single_run(
 
 def run_prep_mode(
     compiler: Path,
-    runtime: Path,
+    runtime: Path | None,
     cc: Path | None,
     *,
     backend: str,
@@ -614,8 +601,7 @@ def _measure_pairs(args, out, report):
     meta.mkdir()
     peer = out / 'peer'
     config = nginx_config(peer, SERVER_IP, PEER_PORT, protocol, asset_paths(assets))
-    cc = args.cc.resolve() if args.cc.exists() else None
-    server_bin = build_server(args.compiler.resolve(), Path(args.runtime).resolve(), cc,
+    server_bin = build_server(args.compiler.resolve(), args.runtime, args.cc,
                               assets, meta, out / 'build', backend=args.backend, net_cidr='10.209.0.0/24')
     report['affinity'] = sorted(os.sched_getaffinity(0))
     with _NetemPair(args.rtt_ms) as net, ExitStack() as children:
@@ -737,11 +723,11 @@ def run_measure_mode(args):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--compiler', type=Path)
+    hirsel_argument(parser)
     parser.add_argument('--nginx', type=Path)
     parser.add_argument('--nginx-help', action='store_true')
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--cc', type=Path, default=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang')
+    parser.add_argument('--runtime', type=Path)
+    parser.add_argument('--cc', type=Path)
     parser.add_argument('--chrome', type=Path, default=DEFAULT_CHROME)
     parser.add_argument('--chromedriver', type=Path, default=DEFAULT_CHROMEDRIVER)
     parser.add_argument('--backend', choices=['direct', 'direct-release'], default='direct')
@@ -756,13 +742,10 @@ def main() -> int:
         print(PINS)
         return 0
     if args.compiler is None:
-        parser.error('pass --compiler')
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
+        parser.error('pass --hirsel or set HIRSEL_BIN')
     if args.mode == 'prep':
         return run_prep_mode(
-            args.compiler.resolve(), Path(args.runtime).resolve(),
-            args.cc.resolve() if args.cc.exists() else None,
+            args.compiler.resolve(), args.runtime, args.cc,
             backend=args.backend,
         )
     if args.nginx is None or args.backend != 'direct-release':

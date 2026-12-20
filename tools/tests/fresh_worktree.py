@@ -9,8 +9,6 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / 'tools/buck2'))
-import generated  # noqa: E402
 
 TARGET = '//:hirsel-core-ids'
 
@@ -39,7 +37,8 @@ class FreshWorktree(unittest.TestCase):
         self.tree = Path(self.temp.name) / 'tree'
         git('worktree', 'add', '-q', '--detach', str(self.tree), snapshot())
         self.addCleanup(git, 'worktree', 'remove', '--force', str(self.tree))
-        self.addCleanup(self.stop_daemons)
+        if not os.environ.get('HIRSEL_BIN'):
+            self.addCleanup(self.stop_daemons)
 
     def buck2(self, *arguments, env=None):
         return subprocess.run([str(self.tree / '.buck2/bin/buck2'), *arguments], cwd=self.tree,
@@ -60,6 +59,20 @@ class FreshWorktree(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_prepare_makes_a_fresh_tree_build_and_the_wrapper_restores_missing_inputs(self):
+        if compiler := os.environ.get('HIRSEL_BIN'):
+            output = self.tree / 'target/hirsel-runtime-build'
+            output.parent.mkdir(exist_ok=True)
+            for attempt in ('fresh', 'restore'):
+                with self.subTest(attempt=attempt):
+                    subprocess.run([Path(compiler).resolve(), 'build', 'compiler/hirsel-runtime-build',
+                                    '-o', output.relative_to(self.tree)], cwd=self.tree, check=True)
+                    self.assertTrue(os.access(output, os.X_OK))
+                    self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=self.tree), b'')
+                    output.unlink()
+            return
+        sys.path.insert(0, str(REPO / 'tools/buck2'))
+        import generated
+
         self.assertFalse(any((self.tree / path).exists() for path in generated.BUILD_INPUTS))
         # A daemon started before prepare.py writes `.buckconfig.local` (a query
         # run first) must not keep a remote-execution client with no engine.

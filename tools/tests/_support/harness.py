@@ -6,13 +6,40 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import time
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def hirsel_argument(parser, env=os.environ):
+    bundle = env.get("HIRSEL_TOOLCHAIN_BUNDLE")
+    default = env.get("HIRSEL_BIN") or (Path(bundle) / "hirsel" if bundle else None)
+    if not default:
+        staged = ROOT / "target/self-host-stage/hirsel"
+        default = staged if staged.is_file() else None
+    parser.add_argument("--hirsel", "--compiler", dest="compiler", type=Path, default=default,
+                        help="native hirsel executable (HIRSEL_BIN or HIRSEL_TOOLCHAIN_BUNDLE/hirsel)")
+
+
+def build_wire(compiler, entry, binary, flags, *, runtime=None, cc=None):
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="wire-build-") as directory:
+        product = Path(directory) / binary.name
+        command = [compiler, "build", "core/programs/wire", "--package-store", "core/vendor",
+                   "--entry", "hirsel.ai/wire@1/" + entry, "--backend", "direct", *flags,
+                   "-o", product.relative_to(ROOT)]
+        if runtime is not None:
+            command.extend(["--runtime", runtime.resolve()])
+        if cc is not None:
+            command.extend(["--cc", cc.resolve()])
+        subprocess.run(command, cwd=ROOT, check=True)
+        shutil.move(product, binary)
+    return binary
 
 
 def free_port(host: str = "127.0.0.1") -> int:

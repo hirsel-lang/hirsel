@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,7 +13,8 @@ class TestSupervisor(unittest.TestCase):
     def command(self, body):
         supervisor = os.environ.get(
             'HIRSEL_TEST_SUPERVISOR', ROOT / 'tools/buck2/test_supervisor.py')
-        return ['python3', str(supervisor), '--timeout', '2', '--', 'python3', '-c', body]
+        command = [sys.executable, supervisor] if Path(supervisor).suffix == '.py' else [supervisor]
+        return [*command, '--timeout', '2', '--', sys.executable, '-c', body]
 
     def test_deadline_reaps_detached_descendant_and_preserves_output(self):
         result = subprocess.run(self.command('''

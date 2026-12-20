@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+from _support.harness import hirsel_argument
+
 
 ROOT = Path(__file__).resolve().parents[2]
 LAW = "hirsel.ai/fleet@1/laws/fleet_move_prefix_restart_sweep"
@@ -36,55 +38,24 @@ REQUIRED_WITNESSES = (
 )
 
 
-def child_environment(root: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    if not env.get("LLVM_SYS_231_PREFIX"):
-        llvm = root / "tools/buck2/toolchains/llvm-files"
-        if llvm.is_dir():
-            env["LLVM_SYS_231_PREFIX"] = str(llvm)
-    return env
-
-
-def compile_law(compiler: Path, runtime: Path, work: Path, env: dict[str, str]) -> Path:
+def compile_law(compiler: Path, runtime: Path | None, work: Path) -> Path:
     out_dir = work / "bin"
-    store_dir = work / "store"
-    store_dir.mkdir(parents=True, exist_ok=True)
-    cc = Path(env["LLVM_SYS_231_PREFIX"]) / "bin/clang"
     command = [
-        str(compiler),
-        "test", "--all",
-        "core/programs/fleet",
-        "--libraries",
-        "core",
-        "--runtime",
-        str(runtime),
-        "--laws",
-        "--cc",
-        str(cc),
-        "--store",
-        str(store_dir),
-        "--backend",
-        "direct",
-        "-o",
-        str(out_dir),
-        "--exact",
-        LAW,
-        "--seed",
-        "0",
-        "--offline",
-        "--rerun",
-        "--test-timeout",
-        "300",
-        "--json",
+        compiler, "test", "--all", "core/programs/fleet", "--package-store", "core/vendor",
+        "--backend", "direct", "-o", out_dir.relative_to(ROOT), "--exact", LAW,
+        "--seed", "0", "--offline", "--rerun", "--test-timeout", "300", "--json",
     ]
-    done = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    if runtime:
+        command.extend(["--runtime", runtime.resolve()])
+    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
         sys.stderr.write(done.stdout)
         sys.stderr.write(done.stderr)
         raise SystemExit(f"fleet_n3_sweep: failed to compile/run seed 0 ({done.returncode})")
     report = json.loads(done.stdout)["result"]
     row, = report["tests"]
-    if not (report["passed"] is True and row["definition"] == LAW and row["passed"] is True):
+    if not (report["passed"] is True and row["definition"] == LAW and row["passed"] is True
+            and row["source"] == "executed" and row["seed"] == 0 and row["status"] == 0):
         raise SystemExit(f"fleet_n3_sweep: unexpected seed-0 report: {report}")
     executables = [p for p in out_dir.iterdir() if p.is_file() and os.access(p, os.X_OK)]
     if len(executables) != 1:
@@ -175,16 +146,25 @@ def check_replays(rows: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
+    hirsel_argument(parser)
+    parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--law-binary", type=Path, help="prebuilt executable for the exact Fleet sweep law")
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error("pass --runtime or set HIRSEL_CORE_RT_ARCHIVE")
-    env = child_environment(ROOT)
+    if args.compiler is None and args.law_binary is None:
+        parser.error("pass --hirsel or set HIRSEL_BIN")
 
-    with tempfile.TemporaryDirectory(prefix="hirsel-fleet-n3-") as scratch:
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="hirsel-fleet-n3-") as scratch:
         work = Path(scratch)
-        binary = compile_law(args.compiler.resolve(), args.runtime.resolve(), work, env)
+        if args.law_binary:
+            binary = args.law_binary.resolve(strict=True)
+            seed_zero = subprocess.run(
+                [binary], cwd=work, capture_output=True, text=True, timeout=300,
+                env={"HIRSEL_TEST_SIM_SEED": "0", "HIRSEL_LAWS": str(work / "seed-zero-laws")},
+            )
+            if seed_zero.returncode or not re.search(r"^corpus-prefix p0 \S+$", seed_zero.stdout, re.MULTILINE):
+                raise SystemExit(f"fleet_n3_sweep: unexpected seed-0 execution: {seed_zero}")
+        else:
+            binary = compile_law(args.compiler.resolve(), args.runtime, work)
 
         # Seed 1 reconstructs point 1. These explicit words instead select point 0.
         replay = subprocess.run(

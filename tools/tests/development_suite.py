@@ -1,22 +1,22 @@
 """Local-only runner for Python laws that need the verified local development binding.
 
-Run: python3 -B tools/tests/development_suite.py
-
-These laws read the installed development binding from the host cache and the
-pinned Darwin downloads under native-kit/downloads. Buck gates give each script
-test a private XDG_CACHE_HOME, and hosted CI has no development input yet, so
-neither can run them. fresh_worktree.py also needs a git worktree of this
-checkout and a prepared Buck2. Reuse this command once empty-cache CI inputs exist.
+Run with --hirsel PATH or HIRSEL_BIN to use a staged native kit. The resolver
+laws still require the local development binding. Darwin requires the pinned
+downloads in native-kit/downloads. The fresh checkout law needs git.
 
 tools/check_test_runners.py reads SUITE as the runner of these files. Each file
 runs in its own process. The run fails closed on a missing development state, a
 file with no test bodies, any skip, failure, error or unexpected success.
 """
+import argparse
 import importlib
+import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+
+from _support.harness import hirsel_argument
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -52,11 +52,14 @@ def run_one(relative):
 
 
 def main():
-    if sys.argv[1:2] == ["--one"] and len(sys.argv) == 3 and sys.argv[2] in SUITE:
-        return run_one(sys.argv[2])
-    if sys.argv[1:]:
-        print(f"usage: {sys.argv[0]}", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    hirsel_argument(parser)
+    parser.add_argument("--one", choices=SUITE)
+    args = parser.parse_args()
+    if args.compiler:
+        os.environ["HIRSEL_BIN"] = os.environ["HIRSEL_STAGED_BIN"] = str(args.compiler.resolve())
+    if args.one:
+        return run_one(args.one)
     sys.path.insert(0, str(ROOT))
     from tools.compiler_cycle import development
     from tools.compiler_cycle.errors import Refused
@@ -68,7 +71,7 @@ def main():
         return 1
     if state.is_symlink() or not state.is_dir():
         print(f"development-suite: missing development binding {state}; "
-              "build it with python3 tools/buck2/prepare.py", file=sys.stderr)
+              "install it with python3 -B -m tools.compiler_cycle.development --inputs DIR", file=sys.stderr)
         return 1
     failed = []
     for relative in SUITE:

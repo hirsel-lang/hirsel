@@ -22,7 +22,7 @@ sys.path.insert(0, str(DIST))
 SPEC = importlib.util.spec_from_file_location('notices', Path(os.environ.get('HIRSEL_DISTRIBUTION_NOTICES', ROOT / 'tools/toolchain-dist/notices.py')))
 notices = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(notices)
-# The cited files sync.py found in the tree (--present); run outside Buck, the tree itself.
+# Hermetic callers supply the cited files present in the checkout.
 PRESENT = None
 
 
@@ -409,6 +409,8 @@ class DistributionBuild(unittest.TestCase):
             retain.write_bytes(b'receiver')
             validator = pack.with_name('hirsel-precompile')
             validator.write_bytes(b'validator')
+            profiler = pack.with_name('prof')
+            profiler.write_bytes(b'profiler')
             helper = root / 'runtime' / target / ('a' * 64) / 'hirsel-exec-helper'
             helper.parent.mkdir(parents=True)
             helper.write_bytes(b'exec')
@@ -416,11 +418,7 @@ class DistributionBuild(unittest.TestCase):
             (root / 'core').symlink_to(ROOT / 'core', target_is_directory=True)
 
             def run(command, **options):
-                if command[:2] == ['cargo', 'build'] and '--bin' in command:
-                    binary = work / 'target' / target / 'dist' / command[command.index('--bin') + 1]
-                    binary.parent.mkdir(parents=True, exist_ok=True)
-                    binary.touch()
-                elif command[:2] == [mac / 'hirsel', 'build']:
+                if command[:2] == [mac / 'hirsel', 'build']:
                     command[command.index('-o') + 1].touch()
                 elif command[2:3] == ['helpers']:
                     self.assertEqual(command[-1], retain)
@@ -443,6 +441,7 @@ class DistributionBuild(unittest.TestCase):
                   patch.object(darwin_host.darwin_foreign, 'install', side_effect=lambda output, *_: output.mkdir(parents=True)),
                   patch.object(darwin_host, 'check'), patch.object(build, 'manifest')):
                 build.main()
+            self.assertEqual((mac / 'libexec/hirsel/prof').read_bytes(), profiler.read_bytes())
             self.assertEqual((mac / 'libexec/hirsel/pack_host').read_bytes(), pack.read_bytes())
             self.assertEqual((mac / 'libexec/hirsel/hirsel-precompile').read_bytes(), validator.read_bytes())
 
@@ -690,10 +689,20 @@ class Repository(unittest.TestCase):
 
 if __name__ == '__main__':
     import argparse
+    from _support.harness import hirsel_argument
     parser = argparse.ArgumentParser()
+    hirsel_argument(parser)
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     parser.add_argument('--present', nargs='*')
     known, rest = parser.parse_known_args()
+    if known.compiler:
+        compiler = known.compiler.resolve()
+        os.environ['HIRSEL_BIN'] = str(compiler)
+        os.environ.setdefault('HIRSEL_TOOLCHAIN_BUNDLE', str(compiler.parent))
+        if not os.environ.get('HIRSEL_CONFIG_EXPORTER'):
+            record = subprocess.check_output(
+                [compiler, 'self-host', 'stage-config-export', '--out', 'target/notices-config'], cwd=ROOT)
+            os.environ['HIRSEL_CONFIG_EXPORTER'] = str(ROOT / json.loads(record)['exporter'])
     if known.present is not None:
         PRESENT = set(known.present)
     unittest.main(argv=sys.argv[:1] + rest)

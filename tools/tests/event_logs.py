@@ -12,9 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'buck2'))
+SOURCE = Path(os.environ.get('HIRSEL_EVENT_LOGS', Path(__file__).resolve().parents[1] / 'buck2/event_logs.py'))
+sys.path.insert(0, str(SOURCE.resolve().parent))
 # This test has the module's filename, so load its implementation explicitly.
-SPEC = importlib.util.spec_from_file_location('retained_events', Path(__file__).resolve().parents[1] / 'buck2/event_logs.py')
+SPEC = importlib.util.spec_from_file_location('retained_events', SOURCE)
 logs = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(logs)
 
