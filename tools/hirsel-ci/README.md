@@ -78,6 +78,9 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   and paths escaping the checkout fail. Missing inputs remain visible as
   diagnostics and block graph and lint. Output is dependency first, with Git order
   breaking ties within each pass.
+  For a workspace member tracked as a symbolic link, the graph resolves
+  the indexed target relative to the link and requires a tracked package
+  inside the checkout. The package keeps its original workspace and lock.
 * This tree has no `hirsel.toml`. Graph discovery also reads a TOML subset
   with `[package].name`, `[workspace].members`, inline path dependencies,
   `[dependencies.name].path` and inline dev paths. Use literal strings
@@ -122,13 +125,10 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
 ## Inputs and locks
 
 Use `hirsel_ci graph` to see the current packages, workspaces, edges and pins.
-Pack-host tracks its `mod` member in the workspace. Its `pack-ops` and
-`pack-runtime` members come from the
-pinned Git trees that [its staging driver](../pack-host/native/driver/stage.hirsel)
-uses. The graph reads their manifests from those trees, so Git must have the
-pinned commits, and refuses a tracked copy at a pinned member path. CI
-stages the host workspace separately and verifies its tracked lock. Building
-the generated host sources and foreign archives remains a separate operation.
+Pack-host tracks all workspace members, including `pack-ops` and
+`pack-runtime`. CI stages the members listed in the [workspace manifest](../pack-host/hirsel.hdata)
+and verifies the tracked lock. The [native driver](../pack-host/native/driver/)
+builds the generated host sources and foreign archives separately.
 
 The graph maps staged paths to source packages, SDK producers and
 a single pinned Iroh tree. Graph resolution does not establish that
@@ -157,7 +157,7 @@ hirsel_ci lint
   It preserves tracked locks, creates missing locks offline and checks
   every staged lock frozen. A failed fixture does not prevent checking
   the rest. Package lint, check and test use these locations. Formatting
-  uses tracked source paths and the staged module for pack-host.
+  uses tracked source paths.
   Use `stage --package DIR` to stage a single root from the graph's
   staged lock list with only its required inputs.
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.

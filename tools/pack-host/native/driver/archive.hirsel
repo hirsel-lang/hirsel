@@ -118,7 +118,7 @@ fn ordinary(b: Build) -> Result[(), String] waits {
     archive(b, "ordinary.a", ["packed-core", "kernel", "entry.c.pic"])
 }
 
-fn runtime_archive(b: Build, headers: String) -> Result[(), String] waits {
+fn foreign_archives(b: Build, headers: String) -> Result[(), String] waits {
     object(b, true)?
     let arm = b.target == "linux-arm64"
     let cc = if arm {
@@ -136,8 +136,8 @@ fn runtime_archive(b: Build, headers: String) -> Result[(), String] waits {
         "-Wextra",
         "-Werror",
         "-fno-ident",
-        "-I.build",
-        "-I.build/pack-runtime",
+        "-std=c11",
+        "-fPIC",
     ]
     if b.darwin {
         add_flags(
@@ -148,18 +148,27 @@ fn runtime_archive(b: Build, headers: String) -> Result[(), String] waits {
                 clone(headers),
                 "-fno-autolink",
                 "-Wno-unterminated-string-initialization",
-                "-I.build/include",
             ],
         )
-    } else {
-        add_flags(mut flags, ["-std=c11", "-fPIC", "-Dhpr_spawn=hpr_spawn_on_parent"])
-        if arm {
-            add_flags(mut flags, ["--target=aarch64-linux-gnu", "-mno-outline-atomics"])
-        }
+    } else if arm {
+        add_flags(mut flags, ["--target=aarch64-linux-gnu", "-mno-outline-atomics"])
+    }
+    for name in ["sockets", "files"] {
+        let mut words = clone(flags)
+        add_flags(
+            mut words,
+            ["-I.build/ops", "-c", "pack-ops/\(name).c", "-o", "\(b.out)/\(name).o"],
+        )
+        let _ = run(b, cc, words)?
+    }
+    archive(b, "pack-\(triple(b.target)).a", ["sockets", "files"])?
+    list.push(mut flags, "-I.build")
+    if !b.darwin {
+        list.push(mut flags, "-Dhpr_spawn=hpr_spawn_on_parent")
     }
     for name in ["pack_spawn", "pack_cgroup", "pack_exec"] {
         let mut words = clone(flags)
-        add_flags(mut words, ["-c", ".build/pack-runtime/\(name).c", "-o", "\(b.out)/\(name).o"])
+        add_flags(mut words, ["-c", "pack-runtime/\(name).c", "-o", "\(b.out)/\(name).o"])
         let _ = run(b, cc, words)?
     }
     archive(b, "runtime-\(triple(b.target)).a", ["pack_spawn", "pack_cgroup", "pack_exec", "pack"])
@@ -192,10 +201,8 @@ fn pin_archive(
     name: String,
 ) -> Result[(), String] waits {
     let dest = std.dir.narrow(workspace, pkg) ?=> |_| "missing \(pkg)"
-    if pkg == "pack-runtime" {
-        let from = std.dir.narrow(b.root, b.out) ?=> |_| "missing archive directory"
-        publish(from, dest, name)?
-    }
+    let from = std.dir.narrow(b.root, b.out) ?=> |_| "missing archive directory"
+    publish(from, dest, name)?
     if b.darwin {
         let _ = run(
             b,
@@ -212,9 +219,8 @@ fn pin_archive(
 fn link_host(b: Build, workspace: Dir, path: String) -> Result[(), String] waits {
     let target = triple(b.target)
     pin_archive(b, workspace, path, "pack-runtime", "runtime-\(target).a")?
-    if b.darwin {
-        pin_archive(b, workspace, path, "pack-ops", "pack-\(target).a")?
-    } else {
+    pin_archive(b, workspace, path, "pack-ops", "pack-\(target).a")?
+    if !b.darwin {
         let library = string.lossy_utf8(run(b, "cc", ["-print-file-name=libgcc_eh.a"])?)
         tool.verdict.expect(string.starts_with(library, "/"), "cannot locate static libgcc")?
         let dir = "\(b.out)/static"
@@ -254,38 +260,33 @@ fn link_host(b: Build, workspace: Dir, path: String) -> Result[(), String] waits
 
 fn package_host(b: Build, headers: String) -> Result[(), String] waits {
     let out = std.dir.narrow(b.root, b.out) ?=> |_| "missing build output"
-    tool.scratch.with_dir(
-        out,
-        "workspace-",
-        scoped fn(tmp: Dir, name: String) -> Result[(), String] waits {
-            copy_workspace(b.root, tmp)?
-            let path = "\(b.out)/\(name)"
-            let _ = capture(b, command("host-cli", path, ["lock", "--offline"]))?
-            if b.target == "linux-x86_64" {
-                let header = capture(
-                    b,
-                    command(
-                        "host-cli",
-                        path,
-                        [
-                            "inspect",
-                            "pack-runtime",
-                            "--foreign-header",
-                            "local/pack_runtime@0/native",
-                            "--frozen",
-                        ],
-                    ),
-                )?
-                std.file.write(out, "native.h", header) ?=> |_| "cannot stage foreign header"
-            }
-            runtime_archive(b, headers)?
-            link_host(b, tmp, "\(path)/")?
-            if b.target == "linux-x86_64" {
-                pin_archive(b, b.root, "", "pack-runtime", "runtime-\(triple(b.target)).a")?
-            }
-            Ok(())
-        },
-    )
+    let path = "\(b.out)/workspace"
+    if let Ok(_) = std.dir.stat(out, "workspace") {
+        std.dir.remove_all(out, "workspace") ?=> |_| "cannot clear \(path)"
+    }
+    let workspace = std.dir.create_dir_all(out, "workspace") ?=> |_| "cannot stage \(path)"
+    copy_workspace(b.root, workspace)?
+    let _ = capture(b, command("host-cli", path, ["lock", "--offline"]))?
+    if b.target == "linux-x86_64" {
+        let _ = std.dir.create_dir_all(out, "ops") ?=> |_| "cannot stage ops header"
+        for (pkg, file) in [("runtime", "native.h"), ("ops", "ops/native.h")] {
+            let header = capture(
+                b,
+                command(
+                    "host-cli",
+                    path,
+                    [
+                        "inspect", "pack-\(pkg)",
+                        "--foreign-header", "local/pack_\(pkg)@0/native",
+                        "--frozen",
+                    ],
+                ),
+            )?
+            std.file.write(out, file, header) ?=> |_| "cannot stage \(file)"
+        }
+    }
+    foreign_archives(b, headers)?
+    link_host(b, workspace, "\(path)/")
 }
 
 fn worker(b: Build, dir: String) -> Result[(), String] waits {
