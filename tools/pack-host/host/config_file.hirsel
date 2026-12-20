@@ -1,0 +1,203 @@
+pub fn dep_cfg_is(
+    doc: source.hcfg.Document,
+    id: source.hcfg.NodeId,
+    kind: u8,
+    name: String,
+) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind
+        && n.token.index != source.hcfg.NONE
+        && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+pub fn dep_cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL || n.token.index == source.hcfg.NONE {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if tok.kind != source.lex.STRING || !source.lex.decode(doc.source, tok, mut data, 65536) {
+        return None
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_u32(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[u32] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    if tok.kind != source.lex.INTEGER {
+        return None
+    }
+    match source.number.integer(doc.source, tok, source.number.U32, false) {
+        Ok(v) => Some(int.narrow(v.magnitude)),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_name(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.NAME || n.token.index == source.hcfg.NONE {
+        return None
+    }
+    let sp = source.hcfg.token(doc, n.token).span
+    let raw = list.slice(doc.source, int.widen(sp.start), int.widen(source.lex.end(sp)))
+    match string.from_utf8(clone(raw)) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_some(
+    doc: source.hcfg.Document,
+    id: source.hcfg.NodeId,
+) -> Option[source.hcfg.NodeId] {
+    if dep_cfg_is(doc, id, source.hcfg.CALL, "Some") && source.hcfg.node(doc, id).count == 1 {
+        return Some(source.hcfg.child(doc, id, 0))
+    }
+    None
+}
+
+type Doc = source.hcfg.Document
+
+type Id = source.hcfg.NodeId
+
+pub fn read(d: Dir, path: String, schema: String, kind: String) -> Result[Doc, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 1048576) ?=> |_| "cannot read \(path)"
+    let doc = source.hcfg.read(take raw, source.hcfg.limits()) ?=> |_| "invalid HCFG in \(path)"
+    let r = source.hcfg.root()
+    if !dep_cfg_is(doc, r, source.hcfg.ROOT, schema) {
+        return Error("expected \(schema).\(kind)")
+    }
+    let mut at: u64 = int.widen(source.hcfg.node(doc, r).token.index)
+    for _ in 0u64 .. 2 {
+        at += 1
+        while doc.tokens[at].kind == source.lex.COMMENT || doc.tokens[at].kind == source.lex.DOC {
+            at += 1
+        }
+    }
+    let project = kind == "Project"
+        && (
+            source.lex.spelled(doc.source, doc.tokens[at].span, "Package")
+                || source.lex.spelled(doc.source, doc.tokens[at].span, "Workspace")
+        )
+    if !project
+        && (kind == "Project" || !source.lex.spelled(doc.source, doc.tokens[at].span, kind)) {
+        return Error("expected \(schema).\(kind)")
+    }
+    let mut budget = source.hcfg.budget()
+    for i in 0u64 .. list.len(doc.nodes) {
+        let n = doc.nodes[i]
+        if n.kind == source.hcfg.ROOT || n.kind == source.hcfg.CALL {
+            let duplicates = source.hcfg.labels(
+                doc,
+                source.hcfg.NodeId(index: int.narrow(i)),
+                mut budget,
+            )
+                ?=> |_| "settings exceed key budget"
+            if !list.is_empty(duplicates) {
+                return Error("duplicate field in \(path)")
+            }
+        }
+    }
+    Ok(take doc)
+}
+
+pub fn required(doc: Doc, parent: Id, key: String) -> Result[Id, String] {
+    let Ok(Some(value)) = source.hcfg.field(doc, parent, key) else {
+        return Error("expected \(key)")
+    }
+    Ok(value)
+}
+
+pub fn optional(doc: Doc, parent: Id, key: String) -> Result[Option[Id], String] {
+    let Some(value) = source.hcfg.field(doc, parent, key) ?=> |_| "duplicate \(key)" else {
+        return Ok(None)
+    }
+    if dep_cfg_is(doc, value, source.hcfg.NAME, "None") {
+        return Ok(None)
+    }
+    let Some(inner) = dep_cfg_some(doc, value) else {
+        return Error("expected Some or None for \(key)")
+    }
+    Ok(Some(inner))
+}
+
+pub fn text(doc: Doc, parent: Id, key: String) -> Result[String, String] {
+    let Some(take s) = dep_cfg_text(doc, required(doc, parent, key)?) else {
+        return Error("expected string for \(key)")
+    }
+    Ok(take s)
+}
+
+fn number(doc: Doc, parent: Id, key: String) -> Result[Option[u64], String] {
+    let Some(value) = optional(doc, parent, key)? else {
+        return Ok(None)
+    }
+    let n = source.hcfg.node(doc, value)
+    if n.kind != source.hcfg.LITERAL {
+        return Error("expected integer for \(key)")
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let v = source.number.integer(doc.source, tok, source.number.U64, false)
+        ?=> |_| "invalid integer for \(key)"
+    Ok(Some(v.magnitude))
+}
+
+pub fn registry(d: Dir, path: String) -> Result[Option[deployment.Readiness], String] waits {
+    let doc = read(d, path, "host_v1", "Host")?
+    let Some(r) = optional(doc, source.hcfg.root(), "registry_readiness")? else {
+        return Ok(None)
+    }
+    if !dep_cfg_is(doc, r, source.hcfg.CALL, "RegistryReadiness") {
+        return Error("expected RegistryReadiness")
+    }
+    let mut enabled = false
+    if let Some(flag) = optional(doc, r, "enabled")? {
+        let token = source.hcfg.node(doc, flag).span
+        enabled = source.lex.spelled(doc.source, token, "true")
+        if !enabled && !source.lex.spelled(doc.source, token, "false") {
+            return Error("expected registry readiness boolean")
+        }
+    }
+    Ok(Some(deployment.Readiness(
+        enabled,
+        threshold_ms: option.unwrap_or(number(doc, r, "threshold_ms")?, 1000),
+        memory_bytes: option.unwrap_or(number(doc, r, "memory_bytes")?, 65536),
+        interval_ms: option.unwrap_or(number(doc, r, "interval_ms")?, 60000),
+    )))
+}
+
+pub fn resident(d: Dir, path: String) -> Result[serve_settings_cli.ResidentFile, String] waits {
+    let doc = read(d, path, "host_v1", "ResidentSession")?
+    let h = required(doc, source.hcfg.root(), "host")?
+    if !dep_cfg_is(doc, h, source.hcfg.CALL, "ResidentHost") {
+        return Error("expected ResidentHost")
+    }
+    let Some(c) = optional(doc, h, "compiler")? else {
+        return Ok(serve_settings_cli.empty_file())
+    }
+    if !dep_cfg_is(doc, c, source.hcfg.CALL, "ResidentCompiler") {
+        return Error("expected ResidentCompiler")
+    }
+    let Some(r) = optional(doc, c, "resident")? else {
+        return Ok(serve_settings_cli.empty_file())
+    }
+    if !dep_cfg_is(doc, r, source.hcfg.CALL, "ResidentSettings") {
+        return Error("expected ResidentSettings")
+    }
+    Ok(serve_settings_cli.ResidentFile(
+        idle_exit: number(doc, r, "idle_exit")?,
+        collect_after: number(doc, r, "collect_after")?,
+        budget: number(doc, r, "budget")?,
+        pressure: number(doc, r, "pressure")?,
+        remembered_links: number(doc, r, "remembered_links")?,
+    ))
+}

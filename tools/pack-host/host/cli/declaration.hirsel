@@ -1,0 +1,215 @@
+pub type Declaration {
+    roots: List[Root],
+    previous: Option[Inline[u8, 32]]
+}
+
+fn arguments(raw: String) -> Result[List[String], String] {
+    let mut args: List[String] = []
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid deploy.arguments"
+        let Arr(values) = doc else {
+            return Error("deploy.arguments requires an array")
+        }
+        for i in 0u64 .. seq.len(values) {
+            let item = option.unwrap(std.json.array_get(doc, i))
+            let Some(value) = std.json.as_text(item) else {
+                return Error("expected a string argument")
+            }
+            list.push(mut args, clone(value))
+        }
+    }
+    Ok(take args)
+}
+
+fn option_value(mut root: Root, name: String, raw: String) -> Result[(), String] {
+    match name {
+        "listen" => {
+            root.listen = clone(raw)
+        },
+        "stream_listen" => {
+            if string.is_empty(root.stream_listen) || string.is_empty(raw) {
+                return Error("expected a stream listener")
+            }
+            root.stream_listen = clone(raw)
+        },
+        "trusted" => {
+            if raw != "true" && raw != "false" {
+                return Error("invalid deploy.trusted")
+            }
+            root.trusted = raw == "true"
+        },
+        "tenant" => {
+            root.tenant = clone(raw)
+        },
+        "memory_bytes" => {
+            root.memory = Some(int.parse(raw) ?=> |_| "invalid deploy.memory_bytes")
+        },
+        "arguments" => {
+            root.args = arguments(raw)?
+        },
+        _ => return Error("unexpected deployment setting"),
+    }
+    Ok(())
+}
+
+pub fn configure(
+    take input: List[Root],
+    facts: List[std.app.Fact],
+    assignments: List[String],
+    target: String,
+) -> Result[Declaration, String] {
+    let mut roots = take input
+    let mut fields: Map[String, String] = map.new()
+    let mut members: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(roots) {
+        let name = clone(roots[i].name)
+        if map.contains(members, name) {
+            return Error("duplicate hosted root")
+        }
+        map.insert(mut members, clone(name), i)
+        if list.any(
+            facts,
+            fn(f) -> bool {
+                f.key == name && f.kind == Publish && (f.protocol == Stream || f.protocol == Turn)
+            },
+        ) {
+            if string.is_empty(roots[i].stream_listen) {
+                roots[i].stream_listen = "127.0.0.1:0"
+            }
+        }
+    }
+    for raw in assignments {
+        let Some((name, value)) = std.string.split_once(raw, "=") else {
+            return Error("expected a deployment assignment")
+        }
+        let Some(key) = std.string.strip_prefix(name, "deploy.") else {
+            return Error("unknown setting")
+        }
+        if map.contains(fields, key) {
+            return Error("duplicate deployment setting")
+        }
+        map.insert(mut fields, clone(key), clone(value))
+    }
+    if let Some(selected) = map.remove(mut fields, "target") {
+        if selected != target {
+            return Error("target incompatible with selected host")
+        }
+    }
+    let previous = match map.remove(mut fields, "previous_revision") {
+        Some(
+            raw,
+        ) => Some(std.hex.decode_fixed32(raw) ?=> |_| "invalid previous deployment revision"),
+        None => None,
+    }
+    for key in ["listen", "stream_listen", "trusted", "arguments"] {
+        if let Some(value) = map.remove(mut fields, key) {
+            let mut used = false
+            for i in 0u64 .. list.len(roots) {
+                if key == "stream_listen" && string.is_empty(roots[i].stream_listen) {
+                    continue
+                }
+                option_value(mut roots[i], key, value)?
+                used = true
+            }
+            if !used {
+                return Error("no matching deployment member")
+            }
+        }
+    }
+    for (key, value) in fields {
+        let Some((name, member)) = std.string.split_once(key, ".") else {
+            return Error("unexpected setting")
+        }
+        if name == "challenge" {
+            let challenge: platform.operator.FrontChallenge = match value {
+                "dns-01" => Dns01,
+                "http-01" if !std.string.starts_with(member, "*.") => Http01,
+                "tls-alpn-01" if !std.string.starts_with(member, "*.") => TlsAlpn01,
+                _ => return Error("invalid challenge"),
+            }
+            let mut found = false
+            for f in facts {
+                if f.kind == Publish && f.slot == member {
+                    if let Some(i) = map.get(members, f.key) {
+                        map.insert(mut roots[i].challenges, clone(member), clone(challenge))
+                        found = true
+                    }
+                }
+            }
+            if !found {
+                return Error("unserved challenge")
+            }
+        } else {
+            let Some(i) = map.get(members, member) else {
+                return Error("unknown Place")
+            }
+            option_value(mut roots[i], name, value)?
+        }
+    }
+    Ok(Declaration(roots: take roots, previous))
+}
+
+pub type Recipe {
+    root: Inline[u8, 32],
+    target: String,
+    place: bool,
+    package: String,
+    major: String
+}
+
+pub fn bind_recipes(
+    facts: List[std.app.Fact],
+    bindings: List[String],
+    target: String,
+    explicit_store: bool,
+    manifest: scoped fn(String) -> Option[(String, String)],
+    admit: scoped fn(Inline[u8, 32]) -> Result[Recipe, String] waits,
+) -> Result[Map[String, Bytes], String] waits {
+    let mut selected: Map[String, String] = map.new()
+    for f in facts {
+        if f.kind == Class && f.required {
+            if let Some(prior) = map.get(selected, f.peer) {
+                if prior != f.selector {
+                    return Error("conflicting pinned template")
+                }
+            }
+            map.insert(mut selected, clone(f.peer), clone(f.selector))
+        }
+    }
+    if explicit_store && map.len(selected) == 0 {
+        return Error("--code-store requires a pinned template")
+    }
+    let mut roots: Map[String, Bytes] = map.new()
+    for row in bindings {
+        let Some((member, hash)) = std.string.split_once(row, "=") else {
+            return Error("expected MEMBER=HASH")
+        }
+        if map.contains(roots, member) {
+            return Error("duplicate recipe binding")
+        }
+        let Some(selector) = map.get(selected, member) else {
+            return Error("unknown pinned template")
+        }
+        let digest = std.hex.decode_fixed32(hash) ?=> |_| "invalid recipe hash"
+        let raw = bytebuf.view_inline(digest, 0, 32)
+        if std.hex.encode(raw) != hash {
+            return Error("expected lowercase recipe hash")
+        }
+        let Some((package, major)) = manifest(selector) else {
+            return Error("missing captured manifest")
+        }
+        let recipe = admit(digest)?
+        if recipe.root != digest
+            || recipe.target != target
+            || !recipe.place
+            || recipe.package != package
+            || recipe.major != major {
+            return Error("attested recipe does not serve the selected Place package on this host")
+        }
+        map.insert(mut roots, clone(member), clone(raw))
+    }
+    if map.len(roots) != map.len(selected) {
+        return Error("missing pinned template recipe")
+    }
+    Ok(take roots)
+}

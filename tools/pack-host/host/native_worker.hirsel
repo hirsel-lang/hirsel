@@ -1,0 +1,436 @@
+// The descriptor numbers are loans. Only the spawned child retains copies.
+fn start_process(
+    runtime: Foreign[rt.runtime.Host],
+    take image: ops.pack.Image,
+    cwd: Descriptor,
+    orders: Option[Descriptor],
+    null_fd: Option[i32],
+    group: Option[rt.runtime.Cgroup],
+    args: List[Bytes],
+    limits: rt.runtime.Limits,
+) -> Result[rt.runtime.Child, String] waits {
+    let created = ops.pack.consume_image(
+        take image,
+        scoped fn(fd: i32, path: Bytes) -> Result[rt.runtime.Child, i32] waits {
+            ops.pack.with_descriptor(
+                cwd,
+                scoped fn(dir: i32) -> Result[rt.runtime.Child, i32] waits {
+                    if let Some(stream) = view orders {
+                        return ops.pack.with_descriptor(
+                            stream,
+                            scoped fn(input: i32) -> Result[rt.runtime.Child, i32] waits {
+                                let mut mappings: List[
+                                    rt.runtime.Mapping,
+                                ] = [rt.runtime.Mapping(source: input, target: 3)]
+                                if let Some(null) = null_fd {
+                                    for n in 0u64 .. 3 {
+                                        list.push(
+                                            mut mappings,
+                                            rt.runtime.Mapping(source: null, target: int.narrow(n)),
+                                        )
+                                    }
+                                }
+                                rt.runtime.spawn(
+                                    runtime,
+                                    fd,
+                                    path,
+                                    dir,
+                                    group,
+                                    mappings,
+                                    args,
+                                    [],
+                                    limits,
+                                )
+                            },
+                        )
+                    }
+                    let mut stdio: List[rt.runtime.Mapping] = []
+                    for n in 0u64 .. 3 {
+                        list.push(
+                            mut stdio,
+                            rt.runtime.Mapping(source: int.narrow(n), target: int.narrow(n)),
+                        )
+                    }
+                    rt.runtime.spawn(runtime, fd, path, dir, group, stdio, args, [], limits)
+                },
+            )
+        },
+    )
+        ?=> |_| "cannot lend sealed image"
+    Ok((take created) ?=> |n| "verified process spawn failed (errno \(n))")
+}
+
+fn observe_process(
+    mut child: rt.runtime.Child,
+    clock: Clock,
+    mut watcher: Option[Task[()]],
+) -> Result[rt.runtime.Usage, String] waits {
+    let mut deadline: Option[u64] = None
+    loop {
+        match rt.runtime.observe(child, -1, 50) ?=> |n| "child observation failed (errno \(n))" {
+            Exited => {
+                if let Some(
+                    take info,
+                ) = rt.runtime.reap(mut child) ?=> |n| "child wait failed (errno \(n))" {
+                    return Ok(take info)
+                }
+            },
+            _ => (),
+        }
+        if let Some(take job) = replace(mut watcher, None) {
+            match task.try_join(take job) {
+                Error(take back) => {
+                    watcher = Some(take back)
+                },
+                Ok(Ok(())) => {
+                    rt.runtime.stop(child, false) ?=> |n| "child stop failed (errno \(n))"
+                    deadline = Some(int.saturating_add(host.mono_ns(clock), 5000000000))
+                },
+                Ok(Error(_)) => return Error("stop watcher failed"),
+            }
+        }
+        if let Some(at) = deadline {
+            if host.mono_ns(clock) >= at {
+                rt.runtime.stop(child, true) ?=> |n| "forced stop failed (errno \(n))"
+                deadline = None
+            }
+        }
+        host.wait_until(clock, host.mono_ns(clock)) ?=> |_| "child wait aborted"
+    }
+}
+
+fn watch_process(take p: Process) waits {
+    host.stopped(p)
+}
+
+pub fn launch_direct(
+    live: main.Live,
+    raw: Bytes,
+    path: String,
+    args: List[String],
+) -> Result[Termination, String] waits {
+    let mut argv: List[Bytes] = [clone(string.as_bytes(path))]
+    for arg in args {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let image = ops.pack.seal(live.f, raw) ?=> |_| "cannot seal launch image"
+    launch_image(live, take image, argv)
+}
+
+fn launch_image(
+    live: main.Live,
+    take image: ops.pack.Image,
+    argv: List[Bytes],
+) -> Result[Termination, String] waits {
+    let dir = ops.pack.directory(live.f, b".") ?=> |_| "cannot open launch directory"
+    let mut child = start_process(
+        live.runtime,
+        take image,
+        dir,
+        None,
+        None,
+        None,
+        argv,
+        rt.runtime.Limits(data: 0, files: 0),
+    )?
+    let mut watcher = Some(task.spawn(live.tasks, bytes 65536, live.process, watch_process))
+    let result1 = observe_process(mut child, live.clock, mut watcher)
+    if let Some(take job) = take watcher {
+        let mut pending = take job
+        task.cancel(mut pending)
+        let _ = task.join(take pending)
+    }
+    let info = (take result1)?
+    if info.signal != 0 {
+        return Ok(Signalled(int.narrow(info.signal)))
+    }
+    Ok(Exited(int.narrow(info.status)))
+}
+
+pub type Delegation {
+    parent: Descriptor,
+    leaf: Bytes,
+    memory: Option[u64],
+    pids: Option[u64],
+    cpu: Option[u64],
+}
+
+type Placement {
+    parent: Descriptor,
+    leaf: Bytes,
+    group: Option[rt.runtime.Cgroup],
+    baseline: Option[u64],
+}
+
+pub opaque type NativeWorker {
+    process: WorkerProcess[rt.runtime.Child],
+    placement: Option[Placement],
+}
+
+fn configure_leaf(group: rt.runtime.Cgroup, d: Delegation) -> Result[Option[u64], i32] waits {
+    let before = rt.runtime.inspect(group)?
+    if before.populated {
+        return Error(-1)
+    }
+    if let Some(n) = d.memory {
+        rt.runtime.limit(group, 1, n)?
+    }
+    if let Some(n) = d.pids {
+        rt.runtime.limit(group, 2, n)?
+    }
+    if let Some(n) = d.cpu {
+        rt.runtime.limit(group, 4, n)?
+    }
+    Ok(before.oom_kills)
+}
+
+fn place_worker(
+    runtime: Foreign[rt.runtime.Host],
+    take delegation: Option[Delegation],
+) -> Result[Option[Placement], String] waits {
+    let Some(take d) = take delegation else {
+        return Ok(None)
+    }
+    let g = ops.pack.with_descriptor(
+        d.parent,
+        scoped fn(parent: i32) -> Result[rt.runtime.Cgroup, i32] waits {
+            rt.runtime.group(runtime, parent, d.leaf, true)
+        },
+    )
+        ?=> |n| "cannot create worker cgroup (errno \(n))"
+    let baseline = match configure_leaf(g, d) {
+        Ok(b) => b,
+        Error(n) => {
+            ops.pack.with_descriptor(
+                d.parent,
+                scoped fn(parent: i32) -> Result[(), i32] waits {
+                    rt.runtime.remove(g, parent, d.leaf)
+                },
+            )
+                ?=> |m| "worker setup failed (errno \(n)), cleanup failed (errno \(m))"
+            return Error("cannot configure worker cgroup (errno \(n))")
+        },
+    }
+    let Delegation(parent: take parent, leaf: take leaf, memory: _, pids: _, cpu: _) = take d
+    Ok(Some(Placement(parent: take parent, leaf: take leaf, group: Some(take g), baseline)))
+}
+
+fn cleanup_leaf(p: Placement) -> Result[Option[u64], i32] waits {
+    let Some(g) = view p.group else {
+        return Error(-1)
+    }
+    rt.runtime.kill_group(g)?
+    rt.runtime.wait_empty(g, 5000)?
+    let after = rt.runtime.inspect(g)?
+    ops.pack.with_descriptor(
+        p.parent,
+        scoped fn(parent: i32) -> Result[(), i32] waits {
+            rt.runtime.remove(g, parent, p.leaf)
+        },
+    )?
+    match (p.baseline, after.oom_kills) {
+        (Some(a), Some(b)) => Ok(Some(int.saturating_sub(b, a))),
+        _ => Ok(None),
+    }
+}
+
+fn start_worker_image(
+    runtime: Foreign[rt.runtime.Host],
+    take image: ops.pack.Image,
+    cwd: Descriptor,
+    take stream: Descriptor,
+    null_fd: Option[i32],
+    take delegation: Option[Delegation],
+    args: List[Bytes],
+    limits: rt.runtime.Limits,
+    pool: runner.PoolId,
+) -> Result[NativeWorker, String] waits {
+    let placement = place_worker(runtime, take delegation)?
+    let result1 = match view placement {
+        Some(
+            p,
+        ) => start_process(
+            runtime,
+            take image,
+            cwd,
+            Some(take stream),
+            null_fd,
+            p.group,
+            args,
+            limits,
+        ),
+        None => start_process(
+            runtime,
+            take image,
+            cwd,
+            Some(take stream),
+            null_fd,
+            None,
+            args,
+            limits,
+        ),
+    }
+    match take result1 {
+        Error(take why) => {
+            if let Some(p) = view placement {
+                let _ = cleanup_leaf(p) ?=> |n| "\(why), cleanup failed (errno \(n))"
+            }
+            Error(take why)
+        },
+        Ok(
+            take child,
+        ) => Ok(NativeWorker(
+            process: WorkerProcess(
+                pool: clone(pool),
+                handle: take child,
+                usage: None,
+                empty: false,
+                released: false,
+            ),
+            placement: take placement,
+        )),
+    }
+}
+
+// The trusted embedder supplies a borrowed open /dev/null for EMB-3 only.
+// An ordinary packed worker receives only the order stream.
+pub fn spawn_native(
+    mut s: Supervisor,
+    pool: runner.PoolId,
+    runtime: Foreign[rt.runtime.Host],
+    take image: ops.pack.Image,
+    cwd: Descriptor,
+    take stream: Descriptor,
+    null_fd: Option[i32],
+    take delegation: Option[Delegation],
+    args: List[Bytes],
+    limits: rt.runtime.Limits,
+) -> Result[NativeWorker, String] waits {
+    if ops.pack.role(stream) != Orders || ops.pack.role(cwd) != Workdir {
+        return Error("wrong worker descriptor roles")
+    }
+    if !claim_worker(mut s, pool) {
+        return Error("worker unavailable")
+    }
+    let launched = start_worker_image(
+        runtime,
+        take image,
+        cwd,
+        take stream,
+        null_fd,
+        take delegation,
+        args,
+        limits,
+        pool,
+    )
+    if result.is_err(launched) {
+        let _ = map.remove(mut s.workers, pool)
+    }
+    take launched
+}
+
+pub fn stop_native(worker: NativeWorker, force: bool) -> Result[(), i32] waits {
+    rt.runtime.stop(worker.process.handle, force)
+}
+
+pub fn observe_native(
+    worker: NativeWorker,
+    interrupt: i32,
+    ms: i32,
+) -> Result[rt.runtime.Wake, i32] waits {
+    rt.runtime.observe(worker.process.handle, interrupt, ms)
+}
+
+// Waiting, cgroup cleanup and destination release can each be retried. Never
+// reuse the pool after wait alone while a descendant might still be running.
+pub fn reap_native_worker(
+    mut s: Supervisor,
+    mut w: NativeWorker,
+) -> Result[Option[Usage], String] waits {
+    if w.process.released {
+        return Error("worker already reaped")
+    }
+    if option.is_none(w.process.usage) {
+        let Some(
+            info,
+        ) = rt.runtime.reap(mut w.process.handle) ?=> |n| "worker wait failed (errno \(n))" else {
+            return Ok(None)
+        }
+        worker_exited(mut s, w.process.pool)
+        let status: Exit = if info.signal != 0 {
+            ExitSignal(int.narrow(info.signal))
+        } else {
+            ExitCode(int.narrow(info.status))
+        }
+        w
+            .process
+            .usage = Some(Usage(
+            status: take status,
+            user_ns: int.saturating_mul(info.user_us, 1000),
+            system_ns: int.saturating_mul(info.system_us, 1000),
+            rss: info.peak_bytes,
+            oom_kills: None,
+        ))
+    }
+    if !w.process.empty {
+        if let Some(p) = view w.placement {
+            let count = cleanup_leaf(p) ?=> |n| "worker cgroup cleanup failed (errno \(n))"
+            let mut u = option.unwrap(replace(mut w.process.usage, None))
+            u.oom_kills = count
+            w.process.usage = Some(take u)
+        }
+        w.process.empty = true
+    }
+    if !reaped(mut s, w.process.pool) {
+        return Ok(None)
+    }
+    w.process.released = true
+    Ok(replace(mut w.process.usage, None))
+}
+
+// The native self-host compiler owns the framed session v1 protocol. Bind the
+// exact prepared image, with no search path lookup or ambient environment.
+fn resident_image(live: main.Live) -> Result[ops.pack.Image, String] waits {
+    let Some(hash) = pkg_archive_core.parse_hex32(settings.resident_digest()) else {
+        return Error("no pinned resident compiler")
+    }
+    let Ok(Some(home)) = env.get(live.environment, "HOME") else {
+        return Error("missing home directory")
+    }
+    if !string.starts_with(home, "/") {
+        return Error("expected absolute home directory")
+    }
+    let dir = ops.pack.directory(live.f, string.as_bytes("\(home)/.cache/hirsel/self-host"))
+        ?=> |_| "cannot open native compiler directory"
+    let file = ops.pack.open(dir, b"hirsel") ?=> |_| "cannot open native compiler"
+    let meta = ops.pack.stat(file) ?=> |_| "cannot inspect native compiler"
+    if meta.mode & 64u32 == 0 {
+        return Error("native compiler is not executable")
+    }
+    sealed(live.f, file, meta, hash, 67108864)
+}
+
+pub fn serve_native(
+    live: main.Live,
+    s: serve_settings_cli.ResolvedSettings,
+) -> Result[Termination, String] waits {
+    let image = resident_image(live)?
+    let mut argv: List[Bytes] = [b"hirsel", b"serve"]
+    for (
+        name,
+        value,
+    ) in [
+        ("idle_exit", s.idle_exit),
+        ("collect_after", s.collect_after),
+        ("budget", s.budget),
+        ("pressure", s.pressure),
+        ("remembered_links", s.remembered_links),
+    ] {
+        list.push(mut argv, b"--set")
+        list.push(mut argv, string.into_bytes("host.compiler.resident.\(name)=\(value)"))
+    }
+    if let Ok(Some("1")) = env.get(live.environment, "PACK_HOST_SOCKET") {
+        return resident_socket(live, take image, argv, s.idle_exit)
+    }
+    launch_image(live, take image, argv)
+}

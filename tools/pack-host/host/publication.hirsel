@@ -1,0 +1,346 @@
+type Package = platform.launcher.PackageRoot
+
+type Upload {
+    needs: List[Package],
+    next: u64,
+    data: Bytes
+}
+
+pub opaque type Packages {
+    pending: Map[Attempt, Upload]
+}
+
+pub fn packages() -> Packages {
+    Packages(pending: map.new())
+}
+
+pub fn cancel_upload(mut p: Packages, a: Attempt) {
+    let _ = map.remove(mut p.pending, a)
+}
+
+/// Lookup returns the verified encoded length. Missing or damaged entries need upload.
+pub fn stage_packages(
+    mut p: Packages,
+    a: Attempt,
+    manifest: List[Package],
+    held: List[Hash],
+    lookup: scoped fn(Hash) -> Result[Option[u64], String] waits,
+) -> List[Event] waits {
+    cancel_upload(mut p, a)
+    let mut seen: Map[Hash, ()] = map.new()
+    if list.is_empty(manifest) {
+        return [AssetsFailed(a, "empty package manifest")]
+    }
+    for entry in manifest {
+        if entry.len == 0 || entry.len > 67108864 || map.contains(seen, entry.root) {
+            return [AssetsFailed(a, "malformed package root manifest")]
+        }
+        map.insert(mut seen, entry.root, ())
+    }
+    let mut local: Map[Hash, ()] = map.new()
+    for root in held {
+        map.insert(mut local, root, ())
+    }
+    let mut needs: List[Package] = []
+    let mut events: List[Event] = []
+    let mut part: List[Bytes] = []
+    for entry in manifest {
+        if map.contains(local, entry.root) {
+            match lookup(entry.root) {
+                Error(take why) => return [AssetsFailed(a, take why)],
+                Ok(Some(n)) => {
+                    if n != entry.len {
+                        return [AssetsFailed(a, "held package length mismatch")]
+                    }
+                    continue
+                },
+                Ok(None) => (),
+            }
+        }
+        if list.len(part) == 4096 {
+            list.push(mut events, AssetsNeed(a, replace(mut part, []), false))
+        }
+        list.push(mut needs, clone(entry))
+        list.push(mut part, raw_hash(entry.root))
+    }
+    list.push(mut events, AssetsNeed(a, take part, true))
+    map.insert(mut p.pending, a, Upload(needs: take needs, next: 0, data: []))
+    take events
+}
+
+/// The store decodes the canonical package and installs without replacement.
+pub fn package_data(
+    mut p: Packages,
+    a: Attempt,
+    chunk: Bytes,
+    install: scoped fn(Hash, Bytes) -> Result[(), String] waits,
+) -> Event waits {
+    let Some(take upload) = map.remove(mut p.pending, a) else {
+        return AssetsFailed(a, "unknown upload")
+    }
+    let mut u = take upload
+    if u.next >= list.len(u.needs) {
+        return AssetsFailed(a, "no outstanding package root")
+    }
+    let root = u.needs[u.next].root
+    let size = u.needs[u.next].len
+    if list.len(chunk) != smaller(size - list.len(u.data), 65536) {
+        return AssetsFailed(a, "incorrect package chunk length")
+    }
+    list.append(mut u.data, chunk)
+    if list.len(u.data) == size {
+        if std.digest.domain_hash(b"hirsel.library-root.v1", u.data) != root {
+            return AssetsFailed(a, "package root mismatch")
+        }
+        if let Error(take why) = install(root, u.data) {
+            return AssetsFailed(a, take why)
+        }
+        u.data = []
+        u.next += 1
+    }
+    map.insert(mut p.pending, a, take u)
+    AssetsAccepted(a)
+}
+
+pub fn package_end(mut p: Packages, a: Attempt) -> Event {
+    if let Some(take u) = map.remove(mut p.pending, a) {
+        if u.next == list.len(u.needs) {
+            return PackagesStaged(a)
+        }
+    }
+    AssetsFailed(a, "incomplete package upload")
+}
+
+pub type SourceLimits {
+    content: u64,
+    encoded: u64,
+    lock: std.data.Limits
+}
+
+pub type Source {
+    tree: platform.launcher.Tree,
+    gate: Option[Hash]
+}
+
+fn count_word(mut hash: std.sha256.Sha256, size: u64) {
+    for i in 0u64 .. 8 {
+        std.sha256.add_byte(mut hash, int.truncate(size >> (i * 8)))
+    }
+}
+
+fn field(mut hash: std.sha256.Sha256, data: Bytes) {
+    count_word(mut hash, list.len(data))
+    std.sha256.add(mut hash, data, 0, list.len(data))
+}
+
+type Pin {
+    root: Hash,
+    approved: bool,
+    supplied: bool
+}
+
+type Submission {
+    tree: Hash,
+    lock: Hash,
+    pins: Map[String, Pin]
+}
+
+fn lock_pins(
+    data: Bytes,
+    limits: std.data.Limits,
+    approved: List[Bytes],
+    supplied: List[Hash],
+    hub: bool,
+) -> Result[Map[String, Pin], Failure] {
+    let published = std.lock.publication_pins(data, limits)
+        ?=> |_| Invalid("invalid publication lock")
+    let inventory = std.lock.inventory(data, limits) ?=> |_| Invalid("invalid lock inventory")
+    let mut pins: Map[String, Pin] = map.new()
+    for member in inventory.locals {
+        let Some(text) = view member.exact_root else {
+            continue
+        }
+        let Some(id) = view member.identity else {
+            return Error(Invalid("unnamed member"))
+        }
+        let root = std.hex.decode_fixed32(text) ?=> |_| Invalid("invalid member root")
+        let allowed = std.list.contains(approved, raw_hash(root))
+        if !allowed && !hub {
+            return Error(Denied("unapproved member root"))
+        }
+        map.insert(mut pins, clone(id), Pin(root, approved: allowed, supplied: hub))
+    }
+    for pin in published {
+        let root = std.hex.decode_fixed32(pin.root) ?=> |_| Invalid("invalid lock root")
+        let allowed = std.list.contains(approved, raw_hash(root))
+        let local = hub && std.list.contains(supplied, root)
+        if !allowed && !local {
+            return Error(Denied("unapproved package root"))
+        }
+        map.insert(mut pins, clone(pin.identity), Pin(root, approved: allowed, supplied: local))
+    }
+    Ok(take pins)
+}
+
+fn covered(s: Submission, e: platform.launcher.RootEvidence) -> bool {
+    if s.tree != e.tree || s.lock != e.lock || map.len(s.pins) != list.len(e.rows) {
+        return false
+    }
+    let mut size = 168u64
+    for i in 0u64 .. list.len(e.rows) {
+        let row = view e.rows[i]
+        size += 40 + string.byte_len(row.id)
+        if size > 1048576 || (i > 0 && e.rows[i - 1].id >= row.id) {
+            return false
+        }
+        let Some(pin) = map.get(s.pins, row.id) else {
+            return false
+        }
+        if row.root != pin.root {
+            return false
+        }
+        match row.usage {
+            NeedsApproval => if !pin.approved {
+                return false
+            },
+            SuppliedPure => if !pin.supplied {
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// The compiler receipt commits to the submission body, independently of the gate manifest.
+fn submission(
+    tree: platform.launcher.Tree,
+    limits: std.data.Limits,
+    approved: List[Bytes],
+    supplied: List[Hash],
+) -> Result[Submission, Failure] {
+    let mut hash = std.sha256.start()
+    field(mut hash, string.as_bytes(tree.package))
+    count_word(mut hash, list.len(tree.grants))
+    for grant in tree.grants {
+        field(mut hash, string.as_bytes(grant))
+    }
+    count_word(mut hash, list.len(tree.files))
+    let mut lock: Option[Hash] = None
+    let mut pins: Map[String, Pin] = map.new()
+    for f in tree.files {
+        field(mut hash, string.as_bytes(f.path))
+        field(mut hash, f.content)
+        if f.path == "hirsel.lock" {
+            pins = lock_pins(f.content, limits, approved, supplied, true)?
+            lock = Some(std.sha256.hash(f.content))
+        }
+    }
+    let Some(digest) = lock else {
+        return Error(Invalid("missing template lock"))
+    }
+    Ok(Submission(tree: std.sha256.finish(hash), lock: digest, pins: take pins))
+}
+
+fn plain_path(path: String) -> bool {
+    let raw = string.as_bytes(path)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) + 1 {
+        if i == list.len(raw) || raw[i] == 47 {
+            let part = list.slice(raw, start, i)
+            if list.is_empty(part) || part == b"." || part == b".." {
+                return false
+            }
+            start = i + 1
+        } else if raw[i] == 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn open_source(
+    data: Bytes,
+    gated: bool,
+    hub: bool,
+    limits: SourceLimits,
+    approved: List[Bytes],
+) -> Result[Source, Failure] {
+    if list.len(data) > limits.encoded {
+        return Error(Invalid("oversize source tree"))
+    }
+    let tree: platform.launcher.Tree = std.codec.decode(std.codec.of(), data)
+        ?=> |_| Invalid("malformed source tree")
+    if tree.package != "."
+        && (!plain_path(tree.package) || std.string.starts_with(tree.package, "-")) {
+        return Error(Invalid("invalid package directory"))
+    }
+    if list.len(tree.files) > 65536 {
+        return Error(Invalid("too many source files"))
+    }
+    if hub {
+        for grant in tree.grants {
+            if grant == "ChildCall" || std.string.starts_with(grant, "ChildCall:") {
+                return Error(Denied("child template requests ChildCall"))
+            }
+        }
+    }
+    let mut remaining = limits.content
+    let mut paths: Map[String, ()] = map.new()
+    let mut files: List[platform.launcher.ManifestFile] = []
+    for f in tree.files {
+        if !plain_path(f.path) || map.contains(paths, f.path) {
+            return Error(Invalid("invalid or duplicate source path"))
+        }
+        map.insert(mut paths, clone(f.path), ())
+        let n = list.len(f.content)
+        if n > remaining {
+            return Error(Invalid("source content exceeds limit"))
+        }
+        remaining -= n
+        if !hub && f.path == "hirsel.lock" {
+            let _ = lock_pins(f.content, limits.lock, approved, [], false)?
+        }
+        if gated || hub {
+            list.push(
+                mut files,
+                platform.launcher.ManifestFile(
+                    path: clone(f.path),
+                    digest: raw_hash(std.sha256.hash(f.content)),
+                    len: n,
+                ),
+            )
+        }
+    }
+    for f in tree.files {
+        let path = string.as_bytes(f.path)
+        for i in 0u64 .. list.len(path) {
+            if path[i] == 47 && map.contains(paths, string.slice(f.path, 0, i)) {
+                return Error(Invalid("source file is a directory"))
+            }
+        }
+    }
+    if hub
+        && (
+            !map.contains(paths, "hirsel.hcfg")
+                || !map.contains(paths, "hirsel.lock")
+                || !list.is_empty(tree.dirs)
+                || !list.is_empty(tree.required_entries)
+        ) {
+        return Error(Invalid("invalid hub source"))
+    }
+    let mut gate: Option[Hash] = None
+    if gated || hub {
+        let manifest = platform.launcher.Manifest(
+            package: clone(tree.package),
+            grants: clone(tree.grants),
+            dirs: clone(tree.dirs),
+            required_entries: clone(tree.required_entries),
+            files: take files,
+        )
+        let mut encoded: Bytes = []
+        std.codec.encode(std.codec.of(), mut encoded, manifest)
+            ?=> |_| Invalid("unencodable manifest")
+        gate = Some(std.sha256.hash(encoded))
+    }
+    Ok(Source(tree: take tree, gate))
+}

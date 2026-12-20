@@ -1,0 +1,183 @@
+type Destination {
+    pool: Option[runner.PoolId],
+    ceiling: Option[u64],
+    owners: Map[platform.launcher.Role, ()],
+}
+
+pub opaque type Supervisor {
+    limit: u64,
+    workers: Map[runner.PoolId, bool],
+    groups: Map[Group, Destination],
+}
+
+pub fn supervisor(slots: u64) -> Supervisor {
+    Supervisor(limit: slots, workers: map.new(), groups: map.new())
+}
+
+fn claim_worker(mut s: Supervisor, pool: runner.PoolId) -> bool {
+    if map.len(s.workers) >= s.limit || option.is_some(map.get(s.workers, pool)) {
+        return false
+    }
+    map.insert(mut s.workers, clone(pool), true)
+    true
+}
+
+fn worker_exited(mut s: Supervisor, pool: runner.PoolId) {
+    let _ = map.update(
+        mut s.workers,
+        pool,
+        scoped fn(mut live: bool) {
+            live = false
+        },
+    )
+}
+
+fn reaped(mut s: Supervisor, pool: runner.PoolId) -> bool {
+    if let Some(false) = map.get(s.workers, pool) {
+        for (_, group) in s.groups {
+            if group.pool == Some(clone(pool)) {
+                return false
+            }
+        }
+        let _ = map.remove(mut s.workers, pool)
+        return true
+    }
+    false
+}
+
+fn pool_for(l: Launch, enabled: bool) -> Option[runner.PoolId] {
+    let ServingMode(_, serve) = view l.mode else {
+        return None
+    }
+    if !enabled
+        || option.is_some(l.recording)
+        || (!list.is_empty(l.args) && std.string.starts_with(l.args[0], "--hirsel-")) {
+        return None
+    }
+    match view serve.room {
+        OwnerPool(name) => Some(Static(clone(name))),
+        RequiredRoom(Pool(id)) => Some(clone(id)),
+        RequiredRoom(Process) => None,
+    }
+}
+
+pub fn bind_destination(
+    mut s: Supervisor,
+    l: Launch,
+    packed_image: bool,
+) -> Result[Option[runner.PoolId], String] {
+    let role = platform.launcher.role_of(l.mode)
+    match role {
+        Serving(_) | StoreControl(_) => (),
+        _ => return Ok(None)
+    }
+    let pool = pool_for(l, packed_image && s.limit != 0)
+    if let Some(id) = view pool {
+        if let Some(false) = map.get(s.workers, id) {
+            return Error("unreaped pack worker")
+        }
+    }
+    if let Some(group) = map.get(s.groups, l.group) {
+        if group.pool != pool
+            || group.ceiling != l.memory
+            || (option.is_none(pool) && option.is_some(l.memory)) {
+            return Error("group destination changed")
+        }
+        if option.is_some(map.get(group.owners, role)) {
+            return Error("duplicate destination owner")
+        }
+    }
+    map.update_or_insert(
+        mut s.groups,
+        clone(l.group),
+        Destination(pool: clone(pool), ceiling: l.memory, owners: map.new()),
+        scoped fn(mut group: Destination) {
+            map.insert(mut group.owners, clone(role), ())
+        },
+    )
+    Ok(take pool)
+}
+
+pub fn unbind_destination(mut s: Supervisor, c: Child) {
+    let last = map.update(
+        mut s.groups,
+        c.group,
+        scoped fn(mut group: Destination) -> bool {
+            let _ = map.remove(mut group.owners, c.role)
+            map.len(group.owners) == 0
+        },
+    )
+    if last == Some(true) {
+        let _ = map.remove(mut s.groups, c.group)
+    }
+}
+
+pub type Probe = FleetOnly | Enrollment | LocalBucket | Catalog
+
+pub type Observation =
+    Waiting
+    | Applied
+    | Node(Option[u64], bool)
+    | Identified
+    | ProbeFailure(String)
+
+pub type Readiness = Ready | Retry | ProbeFleet
+
+pub fn readiness(mode: Probe, alive: bool, answer: Observation) -> Result[Readiness, String] {
+    if !alive {
+        return Error("main process exited")
+    }
+    match (mode, clone(answer)) {
+        (FleetOnly, _)
+            | (LocalBucket, Node(Some(1), true))
+            | (Catalog, Identified) => Ok(ProbeFleet),
+        (Enrollment, Applied) => Ok(Ready),
+        (Enrollment, ProbeFailure(why)) => Error(clone(why)),
+        _ => Ok(Retry),
+    }
+}
+
+pub type MainProcess {
+    pid: u64,
+    start: Option[u64]
+}
+
+pub fn ready(
+    mode: Probe,
+    main: Option[MainProcess],
+    inspect: scoped fn(u64) -> Result[Option[MainProcess], String] waits,
+    probe: scoped fn(Probe, u64) -> Result[Observation, String] waits,
+    fleet: scoped fn(u64) -> Result[bool, String] waits,
+    pause: scoped fn() -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    loop {
+        if let Some(expected) = view main {
+            if expected.pid == 0 {
+                return Error("invalid main PID")
+            }
+            let Some(current) = inspect(expected.pid)? else {
+                return Error("main process exited")
+            }
+            if current.pid != expected.pid
+                || (
+                    option.is_some(current.start)
+                        && option.is_some(expected.start)
+                        && expected.start != current.start
+                ) {
+                return Error("main PID reused")
+            }
+        }
+        let observation = match mode {
+            FleetOnly => Waiting,
+            _ => probe(mode, 2000)?
+        }
+        match readiness(mode, true, observation)? {
+            Ready => return Ok(()),
+            ProbeFleet => if fleet(2000)? {
+                return Ok(())
+            },
+            Retry => (),
+        }
+        pause()?
+    }
+}

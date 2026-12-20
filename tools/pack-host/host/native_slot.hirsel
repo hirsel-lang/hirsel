@@ -1,0 +1,208 @@
+// Only the trusted loader can issue these process-local identifiers. Never
+// derive an offer, execution identity or mount set from a peer's wire values.
+pub type Admission {
+    offer: u64,
+    scope: rt.runtime.ExecutionScope,
+}
+
+pub opaque type Execution {
+    runtime: Foreign[rt.runtime.Host],
+    slot: Option[rt.runtime.Slot],
+}
+
+fn admit_slot(
+    f: Foreign[rt.runtime.Host],
+    take opened: rt.runtime.Slot,
+    serving: bool,
+) -> Result[Execution, String] waits {
+    let mut slot = take opened
+    if serving {
+        let handle = rt.runtime.registration(slot)
+        if let Error(n) = rt.runtime.publish(mut slot, 0, handle, 0) {
+            rt.runtime.retire(take slot)
+            return Error("initial publication failed (errno \(n))")
+        }
+    }
+    if let Error(n) = rt.runtime.admit_entry(mut slot) {
+        rt.runtime.retire(take slot)
+        return Error("entry admission failed (errno \(n))")
+    }
+    Ok(Execution(runtime: f, slot: Some(take slot)))
+}
+
+fn open_serving(
+    f: Foreign[rt.runtime.Host],
+    a: Admission,
+    budget: u64,
+) -> Result[Execution, String] waits {
+    let slot = rt.runtime.open_serving(f, a.offer, a.scope, budget)
+        ?=> |n| "serving open failed (errno \(n))"
+    admit_slot(f, take slot, true)
+}
+
+pub fn prepare_native(
+    f: Foreign[rt.runtime.Host],
+    a: Admission,
+) -> Result[Execution, String] waits {
+    let slot = rt.runtime.open_prepare(f, a.offer, a.scope)
+        ?=> |n| "prepare open failed (errno \(n))"
+    admit_slot(f, take slot, false)
+}
+
+pub fn receive_native(
+    mut h: Host,
+    f: Foreign[rt.runtime.Host],
+    stream: Descriptor,
+    expected: (u32, u32),
+    dev: bool,
+    scope: Scope[Descriptor],
+    timeout_ms: i32,
+    budget: u64,
+    verify: scoped fn(Image) -> Result[Summary, String] waits,
+    register: scoped fn(
+        Reservation,
+        Scope[Descriptor],
+        Image,
+        Option[Inline[u8, 16]],
+        take List[Descriptor],
+        List[String],
+    ) -> Result[Admission, String] waits,
+) -> Result[Running[Execution], Refusal] waits {
+    receive_start(
+        mut h,
+        scoped fn(
+            ticket: Reservation,
+            context: Scope[Descriptor],
+            image: Image,
+            resolver: Option[Inline[u8, 16]],
+            take rights: List[Descriptor],
+            args: List[String],
+        ) -> Result[Execution, String] waits {
+            let a = register(ticket, context, image, resolver, take rights, args)?
+            if a.scope.epoch != context.epoch {
+                return Error("stale worker epoch")
+            }
+            open_serving(f, a, budget)
+        },
+        stream,
+        expected,
+        dev,
+        scope,
+        timeout_ms,
+        verify,
+    )
+}
+
+pub fn swap_native(
+    mut e: Execution,
+    offer: u64,
+    head: u64,
+    dev_lease: Option[u64],
+) -> Result[(), i32] waits {
+    let Some(take active) = replace(mut e.slot, None) else {
+        return Error(-1)
+    }
+    let mut slot = take active
+    let result1 = publish_native(mut slot, offer, head, dev_lease)
+    e.slot = Some(take slot)
+    result1
+}
+
+fn publish_native(
+    mut slot: rt.runtime.Slot,
+    offer: u64,
+    head: u64,
+    dev_lease: Option[u64],
+) -> Result[(), i32] waits {
+    let handle = match dev_lease {
+        Some(lease) => rt.runtime.stage_candidate(mut slot, offer, head, lease)?,
+        None => rt.runtime.stage_replacement(mut slot, offer, head)?,
+    }
+    if let Error(n) = rt.runtime.publish(mut slot, head, handle, option.unwrap_or(dev_lease, 0)) {
+        let abandoned = rt.runtime.abandon(mut slot, handle)
+        if option.is_some(dev_lease) || result.is_err(abandoned) {
+            let _ = rt.runtime.request_host_stop(mut slot)
+        }
+        return Error(n)
+    }
+    Ok(())
+}
+
+pub fn lend_native(
+    mut h: Host,
+    r: Running[Execution],
+    amount: u64,
+    now: u64,
+) -> Result[(), Refusal] {
+    widen(
+        mut h,
+        r.ticket,
+        amount,
+        now,
+        scoped fn(n: u64, ceiling: u64) -> Result[(), u64] {
+            rt.runtime.widen_unit_root(r.unit.runtime, n, ceiling)
+        },
+    )
+}
+
+pub fn refund_native(mut h: Host, r: Running[Execution], amount: u64) -> Result[(), Refusal] {
+    release(
+        mut h,
+        r.ticket,
+        amount,
+        scoped fn(n: u64) -> Result[(), u64] {
+            rt.runtime.give_back_unit_root(r.unit.runtime, n)
+        },
+    )
+}
+
+pub fn halt_native(
+    mut h: Host,
+    mut r: Running[Execution],
+    force: bool,
+    now: u64,
+) -> Result[(), Refusal] waits {
+    stop(mut h, r.ticket, now)?
+    let Some(take active) = replace(mut r.unit.slot, None) else {
+        return Error(Retired)
+    }
+    let mut slot = take active
+    let outcome = if force {
+        rt.runtime.request_host_stop(mut slot)
+    } else {
+        rt.runtime.drain(mut slot)
+    }
+    r.unit.slot = Some(take slot)
+    outcome ?=> |n| StartFailed("stop failed (errno \(n))")
+    Ok(())
+}
+
+pub fn collect_native(mut e: Execution) -> Result[rt.runtime.Progress, i32] waits {
+    let Some(take active) = replace(mut e.slot, None) else {
+        return Error(-1)
+    }
+    let mut slot = take active
+    let observed = rt.runtime.collect(mut slot)
+    if let Ok(progress) = view observed {
+        if option.is_some(progress.ended) {
+            rt.runtime.retire(take slot)
+            return take observed
+        }
+    }
+    e.slot = Some(take slot)
+    take observed
+}
+
+pub fn reap_native(
+    mut h: Host,
+    mut r: Running[Execution],
+) -> Result[rt.runtime.Progress, Refusal] waits {
+    {
+        let _ = current(h, r.ticket)?
+    }
+    let progress = collect_native(mut r.unit) ?=> |n| StartFailed("collection failed (errno \(n))")
+    if option.is_some(progress.ended) {
+        retire(mut h, clone(r.ticket))?
+    }
+    Ok(take progress)
+}

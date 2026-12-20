@@ -1,0 +1,231 @@
+type Digest = Inline[u8, 32]
+
+type Binding {
+    member: Digest,
+    signature: Digest,
+    scope: rt.runtime.ExecutionScope,
+}
+
+fn offer_checked(
+    rt1: Foreign[rt.runtime.Host],
+    raw: Bytes,
+    digest: Digest,
+    binding: Binding,
+    kind: u8,
+) -> Result[Admission, String] waits {
+    if target.arch != X86_64 {
+        return Error("unsupported leaf architecture")
+    }
+    let (text, offset) = mod.code.leaf(raw, digest, binding.member, binding.signature)?
+    let mut key: Bytes = []
+    mod.wire.put_hash(mut key, binding.member)
+    mod.wire.put_hash(mut key, binding.signature)
+    let id = rt.runtime.offer_leaf(rt1, text, offset, key, binding.scope, kind)
+        ?=> |n| "leaf offer failed (errno \(n))"
+    Ok(Admission(offer: id, scope: clone(binding.scope)))
+}
+
+fn call_leaf(f: Foreign[rt.runtime.Host], owner: u64) -> Result[(u64, u64), i32] waits {
+    let (pin, version) = rt.runtime.checkout(f, owner)?
+    let answer = rt.runtime.invoke(f, owner, pin)
+    rt.runtime.unpin(f, owner, pin)?
+    Ok((version, answer?))
+}
+
+fn drain_leaf(mut e: Execution) -> Result[(), i32] waits {
+    let Some(take active) = replace(mut e.slot, None) else {
+        return Error(-1)
+    }
+    let mut slot = take active
+    let stopped = rt.runtime.drain(mut slot)
+    rt.runtime.retire(take slot)
+    stopped
+}
+
+fn resident_name() -> Bytes {
+    string.into_bytes("compiler-\(settings.resident_digest()).sock")
+}
+
+pub fn stop_resident(live: main.Live) -> Result[(), String] waits {
+    rt.runtime.stop_local(live.runtime, resident_name()) ?=> |n| "resident stop failed (errno \(n))"
+    Ok(())
+}
+
+fn resident_socket(
+    live: main.Live,
+    take image: ops.pack.Image,
+    argv: List[Bytes],
+    idle: u64,
+) -> Result[Termination, String] waits {
+    let opened = ops.pack.consume_image(
+        take image,
+        scoped fn(fd: i32, _: Bytes) -> Result[rt.runtime.Local, i32] waits {
+            rt.runtime.listen_local(live.runtime, resident_name(), fd, argv, idle)
+        },
+    )
+        ?=> |_| "cannot lend sealed compiler"
+    let server = (take opened) ?=> |n| "resident bind failed (errno \(n))"
+    let mut empty: Option[Execution] = None
+    let result1 = serve_loop(live, server, mut empty, 0, 0)
+    rt.runtime.close_local(take server)
+    take result1
+}
+
+fn reply_leaf(
+    f: Foreign[rt.runtime.Host],
+    server: rt.runtime.Local,
+    mut active: Option[Execution],
+    owner: u64,
+    replacement: u64,
+    action: i32,
+) -> Result[(), String] waits {
+    if action == 2 && owner == 0 {
+        let _ = rt.runtime.reply_local(server, b"ready\n")
+        return Ok(())
+    }
+    let Some(take execution) = replace(mut active, None) else {
+        return Error("missing serving execution")
+    }
+    let mut e = take execution
+    if action == 4 {
+        let applied = swap_native(mut e, replacement, 1, None)
+        if result.is_err(applied) {
+            active = Some(take e)
+            let _ = rt.runtime.reply_local(server, b"refused\n")
+            return Ok(())
+        }
+    }
+    let progress = collect_native(mut e)
+    active = Some(take e)
+    let observed = progress ?=> |n| "collect failed (errno \(n))"
+    if option.is_some(observed.ended) {
+        return Error("worker exited")
+    }
+    let (version, answer) = call_leaf(f, owner) ?=> |n| "dispatch failed (errno \(n))"
+    let _ = rt.runtime.reply_local(server, string.as_bytes("ready \(version) \(answer)\n"))
+    Ok(())
+}
+
+fn serve_loop(
+    live: main.Live,
+    server: rt.runtime.Local,
+    mut active: Option[Execution],
+    owner: u64,
+    replacement: u64,
+) -> Result[Termination, String] waits {
+    stdout.write(live.stdout, "ready\n") ?=> |_| "cannot report readiness"
+    let mut watcher = task.spawn(live.tasks, bytes 65536, live.process, watch_process)
+    let mut outcome: Result[Termination, String] = Ok(Exited(0))
+    loop {
+        match task.try_join(take watcher) {
+            Ok(Ok(())) => return Ok(Signalled(15)),
+            Ok(Error(_)) => return Error("stop watcher failed"),
+            Error(take pending) => {
+                watcher = take pending
+            },
+        }
+        let action = rt.runtime.next_local(server)
+        if action == 1 {
+            break
+        }
+        if action < 0 {
+            outcome = Error("socket error \(action)")
+            break
+        }
+        if action != 0 {
+            if let Error(
+                take why,
+            ) = reply_leaf(live.runtime, server, mut active, owner, replacement, action) {
+                outcome = Error(take why)
+                break
+            }
+        }
+        host.wait_until(live.clock, host.mono_ns(live.clock)) ?=> |_| "server aborted"
+    }
+    task.cancel(mut watcher)
+    let _ = task.join(take watcher)
+    take outcome
+}
+
+fn from_file(
+    live: main.Live,
+    dir: Descriptor,
+    name: String,
+    pin: String,
+    binding: Binding,
+    kind: u8,
+) -> Result[Admission, String] waits {
+    let digest = std.hex.decode_fixed32(pin) ?=> |_| "expected module digest"
+    let file = ops.pack.open(dir, string.as_bytes(name)) ?=> |_| "cannot open module"
+    let meta = ops.pack.stat(file) ?=> |_| "cannot inspect module"
+    let verified = mod.mod_format.assemble_file(
+        file,
+        meta,
+        meta.size,
+        16777216,
+        digest,
+        None,
+        ops.pack.checked_file,
+        ops.pack.read_at,
+    )?
+    offer_checked(live.runtime, mod.mod_format.contents(verified), digest, binding, kind)
+}
+
+fn serve_module(
+    live: main.Live,
+    first: Admission,
+    second: Admission,
+) -> Result[Termination, String] waits {
+    let e = open_serving(live.runtime, first, 16777216)?
+    let mut active = Some(take e)
+    let opened = rt.runtime.listen_local(live.runtime, b"module.sock", -1, [], 0)
+    let result1 = match take opened {
+        Ok(take server) => {
+            let outcome = serve_loop(live, server, mut active, first.offer, second.offer)
+            let mut last = option.unwrap(take active)
+            let retired = drain_leaf(mut last)
+            rt.runtime.close_local(take server)
+            retired ?=> |n| "drain failed (errno \(n))"
+            take outcome
+        },
+        Error(n) => {
+            let mut last = option.unwrap(take active)
+            let _ = drain_leaf(mut last)
+            Error("bind failed (errno \(n))")
+        },
+    }
+    take result1
+}
+
+pub fn worker_command(live: main.Live, words: List[String]) -> Result[Termination, String] waits {
+    let dir = ops.pack.directory(live.f, b".") ?=> |_| "cannot open working directory"
+    if words[0] == "serve-places" {
+        return deploy_places(live, dir, words)
+    }
+    if words[0] == "offline-preflight" {
+        return offline_command(live, dir, words)
+    }
+    if words[0] == "packed-place" {
+        return compiler_command(live, dir, words)
+    }
+    if list.len(words) != 7 {
+        return Error("expected CURRENT DIGEST NEXT DIGEST MEMBER SIGNATURE")
+    }
+    let binding = Binding(
+        member: std.hex.decode_fixed32(words[5]) ?=> |_| "expected member",
+        signature: std.hex.decode_fixed32(words[6]) ?=> |_| "expected signature",
+        scope: rt.runtime.ExecutionScope(identity: 1, epoch: 1, mounts: 0),
+    )
+    let first = from_file(live, dir, words[1], words[2], binding, 0)?
+    let second = from_file(live, dir, words[3], words[4], binding, 2)
+    let outcome = match second {
+        Error(take why) => Error(take why),
+        Ok(b) => {
+            let done = serve_module(live, first, b)
+            rt.runtime.withdraw(live.runtime, b.offer)
+            take done
+        },
+    }
+    rt.runtime.withdraw(live.runtime, first.offer)
+    take outcome
+}

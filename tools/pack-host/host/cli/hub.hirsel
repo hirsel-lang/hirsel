@@ -1,0 +1,240 @@
+type Child = platform.launcher.Child
+
+type Ticket = runner.HubTicket
+
+type Flight {
+    child: Child,
+    charge: u64,
+    cancelled: bool,
+    policy: Option[runner.FrontPolicyCut]
+}
+
+pub opaque type Calls {
+    flights: Map[Ticket, Flight],
+    used: u64,
+    last: Option[Ticket],
+    previous: Option[Inline[u8, 16]],
+    detached: bool,
+    hello: bool,
+}
+
+pub fn calls() -> Calls {
+    Calls(flights: map.new(), used: 0, last: None, previous: None, detached: false, hello: false)
+}
+
+pub type Admission: key = Ignore | Forward | Refuse(u8)
+
+pub type Delivery = Answer(runner.HostReply) | Accept(runner.FrontPolicyCut)
+
+fn ask(c: runner.HostCommand) -> Option[(Ticket, u64, u64, u64)] {
+    match view c {
+        HostFrontPolicy(
+            t,
+            end,
+            cut,
+        ) => Some((t, end, list.len(cut.instances) * 8 + string.byte_len(cut.birth) + 40, 36)),
+        HostAppDelivery(t, end, arg)
+            | HostFrontDelivery(_, t, end, arg) => Some((t, end, list.len(arg), 48)),
+        HostFrontCall(
+            t,
+            slot,
+            birth,
+            _,
+            end,
+            arg,
+        ) => Some((t, end, list.len(arg), 128 + string.byte_len(slot) + string.byte_len(birth))),
+        HostHubCall(
+            t,
+            who,
+            _,
+            _,
+            name,
+            fence,
+            _,
+            _,
+            _,
+            _,
+            end,
+            arg,
+        ) => Some((
+            t,
+            end,
+            list.len(arg),
+            128 + string.byte_len(who) + string.byte_len(name) + list.len(fence),
+        )),
+        HostHubLink(t, source, end, arg) => {
+            let frame = match view source {
+                None => 128u64,
+                Some(
+                    s,
+                ) => 128u64
+                    + string.byte_len(s.caller)
+                    + string.byte_len(s.class_name)
+                    + list.len(s.fence),
+            }
+            Some((t, end, list.len(arg), frame))
+        },
+        HostChildCall(
+            t,
+            stamp,
+            target,
+            _,
+            _,
+            end,
+            arg,
+        ) => Some((
+            t,
+            end,
+            list.len(arg),
+            320
+                + string.byte_len(stamp.source.group.0)
+                + string.byte_len(stamp.class.class_name)
+                + list.len(stamp.class.fence)
+                + string.byte_len(stamp.birth)
+                + string.byte_len(target.group.0),
+        )),
+        _ => None,
+    }
+}
+
+pub fn forward(
+    mut h: Calls,
+    child: Child,
+    c: runner.HostCommand,
+    now_ns: Option[u64],
+    dispatch: scoped fn(Child, runner.HostCommand) -> Result[(), u8],
+) -> Admission {
+    let Some((t, end, n, frame)) = ask(c) else {
+        return Ignore
+    }
+    if h.detached || h.previous == Some(t.0) {
+        return Ignore
+    }
+    if let Some(last) = h.last {
+        if t.0 != last.0 || t.1 <= last.1 {
+            return Ignore
+        }
+    }
+    h.last = Some(t)
+    let Serving(_) = child.role else {
+        return Refuse(4)
+    }
+    if n > 65536 {
+        return Refuse(21)
+    }
+    let Some(now) = now_ns else {
+        return Refuse(5)
+    }
+    if now >= end {
+        return Refuse(20)
+    }
+    let charge = 3 * (frame + n + 65601 + 2 * string.byte_len(child.group.name))
+    if map.len(h.flights) >= 1024 || charge > 268435456 - h.used {
+        return Refuse(10)
+    }
+    let mut group = 0u64
+    for (_, f) in h.flights {
+        if f.child.group == child.group {
+            group += 1
+        }
+    }
+    if group >= 32 {
+        return Refuse(10)
+    }
+    if let Error(code) = dispatch(child, c) {
+        return Refuse(code)
+    }
+    let policy = match view c {
+        HostFrontPolicy(_, _, cut) => Some(clone(cut)),
+        _ => None
+    }
+    h.used += charge
+    map.insert(
+        mut h.flights,
+        t,
+        Flight(child: clone(child), charge, cancelled: false, policy: take policy),
+    )
+    Forward
+}
+
+pub fn cancel(mut h: Calls, child: Child, ticket: Ticket) -> Option[runner.HostCommand] {
+    map.update(
+        mut h.flights,
+        ticket,
+        fn(mut f) -> Option[runner.HostCommand] {
+            if f.cancelled || f.child != child {
+                return None
+            }
+            f.cancelled = true
+            Some(HostCallCancel(ticket))
+        },
+    )?
+}
+
+pub fn answer(mut h: Calls, child: Child, ticket: Ticket, take reply: Bytes) -> Option[Delivery] {
+    if map.get(h.flights, ticket)?.child != child {
+        return None
+    }
+    let f = map.remove(mut h.flights, ticket)?
+    h.used -= f.charge
+    if h.detached {
+        return None
+    }
+    if let Some(cut) = view f.policy {
+        if !f.cancelled && list.len(reply) == 9 && reply[0] == 0 {
+            let serial: u64 = list.word_le(reply, 1)
+            if serial != 0 {
+                return Some(Accept(clone(cut)))
+            }
+        }
+        return None
+    }
+    Some(Answer(PlaceCallAnswer(ticket, take reply)))
+}
+
+pub fn exited(mut h: Calls, child: Child) -> List[Delivery] {
+    let mut tickets: List[Ticket] = []
+    for (t, flight) in h.flights {
+        if flight.child == child {
+            list.push(mut tickets, t)
+        }
+    }
+    let mut out: List[Delivery] = []
+    for t in tickets {
+        if let Some(take d) = answer(mut h, child, t, [24]) {
+            list.push(mut out, take d)
+        }
+    }
+    take out
+}
+
+pub fn detach(mut h: Calls, hello: bool) -> List[(Child, runner.HostCommand)] {
+    h.hello = hello
+    h.detached = true
+    let mut pending: List[(Child, Ticket)] = []
+    for (t, f) in h.flights {
+        if !f.cancelled {
+            list.push(mut pending, (clone(f.child), t))
+        }
+    }
+    let mut out: List[(Child, runner.HostCommand)] = []
+    for (child, t) in pending {
+        if let Some(take c) = cancel(mut h, child, t) {
+            list.push(mut out, (clone(child), take c))
+        }
+    }
+    take out
+}
+
+pub fn inventory(mut h: Calls, send: scoped fn() -> bool) -> bool {
+    if !h.hello || !map.is_empty(h.flights) || !send() {
+        return false
+    }
+    if let Some(t) = h.last {
+        h.previous = Some(t.0)
+    }
+    h.last = None
+    h.hello = false
+    h.detached = false
+    true
+}

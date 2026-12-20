@@ -1,0 +1,307 @@
+type Hash = Inline[u8, 32]
+
+pub type Pin {
+    origin: Hash,
+    abi: Hash,
+    inventory: Hash,
+    target: u8,
+    role: u8,
+    grants: Bytes
+}
+
+pub type Kit {
+    origin: Hash,
+    table: Bytes,
+    target: u8,
+    approved: Map[u8, Bytes],
+    inputs: Map[u8, Hash]
+}
+
+pub type Run {
+    role: u8,
+    host: u8,
+    output: u8,
+    producer: Pin,
+    target: Option[Pin],
+    request: u64,
+    sequence: u32,
+    settings: Hash,
+    output_limit: u64,
+    items: List[Bytes],
+}
+
+pub type Outcome: key = Results(List[Bytes]) | Published(List[String])
+
+pub type Failure: key =
+    InvalidKit
+    | Standalone
+    | Provider(String)
+    | InvalidReply
+    | Engine(u64, Bytes)
+    | Publish(String)
+
+fn ordered(tags: Bytes, maximum: u8) -> bool {
+    for i in 0u64 .. list.len(tags) {
+        if tags[i] > maximum || (i != 0 && tags[i] <= tags[i - 1]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn inventory(kit: Kit) -> Option[Hash] {
+    if kit.target == 0 || kit.target > 5 {
+        return None
+    }
+    let mut out: Bytes = [2, 0, kit.target]
+    std.codec.put_u32(mut out, int.narrow(map.len(kit.approved)))
+    let mut roles = 0u64
+    for role in 0u8 .. 12u8 {
+        if let Some(grants) = map.get(kit.approved, role) {
+            if !ordered(grants, 10) {
+                return None
+            }
+            roles += 1
+            list.push(mut out, role)
+            list.push(mut out, int.narrow(list.len(grants)))
+            list.append(mut out, grants)
+        }
+    }
+    if roles != map.len(kit.approved) {
+        return None
+    }
+    std.codec.put_u32(mut out, int.narrow(map.len(kit.inputs)))
+    let mut inputs = 0u64
+    for tag in 0u8 .. 11u8 {
+        if let Some(digest) = map.get(kit.inputs, tag) {
+            inputs += 1
+            list.push(mut out, tag)
+            list.append(mut out, bytebuf.view_inline(digest, 0, 32))
+        }
+    }
+    if inputs != map.len(kit.inputs) {
+        return None
+    }
+    Some(std.sha256.hash(out))
+}
+
+fn rights(role: u8, target: bool) -> (Bytes, Bytes, Bytes) {
+    if target {
+        if role == 7 {
+            return ([9, 10], [9], [0, 1, 2, 3, 4, 9])
+        }
+        return ([9], [9], [1])
+    }
+    match role {
+        0 => ([0, 1, 2, 3, 4], [3], [0, 1, 2, 4]),
+        1 | 3 => ([0, 1], [0], [0, 1, 2, 4]),
+        2 => ([1, 4], [1], [0, 1, 2, 4]),
+        4 | 5 | 6 | 7 => ([1, 2, role + 1], [role + 1], [0, 1, 2, 4, role + 1]),
+        8 => ([1], [1], [0, 1, 2, 4]),
+        _ => ([1, 2], [1], [0, 1, 2, 4]),
+    }
+}
+
+fn admit(pin: Pin, kit: Kit, role: u8, target: u8, output: bool, mut inputs: List[Hash]) -> bool {
+    if role != pin.role
+        || target != pin.target
+        || kit.target != target
+        || pin.origin != kit.origin
+        || pin.abi != std.sha256.hash(kit.table)
+        || inventory(kit) != Some(pin.inventory)
+        || list.len(kit.table) < 3
+        || kit.table[0] != 2
+        || kit.table[1] != 0
+        || list.len(kit.table) - 3 != int.widen(kit.table[2]) {
+        return false
+    }
+    let tags = list.slice(kit.table, 3, list.len(kit.table))
+    if !ordered(tags, 11)
+        || list.contains(tags, 0u8)
+        || (!output && !list.contains(tags, role + 1)) {
+        return false
+    }
+    let Some(approved) = map.get(kit.approved, role) else {
+        return false
+    }
+    let (allowed, required, consumed) = rights(role, output)
+    for grant in pin.grants {
+        if !list.contains(allowed, grant) || !list.contains(approved, grant) {
+            return false
+        }
+    }
+    for grant in required {
+        if !list.contains(pin.grants, grant) {
+            return false
+        }
+    }
+    for tag in consumed {
+        let Some(digest) = map.get(kit.inputs, tag) else {
+            return false
+        }
+        list.push(mut inputs, clone(digest))
+    }
+    true
+}
+
+type Batch: codec {
+    version: u16,
+    operation: u8,
+    request: u64,
+    revision: Hash,
+    target: u8,
+    settings: Hash,
+    sequence: u32,
+    inputs: List[Hash],
+    limit: u64,
+    items: List[Bytes],
+}
+
+fn decode(batch: Batch, raw: Bytes) -> Result[List[Bytes], Failure] {
+    let mut c = std.cursor.new(raw)
+    let version: u16 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+    let op: u8 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+    let request: u64 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+    let seq: u32 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+    let revision = std.cursor.take_fixed32(mut c) ?=> |_| InvalidReply
+    let n: u32 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+    if version != 2
+        || op != batch.operation
+        || request != batch.request
+        || seq != batch.sequence
+        || revision != batch.revision
+        || int.widen(n) != list.len(batch.items) {
+        return Error(InvalidReply)
+    }
+    let mut slots: Map[u32, (u8, Bytes)] = map.new()
+    let mut room = batch.limit
+    for _ in 0u32 .. n {
+        let index: u32 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+        let kind: u8 = std.cursor.take_le(mut c) ?=> |_| InvalidReply
+        if index >= n || kind > 1 || map.contains(slots, index) {
+            return Error(InvalidReply)
+        }
+        let data = std.cursor.take_frame(mut c, U32Le, room) ?=> |_| InvalidReply
+        room -= list.len(data)
+        map.insert(mut slots, index, (kind, clone(data)))
+    }
+    std.cursor.end(c) ?=> |_| InvalidReply
+    let mut out: List[Bytes] = []
+    for i in 0u32 .. n {
+        let (kind, take data) = option.unwrap(map.remove(mut slots, i))
+        if kind == 1 {
+            return Error(Engine(int.widen(i), take data))
+        }
+        list.push(mut out, take data)
+    }
+    Ok(take out)
+}
+
+pub fn run(
+    take run: Run,
+    producer: Kit,
+    target: Option[Kit],
+    call: scoped fn(Bytes) -> Result[Bytes, String] waits,
+    publish: scoped fn(List[(String, String)], List[Bytes]) -> Result[(), String] waits,
+) -> Result[Outcome, Failure] waits {
+    if run.role == 11 {
+        return Error(Standalone)
+    }
+    let needs = (run.role >= 4 && run.role <= 7) || run.role >= 9
+    let mut inputs: List[Hash] = []
+    if run.role > 10
+        || option.is_some(run.target) != needs
+        || !admit(run.producer, producer, run.role, run.host, false, mut inputs) {
+        return Error(InvalidKit)
+    }
+    if let Some(pin) = view run.target {
+        let Some(kit) = view target else {
+            return Error(InvalidKit)
+        }
+        if !admit(pin, kit, run.role, run.output, true, mut inputs) {
+            return Error(InvalidKit)
+        }
+    }
+    let mut owned = take run
+    let batch = Batch(
+        version: 2,
+        operation: owned.role + 1,
+        request: owned.request,
+        revision: inputs[1],
+        target: if needs {
+            owned.output
+        } else {
+            owned.host
+        },
+        settings: owned.settings,
+        sequence: owned.sequence,
+        inputs: take inputs,
+        limit: owned.output_limit,
+        items: replace(mut owned.items, []),
+    )
+    let codec: std.codec.Codec[Batch] = std.codec.of()
+    let mut raw: Bytes = []
+    std.codec.encode(codec, mut raw, batch) ?=> |_| InvalidKit
+    let reply = call(raw) ?=> |why| Provider(clone(why))
+    let out = decode(batch, reply)?
+    if !list.contains(owned.producer.grants, 2u8) {
+        return Ok(Results(take out))
+    }
+    let mut names: List[String] = []
+    let mut staged: List[(String, String)] = []
+    for i in 0u64 .. list.len(out) {
+        list.push(mut staged, (".item-\(i).partial", "item-\(i)"))
+        list.push(mut names, "item-\(i)")
+    }
+    publish(staged, out) ?=> |why| Publish(clone(why))
+    Ok(Published(take names))
+}
+
+// The caller provides a private, empty output directory for this operation.
+// Only paths derived from a validated item index cross this boundary.
+fn stage(out: Dir, values: List[Bytes]) -> Result[(), String] waits {
+    for i in 0u64 .. list.len(values) {
+        let mut file = host.open(out, ".item-\(i).partial", CreateNew)
+            ?=> |_| "cannot stage kit item"
+        host.write(mut file, values[i]) ?=> |_| "cannot write kit item"
+        host.close(take file) ?=> |_| "cannot close kit item"
+    }
+    for i in 0u64 .. list.len(values) {
+        durable.publish(out, ".item-\(i).partial", "item-\(i)", Replace)
+            ?=> |_| "cannot publish kit item"
+    }
+    Ok(())
+}
+
+pub fn run_into(
+    take job: Run,
+    producer: Kit,
+    target: Option[Kit],
+    out: Dir,
+    call: scoped fn(Bytes) -> Result[Bytes, String] waits,
+) -> Result[Outcome, Failure] waits {
+    run(
+        take job,
+        producer,
+        target,
+        call,
+        fn(paths, values) -> Result[(), String] waits {
+            for (tmp, name) in paths {
+                let Error(NotFound) = host.stat(out, tmp) else {
+                    return Error("occupied kit stage")
+                }
+                let Error(NotFound) = host.stat(out, name) else {
+                    return Error("occupied kit output")
+                }
+            }
+            let done = stage(out, values)
+            if result.is_err(done) {
+                for (tmp, name) in paths {
+                    let _ = host.remove(out, tmp)
+                    let _ = host.remove(out, name)
+                }
+            }
+            take done
+        },
+    )
+}

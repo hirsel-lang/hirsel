@@ -1,0 +1,412 @@
+pub type Receipt: codec {
+    image_serial: u64,
+    store_hi: u64,
+    store_lo: u64,
+    branch: u32,
+    head: u64,
+    activation: u64,
+    connection: u64,
+    ordinal: u64,
+    kind: u8,
+    position: u64,
+    entry: Bytes,
+    args: Bytes,
+    issuer: u8,
+    subject: Bytes,
+    call_version: u64,
+    at: u64,
+    seed: u64,
+    trace: Bytes,
+    outcome: Bytes,
+}
+
+pub fn receipt(raw: Bytes) -> Option[Receipt] {
+    let c: std.codec.Codec[Receipt] = std.codec.of()
+    let r = result.ok(std.codec.decode(c, raw))?
+    if r.image_serial == 0
+        || r.activation == 0
+        || r.connection == 0
+        || r.ordinal == 0
+        || r.kind > 3 {
+        return None
+    }
+    Some(take r)
+}
+
+type Response: codec {
+    status: u8,
+    opened: u64,
+    serial: u64,
+    grant: u64,
+    first: u64,
+    last: u64,
+    total: u64,
+    data: Bytes,
+}
+
+pub type Source: key {
+    session: u64,
+    member: u64,
+    epoch: u64,
+    store: (u64, u64),
+    opened: u64,
+}
+
+pub type Event: key = Frame(Source, u64, u64, u64, u64, Bytes) | Gap(Source) | Closed(Source)
+
+type Op: key = Grant | Status | Fetch | Ack | Close
+
+type Prefix {
+    first: u64,
+    last: u64,
+    total: u64,
+    offset: u64,
+}
+
+fn empty() -> Prefix {
+    Prefix(first: 0, last: 0, total: 0, offset: 0)
+}
+
+type Route {
+    source: Source,
+    activation: u64,
+    staged: Option[u64],
+    ask: u64,
+    grant: u64,
+    transport: u64,
+    chunk: u64,
+    prefix: Prefix,
+    through: u64,
+    next: Op,
+    pending: Option[u64],
+    checking_close: bool,
+    due: u64,
+    draining: bool,
+    synced: Option[u64],
+}
+
+pub opaque type History {
+    limit: u64,
+    used: u64,
+    peak: u64,
+    next: u64,
+    timeout: u64,
+    poll: u64,
+    routes: Map[u64, Route],
+}
+
+pub fn history(
+    limit: u64,
+    base: u64,
+    timeout: u64,
+    poll: u64,
+    recording_or_replaying: bool,
+) -> Option[History] {
+    if recording_or_replaying || limit == 0 || limit < base {
+        return None
+    }
+    Some(History(limit, used: base, peak: base, next: 1, timeout, poll, routes: map.new()))
+}
+
+pub fn usage(h: History) -> (u64, u64) {
+    (h.used, h.peak)
+}
+
+pub fn synced(h: History, since: u64) -> bool {
+    for (_, r) in h.routes {
+        let Some(at) = r.synced else {
+            return false
+        }
+        if at < since {
+            return false
+        }
+    }
+    true
+}
+
+pub fn open(
+    mut h: History,
+    session: u64,
+    member: u64,
+    epoch: u64,
+    store: (u64, u64),
+    activation: u64,
+    route_and_envelopes: u64,
+) -> Option[u64] {
+    if session == 0
+        || member == 0
+        || epoch == 0
+        || activation == 0
+        || h.next == 18446744073709551615 {
+        return None
+    }
+    let room = h.limit - h.used
+    if route_and_envelopes > room || room - route_and_envelopes < 832 {
+        return None
+    }
+    let fixed = route_and_envelopes + 768
+    let chunk = std.order.min(65536u64, (room - fixed) / 64)
+    let transport = fixed + 8 * chunk
+    let grant = (room - transport) / 2
+    let opened = h.next
+    h.next += 1
+    h.used += transport + grant
+    h.peak = std.order.max(h.peak, h.used)
+    let source = Source(session, member, epoch, store, opened)
+    map.insert(
+        mut h.routes,
+        opened,
+        Route(
+            source,
+            activation,
+            staged: None,
+            ask: 0,
+            grant,
+            transport,
+            chunk,
+            prefix: empty(),
+            through: 0,
+            next: Grant,
+            pending: None,
+            checking_close: false,
+            due: 0,
+            draining: false,
+            synced: None,
+        ),
+    )
+    Some(opened)
+}
+
+pub fn drain(mut h: History, id: u64) {
+    let _ = map.update(
+        mut h.routes,
+        id,
+        fn(mut r) {
+            r.draining = true
+            r.due = 0
+        },
+    )
+}
+
+pub fn replacement(mut h: History, id: u64, reply: runner.HostReply) {
+    let _ = map.update(
+        mut h.routes,
+        id,
+        fn(mut r) {
+            match view reply {
+                PlaceStaged(v, _) => {
+                    r.staged = Some(v)
+                },
+                PlacePublished => {
+                    if let Some(v) = r.staged {
+                        r.activation = v
+                        r.staged = None
+                    }
+                },
+                _ => (),
+            }
+        },
+    )
+}
+
+pub fn lost(mut h: History, id: u64) {
+    if let Some(r) = map.remove(mut h.routes, id) {
+        h.used -= r.transport
+        // Disconnection does not prove that the writer relinquished its grant.
+        if r.ask == 0 {
+            h.used -= r.grant
+        }
+    }
+}
+
+fn fetch_size(r: Route) -> u64 {
+    std.order.min(r.chunk, r.prefix.total - r.prefix.offset)
+}
+
+fn send(mut r: Route, timeout: u64, now: u64) -> Option[runner.HostCommand] {
+    if now < r.due || r.ask == 18446744073709551615 {
+        return None
+    }
+    if let Some(at) = r.pending {
+        if int.saturating_sub(now, at) < timeout || r.next == Status || r.next == Fetch {
+            return None
+        }
+        r.checking_close = r.next == Close
+        r.next = Status
+    }
+    r.ask += 1
+    r.pending = Some(now)
+    let (tag, value, offset): (u8, u64, u64) = match r.next {
+        Grant => (0, r.grant, 0),
+        Status => (1, 0, 0),
+        Fetch => (2, fetch_size(r), r.prefix.offset),
+        Ack => (3, r.prefix.total, r.prefix.last),
+        Close => (4, 0, 0),
+    }
+    let mut body: Bytes = list.with_capacity(65)
+    for n in [
+        r.source.session,
+        r.source.member,
+        r.source.epoch,
+        r.source.opened,
+        r.activation,
+        1u64,
+    ] {
+        list.put_word_le(mut body, n)
+    }
+    list.push(mut body, tag)
+    list.put_word_le(mut body, value)
+    list.put_word_le(mut body, offset)
+    Some(HostHistory(r.ask, DeskOperator, take body))
+}
+
+pub fn issue(mut h: History, id: u64, now: u64) -> Option[runner.HostCommand] {
+    let timeout = h.timeout
+    map.update(
+        mut h.routes,
+        id,
+        fn(mut r) -> Option[runner.HostCommand] {
+            send(mut r, timeout, now)
+        },
+    )?
+}
+
+fn advance(mut r: Route, ask: u64, reply: Response, due: u64) -> Option[Event] {
+    let sent = r.pending?
+    if ask != r.ask {
+        return None
+    }
+    let bound = reply.opened == r.source.opened && reply.serial == 1
+    if reply.status != 0 {
+        if !bound && (reply.opened != 0 || reply.serial != 0) {
+            return None
+        }
+        let gap = bound && reply.status == 9 && r.next != Close
+        if gap {
+            r.draining = true
+        }
+        r.pending = None
+        r.next = if r.draining {
+            Close
+        } else {
+            Status
+        }
+        r.due = due
+        return if gap {
+            Some(Gap(clone(r.source)))
+        } else {
+            None
+        }
+    }
+    if !bound {
+        return None
+    }
+    let n = list.len(reply.data)
+    if r.next == Close || r.checking_close {
+        if reply.grant == 0 && reply.total == 0 && n == 0 {
+            return Some(Closed(clone(r.source)))
+        }
+        if r.checking_close && reply.grant == r.grant {
+            r.checking_close = false
+            r.pending = None
+            r.next = Close
+        }
+        return None
+    }
+    if reply.grant != r.grant || reply.total > r.grant {
+        return None
+    }
+    if r.next == Status && r.prefix.total != 0 {
+        if n != 0 {
+            return None
+        }
+        if reply.first == r.prefix.first
+            && reply.last >= r.prefix.last
+            && reply.total >= r.prefix.total {
+            r.next = if r.prefix.offset == r.prefix.total {
+                Ack
+            } else {
+                Fetch
+            }
+            r.pending = None
+            return None
+        }
+        if r.prefix.offset != r.prefix.total || (reply.total != 0 && reply.first <= r.prefix.last) {
+            return None
+        }
+        r.through = r.prefix.last
+        r.prefix = empty()
+    }
+    let mut event: Option[Event] = None
+    if r.next == Fetch {
+        if reply.first != r.prefix.first
+            || reply.last < r.prefix.last
+            || reply.total < r.prefix.total
+            || n == 0
+            || n > fetch_size(r) {
+            return None
+        }
+        event = Some(Frame(
+            clone(r.source),
+            r.prefix.first,
+            r.prefix.last,
+            r.prefix.total,
+            r.prefix.offset,
+            clone(reply.data),
+        ))
+        r.prefix.offset += n
+        if r.prefix.offset == r.prefix.total {
+            r.next = Ack
+        }
+    } else if n != 0 {
+        return None
+    } else if r.next == Ack {
+        r.through = r.prefix.last
+        r.prefix = empty()
+        r.next = if r.draining {
+            Close
+        } else {
+            Status
+        }
+    } else if reply.total != 0 {
+        if reply.first <= r.through || reply.last < reply.first {
+            return None
+        }
+        r.prefix = Prefix(first: reply.first, last: reply.last, total: reply.total, offset: 0)
+        r.next = Fetch
+    } else {
+        r.synced = Some(sent)
+        r.next = if r.draining && r.next == Status {
+            Close
+        } else {
+            Status
+        }
+        if !r.draining {
+            r.due = due
+        }
+    }
+    r.pending = None
+    take event
+}
+
+pub fn answer(mut h: History, id: u64, ask: u64, body: Bytes, now: u64) -> Option[Event] {
+    if list.len(body) > 65589 {
+        return None
+    }
+    let c: std.codec.Codec[Response] = std.codec.of()
+    let reply = result.ok(std.codec.decode(c, body))?
+    let due = int.saturating_add(now, h.poll)
+    let event = map.update(
+        mut h.routes,
+        id,
+        fn(mut r) -> Option[Event] {
+            advance(mut r, ask, reply, due)
+        },
+    )?
+    if let Some(Closed(_)) = view event {
+        if let Some(r) = map.remove(mut h.routes, id) {
+            h.used -= r.transport + r.grant
+        }
+    }
+    take event
+}

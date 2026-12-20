@@ -1,0 +1,301 @@
+pub type Limits: codec + key {
+    recipe_bytes: u64,
+    closure_objects: u64,
+    object_bytes: u64,
+    decoded_bytes: u64,
+    members: u64,
+    edges: u64,
+    nesting: u64,
+}
+
+pub type Check: codec + key {
+    kind: launch_grant.GrantKind,
+    name: String,
+    values: List[String]
+}
+
+type Installed: codec {
+    target: String,
+    pin: String,
+    record: Bytes
+}
+
+type Verdict: codec {
+    check: Check,
+    refusal: Option[String]
+}
+
+type ServingRequest: codec {
+    bundle: Bytes,
+    root: Hash,
+    limits: Limits,
+    packed: bool,
+    installed: List[Installed],
+    verdicts: List[Verdict],
+}
+
+type Executor: codec = Packed | ProcessOnly(String)
+
+type WirePlan: codec {
+    parameters: List[Parameter],
+    net_rules: List[String],
+    unix_roots: List[(String, String)],
+    env_patterns: Option[String],
+    root_limit: u64,
+    place_allowance: Option[u64],
+    accepts_place_links: bool,
+    target: String,
+    executor: Executor,
+}
+
+type StopReason: codec =
+    Needs(List[(String, String)], List[Check])
+    | Rejected(String)
+    | NeedsP3(String, Hash)
+
+type ServingReply: codec = Planned(WirePlan) | Unplanned(StopReason)
+
+pub type Policy {
+    recording: bool,
+    retained: Option[Hash],
+    foreign: List[String],
+    exec: List[String]
+}
+
+pub type Approval {
+    plan: Plan,
+    audits: List[String],
+    exec: List[String]
+}
+
+fn verdict(
+    check: Check,
+    policy: Option[Policy],
+    validate: scoped fn(Check) -> Option[String],
+) -> Option[String] {
+    if let Some(take why) = validate(check) {
+        return Some(take why)
+    }
+    let Some(p) = view policy else {
+        return None
+    }
+    match check.kind {
+        Foreign => if list.len(check.values) != 1
+            || !std.list.contains(p.foreign, check.values[0]) {
+            return Some("unapproved Foreign grant")
+        },
+        Exec => {
+            if list.len(check.values) < 2 {
+                return Some("invalid Exec binding")
+            }
+            let mut request = "\(check.values[0]) "
+            std.string.join(mut request, list.slice(check.values, 1, list.len(check.values)), ",")
+            if !std.list.contains(p.exec, request) {
+                return Some("unapproved Exec grant")
+            }
+        },
+        _ => (),
+    }
+    None
+}
+
+fn projected(w: WirePlan) -> Plan {
+    let resources = Resources(
+        parameters: clone(w.parameters),
+        net_rules: clone(w.net_rules),
+        unix_roots: clone(w.unix_roots),
+        env_patterns: clone(w.env_patterns),
+        accepts_place_links: w.accepts_place_links,
+    )
+    let dedicated: Option[String] = match view w.executor {
+        Packed => None,
+        ProcessOnly(reason) => Some(clone(reason))
+    }
+    Plan(
+        resources: take resources,
+        root_limit: w.root_limit,
+        place_allowance: w.place_allowance,
+        target: clone(w.target),
+        dedicated: take dedicated,
+    )
+}
+
+/// Exchange with admit-serving. Structured grant parsing and prepared records
+/// come from the same installation that will open the admitted image.
+pub fn serving(
+    take bundle: Bytes,
+    root: Hash,
+    limits: Limits,
+    packed: bool,
+    policy: Option[Policy],
+    exchange: scoped fn(Bytes) -> Result[Bytes, String] waits,
+    prepared: scoped fn(String, String) -> Result[Bytes, String] waits,
+    validate: scoped fn(Check) -> Option[String],
+    prove: scoped fn(String, Hash) -> Result[(Option[Hash], Option[Hash]), String] waits,
+) -> Result[Approval, String] waits {
+    let mut request = ServingRequest(
+        bundle: take bundle,
+        root,
+        limits: clone(limits),
+        packed,
+        installed: [],
+        verdicts: [],
+    )
+    let mut records: Map[(String, String), ()] = map.new()
+    let mut answered: Map[Check, ()] = map.new()
+    let mut proof: Option[(Option[Hash], Option[Hash])] = None
+    loop {
+        let mut data: Bytes = []
+        std.codec.encode(std.codec.of(), mut data, request) ?=> |_| "cannot encode serving request"
+        if let Some(p) = view policy {
+            std.codec.put_bool(mut data, p.recording)
+            std.codec.encode(std.codec.of(), mut data, p.retained)
+                ?=> |_| "invalid retained closure"
+            if let Some(pair) = proof {
+                std.codec.encode(std.codec.of(), mut data, pair) ?=> |_| "invalid P3 proof"
+            }
+        }
+        let reply = exchange(data)?
+        let mut at = 0u64
+        let result: ServingReply = std.codec.take_with(reply, mut at, std.codec.of())
+            ?=> |_| "malformed serving reply"
+        let mut audits: List[String] = []
+        let mut exec: List[String] = []
+        if let Planned(_) = view result {
+            if option.is_some(policy) {
+                audits = std.codec.take_with(reply, mut at, std.codec.of_list())
+                    ?=> |_| "malformed audits"
+                exec = std.codec.take_with(reply, mut at, std.codec.of_list())
+                    ?=> |_| "malformed exec requests"
+            }
+        }
+        if at != list.len(reply) {
+            return Error("trailing serving data")
+        }
+        match take result {
+            Planned(
+                take plan,
+            ) => return Ok(Approval(plan: projected(plan), audits: take audits, exec: take exec)),
+            Unplanned(Rejected(take why)) => return Error(take why),
+            Unplanned(NeedsP3(take target, pin)) => {
+                if option.is_none(policy) || option.is_some(proof) {
+                    return Error("unexpected P3 proof request")
+                }
+                proof = Some(prove(target, pin)?)
+            },
+            Unplanned(Needs(take missing, take checks)) => {
+                answer_needs(
+                    mut request,
+                    mut records,
+                    mut answered,
+                    missing,
+                    checks,
+                    policy,
+                    prepared,
+                    validate,
+                )?
+            },
+        }
+    }
+}
+
+fn answer_needs(
+    mut request: ServingRequest,
+    mut records: Map[(String, String), ()],
+    mut answered: Map[Check, ()],
+    missing: List[(String, String)],
+    checks: List[Check],
+    policy: Option[Policy],
+    prepared: scoped fn(String, String) -> Result[Bytes, String] waits,
+    validate: scoped fn(Check) -> Option[String],
+) -> Result[(), String] waits {
+    let mut progress = false
+    for (target, pin) in missing {
+        let key = (clone(target), clone(pin))
+        if map.contains(records, key) {
+            continue
+        }
+        let record = prepared(target, pin)?
+        list.push(
+            mut request.installed,
+            Installed(target: clone(target), pin: clone(pin), record: take record),
+        )
+        map.insert(mut records, take key, ())
+        progress = true
+    }
+    for check in checks {
+        if map.contains(answered, check) {
+            continue
+        }
+        let refusal = verdict(check, policy, validate)
+        list.push(mut request.verdicts, Verdict(check: clone(check), refusal: take refusal))
+        map.insert(mut answered, clone(check), ())
+        progress = true
+    }
+    if !progress {
+        return Error("repeated serving request")
+    }
+    Ok(())
+}
+
+pub type Evaluation: codec {
+    status: u8,
+    stdout: Bytes,
+    stderr: Bytes
+}
+
+type DescribeReply: codec = Evaluated(Evaluation) | Undescribed(StopReason)
+
+pub fn describe(
+    take bundle: Bytes,
+    root: Hash,
+    limits: Limits,
+    image: Bytes,
+    digest: Hash,
+    n_place: u64,
+    preview: Option[Bytes],
+    exchange: scoped fn(Bytes, bool) -> Result[Bytes, String] waits,
+    prepared: scoped fn(String, String) -> Result[Bytes, String] waits,
+    validate: scoped fn(Check) -> Option[String],
+) -> Result[Evaluation, String] waits {
+    let mut request = ServingRequest(
+        bundle: take bundle,
+        root,
+        limits: clone(limits),
+        packed: true,
+        installed: [],
+        verdicts: [],
+    )
+    let mut records: Map[(String, String), ()] = map.new()
+    let mut answered: Map[Check, ()] = map.new()
+    loop {
+        let mut data: Bytes = []
+        std.codec.encode(std.codec.of(), mut data, request) ?=> |_| "cannot encode serving request"
+        std.codec.put_bytes(mut data, image) ?=> |_| "oversize packed image"
+        list.append(mut data, raw_hash(digest))
+        std.codec.put_u64(mut data, n_place)
+        if let Some(input) = view preview {
+            std.codec.put_bytes(mut data, input) ?=> |_| "oversize preview"
+        }
+        let reply = exchange(data, option.is_some(preview))?
+        let decoded: DescribeReply = std.codec.decode(std.codec.of(), reply)
+            ?=> |_| "malformed describe reply"
+        match take decoded {
+            Evaluated(take output) => return Ok(take output),
+            Undescribed(Rejected(take why)) => return Error(take why),
+            Undescribed(NeedsP3(..)) => return Error("unexpected P3 proof request"),
+            Undescribed(Needs(take missing, take checks)) => {
+                answer_needs(
+                    mut request,
+                    mut records,
+                    mut answered,
+                    missing,
+                    checks,
+                    None,
+                    prepared,
+                    validate,
+                )?
+            },
+        }
+    }
+}

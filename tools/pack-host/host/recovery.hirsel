@@ -1,0 +1,254 @@
+pub type Record: key {
+    identity: Hash,
+    digest: Hash,
+    recipe: Hash,
+    link: Hash,
+    packed: bool
+}
+
+pub type Evidence = StoreImage(Option[Bytes]) | BucketClaim(Bytes)
+
+pub type Lookup = ByIdentity(Hash) | ByDigest(Hash)
+
+pub type Release = Retained(Record) | Archived(Hash, String)
+
+pub opaque type Verified {
+    release: Release,
+    pin: Option[Hash],
+    digest: Option[Hash],
+    claim: Option[Bytes]
+}
+
+fn image_digest(raw: Bytes) -> Result[Hash, String] {
+    let description = runner.decode_description(raw) ?=> |_| "invalid saved Describe"
+    hash_of(description.digest)
+}
+
+fn check_record(proof: Verified, record: Record) -> Result[(), String] {
+    if option.is_some(proof.pin) && proof.pin != Some(record.identity) {
+        return Error("restored assembly identity mismatch")
+    }
+    if option.is_some(proof.digest) && proof.digest != Some(record.digest) {
+        return Error("restored executable mismatch")
+    }
+    if option.is_some(proof.claim) && record.packed {
+        return Error("bucket adoption requires dedicated execution")
+    }
+    match view proof.release {
+        Retained(old) => if old != record {
+            return Error("retained record changed")
+        },
+        Archived(root, _) => if root != record.recipe {
+            return Error("archived recipe changed")
+        },
+    }
+    Ok(())
+}
+
+pub fn release_source(proof: Verified) -> View[Release] in proof {
+    view proof.release
+}
+
+/// A failed record read is different from a collected assembly.
+pub fn inspect(
+    plan: platform.operator.Recovery,
+    inspect_store: scoped fn(platform.operator.Recovery) -> Result[Evidence, String] waits,
+    lookup: scoped fn(Lookup) -> Result[Option[Record], String] waits,
+) -> Result[Verified, String] waits {
+    let mut pin: Option[Hash] = None
+    if let Some(raw) = view plan.assembly {
+        pin = Some(hash_of(raw)?)
+    }
+    if let Some(bucket) = view plan.bucket {
+        if !std.string.starts_with(bucket.profile, "/") || option.is_none(pin) {
+            return Error("bucket needs absolute profile and assembly")
+        }
+    }
+    let mut digest: Option[Hash] = None
+    let mut claim: Option[Bytes] = None
+    match inspect_store(plan)? {
+        BucketClaim(take data) => {
+            if option.is_none(plan.bucket) || list.is_empty(data) {
+                return Error("unexpected bucket evidence")
+            }
+            claim = Some(take data)
+        },
+        StoreImage(take saved) => {
+            if option.is_some(plan.bucket) {
+                return Error("missing bucket claim")
+            }
+            if let Some(raw) = view saved {
+                digest = Some(image_digest(raw)?)
+            }
+        },
+    }
+    let key: Lookup = match pin {
+        Some(id) => ByIdentity(id),
+        None => match digest {
+            Some(image) => ByDigest(image),
+            None => return Error("unactivated child requires assembly")
+        },
+    }
+    let release: Release = match lookup(key)? {
+        Some(take record) => Retained(take record),
+        None => {
+            if option.is_none(digest) && (option.is_none(claim) || plan.activation == 0) {
+                return Error("unactivated release has no archive")
+            }
+            let Some(source) = view plan.code else {
+                return Error("missing code source")
+            }
+            let recipe = hash_of(source.recipe)?
+            if recipe == [0u8; 32] {
+                return Error("missing selected recipe")
+            }
+            Archived(recipe, clone(source.profile))
+        },
+    }
+    let proof = Verified(release: take release, pin, digest, claim: take claim)
+    if let Retained(record) = view proof.release {
+        check_record(proof, record)?
+    }
+    Ok(take proof)
+}
+
+pub fn confirm(
+    proof: Verified,
+    record: Record,
+    reopen: scoped fn(Hash) -> Result[Record, String] waits,
+    describe: scoped fn(Record) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    check_record(proof, record)?
+    let current = reopen(record.identity)?
+    if current != record {
+        return Error("assembly changed on reopen")
+    }
+    let actual = describe(current)?
+    if image_digest(actual) != Ok(record.digest) {
+        return Error("Describe differs from restored release")
+    }
+    if let Some(claim) = view proof.claim {
+        let mut witness: Bytes = []
+        std.codec.put_bytes(mut witness, actual) ?=> |_| "oversize Describe"
+        list.append(mut witness, claim)
+        return Ok(take witness)
+    }
+    Ok(take actual)
+}
+
+pub type ObjectKind: codec + key = GroupObject | Body | Annex | ForeignArchive | Value
+
+pub type Object: key {
+    kind: ObjectKind,
+    hash: Hash,
+    length: u64
+}
+
+pub type Closure {
+    root: Hash,
+    length: u64,
+    members: List[Object]
+}
+
+type Member: codec {
+    kind: ObjectKind,
+    digest: Bytes,
+    length: u64,
+    covers: List[u64]
+}
+
+type CodeJob: codec {
+    recipe: Bytes,
+    length: u64,
+    members: List[Member],
+    prior: List[Bytes],
+    deadline_ms: u64
+}
+
+pub fn code_job(current: Closure, prior: List[Closure], deadline_ms: u64) -> Result[Bytes, String] {
+    let mut rows: List[Member] = []
+    let mut index: Map[(ObjectKind, Hash), u64] = map.new()
+    for obj in current.members {
+        let key = (obj.kind, obj.hash)
+        if let Some(i) = map.get(index, key) {
+            if rows[i].length != obj.length {
+                return Error("conflicting object lengths")
+            }
+            continue
+        }
+        map.insert(mut index, key, list.len(rows))
+        list.push(
+            mut rows,
+            Member(kind: obj.kind, digest: raw_hash(obj.hash), length: obj.length, covers: []),
+        )
+    }
+    let mut roots: List[Bytes] = []
+    for old in prior {
+        let position = list.len(roots)
+        list.push(mut roots, raw_hash(old.root))
+        for obj in old.members {
+            if let Some(i) = map.get(index, (obj.kind, obj.hash)) {
+                let n = list.len(rows[i].covers)
+                if n == 0 || rows[i].covers[n - 1] != position {
+                    list.push(mut rows[i].covers, position)
+                }
+            }
+        }
+    }
+    frame(CodeJob(
+        recipe: raw_hash(current.root),
+        length: current.length,
+        members: take rows,
+        prior: take roots,
+        deadline_ms,
+    ))
+}
+
+fn fetch_request(tag: u8, root: Hash, limit: u64) -> Bytes {
+    let mut request: Bytes = [tag]
+    list.append(mut request, raw_hash(root))
+    std.codec.put_u64(mut request, limit)
+    take request
+}
+
+/// Fetch returns exactly the announced payload under the given cap and absolute deadline.
+pub fn fetch_recipe(
+    root: Hash,
+    limit: u64,
+    until: u64,
+    now: u64,
+    fetch: scoped fn(Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    if now >= until {
+        return Error("expired archive request")
+    }
+    let raw = fetch(fetch_request(0, root, limit), limit, until)?
+    if list.len(raw) > limit || std.digest.domain_hash(b"hirsel.release-recipe.v17", raw) != root {
+        return Error("invalid archived recipe")
+    }
+    Ok(take raw)
+}
+
+pub fn fetch_object(
+    object: Object,
+    until: u64,
+    now: u64,
+    fetch: scoped fn(Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    if now >= until || object.length > 0xffffffffffffffffu64 - 41 {
+        return Error("invalid archive request")
+    }
+    let tag: u8 = match object.kind {
+        GroupObject => 1,
+        Body => 2,
+        Annex => 3,
+        ForeignArchive => 4,
+        Value => 5
+    }
+    let request = fetch_request(tag, object.hash, object.length)
+    let raw = fetch(request, object.length + 41, until)?
+    if list.len(raw) != object.length + 41 || !std.list.starts_with(raw, request) {
+        return Error("invalid archived object frame")
+    }
+    Ok(take raw)
+}

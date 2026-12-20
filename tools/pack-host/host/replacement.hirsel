@@ -1,0 +1,232 @@
+pub type Parameter: codec + key {
+    index: u64,
+    name: String,
+    kind: launch_grant.GrantKind,
+    granted: bool,
+    values: List[String],
+}
+
+pub type Resources: codec + key {
+    parameters: List[Parameter],
+    net_rules: List[String],
+    unix_roots: List[(String, String)],
+    env_patterns: Option[String],
+    accepts_place_links: bool,
+}
+
+pub type Plan {
+    resources: Resources,
+    root_limit: u64,
+    place_allowance: Option[u64],
+    target: String,
+    dedicated: Option[String],
+}
+
+type CacheKey: key {
+    code: String,
+    root: Hash,
+    length: u64,
+    decoded: u64
+}
+
+pub opaque type Cache {
+    entries: Map[CacheKey, Plan]
+}
+
+pub fn cache() -> Cache {
+    Cache(entries: map.new())
+}
+
+/// A hit carries no authority to reuse the installation's development proof.
+pub fn admitted(
+    mut cache: Cache,
+    image: Image,
+    load: scoped fn(Image) -> Result[Plan, String] waits,
+) -> Result[(Plan, bool), String] waits {
+    check_image(image)?
+    let key = CacheKey(
+        code: clone(image.code),
+        root: hash_of(image.root)?,
+        length: image.length,
+        decoded: image.decoded,
+    )
+    if let Some(plan) = map.get(cache.entries, key) {
+        return Ok((clone(plan), false))
+    }
+    let plan = load(image)?
+    if map.len(cache.entries) >= 256 {
+        cache.entries = map.new()
+    }
+    map.insert(mut cache.entries, take key, clone(plan))
+    Ok((take plan, true))
+}
+
+pub type Checkout: key {
+    child: Child,
+    version: u64,
+    digest: Hash,
+    registration: Option[u64]
+}
+
+pub type Candidate {
+    slot: Checkout,
+    lease: Option[u64]
+}
+
+type Pending {
+    next: Candidate,
+    cold: Launch,
+    plan: Plan
+}
+
+pub opaque type Resident {
+    head: Checkout,
+    launch: Launch,
+    plan: Plan,
+    dev: bool,
+    pending: Option[Pending],
+    draining: bool,
+    retired: Map[u64, Checkout],
+}
+
+pub fn resident(
+    take head: Checkout,
+    take launch: Launch,
+    take plan: Plan,
+    dev: bool,
+) -> Result[Resident, String] {
+    if head.child.group != launch.group
+        || head.child.role != platform.launcher.role_of(launch.mode)
+        || option.is_some(plan.dedicated) {
+        return Error("invalid resident checkout")
+    }
+    let ServingMode(_, _) = view launch.mode else {
+        return Error("not serving")
+    }
+    Ok(Resident(
+        head: take head,
+        launch: take launch,
+        plan: take plan,
+        dev,
+        pending: None,
+        draining: false,
+        retired: map.new(),
+    ))
+}
+
+/// Candidate staging authorizes against the exact predecessor and registers under
+/// a lease before returning. Publish consumes that lease and swaps atomically.
+pub type SlotOps {
+    stage: fn(Checkout, Stage, u64, Option[u64]) -> Result[Candidate, Decline] waits,
+    abandon: fn(Candidate) -> Result[(), String] waits,
+    publish: fn(Checkout, Candidate) -> Result[(), String] waits,
+    retire: fn(Checkout) -> Result[bool, String] waits,
+    kill: fn(Child) waits,
+}
+
+pub fn abandon(mut r: Resident, ops: SlotOps) -> Result[(), String] waits {
+    if let Some(p) = view r.pending {
+        ops.abandon(p.next)?
+    }
+    r.pending = None
+    Ok(())
+}
+
+pub fn stage(
+    mut r: Resident,
+    request: Stage,
+    take plan: Plan,
+    activation: u64,
+    assembly: Hash,
+    pause: Option[u64],
+    now: u64,
+    ops: SlotOps,
+) -> Result[(), Decline] waits {
+    if r.draining {
+        return Error(Draining(r.head.version))
+    }
+    if r.head.child != request.child || r.dev != option.is_some(pause) {
+        return Error(LaunchResources)
+    }
+    if request.generation != r.launch.generation {
+        return Error(Generation)
+    }
+    if plan.resources != r.plan.resources || option.is_some(plan.dedicated) {
+        return Error(LaunchResources)
+    }
+    check_image(request.image) ?=> |why| Failed(take why)
+    let digest = hash_of(request.image.digest) ?=> |why| Failed(take why)
+    let mut until: Option[u64] = None
+    if let Some(ms) = pause {
+        if option.is_some(r.pending) || ms == 0 || ms > 0xffffffffffffffffu64 - now {
+            return Error(Busy)
+        }
+        until = Some(now + ms)
+    } else {
+        abandon(mut r, ops) ?=> |why| Failed(take why)
+    }
+    let next = ops.stage(r.head, request, plan.root_limit, until)?
+    if next.slot.child != r.head.child
+        || next.slot.version <= r.head.version
+        || next.slot.digest != digest
+        || r.dev != option.is_some(next.lease)
+        || (r.dev && option.is_none(next.slot.registration)) {
+        ops.abandon(next) ?=> |why| Failed(take why)
+        return Error(LaunchResources)
+    }
+    let mut cold = clone(r.launch)
+    cold.assembly = raw_hash(assembly)
+    if let ServingMode(_, mut serve) = cold.mode {
+        serve.activation = activation
+        serve.recipe = Some(clone(request.image.root))
+    }
+    r.pending = Some(Pending(next: take next, cold: take cold, plan: take plan))
+    Ok(())
+}
+
+pub fn publish(mut r: Resident, ops: SlotOps) -> Result[(), String] waits {
+    if r.draining {
+        return Error("draining")
+    }
+    let Some(take p) = replace(mut r.pending, None) else {
+        return Error("nothing staged")
+    }
+    if let Error(take why) = ops.publish(r.head, p.next) {
+        if r.dev {
+            r.draining = true;
+            ops.kill(r.head.child)
+        }
+        r.pending = Some(take p)
+        abandon(mut r, ops)?
+        return Error(take why)
+    }
+    map.insert(mut r.retired, r.head.version, clone(r.head))
+    let Pending(next: Candidate(slot: take slot, ..), cold: take cold, plan: take plan) = take p
+    r.head = take slot
+    r.launch = take cold
+    r.plan = take plan
+    Ok(())
+}
+
+pub fn release_matches(r: Resident, expected: platform.launcher.Selection) -> bool {
+    !r.draining
+        && r.launch.assembly == expected.assembly
+        && r.launch.generation == expected.generation
+}
+
+pub fn reap_replaced(mut r: Resident, ops: SlotOps) -> Result[u64, String] waits {
+    let mut versions: List[u64] = []
+    for (v, _) in r.retired {
+        list.push(mut versions, v)
+    }
+    for v in versions {
+        let done = {
+            let old = option.unwrap(map.get(r.retired, v));
+            ops.retire(old)?
+        }
+        if done {
+            let _ = map.remove(mut r.retired, v)
+        }
+    }
+    Ok(map.len(r.retired))
+}

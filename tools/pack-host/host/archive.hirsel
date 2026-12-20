@@ -1,0 +1,163 @@
+type Doc = source.hcfg.Document
+
+type Id = source.hcfg.NodeId
+
+type Binding = (String, String, u32, Option[Inline[u8, 32]])
+
+fn pair(doc: Doc, id: Id) -> Result[(String, Id), String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.TUPLE || n.count != 2 {
+        return Error("expected map pair")
+    }
+    let Some(take key) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, id, 0)) else {
+        return Error("expected string key")
+    }
+    Ok((take key, source.hcfg.child(doc, id, 1)))
+}
+
+fn fields(doc: Doc, parent: Id, allowed: List[String]) -> Result[(), String] {
+    let mut count = 0u32
+    for key in allowed {
+        if let Ok(Some(_)) = source.hcfg.field(doc, parent, key) {
+            count += 1
+        }
+    }
+    if count != source.hcfg.node(doc, parent).count {
+        return Error("unsupported package fields for a standalone library")
+    }
+    Ok(())
+}
+
+fn library(d: Dir) -> Result[(Bytes, String, String, String), String] waits {
+    let doc = dep_edit_core.read(d, "hirsel.hcfg", "pkg_v1", "Package")?
+    let root = source.hcfg.root()
+    fields(
+        doc,
+        root,
+        ["name", "version", "min_hirsel", "charge", "sources", "dependencies", "assets"],
+    )?
+    let name = dep_edit_core.text(doc, root, "name")?
+    if !pkg_archive_core.is_scoped_name(name)
+        || (!string.starts_with(name, "local/") && !string.contains(name, ".")) {
+        return Error("expected local or scoped package name")
+    }
+    let version = dep_edit_core.text(doc, root, "version")?
+    let (a, b, c, take pre) = source.hcfg.package_version(version)?
+    let minimum = source.hcfg.core_version(dep_edit_core.text(doc, root, "min_hirsel")?)?
+    if !dep_edit_core.dep_cfg_is(
+        doc,
+        dep_edit_core.required(doc, root, "charge")?,
+        source.hcfg.NAME,
+        "ChargeV1",
+    ) {
+        return Error("expected ChargeV1")
+    }
+    let deps = dep_edit_core.required(doc, root, "dependencies")?
+    let sources = dep_edit_core.required(doc, root, "sources")?
+    if source.hcfg.node(doc, deps).kind != source.hcfg.LIST
+        || source.hcfg.node(doc, sources).kind != source.hcfg.LIST {
+        return Error("expected sources and dependencies lists")
+    }
+    let mut bindings: List[Binding] = []
+    for i in 0u32 .. source.hcfg.node(doc, deps).count {
+        let (take alias, dep) = pair(doc, source.hcfg.child(doc, deps, i))?
+        if !dep_edit_core.dep_cfg_is(doc, dep, source.hcfg.CALL, "Toolchain") {
+            return Error("requires package closure resolution")
+        }
+        fields(doc, dep, ["package", "major", "authority"])?
+        let package = dep_edit_core.text(doc, dep, "package")?
+        let Some(
+            major,
+        ) = dep_edit_core.dep_cfg_u32(doc, dep_edit_core.required(doc, dep, "major")?) else {
+            return Error("expected dependency major")
+        }
+        let auth = source.hcfg.node(doc, dep_edit_core.required(doc, dep, "authority")?)
+        if auth.kind != source.hcfg.LIST || auth.count != 0 {
+            return Error("requires package authority resolution")
+        }
+        list.push(mut bindings, (take alias, take package, major, None))
+    }
+    let mut rows: List[(String, List[String], Bytes)] = []
+    let mut room = 8388608u64
+    for i in 0u32 .. source.hcfg.node(doc, sources).count {
+        let (take path, id) = pair(doc, source.hcfg.child(doc, sources, i))?
+        pkg_archive_core.path_check_basic(path, ".hirsel")?
+        let Some(module) = dep_edit_core.dep_cfg_text(doc, id) else {
+            return Error("expected module name")
+        }
+        let mut parts: List[String] = []
+        let mut at = 0u64
+        while let Some((part, next)) = string.next_split(module, at, ".") {
+            list.push(mut parts, clone(part))
+            at = next
+        }
+        let mut raw: Bytes = []
+        std.file.read_bounded(d, mut raw, path, room)
+            ?=> |_| "cannot read \(path) within package budget"
+        room -= list.len(raw)
+        list.push(mut rows, (take path, take parts, take raw))
+    }
+    if list.is_empty(rows) {
+        return Error("no sources")
+    }
+    let mut assets: List[(String, Bytes)] = []
+    if let Some(items) = dep_edit_core.optional(doc, root, "assets")? {
+        let n = source.hcfg.node(doc, items)
+        if n.kind != source.hcfg.LIST || n.count > 64 {
+            return Error("invalid assets")
+        }
+        for i in 0u32 .. n.count {
+            let Some(
+                take path,
+            ) = dep_edit_core.dep_cfg_text(doc, source.hcfg.child(doc, items, i)) else {
+                return Error("invalid asset path")
+            }
+            pkg_archive_core.path_check_basic(path, "")?
+            let mut raw: Bytes = []
+            std.file.read_bounded(d, mut raw, path, std.order.min(room, 1048576))
+                ?=> |_| "cannot read asset \(path)"
+            room -= list.len(raw)
+            list.push(mut assets, (take path, take raw))
+        }
+    }
+    let (
+        take content,
+        digest,
+    ) = pkg_archive_core.encode_content_v7(name, a, b, c, pre, minimum, bindings, rows, assets)
+    let raw = pkg_archive_core.encode_library_archive(digest, [(digest, take content)], None)
+    let checked = pkg_archive_core.verify_package_archive(raw, 16777216, 1)?
+    if checked.head != digest {
+        return Error("archive head mismatch")
+    }
+    Ok((take raw, pkg_archive_core.root_display(digest), "\(name)@\(a)", take version))
+}
+
+pub fn pack(
+    d: Dir,
+    f: Foreign[ops.pack.Host],
+    cmd: table.Command,
+    req: parse.Request,
+    json: bool,
+) -> Result[render.Output, String] waits {
+    let Some(path) = files.value(cmd, req, "-o") else {
+        return Error("pack requires -o FILE")
+    }
+    for opt in req.options {
+        let flag = cmd.options[opt.option].names[0]
+        if !list.contains(["--json", "-o", "--offline"], flag) {
+            return Error("pack requires the package resolver for \(flag)")
+        }
+    }
+    let dir = match view req.positional {
+        Some(p) if p != "." => host.open_dir(d, p) ?=> |_| "cannot open package directory",
+        _ => d,
+    }
+    let (take raw, take digest, take id, take version) = library(dir)?
+    files.publish(f, path, raw)?
+    let entry = "{\"id\":\(files.quoted(id)),\"version\":\(files.quoted(version)),\"root\":\(files.quoted(digest))}"
+    Ok(files.success(
+        cmd,
+        json, "{\"output\":\(files.quoted(path)),\"bytes\":\(list.len(raw)),\"head\":\(entry),\"entries\":[\(entry)]}", "\(digest)  \(output.terminal(path))",
+        true,
+    ))
+}

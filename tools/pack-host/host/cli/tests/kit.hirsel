@@ -1,0 +1,191 @@
+fn fixture(role: u8, target: u8, grants: Bytes) -> (Kit, Pin) {
+    let mut kit = Kit(
+        origin: [7; 32],
+        table: [2, 0, 1, role + 1],
+        target,
+        approved: map.new(),
+        inputs: map.new(),
+    )
+    map.insert(mut kit.approved, role, clone(grants))
+    for tag in [0u8, 1u8, 2u8, 4u8] {
+        map.insert(mut kit.inputs, tag, [tag; 32])
+    }
+    let pin = Pin(
+        origin: kit.origin,
+        abi: std.sha256.hash(kit.table),
+        inventory: option.unwrap(inventory(kit)),
+        target,
+        role,
+        grants: clone(grants),
+    )
+    (take kit, take pin)
+}
+
+fn job(producer: Pin, target: Option[Pin]) -> Run {
+    Run(
+        role: producer.role,
+        host: 1,
+        output: 2,
+        producer: clone(producer),
+        target: clone(target),
+        request: 13,
+        sequence: 17,
+        settings: [8; 32],
+        output_limit: 3,
+        items: [b"p", b"q"],
+    )
+}
+
+fn response(op: u8, id: u64, index: u32, kind: u8) -> Result[Bytes, String] {
+    let mut out: Bytes = [2, 0, op]
+    list.put_word_le(mut out, id)
+    list.put_word_le(mut out, 17u32)
+    list.append(mut out, bytebuf.view_inline([1u8; 32], 0, 32))
+    list.put_word_le(mut out, 2u32)
+    list.put_word_le(mut out, 1u32)
+    list.push(mut out, 0u8)
+    result.unwrap(std.codec.put_bytes(mut out, b"bc"))
+    list.put_word_le(mut out, index)
+    list.push(mut out, kind)
+    result.unwrap(std.codec.put_bytes(mut out, b"a"))
+    Ok(take out)
+}
+
+fn never(_: List[(String, String)], _: List[Bytes]) -> Result[(), String] waits {
+    fail("unexpected publish")
+}
+
+@test
+fn check_batch_requires_exact_correlation_and_distinct_slots() waits {
+    let (kit, pin) = fixture(1, 1, [0])
+    let actual = run(
+        job(pin, None),
+        kit,
+        None,
+        fn(raw) -> Result[Bytes, String] waits {
+            assert(list.slice(raw, 0, 3) == b"\x02\x00\x02")
+            response(2, 13, 0, 0)
+        },
+        never,
+    )
+    assert(actual == Ok(Results([b"a", b"bc"])))
+    assert(
+        run(
+            job(pin, None),
+            kit,
+            None,
+            fn(_) -> Result[Bytes, String] waits {
+                response(2, 12, 0, 0)
+            },
+            never,
+        )
+            == Error(InvalidReply),
+    )
+    assert(
+        run(
+            job(pin, None),
+            kit,
+            None,
+            fn(_) -> Result[Bytes, String] waits {
+                response(2, 13, 1, 0)
+            },
+            never,
+        )
+            == Error(InvalidReply),
+    )
+    let mut small = job(pin, None)
+    small.output_limit = 2
+    assert(
+        run(
+            take small,
+            kit,
+            None,
+            fn(_) -> Result[Bytes, String] waits {
+                response(2, 13, 0, 0)
+            },
+            never,
+        )
+            == Error(InvalidReply),
+    )
+}
+
+@test
+fn emission_validates_both_kits_and_all_results_before_publishing() waits {
+    let (kit, pin) = fixture(9, 1, [1, 2])
+    let (target, other) = fixture(9, 2, [9])
+    let task = job(pin, Some(other))
+    assert(
+        run(
+            clone(task),
+            kit,
+            Some(clone(kit)),
+            fn(_) -> Result[Bytes, String] waits {
+                fail("wrong target")
+            },
+            never,
+        )
+            == Error(InvalidKit),
+    )
+    assert(
+        run(
+            clone(task),
+            kit,
+            Some(clone(target)),
+            fn(_) -> Result[Bytes, String] waits {
+                response(10, 13, 0, 1)
+            },
+            never,
+        )
+            == Error(Engine(0, b"a")),
+    )
+    let done = run(
+        take task,
+        kit,
+        Some(target),
+        fn(_) -> Result[Bytes, String] waits {
+            response(10, 13, 0, 0)
+        },
+        fn(paths, values) -> Result[(), String] waits {
+            assert(paths[0] == (".item-0.partial", "item-0"))
+            assert(values[0] == b"a" && values[1] == b"bc")
+            Ok(())
+        },
+    )
+    assert(done == Ok(Published(["item-0", "item-1"])))
+}
+
+@test
+fn publish_validated_batch_into_private_directory(parent: Dir) waits {
+    let (kit, pin) = fixture(9, 1, [1, 2])
+    let (target, other) = fixture(9, 2, [9])
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let out = result.unwrap(std.dir.create_temp(parent, mut name))
+    let done = run_into(
+        job(pin, Some(clone(other))),
+        kit,
+        Some(clone(target)),
+        out,
+        fn(_) -> Result[Bytes, String] waits {
+            response(10, 13, 0, 0)
+        },
+    )
+    let occupied = run_into(
+        job(pin, Some(other)),
+        kit,
+        Some(target),
+        out,
+        fn(_) -> Result[Bytes, String] waits {
+            response(10, 13, 0, 0)
+        },
+    )
+    assert(occupied == Error(Publish("occupied kit output")))
+    let mut first: Bytes = []
+    let mut second: Bytes = []
+    let a = std.file.read(out, mut first, "item-0")
+    let b = std.file.read(out, mut second, "item-1")
+    let temp = host.stat(out, ".item-0.partial")
+    result.unwrap(std.dir.remove_all(parent, name))
+    assert(done == Ok(Published(["item-0", "item-1"])))
+    assert(result.is_ok(a) && first == b"a" && result.is_ok(b) && second == b"bc")
+    assert(result.is_err(temp))
+}

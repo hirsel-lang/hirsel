@@ -1,0 +1,201 @@
+// One EMB-3 session and one request per direct launch. The helper owns the
+// pidfd and keeps the group leader until Release, including after an exit.
+type Descriptor = ops.pack.Descriptor
+
+const MAX_BODY: u64 = 8388604
+
+const REQUEST: u64 = 1
+
+fn add_text(mut data: Bytes, s: String) -> Result[(), String] {
+    if string.contains(s, "\x00")
+        || list.len(data) > MAX_BODY - 4
+        || string.byte_len(s) > MAX_BODY - 4 - list.len(data) {
+        return Error("invalid or oversized helper argument")
+    }
+    std.codec.put_bytes(mut data, string.as_bytes(s)) ?=> |_| "invalid helper argument"
+    Ok(())
+}
+
+fn order(tag: u8) -> Bytes {
+    let mut data: Bytes = [tag]
+    list.put_word_le(mut data, REQUEST)
+    take data
+}
+
+fn spawn_body(image: String, path: String, args: List[String]) -> Result[Bytes, String] {
+    let mut data = order(1)
+    // No terminal, pipes, or stamp. The path names the live, sealed memfd,
+    // never the caller's mutable file. The helper receives exactly one cwd.
+    list.append(mut data, [0u8; 18])
+    add_text(mut data, image)?
+    list.put_word_le(mut data, list.len(args) + 1)
+    add_text(mut data, path)?
+    for arg in args {
+        add_text(mut data, arg)?
+    }
+    if list.len(data) > MAX_BODY - 8 {
+        return Error("oversized helper launch")
+    }
+    list.put_word_le(mut data, 0u64)
+    Ok(take data)
+}
+
+fn send(
+    stream: Descriptor,
+    take data: Bytes,
+    rights: List[Descriptor],
+) -> Result[(), String] waits {
+    pack_host.send_frame(stream, take data, rights, 5000) ?=> |_| "helper send failed"
+    Ok(())
+}
+
+fn reply(stream: Descriptor) -> Result[Bytes, String] waits {
+    let mut frame = ops.pack.incoming(stream, 256, 0) ?=> |_| "helper stream unavailable"
+    while !(ops.pack.receive(mut frame) ?=> |_| "helper disconnected") {
+        if !(ops.pack.ready(stream, false, 5000) ?=> |_| "helper poll failed") {
+            return Error("helper reply timed out")
+        }
+    }
+    Ok(clone(ops.pack.body(frame)))
+}
+
+fn handshake(data: Bytes) -> Result[(), String] {
+    if data != b"\x81\x16\x00\x00\x000.1.0-8f14305ccd59530f" {
+        return Error("exec helper refused startup or has a different identity")
+    }
+    Ok(())
+}
+
+fn checked(data: Bytes) -> Result[u8, String] {
+    let size = list.len(data)
+    if size < 9 || list.word_le::[u64](data, 1) != REQUEST {
+        return Error("unexpected helper request id")
+    }
+    match data[0] {
+        131 if size == 10 && data[9] == 0 => Ok(131),
+        133 if size == 11
+            && (data[9] == 0 || (data[9] == 1 && data[10] > 0 && data[10] <= 64)) => Ok(133),
+        132 | 134 | 135 if size == 17 => {
+            let errno: u64 = list.word_le(data, 9)
+            if data[0] == 135 && errno == 0 {
+                return Ok(135)
+            }
+            Error("exec helper operation \(data[0]) failed with errno \(errno)")
+        },
+        _ => Error("invalid exec helper reply"),
+    }
+}
+
+fn watch(take p: Process) waits {
+    host.stopped(p)
+}
+
+fn wait_child(
+    stream: Descriptor,
+    clock: Clock,
+    mut pending: Option[Task[()]],
+) -> Result[Termination, String] waits {
+    let mut deadline: Option[u64] = None
+    let mut signals = 0u64
+    loop {
+        if let Some(take job) = replace(mut pending, None) {
+            match task.try_join(take job) {
+                Error(take back) => {
+                    pending = Some(take back)
+                },
+                Ok(Ok(())) => {
+                    pending = None
+                    let mut term = order(2)
+                    list.push(mut term, 1)
+                    send(stream, take term, [])?
+                    signals += 1
+                    deadline = Some(int.saturating_add(host.mono_ns(clock), 5000000000))
+                },
+                Ok(Error(_)) => return Error("stop watcher failed"),
+            }
+        }
+        if let Some(at) = deadline {
+            if host.mono_ns(clock) >= at {
+                let mut kill = order(2)
+                list.push(mut kill, 2)
+                send(stream, take kill, [])?
+                signals += 1
+                deadline = None
+            }
+        }
+        if !(ops.pack.ready(stream, false, 50) ?=> |_| "helper poll failed") {
+            host.wait_until(clock, host.mono_ns(clock)) ?=> |_| "wait aborted"
+            continue
+        }
+        let data = reply(stream)?
+        match checked(data)? {
+            135 if signals != 0 => {
+                signals -= 1
+            },
+            133 => {
+                if data[9] == 1 {
+                    return Ok(Signalled(data[10]))
+                }
+                return Ok(Exited(data[10]))
+            },
+            _ => return Error("unexpected helper event"),
+        }
+    }
+}
+
+fn session(
+    stream: Descriptor,
+    take cwd: Descriptor,
+    take body: Bytes,
+    clock: Clock,
+    tasks: Tasks,
+    p: Process,
+) -> Result[Termination, String] waits {
+    handshake(reply(stream)?)?
+    send(stream, take body, [cwd])?
+    if checked(reply(stream)?)? != 131 {
+        return Error("missing spawn acknowledgement")
+    }
+    let mut pending = Some(task.spawn(tasks, bytes 65536, p, watch))
+    let end = wait_child(stream, clock, mut pending)
+    if let Some(take job) = take pending {
+        let mut task1 = take job
+        task.cancel(mut task1)
+        let _ = task.join(take task1)
+    }
+    send(stream, order(3), [])?
+    take end
+}
+
+pub fn launch(
+    f: Foreign[ops.pack.Host],
+    clock: Clock,
+    tasks: Tasks,
+    p: Process,
+    raw: Bytes,
+    path: String,
+    args: List[String],
+) -> Result[Termination, String] waits {
+    if target.os != Linux || target.arch != X86_64 {
+        return Error("embedded exec helper requires Linux x86-64")
+    }
+    let stream = ops.pack.orders(f) ?=> |_| "expected an exec helper on descriptor 3"
+    let peer = ops.pack.peer(stream) ?=> |_| "missing exec helper peer"
+    if peer.uid != ops.pack.uid(f) || peer.gid != ops.pack.gid(f) {
+        return Error("exec helper peer mismatch")
+    }
+    let (take local, _) = ops.pack.pair(f, Control) ?=> |_| "cannot identify host"
+    let own = ops.pack.peer(local) ?=> |_| "cannot identify host process"
+    let image = ops.pack.seal(f, raw) ?=> |_| "cannot seal launch image"
+    let result1 = ops.pack.consume_image(
+        take image,
+        scoped fn(fd: i32, _: Bytes) -> Result[Termination, String] waits {
+            let body = spawn_body("/proc/\(own.pid)/fd/\(fd)", path, args)?
+            let cwd = ops.pack.directory(f, b".") ?=> |_| "cannot open launch directory"
+            session(stream, take cwd, take body, clock, tasks, p)
+        },
+    )
+    let _ = ops.pack.shutdown(stream, Both)
+    let answer = (take result1) ?=> |_| "invalid sealed image"
+    take answer
+}

@@ -1,0 +1,394 @@
+pub type SpawnSpec[F] {
+    directory: F,
+    descriptors: List[(u32, F)],
+    arguments: List[String],
+    memory: Option[u64],
+    cpu: Option[u64],
+    group: Group,
+    cgroup: Option[F],
+}
+
+pub type Usage {
+    status: Exit,
+    user_ns: u64,
+    system_ns: u64,
+    rss: u64,
+    oom_kills: Option[u64]
+}
+
+/// Spawn in a fresh process group, with dump suppression and parent-death cleanup.
+/// On Linux create the pidfd and enter the delegated cgroup atomically.
+pub type ProcessOps[F, P] {
+    spawn: fn(i32, Bytes, SpawnSpec[F]) -> Result[P, String] waits,
+    interrupted: fn() -> bool,
+    kill_group: fn(P) -> Result[(), String] waits,
+    wait: fn(P) -> Result[Usage, String] waits,
+    wait_empty_and_remove: fn(P) -> Result[(), String] waits,
+}
+
+pub type Scope[F] {
+    epoch: u64,
+    mounts: List[F],
+    fields: Bytes
+}
+
+pub type ExecutionOps[F, U] {
+    serving: fn(
+        Reservation,
+        Scope[F],
+        Image,
+        Option[Inline[u8, 16]],
+        take List[F],
+        List[String],
+    ) -> Result[U, String] waits,
+    prepare: fn(Scope[F], Launch, List[F]) -> Result[U, String] waits,
+    widen_unit_root: fn(U, u64, u64) -> Result[(), u64],
+    give_back_unit_root: fn(U, u64) -> Result[(), u64],
+    drain: fn(U) -> Result[(), String] waits,
+    kill: fn(U) -> Result[(), String] waits,
+    reap: fn(U) -> Result[Option[Exit], String] waits,
+    retired_bytes: fn(U) -> u64,
+}
+
+pub opaque type Running[U] {
+    ticket: Reservation,
+    unit: U
+}
+
+type Descriptor = ops.pack.Descriptor
+
+pub fn send_frame(
+    stream: Descriptor,
+    take data: Bytes,
+    rights: List[Descriptor],
+    timeout_ms: i32,
+) -> Result[(), ()] waits {
+    let mut tx = ops.pack.outgoing(stream, take data, platform.launcher.MAX_FRAME, 12)?
+    for d in rights {
+        ops.pack.attach(mut tx, d)?
+    }
+    while !ops.pack.send(mut tx)? {
+        if !ops.pack.ready(stream, true, timeout_ms)? {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+pub fn receive_start[U](
+    mut h: Host,
+    enter: scoped fn(
+        Reservation,
+        Scope[Descriptor],
+        Image,
+        Option[Inline[u8, 16]],
+        take List[Descriptor],
+        List[String],
+    ) -> Result[U, String] waits,
+    stream: Descriptor,
+    expected: (u32, u32),
+    dev: bool,
+    scope: Scope[Descriptor],
+    timeout_ms: i32,
+    admit: scoped fn(Image) -> Result[Summary, String] waits,
+) -> Result[Running[U], Refusal] waits {
+    let peer = ops.pack.peer(stream) ?=> |_| BadRights
+    if (peer.uid, peer.gid) != expected {
+        return Error(BadRights)
+    }
+    let mut rx = ops.pack.incoming(stream, platform.launcher.MAX_FRAME, 12) ?=> |_| BadRights
+    loop {
+        let done = ops.pack.receive(mut rx) ?=> |_| BadRights
+        if done {
+            break
+        }
+        let ready = ops.pack.ready(stream, false, timeout_ms) ?=> |_| BadRights
+        if !ready {
+            return Error(StartFailed("order read timeout"))
+        }
+    }
+    let order = decode_order(ops.pack.body(rx)) ?=> |why| StartFailed(take why)
+    let count = ops.pack.count(rx)
+    let mut pending = Some(take rx)
+    open_order(
+        mut h,
+        enter,
+        order,
+        count,
+        peer,
+        expected,
+        dev,
+        scope,
+        admit,
+        scoped fn(roles: List[Right]) -> Result[List[Descriptor], String] waits {
+            let frame = option.unwrap(replace(mut pending, None))
+            Ok(ops.pack.bind(take frame, roles) ?=> |_| "wrong descriptor roles")
+        },
+    )
+}
+
+fn open_order[F, U](
+    mut h: Host,
+    enter: scoped fn(
+        Reservation,
+        Scope[F],
+        Image,
+        Option[Inline[u8, 16]],
+        take List[F],
+        List[String],
+    ) -> Result[U, String] waits,
+    order: Order,
+    count: u32,
+    peer: ops.pack.Credentials,
+    expected: (u32, u32),
+    dev: bool,
+    scope: Scope[F],
+    admit: scoped fn(Image) -> Result[Summary, String] waits,
+    bind: scoped fn(List[Right]) -> Result[List[F], String] waits,
+) -> Result[Running[U], Refusal] waits {
+    if (peer.uid, peer.gid) != expected {
+        return Error(BadRights)
+    }
+    let s = match view order {
+        Begin(s) => {
+            if dev {
+                return Error(BadRights)
+            };
+            view s
+        },
+        DevBegin(s) => {
+            if !dev {
+                return Error(BadRights)
+            };
+            view s
+        },
+        _ => return Error(NotServing),
+    }
+    let service = services(s) ?=> |_| BadRights
+    let summary = admit(s.image) ?=> |why| StartFailed(take why)
+    let mut unit: Option[U] = None
+    let ticket = start(
+        mut h,
+        s.launch,
+        service,
+        int.widen(count),
+        summary,
+        scoped fn(
+            r: Reservation,
+            ordered: List[Right],
+            args: List[String],
+        ) -> Result[(), String] waits {
+            let fds = bind(ordered)?
+            unit = Some(enter(r, scope, s.image, service.resolver, take fds, args)?)
+            Ok(())
+        },
+    )?
+    Ok(Running(ticket: take ticket, unit: option.unwrap(take unit)))
+}
+
+/// Only release the reservation after the execution has actually retired.
+pub fn reap_execution[F, U](
+    mut h: Host,
+    running: Running[U],
+    execution: ExecutionOps[F, U],
+) -> Result[Option[Notice], Refusal] waits {
+    let r = view running.ticket
+    {
+        let _ = current(h, r)?
+    }
+    let Some(take status) = execution.reap(running.unit) ?=> |why| StartFailed(take why) else {
+        return Ok(None)
+    }
+    retire(mut h, clone(r))?
+    Ok(Some(Ended(clone(r.child), take status)))
+}
+
+/// The caller retains the process handle through wait and cgroup cleanup.
+pub opaque type WorkerProcess[P] {
+    pool: runner.PoolId,
+    handle: P,
+    usage: Option[Usage],
+    empty: bool,
+    released: bool
+}
+
+pub fn sealed(
+    f: Foreign[ops.pack.Host],
+    input: Descriptor,
+    expected: ops.pack.Metadata,
+    digest: Hash,
+    limit: u64,
+) -> Result[ops.pack.Image, String] waits {
+    if expected.uid != ops.pack.uid(f)
+        || expected.mode & 18u32 != 0
+        || expected.size == 0
+        || expected.size > limit {
+        return Error("unsafe worker executable")
+    }
+    let data = read_image(input, expected)?
+    if std.sha256.hash(data) != digest {
+        return Error("worker digest mismatch")
+    }
+    Ok(ops.pack.seal(f, data) ?=> |_| "worker seal failed")
+}
+
+pub fn read_image(input: Descriptor, expected: ops.pack.Metadata) -> Result[Bytes, String] waits {
+    ops.pack.checked_file(input, expected) ?=> |_| "worker metadata mismatch"
+    let mut data: Bytes = []
+    list.try_reserve(mut data, expected.size) ?=> |_| "worker image too large"
+    let mut chunk: Bytes = []
+    while list.len(data) < expected.size {
+        list.clear(mut chunk)
+        list.fill(mut chunk, std.order.min(65536u64, expected.size - list.len(data)), 0)
+        let n = ops.pack.read_at(input, list.len(data), mut chunk) ?=> |_| "worker read failed"
+        if n == 0 || n > list.len(chunk) {
+            return Error("worker read truncated")
+        }
+        list.append(mut data, list.slice(chunk, 0, n))
+    }
+    ops.pack.checked_file(input, expected) ?=> |_| "worker metadata changed"
+    Ok(take data)
+}
+
+pub fn spawn_worker[F, P](
+    mut s: Supervisor,
+    pool: runner.PoolId,
+    take spec: SpawnSpec[F],
+    take image: ops.pack.Image,
+    process: ProcessOps[F, P],
+) -> Result[WorkerProcess[P], String] waits {
+    let mut slots: Map[u32, ()] = map.new()
+    for (number, _) in spec.descriptors {
+        if map.contains(slots, number) {
+            return Error("duplicate inherited descriptor")
+        }
+        map.insert(mut slots, number, ())
+    }
+    if !map.contains(slots, 3) {
+        return Error("no order stream")
+    }
+    if !claim_worker(mut s, pool) {
+        return Error("worker unavailable")
+    }
+    let started = ops.pack.consume_image(
+        take image,
+        scoped fn(fd: i32, path: Bytes) -> Result[P, String] waits {
+            process.spawn(fd, path, spec)
+        },
+    )
+    let Ok(take outcome) = take started else {
+        let _ = map.remove(mut s.workers, pool)
+        return Error("invalid sealed image")
+    }
+    match take outcome {
+        Ok(
+            take p,
+        ) => Ok(WorkerProcess(
+            pool: clone(pool),
+            handle: take p,
+            usage: None,
+            empty: false,
+            released: false,
+        )),
+        Error(take why) => {
+            let _ = map.remove(mut s.workers, pool);
+            Error(take why)
+        },
+    }
+}
+
+pub fn loan[F, U](
+    mut h: Host,
+    running: Running[U],
+    amount: u64,
+    now: u64,
+    execution: ExecutionOps[F, U],
+) -> Result[(), Refusal] {
+    widen(
+        mut h,
+        running.ticket,
+        amount,
+        now,
+        scoped fn(n: u64, ceiling: u64) -> Result[(), u64] {
+            execution.widen_unit_root(running.unit, n, ceiling)
+        },
+    )
+}
+
+pub fn give_back[F, U](
+    mut h: Host,
+    running: Running[U],
+    amount: u64,
+    execution: ExecutionOps[F, U],
+) -> Result[(), Refusal] {
+    release(
+        mut h,
+        running.ticket,
+        amount,
+        scoped fn(n: u64) -> Result[(), u64] {
+            execution.give_back_unit_root(running.unit, n)
+        },
+    )
+}
+
+pub fn halt[F, U](
+    mut h: Host,
+    running: Running[U],
+    force: bool,
+    now: u64,
+    execution: ExecutionOps[F, U],
+) -> Result[(), Refusal] waits {
+    stop(mut h, running.ticket, now)?
+    if force {
+        execution.kill(running.unit) ?=> |why| StartFailed(take why)
+    } else {
+        execution.drain(running.unit) ?=> |why| StartFailed(take why)
+    }
+    Ok(())
+}
+
+/// Retry cleanup independently of wait. Keep the slot while children still own the destination.
+pub fn reap_worker[F, P](
+    mut s: Supervisor,
+    mut worker: WorkerProcess[P],
+    process: ProcessOps[F, P],
+) -> Result[Option[Usage], String] waits {
+    if worker.released {
+        return Error("worker already reaped")
+    }
+    if option.is_none(worker.usage) {
+        worker_exited(mut s, worker.pool)
+        worker.usage = Some(process.wait(worker.handle)?)
+    }
+    if !worker.empty {
+        process.wait_empty_and_remove(worker.handle)?
+        worker.empty = true
+    }
+    if !reaped(mut s, worker.pool) {
+        return Ok(None)
+    }
+    worker.released = true
+    Ok(replace(mut worker.usage, None))
+}
+
+/// Resolve a creation race only after verifying the winner and its directory barrier.
+pub fn publish_image(
+    f: Foreign[ops.pack.Host],
+    dir: Descriptor,
+    name: Bytes,
+    data: Bytes,
+    mode: u32,
+) -> Result[ops.pack.Publication, String] waits {
+    let outcome = ops.pack.publish(dir, name, data, mode) ?=> |_| "cannot publish image"
+    if outcome == Published {
+        return Ok(outcome)
+    }
+    let file = ops.pack.open(dir, name) ?=> |_| "cannot inspect published image"
+    let metadata = ops.pack.stat(file) ?=> |_| "cannot stat published image"
+    if metadata.mode & 511u32 != mode || metadata.size != list.len(data) {
+        return Error("published image has conflicting metadata")
+    }
+    let _ = sealed(f, file, metadata, std.sha256.hash(data), list.len(data))?
+    ops.pack.sync(dir) ?=> |_| "published image directory sync failed"
+    Ok(outcome)
+}

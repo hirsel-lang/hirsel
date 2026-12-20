@@ -1,0 +1,210 @@
+fn leaf_tag(n: u8) -> Inline[u8, 32] {
+    let mut h: Inline[u8, 32] = [0; 32]
+    h[0] = n
+    h
+}
+
+fn leaf_fixture(n: u8) -> Result[mod.mod_format.Written, String] {
+    mod
+        .mod_format
+        .encode(mod.mod_format.Image(
+        header: mod.mod_format.Header(
+            target: 0,
+            backend: mod.mod_format.LLVM,
+            density: mod.mod_format.PACKED,
+            policy: 0,
+            abi: mod.mod_format.abi(),
+            compiler: leaf_tag(2),
+            coreir: leaf_tag(n),
+            text_align: 64,
+            data_align: 64,
+        ),
+        text: [0xb8u8, n, 0, 0, 0, 0xc3],
+        data: list.filled(mod.mod_format.slot_bytes(), 0u8),
+        imports: [],
+        text_fixups: [],
+        data_fixups: [],
+        entries: [
+            mod.mod_format.Entry(
+                identity: leaf_tag(4),
+                signature: leaf_tag(5),
+                text: 0,
+                descriptor: 4294967295,
+                waits: false,
+                role: 0,
+            ),
+        ],
+        spans: [mod.mod_format.Span(start: 0, length: 6)],
+        names: [b"answer"],
+        cfi: [],
+        sites: [],
+    ))
+}
+
+fn leaf_binding(id: u64) -> Binding {
+    Binding(
+        member: leaf_tag(4),
+        signature: leaf_tag(5),
+        scope: rt.runtime.ExecutionScope(identity: id, epoch: 2, mounts: 3),
+    )
+}
+
+fn issue(f: Foreign[rt.runtime.Host], n: u8, id: u64, kind: u8) -> Admission waits {
+    let w = result.unwrap(leaf_fixture(n))
+    result.unwrap(offer_checked(f, w.raw, w.digest, leaf_binding(id), kind))
+}
+
+@test
+fn sealed_leaf_executes_across_replacement_and_reclaims_pins(f: Foreign[rt.runtime.Host]) waits {
+    let a = issue(f, 41, 1, 0)
+    let mut e = result.unwrap(open_serving(f, a, 1024))
+    let (pin, version) = result.unwrap(rt.runtime.checkout(f, a.offer))
+    assert(version == 1 && rt.runtime.invoke(f, a.offer, pin) == Ok(41))
+    let b = issue(f, 42, 1, 2)
+    result.unwrap(swap_native(mut e, b.offer, 1, None))
+    assert(call_leaf(f, a.offer) == Ok((2, 42)))
+    assert(rt.runtime.invoke(f, a.offer, pin) == Ok(41))
+    let held = result.unwrap(collect_native(mut e))
+    assert(held.head == 2 && held.retired_code_bytes == 6)
+    result.unwrap(rt.runtime.unpin(f, a.offer, pin))
+    let freed = result.unwrap(collect_native(mut e))
+    assert(freed.retired_code_bytes == 0)
+    let (last, _) = result.unwrap(rt.runtime.checkout(f, a.offer))
+    result.unwrap(drain_leaf(mut e))
+    assert(rt.runtime.invoke(f, a.offer, last) == Error(13))
+    assert(result.is_err(open_serving(f, a, 1024)))
+}
+
+@test
+fn wrong_owner_and_wrong_epoch_cannot_invoke_or_replace(f: Foreign[rt.runtime.Host]) waits {
+    let a = issue(f, 41, 1, 0)
+    let b = issue(f, 42, 2, 0)
+    let mut left = result.unwrap(open_serving(f, a, 1024))
+    let mut right = result.unwrap(open_serving(f, b, 1024))
+    let (pin, _) = result.unwrap(rt.runtime.checkout(f, a.offer))
+    assert(rt.runtime.invoke(f, b.offer, pin) == Error(13))
+    assert(rt.runtime.unpin(f, b.offer, pin) == Error(13))
+    let w = result.unwrap(leaf_fixture(43))
+    let mut wrong = leaf_binding(1)
+    wrong.scope.epoch += 1
+    let c = result.unwrap(offer_checked(f, w.raw, w.digest, wrong, 2))
+    assert(swap_native(mut left, c.offer, 1, None) == Error(1))
+    assert(rt.runtime.invoke(f, a.offer, pin) == Ok(41))
+    result.unwrap(drain_leaf(mut left))
+    assert(call_leaf(f, b.offer) == Ok((1, 42)))
+    result.unwrap(drain_leaf(mut right))
+}
+
+@test
+fn revoked_lease_cannot_publish_and_bad_merkle_never_maps(f: Foreign[rt.runtime.Host]) waits {
+    let mut w = result.unwrap(leaf_fixture(42))
+    let mut binding = leaf_binding(1)
+    binding.signature = leaf_tag(6)
+    assert(result.is_err(offer_checked(f, w.raw, w.digest, binding, 0)))
+    w.raw[0] = 0
+    assert(result.is_err(offer_checked(f, w.raw, w.digest, leaf_binding(1), 0)))
+    let a = issue(f, 41, 1, 0)
+    let e = result.unwrap(open_serving(f, a, 1024))
+    let Execution(runtime: _, slot: take owned) = take e
+    let mut slot = option.unwrap(take owned)
+    let b = issue(f, 42, 1, 3)
+    let lease = result.unwrap(rt.runtime.lease(f, a.offer, 0))
+    let id = result.unwrap(rt.runtime.stage_candidate(mut slot, b.offer, 1, lease))
+    assert(rt.runtime.lease(f, a.offer, lease) == Ok(0))
+    assert(rt.runtime.publish(mut slot, 1, id, lease) == Error(1))
+    result.unwrap(rt.runtime.abandon(mut slot, id))
+    assert(call_leaf(f, a.offer) == Ok((1, 41)))
+    let c = issue(f, 42, 1, 3)
+    let next = result.unwrap(rt.runtime.lease(f, a.offer, 0))
+    let fresh = result.unwrap(rt.runtime.stage_candidate(mut slot, c.offer, 1, next))
+    result.unwrap(rt.runtime.publish(mut slot, 1, fresh, next))
+    assert(call_leaf(f, a.offer) == Ok((2, 42)))
+    rt.runtime.retire(take slot)
+}
+
+type HeldCheckout {
+    owner: u64,
+    pin: u64,
+}
+
+type UnrelatedCheckout {
+    owner: u64,
+    pin: u64,
+}
+
+@test
+fn held_checkout_preserves_generation_on_mismatch_and_stop_revokes_it(
+    f: Foreign[rt.runtime.Host],
+) waits {
+    let a = issue(f, 41, 1, 0)
+    let mut e = result.unwrap(open_serving(f, a, 1024))
+    let (pin, _) = result.unwrap(rt.runtime.checkout(f, a.offer))
+    let state = code.hold(HeldCheckout(owner: a.offer, pin))
+    let b = issue(f, 42, 1, 2)
+    result.unwrap(swap_native(mut e, b.offer, 1, None))
+    let Error(
+        (TypeMismatch(), take retry),
+    ) = code.take_as::[UnrelatedCheckout, Held](take state) else {
+        fail("unrelated type recovered a checkout")
+    }
+    let Ok(take saved) = code.take_as::[HeldCheckout, Held](take retry) else {
+        fail("lost checkout")
+    }
+    assert(rt.runtime.invoke(f, saved.owner, saved.pin) == Ok(41))
+    assert(call_leaf(f, a.offer) == Ok((2, 42)))
+    result.unwrap(drain_leaf(mut e))
+    assert(rt.runtime.invoke(f, saved.owner, saved.pin) == Error(13))
+}
+
+@test
+fn private_socket_refuses_regular_files_and_releases_lock(
+    f: Foreign[rt.runtime.Host],
+    parent: Dir,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let endpoint = string.into_bytes("\(name)/private.sock")
+    let raw = b"keep"
+    result.unwrap(std.file.replace(d, "existing", raw))
+    assert(result
+        .is_err(rt.runtime.listen_local(f, string.as_bytes("\(name)/existing"), -1, [], 0)))
+    let mut read: Bytes = []
+    result.unwrap(std.file.read(d, mut read, "existing"))
+    assert(read == raw)
+    let s = result.unwrap(rt.runtime.listen_local(f, endpoint, -1, [], 0))
+    assert(result.is_err(rt.runtime.listen_local(f, endpoint, -1, [], 0)))
+    rt.runtime.close_local(take s)
+    assert(result.is_err(host.stat(d, "private.sock")))
+    let second = result.unwrap(rt.runtime.listen_local(f, endpoint, -1, [], 0))
+    rt.runtime.close_local(take second)
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn export_abi_mismatched_signature_and_waits_leave_the_active_image_unchanged(
+    f: Foreign[rt.runtime.Host],
+) waits {
+    let current = issue(f, 41, 1, 0)
+    let mut serving = result.unwrap(open_serving(f, current, 1024))
+    let next = result.unwrap(leaf_fixture(42))
+    let mut parsed = result.unwrap(mod.mod_format.read(next.raw, next.digest))
+    let mut other = leaf_binding(1)
+    other.signature = leaf_tag(6)
+    let Error("call signature") = offer_checked(f, next.raw, next.digest, other, 2) else {
+        fail("wrong signature accepted")
+    }
+    parsed.entries[0].waits = true
+    let blocked = result.unwrap(mod.mod_format.encode(parsed))
+    let Error(
+        "call signature",
+    ) = offer_checked(f, blocked.raw, blocked.digest, leaf_binding(1), 2) else {
+        fail("waiting export accepted")
+    }
+    let before = result.unwrap(collect_native(mut serving))
+    assert(before.head == 1 && before.retired_code_bytes == 0)
+    assert(call_leaf(f, current.offer) == Ok((1, 41)))
+    let valid = result.unwrap(offer_checked(f, next.raw, next.digest, leaf_binding(1), 2))
+    result.unwrap(swap_native(mut serving, valid.offer, 1, None))
+    assert(call_leaf(f, current.offer) == Ok((2, 42)))
+    result.unwrap(drain_leaf(mut serving))
+}

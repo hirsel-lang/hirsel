@@ -1,0 +1,388 @@
+#define _GNU_SOURCE
+#include "native.h"
+#include "../native/place.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern const unsigned long hpr_rows;
+extern uint64_t hirsel_core_pool_pin_pc(uintptr_t, uint8_t *, uint64_t *);
+extern void hirsel_core_pool_unpin(uint64_t);
+extern void *hirsel_core_code_bind(void *);
+extern void *hirsel_core_code_share(void *);
+extern void hirsel_core_code_identity(void *, HirselCoreBuffer *);
+extern void hirsel_core_code_drop(void *);
+extern void hpr_place_raise_string(HirselCoreContext *, uint64_t, uint8_t *, uint64_t, uint64_t);
+static bool transfer_reply, distinct_pools;
+static uint64_t *child_drops;
+extern uint64_t hpr_place_serving_entry(const HirselCoreContext *, uint64_t);
+extern HirselCoreHostOutcome hpr_place_seed_read(HirselCoreContext *, uint64_t, uint64_t,
+                                                HirselCoreBuffer *, uint64_t);
+
+typedef struct {
+    uint64_t owner, origin, pin, text, data, grant;
+    void *slot;
+    void *held[2];
+    int fd;
+    unsigned order;
+} Generation;
+
+static Generation old, next;
+static unsigned released;
+static unsigned cleaned;
+static const uint8_t witness[32] = {23};
+static _Thread_local Generation *current;
+
+static uint8_t activate(HirselCoreContext *ctx, void *table, uint64_t allowance) {
+    assert(ctx && (allowance == 1024 || allowance == 2048));
+    current = allowance == 1024 ? &old : &next;
+    *(Generation **)table = current;
+    return 0;
+}
+
+static uint8_t fact(HirselCoreContext *ctx, uint64_t *out, Generation **table,
+                    uint64_t row, uint64_t field) {
+    assert(ctx && *table == current && !row);
+    const uint64_t facts[] = {0, 1, 0, current->data + hpr_rows * 8, (uintptr_t)table, 128, 128, 9, 0, 0};
+    assert(field < sizeof facts / sizeof *facts);
+    *out = facts[field];
+    return 0;
+}
+
+static uint8_t key(HirselCoreContext *ctx, uint64_t *out, Generation **table,
+                   uint64_t row, uint64_t at) {
+    assert(ctx && *table == current && !row && (at == 0 || at == 8));
+    *out = at ? '9' : UINT64_C(0x3837363534333231);
+    return 0;
+}
+
+static uint8_t factory(HirselCoreContext *ctx, const HirselCoreProcessConfig *config,
+                       HirselCoreMainResult *result) {
+    assert(config->grants_len == 3 && !result->kind);
+    assert(!hpr_place_serving_entry(ctx, 5));
+    assert(hpr_place_serving_entry(ctx, 4));
+    assert(!hpr_place_serving_entry(ctx, 4));
+    current->grant = config->grants[1];
+    PlaceLayout layout = {sizeof(uint64_t), 8, 8, (HirselCoreDropRecipe)(current->text + 96)};
+    for (uint64_t i = 0; i < 2; i++) {
+        current->held[i] = hpr_place_held_new(ctx, &i, witness, 256, &layout).handle;
+        assert(current->held[i]);
+    }
+    uint64_t out = 42;
+    uint8_t wrong[32] = {23};
+    wrong[31] = 1;
+    assert(!hpr_place_held_take(current->held[0], wrong, &out) && out == 42);
+    if (current == &next) {
+        HirselCoreBuffer output = {0};
+        assert(hpr_place_seed_read(ctx, old.grant, 0, &output, 0).error.tag == 2);
+        assert(!output.data);
+        assert(!hpr_place_held_take(old.held[0], witness, &out) && out == 42);
+        assert(hpr_place_held_drop(ctx, old.held[1]) && !cleaned);
+        layout.clean = (HirselCoreDropRecipe)(old.text + 96);
+        assert(!hpr_place_held_new(ctx, &out, witness, 256, &layout).handle);
+    }
+    return 0;
+}
+
+static bool clean(HirselCoreContext *ctx, void *value, uint64_t *cursor, HirselCoreWorklist *list) {
+    assert(ctx && list && !*cursor);
+    if (*(uint64_t *)value == 919) {
+        assert(child_drops && !*child_drops);
+        *child_drops = getpid();
+        return true;
+    }
+    current = cleaned < 2 ? &old : &next;
+    assert(current->order == 1 + cleaned / 2);
+    assert(*(uint64_t *)value == 1 - cleaned % 2);
+    assert(fcntl(current->fd, F_GET_SEALS) == 15);
+    assert(*(uint8_t *)(current->data + hpr_rows * 8 + 8) == (current == &old ? 'a' : 'b'));
+    cleaned++;
+    return true;
+}
+
+static uint8_t drop(HirselCoreContext *ctx, void *unit, Generation **table) {
+    current = *table;
+    assert(ctx && unit && *table == current && !current->order);
+    assert(fcntl(current->fd, F_GET_SEALS) == 15);
+#ifdef __aarch64__
+    assert(*(uint32_t *)current->text == 0x58000050);
+#else
+    assert(*(uint8_t *)current->text == 0x48);
+#endif
+    assert(*(uint8_t *)(current->data + hpr_rows * 8 + 8) == (current == &old ? 'a' : 'b'));
+    current->order = ++released;
+    return 0;
+}
+
+static uint8_t compute(HirselCoreContext *ctx, void *raw, Generation **table, HirselCoreBuffer *input) {
+    assert(ctx && input->len == 8);
+    struct Result { uint8_t tag; HirselCoreBuffer bytes; };
+    static uint64_t answer;
+    memcpy(&answer, input->data, 8);
+    if (answer == 99) for (;;) {}
+    if (transfer_reply && *table == &old) {
+        HirselCoreStringMessage msg = {(void *)(old.data+hpr_rows*8+8), 1, 0};
+        if (answer == 38) {
+            hpr_place_raise_string(ctx, 99, (void *)msg.data, msg.len, 0);
+            return 1;
+        }
+        assert(!hpr_place_reply(ctx, msg, next.held[0]));
+        if (answer == 39) msg.data = (void *)(next.data+hpr_rows*8+8);
+        if (answer == 37) {
+            uint64_t value = 919;
+            PlaceLayout layout = {8, 8, 8, (HirselCoreDropRecipe)(old.text + 96)};
+            void *held = hpr_place_held_new(ctx, &value, witness, 256, &layout).handle;
+            assert(held && hpr_place_reply(ctx, msg, held));
+            assert(hpr_place_held_drop(ctx, held));
+        } else assert(hpr_place_reply(ctx, msg, old.held[0]));
+    }
+    answer += *table == &old ? 1 : 2;
+    *(struct Result *)raw = (struct Result){11, {(void *)&answer, 8, 0}};
+    return 0;
+}
+
+static void jump(uint8_t *where, uintptr_t target) {
+#ifdef __aarch64__
+    uint32_t jump[] = {0x58000050, 0xd61f0200};
+    memcpy(where, jump, sizeof jump);
+    memcpy(where + 8, &target, sizeof target);
+#else
+    where[0] = 0x48;
+    where[1] = 0xb8;
+    memcpy(where + 2, &target, sizeof target);
+    where[10] = 0xff;
+    where[11] = 0xe0;
+#endif
+}
+
+static void start(Generation *g, uint64_t epoch) {
+    uint8_t text[112] = {0}, data[8192] = {0}, binding[64] = {0};
+    uint64_t layout[3], symbols[hpr_rows], pin[2];
+    jump(text, (uintptr_t)activate);
+    jump(text+16, (uintptr_t)fact);
+    jump(text+32, (uintptr_t)factory);
+    jump(text+48, (uintptr_t)drop);
+    jump(text+64, (uintptr_t)key);
+    jump(text+80, (uintptr_t)compute);
+    jump(text+96, (uintptr_t)clean);
+    size_t off = hpr_rows * 8;
+    assert(off + 8 < sizeof data);
+    data[off+8] = g == &old ? 'a' : 'b';
+    assert(!hpr_reserve_place(sizeof text, sizeof data, layout, 3, symbols, hpr_rows));
+    g->owner = layout[0];
+    g->text = layout[1];
+    g->data = layout[2];
+    binding[32] = epoch;
+    uint64_t descriptor[] = {g->text + 80 - (g->data + off + 32), 2, 32};
+    memcpy(data + off + 32, descriptor, sizeof descriptor);
+    data[off+56] = 3;
+    data[off+57] = 'x';
+    uint64_t scope = distinct_pools ? epoch : 1;
+    uint64_t plan[PLAN_WORDS] = {[SCOPE]=scope, [EPOCH]=epoch, [ALLOWANCE]=epoch*1024,
+        [ACTIVATE]=0, [FACT]=16, [FACTORY]=32, [DROP]=48, [KEY]=64, [ADAPTER]=80,
+        [DESCRIPTOR]=off, [TABLE_SIZE]=8, [TABLE_ALIGN]=8, [NAME]=off+8, [NAME_LEN]=1};
+    assert(!hpr_offer_place(g->owner, text, sizeof text, data, sizeof data, binding, sizeof binding,
+                            plan, PLAN_WORDS, data, 1));
+    struct stat candidate;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    char line[512];
+    unsigned long start, end, node = 0;
+    while (fgets(line, sizeof line, maps))
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %lu", &start, &end, &node) == 3 && start == g->text) break;
+    assert(start == g->text && end == g->data && strstr(line, "r-xs"));
+    fclose(maps);
+    for (g->fd = 3; g->fd < 1024; g->fd++)
+        if (!fstat(g->fd, &candidate) && candidate.st_ino == node) break;
+    assert(g->fd < 1024 && fcntl(g->fd, F_GET_SEALS) == 15);
+    assert(mprotect((void *)g->data, 1, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    int error;
+    g->slot = hpr_open(g->owner, 0, scope, epoch, 0, 65536, &error, 1);
+    assert(g->slot);
+    g->origin = hpr_registration(g->slot);
+    assert(!hpr_publish(g->slot, 0, g->origin, 0) && !hpr_admit_entry(g->slot));
+    assert(!hpr_checkout(g->owner, pin, 2));
+    uint8_t entry[9];
+    assert(hpr_binding_key(g->owner, g->origin, entry, sizeof entry) == 9);
+    assert(!memcmp(entry, "123456789", 9));
+    g->pin = pin[0];
+}
+
+static void retire(Generation *g, unsigned order) {
+    assert(!hpr_finish_place(g->owner, g->origin) && g->order == order);
+    assert(cleaned == order * 2);
+    uint8_t out;
+    assert(hpr_literal(g->owner, g->pin, g->origin, &out, 1) == EACCES);
+    hpr_retire(g->slot);
+    assert(g->order == order && fcntl(g->fd, F_GETFD) == -1 && errno == EBADF);
+    assert(mincore((void *)g->text, 1, &out) == -1 && errno == ENOMEM);
+    assert(mincore((void *)g->data, 1, &out) == -1 && errno == ENOMEM);
+}
+
+static void backing(Generation *g, bool present) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    char line[512], link[128], target[128];
+    unsigned long addr;
+    int text = 0, data = 0;
+    while (fgets(line, sizeof line, maps)) {
+        if (!strstr(line, "memfd:hmod") || sscanf(line, "%lx-", &addr) != 1) continue;
+        if (addr == g->text && strstr(line, "r-xs")) text++;
+        if (addr == g->data && strstr(line, "r--s")) data++;
+    }
+    fclose(maps);
+    assert(text == present && data == present);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", g->fd);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (!present) assert(n < 0 && errno == ENOENT);
+    else {
+        assert(n > 0);
+        target[n] = 0;
+        assert(strstr(target, "memfd:hmod"));
+    }
+}
+
+static void automatic(bool shutdown) {
+    released = cleaned = 0;
+    old = next = (Generation){0};
+    transfer_reply = true;
+    start(&old, 1);
+    start(&next, 2);
+    uint64_t answer, offset;
+    uint8_t digest[32], out;
+    uint64_t band = hirsel_core_pool_pin_pc(old.text+96, digest, &offset);
+    assert(band && offset == 96 && digest[0] == 1);
+    hirsel_core_pool_unpin(band);
+    assert(hpr_compute_from(next.owner, old.pin, old.owner, old.pin, 40, &answer, 1) == EACCES);
+    assert(hpr_compute_from(next.owner, next.pin, old.owner, old.pin, 39, &answer, 1) == EACCES);
+    assert(!hpr_compute_from(next.owner, next.pin, old.owner, old.pin, 40, &answer, 1) && answer == 41);
+    uint64_t cause[2];
+    assert(!hpr_checkout(next.owner, cause, 2));
+    assert(hpr_compute_from(next.owner, cause[0], old.owner, old.pin, 38, &answer, 1) == EIO);
+    assert(!hpr_finish_place(old.owner, old.origin));
+    hpr_retire(old.slot);
+    assert(cleaned == 1 && released == 1);
+    backing(&old, true);
+    assert(!hpr_compute(next.owner, next.pin, 40, &answer, 1) && answer == 42);
+    assert(!hpr_message(next.owner, next.pin, &out, 1) && out == 'a');
+    if (!shutdown) {
+        assert(!hpr_unpin(next.owner, next.pin) && cleaned == 2);
+        backing(&old, true);
+        assert(!hpr_message(next.owner, cause[0], &out, 1) && out == 'a');
+        assert(!hpr_unpin(next.owner, cause[0]));
+        backing(&old, false);
+        assert(hpr_message(next.owner, next.pin, &out, 1) == EACCES);
+    }
+    retire(&next, 2);
+    backing(&old, false);
+    backing(&next, false);
+    assert(!hirsel_core_pool_pin_pc(old.text+96, digest, &offset));
+}
+
+static void postfork(bool shutdown) {
+    released = cleaned = 0;
+    old = next = (Generation){0};
+    distinct_pools = transfer_reply = true;
+    child_drops = mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0);
+    assert(child_drops != MAP_FAILED);
+    start(&old, 1);
+    start(&next, 2);
+    uint64_t a[3], b[3], answer;
+    assert(!hpr_pool_usage(old.owner, a, 3) && !hpr_pool_usage(next.owner, b, 3));
+    assert(a[0] != b[0] && a[1] == 1 && b[1] == 1);
+    assert(!hpr_compute_from(next.owner, next.pin, old.owner, old.pin, 37, &answer, 1) && answer == 38);
+    assert(!hpr_finish_place(old.owner, old.origin));
+    hpr_retire(old.slot);
+    assert(cleaned == 2 && released == 1 && !*child_drops);
+    backing(&old, true);
+    uint8_t out;
+    assert(!hpr_message(next.owner, next.pin, &out, 1) && out == 'a');
+    assert(!hpr_compute(next.owner, next.pin, 40, &answer, 1) && answer == 42);
+    if (!shutdown) {
+        assert(!hpr_unpin(next.owner, next.pin));
+        assert(hpr_unpin(next.owner, next.pin) == EACCES);
+        backing(&old, false);
+    }
+    retire(&next, 2);
+    assert(*child_drops && *child_drops != (uint64_t)getpid());
+    assert(waitpid(*child_drops, NULL, WNOHANG) == -1 && errno == ECHILD);
+    assert(!munmap(child_drops, 4096));
+    child_drops = NULL;
+    backing(&old, false);
+    backing(&next, false);
+    distinct_pools = false;
+}
+
+static void bound_code(void) {
+    released = cleaned = 0;
+    old = (Generation){0};
+    start(&old, 1);
+    void *code = hirsel_core_code_bind((void *)(old.data+hpr_rows*8+32));
+    assert(code && !((uintptr_t)code & 1));
+    void *copy = hirsel_core_code_share(code);
+    hirsel_core_code_drop(code);
+    assert(!hpr_finish_place(old.owner, old.origin));
+    hpr_retire(old.slot);
+    assert(cleaned == 2 && released == 1);
+    backing(&old, true);
+    HirselCoreBuffer name;
+    hirsel_core_code_identity(copy, &name);
+    assert(name.len == 2 && name.data[0] == 3 && name.data[1] == 'x');
+    hirsel_core_code_drop(copy);
+    backing(&old, false);
+}
+
+int main(void) {
+    start(&old, 1);
+    uint64_t answer;
+    assert(!hpr_compute(old.owner, old.pin, 40, &answer, 1) && answer == 41);
+    assert(hpr_compute(old.owner, old.pin, 99, &answer, 1) == ETIMEDOUT);
+    start(&next, 2);
+    uint64_t a[3], b[3], literal, cause, held;
+    assert(!hpr_pool_usage(old.owner, a, 3) && !hpr_pool_usage(next.owner, b, 3));
+    assert(a[0] && a[0] == b[0] && a[1] == 2 && a[2] == 3072);
+    uint8_t out = 0;
+    assert(hpr_literal(old.owner, old.pin, next.origin, &out, 1) == EACCES && !out);
+    assert(hpr_finish_place(next.owner, old.origin) == EACCES && !released);
+    assert(!hpr_literal(old.owner, old.pin, old.origin, &out, 1) && out == 'a');
+    assert(!hpr_escape(old.owner, old.origin, old.pin, next.owner, 0, &literal, 1));
+    HirselCoreCause recorded = {.message={(void *)(old.data+hpr_rows*8+8), 1, 0}, .site=99};
+    assert(hpr_escape_message(next.owner, next.origin, next.pin, old.owner, recorded.message, &cause) == EACCES);
+    assert(!hpr_escape_message(old.owner, old.origin, old.pin, next.owner, recorded.message, &cause));
+    assert(hpr_transfer_held(old.owner, old.origin, old.pin, next.owner, next.held[0], &held) == EACCES);
+    assert(!hpr_transfer_held(old.owner, old.origin, old.pin, next.owner, old.held[0], &held));
+    assert(!hpr_finish_place(old.owner, old.origin));
+    hpr_retire(old.slot);
+    assert(cleaned == 1 && released == 1);
+    backing(&old, true);
+    assert(!hpr_compute(next.owner, next.pin, 40, &answer, 1) && answer == 42);
+    assert(hpr_drop_escape(old.owner, held) == EACCES);
+    assert(!hpr_inspect_escape(next.owner, literal, &out, 1) && out == 'a');
+    assert(!hpr_drop_escape(next.owner, literal));
+    assert(!hpr_inspect_escape(next.owner, cause, &out, 1) && out == 'a');
+    assert(!hpr_drop_escape(next.owner, cause));
+    backing(&old, true);
+    assert(!hpr_compute(next.owner, next.pin, 40, &answer, 1) && answer == 42);
+    assert(!hpr_drop_escape(next.owner, held) && cleaned == 2);
+    assert(hpr_drop_escape(next.owner, held) == EACCES);
+    backing(&old, false);
+    assert(!hpr_literal(next.owner, next.pin, next.origin, &out, 1) && out == 'b');
+    retire(&next, 2);
+    assert(released == 2);
+    puts("shared worker, timed out infinite call, 41 to 42, escaping literal, cause and Held, four LIFO cleanups, /proc/self/maps and fd reclaimed");
+    automatic(false);
+    automatic(true);
+    postfork(false);
+    postfork(true);
+    puts("post-fork Held across two pools, child cleanup and reap on explicit drop and shutdown");
+    bound_code();
+    puts("code.bind and code.share retain a retired Place descriptor through final code.drop");
+    puts("automatic cross-Place literal, cause and Held, 41 to 42, checkout drop and shutdown reclaimed both bands and fds");
+}

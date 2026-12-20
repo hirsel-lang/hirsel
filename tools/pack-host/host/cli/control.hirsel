@@ -1,0 +1,192 @@
+type Channel = ops.pack.Descriptor
+
+fn wait_io(socket: Channel, clock: Clock, write: bool, until: u64) -> Result[(), String] waits {
+    let now = host.mono_ns(clock)
+    if now >= until {
+        return Error("dev request timed out")
+    }
+    let ms = (until - now + 999999) / 1000000
+    if !(ops.pack.ready(socket, write, int.narrow(ms)) ?=> |_| "dev socket error") {
+        return Error("dev request timed out")
+    }
+    Ok(())
+}
+
+fn query(socket: Channel, clock: Clock, request: Bytes) -> Result[Bytes, String] waits {
+    let end = int.saturating_add(host.mono_ns(clock), 2000000000)
+    let mut at = 0u64
+    while at < list.len(request) {
+        wait_io(socket, clock, true, end)?
+        match ops.pack.write_part(socket, list.slice(request, at, list.len(request)))
+            ?=> |_| "dev write failed" {
+            Moved(n) => {
+                at += n
+            },
+            End => return Error("dev session closed"),
+            Pending => (),
+        }
+    }
+    ops.pack.shutdown(socket, Write) ?=> |_| "dev shutdown failed"
+    let mut reply: Bytes = []
+    let mut chunk: Bytes = []
+    list.fill(mut chunk, 1024, 0)
+    loop {
+        wait_io(socket, clock, false, end)?
+        match ops.pack.read_part(socket, mut chunk) ?=> |_| "dev read failed" {
+            Moved(n) => {
+                if n > 8192 - list.len(reply) {
+                    return Error("dev reply exceeds 8192 bytes")
+                }
+                list.append(mut reply, list.slice(chunk, 0, n))
+            },
+            End => {
+                if list.is_empty(reply) {
+                    return Error("dev session closed")
+                }
+                return Ok(take reply)
+            },
+            Pending => (),
+        }
+    }
+}
+
+fn request(cmd: table.Command, req: parse.Request) -> Result[String, String] {
+    if option.is_some(files.value(cmd, req, "--group")) {
+        return Error("--group is unavailable for dev")
+    }
+    if cmd.name == "dev link hold" || cmd.name == "dev checkpoint" || cmd.name == "dev restore" {
+        if list.len(req.arguments) > 1
+            || (!list.is_empty(req.arguments) && req.arguments[0] != ".") {
+            return Error("dev channel is bound to the current directory")
+        }
+        let Some(arg) = view req.positional else {
+            return Error("missing dev argument")
+        }
+        if cmd.name == "dev link hold" {
+            if arg != "in" && arg != "out" && arg != "both" {
+                return Error("expected in, out or both")
+            }
+            return Ok("link hold \(arg)")
+        }
+        let raw = string.as_bytes(arg)
+        if list.is_empty(raw) || list.len(raw) > 64 {
+            return Error("invalid checkpoint name")
+        }
+        for i in 0u64 .. list.len(raw) {
+            let b = raw[i]
+            if int.is_ascii_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                continue
+            }
+            if i == 0 || (b != 45 && b != 46 && b != 95) {
+                return Error("invalid checkpoint name")
+            }
+        }
+        if cmd.name == "dev restore" {
+            return Ok("restore \(arg)")
+        }
+        return Ok("checkpoint \(arg)")
+    }
+    if let Some(path) = view req.positional {
+        if path != "." {
+            return Error("dev channel is bound to the current directory")
+        }
+    }
+    match cmd.name {
+        "status" => Ok("status"),
+        "dev stop" => Ok("stop"),
+        "dev link open" => Ok("link open"),
+        "dev link cut" => Ok("link cut"),
+        _ => Error("unknown dev operation"),
+    }
+}
+
+pub fn command(
+    live: main.Live,
+    cmd: table.Command,
+    req: parse.Request,
+    ready: bool,
+    json: bool,
+) -> render.Output waits {
+    let body = match request(cmd, req) {
+        Ok(take data) => take data,
+        Error(why) => return render.invalid(cmd.name, why, json),
+    }
+    let Ok(Some(number)) = env.get(live.environment, "PACK_HOST_DEV_FD") else {
+        return files.failed(cmd, json, "no live dev session")
+    }
+    if number != "3" {
+        return render.invalid(cmd.name, "expected dev channel on descriptor 3", json)
+    }
+    let Ok(socket) = ops.pack.inherit(live.f, 3, Control) else {
+        return files.failed(cmd, json, "invalid dev channel")
+    }
+    let Ok(peer) = ops.pack.peer(socket) else {
+        return files.failed(cmd, json, "missing dev peer")
+    }
+    if peer.uid != ops.pack.uid(live.f) {
+        return files.failed(cmd, json, "dev socket has a different peer UID")
+    }
+    let reply = match query(socket, live.clock, string.as_bytes(body)) {
+        Ok(take raw) => take raw,
+        Error(why) => return files.failed(cmd, json, why),
+    }
+    let Some(text) = string.view_utf8(reply) else {
+        return files.failed(cmd, json, "invalid dev reply")
+    }
+    if cmd.name == "status" {
+        let state = status(
+            int.widen(ops.pack.uid(live.f)),
+            int.widen(peer.uid),
+            scoped fn(_: Bytes, _: u64, _: u64) -> Result[Bytes, String] waits {
+                Ok(clone(reply))
+            },
+        )
+        match state {
+            Error(why) => return files.failed(cmd, json, why),
+            Ok(
+                Waiting,
+            ) if ready => return files.failed(
+                cmd,
+                json,
+                "the dev session has no serving proof yet",
+            ),
+            Ok(
+                Failed,
+            ) if ready => return startup_cmds.install_failure_output(
+                cmd.name,
+                render.mode(cmd),
+                json,
+                None,
+                "unready",
+                "negative",
+                1,
+                None,
+                "the dev session has no serving release",
+                [],
+            ),
+            _ => (),
+        }
+    } else {
+        region r {
+            let Ok(doc) = std.json.parse(r, text) else {
+                return files.failed(cmd, json, "invalid dev reply")
+            }
+            let Ok(stopping) = std.json.bool_field(doc, "stopping") else {
+                return files.failed(cmd, json, "invalid dev reply")
+            }
+            if body == "stop" && !stopping {
+                return files.failed(cmd, json, "dev stop was refused")
+            }
+            if string.starts_with(body, "link ") {
+                let Ok(Some(_)) = std.json.opt_text_field(doc, "address") else {
+                    return files.failed(cmd, json, "the dev session was not started with --link")
+                }
+            }
+            if option.is_some(std.json.field(doc, "error"))
+                || option.is_some(std.json.field(doc, "refused")) {
+                return files.failed(cmd, json, "dev operation refused")
+            }
+        }
+    }
+    files.success(cmd, json, text, text, cmd.name != "status")
+}

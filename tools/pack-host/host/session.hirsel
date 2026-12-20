@@ -1,0 +1,404 @@
+pub type Target: key =
+    DeleteGroup(String)
+    | DeletePlace(u64, u64)
+    | Reclaim(Child, Group, Attempt, u64)
+
+pub opaque type Session {
+    supervision: platform.supervision.State,
+    reservations: Map[Attempt, Map[Hash, ()]],
+    deleting: Map[Target, u64],
+    serial: u64,
+    generation: u64,
+    restore: Option[(u64, u64, u64)],
+}
+
+pub fn session() -> Session {
+    Session(
+        supervision: platform.supervision.initial(),
+        reservations: map.new(),
+        deleting: map.new(),
+        serial: 0,
+        generation: 0,
+        restore: None,
+    )
+}
+
+fn next_id(mut s: Session) -> Result[u64, String] {
+    if s.serial == 0xffffffffffffffffu64 {
+        return Error("session identity exhausted")
+    }
+    s.serial += 1
+    Ok(s.serial)
+}
+
+pub fn delete(
+    mut s: Session,
+    target: Target,
+    spawn: scoped fn(Target, u64) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if let DeletePlace(place, incarnation) = view target {
+        if place == 0 || incarnation == 0 {
+            return Error("invalid place identity")
+        }
+    }
+    if map.contains(s.deleting, target) {
+        return Ok(())
+    }
+    let id = next_id(mut s)?
+    spawn(target, id)?
+    map.insert(mut s.deleting, clone(target), id)
+    Ok(())
+}
+
+pub fn deleted(mut s: Session, target: Target, id: u64, gone: bool) -> Option[Event] {
+    if let Some(serial) = map.get(s.deleting, target) {
+        if serial != id {
+            return None
+        }
+    } else {
+        return None
+    }
+    let _ = map.remove(mut s.deleting, target)
+    if !gone {
+        return None
+    }
+    match view target {
+        DeleteGroup(name) => Some(StoreDeleted(clone(name))),
+        DeletePlace(place, inc) => Some(PlaceDropped(place, inc)),
+        Reclaim(
+            source,
+            group,
+            attempt,
+            generation,
+        ) => Some(ForkReaped(Some(clone(source)), clone(group), attempt, generation)),
+    }
+}
+
+fn missing(command: runner.HostCommand) -> runner.HostReply {
+    match view command {
+        HostSettleForFork(
+            _,
+            _,
+            attempt,
+            round,
+        ) => PlaceForkSettled(clone(attempt), round, Error([5])),
+        HostCaptureForkDirectory(_, _, attempt, _)
+            | HostFenceForkCapture(_, _, attempt) => PlaceForkRefused(clone(attempt), [5]),
+        _ => PlaceRefused("the child has no live endpoint"),
+    }
+}
+
+pub fn route(
+    mut s: Session,
+    c: Child,
+    command: runner.HostCommand,
+    forward: scoped fn(Child, runner.HostCommand) -> bool waits,
+) -> List[Event] waits {
+    if !valid_command(command) {
+        return [Placed(clone(c), PlaceRefused("invalid host command"))]
+    }
+    let cut = platform.supervision.Route(clone(c), clone(command))
+    if let Report(take events) = platform.supervision.cutover(mut s.supervision, cut) {
+        return take events
+    }
+    if !forward(c, command) {
+        return [Placed(clone(c), missing(command))]
+    }
+    if let HostCutover(..) = view command {
+        let _ = platform.supervision.cutover(mut s.supervision, Forwarded(clone(c), clone(command)))
+    }
+    []
+}
+
+pub fn settle(
+    mut s: Session,
+    c: Child,
+    answer: Option[(Bytes, runner.CutoverAnswer)],
+) -> List[Event] {
+    let action: platform.supervision.CutInput = match view answer {
+        Some((token, outcome)) => Answer(clone(c), clone(token), clone(outcome)),
+        None => Lost(clone(c)),
+    }
+    let Report(take events) = platform.supervision.cutover(mut s.supervision, action) else {
+        fail("unexpected cutover decision")
+    }
+    take events
+}
+
+pub fn reserve_objects(mut s: Session, a: Attempt, objects: List[Hash]) {
+    map.update_or_insert(
+        mut s.reservations,
+        a,
+        map.new(),
+        scoped fn(mut held: Map[Hash, ()]) {
+            for object in objects {
+                map.insert(mut held, object, ())
+            }
+        },
+    )
+}
+
+pub type Product =
+    Ordinary
+    | Described(Bytes)
+    | RecoveredProduct(Bytes)
+    | HubProduct(u64, u64, Bytes)
+
+pub type Assembly {
+    identity: Hash,
+    digest: Hash,
+    fetch: u64,
+    elapsed: u64,
+    work: platform.launcher.Work,
+    product: Product,
+}
+
+/// Do not expose a completion while the corresponding publication can still fail.
+pub fn assembled(
+    mut s: Session,
+    mut a: Admissions,
+    id: WorkerId,
+    now: u64,
+    record: Assembly,
+    commit: scoped fn(Assembly) -> Result[(), Failure] waits,
+) -> Option[Event] waits {
+    let attempt = id.attempt
+    {
+        let Some(w) = map.get(a.workers, attempt) else {
+            return None
+        }
+        if w.serial != id.serial || w.phase != Building {
+            return None
+        }
+    }
+    let w = option.unwrap(map.remove(mut a.workers, attempt))
+    if now >= w.deadline {
+        return Some(AdmissionFailed(attempt, Invalid("assembly deadline passed")))
+    }
+    let hub = match view record.product {
+        HubProduct(..) => true,
+        _ => false
+    }
+    if hub != option.is_some(w.submission) {
+        return Some(AdmissionFailed(attempt, Invalid("unexpected assembly product")))
+    }
+    reserve_objects(mut s, attempt, [record.identity])
+    if let Error(take why) = commit(record) {
+        return Some(AdmissionFailed(attempt, take why))
+    }
+    let key = raw_hash(record.identity)
+    let digest = raw_hash(record.digest)
+    match view record.product {
+        Ordinary => Some(Assembled(
+            attempt,
+            take key,
+            take digest,
+            record.fetch,
+            record.elapsed,
+            clone(record.work),
+        )),
+        Described(
+            data,
+        ) => Some(DescribedAssembly(
+            attempt,
+            take key,
+            take digest,
+            record.fetch,
+            record.elapsed,
+            clone(record.work),
+            clone(data),
+        )),
+        RecoveredProduct(
+            proof,
+        ) => Some(RecoveredAssembly(
+            attempt,
+            take key,
+            take digest,
+            record.fetch,
+            record.elapsed,
+            clone(record.work),
+            clone(proof),
+        )),
+        HubProduct(
+            image,
+            recipe,
+            description,
+        ) => Some(PublishAssembled(attempt, take key, image, recipe, clone(description))),
+    }
+}
+
+fn collection(mut s: Session, action: platform.supervision.CollectionInput) -> bool {
+    let mut step = clone(action)
+    loop {
+        match platform.supervision.collection(mut s.supervision, step) {
+            Fenced(held) => return held,
+            DropAll => {
+                s.reservations = map.new();
+                return true
+            },
+            Drop(take attempts, more) => {
+                for a in attempts {
+                    let _ = map.remove(mut s.reservations, a)
+                }
+                if !more {
+                    return true
+                }
+                step = End
+            },
+        }
+    }
+}
+
+pub type Keep {
+    objects: Map[Hash, ()],
+    assets: Map[Hash, ()]
+}
+
+fn keep(
+    s: Session,
+    roots: List[Bytes],
+    linked: List[Hash],
+    offered: List[Hash],
+) -> Result[Keep, String] {
+    let mut objects: Map[Hash, ()] = map.new()
+    for raw in roots {
+        map.insert(mut objects, hash_of(raw)?, ())
+    }
+    let mut assets = clone(objects)
+    for (_, held) in s.reservations {
+        for (key, _) in held {
+            map.insert(mut objects, key, ())
+        }
+    }
+    for key in linked {
+        map.insert(mut assets, key, ())
+    }
+    for key in offered {
+        map.insert(mut assets, key, ())
+    }
+    Ok(Keep(objects: take objects, assets: take assets))
+}
+
+/// The collector holds the publication lock and adds the admission store's active reservations.
+pub fn collect(
+    mut s: Session,
+    roots: List[Bytes],
+    linked: List[Hash],
+    offered: List[Hash],
+    remove: scoped fn(Keep) -> Result[u64, String] waits,
+) -> Event waits {
+    if !collection(mut s, Query) {
+        return Collected(0)
+    }
+    let removed = match keep(s, roots, linked, offered) {
+        Error(_) => Ok(0u64),
+        Ok(take held) => remove(held),
+    }
+    let _ = collection(mut s, End)
+    match removed {
+        Ok(n) => Collected(n),
+        Error(_) => CollectFailed
+    }
+}
+
+pub fn reconnect(mut s: Session) -> Result[(), String] {
+    let id = next_id(mut s)?
+    s.generation = id
+    let _ = collection(mut s, Reset)
+    Ok(())
+}
+
+fn restore_error(conn: u64, kind: platform.operator.Class, take why: String) -> Event {
+    let answer = platform.operator.ErrorAnswer(kind, take why)
+    let body = match frame(answer) {
+        Ok(take raw) => take raw,
+        Error(
+            _,
+        ) => result
+            .unwrap(frame(platform.operator.ErrorAnswer(ProtocolClass, "oversize restore error")))
+    }
+    RestoreResult(conn, take body)
+}
+
+pub fn restore(
+    mut s: Session,
+    conn: u64,
+    body: Bytes,
+    run: scoped fn(u64, u64, u64, platform.operator.Ask) -> Result[(), String] waits,
+) -> Option[Event] waits {
+    if option.is_some(s.restore) {
+        return Some(restore_error(conn, BusyClass, "another restore operation is running"))
+    }
+    let Some(PinnedAsk(hi, lo, take nested)) = platform.operator.decode_ask(body) else {
+        return Some(restore_error(conn, ProtocolClass, "invalid restore operation"))
+    }
+    let Some(take ask) = platform.operator.decode_ask(nested) else {
+        return Some(restore_error(conn, ProtocolClass, "invalid pinned restore"))
+    }
+    let Ok(id) = next_id(mut s) else {
+        return Some(restore_error(conn, BusyClass, "restore identity exhausted"))
+    }
+    if let Error(take why) = run(id, hi, lo, ask) {
+        return Some(restore_error(conn, StoreClass, take why))
+    }
+    s.restore = Some((s.generation, id, conn))
+    None
+}
+
+pub fn restored(
+    mut s: Session,
+    id: u64,
+    answer: platform.operator.Answer,
+) -> Result[Option[Event], String] {
+    let Some((generation, serial, conn)) = s.restore else {
+        return Ok(None)
+    }
+    if serial != id {
+        return Ok(None)
+    }
+    s.restore = None
+    if generation != s.generation {
+        return Ok(None)
+    }
+    Ok(Some(RestoreResult(conn, frame(answer)?)))
+}
+
+pub type Dispatch = Events(List[Event]) | Service(platform.launcher.Request) | Work(Job)
+
+pub fn dispatch(
+    mut s: Session,
+    body: Bytes,
+    forward: scoped fn(Child, runner.HostCommand) -> bool waits,
+) -> Result[Dispatch, String] waits {
+    if list.len(body) > platform.launcher.MAX_FRAME {
+        return Error("oversize session request")
+    }
+    let request = platform.launcher.decode_request(body) ?=> |_| "invalid session request"
+    if !valid_request(request) {
+        return Error("invalid session fields")
+    }
+    match take request {
+        Command(take c, take command) => Ok(Events(route(mut s, c, command, forward))),
+        CutoverAck(take c, a) => {
+            let _ = platform.supervision.cutover(mut s.supervision, Ack(take c, a))
+            Ok(Events([]))
+        },
+        CollectBegin => {
+            let _ = collection(mut s, Begin);
+            Ok(Events([Fenced]))
+        },
+        CollectAbort => {
+            let _ = collection(mut s, End);
+            Ok(Events([Collected(0)]))
+        },
+        HoldAdmission(a) => {
+            let _ = collection(mut s, Release(a));
+            Ok(Service(HoldAdmission(a)))
+        },
+        Release(a) => {
+            let _ = collection(mut s, Release(a));
+            Ok(Service(Release(a)))
+        },
+        take other => Ok(Service(take other)),
+    }
+}

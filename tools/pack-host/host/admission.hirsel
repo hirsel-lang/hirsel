@@ -1,0 +1,470 @@
+type Approvals = platform.launcher.Approvals
+
+pub type RecipeFacts {
+    root: Hash,
+    root_limit: u64,
+    grants: List[String],
+    bindings: List[platform.launcher.Binding],
+    target: String,
+    n_place: u64,
+    dedicated: Option[String],
+    serves_place: bool,
+    sizing: Option[Bytes],
+    gate: Option[platform.launcher.Green],
+}
+
+pub type Previous {
+    identity: Hash,
+    root_limit: u64,
+    grants: List[String]
+}
+
+fn difference(rows: List[String], exclude: List[String]) -> List[String] {
+    let mut seen: Map[String, ()] = map.new()
+    for item in exclude {
+        map.insert(mut seen, clone(item), ())
+    }
+    let mut out: List[String] = []
+    for item in rows {
+        if map.contains(seen, item) {
+            continue
+        }
+        map.insert(mut seen, clone(item), ())
+        list.push(mut out, clone(item))
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+/// Facts are supplied only after recipe and sealed-entry verification.
+pub fn summary(
+    f: RecipeFacts,
+    old: Option[Previous],
+    a: Approvals,
+    hub: bool,
+    sizing: scoped fn(Bytes) -> Result[Option[u64], String],
+) -> Result[Summary, Failure] {
+    let mut previous: List[String] = []
+    let mut limit = 0u64
+    if let Some(p) = view old {
+        if a.old != Some(raw_hash(p.identity)) {
+            return Error(Invalid("wrong old assembly"))
+        }
+        limit = p.root_limit
+        previous = clone(p.grants)
+    } else if option.is_some(a.old) {
+        return Error(Invalid("missing old assembly"))
+    }
+    if let Some(raw) = view f.sizing {
+        if let Some(root) = sizing(raw) ?=> |why| Invalid(take why) {
+            if root != f.root_limit {
+                return Error(Invalid("sizing differs from recipe root"))
+            }
+        }
+    }
+    let mut dedicated = clone(f.dedicated)
+    if a.recording {
+        dedicated = Some("recording")
+    }
+    match view a.room {
+        Some(Pool(_)) | Some(ScopedPool(..)) => if option.is_some(dedicated) {
+            return Error(Denied("requires process room"))
+        },
+        Some(Process) => if option.is_none(dedicated) {
+            dedicated = Some("approved Room")
+        },
+        None => (),
+    }
+    if hub && !f.serves_place {
+        return Error(Denied("template must serve a Place"))
+    }
+    for b in f.bindings {
+        if (hub || option.is_some(a.room)) && b.kind == launch_grant.ChildCall {
+            return Error(Denied("child template requests ChildCall"))
+        }
+        if hub && b.kind == launch_grant.Places && list.len(b.values) != 1 {
+            return Error(Denied("invalid template Places parameter"))
+        }
+    }
+    let grants = platform.launcher.Grants(
+        added: difference(f.grants, previous),
+        dropped: difference(previous, f.grants),
+    )
+    Ok(platform.launcher.Summary(
+        root_limit: f.root_limit,
+        old_root_limit: limit,
+        grants: take grants,
+        bindings: clone(f.bindings),
+        dedicated: take dedicated,
+        target: clone(f.target),
+        n_place: f.n_place,
+        gate: clone(f.gate),
+        sizing: clone(f.sizing),
+    ))
+}
+
+pub type GroupState = Unknown | Retiring | Active
+
+pub type AdmissionLimits {
+    slots: u64,
+    recipe: u64,
+    input: u64,
+    source: SourceLimits
+}
+
+pub type WorkInput =
+    Verify(Hash, Bytes)
+    | Local(Hash)
+    | Recover(platform.operator.Recovery)
+    | Compile(Source)
+    | Template(Source, u64, List[Hash])
+    | Capture(Hash)
+    | Recheck(Hash)
+
+pub type WorkOrder =
+    VerifyRelease(WorkInput, Group, Approvals, u64)
+    | Append(Bytes)
+    | FinishInput
+    | Assemble(Option[platform.launcher.CodePrefix], bool)
+    | Cancel
+
+pub type WorkerId: key {
+    attempt: Attempt,
+    serial: u64
+}
+
+pub type Job {
+    id: WorkerId,
+    order: WorkOrder
+}
+
+type Phase: key = Checking | AdmittedPhase | Held | Building
+
+type Worker {
+    serial: u64,
+    group: Group,
+    root: Option[Hash],
+    authority: Bytes,
+    deadline: u64,
+    phase: Phase,
+    received: u64,
+    streaming: bool,
+    ended: bool,
+    submission: Option[Submission],
+    gate: Option[Hash],
+}
+
+pub opaque type Admissions {
+    limits: AdmissionLimits,
+    serial: u64,
+    workers: Map[Attempt, Worker]
+}
+
+pub fn admissions(take limits: AdmissionLimits) -> Admissions {
+    Admissions(limits: take limits, serial: 0, workers: map.new())
+}
+
+fn cancel(mut a: Admissions, attempt: Attempt) -> Option[Job] {
+    let Some(take w) = map.remove(mut a.workers, attempt) else {
+        return None
+    }
+    Some(Job(id: WorkerId(attempt, serial: w.serial), order: Cancel))
+}
+
+fn source(
+    input: platform.launcher.Input,
+    approval: Approvals,
+    limits: AdmissionLimits,
+) -> Result[WorkInput, Failure] {
+    match view input {
+        Attested(root, recipe) => {
+            if list.len(recipe) > limits.recipe {
+                return Error(Invalid("recipe limit"))
+            }
+            let key = hash_of(root) ?=> |why| Invalid(take why)
+            if std.digest.domain_hash(b"hirsel.release-recipe.v17", recipe) != key {
+                return Error(Invalid("recipe hash mismatch"))
+            }
+            Ok(Verify(key, clone(recipe)))
+        },
+        Publication(root)
+            | ApprovedPublication(root, _) => Ok(Local(hash_of(root) ?=> |why| Invalid(take why))),
+        Recovered(data) => Ok(Recover(read(data) ?=> |why| Invalid(take why))),
+        RecordingOf(id) => {
+            if !approval.recording || approval.old != Some(clone(id)) {
+                return Error(Invalid("capture requires selected assembly"))
+            }
+            Ok(Capture(hash_of(id) ?=> |why| Invalid(take why)))
+        },
+        Source(
+            data,
+            gated,
+        ) => Ok(Compile(open_source(data, gated, false, limits.source, approval.packages)?)),
+        HubSource(
+            data,
+            size,
+            supplied,
+        ) => Ok(Template(
+            open_source(data, true, true, limits.source, approval.packages)?,
+            size,
+            clone(supplied),
+        )),
+    }
+}
+
+fn held_attempt(a: Admissions) -> Option[Attempt] {
+    for (id, w) in a.workers {
+        if w.phase == Held {
+            return Some(id)
+        }
+    }
+    None
+}
+
+pub fn admit(
+    mut a: Admissions,
+    state: GroupState,
+    group: Group,
+    id: Attempt,
+    input: platform.launcher.Input,
+    approval: Approvals,
+    now: u64,
+    until: u64,
+    stop_worker: scoped fn(WorkerId),
+) -> Result[Job, Failure] {
+    match state {
+        Unknown => return Error(Invalid("unknown group")),
+        Retiring => return Error(Invalid("retiring group")),
+        Active => ()
+    }
+    if map.contains(a.workers, id) {
+        return Error(Invalid("attempt already admitting"))
+    }
+    if now >= until {
+        return Error(Invalid("admission deadline passed"))
+    }
+    let authority = frame(approval) ?=> |why| Invalid(take why)
+    if let ApprovedPublication(raw, previous) = view input {
+        let root = hash_of(raw) ?=> |why| Invalid(take why)
+        if let Some(w) = map.get(a.workers, previous) {
+            if w.phase != Held
+                || w.group != group
+                || w.root != Some(root)
+                || w.authority != authority {
+                return Error(Denied("held recipe or authority differs"))
+            }
+        }
+        if let Some(take old) = map.remove(mut a.workers, previous) {
+            if now < old.deadline {
+                let mut w = take old
+                w.phase = Checking
+                w.deadline = until
+                w.streaming = false
+                let token = WorkerId(attempt: id, serial: w.serial)
+                map.insert(mut a.workers, id, take w)
+                return Ok(Job(
+                    id: token,
+                    order: VerifyRelease(Recheck(root), clone(group), clone(approval), until),
+                ))
+            }
+            stop_worker(WorkerId(attempt: previous, serial: old.serial))
+        }
+    }
+    if map.len(a.workers) >= a.limits.slots {
+        if let Some(other) = held_attempt(a) {
+            if let Some(take job) = cancel(mut a, other) {
+                stop_worker(job.id)
+            }
+        }
+    }
+    if map.len(a.workers) >= a.limits.slots {
+        match view input {
+            HubSource(..) | RecordingOf(_) => return Error(AdmissionBusy),
+            _ => return Error(Invalid("busy: every admission slot runs"))
+        }
+    }
+    let work = source(input, approval, a.limits)?
+    let mut root: Option[Hash] = None
+    let mut streaming = false
+    let mut submitted: Option[Submission] = None
+    let mut gate: Option[Hash] = None
+    match view work {
+        Verify(key, _) => {
+            root = Some(key);
+            streaming = true
+        },
+        Local(key) => {
+            root = Some(key)
+        },
+        Template(s, _, supplied) => {
+            submitted = Some(submission(s.tree, a.limits.source.lock, approval.packages, supplied)?)
+            gate = s.gate
+        },
+        Compile(s) => {
+            gate = s.gate
+        },
+        _ => (),
+    }
+    if a.serial == 0xffffffffffffffffu64 {
+        return Error(Invalid("worker identity exhausted"))
+    }
+    a.serial += 1
+    map.insert(
+        mut a.workers,
+        id,
+        Worker(
+            serial: a.serial,
+            group: clone(group),
+            root,
+            authority: take authority,
+            deadline: until,
+            phase: Checking,
+            received: 0,
+            streaming,
+            ended: false,
+            submission: submitted,
+            gate,
+        ),
+    )
+    Ok(Job(
+        id: WorkerId(attempt: id, serial: a.serial),
+        order: VerifyRelease(take work, clone(group), clone(approval), until),
+    ))
+}
+
+pub fn continue_work(
+    mut a: Admissions,
+    attempt: Attempt,
+    take order: WorkOrder,
+    now: u64,
+    stop_worker: scoped fn(WorkerId),
+) -> Result[Job, Failure] {
+    let Some(take worker) = map.remove(mut a.workers, attempt) else {
+        return Error(Invalid("unknown attempt"))
+    }
+    let mut w = take worker
+    let id = WorkerId(attempt, serial: w.serial)
+    let valid = match view order {
+        Append(chunk) => {
+            let n = list.len(chunk)
+            if !w.streaming || w.ended || w.phase != Checking || n > a.limits.input - w.received {
+                false
+            } else {
+                w.received += n;
+                true
+            }
+        },
+        FinishInput => {
+            w.ended = true;
+            w.phase == Checking
+        },
+        Assemble(..) => {
+            let ready = w.phase == AdmittedPhase
+            w.phase = Building
+            ready
+        },
+        Cancel | VerifyRelease(..) => false,
+    }
+    if !valid || now >= w.deadline {
+        stop_worker(id)
+        return Error(Invalid("invalid or expired admission transition"))
+    }
+    map.insert(mut a.workers, attempt, take w)
+    Ok(Job(id, order: take order))
+}
+
+pub fn hold(mut a: Admissions, attempt: Attempt) -> Option[Job] {
+    let held = map.update(
+        mut a.workers,
+        attempt,
+        scoped fn(mut w: Worker) -> bool {
+            if w.phase != AdmittedPhase || option.is_none(w.root) {
+                return false
+            }
+            w.phase = Held
+            true
+        },
+    )
+    if held == Some(true) {
+        None
+    } else {
+        cancel(mut a, attempt)
+    }
+}
+
+pub fn verified(
+    mut a: Admissions,
+    id: WorkerId,
+    now: u64,
+    root: Hash,
+    take report: Summary,
+    take display: String,
+    take evidence: Option[platform.launcher.RootEvidence],
+) -> Option[Event] {
+    {
+        let Some(w) = map.get(a.workers, id.attempt) else {
+            return None
+        }
+        if w.serial != id.serial || w.phase != Checking {
+            return None
+        }
+    }
+    let ok = map.update(
+        mut a.workers,
+        id.attempt,
+        scoped fn(mut w: Worker) -> bool {
+            if now >= w.deadline
+                || (option.is_some(w.root) && w.root != Some(root))
+                || option.is_some(w.submission) != option.is_some(evidence) {
+                return false
+            }
+            if let Some(tree) = w.gate {
+                let Some(green) = view report.gate else {
+                    return false
+                }
+                if green.tree != raw_hash(tree) || green.root != raw_hash(root) {
+                    return false
+                }
+                if let Some(e) = view evidence {
+                    let Some(expected) = view w.submission else {
+                        return false
+                    }
+                    if !covered(expected, e)
+                        || e.recipe != root
+                        || e.rules != 1
+                        || e.toolchain != std.sha256.hash(green.toolchain) {
+                        return false
+                    }
+                }
+            }
+            w.phase = AdmittedPhase
+            true
+        },
+    )
+    if ok != Some(true) {
+        return worker_failed(mut a, id, Invalid("expired or mismatched admission evidence"))
+    }
+    match take evidence {
+        Some(take e) => Some(PublishAdmitted(id.attempt, raw_hash(root), take report, take e)),
+        None => Some(Admitted(id.attempt, raw_hash(root), take report, take display)),
+    }
+}
+
+pub fn worker_failed(mut a: Admissions, id: WorkerId, take why: Failure) -> Option[Event] {
+    let mut owner: Option[Attempt] = None
+    for (attempt, w) in a.workers {
+        if w.serial == id.serial {
+            owner = Some(attempt);
+            break
+        }
+    }
+    let Some(attempt) = owner else {
+        return None
+    }
+    let worker = option.unwrap(map.remove(mut a.workers, attempt))
+    if worker.phase == Held {
+        None
+    } else {
+        Some(AdmissionFailed(attempt, take why))
+    }
+}

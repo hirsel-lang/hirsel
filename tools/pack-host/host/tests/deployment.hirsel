@@ -1,0 +1,337 @@
+fn deployment_row(name: String, pool: u64) -> String {
+    let h = "1234567890123456789012345678901234567890123456789012345678901234"
+    "\(name) \(pool) app.hmod \(h) \(h) seed \(h) 40 41\n"
+}
+
+@test
+fn deployment_accepts_shared_pools_but_rejects_repeated_members() {
+    let a = deployment_row("a", 1)
+    let b = deployment_row("b", 2)
+    assert(list.len(result.unwrap(manifest("1\n\(a)\(b)")).specs) == 2)
+    assert(list.len(result.unwrap(manifest("1\n\(a)\(deployment_row("b", 1))")).specs) == 2)
+    for row in [deployment_row("a", 2), deployment_row("a", 1)] {
+        let Error(why) = manifest("1\n\(a)\(row)") else {
+            fail("aliased Place")
+        }
+        assert(why == "duplicate Place")
+    }
+}
+
+@test
+fn deployment_refuses_directory_escape_and_malformed_pins() {
+    for name in [".", "..", "a/b", "a\x00b", "a b"] {
+        assert(result.is_err(manifest("1\n\(deployment_row(name,1))")))
+    }
+    let Error(why) = manifest("1\na 1 app.hmod bad bad seed bad 40 41") else {
+        fail("bad pin")
+    }
+    assert(why == "invalid image pin")
+}
+
+@test
+fn rolling_upgrade_preserves_binding_and_revision_order() {
+    let a = deployment_row("a", 1)
+    let v = result.unwrap(manifest("1\n\(a)"))
+    let mut next = result.unwrap(manifest("2\n\(a)"))
+    assert(result.is_ok(compatible(v, next)))
+    assert(result.is_err(compatible(next, v)) && result.is_err(compatible(v, v)))
+    next.specs[0].pool = 2
+    assert(compatible(v, next) == Error("changed Place binding"))
+    next.specs[0].pool = 1
+    next.specs[0].schema[0] = 0
+    assert(compatible(v, next) == Error("changed Place binding"))
+}
+
+@test
+fn asset_mismatch_refuses_before_loading_code(f: Foreign[rt.runtime.Host]) waits {
+    let a = deployment_row("a", 1)
+    let r = result.unwrap(manifest("1\n\(a)"))
+    let Error(why) = checked_place(f, [], r.specs[0], b"wrong", 1) else {
+        fail("bad seed")
+    }
+    assert(why == "asset digest mismatch")
+}
+
+fn journal_revisions() -> List[Revision] {
+    let a = deployment_row("a", 1)
+    [
+        result.unwrap(manifest("1\n\(a)")),
+        result.unwrap(manifest("2\n\(a)")),
+        result.unwrap(manifest("3\n\(a)")),
+    ]
+}
+
+fn frame_with(history: String, cursor: u64) -> String {
+    let releases = journal_revisions()
+    let mut r = result.unwrap(recover(releases, None))
+    r.history = clone(history)
+    r.next = cursor
+    journal_frame(releases, r)
+}
+
+@test
+fn journal_replays_promotion_and_rejected_successor() {
+    let frame = frame_with("active 1\ncanary 2\nactive 2\nrollback 3\n", 3)
+    let r = result.unwrap(recover(journal_revisions(), Some(take frame)))
+    assert(r.revision == 2 && r.previous == Some(1) && r.next == 3)
+}
+
+@test
+fn journal_rollback_does_not_reoffer_retired_revision() {
+    let frame = frame_with("active 1\nactive 2\nrollback 2\nactive 1\n", 2)
+    let r = result.unwrap(recover(journal_revisions(), Some(take frame)))
+    assert(r.revision == 1 && r.previous == None && r.next == 2)
+}
+
+@test
+fn journal_refuses_checksum_preserving_extra_bytes() {
+    let frame = frame_with("active 1\n", 1)
+    assert(result.is_err(recover(journal_revisions(), Some("\(frame)\n"))))
+}
+
+@test
+fn journal_refuses_a_rebound_manifest_at_the_same_revision() {
+    let mut releases = journal_revisions()
+    releases[0] = result.unwrap(manifest("1\n\(deployment_row("b", 1))"))
+    assert(result.is_err(recover(releases, Some(frame_with("active 1\n", 1)))))
+}
+
+@test
+fn journal_refuses_a_missing_predecessor() {
+    let mut releases = journal_revisions()
+    let _ = list.remove(mut releases, 0)
+    assert(result.is_err(recover(releases, Some(frame_with("active 1\nactive 2\n", 2)))))
+}
+
+@test
+fn journal_refuses_incomplete_commits_with_valid_checksums() {
+    for h in ["active 1\ncanary 2\n", "active 1\nactive 2\nrollback 2\n"] {
+        assert(result.is_err(recover(journal_revisions(), Some(frame_with(h, 2)))))
+    }
+}
+
+@test
+fn journal_refuses_out_of_order_or_repeated_promotions() {
+    for h in [
+        "active 1\nactive 3\n",
+        "active 1\nactive 2\nactive 2\n",
+        "active 1\ncanary 2\ncanary 2\nactive 2\n",
+    ] {
+        assert(result.is_err(recover(journal_revisions(), Some(frame_with(h, 2)))))
+    }
+}
+
+@test
+fn journal_rejects_recovery_to_an_unrelated_revision() {
+    let h = "active 1\nactive 2\nactive 3\nrollback 3\nactive 1\n"
+    assert(result.is_err(recover(journal_revisions(), Some(frame_with(h, 3)))))
+}
+
+@test
+fn journal_allows_fresh_offers_beyond_committed_prefix() {
+    let mut releases = journal_revisions()
+    releases[2] = result.unwrap(manifest("4\n\(deployment_row("a", 1))"))
+    let r = result.unwrap(recover(releases, Some(frame_with("active 1\nactive 2\n", 2))))
+    assert(releases[r.next].id == 4 && r.previous == Some(1))
+}
+
+@test
+fn journal_truncation_at_each_byte_is_detected() {
+    let frame = frame_with("active 1\nactive 2\n", 2)
+    let releases = journal_revisions()
+    for i in 0u64 .. list.len(string.as_bytes(frame)) {
+        let prefix = string.from(string.slice(frame, 0, i))
+        assert(result.is_err(recover(releases, Some(take prefix))))
+    }
+}
+
+@test
+fn launch_plan_refuses_changed_mount_on_upgrade() {
+    let old = result.unwrap(manifest("1\n\(deployment_row("a", 1))"))
+    let mut next = result.unwrap(manifest("2\n\(deployment_row("a", 1))"))
+    next.specs[0].mount = 7
+    assert(compatible(old, next) == Error("changed Place binding"))
+}
+
+@test
+fn launch_plan_shared_mount_is_scoped_to_its_pool() {
+    let mut plans = result
+        .unwrap(manifest(
+        "1\n\(deployment_row("a", 1))\(deployment_row("b", 1))\(deployment_row("c", 2))",
+    ))
+    for i in 0u64 .. 3 {
+        plans.specs[i].mount = 9
+    }
+    let mut mounts = result.unwrap(bind_mounts(plans.specs))
+    let a = option.unwrap(mount_index(mounts, plans.specs[0]))
+    let b = option.unwrap(mount_index(mounts, plans.specs[1]))
+    let c = option.unwrap(mount_index(mounts, plans.specs[2]))
+    assert(a == b && b != c)
+    assert(transact(mut mounts[a], 1, Some(41)) == Ok(Some(41)))
+    assert(transact(mut mounts[b], 2, None) == Ok(Some(41)))
+    assert(transact(mut mounts[c], 3, None) == Ok(None))
+}
+
+@test
+fn launch_plan_without_a_mount_gets_no_store_access() {
+    let r = result.unwrap(manifest("1\n\(deployment_row("a", 1))"))
+    let mounts = result.unwrap(bind_mounts(r.specs))
+    assert(list.is_empty(mounts) && mount_index(mounts, r.specs[0]) == None)
+}
+
+fn test_mount() -> List[Mount] {
+    let mut r = result.unwrap(manifest("1\n\(deployment_row("a", 1))"))
+    r.specs[0].mount = 15
+    result.unwrap(bind_mounts(r.specs))
+}
+
+fn store_frame(pool: u64, id: u64, schema: Digest, value: u64) -> String {
+    snapshot_frame(pool, id, schema, Snapshot(result: Some(value), entries: []))
+}
+
+fn saved_value(m: Mount) -> String {
+    store_frame(m.pool, m.id, m.schema, 41)
+}
+
+@test
+fn store_recovers_the_committed_cell_in_a_fresh_transaction() {
+    let mut m = test_mount()
+    let saved = saved_value(m[0])
+    result.unwrap(restore_snapshot(mut m[0], saved))
+    assert(transact(mut m[0], 1000000, None) == Ok(Some(41)))
+}
+
+@test
+fn store_accepts_zero_and_max_without_treating_them_as_empty() {
+    let mut m = test_mount()
+    for v in [0u64, 18446744073709551615u64] {
+        let saved = store_frame(1, 15, m[0].schema, v)
+        result.unwrap(restore_snapshot(mut m[0], saved))
+        assert(transact(mut m[0], 0, None) == Ok(Some(v)))
+    }
+}
+
+@test
+fn store_refuses_another_pool_before_writing() {
+    let mut m = test_mount()
+    let saved = store_frame(2, 15, m[0].schema, 41)
+    assert(result.is_err(restore_snapshot(mut m[0], saved)))
+    assert(transact(mut m[0], 0, None) == Ok(None))
+}
+
+@test
+fn store_refuses_another_mount_before_writing() {
+    let mut m = test_mount()
+    let saved = store_frame(1, 16, m[0].schema, 41)
+    assert(result.is_err(restore_snapshot(mut m[0], saved)))
+    assert(transact(mut m[0], 0, None) == Ok(None))
+}
+
+@test
+fn store_rejects_rebinding_the_same_file_to_a_changed_schema() {
+    let mut m = test_mount()
+    let saved = saved_value(m[0])
+    m[0].schema[0] = m[0].schema[0] ^ 1
+    assert(result.is_err(restore_snapshot(mut m[0], saved)))
+    assert(transact(mut m[0], 0, None) == Ok(None))
+}
+
+@test
+fn store_rejects_conflicting_declarations_for_a_shared_mount() {
+    let mut r = result.unwrap(manifest("1\n\(deployment_row("a", 1))\(deployment_row("b", 1))"))
+    r.specs[0].mount = 15
+    r.specs[1].mount = 15
+    r.specs[1].schema[0] = r.specs[0].schema[0] ^ 1
+    assert(result.is_err(bind_mounts(r.specs)))
+}
+
+@test
+fn store_truncation_at_each_byte_preserves_the_previous_cell() {
+    let mut m = test_mount()
+    let _ = result.unwrap(transact(mut m[0], 0, Some(99)))
+    let saved = saved_value(m[0])
+    for i in 0u64 .. string.byte_len(saved) {
+        let prefix = string.from(string.slice(saved, 0, i))
+        assert(result.is_err(restore_snapshot(mut m[0], prefix)))
+    }
+    assert(transact(mut m[0], 0, None) == Ok(Some(99)))
+}
+
+@test
+fn store_rejects_a_modified_value_despite_valid_numeric_syntax() {
+    let mut m = test_mount()
+    let saved = saved_value(m[0])
+    let prefix = string.from(string.slice(saved, 0, string.byte_len(saved) - 3))
+    assert(result.is_err(restore_snapshot(mut m[0], "\(prefix)42\n")))
+    assert(transact(mut m[0], 0, None) == Ok(None))
+}
+
+@test
+fn store_refuses_trailing_and_concatenated_frames() {
+    let mut m = test_mount()
+    let saved = saved_value(m[0])
+    for extra in ["\n", "x", clone(saved)] {
+        assert(result.is_err(restore_snapshot(mut m[0], "\(saved)\(extra)")))
+    }
+    assert(transact(mut m[0], 0, None) == Ok(None))
+}
+
+@test
+fn store_binary_batch_shares_a_snapshot_with_the_result_and_overwrites_by_key() {
+    let mut m = test_mount()
+    result
+        .unwrap(write_rows(
+        mut m[0],
+        0,
+        Snapshot(
+            result: Some(81),
+            entries: [(b"\xff\x00", b"\x00\n\xff"), (b"", b""), (b"\x00", b"before")],
+        ),
+    ))
+    result.unwrap(write_rows(mut m[0], 1, Snapshot(result: None, entries: [(b"\x00", b"after")])))
+    let data = result.unwrap(snapshot(m[0]))
+    assert(data.result == Some(81))
+    assert(data.entries == [(b"", b""), (b"\x00", b"after"), (b"\xff\x00", b"\x00\n\xff")])
+    let mut fresh = test_mount()
+    let text = snapshot_frame(1, 15, fresh[0].schema, data)
+    result.unwrap(restore_snapshot(mut fresh[0], text))
+    let restored = result.unwrap(snapshot(fresh[0]))
+    assert(
+        restored.result == Some(81)
+            && restored.entries[1].1 == b"after"
+            && restored.entries[2].1 == b"\x00\n\xff",
+    )
+}
+
+@test
+fn store_refuses_validly_hashed_duplicate_or_unordered_keys_before_applying_any_row() {
+    let mut m = test_mount()
+    for key in [b"z", b"a"] {
+        let data = Snapshot(result: Some(81), entries: [(b"z", b"first"), (clone(key), b"second")])
+        let text = snapshot_frame(1, 15, m[0].schema, data)
+        assert(restore_snapshot(mut m[0], text) == Error("unordered Store keys"))
+        let old = result.unwrap(snapshot(m[0]))
+        assert(old.result == None && list.is_empty(old.entries))
+    }
+}
+
+@test
+fn store_blob_keys_and_values_require_canonical_byte_encoding() {
+    assert(blob_bytes("00ff") == Ok(b"\x00\xff") && blob_bytes("-") == Ok(b""))
+    for value in ["00FF", "1", "", "00 ", "gg", "--"] {
+        assert(result.is_err(blob_bytes(value)))
+    }
+}
+
+@test
+fn store_batch_reserves_the_result_and_counts_replaced_keys_once() {
+    let mut m = test_mount()
+    let row = Snapshot(result: None, entries: [(b"key", list.filled(20000, 0xffu8))])
+    assert(result.unwrap(fits_mount(m[0], row)))
+    result.unwrap(write_rows(mut m[0], 0, row))
+    assert(result.unwrap(fits_mount(m[0], row)))
+    let extra = Snapshot(result: None, entries: [(b"other", list.filled(13000, 1u8))])
+    assert(!result.unwrap(fits_mount(m[0], extra)))
+    let duplicate = Snapshot(result: None, entries: [(b"k", b"v"), (b"k", b"w")])
+    assert(!result.unwrap(fits_mount(m[0], duplicate)))
+}

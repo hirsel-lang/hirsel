@@ -1,0 +1,589 @@
+type Revision {
+    pin: Digest,
+    id: u64,
+    specs: List[LaunchPlan],
+}
+
+type Deployed {
+    spec: LaunchPlan,
+    owner: u64,
+    origin: u64,
+    execution: Execution,
+    cohort: Cohort,
+}
+
+type Rollout {
+    revision: u64,
+    previous: Option[u64],
+    current: List[Deployed],
+    pending: List[Deployed],
+    next: u64,
+    history: String,
+}
+
+fn fields(line: String, sep: u8) -> List[String] {
+    let raw = string.as_bytes(line)
+    let mut items: List[String] = []
+    let mut at = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == sep {
+            list.push(mut items, string.from(string.slice(line, at, i)))
+            at = i + 1
+        }
+    }
+    if at < list.len(raw) {
+        list.push(mut items, string.from(string.slice(line, at, list.len(raw))))
+    }
+    take items
+}
+
+fn local_name(name: String) -> bool {
+    if name == "" || name == "." || name == ".." {
+        return false
+    }
+    for c in string.as_bytes(name) {
+        if !(
+            c >= b'a' && c <= b'z'
+                || c >= b'A' && c <= b'Z'
+                || c >= b'0' && c <= b'9'
+                || c == b'.'
+                || c == b'_'
+                || c == b'-'
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+fn manifest(raw: String) -> Result[Revision, String] {
+    let lines = fields(raw, b'\n')
+    if list.len(lines) < 2 {
+        return Error("empty deployment")
+    }
+    let id: u64 = int.parse(lines[0]) ?=> |_| "invalid revision"
+    if id == 0 {
+        return Error("zero revision")
+    }
+    let mut specs: List[LaunchPlan] = []
+    for i in 1u64 .. list.len(lines) {
+        let w = fields(lines[i], b' ')
+        if (list.len(w) != 9 && list.len(w) != 10)
+            || !local_name(w[0])
+            || !local_name(w[2])
+            || !local_name(w[5]) {
+            return Error("invalid deployment row")
+        }
+        let pool: u64 = int.parse(w[1]) ?=> |_| "invalid pool"
+        if pool == 0 {
+            return Error("zero pool")
+        }
+        let mount = if list.len(w) == 10 {
+            let id: u64 = int.parse(w[9]) ?=> |_| "invalid Store mount"
+            if id == 0 {
+                return Error("zero Store mount")
+            }
+            id
+        } else {
+            0u64
+        }
+        for prior in specs {
+            if prior.name == w[0] {
+                return Error("duplicate Place")
+            }
+        }
+        list.push(
+            mut specs,
+            LaunchPlan(
+                name: clone(w[0]),
+                pool,
+                mount,
+                image: clone(w[2]),
+                digest: std.hex.decode_fixed32(w[3]) ?=> |_| "invalid image pin",
+                schema: std.hex.decode_fixed32(w[4]) ?=> |_| "invalid schema",
+                asset: clone(w[5]),
+                seed: std.hex.decode_fixed32(w[6]) ?=> |_| "invalid asset pin",
+                input: int.parse(w[7]) ?=> |_| "invalid probe input",
+                expected: int.parse(w[8]) ?=> |_| "invalid probe result",
+            ),
+        )
+    }
+    Ok(Revision(pin: std.sha256.hash(string.as_bytes(raw)), id, specs: take specs))
+}
+
+fn read_local(dir: Descriptor, name: String, limit: u64) -> Result[Bytes, String] waits {
+    if !local_name(name) {
+        return Error("expected a local file")
+    }
+    let file = ops.pack.open(dir, string.as_bytes(name)) ?=> |_| "cannot open \(name)"
+    let meta = ops.pack.stat(file) ?=> |_| "cannot inspect \(name)"
+    if meta.size > limit {
+        return Error("oversize file \(name)")
+    }
+    read_image(file, meta)
+}
+
+fn load_revisions(dir: Descriptor, words: List[String]) -> Result[List[Revision], String] waits {
+    if list.len(words) < 3 || list.len(words) % 2 == 0 {
+        return Error("expected MANIFEST SHA256 pairs")
+    }
+    let mut releases: List[Revision] = []
+    let mut i = 1u64
+    while i < list.len(words) {
+        let raw = read_local(dir, words[i], 65536)?
+        let pin = std.hex.decode_fixed32(words[i + 1]) ?=> |_| "invalid manifest pin"
+        if std.sha256.hash(raw) != pin {
+            return Error("manifest digest mismatch")
+        }
+        let text = string.from_utf8(take raw) ?=> |_| "invalid deployment text"
+        let release = manifest(text)?
+        if !list.is_empty(releases) {
+            let previous = view releases[list.len(releases) - 1]
+            compatible(previous, release)?
+        }
+        list.push(mut releases, take release)
+        i += 2
+    }
+    Ok(take releases)
+}
+
+fn compatible(previous: Revision, release: Revision) -> Result[(), String] {
+    if release.id <= previous.id || list.len(release.specs) != list.len(previous.specs) {
+        return Error("stale revision or changed membership")
+    }
+    for j in 0u64 .. list.len(release.specs) {
+        let a = view previous.specs[j]
+        let b = view release.specs[j]
+        if a.name != b.name || a.pool != b.pool || a.schema != b.schema || a.mount != b.mount {
+            return Error("changed Place binding")
+        }
+    }
+    Ok(())
+}
+
+fn probe(f: Foreign[rt.runtime.Host], m: Deployed) -> Result[u64, String] waits {
+    let answer = compute(f, m, m.spec.input) ?=> |n| "probe failed (errno \(n))"
+    if answer != m.spec.expected {
+        return Error("unhealthy \(m.spec.name) returned \(answer)")
+    }
+    Ok(answer)
+}
+
+fn stop_members(mut members: List[Deployed]) -> Result[(), String] waits {
+    let mut failure = false
+    while let Some(take m) = list.pop(mut members) {
+        let Deployed(spec: _, owner, origin, cohort: _, execution: take exec) = take m
+        let Execution(runtime: f, slot: take slot) = take exec
+        if result.is_err(rt.runtime.finish_place(f, owner, origin)) {
+            failure = true
+        }
+        rt.runtime.retire(option.unwrap(take slot))
+    }
+    if failure {
+        return Error("Place drain failed")
+    }
+    Ok(())
+}
+
+fn start_member(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    s: LaunchPlan,
+    id: u64,
+) -> Result[Deployed, String] waits {
+    let raw = read_local(dir, s.image, 16777216)?
+    let seed = read_local(dir, s.asset, 1048576)?
+    let a = checked_place(f, raw, s, seed, id)?
+    let opened = rt.runtime.open_serving(f, a.offer, a.scope, 16777216)
+    rt.runtime.withdraw(f, a.offer)
+    let slot = (take opened) ?=> |n| "Place open failed (errno \(n))"
+    let origin = rt.runtime.registration(slot)
+    let exec = admit_slot(f, take slot, true)?
+    Ok(Deployed(
+        spec: clone(s),
+        cohort: empty_cohort(),
+        owner: a.offer,
+        origin,
+        execution: take exec,
+    ))
+}
+
+fn stage_members(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    r: Revision,
+    mut members: List[Deployed],
+    count: u64,
+    predecessors: List[Deployed],
+) -> Result[(), String] waits {
+    let fp = std.codec.schema_fingerprint(std.codec.of::[u64]()) ?=> |_| "missing u64 schema"
+    let mut suffix: Bytes = []
+    std.codec.put_u64(mut suffix, fp)
+    std.codec.put_u64(mut suffix, fp)
+    list.push(mut suffix, 0u8)
+    while list.len(members) < count {
+        let i = list.len(members)
+        let m = start_member(f, dir, r.specs[i], r.id)?
+        list.push(mut members, take m)
+        let active = view members[i]
+        let key = rt.runtime.binding_key(f, active.owner, active.origin)
+            ?=> |_| "missing Compute key"
+        if list.len(key) <= list.len(suffix) || !std.list.ends_with(key, suffix) {
+            return Error("unsupported Compute codec")
+        }
+        if !list.is_empty(predecessors) {
+            let old = view predecessors[i]
+            let prior = rt.runtime.binding_key(f, old.owner, old.origin)
+                ?=> |_| "missing predecessor key"
+            if prior != key {
+                return Error("changed Compute binding")
+            }
+        }
+        let _ = probe(f, active)?
+    }
+    Ok(())
+}
+
+fn observe(f: Foreign[rt.runtime.Host], roll: Rollout) -> Result[String, String] waits {
+    let mut reply = ""
+    for i in 0u64 .. list.len(roll.current) {
+        let m = if i < list.len(roll.pending) {
+            view roll.pending[i]
+        } else {
+            view roll.current[i]
+        }
+        let value = probe(f, m)?
+        string.push(mut reply, "\(m.spec.name) \(value)\n")
+    }
+    Ok(take reply)
+}
+
+fn rollback(mut roll: Rollout, id: u64) -> Result[(), String] waits {
+    stop_members(mut roll.pending)?
+    string.push(mut roll.history, "rollback \(id)\n")
+    roll.next += 1
+    Ok(())
+}
+
+fn restore_previous(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    releases: List[Revision],
+    mut roll: Rollout,
+    manual: bool,
+) -> Result[String, String] waits {
+    let Some(id) = roll.previous else {
+        return Error("no previous revision")
+    }
+    for r in releases {
+        if r.id == id {
+            let mut restored: List[Deployed] = []
+            if let Error(
+                take why,
+            ) = stage_members(f, dir, r, mut restored, list.len(r.specs), roll.current) {
+                stop_members(mut restored)?
+                if manual {
+                    return Ok("refused\n")
+                }
+                return Error(take why)
+            }
+            let mut retired = replace(mut roll.current, take restored)
+            string.push(mut roll.history, "rollback \(roll.revision)\nactive \(id)\n")
+            roll.revision = id
+            roll.previous = None
+            stop_members(mut retired)?
+            return Ok("rolled back\n")
+        }
+    }
+    Error("missing previous revision")
+}
+
+fn control_places(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    releases: List[Revision],
+    mut roll: Rollout,
+    action: i32,
+) -> Result[String, String] waits {
+    if action == 6 {
+        return Ok("\(roll.revision)\n")
+    }
+    if action == 7 {
+        return Ok(clone(roll.history))
+    }
+    if action == 5 {
+        let mut reply = "revision \(roll.revision) active \(list.len(roll.current))\n"
+        if !list.is_empty(roll.pending) {
+            string.push(mut reply, "canary \(releases[roll.next].id)\n")
+        }
+        return Ok(take reply)
+    }
+    if action == 2 || action == 3 || action == 0 {
+        let seen = observe(f, roll)
+        if result.is_err(seen) {
+            if !list.is_empty(roll.pending) {
+                let id = releases[roll.next].id
+                rollback(mut roll, id)?
+                return Ok("rolled back\n")
+            }
+            if option.is_some(roll.previous) {
+                return restore_previous(f, dir, releases, mut roll, false)
+            }
+        }
+        return take seen
+    }
+    if action == 9 {
+        if list.is_empty(roll.pending) {
+            if option.is_some(roll.previous) {
+                return restore_previous(f, dir, releases, mut roll, true)
+            }
+            return Ok("refused\n")
+        }
+        let id = releases[roll.next].id
+        rollback(mut roll, id)?
+        return Ok("rolled back\n")
+    }
+    if roll.next >= list.len(releases) {
+        return Ok("refused\n")
+    }
+    let r = view releases[roll.next]
+    if action == 8 && !list.is_empty(roll.pending) {
+        return Ok("refused\n")
+    }
+    let count = if action == 8 {
+        1u64
+    } else {
+        list.len(r.specs)
+    }
+    let staged = stage_members(f, dir, r, mut roll.pending, count, roll.current)
+    if result.is_err(staged) || result.is_err(observe(f, roll)) {
+        rollback(mut roll, r.id)?
+        return Ok("rolled back\n")
+    }
+    if action == 8 {
+        string.push(mut roll.history, "canary \(r.id)\n")
+        return Ok("canary \(r.id)\n")
+    }
+    let promoted = replace(mut roll.pending, [])
+    let mut retired = replace(mut roll.current, take promoted)
+    roll.previous = Some(roll.revision)
+    roll.revision = r.id
+    roll.next += 1
+    string.push(mut roll.history, "active \(r.id)\n")
+    stop_members(mut retired)?
+    Ok("active \(r.id)\n")
+}
+
+fn deployment_loop(
+    live: main.Live,
+    dir: Descriptor,
+    server: rt.runtime.Local,
+    releases: List[Revision],
+    mut roll: Rollout,
+) -> Result[Termination, String] waits {
+    let mut mounts = open_mounts(server, releases[0].specs)?
+    let mut queue: List[ScheduledCall] = []
+    let mut next_place = 1u64
+    stdout.write(live.stdout, "ready\n") ?=> |_| "cannot report readiness"
+    let mut watcher = task.spawn(live.tasks, bytes 65536, live.process, watch_process)
+    let mut outcome: Result[Termination, String] = Ok(Exited(0))
+    let mut last = host.mono_ns(live.clock)
+    loop {
+        match task.try_join(take watcher) {
+            Ok(Ok(())) => return Ok(Signalled(15)),
+            Ok(Error(_)) => return Error("stop watcher failed"),
+            Error(take pending) => {
+                watcher = take pending
+            },
+        }
+        let action = rt.runtime.next_local(server)
+        if action == 1 {
+            break
+        }
+        if action < 0 {
+            outcome = Error("socket error \(action)");
+            break
+        }
+        let now = host.mono_ns(live.clock)
+        if let Error(take why) = run_due(server, live.runtime, now, roll, mut mounts, mut queue) {
+            outcome = Error(take why)
+            break
+        }
+        if now - last >= 1000000000 {
+            last = now
+            match transition(live.runtime, dir, server, releases, mut roll, 0) {
+                Error(take why) => {
+                    outcome = Error(take why)
+                    break
+                },
+                Ok(reply) => {
+                    if reply == "rolled back\n" && action != 0 {
+                        let _ = rt.runtime.reply_local(server, string.as_bytes(reply))
+                        continue
+                    }
+                },
+            }
+        }
+        if action != 0 {
+            let response = if action == 10 {
+                route_call(
+                    live.runtime,
+                    server,
+                    mut roll,
+                    mut next_place,
+                    now,
+                    mut mounts,
+                    mut queue,
+                )
+            } else {
+                transition(live.runtime, dir, server, releases, mut roll, action)
+            }
+            match take response {
+                Error(take why) => {
+                    outcome = Error(take why);
+                    break
+                },
+                Ok(reply) => {
+                    let _ = rt.runtime.reply_local(server, string.as_bytes(reply))
+                },
+            }
+        }
+        host.wait_until(live.clock, now) ?=> |_| "server aborted"
+    }
+    task.cancel(mut watcher)
+    let _ = task.join(take watcher)
+    take outcome
+}
+
+fn deploy_places(
+    live: main.Live,
+    dir: Descriptor,
+    words: List[String],
+) -> Result[Termination, String] waits {
+    let releases = load_revisions(dir, words)?
+    let inherited = env.get(live.environment, "PACK_HOST_LISTENER_FD")
+        ?=> |_| "listener environment"
+    let fd = match inherited {
+        Some(value) => {
+            let n: u64 = int.parse(value) ?=> |_| "invalid listener fd"
+            if n < 3 {
+                return Error("invalid listener fd")
+            }
+            n
+        },
+        None => 0u64,
+    }
+    let server = rt.runtime.listen_local(live.runtime, b"places.sock", -2, [], fd)
+        ?=> |n| "bind failed (errno \(n))"
+    let outcome = restart(live, dir, server, releases)
+    rt.runtime.close_local(take server)
+    take outcome
+}
+
+fn compute(f: Foreign[rt.runtime.Host], m: Deployed, input: u64) -> Result[u64, i32] waits {
+    execute_binding(f, m, input, false)
+}
+
+fn execute_binding(
+    f: Foreign[rt.runtime.Host],
+    m: Deployed,
+    input: u64,
+    grant: bool,
+) -> Result[u64, i32] waits {
+    let (pin, _) = rt.runtime.checkout(f, m.owner)?
+    let answer = if grant {
+        rt.runtime.granted(f, m.owner, pin, input)
+    } else {
+        rt.runtime.compute(f, m.owner, pin, input)
+    }
+    rt.runtime.unpin(f, m.owner, pin)?
+    take answer
+}
+
+fn route_call(
+    f: Foreign[rt.runtime.Host],
+    server: rt.runtime.Local,
+    mut roll: Rollout,
+    mut next_place: u64,
+    now: u64,
+    mut mounts: List[Mount],
+    mut queue: List[ScheduledCall],
+) -> Result[String, String] waits {
+    let Ok(request) = rt.runtime.local_request(server) else {
+        return Ok("refused\n")
+    }
+    let Some((name, raw)) = std.string.split_once(request, " ") else {
+        return Ok("refused\n")
+    }
+    let parts = fields(raw, b' ')
+    if list.is_empty(parts) {
+        return Ok("refused\n")
+    }
+    for i in 0u64 .. list.len(roll.current) {
+        if name != roll.current[i].spec.name {
+            continue
+        }
+        if parts[0] == "usage"
+            || parts[0] == "bind"
+            || parts[0] == "stop"
+            || parts[0] == "run"
+            || parts[0] == "retire" {
+            if i < list.len(roll.pending) {
+                return Ok("refused\n")
+            }
+            return cohort_call(f, mut roll.current[i], mut next_place, parts)
+        }
+        let m = if i < list.len(roll.pending) {
+            view roll.pending[i]
+        } else {
+            view roll.current[i]
+        }
+        if parts[0] == "get" || parts[0] == "put" {
+            let Some(at) = mount_index(mounts, m.spec) else {
+                return Ok("refused\n")
+            }
+            return blob_call(server, mut mounts[at], now, parts)
+        }
+        if raw == "read" {
+            let Some(at) = mount_index(mounts, m.spec) else {
+                return Ok("refused\n")
+            }
+            let Some(value) = transact(mut mounts[at], now, None)? else {
+                return Ok("empty\n")
+            }
+            return Ok("\(name) \(value)\n")
+        }
+        let Ok(input) = int.parse::[u64](parts[list.len(parts) - 1]) else {
+            return Ok("refused\n")
+        }
+        if list.len(parts) == 3 && parts[0] == "schedule" {
+            let Ok(delay) = int.parse::[u64](parts[1]) else {
+                return Ok("refused\n")
+            }
+            if delay > 60000 || list.len(queue) >= 64 || m.spec.mount == 0 {
+                return Ok("refused\n")
+            }
+            list.push(
+                mut queue,
+                ScheduledCall(due: int.saturating_add(now, delay * 1000000), owner: m.owner, input),
+            )
+            return Ok("scheduled\n")
+        }
+        let grant = list.len(parts) == 2 && parts[0] == "granted"
+        let tx = list.len(parts) == 2 && parts[0] == "transaction"
+        if (!grant && !tx && list.len(parts) != 1) || (tx && m.spec.mount == 0) {
+            return Ok("refused\n")
+        }
+        let Ok(answer) = execute_binding(f, m, input, grant) else {
+            return Ok("refused\n")
+        }
+        if tx {
+            let Some(at) = mount_index(mounts, m.spec) else {
+                return Ok("refused\n")
+            }
+            commit_cell(server, mut mounts[at], now, answer)?
+        }
+        return Ok("\(name) \(answer)\n")
+    }
+    Ok("refused\n")
+}

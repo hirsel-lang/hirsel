@@ -1,0 +1,345 @@
+type Mount {
+    pool: u64,
+    id: u64,
+    schema: Digest,
+    db: store.MemoryDb,
+    tables: Tables,
+}
+
+type ScheduledCall {
+    due: u64,
+    owner: u64,
+    input: u64,
+}
+
+fn mount_index(mounts: List[Mount], plan: LaunchPlan) -> Option[u64] {
+    for i in 0u64 .. list.len(mounts) {
+        if mounts[i].pool == plan.pool && mounts[i].id == plan.mount {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn bind_mounts(plans: List[LaunchPlan]) -> Result[List[Mount], String] {
+    let mut mounts: List[Mount] = []
+    for p in plans {
+        if p.mount == 0 {
+            continue
+        }
+        if let Some(at) = mount_index(mounts, p) {
+            if mounts[at].schema != p.schema {
+                return Error("conflicting Store schemas")
+            }
+            continue
+        }
+        let id = store.StoreId(hi: p.pool, lo: p.mount)
+        let mut db = store.open_memory(id, 4194304) ?=> |_| "cannot open Store mount"
+        let cell = store.memory_bind_declaration(mut db, Migrate, declare_mount)
+            ?=> |_| "cannot bind Store schema"
+        list.push(
+            mut mounts,
+            Mount(pool: p.pool, id: p.mount, schema: p.schema, db: take db, tables: take cell),
+        )
+    }
+    Ok(take mounts)
+}
+
+fn result_tx(
+    mut tx: store.Tx,
+    args: (store.Cell[u64], Option[u64]),
+) -> Result[Option[u64], store.Error] {
+    if let Some(value) = args.1 {
+        store.cell_set(mut tx, args.0, value)?
+        return Ok(Some(value))
+    }
+    store.cell_fetch(tx, args.0)
+}
+
+fn transact(mut m: Mount, now: u64, value: Option[u64]) -> Result[Option[u64], String] {
+    let Ok(
+        take outcome,
+    ) = store.memory_run(
+        mut m.db,
+        now / 1000000,
+        None,
+        (clone(m.tables.result), value),
+        result_tx,
+    ) else {
+        return Error("Store transaction failed")
+    }
+    let Committed(done) = take outcome else {
+        return Error("Store transaction aborted")
+    }
+    Ok(done.value)
+}
+
+type Entries = List[(Bytes, Bytes)]
+
+type Snapshot {
+    result: Option[u64],
+    entries: Entries,
+}
+
+type Tables {
+    result: store.Cell[u64],
+    entries: store.Table[Bytes, Bytes],
+}
+
+fn declare_mount(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let cell = store.declare_cell(mut d, "result", std.codec.of_u64())?
+    let table = store.declare_table_with(
+        mut d,
+        "entries",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+    )?
+    Ok(Tables(result: take cell, entries: store.finish(mut d, take table)?))
+}
+
+fn snapshot_tx(tx: store.Tx, tables: Tables) -> Result[Snapshot, store.Error] {
+    let mut entries: Entries = []
+    let mut rows = store.range(tx, tables.entries, Unbounded, Unbounded)?
+    loop {
+        let Some(take pair) = store.next_in(tx, mut rows)? else {
+            break
+        }
+        list.push(mut entries, take pair)
+    }
+    Ok(Snapshot(result: store.cell_fetch(tx, tables.result)?, entries: take entries))
+}
+
+fn snapshot(m: Mount) -> Result[Snapshot, String] {
+    let Ok(
+        Seen(take done),
+    ) = store.memory_look(store.memory_snapshot(m.db), None, m.tables, snapshot_tx) else {
+        return Error("Store scan failed")
+    }
+    let Ok(take data) = clone(done.value) else {
+        return Error("Store row read failed")
+    }
+    Ok(take data)
+}
+
+fn apply_snapshot(mut tx: store.Tx, args: (Tables, Snapshot)) -> Result[(), store.Error] {
+    if let Some(value) = args.1.result {
+        store.cell_set(mut tx, args.0.result, value)?
+    }
+    for pair in args.1.entries {
+        store.put(mut tx, args.0.entries, pair.0, pair.1)?
+    }
+    Ok(())
+}
+
+fn write_rows(mut m: Mount, now: u64, rows: Snapshot) -> Result[(), String] {
+    let Ok(
+        Committed(_),
+    ) = store.memory_run(
+        mut m.db,
+        now / 1000000,
+        None,
+        (clone(m.tables), clone(rows)),
+        apply_snapshot,
+    ) else {
+        return Error("Store row transaction failed")
+    }
+    Ok(())
+}
+
+fn blob_hex(raw: Bytes) -> String {
+    if list.is_empty(raw) {
+        "-"
+    } else {
+        std.hex.encode(raw)
+    }
+}
+
+fn blob_bytes(text: String) -> Result[Bytes, String] {
+    if text == "-" {
+        return Ok([])
+    }
+    let raw = std.hex.decode_string(text) ?=> |_| "invalid Store hex"
+    if blob_hex(raw) != text {
+        return Error("noncanonical Store hex")
+    }
+    Ok(take raw)
+}
+
+fn snapshot_frame(pool: u64, id: u64, schema: Digest, data: Snapshot) -> String {
+    let identity = std.hex.encode(raw_hash(schema))
+    let value = match data.result {
+        None => "-",
+        Some(n) => "\(n)",
+    }
+    let mut body = "store2 \(pool) \(id) \(identity) \(value)\n"
+    for pair in data.entries {
+        string.push(mut body, "\(blob_hex(pair.0)) \(blob_hex(pair.1))\n")
+    }
+    let checksum = std.hex.encode(raw_hash(std.sha256.hash(string.as_bytes(body))))
+    "\(checksum)\n\(body)"
+}
+
+fn restore_snapshot(mut m: Mount, text: String) -> Result[(), String] {
+    let lines = fields(text, b'\n')
+    if list.len(lines) < 2 {
+        return Error("invalid Store frame")
+    }
+    let row = fields(lines[1], b' ')
+    if list.len(row) != 5 {
+        return Error("invalid Store header")
+    }
+    let mut data = Snapshot(result: None, entries: [])
+    if row[4] != "-" {
+        data.result = Some(int.parse::[u64](row[4]) ?=> |_| "invalid Store value")
+    }
+    for i in 2u64 .. list.len(lines) {
+        let parts = fields(lines[i], b' ')
+        if list.len(parts) != 2 {
+            return Error("invalid Store row")
+        }
+        let key = blob_bytes(parts[0])?
+        let n = list.len(data.entries)
+        if n > 0 && list.compare_bytes(data.entries[n - 1].0, key) != Less {
+            return Error("unordered Store keys")
+        }
+        list.push(mut data.entries, (take key, blob_bytes(parts[1])?))
+    }
+    if snapshot_frame(m.pool, m.id, m.schema, data) != text {
+        return Error("Store identity or checksum mismatch")
+    }
+    write_rows(mut m, 0, data)
+}
+
+fn publish_mount(server: rt.runtime.Local, m: Mount) -> Result[(), String] waits {
+    let data = snapshot(m)?
+    let frame = snapshot_frame(m.pool, m.id, m.schema, data)
+    rt.runtime.durable_publish(server, m.pool, m.id, string.as_bytes(frame))
+        ?=> |n| "Store publish failed (errno \(n))"
+    Ok(())
+}
+
+fn fits_mount(m: Mount, batch: Snapshot) -> Result[bool, String] {
+    let saved = snapshot(m)?
+    let mut keys: Map[Bytes, ()] = map.new()
+    let mut size = string
+        .byte_len(snapshot_frame(
+        m.pool,
+        m.id,
+        m.schema,
+        Snapshot(result: Some(18446744073709551615), entries: []),
+    ))
+    for row in batch.entries {
+        if option.is_some(map.get(keys, row.0)) {
+            return Ok(false)
+        }
+        map.insert(mut keys, clone(row.0), ())
+        size += 2 + string.byte_len(blob_hex(row.0)) + string.byte_len(blob_hex(row.1))
+    }
+    for row in saved.entries {
+        if option.is_none(map.get(keys, row.0)) {
+            size += 2 + string.byte_len(blob_hex(row.0)) + string.byte_len(blob_hex(row.1))
+        }
+    }
+    Ok(size <= 65536)
+}
+
+fn blob_call(
+    server: rt.runtime.Local,
+    mut m: Mount,
+    now: u64,
+    parts: List[String],
+) -> Result[String, String] waits {
+    if list.len(parts) < 2 {
+        return Ok("refused\n")
+    }
+    if parts[0] == "get" && list.len(parts) == 2 {
+        let Ok(key) = blob_bytes(parts[1]) else {
+            return Ok("refused\n")
+        }
+        let data = snapshot(m)?
+        for pair in data.entries {
+            if pair.0 == key {
+                return Ok("value \(blob_hex(pair.1))\n")
+            }
+        }
+        return Ok("empty\n")
+    }
+    if parts[0] != "put" || list.len(parts) % 2 != 1 {
+        return Ok("refused\n")
+    }
+    let mut batch = Snapshot(result: None, entries: [])
+    let mut i = 1u64
+    while i < list.len(parts) {
+        let Ok(take key) = blob_bytes(parts[i]) else {
+            return Ok("refused\n")
+        }
+        let Ok(take value) = blob_bytes(parts[i + 1]) else {
+            return Ok("refused\n")
+        }
+        list.push(mut batch.entries, (take key, take value))
+        i += 2
+    }
+    if !fits_mount(m, batch)? || result.is_err(write_rows(mut m, now, batch)) {
+        return Ok("refused\n")
+    }
+    publish_mount(server, m)?
+    Ok("committed\n")
+}
+
+fn open_mounts(
+    server: rt.runtime.Local,
+    plans: List[LaunchPlan],
+) -> Result[List[Mount], String] waits {
+    let mut mounts = bind_mounts(plans)?
+    for i in 0u64 .. list.len(mounts) {
+        let saved = rt.runtime.state_read(server, mounts[i].pool, mounts[i].id)
+            ?=> |n| "Store read failed (errno \(n))"
+        if let Some(frame) = view saved {
+            restore_snapshot(mut mounts[i], frame)?
+        }
+    }
+    Ok(take mounts)
+}
+
+fn commit_cell(
+    server: rt.runtime.Local,
+    mut m: Mount,
+    now: u64,
+    value: u64,
+) -> Result[(), String] waits {
+    let _ = transact(mut m, now, Some(value))?
+    publish_mount(server, m)
+}
+
+fn run_due(
+    server: rt.runtime.Local,
+    f: Foreign[rt.runtime.Host],
+    now: u64,
+    roll: Rollout,
+    mut mounts: List[Mount],
+    mut queue: List[ScheduledCall],
+) -> Result[(), String] waits {
+    for i in 0u64 .. list.len(queue) {
+        if queue[i].due > now {
+            continue
+        }
+        let call = list.remove(mut queue, i)
+        for j in 0u64 .. list.len(roll.current) {
+            let m = if j < list.len(roll.pending) {
+                view roll.pending[j]
+            } else {
+                view roll.current[j]
+            }
+            if call.owner == m.owner {
+                let Some(at) = mount_index(mounts, m.spec) else {
+                    return Error("missing scheduled Store")
+                }
+                let value = compute(f, m, call.input) ?=> |_| "scheduled call failed"
+                commit_cell(server, mut mounts[at], now, value)?
+                break
+            }
+        }
+        break
+    }
+    Ok(())
+}

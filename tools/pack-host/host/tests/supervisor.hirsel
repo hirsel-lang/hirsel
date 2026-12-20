@@ -1,0 +1,323 @@
+fn child_id(id: u64) -> Child {
+    platform.launcher.Child(
+        group: platform.launcher.Group(name: "demo", incarnation: 1),
+        role: Serving(id),
+    )
+}
+
+fn image() -> Image {
+    Image(
+        code: "code",
+        root: raw_hash([1; 32]),
+        length: 5,
+        decoded: 100,
+        module: "m",
+        digest: raw_hash([2; 32]),
+        n_place: 10,
+    )
+}
+
+fn plan() -> Plan {
+    let resources = Resources(
+        parameters: [],
+        net_rules: [],
+        unix_roots: [],
+        env_patterns: None,
+        accepts_place_links: false,
+    )
+    Plan(
+        resources: take resources,
+        root_limit: 7,
+        place_allowance: None,
+        target: "linux",
+        dedicated: None,
+    )
+}
+
+@test
+fn slots_pin_every_group_owner_until_reap() {
+    let mut s = supervisor(1)
+    assert(claim_worker(mut s, Static("a")))
+    assert(!claim_worker(mut s, Static("b")))
+    let l = launch(1, OwnerPool("a"))
+    assert(bind_destination(mut s, l, true) == Ok(Some(Static("a"))))
+    assert(bind_destination(mut s, l, true) == Error("duplicate destination owner"))
+    assert(
+        bind_destination(mut s, launch(2, OwnerPool("b")), true)
+            == Error("group destination changed"),
+    )
+    assert(bind_destination(mut s, launch(2, OwnerPool("a")), true) == Ok(Some(Static("a"))))
+    unbind_destination(mut s, child_id(1))
+    worker_exited(mut s, Static("a"))
+    assert(!reaped(mut s, Static("a")))
+    assert(bind_destination(mut s, l, true) == Error("unreaped pack worker"))
+    unbind_destination(mut s, child_id(2))
+    assert(reaped(mut s, Static("a")))
+    assert(claim_worker(mut s, Static("b")))
+    assert(bind_destination(mut s, l, false) == Ok(None))
+    assert(
+        bind_destination(mut s, launch(2, OwnerPool("a")), false)
+            == Error("group destination changed"),
+    )
+}
+
+@test
+fn readiness_checks_process_and_journal_before_fleet() {
+    let Ok(Retry) = readiness(LocalBucket, true, Node(Some(1), false)) else {
+        fail("journal")
+    }
+    let Ok(Retry) = readiness(LocalBucket, true, Node(Some(2), true)) else {
+        fail("enrollment")
+    }
+    let Ok(ProbeFleet) = readiness(LocalBucket, true, Node(Some(1), true)) else {
+        fail("fleet")
+    }
+    let Ok(Ready) = readiness(Enrollment, true, Applied) else {
+        fail("apply")
+    }
+    let Error(_) = readiness(Enrollment, false, Applied) else {
+        fail("exited")
+    }
+    let Error(_) = readiness(Enrollment, true, ProbeFailure("refused")) else {
+        fail("refusal")
+    }
+}
+
+@test
+fn pack_wire_preserves_tags_and_refuses_malformed_rights() {
+    let mut s = Startup(
+        launch: launch(1, OwnerPool("a")),
+        image: image(),
+        scratch: "tmp",
+        places: false,
+        journal: false,
+        entries: false,
+        assets: false,
+        store: false,
+        resolver: Some([4]),
+    )
+    let Error(_) = decode_order(result.unwrap(frame(DevBegin(clone(s))))) else {
+        fail("bad resolver")
+    }
+    s.resolver = None
+    let mut raw = result.unwrap(encode_order(DevBegin(take s)))
+    assert(list.slice(raw, 0, 4) == b"\x09\x00\x00\x00")
+    let Ok(DevBegin(startup)) = decode_order(raw) else {
+        fail("dev start")
+    }
+    assert(startup.image.length == 5 && startup.launch.group.name == "demo")
+    list.push(mut raw, 0)
+    let Error(_) = decode_order(raw) else {
+        fail("trailing data")
+    }
+    let stopped = result.unwrap(encode_notice(Stopped(child_id(4), CloseFailure)))
+    assert(stopped[0] == 9 && stopped[list.len(stopped) - 4] == 2)
+    let Error(_) = decode_notice([0, 0, 0, 0]) else {
+        fail("reserved tag")
+    }
+    let Error(_) = decode_order([2, 0, 0, 0]) else {
+        fail("missing child")
+    }
+}
+
+fn feed(mut i: Input, data: Bytes, now: u64) -> Result[Option[(Bytes, Option[u64])], String] waits {
+    let mut at = 0u64
+    next_frame(
+        mut i,
+        scoped fn() -> u64 {
+            now
+        },
+        scoped fn(n: u64) -> Result[Option[Bytes], String] waits {
+            if at == list.len(data) {
+                return Ok(None)
+            }
+            let start = at
+            at = smaller(at + n, list.len(data))
+            Ok(Some(clone(list.slice(data, start, at))))
+        },
+    )
+}
+
+@test
+fn partial_places_frames_use_first_byte_time_and_opcode_bounds() waits {
+    let mut i = input()
+    assert(feed(mut i, [29], 50) == Ok(None))
+    assert(deadline(i) == Some(10000000050))
+    let mut data: Bytes = [0, 0, 0, 0, 0, 0, 0, 9]
+    std.codec.put_u64(mut data, 1)
+    std.codec.put_u64(mut data, 2)
+    std.codec.put_u32(mut data, 9000)
+    assert(feed(mut i, data, 100) == Ok(None))
+    assert(deadline(i) == Some(9000000050))
+    assert(feed(mut i, [], 9000000050) == Error("places input timed out"))
+    assert(feed(mut i, [], 9000000051) == Error("closed places input"))
+    let mut bad = input()
+    let mut header: Bytes = []
+    std.codec.put_u64(mut header, 65566)
+    list.push(mut header, 9)
+    assert(feed(mut bad, header, 0) == Error("oversize places operation"))
+    let mut valid = input()
+    assert(feed(mut valid, [1, 0, 0, 0, 0, 0, 0, 0, 1], 90) == Ok(Some(([1], None))))
+    assert(option.is_none(deadline(valid)))
+}
+
+@test
+fn install_answer_requires_matching_status_target_and_predecessor() {
+    let data = result.unwrap(frame(runner.PlaceInstalled(7, false)))
+    let Some(PlaceInstalled(7, false)) = install_reply(data, Code(0), Some(7)) else {
+        fail("valid installation")
+    }
+    assert(option.is_none(install_reply(data, Code(1), None)))
+    assert(option.is_none(install_reply(data, Code(0), Some(8))))
+    let bad = result.unwrap(frame(runner.PlaceInstallRefused(InstallPredecessor([1]))))
+    assert(option.is_none(install_reply(bad, Code(1), None)))
+}
+
+fn slot_stage(
+    head: Checkout,
+    s: Stage,
+    root: u64,
+    deadline: Option[u64],
+) -> Result[Candidate, Decline] waits {
+    assert(head.version == 1 && root == 7)
+    let mut lease: Option[u64] = None
+    if option.is_some(deadline) {
+        assert(deadline == Some(110));
+        lease = Some(5)
+    }
+    Ok(Candidate(
+        slot: Checkout(child: clone(s.child), version: 2, digest: [2; 32], registration: Some(10)),
+        lease,
+    ))
+}
+
+fn slot_abandon(c: Candidate) -> Result[(), String] waits {
+    assert(c.slot.version == 2);
+    Ok(())
+}
+
+fn swap_head(h: Checkout, c: Candidate) -> Result[(), String] waits {
+    assert(h.version == 1 && c.slot.registration == Some(10))
+    if c.lease == Some(5) {
+        return Error("revoked")
+    }
+    Ok(())
+}
+
+fn later(h: Checkout) -> Result[bool, String] waits {
+    assert(h.version == 1);
+    Ok(false)
+}
+
+fn done(h: Checkout) -> Result[bool, String] waits {
+    assert(h.version == 1);
+    Ok(true)
+}
+
+fn kill_unit(c: Child) waits {
+    assert(c == child_id(1))
+}
+
+fn slots() -> SlotOps {
+    SlotOps(
+        stage: slot_stage,
+        abandon: slot_abandon,
+        publish: swap_head,
+        retire: later,
+        kill: kill_unit,
+    )
+}
+
+fn serving_head(dev: bool) -> Resident {
+    let head = Checkout(child: child_id(1), version: 1, digest: [1; 32], registration: None)
+    result.unwrap(resident(take head, launch(1, OwnerPool("a")), plan(), dev))
+}
+
+@test
+fn replacement_preserves_resident_authority_until_conditional_publish() waits {
+    let mut r = serving_head(false)
+    let mut req = Stage(child: child_id(1), image: image(), generation: [1; 32])
+    let mut ops = slots()
+    assert(stage(mut r, req, plan(), 8, [3; 32], None, 100, ops) == Error(Generation))
+    req.generation = [0; 32]
+    let mut changed = plan()
+    changed.resources.net_rules = ["allow"]
+    assert(stage(mut r, req, take changed, 8, [3; 32], None, 100, ops) == Error(LaunchResources))
+    result.unwrap(stage(mut r, req, plan(), 8, [3; 32], None, 100, ops))
+    let next = platform.launcher.Selection(
+        activation: 8,
+        assembly: raw_hash([3; 32]),
+        generation: [0; 32],
+    )
+    assert(!release_matches(r, next))
+    result.unwrap(publish(mut r, ops))
+    assert(release_matches(r, next))
+    assert(reap_replaced(mut r, ops) == Ok(1))
+    ops.retire = done
+    assert(reap_replaced(mut r, ops) == Ok(0))
+    assert(publish(mut r, ops) == Error("nothing staged"))
+}
+
+@test
+fn revoked_candidate_cannot_advance_head_or_accept_another_stage() waits {
+    let mut r = serving_head(true)
+    let req = Stage(child: child_id(1), image: image(), generation: [0; 32])
+    let ops = slots()
+    result.unwrap(stage(mut r, req, plan(), 8, [3; 32], Some(10), 100, ops))
+    assert(stage(mut r, req, plan(), 8, [3; 32], Some(10), 100, ops) == Error(Busy))
+    assert(publish(mut r, ops) == Error("revoked"))
+    assert(r.draining && r.head.version == 1 && option.is_none(r.pending))
+    assert(stage(mut r, req, plan(), 8, [3; 32], Some(10), 100, ops) == Error(Draining(1)))
+}
+
+@test
+fn admission_cache_does_not_transfer_startup_authority_across_bounds() waits {
+    let mut c = cache()
+    let mut calls = 0u64
+    let load = scoped fn(i: Image) -> Result[Plan, String] waits {
+        calls += 1
+        if i.decoded == 1 {
+            return Error("bound")
+        }
+        Ok(plan())
+    }
+    let mut img = image()
+    let (_, fresh) = result.unwrap(admitted(mut c, img, load))
+    assert(fresh)
+    let (_, again) = result.unwrap(admitted(mut c, img, load))
+    assert(!again)
+    img.decoded = 1
+    let Error(_) = admitted(mut c, img, load) else {
+        fail("low bound")
+    }
+    img.decoded = 100
+    img.length += 1
+    let (_, other) = result.unwrap(admitted(mut c, img, load))
+    assert(other && calls == 3)
+}
+
+@test
+fn readiness_checks_process_birth_on_every_retry() waits {
+    let mut calls = 0u64
+    let inspect = scoped fn(pid: u64) -> Result[Option[MainProcess], String] waits {
+        calls += 1
+        Ok(Some(MainProcess(pid, start: Some(calls))))
+    }
+    let probe = scoped fn(mode: Probe, ms: u64) -> Result[Observation, String] waits {
+        assert(ms == 2000)
+        Ok(Identified)
+    }
+    let mut probes = 0u64
+    let fleet = scoped fn(ms: u64) -> Result[bool, String] waits {
+        probes += 1;
+        Ok(false)
+    }
+    let pause = scoped fn() -> Result[(), String] waits {
+        Ok(())
+    }
+    assert(
+        ready(Catalog, Some(MainProcess(pid: 51, start: Some(1))), inspect, probe, fleet, pause)
+            == Error("main PID reused"),
+    )
+    assert(probes == 1 && calls == 2)
+}

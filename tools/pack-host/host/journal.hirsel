@@ -1,0 +1,132 @@
+fn journal_frame(releases: List[Revision], roll: Rollout) -> String {
+    let mut pins: Bytes = []
+    for i in 0u64 .. roll.next {
+        mod.wire.put_hash(mut pins, releases[i].pin)
+    }
+    let identity = std.hex.encode(raw_hash(std.sha256.hash(pins)))
+    let body = "places1 \(identity)\n\(roll.history)"
+    let checksum = std.hex.encode(raw_hash(std.sha256.hash(string.as_bytes(body))))
+    "\(checksum)\n\(body)"
+}
+
+fn recover(releases: List[Revision], frame: Option[String]) -> Result[Rollout, String] {
+    let first = releases[0].id
+    let mut roll = Rollout(
+        revision: first,
+        previous: None,
+        current: [],
+        pending: [],
+        next: 1,
+        history: "active \(first)\n",
+    )
+    let Some(text) = view frame else {
+        return Ok(take roll)
+    }
+    let lines = fields(text, b'\n')
+    if list.len(lines) < 3 || lines[2] != "active \(first)" {
+        return Error("invalid deployment journal")
+    }
+    let mut canary = false
+    let mut restoring = false
+    for i in 3u64 .. list.len(lines) {
+        let line = view lines[i]
+        if restoring {
+            let Some(id) = roll.previous else {
+                return Error("invalid predecessor")
+            }
+            if line != "active \(id)" {
+                return Error("invalid recovery target")
+            }
+            roll.revision = id
+            roll.previous = None
+            restoring = false
+        } else if line == "rollback \(roll.revision)" && !canary {
+            restoring = true
+        } else {
+            if roll.next >= list.len(releases) {
+                return Error("missing pinned revision")
+            }
+            let id = releases[roll.next].id
+            if line == "canary \(id)" && !canary {
+                canary = true
+            } else {
+                if line == "active \(id)" {
+                    roll.previous = Some(roll.revision)
+                    roll.revision = id
+                } else if line != "rollback \(id)" {
+                    return Error("invalid journal transition")
+                }
+                roll.next += 1
+                canary = false
+            }
+        }
+        string.push(mut roll.history, "\(line)\n")
+    }
+    if canary || restoring || journal_frame(releases, roll) != text {
+        return Error("incomplete or mismatched deployment journal")
+    }
+    Ok(take roll)
+}
+
+fn checkpoint(
+    server: rt.runtime.Local,
+    releases: List[Revision],
+    roll: Rollout,
+) -> Result[(), String] waits {
+    let frame = journal_frame(releases, roll)
+    rt.runtime.durable_publish(server, 0, 0, string.as_bytes(frame))
+        ?=> |n| "journal publish failed (errno \(n))"
+    Ok(())
+}
+
+fn transition(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    server: rt.runtime.Local,
+    releases: List[Revision],
+    mut roll: Rollout,
+    action: i32,
+) -> Result[String, String] waits {
+    let before = roll.revision
+    let cursor = roll.next
+    let reply = control_places(f, dir, releases, mut roll, action)?
+    if roll.revision != before || roll.next != cursor {
+        checkpoint(server, releases, roll)?
+    }
+    Ok(take reply)
+}
+
+fn restart(
+    live: main.Live,
+    dir: Descriptor,
+    server: rt.runtime.Local,
+    releases: List[Revision],
+) -> Result[Termination, String] waits {
+    let frame = rt.runtime.state_read(server, 0, 0) ?=> |n| "journal read failed (errno \(n))"
+    let mut roll = recover(releases, frame)?
+    for r in releases {
+        if r.id == roll.revision {
+            let started = stage_members(
+                live.runtime,
+                dir,
+                r,
+                mut roll.current,
+                list.len(r.specs),
+                [],
+            )
+            let outcome = match take started {
+                Error(take why) => Error(take why),
+                Ok(()) => match checkpoint(server, releases, roll) {
+                    Error(take why) => Error(take why),
+                    Ok(()) => deployment_loop(live, dir, server, releases, mut roll),
+                },
+            }
+            let pending = stop_members(mut roll.pending)
+            let current = stop_members(mut roll.current)
+            pending?
+            current?
+            return take outcome
+        }
+    }
+    Error("missing committed revision")
+}

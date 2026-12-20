@@ -1,0 +1,235 @@
+type Hash = Inline[u8, 32]
+
+pub type Header {
+    id: Inline[u8, 16],
+    identity: String,
+    target: String,
+    digest: Option[Hash],
+    managed: bool
+}
+
+pub type Recording {
+    assembly: Hash,
+    digest: Hash,
+    recording: bool
+}
+
+pub type Lookup = ByAssembly(Hash) | ByImage(Hash) | ByPin(Inline[u8, 16])
+
+pub type Candidate = Package(String) | Image(String, String, bool) | Recorded(Option[Hash])
+
+pub type Plan: key = Build(List[String]) | Diagnose(String) | Same(Hash)
+
+pub type Options {
+    entry: Option[String],
+    state: bool,
+    build: List[String],
+    arguments: List[String]
+}
+
+fn selected(
+    header: Header,
+    lookup: Lookup,
+    resolve: scoped fn(Lookup) -> Result[Recording, String] waits,
+) -> Result[Hash, String] waits {
+    let record = resolve(lookup)?
+    if !record.recording {
+        return Error("release does not support replay")
+    }
+    if let ByAssembly(id) = lookup {
+        if record.assembly != id {
+            return Error("wrong recording assembly")
+        }
+    }
+    if let Some(digest) = header.digest {
+        if record.digest != digest {
+            return Error("recording build differs")
+        }
+    }
+    Ok(record.assembly)
+}
+
+pub fn export_pin(
+    header: Option[Header],
+    state: bool,
+    resolve: scoped fn(Lookup) -> Result[Recording, String] waits,
+) -> Result[Option[Hash], String] waits {
+    let Some(h) = view header else {
+        if state {
+            return Error("only run recordings have a host pin")
+        }
+        return Ok(None)
+    }
+    if state || h.managed {
+        return Ok(Some(selected(h, ByPin(h.id), resolve)?))
+    }
+    Ok(None)
+}
+
+pub fn replay(
+    header: Header,
+    candidate: Candidate,
+    opts: Options,
+    tape: String,
+    output: String,
+    resolve: scoped fn(Lookup) -> Result[Recording, String] waits,
+) -> Result[Plan, String] waits {
+    if string.is_empty(tape) || list.len(opts.arguments) != 0 {
+        return Error("invalid replay arguments")
+    }
+    match view candidate {
+        Package(path) => {
+            if opts.state {
+                return Error("candidate conflicts with state")
+            }
+            let entry = match view opts.entry {
+                Some(name) => clone(name),
+                None => clone(header.identity)
+            }
+            let mut args: List[
+                String,
+            ] = [
+                "tape",
+                "replay",
+                clone(path),
+                "--tape",
+                clone(tape),
+                "--entry",
+                take entry,
+                "--diagnose",
+                "--json",
+                "-o",
+                clone(output),
+            ]
+            let mut value = false
+            for arg in opts.build {
+                if value {
+                    value = false
+                } else if list.contains(
+                    ["--libraries", "--store", "--runtime", "--cc", "--backend"],
+                    arg,
+                ) {
+                    value = true
+                } else if !list.contains(["--source-core", "--source-std", "--release"], arg) {
+                    return Error("unexpected replay option")
+                }
+                list.push(mut args, clone(arg))
+            }
+            if value {
+                return Error("missing build option value")
+            }
+            Ok(Build(take args))
+        },
+        Image(path, target, recording) => {
+            if opts.state || option.is_some(opts.entry) || list.len(opts.build) != 0 {
+                return Error("unexpected image options")
+            }
+            if target != header.target {
+                return Error("Mismatch(target)")
+            }
+            if !recording {
+                return Error("not a recording build")
+            }
+            Ok(Diagnose(clone(path)))
+        },
+        Recorded(pin) => {
+            if list.len(opts.build) != 0 {
+                return Error("build options require a candidate")
+            }
+            if let Some(entry) = view opts.entry {
+                if entry != header.identity || entry == "" {
+                    return Error("recorded entry mismatch")
+                }
+            }
+            let lookup: Lookup = match pin {
+                Some(id) => ByAssembly(id),
+                None if header.managed => ByPin(header.id),
+                None => {
+                    let Some(digest) = header.digest else {
+                        return Error("no recorded image digest")
+                    }
+                    ByImage(digest)
+                },
+            }
+            Ok(Same(selected(header, lookup, resolve)?))
+        },
+    }
+}
+
+pub fn verdict_input(success: bool, same: bool, stderr: Bytes) -> Bytes {
+    let mut out: Bytes = [
+        if success {
+            1
+        } else {
+            0
+        },
+        if same {
+            1
+        } else {
+            0
+        },
+    ]
+    let log = string.lossy_utf8(stderr)
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_split(log, at, "\n") {
+        at = next
+        if let Some(detail) = std.string.strip_prefix(line, "replay: ") {
+            list.append(mut out, string.as_bytes(detail))
+            list.push(mut out, 10)
+        }
+    }
+    take out
+}
+
+pub fn prune[R](
+    take source: Bytes,
+    destination: String,
+    unseal: scoped fn(Bytes) -> Result[Bytes, String] waits,
+    prune_tape: scoped fn(Bytes) -> Result[(Bytes, R), String] waits,
+    stage_noclobber: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[R, String] waits {
+    let sealed = list.len(source) >= 8 && list.slice(source, 0, 8) == b"HTSEAL1\x00"
+    let plain = if sealed {
+        unseal(source)?
+    } else {
+        take source
+    }
+    let (take data, take report) = prune_tape(plain)?
+    stage_noclobber(destination, data)?
+    Ok(take report)
+}
+
+pub type Incident {
+    recording: Recording,
+    recorded: Hash,
+    image: Bytes,
+    tape: Bytes,
+}
+
+pub fn incident(
+    id: Hash,
+    bundle: Bytes,
+    limits: pack_host.Limits,
+    retain: bool,
+    verify: scoped fn(Hash, Bytes, pack_host.Limits) -> Result[Incident, String] waits,
+    authorize: scoped fn(Recording) -> bool,
+    execute: scoped fn(Bytes, Bytes, List[String]) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let checked = verify(id, bundle, limits)?
+    if list.len(checked.tape) > limits.object_bytes
+        || list.len(checked.image) > limits.object_bytes - list.len(checked.tape) {
+        return Error("incident exceeds object budget")
+    }
+    if !checked.recording.recording
+        || checked.recorded != checked.recording.digest
+        || std.sha256.hash(checked.image) != checked.recorded {
+        return Error("recording build differs")
+    }
+    if !authorize(checked.recording) {
+        return Error("recording image authority denied")
+    }
+    if retain {
+        return Error("unsupported incident retention")
+    }
+    execute(checked.image, checked.tape, ["--hirsel-replay-recording", "same", "incident.tape"])
+}

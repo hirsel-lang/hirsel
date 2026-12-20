@@ -1,0 +1,136 @@
+pub type Route = Local(String) | Remote(Addr, Bytes, Bytes, Secret[Bytes])
+
+fn pinned(
+    catalog: platform.operator.CatalogStore,
+    ask: platform.operator.Ask,
+) -> Option[platform.operator.Ask] {
+    let codec: std.codec.Codec[platform.operator.Ask] = std.codec.of()
+    let n = result.ok(std.codec.encoded_len(codec, ask))?
+    if n > platform.operator.MAX_FRAME - 24 {
+        return None
+    }
+    let inner = platform.operator.ask_bytes(ask)
+    let _ = platform.operator.decode_ask(inner)?
+    Some(PinnedAsk(catalog.hi, catalog.lo, take inner))
+}
+
+pub fn request(
+    catalog: platform.operator.CatalogStore,
+    ask: platform.operator.Ask,
+) -> Option[Bytes] {
+    let body = platform.operator.ask_bytes(pinned(catalog, ask)?)
+    let mut frame: Bytes = []
+    std.codec.put_u32(mut frame, int.narrow(list.len(body)))
+    list.append(mut frame, body)
+    Some(take frame)
+}
+
+fn response(
+    cap: u64,
+    next: scoped fn(u64) -> Option[Bytes] waits,
+) -> Option[platform.operator.Answer] waits {
+    let codec: std.codec.Codec[platform.operator.Answer] = std.codec.of()
+    let mut body: Bytes = []
+    let mut total = 0u64
+    let limit = std.order.min(platform.operator.MAX_FRAME, cap)
+    loop {
+        let raw = next(limit)?
+        if list.len(raw) > limit {
+            return None
+        }
+        match result.ok(std.codec.decode(codec, raw))? {
+            PartAnswer(n, at, chunk) => {
+                if n > cap
+                    || at != list.len(body)
+                    || at >= n
+                    || list.len(chunk) == 0
+                    || list.len(chunk) > n - at {
+                    return None
+                }
+                if total == 0 {
+                    let _ = result.ok(list.try_reserve(mut body, n))?
+                    total = n
+                }
+                if n != total {
+                    return None
+                }
+                list.append(mut body, chunk)
+                if list.len(body) == total {
+                    let decoded = result.ok(std.codec.decode(codec, body))?
+                    if let PartAnswer(..) = view decoded {
+                        return None
+                    }
+                    return Some(take decoded)
+                }
+            },
+            take answer => {
+                if total != 0 {
+                    return None
+                }
+                return Some(take answer)
+            },
+        }
+    }
+}
+
+fn converse(mut c: Connection, frame: Bytes, cap: u64) -> Option[platform.operator.Answer] waits {
+    write(mut c, frame)?
+    response(
+        cap,
+        fn(limit) -> Option[Bytes] waits {
+            let header = read(mut c, 4)?
+            let n: u32 = list.word_le(header, 0)
+            if int.widen(n) > limit {
+                return None
+            }
+            read(mut c, int.widen(n))
+        },
+    )
+}
+
+pub fn exchange(
+    route: Route,
+    network: Net,
+    random: Random,
+    catalog: platform.operator.CatalogStore,
+    ask: platform.operator.Ask,
+    reply_bytes: u64,
+    until: Until,
+    valid: scoped fn(Bytes) -> bool,
+) -> Option[platform.operator.Answer] waits {
+    if reply_bytes == 0 || reply_bytes > 4294967295 {
+        return None
+    }
+    match view route {
+        Local(path) => {
+            if !std.string.starts_with(path, "/") || std.string.contains(path, "\x00") {
+                return None
+            }
+            platform.operator.exchange(
+                network,
+                path,
+                "operator.sock",
+                pinned(catalog, ask)?,
+                reply_bytes,
+                until,
+            )
+        },
+        Remote(addr, pin, public, signer) => {
+            let frame = request(catalog, ask)?
+            let mut channel = dial(
+                network,
+                random,
+                addr,
+                pin,
+                public,
+                signer,
+                OPERATOR,
+                until,
+                valid,
+            )?
+            let answer = converse(mut channel, frame, reply_bytes)
+            close(mut channel)
+            take answer
+        },
+    }
+}

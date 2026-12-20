@@ -1,0 +1,157 @@
+pub fn socket_name(canonical: String, dev: u64, ino: u64) -> String {
+    let path = std.sha256.hex(string.as_bytes(canonical))
+    "dev-\(std.hex.encode_u64_padded(dev, 1))-\(std.hex.encode_u64_padded(ino, 1))-\(string.slice(path, 0, 16)).sock"
+}
+
+fn boundary(mut out: Bytes, value: store.DeskBoundary) {
+    let (tag, branch, at): (u8, u32, u64) = match value {
+        BoundaryLatest => (0, 0, 0),
+        BoundaryVersion(b, n) => (1, b, n),
+        BoundaryAt(b, n) => (2, b, n),
+    }
+    list.push(mut out, tag)
+    list.put_word_be(mut out, branch)
+    list.put_word_be(mut out, at)
+}
+
+pub fn exchange(
+    owner: u64,
+    peer: u64,
+    pin: u64,
+    target: store.DeskTarget,
+    frame: Bytes,
+    request: scoped fn(Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> Result[(u64, Bytes), String] waits {
+    if owner != peer {
+        return Error("dev socket has a different peer UID")
+    }
+    let mut payload: Bytes = b"desk "
+    list.put_word_be(mut payload, pin)
+    match target {
+        DeskLatest => boundary(mut payload, BoundaryLatest),
+        DeskVersion(b, n) => boundary(mut payload, BoundaryVersion(b, n)),
+        DeskAt(b, n) => boundary(mut payload, BoundaryAt(b, n)),
+        DeskDiff(a, b) => {
+            list.push(mut payload, 3)
+            boundary(mut payload, a)
+            boundary(mut payload, b)
+        },
+        DeskDiffLast | DeskDiffBase => {
+            let tag: u8 = match target {
+                DeskDiffLast => 4,
+                _ => 5
+            }
+            list.push(mut payload, tag)
+            list.put_word_be(mut payload, 0u32)
+            list.put_word_be(mut payload, 0u64)
+        },
+    }
+    list.append(mut payload, frame)
+    let cap = platform.operator.MAX_FRAME + 16
+    let response = request(payload, cap, 2000)?
+    let n = list.len(response)
+    if n > cap || n == 0 {
+        return Error("invalid dev desk response")
+    }
+    if response[0] == 1 {
+        return Error(string.lossy_utf8_range(response, 1, n))
+    }
+    if response[0] != 0 || n < 9 {
+        return Error("dev session closed the desk connection")
+    }
+    Ok((list.word_be(response, 1), clone(list.slice(response, 9, n))))
+}
+
+pub type State: key = Ready | Waiting | Failed
+
+pub fn status(
+    owner: u64,
+    peer: u64,
+    query: scoped fn(Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> Result[State, String] waits {
+    if owner != peer {
+        return Error("dev socket has a different peer UID")
+    }
+    let raw = query(b"status", 8192, 2000)?
+    if list.len(raw) > 8192 {
+        return Error("invalid dev reply")
+    }
+    let Some(s) = string.view_utf8(raw) else {
+        return Error("invalid dev reply")
+    }
+    region r {
+        let doc = std.json.parse(r, s) ?=> |_| "invalid dev reply"
+        let stopping = std.json.bool_field(doc, "stopping") ?=> |_| "invalid dev reply"
+        let state = std.json.opt_text_field(doc, "state") ?=> |_| "invalid dev state"
+        if let Some(name) = state {
+            if !list.contains(
+                ["Building", "Activated", "Unchanged", "Failed", "Superseded", "Interrupted"],
+                name,
+            ) {
+                return Error("invalid dev state")
+            }
+        }
+        let active = match std.json.field(doc, "active") {
+            None | Some(Null) => false,
+            _ => true
+        }
+        if active && !stopping {
+            return Ok(Ready)
+        }
+        if stopping || state == Some("Failed") {
+            return Ok(Failed)
+        }
+        Ok(Waiting)
+    }
+}
+
+pub opaque type Desk {
+    pending: Option[(u64, u64, bool)]
+}
+
+pub fn desk() -> Desk {
+    Desk(pending: None)
+}
+
+pub fn submit(
+    mut d: Desk,
+    command: runner.HostCommand,
+    now: u64,
+    deadline: u64,
+    send: scoped fn(runner.HostCommand) -> bool,
+) -> Result[(), String] {
+    if let Some((_, until, _)) = d.pending {
+        if now < until {
+            return Error("Busy")
+        }
+        d.pending = None
+    }
+    if now >= deadline {
+        return Error("Busy")
+    }
+    let (id, meta) = match view command {
+        HostDesk(id, DeskOperator, _, _) | HostDeskAt(id, DeskOperator, _, _, _) => (id, false),
+        HostEventMeta(id, DeskOperator, _, _) => (id, true),
+        _ => return Error("invalid dev command"),
+    }
+    if !send(command) {
+        return Error("dev Place stopped")
+    }
+    d.pending = Some((id, deadline, meta))
+    Ok(())
+}
+
+pub fn receive(mut d: Desk, reply: runner.HostReply, now: u64) -> Option[(u64, Bytes)] {
+    let (id, deadline, meta) = d.pending?
+    if now >= deadline {
+        d.pending = None
+        return None
+    }
+    let result = match view reply {
+        PlaceDesk(ask, pin, body, _) if ask == id && !meta => (pin, clone(body)),
+        PlaceEventMeta(ask, body) if ask == id && meta => (0u64, clone(body)),
+        _ => return None,
+    }
+    d.pending = None
+    Some(take result)
+}

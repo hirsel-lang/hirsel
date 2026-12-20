@@ -1,0 +1,327 @@
+pub type Stage =
+    Staged(u64, Bytes)
+    | Restart(String)
+    | Denied(String)
+    | Busy
+    | Stale
+    | Unproved(String)
+
+pub fn stage(
+    answer: Result[runner.HostReply, String],
+    report: scoped fn(runner.InstallRefusal),
+) -> Stage {
+    match view answer {
+        Ok(PlaceStaged(v, description)) => Staged(v, clone(description)),
+        Ok(
+            PlaceStageDeclined(StageStartupKeyedRecovery),
+        ) => Restart("keyed operation recovery requires startup"),
+        Ok(PlaceStageDeclined(StageDenied)) => Denied("candidate authorization refused"),
+        Ok(PlaceStageDeclined(StageStale)) => Stale,
+        Ok(PlaceStageDeclined(StageBusy)) | Ok(PlaceStageDeclined(StageExpired)) => Busy,
+        Ok(PlaceInstallRefused(reason)) => {
+            report(reason)
+            match view reason {
+                InstallPredecessor(_) | InstallWrongVersion(_) | InstallCurrent => Stale,
+                InstallHeld => Busy,
+                _ => Denied("install refused"),
+            }
+        },
+        Ok(PlaceRefused(why)) => Denied(clone(why)),
+        Error(why) => Unproved(clone(why)),
+        _ => Unproved("unexpected stage reply"),
+    }
+}
+
+pub opaque type Catalog {
+    places: Map[String, Option[u64]],
+    next: u64,
+    pending: Option[(String, u64, u64)],
+    retry_at: u64,
+    poll: u64,
+}
+
+pub fn catalog(members: List[String], poll: u64) -> Result[Catalog, String] {
+    if list.len(members) == 0 {
+        return Error("missing dev members")
+    }
+    let mut places: Map[String, Option[u64]] = map.new()
+    for name in members {
+        if map.contains(places, name) || string.is_empty(name) {
+            return Error("invalid dev member")
+        }
+        map.insert(mut places, clone(name), None)
+    }
+    Ok(Catalog(places: take places, next: 0, pending: None, retry_at: 0, poll))
+}
+
+pub fn ask(
+    mut c: Catalog,
+    member: String,
+    session: Option[u64],
+    now: u64,
+    deadline: u64,
+) -> Result[Option[u64], String] {
+    if !map.contains(c.places, member) {
+        return Error("unknown dev member")
+    }
+    if now >= deadline {
+        c.pending = None
+        return Error("Catalog timed out")
+    }
+    if let Some((_, _, held)) = view c.pending {
+        if session == Some(held) {
+            return Ok(None)
+        }
+        c.pending = None
+    }
+    let Some(s) = session else {
+        return Ok(None)
+    }
+    if now < c.retry_at {
+        return Ok(None)
+    }
+    if c.next == 18446744073709551615 {
+        return Error("request overflow")
+    }
+    c.next += 1
+    c.pending = Some((clone(member), c.next, s))
+    Ok(Some(c.next))
+}
+
+pub fn settle(
+    mut c: Catalog,
+    session: u64,
+    id: u64,
+    place: Option[u64],
+    error: String,
+    now: u64,
+) -> Result[Option[u64], String] {
+    let Some((name, seq, held)) = clone(c.pending) else {
+        return Ok(None)
+    }
+    if session != held || id != seq {
+        return Ok(None)
+    }
+    let member = clone(name)
+    c.pending = None
+    if let Some(n) = place {
+        if let Some(Some(old)) = map.get(c.places, member) {
+            if n != old {
+                return Error("dev Catalog moved a member")
+            }
+        }
+        map.insert(mut c.places, take member, Some(n))
+    } else if string.is_empty(error) {
+        return Error("accepted member has no Place")
+    }
+    if error == "busy" {
+        c.retry_at = int.saturating_add(now, c.poll)
+        return Ok(None)
+    }
+    if !string.is_empty(error) {
+        return Error(clone(error))
+    }
+    Ok(place)
+}
+
+pub type Cause: key =
+    Control(String)
+    | Shortage(String, String, u64, u64, u64)
+    | OpeningShare(u64, u64)
+    | Pack(String)
+    | Launcher(String)
+
+fn shortage(reason: String) -> Option[Cause] {
+    if string.byte_len(reason) > 256 {
+        return None
+    }
+    if let Some(raw) = std.string.strip_prefix(reason, "Full(OpeningShare(requested: ") {
+        let (want, rest) = std.string.split_once(raw, ", available: ")?
+        let (have, end) = std.string.split_once(rest, "))")?
+        if !string.is_empty(end) {
+            return None
+        }
+        return Some(OpeningShare(result.ok(int.parse(want))?, result.ok(int.parse(have))?))
+    }
+    let (kind, rest) = std.string.split_once(reason, ": ")?
+    if kind != "OpeningShare" && kind != "Full" {
+        return None
+    }
+    let (name, detail) = std.string.split_once(rest, ": ")?
+    let grant = match name {
+        "executable root grant" => "ExecutableRoot",
+        "hosting task grant" => "HostingTask",
+        "enclosing byte bound" => "ByteBound",
+        "Place registration grant" => "PlaceRegistration",
+        "Place publisher grant" => "PlacePublisher",
+        "Place Store grant" => "StoreShare",
+        _ => return None,
+    }
+    let (want, tail) = std.string.split_once(detail, " bytes requested, ")?
+    let (have, setting) = std.string.split_once(tail, " available; raise ")?
+    let (_, value) = std.string.split_once(setting, " to at least ")?
+    let (least, suffix) = std.string.split_once(value, " bytes")?
+    if !string.is_empty(suffix) {
+        return None
+    }
+    Some(Shortage(
+        clone(kind),
+        clone(grant),
+        result.ok(int.parse(want))?,
+        result.ok(int.parse(have))?,
+        result.ok(int.parse(least))?,
+    ))
+}
+
+pub fn refusal(reason: String) -> Cause {
+    if let Some(take s) = shortage(reason) {
+        return take s
+    }
+    if list.contains(
+        [
+            "Empty",
+            "Seated",
+            "Foreign",
+            "Lost",
+            "NoSeat",
+            "Schema",
+            "Decode",
+            "Corrupt",
+            "Held",
+            "Place",
+            "Identity",
+            "PublisherStopped",
+            "StartupLimit",
+            "StartupConfig",
+        ],
+        reason,
+    ) {
+        return Control(clone(reason))
+    }
+    Control("OpenRefused")
+}
+
+pub type Image {
+    digest: Inline[u8, 32],
+    compiler: Inline[u8, 32],
+    executable: bool,
+    compiler_service: bool,
+    prefix: List[String]
+}
+
+pub opaque type Images {
+    compiler: Inline[u8, 32],
+    arguments: List[String],
+    members: Map[(String, Inline[u8, 32]), Image]
+}
+
+pub fn images(compiler: Inline[u8, 32], take arguments: List[String]) -> Images {
+    Images(compiler, arguments: take arguments, members: map.new())
+}
+
+pub fn insert(
+    mut images: Images,
+    name: String,
+    expected: Inline[u8, 32],
+    take admitted: Image,
+) -> Result[(), String] {
+    if admitted.digest != expected || admitted.compiler != images.compiler {
+        return Error("retained module or compiler mismatch")
+    }
+    if !admitted.executable && admitted.compiler_service {
+        return Error("compiler service requires executable")
+    }
+    map.insert(mut images.members, (clone(name), expected), take admitted)
+    Ok(())
+}
+
+pub fn image(images: Images, name: String, digest: Inline[u8, 32]) -> Option[Image] {
+    let mut found = clone(map.get(images.members, (clone(name), digest))?)
+    if found.compiler_service && found.executable {
+        for arg in images.arguments {
+            list.push(mut found.prefix, clone(arg))
+        }
+    }
+    Some(take found)
+}
+
+pub fn retain(mut images: Images, name: String, digest: Inline[u8, 32]) {
+    let mut drop: List[(String, Inline[u8, 32])] = []
+    for (k, _) in images.members {
+        if k.0 == name && k.1 != digest {
+            list.push(mut drop, clone(k))
+        }
+    }
+    for key in drop {
+        let _ = map.remove(mut images.members, key)
+    }
+}
+
+pub opaque type Opening {
+    opened: bool,
+    cause: Option[Cause]
+}
+
+pub type Failure: key {
+    cause: Cause,
+    packed_end: Option[String],
+    refusal_delivered: Option[bool]
+}
+
+pub fn opening() -> Opening {
+    Opening(opened: false, cause: None)
+}
+
+pub fn observe(mut state: Opening, reply: runner.HostReply) {
+    if let PlaceOpened(_) = view reply {
+        state.opened = true
+        return
+    }
+    if option.is_some(state.cause) {
+        return
+    }
+    state.cause = match view reply {
+        PlaceRefused(reason) => Some(refusal(reason)),
+        PlaceStoreMismatch(_, _, _, _) => Some(Control("StoreMismatch")),
+        PlaceCurrent(_, _) => Some(Control("NotCurrent")),
+        _ => None,
+    }
+}
+
+pub fn failure(
+    state: Opening,
+    ordered_stop: bool,
+    status: Option[u8],
+    oom: u64,
+    packed: Option[(String, Option[Cause])],
+) -> Option[Failure] {
+    if state.opened || ordered_stop || status == Some(0u8) {
+        return None
+    }
+    if let Some((reason, reported)) = view packed {
+        let cause = match view state.cause {
+            Some(first) => clone(first),
+            None => match view reported {
+                Some(c) => clone(c),
+                None => Pack(clone(reason))
+            },
+        }
+        return Some(Failure(
+            cause: take cause,
+            packed_end: Some(clone(reason)),
+            refusal_delivered: Some(option.is_some(reported)),
+        ))
+    }
+    let code = if oom > 0 {
+        "OomKilled"
+    } else if status == Some(103u8) {
+        "NotStarted"
+    } else {
+        "ExitedBeforeOpen"
+    }
+    let cause = match view state.cause {
+        Some(first) => clone(first),
+        None => Launcher(clone(code))
+    }
+    Some(Failure(cause: take cause, packed_end: None, refusal_delivered: None))
+}

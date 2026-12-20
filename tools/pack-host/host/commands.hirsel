@@ -1,0 +1,162 @@
+fn valid_pin(raw: Bytes) -> bool {
+    let Ok(
+        (take policy, take nonce),
+    ): Result[(runner.ExecutionPolicy, Bytes), String] = read(raw) else {
+        return false
+    }
+    if list.is_empty(policy.namespace) || policy.original == (0u64, 0u64) {
+        return false
+    }
+    for field in [
+        clone(policy.creation),
+        clone(policy.authority),
+        clone(policy.all_inside),
+        take nonce,
+    ] {
+        let Ok(digest) = hash_of(field) else {
+            return false
+        }
+        if digest == [0u8; 32] {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_command(command: runner.HostCommand) -> bool {
+    match view command {
+        HostExecutionPin(raw) => valid_pin(raw),
+        HostChildCall(_, _, _, _, _, _, arg)
+            | HostHubLink(_, _, _, arg)
+            | HostHubCall(_, _, _, _, _, _, _, _, _, _, _, arg) => list.len(arg) <= 65536,
+        HostSettleForFork(_, _, token, _)
+            | HostCaptureForkDirectory(_, _, token, _)
+            | HostFenceForkCapture(_, _, token) => list.len(token) == 16,
+        HostCutover(_, _, _, _, _, Some(recipe), _) => list.len(recipe) == 32,
+        _ => true,
+    }
+}
+
+fn valid_request(request: platform.launcher.Request) -> bool {
+    match view request {
+        Start(l) | StartClaim(l) | WakeFront(_, _, l) | StartCapture(l, _, _) => match view l.mode {
+            ServingMode(_, serve) => {
+                if let Some(recipe) = view serve.recipe {
+                    if list.len(recipe) != 32 {
+                        return false
+                    }
+                }
+                list.len(serve.hub_bindings) <= 1048576
+                    && list.len(serve.move_envelope) <= platform.launcher.MAX_MOVE_ENVELOPE
+            },
+            InstallMode(_, kind, envelope) => {
+                if let ClassInstall(_, _, _, _, _, _, Some(recipe)) = view kind {
+                    if list.len(recipe) != 32 {
+                        return false
+                    }
+                }
+                list.len(envelope) <= platform.launcher.MAX_MOVE_ENVELOPE
+            },
+            StoreControlMode(_, store) => match view store.recipe {
+                Some(recipe) => list.len(recipe) == 32,
+                None => true
+            },
+            _ => true,
+        },
+        CheckCustody(
+            _,
+            opening,
+        ) => list.len(opening.binding) == 32
+            && list.len(opening.release) == 32
+            && list.len(opening.executable) == 32
+            && list.len(opening.nonce) == 32,
+        _ => true,
+    }
+}
+
+pub type AdmissionOps {
+    group: fn(Group) -> GroupState,
+    stop: fn(WorkerId),
+    lookup: fn(Hash) -> Result[Option[u64], String] waits,
+    install: fn(Hash, Bytes) -> Result[(), String] waits,
+}
+
+fn work_result(id: Attempt, take result: Result[Job, Failure]) -> Dispatch {
+    match take result {
+        Ok(take job) => Work(take job),
+        Error(take why) => Events([AdmissionFailed(id, take why)]),
+    }
+}
+
+/// Pass Service requests here before issuing host effects. Release and hold
+/// still need the asset service to cancel any independent upload.
+pub fn admission_request(
+    mut a: Admissions,
+    mut p: Packages,
+    take request: platform.launcher.Request,
+    now: u64,
+    ops: AdmissionOps,
+) -> Dispatch waits {
+    match take request {
+        Admit(
+            take group,
+            id,
+            take input,
+            take approvals,
+            until,
+        ) => work_result(
+            id,
+            admit(mut a, ops.group(group), group, id, input, approvals, now, until, ops.stop),
+        ),
+        AdmitData(
+            id,
+            take data,
+        ) => work_result(id, continue_work(mut a, id, Append(take data), now, ops.stop)),
+        AdmitEnd(id) => work_result(id, continue_work(mut a, id, FinishInput, now, ops.stop)),
+        Assemble(
+            id,
+            take prefix,
+        ) => work_result(id, continue_work(mut a, id, Assemble(take prefix, false), now, ops.stop)),
+        AssembleDescribe(
+            id,
+            take prefix,
+        ) => work_result(id, continue_work(mut a, id, Assemble(take prefix, true), now, ops.stop)),
+        HoldAdmission(id) => {
+            if let Some(take job) = hold(mut a, id) {
+                ops.stop(job.id)
+            }
+            Service(HoldAdmission(id))
+        },
+        Release(id) => {
+            if let Some(take job) = cancel(mut a, id) {
+                ops.stop(job.id)
+            }
+            cancel_upload(mut p, id)
+            Service(Release(id))
+        },
+        StagePackages(
+            id,
+            take manifest,
+            take held,
+        ) => Events(stage_packages(mut p, id, manifest, held, ops.lookup)),
+        StageAssetsData(id, take data) => if map.contains(p.pending, id) {
+            Events([package_data(mut p, id, data, ops.install)])
+        } else {
+            Service(StageAssetsData(id, take data))
+        },
+        StageAssetsEnd(id) => if map.contains(p.pending, id) {
+            Events([package_end(mut p, id)])
+        } else {
+            Service(StageAssetsEnd(id))
+        },
+        take other => Service(take other),
+    }
+}
+
+pub fn reset_admissions(mut a: Admissions, mut p: Packages, stop_worker: scoped fn(WorkerId)) {
+    for (attempt, w) in a.workers {
+        stop_worker(WorkerId(attempt, serial: w.serial))
+    }
+    a.workers = map.new()
+    p.pending = map.new()
+}
