@@ -24,13 +24,13 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "core/tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from contract_exec import source_manifest
-from std_native import fixture_source
+from contract_exec import fixture_source, source_manifest
 from pinned_workspace import checkout_revision, quic, realtime
 from fixtures import NATIVE, native_cases, partition
-import hcfg
+from tools.lib import hcfg
 
 INPUT_LIMIT = 4096
 VARIABLES = ("HIRSEL_DECODER_INPUT", "HIRSEL_DECODER_ENDS", "HIRSEL_DECODER_EXPECT")

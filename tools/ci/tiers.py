@@ -168,24 +168,6 @@ def watchdog(repo, head):
         "-f", f"description={description}", "-f", f"target_url={os.environ['RUN_URL']}")
 
 
-def universe():
-    lines = run(sys.executable, "tools/toolchain-dist/full-tests", "--list").split()
-    return [line.removeprefix("root") for line in lines]
-
-
-def fixed_leaves(leaves):
-    """Each fixed suite's universe leaves; a suite that names none is a plan error."""
-    known = set(leaves)
-    found = set()
-    for suite in FIXED:
-        below = {line.removeprefix("root") for line in run(
-            ".buck2/bin/buck2", "uquery", f"deps(set({suite}), 2)").split()} & known
-        if not below:
-            raise SystemExit(f"tier-m: fixed suite {suite} has no test leaf in the universe")
-        found |= below
-    return found
-
-
 def affected(base, leaves):
     """Affected leaves since BASE, or None when they cannot be planned."""
     found = subprocess.run([sys.executable, "tools/affected", "--dry-run", "--base", base],
@@ -209,8 +191,18 @@ def select(fixed, extra, base):
 
 
 def plan(base, out):
-    leaves = universe()
-    fixed = fixed_leaves(leaves)
+    sys.path.insert(0, str(ROOT / "tools"))
+    from check_ci_reach import expand, query_universe
+
+    leaves, suites, _ = query_universe(ROOT)
+    fixed = set()
+    for suite in FIXED:
+        members = expand(suite, suites)
+        if not members:
+            raise SystemExit(f"tier-m: fixed suite {suite} has no test leaf in the universe")
+        if missing := members - leaves:
+            raise SystemExit(f"tier-m: fixed suite {suite} has unknown leaves: {sorted(missing)}")
+        fixed.update(members)
     selected, source = select(fixed, affected(base, leaves), base)
     Path(out).write_text(json.dumps({"source": source, "targets": selected}, indent=1) + "\n")
     print(f"tier-m: {len(selected)} of {len(leaves)} leaves ({len(fixed)} fixed; {source})")

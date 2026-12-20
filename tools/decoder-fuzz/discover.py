@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import random
 import resource
+import shutil
 import struct
 import subprocess
 import sys
@@ -263,6 +264,21 @@ HOSTS = {
 }
 
 
+def llvm_tools(directory):
+    names = ("llvm-nm", "llvm-symbolizer")
+    if directory:
+        paths = [directory]
+    else:
+        paths = ["/usr/lib/llvm-21/bin", *os.get_exec_path()]
+        if prefix := os.environ.get("LLVM_SYS_231_PREFIX"):
+            paths.append(Path(prefix) / "bin")
+    for path in paths:
+        if all(shutil.which(name, path=str(path)) for name in names):
+            return Path(path).resolve()
+    raise ValueError(f"expected llvm-nm and llvm-symbolizer in {directory or 'LLVM 21 or PATH'}; "
+                     "set HIRSEL_LLVM_BIN or --llvm")
+
+
 class Host:
     """A Rust decoder cohort: the libFuzzer host in its owner crate's test configuration."""
     warm = False
@@ -307,6 +323,7 @@ class Host:
         """Name each decoder counter of this build once: its innermost source line in the decoder."""
         if self.executable is None:
             raise ValueError(f"no --host is the {self.crate} harness")
+        llvm = llvm_tools(self.llvm)
         work.mkdir(parents=True, exist_ok=True)
         started = child_cpu()
         described = work / "pcs"
@@ -322,7 +339,7 @@ class Host:
             raise ValueError("unreadable counter description")
         addresses = struct.unpack(f"<{count}Q", table)
         # Decoder code is in symbols of the owner module or crate, or inlined into them.
-        symbols = subprocess.run([str(self.llvm / "llvm-nm"), "--defined-only", "-n", "-S", str(self.executable)],
+        symbols = subprocess.run([str(llvm / "llvm-nm"), "--defined-only", "-n", "-S", str(self.executable)],
                                  capture_output=True, text=True, check=True).stdout
         ranges = sorted((int(start, 16), int(start, 16) + int(size, 16)) for start, size, kind, name in
                         (line.split() for line in symbols.splitlines() if line.count(" ") == 3)
@@ -331,7 +348,7 @@ class Host:
         candidates = [index for index, address in enumerate(addresses) if address and (
             at := bisect.bisect_right(starts, address) - 1) >= 0 and address < ranges[at][1]]
         placed = subprocess.run(
-            [str(self.llvm / "llvm-symbolizer"), "--obj=" + str(self.executable), "--output-style=JSON"],
+            [str(llvm / "llvm-symbolizer"), "--obj=" + str(self.executable), "--output-style=JSON"],
             input="".join(f"{addresses[index]:#x}\n" for index in candidates), capture_output=True, text=True,
             check=True).stdout
         tests = {source: production(ROOT / self.root / source) for source in self.sources}
@@ -835,10 +852,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("mode", choices=("nightly", "qualify"))
     parser.add_argument("--host", type=Path, action="append", default=[],
-                        help="a //:<crate>-decoder-fuzz executable; one per host crate")
+                        help="a libFuzzer test executable, one per host crate")
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
-    parser.add_argument("--llvm", type=Path, default=ROOT / "tools/buck2/toolchains/llvm-files/bin")
+    parser.add_argument("--llvm", type=Path, default=os.environ.get("HIRSEL_LLVM_BIN"),
+                        help="host symbol tools directory (default: HIRSEL_LLVM_BIN, LLVM 21, PATH or LLVM_SYS_231_PREFIX)")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--alert", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)

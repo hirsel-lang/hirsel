@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Export the driver's Mach-O law images on Linux and verify and run them on Mac."""
+"""Export the driver's Mach-O law images on Linux and verify and run them on Mac.
+
+For staged Darwin inputs set HIRSEL_BIN, HIRSEL_CORE_RT_ARCHIVE, HIRSEL_LINK_KIT
+and, unless using --images-only, HIRSEL_CORE_RT_SCRIPTED_ARCHIVE. Set
+HIRSEL_LLVM_BIN when llvm-objdump is outside PATH.
+"""
 
 import argparse
 import hashlib
@@ -11,16 +16,9 @@ import struct
 import subprocess
 import tempfile
 
-BUCK = Path(".buck2/bin/buck2")
-KIT = "root//tools/buck2/native-toolchain:kit"
-RUNTIME = "root//:core-scripted-runtime-archives[aarch64-apple-darwin]"
-COMPILER = "root//:hirsel-native"
-MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
 CONTAINED = "contained_simd_and_trap"
 ARCHIVE = "libhirsel_core_rt.a"
-PARTS = {
-    "contained": ({CONTAINED: 1}, (COMPILER, MAC_RUNTIME, KIT, RUNTIME)),
-}
+PARTS = {"contained": {CONTAINED: 1}}
 
 
 def sha256(path):
@@ -46,11 +44,10 @@ def images(root, counts):
     return result
 
 
-def export_contained(root, compiler, runtime, kit):
+def export_contained(root, compiler, runtime, kit, objdump):
     """Build the pinned SIMD fixture from its recipe and inspect the linked AOT code."""
     target = "aarch64-apple-darwin"
     libraries = Path("core").resolve()
-    llvm = Path("tools/buck2/toolchains/llvm-files").resolve()
     image = root / CONTAINED / "simd.0.macho"
     image.parent.mkdir()
     with tempfile.TemporaryDirectory(prefix="hirsel-contained-") as directory:
@@ -72,7 +69,7 @@ def export_contained(root, compiler, runtime, kit):
         shutil.rmtree(pkg)
         subprocess.run([prefix / "hirsel", "build", "--recipe", recipe, "-o", image,
                         *args], cwd=work, check=True)
-    symbols = subprocess.check_output([llvm / "bin/llvm-objdump", "--macho", "--syms", image],
+    symbols = subprocess.check_output([objdump, "--macho", "--syms", image],
                                       text=True)
     rows = [line.split() for line in symbols.splitlines()
             if line.endswith(" _hirsel.contained.artifact.0")]
@@ -81,24 +78,40 @@ def export_contained(root, compiler, runtime, kit):
 
 
 def manifest(root, part, images_only):
-    counts, _ = PARTS[part]
-    paths = images(root, counts)
+    paths = images(root, PARTS[part])
     if part == "contained" and not images_only:
         paths.append(root / ARCHIVE)
     return {path.relative_to(root).as_posix(): sha256(path) for path in paths}
 
 
-def export(root, part, images_only=False):
-    root.mkdir(parents=True)
-    _, targets = PARTS[part]
-    if images_only:
-        targets = tuple(target for target in targets if target != RUNTIME)
-    built = json.loads(subprocess.check_output(
-        [BUCK, "build", "-j4", "--show-json-output", *targets], text=True,
-    ))
-    export_contained(root, *(Path(built[key]).resolve() for key in (COMPILER, MAC_RUNTIME, KIT)))
+def export_inputs(images_only):
+    names = ["HIRSEL_BIN", "HIRSEL_CORE_RT_ARCHIVE", "HIRSEL_LINK_KIT"]
     if not images_only:
-        shutil.copyfile(built[RUNTIME], root / ARCHIVE)
+        names.append("HIRSEL_CORE_RT_SCRIPTED_ARCHIVE")
+    if any(os.environ.get(name) for name in names):
+        if missing := [name for name in names if not os.environ.get(name)]:
+            raise SystemExit(f"missing Darwin inputs: {', '.join(missing)}")
+        inputs = [Path(os.environ[name]).resolve(strict=True) for name in names]
+        objdump = Path(directory) / "llvm-objdump" if (directory := os.environ.get("HIRSEL_LLVM_BIN")) else "llvm-objdump"
+    else:
+        import mac_native
+
+        targets = [mac_native.MAC_COMPILER, mac_native.MAC_RUNTIME, mac_native.LINK_KIT]
+        if not images_only:
+            targets.append("root//:core-scripted-runtime-archives[aarch64-apple-darwin]")
+        built = mac_native.buck_outputs(*targets)
+        inputs = [(mac_native.ROOT / built[target]).resolve(strict=True) for target in targets]
+        objdump = mac_native.PINNED_LLVM_PREFIX / "bin/llvm-objdump"
+    compiler, runtime, kit, *archives = inputs
+    return compiler, runtime, kit, objdump, None if images_only else archives[0]
+
+
+def export(root, part, images_only=False):
+    compiler, runtime, kit, objdump, archive = export_inputs(images_only)
+    root.mkdir(parents=True)
+    export_contained(root, compiler, runtime, kit, objdump)
+    if archive is not None:
+        shutil.copyfile(archive, root / ARCHIVE)
     rows = manifest(root, part, images_only)
     (root / f"sha256-{part}.json").write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
 

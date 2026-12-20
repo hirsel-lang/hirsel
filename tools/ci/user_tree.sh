@@ -72,7 +72,7 @@ case "${1:-}" in
     # Buck2's daemon, and so every test, inherits the cgroup it starts in: stop one started outside
     # app.slice (a hosted runner's, or one a prepare step started), and keep a warm one an earlier
     # shard started inside it.
-    if [[ -x .buck2/bin/buck2 ]]; then
+    if [[ ( ${1##*/} == full-tests || ${1##*/} == buck2 ) && -x .buck2/bin/buck2 ]]; then
       daemon=$(.buck2/bin/buck2 status 2> /dev/null |
         python3 -c 'import json, sys; print(json.load(sys.stdin)["process_info"]["pid"])' 2> /dev/null || true)
       if [[ "${HOSTED_RUNNER:-}" == true || -z "$daemon" ||

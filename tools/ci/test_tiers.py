@@ -204,6 +204,22 @@ class TestedBase(unittest.TestCase):
 class TierMPlan(unittest.TestCase):
     FIXED = {"//:f1", "//:f2"}
 
+    def test_plan_expands_nested_suites_and_refuses_incomplete_membership(self):
+        leaves = {"//:direct", "//:one", "//:two", "//:unused"}
+        suites = {"//:suite": ["//:one", "//:nested"], "//:nested": ["//:two"]}
+        with tempfile.TemporaryDirectory() as work, patch.object(tiers, "FIXED", ("//:direct", "//:suite")), \
+                patch("check_ci_reach.query_universe", return_value=(leaves, suites, {})), \
+                patch.object(tiers, "affected", return_value=set()), redirect_stdout(io.StringIO()):
+            plan = Path(work) / "plan.json"
+            tiers.plan("base", plan)
+            self.assertEqual(json.loads(plan.read_text())["targets"], ["//:direct", "//:one", "//:two"])
+            leaves.remove("//:two")
+            with self.assertRaisesRegex(SystemExit, "unknown leaves.*//:two"):
+                tiers.plan("base", plan)
+            suites["//:suite"] = []
+            with self.assertRaisesRegex(SystemExit, "no test leaf"):
+                tiers.plan("base", plan)
+
     def test_an_oversized_affected_set_runs_the_fixed_set_only(self):
         affected = {f"//:a{i}" for i in range(tiers.CAP + 1)} | self.FIXED
         selected, source = tiers.select(self.FIXED, affected, "c0ffee" * 7)

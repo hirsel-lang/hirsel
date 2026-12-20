@@ -1,4 +1,6 @@
+#!/usr/bin/env python3
 """Select formatter cases and their parse modes from the declaring package manifests."""
+import argparse
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path
@@ -15,7 +17,6 @@ SUFFIXES = ('.hirsel', '.hcfg')
 SOURCE_ROOTS = ('core/core', 'core/std', 'core/front/cases', 'core/programs', 'core/langarena')
 FIXTURE_EXPECTATION = re.compile(r'^\s*//\s*expect:\s*(refuse|gap|resource)\b', re.MULTILINE)
 HEX64 = re.compile('[0-9a-f]{64}')
-PRODUCER = 'python3 tools/buck2/bootstrap_config_exporter.py --projections'
 
 
 def under(path, *roots):
@@ -47,26 +48,23 @@ def declared_projection(path, sha256):
             try:
                 return hcfg.projected(ROOT / manifest, projections=private, input_bytes=data)
             except hcfg.ProjectionUnavailable as error:
-                raise ValueError(f'{manifest}: stale config projections {path}; run `{PRODUCER}`') from error
+                raise ValueError(f'{manifest}: stale config projections {path}; regenerate the pinned corpus') from error
         yield project
 
 
 @contextmanager
 def development_projection():
     """Project the corpus with the native zero-import exporter staged by `hirsel self-host`."""
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    from tools.compiler_cycle.cache import project_config_corpus, stage_config_export
+    from tools.compiler_cycle.cache import project_config_corpus
     from tools.compiler_cycle.errors import Refused
 
     with tempfile.TemporaryDirectory(prefix='hirsel-corpus-') as scratch:
-        work = Path(scratch).resolve()
+        projections = Path(scratch) / 'projections.json'
         try:
-            info = stage_config_export(ROOT)
-            digest, _ = project_config_corpus(Path(info['exporter']), work / 'projections.json', root=ROOT)
+            digest, _ = project_config_corpus(hcfg.native_exporter(), projections, root=ROOT)
         except Refused as error:
             raise ValueError(f'config projections: {error}') from error
-        with declared_projection(work / 'projections.json', digest) as project:
+        with declared_projection(projections, digest) as project:
             yield project
 
 
@@ -114,3 +112,16 @@ def checked(paths, read, project, manifests):
             if (Path(path).suffix == '.hcfg' or under(path, *SOURCE_ROOTS) or path in foreign)
             and 'reports' not in Path(path).parts
             and not expectation(read(path))}
+
+
+if __name__ == '__main__':
+    from format_printer import workspace_cases
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', required=True, help='Check workspace case selection')
+    parser.parse_args()
+    with development_projection() as project:
+        cases = workspace_cases(ROOT, [], project)
+    if not cases:
+        sys.exit('no formatter cases selected')
+    print(f'{len(cases)} formatter cases selected')
