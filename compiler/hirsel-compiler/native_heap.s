@@ -79,7 +79,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja \denied
+    ja 99f
     mov ecx, STATE
     mov [rcx], rax
     add rax, rsi
@@ -107,7 +107,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja \denied
+    ja 99f
     mov ecx, STATE
     mov r8, [rcx + 48]
     mov rsi, [rcx + 16]
@@ -176,12 +176,43 @@
 .Ldone\@:
 .endm
 
+# Host refusal after admission bypasses both cleanup and isolate.
+.macro host_memory
+99:
+    sub rsp, 24
+    movabs rax, 0x706f7473206e7572  # "run stop"
+    mov [rsp], rax
+    movabs rax, 0x654d74736f48203a  # ": HostMe"
+    mov [rsp+8], rax
+    movabs rax, 0x0a79726f6d        # "mory\n"
+    mov [rsp+16], rax
+    mov edi, 2
+    mov rsi, rsp
+    mov edx, 21
+.Lwrite\@:
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lwrite\@
+    test rax, rax
+    jle .Lstop\@
+    add rsi, rax
+    sub rdx, rax
+    jne .Lwrite\@
+.Lstop\@:
+    mov edi, 102
+    mov eax, 231
+    syscall
+    ud2
+.endm
+
 .macro finish denied
     xor edx, edx
     ret
 \denied:
     mov edx, 7
     ret
+    host_memory
 .endm
 
 .section .text.list_new,"ax"
@@ -406,3 +437,4 @@
     mov edx, 7
     leave
     ret
+    host_memory

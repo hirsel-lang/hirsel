@@ -231,7 +231,7 @@
     mov x8, #222
     svc #0
     cmn x0, #4095
-    b.cs \denied
+    b.cs 99f
     add x13, x0, x1
     str x13, [x9, #8]
     add x15, x0, x14
@@ -273,21 +273,44 @@
 .Ldone\@:
 .endm
 
-.macro capacity
+.macro allocation_failure
     mov x1, #7
     ret
+99: // A refused mapping stops the process without unwinding.
+    adr x1, .Lmessage\@
+    mov x2, #(.Lend\@ - .Lmessage\@)
+.Lwrite\@:
+    mov x0, #2
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq .Lwrite\@
+    cmp x0, #0
+    b.le .Lstop\@
+    add x1, x1, x0
+    subs x2, x2, x0
+    b.ne .Lwrite\@
+.Lstop\@:
+    mov x0, #102
+    mov x8, #94
+    svc #0
+    brk #0
+.Lmessage\@:
+    .ascii "run stop: HostMemory\n"
+.Lend\@:
+    .balign 4, 0
 .endm
 
 .section .text.list_new,"ax"
     mov x0, #24
     allocate 9f, xzr
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.map_alloc,"ax"
     allocate 9f, x1
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.free,"ax"
     release
@@ -345,7 +368,7 @@
     ldr x0, [x19]
     add x0, x0, x21
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.arg_text,"ax"
     ldr x2, [x0]
@@ -380,7 +403,7 @@
     finish
 8:  mov x0, x21
     release
-9:  capacity
+9:  allocation_failure
 
 .section .text.list_at,"ax"
     ldp x3, x4, [x0]
@@ -903,7 +926,7 @@
     release
 9:  ldr x30, [sp, #72]
     add sp, sp, #80
-    capacity
+    allocation_failure
 .Linitial:
     .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
 

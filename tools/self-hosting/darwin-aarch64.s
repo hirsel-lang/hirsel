@@ -21,9 +21,36 @@
     ret
 .endm
 
-.macro capacity
+.macro allocation_failure
     mov x1, #7
     ret
+99: // A refused mapping stops the process without unwinding.
+    adr x19, .Lmessage\@
+    mov x20, #(.Lend\@ - .Lmessage\@)
+.Lwrite\@:
+    mov w0, #2
+    mov x1, x19
+    mov x2, x20
+    bl write
+    tbnz x0, #63, .Lerror\@
+    cbz x0, .Lstop\@
+    add x19, x19, x0
+    subs x20, x20, x0
+    b.ne .Lwrite\@
+    b .Lstop\@
+.Lerror\@:
+    bl __error
+    ldr w9, [x0]
+    cmp w9, #4
+    b.eq .Lwrite\@
+.Lstop\@:
+    mov w0, #102
+    bl _exit
+    brk #0
+.Lmessage\@:
+    .ascii "run stop: HostMemory\n"
+.Lend\@:
+    .balign 4, 0
 .endm
 
 // Normalize Darwin positive errno in w0 to the Linux errno expected by lower_host.
@@ -259,7 +286,7 @@
     ldp x7, x9, [sp, #16]
     ldp x29, x30, [sp], #80
     cmn x0, #1                      // MAP_FAILED
-    b.eq \denied
+    b.eq 99f
     add x13, x0, x1
     str x13, [x9, #8]
     add x15, x0, x14
@@ -305,12 +332,12 @@
     mov x0, #24
     allocate 9f, xzr
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.map_alloc,"ax"
     allocate 9f, x1
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.free,"ax"
     release
@@ -367,7 +394,7 @@
     ldr x0, [x19]
     add x0, x0, x21
     finish
-9:  capacity
+9:  allocation_failure
 
 .section .text.arg_text,"ax"
     // x0 points to [argc, argv] saved by Darwin start.
@@ -404,7 +431,7 @@
     finish
 8:  mov x0, x21
     release
-9:  capacity
+9:  allocation_failure
 
 .section .text.sha256,"ax"
     sub sp, sp, #80
@@ -461,7 +488,7 @@
     release
 9:  ldr x30, [sp, #72]
     add sp, sp, #80
-    capacity
+    allocation_failure
 .Linitial:
     .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
 
