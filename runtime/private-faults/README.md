@@ -11,6 +11,12 @@ bash runtime/build.sh --private-faults "$rt_build" "$out" linux-x86_64
 "$out/launch" "$out/driver" "$out" faults "$H"
 bash runtime/build.sh --private-faults "$rt_build" "$out" linux-arm64
 bash runtime/build.sh --private-faults "$rt_build" "$out" darwin-arm64 "$compiler"
+
+# Run on Linux x86-64 with a kit containing the Exec helper. The second
+# invocation runs the ARM64 disk fixture using the cross GCC sysroot.
+store=$HOME/.cache/hirsel/native-build-cache
+"$out/launch" "$out/driver" "$out" fault-pipes "$H" "$store"
+"$out/launch" "$out/driver" "$out" fault-pipes "$H" "$store" "$qemu_aarch64"
 ```
 
 All paths below are relative to `$out/private-faults`.
@@ -37,7 +43,7 @@ effects. Inline file and stream syscalls bypass the provider. The Linux
 shell and Darwin archive expose `hirsel_core_fault_disk` or
 `hirsel_core_fault_w2` for detection.
 
-The W2 profile accepts a single inherited HFL1 fixture socket. It runs the
+The W2 profile accepts a single HFL1 plan. It runs the
 Store crash model across init, write and recovery, or only recovery for
 `HIRSEL_W2_LOAD_DIR`. The disk profile supports ordinary setup and dump
 runs and HFD1 runs against the granted root. It binds the plan to the
@@ -47,3 +53,41 @@ uses synchronous I/O here and refuses ring-only plans. The Linux smoke
 drives both controllers through the linked runtime entry points with a
 small native fixture. Running the Store workloads also requires compiler
 lowering that routes the fixture effects through those entry points.
+
+## Launching from Hirsel
+
+Pin the private fixture and its arguments in the Exec policy. Use the
+store as the working directory and call `exec.spawn` with `Piped` for all
+three streams. The private shell checks for distinct anonymous pipes in
+the expected directions. It duplicates the control endpoints above fd 31
+with close-on-exec and hides the raw input from the fixture. The original
+numeric options still require an anonymous connected Unix stream at fd
+32 or higher for disk, or 3 or higher for W2.
+
+### Disk on Linux and Darwin
+
+1. Pass `--hirsel-fault-disk=stdio` first, followed by the normal fixture
+   arguments. The shell consumes this option. Plain setup and dump runs
+   without the option keep ordinary stdio.
+2. Send the unchanged 64-byte HFD1 plan on stdin. Read the eight-byte
+   invocation echo on stderr, followed by HFD1 events (74 bytes and then
+   the name length at byte 5). This stream is exclusively binary. Drain
+   it concurrently with stdout, which carries the original fixture output
+   including recovery rows, `READY`, `ACK` and `CUT`.
+3. After `READY`, send one operation as bytes `[0, op]`. To arm a deferred
+   fault for that operation, send `[1, 0, op]` instead. Only the single
+   payload byte reaches the fixture. Wait for its reply before sending
+   the next operation.
+4. On a hold (action 1), verify the inode, complete the fill and send
+   `[2]` on stdin to resume. Service holds even during startup. Close stdin
+   after the last reply and drain both outputs to EOF. A cut (action 2)
+   still exits 86. Invalid plans, malformed control and incomplete commands
+   exit 120. EOF between operations is ordinary fixture EOF.
+
+### W2 on Linux x86-64
+
+Pass only `--hirsel-fault-fixture=stdio`. Write the HFL1 plan to stdin
+and close it. The first 19 stderr bytes are the existing acknowledgement
+(`00 01 07` followed by the first 16 plan bytes). Later stderr bytes are
+diagnostics. Stdout carries fixture output. The [test controller](tests/stdio.hirsel)
+exercises both protocols with bounded fixture output.
