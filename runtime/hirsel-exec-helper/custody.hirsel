@@ -1,0 +1,211 @@
+// Each slot holds the request id, unreaped PID and pidfd. The high bit
+// of the PID marks a delivered exit. WNOWAIT pins the group until release.
+@private_kernel
+pub fn hirsel_core_exec_release(slot: u64, info: u64) noalloc {
+    let pid = rt.load32(slot + 8) & 0x7fffffff
+    let fd = rt.load32(slot + 12)
+    if pid > 1 {
+        let group = rt.syscall(62, 0 - pid, 9)
+        if group != 0 {
+            let direct = c.hirsel_core_host_signal(fd, 9)
+        }
+        let reaped = hirsel_core_exec_wait(fd, info, 0)
+        let closed = rt.syscall(3, fd)
+        rt.zero(slot, 16)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_spawn(p: u64, slot: u64, id: u64) -> u64 noalloc {
+    let s = p + 512
+    rt.zero(s, 128)
+    rt.store32(s, rt.load64(p + 8))
+    let frame = p + 131072
+    let parsed = hirsel_core_exec_parse(s, frame + 13, frame + rt.load64(p), frame + 8388608)
+    let mut rc = 1
+    if parsed == 0 {
+        if slot == 0 {
+            rc = hirsel_core_exec_reply(p, 132, id, 12)
+        } else {
+            let error = hirsel_core_exec_launch(s)
+            if error == 0 {
+                rt.store64(slot, id)
+                rt.store32(slot + 8, rt.load32(s + 108))
+                rt.store32(slot + 12, rt.load32(s + 104))
+                rt.store8(p + 260, 131)
+                rt.store64(p + 261, id)
+                rt.store8(p + 269, rt.load32(s + 92))
+                rc = hirsel_core_exec_send(p, 14, s + 76, rt.load32(s + 88))
+            } else {
+                rc = hirsel_core_exec_reply(p, 132, id, error)
+            }
+            hirsel_core_exec_close(s + 76, rt.load32(s + 88))
+        }
+    }
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_exec_request(p: u64) -> u64 noalloc {
+    let frame = p + 131072
+    let tag = rt.load8(frame + 4)
+    let id = rt.load64(frame + 5)
+    let cwd = rt.load64(p + 8)
+    let mut slot = p + 4096
+    let end = rt.load64(p + 16)
+    let mut found = 0
+    let mut empty = 0
+    while slot < end {
+        if rt.load32(slot + 8) == 0 {
+            empty = slot
+        } else if rt.load64(slot) == id {
+            found = slot
+        }
+        slot = slot + 16
+    }
+    let mut rc = 1
+    if tag == 1 {
+        if cwd != 0 {
+            if found == 0 {
+                if empty == 0 {
+                    if end < p + 69632 {
+                        empty = end
+                        rt.store64(p + 16, end + 16)
+                    }
+                }
+                rc = hirsel_core_exec_spawn(p, empty, id)
+            }
+        }
+    } else if cwd == 0 {
+        if tag == 2 {
+            if rt.load64(p) == 14 {
+                let code = rt.load8(frame + 13)
+                if code < 3 {
+                    let sig = if code == 0 { 2 } else if code == 1 { 15 } else { 9 }
+                    let mut error = 10
+                    if found != 0 {
+                        let pid = rt.load32(found + 8) & 0x7fffffff
+                        error = 0 - rt.syscall(62, 0 - pid, sig)
+                        if error == 3 {
+                            error = 0
+                        }
+                    }
+                    rc = hirsel_core_exec_reply(p, 135, id, error)
+                }
+            }
+        } else if tag == 3 {
+            if rt.load64(p) == 13 {
+                if found != 0 {
+                    hirsel_core_exec_release(found, p + 320)
+                }
+                rc = 0
+            }
+        }
+    }
+    if cwd != 0 {
+        let closed = rt.syscall(3, cwd)
+    }
+    rt.zero(p, 16)
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_exec_watch(p: u64) -> u64 noalloc {
+    let mut slot = p + 4096
+    let info = p + 320
+    let fds = p + 69632
+    rt.store64(fds, 0x100000003)
+    let mut count = 1
+    let mut rc = 0
+    while slot < rt.load64(p + 16) {
+        let pid = rt.load32(slot + 8)
+        if (pid - 1) < 0x7fffffff {
+            let fd = rt.load32(slot + 12)
+            let status = hirsel_core_exec_wait(fd, info, 0x1000001)
+            if status != 0 {
+                rc = hirsel_core_exec_reply(p, 134, rt.load64(slot), 0 - status)
+                if status == 0 - 10 {
+                    let closed = rt.syscall(3, fd)
+                    rt.zero(slot, 16)
+                } else {
+                    rt.store32(slot + 8, pid | 0x80000000)
+                }
+            } else if rt.load32(info + 16) != 0 {
+                let signal = if rt.load32(info + 8) == 1 { 0 } else { 1 }
+                let value = signal | (rt.load32(info + 24) << 8)
+                rc = hirsel_core_exec_reply(p, 133, rt.load64(slot), value)
+                rt.store32(slot + 8, pid | 0x80000000)
+            } else {
+                rt.store64(fds + count * 8, 0x100000000 | fd)
+                count = count + 1
+            }
+        }
+        slot = if rc == 0 { slot + 16 } else { rt.load64(p + 16) }
+    }
+    rt.store64(p + 24, count)
+    rc
+}
+
+// This single-threaded subreaper owns all its children. Only take an
+// unregistered PID after confirming wait custody on the new pidfd.
+@private_kernel
+pub fn hirsel_core_exec_orphan(p: u64, pid: u64) -> u64 noalloc {
+    let mut slot = p + 4096
+    let mut direct = 0
+    while slot < rt.load64(p + 16) {
+        if (rt.load32(slot + 8) & 0x7fffffff) == pid {
+            direct = 1
+        }
+        slot = slot + 16
+    }
+    let mut adopted = 0
+    if direct == 0 {
+        let fd = rt.syscall(434, pid, 0)
+        if fd < 0xfffffffffffff001 {
+            if hirsel_core_exec_wait(fd, p + 320, 0x1000001) == 0 {
+                let killed = c.hirsel_core_host_signal(fd, 9)
+                let reaped = hirsel_core_exec_wait(fd, p + 320, 0)
+                adopted = 1
+            }
+            let closed = rt.syscall(3, fd)
+        }
+    }
+    adopted
+}
+
+@private_kernel
+pub fn hirsel_core_exec_scan(p: u64) -> u64 noalloc {
+    let buf = p + 110592
+    rt.store64(buf + 0, 0x68742f636f72702f)
+    rt.store64(buf + 8, 0x6c65732d64616572)
+    rt.store64(buf + 16, 0x72646c6968632f66)
+    rt.store64(buf + 24, 0x006e65)
+    let file = rt.syscall(2, buf, 0x80000, 0)
+    let mut adopted = 0
+    if file < 0xfffffffffffff001 {
+        let mut pid = 0
+        let mut more = 1
+        while more != 0 {
+            let n = rt.syscall(0, file, buf, 16384)
+            if (n - 1) >= 16384 {
+                more = 0
+            } else {
+                let mut i = 0
+                while i < n {
+                    let digit = rt.load8(buf + i) - 48
+                    if digit <= 9 {
+                        pid = pid * 10 + digit
+                    } else {
+                        if pid > 1 {
+                            adopted = adopted + hirsel_core_exec_orphan(p, pid)
+                        }
+                        pid = 0
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        let closed = rt.syscall(3, file)
+    }
+    adopted
+}
