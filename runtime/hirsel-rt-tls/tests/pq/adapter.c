@@ -23,9 +23,9 @@ uint64_t hpq_keygen(IN(seed), OUT(ek), OUT(dk)) {
     return 1;
 }
 
-uint64_t hpq_encaps(IN(ek), IN(m), OUT(cipher), OUT(key)) {
-    return ek_len == 1184 && m_len == 32 && cipher_len == 1088 && key_len == 32 &&
-           hirsel_core_mlkem768_encaps(ek, m, cipher, key);
+uint64_t hpq_encaps(IN(draw_ek), OUT(cipher), OUT(key)) {
+    return draw_ek_len == 32 + 1184 && cipher_len == 1088 && key_len == 32 &&
+           hirsel_core_mlkem768_encaps(draw_ek + 32, draw_ek, cipher, key);
 }
 
 uint64_t hpq_decaps(IN(dk), IN(cipher), OUT(key)) {
@@ -39,9 +39,9 @@ uint64_t hpq_offer(IN(seed), OUT(share), OUT(state)) {
     return 1;
 }
 
-uint64_t hpq_answer(IN(seed), IN(share), OUT(reply), OUT(ikm)) {
-    return seed_len == 64 && reply_len == 1120 && ikm_len == 64 &&
-           hirsel_core_hybrid_answer(seed, share, share_len, reply, ikm);
+uint64_t hpq_answer(IN(seed_share), OUT(reply), OUT(ikm)) {
+    return seed_share_len >= 64 && reply_len == 1120 && ikm_len == 64 &&
+           hirsel_core_hybrid_answer(seed_share, seed_share + 64, seed_share_len - 64, reply, ikm);
 }
 
 uint64_t hpq_finish(OUT(state), IN(reply), OUT(ikm)) {
