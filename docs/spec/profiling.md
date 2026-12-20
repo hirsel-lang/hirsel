@@ -287,18 +287,15 @@ that follows the thread across CPUs.
 
 ### Rolling capture
 
-Rolling capture keeps recent runtime task and join history for an explicitly
-profiled run, so an operator can save it while the program keeps running.
-
-```text
-hirsel prof run --tasks --set host.prof.recorder_bytes=BYTES [--set host.prof.cpu_hz=HZ] [--set host.prof.snapshot_after_ns=NS] [--out FILE.hprof] ...
-hirsel prof snapshot FILE.hprof
-```
+Rolling capture requires a task-profiling runtime. Direct's `hirsel prof run`
+cannot start a rolling capture. On a kit that supports task profiling, the
+recorder keeps recent task and join history so an operator can save it
+while the program keeps running.
 
 `host.prof.recorder_bytes` selects rolling capture and caps all of its
 memory at that many bytes, at least 1048576. The cap covers producer buffers,
 retained history, bookkeeping and snapshot working space. Rolling capture
-requires `--tasks` and refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
+refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
 `prof attach`. The recorder settings come from `--set` only.
 
 Add `--set host.prof.cpu_hz=HZ` to retain CPU stacks. Without this explicit
@@ -331,8 +328,8 @@ what the retained history cannot support.
 
 ### Producer events and retained incidents
 
-A native UI host or a local tool can report timed operations during
-`prof run --tasks`. Full and rolling runs share a private Unix stream socket
+A native UI host or a local tool can report timed operations during task
+profiling. Full and rolling runs share a private Unix stream socket
 in a mode-0700 directory. The launched host receives its absolute path in
 `HIRSEL_PROFILE_EVENTS`. In rolling mode a local client can also read the
 link `FILE.hprof.control/events`. The client runs with the operator's own
@@ -713,10 +710,10 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-`hirsel prof run --tasks` selects the profiling runtime and adds task
-lifetimes, state and dispatch intervals, measured wakes, host-stack
-intervals and provider I/O operations. A task row
-has a scheduler-local runtime ID and a profile-wide ID. A causal edge records
+Direct's `hirsel prof run` does not capture task observations. A task-profiling
+runtime records task lifetimes, state and dispatch intervals, measured wakes,
+host-stack intervals and provider I/O operations. A task row has a
+scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
