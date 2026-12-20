@@ -26,7 +26,6 @@ from pathlib import Path
 
 assert sys.argv[1:3] == ['self-host', 'stage-config-export'], sys.argv
 parser = argparse.ArgumentParser()
-parser.add_argument('--cache', required=True)
 parser.add_argument('--out', required=True)
 parser.add_argument('--sources-only', action='store_true')
 args = parser.parse_args(sys.argv[3:])

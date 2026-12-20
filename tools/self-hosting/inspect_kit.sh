@@ -34,7 +34,7 @@ slots() {
     address=$(llvm-nm "$symbols" | awk '$3 ~ /^_?hirsel_launcher_abi$/ {print $1}')
     [[ $address =~ ^[0-9a-f]{16}$ ]]
     offset=$((16#$address - base))
-    test "$(dd if="$image" bs=1 skip="$offset" count=16 status=none)" = HIRSEL_LSH_ABI02
+    test "$(dd if="$image" bs=1 skip="$offset" count=16 status=none)" = HIRSEL_LSH_ABI03
     test "$(od -An -v -tu8 -j $((offset+16)) -N16 "$image" | xargs)" = '1 35'
     order=$(sed -nE '/^    let specs:/,/^    \]$/s/^        \([012], "([a-z_]+)", (true|false)\),$/hirsel_core_\1/p' "$here/prepared_link.hirsel")
     test "$(wc -l <<<"$order")" = 35

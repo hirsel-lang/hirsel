@@ -204,7 +204,7 @@ def bootstrap_both_ways(hirsel, work):
         out = ROOT / rel
         try:
             r = subprocess.run(
-                [str(hirsel), "self-host", "bootstrap-driver", *flags, "--cache", "target/hirsel-cache", "--out", rel],
+                [str(hirsel), "self-host", "bootstrap-driver", *flags, "--out", rel],
                 cwd=ROOT, capture_output=True, text=True, check=True,
             )
             doc = json.loads(r.stdout)

@@ -4,9 +4,15 @@
 self-hosting seed that `find_hirsel_seed` selects, `HIRSEL_BIN` first.
 
 ```sh
-tools/compiler-bootstrap [--fresh] [--cache target/hirsel-cache] [--key-file <path>] \
+tools/compiler-bootstrap [--fresh] [--cache <path> [--key-file <path>]] \
     [--compiler compiler] [--out <path>]
 ```
+
+Without `--cache`, `bootstrap-driver`, `stage`, `stage-config-export` and
+`stage-source-tools` share `native-build-cache` in the user cache root, so
+every worktree reuses one another's packs. Receipts then report absolute
+`pack` paths. With no cache root they use `target/hirsel-cache` in the
+workspace. `--cache` selects a workspace-relative cache instead.
 
 C1 is built in process from the `--compiler` sources with the registered target
 shell. C2 is built by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must

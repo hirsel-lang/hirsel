@@ -1274,14 +1274,18 @@ prepared_poll_ready:
     .byte 0
 
 .section .rodata.prepared_store,"a",@progbits
+.Lcache_dir_prefix:
+    .ascii "HIRSEL_CACHE_DIR="
 .Lxdg_cache_prefix:
     .ascii "XDG_CACHE_HOME="
 .Lhome_prefix:
     .ascii "HOME="
-.Lhirsel_pkg_suffix:
-    .asciz "/hirsel/packages"
-.Ldotcache_pkg_suffix:
-    .asciz "/.cache/hirsel/packages"
+.Lhirsel_suffix:
+    .asciz "/hirsel"
+.Ldotcache_suffix:
+    .asciz "/.cache/hirsel"
+.Lno_suffix:
+    .byte 0
 
 .section .text.prepared_store,"ax",@progbits
 # Helper: write IoError into 24-byte or 32-byte sret [r12] from negative errno in rax.
@@ -1520,13 +1524,49 @@ prepared_stat_dir:
     finish
 .size prepared_stat_dir, .-prepared_stat_dir
 
-# Open default package store per docs/spec/packages.md:641-645:
-# absolute $XDG_CACHE_HOME/hirsel/packages, else absolute $HOME/.cache/hirsel/packages.
-# Returns Error(Other(22)) if neither supplies an absolute path. rdi = sret.
-.globl prepared_open_default_store
-.hidden prepared_open_default_store
-.type prepared_open_default_store,@function
-prepared_open_default_store:
+# rsi = prefix, rdx = its length. Returns rax = the first absolute value of at
+# most 3800 bytes or 0, rcx = its length, r8 = 1 when any entry has the prefix.
+.Lcache_root_scan:
+    xor r8d, r8d
+    mov r9, [rip + prepared_initial_envp]
+    test r9, r9
+    jz .Lcache_root_scan_none
+.Lcache_root_scan_loop:
+    mov rdi, [r9]
+    test rdi, rdi
+    jz .Lcache_root_scan_none
+    add r9, 8
+    mov r10, rsi
+    mov rcx, rdx
+    repe cmpsb
+    mov rsi, r10
+    jne .Lcache_root_scan_loop
+    mov r8d, 1
+    cmp byte ptr [rdi], '/'
+    jne .Lcache_root_scan_loop
+    xor ecx, ecx
+.Lcache_root_scan_len:
+    cmp byte ptr [rdi + rcx], 0
+    je .Lcache_root_scan_found
+    inc rcx
+    cmp rcx, 3800
+    ja .Lcache_root_scan_loop
+    jmp .Lcache_root_scan_len
+.Lcache_root_scan_found:
+    mov rax, rdi
+    ret
+.Lcache_root_scan_none:
+    xor eax, eax
+    ret
+
+# Open the user cache root: absolute $HIRSEL_CACHE_DIR, else
+# $XDG_CACHE_HOME/hirsel, else $HOME/.cache/hirsel, creating missing
+# directories with mode 0700. Returns a writable Dir, or Error(Other(22)) when
+# HIRSEL_CACHE_DIR is not absolute or no root is available. rdi = sret.
+.globl prepared_open_cache_root
+.hidden prepared_open_cache_root
+.type prepared_open_cache_root,@function
+prepared_open_cache_root:
     push rbx
     push r12
     push r13
@@ -1534,69 +1574,63 @@ prepared_open_default_store:
     push r15
     sub rsp, 4192
     mov r12, rdi
-    mov rbx, [rip + prepared_initial_envp]
-    test rbx, rbx
-    jz .Lds_no_base
-.Lds_xdg_loop:
-    mov rdx, [rbx]
-    test rdx, rdx
-    jz .Lds_try_home
-    add rbx, 8
-    mov rdi, rdx
+    lea rsi, [rip + .Lcache_dir_prefix]
+    mov edx, 17
+    call .Lcache_root_scan
+    test r8, r8
+    jz .Lcache_root_xdg
+    test rax, rax
+    jz .Lcache_root_invalid
+    lea r13, [rip + .Lno_suffix]
+    mov r14d, 1
+    jmp .Lcache_root_copy
+.Lcache_root_xdg:
     lea rsi, [rip + .Lxdg_cache_prefix]
-    mov ecx, 15
-    repe cmpsb
-    jne .Lds_xdg_loop
-    cmp byte ptr [rdi], '/'
-    jne .Lds_xdg_loop
-    xor ecx, ecx
-.Lds_xdg_len:
-    movzx eax, byte ptr [rdi + rcx]
-    test al, al
-    jz .Lds_xdg_ok
-    inc rcx
-    cmp rcx, 3800
-    ja .Lds_xdg_loop
-    jmp .Lds_xdg_len
-.Lds_xdg_ok:
-    mov rsi, rdi
-    mov rdi, rsp
-    rep movsb
-    lea rsi, [rip + .Lhirsel_pkg_suffix]
-    mov ecx, 17                       # "/hirsel/packages\0"
-    rep movsb
-    jmp .Lds_open
-.Lds_try_home:
-    mov rbx, [rip + prepared_initial_envp]
-.Lds_home_loop:
-    mov rdx, [rbx]
-    test rdx, rdx
-    jz .Lds_no_base
-    add rbx, 8
-    mov rdi, rdx
+    mov edx, 15
+    call .Lcache_root_scan
+    test rax, rax
+    jz .Lcache_root_home
+    lea r13, [rip + .Lhirsel_suffix]
+    mov r14d, 8
+    jmp .Lcache_root_copy
+.Lcache_root_home:
     lea rsi, [rip + .Lhome_prefix]
-    mov ecx, 5
-    repe cmpsb
-    jne .Lds_home_loop
-    cmp byte ptr [rdi], '/'
-    jne .Lds_home_loop
-    xor ecx, ecx
-.Lds_home_len:
-    movzx eax, byte ptr [rdi + rcx]
-    test al, al
-    jz .Lds_home_ok
-    inc rcx
-    cmp rcx, 3800
-    ja .Lds_home_loop
-    jmp .Lds_home_len
-.Lds_home_ok:
-    mov rsi, rdi
+    mov edx, 5
+    call .Lcache_root_scan
+    test rax, rax
+    jz .Lcache_root_invalid
+    lea r13, [rip + .Ldotcache_suffix]
+    mov r14d, 15
+.Lcache_root_copy:
+    mov rsi, rax
     mov rdi, rsp
     rep movsb
-    lea rsi, [rip + .Ldotcache_pkg_suffix]
-    mov ecx, 24                       # "/.cache/hirsel/packages\0"
+    mov rsi, r13
+    mov rcx, r14
     rep movsb
-.Lds_open:
+    mov ebx, 1
+.Lcache_root_mkdir_loop:
+    movzx eax, byte ptr [rsp + rbx]
+    test al, al
+    jz .Lcache_root_mkdir_leaf
+    cmp al, '/'
+    jne .Lcache_root_mkdir_next
+    mov byte ptr [rsp + rbx], 0
+    mov rdi, -100
+    mov rsi, rsp
+    mov edx, 448
+    mov eax, 258                      # mkdirat
+    syscall
+    mov byte ptr [rsp + rbx], '/'
+.Lcache_root_mkdir_next:
+    inc rbx
+    jmp .Lcache_root_mkdir_loop
+.Lcache_root_mkdir_leaf:
+    mov rdi, -100
+    mov rsi, rsp
+    mov edx, 448
+    mov eax, 258
+    syscall
     lea rdx, [rsp + 4096]
     mov qword ptr [rdx], 0x290000     # O_PATH | O_DIRECTORY | O_CLOEXEC
     mov qword ptr [rdx + 8], 0
@@ -1607,41 +1641,40 @@ prepared_open_default_store:
     mov eax, 437                      # openat2
     syscall
     test rax, rax
-    js .Lds_err
+    js .Lcache_root_err
     mov rbx, rax
     cmp rax, 3
-    jb .Lds_close_denied
+    jb .Lcache_root_close_denied
     mov edi, ebx
     lea rsi, [rsp + 4120]
     call checker_stat
     test rax, rax
-    jnz .Lds_close_denied
+    jnz .Lcache_root_close_denied
     mov eax, dword ptr [rsp + 4120 + 24]
     and eax, 0xf000
     cmp eax, 0x4000                   # S_IFDIR
-    jne .Lds_close_notdir
-    bts rbx, 32                       # READ_ONLY_DIR
+    jne .Lcache_root_close_notdir
     mov qword ptr [r12], 0
     mov [r12 + 8], rbx
     mov qword ptr [r12 + 16], 0
-    jmp .Lds_done
-.Lds_close_notdir:
+    jmp .Lcache_root_done
+.Lcache_root_close_notdir:
     mov edi, ebx
     mov eax, 3
     syscall
     mov rax, -20
-    jmp .Lds_err
-.Lds_close_denied:
+    jmp .Lcache_root_err
+.Lcache_root_close_denied:
     mov edi, ebx
     mov eax, 3
     syscall
     mov rax, -13
-    jmp .Lds_err
-.Lds_no_base:
-    mov rax, -22                      # EINVAL: no absolute XDG_CACHE_HOME/HOME
-.Lds_err:
+    jmp .Lcache_root_err
+.Lcache_root_invalid:
+    mov rax, -22
+.Lcache_root_err:
     call .Lps_write_io_err
-.Lds_done:
+.Lcache_root_done:
     add rsp, 4192
     pop r15
     pop r14
@@ -1649,7 +1682,7 @@ prepared_open_default_store:
     pop r12
     pop rbx
     finish
-.size prepared_open_default_store, .-prepared_open_default_store
+.size prepared_open_cache_root, .-prepared_open_cache_root
 
 # Atomically write a regular file under a writable Dir with exact mode 0400 or 0500.
 # rdi = sret (Result[(), IoError]), rsi = dir, rdx = name Bytes*, rcx = data Bytes*, r8 = mode.

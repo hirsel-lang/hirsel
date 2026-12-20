@@ -138,7 +138,7 @@ def prepare_exporter():
         _check_not_symlink(directory / SOURCES, 'schema sources')
         _check_not_symlink(directory / EXPORTER, 'exporter')
         out_rel = f'.buck2/{EXPORTER}'
-        raw = driver('--cache', 'target/hirsel-cache', '--out', out_rel)
+        raw = driver('--out', out_rel)
         exp_path, gen_path, src_path, sources_sha256, pin = _parse_receipt(raw)
         checked(gen_path, pin['generator'], 'generator')
         checked(src_path, sources_sha256, 'schema sources', executable=False)

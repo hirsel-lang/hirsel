@@ -254,8 +254,8 @@ _start:
 .Lstat_dir:
     jmp prepared_stat_dir
 
-.Lopen_default_store:
-    jmp prepared_open_default_store
+.Lopen_cache_root:
+    jmp prepared_open_cache_root
 
 .Lissue_piped:
     cmp qword ptr [r9 + 8], 2

@@ -553,7 +553,7 @@ def cached_driver(cache, compiler_root: Path, destination: Path):
         except Refused:
             seed_bin = None
         if seed_bin is not None:
-            tmp_root = root_resolved / "target/hirsel-cache"
+            tmp_root = root_resolved / "target"
             try:
                 tmp_root.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".driver-", dir=tmp_root)
@@ -568,7 +568,7 @@ def cached_driver(cache, compiler_root: Path, destination: Path):
                 try:
                     proc = subprocess.run(
                         [str(seed_bin), "self-host", "bootstrap-driver",
-                         "--cache", "target/hirsel-cache", "--compiler", comp_rel, "--out", out_rel],
+                         "--compiler", comp_rel, "--out", out_rel],
                         cwd=root_resolved,
                         capture_output=True,
                         text=True,

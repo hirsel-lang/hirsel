@@ -173,7 +173,7 @@ static void processes(W dir, Result fixture) {
 int main(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
-    assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI02",16));
+    assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI03",16));
     assert(hirsel_launcher_abi.count == 35 && hirsel_launcher_abi.version == 1);
     for (int i=0;i<35;i++) assert(hirsel_launcher_abi.slot[i]);
     char stamp[128] = {7}, digest[32] = {42};

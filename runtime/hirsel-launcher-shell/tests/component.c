@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
     }
     assert(text.p_flags == (PF_R | PF_X) && pool.p_flags == PF_R);
     assert(text.p_offset + text.p_filesz <= pool.p_offset && pool.p_offset + pool.p_filesz == n);
-    uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI02", 16);
+    uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI03", 16);
     assert(abi && abi[2] == 1 && abi[3] == 35);
     assert(abi[6] >= ro.p_vaddr && abi[6] + 32 <= ro.p_vaddr + ro.p_filesz);
     unsigned char *code = stage + text.p_offset;

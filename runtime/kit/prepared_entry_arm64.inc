@@ -35,7 +35,7 @@
     slot poll_ready
     slot open_readonly_dir
     slot stat_dir
-    slot open_default_store
+    slot open_cache_root
     slot issue_piped
     slot write_staged_file
     slot registry_io

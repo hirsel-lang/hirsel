@@ -50,7 +50,7 @@ hirsel_core_launcher_same_bytes:
 .globl hirsel_launcher_abi
 .type hirsel_launcher_abi, %object
 hirsel_launcher_abi:
-    .ascii "HIRSEL_LSH_ABI02"
+    .ascii "HIRSEL_LSH_ABI03"
     .quad 1, 35, .Lpool, .Lentry, generation_compiler_identity
     launcher_slots
 .size hirsel_launcher_abi, .-hirsel_launcher_abi

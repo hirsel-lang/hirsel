@@ -73,7 +73,7 @@ pub fn previous_failures(
 }
 
 // An absolute operand can name a directory outside Dir=., but only the
-// workspace capability may create or update a request store.
+// workspace and user cache root capabilities may create or update a request store.
 fn discovery_store(
     launcher: Launcher, path: String, write: bool,
 ) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
@@ -85,15 +85,22 @@ fn discovery_store(
             return Error("invalid --store path")
         }
         let workspace = dir_identity(launcher.workspace, ".") ?=> |_| "cannot identify workspace"
+        let user = user_cache_identity()
         let mut prefix = clone(parent)
-        let mut local = false
+        let mut granted = false
         loop {
             match readonly_dir(prefix) {
                 Ok((dir, dev, ino)) => {
-                    if (dev, ino) == workspace {
+                    let owner = if (dev, ino) == workspace {
+                        Some(launcher.workspace)
+                    } else {
+                        writable_root(user, dev, ino)
+                    }
+                    if let Some(root) = owner {
                         let start = if prefix == "/" { 1u64 } else { string.byte_len(prefix) + 1 }
                         rel = clone(string.slice(path, start, string.byte_len(path)))
-                        local = true
+                        base = root
+                        granted = true
                         break
                     }
                     if prefix == parent { base = dir }
@@ -107,17 +114,38 @@ fn discovery_store(
             }
             prefix = take next
         }
-        if !local {
+        if !granted {
             rel = take leaf
             create = false
         }
     }
     if !watch_cli.relative_path(rel) { return Error("invalid --store path \(path)") }
+    open_discovery_store(launcher, base, rel, create)
+}
+
+fn user_cache_identity() -> Option[(Dir, (u64, u64))] waits {
+    let Ok(root) = cache_root_dir() else { return None }
+    match dir_identity(root, ".") {
+        Ok(id) => Some((root, id)),
+        Error(_) => None,
+    }
+}
+
+fn writable_root(user: Option[(Dir, (u64, u64))], dev: u64, ino: u64) -> Option[Dir] {
+    match user {
+        Some((root, id)) if id == (dev, ino) => Some(root),
+        _ => None,
+    }
+}
+
+fn open_discovery_store(
+    launcher: Launcher, base: Dir, rel: String, create: bool,
+) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
     if !create {
         match host.stat(base, clone(rel)) {
             Error(NotFound) => return Ok(None),
             Ok(Stat(kind: Directory, ..)) => (),
-            _ => return Error("cannot open --store \(path)"),
+            _ => return Error("cannot open --store \(rel)"),
         }
         if let Error(NotFound) = host.stat(base, "\(rel).key") { return Ok(None) }
     }
@@ -125,13 +153,50 @@ fn discovery_store(
     Ok(Some((take cache, create)))
 }
 
+fn default_discovery_store(
+    launcher: Launcher, write: bool,
+) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
+    let Ok(root) = cache_root_dir() else { return Ok(None) }
+    match open_discovery_store(launcher, root, "native-build-cache", write) {
+        Ok(take found) => Ok(take found),
+        Error(_) => Ok(None),
+    }
+}
+
+pub fn request_store(launcher: Launcher, path: Option[String]) -> Result[Option[self_host.BuildCache], String] waits {
+    match path {
+        None => Ok(default_request_store(launcher)),
+        Some(given) => explicit_request_store(launcher, given),
+    }
+}
+
+fn default_request_store(launcher: Launcher) -> Option[self_host.BuildCache] waits {
+    match default_discovery_store(launcher, true) {
+        Ok(Some((take cache, _))) => Some(take cache),
+        _ => None,
+    }
+}
+
+fn explicit_request_store(launcher: Launcher, given: String) -> Result[Option[self_host.BuildCache], String] waits {
+    let Some((take cache, writable)) = discovery_store(launcher, clone(given), true)? else {
+        return Error("cannot open --store \(given)")
+    }
+    if !writable {
+        return Error("--store must be inside the workspace or the user cache root")
+    }
+    Ok(Some(take cache))
+}
+
 fn discovered_tests(
     launcher: Launcher, input: check.MemberInput, shell: Bytes, revision: String, member: String,
     fixtures: List[String], opts: driver.TestOptions,
 ) -> Result[(List[String], Map[String, u64]), driver.TestFault] waits {
-    let store = if let Some(path) = view opts.inputs.store {
-        discovery_store(launcher, path, opts.write) ?=> |why| driver.TestProblem(1u8, clone(why))
-    } else { None }
+    let opened = if let Some(path) = view opts.inputs.store {
+        discovery_store(launcher, path, opts.write)
+    } else {
+        default_discovery_store(launcher, opts.write)
+    }
+    let store = opened ?=> |why| driver.TestProblem(1u8, clone(why))
     let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v2")
     let mut fields: List[(String, String)] = [("compiler", hex_lower(launcher.compiler)), ("std", hex_lower(standard_pin())),
         ("shell", hex_lower(shell_pin())), ("capture", clone(revision)), ("member", clone(member))]

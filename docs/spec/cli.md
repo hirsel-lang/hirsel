@@ -1458,8 +1458,14 @@ The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
 `$HOME/.cache/hirsel`) keeps three directories, and `cache stats`, `gc` and
 `clean` cover each: the compiler store with its package images (`store`),
 fetched packages and each registry's verified state (`packages`), and guest
-archives assembled from package sources (`guest-archives`). Nothing else under
-the cache is Hirsel's.
+archives assembled from package sources (`guest-archives`). The self-hosted
+toolchain also keeps sealed build packs in `native-build-cache`, with
+`native-build-cache.key` and `native-build-cache.lock` beside it. `hirsel
+self-host` and the native `check`, `build` and `test` share it across every
+workspace when no `--cache` or `--store` is given. Only stores in the
+workspace or the user cache root are written: `check` and `build` refuse any
+other absolute `--store`, and `test` only reads one. Removing the three
+entries clears it. Nothing else under the cache is Hirsel's.
 
 `hirsel cache stats [--json]` reports, under `store`, the capacity and the
 allocated bytes of the whole store; the packs' allocated bytes, counts, and

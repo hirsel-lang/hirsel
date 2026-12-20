@@ -27,7 +27,7 @@ from tools.lib.hashutil import fetch_verified, sha256_bytes, sha256_file
 ROOT = Path(__file__).resolve().parents[2]
 LINUX_X86_TRIPLE = "x86_64-unknown-linux-gnu"
 UNAVAILABLE = 69
-SELF_HOST_STAGE_CMD = "hirsel self-host stage --cache target/hirsel-cache --out target/self-host-stage"
+SELF_HOST_STAGE_CMD = "hirsel self-host stage --out target/self-host-stage"
 
 
 @dataclass(frozen=True)
@@ -174,7 +174,6 @@ def stage_hirsel(
     dest: Path | None = None,
     *,
     root: Path = ROOT,
-    cache_rel: str = "target/hirsel-cache",
     refresh_units: bool = True,
     tasks_shell: bytes | None = None,
     seed: Path | None = None,
@@ -187,7 +186,7 @@ def stage_hirsel(
         raise Refused(f"staging destination {target} must lie inside checkout {root}") from exc
     if seed is None:
         seed = find_hirsel_seed(root)
-    cmd = [str(seed), "self-host", "stage", "--cache", cache_rel, "--out", out_rel]
+    cmd = [str(seed), "self-host", "stage", "--out", out_rel]
     if not refresh_units:
         cmd.append("--no-refresh-units")
     with ExitStack() as staging:
@@ -294,12 +293,11 @@ def stage_config_export(
     root: Path = ROOT,
     *,
     out_rel: str = ".buck2/hirsel-config-export",
-    cache_rel: str = "target/hirsel-cache",
     sources_only: bool = False,
 ) -> dict:
     """Stage zero-import hirsel-config-export, schema-generator, and schema-sources.json via native `hirsel self-host`."""
     seed = find_hirsel_seed(root)
-    cmd = [str(seed), "self-host", "stage-config-export", "--cache", cache_rel, "--out", out_rel]
+    cmd = [str(seed), "self-host", "stage-config-export", "--out", out_rel]
     if sources_only:
         cmd.append("--sources-only")
     proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)

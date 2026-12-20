@@ -81,9 +81,9 @@ def _hirsel_path(hirsel: Path | None = None) -> Path:
     return staged_hirsel()
 
 
-def _run(args, cwd):
+def _run(args, cwd, env=None):
     r = subprocess.run([str(_hirsel_path()), *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                       capture_output=True, text=True, timeout=240)
+                       capture_output=True, text=True, timeout=240, env=env)
     return r.returncode, r.stdout, r.stderr
 
 
@@ -205,6 +205,17 @@ def verify_request_store_and_workspace() -> None:
         assert rc == 1 and "--workspace requires a workspace manifest" in err, (rc, out, err)
         rc, out, err = _run(["check", "app", "--store", "../escape"], ws)
         assert rc == 2 and "--store" in err and not (root / "escape").exists(), (rc, out, err)
+
+        cache, outside = root / "cache", root / "outside"
+        outside.mkdir()
+        (cache / "hirsel").mkdir(parents=True)
+        (cache / "hirsel/link").symlink_to(outside)
+        env = {**os.environ, "HIRSEL_CACHE_DIR": str(cache / "hirsel")}
+        rc, out, err = _run(["check", "--store", str(cache / "hirsel/shared")], solo, env)
+        assert (rc, err) == (0, "") and packs("cache/hirsel/shared"), (rc, out, err)
+        for store in (outside / "store", cache / "hirsel/link/store"):
+            rc, out, err = _run(["check", "--store", str(store)], solo, env)
+            assert rc != 0 and "--store" in err and not any(outside.iterdir()), (store, rc, out, err)
 
 
 def verify_live_build_and_recipe() -> None:

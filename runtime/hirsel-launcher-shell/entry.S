@@ -117,7 +117,7 @@ compiler_identity:
     .zero 32
 .globl SYM(hirsel_launcher_abi)
 SYM(hirsel_launcher_abi):
-    .ascii "HIRSEL_LSH_ABI02"
+    .ascii "HIRSEL_LSH_ABI03"
     .quad 1, 35, pool_address, entry_address, compiler_identity
     .quad SYM(hirsel_core_seal_run)
     .quad SYM(hirsel_core_issue_run)
@@ -134,7 +134,7 @@ SYM(hirsel_launcher_abi):
     .quad SYM(hirsel_core_poll_ready)
     .quad SYM(hirsel_core_open_readonly_dir)
     .quad SYM(hirsel_core_stat_dir)
-    .quad SYM(hirsel_core_open_default_store)
+    .quad SYM(hirsel_core_open_cache_root)
     .quad SYM(hirsel_core_issue_piped)
     .quad SYM(hirsel_core_write_staged_file)
     .quad SYM(hirsel_core_registry_io)
