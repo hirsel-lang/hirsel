@@ -380,26 +380,25 @@ def check_rust_packages(root, consumer, kernel):
 
     for name in ('remote_place', 'second_place'):
         package(consumer / name, name, f'../{kernel.name}')
-    for name, directory, dependency in (('hirsel-client', kernel, None),
-                                        ('hirsel-client-tap', kernel / 'tap', '..')):
-        published = package(directory, name, dependency)
-        source = root / 'crates' / name
-        original = manifest(source)
-        if original['package']['edition'] != {'workspace': True}:
-            raise SystemExit(f'{name}: expected the workspace edition')
-        if published['lints'] != original['lints']:
-            raise SystemExit(f'{name}: published lints differ from the workspace')
+    name = 'hirsel-client'
+    published = package(kernel, name, None)
+    source = root / 'crates' / name
+    original = manifest(source)
+    if original['package']['edition'] != {'workspace': True}:
+        raise SystemExit(f'{name}: expected the workspace edition')
+    if published['lints'] != original['lints']:
+        raise SystemExit(f'{name}: published lints differ from the workspace')
 
-        def files(path):
-            return {file.relative_to(path) for file in (path / 'src').rglob('*') if file.is_file()}
+    def files(path):
+        return {file.relative_to(path) for file in (path / 'src').rglob('*') if file.is_file()}
 
-        paths = files(source)
-        if files(directory) != paths:
-            raise SystemExit(f'{name}: published source inventory differs from the workspace')
-        for path in sorted(paths):
-            if (directory / path).read_bytes() != (source / path).read_bytes():
-                hint = ' Regenerate protocol.rs with hirsel sdk rust-protocol.' if path.name == 'protocol.rs' else ''
-                raise SystemExit(f'crates/{name}/{path} is stale.{hint}')
+    paths = files(source)
+    if files(kernel) != paths:
+        raise SystemExit(f'{name}: published source inventory differs from the workspace')
+    for path in sorted(paths):
+        if (kernel / path).read_bytes() != (source / path).read_bytes():
+            hint = ' Regenerate protocol.rs with hirsel sdk rust-protocol.' if path.name == 'protocol.rs' else ''
+            raise SystemExit(f'crates/{name}/{path} is stale.{hint}')
 
 
 def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, release=False, directory=None):
@@ -423,10 +422,9 @@ def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, rele
                            check=True, cwd=work)
 
         library('hirsel_client', kernel / 'src/lib.rs')
-        library('hirsel_client_tap', kernel / 'tap/src/lib.rs', 'hirsel_client')
         library('remote_place', consumer / 'remote_place/src/lib.rs', 'hirsel_client')
         library('second_place', consumer / 'second_place/src/lib.rs', 'hirsel_client')
-        crates = ('hirsel_client', 'hirsel_client_tap', 'remote_place', 'second_place')
+        crates = ('hirsel_client', 'remote_place', 'second_place')
         subprocess.run([*base, '--crate-type=bin', '--crate-name', 'corpus', client / 'client_corpus_rust.rs',
                         *(f'--extern={need}={out}/lib{need}.rlib' for need in crates)], check=True, cwd=work)
         outputs[name] = out

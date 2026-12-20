@@ -314,8 +314,7 @@ def python_gates(out, reads, root):
                                  "crates/hirsel-rt-host/src/os_tls/cache.rs",
                                  "crates/hirsel-guard/src/admission/budget.rs",
                                  "crates/hirsel-code/src/slot.rs",
-                                 "crates/hirsel-client-tap/src/lib.rs",
-                                 "crates/hirsel-core-ir/src/ir/residue/domain.rs"]))
+                                 "crates/hirsel-client/src/tap.rs"]))
     out.append("\n" + call("hirsel_script_test", name="test-hirsel-mutants", script="tools/test_hirsel_mutants.py", needs_llvm=False,
                            data=["tools/hirsel_mutants.py", "core/programs/store/store-tiered-cache.hirsel"]))
     out.append("\n" + call("hirsel_script_test", name="test-darwin-sdk-symbols", script="tools/tests/darwin_symbol_laws.py", needs_llvm=False,

@@ -3,7 +3,7 @@ use hirsel_client::bindings::EventBinding;
 use hirsel_client::codec::decode;
 use hirsel_client::frame::Driver;
 use hirsel_client::protocol::*;
-use hirsel_client_tap::{
+use hirsel_client::tap::{
     Observe, ObserveAnswer, ObserveDenial, ObserveField, ObserveQuery, ObserveResult, TapCapture,
     TapImage, TapProjectionVerdict, TapRange, TapRecorder, TapServingEvidence, TapWorldEvidence,
     tap_replay,

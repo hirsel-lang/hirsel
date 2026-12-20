@@ -49,7 +49,7 @@ def runtime_profile_flags(crate):
             "root//tools/buck2:profile_runtime": runtime_flags,
             "DEFAULT": [],
         })
-    if crate == "hirsel_native_host":
+    if crate == "hirsel_pack":
         return select({
             "root//tools/buck2:profile_runtime": ["-Zmerge-functions=trampolines"],
             "DEFAULT": [],

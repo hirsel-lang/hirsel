@@ -454,7 +454,7 @@ class CargoUnits(unittest.TestCase):
     def test_archive_host_keeps_its_recording_runtime_after_cargo_projection(self):
         from cargo_units import Resolution, calls, literal
         root = sync.ROOT
-        host = 'hirsel-native-host'
+        host = 'hirsel-pack'
         runtime = 'hirsel-core-rt'
         recording = runtime + '-standalone-record'
         r = Resolution.__new__(Resolution)
@@ -464,15 +464,15 @@ class CargoUnits(unittest.TestCase):
         graph = {'units': [
             dict(pkg_id=runtime, target=dict(name='hirsel_core_rt', kind=['lib']),
                  mode='build', features=[], dependencies=[]),
-            dict(pkg_id=host, target=dict(name='hirsel_native_host', kind=['lib'],
-                                         src_path=str(root / 'crates/hirsel-native-host/src/lib.rs')),
+            dict(pkg_id=host, target=dict(name='hirsel_pack', kind=['lib'],
+                                         src_path=str(root / 'crates/hirsel-pack/src/lib.rs')),
                  mode='build', features=[], dependencies=[dict(index=0, extern_crate_name='hirsel_core_rt')]),
         ]}
         keys = r.add(graph)
         r.preferred = {runtime: keys[0], host: keys[1]}
         r.names = {key: name for name, key in r.preferred.items()}
         source = sync.call('hirsel_library', name=host, features=[], deps=[])
-        source += '\n' + sync.native_host(sync.call, sync.Raw, recording, ['standalone', 'record'],
+        source += '\n' + sync.native_host(sync.call, recording, ['standalone', 'record'],
                                           lambda lib, *_imports, extra: ['//:' + lib, *extra])
         rules = {literal(call, 'name'): ast.literal_eval(attrs['deps'])
                  for _, call, attrs in calls(r.first_party(source, sync.starlark))}

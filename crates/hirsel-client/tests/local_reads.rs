@@ -177,3 +177,29 @@ fn image_scope_refuses_coverage_the_declared_slots_cannot_carry() {
         assert_eq!(refused, case["error"], "{case}");
     }
 }
+
+#[cfg(hirsel_tap)]
+#[test]
+fn tap_gap_discards_only_affected_images() {
+    use hirsel_client::protocol::{Publication, PublishedBatch, PublishedGap};
+    use hirsel_client::tap::TapProjection;
+
+    let mut projection = TapProjection::default();
+    projection.fold(&Publication::Batch(PublishedBatch {
+        version: Some(7),
+        groups: vec![
+            Group::Complete(1, vec![0xaa], vec![], vec![]),
+            Group::Complete(2, vec![0xbb], vec![], vec![]),
+        ],
+        fates: vec![],
+    }));
+    assert_eq!(projection.images[&1].value, "aa");
+    projection.fold(&Publication::Gap(PublishedGap {
+        after: Some(7),
+        handles: vec![1],
+        fates: vec![],
+    }));
+    assert!(!projection.images.contains_key(&1));
+    assert_eq!(projection.images[&2].value, "bb");
+    assert_eq!(projection.version, Some(7));
+}

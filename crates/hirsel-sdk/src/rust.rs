@@ -57,11 +57,7 @@ const KERNEL: &[(&str, &str)] = &[
         "src/live.rs",
         include_str!("../../hirsel-client/src/live.rs"),
     ),
-    // The recorder is its own crate, so a plain build never compiles it.
-    (
-        "tap/src/lib.rs",
-        include_str!("../../hirsel-client-tap/src/lib.rs"),
-    ),
+    ("src/tap.rs", include_str!("../../hirsel-client/src/tap.rs")),
 ];
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -128,13 +124,9 @@ fn write_kernel(frame: &[u8], parent: &Path) -> Result<String, Error> {
     let manifest = format!(
         "[package]\nname = \"hirsel-client\"\nversion = \"{VERSION}\"\nedition = \"2024\"\n\n[dependencies]\n\n[lints.rust]\nunexpected_cfgs = {{ level = \"warn\", check-cfg = [\"cfg(hirsel_tap)\"] }}\n"
     );
-    let tap = format!(
-        "[package]\nname = \"hirsel-client-tap\"\nversion = \"{VERSION}\"\nedition = \"2024\"\n\n[dependencies]\nhirsel-client = {{ path = \"..\" }}\n\n[lints.rust]\nunexpected_cfgs = {{ level = \"warn\", check-cfg = [\"cfg(hirsel_tap)\"] }}\n"
-    );
     let mut files: BTreeMap<&str, &str> = KERNEL.iter().copied().collect();
     files.insert("Cargo.toml", &manifest);
     files.insert("src/protocol.rs", &protocol);
-    files.insert("tap/Cargo.toml", &tap);
     let mut hash = Sha256::new();
     for (name, contents) in &files {
         hash.update(name.as_bytes());

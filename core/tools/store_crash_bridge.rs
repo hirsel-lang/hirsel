@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, ffi::c_void, slice};
 
 use hirsel_rt_crash_model::crash::{FileSystem, Op, Snapshot};
 
-use hirsel_native_host as _;
+use hirsel_pack as _;
 
 #[path = "store_crash_reach.rs"]
 mod reach;

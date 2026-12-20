@@ -135,9 +135,9 @@ The Rust profile is session-memory and Live. `Open` refuses `CrashDurable` with
 another transport implements `hirsel_client::live::Transport` and gives `Driver::new` a dial
 function.
 
-The kernel crate holds a `tap` crate, `hirsel-client-tap`. It has a body, and the driver has its
-`install_tap` hook, only when both are compiled with the rustc setting `cfg hirsel_tap`. A plain
-build contains neither. A recording and a repro are Rust values; the host serializes them.
+The rustc setting `cfg hirsel_tap` enables the kernel's `hirsel_client::tap` recorder and the
+driver's `install_tap` hook. A plain build contains neither. The host serializes recordings and
+repros from Rust values.
 
 ## 4. Generated code
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep Rust compiler crates and code-generation engines out of the native runtime kit.
 
-The kit's roots (kernel, runtime objects, the native archive's composition root, host,
+The kit's roots (kernel, runtime objects, the archive's loader, host,
 module reader, exec helper, launcher and compiler supervisor) are linked into programs and
 the installation, never into a compiler. Each root is resolved as Cargo builds it: normal
 and target dependencies, with an optional dependency only when an enabled feature turns it
@@ -21,8 +21,8 @@ import check_engine_free
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = 'tools/runtime_kit_baseline.tsv'
 ROOTS = (
-    'hirsel-compiler', 'hirsel-core-rt', 'hirsel-distribution', 'hirsel-exec-helper', 'hirsel-launch',
-    'hirsel-mod', 'hirsel-native-host', 'hirsel-rt-host', 'hirsel-rt-kernel',
+    'hirsel-code', 'hirsel-compiler', 'hirsel-core-ids', 'hirsel-core-rt', 'hirsel-distribution', 'hirsel-exec-helper', 'hirsel-launch',
+    'hirsel-mod', 'hirsel-rt-host', 'hirsel-rt-kernel',
 )
 RUNTIME = 'hirsel-core-rt'
 CONTAINED_FEATURE = 'contained'

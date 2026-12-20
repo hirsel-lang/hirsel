@@ -15,8 +15,8 @@ import rust_mutants  # noqa: E402
 
 
 class RustMutantsTests(unittest.TestCase):
-    def test_allowlist_has_five_existing_files(self):
-        self.assertEqual(len(rust_mutants.ALLOWLIST), 5)
+    def test_allowlist_has_four_existing_files(self):
+        self.assertEqual(len(rust_mutants.ALLOWLIST), 4)
         self.assertEqual(rust_mutants.validate_allowlist(ROOT), [])
         files = {target.file for target in rust_mutants.ALLOWLIST}
         self.assertEqual(
@@ -25,19 +25,18 @@ class RustMutantsTests(unittest.TestCase):
                 "crates/hirsel-rt-host/src/os_tls/cache.rs",
                 "crates/hirsel-guard/src/admission/budget.rs",
                 "crates/hirsel-code/src/slot.rs",
-                "crates/hirsel-client-tap/src/lib.rs",
-                "crates/hirsel-core-ir/src/ir/residue/domain.rs",
+                "crates/hirsel-client/src/tap.rs",
             },
         )
 
     def test_build_command_and_client_tap_cfg(self):
         tap = rust_mutants.TARGETS_BY_NAME["client_tap"]
         cmd, env = rust_mutants.build_command(tap, Path("/tmp/out"), jobs=4, timeout_multiplier=3)
-        self.assertEqual(cmd[:4], ["cargo", "mutants", "--file", "crates/hirsel-client-tap/src/lib.rs"])
+        self.assertEqual(cmd[:4], ["cargo", "mutants", "--file", "crates/hirsel-client/src/tap.rs"])
         self.assertIn("-p", cmd)
-        self.assertIn("hirsel-client-tap", cmd)
+        self.assertIn("hirsel-client", cmd)
         self.assertEqual(env.get("RUSTFLAGS"), "--cfg hirsel_tap")
-        self.assertEqual(cmd[-2:], ["--", "--lib"])
+        self.assertEqual(cmd[-3:], ["--", "--test", "local_reads"])
 
     def test_dry_run_prints_all_allowlisted_commands(self):
         buf = io.StringIO()
@@ -45,7 +44,7 @@ class RustMutantsTests(unittest.TestCase):
             rc = rust_mutants.main(["--dry-run", "-j", "2"])
         self.assertEqual(rc, 0)
         lines = [line for line in buf.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(lines), 4)
         for target in rust_mutants.ALLOWLIST:
             self.assertTrue(any(target.file in line for line in lines), target.file)
 

@@ -279,16 +279,15 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
         data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "crates/hirsel-core-rt/include/**", "crates/hirsel-core-rt/testdata/embed_place/**"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/testdata/embed_place_host.c", "crates/hirsel-core-rt/testdata/embed_inputs_law.h", "crates/hirsel-core-rt/testdata/pipe_peer.h"]')))
 
 
-def native_host(call, Raw, library: str, features: list, fixture_deps) -> str:
+def native_host(call, library: str, features: list, fixture_deps) -> str:
     """Bundle the optional pack join against exactly the archived runtime's kernel."""
-    return call("hirsel_library", name=library + "-native-host", crate="hirsel_native_host",
-                crate_root="crates/hirsel-native-host/src/lib.rs",
-                srcs=Raw('glob(["crates/hirsel-native-host/src/**"]) + '
-                         '["crates/hirsel-pack/src/pools.rs", "crates/hirsel-pack/src/runtime.rs"]'),
+    return call("hirsel_library", name=library + "-native-host", crate="hirsel_pack",
+                crate_root="crates/hirsel-pack/src/archive.rs",
+                srcs=[f"crates/hirsel-pack/src/{module}.rs" for module in ("archive", "pools", "runtime")],
                 features=[],
                 deps=fixture_deps(library, features, "hirsel_rt_kernel",
                                   extra=["//:hirsel-code", "//:hirsel-core-ids", "//:hirsel-mod", "//:hirsel-compiler"]),
-                manifest_dir="crates/hirsel-native-host", package_name="hirsel-native-host",
+                manifest_dir="crates/hirsel-pack", package_name="hirsel-pack",
                 version="0.1.0", edition="2024")
 
 
@@ -306,9 +305,9 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-runtime-pic", library=":hirsel-core-rt-native-fixture"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-record-runtime-pic", library=":hirsel-core-rt-record-native-fixture"))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-scripted-runtime-archives", library=":hirsel-core-rt-native-fixture", archive_name="libhirsel_core_rt.a", role="program", shipped=False))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt", [], fixture_deps))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-contained", ["contained"], fixture_deps))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-native-fixture", _NATIVE, fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt", [], fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt-contained", ["contained"], fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt-native-fixture", _NATIVE, fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-contained-pic", library=":hirsel-core-rt-contained-native-host"))
     # The base archive: no contained Wasm runtime (core-rt without `contained`).
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-base-pic", library=":hirsel-core-rt-native-host"))
@@ -329,13 +328,13 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-disk-fault-runtime-archives",
                            library=":hirsel-core-rt-standalone-native-host",
                            archive_name="libhirsel_core_rt.a", role="program", shipped=False, fault_laws=True))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-record", ["contained", "record"], fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt-record", ["contained", "record"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-record-pic", library=":hirsel-core-rt-record-native-host"))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-world", ["contained", "sim-world"], fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt-sim-world", ["contained", "sim-world"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-sim-world-pic", library=":hirsel-core-rt-sim-world-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-sim-fault-pic",
                            library=":hirsel-core-rt-sim-world-native-host", fault_laws=True))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-without-identity", ["contained", "sim-world", "sim-without-identity"], fixture_deps))
+    out.append("\n" + native_host(call, "hirsel-core-rt-sim-without-identity", ["contained", "sim-world", "sim-without-identity"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-sim-without-identity-pic",
                            library=":hirsel-core-rt-sim-without-identity-native-host", fault_laws=True))
     out.append("\n" + call("hirsel_pic_staticlib", name="runtime-observed-pic", library=":hirsel-core-rt-standalone-observed-native-host"))

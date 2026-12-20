@@ -13,3 +13,5 @@ pub mod live;
 mod offer;
 pub mod playout;
 pub mod protocol;
+#[cfg(hirsel_tap)]
+pub mod tap;

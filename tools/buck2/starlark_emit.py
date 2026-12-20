@@ -117,7 +117,7 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
         rules.append(call("hirsel_library", name=library, deps=runtime_deps(features),
                           **{**attrs, "features": features}))
         if standalone:
-            rules.append(native_host_fn(call, Raw, library, features, fixture_deps))
+            rules.append(native_host_fn(call, library, features, fixture_deps))
             library += "-native-host"
         shipped = suffix not in tests and suffix not in bases
         rules.append(call("hirsel_core_runtime_archives", name=f"{name}{suffix}-archives",

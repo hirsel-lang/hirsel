@@ -336,13 +336,13 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
     documentation examples, as `cargo test` runs them (label `doctest`)."""
     if name == "hirsel-cli-launcher":
         operator_wire()
-    if package_name == "hirsel-native-host":
+    if crate_root == "crates/hirsel-pack/src/archive.rs":
         deps = deps + [":pool-opener"]
     elif package_name == "hirsel-core-rt":
         if name == "hirsel-core-rt":
             native.export_file(name = "decode-operation-table", src = "compiler/hirsel-source/witness.hirsel", mode = "reference")
             native.export_file(name = "decode-native-adapter", src = "crates/hirsel-core-rt/src/data_decode/native.rs", mode = "reference")
-            _pool_opener(name = "pool-member", src = "crates/hirsel-native-host/src/opener.rs")
+            _pool_opener(name = "pool-member", src = "crates/hirsel-pack/src/opener.rs")
             native.prebuilt_cxx_library(
                 name = "pool-opener",
                 static_pic_lib = ":pool-member",

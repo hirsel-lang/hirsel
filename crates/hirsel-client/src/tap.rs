@@ -1,10 +1,6 @@
-//! The Tap build product. It has a body only when the kernel is compiled with
-//! `--cfg hirsel_tap` (CAP-9): that build adds one hook to the driver, and this crate records
-//! each kernel step through it.
-#![cfg(hirsel_tap)]
-use hirsel_client::codec::{decode, encode};
-use hirsel_client::frame::Driver;
-use hirsel_client::protocol::{
+use crate::codec::{decode, encode};
+use crate::frame::Driver;
+use crate::protocol::{
     CLIENT_CONTRACT_DIGEST, Completion, DriverRequest, EndReason, Fate, Frame, Group, HostCommand,
     Publication, PullResult, Row, SUBPROTOCOL, StepEffect, StepInput, StepOutput, Want,
 };
