@@ -1,0 +1,156 @@
+type SavedKeys: codec {
+    sequence: u64,
+    digest: String,
+    envelope: String,
+}
+
+pub type Authority {
+    root: Inline[u8, 32],
+    keys: Bytes,
+    host: String,
+    targets: List[String],
+}
+
+fn current_trust(state: Dir, authority: Authority) -> Result[ReleaseTrust, String] waits {
+    let embedded = trust_update(authority.root, authority.keys, 0)
+        ?=> |_| "invalid release authorization"
+    let raw = match host.stat(state, "release-keys.json") {
+        Error(NotFound) => return Ok(take embedded),
+        Error(_) => return Error("cannot inspect saved authorization"),
+        Ok(_) => {
+            let mut json = string.new()
+            std.file.read_string_bounded(
+                state,
+                mut json,
+                "release-keys.json",
+                2 * ENVELOPE_LIMIT + 1024,
+            )
+                ?=> |_| "cannot read saved authorization"
+            take json
+        },
+    }
+    let format: std.json.Format[SavedKeys] = result.unwrap(std.json.interop(RejectUnknown))
+    let saved = std.json.from_string_in_scope(format, raw) ?=> |_| "invalid saved authorization"
+    let Some(digest) = parse_hex32(saved.digest) else {
+        return Error("invalid saved authorization")
+    }
+    let prior = trust_cached(
+        authority.root,
+        string.as_bytes(saved.envelope),
+        saved.sequence,
+        digest,
+    )
+        ?=> |_| "invalid saved authorization"
+    if prior.sequence > embedded.sequence {
+        return Ok(take prior)
+    }
+    if prior.sequence == embedded.sequence && prior.payload_digest != embedded.payload_digest {
+        return Error("release authorization changed at the same sequence")
+    }
+    Ok(take embedded)
+}
+
+fn retain_selection(
+    state: Dir,
+    release: Release,
+    record: Record,
+    phase: archive.CatalogPhase,
+) -> Result[(), String] waits {
+    let tag = clone(release.tag.canonical)
+    let id = hex32(release.record)
+    let mut select = true
+    let previous = state_statement(state, TagKey(clone(tag))) ?=> |_| "cannot read retained tag"
+    if let Some(raw) = previous {
+        let prior = record_payload_digest(raw) ?=> |_| "invalid retained digest"
+        if prior != release.record {
+            let before = record_cached(raw, release.tag, prior) ?=> |_| "invalid retained record"
+            select = record_appends(record, before)
+            if !select && !record_appends(before, record) {
+                return Error("signed record replaced published hosts")
+            }
+        }
+    }
+    if let Recheck = phase {
+        return Ok(())
+    }
+    std.file.replace(state, "record-\(id).json", release.envelope)
+        ?=> |_| "cannot save release record"
+    let tag_doc = "\"\(tag)\"\n"
+    std.file.replace(state, "record-\(id).tag", string.as_bytes(tag_doc))
+        ?=> |_| "cannot save release tag"
+    if select {
+        let name = "tag-\(hex32(std.sha256.hash(string.as_bytes(tag)))).json"
+        let doc = "\"\(id)\"\n"
+        std.file.replace(state, name, string.as_bytes(doc)) ?=> |_| "cannot save tag selection"
+    }
+    Ok(())
+}
+
+fn confirm_release(
+    state: Dir,
+    authority: Authority,
+    release: Release,
+    phase: archive.CatalogPhase,
+) -> Result[(), String] waits {
+    let trust = current_trust(state, authority)?
+    let Some(tag) = parse_canonical_tag(release.tag.canonical) else {
+        return Error("invalid release tag")
+    }
+    let (
+        record,
+        digest,
+    ) = open_record(trust, release.envelope, tag, Some(release.record))
+        ?=> |_| "release no longer authorized"
+    let selected = host_release(record, digest, authority.host, authority.targets, release.envelope)
+        ?=> |_| "unsupported host or targets"
+    if selected.host != release.host
+        || selected.archive != release.archive
+        || selected.size != release.size
+        || selected.commit != release.commit {
+        return Error("release differs from signed host selection")
+    }
+    retain_selection(state, selected, record, phase)
+}
+
+/// Reopen the signed envelope under the manager lock before touching the generation.
+pub fn install_transaction(
+    home: Dir,
+    prefix: String,
+    authority: Authority,
+    release: Release,
+    action: archive.Action,
+    smoke: scoped fn(Dir, String, String, String, Bytes) -> Result[(), String] waits,
+    access: scoped fn(
+        Dir,
+        String,
+        String,
+        archive.FileOp,
+        Bytes,
+    ) -> Result[archive.FileInfo, String] waits,
+) -> Result[archive.Effect, String] waits {
+    let selected = archive.Release(
+        tag: clone(release.tag.canonical),
+        host: clone(release.host),
+        commit: clone(release.commit),
+        archive: release.archive,
+        record: release.record,
+        size: release.size,
+    )
+    archive.transaction_with(
+        home,
+        prefix,
+        selected,
+        action,
+        scoped fn(state: Dir, phase: archive.CatalogPhase) -> Result[(), String] waits {
+            confirm_release(state, authority, release, phase)
+        },
+        scoped fn(state: Dir, id: String) -> Result[bool, String] waits {
+            let Some(prior) = parse_hex32(id) else {
+                return Error("invalid retained digest")
+            }
+            Ok(same_release(state, release, prior) ?=> |_| "cannot compare retained releases")
+        },
+        smoke,
+        access,
+    )
+}

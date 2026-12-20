@@ -1,0 +1,472 @@
+fn file(path: String, data: Bytes) -> Member {
+    Member(path: clone(path), payload: Regular(executable: false, data: clone(data)))
+}
+
+fn assemble(take members: List[Member], limits: Limits) -> Result[Bytes, String] {
+    let tree = prepare(take members, limits)?
+    compress(tree, limits)
+}
+
+fn sample() -> List[Member] {
+    [
+        Member(path: "bin/alias", payload: Link("../hirsel")),
+        file("lib/runtime", b"archive"),
+        Member(path: "hirsel", payload: Regular(executable: true, data: b"compiler")),
+    ]
+}
+
+fn rejected(raw: Bytes, reason: String) {
+    let mut gzip: Bytes = list.new()
+    std.flate.encode(mut gzip, Gzip, raw, option.unwrap(std.flate.checked_level(1)))
+    let Error(actual) = verify(gzip, std.sha256.hash(gzip), DEFAULT) else {
+        fail("accepted unsafe archive")
+    }
+    assert(actual == reason)
+}
+
+@test
+fn archive_admission() {
+    for (
+        name,
+        tag,
+        mode,
+        target,
+        reason,
+    ) in [
+        ("../bin", b'0', 420u64, "", "traversing or oversized archive path"),
+        ("/bin", b'0', 420u64, "", "invalid archive path"),
+        ("./.INSTALL/x", b'0', 420u64, "", "reserved archive path"),
+        ("Install-Receipt.json", b'0', 420u64, "", "reserved archive path"),
+        ("x", b'0', 511u64, "", "unsafe archive mode"),
+        ("x", b'0', 2541u64, "", "unsafe archive mode"),
+        ("x", b'1', 420u64, "x", "unsupported tar member"),
+        ("x", b'2', 511u64, "../outside", "archive link must resolve directly to an admitted file"),
+        ("x", b'2', 511u64, "/outside", "archive link must resolve directly to an admitted file"),
+        ("x", b'2', 511u64, "x", "archive link must resolve directly to an admitted file"),
+    ] {
+        let mut tar: Bytes = list.new()
+        header(mut tar, name, tag, mode, target, 0)
+        list.fill(mut tar, 1024, 0)
+        rejected(tar, reason)
+    }
+    let mut collision: Bytes = list.new()
+    header(mut collision, "x", b'2', 511u64, "y", 0)
+    header(mut collision, "x/z", b'0', 420u64, "", 0)
+    list.fill(mut collision, 1024, 0)
+    rejected(collision, "archive parent is not a directory")
+    let mut raw = result.unwrap(assemble(sample(), DEFAULT))
+    let digest = std.sha256.hash(raw)
+    let mut limits = DEFAULT
+    limits.members = 4
+    let Error(count) = verify(raw, digest, limits) else {
+        fail("implicit directories not charged")
+    }
+    assert(count == "archive member limit")
+    limits = DEFAULT
+    limits.expanded = 2048
+    let Error(_) = verify(raw, digest, limits) else {
+        fail("gzip exceeded bound")
+    }
+    raw[3] = 1
+    let Error(hash) = verify(raw, digest, DEFAULT) else {
+        fail("modified release")
+    }
+    assert(hash == "archive size or checksum")
+}
+
+@test
+fn archive_stage(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    check_stage(d)
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+fn check_stage(d: Dir) waits {
+    let mut name = "lib/"
+    for _ in 0u64 .. 120 {
+        string.push(mut name, "x")
+    }
+    let raw = result
+        .unwrap(assemble([file(name, b"library"), file("lib/resources", b"data")], DEFAULT))
+    let tree = result.unwrap(verify(raw, std.sha256.hash(raw), DEFAULT))
+    let stage = result.unwrap(extract(d, "tree", tree))
+    let mut content: Bytes = list.new()
+    result.unwrap(std.file.read(stage, mut content, name))
+    assert(content == b"library")
+    let Error(_) = extract(d, "tree", tree) else {
+        fail("replaced existing stage")
+    }
+    let cases: List[
+        List[Member],
+    ] = [sample(), [file("lib/a", b"data"), Member(path: "alias", payload: Link("lib/a"))]]
+    for items in cases {
+        let data = result.unwrap(assemble(clone(items), DEFAULT))
+        let privileged = result.unwrap(verify(data, std.sha256.hash(data), DEFAULT))
+        let restricted = result.unwrap(host.restrict(d, []))
+        let Error(why) = extract(restricted, "refused", privileged) else {
+            fail("missing grant")
+        }
+        assert(why == "cannot create executable hirsel" || why == "cannot create link alias")
+        let Error(NotFound) = host.stat(d, "refused") else {
+            fail("leaked partial extraction")
+        }
+    }
+    assert(result.unwrap(host.stat(stage, "lib/resources")).size == 4)
+    let mut limits = DEFAULT
+    limits.member = 3
+    assert(
+        assemble_directory(stage, TEST_HOST, "commit", limits) == Error("oversized release member"),
+    )
+    assert(
+        assemble_directory(stage, TEST_HOST, "commit", DEFAULT)
+            == Error("cannot inspect file mode"),
+    )
+    result.unwrap(host.remove_tree(d, "tree"))
+}
+
+const TEST_HOST: String = "aarch64-apple-darwin"
+
+fn release_archive(identity: String, assembly_extra: String, roles_extra: String) -> Bytes {
+    let registration = "{\"version\":1,\"links\":{\"\(TEST_HOST)\":\"link.json\"},\"exec_helpers\":{\"\(TEST_HOST)\":\"runtime/helper\"},\"runtimes\":[{\"target\":\"\(TEST_HOST)\",\"path\":\"runtime/runtime.a\"}]}"
+    let mut roles = "{\"version\":1,\"target\":\"\(TEST_HOST)\",\"linux_floor\":null,\(roles_extra)\"roles\":{"
+    string.push(
+        mut roles, "\"assembly\":[\"bin/ld.lld\",\"bin/llvm-ar\",\"hirsel\",\"hirsel-core-toolchain.json\",\"lib/libLLVM.1.dylib\",\"link.json\",\"link/kit/\(TEST_HOST)/stub\",\(assembly_extra)\"runtime/helper\",\"runtime/runtime.a\"],",
+    )
+    string.push(mut roles, "\"certificates\":[\"libexec/hirsel/certs_host\"],")
+    string.push(
+        mut roles,
+        "\"platform\":[\"core-packages/platform-1.hpkg\",\"hirsel\",\"libexec/hirsel/pin_reader\"],",
+    )
+    string.push(
+        mut roles,
+        "\"fleet\":[\"core-packages/claim_rule-1.hpkg\",\"core-packages/fleet_kernel-1.hpkg\",\"libexec/hirsel/fleet_ask\",\"libexec/hirsel/fleet_control\",\"libexec/hirsel/fleet_link\"],",
+    )
+    string.push(mut roles, "\"ingress\":[\"core-packages/runner-1.hpkg\",\"hirsel\"],")
+    string.push(mut roles, "\"serving-pack\":[\"libexec/hirsel/pack_host\"],")
+    string.push(
+        mut roles,
+        "\"storage\":[\"core-packages/claim_rule-1.hpkg\",\"core-packages/runner-1.hpkg\",\"core-packages/store-1.hpkg\",\"libexec/hirsel/bucket_tool\",\"libexec/hirsel/store_desk\",\"libexec/hirsel/store_retain\",\"libexec/hirsel/store_tool\"]}}",
+    )
+    let mut members: List[
+        Member,
+    ] = [
+        Member(path: "hirsel", payload: Regular(executable: true, data: b"compiler")),
+        file("hirsel-build.json", string.as_bytes(identity)),
+        file("hirsel-host.json", string.as_bytes(roles)),
+        file("hirsel-core-toolchain.json", string.as_bytes(registration)),
+        file("lib/libLLVM.1.dylib", b"library"),
+        file("link.json", b"link"),
+        file("link/kit/\(TEST_HOST)/stub", b"kit"),
+        file("runtime/runtime.a", b"runtime"),
+    ]
+    for name in ["platform", "runner", "fleet_kernel", "claim_rule", "store"] {
+        list.push(mut members, file("core-packages/\(name)-1.hpkg", b"package"))
+    }
+    for path in [
+        "bin/ld.lld",
+        "bin/llvm-ar",
+        "runtime/helper",
+        "libexec/hirsel/pack_host",
+        "libexec/hirsel/certs_host",
+        "libexec/hirsel/pin_reader",
+        "libexec/hirsel/fleet_ask",
+        "libexec/hirsel/fleet_control",
+        "libexec/hirsel/fleet_link",
+        "libexec/hirsel/bucket_tool",
+        "libexec/hirsel/store_desk",
+        "libexec/hirsel/store_retain",
+        "libexec/hirsel/store_tool",
+    ] {
+        list.push(
+            mut members,
+            Member(
+                path: clone(path),
+                payload: Regular(executable: true, data: clone(string.as_bytes(path))),
+            ),
+        )
+    }
+    if string.is_empty(assembly_extra) && string.is_empty(roles_extra) {
+        return result
+            .unwrap(assemble_release(
+            take members,
+            TEST_HOST,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            DEFAULT,
+        ))
+    }
+    result.unwrap(assemble(take members, DEFAULT))
+}
+
+fn exercise_manager(d: Dir) waits {
+    let a = digest([10u8; 32])
+    let b = digest([11u8; 32])
+    let c = digest([12u8; 32])
+    assert(commit(d, a, None, false) == Ok(Activated))
+    assert(commit(d, b, Some(clone(c)), false) == Error("default changed during resolution"))
+    assert(commit(d, b, Some(clone(a)), false) == Ok(Activated))
+    assert(commit(d, b, Some(clone(a)), false) == Ok(AlreadyActive))
+    assert(commit(d, c, Some(clone(b)), true) == Error("not the previous generation"))
+    let before = result.unwrap(heads(d))
+    assert(before.current == Some(clone(b)) && before.previous == Some(clone(a)))
+    assert(commit(d, a, Some(clone(b)), true) == Ok(Activated))
+    let after = result.unwrap(heads(d))
+    assert(after.current == Some(clone(a)) && after.previous == Some(clone(b)))
+    result.unwrap(std.file.write(d, "default.json", b"{}"))
+    let Error(_) = commit(d, c, None, false) else {
+        fail("overwrote unreadable state")
+    }
+    assert(result.unwrap(read(d, "default.json", 20)) == "{}")
+    let commit_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hash = digest(std.sha256.hash(b"compiler"))
+    let identity = "{\"commit\":\"\(commit_id)\",\"hirsel_sha256\":\"\(hash)\",\"generation_lease\":1}"
+    let raw = release_archive(identity, "", "")
+    let mut release = Release(
+        tag: "v1.2.3",
+        host: "darwin",
+        commit: clone(commit_id),
+        record: [1u8; 32],
+        archive: std.sha256.hash(raw),
+        size: list.len(raw),
+    )
+    let different = scoped fn(_d: Dir, _id: String) -> Result[bool, String] waits {
+        Ok(false)
+    }
+    let admit = scoped fn(_d: Dir, _phase: CatalogPhase) -> Result[(), String] waits {
+        Ok(())
+    }
+    let refuse = scoped fn(
+        _stage: Dir,
+        _version: String,
+        _target: String,
+    ) -> Result[(), String] waits {
+        fail("unapproved smoke")
+    }
+    assert(
+        transaction(d, "/tools", release, Install(clone(raw)), admit, different, refuse)
+            == Error("host mismatch"),
+    )
+    let Error(NotFound) = host.stat(d, "toolchains") else {
+        fail("wrote with wrong authority")
+    }
+    release.host = TEST_HOST
+    for (
+        extra,
+        fields,
+        why,
+    ) in [
+        ("\"libexec/hirsel/pack_host\",", "", "unsorted host role"),
+        ("", "\"version\":1,", "duplicate release metadata field"),
+    ] {
+        let bad = release_archive(identity, extra, fields)
+        let tree = result.unwrap(verify(bad, std.sha256.hash(bad), DEFAULT))
+        assert(check_release(tree, release.host, release.commit) == Error(clone(why)))
+    }
+    release.commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert(
+        transaction(d, "/tools", release, Install(clone(raw)), admit, different, refuse)
+            == Error("compiler differs from signed release"),
+    )
+    release.commit = clone(commit_id)
+    let state = result.unwrap(std.dir.create_dir_all(d, ".install"))
+    result.unwrap(std.file.write(state, "lock", b""))
+    result
+        .unwrap(std.file.write(
+        state,
+        "owner.json",
+        b"{\"v\":2,\"install_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    ))
+    let revoked = scoped fn(_d: Dir, _phase: CatalogPhase) -> Result[(), String] waits {
+        Error("revoked")
+    }
+    assert(
+        transaction(d, "/tools", release, Install(clone(raw)), revoked, different, refuse)
+            == Error("revoked"),
+    )
+    assert(result.unwrap(absent(d, "toolchains")))
+    assert(result.unwrap(absent(state, "lease-\(digest(release.archive))")))
+    assert(
+        transaction(d, "/tools", release, Install(clone(raw)), admit, different, refuse)
+            == Error("cannot create executable bin/ld.lld"),
+    )
+    let Error(NotFound) = host.stat(d, "toolchains/v1.2.3/\(TEST_HOST)/staging-generation") else {
+        fail("leaked stage")
+    }
+    let Error(NotFound) = host.stat(state, "default.json") else {
+        fail("activated a partial generation")
+    }
+    let hash_id = digest(release.record)
+    assert(
+        transaction(d, "/tools", release, Activate(None), admit, different, refuse)
+            == Error("missing generation"),
+    )
+    let mut shared = result.unwrap(lock_file(state, "lease-\(digest(release.archive))", false))
+    assert(result.unwrap(host.try_lock_shared(mut shared)))
+    let collect = Collect(dry: false, quiescent: true)
+    assert(
+        transaction(d, "/tools", release, collect, admit, different, refuse)
+            == Ok(Retained("leased")),
+    )
+    drop(take shared)
+    assert(commit(state, a, None, false) == Ok(Activated))
+    let aliases = scoped fn(_d: Dir, id: String) -> Result[bool, String] waits {
+        Ok(id == a)
+    }
+    assert(
+        transaction(d, "/tools", release, collect, admit, aliases, refuse)
+            == Ok(Retained("default")),
+    )
+    assert(commit(state, b, Some(clone(a)), false) == Ok(Activated))
+    assert(
+        transaction(d, "/tools", release, collect, admit, aliases, refuse)
+            == Ok(Retained("previous")),
+    )
+    result.unwrap(std.file.write(state, "keep-\(hash_id)", b""))
+    assert(
+        transaction(d, "/tools", release, collect, admit, different, refuse)
+            == Ok(Retained("keep")),
+    )
+    result.unwrap(host.remove(state, "keep-\(hash_id)"))
+    assert(
+        transaction(d, "/tools", release, collect, admit, different, refuse)
+            == Error("missing generation"),
+    )
+    let path = "toolchains/\(release.tag)/\(release.host)/\(digest(release.archive))"
+    let root = result.unwrap(std.dir.create_dir_all(d, path))
+    result.unwrap(std.file.write(root, "install-receipt.json", b"unowned"))
+    assert(
+        transaction(d, "/tools", release, collect, admit, different, refuse)
+            == Error("wrong installation receipt"),
+    )
+    assert(result.unwrap(read(root, "install-receipt.json", 7)) == "unowned")
+    assert(result.unwrap(heads(state)).current == Some(clone(b)))
+}
+
+@test
+fn activation_and_rollback(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    exercise_manager(d)
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn archive_gzip_members() {
+    let mut tar: Bytes = []
+    header(mut tar, "kit", b'0', 420, "", 70000)
+    list.fill(mut tar, 70000, 42)
+    list.fill(mut tar, 512 - 70000 % 512 + 1024, 0)
+    let mut raw: Bytes = []
+    let level = option.unwrap(std.flate.checked_level(1))
+    std.flate.encode(mut raw, Gzip, list.slice(tar, 0, 257), level)
+    std.flate.encode(mut raw, Gzip, list.slice(tar, 257, list.len(tar)), level)
+    let mut limits = DEFAULT
+    limits.expanded = list.len(tar)
+    let tree = result.unwrap(verify(raw, std.sha256.hash(raw), limits))
+    let body = result.unwrap(release_file(tree, "kit", false))
+    assert(list.len(body) == 70000 && body[69999] == 42)
+    limits.expanded -= 1
+    let Error(why) = verify(raw, std.sha256.hash(raw), limits) else {
+        fail("per-stream expansion limit")
+    }
+    assert(why == "invalid or oversized gzip stream")
+    list.push(mut raw, 0)
+    let Error(_) = verify(raw, std.sha256.hash(raw), DEFAULT) else {
+        fail("trailing data")
+    }
+}
+
+fn check_maintenance(d: Dir) waits {
+    let state = result.unwrap(std.dir.create_dir_all(d, ".install"))
+    result.unwrap(std.file.write(state, "lock", b""))
+    result
+        .unwrap(std.file.write(
+        state,
+        "owner.json",
+        b"{\"v\":2,\"install_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    ))
+    let a = digest([10u8; 32])
+    let b = digest([11u8; 32])
+    let partial = "partial-\(a)-2"
+    let unmanaged = "partial-\(a)-02"
+    result.unwrap(std.file.write(state, partial, b"a"))
+    result.unwrap(std.file.write(state, unmanaged, b"user"))
+    let cache = result.unwrap(std.dir.create_dir_all(state, "archives"))
+    result.unwrap(std.file.write(cache, a, b"aa"))
+    result.unwrap(std.file.write(cache, b, b"bb"))
+    let mut victims: List[String] = []
+    result.unwrap(collect_cache(cache, 0, 2, true, mut victims))
+    assert(victims == ["archives/\(a)"])
+    let week = 604800000000000i64
+    let dry = result.unwrap(maintain(d, week + 1, true, Some(clone(partial))))
+    assert(dry == ["archives/\(b)", "archives/\(a)"])
+    assert(result.unwrap(read(cache, a, 2)) == "aa")
+    let kept = result.unwrap(maintain(d, week, false, Some(clone(partial))))
+    assert(list.is_empty(kept))
+    let cleaned = result.unwrap(maintain(d, week + 1, false, None))
+    assert(cleaned == [clone(partial), "archives/\(b)", "archives/\(a)"])
+    assert(
+        result.unwrap(absent(state, partial))
+            && result.unwrap(absent(cache, a))
+            && result.unwrap(absent(cache, b)),
+    )
+    assert(result.unwrap(read(state, unmanaged, 4)) == "user")
+    assert(list.is_empty(result.unwrap(maintain(d, week + 1, false, None))))
+}
+
+@test
+fn cache_maintenance(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    check_maintenance(d)
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+fn manager_start(home: Dir) waits {
+    for name in [
+        "/",
+        "/usr/local",
+        "/etc",
+        "/opt/homebrew/bin",
+        "/mine/../a",
+        "/mine:tmp",
+        "/home/\n",
+        "tools",
+    ] {
+        assert(!valid_prefix(name))
+    }
+    assert(valid_prefix("/usr-local/hirsel"))
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    result.unwrap(std.file.write(home, "personal", b"data"))
+    assert(initialize_state(home, a) == Error("unowned nonempty prefix"))
+    assert(result.unwrap(absent(home, ".install")))
+    assert(result.unwrap(read(home, "personal", 4)) == "data")
+    result.unwrap(host.remove(home, "personal"))
+    assert(initialize_state(home, a) == Ok(clone(a)))
+    assert(initialize_state(home, b) == Ok(clone(a)))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    let mut lock = result.unwrap(lock_file(state, "lock", false))
+    assert(result.unwrap(host.try_lock(mut lock)))
+    assert(initialize_state(home, b) == Error("manager busy"))
+    drop(take lock)
+    result.unwrap(std.file.write(state, "owner.json", b"{}"))
+    assert(initialize_state(home, b) == Error("invalid owner"))
+    assert(result.unwrap(read(state, "owner.json", 2)) == "{}")
+}
+
+@test
+fn manager_initialization(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    manager_start(d)
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}

@@ -1,0 +1,119 @@
+type Cached {
+    name: String,
+    size: u64,
+    modified: i64,
+    inode: u64,
+}
+
+fn newest(a: Cached, b: Cached) -> Order {
+    if a.modified > b.modified {
+        return Less
+    }
+    if a.modified < b.modified {
+        return Greater
+    }
+    list.compare_bytes(string.as_bytes(b.name), string.as_bytes(a.name))
+}
+
+fn scratch(name: String) -> bool {
+    if name == "staging-archive" {
+        return true
+    }
+    let Some(rest) = string.strip_prefix(name, "partial-") else {
+        return false
+    }
+    let Some((hash, size)) = string.split_once(rest, "-") else {
+        return false
+    }
+    let Ok(count) = int.parse::[u64](size) else {
+        return false
+    }
+    hex_text(hash, 64) && "\(count)" == size
+}
+
+fn inspect(d: Dir, name: String) -> Result[Cached, String] waits {
+    let info = host.stat(d, name) ?=> |_| "cannot inspect archive"
+    let File = info.kind else {
+        return Error("unexpected archive object")
+    }
+    Ok(Cached(name: clone(name), size: info.size, modified: info.modified_ns, inode: info.inode))
+}
+
+fn discard(d: Dir, item: Cached, dry: bool) -> Result[(), String] waits {
+    let mut handle = lock_file(d, item.name, false)?
+    if !(host.try_lock(mut handle) ?=> |_| "cannot lock archive") {
+        return Error("archive in use")
+    }
+    let observed = inspect(d, item.name)?
+    if item.inode != observed.inode
+        || item.modified != observed.modified
+        || item.size != observed.size {
+        return Error("archive changed during collection")
+    }
+    if !dry {
+        host.remove(d, item.name) ?=> |_| "cannot remove archive"
+        host.sync_dir(d) ?=> |_| "removed archive but not synced"
+    }
+    Ok(())
+}
+
+fn collect_cache(
+    d: Dir,
+    now_ns: i64,
+    capacity: u64,
+    dry: bool,
+    mut removed: List[String],
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list cached archives"
+    let mut archives: List[Cached] = []
+    for entry in entries {
+        if hex_text(entry.name, 64) {
+            list.push(mut archives, inspect(d, entry.name)?)
+        }
+    }
+    std.list.sort(mut archives, newest)
+    let mut room = capacity
+    let lifetime = 604800000000000i64
+    for item in archives {
+        if item.modified < now_ns - lifetime || item.size > room {
+            discard(d, item, dry)?
+            list.push(mut removed, "archives/\(item.name)")
+        } else {
+            room -= item.size
+        }
+    }
+    Ok(())
+}
+
+pub fn maintain(
+    home: Dir,
+    now_ns: i64,
+    dry: bool,
+    keep: Option[String],
+) -> Result[List[String], String] waits {
+    if now_ns < 0 {
+        return Error("invalid archive collection time")
+    }
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let mut lock = lock_file(state, "lock", false)?
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    owner_id(state)?
+    let mut removed: List[String] = []
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(state, mut entries, None) ?=> |_| "cannot inspect manager state"
+    for entry in entries {
+        if scratch(entry.name) && keep != Some(clone(entry.name)) {
+            let item = inspect(state, entry.name)?
+            discard(state, item, dry)?
+            list.push(mut removed, clone(entry.name))
+        }
+    }
+    if !absent(state, "archives")? {
+        let cache = host.open_dir(state, "archives") ?=> |_| "cannot open archive cache"
+        collect_cache(cache, now_ns, DEFAULT.compressed, dry, mut removed)?
+    }
+    Ok(take removed)
+}

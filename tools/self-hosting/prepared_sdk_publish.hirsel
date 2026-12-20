@@ -1,0 +1,209 @@
+fn publish_client(d: Dir, client: String, browser: bool) -> Result[(), String] waits {
+    let mut shared = sdk_protocol_data.client_files(browser)
+    for (name, data) in sdk_protocol_data.ts_protocol_files(true) {
+        if string.ends_with(name, ".js") || string.ends_with(name, ".d.ts") {
+            list.push(mut shared, ("protocol/\(name)", clone(data)))
+        }
+    }
+    inventory(mut shared)
+    sdk_describe.publish(d, client, shared)
+}
+
+fn module_order(a: String, b: String) -> Order {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn inventory(mut files: List[(String, Bytes)]) {
+    let mut names: List[String] = []
+    for (name, _) in files {
+        if name != "node.js"
+            && name != "node-kept.js"
+            && (string.ends_with(name, ".js") || name == "manifest.json") {
+            list.push(mut names, clone(name))
+        }
+    }
+    list.sort_stable(mut names, module_order)
+    list.push(mut names, "modules.json")
+    let mut out = std.json.builder()
+    std.json.begin_array(mut out)
+    for name in names {
+        std.json.builder_string(mut out, name)
+    }
+    std.json.end_array(mut out)
+    let mut doc = std.json.finish_builder(take out)
+    string.push(mut doc, "\n")
+    list.push(mut files, ("modules.json", clone(string.as_bytes(doc))))
+}
+
+fn publish_ts(
+    d: Dir,
+    path: String,
+    browser: bool,
+    manifest: String,
+    raw: Bytes,
+    copy_path: Option[String],
+    http: Option[sdk_describe.Http],
+) -> Result[(), String] waits {
+    if std.path.name(path) == "client" {
+        return Error("SDK output collides with shared client")
+    }
+    let client = match std.path.parent(path) {
+        Some(dir) => "\(dir)/client",
+        None => "client",
+    }
+    if let Some(dump_path) = copy_path {
+        if dump_path == path
+            || dump_path == client
+            || string.starts_with(dump_path, "\(path)/")
+            || string.starts_with(dump_path, "\(client)/") {
+            return Error("--describe-out must be outside the SDK directories")
+        }
+    }
+    let defaults = match http {
+        Some(api) => clone(api.defaults),
+        None => [],
+    }
+    let source = evaluator.mcp_schema.typescript_http(
+        manifest,
+        sdk_protocol_data.namespace(),
+        sdk_protocol_data.queries(),
+        defaults,
+    )?
+    let (binding, declarations) = if option.is_some(http) {
+        (
+            "import {bindHttp} from './http.js';",
+            "type PlaceHttp = ReturnType<typeof import('./http.js').bindHttp>;",
+        )
+    } else {
+        ("const bindHttp = () => ({});", "type PlaceHttp = Record<never, never>;")
+    }
+    let place = "\(binding)\n\(sdk_protocol_data.place_js())"
+    let types = "\(declarations)\n\(sdk_protocol_data.place_types())"
+    let mut files: List[
+        (String, Bytes),
+    ] = [
+        ("codec.js", clone(string.as_bytes(source.codec_js))),
+        ("codec.d.ts", clone(string.as_bytes(source.codec_types))),
+        ("entries.js", clone(string.as_bytes(source.entries_js))),
+        ("entries.d.ts", clone(string.as_bytes(source.entries_types))),
+        ("manifest.json", clone(string.as_bytes(manifest))),
+        ("place.js", clone(string.as_bytes(place))),
+        ("place.d.ts", clone(string.as_bytes(types))),
+    ]
+    if let Some(api) = http {
+        let js = "\(sdk_protocol_data.http_js())\(api.javascript)"
+        list.push(mut files, ("http.js", clone(string.as_bytes(js))))
+        list.push(mut files, ("http.d.ts", clone(string.as_bytes(api.declarations))))
+    }
+    if !browser {
+        list.push(mut files, ("package.json", b"{\"type\":\"module\"}\n"))
+    }
+    inventory(mut files)
+    publish_client(d, client, browser)?
+    sdk_describe.publish(d, path, files)?
+    if let Some(dump_path) = copy_path {
+        std.file.replace(d, dump_path, raw) ?=> |_| "cannot write --describe-out file"
+    }
+    Ok(())
+}
+
+fn publish_compute(
+    d: Dir,
+    file: String,
+    path: String,
+    package: Option[String],
+) -> Result[(), String] waits {
+    let mut wasm: Bytes = []
+    if string.is_empty(file) {
+        return Error("expected a compiled Wasm compute module")
+    }
+    std.file.read(d, mut wasm, file) ?=> |_| "cannot read compiled Wasm compute module"
+    let section = evaluator.compute_parity_plan.compute_section(wasm)?
+    let api = evaluator.mcp_schema.compute_types(
+        section,
+        compute_templates.declarations(),
+        compute_templates.packet_types(),
+    )?
+    let packet = if api.packet {
+        Some(compute_templates.packet_js())
+    } else {
+        None
+    }
+    let js = compute_loader.javascript(
+        compute_templates.sdk_compute(),
+        compute_templates.sdk_namespace(),
+        compute_templates.sdk_codec(),
+        packet,
+        std.sha256.hash(wasm),
+        api.hash,
+    )?
+    if !api.packet {
+        let _ = compute_loader.scalar_size(js, 32768)?
+    }
+    let mut files: List[
+        (String, Bytes),
+    ] = [
+        ("index.js", clone(string.as_bytes(js.index))),
+        ("index.d.ts", clone(string.as_bytes(api.declarations))),
+        ("codec.js", clone(string.as_bytes(js.codec))),
+        ("codec.d.ts", string.into_bytes(compute_templates.codec_types())),
+    ]
+    if let Some(extra) = js.packet {
+        list.push(mut files, ("packet.js", clone(string.as_bytes(extra))))
+    }
+    if let Some(name) = package {
+        let mut quoted = string.new()
+        std.json.push_quoted(mut quoted, name)
+        let doc = "{\"exports\":{\"default\":\"./index.js\",\"types\":\"./index.d.ts\"},\"name\":\(quoted),\"type\":\"module\"}\n"
+        list.push(mut files, ("package.json", string.into_bytes(take doc)))
+    }
+    let modules = if api.packet {
+        b"[\"codec.js\",\"index.js\",\"packet.js\",\"compute.wasm\",\"modules.json\"]\n"
+    } else {
+        b"[\"codec.js\",\"index.js\",\"compute.wasm\",\"modules.json\"]\n"
+    }
+    list.push(mut files, ("modules.json", take modules))
+    list.push(mut files, ("compute.wasm", take wasm))
+    sdk_describe.publish(d, path, files)
+}
+
+pub fn apple_package(
+    d: Dir,
+    path: String,
+    name: String,
+    slices: List[sdk_describe.Slice],
+) -> Result[(), String] waits {
+    if list.is_empty(slices) {
+        return Error("missing Apple slices")
+    }
+    let wire = match slices[0].product {
+        Compute(_) => None,
+        Embedded(..) => {
+            let step = result.unwrap(string.from_utf8(sdk_protocol_data.step_schema()))
+            let package = result.unwrap(string.from_utf8(sdk_protocol_data.package_info()))
+            Some(evaluator.mcp_schema.swift_protocol(step, package)?)
+        },
+    }
+    sdk_describe.publish_apple(
+        d,
+        path,
+        name,
+        slices,
+        wire,
+        scoped fn(
+            s: sdk_describe.Slice,
+            module: String,
+        ) -> Result[sdk_describe.Projection, String] {
+            let api = match s.product {
+                Compute(_) => evaluator.mcp_schema.swift_compute(s.descriptor, module)?,
+                Embedded(..) => evaluator.mcp_schema.swift_embedded(s.descriptor, s.target)?,
+            }
+            Ok(sdk_describe.Projection(
+                signature: clone(api.signature),
+                source: clone(api.source),
+                selection: clone(api.selection),
+                allowance: clone(api.allowance),
+            ))
+        },
+    )
+}

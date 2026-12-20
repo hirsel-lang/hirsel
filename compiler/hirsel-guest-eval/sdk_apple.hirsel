@@ -1,0 +1,296 @@
+pub type AppleBindings {
+    signature: String,
+    source: String,
+    allowance: String,
+    selection: String,
+}
+
+fn apple_projection(doc: std.json.Json, compute: bool) -> Result[String, String] {
+    let Obj(ms) = doc else {
+        return Error("missing product descriptor")
+    }
+    let mut result = "{"
+    for m in ms {
+        let name = text.as_string(m.key)
+        if name == "launch" || (compute && name != "state" && name != "entries") {
+            continue
+        }
+        if result != "{" {
+            string.push(mut result, ",")
+        }
+        std.json.push_quoted(mut result, name)
+        string.push(mut result, ":")
+        if name != "entries" {
+            std.json.push_json(mut result, m.value)
+            continue
+        }
+        let Arr(entries) = m.value else {
+            return Error("invalid Apple entries")
+        }
+        string.push(mut result, "[")
+        let mut first = true
+        for e in entries {
+            if !first {
+                string.push(mut result, ",")
+            }
+            first = false
+            let Obj(fields) = e else {
+                return Error("invalid Apple entry")
+            }
+            string.push(mut result, "{")
+            let mut start = true
+            for field in fields {
+                let key = text.as_string(field.key)
+                if key == "revision" {
+                    continue
+                }
+                if !start {
+                    string.push(mut result, ",")
+                }
+                start = false
+                std.json.push_quoted(mut result, key)
+                string.push(mut result, ":")
+                std.json.push_json(mut result, field.value)
+            }
+            string.push(mut result, "}")
+        }
+        string.push(mut result, "]")
+    }
+    string.push(mut result, "}")
+    region area {
+        let parsed = std.json.parse(area, take result) ?=> |_| "invalid Apple signature"
+        let mut signature = string.new()
+        std.json.push_canonical(mut signature, parsed) ?=> |_| "noncanonical Apple signature"
+        string.push(mut signature, "\n")
+        Ok(take signature)
+    }
+}
+
+pub fn swift_embedded(manifest: String, target: String) -> Result[AppleBindings, String] {
+    let m = decode_manifest(string.as_bytes(manifest))?
+    if m.target != target {
+        return Error("wrong Apple target")
+    }
+    region r {
+        let doc = std.json.parse(r, clone(manifest)) ?=> |_| "invalid Apple manifest"
+        let Some(launch) = pd_find(doc, "launch") else {
+            return Error("missing launch")
+        }
+        if pd_u64(launch, "abi", "launch")? != 4 {
+            return Error("unsupported Frame Pipe launch ABI")
+        }
+        let source = swift_place(m, true)?
+        Ok(AppleBindings(
+            signature: apple_projection(doc, false)?,
+            source: take source,
+            allowance: clone(m.n_place),
+            selection: "",
+        ))
+    }
+}
+
+fn apple_label(label: String, mut seen: Map[String, bool]) -> String {
+    let raw = string.as_bytes(label)
+    if list.is_empty(raw)
+        || std.int.is_ascii_digit(raw[0])
+        || label == "_"
+        || label == "limits"
+        || map.contains(seen, label) {
+        return "_"
+    }
+    for b in raw {
+        if b != b'_' && !std.int.is_ascii_alnum(b) {
+            return "_"
+        }
+    }
+    map.insert(mut seen, clone(label), true)
+    "`\(label)`"
+}
+
+fn apple_method(
+    mut out: String,
+    e: std.json.Json,
+    id: u64,
+    name: String,
+    role: String,
+    machine: String,
+) -> Result[String, String] {
+    let names = pd_strings(e, "parameterNames", "entry")?
+    pd_need(e, "parameters", "entry")?
+    let Some(Arr(parameters)) = pd_find(e, "parameters") else {
+        return Error("invalid Compute parameters")
+    }
+    let mut params = string.new()
+    let mut seen: Map[String, bool] = map.new()
+    let mut input = if seq.len(parameters) == 0 {
+        "let input = Data()\n"
+    } else {
+        "var input = Data()\n"
+    }
+    let mut j = 0u64
+    for item in parameters {
+        let ty = "Entry\(id)Arg\(j)"
+        let label = if j < list.len(names) {
+            apple_label(names[j], mut seen)
+        } else {
+            "_"
+        }
+        swift_codec(mut out, pd_codec(item, "parameter")?, ty, false)?
+        string.push(mut params, "\(label) p\(j): \(ty), ")
+        string.push(mut input, "input.append(try \(ty)Codec.encode(p\(j)))\n")
+        j += 1
+    }
+    let mut c = pd_codec_field(e, "result", "entry")?
+    let method = "public func \(swift_id(name))(\(params)limits: ComputeLimits) throws -> ComputeOutcome"
+    if role != "open" {
+        swift_codec(mut out, c, "Entry\(id)Result", false)?
+        return Ok(
+            "\(method)<Entry\(id)Result> {\n\(input)return try h_ctx.invoke(\(id), .\(role), input, limits).decode(Entry\(id)ResultCodec)\n}\n",
+        )
+    }
+    let root = c.root
+    let (result_name, open, codec) = if c.nodes[root].op == 0 {
+        (clone(machine), "openMachine", "HirselCodec(HirselUnit.self)")
+    } else if c.nodes[root].op == 17 && c.nodes[c.nodes[root].kids[0]].op == 0 {
+        c.root = c.nodes[root].kids[1]
+        let failure = "Entry\(id)Failure"
+        swift_codec(mut out, c, failure, false)?
+        (
+            "ComputeOpened<\(machine), \(failure)>",
+            "openResult", "HirselCodec(HirselResult<HirselUnit, \(failure)>.self)",
+        )
+    } else {
+        return Error("an open must return () or Result[(), E]")
+    }
+    string.push(mut out, "let Entry\(id)OpenCodec = \(codec)\n")
+    Ok(
+        "\(method)<\(result_name)> {\n\(input)return try ComputeSeat.\(open)(h_ctx, \(id), input, limits, Entry\(id)OpenCodec, \(machine).init)\n}\n",
+    )
+}
+
+fn apple_roles(
+    mut out: String,
+    desc: std.json.Json,
+    module: String,
+    state: bool,
+) -> Result[(), String] {
+    let mut tree: List[RustModule] = []
+    for group in ["Call", "Step", "View", "Open"] {
+        list.push(mut tree, rust_module("\(module)\(group)", 0))
+    }
+    let mut contexts: List[String] = ["ComputeSeat", "ComputeSeat", "ComputeSeat", "ComputeProduct"]
+    let mut paths: Map[(u64, String), u64] = map.new()
+    let mut keys: Map[List[String], bool] = map.new()
+    pd_need(desc, "entries", "descriptor")?
+    let Some(Arr(entries)) = pd_find(desc, "entries") else {
+        return Error("invalid Compute entries")
+    }
+    let mut i = 0u64
+    let machine = "\(module)Machine"
+    for e in entries {
+        if pd_u64(e, "id", "entry")? != i {
+            return Error("Compute entry is out of order")
+        }
+        if option.is_some(pd_find(e, "packetGrants")) && pd_bool(e, "packetGrants", "entry")? {
+            return Error("native Compute refuses packet traffic grants")
+        }
+        let path = pd_strings(e, "path", "entry")?
+        if list.len(path) < 2 || map.contains(keys, path) {
+            return Error("duplicate or malformed Compute path")
+        }
+        for part in path {
+            if string.is_empty(part) {
+                return Error("empty Compute export")
+            }
+        }
+        map.insert(mut keys, clone(path), true)
+        let role = pd_one_of(e, "role", "entry", ["call", "step", "view", "open"])?
+        if !state && role != "call" {
+            return Error("unexpected stateful entry")
+        }
+        let mut at = match role {
+            "call" => 0u64,
+            "step" => 1u64,
+            "view" => 2u64,
+            _ => 3u64
+        }
+        for j in 0u64 .. list.len(path) - 1 {
+            let key = (at, clone(path[j]))
+            if let Some(found) = option.copied(map.get(paths, key)) {
+                at = found
+            } else {
+                let next = list.len(tree)
+                let name = "H_\(next)"
+                let ctx = clone(contexts[at])
+                list.push(mut contexts, take ctx)
+                string.push(
+                    mut tree[at]
+                        .modules, "public var \(swift_id(path[j])): \(name) { \(name)(h_ctx: h_ctx) }\n",
+                )
+                list.push(mut tree, rust_module(name, at))
+                map.insert(mut paths, take key, next)
+                at = next
+            }
+        }
+        let method = apple_method(mut out, e, i, path[list.len(path) - 1], role, machine)?
+        string.push(mut tree[at].entries, method)
+        i += 1
+    }
+    while let Some(node) = list.pop(mut tree) {
+        let k = list.len(tree)
+        let body = "public struct \(node.name): Sendable {\nlet h_ctx: \(contexts[k])\n\(node.modules)\(node.entries)}\n"
+        if k >= 4 {
+            string.push(mut tree[node.parent].modules, body)
+        } else if k == 0 || state {
+            string.push(mut out, body)
+        }
+    }
+    string.push(
+        mut out, "public final class \(module)Compute: Sendable {\n    let product: ComputeProduct\n    let calls: ComputeSeat\n    public init() throws {\n        let slice = computeSlice()\n        product = try ComputeProduct(descriptor: slice.descriptor, wireBytes: slice.wireBytes, sites: slice.sites, mapKey: slice.mapKey)\n        calls = ComputeSeat(product)\n    }\n    public var call: \(module)Call { \(module)Call(h_ctx: calls) }\n",
+    )
+    if state {
+        string.push(
+            mut out, "    public var open: \(module)Open { \(module)Open(h_ctx: product) }\n}\npublic final class \(machine): Sendable {\n    let core: ComputeMachine\n    init(_ core: ComputeMachine) { self.core = core }\n    public var step: \(module)Step { \(module)Step(h_ctx: core.seat) }\n    public var view: \(module)View { \(module)View(h_ctx: core.seat) }\n    public var held: UInt64 { get throws { try core.held } }\n    public var retired: Bool { core.retired }\n    public func close() throws { try core.close() }\n",
+        )
+    }
+    string.push(mut out, "}\n")
+    Ok(())
+}
+
+pub fn swift_compute(section: String, module: String) -> Result[AppleBindings, String] {
+    if string.contains(section, "\n") || string.contains(section, "\r") {
+        return Error("noncompact Compute descriptor")
+    }
+    region r {
+        let doc = std.json.parse(r, clone(section)) ?=> |_| "invalid Compute descriptor"
+        pd_need(doc, "descriptor", "section")?
+        let Some(desc) = pd_find(doc, "descriptor") else {
+            return Error("missing descriptor")
+        }
+        let wire = pd_u64(desc, "wireBytes", "descriptor")?
+        let map_key = pd_bool(desc, "mapKey", "descriptor")?
+        let Some(Arr(sites)) = pd_find(desc, "sites") else {
+            return Error("missing sites")
+        }
+        if wire > 4294967295 || seq.len(sites) > 4294967295 {
+            return Error("invalid Compute limits")
+        }
+        let state = match pd_find(desc, "state") {
+            None | Some(Null) => false,
+            Some(node) => if option.is_some(std.json.as_text(node)) {
+                true
+            } else {
+                return Error("invalid Compute state")
+            }
+        }
+        let mut out = string.new()
+        apple_roles(mut out, desc, module, state)?
+        let selection = "return (\(rust_literal(section)), \(wire), \(seq.len(sites)), \(bool_text(map_key)))"
+        Ok(AppleBindings(
+            signature: apple_projection(desc, true)?,
+            source: take out,
+            allowance: "",
+            selection: take selection,
+        ))
+    }
+}

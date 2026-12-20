@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
-import {readFile} from 'node:fs/promises';
 
 function replace(text, from, to) {
-  assert.equal(text.split(from).length, 2, 'mutation must name exactly one source site');
-  return text.replace(from, to);
+  const pattern = from.trim().split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+  const sites = text.match(new RegExp(pattern, 'g')) ?? [];
+  assert.equal(sites.length, 1, 'mutation must name exactly one source site');
+  return text.replace(sites[0], to);
 }
 
 export const controls = {
@@ -77,19 +78,17 @@ export const corpusControls = {
   publish_valid_prefix: ['corpus_malformed_peers', /zero partial publication/],
 };
 
-async function reject(codec, name, law, message, corpus) {
+async function reject(codec, name, law, message, corpus, generated) {
   const {laws} = await import('./client.mjs');
   const control = controls[name];
   assert(control, `unknown control ${name}`);
   const target = control[2] ?? 'live';
-  const source = await readFile(new URL(`../../../../crates/hirsel-sdk/client/${target}.ts`, import.meta.url), 'utf8');
-  const patched = control[1](source);
   let applied = false;
   await assert.rejects(laws(codec, law, (module, text) => {
     if (module !== target) return text;
     applied = true;
-    return patched;
-  }, undefined, undefined, corpus), error => {
+    return control[1](text);
+  }, undefined, undefined, corpus, generated), error => {
     assert(error instanceof assert.AssertionError && (!message || message.test(error.message)),
       `${name} must fail ${law} at ${message ?? 'its assertion'}, got ${error.stack}`);
     return true;
@@ -98,12 +97,12 @@ async function reject(codec, name, law, message, corpus) {
   console.error(`${name}: REJECTED by ${law}${message ? ' at ' + message : ''}`);
 }
 
-export async function corpusMutations(codec, corpus, names) {
+export async function corpusMutations(codec, corpus, names, generated) {
   if (names.includes('all')) names = Object.keys(corpusControls);
   for (const name of names) {
     const [law, message] = corpusControls[name] ?? [];
     assert(law, `unknown corpus control ${name}`);
-    await reject(codec, name, law, message, corpus);
+    await reject(codec, name, law, message, corpus, generated);
   }
 }
 

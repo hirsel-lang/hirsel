@@ -2,7 +2,6 @@ use crate::{
     Code, Digest, Failure, MemberKind, Owner, Receipt, Result, Tag, fsx,
     host::HOST,
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
-    statements::Trust,
 };
 use hirsel_config_schema::install_layout;
 use rustix::{
@@ -28,33 +27,6 @@ pub(crate) struct Authorization {
     pub sequence: u64,
     pub digest: Digest,
     pub envelope: String,
-}
-
-pub fn embedded_release_trust() -> Result<Trust> {
-    let embedded = Trust::update(ROOT, KEYS, 0)?;
-    let Some(home) = std::env::var_os("HIRSEL_HOME")
-        .map(PathBuf::from)
-        .or_else(|| hirsel_config_schema::dirs::home().map(|home| home.join(".hirsel")))
-    else {
-        return Ok(embedded);
-    };
-    let path = home.join(STATE).join("release-keys.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(embedded);
-    };
-    let Ok(cached) = serde_json::from_slice::<Authorization>(&bytes) else {
-        return Ok(embedded);
-    };
-    if cached.sequence <= embedded.sequence {
-        return Ok(embedded);
-    }
-    Ok(Trust::cached(
-        ROOT,
-        cached.envelope.as_bytes(),
-        cached.sequence,
-        cached.digest,
-    )
-    .unwrap_or(embedded))
 }
 
 pub(crate) fn state(home: &Path) -> Result<Option<OwnedFd>> {
@@ -222,22 +194,8 @@ pub struct GenerationHelper {
 }
 
 impl GenerationHelper {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn file(&self) -> &std::fs::File {
-        &self.file
-    }
-
     pub fn into_parts(self) -> (PathBuf, std::fs::File) {
         (self.path, self.file)
-    }
-
-    /// Build a command that executes the already-verified open descriptor.
-    /// Keep `self` alive until the command spawns.
-    pub fn command(&self) -> std::process::Command {
-        crate::host::exec_command(&self.file, &self.path)
     }
 }
 
@@ -297,26 +255,6 @@ pub fn generation_helper(root: &Path, name: &str) -> Result<Option<GenerationHel
         path: root.join(path),
         file: image,
     }))
-}
-
-pub fn compiler_lease(executable: &Path) -> Result<Option<OwnedFd>> {
-    let Some((home, root, generation, state)) = managed(executable)? else {
-        return Ok(None);
-    };
-    let lease = acquire_lease(&state, generation.archive, false, false)?
-        .ok_or_else(|| Failure::new(Code::Busy, "generation is being collected"))?;
-    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
-        .map_err(fsx::fs("reopen leased generation"))?;
-    read_receipt(
-        &dir,
-        &owned_id(&state)?,
-        home,
-        &generation.tag,
-        generation.archive,
-    )?;
-    rustix::io::fcntl_setfd(&lease, rustix::io::FdFlags::empty())
-        .map_err(fsx::fs("inherit compiler generation lease"))?;
-    Ok(Some(lease))
 }
 
 pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> Option<i32> {

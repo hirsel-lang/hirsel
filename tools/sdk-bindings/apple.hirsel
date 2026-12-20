@@ -1,0 +1,283 @@
+pub type Product = Compute(String) | Embedded(anchor: String, product_header: Bytes)
+
+pub type Slice {
+    target: String,
+    archive: Bytes,
+    header: Bytes,
+    descriptor: String,
+    product: Product,
+}
+
+pub type Projection {
+    signature: String,
+    source: String,
+    selection: String,
+    allowance: String,
+}
+
+type Platform {
+    dir: String,
+    family: String,
+    condition: String,
+    simulator: bool
+}
+
+fn platform(target: String) -> Result[Platform, String] {
+    match target {
+        "aarch64-apple-darwin" => Ok(Platform(
+            dir: "macos-arm64",
+            family: "macos",
+            condition: "os(macOS)",
+            simulator: false,
+        )),
+        "aarch64-apple-ios" => Ok(Platform(
+            dir: "ios-arm64",
+            family: "ios",
+            condition: "os(iOS) && !targetEnvironment(simulator)",
+            simulator: false,
+        )),
+        "aarch64-apple-ios-sim" => Ok(Platform(
+            dir: "ios-arm64-simulator",
+            family: "ios",
+            condition: "os(iOS) && targetEnvironment(simulator)",
+            simulator: true,
+        )),
+        _ => Error("unknown Apple slice"),
+    }
+}
+
+fn word_at(raw: Bytes, i: u64) -> bool {
+    i < list.len(raw) && (std.int.is_ascii_alnum(raw[i]) || raw[i] == b'_')
+}
+
+fn symbol_in(header: Bytes, symbol: String) -> bool {
+    let Some(text) = string.view_utf8(header) else {
+        return false
+    }
+    let mut at = 0u64
+    while let Some(i) = string.find(text, at, symbol) {
+        at = i + string.byte_len(symbol)
+        if (i == 0 || !word_at(header, i - 1)) && !word_at(header, at) {
+            return true
+        }
+    }
+    false
+}
+
+fn validation(s: Slice, embedded: bool) -> Result[(), String] {
+    if list.len(s.archive) < 8
+        || list.slice(s.archive, 0, 8) != b"!<arch>\n"
+        || list.is_empty(s.header) {
+        return Error("missing Apple static library or header")
+    }
+    match s.product {
+        Compute(symbol) => {
+            let Some(hex) = string.strip_prefix(symbol, "hirsel_compute_v2_") else {
+                return Error("invalid Compute symbol")
+            }
+            if embedded || string.is_empty(hex) || !lower_hex(hex) || !symbol_in(s.header, symbol) {
+                return Error("invalid Compute slice symbol or header")
+            }
+        },
+        Embedded(anchor: anchor, product_header: header) => {
+            if !embedded
+                || string.byte_len(anchor) != 16
+                || !symbol_in(header, "hirsel_embed_v4_require_anchor_\(anchor)") {
+                return Error("invalid embedded Place anchor or header")
+            }
+            for b in string.as_bytes(anchor) {
+                if !std.int.is_ascii_hex(b) {
+                    return Error("invalid embedded Place anchor")
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn lower_hex(raw: String) -> bool {
+    for b in string.as_bytes(raw) {
+        if !std.int.is_ascii_hex(b) || std.int.to_ascii_lower(b) != b {
+            return false
+        }
+    }
+    true
+}
+
+fn data_literal(data: Bytes) -> String {
+    let mut out = "Data(["
+    for b in std.sha256.hash(data) {
+        if out != "Data([" {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(b)")
+    }
+    string.push(mut out, "])")
+    take out
+}
+
+fn apple_text(mut files: List[(String, Bytes)], name: String, content: String) {
+    list.push(mut files, (clone(name), clone(string.as_bytes(content))))
+}
+
+fn library_row(p: Platform, name: String) -> String {
+    let variant = if p.simulator {
+        "            <key>SupportedPlatformVariant</key>\n            <string>simulator</string>\n"
+    } else {
+        ""
+    }
+    "        <dict>\n            <key>HeadersPath</key>\n            <string>Headers</string>\n            <key>LibraryIdentifier</key>\n            <string>\(p.dir)</string>\n            <key>LibraryPath</key>\n            <string>lib\(name).a</string>\n            <key>SupportedArchitectures</key>\n            <array>\n                <string>arm64</string>\n            </array>\n            <key>SupportedPlatform</key>\n            <string>\(p.family)</string>\n\(variant)        </dict>\n"
+}
+
+fn library_files(
+    mut files: List[(String, Bytes)],
+    slice: Slice,
+    base: String,
+    name: String,
+    core: String,
+) {
+    list.push(mut files, ("\(base)/lib\(name).a", clone(slice.archive)))
+    let headers = "\(base)/Headers"
+    let map = match slice.product {
+        Compute(_) => {
+            list.push(mut files, ("\(headers)/hirsel_compute.h", clone(slice.header)))
+            "header \"hirsel_compute.h\""
+        },
+        Embedded(product_header: header, ..) => {
+            list.push(mut files, ("\(headers)/hirsel_embed.h", clone(slice.header)))
+            list.push(mut files, ("\(headers)/hirsel_product.h", clone(header)))
+            "header \"hirsel_embed.h\"\n    header \"hirsel_product.h\"\n    link framework \"CoreFoundation\"\n    link framework \"Security\""
+        },
+    }
+    apple_text(
+        mut files, "\(headers)/module.modulemap", "module \(core) {\n    \(map)\n    export *\n}\n",
+    )
+}
+
+pub fn publish_apple(
+    d: Dir,
+    path: String,
+    name: String,
+    slices: List[Slice],
+    wire: Option[String],
+    render: scoped fn(Slice, String) -> Result[Projection, String],
+) -> Result[(), String] waits {
+    if !std.path.is_valid(path) || list.is_empty(slices) {
+        return Error("missing Apple output path or slices")
+    }
+    for b in string.as_bytes(name) {
+        if !std.int.is_ascii_alnum(b) && b != b'-' && b != b'_' {
+            return Error("invalid Apple package name")
+        }
+    }
+    let module = swift_module(name)?
+    let core = "\(module)Core"
+    let bundle = "\(core).xcframework"
+    let dir = "Sources/\(module)"
+    let mut files: List[(String, Bytes)] = []
+    let mut seen: Map[String, bool] = map.new()
+    let mut rows: List[(String, String)] = []
+    let mut signature = string.new()
+    let mut source = string.new()
+    let mut selector = string.new()
+    let embedded = option.is_some(wire)
+    for i in 0u64 .. list.len(slices) {
+        let s = view slices[i]
+        let p = platform(s.target)?
+        if map.contains(seen, p.dir) {
+            return Error("repeated Apple slice")
+        }
+        map.insert(mut seen, clone(p.dir), true)
+        validation(s, embedded)?
+        let api = render(s, module)?
+        if i == 0 {
+            signature = clone(api.signature)
+            source = clone(api.source)
+            string.push(mut selector, "    #if ")
+        } else {
+            if signature != api.signature {
+                return Error("TargetDependentEntries(\(slices[0].target), \(s.target))")
+            }
+            string.push(mut selector, "    #elseif ")
+        }
+        string.push(mut selector, "\(p.condition)\n")
+        if let Embedded(anchor: anchor, ..) = s.product {
+            let digest = data_literal(s.archive)
+            string.push(
+                mut selector, "    hirsel_embed_v4_require_anchor_\(anchor)()\n    return (\(digest), \"\(s.target)\", \(api.allowance))\n",
+            )
+            apple_text(mut files, "manifests/\(p.dir).json", s.descriptor)
+        } else {
+            string.push(mut selector, "    \(api.selection)\n")
+        }
+        list.push(mut rows, (clone(p.dir), library_row(p, name)))
+        library_files(mut files, s, "\(bundle)/\(p.dir)", name, core)
+    }
+    string.push(
+        mut selector,
+        "    #else\n    #error(\"This package requires an Apple XCFramework slice\")\n    #endif\n}\n",
+    )
+    std.list.sort(
+        mut rows,
+        scoped fn(a: (String, String), b: (String, String)) -> Order {
+            list.compare_bytes(string.as_bytes(a.0), string.as_bytes(b.0))
+        },
+    )
+    let mut xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>AvailableLibraries</key>\n    <array>\n"
+    for (_, row) in rows {
+        string.push(mut xml, row)
+    }
+    string.push(
+        mut xml,
+        "    </array>\n    <key>CFBundlePackageType</key>\n    <string>XFWK</string>\n    <key>XCFrameworkFormatVersion</key>\n    <string>1.0</string>\n</dict>\n</plist>\n",
+    )
+    apple_text(mut files, "\(bundle)/Info.plist", xml)
+    let mut platforms: List[String] = []
+    if map.contains(seen, "ios-arm64") || map.contains(seen, "ios-arm64-simulator") {
+        list.push(mut platforms, ".iOS(\"26.0\")")
+    }
+    if map.contains(seen, "macos-arm64") {
+        list.push(mut platforms, ".macOS(\"26.0\")")
+    }
+    let mut floors = string.new()
+    string.join(mut floors, platforms, ", ")
+    let mut deps = ""
+    let mut products = ""
+    if let Some(protocol) = wire {
+        let mut sources = swift_sources()
+        list.push(
+            mut sources,
+            ("Sources/HirselCore/Protocol.swift", clone(string.as_bytes(protocol))),
+        )
+        let (_, kernel) = publish_kernel(d, path, take sources)?
+        deps = "    dependencies: [.package(path: \"../\(kernel)\")],\n"
+        products = ", .product(name: \"HirselCore\", package: \"\(kernel)\"), .product(name: \"HirselLive\", package: \"\(kernel)\")"
+        apple_text(mut files, "projection.json", signature)
+        apple_text(mut files, "\(dir)/Place.swift", source)
+        let fp = data_literal(string.as_bytes(signature))
+        apple_text(
+            mut files, "\(dir)/Entries.swift", "import \(core)\nimport Foundation\nlet manifest_fp = \(fp)\nfunc embeddedImage() -> (digest: Data, target: String, allowance: UInt64) {\n\(selector)\nlet embedPackage = \"\(name)\"\n",
+        )
+        apple_text(mut files, "\(dir)/EmbedInputs.swift", "import \(core)\n\(swift_embedinputs())")
+        apple_text(
+            mut files, "\(dir)/EmbeddedPlace.swift", "import \(core)\n\(swift_embeddedplace())",
+        )
+        apple_text(
+            mut files, "\(dir)/LocalTransport.swift", "import \(core)\n\(swift_localtransport())",
+        )
+    } else {
+        list.push(mut files, ("\(dir)/Codec.swift", swift_codec_source()))
+        apple_text(
+            mut files, "\(dir)/ComputeRuntime.swift", "import \(core)\n\(swift_computeruntime())",
+        )
+        apple_text(
+            mut files, "\(dir)/Compute.swift", "import Foundation\nimport \(core)\nfunc computeSlice() -> (descriptor: String, wireBytes: UInt32, sites: UInt32, mapKey: Bool) {\n\(selector)\n\(source)",
+        )
+    }
+    apple_text(
+        mut files,
+        "Package.swift", "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(\n    name: \"\(module)\",\n    platforms: [\(floors)],\n    products: [.library(name: \"\(module)\", targets: [\"\(module)\"])],\n\(deps)    targets: [.binaryTarget(name: \"\(core)\", path: \"\(bundle)\"), .target(name: \"\(module)\", dependencies: [\"\(core)\"\(products)])]\n)\n",
+    )
+    publish(d, path, files)
+}

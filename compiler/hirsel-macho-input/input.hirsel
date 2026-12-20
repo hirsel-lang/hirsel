@@ -1,0 +1,294 @@
+pub type Command {
+    kind: u64,
+    offset: u64,
+    size: u64
+}
+
+pub type Section {
+    name: Bytes,
+    segment: Bytes,
+    flags: u64,
+    addr: u64,
+    size: u64,
+    offset: u64,
+    relocations: u64,
+    count: u64,
+}
+
+pub type Symbol {
+    name: Bytes,
+    kind: u8,
+    section: u8,
+    desc: u16,
+    value: u64
+}
+
+pub type File {
+    cpu: u64,
+    subtype: u64,
+    kind: u64,
+    commands: List[Command],
+    sections: List[Section],
+    symbols: List[Symbol]
+}
+
+fn fits(raw: Bytes, offset: u64, size: u64) -> bool {
+    offset <= list.len(raw) && size <= list.len(raw) - offset
+}
+
+fn read32(raw: Bytes, at: u64) -> u64 {
+    int.widen::[u32, u64](list.word_le(raw, at))
+}
+
+pub fn u32_at(raw: Bytes, at: u64) -> Option[u32] {
+    if fits(raw, at, 4) {
+        Some(list.word_le(raw, at))
+    } else {
+        None
+    }
+}
+
+pub fn debug(s: Symbol) -> bool {
+    (s.kind & 0xe0) != 0
+}
+
+pub fn defines(s: Symbol) -> bool {
+    let k = s.kind & 14
+    !debug(s) && (s.kind & 1) != 0 && (k == 14 || k == 2 || k == 10 || (k == 0 && s.value != 0))
+}
+
+pub fn imports(s: Symbol) -> bool {
+    let k = s.kind & 14
+    !debug(s) && (k == 12 || (k == 0 && (s.kind & 1) != 0 && s.value == 0))
+}
+
+fn name_end(raw: Bytes, at: u64, end: u64) -> u64 {
+    let mut i = at
+    while i < end && raw[i] != 0 {
+        i += 1
+    }
+    i
+}
+
+fn fixed(raw: Bytes, at: u64) -> Bytes {
+    clone(list.slice(raw, at, name_end(raw, at, at + 16)))
+}
+
+pub fn section_kind(s: Section) -> u64 {
+    s.flags & 255
+}
+
+fn virtual_section(flags: u64) -> bool {
+    let k = flags & 255
+    k == 1 || k == 12 || k == 18
+}
+
+pub fn content(raw: Bytes, s: Section) -> Option[Bytes] {
+    if virtual_section(s.flags) || !fits(raw, s.offset, s.size) {
+        return None
+    }
+    Some(clone(list.slice(raw, s.offset, s.offset + s.size)))
+}
+
+fn segment(raw: Bytes, at: u64, size: u64, mut sections: List[Section]) -> Result[(), String] {
+    if size < 72 || size != 72 + 80 * read32(raw, at + 64) {
+        return Error("invalid segment command")
+    }
+    let start: u64 = list.word_le(raw, at + 40)
+    let extent: u64 = list.word_le(raw, at + 48)
+    if !fits(raw, start, extent) {
+        return Error("invalid segment extent")
+    }
+    for i in 0u64 .. read32(raw, at + 64) {
+        let row = at + 72 + i * 80
+        let s = Section(
+            name: fixed(raw, row),
+            segment: fixed(raw, row + 16),
+            addr: list.word_le(raw, row + 32),
+            size: list.word_le(raw, row + 40),
+            offset: read32(raw, row + 48),
+            flags: read32(raw, row + 64),
+            relocations: read32(raw, row + 56),
+            count: read32(raw, row + 60),
+        )
+        if (
+            !virtual_section(s.flags)
+                && (
+                    !fits(raw, s.offset, s.size)
+                        || (s.size != 0 && (s.offset < start || s.offset + s.size > start + extent))
+                )
+        )
+            || !fits(raw, s.relocations, 8 * s.count) {
+            return Error("section outside object")
+        }
+        list.push(mut sections, take s)
+    }
+    Ok(())
+}
+
+fn symbols(raw: Bytes, at: u64, mut file: File) -> Result[(), String] {
+    let table = read32(raw, at + 8)
+    let count = read32(raw, at + 12)
+    let names = read32(raw, at + 16)
+    let size = read32(raw, at + 20)
+    if !fits(raw, table, 16 * count) || !fits(raw, names, size) {
+        return Error("invalid symbol table extent")
+    }
+    for i in 0u64 .. count {
+        let row = table + i * 16
+        let start = names + read32(raw, row)
+        let end = name_end(raw, start, names + size)
+        if end >= names + size {
+            return Error("invalid symbol name")
+        }
+        let s = Symbol(
+            name: clone(list.slice(raw, start, end)),
+            kind: raw[row + 4],
+            section: raw[row + 5],
+            desc: list.word_le(raw, row + 6),
+            value: list.word_le(raw, row + 8),
+        )
+        if !debug(s)
+            && (s.kind & 14) == 14
+            && (s.section == 0 || int.widen::[u8, u64](s.section) > list.len(file.sections)) {
+            return Error("invalid symbol section")
+        }
+        list.push(mut file.symbols, take s)
+    }
+    Ok(())
+}
+
+fn check_relocations(raw: Bytes, file: File) -> Result[(), String] {
+    for s in file.sections {
+        for j in 0u64 .. s.count {
+            let at = s.relocations + 8 * j
+            let pos = read32(raw, at)
+            let info = read32(raw, at + 4)
+            let index = info & 0xffffff
+            let width = 1u64 << ((info >> 25) & 3)
+            let kind = info >> 28
+            if pos + width > s.size || kind > 11 {
+                return Error("invalid arm64 relocation")
+            }
+            let pc = (info & 0x1000000) != 0
+            if (kind <= 1 && (pc || width < 4))
+                || (
+                    kind >= 2
+                        && kind <= 9
+                        && (
+                            width != 4
+                                || pc
+                                    != (
+                                        kind == 2
+                                            || kind == 3
+                                            || kind == 5
+                                            || kind == 7
+                                            || kind == 8
+                                    )
+                        )
+                ) {
+                return Error("invalid arm64 relocation encoding")
+            }
+            if kind != 10 {
+                if (info & 0x8000000) != 0 {
+                    if index >= list.len(file.symbols) {
+                        return Error("invalid relocation symbol")
+                    }
+                } else if index > list.len(file.sections) {
+                    return Error("invalid relocation section")
+                }
+            }
+            if kind == 1
+                && (
+                    j + 1 == s.count
+                        || read32(raw, at + 8) != pos
+                        || read32(raw, at + 12) >> 28 != 0
+                        || ((read32(raw, at + 12) ^ info) & 0x6000000) != 0
+                ) {
+                return Error("unpaired arm64 subtractor")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse(raw: Bytes) -> Result[File, String] {
+    if list.len(raw) < 32 || read32(raw, 0) != 0xfeedfacf {
+        return Error("expected 64-bit Mach-O")
+    }
+    let end = 32 + read32(raw, 20)
+    if end > list.len(raw) {
+        return Error("short command region")
+    }
+    let mut file = File(
+        cpu: read32(raw, 4),
+        subtype: read32(raw, 8),
+        kind: read32(raw, 12),
+        commands: [],
+        sections: [],
+        symbols: [],
+    )
+    let mut at = 32u64
+    let mut table = 0u64
+    let mut dynamic = 0u64
+    for _ in 0u64 .. read32(raw, 16) {
+        if at + 8 > end {
+            return Error("missing command")
+        }
+        let kind = read32(raw, at)
+        let size = read32(raw, at + 4)
+        if size < 8 || size % 8 != 0 || size > end - at {
+            return Error("invalid command size")
+        }
+        if kind == 25 {
+            segment(raw, at, size, mut file.sections)?
+        }
+        if kind == 2 {
+            if size != 24 || table != 0 {
+                return Error("invalid symbol command")
+            }
+            table = at
+        }
+        if kind == 11 {
+            if size != 80 || dynamic != 0 {
+                return Error("invalid dynamic symbol command")
+            }
+            dynamic = at
+        }
+        list.push(mut file.commands, Command(kind: kind, offset: at, size: size))
+        at += size
+    }
+    if at != end {
+        return Error("trailing commands")
+    }
+    if table != 0 {
+        symbols(raw, table, mut file)?
+    }
+    if dynamic != 0 {
+        let mut next = 0u64
+        for i in 0u64 .. 3u64 {
+            let row = dynamic + 8 + 8 * i
+            if read32(raw, row) != next || next + read32(raw, row + 4) > list.len(file.symbols) {
+                return Error("invalid dynamic symbol range")
+            }
+            next += read32(raw, row + 4)
+        }
+        if next != list.len(file.symbols) {
+            return Error("incomplete dynamic symbol table")
+        }
+    }
+    if file.cpu == 0x100000c && file.kind == 1 {
+        check_relocations(raw, file)?
+    }
+    Ok(take file)
+}
+
+pub fn definitions(file: File) -> List[Bytes] {
+    let mut names: List[Bytes] = []
+    for s in file.symbols {
+        if defines(s) {
+            list.push(mut names, clone(s.name))
+        }
+    }
+    take names
+}

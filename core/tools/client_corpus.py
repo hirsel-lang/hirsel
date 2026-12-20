@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Regenerate the client conformance corpus from Runner sessions checked against Store."""
 import argparse
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -34,7 +36,7 @@ def contract_digest(root, step_schema, corpus):
     return whole.hexdigest()
 
 
-def generate(root, compiler, runtime, node=None, controls=(), playout_only=False):
+def generate(root, compiler, runtime, node=None, controls=(), playout_only=False, sdk_dist=None):
     digests = None
     with tempfile.TemporaryDirectory(prefix='hirsel-client-corpus-') as directory:
         work = Path(directory)
@@ -50,7 +52,7 @@ def generate(root, compiler, runtime, node=None, controls=(), playout_only=False
         package = place_fixture(work / 'fixture', manifest, 'runner@1/corpus_probe/main', [])
         executable = work / 'probe'
         command = [compiler, 'build', *package, '--source-core', '--source-std',
-                   '--store', work / 'store', '--set', 'build.root_limit=1342177280',
+                   '--set', 'build.root_limit=1342177280',
                    '-o', executable]
         for capability in ('Tasks', 'Stdout', 'Stdin', 'Telemetry'):
             command.extend(['--grant', capability])
@@ -66,18 +68,22 @@ def generate(root, compiler, runtime, node=None, controls=(), playout_only=False
             return corpus, None
         if node:
             protocol = work / 'protocol'
-            subprocess.run([compiler, 'sdk', 'ts-protocol', '--output', protocol], cwd=work, check=True)
+            subprocess.run([sdk_dist, 'sdk', 'ts-protocol', '--output', protocol.name], cwd=work, check=True)
+            generated = work / 'client'
+            subprocess.run([sdk_dist, 'sdk', 'client', generated.name], cwd=work, check=True)
             for artifact in protocol.iterdir():
-                shipped = root / 'crates/hirsel-sdk/client/protocol' / artifact.name
+                if artifact.suffix != '.js' and not artifact.name.endswith('.d.ts'):
+                    continue
+                shipped = generated / 'protocol' / artifact.name
                 if shipped.read_bytes() != artifact.read_bytes():
-                    raise SystemExit(f'{shipped.name} is stale. Regenerate crates/hirsel-sdk/client/protocol with hirsel sdk ts-protocol.')
+                    raise SystemExit(f'{shipped} differs from hirsel sdk ts-protocol')
             (work / 'corpus.json').write_bytes(corpus)
             program = (f'import {{Frame}} from {json.dumps((protocol / "frame.js").as_uri())};'
                        f'import {{corpusLaws}} from {json.dumps((tests / "client.mjs").as_uri())};'
-                       'await corpusLaws(Frame,process.argv[1],process.argv.slice(2));')
+                       'await corpusLaws(Frame,process.argv[1],process.argv.slice(3),process.argv[2]);')
             subprocess.run([node, '--input-type=module', '--eval', program, work / 'corpus.json',
-                            *controls], cwd=work, check=True)
-            digests = (json.loads((root / 'crates/hirsel-sdk/client/protocol/package.json').read_text())['clientContractDigest'],
+                            generated, *controls], cwd=work, check=True)
+            digests = (json.loads((protocol / 'package.json').read_text())['clientContractDigest'],
                        contract_digest(root, (protocol / 'step-schema.json').read_bytes(), corpus))
         return corpus, digests
 
@@ -247,7 +253,7 @@ def place_flags(release, directory):
             '--set', 'build.root_limit=268435456', *PLACE_ALLOWANCE]
 
 
-def remote_bindings(root, compiler, runtime, work, command, names, *, release=False, directory=None):
+def remote_bindings(root, compiler, runtime, work, names, *, release=False, directory=None, sdk_dist=None):
     tests = root / 'core/programs/runner/tests'
     fixture = inputs(root, package='runner', compiler=compiler)
     fixture['packages'][-1]['sources'].extend([
@@ -258,7 +264,7 @@ def remote_bindings(root, compiler, runtime, work, command, names, *, release=Fa
     package = place_fixture(work / 'fixture', fixture, 'runner@1/runner/swift_corpus_main', [])
     executable = work / 'place'
     build = [compiler, 'build', *package, *place_flags(release, work if directory is None else directory),
-             '--store', work / 'store', '-o', executable]
+             '-o', executable]
     if runtime:
         build.extend(['--runtime', runtime])
     for capability in PLACE_GRANTS:
@@ -266,11 +272,20 @@ def remote_bindings(root, compiler, runtime, work, command, names, *, release=Fa
     subprocess.run(build, cwd=work, check=True)
     consumer = work / 'consumer'
     consumer.mkdir()
-    for name in names:
-        subprocess.run([compiler, 'sdk', command, executable, *PLACE_ALLOWANCE, '-o', consumer / name],
-                       check=True, cwd=work)
+    if sdk_dist:
+        describe = work / 'describe.bin'
+        with describe.open('wb') as output:
+            subprocess.run([executable, '--hirsel-n-place=1048576', '--hirsel-describe'],
+                           stdout=output, check=True, cwd=work)
+        for name in names:
+            subprocess.run([sdk_dist, 'sdk', 'generate', 'rust', describe.name, '1048576',
+                            (consumer / name).relative_to(work)], check=True, cwd=work)
+    else:
+        for name in names:
+            subprocess.run([compiler, 'sdk', 'swift-remote', executable, *PLACE_ALLOWANCE, '-o', consumer / name],
+                           check=True, cwd=work)
     protocol = work / 'protocol'
-    subprocess.run([compiler, 'sdk', 'ts-protocol', '--output', protocol], check=True, cwd=work)
+    subprocess.run([sdk_dist or compiler, 'sdk', 'ts-protocol', '--output', protocol.name], check=True, cwd=work)
     return executable, consumer, (protocol / 'step-schema.json').read_bytes()
 
 
@@ -278,7 +293,7 @@ def swift_check(root, compiler, runtime, swift, corpus):
     import client_erasure
     with tempfile.TemporaryDirectory(prefix='hirsel-swift-corpus-') as directory:
         work = Path(directory).resolve()
-        executable, consumer, schema = remote_bindings(root, compiler, runtime, work, 'swift-remote',
+        executable, consumer, schema = remote_bindings(root, compiler, runtime, work,
                                                        ('RemotePlace', 'SecondPlace'))
         kernel, = consumer.glob('hirsel-client-*')
         sources = consumer / 'Sources' / 'Corpus'
@@ -360,6 +375,21 @@ let package = Package(
 RUST_TAP = ('hirsel.tap.v1', 'hirsel.repro.v1', 'TapRecorder', 'install_tap')
 
 
+def customer_sources(root):
+    """Read the maintained byte literals independently of the SDK publisher."""
+    data = (root / 'tools/sdk-bindings/customer.hirsel').read_text()
+    inventory = {}
+    for path, function in re.findall(r'\("([^"]+\.rs)", (\w+)\(\)\)', data):
+        body = data.split(f'fn {function}() -> Bytes {{', 1)[1].split('\n}', 1)[0]
+        chunks = re.findall(r'^\s+(b".*"),$', body, re.MULTILINE)
+        if not chunks or Path(path) in inventory:
+            raise SystemExit(f'invalid customer source {path}')
+        inventory[Path(path)] = b''.join(ast.literal_eval(chunk) for chunk in chunks)
+    if not {Path('src/lib.rs'), Path('src/protocol.rs'), Path('src/tap.rs')} <= inventory.keys():
+        raise SystemExit('missing customer kernel, protocol or Tap source')
+    return inventory
+
+
 def check_rust_packages(root, consumer, kernel):
     """Check the graph a customer gets. Explicit --extern flags bypass the manifests."""
     def manifest(directory):
@@ -380,31 +410,28 @@ def check_rust_packages(root, consumer, kernel):
 
     for name in ('remote_place', 'second_place'):
         package(consumer / name, name, f'../{kernel.name}')
-    name = 'hirsel-client'
-    published = package(kernel, name, None)
-    source = root / 'crates' / name
-    original = manifest(source)
-    if original['package']['edition'] != {'workspace': True}:
-        raise SystemExit(f'{name}: expected the workspace edition')
-    if published['lints'] != original['lints']:
-        raise SystemExit(f'{name}: published lints differ from the workspace')
-
-    def files(path):
-        return {file.relative_to(path) for file in (path / 'src').rglob('*') if file.is_file()}
-
-    paths = files(source)
-    if files(kernel) != paths:
-        raise SystemExit(f'{name}: published source inventory differs from the workspace')
-    for path in sorted(paths):
-        if (kernel / path).read_bytes() != (source / path).read_bytes():
-            hint = ' Regenerate protocol.rs with hirsel sdk rust-protocol.' if path.name == 'protocol.rs' else ''
-            raise SystemExit(f'crates/{name}/{path} is stale.{hint}')
+    sources = customer_sources(root)
+    paths = {path.relative_to(kernel) for path in kernel.rglob('*') if path.is_file()}
+    if paths != sources.keys() | {Path('Cargo.toml')}:
+        raise SystemExit('published customer package inventory differs from the SDK')
+    digest = hashlib.sha256()
+    for path in sorted(paths, key=str):
+        data = (kernel / path).read_bytes()
+        if path in sources and data != sources[path]:
+            raise SystemExit(f'{path} differs from the SDK customer source')
+        digest.update(str(path).encode() + b'\0' + hashlib.sha256(data).digest())
+    if kernel.name != 'hirsel-client-' + digest.hexdigest():
+        raise SystemExit('published customer package has the wrong content address')
+    published = package(kernel, 'hirsel-client', None)
+    lint = {'level': 'warn', 'check-cfg': ['cfg(hirsel_tap)']}
+    if published['lints'] != {'rust': {'unexpected_cfgs': lint}}:
+        raise SystemExit('hirsel-client: missing Tap lint configuration')
 
 
-def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, release=False, directory=None):
-    executable, consumer, schema = remote_bindings(root, compiler, runtime, work, 'rust-remote',
+def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, sdk_dist, release=False, directory=None):
+    executable, consumer, schema = remote_bindings(root, compiler, runtime, work,
                                                    ('remote_place', 'second_place'), release=release,
-                                                   directory=directory)
+                                                   directory=directory, sdk_dist=sdk_dist)
     kernel, = consumer.glob('hirsel-client-*')
     check_rust_packages(root, consumer, kernel)
     prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
@@ -450,14 +477,14 @@ pub fn role() -> EntryRole {{ EntryRole::{role} }}
     print('PASS contradictory Query and Room constructors refused by rustc', flush=True)
 
 
-def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
+def rust_check(root, compiler, runtime, rustc, corpus, frames, seconds, sdk_dist):
     import client_erasure
     import frame_timing
     with tempfile.TemporaryDirectory(prefix='hirsel-rust-corpus-') as directory:
         work = Path(directory).resolve()
         executable, schema, outputs = rust_clients(root, compiler, runtime, rustc, work,
                                                    (('plain', []), ('Tap', ['--cfg', 'hirsel_tap'])),
-                                                   root / 'core/programs/runner/tests')
+                                                   root / 'core/programs/runner/tests', sdk_dist=sdk_dist)
         reject_contradictory_entry_roles(rustc, work, outputs['plain'])
         expected = contract_digest(root, schema, corpus.read_bytes())
         products = []
@@ -488,6 +515,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
+    parser.add_argument('--sdk-dist', type=Path, help='generate protocol and Rust packages with the standalone native SDK')
     parser.add_argument('--node', type=Path, help='replay the corpus into the TypeScript client')
     parser.add_argument('--swift', type=Path, help='qualify the source-only Swift port on macOS')
     parser.add_argument('--rust', type=Path, nargs='?', const=Path(os.environ.get('HIRSEL_ARCHIVE_RUST', '')) / 'bin/rustc',
@@ -500,6 +528,11 @@ def main():
     parser.add_argument('--room-playout', action='store_true', help='replay only the shared native Room playout traces')
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
+    sdk_dist = args.sdk_dist.resolve() if args.sdk_dist else None
+    if sum(map(bool, (args.swift, args.room_playout, args.rust, args.node))) > 1:
+        parser.error('select a single corpus consumer')
+    if bool(sdk_dist) != bool(args.node or args.rust):
+        parser.error('use --sdk-dist together with --rust or --node')
     if args.frames and not args.rust:
         parser.error('frame workloads require --rust')
     if args.frames and (min(args.frames) <= 0 or args.frame_seconds <= 0):
@@ -507,14 +540,14 @@ def main():
     path = ROOT / 'core/programs/runner/tests/client-corpus.json'
     runtime = args.runtime.resolve() if args.runtime else None
     if args.rust:
-        rust_check(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), path, args.frames, args.frame_seconds)
+        rust_check(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), path, args.frames, args.frame_seconds, sdk_dist)
         return
     if args.swift:
         swift_check(ROOT, args.compiler.resolve(), args.runtime.resolve() if args.runtime else None,
                     args.swift.resolve(), path)
         return
     current, digests = generate(ROOT, args.compiler.resolve(), args.runtime.resolve() if args.runtime else None,
-                       args.node.resolve() if args.node else None, args.control, args.room_playout)
+                       args.node.resolve() if args.node else None, args.control, args.room_playout, sdk_dist)
     if args.room_playout:
         return
     if args.check:
@@ -523,8 +556,7 @@ def main():
     else:
         path.write_bytes(current)
     if digests and digests[0] != digests[1]:
-        message = (f'clientContractDigest is {digests[0]} and its inputs hash to {digests[1]}. '
-                   'Set CLIENT_CONTRACT_DIGEST in crates/hirsel-sdk/src/contract.rs.')
+        message = f'clientContractDigest is {digests[0]} and its inputs hash to {digests[1]}.'
         if args.check:
             raise SystemExit(message)
         print(message)

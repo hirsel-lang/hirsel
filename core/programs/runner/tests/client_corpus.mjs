@@ -10,9 +10,6 @@ function cut(rows) {
   for(const row of [...rows].sort((a,b)=>Buffer.compare(a.key,b.key))) { field(hash,row.key); field(hash,row.value.value); }
   return hash.digest('hex');
 }
-export const unsupported = {
-  positions_across_reconnect: 'the case resends chosen positions; the client API owns positions',
-};
 const recovered = {tag:'Some',value:{tag:'Recovered'}};
 
 async function roomGrantTransitions({setup,ready,want,caller,bytes,complete,delta,batch,settle}) {
@@ -341,6 +338,66 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
         Object.fromEntries(rows.value.map(row=>['0:'+hex(row.key),hex(row.value.value)])),'the replayed image equals the live reader\'s');
     }
   }
+  // The public client assigns queue positions. Lose the reply to make the client
+  // resend a numbered call, then deliver Runner's recorded replay at its new version.
+  async function positions(test) {
+    const rows=[];
+    for(const [i,step] of test.steps.entries()) {
+      if(!step.up)continue;
+      const item=codec.decode(unhex(step.up)).values[0][0].values[1];
+      const next=test.steps[i+1];
+      assert.equal(next.peer,step.peer);
+      const [version,,,,[reply]]=codec.decode(unhex(next.down)).values;
+      assert.deepEqual([reply.stream,reply.p,version],[item.stream,item.p,BigInt(next.version)]);
+      rows.push({item,version,outcome:reply.outcome});
+    }
+    const [initial,other,replay,mismatch,bad,good,failure,repeated]=rows;
+    assert.equal(rows.length,8);
+    assert.deepEqual(initial.item,replay.item);
+    assert.deepEqual(initial.outcome,replay.outcome);
+    assert(initial.version<other.version && other.version===replay.version);
+    assert.deepEqual(repeated,failure);
+    assert.deepEqual(mismatch.item.stream,initial.item.stream);
+    assert.equal(mismatch.item.p,initial.item.p);
+    assert.notDeepEqual(mismatch.item.arg,initial.item.arg);
+    assert.deepEqual(mismatch.outcome,{tag:'Refused',value:{tag:'RequestMismatch'}});
+    assert.equal(bad.outcome.value.tag,'Malformed');
+    assert.equal(good.item.p,bad.item.p);
+    assert.notDeepEqual(good.item.arg,bad.item.arg);
+    const client=async()=>{
+      const h=await setup(undefined,{wants,kinds});
+      await ready(h);
+      return h;
+    };
+    async function send(h,row,{lost,conflict}={}) {
+      const {item}=row;
+      const promise=h.client.call(wants[item.slot],item.arg,x=>x);
+      await settle();
+      const first=h.server.calls.at(-1);
+      assert.deepEqual([first.frame.slot,first.frame.arg],[item.slot,item.arg]);
+      if(lost) {
+        h.server.close(first.socket,1006);await settle();await h.time.advance(first.socket.epoch===1n?50:100);await settle();
+        const retry=h.server.calls.at(-1);
+        assert.notEqual(retry.socket,first.socket);
+        const identity=f=>[f.stream,f.p,f.slot,f.arg];
+        assert.deepEqual(identity(retry.frame),identity(first.frame));
+      }
+      const {socket,frame}=h.server.calls.at(-1);
+      const reply=conflict??row;
+      h.server.answer(socket,frame.stream,frame.p,reply.outcome,'Batch',reply.version,conflict?'RetryNumbered':'Decided');
+      await settle();h.server.check();
+      assert.deepEqual(await promise,reply.outcome);
+      if(conflict)assert.equal(h.client.state,'Fenced');
+      return frame.p;
+    }
+    const a=await client();
+    await send(await client(),other);
+    assert.equal(await send(a,replay,{lost:true}),0n);
+    await send(await client(),initial,{conflict:mismatch});
+    const refused=await send(a,bad);
+    assert.equal(await send(a,good),refused+1n);
+    await send(a,repeated,{lost:true});
+  }
   async function replay(test, observed, tapped) {
     const peers=new Map(), steps=test.steps;
     for(let i=0;i<steps.length;i++) {
@@ -389,7 +446,10 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
     }
   };
   for(const test of corpus.cases) {
-    if(unsupported[test.name])continue;
+    if(test.name==='positions_across_reconnect') {
+      out.corpus_positions_across_reconnect=()=>positions(test);
+      continue;
+    }
     out['corpus_'+test.name]=async()=>{ for(const [observed,tapped] of [[true],[false],[false,true]])await replay(test,observed,tapped); };
   }
   out.corpus_call_routes = async () => {

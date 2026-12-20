@@ -1,0 +1,207 @@
+pub type Http {
+    defaults: List[(u64, List[(u64, String)])],
+    javascript: String,
+    declarations: String,
+}
+
+fn quoted(value: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, value)
+    take out
+}
+
+fn parameters(b: Binding) -> String {
+    let method = match b.method {
+        Get => "GET",
+        Post => "POST",
+        Put => "PUT",
+        Patch => "PATCH",
+        Delete => "DELETE",
+    }
+    let mode = match b.mode {
+        Read => "read",
+        Subscribe => "subscribe",
+        Stream => "stream",
+        Keyed => "keyed",
+    }
+    let mut out = std.json.builder()
+    std.json.begin_object(mut out)
+    std.json.builder_field_str(mut out, "op", b.op)
+    std.json.builder_field_str(mut out, "path", b.path)
+    std.json.builder_field_str(mut out, "method", method)
+    std.json.builder_field_str(mut out, "mode", mode)
+    std.json.builder_field_u64(mut out, "okStatus", int.widen(b.ok_status))
+    std.json.builder_field_u64(mut out, "errorStatus", int.widen(b.error_status))
+    std.json.builder_field_array(mut out, "fields")
+    for (name, src) in b.fields {
+        std.json.begin_array(mut out)
+        std.json.builder_string(mut out, name)
+        std.json.builder_string(
+            mut out,
+            match src {
+                Path => "path",
+                Query => "query",
+                Body => "body",
+                Form => "form"
+            },
+        )
+        std.json.end_array(mut out)
+    }
+    std.json.end_array(mut out)
+    std.json.end_object(mut out)
+    std.json.finish_builder(take out)
+}
+
+type HttpRows {
+    keys: String,
+    values: String,
+    rows: String,
+    slots: String,
+    key_types: String,
+}
+
+fn http_rows(names: List[String], i: u64) -> HttpRows {
+    let mut out = HttpRows(keys: "", values: "", rows: "", slots: "", key_types: "")
+    for j in 0u64 .. list.len(names) {
+        let name = quoted(names[j])
+        let key = "codec.Key\(i)_\(j)"
+        let row = "codec.RowValue\(i)_\(j)"
+        string.push(mut out.keys, "\(key),")
+        string.push(mut out.values, "\(row),")
+        string.push(mut out.slots, "\(name):DecodedRow<\(name),\(key),\(row)>;")
+        string.push(mut out.key_types, "\(name):\(key);")
+        if j != 0 {
+            string.push(mut out.rows, " | ")
+        }
+        string.push(mut out.rows, "HttpRow<\(name),\(key),\(row)>")
+    }
+    if list.is_empty(names) {
+        out.rows = "never"
+    }
+    take out
+}
+
+type HttpSource {
+    js: String,
+    decl: String,
+    calls: String,
+    direct: String,
+    subscribe: bool,
+    defaults: List[(u64, List[(u64, String)])],
+}
+
+fn http_method(
+    mut out: HttpSource,
+    b: Binding,
+    kind: Kind,
+    i: u64,
+    names: List[String],
+) -> Result[(), String] {
+    let name = quoted(b.op)
+    let input = if list.is_empty(b.defaults) {
+        "codec.Args\(i)"
+    } else {
+        let index = list.len(out.defaults)
+        let mut fields: List[(u64, String)] = []
+        for (def, field, _) in b.defaults {
+            list.push(mut fields, (def, clone(field)))
+        }
+        list.push(mut out.defaults, (i, take fields))
+        "codec.HttpArgs\(index)"
+    }
+    let rows = http_rows(names, i)
+    string.push(mut out.decl, "  \(name): {request(args:\(input)):HttpRequest};\n")
+    string.push(
+        mut out
+            .js, "  [\(name)]:makeHttpBinding({...params(\(i)),...\(parameters(b)),want:want[\(i)]",
+    )
+    if let Subscribe = b.mode {
+        if kind != Query && kind != Event {
+            return Error("HTTP subscription requires query or event")
+        }
+        out.subscribe = true
+        let args = "codec.Value\(i),{\(rows.slots)},{\(rows.key_types)}"
+        let mut options = "HttpSubscribeOptions<\(args)>"
+        string.push(
+            mut out
+                .js, ",value:codec.Value\(i),keys:[\(rows.keys)],rows:[\(rows.values)],codec:queryCodec(codec.Value\(i),codec.manifest.entries[\(i)].slots.map(s=>s.name),[\(rows.keys)],[\(rows.values)],0)",
+        )
+        if kind == Event {
+            string.push(mut out.js, ",payload:codec.Payload\(i)")
+            string.push(
+                mut options, " & {onEvent?:(sub:HttpSubscription<\(args)>,event:Occurrence<codec.Payload\(i)>)=>void;onGap?:(sub:HttpSubscription<\(args)>,gap:EventGap)=>void}",
+            )
+        }
+        string.push(
+            mut out
+                .calls, "  \(name):(args:\(input), options?:\(options))=>HttpSubscription<\(args)>;\n",
+        )
+    } else {
+        if kind == Event || kind == Room {
+            return Error("invalid HTTP entry kind")
+        }
+        let stream = match b.mode {
+            Stream => true,
+            _ => false
+        }
+        let ty = if stream {
+            if kind == Query {
+                return Error("invalid HTTP stream")
+            }
+            "HttpResult<codec.Result\(i)> | Exclude<Outcome<never>,{tag:'Returned'}>"
+        } else if kind == Query {
+            "HttpResult<HttpBatch<codec.Value\(i),\(rows.rows)>>"
+        } else {
+            "HttpResult<codec.Result\(i)>"
+        }
+        let signature = "  \(name):(args:\(input))=>Promise<\(ty)>;\n"
+        string.push(mut out.calls, signature)
+        if !stream {
+            string.push(mut out.direct, signature)
+        }
+    }
+    string.push(mut out.js, "}),\n")
+    Ok(())
+}
+
+fn http_bindings(d: Describe, slots: List[List[String]]) -> Result[Option[Http], String] {
+    if list.is_empty(d.bindings) {
+        return Ok(None)
+    }
+    let mut entries: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(d.exported) {
+        map.insert(mut entries, check_entry(d.exported[i])?, i)
+    }
+    let mut out = HttpSource(
+        js: "\nimport * as codec from './codec.js';\nimport {want} from './entries.js';\nconst descriptor=s=>[s.root,s.definitions];\nconst outcomeSchema=[[19,codec.frameDefinitions.findIndex(d=>d.name==='runner.runner.Outcome')],codec.frameDefinitions];\nfunction params(i) {\n const e=codec.manifest.entries[i];\n return {args:descriptor(e.args),result:descriptor(e.result),query:e.kind==='query',projections:e.slots.map(s=>({slot:s.name,key:descriptor(s.key_json),value:descriptor(s.value)})),...(e.event?{event:descriptor(e.event.payload)}:{})};\n}\nconst bindings={\n",
+        decl: "import type * as codec from './codec.js';\nimport type {DecodedRow} from './entries.js';\nimport type {Change,Client,Clock,EventGap,HttpReply,HttpRequest,Occurrence,Outcome,Subscription,SubscriptionEnd} from '../client/live.js';\nexport type HttpFailure={tag:'Rejected'|'Forbidden'|'Unavailable'|'HttpStatus'}|{tag:'Refused'|'Fault';code:string};\nexport type HttpResult<T>=HttpReply & {value?:T; error?:HttpFailure};\nexport type HttpRow<S,K,V>={slot:S;table:string;key:K} & ({present:true;value:V}|{present:false});\nexport interface HttpBatch<V,R>{version:bigint;groups:Array<{kind:'complete';sub:number;value:V;rows:R[]}>;outcomes:unknown[]}\nexport interface HttpOptions{url:string;fetch?:typeof fetch;credential?:string;clock?:Clock}\nexport type HttpSubscriptionEnd={tag:'Ended';reason:SubscriptionEnd}|{tag:'Refused';status:number;body:string}|{tag:'Aborted'|'Forbidden'};\nexport interface HttpSubscription<V,S extends object,K extends Record<keyof S,unknown>> extends Subscription<V,S,K>{readonly done:Promise<HttpSubscriptionEnd>}\nexport interface HttpSubscribeOptions<V,S extends object,K extends Record<keyof S,unknown>>{signal?:AbortSignal;onChange?:(sub:HttpSubscription<V,S,K>,change:Change<V,S>)=>void;onEnd?:(reason:SubscriptionEnd)=>void}\nexport const httpBindings:{\n",
+        calls: "",
+        direct: "",
+        subscribe: false,
+        defaults: [],
+    )
+    let mut seen: Map[String, bool] = map.new()
+    for b in d.bindings {
+        let Some(i) = map.get(entries, b.entry) else {
+            return Error("unknown HTTP entry")
+        }
+        if map.contains(seen, b.op) {
+            return Error("duplicate HTTP operation")
+        }
+        map.insert(mut seen, clone(b.op), true)
+        http_method(mut out, b, d.exported[i].described.kind, i, slots[i])?
+    }
+    string.push(
+        mut out.js,
+        "};\nexport const httpBindings=Object.freeze(bindings);\nexport function bindHttp(client,options) {\n const bookmark=httpBookmark();\n return Object.fromEntries(Object.entries(bindings).map(([name,b])=>[name,(args,sub)=>b.call(client,options,bookmark,args,sub)]));\n}\nexport function bindDirectHttp(options) {\n const bookmark=httpBookmark();\n return Object.fromEntries(Object.entries(bindings).filter(([,b])=>b.direct).map(([name,b])=>[name,args=>b.call(undefined,options,bookmark,args)]));\n}\n",
+    )
+    if out.subscribe {
+        string.push(mut out.js, "import {queryCodec} from './entries.js';\n")
+    }
+    string.push(
+        mut out
+            .decl, "};\nexport function bindHttp(client:Pick<Client,'callHttp'|'httpSubscribe'>,options:HttpOptions):{\n\(out.calls)};\nexport function bindDirectHttp(options:HttpOptions):{\n\(out.direct)};\n",
+    )
+    let HttpSource(js: take js, decl: take decl, defaults: take defaults, ..) = take out
+    Ok(Some(Http(defaults: take defaults, javascript: take js, declarations: take decl)))
+}

@@ -1,0 +1,286 @@
+const PACK: String = "libexec/hirsel/pack_host"
+
+fn minimum(role: String) -> List[String] {
+    match role {
+        "assembly" => ["bin/ld.lld", "bin/llvm-ar", "hirsel", "hirsel-core-toolchain.json"],
+        "platform" => ["core-packages/platform-1.hpkg", "hirsel", "libexec/hirsel/pin_reader"],
+        "ingress" => ["core-packages/runner-1.hpkg", "hirsel"],
+        "serving-pack" => [PACK],
+        "certificates" => ["libexec/hirsel/certs_host"],
+        "fleet" => [
+            "core-packages/claim_rule-1.hpkg",
+            "core-packages/fleet_kernel-1.hpkg",
+            "libexec/hirsel/fleet_ask",
+            "libexec/hirsel/fleet_control",
+            "libexec/hirsel/fleet_link",
+        ],
+        "storage" => [
+            "core-packages/claim_rule-1.hpkg",
+            "core-packages/runner-1.hpkg",
+            "core-packages/store-1.hpkg",
+            "libexec/hirsel/bucket_tool",
+            "libexec/hirsel/store_desk",
+            "libexec/hirsel/store_retain",
+            "libexec/hirsel/store_tool",
+        ],
+        _ => [],
+    }
+}
+
+fn unique(x: std.json.Json) -> bool {
+    match x {
+        Arr(items) => {
+            for item in items {
+                if !unique(item) {
+                    return false
+                }
+            }
+        },
+        Obj(ms) => {
+            if std.json.has_duplicates(std.json.index(ms)) {
+                return false
+            }
+            for item in ms {
+                if !unique(item.value) {
+                    return false
+                }
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+fn check_floor(doc: std.json.Json, target: String) -> Result[(), String] {
+    let Obj(ms) = doc else {
+        return Error("invalid host inventory")
+    }
+    for m in ms {
+        match text.as_string(m.key) {
+            "version" | "target" | "linux_floor" | "roles" => {},
+            _ => return Error("unknown host field"),
+        }
+    }
+    let interp = match target {
+        "aarch64-apple-darwin" => return match std.json.find(ms, "linux_floor") {
+            None | Some(Null) => Ok(()),
+            _ => Error("unexpected Linux floor"),
+        },
+        "aarch64-unknown-linux-gnu" => "/lib/ld-linux-aarch64.so.1",
+        "x86_64-unknown-linux-gnu" => "/lib64/ld-linux-x86-64.so.2",
+        _ => return Error("unsupported inventory host"),
+    }
+    let Some(floor) = std.json.find(ms, "linux_floor") else {
+        return Error("missing Linux floor")
+    }
+    let Obj(fields) = floor else {
+        return Error("invalid Linux floor")
+    }
+    if seq.len(fields) != 3
+        || text(floor, "glibc") != Some("2.28")
+        || text(floor, "interpreter") != Some(clone(interp)) {
+        return Error("unsupported host library floor")
+    }
+    let Ok(Arr(libs)) = std.json.array_field(floor, "shared_libraries") else {
+        return Error("invalid host libraries")
+    }
+    let expected: List[
+        String,
+    ] = [
+        "libc.so.6",
+        "libdl.so.2",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libpthread.so.0",
+        "librt.so.1",
+        "libstdc++.so.6",
+        "libz.so.1",
+    ]
+    if seq.len(libs) != list.len(expected) {
+        return Error("unsupported host libraries")
+    }
+    let mut at = 0u64
+    for lib in libs {
+        let Some(value) = std.json.as_text(lib) else {
+            return Error("invalid host library")
+        }
+        if value != expected[at] {
+            return Error("unsupported host library")
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+fn llvm(path: String, darwin: bool) -> bool {
+    let version = if darwin {
+        let Some(short) = string.strip_suffix(path, ".dylib") else {
+            return false
+        }
+        let Some(v) = string.strip_prefix(short, "lib/libLLVM.") else {
+            return false
+        }
+        clone(v)
+    } else {
+        let Some(v) = string.strip_prefix(path, "lib/libLLVM.so.") else {
+            return false
+        }
+        clone(v)
+    }
+    let mut digits = false
+    for b in string.as_bytes(version) {
+        if std.int.is_ascii_digit(b) {
+            digits = true
+        } else if b == b'.' && digits {
+            digits = false
+        } else {
+            return false
+        }
+    }
+    digits
+}
+
+fn registered(reg: std.json.Json, key: String, host: String) -> Result[String, String] {
+    let row = std.json.object_field(reg, key) ?=> |_| "missing \(key)"
+    let Some(path) = text(row, host) else {
+        return Error("missing \(key) for host")
+    }
+    Ok(take path)
+}
+
+fn check_assembly(
+    reg: std.json.Json,
+    target: String,
+    assembly: Map[String, bool],
+) -> Result[(), String] {
+    for field in ["links", "exec_helpers"] {
+        if !map.contains(assembly, registered(reg, field, target)?) {
+            return Error("unlisted assembly asset")
+        }
+    }
+    let Ok(Arr(rows)) = std.json.array_field(reg, "runtimes") else {
+        return Error("invalid runtimes")
+    }
+    let mut found = false
+    for r in rows {
+        let Some(host) = text(r, "target") else {
+            return Error("missing runtime target")
+        }
+        let Some(path) = text(r, "path") else {
+            return Error("missing runtime path")
+        }
+        if host == target {
+            if !map.contains(assembly, path) {
+                return Error("unlisted host runtime")
+            }
+            found = true
+        }
+    }
+    if !found {
+        return Error("missing host runtime")
+    }
+    Ok(())
+}
+
+fn check_roles(
+    tree: Tree,
+    payload: std.json.Json,
+    reg: std.json.Json,
+    target: String,
+) -> Result[(), String] {
+    check_floor(payload, target)?
+    let Ok(Obj(roles)) = std.json.object_field(payload, "roles") else {
+        return Error("missing host roles")
+    }
+    if seq.len(roles) != 7 {
+        return Error("invalid host roles")
+    }
+    let mut files: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(tree.rows) {
+        map.insert(mut files, clone(tree.rows[i].path), i)
+    }
+    let helper = registered(reg, "exec_helpers", target)?
+    let pack = release_file(tree, PACK, true)?
+    let compiler = release_file(tree, "hirsel", true)?
+    let linker = release_file(tree, "bin/ld.lld", true)?
+    if compiler == linker {
+        return Error("compiler overlaps linker")
+    }
+    for row in roles {
+        let role = text.as_string(row.key)
+        let required = minimum(role)
+        if list.is_empty(required) {
+            return Error("unknown host role")
+        }
+        let Arr(paths) = row.value else {
+            return Error("invalid role paths")
+        }
+        if role == "serving-pack" && seq.len(paths) != 1 {
+            return Error("unexpected serving pack")
+        }
+        let mut previous = string.new()
+        let mut found: Map[String, bool] = map.new()
+        let mut has_llvm = false
+        let mut kit = false
+        for item in paths {
+            let Some(name) = std.json.as_text(item) else {
+                return Error("invalid host path")
+            }
+            if list.compare_bytes(string.as_bytes(previous), string.as_bytes(name)) != Less {
+                return Error("unsorted host role")
+            }
+            previous = clone(name)
+            if name == PACK && role != "serving-pack" {
+                return Error("serving pack role overlap")
+            }
+            let Some(i) = map.get(files, name) else {
+                return Error("missing host resource \(name)")
+            }
+            let Regular(executable: x, data: data) = tree.rows[i].payload else {
+                return Error("expected regular host file")
+            }
+            if !x
+                && (
+                    name == helper
+                        || name == "hirsel"
+                        || string.starts_with(name, "bin/")
+                        || string.starts_with(name, "libexec/hirsel/")
+                        || string.ends_with(name, "/hirsel-exec-helper")
+                ) {
+                return Error("host resource not executable")
+            }
+            if role == "assembly" {
+                if x && data == pack {
+                    return Error("serving pack overlaps assembly")
+                }
+                has_llvm = has_llvm || llvm(name, target == "aarch64-apple-darwin")
+                kit = kit || string.starts_with(name, "link/kit/\(target)/")
+            }
+            map.insert(mut found, clone(name), true)
+        }
+        for name in required {
+            if !map.contains(found, name) {
+                return Error("missing \(role) role resource \(name)")
+            }
+        }
+        if role == "assembly" {
+            if !has_llvm || !kit {
+                return Error("missing LLVM or link kit")
+            }
+            check_assembly(reg, target, found)?
+        }
+        if role == "certificates" {
+            let mut bundled = false
+            let mut complete = true
+            for name in ["certs", "acme", "dns_cloudflare", "dns_route53"] {
+                let path = "core-packages/\(name)-1.hpkg"
+                bundled = bundled || map.contains(files, path)
+                complete = complete && map.contains(found, path)
+            }
+            if bundled && !complete {
+                return Error("incomplete certificate packages")
+            }
+        }
+    }
+    Ok(())
+}

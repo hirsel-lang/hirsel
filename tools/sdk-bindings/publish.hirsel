@@ -1,0 +1,115 @@
+fn directory(root: Dir, path: String) -> Result[Dir, String] waits {
+    let mut at = 0u64
+    let mut dir = root
+    while at < string.byte_len(path) {
+        let end = option.unwrap_or(string.find(path, at, "/"), string.byte_len(path))
+        let part = string.slice(path, at, end)
+        match host.mkdir(dir, part) {
+            Ok(()) => {
+                host.sync_dir(dir) ?=> |_| "cannot sync SDK parent"
+            },
+            Error(Exists) => {},
+            Error(_) => return Error("cannot create SDK parent"),
+        }
+        dir = host.open_dir(dir, part) ?=> |_| "cannot open SDK parent"
+        at = end + 1
+    }
+    Ok(dir)
+}
+
+fn parent(root: Dir, path: String) -> Result[Dir, String] waits {
+    match std.path.parent(path) {
+        Some(dir) => directory(root, dir),
+        None => Ok(root),
+    }
+}
+
+fn stage(root: Dir, files: List[(String, Bytes)]) -> Result[(), String] waits {
+    for (name, data) in files {
+        let dir = parent(root, name)?
+        let mut f = host.open(dir, std.path.name(name), CreateNew)
+            ?=> |_| "cannot create SDK file \(name)"
+        host.write(mut f, data) ?=> |_| "cannot write SDK file \(name)"
+        host.sync(mut f) ?=> |_| "cannot sync SDK file \(name)"
+        host.close(take f) ?=> |_| "cannot close SDK file \(name)"
+        host.sync_dir(dir) ?=> |_| "cannot sync SDK directory"
+    }
+    Ok(())
+}
+
+fn matches(root: Dir, files: List[(String, Bytes)]) -> Result[(), String] waits {
+    let mut expected: Map[String, u64] = map.new()
+    let mut dirs: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(files) {
+        let name = view files[i].0
+        map.insert(mut expected, clone(name), i)
+        let mut at = 0u64
+        while let Some(end) = string.find(name, at, "/") {
+            map.insert(mut dirs, clone(string.slice(name, 0, end)), true)
+            at = end + 1
+        }
+    }
+    let mut walk = std.dir.walk(root, None)
+    let mut found = 0u64
+    while let Some(entry) = (std.dir.next(mut walk) ?=> |_| "cannot inspect SDK output") {
+        match entry.kind {
+            Directory => {
+                if !map.contains(dirs, entry.name) {
+                    return Error("unmanaged SDK directory")
+                }
+            },
+            File => {
+                let Some(i) = map.get(expected, entry.name) else {
+                    return Error("unmanaged SDK file")
+                }
+                let data = view files[i].1
+                let mut actual: Bytes = list.new()
+                std.file.read_bounded(root, mut actual, entry.name, list.len(data))
+                    ?=> |_| "cannot verify existing SDK file"
+                if data != actual {
+                    return Error("SDK output differs: use a fresh directory")
+                }
+                found += 1
+            },
+            _ => return Error("unsafe SDK output"),
+        }
+    }
+    if found != list.len(files) {
+        return Error("incomplete SDK output")
+    }
+    Ok(())
+}
+
+pub fn publish(d: Dir, path: String, files: List[(String, Bytes)]) -> Result[(), String] waits {
+    if !std.path.is_valid(path) || list.is_empty(files) {
+        return Error("invalid SDK output")
+    }
+    for (name, _) in files {
+        if !std.path.is_valid(name) {
+            return Error("invalid SDK file name")
+        }
+    }
+    let dir = parent(d, path)?
+    let name = std.path.name(path)
+    let mut temp = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".hirsel-sdk-")
+    let fresh = host.mkdtemp(dir, mut temp) ?=> |_| "cannot stage SDK"
+    let staged = stage(fresh, files)
+    let outcome = match staged {
+        Error(take why) => Error(take why),
+        Ok(()) => match host.rename_dir(dir, temp, name) {
+            Ok(()) => {
+                host.sync_dir(dir) ?=> |_| "SDK published but not synced"
+                return Ok(())
+            },
+            Error(Exists) => match host.open_dir(dir, name) {
+                Ok(old) => matches(old, files),
+                Error(_) => Error("invalid SDK destination"),
+            },
+            Error(_) => Error("cannot publish SDK"),
+        },
+    }
+    host.remove_tree(dir, temp) ?=> |_| "cannot clean SDK stage"
+    host.sync_dir(dir) ?=> |_| "cannot sync SDK parent"
+    take outcome
+}

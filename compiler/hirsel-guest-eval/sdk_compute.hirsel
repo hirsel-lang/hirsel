@@ -1,0 +1,269 @@
+pub type ComputeTypes {
+    hash: Inline[u8, 32],
+    declarations: String,
+    packet: bool,
+}
+
+type ComputeRoles {
+    types: String,
+    call: String,
+    step: String,
+    read: String,
+    raw_call: String,
+    raw_step: String,
+    raw_read: String,
+    open: String,
+    seats: String,
+    packets: bool,
+}
+
+fn compute_label(source: String, j: u64, mut seen: Map[String, bool]) -> String {
+    let raw = string.as_bytes(source)
+    if list.is_empty(raw)
+        || source == "_"
+        || std.int.is_ascii_digit(raw[0])
+        || map.contains(seen, source) {
+        return "$arg\(j)"
+    }
+    for b in raw {
+        if b != b'_' && !std.int.is_ascii_alnum(b) {
+            return "$arg\(j)"
+        }
+    }
+    map.insert(mut seen, clone(source), true)
+    for reserved in [
+        "limits",
+        "arguments",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "eval",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "implements",
+        "import",
+        "in",
+        "instanceof",
+        "interface",
+        "let",
+        "new",
+        "null",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "static",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+    ] {
+        if source == reserved {
+            return "$\(source)"
+        }
+    }
+    clone(source)
+}
+
+fn compute_alias(mut out: String, name: String, c: Codec) {
+    for i in 0u64 .. list.len(c.defs) {
+        string.push(mut out, "export type \(name)Def\(i) = \(ts_definition(c,name,c.defs[i]));\n")
+    }
+    string.push(mut out, "export type \(name) = \(ts_type(c,name,c.root));\n")
+}
+
+fn compute_entry(
+    mut roles: ComputeRoles,
+    e: std.json.Json,
+    i: u64,
+    path: List[String],
+    state: bool,
+) -> Result[(), String] {
+    if pd_u64(e, "id", "entry")? != i {
+        return Error("invalid compute entry index")
+    }
+    let role = pd_one_of(e, "role", "entry", ["call", "step", "view", "open"])?
+    let packet = if option.is_some(pd_find(e, "packetGrants")) {
+        pd_bool(e, "packetGrants", "entry")?
+    } else {
+        false
+    }
+    if !state && role != "call" {
+        return Error("stateful compute entry without state")
+    }
+    if packet && role != "open" {
+        return Error("packet grants require open")
+    }
+    let labels = pd_strings(e, "parameterNames", "entry")?
+    pd_need(e, "parameters", "entry")?
+    let Some(Arr(parameters)) = pd_find(e, "parameters") else {
+        return Error("invalid compute parameters")
+    }
+    let mut args = string.new()
+    let mut seen: Map[String, bool] = map.new()
+    let mut j = 0u64
+    for param in parameters {
+        let name = "Arg\(i)_\(j)"
+        compute_alias(mut roles.types, name, pd_codec(param, "parameter")?)
+        let label = if j < list.len(labels) {
+            compute_label(labels[j], j, mut seen)
+        } else {
+            "$arg\(j)"
+        }
+        string.push(mut args, "\(label): \(name), ")
+        j += 1
+    }
+    string.push(mut args, "limits: Limits")
+    let result_name = "Value\(i)"
+    compute_alias(mut roles.types, result_name, pd_codec_field(e, "result", "entry")?)
+    let mut prefix = " & "
+    let mut suffix = ""
+    for k in 0u64 .. list.len(path) {
+        let field = if k + 1 == list.len(path) {
+            "entries"
+        } else {
+            "modules"
+        }
+        string.push(mut prefix, "{\(field):{\(ts_quote(path[k])):")
+        string.push(mut suffix, "}}")
+    }
+    if role == "open" {
+        if packet {
+            roles.packets = true
+            string.push(
+                mut roles
+                    .seats, "\(prefix)(\(args)) => Promise<Outcome<Opened<\(result_name)>> | GrantRefusal>\(suffix)",
+            )
+        } else {
+            string.push(
+                mut roles.open, "\(prefix)(\(args)) => Outcome<Opened<\(result_name)>>\(suffix)",
+            )
+        }
+        return Ok(())
+    }
+    let held = if role == "call" {
+        ""
+    } else {
+        " | HeldRefusal"
+    }
+    let typed = "\(prefix)Entry<[\(args)], Outcome<\(result_name)>\(held)>\(suffix)"
+    let raw = "\(prefix)(dest: Uint8Array, encodedTuple: Uint8Array, limits: Limits) => IntoOutcome\(held)\(suffix)"
+    if role == "call" {
+        string.push(mut roles.call, typed)
+        string.push(mut roles.raw_call, raw)
+    } else if role == "step" {
+        string.push(mut roles.step, typed)
+        string.push(mut roles.raw_step, raw)
+    } else {
+        string.push(mut roles.read, typed)
+        string.push(mut roles.raw_read, raw)
+    }
+    Ok(())
+}
+
+pub fn compute_types(
+    section: Bytes,
+    header: String,
+    packet_types: String,
+) -> Result[ComputeTypes, String] {
+    let raw = string.from_utf8(clone(section)) ?=> |_| "invalid compute section"
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "malformed compute section"
+        let digest = pd_text(doc, "sha256", "section")?
+        let hash = std.hex.decode_fixed32(digest) ?=> |_| "invalid descriptor digest"
+        pd_need(doc, "descriptor", "section")?
+        let Some(desc) = pd_find(doc, "descriptor") else {
+            return Error("missing descriptor")
+        }
+        let mut canonical = string.new()
+        std.json.push_json(mut canonical, desc)
+        if std.sha256.hash(string.as_bytes(canonical)) != hash {
+            return Error("compute descriptor digest mismatch")
+        }
+        let state = match pd_find(desc, "state") {
+            None | Some(Null) => false,
+            Some(value) => if option.is_some(std.json.as_text(value)) {
+                true
+            } else {
+                return Error("invalid compute state")
+            },
+        }
+        pd_need(desc, "entries", "descriptor")?
+        let Some(Arr(entries)) = pd_find(desc, "entries") else {
+            return Error("missing compute entries")
+        }
+        let mut roles = ComputeRoles(
+            types: clone(header),
+            call: "{}",
+            step: "{}",
+            read: "{}",
+            raw_call: "{}",
+            raw_step: "{}",
+            raw_read: "{}",
+            open: "{}",
+            seats: "{}",
+            packets: false,
+        )
+        let mut paths: Map[List[String], bool] = map.new()
+        let mut i = 0u64
+        for e in entries {
+            let path = pd_strings(e, "path", "entry")?
+            if list.len(path) < 2 || map.contains(paths, path) {
+                return Error("duplicate or malformed compute export")
+            }
+            for part in path {
+                if string.is_empty(part) {
+                    return Error("empty compute export")
+                }
+            }
+            compute_entry(mut roles, e, i, path, state)?
+            map.insert(mut paths, take path, true)
+            i += 1
+        }
+        let mut out = clone(roles.types)
+        let mut open = ""
+        if state {
+            string.push(
+                mut out, "export interface Machine { readonly step: \(roles.step); readonly view: \(roles.read); readonly rawInto: { readonly step: \(roles.raw_step); readonly view: \(roles.raw_read) }; readonly held: bigint; readonly retired: boolean; close(): void }\nexport type Opened<R> = R extends undefined ? Machine : R extends {tag:'Ok'} ? {tag:'Ok'; value:Machine} : R;\n",
+            )
+            open = "; readonly open: \(roles.open)"
+        }
+        if roles.packets {
+            string.push(
+                mut open,
+                "; reservePacketSeat(carrier: AbortSignal, mint: MintPacketGrant): Promise<PacketSeat>",
+            )
+            string.push(
+                mut out, "\(packet_types)\nexport interface PacketSeat { readonly open: \(roles.seats); close(): void }\n",
+            )
+        }
+        string.push(
+            mut out, "export interface Binding { readonly call: \(roles.call); readonly rawInto: \(roles.raw_call)\(open) }\n",
+        )
+        Ok(ComputeTypes(hash, declarations: take out, packet: roles.packets))
+    }
+}

@@ -1,0 +1,361 @@
+pub type Limits {
+    compressed: u64,
+    expanded: u64,
+    member: u64,
+    members: u64,
+}
+
+pub const DEFAULT: Limits = Limits(
+    compressed: 2147483648,
+    expanded: 8589934592,
+    member: 1073741824,
+    members: 500000,
+)
+
+pub type Payload = Folder | Regular(executable: bool, data: Bytes) | Link(String)
+
+pub type Member {
+    path: String,
+    payload: Payload
+}
+
+pub opaque type Tree {
+    rows: List[Member]
+}
+
+type Index {
+    kinds: Map[String, u8],
+    bytes: u64,
+    rows: List[Member],
+}
+
+fn empty() -> Index {
+    Index(kinds: map.new(), bytes: 0, rows: list.new())
+}
+
+fn normalize(raw: String) -> Result[String, String] {
+    if string.is_empty(raw)
+        || string.byte_len(raw) > 4095
+        || string.starts_with(raw, "/")
+        || string.contains(raw, "\0") {
+        return Error("invalid archive path")
+    }
+    let mut path = string.new()
+    let mut at = 0u64
+    let mut depth = 0u64
+    while at < string.byte_len(raw) {
+        let end = option.unwrap_or(string.find(raw, at, "/"), string.byte_len(raw))
+        let part = string.slice(raw, at, end)
+        at = end + 1
+        if part == "." || string.is_empty(part) {
+            continue
+        }
+        depth += 1
+        if part == ".." || depth > 128 || string.byte_len(part) > 255 {
+            return Error("traversing or oversized archive path")
+        }
+        if depth == 1
+            && (
+                std.string.eq_ignore_ascii_case(part, ".install")
+                    || std.string.eq_ignore_ascii_case(part, "install-receipt.json")
+            ) {
+            return Error("reserved archive path")
+        }
+        if depth > 1 {
+            string.push(mut path, "/")
+        }
+        string.push(mut path, part)
+    }
+    Ok(take path)
+}
+
+fn add(
+    mut index: Index,
+    path: String,
+    take payload: Payload,
+    kind: u8,
+    limits: Limits,
+) -> Result[(), String] {
+    if list.len(index.rows) >= limits.members {
+        return Error("archive member count")
+    }
+    index.bytes += string.byte_len(path)
+    if let Link(target) = payload {
+        index.bytes += string.byte_len(target)
+    }
+    if index.bytes > order.min(limits.expanded, 67108864u64) {
+        return Error("archive path budget")
+    }
+    map.insert(mut index.kinds, clone(path), kind)
+    list.push(mut index.rows, Member(path: clone(path), payload: take payload))
+    Ok(())
+}
+
+fn insert(
+    mut index: Index,
+    path: String,
+    take payload: Payload,
+    limits: Limits,
+) -> Result[(), String] {
+    let mut at = 0u64
+    while let Some(end) = string.find(path, at, "/") {
+        let parent = string.slice(path, 0, end)
+        let kind = std.map.get_or(index.kinds, parent, 0u8)
+        if kind == 0 {
+            add(mut index, parent, Folder, 1, limits)?
+        } else if kind > 2 {
+            return Error("archive parent is not a directory")
+        }
+        at = end + 1
+    }
+    let kind = match payload {
+        Folder => 2u8,
+        Regular(..) => 3u8,
+        Link(_) => 4u8
+    }
+    if let Some(old) = option.copied(map.get(index.kinds, path)) {
+        if old != 1 || kind != 2 {
+            return Error("duplicate or colliding archive member")
+        }
+        map.insert(mut index.kinds, clone(path), kind)
+        return Ok(())
+    }
+    add(mut index, path, take payload, kind, limits)
+}
+
+fn direct_file(kinds: Map[String, u8], name: String, target: String) -> bool {
+    if string.is_empty(target)
+        || string.byte_len(target) > 4095
+        || string.starts_with(target, "/")
+        || string.contains(target, "\0") {
+        return false
+    }
+    let mut path = match std.path.parent(name) {
+        Some(p) => clone(p),
+        None => ""
+    }
+    let mut at = 0u64
+    let mut depth = 0u64
+    while at < string.byte_len(target) {
+        let end = option.unwrap_or(string.find(target, at, "/"), string.byte_len(target))
+        let part = string.slice(target, at, end)
+        at = end + 1
+        depth += 1
+        if depth > 128 || string.byte_len(part) > 255 {
+            return false
+        }
+        if part == ".." {
+            if string.is_empty(path) {
+                return false
+            }
+            path = match std.path.parent(path) {
+                Some(p) => clone(p),
+                None => ""
+            }
+        } else if part != "." && !string.is_empty(part) {
+            if !string.is_empty(path) {
+                string.push(mut path, "/")
+            }
+            string.push(mut path, part)
+        }
+        let kind = std.map.get_or(kinds, path, 0u8)
+        if end == string.byte_len(target) {
+            return kind == 3
+        }
+        if !string.is_empty(path) && (kind == 0 || kind > 2) {
+            return false
+        }
+    }
+    false
+}
+
+fn finish(take index: Index) -> Result[Tree, String] {
+    for row in index.rows {
+        if let Link(target) = row.payload {
+            if !direct_file(index.kinds, row.path, target) {
+                return Error("archive link must resolve directly to an admitted file")
+            }
+        }
+    }
+    let Index(rows: take rows, ..) = take index
+    let mut sorted = take rows
+    std.list.sort(
+        mut sorted,
+        scoped fn(a: Member, b: Member) -> Order {
+            list.compare_bytes(string.as_bytes(a.path), string.as_bytes(b.path))
+        },
+    )
+    Ok(Tree(rows: take sorted))
+}
+
+fn octal(raw: Bytes) -> Result[u64, String] {
+    let mut n = 0u64
+    let mut started = false
+    let mut ended = false
+    for b in raw {
+        if b == 0 || b == 32 {
+            if started || b == 0 {
+                ended = true
+            }
+        } else {
+            if ended || b < b'0' || b > b'7' {
+                return Error("invalid tar number")
+            }
+            started = true
+            n = n * 8 + int.widen(b - b'0')
+        }
+    }
+    if !started {
+        return Error("missing tar number")
+    }
+    Ok(n)
+}
+
+fn field(raw: Bytes) -> Result[String, String] {
+    let mut end = 0u64
+    while end < list.len(raw) && raw[end] != 0 {
+        end += 1
+    }
+    for i in end .. list.len(raw) {
+        if raw[i] != 0 {
+            return Error("invalid tar text")
+        }
+    }
+    Ok(string.from_utf8(clone(list.slice(raw, 0, end))) ?=> |_| "invalid tar UTF-8")
+}
+
+fn checksum(header: Bytes) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 512 {
+        n += if i >= 148 && i < 156 {
+            32u64
+        } else {
+            int.widen(header[i])
+        }
+    }
+    n
+}
+
+fn parse(raw: Bytes, limits: Limits) -> Result[Tree, String] {
+    let mut index = empty()
+    let mut at = 0u64
+    let mut count = 0u64
+    let mut root = false
+    let mut long_name: Option[String] = None
+    let mut long_link: Option[String] = None
+    while list.len(raw) - at >= 512 {
+        let h = list.slice(raw, at, at + 512)
+        if h[0] == 0 {
+            if list.len(raw) - at < 1024
+                || list.len(raw) % 512 != 0
+                || option.is_some(long_name)
+                || option.is_some(long_link) {
+                return Error("truncated tar end")
+            }
+            for b in list.slice(raw, at, list.len(raw)) {
+                if b != 0 {
+                    return Error("data after tar end")
+                }
+            }
+            return finish(take index)
+        }
+        if checksum(h) != octal(list.slice(h, 148, 156))? {
+            return Error("tar header checksum")
+        }
+        let size = octal(list.slice(h, 124, 136))?
+        let mode = octal(list.slice(h, 100, 108))?
+        let tag = h[156]
+        let start = at + 512
+        let padded = (size + 511) / 512 * 512
+        if padded > list.len(raw) - start {
+            return Error("truncated tar payload")
+        }
+        let data = list.slice(raw, start, start + size)
+        at = start + padded
+        if tag == b'L' || tag == b'K' {
+            if size == 0 || size > 4096 || data[size - 1] != 0 {
+                return Error("invalid GNU long name")
+            }
+            if tag == b'L' && option.is_none(long_name) {
+                long_name = Some(field(data)?)
+            } else if tag == b'K' && option.is_none(long_link) {
+                long_link = Some(field(data)?)
+            } else {
+                return Error("duplicate GNU long name")
+            }
+            continue
+        }
+        count += 1
+        if count > limits.members || size > limits.member {
+            return Error("archive member limit")
+        }
+        if mode > 511 || (tag != b'2' && mode & 18u64 != 0) {
+            return Error("unsafe archive mode")
+        }
+        let mut name = field(list.slice(h, 0, 100))?
+        if list.slice(h, 257, 263) == b"ustar\0" {
+            let prefix = field(list.slice(h, 345, 500))?
+            if !string.is_empty(prefix) {
+                name = "\(prefix)/\(name)"
+            }
+        }
+        let path = normalize(option.unwrap_or(replace(mut long_name, None), take name))?
+        if tag != b'2' && option.is_some(long_link) {
+            return Error("unexpected link target")
+        }
+        if tag != 0 && tag != b'0' && size != 0 {
+            return Error("non-file payload")
+        }
+        if string.is_empty(path) {
+            if root || tag != b'5' {
+                return Error("invalid archive root")
+            }
+            root = true
+            continue
+        }
+        let payload = match tag {
+            0 | b'0' => Regular(executable: mode & 73u64 != 0, data: clone(data)),
+            b'5' => Folder,
+            b'2' => Link(option.unwrap_or(
+                replace(mut long_link, None),
+                field(list.slice(h, 157, 257))?,
+            )),
+            _ => return Error("unsupported tar member"),
+        }
+        insert(mut index, path, take payload, limits)?
+    }
+    Error("missing tar end")
+}
+
+pub fn verify(raw: Bytes, expected: Inline[u8, 32], limits: Limits) -> Result[Tree, String] {
+    if list.len(raw) > limits.compressed || std.sha256.hash(raw) != expected {
+        return Error("archive size or checksum")
+    }
+    let mut tar: Bytes = list.new()
+    let mut decoder = std.flate.decoder(Gzip)
+    let mut at = 0u64
+    loop {
+        let remaining = limits.expanded - list.len(tar)
+        list.reserve(mut tar, order.min(remaining, 65536u64))
+        let step = std.flate.decode_step_bounded(
+            mut decoder,
+            mut tar,
+            raw,
+            at,
+            list.len(raw),
+            remaining,
+        )
+            ?=> |_| "invalid or oversized gzip stream"
+        at += step.consumed
+        match step.stop {
+            NeedInput => return Error("truncated gzip stream"),
+            NeedOutput => {},
+            Done => {
+                if at == list.len(raw) {
+                    return parse(tar, limits)
+                }
+                std.flate.next_member(mut decoder)
+            },
+        }
+    }
+}

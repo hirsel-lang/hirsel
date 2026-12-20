@@ -1129,7 +1129,7 @@ Call `bindHttp(client, {url}).<op>(args, {signal, onChange, onEnd})` for a
 generated Subscribe binding. It returns the same typed image reads as a
 decoded WebSocket subscription and a `done` promise. `done` reports
 `Ended` with the decoded Outcome, `Refused` with the pre-head HTTP status
-and body, `ConnectDenied` for a connect hook denial, or `Aborted` on
+and body, `Forbidden` for an empty HTTP 403, or `Aborted` on
 cancellation. A 401 or empty 503 recovers as above. It rejects with the client's error
 if the shared credential recovery ends in `Unbound`. A Reset or a transport
 failure clears the image and resubscribes with jittered backoff. Each active

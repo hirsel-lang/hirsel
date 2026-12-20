@@ -677,6 +677,7 @@ fn archive_promotion_across_interruption() {
         let sabotage = During(|| {
             if swap {
                 fs::rename(&staged, state.join("moved")).unwrap();
+                fs::copy(state.join("moved"), &staged).unwrap();
             }
             fs::write(&staged, vec![0; next.archive.len()]).unwrap();
         });

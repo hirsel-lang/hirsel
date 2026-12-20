@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {Malformed as ProtocolMalformed} from '../../../../crates/hirsel-sdk/client/protocol/codec.js';
+import {pathToFileURL} from 'node:url';
 import {laws as clientLaws} from './client.mjs';
 const bytes = hex => Uint8Array.from(Buffer.from(hex.replaceAll(' ',''),'hex'));
 const queueLimits = {item_bytes: 4096, positions: 64, retained_bytes: 16777216n};
@@ -11,7 +11,7 @@ const want = {calls: 2, byte_count: 140n, head_bytes: 90};
 const wantHex = '02000000 8c00000000000000 5a000000';
 const creditHex = '0400000000000000 c800000000000000 03000000 7800000000000000';
 
-export function sharedVectors(frame) {
+export function sharedVectors(frame, ProtocolMalformed) {
   const {contract, vectors} = JSON.parse(readFileSync(new URL('../frame-vectors.json', import.meta.url)));
   assert.equal(frame.subprotocol, 'hirsel.17');
   assert.ok(contract.endsWith(frame.subprotocol));
@@ -76,7 +76,8 @@ export function chunkedWriterLaws(schema, CallWriter, SendWindow) {
   }
 }
 
-export async function vectors(c,frame,entries,http) {
+export async function vectors(c,frame,entries,http,generated) {
+  const {Malformed: ProtocolMalformed} = generated ? c : await import('../../../../crates/hirsel-sdk/client/protocol/codec.js');
   const behind = bytes('15000000 09000000 0807060504030201 1817161514131211 07000000 2827262524232221');
   const applied = {store:{hi:0x0102030405060708n,lo:0x1112131415161718n},branch:7,version:0x2122232425262728n};
   const refusal = {tag:'RefusedOpen',value:{tag:'Behind',value:applied}};
@@ -128,8 +129,8 @@ export async function vectors(c,frame,entries,http) {
   raw.unsubscribe();
   client.subscribeDecoded.modules.main.entries.rows(3).unsubscribe();
   assert.equal(unsubscribed,true);
-  let cases = sharedVectors(frame);
-  const {CallWriter, SendWindow} = await import('../../../../crates/hirsel-sdk/client/dist/credit.js');
+  let cases = sharedVectors(frame, ProtocolMalformed);
+  const {CallWriter, SendWindow} = await import(generated ? pathToFileURL(generated + '/credit.js') : '../../../../crates/hirsel-sdk/client/dist/credit.js');
   chunkedWriterLaws(frame, CallWriter, SendWindow);
   function vector(value,hex) {
     cases++;
@@ -205,8 +206,8 @@ export async function vectors(c,frame,entries,http) {
   assert.throws(() => frame.Frame.decode(bytes('070000000000000005000000')),ProtocolMalformed);
   assert.throws(() => frame.Frame.decode(bytes('07000000000000000200000008000000')),ProtocolMalformed);
   assert.throws(() => frame.Frame.encode({tag:'Ended',values:[3,{tag:'Superseded'}]}),TypeError);
-  cases += (await clientLaws(frame.Frame,undefined,undefined,entries,http)).cases;
-  return {cases};
+  const result = await clientLaws(frame.Frame,undefined,undefined,entries,http,undefined,generated);
+  return {cases:cases+result.cases, vectors:cases, clients:result.cases};
 }
 
 export function differential(c,frame) {

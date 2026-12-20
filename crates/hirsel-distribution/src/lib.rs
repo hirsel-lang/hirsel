@@ -44,7 +44,7 @@ pub use archive::{ArchiveLimits, Member, MemberKind, extract, verify_archive};
 pub use install::{
     Identity, Install, Method, Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path,
 };
-pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts, VersionFacts};
+pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts};
 pub use release_zstd::{ReleaseDecoder, decode_release, encode_release};
 pub use transaction::{Barrier, Hooks, Locked};
 pub use transport::ReleaseSource;

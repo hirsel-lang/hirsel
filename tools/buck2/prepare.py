@@ -33,7 +33,6 @@ from pathlib import Path
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -71,8 +70,12 @@ def prepare_native_cli(state, *, native_only=False):
     host = (sys.platform, os.uname().machine)
     variable = f'HIRSEL_SEED_{host[0]}_{host[1]}'.upper()
     supplied = os.environ.get(variable)
-    if not supplied and not native_only and cc_cache.stage_native_cli(ROOT) is not None:
-        return
+    # A cached development CLI can predate the current launcher source layout.
+    if not supplied and not native_only and (
+            os.environ.get('HIRSEL_BIN') or (cc_cache.native_cli_dir(ROOT) / 'record.json').is_file()
+            or host not in NATIVE_SEEDS):
+        if cc_cache.stage_native_cli(ROOT) is not None:
+            return
     pin = json.loads(supplied) if supplied else NATIVE_SEEDS.get(host)
     if not isinstance(pin, dict) or not isinstance(pin.get('url'), str) or not pin['url'] or not all(
             isinstance(pin.get(key), str) and re.fullmatch('[a-f0-9]{64}', pin[key]) for key in ('archive_sha256', 'executable_sha256')):
@@ -119,7 +122,7 @@ def prepare_native_cli(state, *, native_only=False):
         output = destination / 'libexec/hirsel'
         output.mkdir(parents=True, exist_ok=True)
         for name in NATIVE_HELPERS:
-            shutil.copy2(helpers / name, output / name)
+            os.replace(helpers / name, output / name)
         return staged
 
 

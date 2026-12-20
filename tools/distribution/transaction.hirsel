@@ -1,0 +1,647 @@
+pub type Release {
+    tag: String,
+    host: String,
+    commit: String,
+    record: Inline[u8, 32],
+    archive: Inline[u8, 32],
+    size: u64,
+}
+
+pub type Action =
+    Install(Bytes)
+    | Activate(Option[String])
+    | Rollback(String)
+    | Collect(dry: bool, quiescent: bool)
+
+pub type Effect: key =
+    Installed
+    | Activated
+    | AlreadyActive
+    | Retained(String)
+    | Eligible
+    | Collected
+
+type Heads {
+    current: Option[String],
+    previous: Option[String]
+}
+
+fn digest(hash: Inline[u8, 32]) -> String {
+    let mut raw: Bytes = list.with_capacity(32)
+    for b in hash {
+        list.push(mut raw, b)
+    }
+    std.hex.encode(raw)
+}
+
+fn hex_text(text: String, n: u64) -> bool {
+    if string.byte_len(text) != n {
+        return false
+    }
+    for b in string.as_bytes(text) {
+        if !std.int.is_ascii_hex(b) || std.int.to_ascii_lower(b) != b {
+            return false
+        }
+    }
+    true
+}
+
+fn read(d: Dir, path: String, limit: u64) -> Result[String, String] waits {
+    let mut out = string.new()
+    std.file.read_string_bounded(d, mut out, path, limit) ?=> |_| "cannot read \(path)"
+    Ok(take out)
+}
+
+fn text(doc: std.json.Json, key: String) -> Option[String] {
+    let Obj(ms) = doc else {
+        return None
+    }
+    let mut value: Option[String] = None
+    for m in ms {
+        if text.as_string(m.key) == key {
+            if option.is_some(value) {
+                return None
+            }
+            value = Some(clone(std.json.as_text(m.value)?))
+        }
+    }
+    take value
+}
+
+fn owner_id(state: Dir) -> Result[String, String] waits {
+    let raw = read(state, "owner.json", 1048576)?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid owner"
+        let Obj(ms) = doc else {
+            return Error("invalid owner")
+        }
+        let Some(v) = std.json.find(ms, "v") else {
+            return Error("invalid owner")
+        }
+        let Some(id) = text(doc, "install_id") else {
+            return Error("invalid owner")
+        }
+        if seq.len(ms) != 2 || std.json.as_u64(v) != Some(2) || !hex_text(id, 32) {
+            return Error("invalid owner")
+        }
+        Ok(take id)
+    }
+}
+
+fn absent(d: Dir, path: String) -> Result[bool, String] waits {
+    match host.stat(d, path) {
+        Error(NotFound) => Ok(true),
+        Ok(_) => Ok(false),
+        Error(_) => Error("cannot inspect \(path)"),
+    }
+}
+
+fn heads(state: Dir) -> Result[Heads, String] waits {
+    if absent(state, "default.json")? {
+        return Ok(Heads(current: None, previous: None))
+    }
+    let raw = read(state, "default.json", 1048576)?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid default"
+        let Obj(ms) = doc else {
+            return Error("invalid default")
+        }
+        let Some(record) = text(doc, "record") else {
+            return Error("invalid default")
+        }
+        if seq.len(ms) != 2 || !hex_text(record, 64) {
+            return Error("invalid default")
+        }
+        let previous: Option[String] = match std.json.find(ms, "previous") {
+            Some(Null) => None,
+            Some(node) => {
+                let Some(p) = std.json.as_text(node) else {
+                    return Error("invalid previous release")
+                }
+                if !hex_text(p, 64) {
+                    return Error("invalid previous release")
+                }
+                Some(clone(p))
+            },
+            None => return Error("missing previous release"),
+        }
+        Ok(Heads(current: Some(take record), previous: take previous))
+    }
+}
+
+fn commit(
+    state: Dir,
+    next: String,
+    expected: Option[String],
+    rollback: bool,
+) -> Result[Effect, String] waits {
+    let before = heads(state)?
+    if before.current == Some(clone(next)) {
+        return Ok(AlreadyActive)
+    }
+    if before.current != expected {
+        return Error("default changed during resolution")
+    }
+    if rollback && before.previous != Some(clone(next)) {
+        return Error("not the previous generation")
+    }
+    let mut out = std.json.builder()
+    std.json.begin_object(mut out)
+    std.json.builder_field_str(mut out, "record", next)
+    std.json.builder_field_opt_str(mut out, "previous", before.current)
+    std.json.end_object(mut out)
+    let raw = std.json.finish_builder(take out)
+    match std.file.replace(state, "default.json", string.as_bytes(raw)) {
+        Ok(()) => Ok(Activated),
+        Error(NotReplaced(_)) => Error("default not replaced"),
+        Error(Unsynced(_)) => Error("default replaced but not synced"),
+    }
+}
+
+fn inventory(tree: Tree) -> String {
+    let mut out = std.json.builder()
+    std.json.begin_array(mut out)
+    for row in tree.rows {
+        std.json.begin_object(mut out)
+        std.json.builder_field_str(mut out, "path", row.path)
+        match row.payload {
+            Folder => std.json.builder_field_str(mut out, "kind", "directory"),
+            Link(target) => {
+                std.json.builder_field_str(mut out, "kind", "symlink")
+                std.json.builder_field_str(mut out, "target", target)
+            },
+            Regular(executable: x, data: data) => {
+                std.json.builder_field_str(mut out, "kind", "file")
+                std.json.builder_field_u64(
+                    mut out,
+                    "executable",
+                    if x {
+                        64u64
+                    } else {
+                        0u64
+                    },
+                )
+                std.json.builder_field_str(mut out, "sha256", digest(std.sha256.hash(data)))
+            },
+        }
+        std.json.end_object(mut out)
+    }
+    std.json.end_array(mut out)
+    "\(std.json.finish_builder(take out))\n"
+}
+
+fn release_file(tree: Tree, name: String, executable: bool) -> Result[View[Bytes], String] in tree {
+    for row in tree.rows {
+        if row.path == name {
+            if let Regular(executable: x, data: data) = row.payload {
+                if executable == x {
+                    return Ok(view data)
+                }
+            }
+        }
+    }
+    Error("missing or invalid \(name)")
+}
+
+fn document(tree: Tree, name: String) -> Result[String, String] {
+    let raw = release_file(tree, name, false)?
+    if list.len(raw) > 1048576 {
+        return Error("oversized \(name)")
+    }
+    Ok(string.from_utf8(clone(raw)) ?=> |_| "invalid \(name)")
+}
+
+fn check_release(tree: Tree, target: String, commit_id: String) -> Result[bool, String] {
+    let image = release_file(tree, "hirsel", true)?
+    let build = document(tree, "hirsel-build.json")?
+    let host_doc = document(tree, "hirsel-host.json")?
+    let registration = document(tree, "hirsel-core-toolchain.json")?
+    region r {
+        let identity = std.json.parse(r, take build) ?=> |_| "invalid build identity"
+        if !hex_text(commit_id, 40)
+            || text(identity, "commit") != Some(clone(commit_id))
+            || text(identity, "hirsel_sha256") != Some(digest(std.sha256.hash(image))) {
+            return Error("compiler differs from signed release")
+        }
+        let payload = std.json.parse(r, take host_doc) ?=> |_| "invalid host inventory"
+        if text(payload, "target") != Some(clone(target)) {
+            return Error("host mismatch")
+        }
+        let version = std.json.u64_field(payload, "version") ?=> |_| "missing host version"
+        if version != 1 {
+            return Error("unknown host version")
+        }
+        let registration = std.json.parse(r, take registration)
+            ?=> |_| "invalid toolchain registration"
+        if !unique(identity) || !unique(payload) || !unique(registration) {
+            return Error("duplicate release metadata field")
+        }
+        check_roles(tree, payload, registration, target)?
+        let mut paths: Map[String, bool] = map.new()
+        for row in tree.rows {
+            map.insert(mut paths, clone(row.path), true)
+        }
+        for field in ["products", "exec_helpers", "links"] {
+            let Obj(ms) = registration else {
+                return Error("invalid toolchain registration")
+            }
+            if let Some(node) = std.json.find(ms, field) {
+                let Obj(resources) = node else {
+                    return Error("invalid registered resources")
+                }
+                for asset in resources {
+                    let Some(p) = std.json.as_text(asset.value) else {
+                        return Error("invalid registered resource")
+                    }
+                    if !map.contains(paths, p) {
+                        return Error("missing registered resource")
+                    }
+                }
+            }
+        }
+        if let Ok(Arr(rows)) = std.json.array_field(registration, "runtimes") {
+            for row in rows {
+                let Some(p) = text(row, "path") else {
+                    return Error("invalid runtime")
+                }
+                if !map.contains(paths, p) {
+                    return Error("missing runtime")
+                }
+            }
+        }
+        let leases = match std.json.u64_field(identity, "generation_lease") {
+            Ok(v) => v == 1,
+            Error(_) => false,
+        }
+        Ok(leases)
+    }
+}
+
+fn quote(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+fn verify_tree(
+    root: Dir,
+    tree: Tree,
+    receipt: String,
+    base: String,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[(), String] waits {
+    if read(root, "install-receipt.json", 1048576)? != receipt {
+        return Error("wrong installation receipt")
+    }
+    let mut walk = std.dir.walk(root, None)
+    let mut count = 0u64
+    while let Some(_) = (std.dir.next(mut walk) ?=> |_| "cannot list generation") {
+        count += 1
+        if count > list.len(tree.rows) + 1 {
+            return Error("unmanaged generation member")
+        }
+    }
+    if count != list.len(tree.rows) + 1 {
+        return Error("missing generation member")
+    }
+    for row in tree.rows {
+        let (dir, leaf) = parent(root, row.path)?
+        match row.payload {
+            Folder => {
+                let _ = host.narrow_component(dir, leaf) ?=> |_| "changed directory"
+            },
+            Link(target) => {
+                let Alias(actual) = access(root, base, row.path, LinkTarget, b"")? else {
+                    return Error("missing link")
+                }
+                if actual != target {
+                    return Error("changed link")
+                }
+            },
+            Regular(executable: x, data: data) => {
+                let mut f = host.open_regular(dir, leaf) ?=> |_| "changed generation member"
+                let meta = host.stat_file(mut f) ?=> |_| "cannot inspect file"
+                let Mode(actual) = access(root, base, row.path, FileMode(meta.inode), b"")? else {
+                    return Error("missing file mode")
+                }
+                if actual != x {
+                    return Error("changed file mode")
+                }
+                let mut buf: Bytes = list.with_capacity(65536)
+                let mut at = 0u64
+                loop {
+                    list.clear(mut buf)
+                    let n = host.read(mut f, mut buf) ?=> |_| "cannot read generation member"
+                    if n == 0 {
+                        break
+                    }
+                    if n > list.len(data) - at || list.slice(data, at, at + n) != buf {
+                        return Error("changed file")
+                    }
+                    at += n
+                }
+                if at != list.len(data) {
+                    return Error("truncated file")
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir(d: Dir, name: String) -> Result[Dir, String] waits {
+    let child = std.dir.create_dir_all(d, name) ?=> |_| "cannot create \(name)"
+    host.sync_dir(d) ?=> |_| "cannot sync parent"
+    Ok(child)
+}
+
+fn lock_file(d: Dir, name: String, create: bool) -> Result[HostFile, String] waits {
+    if create && absent(d, name)? {
+        let mut f = host.open(d, name, CreateNew) ?=> |_| "cannot create lock"
+        host.sync(mut f) ?=> |_| "cannot sync lock"
+        host.sync_dir(d) ?=> |_| "cannot sync lock directory"
+        return Ok(take f)
+    }
+    let c = host.component(clone(string.as_bytes(name))) ?=> |_| "invalid lock name"
+    Ok(host.open_regular(d, c) ?=> |_| "cannot open lock")
+}
+
+fn clean(d: Dir, name: String) -> Result[(), String] waits {
+    if !absent(d, name)? {
+        host.remove_tree(d, name) ?=> |_| "cannot remove private scratch"
+        host.sync_dir(d) ?=> |_| "cannot sync cleanup"
+    }
+    Ok(())
+}
+
+fn retain(d: Dir, name: String, content: String) -> Result[(), String] waits {
+    if absent(d, name)? {
+        std.file.replace(d, name, string.as_bytes(content)) ?=> |_| "cannot publish \(name)"
+    } else if read(d, name, string.byte_len(content))? != content {
+        return Error("changed \(name)")
+    }
+    Ok(())
+}
+
+fn valid_prefix(prefix: String) -> bool {
+    let Some(relative) = string.strip_prefix(prefix, "/") else {
+        return false
+    }
+    if !std.path.is_valid(relative) {
+        return false
+    }
+    for root in ["/usr", "/System", "/nix", "/opt/homebrew", "/bin", "/lib", "/etc"] {
+        if prefix == root || string.starts_with(prefix, "\(root)/") {
+            return false
+        }
+    }
+    for b in string.as_bytes(prefix) {
+        if b < 32 || b == 127 || b == b':' {
+            return false
+        }
+    }
+    true
+}
+
+fn initialize_state(home: Dir, id: String) -> Result[String, String] waits {
+    if !hex_text(id, 32) {
+        return Error("invalid manager identity")
+    }
+    if !absent(home, ".install")? {
+        let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
+        let mut lock = lock_file(state, "lock", false)?
+        if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+            return Error("manager busy")
+        }
+        return owner_id(state)
+    }
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(home, mut entries, None) ?=> |_| "cannot inspect prefix"
+    if !list.is_empty(entries) {
+        return Error("unowned nonempty prefix")
+    }
+    let mut name = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, ".hirsel-manager-")
+    let state = host.mkdtemp(home, mut name) ?=> |_| "cannot stage manager state"
+    let publish = scoped fn() -> Result[(), String] waits {
+        let mut lock = lock_file(state, "lock", true)?
+        if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+            return Error("manager busy")
+        }
+        retain(state, "owner.json", "{\"v\":2,\"install_id\":\"\(id)\"}\n")?
+        let mut current: List[std.dir.Entry] = []
+        std.dir.list(home, mut current, None) ?=> |_| "cannot inspect prefix"
+        if list.len(current) != 1 || current[0].name != name {
+            return Error("prefix changed during initialization")
+        }
+        host.rename_dir(home, name, ".install") ?=> |_| "cannot publish manager state"
+        Ok(())
+    }
+    if let Error(why) = publish() {
+        clean(home, name)?
+        return Error(clone(why))
+    }
+    host.sync_dir(home) ?=> |_| "manager published but not synced"
+    Ok(clone(id))
+}
+
+/// The caller opens the physical, owner-checked prefix without following links.
+pub fn initialize(
+    home: Dir,
+    prefix: String,
+    user_home: String,
+    random: Random,
+) -> Result[String, String] waits {
+    if !valid_prefix(prefix) || prefix == user_home {
+        return Error("invalid install prefix")
+    }
+    let mut raw: Bytes = []
+    list.fill(mut raw, 16, 0)
+    host.random(random, mut raw)
+    initialize_state(home, std.hex.encode(raw))
+}
+
+pub type CatalogPhase = Recheck | Remember
+
+fn protection(
+    state: Dir,
+    record: String,
+    equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
+) -> Result[Option[String], String] waits {
+    let active = heads(state)?
+    if let Some(current) = active.current {
+        if current == record || equivalent(state, current)? {
+            return Ok(Some("default"))
+        }
+    }
+    if let Some(previous) = active.previous {
+        if previous == record || equivalent(state, previous)? {
+            return Ok(Some("previous"))
+        }
+    }
+    if !absent(state, "keep-\(record)")? {
+        return Ok(Some("keep"))
+    }
+    Ok(None)
+}
+
+/// The caller supplies an owned manager home and a signed catalog selection.
+/// The smoke check runs before publication with the generation lease held.
+pub fn transaction(
+    home: Dir,
+    prefix: String,
+    release: Release,
+    action: Action,
+    catalog: scoped fn(Dir, CatalogPhase) -> Result[(), String] waits,
+    equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
+    smoke: scoped fn(Dir, String, String) -> Result[(), String] waits,
+) -> Result[Effect, String] waits {
+    transaction_with(
+        home,
+        prefix,
+        release,
+        action,
+        catalog,
+        equivalent,
+        scoped fn(
+            root: Dir,
+            _base: String,
+            version: String,
+            target_name: String,
+            _image: Bytes,
+        ) -> Result[(), String] waits {
+            smoke(root, version, target_name)
+        },
+        dir_access,
+    )
+}
+
+pub fn transaction_with(
+    home: Dir,
+    prefix: String,
+    release: Release,
+    action: Action,
+    catalog: scoped fn(Dir, CatalogPhase) -> Result[(), String] waits,
+    equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
+    smoke: scoped fn(Dir, String, String, String, Bytes) -> Result[(), String] waits,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[Effect, String] waits {
+    if !valid_prefix(prefix)
+        || !std.path.is_name(release.tag)
+        || !string.starts_with(release.tag, "v")
+        || string.byte_len(release.tag) < 2
+        || !std.path.is_name(release.host) {
+        return Error("invalid release selection")
+    }
+    let incoming = match action {
+        Install(raw) => {
+            if list.len(raw) != release.size {
+                return Error("invalid release selection")
+            }
+            let tree = verify(raw, release.archive, DEFAULT)?
+            let leases = check_release(tree, release.host, release.commit)?
+            Some((take tree, leases))
+        },
+        _ => None,
+    }
+    let install = option.is_some(incoming)
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let mut lock = lock_file(state, "lock", false)?
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let id = owner_id(state)?
+    catalog(state, Recheck)?
+    let hash = digest(release.archive)
+    let record = digest(release.record)
+    let mut lease = lock_file(state, "lease-\(hash)", install)?
+    if !(host.try_lock(mut lease) ?=> |_| "cannot lock generation") {
+        return Ok(Retained("leased"))
+    }
+    let version = string.slice(release.tag, 1, string.byte_len(release.tag))
+    let tag = quote(release.tag)
+    let receipt = "{\"v\":1,\"product\":\"hirsel\",\"install_id\":\"\(id)\",\"method\":\"standalone\",\"installed_by\":\"hirsel toolchain\",\"version\":\(quote(version)),\"target\":\(quote(release.host)),\"archive_sha256\":\"\(hash)\",\"prefix\":\(quote(prefix)),\"path\":{\"policy\":\"no-modify\",\"status\":\"skipped\"}}\n"
+    let path = "toolchains/\(release.tag)/\(release.host)"
+    if let Collect(..) = action {
+        if let Some(reason) = protection(state, record, equivalent)? {
+            return Ok(Retained(clone(reason)))
+        }
+    }
+    let (take tree, leases) = match take incoming {
+        Some(take pair) => take pair,
+        None => {
+            let root = host.open_dir(home, "\(path)/\(hash)") ?=> |_| "missing generation"
+            if read(root, "install-receipt.json", 1048576)? != receipt {
+                return Error("wrong installation receipt")
+            }
+            let tree = directory_image(root, true, DEFAULT, "\(path)/\(hash)", access)?
+            let leases = check_release(tree, release.host, release.commit)?
+            (take tree, leases)
+        },
+    }
+    let members = inventory(tree)
+    if string.byte_len(members) > 67108864 {
+        return Error("generation inventory exceeds its size limit")
+    }
+    let inv_hash = digest(std.sha256.hash(string.as_bytes(members)))
+    let history = "{\"tag\":\(tag),\"archive\":\"\(hash)\",\"record\":\"\(record)\",\"inventory\":\"\(inv_hash)\",\"compiler_leases\":\(leases)}\n"
+    let key = "generation-\(digest(std.sha256.hash(string.as_bytes(release.tag)))).json"
+    if install {
+        let chains = ensure_dir(home, "toolchains")?
+        let tagged = ensure_dir(chains, release.tag)?
+        let parent_dir = ensure_dir(tagged, release.host)?
+        let inventories = ensure_dir(state, "inventories")?
+        if absent(parent_dir, hash)? {
+            let staging = "staging-generation"
+            clean(parent_dir, staging)?
+            let stage_path = "\(path)/\(staging)"
+            let root = extract_at(parent_dir, staging, tree, stage_path, access)?
+            let published = scoped fn() -> Result[(), String] waits {
+                let image = release_file(tree, "hirsel", true)?
+                smoke(root, stage_path, version, release.host, image)?
+                retain(root, "install-receipt.json", receipt)?
+                verify_tree(root, tree, receipt, stage_path, access)?
+                catalog(state, Remember)?
+                retain(inventories, "\(hash).json", members)?
+                retain(state, key, history)?
+                host.rename_dir(parent_dir, staging, hash) ?=> |_| "cannot publish generation"
+                host.sync_dir(parent_dir) ?=> |_| "generation published but not synced"
+                Ok(())
+            }
+            if let Error(why) = published() {
+                clean(parent_dir, staging)?
+                return Error(clone(why))
+            }
+            return Ok(Installed)
+        }
+    }
+    let parent_dir = host.open_dir(home, path) ?=> |_| "missing toolchain directory"
+    let root = host.open_dir(parent_dir, hash) ?=> |_| "missing generation"
+    if read(state, key, 1048576)? != history
+        || read(state, "inventories/\(hash).json", string.byte_len(members))? != members {
+        return Error("generation history or inventory changed")
+    }
+    verify_tree(root, tree, receipt, "\(path)/\(hash)", access)?
+    match action {
+        Install(_) => {
+            catalog(state, Remember)?
+            Ok(Installed)
+        },
+        Activate(expected) => commit(state, record, expected, false),
+        Rollback(expected) => commit(state, record, Some(clone(expected)), true),
+        Collect(dry: dry, quiescent: quiet) => {
+            if !quiet && !leases {
+                return Ok(Retained("physical launches require quiescence"))
+            }
+            if dry {
+                return Ok(Eligible)
+            }
+            let trash = "collecting-generation"
+            clean(parent_dir, trash)?
+            host.rename_dir(parent_dir, hash, trash) ?=> |_| "cannot withdraw generation"
+            host.sync_dir(parent_dir) ?=> |_| "cannot sync withdrawal"
+            clean(parent_dir, trash)?
+            Ok(Collected)
+        },
+    }
+}

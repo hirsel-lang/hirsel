@@ -284,7 +284,15 @@ class Preparation(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:3], ['self-host', 'stage'])
             self.assertIn('tools/buck2/toolchains/hirsel-native', run.call_args.args[0])
             for name in prepare.NATIVE_HELPERS:
-                self.assertTrue(os.access(root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name, os.X_OK))
+                helper = root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name
+                helper.chmod(0o700)
+                helper.write_bytes(b'old')
+                helper.chmod(0o500)
+            prepare.prepare_native_cli(root, native_only=True)
+            for name in prepare.NATIVE_HELPERS:
+                helper = root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name
+                self.assertEqual(helper.read_bytes(), binary.read_bytes())
+                self.assertEqual(helper.stat().st_mode & 0o777, 0o500)
 
     def test_native_cli_passes_materialized_tasks_shell_and_checks_the_native_record(self):
         import prepare

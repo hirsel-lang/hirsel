@@ -1,0 +1,291 @@
+type Kind: codec + key = Compute | Transact | Query | Granted | Room | Event
+
+type Recovery: codec = Recovered | Unrecovered | Participating
+
+type Reads: codec = Primary | Follower(u64)
+
+type Described: codec {
+    kind: Kind,
+    identity: Bytes,
+    args: Bytes,
+    result: Bytes,
+    recovery: Option[Recovery],
+    reply_max: u64,
+    reads: Option[Reads],
+}
+
+type Exported: codec {
+    described: Described,
+    args_fp: u64,
+    result_fp: u64,
+    revision: Bytes,
+}
+
+type Collection: codec {
+    name: String,
+    id: u32,
+    owner: u32,
+    kind: u8
+}
+
+type Method: codec = Get | Post | Put | Patch | Delete
+
+type Source: codec = Path | Query | Body | Form
+
+type Mode: codec = Read | Subscribe | Stream | Keyed
+
+type Binding: codec {
+    op: String,
+    method: Method,
+    path: String,
+    entry: Bytes,
+    fields: List[(String, Source)],
+    mode: Mode,
+    ok_status: u16,
+    error_status: u16,
+    body_max: u64,
+    arg_max: u64,
+    deadline_ms: u64,
+    steps: u64,
+    defaults: List[(u64, String, Bytes)],
+}
+
+type Role: codec + key = Connect | Disconnect
+
+type Hook: codec {
+    role: Role,
+    identity: Bytes,
+    revision: Bytes,
+    byte_limit: u64,
+    step_limit: u64
+}
+
+type Direction: codec = ToHub | FromHub
+
+type HostEntry: codec {
+    direction: Direction,
+    name: String,
+    key: Bytes,
+    args: Bytes,
+    result: Bytes,
+    bytes_max: u64,
+    steps: u64,
+    reply_max: u64,
+    revision: Bytes,
+}
+
+type Describe: codec {
+    digest: Bytes,
+    target: String,
+    n_place: u64,
+    revision: Bytes,
+    exported: List[Exported],
+    tables: List[Collection],
+    bindings: List[Binding],
+    hooks: List[Hook],
+    host_entries: List[HostEntry],
+    sizing: Option[Bytes],
+}
+
+pub type Launch {
+    program: String,
+    n_place: u64,
+    timeout_ms: u64,
+    grants: List[String],
+}
+
+pub fn arguments(launch: Launch) -> Result[List[String], String] {
+    if launch.n_place == 0 || launch.timeout_ms == 0 || launch.timeout_ms > 18446744073709 {
+        return Error("invalid Describe launch bounds")
+    }
+    let mut argv: List[String] = [clone(launch.program)]
+    for g in launch.grants {
+        if !string.starts_with(g, "--hirsel-exec=")
+            || string.byte_len(g) <= 14
+            || string.contains(g, "\0") {
+            return Error("invalid Describe Exec grant")
+        }
+        list.push(mut argv, clone(g))
+    }
+    list.push(mut argv, "--hirsel-n-place=\(launch.n_place)")
+    list.push(mut argv, "--hirsel-describe")
+    Ok(take argv)
+}
+
+fn check_entry(e: Exported) -> Result[Bytes, String] {
+    let d = view e.described
+    if (d.kind == Transact) != option.is_some(d.recovery)
+        || (d.kind == Query) != option.is_some(d.reads) {
+        return Error("malformed entry recovery or reads")
+    }
+    if std.codec.fingerprint_of(d.args) != e.args_fp
+        || std.codec.fingerprint_of(d.result) != e.result_fp {
+        return Error("entry schema fingerprint mismatch")
+    }
+    if list.is_empty(d.args) || d.args[0] != 3 || list.is_empty(d.result) {
+        return Error("missing value schema")
+    }
+    if d.kind == Compute || d.kind == Transact || d.kind == Granted {
+        if d.result[0] != 3 {
+            return Error("expected value result")
+        }
+    }
+    let mut key = clone(d.identity)
+    list.put_word_le(mut key, e.args_fp)
+    list.put_word_le(mut key, e.result_fp)
+    let tag: u8 = match d.recovery {
+        None => 0u8,
+        Some(Recovered) => 1u8,
+        Some(Unrecovered) => 2u8,
+        Some(Participating) => 3u8
+    }
+    list.push(mut key, tag)
+    Ok(take key)
+}
+
+fn check_host(e: HostEntry) -> Result[(), String] {
+    let name = string.as_bytes(e.name)
+    let n = list.len(e.key)
+    if list.is_empty(name)
+        || list.len(name) > 64
+        || name[0] < b'a'
+        || name[0] > b'z'
+        || n <= 17
+        || e.key[n - 1] != 0
+        || e.bytes_max == 0
+        || e.steps == 0
+        || e.reply_max > 65536 {
+        return Error("malformed Hub entry name, key or bounds")
+    }
+    for b in name {
+        if !(b >= b'a' && b <= b'z') && !std.int.is_ascii_digit(b) && b != b'_' {
+            return Error("malformed Hub name")
+        }
+    }
+    if list.word_le::[u64](e.key, n - 17) != std.codec.fingerprint_of(e.args)
+        || list.word_le::[u64](e.key, n - 9) != std.codec.fingerprint_of(e.result) {
+        return Error("Hub schema fingerprint mismatch")
+    }
+    Ok(())
+}
+
+fn read_description(raw: Bytes, n_place: u64) -> Result[Describe, String] {
+    if list.len(raw) > n_place {
+        return Error("Describe response exceeds place.n_place")
+    }
+    if list.len(raw) < 8
+        || list.word_le::[u32](raw, 0) != 0xffffffffu32
+        || list.word_le::[u32](raw, 4) != 13u32 {
+        return Error("unsupported Describe layout")
+    }
+    let codec: std.codec.Codec[Describe] = std.codec.of()
+    let description = std.codec.decode_at(codec, raw, 8) ?=> |_| "malformed Describe payload"
+    if description.n_place != n_place {
+        return Error("Describe place allowance mismatch")
+    }
+    let mut keys: Map[Bytes, bool] = map.new()
+    for entry in description.exported {
+        let key = check_entry(entry)?
+        if map.contains(keys, key) {
+            return Error("duplicate export")
+        }
+        map.insert(mut keys, take key, true)
+    }
+    let mut names: Map[String, bool] = map.new()
+    for entry in description.host_entries {
+        check_host(entry)?
+        if map.contains(keys, entry.key) || map.contains(names, entry.name) {
+            return Error("duplicate Hub entry")
+        }
+        map.insert(mut keys, clone(entry.key), true)
+        map.insert(mut names, clone(entry.name), true)
+    }
+    {
+        let hooks = view description.hooks
+        if list.len(hooks) > 2
+            || (list.len(hooks) == 2 && (hooks[0].role != Connect || hooks[1].role != Disconnect)) {
+            return Error("malformed session hooks")
+        }
+        for hook in hooks {
+            if list.is_empty(hook.identity) || hook.byte_limit == 0 || hook.step_limit == 0 {
+                return Error("invalid hook identity or bounds")
+            }
+        }
+    }
+    if let Some(data) = description.sizing {
+        if list.len(data) < 4 || list.len(data) > 1048576 || list.word_le::[u32](data, 0) != 1u32 {
+            return Error("invalid sizing declaration")
+        }
+    }
+    Ok(take description)
+}
+
+type BindCheck: codec =
+    NoEntry
+    | Mode
+    | Op
+    | DuplicateOp
+    | Fields
+    | Path
+    | Shape(u8, u8)
+    | Status
+    | StreamStatus(String)
+    | Route
+    | MetadataBytes
+    | Reserved
+
+type RegistrationError: codec =
+    PlaceCapacity(u64, u64)
+    | AlreadyRegistered(Bytes)
+    | Bounds
+    | BadHttpBinding(String, BindCheck)
+    | UnservableView(Bytes, u64, u64)
+    | Migrate(Bytes)
+
+fn binding_error(check: BindCheck) -> String {
+    match check {
+        NoEntry => "NoEntry",
+        Mode => "Mode",
+        Op => "Op",
+        DuplicateOp => "DuplicateOp",
+        Fields => "Fields",
+        Path => "Path",
+        Shape(a, b) => "Shape(\(a), \(b))",
+        Status => "Status",
+        StreamStatus(s) => "StreamStatus(\(quoted(s)))",
+        Route => "Route",
+        MetadataBytes => "MetadataBytes",
+        Reserved => "Reserved",
+    }
+}
+
+pub fn place_error(raw: Bytes) -> String {
+    let codec: std.codec.Codec[RegistrationError] = std.codec.of()
+    let Ok(problem) = std.codec.decode(codec, raw) else {
+        return "malformed Describe error"
+    }
+    match problem {
+        PlaceCapacity(
+            requested,
+            available,
+        ) => "PlaceCapacity(Room { requested: \(requested), available: \(available) })",
+        AlreadyRegistered(key) => {
+            let mut out = "AlreadyRegistered(["
+            for i in 0u64 .. list.len(key) {
+                if i > 0 {
+                    string.push(mut out, ", ")
+                }
+                string.push(mut out, "\(key[i])")
+            }
+            string.push(mut out, "])")
+            take out
+        },
+        Bounds => "Bounds",
+        BadHttpBinding(op, check) => "InvalidBinding(\(quoted(op)), \(binding_error(check)))",
+        UnservableView(id, requested, available) => {
+            let name = std.utf8.lossy_range(id, order.min(1u64, list.len(id)), list.len(id))
+            "UnservableView(\(name), Room { requested: \(requested), available: \(available) })"
+        },
+        Migrate(message) => "Migrate: \(std.utf8.lossy(message))",
+    }
+}

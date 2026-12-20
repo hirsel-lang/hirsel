@@ -16,10 +16,8 @@ pub mod binding;
 mod browser;
 pub mod compute;
 pub mod contract;
-pub mod hirsel;
 mod protocol;
 mod publish;
-mod rust;
 mod schema_wire;
 use binding::{BindingIr, EntryBinding};
 pub use binding::{CollectionKind, Disclosure, EntryKind, HookRole, Retention, SlotKind};
@@ -28,7 +26,6 @@ pub use describe::{ExportContract, MemberPin};
 mod http;
 mod manifest;
 mod stubs;
-pub mod swift;
 mod ts_local;
 
 pub use http::{HttpBinding, HttpMethod, HttpMode, HttpSource};
@@ -892,43 +889,6 @@ fn write_place(
         .unwrap_or(Path::new("."));
     browser::write_client(parent, format)?;
     publish::place(out, files, &["http.js", "http.d.ts"])
-}
-
-/// Generate a source-only Swift Place binding and its shared kernel from Describe.
-pub fn write_swift_remote(
-    describe: &Describe,
-    frame_schema: &[u8],
-    out: &Path,
-) -> Result<(), Error> {
-    swift::remote::write(&BindingIr::from_describe(describe)?, frame_schema, out)
-}
-
-/// Generate the Rust kernel's protocol module independently of any Place.
-pub fn write_rust_protocol(frame_schema: &[u8], out: &Path) -> Result<(), Error> {
-    let files = BTreeMap::from([("protocol.rs".to_owned(), rust::protocol(frame_schema)?)]);
-    write_files(&files, out)
-}
-
-/// Generate a source-only Rust Place binding and its shared kernel from Describe.
-pub fn write_rust_remote(
-    describe: &Describe,
-    frame_schema: &[u8],
-    out: &Path,
-) -> Result<(), Error> {
-    rust::write(&BindingIr::from_describe(describe)?, frame_schema, out)
-}
-
-/// Generate a typed native Hirsel Place binding package in memory from Describe.
-pub fn generate_hirsel(
-    describe: &Describe,
-    package_name: &str,
-) -> Result<BTreeMap<String, String>, Error> {
-    hirsel::generate(describe, package_name)
-}
-
-/// Write a typed native Hirsel Place binding package atomically to `out`.
-pub fn write_hirsel(describe: &Describe, out: &Path) -> Result<(), Error> {
-    hirsel::write(describe, out)
 }
 
 fn write_files(files: &BTreeMap<String, String>, out: &Path) -> Result<(), Error> {

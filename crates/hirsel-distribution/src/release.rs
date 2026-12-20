@@ -1,4 +1,4 @@
-use crate::{Failure, Method, Result};
+use crate::{Failure, Result};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -238,20 +238,6 @@ impl Plan {
             Status::Available
         })
     }
-}
-
-#[derive(Serialize)]
-pub struct VersionFacts<'a> {
-    pub version: &'a str,
-    pub commit: Option<String>,
-    pub compiler: &'a str,
-    pub toolchain_sha256: Option<Digest>,
-    pub target: &'a str,
-    #[serde(serialize_with = "utf8_path")]
-    pub install_prefix: Option<PathBuf>,
-    pub install_method: Method,
-    #[serde(serialize_with = "utf8_path")]
-    pub receipt: Option<PathBuf>,
 }
 
 #[derive(Serialize)]

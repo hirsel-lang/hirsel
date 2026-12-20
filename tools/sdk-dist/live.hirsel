@@ -1,0 +1,215 @@
+fn access_file(
+    f: Foreign[ops.pack.Host],
+    base: String,
+    path: String,
+    op: archive.FileOp,
+    data: Bytes,
+    installed: bool,
+) -> Result[archive.FileInfo, String] waits {
+    let dir = match std.path.parent(path) {
+        Some(p) => "\(base)/\(p)",
+        None => clone(base),
+    }
+    let parent = ops.pack.beneath(f, string.as_bytes(dir)) ?=> |_| "cannot open \(dir)"
+    let leaf = string.as_bytes(std.path.name(path))
+    match op {
+        WriteProgram => {
+            let status = ops.pack.publish(parent, leaf, data, 320) ?=> |_| "cannot publish \(path)"
+            match status {
+                Published => Ok(archive.Written),
+                Exists => Error("existing executable \(path)"),
+                PublishedUnsynced => Error("unsynced executable \(path)"),
+            }
+        },
+        WriteAlias => {
+            ops.pack.symlink(parent, leaf, data) ?=> |_| "cannot create link \(path)"
+            Ok(archive.Written)
+        },
+        FileMode(inode) => {
+            let file = ops.pack.open(parent, leaf) ?=> |_| "cannot open \(path)"
+            let meta = ops.pack.stat(file) ?=> |_| "cannot stat \(path)"
+            if meta.identity.inode != inode {
+                return Error("changed release member")
+            }
+            let executable = meta.mode & 73u32 != 0
+            if installed && executable && meta.mode != 320u32 {
+                return Error("changed executable permissions")
+            }
+            Ok(archive.Mode(executable))
+        },
+        LinkTarget => {
+            let value = ops.pack.readlink(parent, leaf) ?=> |_| "cannot read link \(path)"
+            Ok(archive.Alias(take value))
+        },
+    }
+}
+
+fn prefix_path(f: Foreign[ops.pack.Host], home: String) -> Result[String, String] waits {
+    if !std.path.is_name(home) {
+        return Error("expected a manager directory name")
+    }
+    let dir = ops.pack.beneath(f, string.as_bytes(home)) ?=> |_| "cannot open manager"
+    let meta = ops.pack.stat(dir) ?=> |_| "cannot inspect manager"
+    if meta.uid != ops.pack.uid(f) || meta.mode & 18u32 != 0 {
+        return Error("unsafe manager permissions")
+    }
+    let cwd = ops.pack.cwd(f) ?=> |_| "cannot determine working directory"
+    Ok("\(cwd)/\(home)")
+}
+
+fn selection(
+    d: Dir,
+    root: String,
+    mirror: String,
+    tag: String,
+    target: String,
+) -> Result[(catalog.Authority, catalog.Release), String] waits {
+    let Some(key) = catalog.parse_hex32(root) else {
+        return Error("invalid root public key")
+    }
+    let Some(version) = catalog.parse_canonical_tag(tag) else {
+        return Error("expected a canonical tag")
+    }
+    let dir = host.open_dir(d, mirror) ?=> |_| "cannot open catalog"
+    let Some(
+        take keys,
+    ) = (catalog.mirror_statement(dir, Authorization) ?=> |_| "cannot read keys") else {
+        return Error("missing release keys")
+    }
+    let trust = catalog.trust_update(key, keys, 0) ?=> |_| "invalid release authorization"
+    let Some(
+        take raw,
+    ) = (catalog.mirror_statement(dir, TagKey(clone(tag))) ?=> |_| "cannot read record") else {
+        return Error("missing release record")
+    }
+    let (
+        record,
+        digest,
+    ) = catalog.open_record(trust, raw, version, None) ?=> |_| "invalid release record"
+    let selected = catalog.host_release(record, digest, target, [clone(target)], raw)
+        ?=> |_| "unsupported release host"
+    let authority = catalog.Authority(
+        root: key,
+        keys: take keys,
+        host: clone(target),
+        targets: [clone(target)],
+    )
+    Ok((take authority, take selected))
+}
+
+fn manager(
+    d: Dir,
+    f: Foreign[ops.pack.Host],
+    random: Random,
+    words: List[String],
+) -> Result[String, String] waits {
+    let verb = view words[1]
+    let n = list.len(words)
+    let needed = match verb {
+        "verify-catalog" => 6u64,
+        "install" | "rollback" | "activate" => 8u64,
+        "gc" => 7u64,
+        _ => return Error("unknown dist command"),
+    }
+    if n != needed {
+        return Error("expected ROOT_HEX MIRROR TAG HOST [HOME [ARCHIVE|EXPECTED]]")
+    }
+    let (authority, release) = selection(d, words[2], words[3], words[4], words[5])?
+    let id = catalog.hex32(release.record)
+    if verb == "verify-catalog" {
+        return Ok("verified \(id)")
+    }
+    let name = view words[6]
+    let prefix = prefix_path(f, name)?
+    let home = host.open_dir(d, name) ?=> |_| "missing manager directory"
+    let action = match verb {
+        "install" => {
+            let raw = read_bytes(d, words[7], order.min(release.size, archive.DEFAULT.compressed))?
+            if list.len(raw) != release.size || std.sha256.hash(raw) != release.archive {
+                return Error("archive differs from signed release")
+            }
+            let _ = archive.initialize(home, prefix, "", random)?
+            archive.Install(take raw)
+        },
+        "gc" => archive.Collect(dry: false, quiescent: false),
+        "activate" if words[7] == "-" => archive.Activate(None),
+        _ => {
+            let Some(_) = catalog.parse_hex32(words[7]) else {
+                return Error("invalid expected record")
+            }
+            if verb == "activate" {
+                archive.Activate(Some(clone(words[7])))
+            } else {
+                archive.Rollback(clone(words[7]))
+            }
+        },
+    }
+    let effect = catalog.install_transaction(
+        home,
+        prefix,
+        authority,
+        release,
+        action,
+        scoped fn(
+            _stage: Dir,
+            base: String,
+            version: String,
+            target_name: String,
+            image: Bytes,
+        ) -> Result[(), String] waits {
+            probe_candidate(f, home, name, prefix, base, version, target_name, image)
+        },
+        scoped fn(
+            _dir: Dir,
+            base: String,
+            path: String,
+            op: archive.FileOp,
+            data: Bytes,
+        ) -> Result[archive.FileInfo, String] waits {
+            access_file(f, "\(name)/\(base)", path, op, data, true)
+        },
+    )?
+    match effect {
+        Installed => Ok("installed \(id)"),
+        Activated => Ok("activated \(id)"),
+        AlreadyActive => Ok("already active \(id)"),
+        Retained(reason) => Ok("retained \(reason)"),
+        Eligible => Ok("eligible \(id)"),
+        Collected => Ok("collected \(id)"),
+    }
+}
+
+fn assemble_host(
+    d: Dir,
+    f: Foreign[ops.pack.Host],
+    words: List[String],
+) -> Result[(), String] waits {
+    let base = view words[3]
+    if !std.path.is_valid(base) || !std.path.is_name(words[5]) {
+        return Error("invalid assembly directory or output name")
+    }
+    let dir = host.open_dir(d, base) ?=> |_| "cannot open release directory"
+    let raw = archive.assemble_at(
+        dir,
+        words[2],
+        words[4],
+        archive.DEFAULT,
+        base,
+        scoped fn(
+            _root: Dir,
+            root: String,
+            path: String,
+            op: archive.FileOp,
+            data: Bytes,
+        ) -> Result[archive.FileInfo, String] waits {
+            access_file(f, root, path, op, data, false)
+        },
+    )?
+    let dest = ops.pack.directory(f, b".") ?=> |_| "cannot open output directory"
+    let Published = (
+        ops.pack.publish(dest, string.as_bytes(words[5]), raw, 420) ?=> |_| "cannot publish archive"
+    ) else {
+        return Error("archive already exists or was not synced")
+    }
+    Ok(())
+}

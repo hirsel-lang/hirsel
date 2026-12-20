@@ -286,16 +286,48 @@ pub fn frames(
         &mut session,
         codec(event.query.command(&live.place, 90, &7))?,
     )?;
-    unit(&mut session)?;
+    let mut pending = std::collections::BTreeSet::new();
+    let mut settled = 0u64;
+    let mut observe = |publication: Publication, pending: &mut std::collections::BTreeSet<u64>, mut needs_image: bool| -> Law<bool> {
+        let fates = match publication {
+            Publication::Batch(batch) => {
+                for group in batch.groups {
+                    match group {
+                        Group::Complete(90, ..) => needs_image = false,
+                        Group::Delta(90, ..) if !needs_image => {}
+                        other => return Err(format!("invalid frame image transition: {other:?}")),
+                    }
+                }
+                batch.fates
+            }
+            Publication::Gap(gap) if gap.handles == [90] => {
+                needs_image = true;
+                gap.fates
+            }
+            other => return Err(format!("unexpected frame publication: {other:?}")),
+        };
+        for fate in fates {
+            let frame = codec(decode::<u64>(&fate.intent))?;
+            require(pending.remove(&frame), "unknown or duplicate frame settlement")?;
+            let FateOutcome::Runner(Outcome::Returned(answer), _) = fate.outcome else {
+                return Err(format!("frame {frame} did not return: {:?}", fate.outcome));
+            };
+            require(codec(write.result.decode(&answer))? == Ok(frame), "wrong frame result")?;
+            settled += 1;
+        }
+        Ok(needs_image)
+    };
+    let mut repair = observe(unit(&mut session)?, &mut pending, true)?;
     let period = Duration::from_nanos(1_000_000_000 / hz);
     let mut timings = Vec::with_capacity((hz * seconds) as usize);
-    let (mut settled, mut pages) = (0u64, 0u64);
+    let mut pages = 0u64;
     let start = Instant::now();
     for frame in 0..hz * seconds {
         let scheduled_start = period * frame as u32;
         std::thread::sleep((start + scheduled_start).saturating_duration_since(Instant::now()));
         let actual_start = start.elapsed();
         let id = codec(encode(&frame))?;
+        pending.insert(frame);
         submit(
             &mut session,
             codec(write.command(&live.place, id, &frame, 10_000))?,
@@ -303,9 +335,7 @@ pub fn frames(
         loop {
             match session.frame(&budget()) {
                 PullResult::Page(page) => {
-                    if let Publication::Batch(batch) = &page.unit {
-                        settled += batch.fates.len() as u64;
-                    }
+                    repair = observe(page.unit, &mut pending, repair)?;
                     pages += 1;
                     session.release(page.id);
                 }
@@ -321,11 +351,8 @@ pub fn frames(
             "the session ended under the frame workload",
         )?;
     }
-    while settled < hz * seconds {
-        match unit(&mut session)? {
-            Publication::Batch(batch) => settled += batch.fates.len() as u64,
-            other => return Err(format!("the frame workload lost a call: {other:?}")),
-        }
+    while !pending.is_empty() || repair {
+        repair = observe(unit(&mut session)?, &mut pending, repair)?;
     }
     let missed_arrivals = timings
         .iter()

@@ -232,23 +232,6 @@ pub fn bootstrap(request: &Bootstrap<'_>, authority: &Authority<'_>) -> Result<B
     })
 }
 
-pub fn with_tagged_compiler<T>(
-    core: (u32, u32, u32),
-    use_compiler: impl FnOnce(&Tag, &Path, Digest) -> Result<T>,
-) -> Result<T> {
-    if env::var_os("HIRSEL_OFFLINE").as_deref() == Some(OsStr::new("1")) {
-        return Err(Failure::new(
-            Code::ReleaseMissing,
-            "published toolchain tag discovery is unavailable offline",
-        ));
-    }
-    let source = ReleaseSource::published();
-    let mirror = download_mirror()?;
-    let authority = Authority::production(&source).with_assets(mirror.as_ref().unwrap_or(&source));
-    let executable = env::current_exe().map_err(fsx::io_failure("locate compiler"))?;
-    with_tagged_compiler_at(&authority, &executable, core, use_compiler)
-}
-
 pub fn with_tagged_compiler_at<T>(
     authority: &Authority<'_>,
     executable: &Path,

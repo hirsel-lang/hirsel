@@ -273,20 +273,33 @@ function observeSubscription(client, want, args, read, end, decode) {
   return sub;
 }
 
-export async function loadRuntime(mutant) {
+export async function loadRuntime(mutant, generated) {
   const root=await mkdtemp(join(tmpdir(),'hirsel-client-'));
   const dir=join(root,'client');
   try {
     await mkdir(dir);
     await writeFile(join(root,'package.json'),'{"type":"module"}');
-    await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
-    await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
-    for(const file of await readdir(source)) {
-      if(!file.endsWith('.ts') || file.endsWith('.d.ts'))continue;
-      const name=file.slice(0,-3);
-      let text=await readFile(new URL(file,source),'utf8');
-      if(mutant)text=mutant(name,text);
-      await writeFile(join(dir,name+'.js'),stripTypeScriptTypes(text,{mode:'transform'}));
+    if(generated) {
+      await cp(generated,dir,{recursive:true});
+      if(mutant) {
+        for(const file of await readdir(dir)) {
+          if(!file.endsWith('.js'))continue;
+          const path=join(dir,file);
+          const text=await readFile(path,'utf8');
+          const patched=mutant(file.slice(0,-3),text);
+          if(patched!==text)await writeFile(path,patched);
+        }
+      }
+    } else {
+      await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
+      await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
+      for(const file of await readdir(source)) {
+        if(!file.endsWith('.ts') || file.endsWith('.d.ts'))continue;
+        const name=file.slice(0,-3);
+        let text=await readFile(new URL(file,source),'utf8');
+        if(mutant)text=mutant(name,text);
+        await writeFile(join(dir,name+'.js'),stripTypeScriptTypes(text,{mode:'transform'}));
+      }
     }
     const client=await import(pathToFileURL(join(dir,'live.js')).href);
     const node=await import(pathToFileURL(join(dir,'node.js')).href);
@@ -313,8 +326,8 @@ export async function recoveryLaws(compiler, executable, sdk, only) {
   }
 }
 
-export async function laws(codec, only, mutant, entries, http, corpus) {
-  const runtime=await loadRuntime(mutant), tests={};
+export async function laws(codec, only, mutant, entries, http, corpus, generated) {
+  const runtime=await loadRuntime(mutant, generated), tests={};
   const clients=[];
   async function setup(storage=new Memory(),{tap:tapped,...options}={}) {
     const time=new Time(),server=new Server(codec,storage),events=[],awaited=new Set();
@@ -1824,7 +1837,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       const h=await setup(new Memory(),{credential:c.fn});await c.give(0,credential);await ready(h);
       const f=flow(), sub=f.connect(h);
       await settle();f.requests[0].reject(403);
-      assert.deepEqual(await sub.done,{tag:'ConnectDenied'});
+      assert.deepEqual(await sub.done,{tag:generated?'Forbidden':'ConnectDenied'});
       await h.time.advance(120000);
       assert.equal(c.asks.length,1);assert.equal(f.requests.length,1);
     };
@@ -3293,13 +3306,13 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   }
 }
 
-export async function corpusLaws(codec, path, controls) {
+export async function corpusLaws(codec, path, controls, generated) {
   const corpus=JSON.parse(await readFile(path,'utf8'));
-  const {unsupported}=await import('./client_corpus.mjs');
-  const names=[...corpus.cases.filter(test=>!unsupported[test.name]).map(test=>'corpus_'+test.name),'corpus_malformed_peers','corpus_unknown_room_part','corpus_revision_reconnect_and_caller_scope','corpus_bookmark_reconnect','corpus_room_grant_transitions','corpus_room_playout','corpus_room_full','corpus_close_loss_before_welcome','corpus_call_routes',...tapLawNames];
-  const {cases}=await laws(codec,names,undefined,undefined,undefined,corpus);
+  const names=[...corpus.cases.map(test=>'corpus_'+test.name),'corpus_malformed_peers','corpus_unknown_room_part','corpus_revision_reconnect_and_caller_scope','corpus_bookmark_reconnect','corpus_room_grant_transitions','corpus_room_playout','corpus_room_full','corpus_close_loss_before_welcome','corpus_call_routes',...tapLawNames];
+  if(generated)names.push('http_403_forbidden_keeps_key_and_credential','subject_length_refused_over_http',
+    'first_marked_410_can_hide_an_upstream_retry','http_refusal_tracks_hello_bytes');
+  const {cases}=await laws(codec,names,undefined,undefined,undefined,corpus,generated);
   assert.equal(cases,names.length);
-  for(const [name,why] of Object.entries(unsupported))console.error(`client corpus_${name}: NOT WITNESSED (${why})`);
   const {corpusMutations}=await import('./client_mutations.mjs');
-  await corpusMutations(codec,corpus,controls);
+  await corpusMutations(codec,corpus,controls,generated);
 }
