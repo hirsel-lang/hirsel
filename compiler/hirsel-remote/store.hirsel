@@ -1,0 +1,146 @@
+type Object = Pack(String) | Catalog(String, String)
+
+fn object_path(path: String) -> Option[Object] {
+    if let Some(hash) = string.strip_prefix(path, "/m/p/") && wire.hex(hash, 64) {
+        return Some(Pack(clone(hash)))
+    }
+    let rest = string.strip_prefix(path, "/m/c/")?
+    let (builder, scope) = string.split_once(rest, "/")?
+    if !wire.hex(builder, 64) || !wire.hex(scope, 64) {
+        return None
+    }
+    Some(Catalog(clone(builder), clone(scope)))
+}
+
+pub fn admit(req: wire.Request, length: u64) -> Result[(), u16] {
+    if option.is_none(object_path(req.path)) {
+        return Error(404)
+    }
+    if req.method == "GET" && length == 0 {
+        return Ok(())
+    }
+    if req.method != "PUT" {
+        return Error(405)
+    }
+    if length == 0 {
+        return Error(400)
+    }
+    let create = map.get(req.fields, "if-none-match") == Some("*")
+    let update = map.contains(req.fields, "if-match")
+    if create == update || update && map.contains(req.fields, "if-none-match") {
+        return Error(412)
+    }
+    Ok(())
+}
+
+fn read(d: Dir, name: String, limit: u64) -> Result[Option[Bytes], u16] waits {
+    let mut data: Bytes = []
+    match std.file.read_bounded(d, mut data, name, limit) {
+        Ok(()) => Ok(Some(take data)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error(500),
+    }
+}
+
+fn range(value: String, size: u64) -> Option[(u64, u64)] {
+    let span = string.strip_prefix(value, "bytes=")?
+    let (a, b) = string.split_once(span, "-")?
+    let Ok(start) = int.parse::[u64](a) else {
+        return None
+    }
+    if start >= size {
+        return None
+    }
+    if b == "" {
+        return Some((start, size))
+    }
+    let Ok(last) = int.parse::[u64](b) else {
+        return None
+    }
+    if last < start {
+        return None
+    }
+    Some((start, order.min(last, size - 1) + 1))
+}
+
+fn get(req: wire.Request, take data: Bytes, tag: String) -> Result[wire.Reply, u16] {
+    let mut r = wire.reply(200)
+    list.push(mut r.headers, ("ETag", clone(tag)))
+    if map.get(req.fields, "if-none-match") == Some(view tag) {
+        r.status = 304
+    } else if let Some(span) = map.get(req.fields, "range") {
+        let size = list.len(data)
+        let Some((lo, end)) = range(span, size) else {
+            return Error(416)
+        }
+        r.status = 206
+        list.push(mut r.headers, ("Content-Range", "bytes \(lo)-\(end-1)/\(size)"))
+        r.body = clone(list.slice(data, lo, end))
+    } else {
+        r.body = take data
+    }
+    Ok(take r)
+}
+
+pub fn handle(
+    d: Dir,
+    signer: Bytes,
+    limit: u64,
+    req: wire.Request,
+) -> Result[wire.Reply, u16] waits {
+    admit(req, list.len(req.body))?
+    let Some(object) = object_path(req.path) else {
+        return Error(404)
+    }
+    let (name, catalog) = match object {
+        Pack(hash) => ("p-\(hash)", false),
+        Catalog(builder, scope) => {
+            if builder != packs.builder_id(signer) {
+                return Error(403)
+            }
+            ("c-\(builder)-\(scope)", true)
+        },
+    }
+    let prior = read(d, name, limit)?
+    if let Some(take data) = take prior {
+        let tag = "\"\(std.sha256.hex(data))\""
+        if req.method == "GET" {
+            return get(req, take data, tag)
+        }
+        if !catalog || map.get(req.fields, "if-match") != Some(view tag) {
+            return Error(412)
+        }
+    } else {
+        if req.method == "GET" {
+            return Error(404)
+        }
+        if map.get(req.fields, "if-none-match") != Some("*") {
+            return Error(412)
+        }
+    }
+    let digest = std.sha256.hex(req.body)
+    if !catalog && name != "p-\(digest)" {
+        return Error(400)
+    }
+    let Some(info) = packs.verify(req.body, signer, catalog) else {
+        return Error(422)
+    }
+    for listing in info.listings {
+        let Some(pack) = read(d, "p-\(listing.digest)", limit)? else {
+            return Error(409)
+        }
+        if list.len(pack) != listing.size || std.sha256.hex(pack) != listing.digest {
+            return Error(409)
+        }
+        let Some(known) = packs.verify(pack, signer, false) else {
+            return Error(409)
+        }
+        if known.index != listing.index {
+            return Error(409)
+        }
+    }
+    std.file.replace(d, name, req.body) ?=> |_| 500u16
+    let mut answer = wire.reply(201)
+    list.push(mut answer.headers, ("ETag", "\"\(digest)\""))
+    Ok(take answer)
+}

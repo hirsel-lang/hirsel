@@ -1,0 +1,448 @@
+@test
+fn depot_authenticates_identity_and_every_stored_byte(r: Random) -> Result[(), String] {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = secret.sign_key(Ed25519, r, "sign(ed25519)", mut public) ?=> |_| "missing key"
+    let mut other: Bytes = list.with_capacity(32)
+    let _ = secret.sign_key(Ed25519, r, "sign(ed25519)", mut other) ?=> |_| "missing other key"
+    let hash = std.sha256.hash(b"unit")
+    let name = clone(bytebuf.view_inline(hash, 0, 32))
+    let mut data = packs.sign(
+        packs.Row(kind: packs.RECORD, name: clone(name), payload: b"artifact"),
+        key,
+        r,
+    )?
+    assert(packs.record(data, public, name) == Some(b"artifact"))
+    assert(packs.record(data, other, name) == None)
+    assert(packs.record(data, public, other) == None)
+    assert(option.is_none(packs.verify(data, public, true)))
+    for i in [0u64, 24, 32, 55, list.len(data) - 73, list.len(data) - 1] {
+        data[i] = data[i] ^ 1
+        assert(option.is_none(packs.verify(data, public, false)))
+        data[i] = data[i] ^ 1
+    }
+    Ok(())
+}
+
+fn request(
+    method: String,
+    path: String,
+    take body: Bytes,
+    headers: List[(String, String)],
+) -> wire.Request {
+    let mut fields: Map[String, String] = map.new()
+    for (name, value) in headers {
+        map.insert(mut fields, clone(name), clone(value))
+    }
+    wire.Request(method: clone(method), path: clone(path), fields: take fields, body: take body)
+}
+
+@test
+fn depot_conditional_put_and_ranges_require_the_admitted_signer(
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = secret.sign_key(Ed25519, r, "sign(ed25519)", mut public) ?=> |_| "no signing key"
+    let hash = std.sha256.hash(b"unit")
+    let name = clone(bytebuf.view_inline(hash, 0, 32))
+    let mut data = packs.sign(
+        packs.Row(kind: packs.RECORD, name: take name, payload: b"artifact"),
+        key,
+        r,
+    )?
+    let digest = std.sha256.hex(data)
+    let path = "/m/p/\(digest)"
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let put = request("PUT", path, clone(data), create)
+    let held = store.handle(d, public, 4096, put) ?=> |_| "upload refused"
+    assert(held.status == 201)
+    let Error(412) = store.handle(d, public, 4096, put) else {
+        fail("overwrote immutable pack")
+    }
+    let read = request("GET", path, [], [("range", "bytes=24-31")])
+    let answer = store.handle(d, public, 4096, read) ?=> |_| "range failed"
+    assert(answer.status == 206 && answer.body == b"artifact")
+    let cached = request("GET", path, [], [("if-none-match", clone(held.headers[0].1))])
+    let fresh = store.handle(d, public, 4096, cached) ?=> |_| "tag lookup failed"
+    assert(fresh.status == 304 && list.is_empty(fresh.body))
+    let mut listed: Bytes = []
+    list.put_word_le(mut listed, list.len(data))
+    list.put_word_le(mut listed, 32u64)
+    let catalog = packs.sign(
+        packs.Row(
+            kind: packs.REFERENCE,
+            name: result.unwrap(std.hex.decode_string(digest)),
+            payload: take listed,
+        ),
+        key,
+        r,
+    )?
+    let location = "/m/c/\(packs.builder_id(public))/\(std.sha256.hex(b"scope"))"
+    let publish = request("PUT", location, clone(catalog), create)
+    let saved = store.handle(d, public, 4096, publish) ?=> |_| "catalog refused"
+    assert(saved.status == 201)
+    let stale = request("PUT", location, clone(catalog), [("if-match", "old")])
+    let Error(412) = store.handle(d, public, 4096, stale) else {
+        fail("stale catalog write")
+    }
+    let replace = request("PUT", location, take catalog, [("if-match", clone(saved.headers[0].1))])
+    let replaced = store.handle(d, public, 4096, replace) ?=> |_| "matching tag refused"
+    assert(replaced.status == 201)
+    data[24] = data[24] ^ 1
+    let bad_path = "/m/p/\(std.sha256.hex(data))"
+    let corrupt = request("PUT", bad_path, take data, create)
+    let Error(422) = store.handle(d, public, 4096, corrupt) else {
+        fail("accepted tampered pack")
+    }
+    let Error(404) = store.handle(d, public, 4096, request("GET", bad_path, [], [])) else {
+        fail("persisted corrupt pack")
+    }
+    std.file.remove(d, "p-\(digest)") ?=> |_| "pack cleanup"
+    std.file.remove(d, "c-\(packs.builder_id(public))-\(std.sha256.hex(b"scope"))")
+        ?=> |_| "catalog cleanup"
+    Ok(())
+}
+
+type Call: send {
+    n: Net,
+    clock: Clock,
+    peer: client.Endpoint,
+    deadline: u64,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    body: Bytes,
+}
+
+fn caller(take call: Call) -> Result[(u16, Bytes), String] waits {
+    let resp = client.exchange(
+        call.n,
+        call.clock,
+        call.peer,
+        call.method,
+        call.path,
+        call.fields,
+        call.body,
+        4096,
+        call.deadline,
+    )?
+    Ok((resp.status, clone(resp.body)))
+}
+
+type Site {
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    roots: Bytes,
+    tls: std.https.Server,
+    access: wire.Access,
+    public: Bytes,
+}
+
+fn roundtrip(
+    site: Site,
+    good: bool,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    body: Bytes,
+    role: Option[attempts.Role],
+) -> Result[(u16, Bytes), String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let token = secret.seal(
+        if good {
+            b"test-bearer"
+        } else {
+            b"wrong-bearer"
+        },
+        "tls_send(edge.test)",
+    )
+        ?=> |_| "cannot bind token"
+    let peer = client.Endpoint(
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 5000)
+    let work = Call(
+        n: site.n,
+        clock: site.clock,
+        peer: take peer,
+        deadline,
+        method: clone(method),
+        path: clone(path),
+        fields: clone(fields),
+        body: clone(body),
+    )
+    let job = task.spawn(site.tasks, bytes 16777216, take work, caller)
+    let until = At(site.clock, deadline)
+    let (take s, _) = host.accept(mut listener, until) ?=> |_| "accept failed"
+    if let Some(kind) = role {
+        let w = attempts.Worker(
+            role: kind,
+            compiler: std.sha256.hex(b"tool"),
+            target: "x86_64-unknown-linux-gnu",
+            identity: std.hex.encode(site.public),
+        )
+        wire.serve_one(
+            take s,
+            site.tls,
+            site.access,
+            4096,
+            until,
+            scoped fn(req: wire.Request, len: u64) -> Result[(), u16] {
+                attempts.admit(w, req, len)
+            },
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                attempts.dispatch(
+                    w,
+                    req,
+                    scoped fn(head: Bytes, data: Bytes) -> Result[(u16, u64, Bytes), u16] waits {
+                        let expected = if kind == Build {
+                            b"build put 00112233445566778899aabbccddeeff 4\n"
+                        } else {
+                            b"test put 00112233445566778899aabbccddeeff 4\n"
+                        }
+                        if head != expected || data != b"work" {
+                            return Error(502)
+                        }
+                        Ok((202, 30000, []))
+                    },
+                )
+            },
+        )?
+    } else {
+        wire.serve_one(
+            take s,
+            site.tls,
+            site.access,
+            4096,
+            until,
+            store.admit,
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                store.handle(site.d, site.public, 4096, req)
+            },
+        )?
+    }
+    task.join(take job) ?=> |_| "client stopped"
+}
+
+@test
+fn remote_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[(), String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let tls = option.unwrap(std.https.server([take cert]))
+    let access = wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let site = Site(
+        n,
+        clock,
+        tasks,
+        d,
+        roots: take roots,
+        tls: take tls,
+        access: take access,
+        public: take public,
+    )
+    let hash = std.sha256.hash(b"unit")
+    let mut data = packs.sign(
+        packs.Row(
+            kind: packs.RECORD,
+            name: clone(bytebuf.view_inline(hash, 0, 32)),
+            payload: b"artifact",
+        ),
+        key,
+        r,
+    )?
+    let digest = std.sha256.hex(data)
+    let path = "/m/p/\(digest)"
+    let fields: List[(String, String)] = [("if-none-match", "*")]
+    assert((roundtrip(site, false, "GET", path, [], [], None)?).0 == 401)
+    assert((roundtrip(site, true, "PUT", path, fields, data, None)?).0 == 201)
+    assert(
+        roundtrip(site, true, "GET", path, [("range", "bytes=24-31")], [], None)?
+            == (206, b"artifact"),
+    )
+    std.file.remove(d, "p-\(digest)") ?=> |_| "cleanup"
+    workflow(site, r, key, data)?
+    data[24] ^= 1
+    assert(
+        (roundtrip(site, true, "PUT", "/m/p/\(std.sha256.hex(data))", fields, data, None)?).0
+            == 422,
+    )
+    let id = "00112233445566778899aabbccddeeff"
+    for role in [attempts.Build, attempts.Test] {
+        let target = "\(attempts.route(role))\(id)"
+        let mut h: List[(String, String)] = [("content-type", attempts.media(role))]
+        if role == Build {
+            assert(
+                (roundtrip(site, true, "GET", "\(target)/admission", [], [], Some(role))?).0 == 412,
+            )
+            list.push(mut h, ("hirsel-compiler", std.sha256.hex(b"tool")))
+            list.push(mut h, ("hirsel-target", "x86_64-unknown-linux-gnu"))
+            list.push(mut h, ("hirsel-builder", std.hex.encode(site.public)))
+            assert(
+                (roundtrip(site, true, "GET", "\(target)/admission", h, [], Some(role))?).0 == 204,
+            )
+        }
+        assert((roundtrip(site, false, "PUT", target, h, b"work", Some(role))?).0 == 401)
+        assert((roundtrip(site, true, "PUT", target, h, b"work", Some(role))?).0 == 202)
+    }
+    Ok(())
+}
+
+type Workflow: send {
+    s: client.Session,
+    r: Random,
+    key: Secret[Bytes],
+    signer: Bytes,
+    pack: Bytes,
+}
+
+fn exercise(take job: Workflow) -> Result[(), String] waits {
+    let digest = std.sha256.hex(job.pack)
+    let scope = std.sha256.hex(b"scope")
+    let mut listed: Bytes = []
+    list.put_word_le(mut listed, list.len(job.pack))
+    list.put_word_le(mut listed, 32u64)
+    let catalog = packs.sign(
+        packs.Row(
+            kind: packs.REFERENCE,
+            name: result.unwrap(std.hex.decode_string(digest)),
+            payload: take listed,
+        ),
+        job.key,
+        job.r,
+    )?
+    let _ = client.publish(job.s, job.signer, scope, job.pack, catalog, None)?
+    let hash = std.sha256.hash(b"unit")
+    let hit = client.lookup(job.s, job.signer, scope, bytebuf.view_inline(hash, 0, 32))?
+    if hit != Some(b"artifact") {
+        return Error("missing signed cache hit")
+    }
+    for role in [attempts.Build, attempts.Test] {
+        let w = attempts.Worker(
+            role,
+            compiler: std.sha256.hex(b"tool"),
+            target: "x86_64-unknown-linux-gnu",
+            identity: std.hex.encode(job.signer),
+        )
+        let outcome = client.attempt(job.s, job.r, w, b"work")
+            ?=> |why| match why {
+                Invalid(reason) | Unavailable(reason) => clone(reason),
+            }
+        let expected = if role == Build {
+            b""
+        } else {
+            b"pass"
+        }
+        if outcome != expected {
+            return Error("unexpected terminal payload")
+        }
+    }
+    Ok(())
+}
+
+fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[(), String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let token = result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)"))
+    let peer = client.Endpoint(
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 15000)
+    let s = client.Session(net: site.n, clock: site.clock, peer: take peer, limit: 4096, deadline)
+    let work = Workflow(
+        s: take s,
+        r,
+        key: secret.share(key),
+        signer: clone(site.public),
+        pack: clone(pack),
+    )
+    let job = task.spawn(site.tasks, bytes 33554432, take work, exercise)
+    let until = At(site.clock, deadline)
+    for i in 0u64 .. 12 {
+        let (
+            take socket,
+            _,
+        ) = host.accept(mut listener, until) ?=> |_| "workflow stalled at request \(i)"
+        if i < 5 {
+            wire.serve_one(
+                take socket,
+                site.tls,
+                site.access,
+                4096,
+                until,
+                store.admit,
+                scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                    store.handle(site.d, site.public, 4096, req)
+                },
+            )?
+        } else {
+            let role = if i < 9 {
+                attempts.Build
+            } else {
+                attempts.Test
+            }
+            let w = attempts.Worker(
+                role,
+                compiler: std.sha256.hex(b"tool"),
+                target: "x86_64-unknown-linux-gnu",
+                identity: std.hex.encode(site.public),
+            )
+            wire.serve_one(
+                take socket,
+                site.tls,
+                site.access,
+                4096,
+                until,
+                scoped fn(req: wire.Request, len: u64) -> Result[(), u16] {
+                    attempts.admit(w, req, len)
+                },
+                scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                    attempts.dispatch(
+                        w,
+                        req,
+                        scoped fn(
+                            head: Bytes,
+                            data: Bytes,
+                        ) -> Result[(u16, u64, Bytes), u16] waits {
+                            if i == 6 || i == 9 {
+                                return Ok((202, 30000, []))
+                            }
+                            if i == 8 || i == 11 {
+                                return Ok((204, 0, []))
+                            }
+                            if i == 7 {
+                                return Ok((200, 0, []))
+                            }
+                            Ok((200, 0, b"pass"))
+                        },
+                    )
+                },
+            )?
+        }
+    }
+    (task.join(take job) ?=> |_| "workflow failed")?
+    std.file.remove(site.d, "p-\(std.sha256.hex(pack))") ?=> |_| "pack cleanup"
+    std.file.remove(site.d, "c-\(packs.builder_id(site.public))-\(std.sha256.hex(b"scope"))")
+        ?=> |_| "catalog cleanup"
+    Ok(())
+}

@@ -1,0 +1,180 @@
+pub const BUILD_TYPE: String = "application/vnd.hirsel.build.v1"
+
+pub const TEST_TYPE: String = "application/vnd.hirsel.test-workspace.v1"
+
+pub const BUILD_LIMIT: u64 = 33554432
+
+pub type Role: key + send = Build | Test
+
+pub type Worker: send {
+    role: Role,
+    compiler: String,
+    target: String,
+    identity: String,
+}
+
+pub fn route(role: Role) -> String {
+    if role == Build {
+        "/v1/build-attempts/"
+    } else {
+        "/v1/test-attempts/"
+    }
+}
+
+pub fn media(role: Role) -> String {
+    if role == Build {
+        BUILD_TYPE
+    } else {
+        TEST_TYPE
+    }
+}
+
+pub fn claims(w: Worker) -> List[(String, String)] {
+    [
+        ("hirsel-compiler", clone(w.compiler)),
+        ("hirsel-target", clone(w.target)),
+        ("hirsel-builder", clone(w.identity)),
+    ]
+}
+
+type Action = Probe | Relay(String, String)
+
+fn action(w: Worker, req: wire.Request, length: u64) -> Result[Action, u16] {
+    let Some(rest) = string.strip_prefix(req.path, route(w.role)) else {
+        return Error(404)
+    }
+    let probe = string.ends_with(rest, "/admission")
+    let id = if let Some(prefix) = string.strip_suffix(rest, "/admission") {
+        clone(prefix)
+    } else {
+        clone(rest)
+    }
+    if !wire.hex(id, 32) || probe && (req.method != "GET" || w.role != Build) {
+        return Error(404)
+    }
+    if req.method != "PUT" && length != 0 {
+        return Error(400)
+    }
+    if w.role == Build && (probe || req.method == "PUT") {
+        for (name, value) in claims(w) {
+            if map.get(req.fields, name) != Some(view value) {
+                return Error(412)
+            }
+        }
+    }
+    if probe {
+        return Ok(Probe)
+    }
+    let verb = if req.method == "PUT" {
+        let expected = media(w.role)
+        if map.get(req.fields, "content-type") != Some(view expected) {
+            return Error(415)
+        }
+        if length == 0 {
+            return Error(400)
+        }
+        if w.role == Build && length > BUILD_LIMIT || w.role == Test && length < 4 {
+            return Error(413)
+        }
+        "put"
+    } else if req.method == "GET" {
+        "get"
+    } else if req.method == "DELETE" {
+        "delete"
+    } else {
+        return Error(405)
+    }
+    Ok(Relay(take verb, take id))
+}
+
+pub fn admit(w: Worker, req: wire.Request, length: u64) -> Result[(), u16] {
+    let _ = action(w, req, length)?
+    Ok(())
+}
+
+pub fn dispatch(
+    w: Worker,
+    req: wire.Request,
+    relay: scoped fn(Bytes, Bytes) -> Result[(u16, u64, Bytes), u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    let n = list.len(req.body)
+    let Relay(verb, id) = action(w, req, n)? else {
+        return Ok(wire.reply(204))
+    }
+    let role = if w.role == Build {
+        "build"
+    } else {
+        "test"
+    }
+    let header = "\(role) \(verb) \(id) \(n)\n"
+    let (status, ms, take body) = relay(string.as_bytes(header), req.body)?
+    if status < 200 || status >= 300 && status < 400 || status > 599 {
+        return Error(502)
+    }
+    let mut r = wire.reply(status)
+    if status == 202 {
+        if ms == 0 || !list.is_empty(body) || verb == "delete" {
+            return Error(502)
+        }
+        list.push(mut r.headers, ("Hirsel-Custody-Remaining-Ms", "\(ms)"))
+    } else if status < 300 {
+        if verb == "put"
+            || verb == "get" && status != 200
+            || verb == "delete" && status != 204
+            || (verb == "delete" || w.role == Build) && !list.is_empty(body) {
+            return Error(502)
+        }
+    }
+    r.body = take body
+    Ok(take r)
+}
+
+pub fn supervisor(
+    e: Exec,
+    header: Bytes,
+    body: Bytes,
+    limit: u64,
+    until: Until,
+) -> Result[(u16, u64, Bytes), u16] waits {
+    let launch = Launch(
+        program: "supervisor",
+        args: [],
+        env: [],
+        dir: "state",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(
+        take child,
+        Some(take tx),
+        Some(take rx),
+        None,
+    ) = exec.spawn(e, launch) ?=> |_| 503u16 else {
+        return Error(502)
+    }
+    let mut p = take child
+    let mut writer = take tx
+    std.net.send_all(mut writer, header, body, until) ?=> |_| 502u16
+    let _ = take writer
+    let mut reader = take rx
+    let mut prefix: Bytes = []
+    if !(std.net.read_exact(mut reader, mut prefix, 18, until) ?=> |_| 502u16) {
+        return Error(502)
+    }
+    let n: u64 = list.word_le(prefix, 10)
+    if n > limit {
+        return Error(502)
+    }
+    let mut data: Bytes = []
+    if !(std.net.read_exact(mut reader, mut data, n, until) ?=> |_| 502u16) {
+        return Error(502)
+    }
+    let mut extra: Bytes = list.with_capacity(1)
+    if (host.recv_bounded(mut reader, mut extra, 1, until) ?=> |_| 502u16) != 0 {
+        return Error(502)
+    }
+    let Ok(Exited(0)) = exec.wait(mut p, until) else {
+        return Error(502)
+    }
+    Ok((list.word_le(prefix, 0), list.word_le(prefix, 2), take data))
+}

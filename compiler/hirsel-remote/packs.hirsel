@@ -1,0 +1,217 @@
+pub const RECORD: u8 = 1
+
+pub const BLOB: u8 = 5
+
+pub const REFERENCE: u8 = 6
+
+pub type Row {
+    kind: u8,
+    name: Bytes,
+    payload: Bytes,
+}
+
+pub type Listing {
+    digest: String,
+    size: u64,
+    index: u64,
+}
+
+pub type Verified {
+    index: u64,
+    listings: List[Listing],
+}
+
+pub fn builder_id(key: Bytes) -> String {
+    let domain = b"hirsel.builder-key.v1"
+    let mut data: Bytes = []
+    for part in [domain, clone(key)] {
+        list.put_word_le(mut data, list.len(part))
+        list.append(mut data, part)
+    }
+    std.sha256.hex(data)
+}
+
+fn signed_bytes(root: Inline[u8, 32]) -> Bytes {
+    let message = depot.repro.signed_message(root)
+    clone(bytebuf.view_inline(message, 0, depot.repro.SIGNED_MESSAGE_BYTES))
+}
+
+pub fn authentic(index: Bytes, meta: depot.pack_index.SignedIndexMeta, signer: Bytes) -> bool {
+    if list.len(signer) != 32 || ed25519.weak_point(signer) {
+        return false
+    }
+    let (a, b) = depot.pack_index.signed_auth_span(meta)
+    let auth = list.slice(index, a, b)
+    let Some(entries) = depot.repro.parse_authenticators(auth, 1) else {
+        return false
+    }
+    let entry = view entries[0]
+    entry.algorithm == depot.repro.AUTH_ED25519
+        && entry.end - entry.start == 64
+        && clone(bytebuf.view_inline(entry.key_id, 0, 32)) == signer
+        && ed25519.verify(
+            signer,
+            signed_bytes(depot.pack_index.signed_root(meta)),
+            list.slice(auth, entry.start, entry.end),
+        )
+}
+
+pub fn verify(data: Bytes, signer: Bytes, catalog: bool) -> Option[Verified] {
+    let size = list.len(data)
+    if size < depot.pack_index.HEAD + depot.pack_index.TAIL
+        || !result.is_ok(depot.pack_index.check_signed_header(data)) {
+        return None
+    }
+    let base: u64 = list.word_le(data, size - depot.pack_index.TAIL)
+    if base % 8 != 0 || !depot.pack_index.valid_index_range(base, size) {
+        return None
+    }
+    let index = list.slice(data, base, size)
+    let Ok(
+        meta,
+    ) = depot.pack_index.inspect_signed_index(
+        index,
+        size,
+        size / depot.pack_index.ROW,
+        65536,
+    ) else {
+        return None
+    }
+    if !authentic(index, meta, signer) {
+        return None
+    }
+    let mut listings: List[Listing] = []
+    let mut end = depot.pack_index.HEAD
+    for i in 0u64 .. depot.pack_index.signed_rows(meta) {
+        let row = i * depot.pack_index.ROW
+        let (offset, length) = depot.pack_index.signed_row_range(index, meta, i)?
+        if offset != end {
+            return None
+        }
+        let payload = list.slice(data, offset, offset + length)
+        if !depot.pack_index.verify_signed_row_bytes(index, meta, i, payload) {
+            return None
+        }
+        end = offset + ((length + 7) / 8) * 8
+        if end > base {
+            return None
+        }
+        for j in offset + length .. end {
+            if data[j] != 0 {
+                return None
+            }
+        }
+        let name = list.slice(index, row + 8, row + 40)
+        let kind = index[row]
+        if catalog {
+            if kind != REFERENCE || length != 16 || list.word_le::[u16](index, row + 2) != 0 {
+                return None
+            }
+            let total: u64 = list.word_le(payload, 0)
+            let start: u64 = list.word_le(payload, 8)
+            if !depot.pack_index.valid_index_range(start, total) {
+                return None
+            }
+            list.push(
+                mut listings,
+                Listing(digest: std.hex.encode(name), size: total, index: start),
+            )
+        } else if kind == BLOB {
+            if std.sha256.hex(payload) != std.hex.encode(name) {
+                return None
+            }
+        } else if kind != RECORD {
+            return None
+        }
+    }
+    if end != base {
+        return None
+    }
+    Some(Verified(index: base, listings: take listings))
+}
+
+pub fn record(data: Bytes, signer: Bytes, name: Bytes) -> Option[Bytes] {
+    let info = verify(data, signer, false)?
+    let size = list.len(data)
+    let index = list.slice(data, info.index, size)
+    let Ok(
+        meta,
+    ) = depot.pack_index.inspect_signed_index(
+        index,
+        size,
+        size / depot.pack_index.ROW,
+        65536,
+    ) else {
+        return None
+    }
+    let mut origin: Bytes = []
+    list.fill(mut origin, 32, 0)
+    let id = depot.pack_index.find_signed_row(index, meta, RECORD, name, origin)?
+    let (at, length) = depot.pack_index.signed_row_range(index, meta, id)?
+    Some(clone(list.slice(data, at, at + length)))
+}
+
+pub fn sign(row: Row, key: Secret[Bytes], random: Random) -> Result[Bytes, String] {
+    let length = list.len(row.payload)
+    if list.len(row.name) != 32 || length > 4294967295 {
+        return Error("invalid pack row")
+    }
+    let mut signer: Bytes = list.with_capacity(32)
+    let _ = secret.public_key(key, Ed25519, mut signer) ?=> |_| "cannot read builder identity"
+    if list.len(signer) != 32 {
+        return Error("invalid builder identity")
+    }
+    let mut data: Bytes = []
+    list.fill(mut data, depot.pack_index.HEAD, 0)
+    list.copy_from_slice(mut data, 0, b"HIRSELPK")
+    data[8] = 2
+    data[16] = 5
+    list.append(mut data, row.payload)
+    while list.len(data) % 8 != 0 {
+        list.push(mut data, 0)
+    }
+    let base = list.len(data)
+    let auth = base + depot.pack_index.ROW + 4 + 32 + 32
+    let tail = auth + 8 + depot.repro.AUTH_ENTRY_BYTES + 64
+    list.fill(mut data, tail + depot.pack_index.TAIL - base, 0)
+    data[base] = row.kind
+    list.copy_from_slice(mut data, base + 8, row.name)
+    list.set_word_le(mut data, base + 40, depot.pack_index.HEAD)
+    let stored: u32 = int.truncate(length)
+    list.set_word_le(mut data, base + 48, stored)
+    list.set_word_le(mut data, base + 52, stored)
+    list.set_word_le(mut data, base + 56, std.check.xxh3(row.payload, 0, length))
+    data[base + depot.pack_index.ROW] = 1
+    let hash = std.sha256.hash(row.payload)
+    for j in 0u64 .. 32 {
+        data[auth - 32 + j] = hash[j]
+    }
+    list.set_word_le(mut data, tail, base)
+    data[tail + 8] = 1
+    data[tail + 12] = 1
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, data, 0, depot.pack_index.HEAD)
+    std.sha256.add(mut sha, data, base, auth)
+    std.sha256.add(mut sha, data, tail, tail + 24)
+    let root = std.sha256.finish(sha)
+    for j in 0u64 .. 32 {
+        data[tail + 24 + j] = root[j]
+    }
+    data[auth] = 1
+    data[auth + 8] = depot.repro.AUTH_ED25519
+    list.copy_from_slice(mut data, auth + 16, signer)
+    data[auth + 48] = 64
+    let mut signature: Bytes = list.with_capacity(64)
+    let n = secret.sign(key, Ed25519, random, signed_bytes(root), mut signature)
+        ?=> |_| "signing failed"
+    if n != 64 {
+        return Error("invalid signature length")
+    }
+    list.copy_from_slice(mut data, auth + 56, signature)
+    let mut sum = std.check.start()
+    std.check.add(mut sum, data, 0, depot.pack_index.HEAD)
+    std.check.add(mut sum, data, base, tail + 56)
+    list.set_word_le(mut data, tail + 56, std.check.finish(sum))
+    list.copy_from_slice(mut data, tail + 64, b"HPACKEND")
+    Ok(take data)
+}

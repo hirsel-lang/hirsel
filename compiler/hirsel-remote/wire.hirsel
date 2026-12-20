@@ -1,0 +1,201 @@
+pub type Request {
+    method: String,
+    path: String,
+    fields: Map[String, String],
+    body: Bytes,
+}
+
+pub type Reply {
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+}
+
+pub fn reply(status: u16) -> Reply {
+    Reply(status, headers: [], body: [])
+}
+
+pub fn hex(text: String, digits: u64) -> bool noalloc {
+    if string.byte_len(text) != digits {
+        return false
+    }
+    for ch in string.as_bytes(text) {
+        if !(ch >= b'0' && ch <= b'9' || ch >= b'a' && ch <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+const CHECK: String = "hirsel.remote.bearer.v1"
+
+pub opaque type Access {
+    tag: Inline[u8, 32],
+}
+
+pub fn access(token: Secret[Bytes]) -> Result[Access, String] {
+    let tag = secret.hmac_sha256(token, string.as_bytes(CHECK)) ?=> |_| "cannot bind token"
+    Ok(Access(tag))
+}
+
+fn authorized(token: Access, value: String) -> bool {
+    let Some(bearer) = string.strip_prefix(value, "Bearer ") else {
+        return false
+    }
+    if string.is_empty(bearer) {
+        return false
+    }
+    let tag = std.hmac.sha256(string.as_bytes(bearer), string.as_bytes(CHECK))
+    std.hmac.equal(bytebuf.view_inline(tag, 0, 32), bytebuf.view_inline(token.tag, 0, 32))
+}
+
+fn text(input: Bytes, span: std.http1.Span) -> Result[String, u16] {
+    let Some(value) = string.view_utf8(list.slice(input, span.start, span.end)) else {
+        return Error(400)
+    }
+    Ok(clone(value))
+}
+
+fn receive(
+    mut reader: ReadHalf,
+    access: Access,
+    limit: u64,
+    until: Until,
+    admit: scoped fn(Request, u64) -> Result[(), u16],
+) -> Result[Request, u16] waits {
+    let mut raw: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut h = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        let room = std.http1.HEAD_MAX - list.len(raw)
+        if room == 0 {
+            return Error(431)
+        }
+        let n = host.recv_bounded(mut reader, mut raw, room, until) ?=> |_| 400u16
+        if n == 0 {
+            return Error(400)
+        }
+        match std.http1.resume(raw, mut h, mut cursor) {
+            Complete => break,
+            Partial => continue,
+            _ => return Error(400),
+        }
+    }
+    if h.version != 1 {
+        return Error(400)
+    }
+    let mut fields: Map[String, String] = map.new()
+    let mut authenticated = false
+    for i in 0u64 .. h.count {
+        let field = h.fields[i]
+        let mut name = string.new()
+        std.string.push_lower(mut name, text(raw, field.name)?)
+        let value = text(raw, field.value)?
+        if name == "authorization" {
+            if authenticated || !authorized(access, value) {
+                return Error(401)
+            }
+            authenticated = true
+        } else {
+            if map.contains(fields, name) || name == "transfer-encoding" {
+                return Error(400)
+            }
+            map.insert(mut fields, take name, take value)
+        }
+    }
+    if !authenticated {
+        return Error(401)
+    }
+    if !map.contains(fields, "host") {
+        return Error(400)
+    }
+    let length = match map.get(fields, "content-length") {
+        None => 0u64,
+        Some(
+            val,
+        ) => int.parse_decimal_span(string.as_bytes(val), 0, string.byte_len(val), int.U64_MAX)
+            ?=> |_| 400u16,
+    }
+    if length > limit || length > int.U64_MAX - h.end {
+        return Error(413)
+    }
+    let mut request = Request(
+        method: text(raw, h.method)?,
+        path: text(raw, h.target)?,
+        fields: take fields,
+        body: [],
+    )
+    admit(request, length)?
+    let end = h.end + length
+    if list.len(raw) > end
+        || (std.net.read_exact_to(mut reader, mut raw, end, until) ?=> |_| 400u16) != Complete {
+        return Error(400)
+    }
+    request.body = clone(list.slice(raw, h.end, end))
+    Ok(take request)
+}
+
+pub fn serve_one(
+    take socket: Socket,
+    server: std.https.Server,
+    token: Access,
+    limit: u64,
+    until: Until,
+    admit: scoped fn(Request, u64) -> Result[(), u16],
+    dispatch: scoped fn(Request) -> Result[Reply, u16] waits,
+) -> Result[(), String] waits {
+    let (
+        take input,
+        take output,
+    ) = std.https.handshake(take socket, server, until) ?=> |_| "TLS handshake failed"
+    let mut reader = take input
+    let mut writer = take output
+    let answer = match receive(mut reader, token, limit, until, admit) {
+        Error(status) => reply(status),
+        Ok(request) => match dispatch(request) {
+            Error(code) => reply(code),
+            Ok(take r) => take r,
+        },
+    }
+    let mut header = "HTTP/1.1 \(answer.status) \r\nConnection: close\r\n"
+    if answer.status != 204 && answer.status != 304 {
+        string.push(mut header, "Content-Length: \(list.len(answer.body))\r\n")
+    }
+    for (name, value) in answer.headers {
+        string.push(mut header, "\(name): \(value)\r\n")
+    }
+    string.push(mut header, "\r\n")
+    std.net.send_all(mut writer, string.as_bytes(header), answer.body, until)
+        ?=> |_| "response write failed"
+    Ok(())
+}
+
+pub fn identity(
+    config: Dir,
+    name: String,
+    key: Secret[Bytes],
+) -> Result[std.https.Server, String] waits {
+    let mut certificates: Bytes = []
+    std.file.read_bounded(config, mut certificates, "chain.pem", 1048576)
+        ?=> |_| "cannot read chain.pem"
+    let mut pem = std.pem.reader(take certificates)
+    let mut chain: List[Bytes] = []
+    while let Some(
+        take block,
+    ) = std.pem.next(mut pem, 1048576) ?=> |_| "invalid certificate chain" {
+        let std.pem.Block(label: Certificate, der: take der) = take block else {
+            return Error("expected certificate")
+        }
+        list.push(mut chain, take der)
+    }
+    let Some(
+        take server,
+    ) = std
+        .https
+        .server([
+        std.https.Identity(names: [clone(name)], chain: take chain, key: secret.share(key)),
+    ]) else {
+        return Error("invalid TLS identity")
+    }
+    Ok(take server)
+}

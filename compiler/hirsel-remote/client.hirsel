@@ -1,0 +1,333 @@
+pub type Endpoint: send {
+    address: Addr,
+    authority: String,
+    name: String,
+    trust: Trust,
+    token: Secret[Bytes],
+}
+
+pub type Response {
+    status: u16,
+    fields: Map[String, String],
+    body: Bytes,
+}
+
+pub fn exchange(
+    net: Net,
+    clock: Clock,
+    peer: Endpoint,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    body: Bytes,
+    limit: u64,
+    deadline: u64,
+) -> Result[Response, String] waits {
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        std.http_client.Header(
+            name: "authorization",
+            value: Protected(b"Bearer ", secret.share(peer.token)),
+        ),
+    ]
+    for (name, value) in fields {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value)))),
+        )
+    }
+    let req = std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: take headers,
+        body: Fixed(list.len(body)),
+    )
+    let mut conn = std.http_client.https(
+        net,
+        peer.address,
+        peer.authority,
+        peer.name,
+        peer.trust,
+        PublicWeb1,
+        clock,
+        req,
+        deadline,
+    )
+        ?=> |_| "cannot open authenticated HTTPS request"
+    if !list.is_empty(body) {
+        std.http_client.write(mut conn, body) ?=> |_| "cannot send HTTPS request"
+    }
+    std.http_client.finish_request(mut conn, limit) ?=> |_| "invalid or oversized HTTPS reply"
+    let (status, take reply) = response_head(conn)?
+    let mut data: Bytes = []
+    loop {
+        list.reserve(mut data, 8192)
+        if (std.http_client.read(mut conn, mut data) ?=> |_| "HTTPS download failed") == 0 {
+            break
+        }
+    }
+    Ok(Response(status, fields: take reply, body: take data))
+}
+
+fn response_head(conn: std.http_client.Connection) -> Result[(u16, Map[String, String]), String] {
+    let head = std.http_client.head(conn)
+    let status = std.http_client.status(head)
+    let mut reply: Map[String, String] = map.new()
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let Some((raw, val)) = std.http_client.field_at(head, i) else {
+            return Error("missing field")
+        }
+        let Some(key) = string.view_utf8(raw) else {
+            return Error("invalid field name")
+        }
+        let mut name = string.new()
+        std.string.push_lower(mut name, key)
+        if name == "etag" || name == "content-range" || name == "hirsel-custody-remaining-ms" {
+            if map.contains(reply, name) {
+                return Error("duplicate field")
+            }
+            let Some(value) = string.view_utf8(val) else {
+                return Error("invalid field")
+            }
+            map.insert(mut reply, take name, clone(value))
+        }
+    }
+    Ok((status, take reply))
+}
+
+pub type Session: send {
+    net: Net,
+    clock: Clock,
+    peer: Endpoint,
+    limit: u64,
+    deadline: u64,
+}
+
+pub fn request(
+    s: Session,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    body: Bytes,
+) -> Result[Response, String] waits {
+    if list.len(body) > s.limit {
+        return Error("upload exceeds transfer budget")
+    }
+    exchange(s.net, s.clock, s.peer, method, path, fields, body, s.limit, s.deadline)
+}
+
+pub fn catalog_path(signer: Bytes, scope: String) -> Result[String, String] {
+    if list.len(signer) != 32 || !wire.hex(scope, 64) {
+        return Error("invalid catalog identity")
+    }
+    Ok("/m/c/\(packs.builder_id(signer))/\(scope)")
+}
+
+pub fn publish(
+    s: Session,
+    signer: Bytes,
+    scope: String,
+    pack: Bytes,
+    catalog: Bytes,
+    previous: Option[String],
+) -> Result[String, String] waits {
+    let path = catalog_path(signer, scope)?
+    let Some(known) = packs.verify(pack, signer, false) else {
+        return Error("invalid upload pack")
+    }
+    let Some(entries) = packs.verify(catalog, signer, true) else {
+        return Error("invalid upload catalog")
+    }
+    let digest = std.sha256.hex(pack)
+    let mut found = false
+    for row in entries.listings {
+        if row.digest == digest && row.size == list.len(pack) && row.index == known.index {
+            found = true
+        }
+    }
+    if !found {
+        return Error("catalog does not include upload")
+    }
+    let held = request(s, "PUT", "/m/p/\(digest)", [("if-none-match", "*")], pack)?
+    if held.status != 201 && held.status != 412 {
+        return Error("pack PUT HTTP \(held.status)")
+    }
+    let condition = match previous {
+        Some(value) => ("if-match", clone(value)),
+        None => ("if-none-match", "*"),
+    }
+    let saved = request(s, "PUT", path, [take condition], catalog)?
+    if saved.status != 201 {
+        return Error("catalog PUT HTTP \(saved.status)")
+    }
+    let etag = "\"\(std.sha256.hex(catalog))\""
+    if map.get(saved.fields, "etag") != Some(view etag) {
+        return Error("wrong catalog tag")
+    }
+    Ok(take etag)
+}
+
+fn range(s: Session, row: packs.Listing, first: u64, last: u64) -> Result[Bytes, String] waits {
+    if first > last || last >= row.size || last - first >= s.limit {
+        return Error("range exceeds transfer budget")
+    }
+    let answer = exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "GET", "/m/p/\(row.digest)",
+        [("range", "bytes=\(first)-\(last)")],
+        [],
+        last - first + 1,
+        s.deadline,
+    )?
+    let expected = "bytes \(first)-\(last)/\(row.size)"
+    if answer.status != 206
+        || map.get(answer.fields, "content-range") != Some(view expected)
+        || list.len(answer.body) != last - first + 1 {
+        return Error("invalid Depot range")
+    }
+    let Response(body: take data, ..) = take answer
+    Ok(take data)
+}
+
+pub fn lookup(
+    s: Session,
+    signer: Bytes,
+    scope: String,
+    name: Bytes,
+) -> Result[Option[Bytes], String] waits {
+    if list.len(name) != 32 {
+        return Error("invalid cache key")
+    }
+    let answer = request(s, "GET", catalog_path(signer, scope)?, [], [])?
+    if answer.status == 404 {
+        return Ok(None)
+    }
+    if answer.status != 200 {
+        return Error("catalog GET HTTP \(answer.status)")
+    }
+    let Some(entries) = packs.verify(answer.body, signer, true) else {
+        return Error("invalid catalog")
+    }
+    let mut origin: Bytes = []
+    list.fill(mut origin, 32, 0)
+    for row in entries.listings {
+        let index = range(s, row, row.index, row.size - 1)?
+        let meta = depot.pack_index.inspect_signed_index(index, row.size, 65536, 65536)
+            ?=> |_| "invalid pack index"
+        if !packs.authentic(index, meta, signer) {
+            return Error("invalid pack signature")
+        }
+        let Some(
+            id,
+        ) = depot.pack_index.find_signed_row(index, meta, packs.RECORD, name, origin) else {
+            continue
+        }
+        let Some((offset, length)) = depot.pack_index.signed_row_range(index, meta, id) else {
+            return Error("invalid record range")
+        }
+        let payload = if length == 0 {
+            b""
+        } else {
+            range(s, row, offset, offset + length - 1)?
+        }
+        let record = depot.pack_index.Record(
+            index: take index,
+            total: row.size,
+            payload: take payload,
+        )
+        if !depot.pack_index.verify_record(record, name, signer) {
+            return Error("invalid signed cache record")
+        }
+        let depot.pack_index.Record(payload: take data, ..) = take record
+        return Ok(Some(take data))
+    }
+    Ok(None)
+}
+
+pub type Refusal = Unavailable(String) | Invalid(String)
+
+fn rejected(status: u16) -> Refusal {
+    if status == 429 || status >= 502 && status <= 504 {
+        Unavailable("runner unavailable (HTTP \(status))")
+    } else {
+        Invalid("attempt refused (HTTP \(status))")
+    }
+}
+
+fn poll(
+    s: Session,
+    path: String,
+    accepted: Response,
+    role: attempts.Role,
+) -> Result[Bytes, Refusal] waits {
+    let Some(value) = map.get(accepted.fields, "hirsel-custody-remaining-ms") else {
+        return Error(Invalid("missing attempt custody"))
+    }
+    let ms = int.parse_decimal_span(string.as_bytes(value), 0, string.byte_len(value), int.U64_MAX)
+        ?=> |_| Invalid("invalid attempt custody")
+    let deadline = order.min(s.deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), ms))
+    let mut pause = 50u64
+    loop {
+        if host.mono_ns(s.clock) >= deadline {
+            return Error(Unavailable("attempt custody expired"))
+        }
+        let answer = exchange(s.net, s.clock, s.peer, "GET", path, [], [], s.limit, deadline)
+            ?=> |why| Unavailable(clone(why))
+        if answer.status == 200 {
+            if role == Build && !list.is_empty(answer.body) {
+                return Error(Invalid("unexpected builder output"))
+            }
+            let Response(body: take data, ..) = take answer
+            return Ok(take data)
+        }
+        if answer.status != 202 {
+            return Error(rejected(answer.status))
+        }
+        let wake = order.min(deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), pause))
+        host.wait_until(s.clock, wake) ?=> |_| Unavailable("attempt interrupted")
+        pause = order.min(1000u64, pause * 2)
+    }
+}
+
+pub fn attempt(
+    s: Session,
+    random: Random,
+    worker: attempts.Worker,
+    payload: Bytes,
+) -> Result[Bytes, Refusal] waits {
+    let size = list.len(payload)
+    if size > s.limit
+        || size == 0
+        || worker.role == Build && size > attempts.BUILD_LIMIT
+        || worker.role == Test && size < 4 {
+        return Error(Invalid("invalid attempt size"))
+    }
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(random, mut nonce)
+    let id = std.hex.encode(list.slice(nonce, 0, 16))
+    let path = "\(attempts.route(worker.role))\(id)"
+    let mut fields: List[(String, String)] = []
+    if worker.role == Build {
+        fields = attempts.claims(worker)
+        let answer = request(s, "GET", "\(path)/admission", fields, [])
+            ?=> |why| Unavailable(clone(why))
+        if answer.status != 204 {
+            return Error(rejected(answer.status))
+        }
+    }
+    list.push(mut fields, ("content-type", attempts.media(worker.role)))
+    let accepted = request(s, "PUT", path, fields, payload)
+    if let Ok(resp) = accepted && resp.status != 202 {
+        return Error(rejected(resp.status))
+    }
+    let result = match accepted {
+        Error(why) => Error(Unavailable(clone(why))),
+        Ok(resp) => poll(s, path, resp, worker.role),
+    }
+    let cancel = std.clock.deadline_after_ms(host.mono_ns(s.clock), 3000)
+    let _ = exchange(s.net, s.clock, s.peer, "DELETE", path, [], [], 4096, cancel)
+    take result
+}
