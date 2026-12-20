@@ -335,9 +335,17 @@ def distribution_gates(out, call, Raw, reads, slots):
                            srcs={flag: target for flag, target in runtimes.items()
                                  if "standalone" in slots[flag]["features"]}))
     helpers = release_product(reads)['helpers'].values()
-    helper_packages = {helper.get('package', 'platform') for helper in helpers}
-    helper_packages.update(member for helper in helpers
-                           for member in helper.get('source_workspace', []))
+    # Stage what toolchain_programs.stage_helper locks: each workspace's Path closure, tests included.
+    programs = reads.root / "core/programs"
+    helper_packages = set()
+    for helper in helpers:
+        if 'source_package' in helper:
+            continue
+        roots = {member: programs / member
+                 for member in helper.get('source_workspace') or [helper.get('package', 'platform')]}
+        for member, source in hcfg.path_closure(roots, programs, include_tests=True).items():
+            reads.bytes(source / "hirsel.hcfg")
+            helper_packages.add(member)
     helper_patterns = ["core/vendor/**", "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     helper_patterns.extend(f"core/programs/{package}/**/{file}" for package in sorted(helper_packages)
                            for file in ("*.hirsel", "hirsel.hcfg"))
