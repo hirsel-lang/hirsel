@@ -4,11 +4,18 @@
 //! `assemble_dedicated.hirsel`, and `assemble_dedicated_key.hirsel`.
 use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode, encode};
 use hirsel_code_admission::{
-    AdmissionLimits, AssemblyRecord, ObjectKind, code_store::CodeStore, limits, listing, packed,
-    packed_build_key, publication::bundle_key,
+    AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind,
+    code_store::{CodeStore, Object},
+    installation::Installed as AdmissionInstalled,
+    limits, listing, packed, packed_build_key,
+    publication::bundle_key,
 };
-use hirsel_core_ids::{ContentHash, sha256::Sha256Writer};
-use hirsel_core_ir::release_recipe::{ObjectRef, Recipe};
+use hirsel_core_driver::{
+    NativeStop,
+    code_admission::{ReleaseLease, RuntimeRelease},
+};
+use hirsel_core_ids::{CompilerIdentity, ContentHash, launch::GrantKind, sha256::Sha256Writer};
+use hirsel_core_ir::release_recipe::{ObjectRef, Recipe, Role, Serve};
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -408,14 +415,99 @@ pub fn parse_pack7_refusal(why: &str) -> Option<(u16, String, String)> {
     Some((row, symbol.to_owned(), class.to_owned()))
 }
 
-fn read_exact_object(
-    code: &CodeStore,
+pub(crate) fn pack7_stop(why: &str) -> NativeStop {
+    if let Some((row, _, _)) = parse_pack7_refusal(why)
+        && let Some(&(symbol, class)) = hirsel_mod::ROWS.get(row as usize)
+    {
+        return NativeStop::Pack7 {
+            row: u32::from(row),
+            symbol,
+            class: super::pack7_class_name(class),
+        };
+    }
+    NativeStop::Entry(why.to_owned())
+}
+
+/// Deterministic packed assembly toolchain digest derived from the installed
+/// `hirsel-packed-place.pin`, compiler identity, target triple, and module ABI.
+pub(crate) fn packed_toolchain(
+    compiler: CompilerIdentity,
+    target: &str,
+    installed: &AdmissionInstalled,
+) -> Result<ContentHash, String> {
+    let pin_path = installed.libexec(hirsel_compiler::plans::PACKED_PLACE_PIN_NAME);
+    let mut file =
+        std::fs::File::open(&pin_path).map_err(|e| format!("{}: {e}", pin_path.display()))?;
+    let mut pin = [0u8; 32];
+    file.read_exact(&mut pin)
+        .map_err(|e| format!("{}: {e}", pin_path.display()))?;
+    if pin == [0u8; 32] || file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err(format!("invalid pin {}", pin_path.display()));
+    }
+    Ok(ContentHash::of_parts(
+        "hirsel.packed-place-toolchain.v1",
+        [
+            compiler.0.0.as_slice(),
+            target.as_bytes(),
+            &hirsel_mod::abi().0,
+            &pin,
+        ],
+    ))
+}
+
+/// Whether `release` serves as a packed Place module (matching `ServingExecutor::Packed`).
+pub(crate) fn is_packed_serving_release(release: &RuntimeRelease) -> Result<bool, String> {
+    if !release.serves_place() || release.recipe().has_foreign() {
+        return Ok(false);
+    }
+    if !hirsel_core_layout::Target::from_triple(&release.recipe().launch.target)
+        .is_some_and(|t| t.admits(hirsel_core_layout::OutputKind::Module).is_ok())
+    {
+        return Ok(false);
+    }
+    for binding in release.entry_bindings()? {
+        let dedicated = if binding.kind == GrantKind::Cores {
+            binding
+                .values
+                .first()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if binding.kind.process_parameter(dedicated) {
+            return Ok(false);
+        }
+        if binding.kind == GrantKind::Net && !binding.values.is_empty() {
+            let grant = hirsel_core_net::NetGrant::parse(&binding.values)?;
+            if !grant.roots.is_empty() && GrantKind::Net.process_socket("UnixRoot") {
+                return Ok(false);
+            }
+            for rule in &grant.rules {
+                let word = match rule {
+                    hirsel_core_net::GrantRule::Address(r) => r.direction().word(),
+                    hirsel_core_net::GrantRule::Unix(r) => r.direction.word(),
+                    hirsel_core_net::GrantRule::Tls(_)
+                    | hirsel_core_net::GrantRule::TlsClient(_)
+                    | hirsel_core_net::GrantRule::Resolve(_) => continue,
+                };
+                if GrantKind::Net.process_socket(word) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn read_exact_with(
+    open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     kind: ObjectKind,
     hash: ContentHash,
     expected_len: u64,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0));
-    code.open(kind, hash)?
+    open(kind, hash)?
         .take(expected_len.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != expected_len {
@@ -427,9 +519,8 @@ fn read_exact_object(
     Ok(bytes)
 }
 
-/// Build a canonical `HIRSCLOS` closure bundle for an already-decoded recipe in `code`.
-pub fn closure_bundle_for_recipe(
-    code: &CodeStore,
+fn closure_bundle_with(
+    open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     root: ContentHash,
     recipe_bytes: &[u8],
     recipe: &Recipe,
@@ -441,10 +532,21 @@ pub fn closure_bundle_for_recipe(
     let mut members = Vec::with_capacity(listed.len() + 1);
     members.push((ObjectKind::Recipe, root, recipe_bytes.to_vec()));
     for (key, row) in listed {
-        let bytes = read_exact_object(code, key.kind, key.hash, row.len)?;
+        let bytes = read_exact_with(open, key.kind, key.hash, row.len)?;
         members.push((key.kind, key.hash, bytes));
     }
     encode_closure_bundle(root, members)
+}
+
+/// Build a canonical `HIRSCLOS` closure bundle for an already-decoded recipe in `code`.
+pub fn closure_bundle_for_recipe(
+    code: &CodeStore,
+    root: ContentHash,
+    recipe_bytes: &[u8],
+    recipe: &Recipe,
+    limits: &AdmissionLimits,
+) -> io::Result<Vec<u8>> {
+    closure_bundle_with(&|k, h| code.open(k, h), root, recipe_bytes, recipe, limits)
 }
 
 /// Read `root` and its entire listed closure from `code` into a canonical `HIRSCLOS` bundle.
@@ -478,9 +580,8 @@ pub fn closure_bundle_from_store(
     Ok((recipe, len, frame))
 }
 
-/// Read all encoded Core IR bodies referenced by `recipe` from `code`, unpacking any zstd packs.
-pub fn bodies_from_store(
-    code: &CodeStore,
+fn bodies_with(
+    open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     recipe: &Recipe,
     limits: &AdmissionLimits,
 ) -> io::Result<Vec<Vec<u8>>> {
@@ -490,7 +591,7 @@ pub fn bodies_from_store(
     let mut bodies = Vec::with_capacity(recipe.bodies.len());
     for pair in &recipe.bodies {
         let raw = match pair.pack {
-            None => read_exact_object(code, ObjectKind::Body, pair.body.hash, pair.body.len)?,
+            None => read_exact_with(open, ObjectKind::Body, pair.body.hash, pair.body.len)?,
             Some(pack_idx) => {
                 let pack_idx = pack_idx as usize;
                 let pack = match decoded_packs.entry(pack_idx) {
@@ -503,7 +604,7 @@ pub fn bodies_from_store(
                             )
                         })?;
                         let encoded =
-                            read_exact_object(code, ObjectKind::Body, pack_ref.hash, pack_ref.len)?;
+                            read_exact_with(open, ObjectKind::Body, pack_ref.hash, pack_ref.len)?;
                         let decoded = packed::decode_pack(&encoded, pack_ref.hash, &debit)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                         slot.insert(decoded)
@@ -528,6 +629,120 @@ pub fn bodies_from_store(
         bodies.push(raw);
     }
     Ok(bodies)
+}
+
+/// Read all encoded Core IR bodies referenced by `recipe` from `code`, unpacking any zstd packs.
+pub fn bodies_from_store(
+    code: &CodeStore,
+    recipe: &Recipe,
+    limits: &AdmissionLimits,
+) -> io::Result<Vec<Vec<u8>>> {
+    bodies_with(&|k, h| code.open(k, h), recipe, limits)
+}
+
+/// Build an `assemble-packed` request and its canonical `HIRSCLOS` closure bundle
+/// from an admitted runtime release and its collection lease.
+pub(crate) fn request_from_admitted(
+    compiler: CompilerIdentity,
+    toolchain: ContentHash,
+    release: &RuntimeRelease,
+    lease: &ReleaseLease<'_>,
+    limits: &AdmissionLimits,
+) -> io::Result<(PackedRequest, Vec<u8>)> {
+    let reservation = lease.reservation();
+    let open = |kind: ObjectKind, hash: ContentHash| reservation.open(ObjectKey { kind, hash });
+    let frame = closure_bundle_with(
+        &open,
+        release.root(),
+        release.recipe_bytes(),
+        release.recipe(),
+        limits,
+    )?;
+    let bodies = bodies_with(&open, release.recipe(), limits)?;
+    let request = PackedRequest {
+        recipe: release.root().into(),
+        recipe_len: release.recipe_bytes().len() as u64,
+        decoded_bytes: limits.decoded_bytes as u64,
+        toolchain: toolchain.into(),
+        policy: 0,
+        compiler: compiler.0.into(),
+        coreir: release.root().into(),
+        limits: Limits::from(limits),
+        bodies,
+        roots: Vec::new(),
+    };
+    Ok((request, frame))
+}
+
+/// Compiler-free validation of packed module bytes against an admitted Place release.
+pub(crate) fn validate_packed_module(
+    compiler: CompilerIdentity,
+    target: &str,
+    release: &RuntimeRelease,
+    module: &[u8],
+    limits: &AdmissionLimits,
+) -> Result<(), NativeStop> {
+    use hirsel_mod::EntryRole;
+    let malformed = |why: &str| NativeStop::Module(format!("packed module {why}"));
+    if module.len() as u64 > limits.object_bytes {
+        return Err(malformed("exceeds the admitted object size"));
+    }
+    let parsed = hirsel_mod::Module::parse(module)
+        .map_err(|why| malformed(&format!("is malformed: {why:?}")))?;
+    let expected_target = hirsel_core_layout::Target::from_triple(target)
+        .ok_or_else(|| NativeStop::Entry(format!("unsupported target {target}")))?;
+    let h = &parsed.header;
+    if h.target != expected_target
+        || h.policy != 0
+        || h.abi != hirsel_mod::abi()
+        || h.compiler != compiler.0
+        || h.coreir != release.root()
+    {
+        return Err(malformed("header differs from the admitted release"));
+    }
+    let read = |why: hirsel_mod::Malformed| malformed(&format!("is malformed: {why:?}"));
+    let Some(main) = release.recipe().serve() else {
+        return Err(malformed("missing Serve export"));
+    };
+    let Role::Serve(Serve::Place(placement)) = &main.role else {
+        return Err(malformed("missing Place binding"));
+    };
+    let serving = hirsel_mod::row("hirsel_core_serving_entry")
+        .filter(|&row| hirsel_mod::private_runner_row(row))
+        .ok_or_else(|| malformed("missing private serving import"))?;
+    if !parsed.imports().any(|row| row == serving)
+        || !parsed
+            .entry(&placement.factory.identity.digest())
+            .is_some_and(|e| e.role == EntryRole::ServingFactory)
+    {
+        return Err(malformed("serving entry differs from the admitted Place"));
+    }
+    if !parsed
+        .entry(&placement.registration.identity.digest())
+        .is_some_and(|e| e.role == EntryRole::Activation && !e.waits)
+        || parsed.registration().map_err(read)?.is_none()
+    {
+        return Err(malformed("registration differs from the admitted Place"));
+    }
+    if parsed.serving_factory().map_err(read)?.is_none() {
+        return Err(malformed("serving factory differs from the admitted Place"));
+    }
+    if parsed
+        .binding_table()
+        .map_err(read)?
+        .and_then(|table| table.schema)
+        .is_none()
+    {
+        return Err(malformed("Store schema differs from the admitted Place"));
+    }
+    let has_install = parsed.entry_records().any(|e| {
+        e.role == EntryRole::ClassInstall && parsed.descriptor(&e).ok().flatten().is_some()
+    });
+    let has_prepare = parsed.entry_records().any(|e| e.role == EntryRole::Prepare);
+    if !has_install || !has_prepare {
+        return Err(malformed("Place install or prepare entry missing"));
+    }
+    super::check_serving_pack7(&parsed).map_err(|why| pack7_stop(&why))
 }
 
 /// Verify a `PackedReply` returned by `hirsel-packed-place assemble-packed` and build its

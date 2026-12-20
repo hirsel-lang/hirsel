@@ -1,6 +1,6 @@
-//! Offline checks share one private admission session and scratch CAS.
+//! Offline checks share one private admission session.
 //! Neither proofs nor exact fallback verdicts can enter a submitter's cache.
-use super::{Flavour, NativeStop, assembly_options, template_pack7};
+use super::{Flavour, NativeStop, packed_place, require_target_installation, template_pack7};
 use crate::packed_writer;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::NativeSemantics;
@@ -17,7 +17,6 @@ pub struct OfflinePreflight {
     identity: CompilerIdentity,
     exact: packed_writer::Session,
     passes: Verdicts,
-    scratch: Option<tempfile::TempDir>,
     verdicts: std::collections::HashMap<ContentHash, Verdict>,
 }
 
@@ -33,7 +32,6 @@ impl OfflinePreflight {
             identity,
             exact: Default::default(),
             passes: Verdicts::private_session(identity),
-            scratch: None,
             verdicts: Default::default(),
         }
     }
@@ -93,26 +91,12 @@ impl OfflinePreflight {
         if launch.target != hirsel_code::TARGET.triple() || launch.backend != Backend::Llvm {
             return Ok(self.exact(store, root, launch, limits));
         }
-        let (installed, mut options) = assembly_options(
-            self.identity,
-            "template audit",
-            &launch.target,
-            launch.backend,
-            false,
-            Default::default(),
-        )
-        .map_err(NativeStop::Entry)?;
-        installed.check_registered_runtime(&launch.target, Flavour::PLAIN)?;
+        let installed =
+            require_target_installation("template audit", &launch.target, Flavour::PLAIN)
+                .map_err(NativeStop::Entry)?;
         let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
         let until = Instant::now() + limits.timeout.map_or(timeout, |d| d.min(timeout));
         let control = packed_writer::offline_limits(root, limits, until)?;
-        // Use the writer's admission exchange and its checked, leased inputs.
-        // No plan-specific message, product or persistent store is involved.
-        let scratch = match &self.scratch {
-            Some(dir) => dir,
-            None => self.scratch.insert(packed_writer::session_cas()?),
-        };
-        options.use_place_scratch(scratch.path().to_owned());
         let staging = tempfile::tempdir()?;
         let receiver = AdmissionStore::open(staging.path(), control.object_bytes)?;
         let (mut client, server) = UnixStream::pair()?;
@@ -138,33 +122,30 @@ impl OfflinePreflight {
         if release.recipe().launch != *launch {
             return Ok(self.exact(store, root, launch, limits));
         }
-        // From here on this is the exact assembly path, including any
-        // unsupported result before the optional proof can even be attempted.
-        Ok(match release.offline_pack7(&lease, &options, until) {
-            Err(stop @ NativeStop::Pack7 { .. }) => Err(stop.to_string()),
-            Err(stop) => {
-                if trace::enabled() {
-                    eprintln!("offline template unavailable: {stop}");
-                }
-                Ok(false)
-            }
-            Ok(None) => Ok(true),
-            Ok(Some(product))
-                if product.recipe() == root
-                    && product.len() <= limits.object_bytes
-                    && packed_writer::Metadata::from(&product)
-                        .check(product.file(), root)
-                        .is_ok() =>
+        if !packed_place::is_packed_serving_release(&release).map_err(NativeStop::Entry)? {
+            return Ok(Ok(false));
+        }
+        let toolchain = packed_place::packed_toolchain(self.identity, &launch.target, &installed)
+            .map_err(NativeStop::Entry)?;
+        let (request, frame) = packed_place::request_from_admitted(
+            self.identity,
+            toolchain,
+            &release,
+            &lease,
+            &control,
+        )?;
+        match packed_place::assemble_packed_with_frame(&request, Some(&frame), true) {
+            Ok(packed_place::PackedReply::Proved(reply_tc))
+                if ContentHash::from(reply_tc) == toolchain =>
             {
-                super::check_template_product(
-                    root,
-                    launch,
-                    product.file(),
-                    product.len(),
-                    product.digest(),
-                )
+                trace::count("offline PACK-7 proofs", 1);
+                Ok(Ok(true))
             }
-            Ok(Some(_)) => Ok(false),
-        })
+            Ok(packed_place::PackedReply::Unassembled(_, why)) => Err(NativeStop::Entry(why)),
+            Ok(_) => Err(NativeStop::Entry(
+                "unexpected offline packed-place reply".into(),
+            )),
+            Err(why) => Err(NativeStop::Entry(why)),
+        }
     }
 }

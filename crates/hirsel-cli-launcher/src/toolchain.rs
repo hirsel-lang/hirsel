@@ -207,7 +207,7 @@ pub(crate) fn require_target_installation(
     Ok(installed)
 }
 
-pub fn assembly_options(
+pub(crate) fn assembly_options(
     identity: hirsel_core_ids::CompilerIdentity,
     request: &str,
     target: &str,
@@ -349,19 +349,23 @@ fn check_template_product(
     outcome
 }
 
-fn check_serving_pack7(module: &hirsel_mod::Module<'_>) -> Result<(), String> {
+pub(crate) fn pack7_class_name(class: hirsel_mod::Class) -> &'static str {
+    match class {
+        hirsel_mod::Class::Pure => "pure",
+        hirsel_mod::Class::Metered => "metered",
+        hirsel_mod::Class::Task => "task",
+        hirsel_mod::Class::Provider => "provider",
+        hirsel_mod::Class::Foreign => "foreign",
+        hirsel_mod::Class::Exec => "exec",
+        hirsel_mod::Class::Launch => "launch",
+    }
+}
+
+pub(crate) fn check_serving_pack7(module: &hirsel_mod::Module<'_>) -> Result<(), String> {
     for row in module.imports() {
         if !hirsel_mod::Mask::PROVIDER.admits_row(row, true) {
             let (symbol, class) = hirsel_mod::ROWS[row as usize];
-            let class = match class {
-                hirsel_mod::Class::Pure => "pure",
-                hirsel_mod::Class::Metered => "metered",
-                hirsel_mod::Class::Task => "task",
-                hirsel_mod::Class::Provider => "provider",
-                hirsel_mod::Class::Foreign => "foreign",
-                hirsel_mod::Class::Exec => "exec",
-                hirsel_mod::Class::Launch => "launch",
-            };
+            let class = pack7_class_name(class);
             return Err(format!(
                 "PACK-7: serving pool refuses import row {row} ({symbol}, class {class})"
             ));

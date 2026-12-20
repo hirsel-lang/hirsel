@@ -1,25 +1,25 @@
 use crate::fd_message::{read_bounded, write_message};
+use crate::toolchain::packed_place;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
 use hirsel_core_driver::{
     NativeStop, code_admission::AdmissionStore, code_admission::Verdicts, installation::Installed,
-    native::recipe_build::PackedProduct, native::recipe_build::PackedSource,
-    native::recipe_build::packed_product,
 };
 use hirsel_core_ids::{
     CompilerIdentity, ContentHash,
     encoding::{encode_fixed, read_fixed},
 };
 use hirsel_pkg::installed::registration::Flavour;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[path = "host/packed_writer.rs"]
@@ -85,20 +85,6 @@ pub(crate) struct Metadata {
     pub(crate) len: u64,
     pub(crate) built: bool,
     pub(crate) work: hirsel_meter::trace::AssemblyWork,
-}
-
-impl From<&PackedProduct> for Metadata {
-    fn from(product: &PackedProduct) -> Self {
-        Self {
-            recipe: product.recipe(),
-            toolchain: product.toolchain(),
-            key: product.key(),
-            digest: product.digest(),
-            len: product.len(),
-            built: product.built(),
-            work: product.work(),
-        }
-    }
 }
 
 impl Metadata {
@@ -215,7 +201,7 @@ pub(crate) fn build(
             Err(NativeStop::Pack7 {
                 row,
                 symbol,
-                class: hirsel_core_driver::module_placement::class_name(class),
+                class: crate::toolchain::pack7_class_name(class),
             })
         }
         Reply::Unsupported if files.is_empty() => Ok(None),
@@ -284,10 +270,179 @@ pub(crate) fn preflight(
     )
 }
 
+struct CachedEntry {
+    sealed: hirsel_host_tools::SealedFile,
+    recipe: ContentHash,
+    toolchain: ContentHash,
+    digest: ContentHash,
+    len: u64,
+    work: hirsel_meter::trace::AssemblyWork,
+    used: AtomicU64,
+}
+
+impl CachedEntry {
+    fn open(&self, key: ContentHash, built: bool) -> io::Result<Product> {
+        Ok(Product {
+            file: File::open(self.sealed.path()?)?,
+            meta: Metadata {
+                recipe: self.recipe,
+                toolchain: self.toolchain,
+                key,
+                digest: self.digest,
+                len: self.len,
+                built,
+                work: self.work,
+            },
+        })
+    }
+}
+
+#[derive(Clone)]
+enum CachedOutcome {
+    Ready(Arc<CachedEntry>),
+    Pack7(u32),
+    Refused(String),
+}
+
+#[derive(Default)]
+struct Flight {
+    outcome: Mutex<Option<CachedOutcome>>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct CacheState {
+    index: HashMap<ContentHash, Arc<CachedEntry>>,
+    flights: HashMap<ContentHash, Arc<Flight>>,
+    retained: u64,
+    clock: u64,
+}
+
+struct PackedCache {
+    budget: u64,
+    state: Mutex<CacheState>,
+}
+
+impl PackedCache {
+    fn global() -> &'static Self {
+        static CACHE: OnceLock<PackedCache> = OnceLock::new();
+        CACHE.get_or_init(|| Self {
+            budget: process_memory_limit().map_or(2 << 30, |l| (l / 8).min(2 << 30)),
+            state: Mutex::default(),
+        })
+    }
+
+    fn obtain(
+        &self,
+        key: ContentHash,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        build: impl FnOnce() -> Result<Arc<CachedEntry>, CachedOutcome>,
+    ) -> io::Result<Result<Product, CachedOutcome>> {
+        let flight = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.index.get(&key).cloned() {
+                state.clock += 1;
+                entry.used.store(state.clock, Ordering::Relaxed);
+                return Ok(Ok(entry.open(key, false)?));
+            }
+            if let Some(existing) = state.flights.get(&key).cloned() {
+                drop(state);
+                let mut done = existing.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(outcome) = done.clone() {
+                        return match outcome {
+                            CachedOutcome::Ready(entry) => Ok(Ok(entry.open(key, false)?)),
+                            other => Ok(Err(other)),
+                        };
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "packed assembly cancelled",
+                        ));
+                    }
+                    let wait = remaining(deadline)?.min(Duration::from_millis(20));
+                    done = existing
+                        .ready
+                        .wait_timeout(done, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+            let flight = Arc::new(Flight::default());
+            state.flights.insert(key, flight.clone());
+            flight
+        };
+
+        struct Cleanup<'a>(
+            &'a PackedCache,
+            ContentHash,
+            Arc<Flight>,
+            Option<CachedOutcome>,
+        );
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let outcome = self
+                    .3
+                    .take()
+                    .unwrap_or_else(|| CachedOutcome::Refused("packed assembly aborted".into()));
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let CachedOutcome::Ready(entry) = &outcome {
+                    state.clock += 1;
+                    entry.used.store(state.clock, Ordering::Relaxed);
+                    while state.retained.saturating_add(entry.len) > self.0.budget
+                        && !state.index.is_empty()
+                    {
+                        let Some((&oldest, _)) = state
+                            .index
+                            .iter()
+                            .min_by_key(|(_, e)| e.used.load(Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        if let Some(evicted) = state.index.remove(&oldest) {
+                            state.retained = state.retained.saturating_sub(evicted.len);
+                        }
+                    }
+                    state.retained = state.retained.saturating_add(entry.len);
+                    state.index.insert(self.1, entry.clone());
+                }
+                state.flights.remove(&self.1);
+                drop(state);
+                *self.2.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                self.2.ready.notify_all();
+            }
+        }
+        let mut guard = Cleanup(self, key, flight, None);
+        let outcome = match build() {
+            Ok(entry) => CachedOutcome::Ready(entry),
+            Err(err) => err,
+        };
+        guard.3 = Some(outcome.clone());
+        drop(guard);
+        match outcome {
+            CachedOutcome::Ready(entry) => Ok(Ok(entry.open(key, true)?)),
+            other => Ok(Err(other)),
+        }
+    }
+}
+
+fn seal_packed_module(hmod: &[u8]) -> io::Result<hirsel_host_tools::SealedFile> {
+    let mut sealed = hirsel_host_tools::SealedFile::new(c"hirsel-packed-mod")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(sealed.path()?)?
+        .write_all(hmod)?;
+    sealed.seal()?;
+    Ok(sealed)
+}
+
 struct Compiler {
     identity: CompilerIdentity,
     store: AdmissionStore,
     passes: Verdicts,
+    #[allow(dead_code)]
     cas: Option<tempfile::TempDir>,
 }
 
@@ -296,7 +451,7 @@ impl Compiler {
         &self,
         mut stream: UnixStream,
         private: bool,
-        source_store: Option<OwnedFd>,
+        _source_store: Option<OwnedFd>,
     ) -> io::Result<()> {
         let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
         stream.set_read_timeout(Some(timeout))?;
@@ -341,39 +496,22 @@ impl Compiler {
         if launch.target != hirsel_code::TARGET.triple() {
             return Err(invalid("packed compiler requires a local target"));
         }
-        let (installation, mut options) = crate::toolchain::assembly_options(
-            self.identity,
+        let installation = crate::toolchain::require_target_installation(
             "packed assembly",
             &launch.target,
-            launch.backend,
-            false,
-            PathBuf::new(),
+            Flavour::PLAIN,
         )
         .map_err(io::Error::other)?;
-        // Keep the directory open through emission. use_place_scratch retains
-        // this cache solely for authenticated, exact-root receipt reads.
-        if let Some(store) = &source_store {
-            options.cas = hirsel_host_tools::fd_path(store)?;
+        if !packed_place::is_packed_serving_release(&release).map_err(io::Error::other)? {
+            stream.set_write_timeout(Some(remaining(deadline)?))?;
+            return write_message(&mut stream, &encode_fixed(&Reply::Unsupported)?, &[]);
         }
-        // A private Session compiler reuses one bounded compile cache across
-        // its requests so shared compiled units carry from one template to the
-        // next and are reclaimed when the Session closes. A long-lived resident
-        // compiler isolates each request's disposable CAS packs in a per-request
-        // temp dir so they are unlinked immediately after assembly.
-        let request_cas = match &self.cas {
-            Some(shared) => {
-                options.use_place_scratch(shared.path().to_path_buf());
-                None
-            }
-            None => {
-                let cas = tempfile::tempdir()?;
-                options.use_place_scratch(cas.path().to_path_buf());
-                Some(cas)
-            }
-        };
-        installation.check_registered_runtime(&launch.target, Flavour::PLAIN)?;
+        let toolchain =
+            packed_place::packed_toolchain(self.identity, &launch.target, &installation)
+                .map_err(io::Error::other)?;
+        let key = hirsel_code_admission::packed_build_key(release.root(), toolchain)?;
         let cancel = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
+        let obtained = std::thread::scope(|scope| {
             let (done, monitor) = std::sync::mpsc::channel::<()>();
             let (socket, stopped) = (&stream, &cancel);
             let watcher = scope.spawn(move || {
@@ -388,33 +526,68 @@ impl Compiler {
                     }
                 }
             });
-            let result = packed_product(
-                PackedSource::Admitted(&release, &lease),
-                &limits,
-                &options,
-                Some(deadline),
-                Some(&cancel),
-            );
+            let result = PackedCache::global().obtain(key, deadline, &cancel, || {
+                let (wire_req, frame) = packed_place::request_from_admitted(
+                    self.identity,
+                    toolchain,
+                    &release,
+                    &lease,
+                    &limits,
+                )
+                .map_err(|e| CachedOutcome::Refused(e.to_string()))?;
+                let body_count = u64::try_from(wire_req.bodies.len()).unwrap_or(1).max(1);
+                let wire_reply =
+                    packed_place::assemble_packed_with_frame(&wire_req, Some(&frame), false)
+                        .map_err(CachedOutcome::Refused)?;
+                let (record, hmod) = packed_place::verify_packed_reply(
+                    release.root(),
+                    release.recipe_bytes().len() as u64,
+                    toolchain,
+                    &launch.target,
+                    limits.decoded_bytes as u64,
+                    wire_reply,
+                )
+                .map_err(|why| match packed_place::parse_pack7_refusal(&why) {
+                    Some((row, _, _)) => CachedOutcome::Pack7(u32::from(row)),
+                    None => CachedOutcome::Refused(why),
+                })?;
+                let sealed =
+                    seal_packed_module(&hmod).map_err(|e| CachedOutcome::Refused(e.to_string()))?;
+                Ok(Arc::new(CachedEntry {
+                    sealed,
+                    recipe: release.root(),
+                    toolchain,
+                    digest: record.digest,
+                    len: hmod.len() as u64,
+                    work: hirsel_meter::trace::AssemblyWork {
+                        app_partitions_lowered: body_count,
+                        installed_object_reads: 0,
+                        std_lowered: 0,
+                    },
+                    used: AtomicU64::new(0),
+                }))
+            });
             let _ = done.send(());
             watcher.join().unwrap();
             result
-        });
-        drop(request_cas);
+        })?;
         stream.set_write_timeout(Some(remaining(deadline)?))?;
-        let reply = match result {
-            Ok(Some(product)) => {
-                hirsel_meter::trace::count("packed products built", u64::from(product.built()));
-                hirsel_meter::trace::count("packed products opened", u64::from(!product.built()));
-                let meta = Metadata::from(&product);
+        let reply = match obtained {
+            Ok(product) => {
+                hirsel_meter::trace::count("packed products built", u64::from(product.meta.built));
+                hirsel_meter::trace::count(
+                    "packed products opened",
+                    u64::from(!product.meta.built),
+                );
                 return write_message(
                     &mut stream,
-                    &encode_fixed(&Reply::Complete(meta))?,
-                    &[product.file().as_raw_fd()],
+                    &encode_fixed(&Reply::Complete(product.meta))?,
+                    &[product.file.as_raw_fd()],
                 );
             }
-            Ok(None) => Reply::Unsupported,
-            Err(NativeStop::Pack7 { row, .. }) => Reply::Pack7(row),
-            Err(stop) => Reply::Refused(crate::toolchain::diagnostic(&stop)),
+            Err(CachedOutcome::Pack7(row)) => Reply::Pack7(row),
+            Err(CachedOutcome::Refused(why)) => Reply::Refused(why),
+            Err(CachedOutcome::Ready(_)) => Reply::Refused("unexpected cache state".into()),
         };
         write_message(&mut stream, &encode_fixed(&reply)?, &[])
     }

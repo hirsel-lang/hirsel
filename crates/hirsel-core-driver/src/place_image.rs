@@ -14,8 +14,6 @@ use cold::{ColdBytes, ColdInput, PlaceInputs};
 mod class_install;
 use class_install::serving_recipe_from_root;
 pub(super) use class_install::{Helpers, PreflightMemo};
-#[path = "place_image/import_bound.rs"]
-mod import_bound;
 #[path = "place_image/runtime.rs"]
 mod runtime;
 use runtime::launch_plan;
@@ -34,13 +32,8 @@ pub use describe::{
 };
 #[path = "place_image/build_identity.rs"]
 mod build_identity;
-#[path = "place_image/product.rs"]
-mod product;
 #[path = "place_image/roots.rs"]
 mod roots;
-#[path = "place_image/writer.rs"]
-pub mod writer;
-pub use product::{PackedProduct, PackedSource, packed_product};
 use roots::read_roots;
 
 pub trait PlaceImageProduct {
@@ -303,9 +296,7 @@ impl VerifiedRelease {
             body_source,
             None,
             (library, &packed_libraries),
-            false,
-        )?
-        .product()
+        )
     }
 }
 
@@ -326,8 +317,7 @@ fn assemble_place_closure(
     body_source: Option<Arc<crate::code_admission::BodySource>>,
     precomputed_facts: Option<BTreeMap<Identity, Arc<place_members::Facts>>>,
     (library, packed_libraries): (Option<&Path>, &[(PathBuf, ContentHash)]),
-    offline_plan: bool,
-) -> Result<runtime::Output, NativeStop> {
+) -> Result<BuildProduct, NativeStop> {
     let [install, prepare, preflight] = helpers;
     if !export.units.contains_key(preflight) {
         return Err(NativeStop::Entry(
@@ -536,9 +526,6 @@ fn assemble_place_closure(
         };
         counters.std_lowered = std.lowered;
         drop(phase);
-        if offline_plan && import_bound::proved(&units, &std, &options, &store, &wrapper) {
-            return Ok(runtime::Output::Proved);
-        }
         let phase = crate::meter::trace::span("Place bind program sites");
         units.retain(|identity, _| {
             identity == entry || entered.contains(identity) || !std.roots.contains(identity)
@@ -948,7 +935,7 @@ fn assemble_place_closure(
             if let Some(probe) = &memory {
                 probe.sample("hand-off", 0, 0);
             }
-            Ok(runtime::Output::Product(Box::new(product)))
+            Ok(product)
         }
         Some(error) => Err(NativeStop::Output {
             product: Box::new(product),

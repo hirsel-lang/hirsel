@@ -314,10 +314,6 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
         )
     };
     let clean = build("clean", "Ok(value + 1u64)");
-    let dead = build(
-        "dead",
-        "if (value ^ value) != 0u64 { return Ok(list.len(runner.secret_rights())) }\n    Ok(value)",
-    );
     let live = build("live", "Ok(value + list.len(runner.secret_rights()))");
     let compiler = hirsel_compiler_id::IDENTITY;
     let mut offline = crate::toolchain::OfflinePreflight::new(compiler);
@@ -342,19 +338,17 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     let mut submit = crate::toolchain::TemplatePreflight::new(compiler);
     assert_eq!(submit.pack7(&store, clean.0, &clean.1, &limits), Ok(true));
     assert_eq!(trace::work("exact template preflights"), 2 - fast);
-    assert_eq!(check(&mut offline, &dead), Ok(true));
-    assert_eq!(trace::work("exact template preflights"), 3 - fast);
     let row = hirsel_mod::row("hirsel_core_ingress_right").unwrap();
     let why = format!(
         "PACK-7: serving pool refuses import row {row} (hirsel_core_ingress_right, class launch)"
     );
     assert_eq!(check(&mut offline, &live), Err(why.clone()));
     assert_eq!(check(&mut offline, &live), Err(why));
-    assert_eq!(trace::work("exact template preflights"), 4 - fast);
+    assert_eq!(trace::work("exact template preflights"), 3 - fast);
     let mut tiny = limits.clone();
     tiny.recipe_bytes = 1;
     assert_eq!(offline.pack7(&store, clean.0, &clean.1, &tiny), Ok(false));
-    assert_eq!(trace::work("exact template preflights"), 5 - fast);
+    assert_eq!(trace::work("exact template preflights"), 4 - fast);
     assert_eq!(trace::work("offline PACK-7 proofs"), fast);
     trace::finish();
 }

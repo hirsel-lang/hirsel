@@ -245,20 +245,11 @@ pub(super) fn assemble<'a>(
         ..hirsel_pkg::installed::registration::Flavour::PLAIN
     };
     let staging = tempfile::tempdir_in(ad.state.join("assemble")).map_err(|e| unassembled(&e))?;
-    let (installed, mut native) = crate::toolchain::assembly_options(
-        ad.identity,
-        "launcher assembly",
-        &launch_target,
-        launch_backend,
-        recording,
-        staging.path().join("image"),
-    )
-    .map_err(Failure::Unassembled)?;
+    let installed =
+        crate::toolchain::require_target_installation("launcher assembly", &launch_target, flavour)
+            .map_err(Failure::Unassembled)?;
 
     let wants_packed = executor == ServingExecutor::Packed;
-    installed
-        .check_registered_runtime(&launch_target, flavour)
-        .map_err(|e| unassembled(&e))?;
     let publish = || -> Result<(), Failure> {
         within_deadline()?;
         lease
@@ -271,9 +262,12 @@ pub(super) fn assemble<'a>(
     };
     if wants_packed {
         use hirsel_code_admission::packed_build_key;
-        let toolchain = verified
-            .packed_toolchain(&native)
-            .map_err(native_assembly_failure)?;
+        let toolchain = crate::toolchain::packed_place::packed_toolchain(
+            ad.identity,
+            &launch_target,
+            &installed,
+        )
+        .map_err(Failure::Unassembled)?;
         let key =
             packed_build_key(root, toolchain).map_err(|e| native_assembly_failure(e.into()))?;
         let cached = cached_assembly(&ad.publish, || {
@@ -341,9 +335,14 @@ pub(super) fn assemble<'a>(
             };
         let len = module.bytes.len() as u64;
         sample("post-link", len);
-        verified
-            .validate_packed_module(&native, &module.bytes, &ad.limits)
-            .map_err(native_assembly_failure)?;
+        crate::toolchain::packed_place::validate_packed_module(
+            ad.identity,
+            &launch_target,
+            &verified,
+            &module.bytes,
+            &ad.limits,
+        )
+        .map_err(native_assembly_failure)?;
         check(&record)?;
         let content_sha256 = (guard.is_none() || hub.is_some() || describe).then(|| {
             let mut hasher = hirsel_core_ids::sha256::Sha256Writer::default();
@@ -399,6 +398,15 @@ pub(super) fn assemble<'a>(
         return Ok((result, guard));
     }
 
+    let (_installed, mut native) = crate::toolchain::assembly_options(
+        ad.identity,
+        "launcher assembly",
+        &launch_target,
+        launch_backend,
+        recording,
+        staging.path().join("image"),
+    )
+    .map_err(Failure::Unassembled)?;
     if let Some(store) = source_store {
         native.cas = store;
     }

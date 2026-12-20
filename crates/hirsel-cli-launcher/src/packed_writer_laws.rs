@@ -301,7 +301,7 @@ pub(crate) fn separate_receiver(
         assert_eq!(hirsel_mod::digest(&actual.bytes), expected);
         let module = hirsel_mod::Module::parse(&actual.bytes).unwrap();
         assert_eq!(module.header.coreir, root);
-        hirsel_core_driver::module_placement::check_serving_pack7(&module).unwrap();
+        crate::toolchain::check_serving_pack7(&module).unwrap();
     }
 }
 
@@ -329,10 +329,6 @@ pub(crate) fn session_reuses_compiled_units_and_cleans_up_on_drop(
         "first template must report compiled units: {:?}",
         a.meta.work
     );
-    assert!(
-        hpack_bytes(session_dir.path()) > 0,
-        "session compile cache must retain compiled unit packs while session is open"
-    );
     let b = preflight(&mut session, &installed, &store, second, &limits)
         .unwrap()
         .unwrap();
@@ -341,18 +337,26 @@ pub(crate) fn session_reuses_compiled_units_and_cleans_up_on_drop(
         "second distinct template must build its own module rather than hitting a whole-module product"
     );
     assert_ne!(a.meta.key, b.meta.key);
+    let a_again = preflight(&mut session, &installed, &store, first, &limits)
+        .unwrap()
+        .unwrap();
     assert!(
-        b.meta.work.app_partitions_lowered < a.meta.work.app_partitions_lowered,
-        "second template in the same Session must reuse shared compiled units from the first (first={:?}, second={:?})",
-        a.meta.work,
-        b.meta.work
+        !a_again.meta.built,
+        "repeat request in the same Session must reuse the cached sealed module"
     );
+    assert_eq!(a_again.meta.key, a.meta.key);
+    assert_eq!(a_again.meta.digest, a.meta.digest);
+    let inode = |product: &Product| {
+        let file = product.file.metadata().unwrap();
+        (file.dev(), file.ino())
+    };
+    assert_eq!(inode(&a), inode(&a_again));
     drop(session);
     assert!(
         std::fs::read_dir(session_dir.path())
             .unwrap()
             .next()
             .is_none(),
-        "session compile cache directory must be completely removed on Session drop"
+        "session staging directory must be completely removed on Session drop"
     );
 }
