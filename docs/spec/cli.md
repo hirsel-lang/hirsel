@@ -2323,10 +2323,10 @@ hirsel test --workspace --affected --since previous --explain --json
 hirsel test --all --exact local/app@1/tests/test_twice
 ```
 
-The native client accepts a checked package or workspace directory relative
-to the working directory, or the digest of a checked snapshot. Supply a
+The native client accepts a package or workspace directory relative
+to the working directory, or the digest of a saved snapshot. Supply a
 matching package directory for a package comparison. With `--test-cache DIR`,
-`--explain` saves the checked snapshot under its head digest unless
+`--explain` saves the selection snapshot under its head digest unless
 `--no-cache-write` is set. An explanation executes no bodies and publishes no
 pass. `--all --explain --since BASE` compares without pruning. A revision
 comparison conflicts with `--watch`.
@@ -2363,6 +2363,13 @@ under `summary`, with keys `passed`, `failed`, `timed_out`, `cached`, `not_run`,
 `incomplete` (omitted when zero).
 
 ### Test selection and scheduling
+
+The native client discovers tests from parsed declarations in the verified
+package inputs. Listing needs no body checking, lowering or linking. For
+execution, the compiler keeps selected `@test` functions and the tests they
+reference transitively. Only the selected entries get run rows. Non-test
+declarations and dependency checks still apply. Use `hirsel check` to check
+every test body, including those outside the selection.
 
 - **`--list`** prints the selected test instances. It honors every selection, seed
   and round option, runs no test or refusal case, and reads and writes no pass.
