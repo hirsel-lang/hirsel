@@ -41,6 +41,7 @@ sed -i '
 ' hirsel-code-admission/hirsel.hcfg
 "$hirsel" test hirsel-code-admission --fixture "wasm_laws=$root/core/programs/wasm_laws" \
     --exact local/hirsel_code_admission@0/publication/publication_installed_entry \
+    --exact local/hirsel_code_admission@0/publication/publication_installation_is_not_caller_data \
     --exact local/hirsel_code_admission@0/publication/publication_bound_index \
     --exact local/hirsel_code_admission@0/publication/publication_engine_real \
     --exact local/hirsel_code_admission@0/publication/publication_engine_cancel \
