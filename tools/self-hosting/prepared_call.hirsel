@@ -1,6 +1,8 @@
 pub type Backend = prepared_run.Launcher
 
 pub type Counts {
+    native_plan: Option[compiler_flags_core.NativePlan],
+    runtime_sha256: String,
     files: u64,
     checked_definitions: u64,
     rechecked: u64,
@@ -32,6 +34,8 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         }
     }
     Counts(
+        native_plan: None,
+        runtime_sha256: "",
         files: files,
         checked_definitions: 0,
         rechecked: 0,
@@ -193,28 +197,79 @@ pub type PackageTarget =
         root_limit: Option[u64],
         instance_limit: Option[u64],
         charge_report: Option[String],
-        single_worker: bool,
         report_reach: bool,
         census: bool,
     )
 
+// Bind the installed tools before opening a request store or handing an
+// App, watch or package request to a worker. Cross shells are target data.
+pub fn resolve_build(
+    cwd: Dir,
+    tools: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    host: String,
+) -> Result[compiler_flags_core.NativePlan, String] waits {
+    let mut plan = compiler_flags_core.require_native(commands, request, host)?
+    plan.tools = prepared_run.native_tools()
+    if plan.runtime == "recipe" || parse.has_option(commands, request, "--recipe") {
+        return Ok(take plan)
+    }
+    let command = view commands[request.command].name
+    if (command == "build" || command == "run")
+        && parse.has_option(commands, request, "--show-settings") {
+        let path = option.unwrap_or(clone(request.positional), ".")
+        if let Ok(
+            take manifest,
+        ) = compiler_flags_cli.read_any_file(
+            cwd, "\(path)/hirsel.hdata",
+            source.hdata.limits().bytes,
+        ) {
+            plan.workers = check.executable_workers(take manifest, plan.workers)?
+        }
+    }
+    let mut configurable = false
+    if plan.runtime_path != None || plan.triple != host {
+        let shell = build_shell(cwd, tools, Some(clone(plan.triple)), plan.runtime_path, false)?
+        configurable = shell.fault_runtime
+        list.push(mut plan.tools, ("selected-shell", std.sha256.hex(shell.bytes)))
+    }
+    compiler_flags_core.validate_workers(plan, configurable)?
+    if plan.linker == "ld.lld-darwin" {
+        let linker = self_host.darwin_linker(tools)?
+        list.push(mut plan.tools, ("ld.lld", std.sha256.hex(linker)))
+        for leaf in ["libhirsel_direct_sim_v1.a", "libSystem.tbd"] {
+            let input = self_host.read_regular_bounded(
+                tools, "targets/aarch64-apple-darwin/\(leaf)",
+                16777216,
+            )?
+            list.push(mut plan.tools, (clone(leaf), std.sha256.hex(input)))
+        }
+    }
+    Ok(take plan)
+}
+
 pub fn build_target(
     cwd: Dir,
     tools: Dir,
-    target: Option[String],
-    runtime: Option[String],
+    plan: compiler_flags_core.NativePlan,
     specs: List[String],
     entry: Option[String],
     root_limit: Option[u64],
     instance_limit: Option[u64],
     charge_report: Option[String],
-    single_worker: bool,
     report_reach: bool,
     census: bool,
 ) -> Result[PackageTarget, String] waits {
     let (take grants, live) = prepared_run.spec_grants(cwd, specs)?
-    let live_shell = live || charge_report != None || single_worker
-    let input = build_shell(cwd, tools, target, runtime, live_shell)?
+    let live_shell = live || charge_report != None || plan.workers != None
+    let input = build_shell(cwd, tools, Some(clone(plan.triple)), plan.runtime_path, live_shell)?
+    compiler_flags_core.validate_workers(plan, input.fault_runtime)?
+    for (name, value) in plan.tools {
+        if name == "selected-shell" && value != std.sha256.hex(input.bytes) {
+            return Error("target shell changed after native resolution")
+        }
+    }
     Ok(BuildMember(
         workspace: cwd,
         shell: take input,
@@ -223,7 +278,6 @@ pub fn build_target(
         root_limit: root_limit,
         instance_limit: instance_limit,
         charge_report: clone(charge_report),
-        single_worker: single_worker,
         report_reach: report_reach,
         census: census,
     ))
@@ -330,15 +384,15 @@ fn build_shell(
 pub fn finish_build(
     cwd: Dir,
     tools: Dir,
-    target: Option[String],
+    plan: compiler_flags_core.NativePlan,
     take image: Bytes,
 ) -> Result[Bytes, String] waits {
     let triple = standalone.shell_triple(image)
-    if let Some(want) = view target && triple != want {
-        return Error("unexpected output target \(triple), expected \(want)")
+    if triple != plan.triple {
+        return Error("unexpected output target \(triple), expected \(plan.triple)")
     }
-    let exe = if triple == "aarch64-apple-darwin" {
-        self_host.link_darwin_build(cwd, tools, image)?
+    let exe = if plan.linker == "ld.lld-darwin" {
+        self_host.link_darwin_build(cwd, tools, image, plan.tools)?
     } else {
         take image
     }
@@ -517,6 +571,7 @@ pub fn serve_resident(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit
 }
 
 pub type WatchCheckCache {
+    native: Option[compiler_flags_core.NativePlan],
     store: Option[self_host.BuildCache],
     implicit: bool,
     persist: bool,
@@ -528,6 +583,7 @@ pub type WatchCheckCache {
 
 pub fn watch_check_cache() -> WatchCheckCache {
     WatchCheckCache(
+        native: None,
         store: None,
         implicit: false,
         persist: true,
@@ -540,6 +596,7 @@ pub fn watch_check_cache() -> WatchCheckCache {
 
 pub fn one_shot_check_cache() -> WatchCheckCache {
     WatchCheckCache(
+        native: None,
         store: None,
         implicit: false,
         persist: false,
@@ -574,7 +631,6 @@ pub fn compile_request(
     let mut total = list.len(capture) + list.len(std_bytes)
     let mut census = false
     let mut charge_report: Option[String] = None
-    let mut single_worker = false
     let mut workspace: Option[Dir] = None
     let (
         take shell,
@@ -600,14 +656,12 @@ pub fn compile_request(
             root_limit: bound,
             instance_limit: instances,
             charge_report: take path_out,
-            single_worker: one,
             report_reach: report,
             census: frames,
         ) => {
             census = frames
             workspace = Some(dir)
             charge_report = take path_out
-            single_worker = one
             total += list.len(image.bytes)
             (Some(take image), take gs, take path, bound, instances, report)
         },
@@ -633,7 +687,6 @@ pub fn compile_request(
                     take parent,
                     None,
                     None,
-                    false,
                     None,
                     [],
                     None,
@@ -706,7 +759,6 @@ pub fn compile_request(
         take input,
         instance_limit,
         take charge_report,
-        single_worker,
         take shell,
         take grants,
         take exec,
@@ -729,6 +781,7 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
 type Revision = (List[check.CachedBody], native.Members)
 
 fn revision_key(
+    plan: compiler_flags_core.NativePlan,
     store: self_host.BuildCache,
     member: String,
     input: check.MemberInput,
@@ -749,11 +802,13 @@ fn revision_key(
     let Ok((dev, ino)) = stat_dir(store.workspace, ".") else {
         return None
     }
-    let scope = standalone.sha256_bytes(b"hirsel.build.revision.v1")
+    let scope = standalone.sha256_bytes(b"hirsel.build.revision.v2")
     let mut key = clone(scope)
     list.append(mut key, compiler_pin())
     list.append(mut key, standard_pin())
     list.append(mut key, shell.descriptor)
+    list.append(mut key, standalone.sha256_bytes(shell.bytes))
+    list.append(mut key, string.as_bytes(compiler_flags_core.native_identity(plan)))
     list.put_word_le(mut key, dev)
     list.put_word_le(mut key, ino)
     let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
@@ -789,7 +844,6 @@ fn compile_input(
     take input: check.MemberInput,
     instance_limit: Option[u64],
     take charge_report: Option[String],
-    single_worker: bool,
     take shell: Option[ShellInput],
     take grants: List[native.Grant],
     take exec: Option[native.Grant],
@@ -865,6 +919,11 @@ fn compile_input(
     if let Error(why) = prepared_run.program_grants(mut entry, grants) {
         return input_refusal(root_hex, why)
     }
+    if let Some(plan) = view cache.native {
+        if let Error(why) = prepared_run.worker_grant(entry, plan) {
+            return input_refusal(root_hex, why)
+        }
+    }
     let key = if tests {
         "tests:\(member)"
     } else {
@@ -872,7 +931,11 @@ fn compile_input(
     }
     let revision = if let Some(store) = view cache.store {
         if let Some(image) = view shell {
-            revision_key(store, key, input, image)
+            if let Some(plan) = view cache.native {
+                revision_key(plan, store, key, input, image)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -986,7 +1049,9 @@ fn compile_input(
         }
     }
     checked.charge_report = take charge_report
-    checked.single_worker = single_worker
+    if let Some(plan) = view cache.native {
+        checked.worker_count = plan.workers
+    }
     if let Some(s) = view shell && s.fault_runtime {
         check.private_runtime(mut checked)
     }
@@ -1106,6 +1171,17 @@ fn compile_input(
         ))
     } else {
         take shell
+    }
+    if let Some(plan) = view cache.native {
+        let Some(runtime) = view shell else {
+            return Failed(65, "missing native runtime")
+        }
+        counts.native_plan = Some(clone(plan))
+        counts.runtime_sha256 = std.sha256.hex(runtime.bytes)
+        if plan.runtime_path != None
+            && !list.contains(plan.tools, ("selected-shell", clone(counts.runtime_sha256))) {
+            return Failed(65, "checked program requires a different runtime than --runtime")
+        }
     }
     let req = SourceRequest(
         selected: None,

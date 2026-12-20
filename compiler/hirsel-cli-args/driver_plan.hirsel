@@ -1,0 +1,1239 @@
+pub type Planned {
+    capture: Bytes,
+    standard: bool
+}
+
+type Fixture {
+    name: String,
+    path: String
+}
+
+// `cwd` resolves the metrics path.
+type CheckReport {
+    cwd: Dir,
+    metrics: Option[String]
+}
+
+type Goal =
+    Check(bool, Option[String], CheckReport)
+    | Build(Dir, bool, compiler_flags_core.PackageBuild)
+    | InvalidBuild(render.Output)
+    | Tested(
+        List[String],
+        List[String],
+        List[Fixture],
+        List[String],
+        bool,
+        Option[u64],
+        Option[u64],
+        TestOptions,
+    )
+    | InvalidTest(String, bool, bool)
+    | Main(List[String], List[String], Option[String], compiler_flags_core.NativePlan)
+
+pub type TestOptions {
+    inputs: compiler_flags_core.TestInputs,
+    try_sends: Option[(String, u64)],
+    grants: List[String],
+    member: Option[String],
+    scope: evaluator.remote_test_client_plan.Scope,
+    compare: Option[String],
+    workspace: bool,
+    listed: bool,
+    native: compiler_flags_core.NativePlan,
+    cache: Option[String],
+    write: bool,
+    rerun: bool,
+    runs: evaluator.remote_test_client_plan.Runs,
+    location: String,
+    link_only: bool,
+    explain: bool,
+    failed: bool,
+    package_store: Option[String],
+}
+
+pub type TestFault = TestProblem(u8, String) | LauncherRefused(String)
+
+pub type FrozenTests {
+    member: String,
+    capture: Bytes,
+    names: List[String],
+    location: String,
+    cases: bool,
+    groups: Map[String, u64],
+}
+
+pub type TestSpec {
+    options: TestOptions,
+    runs: List[FrozenTests],
+    delta: evaluator.remote_test_client_plan.Comparison,
+    fixtures: List[String],
+    repro: List[String],
+    json: bool,
+    jobs: Option[u64],
+    timeout_secs: Option[u64],
+}
+
+pub type Handoff =
+    Entry(
+        member: String,
+        capture: Bytes,
+        arguments: List[String],
+        grants: List[String],
+        install_root: Option[String],
+        native: compiler_flags_core.NativePlan,
+    )
+    | Selected(TestSpec)
+
+fn text(take data: Bytes) -> String {
+    match string.from_utf8(take data) {
+        Ok(take s) => s,
+        Error(_) => "hirsel: the development driver wrote invalid UTF-8\n",
+    }
+}
+
+fn failed(message: String) -> render.Output {
+    render.Output(status: 70, out: "", err: "hirsel: \(message)\n")
+}
+
+fn hex(digest: Inline[u8, 32]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(64)
+    for i in 0u64 .. 32 {
+        string.push(
+            mut out,
+            string.slice(digits, int.widen(digest[i] >> 4), int.widen(digest[i] >> 4) + 1),
+        )
+        string.push(
+            mut out,
+            string.slice(digits, int.widen(digest[i] & 15), int.widen(digest[i] & 15) + 1),
+        )
+    }
+    out
+}
+
+fn word(mut out: Bytes, n: u64) {
+    for i in 0u64 .. 4 {
+        list.push(mut out, int.truncate(n >> (i * 8)))
+    }
+}
+
+pub fn record(mut capture: Bytes, path: String, data: Bytes) {
+    word(mut capture, string.byte_len(path))
+    list.append(mut capture, string.as_bytes(path))
+    word(mut capture, list.len(data))
+    list.append(mut capture, data)
+}
+
+fn is_store_key(path: String) -> bool {
+    if string.byte_len(path) != 71 || !string.starts_with(path, "@store/") {
+        return false
+    }
+    let b = string.as_bytes(path)
+    for i in 7u64 .. 71 {
+        let ch = b[i]
+        if !((ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn captured_file(frames: Bytes, at: u64) -> Option[(String, Bytes, u64)] {
+    let n = list.len(frames)
+    if n - at < 4 {
+        return None
+    }
+    let name_end = at + 4 + int.widen::[u32, u64](list.word_le::[u32](frames, at))
+    if name_end > n || n - name_end < 4 {
+        return None
+    }
+    let data_end = name_end + 4 + int.widen::[u32, u64](list.word_le::[u32](frames, name_end))
+    if data_end > n {
+        return None
+    }
+    let Ok(name) = string.from_utf8(clone(list.slice(frames, at + 4, name_end))) else {
+        return None
+    }
+    Some((take name, clone(list.slice(frames, name_end + 4, data_end)), data_end))
+}
+
+fn is_root(given: String) -> bool {
+    given == "." || given == "./"
+}
+
+fn escapes(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.len(b) == 0 {
+        return false
+    }
+    if b[0] == b'/' {
+        return true
+    }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            if string.slice(path, start, i) == ".." {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+fn member(request: parse.Request) -> Option[String] {
+    let Some(given) = request.positional else {
+        return Some(".")
+    }
+    if is_root(given) {
+        return Some(".")
+    }
+    let mut name = clone(given)
+    if string.starts_with(name, "./") {
+        name = clone(string.slice(name, 2, string.byte_len(name)))
+    }
+    while string.ends_with(name, "/") {
+        name = clone(string.slice(name, 0, string.byte_len(name) - 1))
+    }
+    if !watch_cli.relative_path(name) {
+        return None
+    }
+    Some(take name)
+}
+
+// Directory grants stay in the workspace. An explicit installation root
+// locates an approved policy only and never becomes a child Dir grant.
+fn run_grant(spec: String) -> bool {
+    if spec == "Stdout"
+        || spec == "Stderr"
+        || spec == "Stdin"
+        || spec == "Args"
+        || spec == "Tasks"
+        || spec == "Clock"
+        || spec == "Random" {
+        return true
+    }
+    if string.starts_with(spec, "Exec=") || string.starts_with(spec, "InstalledExec=") {
+        return true
+    }
+    let path = if let Some(p) = string.strip_prefix(spec, "Dir=") {
+        clone(p)
+    } else if let Some(p) = string.strip_prefix(spec, "ReadOnlyDir=") {
+        clone(p)
+    } else {
+        return false
+    }
+    path != "" && !escapes(path)
+}
+
+fn goal(
+    cwd: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    charge: u64,
+    host: String,
+    credential: scoped fn(String) -> bool,
+) -> Option[Goal] {
+    let name = view commands[request.command].name
+    if name == "run" {
+        let plan = match compiler_flags_core.require_native(commands, request, host) {
+            Ok(take plan) => take plan,
+            Error(
+                why,
+            ) => return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                "run",
+                "execute",
+                parse.has_option(commands, request, "--json"),
+                Some("request"),
+                why,
+            ))),
+        }
+        let mut grants: List[String] = []
+        let mut root: Option[String] = None
+        for option in request.options {
+            let flag = view commands[request.command].options[option.option].names[0]
+            if flag == "--set" {
+                if let Some(
+                    value,
+                ) = view option.value && string.starts_with(value, "build.workers=") {
+                    continue
+                }
+            }
+            if flag == "--install-root" {
+                root = clone(option.value)
+                continue
+            }
+            if flag == "--source-core" || flag == "--libraries" {
+                continue
+            }
+            if flag == "--dir" || flag == "--grant" {
+                let Some(value) = view option.value else {
+                    return None
+                }
+                let spec = if flag == "--dir" {
+                    "Dir=\(value)"
+                } else {
+                    clone(value)
+                }
+                if !run_grant(spec) {
+                    return None
+                }
+                list.push(mut grants, take spec)
+                continue
+            }
+            if flag == "--release"
+                || flag == "--target"
+                || flag == "--backend"
+                || flag == "--runtime"
+                || flag == "--emit"
+                || flag == "--package-store"
+                || flag == "--frozen"
+                || flag == "--locked"
+                || flag == "--offline" {
+                continue
+            }
+            return None
+        }
+        return Some(Main(clone(request.arguments), take grants, take root, take plan))
+    }
+    if !list.is_empty(request.arguments) {
+        return None
+    }
+    if name == "check" {
+        let json = parse.has_option(commands, request, "--json")
+        let mut pkg_store: Option[String] = None
+        let mut metrics: Option[String] = None
+        for option in request.options {
+            let flag = view commands[request.command].options[option.option].names[0]
+            // Core is compiled into this toolchain, so a published core product cache is never read.
+            if flag == "--json"
+                || flag == "--workspace"
+                || flag == "--store"
+                || flag == "--libraries"
+                || flag == "--source-core"
+                || flag == "--core-product" {
+                continue
+            } else if flag == "--package-store" {
+                let Some(path) = option.value else {
+                    return None
+                }
+                pkg_store = Some(clone(path))
+            } else if flag == "--metrics" {
+                let Some(given) = view option.value else {
+                    return None
+                }
+                let Some(take path) = compiler_flags_core.normalize_rel(given) else {
+                    return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                        "check",
+                        "read",
+                        json,
+                        Some("request"),
+                        "expected a relative metrics path",
+                    )))
+                }
+                metrics = Some(take path)
+            } else if flag == "--frozen" || flag == "--locked" || flag == "--offline" {
+                continue
+            } else {
+                return None
+            }
+        }
+        if metrics != None && parse.has_option(commands, request, "--workspace") {
+            return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                "check",
+                "read",
+                json,
+                Some("arguments"),
+                "--workspace cannot be combined with --metrics",
+            )))
+        }
+        return Some(Check(json, take pkg_store, CheckReport(cwd: cwd, metrics: take metrics)))
+    }
+    if name == "test" {
+        return listing(commands, request, charge, host, credential)
+    }
+    if name != "build" {
+        return None
+    }
+    let json = parse.has_option(commands, request, "--json")
+    match compiler_flags_core.package_build(commands, request, charge, host) {
+        Ok(take opts) => Some(Build(cwd, json, take opts)),
+        Error(
+            msg,
+        ) => Some(InvalidBuild(compiler_flags_core.invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            msg,
+        ))),
+    }
+}
+
+fn valid_fixture_name(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n == 0u64 || name == "." || name == ".." {
+        return false
+    }
+    for b in raw {
+        if b == b'/' || b == b'\\' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn split_fixture(raw: String) -> Option[Fixture] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    for i in 0u64 .. n {
+        if b[i] == b'=' {
+            return Some(Fixture(
+                name: clone(string.slice(raw, 0, i)),
+                path: clone(string.slice(raw, i + 1, n)),
+            ))
+        }
+    }
+    None
+}
+
+fn has_fixture_name(fixtures: List[Fixture], name: String) -> bool {
+    for fx in fixtures {
+        if fx.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn test_number(text: String) -> Option[u64] {
+    if string.is_empty(text) {
+        return None
+    }
+    let mut n = 0u64
+    for ch in string.as_bytes(text) {
+        if ch < b'0' || ch > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(ch - b'0')
+        if n > (18446744073709551615u64 - digit) / 10 {
+            return None
+        }
+        n = n * 10 + digit
+    }
+    Some(n)
+}
+
+fn parse_positive_u64(text: String) -> Option[u64] {
+    let b = string.as_bytes(text)
+    if list.is_empty(b) || list.len(b) > 18 {
+        return None
+    }
+    let mut n = 0u64
+    for ch in b {
+        if ch < b'0' || ch > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(ch - b'0')
+        n = n * 10u64 + digit
+    }
+    if n == 0 {
+        return None
+    }
+    Some(n)
+}
+
+fn listing(
+    commands: List[table.Command],
+    request: parse.Request,
+    charge: u64,
+    host: String,
+    credential: scoped fn(String) -> bool,
+) -> Option[Goal] {
+    let mut since: Option[String] = None
+    for option in request.options {
+        if commands[request.command].options[option.option].names[0] == "--since" {
+            since = clone(option.value)
+        }
+    }
+    let scope = if parse.has_option(commands, request, "--all") {
+        evaluator.remote_test_client_plan.All
+    } else {
+        if !parse.has_option(commands, request, "--affected") {
+            return None
+        }
+        evaluator.remote_test_client_plan.Affected(clone(since)?)
+    }
+    let inputs = match compiler_flags_core.test_inputs(commands, request, charge) {
+        Ok(take values) => take values,
+        Error(
+            take why,
+        ) => return Some(InvalidTest(
+            take why,
+            parse.has_option(commands, request, "--list"),
+            parse.has_option(commands, request, "--json"),
+        )),
+    }
+    let native = match compiler_flags_core.require_native(commands, request, host) {
+        Ok(take p) => take p,
+        Error(
+            why,
+        ) => return Some(InvalidTest(
+            why,
+            parse.has_option(commands, request, "--list"),
+            parse.has_option(commands, request, "--json"),
+        )),
+    }
+    let mut options = TestOptions(
+        inputs: take inputs,
+        try_sends: None,
+        grants: [],
+        member: None,
+        scope: take scope,
+        compare: take since,
+        workspace: false,
+        listed: false,
+        native: take native,
+        cache: None,
+        write: true,
+        rerun: false,
+        runs: evaluator.remote_test_client_plan.Once,
+        location: "",
+        link_only: false,
+        explain: false,
+        failed: false,
+        package_store: None,
+    )
+    let mut seed: Option[u64] = None
+    let mut sim = false
+    let mut base: Option[u64] = None
+    let mut seeds: Option[u64] = None
+    let mut listed = false
+    let mut json = false
+    let mut filters: List[String] = list.new()
+    let mut exact: List[String] = list.new()
+    let mut fixtures: List[Fixture] = list.new()
+    let mut repro: List[String] = list.new()
+    let mut jobs: Option[u64] = None
+    let mut timeout_secs: Option[u64] = None
+    let mut invalid: Option[String] = None
+    for option in request.options {
+        let flag = view commands[request.command].options[option.option].names[0]
+        if flag == "--all" || flag == "--affected" || flag == "--since" {
+            continue
+        }
+        if flag == "--laws" || flag == "--fail-fast" || flag == "--test-outputs" {
+            continue
+        }
+        if flag == "--set" || flag == "--libraries" || flag == "--store" {
+            list.push(mut repro, clone(flag))
+            list.push(mut repro, clone(option.value)?)
+            continue
+        }
+        if flag == "--source-core" {
+            list.push(mut repro, clone(flag));
+            continue
+        }
+        if flag == "--workspace" {
+            options.workspace = true;
+            continue
+        }
+        if flag == "--member" {
+            let Some(path) = view option.value else {
+                return None
+            }
+            if !watch_cli.relative_path(path)
+                || is_root(path)
+                || request.positional != None
+                || parse.has_option(commands, request, "--workspace") {
+                invalid = Some(
+                    "--member requires one relative member directory and no other package",
+                )
+            }
+            options.member = Some(clone(path))
+            continue
+        }
+        if flag == "--no-cache" {
+            options.rerun = true
+            options.write = false
+            list.push(mut repro, "--no-cache")
+            continue
+        }
+        if flag == "--grant" {
+            let Some(spec) = view option.value else {
+                return None
+            }
+            if !list.contains(
+                [
+                    "Exec",
+                    "Net",
+                    "Fs",
+                    "Dir",
+                    "Clock",
+                    "Random",
+                    "Telemetry",
+                    "Compiler",
+                    "Tasks",
+                    "Env",
+                    "Stdin",
+                    "Stdout",
+                    "Stderr",
+                ],
+                spec,
+            )
+                && !string.starts_with(spec, "Exec=")
+                && !string.starts_with(spec, "Net=")
+                && !string.starts_with(spec, "Foreign=")
+                && !credential(spec) {
+                invalid = Some("invalid test grant \(spec)")
+            }
+            list.push(mut options.grants, clone(spec))
+            list.push(mut repro, "--grant")
+            list.push(mut repro, clone(spec))
+            continue
+        }
+        if flag == "--expect-try-sends" {
+            let Some(value) = view option.value else {
+                return None
+            }
+            options.try_sends = compiler_flags_core.try_send_expectation(value)
+            if options.try_sends == None {
+                invalid = Some("--expect-try-sends requires DEFINITION=POSITIVE_COUNT")
+            }
+            list.push(mut repro, clone(flag))
+            list.push(mut repro, clone(value))
+            continue
+        }
+        if flag == "--test-cache" {
+            options.cache = clone(option.value);
+            continue
+        }
+        if flag == "--no-cache-write" {
+            options.write = false;
+            continue
+        }
+        if flag == "--sim" {
+            sim = true;
+            continue
+        }
+        if flag == "--seed" || flag == "--seed-base" || flag == "--seeds" {
+            let Some(value) = option.value else {
+                return None
+            }
+            if let Some(n) = test_number(value) {
+                if flag == "--seed" {
+                    seed = Some(n)
+                }
+                if flag == "--seed-base" {
+                    base = Some(n)
+                }
+                if flag == "--seeds" {
+                    seeds = Some(n)
+                }
+            } else {
+                invalid = Some("\(flag) requires an unsigned integer")
+            }
+            continue
+        }
+        if flag == "--package-store" {
+            options.package_store = clone(option.value);
+            continue
+        }
+        if flag == "--link-only" {
+            options.link_only = true;
+            continue
+        }
+        if flag == "--explain" {
+            options.explain = true;
+            continue
+        }
+        if flag == "--failed" {
+            options.failed = true;
+            continue
+        }
+        if flag == "--list" {
+            listed = true
+            continue
+        }
+        if flag == "--json" {
+            json = true
+            continue
+        }
+        if flag == "--rerun" {
+            options.rerun = true
+            list.push(mut repro, "--rerun")
+            continue
+        }
+        if flag == "-j" {
+            let Some(value) = option.value else {
+                return None
+            }
+            if invalid == None {
+                match parse_positive_u64(value) {
+                    Some(n) => {
+                        jobs = Some(n)
+                    },
+                    None => {
+                        invalid = Some("-j requires a positive integer")
+                    },
+                }
+            }
+            continue
+        }
+        if flag == "--test-timeout" {
+            let Some(value) = option.value else {
+                return None
+            }
+            list.push(mut repro, "--test-timeout")
+            list.push(mut repro, clone(value))
+            if invalid == None {
+                match parse_positive_u64(value) {
+                    Some(n) => {
+                        timeout_secs = Some(n)
+                    },
+                    None => {
+                        invalid = Some("--test-timeout requires a positive number of seconds")
+                    },
+                }
+            }
+            continue
+        }
+        if flag == "--fixture" {
+            let Some(value) = option.value else {
+                return None
+            }
+            list.push(mut repro, "--fixture")
+            list.push(mut repro, clone(value))
+            if invalid == None {
+                match split_fixture(value) {
+                    None => {
+                        invalid = Some("--fixture requires NAME=DIR")
+                    },
+                    Some(take fx) => {
+                        if !valid_fixture_name(fx.name) {
+                            invalid = Some("test fixture name must be one path component")
+                        } else if string.is_empty(fx.path) {
+                            invalid = Some("--fixture requires NAME=DIR")
+                        } else if has_fixture_name(fixtures, fx.name) {
+                            invalid = Some("duplicate test fixture \(fx.name)")
+                        } else {
+                            list.push(mut fixtures, take fx)
+                        }
+                    },
+                }
+            }
+            continue
+        }
+        if flag == "--release" || flag == "--target" || flag == "--backend" || flag == "--runtime" {
+            list.push(mut repro, clone(flag))
+            if let Some(value) = view option.value {
+                list.push(mut repro, clone(value))
+            }
+            continue
+        }
+        if flag == "--frozen" || flag == "--locked" || flag == "--offline" {
+            continue
+        }
+        if flag != "--filter" && flag != "--exact" {
+            return None
+        }
+        let Some(value) = option.value else {
+            return None
+        }
+        if flag == "--filter" {
+            list.push(mut filters, clone(value))
+        } else {
+            list.push(mut exact, clone(value))
+        }
+    }
+    match evaluator.remote_test_client_plan.schedule(sim, seed, base, seeds) {
+        Error(take why) => {
+            invalid = Some(take why)
+        },
+        Ok(runs) => {
+            if options.failed && runs != evaluator.remote_test_client_plan.Once {
+                invalid = Some("--failed cannot be combined with simulation")
+            }
+            options.runs = runs
+        },
+    }
+    if parse.has_option(commands, request, "--no-cache") {
+        options.cache = None
+        if options.failed {
+            invalid = Some("--failed requires a test cache")
+        }
+    }
+    if options.try_sends != None {
+        if listed
+            || options.link_only
+            || options.explain
+            || options.failed
+            || options.workspace
+            || options.runs != evaluator.remote_test_client_plan.Once
+            || list.len(exact) != 1
+            || !list.is_empty(filters)
+            || !parse.has_option(commands, request, "--all")
+            || parse.has_option(commands, request, "--remote") {
+            invalid = Some(
+                "--expect-try-sends requires one local Direct test selected with --all --exact",
+            )
+        }
+        options.rerun = true
+        options.write = false
+        options.cache = None
+    }
+    options.listed = listed
+    if let Some(msg) = view invalid {
+        return Some(InvalidTest(clone(msg), listed, json))
+    }
+    Some(Tested(
+        take filters,
+        take exact,
+        take fixtures,
+        take repro,
+        json,
+        jobs,
+        timeout_secs,
+        take options,
+    ))
+}
+
+fn json_quoted(value: String) -> String {
+    let mut out = string.new()
+    schema.quote(mut out, value)
+    take out
+}
+
+fn json_simple_refusal(
+    command: String,
+    contract: String,
+    status: u8,
+    exit_class: String,
+    outcome_kind: String,
+    code: String,
+    diag_kind: String,
+    result_json: String,
+    field: Option[String],
+    message: String,
+) -> render.Output {
+    let msg = json_quoted(
+        if string.is_empty(message) {
+            "\(command) failed"
+        } else {
+            clone(message)
+        },
+    )
+    let field_part = match view field {
+        Some(f) => ",\"field\":\(json_quoted(f))",
+        None => "",
+    }
+    let out = "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"\(contract)\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(msg)\(field_part)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(msg),\"retry\":{\"kind\":\"none\"}\(field_part)},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+pub fn json_build_write_refused(path: String) -> render.Output {
+    json_simple_refusal(
+        "build",
+        "execute",
+        1,
+        "negative",
+        "Refused",
+        "build_refused",
+        "refusal",
+        "null",
+        None, "cannot write \(path)",
+    )
+}
+
+fn strip_cli_prefix(raw: String) -> String {
+    let trimmed = string.trim(raw)
+    if string.starts_with(trimmed, "hirsel: ") {
+        return clone(string.slice(trimmed, 8, string.byte_len(trimmed)))
+    }
+    clone(trimmed)
+}
+
+fn json_from_output(command: String, contract: String, output: render.Output) -> render.Output {
+    let message = strip_cli_prefix(output.err)
+    if output.status == 1 {
+        let code = if command == "build" {
+            "build_refused"
+        } else {
+            "check_refused"
+        }
+        return json_simple_refusal(
+            command,
+            contract,
+            1,
+            "negative",
+            "Refused",
+            code,
+            "refusal",
+            "null",
+            None,
+            message,
+        )
+    }
+    json_simple_refusal(
+        command,
+        contract,
+        output.status,
+        "forwarded",
+        "Refused",
+        "internal",
+        "internal",
+        "null",
+        None,
+        message,
+    )
+}
+
+fn json_workspace_root_refusal(
+    command: String,
+    contract: String,
+    names: List[String],
+) -> render.Output {
+    let mut members_json = "["
+    let mut listed = string.new()
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut members_json, ",")
+            string.push(mut listed, ", ")
+        }
+        let q = json_quoted(names[i])
+        string.push(mut members_json, q)
+        string.push(mut listed, q)
+    }
+    string.push(mut members_json, "]")
+    let result = "{\"manifest\":\"./hirsel.hdata\",\"members\":\(members_json),\"omitted\":0}"
+    let message = "./hirsel.hdata is a workspace root, not a package; name a member directory. Declared members: \(listed)"
+    json_simple_refusal(
+        command,
+        contract,
+        2,
+        "invalid",
+        "Invalid",
+        "invalid_input",
+        "input",
+        result,
+        Some("package"),
+        message,
+    )
+}
+
+fn json_test_refusal(
+    status: u8,
+    contract: String,
+    exit_class: String,
+    outcome_kind: String,
+    code: String,
+    diag_kind: String,
+    result_json: String,
+    message: String,
+) -> render.Output {
+    let msg = json_quoted(
+        if string.is_empty(message) {
+            "test failed"
+        } else {
+            clone(message)
+        },
+    )
+    let out = "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(msg)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(msg),\"retry\":\"none\"},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+fn json_test_from_output(output: render.Output, contract: String) -> render.Output {
+    let message = clone(string.trim(output.err))
+    if output.status == 1 {
+        return json_test_refusal(
+            1,
+            contract,
+            "negative",
+            "Refused",
+            "check_refused",
+            "compiler",
+            "null",
+            message,
+        )
+    }
+    json_test_refusal(
+        output.status,
+        contract,
+        "forwarded",
+        "Refused",
+        "failed",
+        "internal",
+        "null",
+        message,
+    )
+}
+
+pub fn json_test_check_refusal(message: String) -> render.Output {
+    json_test_refusal(
+        1,
+        "execute",
+        "negative",
+        "Refused",
+        "check_refused",
+        "compiler",
+        "null",
+        clone(string.trim(message)),
+    )
+}
+
+pub fn json_test_no_tests(message: String) -> render.Output {
+    json_test_refusal(
+        2,
+        "execute",
+        "invalid",
+        "Invalid",
+        "no_tests",
+        "input",
+        "{\"passed\":false,\"tests\":[],\"summary\":{\"passed\":0,\"failed\":0,\"timed_out\":0,\"cached\":0,\"not_run\":0}}",
+        clone(string.trim(message)),
+    )
+}
+
+fn package_error(
+    command: String,
+    contract: String,
+    status: u8,
+    why: String,
+    json: bool,
+) -> render.Output {
+    let output = if status == 65 {
+        render.Output(status: 1, out: "", err: "\(why)\n")
+    } else {
+        failed("the development driver exited \(status): \(why)")
+    }
+    if json {
+        json_from_output(command, contract, take output)
+    } else {
+        take output
+    }
+}
+
+fn test_problem(status: u8, why: String, json: bool, read: bool) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(string.trim(why))\n")
+    }
+    let contract = if read {
+        "read"
+    } else {
+        "execute"
+    }
+    if status == 2 {
+        if !read {
+            return json_test_no_tests(why)
+        }
+        return json_test_refusal(
+            2,
+            contract,
+            "invalid",
+            "Invalid",
+            "no_tests",
+            "input",
+            "null",
+            clone(why),
+        )
+    }
+    json_test_from_output(render.Output(status: status, out: "", err: clone(why)), contract)
+}
+
+fn reason(value: evaluator.remote_test_client_plan.Reason) -> String {
+    match value {
+        Requested => "requested",
+        Unchanged => "unchanged",
+        Added => "added",
+        Removed => "removed",
+        Production => "production",
+        TestInputs => "test inputs",
+        Launch => "launch",
+        Binding => "binding",
+        MissingBaseline => "missing baseline",
+        Incomplete => "incomplete",
+    }
+}
+
+fn selection_strings(names: List[String]) -> String {
+    let mut out = "["
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        schema.quote(mut out, names[i])
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+pub fn member_label(row: evaluator.remote_test_client_plan.MemberSelection) -> String {
+    if row.declared == 0 {
+        "no_test_suite"
+    } else {
+        "not_selected"
+    }
+}
+
+fn listed_tests(
+    names: List[String],
+    runs: evaluator.remote_test_client_plan.Runs,
+    linked: bool,
+    json: bool,
+) -> String {
+    let extra = if linked {
+        ",\"linked\":true"
+    } else {
+        ""
+    }
+    let mut out = if json {
+        "["
+    } else {
+        ""
+    }
+    if !list.is_empty(names) {
+        for round in 0u64 .. evaluator.remote_test_client_plan.rounds(runs) {
+            let seed = evaluator.remote_test_client_plan.round_seed(runs, round)
+            let label = match seed {
+                Some(n) => "\(n)",
+                None => "null"
+            }
+            for i in 0u64 .. list.len(names) {
+                if json {
+                    if i > 0 || round > 0 {
+                        string.push(mut out, ",")
+                    }
+                    string.push(
+                        mut out, "{\"definition\":\(json_quoted(names[i])),\"seed\":\(label)\(extra)}",
+                    )
+                } else if seed == None {
+                    string.push(mut out, "\(names[i])\n")
+                } else {
+                    string.push(mut out, "\(names[i]) (seed \(label))\n")
+                }
+            }
+        }
+    }
+    if json {
+        string.push(mut out, "]")
+    }
+    take out
+}
+
+pub fn describe_selection(
+    delta: evaluator.remote_test_client_plan.Comparison,
+    opts: TestOptions,
+    json: bool,
+) -> render.Output {
+    let scope = if opts.scope == evaluator.remote_test_client_plan.All {
+        "all"
+    } else {
+        "affected"
+    }
+    let complete = if delta.complete {
+        "true"
+    } else {
+        "false"
+    }
+    let base = match view delta.base {
+        Some(s) => json_quoted(s),
+        None => "null"
+    }
+    let rounds = evaluator.remote_test_client_plan.rounds(opts.runs)
+    let seed = match evaluator.remote_test_client_plan.round_seed(opts.runs, 0) {
+        Some(n) => "\(n)",
+        None => "null"
+    }
+    let mode = if opts.listed {
+        "list"
+    } else if opts.link_only {
+        "link"
+    } else if opts.explain {
+        "explain"
+    } else {
+        "run"
+    }
+    let mut out = ""
+    if json {
+        let kind = if opts.listed {
+            "Listed"
+        } else if list.is_empty(delta.selected) {
+            "ZeroSelected"
+        } else {
+            "Observed"
+        }
+        let contract = if opts.listed || opts.explain {
+            "read"
+        } else {
+            "execute"
+        }
+        string.push(
+            mut out, "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":{\"mode\":\"\(mode)\",\"scope\":\"\(scope)\",\"base\":\(base),\"head\":\"\(delta.head)\",\"complete\":\(complete),\"requested\":\(selection_strings(delta.requested)),\"uncovered\":\(selection_strings(delta.uncovered)),\"rounds\":\(rounds),\"tests\":\(listed_tests(delta.selected, opts.runs, opts.link_only, true))",
+        )
+        if opts.workspace {
+            string.push(mut out, ",\"members\":[")
+            for i in 0u64 .. list.len(delta.members) {
+                let row = view delta.members[i]
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                string.push(
+                    mut out, "{\"member\":\(json_quoted(row.directory)),\"tests\":\(listed_tests(row.selected, opts.runs, opts.link_only, true))",
+                )
+                if list.is_empty(row.selected) {
+                    string.push(
+                        mut out, ",\"status\":\"skipped\",\"reason\":\"\(member_label(row))\"}",
+                    )
+                } else {
+                    string.push(mut out, ",\"status\":\"listed\"}")
+                }
+            }
+            string.push(mut out, "]")
+        }
+        string.push(mut out, ",\"decisions\":[")
+        for i in 0u64 .. list.len(delta.decisions) {
+            let row = view delta.decisions[i]
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let yes = if row.selected {
+                "true"
+            } else {
+                "false"
+            }
+            string.push(
+                mut out, "{\"package\":\(json_quoted(row.package)),\"definition\":\(json_quoted(row.name)),\"selected\":\(yes),\"reason\":\"\(reason(row.reason))\",\"path\":\(selection_strings(row.path))}",
+            )
+        }
+        string.push(mut out, "]},\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
+    } else if opts.listed {
+        out = listed_tests(delta.selected, opts.runs, false, false)
+        if !delta.complete {
+            string.push(mut out, "impact incomplete\n")
+        }
+    } else {
+        string.push(
+            mut out, "plan \(delta.head) scope \(scope) base \(base) complete \(complete) seed \(seed) rounds \(rounds)\n",
+        )
+        string.push(mut out, "requested \(selection_strings(delta.requested))\n")
+        for row in delta.decisions {
+            let state = if row.selected {
+                "selected"
+            } else {
+                "excluded"
+            }
+            string.push(
+                mut out, "\(state) \(row.name) \(reason(row.reason)) \(selection_strings(row.path))\n",
+            )
+        }
+        for id in delta.uncovered {
+            string.push(mut out, "uncovered \(id)\n")
+        }
+    }
+    if !json && list.is_empty(delta.selected) && scope == "affected" {
+        string.push(mut out, "zero affected tests\n")
+    }
+    render.Output(status: 0, out: take out, err: "")
+}

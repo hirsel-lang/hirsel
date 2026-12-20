@@ -1,0 +1,323 @@
+// Native selection is independent of the profile. A target shell supplies
+// the runtime ABI. Only checked program reach can pick the final host shell.
+pub type NativePlan {
+    requested_backend: Option[String],
+    requested_target: Option[String],
+    runtime_path: Option[String],
+    release: bool,
+    from_recipe: bool,
+    workers: Option[u64],
+    engine: String,
+    triple: String,
+    abi: String,
+    optimization: String,
+    linker: String,
+    runtime: String,
+    tools: List[(String, String)],
+    page: u64,
+}
+
+pub type NativeRefusal = Unavailable(String, String) | BadTarget(String) | InvalidNative(String)
+
+pub fn native_message(take fault: NativeRefusal) -> String {
+    match fault {
+        Unavailable(flag, value) => "\(flag) \(value) is unavailable with Direct",
+        BadTarget(why) | InvalidNative(why) => clone(why),
+    }
+}
+
+pub fn native_plan(
+    commands: List[table.Command],
+    request: parse.Request,
+    host: String,
+) -> Result[NativePlan, NativeRefusal] {
+    if let Some(resolved) = view request.native {
+        return Ok(clone(resolved))
+    }
+    let cmd = view commands[request.command]
+    let mut backend: Option[String] = None
+    let mut requested: Option[String] = None
+    let mut runtime: Option[String] = None
+    let mut workers: Option[u64] = None
+    let mut release = false
+    let mut emit_recipe = false
+    let mut replay = false
+    let mut entry = false
+    if cmd.name == "test" && parse.has_option(commands, request, "--replay") {
+        return Error(InvalidNative(
+            "--replay requires a Direct target shell with recording and sealed replay",
+        ))
+    }
+    for opt in request.options {
+        let flag = view cmd.options[opt.option].names[0]
+        if flag == "--release" {
+            release = true
+        }
+        if flag == "--recipe" {
+            replay = true
+        }
+        if flag == "--entry" {
+            entry = true
+        }
+        if flag == "--emit" && opt.value == Some("recipe") {
+            emit_recipe = true
+        }
+        let Some(value) = view opt.value else {
+            continue
+        }
+        if flag == "--set" {
+            if let Some(raw) = string.strip_prefix(value, "build.workers=") {
+                if workers != None {
+                    return Error(InvalidNative("build.workers: repeated setting"))
+                }
+                let Some(n) = parse_pos_u64(raw) else {
+                    return Error(InvalidNative("build.workers requires 1 through 1024"))
+                }
+                if n > 1024 {
+                    return Error(InvalidNative("build.workers requires 1 through 1024"))
+                }
+                workers = Some(n)
+            }
+        }
+        if flag == "--backend" {
+            if backend != None {
+                return Error(InvalidNative("duplicate --backend"))
+            }
+            if cmd.name == "test" {
+                let _ = parse_test_engines(value) ?=> InvalidNative
+            }
+            if value != "direct" {
+                return Error(Unavailable(clone(flag), clone(value)))
+            }
+            backend = Some(clone(value))
+        } else if flag == "--target" {
+            if requested != None {
+                return Error(InvalidNative("duplicate --target"))
+            }
+            requested = Some(clone(value))
+        } else if flag == "--runtime" {
+            if runtime != None {
+                return Error(InvalidNative("duplicate --runtime"))
+            }
+            if string.is_empty(value) || has_nul(value) {
+                return Error(InvalidNative("--runtime requires a nonempty path without NUL"))
+            }
+            runtime = Some(clone(value))
+        } else if flag == "--cc"
+            || flag == "--opt-goal"
+            || flag == "--debug-lines"
+            || flag == "--emulator"
+            || flag == "--sysroot" {
+            return Error(Unavailable(clone(flag), clone(value)))
+        } else if flag == "--set" && value == "build.recording=true" {
+            return Error(InvalidNative(
+                "build.recording=true requires a recording-capable Direct target shell",
+            ))
+        }
+    }
+    if workers != None
+        && (
+            cmd.name != "build" && cmd.name != "run"
+                || emit_recipe
+                || replay
+                || parse.has_option(commands, request, "--remote")
+        ) {
+        return Error(InvalidNative("build.workers requires a local executable build or run"))
+    }
+    if runtime != None && (cmd.name == "run" || cmd.name == "test" && !entry || emit_recipe) {
+        return Error(InvalidNative(
+            "--runtime requires executable build, recipe assembly or test --entry",
+        ))
+    }
+    if replay && (release || requested != None) {
+        return Error(InvalidNative("--recipe supplies its target and takes no profile override"))
+    }
+    let triple = option.unwrap_or(clone(requested), clone(host))
+    let page = evaluator.remote_build_plan.admit_target(
+        triple,
+        evaluator.remote_build_plan.Executable,
+    )
+        ?=> BadTarget
+    if triple != host
+        && (cmd.name == "run" || cmd.name == "test")
+        && !parse.has_option(commands, request, "--remote") {
+        return Error(BadTarget(
+            "target \(triple) cannot be executed on host \(host) without a cross runner",
+        ))
+    }
+    let abi = target_abi(triple)?
+    let linker = if emit_recipe {
+        "deferred"
+    } else if triple == "aarch64-apple-darwin" {
+        "ld.lld-darwin"
+    } else {
+        "direct"
+    }
+    let policy = if emit_recipe {
+        "recipe"
+    } else if cmd.name == "build" && parse.has_option(commands, request, "--remote") {
+        "freestanding"
+    } else if runtime != None {
+        "explicit"
+    } else if cmd.name == "test" && entry {
+        "staged-host"
+    } else if triple != host {
+        "staged-target"
+    } else {
+        "checked-reach"
+    }
+    Ok(NativePlan(
+        requested_backend: take backend,
+        requested_target: take requested,
+        runtime_path: take runtime,
+        release,
+        from_recipe: replay,
+        workers,
+        engine: "direct",
+        triple: take triple,
+        abi,
+        optimization: "none",
+        linker,
+        runtime: policy,
+        tools: [],
+        page,
+    ))
+}
+
+pub fn require_native(
+    commands: List[table.Command],
+    request: parse.Request,
+    host: String,
+) -> Result[NativePlan, String] {
+    Ok(native_plan(commands, request, host) ?=> native_message)
+}
+
+pub fn native_profile(plan: NativePlan) -> String {
+    if plan.from_recipe {
+        "recipe"
+    } else if plan.release {
+        "release"
+    } else {
+        "development"
+    }
+}
+
+// Only effective choices and content identities enter cache keys. Spelling
+// the default explicitly or moving the same runtime does not change it.
+pub fn native_identity(plan: NativePlan) -> String {
+    let mut framed = b"hirsel.native.build.v2"
+    for field in [
+        native_profile(plan),
+        clone(plan.engine),
+        clone(plan.triple),
+        clone(plan.abi),
+        clone(plan.optimization),
+        clone(plan.linker),
+        clone(plan.runtime),
+    ] {
+        put_str(mut framed, field)
+    }
+    for (name, value) in plan.tools {
+        put_str(mut framed, name)
+        put_str(mut framed, value)
+    }
+    std.sha256.hex(framed)
+}
+
+fn selected(value: Option[String]) -> String {
+    match value {
+        Some(text) => quote_json(text),
+        None => "null"
+    }
+}
+
+pub fn native_json(plan: NativePlan) -> String {
+    let mut pins = "{"
+    for i in 0u64 .. list.len(plan.tools) {
+        if i != 0 {
+            string.push(mut pins, ",")
+        }
+        let (key, value) = view plan.tools[i]
+        string.push(mut pins, "\(quote_json(key)):\(quote_json(value))")
+    }
+    string.push(mut pins, "}")
+    let workers = if let Some(n) = plan.workers {
+        "\(n)"
+    } else {
+        "null"
+    }
+    let profile = if plan.from_recipe {
+        "null"
+    } else {
+        quote_json(native_profile(plan))
+    }
+    let requested = "{\"backend\":\(selected(plan.requested_backend)),\"target\":\(selected(plan.requested_target)),\"runtime\":\(selected(plan.runtime_path))}"
+    "{\"requested\":\(requested),\"profile\":\(profile),\"codegen\":\"\(plan.engine)\",\"target\":\"\(plan.triple)\",\"abi\":\"\(plan.abi)\",\"optimization\":\"\(plan.optimization)\",\"linker\":\"\(plan.linker)\",\"runtime\":\"\(plan.runtime)\",\"workers\":\(workers),\"tools\":\(pins),\"key\":\"\(native_identity(plan))\"}"
+}
+
+fn target_abi(triple: String) -> Result[String, NativeRefusal] {
+    Ok(
+        match triple {
+            "x86_64-unknown-linux-gnu" => "sysv-amd64",
+            "aarch64-unknown-linux-gnu" => "aapcs64",
+            "aarch64-apple-darwin" => "darwin-arm64",
+            _ => return Error(BadTarget("unsupported Direct target \(triple)")),
+        },
+    )
+}
+
+// A normalized recipe supplies its target at admission. Only assembly
+// knows whether its program was freestanding, shell-linked or relocatable.
+pub fn recipe_target(
+    mut plan: NativePlan,
+    triple: String,
+    linked: bool,
+    shell: Option[String],
+) -> Result[(), String] {
+    plan.abi = target_abi(triple) ?=> native_message
+    plan.from_recipe = true
+    plan
+        .page = evaluator.remote_build_plan.admit_target(
+        triple,
+        evaluator.remote_build_plan.Executable,
+    )?
+    plan.triple = clone(triple)
+    plan.linker = if linked {
+        "direct"
+    } else {
+        "deferred"
+    }
+    if let Some(hash) = shell {
+        list.push(mut plan.tools, ("selected-shell", clone(hash)))
+        plan.runtime = if plan.runtime_path != None {
+            "explicit"
+        } else {
+            "tasks-shell"
+        }
+    } else {
+        if plan.runtime_path != None {
+            return Error("selected runtime is unused by this recipe")
+        }
+        plan.runtime = if linked {
+            "freestanding"
+        } else {
+            "relocatable"
+        }
+    }
+    Ok(())
+}
+
+// The CLI admits the widths qualified by the ordinary Tasks shell.
+// A private Sim runtime has its own scheduler and takes the full range.
+pub fn validate_workers(plan: NativePlan, private_runtime: bool) -> Result[(), String] {
+    if let Some(width) = plan.workers && !private_runtime && width > 4 {
+        return Error(
+            "build.workers=\(width) is unavailable: Direct Tasks builds accept 1 through 4 workers",
+        )
+    }
+    Ok(())
+}
+
+pub fn native_evidence(plan: NativePlan) -> String {
+    "\"backend\":\(quote_json(plan.engine)),\"plan\":\(native_json(plan))"
+}

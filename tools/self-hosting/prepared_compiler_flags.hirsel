@@ -92,42 +92,8 @@ fn object_dir(store: String, kind: u8) -> Result[String, String] {
     Ok("\(store)/\(name)")
 }
 
-fn assemble_stored(
-    d: Dir,
-    t: Dir,
-    store: String,
-    root: String,
-    take raw: Bytes,
-    host_triple: String,
-    runtime: Option[Bytes],
-) -> Result[packed.assemble_dedicated.RecipeImage, String] waits {
-    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"HIRRECIP" {
-        let (
-            target,
-            take image,
-        ) = compiler_flags_core.decode_direct_recipe(
-            driver_call.compiler_pin_bytes(),
-            raw,
-            clone(root),
-        )?
-        if target != host_triple {
-            return Error(
-                "no staged target shell for \(target); standalone native hirsel supports \(host_triple)",
-            )
-        }
-        return Ok(packed.assemble_dedicated.RecipeImage(
-            target: take target,
-            image: take image,
-            linked: true,
-        ))
-    }
-    let digest = std.hex.decode_fixed32(root) ?=> |_| "invalid recipe root"
-    let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
-        let dir = object_dir(store, kind)?
-        let name = compiler_flags_core.hex_of_digest(hash)
-        read_any_file(d, "\(dir)/\(name)", size)
-    }
-    let limits = admission.publication.Limits(
+fn recipe_limits() -> admission.publication.Limits {
+    admission.publication.Limits(
         recipe_bytes: MAX_RECIPE_BYTES,
         closure_objects: 65536,
         object_bytes: MAX_RECIPE_BYTES,
@@ -136,6 +102,28 @@ fn assemble_stored(
         edges: 1048576,
         nesting: 128,
     )
+}
+
+fn assemble_stored(
+    d: Dir,
+    t: Dir,
+    store: String,
+    root: String,
+    take raw: Bytes,
+    host_triple: String,
+    mut plan: compiler_flags_core.NativePlan,
+    runtime: Option[Bytes],
+) -> Result[packed.assemble_dedicated.RecipeImage, String] waits {
+    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"HIRRECIP" {
+        return Error("stale or unsupported recipe format. Publish a normalized Direct recipe")
+    }
+    let digest = std.hex.decode_fixed32(root) ?=> |_| "invalid recipe root"
+    let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
+        let dir = object_dir(store, kind)?
+        let name = compiler_flags_core.hex_of_digest(hash)
+        read_any_file(d, "\(dir)/\(name)", size)
+    }
+    let limits = recipe_limits()
     let policy = scoped fn(path: String) -> Result[Bytes, String] waits {
         let Some(rel) = compiler_flags_core.normalize_rel(clone(path)) else {
             return Error("recipe Exec policy escapes the workspace")
@@ -163,23 +151,40 @@ fn assemble_stored(
         }
         Ok(Some(take live))
     }
-    packed.assemble_dedicated.assemble_recipe(digest, take raw, read, limits, policy, shell)
+    let built = packed.assemble_dedicated.assemble_recipe(
+        digest,
+        take raw,
+        read,
+        limits,
+        policy,
+        shell,
+    )?
+    let runtime_hash = if let Some(hash) = built.shell_digest {
+        Some(compiler_flags_core.hex_of_digest(hash))
+    } else {
+        None
+    }
+    compiler_flags_core.recipe_target(mut plan, built.target, built.linked, take runtime_hash)?
+    Ok(take built)
 }
 
 fn serve_assemble_recipe(
     d: Dir,
     t: Dir,
     host_target: String,
+    take native: compiler_flags_core.NativePlan,
     recipe_root: String,
     store_dir: String,
     output_path: String,
-    runtime_path: Option[String],
     json: bool,
     save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
 ) -> render.Output waits {
-    let runtime = if let Some(rt) = runtime_path {
+    let mut plan = take native
+    let runtime = if let Some(rt) = view plan.runtime_path {
         match check_runtime_path(d, rt, true) {
-            Ok(take data) => Some(take data),
+            Ok(take data) => {
+                Some(take data)
+            },
             Error(msg) => {
                 return compiler_flags_core.invalid_output(
                     "build",
@@ -206,10 +211,19 @@ fn serve_assemble_recipe(
         },
     }
     let packed.assemble_dedicated.RecipeImage(
-        target: target,
         image: take image,
         linked: linked,
-    ) = match assemble_stored(d, t, store_dir, recipe_root, take raw, host_target, runtime) {
+        ..,
+    ) = match assemble_stored(
+        d,
+        t,
+        store_dir,
+        recipe_root,
+        take raw,
+        host_target,
+        mut plan,
+        runtime,
+    ) {
         Ok(take pair) => take pair,
         Error(msg) => {
             return compiler_flags_core.invalid_output(
@@ -221,27 +235,14 @@ fn serve_assemble_recipe(
             )
         },
     }
-    if let Error(
-        msg,
-    ) = evaluator.remote_build_plan.admit_target(target, evaluator.remote_build_plan.Executable) {
-        return compiler_flags_core.invalid_output("build", "execute", json, Some("request"), msg)
-    }
-    if !linked && option.is_some(runtime) {
-        return compiler_flags_core.invalid_output(
-            "build",
-            "execute",
-            json,
-            Some("request"),
-            "selected runtime cannot link this recipe",
-        )
-    }
-    save_native(output_path, image, linked, json, save_exe)
+    save_native(output_path, image, linked, plan, json, save_exe)
 }
 
 fn save_native(
     output_path: String,
     image: Bytes,
     linked: bool,
+    plan: compiler_flags_core.NativePlan,
     json: bool,
     save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
 ) -> render.Output waits {
@@ -255,7 +256,7 @@ fn save_native(
         let identity = compiler_flags_core.hex_of_digest(std.sha256.hash(image))
         let q_exe = compiler_flags_core.quote_json(output_path)
         let q_id = compiler_flags_core.quote_json(identity)
-        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":\(linked),\"observation_mode\":false,\"debug_lines\":false}"
+        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":\(linked),\(compiler_flags_core.native_evidence(plan)),\"observation_mode\":false,\"debug_lines\":false}"
         let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(native)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
         return render.Output(status: 0u8, out: take out, err: "")
     }
@@ -267,25 +268,6 @@ fn save_native(
         )
     }
     render.Output(status: 0u8, out: "built \(output_path)\n", err: "")
-}
-
-fn strip_recipe_emit_options(
-    commands: List[table.Command],
-    request: parse.Request,
-) -> parse.Request {
-    let mut kept: List[parse.Given] = list.new()
-    for opt in request.options {
-        let flag = view commands[request.command].options[opt.option].names[0]
-        if flag != "--emit" && flag != "--code-store" && flag != "--json" {
-            list.push(mut kept, clone(opt))
-        }
-    }
-    parse.Request(
-        command: request.command,
-        options: take kept,
-        positional: clone(request.positional),
-        arguments: clone(request.arguments),
-    )
 }
 
 // The code store is rooted beneath the existing workspace grant. A recipe
@@ -383,15 +365,21 @@ fn checked_publication(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
-    target: String,
-    host_target: String,
     store: String,
-) -> Result[Option[String], String] waits {
-    let (build, place) = compiler_flags_core.recipe_build(commands, request, check.ENTRY_CHARGE)?
+) -> Result[String, String] waits {
+    let (
+        build,
+        place,
+    ) = compiler_flags_core.recipe_build(
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+    )?
     let path = option.unwrap_or(clone(request.positional), ".")
     let (capture, member, standard) = capture_sources(d, t, launcher, path, build.package_store)?
     let options = release.Options(
-        target: clone(target),
+        target: clone(build.native.triple),
         entry: clone(build.entry),
         grants: clone(build.grants),
         root_limit: build.root_limit,
@@ -403,24 +391,19 @@ fn checked_publication(
     } else {
         b""
     }
-    let groups = match closed.normalized_program(plan.m, plan.c, plan.entry) {
-        Ok(take rows) => take rows,
-        // Existing host image recipes remain readable while Direct's typed
-        // normalizer acquires Result returns. Never turn a policy request,
-        // cross target, or explicit place setting into an image envelope.
-        Error(why) => {
-            if target == host_target
-                && option.is_none(plan.policy)
-                && place == None
-                && plan.origin.settings.n_place == None
-                && plan.c.signatures[int.widen(plan.entry)].result != types.UNIT {
-                return Ok(None)
-            }
-            return Error(clone(why))
-        },
-    }
+    let groups = closed.normalized_program(plan.m, plan.c, plan.entry)?
     let output = release.emit_recipe_from_normalized(plan, take groups, take policy)?
-    Ok(Some(write_publication(d, store, output)?))
+    // Apply the same program admission used at replay before making the
+    // recipe visible. No executable image can bypass this check.
+    let mut debit = admission.publication.debit(recipe_limits(), output.root)
+    let candidate = admission.publication.decode_recipe_bundle(release.closure(output), mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    let reached = admission.publication.reached_program(candidate, mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    if reached.target != build.native.triple {
+        return Error("recipe target changed during publication")
+    }
+    write_publication(d, store, output)
 }
 
 fn serve_emit_recipe(
@@ -430,10 +413,7 @@ fn serve_emit_recipe(
     commands: List[table.Command],
     request: parse.Request,
     code_store: String,
-    target: String,
-    host_target: String,
-    backend: String,
-    release: bool,
+    plan: compiler_flags_core.NativePlan,
     json: bool,
 ) -> render.Output waits {
     let Some(rel_store) = compiler_flags_core.normalize_rel(clone(code_store)) else {
@@ -446,112 +426,26 @@ fn serve_emit_recipe(
             ), "--code-store \(code_store) escapes the workspace; standalone native hirsel writes only inside the workspace",
         )
     }
-    if backend != "llvm" {
-        match checked_publication(
-            d,
-            t,
-            launcher,
-            commands,
-            request,
-            target,
-            host_target,
-            rel_store,
-        ) {
-            Ok(Some(root)) => return published_recipe(root, json),
-            Ok(None) => {},
-            Error(why) => {
-                let out = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
-                if json {
-                    return driver.json_plan_error("build", "execute", None, take out)
-                }
-                return take out
-            },
-        }
-    } else if target != host_target {
-        return compiler_flags_core.invalid_output(
-            "build",
-            "execute",
-            json,
-            Some("request"), "no staged target shell for \(target)",
-        )
-    }
-    let build_req = strip_recipe_emit_options(commands, request)
-    let mut held: List[prepared_run.HeldFixture] = list.new()
-    let image = match driver.serve(d, t, launcher, commands, build_req, mut held) {
-        driver.Emitted(take emission) => {
-            let driver.Emission(image: take img, ..) = take emission
-            take img
-        },
-        driver.Shown(take out) => {
-            if !json {
-                return take out
+    match checked_publication(d, t, launcher, commands, request, rel_store) {
+        Ok(root) => published_recipe(root, plan, json),
+        Error(why) => {
+            let out = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+            if json {
+                return driver.json_plan_error("build", "execute", None, take out)
             }
-            let detail = string.trim(out.err)
-            let msg = if string.starts_with(detail, "hirsel: ") {
-                clone(string.slice(detail, 8u64, string.byte_len(detail)))
-            } else if string.is_empty(detail) {
-                "build failed"
-            } else {
-                clone(detail)
-            }
-            let q_msg = compiler_flags_core.quote_json(msg)
-            return render.Output(
-                status: if out.status == 0u8 {
-                    1u8
-                } else {
-                    out.status
-                },
-                out: "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"build_refused\",\"message\":\(q_msg)}],\"error\":{\"code\":\"build_refused\",\"exit_class\":\"negative\",\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
-                err: "",
-            )
-        },
-        driver.Handed(_) => {
-            return compiler_flags_core.invalid_output(
-                "build",
-                "execute",
-                json,
-                Some("request"),
-                "build --emit recipe handed off a launch unexpectedly",
-            )
+            return take out
         },
     }
-    let pin = driver_call.compiler_pin_bytes()
-    let recipe_bytes = compiler_flags_core.encode_direct_recipe(
-        pin,
-        target,
-        backend,
-        release,
-        image,
-    )
-    let root_hex = compiler_flags_core.hex_of_digest(std.sha256.hash(recipe_bytes))
-    let recipes_dir_rel = if rel_store == "." {
-        "recipes"
-    } else {
-        "\(rel_store)/recipes"
-    }
-    let Ok(recipes_dir) = std.dir.create_dir_all(d, clone(recipes_dir_rel)) else {
-        return compiler_flags_core.invalid_output(
-            "build",
-            "execute",
-            json,
-            Some("request"), "cannot create code store directory \(recipes_dir_rel)",
-        )
-    }
-    if let Error(_) = std.file.replace(recipes_dir, clone(root_hex), take recipe_bytes) {
-        return compiler_flags_core.invalid_output(
-            "build",
-            "execute",
-            json,
-            Some("request"), "cannot write recipe \(root_hex) to code store \(code_store)",
-        )
-    }
-    published_recipe(root_hex, json)
 }
 
-fn published_recipe(root_hex: String, json: bool) -> render.Output {
+fn published_recipe(
+    root_hex: String,
+    plan: compiler_flags_core.NativePlan,
+    json: bool,
+) -> render.Output {
     if json {
         let q_root = compiler_flags_core.quote_json(root_hex)
-        let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Published\",\"effect\":\"committed\"},\"result\":{\"recipe\":\(q_root)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Published\",\"effect\":\"committed\"},\"result\":{\"recipe\":\(q_root),\"plan\":\(compiler_flags_core.native_json(plan))},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
         return render.Output(status: 0u8, out: take out, err: "")
     }
     render.Output(status: 0u8, out: "\(root_hex)\n", err: "")
@@ -565,7 +459,8 @@ fn serve_link_test_entry(
     entry_def: String,
     output_path: String,
     libraries: Option[String],
-    runtime_path: Option[String],
+    plan: compiler_flags_core.NativePlan,
+    package_store: Option[String],
     grants: List[String],
     dirs: List[String],
     root_limit: Option[u64],
@@ -604,18 +499,9 @@ fn serve_link_test_entry(
         }
     }
 
-    let shell_bytes = match runtime_path {
+    let shell_bytes = match view plan.runtime_path {
         Some(rt) => {
-            if let Error(msg) = check_runtime_path(d, clone(rt), false) {
-                return compiler_flags_core.invalid_output(
-                    "test",
-                    "execute",
-                    json,
-                    Some("request"),
-                    msg,
-                )
-            }
-            match read_any_file(d, rt, MAX_RUNTIME_BYTES) {
+            match check_runtime_path(d, rt, false) {
                 Ok(take b) => take b,
                 Error(
                     msg,
@@ -628,21 +514,34 @@ fn serve_link_test_entry(
                 ),
             }
         },
-        None => {
-            let mut sb: Bytes = list.new()
-            if let Error(_) = std.file.read(t, mut sb, "shell") {
-                return compiler_flags_core.invalid_output(
-                    "test",
-                    "execute",
-                    json,
-                    Some("request"),
-                    "staged toolchain is missing shell",
-                )
-            }
-            take sb
+        None => match prepared_run.load_shell(t) {
+            Ok((take shell, _)) => take shell,
+            Error(
+                _,
+            ) => return compiler_flags_core.invalid_output(
+                "test",
+                "execute",
+                json,
+                Some("request"),
+                "untrusted test entry shell",
+            ),
         },
     }
-
+    let runtime_digest = std.sha256.hex(shell_bytes)
+    let key = if plan.runtime_path == None {
+        "shell"
+    } else {
+        "selected-shell"
+    }
+    if !list.contains(plan.tools, (key, clone(runtime_digest))) {
+        return compiler_flags_core.invalid_output(
+            "test",
+            "execute",
+            json,
+            Some("request"),
+            "test entry shell changed after native resolution",
+        )
+    }
     let target_arg = match positional {
         Some(p) => clone(p),
         None => ".",
@@ -680,7 +579,7 @@ fn serve_link_test_entry(
         launcher,
         member,
         driver_call.Tests(false),
-        None,
+        package_store,
         mut diagnostic,
         mut paths,
     ) {
@@ -751,7 +650,7 @@ fn serve_link_test_entry(
         let identity = compiler_flags_core.hex_of_digest(std.sha256.hash(image))
         let q_exe = compiler_flags_core.quote_json(output_path)
         let q_id = compiler_flags_core.quote_json(identity)
-        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":true,\"observation_mode\":false,\"debug_lines\":false}"
+        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":true,\(compiler_flags_core.native_evidence(plan)),\"runtime_sha256\":\"\(runtime_digest)\",\"observation_mode\":false,\"debug_lines\":false}"
         let out = "{\"v\":2,\"command\":\"test\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(native)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
         return render.Output(status: 0u8, out: take out, err: "")
     }
@@ -951,59 +850,31 @@ pub fn serve(
             recipe_root: take root,
             code_store: take store_dir,
             output_path: take out_path,
-            runtime_path: take rt_path,
+            plan: take native,
         ) => Some(serve_assemble_recipe(
             d,
             t,
             host_target,
+            take native,
             take root,
             take store_dir,
             take out_path,
-            take rt_path,
             json,
             save_exe,
         )),
         compiler_flags_core.EmitRecipe(
             code_store: take store_dir,
-            target: take target,
-            backend: take backend,
-            release: release,
-            runtime_path: take rt_path,
-        ) => {
-            if let Some(rt) = take rt_path {
-                if let Error(msg) = check_runtime_path(d, rt, false) {
-                    return Some(compiler_flags_core.invalid_output(
-                        "build",
-                        "execute",
-                        json,
-                        Some("request"),
-                        msg,
-                    ))
-                }
-            }
-            Some(serve_emit_recipe(
-                d,
-                t,
-                launcher,
-                commands,
-                request,
-                take store_dir,
-                take target,
-                host_target,
-                take backend,
-                release,
-                json,
-            ))
-        },
+            plan: take plan,
+        ) => Some(serve_emit_recipe(d, t, launcher, commands, request, take store_dir, plan, json)),
         compiler_flags_core.LinkTestEntry(
             entry: take entry_def,
             output_path: take out_path,
             libraries: take libs,
-            runtime_path: take rt_path,
+            plan: take native,
             grants: take grants,
             dirs: take dirs,
             root_limit: root_limit,
-            package_store: _,
+            package_store: take pkg_store,
         ) => Some(serve_link_test_entry(
             d,
             t,
@@ -1012,31 +883,15 @@ pub fn serve(
             take entry_def,
             take out_path,
             take libs,
-            take rt_path,
+            native,
+            pkg_store,
             take grants,
             take dirs,
             root_limit,
             json,
             save_exe,
         )),
-        compiler_flags_core.Proceed(runtime_path: take rt_path) => {
-            if command == "build" {
-                return None
-            }
-            if let Some(rt) = take rt_path {
-                if let Error(msg) = check_runtime_path(d, rt, false) {
-                    let listed = parse.has_option(commands, request, "--list")
-                    return Some(compiler_flags_core.invalid_output(
-                        command,
-                        compiler_flags_core.contract_of(clone(command), listed),
-                        json,
-                        Some("request"),
-                        msg,
-                    ))
-                }
-            }
-            None
-        },
+        compiler_flags_core.Proceed(_) => None,
     }
 }
 
@@ -1058,9 +913,9 @@ fn remote_build(
     if target != "x86_64-unknown-linux-gnu" {
         return Error("remote release requires x86-64 Linux")
     }
-    let build = compiler_flags_core.package_build(commands, request, check.ENTRY_CHARGE)?
+    let build = compiler_flags_core.package_build(commands, request, check.ENTRY_CHARGE, target)?
     if !list.is_empty(build.grants)
-        || build.single_worker
+        || build.native.workers != None
         || build.instance_limit != None
         || !list.is_empty(request.arguments) {
         return Error("remote release requires one grant-free executable")
@@ -1179,6 +1034,7 @@ fn serve_remote(
         )
     }
     let local = parse.Request(
+        native: clone(request.native),
         command: request.command,
         options: take kept,
         positional: clone(request.positional),
@@ -1227,7 +1083,14 @@ fn serve_remote(
             Ok(take image) => take image,
             Error(why) => return compiler_flags_core.blocked_remote_output(role, json, why),
         }
-        return save_native(link.output, image, true, json, save_exe)
+        return save_native(
+            link.output,
+            image,
+            true,
+            option.unwrap(clone(request.native)),
+            json,
+            save_exe,
+        )
     }
     let Ok(
         take result,

@@ -857,6 +857,25 @@ published library by its root, a workspace member by its captured files, and a t
 package by the toolchain, so `--locked`, `--offline` and `--frozen` decide only whether a command
 proceeds.
 
+**Native build selection.** The standalone compiler uses Direct for development
+and release. The release profile has a distinct cache identity and applies the
+same optimization policy (none). An explicit unsupported engine, optimization
+goal, target or linker is a request error before cache reuse or execution.
+The linker is selected independently of the code generator.
+
+For a source build, the JSON settings field `native_build` and the build result's
+`native.plan` describe the request and its resolved profile, engine, target, ABI,
+optimization policy, runtime policy, linker and tool digests. The build also
+names the producing engine in `native.backend`. The CLI accepts 1 through 4
+workers for ordinary Direct Tasks builds and 1 through 1024 for a private Sim
+runtime. The launch width does not change compiled member keys. The effective key
+excludes redundant spelling of defaults. When reachable code determines the
+runtime, the build also reports the chosen shell's SHA-256. A normalized recipe
+retains its target and defers linking. It carries no source profile, so assembly
+reports `null` for that field. Assembly uses the current toolchain and
+reports whether the result requires a further link. A stored executable image
+cannot stand in for an admitted recipe.
+
 A program is checked identically for every target. The target of a build enters a program
 only through [`target.os` and `target.arch`](../../core/std/api/target.md),
 which the toolchain supplies (LANG-20). These rules hold:
