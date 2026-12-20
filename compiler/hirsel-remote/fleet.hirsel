@@ -1,0 +1,134 @@
+pub const MAX_RECORD: u64 = 67108864
+
+pub fn input(i: Stdin, limit: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        if (stdin.read(i, mut chunk, Never) ?=> |_| "cannot read request") == 0 {
+            break
+        }
+        if list.len(raw) + list.len(chunk) > limit {
+            return Error("remote request is too large")
+        }
+        list.append(mut raw, chunk)
+    }
+    Ok(take raw)
+}
+
+pub fn setting(d: Dir, file: String) -> Result[String, String] waits {
+    let mut data = string.new()
+    std.file.read_string_bounded(d, mut data, file, 1024) ?=> |_| "cannot read \(file)"
+    let value = string.trim_ascii(data)
+    if string.is_empty(value) || string.contains(value, "\0") {
+        return Error("invalid \(file)")
+    }
+    Ok(clone(value))
+}
+
+pub fn session(
+    d: Dir,
+    n: Net,
+    c: Clock,
+    token: Secret[Bytes],
+    role: String,
+) -> Result[client.Session, String] waits {
+    let address = std.net.parse_addr(setting(d, "\(role).addr")?) ?=> |_| "invalid \(role) address"
+    let name = setting(d, "\(role).name")?
+    let mut roots: Bytes = []
+    std.file.read_bounded(d, mut roots, "roots.pem", 1048576) ?=> |_| "cannot read roots.pem"
+    let authority = "\(name):\(address.port)"
+    let peer = client.Endpoint(
+        address,
+        authority: take authority,
+        name: take name,
+        trust: Roots(take roots),
+        token: secret.share(token),
+    )
+    Ok(client.Session(
+        net: n,
+        clock: c,
+        peer: take peer,
+        limit: MAX_RECORD + 4096,
+        deadline: std.clock.deadline_after_ms(host.mono_ns(c), 1800000),
+    ))
+}
+
+pub fn request_matches(request: Bytes, compiler: String, role: attempts.Role) -> bool {
+    let magic = if role == attempts.Build {
+        b"HIRBUILD\x01"
+    } else {
+        b"HIRTEST\x02"
+    }
+    let n = list.len(magic)
+    list.len(request) > n + 32
+        && list.len(request) <= attempts.BUILD_LIMIT
+        && list.slice(request, 0, n) == magic
+        && std.hex.encode(list.slice(request, n, n + 32)) == compiler
+}
+
+pub fn batch(request: Bytes, compiler: String) -> Result[(String, Bytes), String] {
+    if list.len(request) < 83
+        || !request_matches(request, compiler, attempts.Build)
+        || list.slice(request, 41, 51) != b"HIRSCLOS\x01\x03" {
+        return Error("wrong compiler or malformed remote batch")
+    }
+    let digest = std.sha256.hash(request)
+    let name = clone(bytebuf.view_inline(digest, 0, 32))
+    let scope = std
+        .sha256
+        .hex(string.as_bytes(
+        "native-build-cache/v1/host:x86_64-unknown-linux-gnu:\(compiler)/m/\(std.hex.encode(name))",
+    ))
+    Ok((take scope, take name))
+}
+
+pub fn split_publication(data: Bytes) -> Result[u64, String] {
+    if list.len(data) < 16 {
+        return Error("missing publication lengths")
+    }
+    let n: u64 = list.word_le(data, 0)
+    let m: u64 = list.word_le(data, 8)
+    if n > attempts.BUILD_LIMIT || m == 0 || m > MAX_RECORD || n + m + 16 != list.len(data) {
+        return Error("invalid publication lengths")
+    }
+    Ok(16 + n)
+}
+
+pub fn upload(
+    s: client.Session,
+    random: Random,
+    key: Secret[Bytes],
+    scope: String,
+    take name: Bytes,
+    payload: Bytes,
+) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.public_key(key, Ed25519, mut public) ?=> |_| "invalid signing key"
+    if let Some(known) = client.lookup(s, public, scope, name)? {
+        if known == payload {
+            return Ok(())
+        }
+        return Error("different record already published for this request")
+    }
+    let pack = packs.sign(
+        packs.Row(kind: packs.RECORD, name: take name, payload: clone(payload)),
+        key,
+        random,
+    )?
+    let mut listing: Bytes = []
+    list.put_word_le(mut listing, list.len(pack))
+    list.put_word_le(mut listing, list.word_le::[u64](pack, list.len(pack) - depot.pack_index.TAIL))
+    let hash = std.sha256.hash(pack)
+    let catalog = packs.sign(
+        packs.Row(
+            kind: packs.REFERENCE,
+            name: clone(bytebuf.view_inline(hash, 0, 32)),
+            payload: take listing,
+        ),
+        key,
+        random,
+    )?
+    let _ = client.publish(s, public, scope, pack, catalog, None)?
+    Ok(())
+}

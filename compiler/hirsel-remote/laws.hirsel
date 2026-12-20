@@ -291,9 +291,13 @@ fn remote_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result
             assert(
                 (roundtrip(site, true, "GET", "\(target)/admission", [], [], Some(role))?).0 == 412,
             )
-            list.push(mut h, ("hirsel-compiler", std.sha256.hex(b"tool")))
-            list.push(mut h, ("hirsel-target", "x86_64-unknown-linux-gnu"))
-            list.push(mut h, ("hirsel-builder", std.hex.encode(site.public)))
+        }
+        list.push(mut h, ("hirsel-compiler", std.sha256.hex(b"tool")))
+        list.push(mut h, ("hirsel-target", "x86_64-unknown-linux-gnu"))
+        list.push(mut h, ("hirsel-builder", std.sha256.hex(b"wrong role identity")))
+        assert((roundtrip(site, true, "PUT", target, h, b"work", Some(role))?).0 == 412)
+        h[3] = ("hirsel-builder", std.hex.encode(site.public))
+        if role == Build {
             assert(
                 (roundtrip(site, true, "GET", "\(target)/admission", h, [], Some(role))?).0 == 204,
             )
@@ -309,26 +313,20 @@ type Workflow: send {
     r: Random,
     key: Secret[Bytes],
     signer: Bytes,
-    pack: Bytes,
 }
 
 fn exercise(take job: Workflow) -> Result[(), String] waits {
-    let digest = std.sha256.hex(job.pack)
     let scope = std.sha256.hex(b"scope")
-    let mut listed: Bytes = []
-    list.put_word_le(mut listed, list.len(job.pack))
-    list.put_word_le(mut listed, 32u64)
-    let catalog = packs.sign(
-        packs.Row(
-            kind: packs.REFERENCE,
-            name: result.unwrap(std.hex.decode_string(digest)),
-            payload: take listed,
-        ),
-        job.key,
-        job.r,
-    )?
-    let _ = client.publish(job.s, job.signer, scope, job.pack, catalog, None)?
     let hash = std.sha256.hash(b"unit")
+    let name = bytebuf.view_inline(hash, 0, 32)
+    fleet.upload(job.s, job.r, job.key, scope, clone(name), b"artifact")?
+    fleet.upload(job.s, job.r, job.key, scope, clone(name), b"artifact")?
+    let Error(
+        reason,
+    ) = fleet.upload(job.s, job.r, job.key, scope, clone(name), b"conflicting") else {
+        return Error("overwrote a committed artifact")
+    }
+    assert(reason == "different record already published for this request")
     let hit = client.lookup(job.s, job.signer, scope, bytebuf.view_inline(hash, 0, 32))?
     if hit != Some(b"artifact") {
         return Error("missing signed cache hit")
@@ -369,21 +367,15 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     )
     let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 15000)
     let s = client.Session(net: site.n, clock: site.clock, peer: take peer, limit: 4096, deadline)
-    let work = Workflow(
-        s: take s,
-        r,
-        key: secret.share(key),
-        signer: clone(site.public),
-        pack: clone(pack),
-    )
+    let work = Workflow(s: take s, r, key: secret.share(key), signer: clone(site.public))
     let job = task.spawn(site.tasks, bytes 33554432, take work, exercise)
     let until = At(site.clock, deadline)
-    for i in 0u64 .. 12 {
+    for i in 0u64 .. 19 {
         let (
             take socket,
             _,
         ) = host.accept(mut listener, until) ?=> |_| "workflow stalled at request \(i)"
-        if i < 5 {
+        if i < 12 {
             wire.serve_one(
                 take socket,
                 site.tls,
@@ -396,7 +388,7 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
                 },
             )?
         } else {
-            let role = if i < 9 {
+            let role = if i < 16 {
                 attempts.Build
             } else {
                 attempts.Test
@@ -424,13 +416,13 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
                             head: Bytes,
                             data: Bytes,
                         ) -> Result[(u16, u64, Bytes), u16] waits {
-                            if i == 6 || i == 9 {
+                            if i == 13 || i == 16 {
                                 return Ok((202, 30000, []))
                             }
-                            if i == 8 || i == 11 {
+                            if i == 15 || i == 18 {
                                 return Ok((204, 0, []))
                             }
-                            if i == 7 {
+                            if i == 14 {
                                 return Ok((200, 0, []))
                             }
                             Ok((200, 0, b"pass"))
@@ -444,5 +436,32 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     std.file.remove(site.d, "p-\(std.sha256.hex(pack))") ?=> |_| "pack cleanup"
     std.file.remove(site.d, "c-\(packs.builder_id(site.public))-\(std.sha256.hex(b"scope"))")
         ?=> |_| "catalog cleanup"
+    Ok(())
+}
+
+@test
+fn remote_publication_requires_exact_framing_compiler_and_role() -> Result[(), String] {
+    let compiler = std.sha256.hash(b"tool")
+    let pin = std.hex.encode(bytebuf.view_inline(compiler, 0, 32))
+    let mut batch = b"HIRBUILD\x01"
+    list.append(mut batch, bytebuf.view_inline(compiler, 0, 32))
+    list.append(mut batch, b"HIRSCLOS\x01\x03")
+    list.fill(mut batch, 32, 1u8)
+    let (scope, name) = fleet.batch(batch, pin)?
+    assert(std.hex.encode(name) == std.sha256.hex(batch))
+    assert(!fleet.request_matches(batch, pin, attempts.Test))
+    assert(!result.is_ok(fleet.batch(batch, std.sha256.hex(b"other"))))
+    let mut data: Bytes = []
+    list.put_word_le(mut data, list.len(batch))
+    list.put_word_le(mut data, 3u64)
+    list.append(mut data, batch)
+    list.append(mut data, b"out")
+    assert(fleet.split_publication(data)? == 16 + list.len(batch))
+    assert(!result.is_ok(fleet.split_publication(list.slice(data, 0, list.len(data) - 1))))
+    list.push(mut data, 0u8)
+    assert(!result.is_ok(fleet.split_publication(data)))
+    batch[82] ^= 1
+    let (other, changed) = fleet.batch(batch, pin)?
+    assert(other != scope && changed != name)
     Ok(())
 }
