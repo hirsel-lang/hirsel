@@ -17,8 +17,7 @@ def run_driver():
         profiles = []
         env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
         os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN'] = str(Path(compiler).resolve())
-        if cache := os.environ.get('HIRSEL_CACHE_DIR'):
-            env['HIRSEL_CACHE_DIR'] = cache
+        env.update({k: os.environ[k] for k in ('HIRSEL_CACHE_DIR', 'HIRSEL_CONFIG_EXPORTER') if os.getenv(k)})
         if git := os.environ.get('HIRSEL_TEST_GIT'):
             tree = Path(git).resolve()
             env.update(PATH=str(tree / 'bin') + os.pathsep + os.defpath,
@@ -200,22 +199,18 @@ def canary(op, args):
     time.time = lambda: 1700000020
     barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
-    def log(*words, path='calls', **kwargs):
-        with open(path, 'a') as calls:
-            print(*(str(w).replace(str(root) + '/', '') for w in words), file=calls)
-
     def invoke(*command, **kwargs):
         tool = str(command[0])
         compiler = kwargs.get('env', {}).get('HIRSEL')
-        log(*command, *([compiler] if compiler else []), path='commands')
+        trace(*command, *([compiler] if compiler else []), path='commands')
         if tool == 'python3' and command[1] == 'tools/toolchain-dist/release-gates':
-            log('gate', command[command.index('--tag') + 1], command[command.index('--work') + 1].is_dir())
+            trace('gate', command[command.index('--tag') + 1], command[command.index('--work') + 1].is_dir())
             if 'failure' in settings:
                 api['write_json'](command[command.index('--failure') + 1], settings['failure'])
             if 'exit' in settings:
                 raise subprocess.CalledProcessError(settings['exit'], command)
         elif tool == 'tools/toolchain-dist/build' and '--output' in command:
-            log('bundle', command[command.index('--linux-target') + 1])
+            trace('bundle', command[command.index('--linux-target') + 1])
             if 'report' in settings:
                 api['write_json'](Path(command[command.index('--buck-report') + 1]), settings['report'])
                 raise subprocess.CalledProcessError(1, command)
@@ -235,7 +230,7 @@ def canary(op, args):
             raise RuntimeError(command)
 
     def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
-        log(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
+        trace(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
         barrier.wait()
         if target == settings.get('reject'):
             raise subprocess.CalledProcessError(1, [target + '-smoke'])
@@ -244,21 +239,21 @@ def canary(op, args):
         try:
             release_prepare.qualify(*words, invoke=invoke, **kwargs)
         finally:
-            log('qualified', (api['WORK'] / 'qualified.json').exists())
+            trace('qualified', (api['WORK'] / 'qualified.json').exists())
 
     def host(checkout, target, tag, work, release, **kwargs):
-        log('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), work.exists())
+        trace('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), work.exists())
         release_prepare.build_host(checkout, target, tag, work, release, **kwargs)
 
     def build(tag, commit, work, timings):
-        log('build', commit)
+        trace('build', commit)
         if 'stop' in settings:
             raise api['Red'](settings['stop'])
         shutil.copytree(root / commit, work)
         return work / api['HOST']
 
     def publish(tag, source, verifier, published):
-        log('publish', tag, sorted(p.name for p in (source / 'release').iterdir()), verifier.read_text())
+        trace('publish', tag, sorted(p.name for p in (source / 'release').iterdir()), verifier.read_text())
 
     def refuse(*words):
         raise RuntimeError('unexpected signing request')
@@ -273,7 +268,7 @@ def canary(op, args):
             raise RuntimeError(words)
         return run(*words, stdout=subprocess.DEVNULL, **kwargs)
 
-    api['run'] = log if op == 'install' else local
+    api['run'] = trace if op == 'install' else local
     if 'stop' in settings or settings.get('prepared'):
         api['build'] = build
     release_prepare.qualify_host = smoke
@@ -317,10 +312,10 @@ def catalog(op, args):
                 for name in signing['required_jobs']().values()]
         signing.update(api=lambda _: settings['run'], attempt_jobs=lambda _: jobs, receipt=receipt)
         return signing['evidence'](args[0], args[1], int(args[2]))
-    if op == 'archives':
-        from fixtures.synthetic_releases import write_release
-        write_release(Path('release'), args[0], args[1:])
-        return
+    if op == 'product':
+        return hcfg.release_product()
+    if op == 'inventory':
+        return hcfg.inventory_at(hcfg.release_product(), args[0], Path('prefix'))
     if op == 'sign':
         return sign(['--tool', str(tool), *args])
 
@@ -421,8 +416,8 @@ def catalog(op, args):
     raise ValueError(op)
 
 
-def trace(*words):
-    with open('calls', 'a') as calls:
+def trace(*words, path='calls', **kwargs):
+    with open(path, 'a') as calls:
         print(*(str(w).replace(str(Path.cwd()) + '/', '') for w in words), file=calls)
 
 

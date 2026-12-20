@@ -57,6 +57,7 @@ fi
 cd "$work/source"
 "$HIRSEL" build cli "${args[@]}" -o hirsel-sdk-dist
 "$HIRSEL" build release "${args[@]}" -o hirsel-release
+chmod a-w hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
 # The resumable client needs the host runtime's network grants.
 if [[ $SDK_ARCH == x86_64 ]]; then
