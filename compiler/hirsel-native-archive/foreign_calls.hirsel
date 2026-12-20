@@ -1,0 +1,176 @@
+// The x86-64 thunks and descriptors through which a Direct program calls
+// placed archive functions. The kernel calls a thunk with the address of
+// the argument rows, 16 bytes per argument after the erased grant: a word
+// in the first eight bytes, a loan's pointer and length, or a handle's
+// owner ordinal followed by the pointer the kernel writes beside it.
+pub type NativeArg: key = Word(float: u8) | Loan | Handle(kind: String, release: bool)
+
+pub type NativeResult: key = NoResult | Integer(width: u8, signed: bool) | Float(wide: bool) | NewHandle(kind: String)
+
+pub type NativeFunction {
+    symbol: Bytes,
+    waits: bool,
+    args: List[NativeArg],
+    result: NativeResult,
+}
+
+// The registers of the SysV integer arguments, in order.
+fn integer_register(i: u64) -> u8 {
+    match i {
+        0 => 7, 1 => 6, 2 => 2, 3 => 1, 4 => 8,
+        _ => 9,
+    }
+}
+
+fn load_word(mut code: Bytes, register: u8, offset: u64) {
+    list.push(mut code, if register >= 8 { 0x4cu8 } else { 0x48u8 })
+    list.push(mut code, 0x8b)
+    list.push(mut code, 0x80 | ((register & 7) << 3))
+    list.put_word_le(mut code, int.narrow::[u64, u32](offset))
+}
+
+fn load_float(mut code: Bytes, register: u64, offset: u64, wide: bool) {
+    list.push(mut code, if wide { 0xf2u8 } else { 0xf3u8 })
+    list.append(mut code, b"\x0f\x10")
+    list.push(mut code, 0x80 | (int.narrow::[u64, u8](register) << 3))
+    list.put_word_le(mut code, int.narrow::[u64, u32](offset))
+}
+
+// push rbx; mov rax, rdi; the loads; call; the result's normal form; pop rbx; ret.
+// Returns the code and the offset of the call's rel32.
+fn thunk_code(f: NativeFunction) -> Result[(Bytes, u64), String] {
+    let mut code: Bytes = b"\x53\x48\x89\xf8"
+    let mut integers = 0u64
+    let mut floats = 0u64
+    for i in 0u64 .. list.len(f.args) {
+        let row = i*16
+        match view f.args[i] {
+            Word(float: 0) => {
+                if integers == 6 { return Error("more than six integer arguments") }
+                load_word(mut code, integer_register(integers), row)
+                integers += 1
+            }
+            Word(float: wide) => {
+                if floats == 8 { return Error("more than eight floating-point arguments") }
+                load_float(mut code, floats, row, wide == 2)
+                floats += 1
+            }
+            Loan => {
+                if integers > 4 { return Error("more than six integer arguments") }
+                load_word(mut code, integer_register(integers), row)
+                load_word(mut code, integer_register(integers+1), row+8)
+                integers += 2
+            }
+            Handle(..) => {
+                if integers == 6 { return Error("more than six integer arguments") }
+                load_word(mut code, integer_register(integers), row+8)
+                integers += 1
+            }
+        }
+    }
+    list.push(mut code, 0xe8)
+    let call = list.len(code)
+    list.fill(mut code, 4, 0)
+    let normal: Bytes = match view f.result {
+        Integer(width: 1, signed: false) => b"\x0f\xb6\xc0",
+        Integer(width: 1, signed: true) => b"\x48\x0f\xbe\xc0",
+        Integer(width: 2, signed: false) => b"\x0f\xb7\xc0",
+        Integer(width: 2, signed: true) => b"\x48\x0f\xbf\xc0",
+        Integer(width: 4, signed: false) => b"\x89\xc0",
+        Integer(width: 4, signed: true) => b"\x48\x63\xc0",
+        Float(wide: true) => b"\x66\x48\x0f\x7e\xc0",
+        Float(wide: false) => b"\x66\x0f\x7e\xc0",
+        _ => b"",
+    }
+    list.append(mut code, normal)
+    list.append(mut code, b"\x5b\xc3")
+    Ok((take code, call))
+}
+
+fn data_word(mut p: Placement, at: u64, target: Option[Target], value: u64, mut d: Ledger) -> Result[(), ArchiveError] {
+    match target {
+        Some(t) => {
+            row(mut d, list.len(p.fixups), 40)?
+            list.push(mut p.fixups, Abs64(site: at, target: t))
+        }
+        None => list.set_word_le(mut p.data, at, value),
+    }
+    Ok(())
+}
+
+fn descriptor_space(mut p: Placement, n: u64, mut d: Ledger) -> Result[u64, ArchiveError] {
+    charge(mut d, n)?
+    let at = grow(mut p.data, mut p.data_align, 8)
+    list.fill(mut p.data, n, 0)
+    Ok(at)
+}
+
+// Appends each function's thunk and 40-byte call descriptor, and one
+// 16-byte kind descriptor per handle kind: its release thunk and whether
+// the release waits. Returns the data offset of each call descriptor.
+pub fn foreign_calls(mut p: Placement, functions: List[NativeFunction], context: String, mut d: Ledger) -> Result[List[u64], ArchiveError] {
+    let mut thunks: List[u64] = list.new()
+    for f in functions {
+        let name = object_text(f.symbol)
+        let Some(target) = map.get(p.symbols, f.symbol) else {
+            return Error(Refusal("\(context) does not define \(name)"))
+        }
+        let InText(at) = target else { return Error(Refusal("\(context): \(name) is not code")) }
+        let (code, call) = match thunk_code(f) {
+            Ok(take pair) => take pair,
+            Error(why) => return Error(Refusal("\(context): \(name) takes \(why), which the Direct call cannot pass")),
+        }
+        charge(mut d, list.len(code))?
+        let start = grow(mut p.text, mut p.text_align, 16)
+        list.append(mut p.text, code)
+        row(mut d, list.len(p.fixups), 40)?
+        list.push(mut p.fixups, Pc32(site: start+call, target: InText(at), addend: -4))
+        list.push(mut thunks, start)
+    }
+    let mut kinds: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(functions) {
+        let f = view functions[i]
+        let Some(Handle(kind: kind, release: true)) = list.first(f.args) else { continue }
+        let desc = descriptor_space(mut p, 16, mut d)?
+        data_word(mut p, desc, Some(InText(thunks[i])), 0, mut d)?
+        p.data[desc+8] = if f.waits { 1u8 } else { 0u8 }
+        charge(mut d, string.byte_len(kind)+32)?
+        map.insert(mut kinds, clone(kind), desc)
+    }
+    let mut calls: List[u64] = list.new()
+    for i in 0u64 .. list.len(functions) {
+        let f = view functions[i]
+        let n = list.len(f.args)
+        let params = descriptor_space(mut p, if n == 0 { 16u64 } else { 16*n }, mut d)?
+        for k in 0u64 .. n {
+            let Handle(kind: kind, ..) = view f.args[k] else { continue }
+            let Some(desc) = map.get(kinds, kind) else {
+                return Error(Refusal("\(context): handle kind \(kind) of \(object_text(f.symbol)) has no release"))
+            }
+            data_word(mut p, params+16*k, Some(InData(desc)), 0, mut d)?
+        }
+        let call = descriptor_space(mut p, 40, mut d)?
+        data_word(mut p, call, Some(InText(thunks[i])), 0, mut d)?
+        data_word(mut p, call+8, Some(InData(params)), 0, mut d)?
+        data_word(mut p, call+16, None, n, mut d)?
+        if let NewHandle(kind) = view f.result {
+            let Some(desc) = map.get(kinds, kind) else {
+                return Error(Refusal("\(context): handle kind \(kind) of \(object_text(f.symbol)) has no release"))
+            }
+            data_word(mut p, call+24, Some(InData(desc)), 0, mut d)?
+        }
+        p.data[call+32] = match view f.result {
+            Float(wide: false) => 1u8,
+            Float(wide: true) => 2u8,
+            _ => 0u8,
+        }
+        p.data[call+33] = if f.waits { 1u8 } else { 0u8 }
+        let releasing = match list.first(f.args) {
+            Some(Handle(release: true, ..)) => true,
+            _ => false,
+        }
+        p.data[call+34] = if releasing { 1u8 } else { 0u8 }
+        list.push(mut calls, call)
+    }
+    Ok(take calls)
+}
