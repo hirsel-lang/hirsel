@@ -1,54 +1,119 @@
 const LAW: String = "hirsel.ai/fleet@1/laws/move_during_pending_deploy_survives_ambiguous_claim"
 
-fn receipt(doc: std.json.Json) -> Result[(), String] {
-    let report = std.json.object_field(doc, "result") ?=> |_| "no Fleet test result"
+// Checked refusals count toward the CLI summary but cannot stand in for the selected body.
+fn body(
+    doc: std.json.Json,
+    law: String,
+    seed: Option[u64],
+) -> Result[View[std.json.Json], String] in doc {
+    let report = std.json.object_field(doc, "result") ?=> |_| "no test result"
     let summary = std.json.object_field(report, "summary") ?=> |_| "no summary"
+    let rows = std.json.array_field(report, "tests") ?=> |_| "no test rows"
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("missing rows")
+    }
     if std.json.bool_field(report, "passed") != Ok(true)
-        || std.json.u64_field(summary, "passed") != Ok(1) {
-        return Error("expected one passing law")
+        || std.json.u64_field(summary, "passed") != Ok(n) {
+        return Error("expected a passing report")
     }
     for key in ["failed", "cached", "timed_out", "not_run"] {
         if std.json.u64_field(summary, key) != Ok(0) {
             return Error("expected zero \(key)")
         }
     }
-    let rows = std.json.array_field(report, "tests") ?=> |_| "no test rows"
-    if std.json.array_len(rows) != Some(1) {
-        return Error("expected exactly one row")
+    let mut at = n
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(rows, i) else {
+            return Error("missing test row")
+        }
+        let origin = std.json.text_field(row, "source") ?=> |_| "missing source"
+        if std.json.bool_field(row, "passed") != Ok(true)
+            || std.json.bool_field(row, "timed_out") == Ok(true)
+            || std.json.bool_field(row, "not_run") == Ok(true)
+            || std.json.bool_field(row, "incomplete") == Ok(true) {
+            return Error("failed or incomplete test")
+        }
+        if law == STORE && std.json.bool_field(row, "refusal") == Ok(true) {
+            let failures = std.json.array_field(row, "failures") ?=> |_| "missing refusal verdict"
+            if origin != "checked" || std.json.array_len(failures) != Some(0) {
+                return Error("invalid refusal verdict")
+            }
+            continue
+        }
+        let name = std.json.text_field(row, "definition") ?=> |_| "missing definition"
+        if at != n
+            || name != law
+            || origin != "executed"
+            || std.json.u64_field(row, "status") != Ok(0) {
+            return Error("expected one fresh passing \(law)")
+        }
+        if let Some(expected) = seed {
+            if std.json.u64_field(row, "seed") != Ok(expected) {
+                return Error("expected seed \(expected)")
+            }
+        }
+        if law == LAW
+            && (
+                std.json.text_field(row, "engine") != Ok("direct")
+                    || std.json.bool_field(row, "timed_out") != Ok(false)
+            ) {
+            return Error("expected a complete Direct handoff")
+        }
+        at = i
     }
-    let Some(row) = std.json.array_get(rows, 0) else {
-        return Error("missing handoff")
+    let Some(row) = std.json.array_get(rows, at) else {
+        return Error("no executed body")
     }
-    let name = std.json.text_field(row, "definition") ?=> |_| "missing definition"
-    let engine = std.json.text_field(row, "engine") ?=> |_| "missing engine"
-    let origin = std.json.text_field(row, "source") ?=> |_| "missing source"
-    if name != LAW
-        || engine != "direct"
-        || origin != "executed"
-        || std.json.u64_field(row, "seed") != Ok(9272) {
-        return Error("expected a fresh Direct execution of \(LAW) at seed 9272")
-    }
-    if std.json.u64_field(row, "status") != Ok(0)
-        || std.json.bool_field(row, "passed") != Ok(true)
-        || std.json.bool_field(row, "timed_out") != Ok(false)
-        || std.json.bool_field(row, "not_run") == Ok(true) {
-        return Error("incomplete or failed handoff")
-    }
-    Ok(())
+    Ok(row)
 }
 
-fn verify(text: String) -> Result[(), String] {
+fn fleet(text: String, hosts: String) -> Result[(), String] {
     region r {
         let doc = std.json.parse(r, text) ?=> |_| "invalid report JSON"
-        receipt(doc)
+        if hosts == "" {
+            let _ = body(doc, LAW, Some(9272))?
+        } else {
+            if hosts != "50" && hosts != "1000" {
+                return Error("expected 50 or 1000 hosts")
+            }
+            let _ = body(doc, "hirsel.ai/fleet@1/laws/sim_fleet_scale_\(hosts)_hosts", None)?
+        }
+        Ok(())
     }
 }
 
-pub fn main(input: Stdin, err: Stderr) -> Result[(), Exit] waits {
+fn gate(a: Args, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    if args.get(a, 0) == Some("seed") && args.len(a) == 3 {
+        let seed = ci_seed(option.unwrap(args.get(a, 1)), option.unwrap(args.get(a, 2)))?
+        stdout.write_line(out, "\(seed)") ?=> |_| "cannot write seed"
+        return Ok(())
+    }
     let mut raw: Bytes = []
-    std.io.read_all(input, mut raw) ?=> |_| Exit(status: 1)
-    let text = string.from_utf8(take raw) ?=> |_| Exit(status: 1)
-    if let Error(why) = verify(text) {
+    std.io.read_all(input, mut raw) ?=> |_| "cannot read test report"
+    let text = string.from_utf8(take raw) ?=> |_| "invalid UTF-8"
+    if args.len(a) == 0 {
+        return fleet(text, "")
+    }
+    let Some(value) = args.get(a, 1) else {
+        return Error("missing gate argument")
+    }
+    if args.len(a) == 2 {
+        if args.get(a, 0) == Some("fleet") {
+            return fleet(text, value)
+        }
+        if args.get(a, 0) == Some("store") {
+            let seed = int.parse_uint(value, 10) ?=> |_| "invalid Store seed"
+            let fault = compare_traces(text, seed)?
+            stdout.write_line(out, "Two identical traces. Reached fault: \(fault)")
+                ?=> |_| "cannot report fault"
+            return Ok(())
+        }
+    }
+    Error("expected fleet HOSTS, seed SHA RUN, or store SEED")
+}
+
+pub fn main(a: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = gate(a, input, out) {
         let _ = stderr.write_line(err, why)
         return Error(Exit(status: 1))
     }
