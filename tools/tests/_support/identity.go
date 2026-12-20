@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -47,9 +48,14 @@ func encode(file, kind string, data []byte) {
 	write(file, data)
 }
 
-func certificate(args []string) {
+func certificate(args []string, edwards bool) {
 	// cert key common-name days issuer-cert issuer-key [SAN ...]
-	key := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	var key crypto.Signer = must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	if edwards {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		check(err)
+		key = priv
+	}
 	now := time.Now()
 	cert := &x509.Certificate{
 		SerialNumber: must(rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))),
@@ -66,7 +72,7 @@ func certificate(args []string) {
 		cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 		if args[4] != "-" {
 			issuer = must(x509.ParseCertificate(decoded(args[4])))
-			signer = must(x509.ParsePKCS8PrivateKey(decoded(args[5]))).(*ecdsa.PrivateKey)
+			signer = must(x509.ParsePKCS8PrivateKey(decoded(args[5]))).(crypto.Signer)
 		}
 		for _, s := range args[6:] {
 			kind, value, ok := strings.Cut(s, ":")
@@ -87,7 +93,7 @@ func certificate(args []string) {
 			}
 		}
 	}
-	raw := must(x509.CreateCertificate(rand.Reader, cert, issuer, &key.PublicKey, signer))
+	raw := must(x509.CreateCertificate(rand.Reader, cert, issuer, key.Public(), signer))
 	encode(args[0], "CERTIFICATE", raw)
 	encode(args[1], "PRIVATE KEY", must(x509.MarshalPKCS8PrivateKey(key)))
 }
@@ -96,7 +102,9 @@ func main() {
 	var out []byte
 	switch os.Args[1] {
 	case "cert":
-		certificate(args)
+		certificate(args, false)
+	case "cert-ed25519":
+		certificate(args, true)
 	case "spki":
 		out = must(x509.ParseCertificate(decoded(args[0]))).RawSubjectPublicKeyInfo
 	case "der":

@@ -2,7 +2,7 @@
 """QUIC/HTTP/3 Interop Runner (E-qns) gate against runner.serve_edge_h3.
 
 Mirrors the recurring gate structure of tools/tests/h2spec_gate.py:
-- Compiles BOTH QNS server binaries:
+- Compiles each QNS server binary; a case depends only on the binaries it runs:
     1. `endpoint-h3` (`core/programs/wire/qns_h3.hirsel`) running the live Edge Front
        `runner.serve_edge_h3` + `local_edge_front_routed` + `std.router` for `http3`.
     2. `endpoint-hq` (`tools/qns/endpoint.hirsel`) against pinned `hirsel.ai/h3@cfef5175` +
@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,10 @@ def _hq_workspace(workspace: Path, compiler: Path, h3: Path, quic: Path, bitpack
     subprocess.run([compiler, 'lock', '.', '--offline', '--package-store', PACKAGE_STORE], cwd=workspace, check=True)
 
 
+class GateFailure(SystemExit):
+    """A failed endpoint build or case. The gate records it against the dependent cases."""
+
+
 def _build(compiler: Path, workspace: Path, package: str, entry: str, binary: Path,
            grants: list[str], store: Path) -> Path:
     # Native output paths are relative to the workspace. Isolate concurrent gate builds.
@@ -94,8 +99,7 @@ def _build(compiler: Path, workspace: Path, package: str, entry: str, binary: Pa
                '--set', 'build.root_limit=536870912', '--package-store', store, *grants, '-o', product.relative_to(workspace)]
         res = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True)
         if res.returncode or not product.is_file():
-            print(res.stdout[-12000:] + res.stderr[-12000:])
-            raise SystemExit(f'QNS GATE build ({binary.name}): FAILED')
+            raise GateFailure(f'build ({binary.name}) failed:\n{res.stdout[-12000:]}{res.stderr[-12000:]}')
         shutil.move(product, binary)
     return binary
 
@@ -124,8 +128,11 @@ def stage_docker_context(
     quic_dir: Path,
     bitpack_dir: Path,
     out_dir: Path,
-) -> Path:
-    """Build both QNS container binaries and stage context/{endpoint-h3,endpoint-hq,Dockerfile,run_endpoint.sh}."""
+) -> tuple[Path, dict[str, str]]:
+    """Build each QNS container binary and stage context/{endpoint-h3,endpoint-hq,Dockerfile,run_endpoint.sh}.
+
+    Returns the context and the build failure of each endpoint that did not build.
+    """
     context = out_dir / 'context'
     shutil.rmtree(context, ignore_errors=True)
     context.mkdir(parents=True)
@@ -134,21 +141,24 @@ def stage_docker_context(
         '--grant', 'Net=UdpBind 0.0.0.0/0 1-65535;UdpSend 0.0.0.0/0 1-65535',
         '--dir', '/www', '--dir', '/downloads', '--dir', '/hq',
     ]
-    ep_hq = _build_hq_binary(
-        compiler, h3_dir, quic_dir, bitpack_dir, out_dir,
-        grants=hq_grants, output_name='endpoint-hq',
-    )
-    ep_h3 = _build_runner_h3_binary(
-        compiler, out_dir,
-        grants=H3_GRANTS, output_name='endpoint-h3',
-    )
-    shutil.copy2(ep_hq, context / 'endpoint-hq')
-    shutil.copy2(ep_h3, context / 'endpoint-h3')
+    builds = {
+        'endpoint-hq': lambda: _build_hq_binary(
+            compiler, h3_dir, quic_dir, bitpack_dir, out_dir, grants=hq_grants, output_name='endpoint-hq'),
+        'endpoint-h3': lambda: _build_runner_h3_binary(
+            compiler, out_dir, grants=H3_GRANTS, output_name='endpoint-h3'),
+    }
+    failed: dict[str, str] = {}
+    for name, build in builds.items():
+        try:
+            shutil.copy2(build(), context / name)
+        except GateFailure as failure:
+            failed[name] = str(failure)
+            continue
+        os.chmod(context / name, 0o755)
     for name in ('Dockerfile', 'run_endpoint.sh'):
         shutil.copy2(QNS_DIR / name, context / name)
-    for exe in ('endpoint-hq', 'endpoint-h3', 'run_endpoint.sh'):
-        os.chmod(context / exe, 0o755)
-    return context
+    os.chmod(context / 'run_endpoint.sh', 0o755)
+    return context, failed
 
 
 def verify_case_dispatch() -> None:
@@ -163,15 +173,16 @@ def verify_case_dispatch() -> None:
 
 
 def _generate_der_cert_and_key(hq_dir: Path) -> str:
-    """Create a self-signed P-256 DER cert + PKCS#8 DER key in hq_dir; return leaf SHA-256 hex.
+    """Create a self-signed Ed25519 DER cert + PKCS#8 DER key in hq_dir; return leaf SHA-256 hex.
 
+    The bare Direct shells sign only Ed25519, from the canonical 48-byte PKCS#8 key.
     The fleet KEK goes beside hq_dir: a Secret source file may not sit inside a granted Dir.
     """
     hq_dir.mkdir(parents=True, exist_ok=True)
     (hq_dir.parent / 'kek.bin').write_bytes(os.urandom(32))
     from tools.tests._support.harness import identity
     cert_der = hq_dir / "cert-0.der"
-    identity("cert", cert_der, hq_dir / "key.der", "localhost", 10, "-", "-", "DNS:localhost", "DNS:server")
+    identity("cert-ed25519", cert_der, hq_dir / "key.der", "localhost", 10, "-", "-", "DNS:localhost", "DNS:server")
     return hashlib.sha256(cert_der.read_bytes()).hexdigest()
 
 
@@ -191,7 +202,11 @@ def run_loopback_qualification(
     bitpack_dir: Path,
     out_dir: Path,
 ) -> dict[str, dict]:
-    """Qualify the HTTP/0.9 endpoint and live `runner.serve_edge_h3` over loopback UDP."""
+    """Qualify the HTTP/0.9 endpoint and live `runner.serve_edge_h3` over loopback UDP.
+
+    Each case depends only on the endpoints it runs: its server and the HQ client. A failed
+    build fails exactly those cases, and every other case still runs.
+    """
     www = out_dir / 'www'
     downloads = out_dir / 'downloads'
     hq = out_dir / 'hq'
@@ -211,14 +226,17 @@ def run_loopback_qualification(
         '--dir', str(www), '--dir', str(hq),
         '--grant', f'Secret:kek=file:{out_dir / "kek.bin"} wrap',
     ]
-    ep_hq = _build_hq_binary(
-        compiler, h3_dir, quic_dir, bitpack_dir, out_dir,
-        grants=hq_local_grants, output_name='endpoint-hq-local',
-    )
-    ep_h3 = _build_runner_h3_binary(
-        compiler, out_dir,
-        grants=h3_local_grants, output_name='endpoint-h3-local',
-    )
+    endpoints: dict[str, Path | GateFailure] = {}
+    for key, build in (
+        ('hq', lambda: _build_hq_binary(compiler, h3_dir, quic_dir, bitpack_dir, out_dir,
+                                        grants=hq_local_grants, output_name='endpoint-hq-local')),
+        ('h3', lambda: _build_runner_h3_binary(compiler, out_dir,
+                                               grants=h3_local_grants, output_name='endpoint-h3-local')),
+    ):
+        try:
+            endpoints[key] = build()
+        except GateFailure as failure:
+            endpoints[key] = failure
 
     fixtures: dict[str, bytes] = {
         'hs-1k.bin': _deterministic_payload('hs', 1024),
@@ -239,79 +257,103 @@ def run_loopback_qualification(
     for name, data in fixtures.items():
         (www / name).write_bytes(data)
 
-    case_plans: list[tuple[str, Path, tuple[str, ...], list[str], list[str]]] = [
-        ('handshake', ep_hq, ('server-local', 'handshake', '1'), ['hs-1k.bin'], []),
-        ('transfer', ep_hq, ('server-local', 'transfer', '1'), ['tx-a.bin', 'tx-b.bin', 'tx-c.bin'], []),
-        ('multiplexing', ep_hq, ('server-local', 'multiplexing', '1'), mux_names, []),
-        ('retry', ep_hq, ('server-local', 'retry', '1'), ['retry-10k.bin'], []),
-        ('resumption', ep_hq, ('server-local', 'resumption', '1'), ['hs-1k.bin', 'resume-4k.bin'], []),
-        ('zerortt', ep_hq, ('server-local', 'zerortt', '1'), ['hs-1k.bin', 'early-a.bin', 'early-b.bin'], []),
+    case_plans: list[tuple[str, str, tuple[str, ...], list[str], list[str]]] = [
+        ('handshake', 'hq', ('server-local', 'handshake', '1'), ['hs-1k.bin'], []),
+        ('transfer', 'hq', ('server-local', 'transfer', '1'), ['tx-a.bin', 'tx-b.bin', 'tx-c.bin'], []),
+        ('multiplexing', 'hq', ('server-local', 'multiplexing', '1'), mux_names, []),
+        ('retry', 'hq', ('server-local', 'retry', '1'), ['retry-10k.bin'], []),
+        ('resumption', 'hq', ('server-local', 'resumption', '1'), ['hs-1k.bin', 'resume-4k.bin'], []),
+        ('zerortt', 'hq', ('server-local', 'zerortt', '1'), ['hs-1k.bin', 'early-a.bin', 'early-b.bin'], []),
         # The runner.serve_edge_h3 Edge Front serving path (5 KB, 10 KB, 500 KB + 404).
-        ('http3', ep_h3, ('server-local', '1'), ['h3-5k.bin', 'h3-10k.bin', 'h3-500k.bin'], ['missing-404.bin']),
+        ('http3', 'h3', ('server-local', '1'), ['h3-5k.bin', 'h3-10k.bin', 'h3-500k.bin'], ['missing-404.bin']),
     ]
 
     results: dict[str, dict] = {}
-    for tc, server_bin, server_args, expected_files, missing_files in case_plans:
-        for existing in downloads.iterdir():
-            existing.unlink()
-        proc, port = start_listening(server_bin, *server_args, stderr=subprocess.PIPE)
+    for tc, server, server_args, expected_files, missing_files in case_plans:
+        built = [endpoints[key] for key in dict.fromkeys((server, 'hq'))]
+        failure = next((item for item in built if isinstance(item, GateFailure)), None)
+        try:
+            if failure is not None:
+                raise failure
+            results[tc] = _run_case(tc, endpoints[server], server_args, endpoints['hq'], pin, downloads,
+                                    fixtures, expected_files, missing_files)
+        except (GateFailure, subprocess.TimeoutExpired) as failed:
+            results[tc] = {'status': 'fail', 'cause': str(failed)}
+            print(f'QNS GATE {tc}: FAILED\n{failed}', flush=True)
+    return results
+
+
+def _run_case(
+    tc: str, server_bin: Path, server_args: tuple[str, ...], ep_hq: Path, pin: str, downloads: Path,
+    fixtures: dict[str, bytes], expected_files: list[str], missing_files: list[str],
+) -> dict:
+    for existing in downloads.iterdir():
+        existing.unlink()
+    with tempfile.TemporaryFile() as server_err:
+        try:
+            proc, port = start_listening(server_bin, *server_args, stderr=server_err)
+        except (AssertionError, OSError, queue.Empty) as failure:
+            server_err.seek(0)
+            raise GateFailure(
+                f'QNS GATE {tc}: FAILED (server did not start: {failure!r})\n'
+                f'server:\n{server_err.read().decode("utf-8", errors="replace")[-12000:]}'
+            ) from failure
         try:
             client_cmd = [str(ep_hq), 'client-local', tc, str(port), pin, *expected_files, *missing_files]
             run = subprocess.run(client_cmd, capture_output=True, text=True, timeout=60)
         finally:
             stop_process(proc)
-            stdout, stderr = proc.communicate()
-            server_stdout = stdout.decode('utf-8', errors='replace')
-            server_stderr = stderr.decode('utf-8', errors='replace')
-        if run.returncode != 0:
-            raise SystemExit(
-                f'QNS GATE {tc}: FAILED (client exit {run.returncode})\n'
-                f'client:\n{run.stdout}{run.stderr}\nserver:\n{server_stdout}{server_stderr}'
+            server_stdout = proc.communicate()[0].decode('utf-8', errors='replace')
+            server_err.seek(0)
+            server_stderr = server_err.read().decode('utf-8', errors='replace')
+    if run.returncode != 0:
+        raise GateFailure(
+            f'QNS GATE {tc}: FAILED (client exit {run.returncode})\n'
+            f'client:\n{run.stdout}{run.stderr}\nserver:\n{server_stdout}{server_stderr}'
+        )
+
+    total_bytes = 0
+    for name in expected_files:
+        got_path = downloads / name
+        if not got_path.is_file():
+            raise GateFailure(
+                f'QNS GATE case {tc}: missing downloaded file {name}\n'
+                f'client stdout:\n{run.stdout}\nserver stderr:\n{server_stderr}'
             )
-
-        total_bytes = 0
-        for name in expected_files:
-            got_path = downloads / name
-            if not got_path.is_file():
-                raise SystemExit(
-                    f'QNS GATE case {tc}: missing downloaded file {name}\n'
-                    f'client stdout:\n{run.stdout}\nserver stderr:\n{server_stderr}'
-                )
-            got = got_path.read_bytes()
-            if hashlib.sha256(got).digest() != hashlib.sha256(fixtures[name]).digest():
-                raise SystemExit(f'QNS GATE case {tc}: SHA-256 mismatch for {name}')
-            total_bytes += len(got)
-        for name in missing_files:
-            if (downloads / name).exists():
-                raise SystemExit(f'QNS GATE case {tc}: unexpected file written for 404 {name}')
-            if f'status {name} 404' not in run.stdout:
-                raise SystemExit(f'QNS GATE case {tc}: expected 404 for {name}, stdout={run.stdout!r}')
-        backend_label = 'runner.serve_edge_h3' if tc == 'http3' else 'quic-hq-interop'
-        results[tc] = {
-            'status': 'pass',
-            'server': backend_label,
-            'files': len(expected_files),
-            'bytes': total_bytes,
-        }
-        client_lines = run.stdout.splitlines()
-        if tc == 'resumption':
-            evidence = 'resumption: resumed=true'
-            if evidence not in client_lines:
-                raise SystemExit(f'QNS GATE {tc}: missing negotiated PSK evidence\n{run.stdout}')
-            results[tc]['resumed'] = True
-            print(evidence, flush=True)
-        if tc == 'zerortt':
-            early_names = expected_files[1:]
-            early_bytes = sum(len(f'GET /{name}\r\n'.encode()) for name in early_names)
-            evidence = f'zerortt: resumed=true early_data_accepted=true early_data_bytes={early_bytes}'
-            early_gets = sorted(line for line in server_stdout.splitlines() if line.startswith('early GET '))
-            if evidence not in client_lines or early_gets != sorted(f'early GET {name}' for name in early_names):
-                raise SystemExit(f'QNS GATE {tc}: missing early-data proof\n{run.stdout}\n{server_stdout}')
-            results[tc].update(resumed=True, early_data_accepted=True, early_data_bytes=early_bytes)
-            print(evidence, flush=True)
-        print(f'QNS GATE {tc} ({backend_label}): PASS ({len(expected_files)} files, {total_bytes} bytes)', flush=True)
-
-    return results
+        got = got_path.read_bytes()
+        if hashlib.sha256(got).digest() != hashlib.sha256(fixtures[name]).digest():
+            raise GateFailure(f'QNS GATE case {tc}: SHA-256 mismatch for {name}')
+        total_bytes += len(got)
+    for name in missing_files:
+        if (downloads / name).exists():
+            raise GateFailure(f'QNS GATE case {tc}: unexpected file written for 404 {name}')
+        if f'status {name} 404' not in run.stdout:
+            raise GateFailure(f'QNS GATE case {tc}: expected 404 for {name}, stdout={run.stdout!r}')
+    backend_label = 'runner.serve_edge_h3' if tc == 'http3' else 'quic-hq-interop'
+    result = {
+        'status': 'pass',
+        'server': backend_label,
+        'files': len(expected_files),
+        'bytes': total_bytes,
+    }
+    client_lines = run.stdout.splitlines()
+    if tc == 'resumption':
+        evidence = 'resumption: resumed=true'
+        if evidence not in client_lines:
+            raise GateFailure(f'QNS GATE {tc}: missing negotiated PSK evidence\n{run.stdout}')
+        result['resumed'] = True
+        print(evidence, flush=True)
+    if tc == 'zerortt':
+        early_names = expected_files[1:]
+        early_bytes = sum(len(f'GET /{name}\r\n'.encode()) for name in early_names)
+        evidence = f'zerortt: resumed=true early_data_accepted=true early_data_bytes={early_bytes}'
+        early_gets = sorted(line for line in server_stdout.splitlines() if line.startswith('early GET '))
+        if evidence not in client_lines or early_gets != sorted(f'early GET {name}' for name in early_names):
+            raise GateFailure(f'QNS GATE {tc}: missing early-data proof\n{run.stdout}\n{server_stdout}')
+        result.update(resumed=True, early_data_accepted=True, early_data_bytes=early_bytes)
+        print(evidence, flush=True)
+    print(f'QNS GATE {tc} ({backend_label}): PASS ({len(expected_files)} files, {total_bytes} bytes)', flush=True)
+    return result
 
 
 def run_docker_build(context: Path, tag: str, target: str = 'full') -> None:
@@ -375,13 +417,14 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix='qns-gate-') as tmp:
         out = Path(tmp)
-        context = stage_docker_context(
+        context, build_failures = stage_docker_context(
             args.compiler.resolve(), h3_dir, quic_dir, bitpack_dir, out,
         )
         results = run_loopback_qualification(
             args.compiler.resolve(), h3_dir, quic_dir, bitpack_dir, out,
         )
-        if args.mode == 'image':
+        failed = sorted(tc for tc, result in results.items() if result.get('status') == 'fail')
+        if args.mode == 'image' and not build_failures:
             run_docker_build(context, args.image_tag)
 
         summary = {
@@ -389,12 +432,19 @@ def main() -> int:
             'h3_rev': H3_REV,
             'quic_rev': QUIC_REV,
             'http3_server': 'runner.serve_edge_h3',
+            'build_failures': build_failures,
             'cases': results,
         }
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(summary, indent=2) + '\n')
 
+    for name, failure in build_failures.items():
+        print(f'QNS GATE {name}: BUILD FAILED\n{failure}', flush=True)
+    if failed or build_failures:
+        print(f'QNS GATE: FAIL ({len(results) - len(failed)}/{len(results)} cases passed; failed: '
+              f'{", ".join(failed) or "none"}; unbuilt: {", ".join(build_failures) or "none"})', flush=True)
+        return 1
     print(
         f'QNS GATE: PASS ({len(ACTIVE_CASES)}/{len(QNS_CASES)} active verified incl. live runner.serve_edge_h3, '
         'client and unknown cases exit 127)',
