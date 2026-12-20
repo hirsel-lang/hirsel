@@ -1250,7 +1250,7 @@ For generated subscriptions, Runner requires the eight-byte-rounded sum of `out_
 
 The public [Place configuration](runner.hirsel) names the backing, selection, registration, schema, task allowances, listener, wire binding, trigger configuration and mints. A mint has its own seed, byte and step bounds. It takes H and an input by view and returns a fresh grant without waiting. The call mint also lists its eligible entries. `Stopped(next_due)`, `Unstarted` and `Forced(count)` are the supervisor's terminal results.
 
-A Place selects its Store opener when it constructs its backing. Installation and serving use that opener. The [backing authority law](../../tools/runner_backing_authority.py) checks the capabilities reachable from each constructor.
+A Place selects its Store opener when it constructs its backing. Installation and serving use that opener.
 
 | Runner backing constructor | Reached capabilities |
 | --- | --- |

@@ -68,5 +68,4 @@ explicitly permits other toolchains; use `--compiler-profile checked
 --runtime-profile checked` to label those observations. Every report records
 both profiles and SHA-256 identities. Diagnostic ratios are excluded from results.
 Changing either identity invalidates only the Hirsel side of `--resume`; correct
-Rust samples remain reusable. `python3 core/tools/test_measurement_artifacts.py` exercises the
-profile refusal, shipping view, explicit diagnostic and archive-change controls.
+Rust samples remain reusable.
