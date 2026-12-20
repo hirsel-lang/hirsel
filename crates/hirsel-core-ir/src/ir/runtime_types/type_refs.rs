@@ -1,40 +1,33 @@
 use super::{RtOp, TypeId, Wait};
 
 impl RtOp {
-    pub fn types(mut self) -> Vec<TypeId> {
-        let mut types = Vec::new();
-        self.map_types(|ty| {
-            types.push(ty);
-            ty
-        });
-        types
-    }
-
-    pub fn map_types(&mut self, mut map: impl FnMut(TypeId) -> TypeId) {
-        let mut rewrite = |ty: &mut TypeId| *ty = map(*ty);
+    pub(crate) fn check_types<E>(
+        self,
+        mut check: impl FnMut(TypeId) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
             RtOp::DataDecode {
                 witness,
                 bytes,
                 output,
             } => {
-                rewrite(witness);
-                rewrite(bytes);
-                rewrite(output);
+                check(witness)?;
+                check(bytes)?;
+                check(output)?;
             }
             RtOp::WriterPush { input: output }
             | RtOp::WriterLast { output }
             | RtOp::WriterCompleted { output }
             | RtOp::StagedBindings { output }
             | RtOp::InstalledBindings { output }
-            | RtOp::AdoptBindings { output } => rewrite(output),
+            | RtOp::AdoptBindings { output } => check(output)?,
             RtOp::WriterAppend { callback: row }
             | RtOp::WriterCloseSequence { row }
             | RtOp::WriterEmitPlain { input: row }
             | RtOp::WriterCase { row, .. }
             | RtOp::WriterFieldScalar { row, .. }
             | RtOp::WriterFinishRecord { row, .. }
-            | RtOp::CloneLocator { row } => rewrite(row),
+            | RtOp::CloneLocator { row } => check(row)?,
             RtOp::BuildStream {
                 callback: input,
                 output,
@@ -59,17 +52,17 @@ impl RtOp {
             | RtOp::TextCopyIn { output, input }
             | RtOp::RunnerCompute { output, input }
             | RtOp::RunnerGranted { output, input } => {
-                rewrite(output);
-                rewrite(input);
+                check(output)?;
+                check(input)?;
             }
             RtOp::RunnerQuery {
                 output,
                 declarations,
                 input,
             } => {
-                rewrite(output);
-                rewrite(declarations);
-                rewrite(input);
+                check(output)?;
+                check(declarations)?;
+                check(input)?;
             }
             RtOp::RunnerTransactLocal {
                 output,
@@ -107,22 +100,22 @@ impl RtOp {
                 indexes,
                 input,
             } => {
-                rewrite(output);
-                rewrite(draft);
-                rewrite(indexes);
-                rewrite(input);
+                check(output)?;
+                check(draft)?;
+                check(indexes)?;
+                check(input)?;
             }
             RtOp::Returnable(Wait::Host(_)) => {}
-            RtOp::Returnable(Wait::Join { r }) => rewrite(r),
-            RtOp::Returnable(Wait::ConnSend { item } | Wait::ConnReceive { item }) => rewrite(item),
+            RtOp::Returnable(Wait::Join { r }) => check(r)?,
+            RtOp::Returnable(Wait::ConnSend { item } | Wait::ConnReceive { item }) => check(item)?,
             RtOp::Spawn { x, r }
             | RtOp::SpawnUnit { x, r }
             | RtOp::SpawnUnitOn { x, r }
             | RtOp::Transfer { x, r } => {
-                rewrite(x);
-                rewrite(r);
+                check(x)?;
+                check(r)?;
             }
-            RtOp::Join { r } | RtOp::TryJoin { r } => rewrite(r),
+            RtOp::Join { r } | RtOp::TryJoin { r } => check(r)?,
             RtOp::ConnNew { item }
             | RtOp::ConnSend { item }
             | RtOp::ConnTrySend { item }
@@ -148,14 +141,14 @@ impl RtOp {
             | RtOp::PostedReadIfNewer { item }
             | RtOp::SharedNew { item }
             | RtOp::SharedShare { item }
-            | RtOp::SharedRelease { item } => rewrite(item),
-            RtOp::GluePush { frame } | RtOp::GluePop { frame } => rewrite(frame),
-            RtOp::FrameRecord(row) => rewrite(row),
-            RtOp::ByteCapacity { carrier } => rewrite(carrier),
+            | RtOp::SharedRelease { item } => check(item)?,
+            RtOp::GluePush { frame } | RtOp::GluePop { frame } => check(frame)?,
+            RtOp::FrameRecord(row) => check(row)?,
+            RtOp::ByteCapacity { carrier } => check(carrier)?,
             RtOp::LaunchTarget { view }
             | RtOp::ServingFields { view }
             | RtOp::PrepareFields { view }
-            | RtOp::ClassInstallFields { view } => rewrite(view),
+            | RtOp::ClassInstallFields { view } => check(view)?,
             RtOp::Cancel
             | RtOp::Widen
             | RtOp::GiveBack
@@ -263,5 +256,6 @@ impl RtOp {
             | RtOp::DropStaticStrings
             | RtOp::ReleaseStaticBytes => {}
         }
+        Ok(())
     }
 }

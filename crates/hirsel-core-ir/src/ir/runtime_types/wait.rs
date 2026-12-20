@@ -1,7 +1,7 @@
 use super::super::{HostOp, TypeId};
 use super::RtOp;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Wait {
     Host(HostOp),
     Join { r: TypeId },

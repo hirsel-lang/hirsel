@@ -3,7 +3,7 @@ use super::{
     Terminator, Ty, ValueId,
 };
 use super::{Identity, InstanceId, Module};
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Pools {
     pub values: Vec<ValueId>,
     pub steps: Vec<Step>,
@@ -11,7 +11,7 @@ pub struct Pools {
     pub arms: Vec<SwitchArm>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Body {
     pub callable_parameters: Vec<ValueId>,
     pub values: Vec<Ty>,

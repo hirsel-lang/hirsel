@@ -13,10 +13,6 @@ pub use hirsel_config_schema::install_layout::SOURCE_WORKER as WORKER_NAME;
 /// The largest operation descriptor is two window coordinates plus a PACK path.
 pub const MAX_REQUEST: usize = 1 + 16 + 1024;
 const INDEX_FILES: i32 = 78;
-const INDEX_BYTES: i32 = 79;
-const INDEX_FILE_BYTES: i32 = 80;
-const INDEX_LINE_BYTES: i32 = 81;
-const INDEX_LINES: i32 = 82;
 const INDEX_EXPORTS: i32 = 83;
 const INVALID_PATH: i32 = 74;
 const MISSING_PATH: i32 = 75;
@@ -43,12 +39,8 @@ pub(crate) fn run(
         service,
         WORKER_ARG,
         Caps {
-            input_bytes: bounds.max_raw_content_bytes,
             output_bytes: limit,
-            cpu_seconds: bounds.cpu_seconds,
-            memory_bytes: bounds.memory_bytes,
-            wall_ms: bounds.wall_ms,
-            diagnostics_bytes: bounds.diagnostics_bytes,
+            ..bounds.worker_caps()
         },
         bounds.diagnostics_bytes,
         cancelled,

@@ -36,7 +36,7 @@ impl Wire for ExportDeclaration {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HubSchemas {
     pub argument: Vec<u8>,
     pub result: Vec<u8>,
@@ -56,7 +56,7 @@ impl Wire for HubSchemas {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntryParameter {
     pub ty: String,
     pub name: String,
@@ -71,7 +71,7 @@ impl EntryParameter {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Site {
     pub file: std::sync::Arc<str>,
     pub line: u32,

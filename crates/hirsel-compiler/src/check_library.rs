@@ -56,6 +56,17 @@ pub struct CheckLibraryCaps {
 use hirsel_config_schema::registry as defaults;
 
 impl CheckLibraryCaps {
+    pub(crate) fn worker_caps(self) -> Caps {
+        Caps {
+            cpu_seconds: self.cpu_seconds,
+            memory_bytes: self.memory_bytes,
+            wall_ms: self.wall_ms,
+            input_bytes: self.max_raw_content_bytes,
+            output_bytes: self.output_bytes,
+            diagnostics_bytes: self.diagnostics_bytes,
+        }
+    }
+
     /// Normative registry admission caps from `docs/spec/registry.md` §2.
     pub const REGISTRY: Self = Self {
         cpu_seconds: defaults::DEFAULT_CHECK_CPU_SECONDS,
@@ -460,12 +471,8 @@ fn run_wire(
         service,
         WORKER_ARG,
         Caps {
-            cpu_seconds: caps.cpu_seconds,
-            memory_bytes: caps.memory_bytes,
-            wall_ms: caps.wall_ms,
             input_bytes: caps.max_total_content_bytes,
-            output_bytes: caps.output_bytes,
-            diagnostics_bytes: caps.diagnostics_bytes,
+            ..caps.worker_caps()
         },
         caps.diagnostics_bytes.saturating_add(id_line_len + tag_len),
         cancelled,

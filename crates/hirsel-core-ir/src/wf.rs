@@ -1628,9 +1628,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     })?;
                 }
                 Callee::Runtime(op) => {
-                    for t in op.types() {
-                        c.tid(t)?;
-                    }
+                    op.check_types(|t| c.tid(t))?;
                     if let RtOp::GluePush { frame } | RtOp::GluePop { frame } = op {
                         let shape = &c.m.types[frame.index()];
                         let fixed_ok = c.recipes.get(frame.index()).is_some_and(|r| {

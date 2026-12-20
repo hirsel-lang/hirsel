@@ -128,9 +128,6 @@ impl<'order, 'm, 'b> Write<'order, 'm, 'b> {
                 ty.write(self);
                 value.write(self);
             }
-            Static::DataWitness { .. } => {
-                unreachable!("unbound data witnesses are not retained code")
-            }
             Static::Computed { ty, constant } => {
                 2u8.write(self);
                 ty.write(self);

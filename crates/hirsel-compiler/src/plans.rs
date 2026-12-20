@@ -89,14 +89,13 @@ impl Plans {
         extra: &[&str],
         write: impl FnOnce(&mut dyn std::io::Write) -> io::Result<()> + Send,
     ) -> Result<Vec<u8>, String> {
-        let reply = worker::run_module_with(
+        let reply = worker::run_module(
             &self.service,
             0,
             &AtomicBool::new(false),
             plan,
             extra,
             CAPS,
-            CAPS.diagnostics_bytes,
             move |out| write(out),
         )
         .map_err(|refusal| format!("{} {plan}: {refusal:?}", self.name))?;

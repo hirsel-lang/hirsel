@@ -1,4 +1,4 @@
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LaneMap {
     Two([u8; 2]),
     Four([u8; 4]),
@@ -38,13 +38,13 @@ impl LaneMap {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SimdTernaryOp {
     FMulAdd,
     Select,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SimdOp {
     WrappingAdd,
     WrappingSub,
@@ -98,114 +98,6 @@ pub enum SimdOp {
     FNarrowPair,
 }
 impl SimdOp {
-    pub const ALL: [Self; 50] = [
-        Self::WrappingAdd,
-        Self::WrappingSub,
-        Self::SaturatingAdd,
-        Self::SaturatingSub,
-        Self::Eq,
-        Self::Lt,
-        Self::Splat,
-        Self::From,
-        Self::Swizzle,
-        Self::Cast,
-        Self::Any,
-        Self::Bitmask,
-        Self::BitAnd,
-        Self::BitOr,
-        Self::BitXor,
-        Self::BitNot,
-        Self::Shl,
-        Self::Shr,
-        Self::Lanes,
-        Self::WrappingMul,
-        Self::MaddI16,
-        Self::MulhiI16,
-        Self::PackSaturating,
-        Self::FNeg,
-        Self::FAbs,
-        Self::FSqrt,
-        Self::IsNan,
-        Self::IsFinite,
-        Self::Sum,
-        Self::ReduceMin,
-        Self::ReduceMax,
-        Self::ToBits,
-        Self::FromBits,
-        Self::FWiden,
-        Self::FWidenLow,
-        Self::FWidenHigh,
-        Self::FNarrow,
-        Self::FromInt,
-        Self::FAdd,
-        Self::FSub,
-        Self::FMul,
-        Self::FDiv,
-        Self::MinNumber,
-        Self::MaxNumber,
-        Self::Ne,
-        Self::Le,
-        Self::Gt,
-        Self::Ge,
-        Self::Dot,
-        Self::FNarrowPair,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::WrappingAdd => "wrapping_add",
-            Self::WrappingSub => "wrapping_sub",
-            Self::SaturatingAdd => "saturating_add",
-            Self::SaturatingSub => "saturating_sub",
-            Self::Eq => "eq",
-            Self::Lt => "lt",
-            Self::Splat => "splat",
-            Self::From => "from",
-            Self::Swizzle => "swizzle",
-            Self::Cast => "cast",
-            Self::Any => "any",
-            Self::Bitmask => "bitmask",
-            Self::BitAnd => "bit_and",
-            Self::BitOr => "bit_or",
-            Self::BitXor => "bit_xor",
-            Self::BitNot => "bit_not",
-            Self::Shl => "shl",
-            Self::Shr => "shr",
-            Self::Lanes => "lanes",
-            Self::WrappingMul => "wrapping_mul",
-            Self::MaddI16 => "madd_i16",
-            Self::MulhiI16 => "mulhi_i16",
-            Self::FNeg => "neg",
-            Self::FAbs => "abs",
-            Self::FSqrt => "sqrt",
-            Self::IsNan => "is_nan",
-            Self::IsFinite => "is_finite",
-            Self::Sum => "sum",
-            Self::ReduceMin => "reduce_min",
-            Self::ReduceMax => "reduce_max",
-            Self::ToBits => "to_bits",
-            Self::FromBits => "from_bits",
-            Self::FWiden => "widen",
-            Self::FWidenLow => "widen_low",
-            Self::FWidenHigh => "widen_high",
-            Self::FNarrow => "narrow",
-            Self::FromInt => "from_int",
-            Self::FAdd => "add",
-            Self::FSub => "sub",
-            Self::FMul => "mul",
-            Self::FDiv => "div",
-            Self::MinNumber => "min",
-            Self::MaxNumber => "max",
-            Self::Ne => "ne",
-            Self::Le => "le",
-            Self::Gt => "gt",
-            Self::Ge => "ge",
-            Self::Dot => "dot",
-            Self::FNarrowPair => "narrow_pair",
-            Self::PackSaturating => "pack_saturating",
-        }
-    }
-
     pub const fn binary(self) -> bool {
         matches!(
             self,

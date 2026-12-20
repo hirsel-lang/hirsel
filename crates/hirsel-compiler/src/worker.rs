@@ -36,38 +36,13 @@ pub(crate) fn run(
     )
 }
 
-/// Use the existing PACK-3 module process caps.
 pub(crate) fn run_module(
-    service: &Service,
-    input_bytes: u64,
-    cancelled: &AtomicBool,
-    arg: &str,
-    caps: Caps,
-    diagnostics_limit: usize,
-    write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
-) -> Result<Reply, Refusal> {
-    run_module_with(
-        service,
-        input_bytes,
-        cancelled,
-        arg,
-        &[],
-        caps,
-        diagnostics_limit,
-        write,
-    )
-}
-
-/// [`run_module`] with `extra` arguments after the worker's `arg`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_module_with(
     service: &Service,
     input_bytes: u64,
     cancelled: &AtomicBool,
     arg: &str,
     extra: &[&str],
     caps: Caps,
-    diagnostics_limit: usize,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
 ) -> Result<Reply, Refusal> {
     run_with(
@@ -75,7 +50,7 @@ pub(crate) fn run_module_with(
         arg,
         extra,
         caps,
-        diagnostics_limit,
+        caps.diagnostics_bytes,
         cancelled,
         write,
         &mut supervise::Bounded(caps.output_bytes as usize),

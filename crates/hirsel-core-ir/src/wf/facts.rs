@@ -21,7 +21,7 @@ mod relations;
 mod sizes;
 mod sorted;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod trans;
 
 use analysis::Analysis;

@@ -2,7 +2,7 @@ use crate::Static;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::{FieldTy, Layout, RecipeRow, Row, field_size};
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StaticValue {
     Bits(u64),
     Fields {
@@ -16,7 +16,7 @@ impl Static {
     pub fn literal_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes { bytes, .. } => Some(bytes),
-            Self::Aggregate { .. } | Self::Computed { .. } | Self::DataWitness { .. } => None,
+            Self::Aggregate { .. } | Self::Computed { .. } => None,
         }
     }
 

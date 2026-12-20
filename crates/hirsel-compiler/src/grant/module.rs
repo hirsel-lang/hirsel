@@ -138,8 +138,8 @@ impl Designation {
             input.len() as u64,
             cancelled,
             WORKER,
+            &[],
             bound.service.caps,
-            self.bounds.diagnostics_bytes,
             |out| {
                 out.write_all(&self.bounds.max_raw_content_bytes.to_le_bytes())?;
                 out.write_all(&(self.bounds.diagnostics_bytes as u64).to_le_bytes())?;

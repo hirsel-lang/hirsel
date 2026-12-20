@@ -1,7 +1,5 @@
 use std::marker::PhantomData;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(bound = "")]
 pub struct PoolRange<T> {
     pub start: u32,
     pub len: u32,

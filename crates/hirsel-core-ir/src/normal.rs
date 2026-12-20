@@ -456,7 +456,7 @@ impl<'m> BodyOrder<'m> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionAnnex {
     pub instructions: Vec<Option<Site>>,
     pub terminators: Vec<Option<Site>>,

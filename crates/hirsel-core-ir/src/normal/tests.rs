@@ -502,10 +502,8 @@ fn source_position_changes_only_the_matching_annex() {
     };
     module.functions[0].body.as_mut().unwrap().inst_anchors[1] = anchor(0, 0);
     let sources = SourceMap {
-        points: Default::default(),
         files: vec![crate::source::SourceFile {
             path: "main.hirsel".into(),
-            digest: hirsel_core_ids::ContentHash([0; 32]),
             text: "a\nb".into(),
         }],
         items: [(
@@ -795,7 +793,7 @@ fn local_row_permutation() {
 }
 
 #[test]
-fn versioned_flag_enters_the_body_and_release_copies_do_not() {
+fn versioned_flag_enters_the_body() {
     let mut module = checked(
         r#"core v1
             sig g0 = (u8) -> (u64)
@@ -809,14 +807,6 @@ fn versioned_flag_enters_the_body_and_release_copies_do_not() {
         "#,
     );
     let first = encode(&module, FuncId(0)).hash();
-    module
-        .code_variants
-        .insert(FuncId(0), ContentHash([0x31; 32]));
-    assert_eq!(
-        encode(&module, FuncId(0)).hash(),
-        first,
-        "A7 backend copies are outside checked code identity"
-    );
     module.functions[0].versioned = false;
     assert_ne!(
         encode(&module, FuncId(0)).hash(),

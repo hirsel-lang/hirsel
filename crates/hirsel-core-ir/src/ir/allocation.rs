@@ -2,7 +2,7 @@ use super::{AddressId, LayoutQuery, PlaceTy, TypeId, ValueId};
 use hirsel_core_layout::{FieldTy, Layout, RecipeRow, Repr, Row, TypeRef};
 use std::sync::Arc;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum AllocKind {
     Own { edge: Arc<FieldTy> },
     Environment { ty: TypeRef },
@@ -10,7 +10,7 @@ pub enum AllocKind {
     Resource { grant: u64, ty: TypeRef },
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AllocSize {
     Bytes(ValueId),
     Capacity(ValueId),
@@ -88,7 +88,7 @@ pub fn byte_carrier(shapes: &[Row], carrier: TypeId) -> bool {
     )
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AllocPlace {
     Current,
     Like(ValueId),
@@ -106,7 +106,7 @@ pub enum AllocPlace {
     PrivateBytes,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Counted {
     Rc,
     Arc,

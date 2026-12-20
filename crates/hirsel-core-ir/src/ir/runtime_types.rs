@@ -10,8 +10,8 @@ mod descriptor;
 mod fails;
 mod guest;
 pub use guest::GuestOp;
-mod remap;
 mod rows;
+mod type_refs;
 mod wait;
 mod writer_callback;
 use rows::{
@@ -123,7 +123,7 @@ pub struct RtSig {
     pub results: Vec<RtTy>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RtOp {
     Spawn {
         x: TypeId,

@@ -55,8 +55,8 @@ fn early_refusal_and_abort_disconnect_an_idle_source() {
         0,
         &AtomicBool::new(false),
         "unused",
+        &[],
         caps(),
-        caps().diagnostics_bytes,
         move |writer| {
             writer.write_all(b"head\n")?;
             writer.flush()?;
@@ -90,8 +90,8 @@ fn early_refusal_and_abort_disconnect_an_idle_source() {
                 0,
                 &cancelled,
                 "unused",
+                &[],
                 caps,
-                caps.diagnostics_bytes,
                 move |writer| {
                     if cancel {
                         ready.send(()).unwrap();

@@ -33,8 +33,8 @@ fn worker_success_requires_complete_input() {
             input.len() as u64,
             &AtomicBool::new(false),
             "ignored",
+            &[],
             caps(),
-            caps().diagnostics_bytes,
             |out| {
                 out.write_all(input)?;
                 if source_error {
@@ -108,8 +108,8 @@ os._exit(0)
                 1 << 20,
                 &AtomicBool::new(false),
                 "ignored",
+                &[],
                 compiler.caps,
-                compiler.caps.diagnostics_bytes,
                 |out| out.write_all(&vec![0; 1 << 20]),
             )
             .map(|_| ())
@@ -152,8 +152,8 @@ fn worker_pipe_output_and_diagnostics_keep_their_limits() {
             0,
             &AtomicBool::new(false),
             "ignored",
+            &[],
             limits,
-            limits.diagnostics_bytes,
             |_| Ok(()),
         )
         .map(|reply| (reply.status.code(), reply.diagnostics))

@@ -3,6 +3,7 @@ use crate::wf::guard_kill::{Site, recording, replay};
 use std::collections::BTreeMap;
 
 const CORPUS: &[fn()] = &[
+    crate::wf::facts::tests::transitivity_work_scales_with_new_guards,
     hostile::wf_refuses_each_hostile_module_by_the_rule_it_breaks,
     hostile::constants_out_of_range_are_refused,
     closed_type_identity_has_one_row_and_keeps_its_package,

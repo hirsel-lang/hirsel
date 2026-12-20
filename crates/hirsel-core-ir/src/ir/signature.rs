@@ -1,6 +1,6 @@
 use super::{PlaceTy, PtId, Ty, TypeId};
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Param {
     Value(Ty),
     Address { place: PlaceTy, loan: Loan },
@@ -73,7 +73,7 @@ impl Param {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Result_ {
     Value(Ty),
     Own(PtId),
@@ -107,18 +107,14 @@ impl Result_ {
     }
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
-)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Kept {
     pub into: Held,
     pub from: KeptFrom,
     pub fields: Vec<u32>,
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
-)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum KeptFrom {
     Place(u32),
     Region(u32),
@@ -133,23 +129,21 @@ impl KeptFrom {
     }
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
-)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Held {
     Result,
     Param(u32),
     Input(u32),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Loan {
     Mut,
     View,
     Take,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Signature {
     pub params: Vec<Param>,
     pub results: Vec<Result_>,
@@ -159,6 +153,7 @@ pub struct Signature {
 }
 
 impl Signature {
+    #[cfg(test)]
     pub fn new(params: Vec<Param>, results: Vec<Result_>, dest: Option<TypeId>) -> Self {
         let (anchors, never) = (vec![], false);
         Signature {

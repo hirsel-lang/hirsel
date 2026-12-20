@@ -39,7 +39,7 @@ use std::collections::HashMap;
 
 macro_rules! ids { ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
     $(#[$doc])*
-    #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
     pub struct $name(pub u32);
     impl $name {
         pub const fn index(self) -> usize {
@@ -55,13 +55,13 @@ ids!(
 mod pool;
 pub use pool::PoolRange;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum PlaceTy {
     Value(Ty),
     Declared(TypeId),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Step {
     Deref,
     Field(u32),
@@ -72,37 +72,21 @@ pub enum Step {
     Seq(SeqWord),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SeqWord {
     Data,
     Len,
     Cap,
 }
 
-impl SeqWord {
-    pub const fn offset(self) -> u64 {
-        match self {
-            Self::Data => 0,
-            Self::Len => 8,
-            Self::Cap => 16,
-        }
-    }
-    pub const fn ty(self, data: PtId) -> Ty {
-        match self {
-            Self::Data => Ty::Ptr(data),
-            Self::Len | Self::Cap => Ty::Scalar(Scalar::U64),
-        }
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AddressBase {
     Slot(SlotId),
     Value(ValueId),
     Address(AddressId),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AddressInfo {
     pub base: AddressBase,
     pub steps: PoolRange<Step>,
@@ -112,7 +96,7 @@ pub struct AddressInfo {
 mod scalar;
 pub use scalar::*;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CopyLen {
     Whole,
     Elements(ValueId),
@@ -128,13 +112,13 @@ impl CopyLen {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SpawnTypes {
     pub x: TypeId,
     pub r: TypeId,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Inst {
     Const {
         result: ValueId,
@@ -415,14 +399,14 @@ pub enum Inst {
     },
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Transfer {
     Plain,
     Move,
     Lend,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum LayoutQuery {
     FieldSize(FieldTy),
     HeldSize(TypeId),
@@ -434,7 +418,7 @@ pub enum LayoutQuery {
 mod raise;
 pub use raise::*;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Callee {
     Direct(FuncId),
     Indirect(ValueId),
@@ -443,13 +427,13 @@ pub enum Callee {
     Closure(AddressId),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Arg {
     Value(ValueId),
     Address(AddressId),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct CallSite {
     pub callee: Callee,
     pub signature: SigId,
@@ -459,20 +443,20 @@ pub struct CallSite {
     pub cold: bool,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Edge {
     pub target: BlockId,
     pub args: PoolRange<ValueId>,
     pub cold: bool,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SwitchArm {
     pub value: u64,
     pub edge: EdgeId,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Terminator {
     Jump(EdgeId),
     Branch {
@@ -494,7 +478,7 @@ pub enum Terminator {
     Propagate,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Block {
     pub params: PoolRange<ValueId>,
     pub insts: PoolRange<Inst>,
@@ -513,29 +497,27 @@ const _: () = {
     assert!(std::mem::align_of::<Block>() <= 4);
 };
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Anchor {
     pub item: ItemId,
     pub start: u32,
     pub end: u32,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct CompactRoot {
     pub ty: TypeId,
     pub width: u8,
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
-)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct InstanceKey {
     pub definition: DefPath,
     pub arguments: Vec<TypeId>,
     pub dictionaries: Vec<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Identity {
     pub definition: DefPath,
     pub dictionaries: Vec<String>,
@@ -600,33 +582,11 @@ pub struct Function {
     pub pack_export: bool,
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash,
-)]
-pub struct DataWitness {
-    pub plan: Vec<u8>,
-    pub result_slot: (u64, u64),
-    pub entries: Vec<(DefPath, DefPath)>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Static {
-    Bytes {
-        align: u32,
-        bytes: Vec<u8>,
-    },
-    Aggregate {
-        ty: TypeId,
-        value: StaticValue,
-    },
-    Computed {
-        ty: FieldTy,
-        constant: DefPath,
-    },
-    DataWitness {
-        string: TypeId,
-        request: std::sync::Arc<DataWitness>,
-    },
+    Bytes { align: u32, bytes: Vec<u8> },
+    Aggregate { ty: TypeId, value: StaticValue },
+    Computed { ty: FieldTy, constant: DefPath },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -638,7 +598,6 @@ pub struct Module {
     pub pointees: Vec<Pointee>,
     pub instances: Vec<InstanceKey>,
     pub functions: Vec<Function>,
-    pub code_variants: std::collections::BTreeMap<FuncId, ContentHash>,
 }
 
 pub fn writer_lookup_anchors() -> [Kept; 2] {

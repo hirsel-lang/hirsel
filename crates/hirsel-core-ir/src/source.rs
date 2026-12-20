@@ -1,22 +1,20 @@
-use hirsel_core_ids::{ContentHash, DefPath};
+use hirsel_core_ids::DefPath;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SourceMap {
     pub files: Vec<SourceFile>,
     pub items: BTreeMap<DefPath, ItemSource>,
-    pub points: BTreeMap<String, Vec<(u32, u32)>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceFile {
     pub path: String,
-    pub digest: ContentHash,
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ItemSource {
     pub file: u32,
     pub file_offset: u32,
@@ -28,20 +26,9 @@ impl SourceMap {
             .files
             .iter()
             .map(|file| {
-                let positions = match self.points.get(&file.path) {
-                    Some(points) => FilePositions::Ordinals(points),
-                    None => {
-                        let mut starts = vec![0];
-                        starts.extend(
-                            file.text
-                                .bytes()
-                                .enumerate()
-                                .filter_map(|(byte, b)| (b == b'\n').then_some(byte + 1)),
-                        );
-                        FilePositions::LineStarts(starts)
-                    }
-                };
-                (Arc::from(file.path.as_str()), positions)
+                let mut starts = vec![0];
+                starts.extend(file.text.match_indices('\n').map(|(byte, _)| byte + 1));
+                (Arc::from(file.path.as_str()), starts)
             })
             .collect();
         SourcePositions { map: self, files }
@@ -50,12 +37,7 @@ impl SourceMap {
 
 pub struct SourcePositions<'a> {
     map: &'a SourceMap,
-    files: Vec<(Arc<str>, FilePositions<'a>)>,
-}
-
-enum FilePositions<'a> {
-    Ordinals(&'a [(u32, u32)]),
-    LineStarts(Vec<usize>),
+    files: Vec<(Arc<str>, Vec<usize>)>,
 }
 
 impl SourcePositions<'_> {
@@ -67,29 +49,14 @@ impl SourcePositions<'_> {
         if !has_local_site(item) {
             return None;
         }
-        let (index, line, column) = self.item_position(item, start)?;
-        Some((Arc::clone(&self.files[index].0), line, column))
-    }
-
-    fn item_position(&self, item: &DefPath, start: u32) -> Option<(usize, u32, u32)> {
         let binding = self.map.items.get(item)?;
         let index = binding.file as usize;
         let offset = (binding.file_offset + start) as usize;
-        let (line, column) = self.file_position(index, offset)?;
-        Some((index, line, column))
-    }
-
-    pub fn file_position(&self, index: usize, offset: usize) -> Option<(u32, u32)> {
-        let (line, column) = match &self.files[index].1 {
-            FilePositions::Ordinals(points) => *points.get(offset)?,
-            FilePositions::LineStarts(starts) => {
-                let file = &self.map.files[index];
-                let line = starts.partition_point(|&start| start <= offset);
-                let column = file.text.get(starts[line - 1]..offset)?.chars().count() as u32 + 1;
-                (line as u32, column)
-            }
-        };
-        Some((line, column))
+        let (path, starts) = &self.files[index];
+        let line = starts.partition_point(|&start| start <= offset);
+        let text = &self.map.files[index].text;
+        let column = text.get(starts[line - 1]..offset)?.chars().count() as u32 + 1;
+        Some((Arc::clone(path), line as u32, column))
     }
 }
 
@@ -110,14 +77,12 @@ pub fn module_sources(module: &crate::Module) -> SourceMap {
         }
     }
     SourceMap {
-        points: BTreeMap::new(),
         files: module
             .items
             .iter()
             .zip(&ends)
             .map(|(item, &end)| SourceFile {
                 path: item.to_string(),
-                digest: ContentHash([0; 32]),
                 text: " ".repeat(end as usize),
             })
             .collect(),

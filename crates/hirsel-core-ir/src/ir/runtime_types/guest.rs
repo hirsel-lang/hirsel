@@ -1,7 +1,7 @@
 use hirsel_core_ids::native_import::{self, Symbol};
 
 /// The only operations on a live callback memory borrow (FFI-12).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GuestOp {
     Size,
     Read,

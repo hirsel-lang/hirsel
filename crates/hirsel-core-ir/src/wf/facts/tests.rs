@@ -685,7 +685,7 @@ thread_local! {
 }
 
 #[test]
-fn transitivity_work_scales_with_new_guards() {
+pub(crate) fn transitivity_work_scales_with_new_guards() {
     use std::fmt::Write;
 
     for n in [16, 32, 64] {

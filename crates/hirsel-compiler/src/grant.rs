@@ -86,14 +86,7 @@ impl Designation {
         let service = Service::new(
             self.worker.clone(),
             scratch.path().into(),
-            crate::Caps {
-                cpu_seconds: self.bounds.cpu_seconds,
-                memory_bytes: self.bounds.memory_bytes,
-                wall_ms: self.bounds.wall_ms,
-                input_bytes: self.bounds.max_raw_content_bytes,
-                output_bytes: self.bounds.output_bytes,
-                diagnostics_bytes: self.bounds.diagnostics_bytes,
-            },
+            self.bounds.worker_caps(),
             self.workers,
             self.queue,
             u64::MAX,

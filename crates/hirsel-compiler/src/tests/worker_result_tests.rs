@@ -142,8 +142,8 @@ fn guest_producer_keeps_custody_and_output_cap() {
             0,
             &AtomicBool::new(false),
             grant::module::EVALUATE_WORKER,
+            &[],
             bounds,
-            bounds.diagnostics_bytes,
             |_| Ok(()),
         )
         .err(),
@@ -269,8 +269,8 @@ sys.stderr.write('confined\\n')",
             0,
             &AtomicBool::new(false),
             grant::module::EVALUATE_WORKER,
+            &[],
             bounds,
-            bounds.diagnostics_bytes,
             |_| Ok(()),
         )
     };

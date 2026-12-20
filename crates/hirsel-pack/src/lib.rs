@@ -55,6 +55,7 @@ pub struct Report {
     pub quarantined: Option<ContentHash>,
 }
 
+#[cfg(test)]
 impl Report {
     pub fn span<'a>(&self, module: &hirsel_mod::Module<'a>) -> Option<&'a str> {
         let (_, offset) = self.hit?;

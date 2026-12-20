@@ -2,10 +2,8 @@ mod allocation;
 mod descriptor_text;
 mod raise_text;
 mod runtime;
-mod simd_text;
 mod tokens;
 mod value_text;
-pub use runtime::rt;
 use tokens::tokens;
 
 use crate::ir::*;
@@ -14,15 +12,13 @@ use hirsel_core_ids::DefPath;
 macro_rules! names {
     ($ty:ident { $($v:ident = $s:literal),* $(,)? }) => {
         impl $ty {
-            pub const fn name(self) -> &'static str {
-                match self { $(Self::$v => $s),* }
-            }
-            pub fn from_name(name: &str) -> Option<Self> {
+            fn from_name(name: &str) -> Option<Self> {
                 match name { $($s => Some(Self::$v),)* _ => None }
             }
         }
     };
 }
+mod simd_text;
 names!(UnaryOp { Neg = "neg", Not = "not", BitNot = "bitnot" });
 names!(BinaryOp {
     Add = "add", Sub = "sub", Mul = "mul", Div = "div", Rem = "rem", Shl = "shl", Shr = "shr",
@@ -1036,13 +1032,12 @@ impl BodyParser {
                     "join_rec" => RtOp::Returnable(Wait::Join { r: tys(1)?[0] }),
                     "conn_send_rec" => RtOp::Returnable(Wait::ConnSend { item: tys(1)?[0] }),
                     "conn_receive_rec" => RtOp::Returnable(Wait::ConnReceive { item: tys(1)?[0] }),
-                    name if let Some(op) = name
-                        .strip_suffix("_rec")
-                        .and_then(|n| HostOp::ALL.iter().copied().find(|op| op.name() == n)) =>
+                    name if let Some(op) =
+                        name.strip_suffix("_rec").and_then(HostOp::from_name) =>
                     {
                         RtOp::Returnable(Wait::Host(op))
                     }
-                    _ => match HostOp::ALL.iter().copied().find(|op| op.name() == name) {
+                    _ => match HostOp::from_name(name) {
                         Some(op) => RtOp::Host(op),
                         None => return Err(format!("unknown engine operation `{t}`")),
                     },
@@ -1268,26 +1263,12 @@ impl Parser {
 
     fn function(&mut self) -> R<()> {
         let n = self.module.functions.len() as u32;
-        let (instance, signature, code, versioned, cold, pack_export, external) = {
+        let (instance, signature, versioned, cold, pack_export, external) = {
             let mut l = self.line().unwrap();
             l.next()?;
             expect_index(&mut l, 'f', n)?;
             let instance = InstanceId(l.id('n')?);
             let signature = SigId(l.id('g')?);
-            let code = if l.eat("code") {
-                let text = l.next()?;
-                if text.len() != 64 || !text.is_ascii() {
-                    return Err("bad code identity".into());
-                }
-                let mut bytes = [0u8; 32];
-                for (i, byte) in bytes.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
-                        .map_err(|_| "bad code identity")?;
-                }
-                Some(hirsel_core_ids::ContentHash(bytes))
-            } else {
-                None
-            };
             let versioned = l.eat("versioned");
             let cold = l.eat("cold");
             let pack_export = l.eat("pack_export");
@@ -1296,20 +1277,9 @@ impl Parser {
                 l.expect("{")?;
             }
             l.end()?;
-            (
-                instance,
-                signature,
-                code,
-                versioned,
-                cold,
-                pack_export,
-                external,
-            )
+            (instance, signature, versioned, cold, pack_export, external)
         };
         let body = if external { None } else { Some(self.body()?) };
-        if let Some(hash) = code {
-            self.module.code_variants.insert(FuncId(n), hash);
-        }
         self.module.functions.push(Function {
             instance,
             signature,

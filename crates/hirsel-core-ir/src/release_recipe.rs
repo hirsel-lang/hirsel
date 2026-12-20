@@ -32,6 +32,7 @@ pub struct InlineGroup {
 }
 
 impl InlineGroup {
+    #[cfg(test)]
     pub fn from_group(hash: ContentHash, group: &Group) -> Option<Self> {
         let [member] = group.members.as_slice() else {
             return None;

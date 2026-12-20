@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RaiseCause {
     Unwrap(Option<AddressId>),
     Bounds,

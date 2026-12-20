@@ -3,7 +3,7 @@ use hirsel_core_layout::{FieldTy, Handle, PtRef, RefMap, RefVisit, SigRef, TypeR
 
 pub type PtId = PtRef;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum TokenKind {
     Region,
     RegionEntry,
@@ -15,7 +15,7 @@ pub enum TokenKind {
     Env,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Pointee {
     Place(PlaceTy),
     Node(FieldTy),
@@ -65,7 +65,7 @@ impl Pointee {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CarrierKind {
     Empty,
     Block {
