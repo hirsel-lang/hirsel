@@ -29,6 +29,29 @@ fn sized(blocks: usize) -> Image {
     image
 }
 
+#[test]
+fn encoding_orders_permuted_fixups_across_blocks() {
+    let mut img = sized(5);
+    img.text[2 * BLOCK..3 * BLOCK].fill(0);
+    let prototype = img.text_fixups[0];
+    let mut expected = (0..6000)
+        .map(|i| crate::Fixup {
+            site: 8 * i + 1,
+            ..prototype
+        })
+        .collect::<Vec<_>>();
+    expected.push(crate::Fixup {
+        site: 4 * BLOCK as u32 + 1,
+        ..prototype
+    });
+    img.text_fixups = expected.iter().rev().copied().collect();
+    let bytes = img.encode_ref();
+    let module = crate::Module::parse(&bytes).unwrap();
+    assert_eq!(module.text(), img.text);
+    assert!(module.text_fixups().eq(expected));
+    assert_eq!(named(&bytes[..]).unwrap().1, crate::digest(&bytes));
+}
+
 fn verified(bytes: &[u8]) -> Verified {
     let (_, digest) = named(bytes).unwrap();
     let cold = assemble(bytes, digest, None).unwrap();

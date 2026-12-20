@@ -1,9 +1,4 @@
-//! The `Compiler` service's supervisor (PACK-3).
-//!
-//! A pack host links this crate and no compiler. [`Service::compile`] runs one compile
-//! in a worker process, the `hirsel` tool, under the service's caps, and answers with a
-//! checked module or one [`Refusal`]. Whatever the worker does, the caller's process
-//! only waits: it holds no worker memory and it stops waiting at the wall deadline.
+//! Supervision for pinned plans, compiler grants and pack host workers.
 
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
@@ -15,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub mod admission;
+mod admission;
 use admission::{Grant, Seat};
 pub mod check_library;
 pub mod grant;
@@ -23,26 +18,22 @@ mod grant_settings;
 pub use grant_settings::GrantSettings;
 mod host;
 mod module_settings;
-pub mod os_worker;
+mod os_worker;
 mod pinned;
 pub mod plans;
-pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
-mod publication;
 pub use module_settings::{DEFAULT_RETIRED_BYTES, ModulePolicy};
-pub mod read_source;
+use pinned::PinnedWorker;
+pub use pinned::worker_digest;
+mod read_source;
 mod supervise;
 mod worker;
-pub mod workspace;
+mod workspace;
 
-pub use hirsel_core_ids::module_build::{
-    ExportSelection, PUBLICATION_UNSUPPORTED_EXIT, PUBLICATION_WORKER, PublishRequest,
+use check_library::{
+    AuthorityVerdict, CheckLibraryCaps, CheckLibraryRequest, CheckedBinding, CheckedLibrary,
+    HistoryRow, LibraryEntry, parse_digest,
 };
-
-pub use check_library::{
-    AuthorityCard, AuthorityVerdict, CanonicalError, CarriedAuthority, CheckLibraryCaps,
-    CheckLibraryRequest, CheckedBinding, CheckedHeader, CheckedLibrary, HistoryRow, InterfaceItem,
-    InterfaceModule, InterfaceV1, LibraryEntry, ReachedAuthority, canonical_json, parse_digest,
-};
+pub use hirsel_core_ids::module_build::ExportSelection;
 
 #[cfg(test)]
 hirsel_guard::install!();
@@ -199,10 +190,7 @@ fn module_reply_io(error: std::io::Error) -> Refusal {
 }
 
 /// Write one checked instance selection to a PACK-3 worker request.
-pub fn write_export_selection(
-    mut out: impl Write,
-    selection: &ExportSelection,
-) -> std::io::Result<()> {
+fn write_export_selection(mut out: impl Write, selection: &ExportSelection) -> std::io::Result<()> {
     serde_json::to_writer(&mut out, selection)?;
     out.write_all(b"\n")
 }
@@ -259,7 +247,7 @@ impl Service {
     /// the executable against its pin before it takes a seat or sends a byte,
     /// and refuses a missing or substituted one. A service without this
     /// binding refuses every source read.
-    pub fn with_read_source(
+    fn with_read_source(
         mut self,
         worker: PinnedWorker,
         running: hirsel_core_ids::hirsel_version::Core,
@@ -280,7 +268,7 @@ impl Service {
     /// Serve OS compiler worker commands (`--hirsel-plan-dependencies`,
     /// `--hirsel-check-app`) with the pinned `worker`, verifying it before every
     /// run.
-    pub fn with_os_worker(mut self, worker: PinnedWorker) -> Self {
+    fn with_os_worker(mut self, worker: PinnedWorker) -> Self {
         self.os_worker = Ok(pinned::Pinned::new(os_worker::WORKER_NAME, worker));
         self
     }
@@ -313,7 +301,8 @@ impl Service {
         self.grant.take(input_bytes)
     }
 
-    pub fn compile(&self, request: &Request<'_>) -> Result<Built, Refusal> {
+    #[cfg(test)]
+    fn compile(&self, request: &Request<'_>) -> Result<Built, Refusal> {
         self.compile_exports(request, &[])
     }
 

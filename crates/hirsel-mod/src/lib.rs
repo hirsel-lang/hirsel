@@ -14,12 +14,11 @@ pub use assemble::{
     assemble_file, assemble_with_mode, named, named_historical,
 };
 pub use geometry::{BLOCK, Block, Density, File, Geometry, Part, SectionId};
-pub use write::{Dirty, ModuleFile, TextBand, WriteState, Written};
 
 pub use read::{
     ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, DevBinding, Handoff,
     InstallEntry, Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind,
-    ServingRecipe, has_bindings_getter,
+    ServingRecipe,
 };
 pub use rows::{ROWS, abi, private_runner_row, registered_row, rows_digest};
 
@@ -122,14 +121,6 @@ impl Backend {
         matches!(self, Self::Cranelift)
     }
 
-    pub const fn required_density(self) -> Option<Density> {
-        match self {
-            Self::Direct => Some(Density::Edit),
-            Self::Llvm => Some(Density::Packed),
-            Self::Cranelift => None,
-        }
-    }
-
     pub const fn admits_density(self, density: Density) -> bool {
         match self {
             Self::Direct => matches!(density, Density::Edit),
@@ -183,7 +174,7 @@ impl Header {
     }
 }
 
-pub use geometry::{digest, digest_file};
+pub use geometry::digest;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -283,7 +274,6 @@ pub struct Fixup {
 
 pub const PREPARE: &str = "hirsel_pack_prepare";
 pub const CLASS_INSTALL: &str = "hirsel_pack_class_install";
-pub const SERVING_FACTORY: &str = "hirsel_pack_serve";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -335,9 +325,9 @@ pub struct Span {
 /// A module to write. `data` excludes the [`SLOTS`], which the writer puts first;
 /// every data offset in a fixup or entry counts them.
 #[derive(Clone, Debug)]
-pub struct Image<Text = Vec<u8>> {
+pub struct Image {
     pub header: Header,
-    pub text: Text,
+    pub text: Vec<u8>,
     pub data: Vec<u8>,
     pub imports: Vec<u32>,
     pub text_fixups: Vec<Fixup>,
@@ -347,35 +337,4 @@ pub struct Image<Text = Vec<u8>> {
     pub cfi: Vec<u8>,
     pub sites: Vec<u8>,
     pub names: Vec<String>,
-}
-
-impl<Text> Image<Text> {
-    pub fn map_text<T>(self, map: impl FnOnce(Text) -> T) -> Image<T> {
-        let Self {
-            header,
-            text,
-            data,
-            imports,
-            text_fixups,
-            data_fixups,
-            entries,
-            spans,
-            cfi,
-            sites,
-            names,
-        } = self;
-        Image {
-            header,
-            text: map(text),
-            data,
-            imports,
-            text_fixups,
-            data_fixups,
-            entries,
-            spans,
-            cfi,
-            sites,
-            names,
-        }
-    }
 }

@@ -423,7 +423,7 @@ else:
     let path = dir.path().join("worker");
     fs::write(&path, PEER).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let digest = ContentHash::of_parts(crate::WORKER_DIGEST_DOMAIN, [PEER]);
+    let digest = ContentHash::of_parts(crate::pinned::WORKER_DIGEST_DOMAIN, [PEER]);
     let pin = ContentHash::of_parts(
         "hirsel.closed-guest-install.v1",
         [

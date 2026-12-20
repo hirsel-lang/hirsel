@@ -206,7 +206,7 @@ fn diagnostic(
 ) -> String {
     let cpu = cpu.map_or_else(|| "unavailable".into(), |t| t.as_millis().to_string());
     let prefix = match stage {
-        "workspace" | "check-app" | "check-library" | "read-source" => "host.registry.check.",
+        "check-app" | "check-library" | "read-source" => "host.registry.check.",
         _ => "",
     };
     format!(
@@ -219,7 +219,7 @@ fn diagnostic(
 }
 
 #[test]
-fn workspace_limit_diagnostic_distinguishes_cpu_and_elapsed_time() {
+fn check_app_limit_diagnostic_distinguishes_cpu_and_elapsed_time() {
     let caps = crate::Caps {
         cpu_seconds: 3,
         wall_ms: 800,
@@ -229,7 +229,7 @@ fn workspace_limit_diagnostic_distinguishes_cpu_and_elapsed_time() {
         diagnostics_bytes: 256,
     };
     let message = diagnostic(
-        "workspace",
+        "check-app",
         Limit::Wall,
         caps,
         Some(Duration::from_millis(27)),
@@ -237,7 +237,7 @@ fn workspace_limit_diagnostic_distinguishes_cpu_and_elapsed_time() {
     );
     assert_eq!(
         message,
-        "compiler worker stage=workspace limit=Wall cpu_ms=27 elapsed_ms=801 host.registry.check.cpu_seconds=3 host.registry.check.wall_ms=800 host.registry.check.memory_bytes=4096"
+        "compiler worker stage=check-app limit=Wall cpu_ms=27 elapsed_ms=801 host.registry.check.cpu_seconds=3 host.registry.check.wall_ms=800 host.registry.check.memory_bytes=4096"
     );
 }
 

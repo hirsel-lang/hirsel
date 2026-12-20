@@ -104,7 +104,10 @@ pub fn pure() -> u64 { 1 }
             CheckedBinding::Toolchain { .. }
         ]
     ));
-    assert_eq!(checked.canonical_json_bytes().unwrap(), checked.facts_bytes);
+    assert_eq!(
+        checked.to_canonical_json().unwrap().as_bytes(),
+        checked.facts_bytes
+    );
     assert_eq!(
         checked.interface.modules[0].doc.as_deref(),
         Some("Name resolution helpers.")

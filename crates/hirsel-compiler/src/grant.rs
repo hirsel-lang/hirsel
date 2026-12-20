@@ -15,9 +15,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
 
-pub mod app;
-pub mod dependencies;
-pub mod module;
+pub(crate) mod app;
+pub(crate) mod dependencies;
+pub(crate) mod module;
 mod prepared;
 
 pub(crate) struct Bound {
@@ -42,7 +42,8 @@ pub struct Designation {
 }
 
 impl Designation {
-    pub fn new(worker: PathBuf, settings: GrantSettings) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(worker: PathBuf, settings: GrantSettings) -> Self {
         Self::with_pins(worker, settings, [0; 32], [0; 32])
     }
 
@@ -203,12 +204,13 @@ impl Designation {
         check_reply(checked, self.bounds)
     }
 
-    /// Dispatch the private, length-delimited core.compiler row.
-    pub fn check(&self, input: &[u8]) -> (u64, Vec<u8>) {
+    #[cfg(test)]
+    pub(crate) fn check(&self, input: &[u8]) -> (u64, Vec<u8>) {
         self.check_cancellable(input, &AtomicBool::new(false))
     }
 
-    pub fn check_cancellable(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
+    #[cfg(test)]
+    fn check_cancellable(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
         if input.is_empty() {
             return self.input_limits();
         }
@@ -521,7 +523,7 @@ pub(crate) fn refusal(error: Refusal) -> (u64, Vec<u8>) {
 }
 
 /// Bounded binary reply shared by the compiler grant and its workers.
-pub struct Reply {
+pub(crate) struct Reply {
     pub bytes: Vec<u8>,
     pub limit: usize,
 }

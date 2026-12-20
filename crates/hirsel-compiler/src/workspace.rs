@@ -1,5 +1,4 @@
 use crate::Refusal;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 pub struct Reader<'a>(pub &'a [u8]);
@@ -40,33 +39,5 @@ impl<'a> Reader<'a> {
         } else {
             Err(invalid())
         }
-    }
-}
-
-#[derive(Default)]
-pub struct Dependents<T: Ord>(BTreeMap<T, Vec<T>>);
-
-impl<T: Ord + Clone> Dependents<T> {
-    pub fn record(&mut self, caller: T, callee: T) {
-        self.0.entry(callee).or_default().push(caller);
-    }
-
-    pub fn search<E>(
-        &self,
-        definition: T,
-        transitive: bool,
-        mut check: impl FnMut() -> Result<(), E>,
-    ) -> Result<BTreeSet<T>, E> {
-        let mut pending = vec![definition.clone()];
-        let mut found = BTreeSet::new();
-        while let Some(next) = pending.pop() {
-            for caller in self.0.get(&next).into_iter().flatten() {
-                check()?;
-                if *caller != definition && found.insert(caller.clone()) && transitive {
-                    pending.push(caller.clone());
-                }
-            }
-        }
-        Ok(found)
     }
 }

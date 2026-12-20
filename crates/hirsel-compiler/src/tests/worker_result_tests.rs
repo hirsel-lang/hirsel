@@ -1,6 +1,6 @@
 use super::{
-    Caps, ContentHash, Limit, PublishRequest, Refusal, Service, assert_scratch_empty, caps, grant,
-    read_source, read_source_worker_path, real_worker_path, refusal, service, worker,
+    Caps, Limit, Refusal, Service, assert_scratch_empty, caps, grant, read_source,
+    read_source_worker_path, real_worker_path, refusal, service, worker,
 };
 
 #[test]
@@ -11,29 +11,6 @@ fn explicit_tool_refusal_is_distinct_from_worker_termination() {
             caps()
         ),
         Refusal::ToolRefusal("link tool refused\n".into())
-    );
-}
-
-#[test]
-fn publication_worker_preserves_unsupported_and_tool_refusals() {
-    let dir = tempfile::tempdir().unwrap();
-    let request = PublishRequest {
-        recipe: ContentHash([1; 32]),
-        name: "published".into(),
-        address: ContentHash([2; 32]),
-        signature: ContentHash([3; 32]),
-    };
-    let compile = |status| {
-        let script = format!("echo 'publication refused' >&2; exit {status}");
-        service(dir.path(), &script, caps(), 1, 0).compile_publication(&request, b"bundle")
-    };
-    assert_eq!(
-        compile(2),
-        Err(Refusal::Unsupported("publication refused\n".into()))
-    );
-    assert_eq!(
-        compile(1),
-        Err(Refusal::ToolRefusal("publication refused\n".into()))
     );
 }
 
@@ -118,27 +95,18 @@ pub(super) fn configured_caps() {
     let dir = tempfile::tempdir().unwrap();
     let request = request(Target::X86_64Linux);
     let source_bytes = (FILES[0].0.len() + FILES[0].1.len()) as u64;
-    use hirsel_config_schema::{Config, host_v1::PackSession};
-    let config = format!(
-        "host_v1.PackSession(host:PackHost(compiler:Some(ModuleSettings(input_bytes:Some({}), retired_code_bytes:Some(17)))))",
-        source_bytes - 1
-    );
-    let config = PackSession::read(config.as_bytes(), Default::default()).unwrap();
-    let module = ModulePolicy::resolve(
-        config.host.compiler.as_ref(),
-        &["host.compiler.queue=0"],
+    let module = ModulePolicy::bind(
+        Caps {
+            input_bytes: source_bytes - 1,
+            ..caps()
+        },
+        1,
+        0,
+        17,
         2 << 30,
     )
     .unwrap();
     assert_eq!(module.retired_code_bytes(), 17);
-    assert!(
-        ModulePolicy::resolve(
-            config.host.compiler.as_ref(),
-            &["host.compiler.input_bytes=1"],
-            2 << 30
-        )
-        .is_err()
-    );
     let d = CheckLibraryCaps::REGISTRY;
     let one_worker = d.memory_bytes + d.output_bytes + d.diagnostics_bytes as u64;
     let one_call = d.max_raw_content_bytes + 96 + d.output_bytes;

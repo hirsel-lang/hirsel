@@ -170,10 +170,10 @@ impl GrantSettings {
     }
 }
 
-pub(super) struct Assignments<'a>(BTreeMap<&'a str, &'a str>);
+struct Assignments<'a>(BTreeMap<&'a str, &'a str>);
 
 impl<'a> Assignments<'a> {
-    pub(super) fn new(assignments: &[&'a str]) -> Result<Self, String> {
+    fn new(assignments: &[&'a str]) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
         for assignment in assignments {
             let (key, value) = assignment
@@ -186,7 +186,7 @@ impl<'a> Assignments<'a> {
         Ok(Self(fields))
     }
 
-    pub(super) fn number(&mut self, key: &str, file: Option<u64>) -> Result<Option<u64>, String> {
+    fn number(&mut self, key: &str, file: Option<u64>) -> Result<Option<u64>, String> {
         match (self.0.remove(key), file) {
             (Some(_), Some(_)) => Err(format!(
                 "{key}: assigned on the command line and in the settings file"
@@ -199,7 +199,7 @@ impl<'a> Assignments<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> Result<(), String> {
+    fn finish(self) -> Result<(), String> {
         if let Some((key, _)) = self.0.first_key_value() {
             return Err(format!("unknown compiler setting {key}"));
         }

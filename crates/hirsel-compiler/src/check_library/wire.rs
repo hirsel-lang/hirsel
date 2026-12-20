@@ -1,8 +1,6 @@
 //! HCL2 worker request framing and canonical library facts.
 use super::{CheckLibraryCaps, CheckLibraryRequest, HistoryRow};
-use hirsel_core_ids::{ContentHash, jcs};
-use serde_json::Value;
-use std::fmt;
+use hirsel_core_ids::ContentHash;
 use std::io::{self, BufRead, Write};
 
 #[cfg(test)]
@@ -136,104 +134,109 @@ pub(super) fn write_wire_history(
     writer.flush()
 }
 
-/// Why a [`serde_json::Value`] has no RFC 8785 spelling in a sink.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CanonicalError {
-    /// An integer that is not exactly an IEEE 754 double. ECMAScript would
-    /// round it, so it has no canonical spelling of its own value.
-    Number(String),
-    Sink,
-}
-
-impl fmt::Display for CanonicalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Number(text) => write!(
-                f,
-                "{text} is not exactly an IEEE 754 double, so RFC 8785 cannot spell it"
-            ),
-            Self::Sink => f.write_str("the canonical JSON sink refused a write"),
-        }
-    }
-}
-
-impl std::error::Error for CanonicalError {}
-
-impl From<fmt::Error> for CanonicalError {
-    fn from(_: fmt::Error) -> Self {
-        Self::Sink
-    }
-}
-
-/// Format a [`serde_json::Value`] as RFC 8785 canonical UTF-8 JSON with no
-/// trailing newline.
-pub fn canonical_json(value: &Value) -> Result<String, CanonicalError> {
-    let mut out = String::new();
-    write_canonical_json(value, &mut out)?;
-    Ok(out)
-}
-
-/// Write `value` as RFC 8785 canonical JSON: the one canonical-JSON writer
-/// over [`serde_json::Value`].
-pub fn write_canonical_json(
-    value: &Value,
-    out: &mut impl fmt::Write,
-) -> Result<(), CanonicalError> {
-    match value {
-        Value::Null => out.write_str("null")?,
-        Value::Bool(true) => out.write_str("true")?,
-        Value::Bool(false) => out.write_str("false")?,
-        Value::Number(number) => {
-            // An integer takes ECMAScript's spelling of the double it equals;
-            // one that no double equals is refused rather than rounded.
-            let exact = number
-                .as_u64()
-                .map(i128::from)
-                .or_else(|| number.as_i64().map(i128::from));
-            let double = match exact {
-                Some(exact) if exact as f64 as i128 == exact => exact as f64,
-                Some(exact) => return Err(CanonicalError::Number(exact.to_string())),
-                None => number
-                    .as_f64()
-                    .ok_or_else(|| CanonicalError::Number(number.to_string()))?,
-            };
-            let text =
-                jcs::number(double).ok_or_else(|| CanonicalError::Number(number.to_string()))?;
-            out.write_str(&text)?;
-        }
-        Value::String(text) => jcs::write_string(text, out)?,
-        Value::Array(items) => {
-            out.write_char('[')?;
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.write_char(',')?;
-                }
-                write_canonical_json(item, out)?;
-            }
-            out.write_char(']')?;
-        }
-        Value::Object(map) => {
-            out.write_char('{')?;
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_by(|(a, _), (b, _)| jcs::key_order(a, b));
-            for (index, (key, val)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    out.write_char(',')?;
-                }
-                jcs::write_string(key, out)?;
-                out.write_char(':')?;
-                write_canonical_json(val, out)?;
-            }
-            out.write_char('}')?;
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+pub(super) use canonical::canonical_json;
 
 #[cfg(test)]
-mod jcs_laws {
-    use super::*;
+mod canonical {
+    use hirsel_core_ids::jcs;
+    use serde_json::Value;
+    use std::fmt;
+
+    /// Why a [`serde_json::Value`] has no RFC 8785 spelling in a sink.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CanonicalError {
+        /// An integer that is not exactly an IEEE 754 double. ECMAScript would
+        /// round it, so it has no canonical spelling of its own value.
+        Number(String),
+        Sink,
+    }
+
+    impl fmt::Display for CanonicalError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Number(text) => write!(
+                    f,
+                    "{text} is not exactly an IEEE 754 double, so RFC 8785 cannot spell it"
+                ),
+                Self::Sink => f.write_str("the canonical JSON sink refused a write"),
+            }
+        }
+    }
+
+    impl std::error::Error for CanonicalError {}
+
+    impl From<fmt::Error> for CanonicalError {
+        fn from(_: fmt::Error) -> Self {
+            Self::Sink
+        }
+    }
+
+    /// Format a [`serde_json::Value`] as RFC 8785 canonical UTF-8 JSON with no
+    /// trailing newline.
+    pub fn canonical_json(value: &Value) -> Result<String, CanonicalError> {
+        let mut out = String::new();
+        write_canonical_json(value, &mut out)?;
+        Ok(out)
+    }
+
+    /// Write `value` as RFC 8785 canonical JSON: the one canonical-JSON writer
+    /// over [`serde_json::Value`].
+    fn write_canonical_json(
+        value: &Value,
+        out: &mut impl fmt::Write,
+    ) -> Result<(), CanonicalError> {
+        match value {
+            Value::Null => out.write_str("null")?,
+            Value::Bool(true) => out.write_str("true")?,
+            Value::Bool(false) => out.write_str("false")?,
+            Value::Number(number) => {
+                // An integer takes ECMAScript's spelling of the double it equals;
+                // one that no double equals is refused rather than rounded.
+                let exact = number
+                    .as_u64()
+                    .map(i128::from)
+                    .or_else(|| number.as_i64().map(i128::from));
+                let double = match exact {
+                    Some(exact) if exact as f64 as i128 == exact => exact as f64,
+                    Some(exact) => return Err(CanonicalError::Number(exact.to_string())),
+                    None => number
+                        .as_f64()
+                        .ok_or_else(|| CanonicalError::Number(number.to_string()))?,
+                };
+                let text = jcs::number(double)
+                    .ok_or_else(|| CanonicalError::Number(number.to_string()))?;
+                out.write_str(&text)?;
+            }
+            Value::String(text) => jcs::write_string(text, out)?,
+            Value::Array(items) => {
+                out.write_char('[')?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.write_char(',')?;
+                    }
+                    write_canonical_json(item, out)?;
+                }
+                out.write_char(']')?;
+            }
+            Value::Object(map) => {
+                out.write_char('{')?;
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_by(|(a, _), (b, _)| jcs::key_order(a, b));
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        out.write_char(',')?;
+                    }
+                    jcs::write_string(key, out)?;
+                    out.write_char(':')?;
+                    write_canonical_json(val, out)?;
+                }
+                out.write_char('}')?;
+            }
+        }
+        Ok(())
+    }
 
     /// Floats take ECMAScript's spelling and keys UTF-16 order (RFC 8785).
     /// The expected bytes are an ECMAScript engine's `JSON.stringify` of

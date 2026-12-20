@@ -58,7 +58,7 @@ fn worker_success_requires_complete_input() {
 
 #[test]
 fn wall_deadline_covers_inherited_pipes_after_the_worker_exits() {
-    for (publication, fd) in [(false, 2), (true, 0), (true, 1), (true, 2)] {
+    for (piped, fd) in [(false, 2), (true, 0), (true, 1), (true, 2)] {
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
             r#"import os
@@ -102,19 +102,19 @@ os._exit(0)
         compiler.grant = Grant::new(1, 0, compiler.caps.input_bytes);
 
         let start = Instant::now();
-        let result = if publication {
-            let hash = ContentHash([0; 32]);
-            compiler.compile_publication(
-                &PublishRequest {
-                    recipe: hash,
-                    name: "test".into(),
-                    address: hash,
-                    signature: hash,
-                },
-                &vec![0; 1 << 20],
+        let result = if piped {
+            worker::run_module(
+                &compiler,
+                1 << 20,
+                &AtomicBool::new(false),
+                "ignored",
+                compiler.caps,
+                compiler.caps.diagnostics_bytes,
+                |out| out.write_all(&vec![0; 1 << 20]),
             )
+            .map(|_| ())
         } else {
-            compiler.compile(&request(Target::X86_64Linux))
+            compiler.compile(&request(Target::X86_64Linux)).map(|_| ())
         };
         let elapsed = start.elapsed();
         let retained =
@@ -140,21 +140,23 @@ os._exit(0)
 }
 
 #[test]
-fn publication_pipe_output_and_diagnostics_keep_their_limits() {
+fn worker_pipe_output_and_diagnostics_keep_their_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let hash = ContentHash([0; 32]);
-    let request = PublishRequest {
-        recipe: hash,
-        name: "test".into(),
-        address: hash,
-        signature: hash,
-    };
     let run = |script| {
         let limits = Caps {
             diagnostics_bytes: 4,
             ..caps()
         };
-        service(dir.path(), script, limits, 1, 0).compile_publication(&request, &[])
+        worker::run_module(
+            &service(dir.path(), script, limits, 1, 0),
+            0,
+            &AtomicBool::new(false),
+            "ignored",
+            limits,
+            limits.diagnostics_bytes,
+            |_| Ok(()),
+        )
+        .map(|reply| (reply.status.code(), reply.diagnostics))
     };
 
     assert_eq!(
@@ -163,7 +165,7 @@ fn publication_pipe_output_and_diagnostics_keep_their_limits() {
     );
     assert_eq!(
         run("printf 'keep' >&2; /usr/bin/head -c 262144 /dev/zero >&2; exit 1"),
-        Err(Refusal::ToolRefusal("keep".into()))
+        Ok((Some(1), b"keep".to_vec()))
     );
 }
 

@@ -9,7 +9,7 @@ use hirsel_core_layout::Target;
 mod binding;
 pub use binding::{
     ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, DevBinding, Handoff,
-    RegistrationKind, has_bindings_getter,
+    RegistrationKind,
 };
 mod descriptor;
 pub use descriptor::{Descriptor, InstallEntry, PinnedDescriptor, PrepareRecipe, ServingRecipe};
@@ -138,10 +138,6 @@ impl<'a> Module<'a> {
     /// Parse a module for new native admission, refusing retired byte 0 (`Cranelift`).
     pub fn parse_for_new_admission(bytes: &'a [u8]) -> Result<Self, Malformed> {
         Self::parse_with_delta_and_mode(bytes, None, AdmissionMode::NewAdmission)
-    }
-
-    pub fn parse_with_mode(bytes: &'a [u8], mode: AdmissionMode) -> Result<Self, Malformed> {
-        Self::parse_with_delta_and_mode(bytes, None, mode)
     }
 
     /// Structural parse over a file assembled from an already-validated base with

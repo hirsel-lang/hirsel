@@ -9,7 +9,7 @@
 //! file between verification and `execve` can equally replace `hirsel`.
 use crate::{Refusal, unavailable};
 use hirsel_core_ids::ContentHash;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,6 +22,17 @@ pub const WORKER_DIGEST_DOMAIN: &str = "hirsel.worker.v1";
 pub struct PinnedWorker {
     pub path: PathBuf,
     pub digest: ContentHash,
+}
+
+pub(crate) fn read_pin(path: &Path) -> io::Result<ContentHash> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    let mut digest = [0; 32];
+    file.read_exact(&mut digest)?;
+    if digest == [0; 32] || file.read(&mut [0])? != 0 {
+        return Err(io::Error::other(format!("invalid pin {}", path.display())));
+    }
+    Ok(ContentHash(digest))
 }
 
 /// The pin of the executable at `path`: its bytes under [`WORKER_DIGEST_DOMAIN`].

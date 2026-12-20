@@ -10,19 +10,12 @@ pub const WORKER: &str = "__compile-source-module";
 /// PACK-3 `evaluate`: the pinned self-hosted producer checks a guest's
 /// export with its codec adapter and runs it.
 pub const EVALUATE_WORKER: &str = "__evaluate-guest";
-/// The evaluate reply tags the worker writes before its step count:
-/// returned, out of steps, out of bytes, failed.
-pub const EVALUATE_TAGS: [u8; 4] = [RETURNED, OUT_OF_TIME, CAPACITY, FAILED];
 const RETURNED: u8 = 0;
 const OUT_OF_TIME: u8 = 12;
 const CAPACITY: u8 = 13;
 const FAILED: u8 = 14;
 /// The result cannot fit in the worker reply format.
 pub const OUTPUT_STATUS: i32 = 5;
-/// Off by default. When the host process has this variable, the module
-/// worker writes its `Meter` stages to the path it names; nothing reads it back.
-pub const METRICS: &str = "HIRSEL_MODULE_METRICS";
-
 pub(crate) fn validate_reply(bytes: &[u8], limits: EvaluateLimits) -> Result<(), Refusal> {
     let invalid = || Refusal::Internal("evaluate worker reply".into());
     let mut input = crate::workspace::Reader(bytes);

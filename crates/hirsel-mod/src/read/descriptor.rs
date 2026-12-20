@@ -25,16 +25,6 @@ pub struct PrepareRecipe {
     pub entry: InstallEntry,
 }
 
-impl ServingRecipe {
-    pub fn prepare_recipe(&self) -> PrepareRecipe {
-        PrepareRecipe {
-            root: self.root,
-            factory: self.factory.clone(),
-            entry: self.prepare.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallEntry {
     pub member: hirsel_core_ids::ContentHash,
@@ -55,17 +45,6 @@ impl PinnedDescriptor {
             identity: &self.identity,
             revision: Some(&self.revision.0),
         }
-    }
-}
-
-impl Descriptor<'_> {
-    /// Fingerprint the full checked identity and the implementation selected by
-    /// a Store schema StaticFn. A revisionless descriptor cannot bind a schema.
-    pub fn schema_fingerprint(&self) -> Option<hirsel_core_ids::ContentHash> {
-        Some(hirsel_core_ids::ContentHash::of_parts(
-            "hirsel.pack-place-schema.v1",
-            [self.identity, self.revision?.as_slice()],
-        ))
     }
 }
 

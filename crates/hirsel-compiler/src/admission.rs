@@ -50,13 +50,6 @@ impl Grant {
         }
     }
 
-    /// Keep admission and worker departures locked while inspecting the count
-    /// (the service may evict shared images only when its worker is alone).
-    pub(crate) fn with_running<T>(&self, work: impl FnOnce(usize) -> T) -> T {
-        let seats = self.gate.seats.lock().unwrap();
-        work(seats.running)
-    }
-
     pub fn take(&self, input_bytes: u64) -> Result<Seat, Refusal> {
         let mut seats = self.gate.seats.lock().unwrap();
         if seats.running >= self.workers && seats.waiting >= self.queue {

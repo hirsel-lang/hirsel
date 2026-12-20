@@ -1,16 +1,16 @@
 //! The grant-free plan programs: `libexec/hirsel/hirsel-plans <plan>` answers
 //! one request on standard input with its reply on standard output.
+use crate::pinned::read_pin;
 use crate::{Caps, PinnedWorker, Service, pinned::Pinned, worker};
 use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
-use hirsel_core_ids::ContentHash;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 /// The plans executable's file name in the toolchain's `libexec/hirsel`.
 pub const WORKER_NAME: &str = "hirsel-plans";
-/// The file beside it that pins its bytes under [`crate::WORKER_DIGEST_DOMAIN`].
+/// The file beside it that pins its bytes under [`crate::pinned::WORKER_DIGEST_DOMAIN`].
 pub const PIN_NAME: &str = "hirsel-plans.pin";
 /// The packed Place tool beside the plans: `hirsel-packed-place <verb>` answers one
 /// std codec request on standard input with one reply on standard output.
@@ -34,12 +34,6 @@ pub struct Plans {
 }
 
 impl Plans {
-    /// The pinned plans at `worker`. Each run verifies the executable against
-    /// its pin before it sends a byte, and refuses a missing or substituted one.
-    pub fn new(worker: PinnedWorker) -> io::Result<Self> {
-        Self::named(WORKER_NAME, worker)
-    }
-
     fn named(name: &'static str, worker: PinnedWorker) -> io::Result<Self> {
         let scratch = tempfile::Builder::new()
             .prefix(&format!("{name}-"))
@@ -87,24 +81,9 @@ impl Plans {
         )
     }
 
-    /// The reply of `plan` to `input`.
-    pub fn run(&self, plan: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.run_with(plan, &[], input)
-    }
-
-    /// The reply of `plan`, given the arguments `extra` after it, to `input`.
-    pub fn run_with(
-        &self,
-        plan: &'static str,
-        extra: &[&str],
-        input: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
-        self.run_streaming(plan, extra, move |out| out.write_all(&input))
-    }
-
     /// The reply of `plan`, given the arguments `extra` after it, streaming its
     /// standard input directly into the worker pipe without double-buffering.
-    pub fn run_streaming(
+    fn run_streaming(
         &self,
         plan: &'static str,
         extra: &[&str],
@@ -133,17 +112,6 @@ impl Plans {
     }
 }
 
-fn read_pin(path: &Path) -> io::Result<ContentHash> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
-    let mut digest = [0; 32];
-    file.read_exact(&mut digest)?;
-    if digest == [0; 32] || file.read(&mut [0])? != 0 {
-        return Err(io::Error::other(format!("invalid pin {}", path.display())));
-    }
-    Ok(ContentHash(digest))
-}
-
 static INSTALLED: OnceLock<Result<Plans, String>> = OnceLock::new();
 
 /// Serve [`run`] with `plans`, unless a run already resolved its plans.
@@ -160,33 +128,17 @@ pub fn run(plan: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         })
         .as_ref()
         .map_err(Clone::clone)?
-        .run(plan, input)
+        .run_streaming(plan, &[], move |out| out.write_all(&input))
 }
 
 static PACKED_PLACE: OnceLock<Result<Plans, String>> = OnceLock::new();
 
-/// Serve [`packed_place`] with `tool`, unless a run already resolved it.
+/// Serve [`packed_place_stream`] with `tool`, unless a run already resolved it.
 pub fn install_packed_place(tool: Plans) {
     let _ = PACKED_PLACE.set(Ok(tool));
 }
 
-/// The reply of `hirsel-packed-place <verb>` to `input`, from the tool installed
-/// with this `hirsel`.
-pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
-    packed_place_with(verb, &[], input)
-}
-
-/// [`packed_place`] with the arguments `extra` after `verb`, as in
-/// `describe-packed --preview`.
-pub fn packed_place_with(
-    verb: &'static str,
-    extra: &[&str],
-    input: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    packed_place_stream(verb, extra, move |out| out.write_all(&input))
-}
-
-/// Streaming variant of [`packed_place_with`] that writes directly to the child stdin pipe.
+/// Stream the request directly to the installed packed Place tool.
 pub fn packed_place_stream(
     verb: &'static str,
     extra: &[&str],

@@ -1,14 +1,12 @@
 use crate::{
-    BLOCK, Backend, Density, Entry, Fixup, Header, Image, Kind, Malformed, Module, ModuleFile,
-    NO_DESCRIPTOR, ROWS, SLOTS, Span,
+    BLOCK, Backend, Density, Entry, Fixup, Header, Image, Kind, Malformed, Module, NO_DESCRIPTOR,
+    ROWS, SLOTS, Span,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 mod assemble;
 mod direct;
-mod merkle;
 
 mod reviewed {
     include!("../../../tools/reviewed-corpus/reviewed.rs");
@@ -544,80 +542,6 @@ fn a_tampered_block_table_fails_the_composed_digest() {
     assert_ne!(crate::digest(&body), good);
     assert_eq!(crate::named(&body[..]).unwrap().1, crate::digest(&body));
     assert!(streamed(&body).is_err());
-}
-
-#[derive(Default)]
-struct Cut {
-    file: Cursor<Vec<u8>>,
-    cut: u64,
-    reached: bool,
-    redundant_seeks: usize,
-}
-
-impl Read for Cut {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buf)
-    }
-}
-impl Seek for Cut {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        if to == SeekFrom::Start(self.file.position()) {
-            self.redundant_seeks += 1;
-        }
-        self.file.seek(to)
-    }
-}
-impl Write for Cut {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.reached {
-            return Err(io::Error::other("cut"));
-        }
-        self.reached = self.file.position() == self.cut;
-        self.file.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl ModuleFile for Cut {
-    fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)
-    }
-}
-
-#[test]
-fn a_write_over_a_module_stores_only_the_changed_blocks() {
-    let mut edited = image();
-    edited.text[3] = 0xcc;
-    let mut file = Cursor::new(sample());
-    let written = edited.clone().write_and_digest(&mut file).unwrap();
-    assert_eq!(file.get_ref(), &edited.clone().encode());
-    assert_eq!((written.blocks, written.stored), (8, 1));
-    assert_eq!(written.digest, crate::digest(file.get_ref()));
-
-    let mut grown = edited.clone();
-    grown.imports.push(9);
-    let written = grown.clone().write_and_digest(&mut file).unwrap();
-    assert_eq!(file.get_ref(), &grown.encode());
-    assert_eq!(written.stored, written.blocks);
-
-    let mut spaced = image();
-    spaced.header.density = Density::Edit;
-    let mut file = Cursor::new(spaced.clone().encode());
-    spaced.imports.push(9);
-    let written = spaced.clone().write_and_digest(&mut file).unwrap();
-    assert_eq!(file.get_ref(), &spaced.encode());
-    assert_eq!(written.stored, 1);
-
-    let mut cut = Cut {
-        file: Cursor::new(sample()),
-        cut: TEXT as u64,
-        ..Cut::default()
-    };
-    assert!(edited.write_and_digest(&mut cut).is_err());
-    let mut file = cut.file;
-    image().write_and_digest(&mut file).unwrap();
-    assert_eq!(file.into_inner(), sample());
 }
 
 #[test]

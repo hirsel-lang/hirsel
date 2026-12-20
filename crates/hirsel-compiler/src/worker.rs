@@ -171,12 +171,6 @@ fn run_with(
     if confinement.is_some() {
         command.env(crate::check_library::SEAL_ENV, "1");
     }
-    if confinement.is_none()
-        && let Some(path) = std::env::var_os(crate::grant::module::METRICS)
-    {
-        command.env(crate::grant::module::METRICS, path);
-    }
-
     let stage = match arg {
         _ if service.plans.is_some() => "plan",
         crate::grant::dependencies::WORKER_ARG => "plan-dependencies",

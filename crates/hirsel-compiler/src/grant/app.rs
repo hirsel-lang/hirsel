@@ -1,6 +1,5 @@
 use super::{Designation, refusal};
 use crate::{CheckLibraryCaps, Limit, Refusal, parse_digest, workspace::Reader};
-use hirsel_core_ids::ContentHash;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -10,70 +9,53 @@ pub const SOURCES: &[u8] = b"HIRSELAS";
 const ARCHIVE_LIMIT: u64 = 512 << 20;
 const FILE_LIMIT: usize = 65536;
 
-/// Supplied App files, canonical library content and an optional reviewed root.
-pub struct Sources<'a> {
-    pub files: Vec<(&'a str, &'a [u8])>,
-    pub libraries: Vec<(ContentHash, &'a [u8])>,
-    pub review: Option<ContentHash>,
-}
-
-impl<'a> Sources<'a> {
-    pub fn parse(frame: &'a [u8], raw: u64, packages: u64) -> Result<Self, Refusal> {
-        let rejected = |why: &str| Refusal::Rejected(why.into());
-        let mut input = Reader(frame);
-        let count = input.word()?;
-        if count > FILE_LIMIT as u64 {
+fn validate_sources(frame: &[u8], raw: u64, packages: u64) -> Result<(), Refusal> {
+    let rejected = |why: &str| Refusal::Rejected(why.into());
+    let mut input = Reader(frame);
+    let count = input.word()?;
+    if count > FILE_LIMIT as u64 {
+        return Err(Refusal::Limit(Limit::Input));
+    }
+    let mut seen = BTreeSet::new();
+    for _ in 0..count {
+        let path = std::str::from_utf8(input.component()?)
+            .ok()
+            .filter(|p| relative(p))
+            .ok_or_else(|| rejected("invalid App file path"))?;
+        if !seen.insert(path) {
+            return Err(rejected("duplicate App file"));
+        }
+        input.component()?;
+    }
+    let count = input.word()?;
+    if count >= packages {
+        return Err(Refusal::Limit(Limit::Input));
+    }
+    let mut roots = BTreeSet::new();
+    for _ in 0..count {
+        let root = std::str::from_utf8(input.component()?)
+            .ok()
+            .and_then(parse_digest)
+            .ok_or_else(|| rejected("invalid library digest"))?;
+        let content = input.component()?;
+        if content.len() as u64 > raw {
             return Err(Refusal::Limit(Limit::Input));
         }
-        let mut files = Vec::new();
-        let mut seen = BTreeSet::new();
-        for _ in 0..count {
-            let path = std::str::from_utf8(input.component()?)
-                .ok()
-                .filter(|p| relative(p))
-                .ok_or_else(|| rejected("invalid App file path"))?;
-            if !seen.insert(path) {
-                return Err(rejected("duplicate App file"));
-            }
-            files.push((path, input.component()?));
+        if !roots.insert(root) {
+            return Err(rejected("duplicate library"));
         }
-        let count = input.word()?;
-        if count >= packages {
-            return Err(Refusal::Limit(Limit::Input));
-        }
-        let mut libraries = Vec::new();
-        let mut roots = BTreeSet::new();
-        for _ in 0..count {
-            let root = std::str::from_utf8(input.component()?)
+    }
+    match input.byte()? {
+        0 => {}
+        1 => {
+            std::str::from_utf8(input.component()?)
                 .ok()
                 .and_then(parse_digest)
-                .ok_or_else(|| rejected("invalid library digest"))?;
-            let content = input.component()?;
-            if content.len() as u64 > raw {
-                return Err(Refusal::Limit(Limit::Input));
-            }
-            if !roots.insert(root) {
-                return Err(rejected("duplicate library"));
-            }
-            libraries.push((root, content));
+                .ok_or_else(|| rejected("invalid reviewed App root"))?;
         }
-        let review = match input.byte()? {
-            0 => None,
-            1 => Some(
-                std::str::from_utf8(input.component()?)
-                    .ok()
-                    .and_then(parse_digest)
-                    .ok_or_else(|| rejected("invalid reviewed App root"))?,
-            ),
-            _ => return Err(crate::workspace::invalid()),
-        };
-        input.finish()?;
-        Ok(Self {
-            files,
-            libraries,
-            review,
-        })
+        _ => return Err(crate::workspace::invalid()),
     }
+    input.finish()
 }
 
 fn relative(path: &str) -> bool {
@@ -88,12 +70,11 @@ pub(super) fn admit_sources(input: &[u8], caps: CheckLibraryCaps) -> Result<(), 
     if input.len() as u64 > caps.max_total_content_bytes.min(ARCHIVE_LIMIT) {
         return Err(Refusal::Limit(Limit::Input));
     }
-    Sources::parse(
+    validate_sources(
         &input[SOURCES.len()..],
         caps.max_raw_content_bytes,
         caps.max_packages as u64,
     )
-    .map(|_| ())
 }
 
 pub(super) fn run_sources(

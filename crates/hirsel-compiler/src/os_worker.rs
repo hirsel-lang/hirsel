@@ -2,16 +2,16 @@
 //! serves framed `HIRSELDP` (`--hirsel-plan-dependencies`) and `HIRSELAP` /
 //! `HIRSELAS` (`--hirsel-check-app`) requests under the supervisor's rlimits,
 //! memory run stop, wall deadline, and pin verification.
+use crate::pinned::read_pin;
 use crate::{PinnedWorker, Refusal, grant::Designation};
 use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
-use hirsel_core_ids::ContentHash;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The OS worker executable's file name in the toolchain's `libexec/hirsel`.
 pub const WORKER_NAME: &str = "hirsel-os-worker";
-/// The file beside it that pins its bytes under [`crate::WORKER_DIGEST_DOMAIN`].
+/// The file beside it that pins its bytes under [`crate::pinned::WORKER_DIGEST_DOMAIN`].
 pub const PIN_NAME: &str = "hirsel-os-worker.pin";
 
 pub(crate) const UNBOUND: &str = "this hirsel pins no hirsel-os-worker";
@@ -27,17 +27,6 @@ pub(crate) fn binding(compiler: &Path) -> io::Result<PinnedWorker> {
         digest: read_pin(&root.join(PIN_NAME))?,
         path: root.join(WORKER_NAME),
     })
-}
-
-fn read_pin(path: &Path) -> io::Result<ContentHash> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
-    let mut digest = [0; 32];
-    file.read_exact(&mut digest)?;
-    if digest == [0; 32] || file.read(&mut [0])? != 0 {
-        return Err(io::Error::other(format!("invalid pin {}", path.display())));
-    }
-    Ok(ContentHash(digest))
 }
 
 const STD_CAPTURE_REL: &str = "toolchain/std@1.capture";

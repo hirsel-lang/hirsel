@@ -3,7 +3,6 @@ use crate::{
     AdmissionMode, Backend, Density, Header, Malformed, Module, Refused, assemble_with_mode,
     named_historical,
 };
-use std::io::Cursor;
 
 #[test]
 fn direct_backend_byte_two_and_historical_vs_new_admission_distinction() {
@@ -101,8 +100,7 @@ fn backend_and_density_matrix_is_enforced() {
         let mut img = image();
         img.header.backend = backend;
         img.header.density = density;
-        let mut out = Cursor::new(Vec::new());
-        let write_result = img.clone().write_and_digest(&mut out);
+        let write_result = img.try_encode();
         assert_eq!(
             write_result.is_ok(),
             historical_ok,

@@ -30,28 +30,9 @@ pub(crate) fn entry_bytes(entry: &crate::Entry) -> [u8; ENTRY] {
     buf
 }
 
-pub(crate) fn copy_overlap(
-    dst: &mut [u8],
-    b_start: usize,
-    b_end: usize,
-    rec_start: usize,
-    rec: &[u8],
-) {
-    let rec_end = rec_start + rec.len();
-    if rec_end <= b_start || rec_start >= b_end {
-        return;
-    }
-    let lo = rec_start.max(b_start);
-    let hi = rec_end.min(b_end);
-    dst[lo - b_start..hi - b_start].copy_from_slice(&rec[lo - rec_start..hi - rec_start]);
-}
-
-/// Partition records already sorted by the current site. Old counts are
-/// hints only, even when the writer has a different layout or dirty base.
 pub(crate) fn partition_ranges(
     len: usize,
     parts: usize,
-    previous: &[Part],
     at: impl Fn(usize) -> usize,
 ) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
     let mut out = Vec::with_capacity(parts);
@@ -59,14 +40,6 @@ pub(crate) fn partition_ranges(
     for p in 0..parts {
         let start = cur;
         let limit = (p + 1) * BLOCK;
-        // The last site proves the entire sorted prefix belongs here. Always
-        // test the next site too, so growing a partition cannot lose rows.
-        if let Some(part) = previous.get(p) {
-            let count = part.count as usize;
-            if count > 0 && count <= len - cur && at(cur + count - 1) < limit {
-                cur += count;
-            }
-        }
         while cur < len && at(cur) < limit {
             cur += 1;
         }
@@ -258,10 +231,7 @@ pub(crate) fn block_digest(
 }
 
 pub(crate) fn composed(front: &[u8], table: &[u8]) -> ContentHash {
-    composed_root(front, crate::merkle::merkle_root(table))
-}
-
-pub(crate) fn composed_root(front: &[u8], root: ContentHash) -> ContentHash {
+    let root = crate::merkle::merkle_root(table);
     ContentHash::of_parts("hirsel.mod.v2", [front, &root.0])
 }
 
@@ -589,10 +559,6 @@ pub(crate) fn front_lengths(head: &[u8]) -> (usize, usize) {
     (word(128), word(132))
 }
 
-pub(crate) fn read_front(front: &[u8]) -> Result<(Geometry, File), Malformed> {
-    read_front_with_mode(front, crate::DEFAULT_ADMISSION_MODE)
-}
-
 pub(crate) fn read_front_with_mode(
     front: &[u8],
     mode: crate::AdmissionMode,
@@ -642,108 +608,4 @@ pub fn digest(bytes: &[u8]) -> ContentHash {
         Ok(composed(&bytes[..file.front], table))
     };
     checked().unwrap_or_else(|_| malformed(bytes))
-}
-
-/// Stream-verify a sealed module file's blocks against its Merkle table without
-/// buffering the entire file in memory. Matches [`digest`] for both valid and
-/// malformed bytes; returns `InvalidData` if the file length differs from
-/// `expected_len`.
-pub fn digest_file(file: &mut std::fs::File, expected_len: u64) -> std::io::Result<ContentHash> {
-    use std::io::{Read, Seek, SeekFrom};
-    let checked = (|| -> std::io::Result<Option<ContentHash>> {
-        if expected_len < HEADER as u64 {
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(0))?;
-        let mut header = [0u8; HEADER];
-        if file.read_exact(&mut header).is_err() {
-            return Ok(None);
-        }
-        if header[..8] != MAGIC {
-            return Ok(None);
-        }
-        let (geometry_len, _) = front_lengths(&header);
-        let Some(front_len) = HEADER.checked_add(geometry_len) else {
-            return Ok(None);
-        };
-        if front_len as u64 > expected_len {
-            return Ok(None);
-        }
-        let mut front = vec![0u8; front_len];
-        front[..HEADER].copy_from_slice(&header);
-        if file.read_exact(&mut front[HEADER..]).is_err() {
-            return Ok(None);
-        }
-        let Ok((_, layout)) = read_front_with_mode(&front, crate::AdmissionMode::Historical) else {
-            return Ok(None);
-        };
-        if layout.len as u64 != expected_len {
-            return Ok(None);
-        }
-        let table_len = DIGEST * layout.blocks;
-        let table_end = layout.front + table_len;
-        let mut table = vec![0u8; table_len];
-        if file.read_exact(&mut table).is_err() {
-            return Ok(None);
-        }
-        let pad_len = layout.sections[0].0.saturating_sub(table_end);
-        let mut buf = vec![0u8; BLOCK];
-        let mut rem_pad = pad_len;
-        while rem_pad > 0 {
-            let step = rem_pad.min(buf.len());
-            if file.read_exact(&mut buf[..step]).is_err() {
-                return Ok(None);
-            }
-            if !is_all_zero(&buf[..step]) {
-                return Ok(None);
-            }
-            rem_pad -= step;
-        }
-        let mut pos = (table_end + pad_len) as u64;
-        for ((id, index, offset, len), expected) in layout.blocks().zip(table.chunks_exact(DIGEST))
-        {
-            if offset != pos {
-                file.seek(SeekFrom::Start(offset))?;
-                pos = offset;
-            }
-            let len_usize = len as usize;
-            if buf.len() < len_usize {
-                buf.resize(len_usize, 0);
-            }
-            if file.read_exact(&mut buf[..len_usize]).is_err() {
-                return Ok(None);
-            }
-            pos += len as u64;
-            if block_digest(id, index, offset, &buf[..len_usize]).0 != expected {
-                return Ok(None);
-            }
-        }
-        if pos != expected_len {
-            file.seek(SeekFrom::Start(expected_len))?;
-        }
-        let mut extra = [0u8; 1];
-        if file.read(&mut extra)? != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "a packed module changed length while sealed",
-            ));
-        }
-        Ok(Some(composed(&front, &table)))
-    })()?;
-    if let Some(hash) = checked {
-        return Ok(hash);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    ContentHash::of_parts_stream("hirsel.mod.v2.malformed", |hasher| {
-        hasher.part_with(expected_len, |writer| {
-            let copied = std::io::copy(file, writer)?;
-            if copied != expected_len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "a packed module changed length while sealed",
-                ));
-            }
-            Ok(())
-        })
-    })
 }

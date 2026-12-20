@@ -9,8 +9,9 @@ pub use hirsel_core_ids::authority::AuthorityVerdict;
 use hirsel_core_ids::hirsel_version::HirselVersion;
 use hirsel_core_ids::{ContentHash, PackageId};
 use serde::de::{self, SeqAccess, Visitor};
-use serde::ser::SerializeSeq;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer};
+#[cfg(test)]
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,27 +20,20 @@ use std::sync::atomic::AtomicBool;
 /// Internal worker entry recognized by the driver and its contract evaluator.
 pub const WORKER_ARG: &str = "__check-library";
 pub(crate) mod staged;
-pub mod wire;
-pub use wire::{CanonicalError, canonical_json};
+pub(crate) mod wire;
 use wire::{
     LIMIT_INPUT_PREFIX, LIMIT_OUTPUT_PREFIX, MINIMUM_PREFIX, UNSUPPORTED_PREFIX, write_wire_request,
 };
 
-/// Remove launch-only syscall permissions before processing any worker input.
-pub fn seal_worker() -> std::io::Result<()> {
-    host::seal_worker()
-}
-
-/// Set in the environment of every confined worker. A worker in Rust seals
-/// itself on its argv; a Hirsel worker's runtime calls [`seal_when_confined`].
+/// Set in the environment of every confined worker.
 pub const SEAL_ENV: &str = "HIRSEL_WORKER_SEAL";
 
 /// Run by a Hirsel program's runtime before `main`, so before it reads any
-/// input: seals the process ([`seal_worker`]) when [`SEAL_ENV`] is set. A
+/// input: seals the process when [`SEAL_ENV`] is set. A
 /// failed seal is returned, and the program does not start.
 pub fn seal_when_confined() -> std::io::Result<()> {
     if std::env::var_os(SEAL_ENV).is_some() {
-        seal_worker()?;
+        host::seal_worker()?;
     }
     Ok(())
 }
@@ -101,7 +95,8 @@ pub struct CheckLibraryRequest<'a> {
     pub history: &'a [HistoryRow],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CheckedHeader {
     pub identity: String,
@@ -131,6 +126,7 @@ pub enum CheckedBinding {
     },
 }
 
+#[cfg(test)]
 impl Serialize for CheckedBinding {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -240,7 +236,8 @@ impl<'de> Deserialize<'de> for CheckedBinding {
 }
 
 /// Unfiltered `InterfaceV1` projection (`hirsel inspect --interface --json`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceV1 {
     pub version: u32,
@@ -248,7 +245,8 @@ pub struct InterfaceV1 {
     pub modules: Vec<InterfaceModule>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceModule {
     pub path: Vec<String>,
@@ -258,7 +256,8 @@ pub struct InterfaceModule {
     pub items: Vec<InterfaceItem>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceItem {
     pub definition: String,
@@ -270,14 +269,16 @@ pub struct InterfaceItem {
 }
 
 /// §11 CoreIR authority card projection.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CarriedAuthority {
     pub takes: Vec<String>,
     pub returns: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct ReachedAuthority {
     pub kinds: Vec<String>,
@@ -287,7 +288,8 @@ pub struct ReachedAuthority {
     pub unresolved: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityCard {
     pub carried: BTreeMap<String, CarriedAuthority>,
@@ -295,7 +297,8 @@ pub struct AuthorityCard {
     pub verdict: AuthorityVerdict,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CheckedLibrary {
     pub root: String,
@@ -311,16 +314,11 @@ pub struct CheckedLibrary {
     pub compiler_id: String,
 }
 
+#[cfg(test)]
 impl CheckedLibrary {
-    /// Serialize as RFC 8785 canonical UTF-8 JSON with no trailing newline.
-    pub fn to_canonical_json(&self) -> Result<String, serde_json::Error> {
+    pub(crate) fn to_canonical_json(&self) -> Result<String, serde_json::Error> {
         let value = serde_json::to_value(self)?;
-        canonical_json(&value).map_err(serde::ser::Error::custom)
-    }
-
-    /// Serialize as RFC 8785 canonical UTF-8 JSON bytes with no trailing newline.
-    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        Ok(self.to_canonical_json()?.into_bytes())
+        wire::canonical_json(&value).map_err(serde::ser::Error::custom)
     }
 }
 

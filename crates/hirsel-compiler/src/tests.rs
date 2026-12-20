@@ -2,6 +2,10 @@
 //! hostile compile makes a real worker do. The expected refusals are PACK-3's table.
 
 use super::*;
+use crate::check_library::{
+    AuthorityCard, CarriedAuthority, CheckedHeader, InterfaceItem, InterfaceModule, InterfaceV1,
+    ReachedAuthority,
+};
 use c_v7_fixtures::{TestBinding, encode_c_v7, encode_c_v7_exact_size};
 use hirsel_mod::{Header, Image};
 use library_service::{CheckLibrary, guest_producer};

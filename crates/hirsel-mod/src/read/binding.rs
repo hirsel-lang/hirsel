@@ -8,7 +8,7 @@ const SCHEMA: usize = 32;
 const DEV: u32 = 2;
 const DEV_WIDTH: usize = 4 * 32 + 4;
 
-pub fn has_bindings_getter(mut imports: impl Iterator<Item = u32>) -> bool {
+fn has_bindings_getter(mut imports: impl Iterator<Item = u32>) -> bool {
     let getter = const {
         crate::registered_row(hirsel_core_ids::native_import::hirsel_core_installed_bindings)
     };
@@ -60,7 +60,7 @@ pub struct BindingTable {
     pub align: u32,
 }
 
-impl<Text> Image<Text> {
+impl Image {
     pub fn append_bindings(
         &mut self,
         candidates: &mut [BindingCandidate],
