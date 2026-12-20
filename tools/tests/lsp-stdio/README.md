@@ -9,12 +9,14 @@ An editor-side client drives a kit's `hirsel lsp` through framed stdio. It cover
 - cancellation;
 - shutdown.
 
-It checks the OWN-7 refusal against the CLI's columns and checks each revision's
-document symbol ranges.
+The focused Linux CI step uses `tools/ci/installed` to lock a scratch package
+outside the checkout and check the CLI's OWN-7 byte span. This suite checks
+the same columns and each revision's symbol ranges. It replays the old
+diagnostic against the corrected version and rejects a stale quick fix.
 
-Hirsel CI skips this package because it has no installed kit to name. Write
-`lsp-kit.hcfg` in this directory, which git ignores. Point it at the candidate
-kit's `hirsel` by SHA-256 and give it an empty `work` directory:
+To run just the editor suite, write the ignored `lsp-kit.hcfg` here. Pin the
+candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
+`work` (an empty directory also works for the open buffers alone).
 
 ```
 exec_v1.Policy(profiles: [("hirsel", Profile(
@@ -23,12 +25,12 @@ exec_v1.Policy(profiles: [("hirsel", Profile(
     argv0: "hirsel",
     args: [[Lit("lsp")]],
     env: [("HOME", Fixed("/abs/home"))],
-    dirs: [("work", "/abs/empty/dir")],
+    dirs: [("work", "/abs/editor")],
 ))])
 ```
 
 Then, from this directory, run:
 
 ```bash
-"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hcfg hirsel'
+"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hcfg hirsel' --no-cache
 ```

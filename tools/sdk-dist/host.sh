@@ -37,14 +37,14 @@ manifest() {
         cat tools/sdk-dist/host/{linux,linux_probe}.hirsel
     fi
 } | "$RT_BUILD" --runtime-build --emit=obj --target="$target" > "$work/launcher.o"
-llvm-nm-21 -gj --defined-only "$work/launcher.o" | sed -nE 's/^_?(hirsel_core_sdk_.*)$/\1/p' | sort > "$work/exports"
+"${LLVM_NM:-llvm-nm-21}" -gj --defined-only "$work/launcher.o" | sed -nE 's/^_?(hirsel_core_sdk_.*)$/\1/p' | sort > "$work/exports"
 if [[ $target == darwin-arm64 ]]; then
     cp "$work/launcher.o" "$work/host.o"
 else
     test -z "$(nm -u "$work/launcher.o")"
     "$copy" --keep-global-symbols="$work/exports" "$work/launcher.o" "$work/host.o"
 fi
-llvm-ar-21 rcsD "$pack/host.a" "$work/host.o"
+"${LLVM_AR:-llvm-ar-21}" rcsD "$pack/host.a" "$work/host.o"
 manifest "$(sha256sum "$pack/host.a" | cut -d' ' -f1)"
 (cd "$work" && "${HIRSEL:-hirsel}" lock . --offline)
 "${HIRSEL:-hirsel}" inspect "$pack" --foreign-header local/pack_ops@0/native > "$work/native.h"
@@ -56,6 +56,6 @@ if [[ $target == darwin-arm64 ]]; then
 else
     "$copy" --add-section ".hirsel_abi=$work/abi" --set-section-flags .hirsel_abi=readonly "$work/host.o" "$work/sdk.o"
 fi
-llvm-ar-21 rcsD "$pack/product.a" "$work/sdk.o"
+"${LLVM_AR:-llvm-ar-21}" rcsD "$pack/product.a" "$work/sdk.o"
 mv "$pack/product.a" "$pack/host.a"
 manifest "$(sha256sum "$pack/host.a" | cut -d' ' -f1)"
