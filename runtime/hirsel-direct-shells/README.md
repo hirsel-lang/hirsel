@@ -212,6 +212,20 @@ status and kind. The error word is 1 Denied, 2 Invalid, 3 Tampered or
 4 Capacity. Only Capacity sets value to requested bytes and written to
 available bytes. Refusals leave output unchanged. Cancellation has status 1.
 
+## Virtual Random tapes
+
+Call `hirsel_core_host_io(ctx, 226, 0, src, 0, site)` with a pointer to a
+`[data, len, capacity]` byte buffer. The provider copies the first `len`
+bytes. Success returns the virtual Random handle in `value`, with all other
+fields zero. Admission refusal returns error 1, requested bytes in `value`
+and available bytes in `written`. The global ELF function
+`hirsel_core_provide_random_tape` marks support without a new import slot.
+
+X25519 key shares draw exactly 32 bytes from the supplied Random. A short
+tape raises Bounds at the call site and leaves the public output unchanged.
+Use a tape for deterministic fixtures. Production key generation needs a
+live Random grant.
+
 ## Sealed credential fetch (TLS-7)
 
 Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The

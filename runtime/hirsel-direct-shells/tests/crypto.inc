@@ -33,3 +33,8 @@ extern fn hirsel_core_secret_unwrap(ctx: u64, kek: u64, blob: u64, uses: u64, si
 extern fn hirsel_core_secret_ticket_seal(ctx: u64, id: u64, psk: u64, scope: u64, meta: u64, out: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_secret_ticket_open(ctx: u64, id: u64, ticket: u64, scope: u64, meta: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_ed_verify(pk: u64, msg: u64, n: u64, sig: u64) -> u64 noalloc
+struct Allocation { ptr: u64, requested: u64, available: u64 }
+extern fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc
+extern fn hirsel_core_limit_exit(ctx: u64) noalloc
+extern fn hirsel_core_causes_take(ctx: u64) -> u64 noalloc
+extern fn hirsel_core_causes_drop(head: u64) noalloc
