@@ -3,7 +3,7 @@
 Run from the repository root with absolute paths for the native CLI
 (`HIRSEL`), a checkout of hirsel-lang/iroh (`IROH`) and a new workspace
 outside both source trees (`DEST`). Staging reads the network lab and path
-driver at `13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad` and copies Fleet's
+driver at `ab7914950b8872321db61673ec9646013595ea3f` and copies Fleet's
 disruption reducer unchanged. Offline resolution verifies the pinned QUIC
 package and its dependencies in `core/vendor`.
 

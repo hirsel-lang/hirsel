@@ -142,7 +142,7 @@ hirsel_ci lint
   It contains the generated `diag_data.hirsel` from the core diagnostic
   generator, `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
   and the package store below. Extract the authenticated public Iroh tree
-  to `iroh@13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad/` there. The native client
+  to `iroh@ab7914950b8872321db61673ec9646013595ea3f/` there. The native client
   and witness share that revision and resolve typed QUIC from `core/vendor`.
 * Populate `packages/` with the vendor closure and the platform auth roots
   for `tools/toolchain-dist/platform`. Resolution stays offline.

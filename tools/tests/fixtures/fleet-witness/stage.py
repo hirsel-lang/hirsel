@@ -10,7 +10,7 @@ import tarfile
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parents[3] / "core"
-IROH = "13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad"
+IROH = "ab7914950b8872321db61673ec9646013595ea3f"
 NETWORK = ("libs/paths", "libs/multipath", "libs/nat_traversal", "libs/path_driver", "tests/network_lab")
 
 
