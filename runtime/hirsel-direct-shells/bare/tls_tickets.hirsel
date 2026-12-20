@@ -1,0 +1,249 @@
+struct TlsTickets {
+    keys: u64,
+    choice: u64,
+    scope: Inline[u64, 5],
+    psk: Inline[u64, 6]
+}
+
+@private_kernel
+pub fn hirsel_core_tls_accept_with_tickets(ctx: u64, stream: u64, args: u64, site: u64) -> Outcome noalloc {
+    let keys = rt.load64(args + 72)
+    let cfg = config_of(ctx)
+    let mut valid = keys != 0 && rt.load64(args + 56) == 0
+    if valid {
+        let data = rt.load64(keys)
+        let count = rt.load64(keys + 8)
+        valid = count == 0 || (data != 0 && count <= ((0xffffffffffffffff - data) >> 4))
+        acquire(cfg)
+        let mut i = 0
+        while valid && i < count {
+            valid = ticket_key(secret_at(cfg, rt.load64(data + 16 * i)))
+            i = i + 1
+        }
+        release(cfg)
+    }
+    if valid { tls_accept(ctx, stream, args, site, keys) } else {
+        tls_alert(stream, false, 80)
+        denied()
+    }
+}
+
+@private_kernel
+fn tls_ticket_time() -> u64 noalloc {
+    let ns = now(0)
+    if ns == 0xffffffffffffffff { ns } else { millis(ns) }
+}
+
+@private_kernel
+fn tls_ticket_writer(keys: u64, at: u64) -> u64 noalloc {
+    let mut row = 0
+    let mut i = 0
+    while at != 0xffffffffffffffff && i < rt.load64(keys + 8) {
+        let candidate = rt.load64(keys) + 16 * i
+        let issued = rt.load64(candidate + 8)
+        if issued <= at && at - issued < 43200000 && (row == 0 || issued >= rt.load64(row + 8)) {
+            row = candidate
+        }
+        i = i + 1
+    }
+    row
+}
+
+@private_kernel
+fn tls_ticket_crypt(ctx: u64, tickets: u64, row: u64, wire: u64, body: u64, n: u64, enc: bool) -> bool noalloc {
+    let scope = tickets + rt.offset_of(TlsTickets, scope)
+    big_endian(scope + 32, 8, rt.load64(row + 8))
+    let context = [scope, 40]
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let key = secret_at(cfg, rt.load64(row))
+    let ok = ticket_key(key) && ticket_cipher(enc, key, wire, rt.ptr(context), body, n)
+    release(cfg)
+    ok
+}
+
+// TLS 1.3 ServerSessionValue without client authentication or application data.
+@private_kernel
+fn tls_session_prefix(stream: u64, p: u64) -> u64 noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let mut q = p + 1
+    rt.store8(p, if s.name_len == 0 { 0 } else { 1 })
+    if s.name_len != 0 {
+        rt.store8(q, s.name_len)
+        rt.copy(q + 1, stream + rt.offset_of(TlsStream, name), s.name_len)
+        q = q + 1 + s.name_len
+    }
+    big_endian(q, 2, 0x304)
+    big_endian(q + 2, 2, 0x1301 + s.suite)
+    rt.store8(q + 4, digest_size(s.suite))
+    q + 5
+}
+
+@private_kernel
+fn tls_new_ticket(io: u64, tickets: u64, master: u64, selected: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let t = rt.borrow(TlsTickets, tickets)
+    let at = tls_ticket_time()
+    let row = tls_ticket_writer(t.keys, at)
+    let mut ok = true
+    if row != 0 {
+        let n = digest_size(s.suite)
+        let msg = rt.stack_alloc(720, 8)
+        let wire = msg + 47
+        let body = wire + 49
+        let psk = tls_session_prefix(a.stream, body)
+        let mut q = psk + n
+        rt.store16(q, 0)
+        rt.store8(q + 2, if selected == 0 { 0 } else { 1 })
+        q = q + 3
+        if selected != 0 {
+            let width = 1 + rt.load8(selected)
+            rt.copy(q, selected, width)
+            q = q + width
+        }
+        rt.store16(q, 0)
+        big_endian(q + 2, 8, time_units(at, 1000))
+        let len = q + 14 - body
+        let size = len + 65
+        rt.store8(msg, 4)
+        big_endian(msg + 1, 3, 45 + size)
+        big_endian(msg + 4, 4, time_units(86400000 - (at - rt.load64(row + 8)), 1000))
+        rt.store8(msg + 12, 32)
+        big_endian(msg + 45, 2, size)
+        rt.store8(wire + 16, 0)
+        rt.store16(wire + size, 0)
+        ok = draw(msg + 8, 4) && draw(msg + 13, 32)
+        if ok {
+            rt.copy(q + 10, msg + 8, 4)
+            ok = expand_label(2, n, master, rt.global(resumption), 10, msg + 13, 32, psk, n)
+                && tls_ticket_crypt(a.ctx, tickets, row, wire, body, len, true)
+                && tls_write(io, 22, true, msg, 49 + size)
+        }
+        rt.wipe(msg, 720)
+    }
+    ok
+}
+
+@private_kernel
+fn tls_issue_tickets(io: u64, tickets: u64, master: u64, selected: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let n = digest_size(s.suite)
+    let tmp = rt.stack_alloc(96, 8)
+    let ok = hash_bytes(n, s.transcript, s.used, tmp)
+        && expand_label(2, n, master, rt.global(res_master), 10, tmp, n, tmp + 48, n)
+        && tls_new_ticket(io, tickets, tmp + 48, selected)
+        && tls_new_ticket(io, tickets, tmp + 48, selected)
+    rt.wipe(tmp, 96)
+    ok
+}
+
+@private_kernel
+fn tls_ticket_open(io: u64, tickets: u64, wire: u64, size: u64, at: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let t = rt.borrow(TlsTickets, tickets)
+    let body = rt.stack_alloc(592, 8)
+    let prefix = rt.stack_alloc(264, 8)
+    let width = tls_session_prefix(a.stream, prefix) - prefix
+    let n = digest_size(s.suite)
+    let mut ok = false
+    if at != 0xffffffffffffffff && size >= 65 + width + n + 17 && size <= 65 + 592 && rt.load8(wire + 16) == 0 {
+        let len = size - 65
+        let mut i = 0
+        while i < rt.load64(t.keys + 8) && !ok {
+            let row = rt.load64(t.keys) + 16 * i
+            let issued = rt.load64(row + 8)
+            ok = issued <= at && at - issued < 86400000 && tls_ticket_crypt(a.ctx, tickets, row, wire, body, len, false)
+            i = i + 1
+        }
+        if ok {
+            let q = body + width + n
+            let rest = len - width - n
+            ok = same(body, prefix, width) && rt.load16(q) == 0 && rt.load16(body + len - 14) == 0
+                && ((rt.load8(q + 2) == 0 && rest == 17)
+                    || (rt.load8(q + 2) == 1 && rest == 18 + rt.load8(q + 3)))
+            if ok { rt.copy(tickets + rt.offset_of(TlsTickets, psk), body + width, n) }
+        }
+    }
+    rt.wipe(body, 592)
+    ok
+}
+
+@private_kernel
+fn tls_check_binder(stream: u64, psk: u64, end: u64, binder: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let n = digest_size(s.suite)
+    let tmp = rt.stack_alloc(144, 8)
+    rt.zero(tmp, 48)
+    let ok = rt.load8(binder) == n && extract_key(n, tmp, psk, n, tmp + 48)
+        && hash_bytes(n, tmp, 0, tmp)
+        && expand_label(2, n, tmp + 48, rt.global(res_binder), 10, tmp, n, tmp + 96, n)
+        && expand_label(2, n, tmp + 96, rt.global(finished_label), 8, 0, 0, tmp + 48, n)
+        && hash_bytes(n, s.transcript, end - s.transcript, tmp)
+        && hmac(n, tmp + 48, n, tmp, n, tmp + 96)
+        && equal_tag(tmp + 96, binder + 1, n)
+    rt.wipe(tmp, 144)
+    ok
+}
+
+// RFC 8446 section 4.2.11. The binder transcript ends just before the binders vector.
+@private_kernel
+fn tls_choose_psk(io: u64, tickets: u64, ext: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let t = rt.borrow_mut(TlsTickets, tickets)
+    let end = s.message + s.size
+    let at = tls_ticket_time()
+    let mut ok = ext + 2 + number(ext, 2) == end && number(ext, 2) >= 4
+    let mut i = ext + 4
+    let limit = if ok { i + number(ext + 2, 2) } else { end }
+    ok = ok && limit > i && limit + 2 <= end && number(limit, 2) == end - limit - 2
+    let mut b = limit + 2
+    let mut index = 0
+    while ok && i < limit {
+        ok = limit - i >= 7 && b < end
+        if ok {
+            let size = number(i, 2)
+            let width = rt.load8(b)
+            ok = size != 0 && size <= limit - i - 6 && width >= 32 && width < end - b
+            if ok && t.choice == 0 && tls_ticket_open(io, tickets, i + 2, size, at) {
+                ok = tls_check_binder(a.stream, tickets + rt.offset_of(TlsTickets, psk), limit, b)
+                if !ok { tls_alert(a.stream, false, 51) }
+                t.choice = index + 1
+            }
+            index = index + 1
+            i = i + 6 + size
+            b = b + 1 + width
+        }
+    }
+    ok && b == end
+}
+
+@private_kernel
+fn tls_prepare_tickets(io: u64, tickets: u64, keys: u64, chain: u64, table: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TlsTickets, tickets)
+    let modes = rt.load64(table + 360)
+    let psk = rt.load64(table + 328)
+    let mut ok = rt.load64(table + 336) == 0 && (psk == 0 || modes != 0)
+    if ok && modes != 0 {
+        let len = number(modes, 2)
+        ok = len >= 2 && rt.load8(modes + 2) == len - 1
+        let mut i = 1
+        while ok && i < len {
+            if rt.load8(modes + 2 + i) == 1 { t.keys = keys }
+            i = i + 1
+        }
+        if t.keys != 0 {
+            let leaf = rt.load64(rt.load64(chain))
+            ok = hash_bytes(32, rt.load64(leaf), rt.load64(leaf + 8), tickets + rt.offset_of(TlsTickets, scope))
+                && (psk == 0 || tls_choose_psk(io, tickets, psk))
+        }
+    }
+    if !ok {
+        let a = rt.borrow(TlsIo, io)
+        tls_alert(a.stream, false, 47)
+    }
+    ok
+}

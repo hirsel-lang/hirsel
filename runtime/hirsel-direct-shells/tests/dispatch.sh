@@ -22,6 +22,10 @@ cp "$here/../../../crates/hirsel-core-rt/testdata/tls/ca.pem" ca.pem
 cp "$here"/../../../core/core/tests/vectors/hse1/hse1-* .
 cp -r "$here/../../../crates/hirsel-core-rt/testdata/tls/server" .
 cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_request.c" -lssl -lcrypto -o tls_request
+cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_ticket_peer.c" -lssl -lcrypto -o tls_ticket_peer
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_tickets.c" capabilities.o kernel.o core.o platform.o -pthread \
+    -Wl,-z,noexecstack,--wrap=hirsel_core_host_clock_gettime -o tls_tickets
+"${runner[@]}" ./tls_tickets
 jq -er '.testGroups[0] | .privateSeed + .publicKey + .tests[0].sig' \
     "$here/../../../core/core/tests/vectors/mldsa65/mldsa_65_sign_seed_test.json" | xxd -r -p > mldsa.vector
 cp "$here/../../../core/core/tests/vectors/mlkem/keygen.bin" mlkem.vector

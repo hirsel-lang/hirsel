@@ -154,7 +154,8 @@ query (cell 1 in region `UINT64_MAX`).
 ## Direct host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 ignores the handle. Ops 232 and 234 require handle zero.
+takes a Net handle. Op 224 mode 4 and ops 232 and 234 require handle zero.
+Other op 224 modes ignore the handle.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
@@ -168,6 +169,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 1 | server_name | hello, out* | out* | name bytes |
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
+| 224 | 4 | accept_with_tickets | hello, chain*, key, alpn*, until, clock, deadline, 0, receipt-out, keys* | TLS socket | selection |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
 | 233 | 8 / 9 | stdout / stderr terminal query | 0 | terminal word | 0 |
 | 234 | 0 | ML-KEM-768 KeyGen | seed* (64), ek_out* (1184), dk_out* (2400) | 1 on success | 0 |
@@ -218,6 +220,21 @@ use ordinary plaintext receive and send operations. Only a client with a
 verified name can send secrets. The registry retains the TLS session
 through split and join and wipes it on final drop.
 
+Mode 4 borrows the full `List[tls.TicketKey]` descriptor in word 9.
+Its data points to contiguous 16-byte rows of two u64 words, the opaque
+`tls_ticket` Secret designation and issuance time in Unix milliseconds.
+The receipt stays zero. Both accept modes consume the Hello on every
+result. The caller retains every key. A null descriptor, missing nonempty
+backing, unauthorized key or nonzero profile returns Denied.
+
+An empty list requests a full handshake without tickets. For clients
+offering PSK with ephemeral Diffie-Hellman, the newest key younger than
+12 hours issues two stateless tickets. Supplied keys younger than 24 hours
+can resume sessions. Future keys are ineligible. Tickets authenticate the
+leaf SHA-256 digest and key timestamp. A missed ticket, changed SNI or
+changed suite falls back to a full handshake. A bad binder on a matching
+ticket fails the handshake. The server never advertises or accepts early data.
+
 The live implementation speaks TLS 1.3 with AES-GCM, X25519,
 X25519MLKEM768 or ML-KEM-1024. It supports P-256/SHA-256 and Ed25519
 signatures and leaf-first DER chains. Unsupported certificate algorithms
@@ -230,7 +247,8 @@ lengths followed by each DER certificate. Neither key material nor the
 key designation crosses the port.
 
 The capability symbols are `hirsel_core_tls_connect_live`,
-`hirsel_core_tls_connect_presenting` and `hirsel_core_tls_server`.
+`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_server` and
+`hirsel_core_tls_accept_with_tickets` (op 224 mode 4).
 All modes use the existing host_io slot.
 
 ## SharedReceive on Direct
