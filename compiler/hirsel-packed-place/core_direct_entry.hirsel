@@ -143,3 +143,98 @@ pkg fn refuse_factory(n: u64, length: u64) -> hcompiler.ir.Body {
     b.values = out.fresh
     take b
 }
+
+// A task starts with a code pointer followed by the moved input. TaskLayout
+// describes the full input buffer but charges only the input's logical size.
+fn task_layout(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Result[(u64, u64), String] {
+    if let Pointer(_) = kind_of(raw, shapes, t) { return Ok((8, 8)) }
+    let Some(p) = view placements[int.widen(t)] else { return Error("unplaced task argument") }
+    Ok((p.size, p.align))
+}
+
+fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32,
+                   args: List[hcompiler.ir.ValueId], slots: u64, mut b: hcompiler.ir.Body,
+                   mut out: Out) -> Result[List[hcompiler.ir.ValueId], String] {
+    let (size, align) = task_layout(raw, shapes, placements, x)?
+    let (returned, alignment) = task_layout(raw, shapes, placements, r)?
+    let offset = if align < 8 { 8u64 } else { align }
+    let packed_size = checked_sum(offset, size)?
+    let slot = temporary(mut b, slots, packed_size)?
+    let input = slot_ptr(mut b, mut out, slot)
+    store_word(mut b, input, 0, args[2])
+    if size != 0 {
+        let data = cleanup_pointer(mut b, mut out, input, offset)
+        let n = constant(mut b, mut out, size)
+        import_call(mut b, out.rows.memmove, false, false, [data, args[1], n], [])
+    }
+    let entry = recipe_ref(mut b, mut out, SpawnTask(x, r))
+    // After sret, context, Tasks, bytes, input and entry, the layout and
+    // site are stack arguments. The child always cleans its own input.
+    let mut words: List[hcompiler.ir.ValueId] = [args[3], args[0], input, entry]
+    let logical = logical_shape(raw, shapes, placements, int.widen(x))?
+    let result_size = logical_shape(raw, shapes, placements, int.widen(r))?
+    for n in [packed_size, offset, logical, 0, returned, alignment, result_size] {
+        list.push(mut words, constant(mut b, mut out, n))
+    }
+    list.push(mut words, recipe_ref(mut b, mut out, Clean(r)))
+    list.push(mut words, constant(mut b, mut out, 0))
+    Ok(take words)
+}
+
+type TaskWord = Absent | Address | Scalar(u8)
+
+fn task_word(raw: Bytes, row: admission.publication.TableRow) -> TaskWord {
+    let mut at = row.start
+    let size = leb(raw, mut at)
+    at += size
+    at += if raw[at] == 3 { 2u64 } else { 1u64 }
+    if raw[at] == 2 { return Absent }
+    if raw[at] == 0 || raw[at+1] == 2 { return Address }
+    Scalar(if raw[at+1] == 1 { 12u8 } else { raw[at+2] })
+}
+
+// The runtime's (context, result, input) callback invokes Direct's internal
+// convention: destination if any, null environment, then the carried input.
+fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32) -> Result[Recipe, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut out = entry_out(3)
+    let c = entry_params(mut b, 3)
+    let failed = new_block(mut out)
+    let result = hcompiler.ir.ValueId(id: 1)
+    let input = hcompiler.ir.ValueId(id: 2)
+    let code = load_word(mut b, mut out, input, 0)
+    let returned = task_word(raw, shapes[int.widen(r)])
+    if let Address = returned { list.push(mut b.args, hcompiler.ir.ByValue(result)) }
+    let env = constant(mut b, mut out, 0)
+    list.push(mut b.args, hcompiler.ir.ByValue(env))
+    let (_, align) = task_layout(raw, shapes, placements, x)?
+    let offset = if align < 8 { 8u64 } else { align }
+    match task_word(raw, shapes[int.widen(x)]) {
+        Absent => {},
+        Address => {
+            let data = cleanup_pointer(mut b, mut out, input, offset)
+            list.push(mut b.args, hcompiler.ir.ByValue(data))
+        },
+        Scalar(lane) => {
+            let (width, _) = lane_layout(lane)?
+            let a = memory_at(mut b, input, count(offset), int.narrow(width))
+            b.steps[list.len(b.steps)-1] = place_step(Some(lane), offset)?
+            let v = fresh(mut out)
+            list.push(mut b.insts, hcompiler.ir.Read(result: v, address: a))
+            list.push(mut b.args, hcompiler.ir.ByValue(v))
+        },
+    }
+    let v = fresh(mut out)
+    let results = if let Scalar(_) = returned { pool_values(mut b, [v]) } else { empty_range() }
+    let args = hcompiler.ir.Range(start: 0, len: count(list.len(b.args)))
+    list.push(mut b.calls, hcompiler.ir.CallRow(callee: hcompiler.ir.Indirect(code), args: args,
+              results: results, fail: Some(hcompiler.ir.BlockId(id: failed))))
+    list.push(mut b.insts, hcompiler.ir.Call(call: hcompiler.ir.CallId(id: 0)))
+    if let Scalar(lane) = returned {
+        let (width, _) = lane_layout(lane)?
+        let a = memory_at(mut b, result, 0, int.narrow(width))
+        list.push(mut b.insts, hcompiler.ir.Store(address: a, value: v))
+    }
+    finish_entry(mut b, mut out, c, failed)?
+    Ok(Recipe(graph: take b, descriptor: [], family: "task"))
+}
