@@ -1,10 +1,10 @@
-#[cfg(any(hirsel_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(runtime_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use crate::backtrace_rs;
 use crate::backtrace_rs::PrintFmt;
 use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
 use crate::{fmt, ptr::with_exposed_provenance, slice};
 
-#[cfg(any(hirsel_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(runtime_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 unsafe fn trace_frames(mut on_frame: impl FnMut(*mut crate::ffi::c_void) -> bool) {
     // SAFETY: the caller holds std's backtrace lock.
     unsafe {
@@ -12,7 +12,7 @@ unsafe fn trace_frames(mut on_frame: impl FnMut(*mut crate::ffi::c_void) -> bool
     }
 }
 
-#[cfg(all(not(hirsel_prof), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(not(runtime_prof), any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[optimize(size)]
 #[inline(never)]
 unsafe fn trace_frames(mut on_frame: impl FnMut(*mut crate::ffi::c_void) -> bool) {
@@ -93,7 +93,7 @@ fn write_image(out: &mut fmt::Formatter<'_>) -> fmt::Result {
 #[unsafe(link_section = ".init_array.00099")]
 static INIT: extern "C" fn() = init;
 
-#[cfg(hirsel_prof)]
+#[cfg(runtime_prof)]
 extern "C" fn init() {
     unsafe extern "C" fn first(
         info: *mut libc::dl_phdr_info,
@@ -114,7 +114,7 @@ extern "C" fn init() {
     unsafe { libc::dl_iterate_phdr(Some(first), crate::ptr::null_mut()) };
 }
 
-#[cfg(not(hirsel_prof))]
+#[cfg(not(runtime_prof))]
 #[optimize(size)]
 extern "C" fn init() {
     // SAFETY: Linux passes the main executable's mapped header table and count.

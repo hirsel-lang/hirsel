@@ -134,7 +134,7 @@ class FilterOwners(unittest.TestCase):
         self.assertEqual(targets, {shard: ['native'], host: ['host']})
 
     def test_executor_is_reported_before_discovery_and_each_owner_runs(self):
-        prof, pool = 'hirsel-prof-unittest', 'hirsel-core-ir-unittest'
+        prof, pool = 'local-suite-unittest', 'hirsel-core-ir-unittest'
         local = 'local (local-execution)'
         events = self.globals['event_logs']
         for binaries, options, expected in (

@@ -156,9 +156,9 @@ def file_class(relative):
     if relative == 'hirsel':
         return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM, SYSTEM['CoreFoundation'], SYSTEM['Security']},
                     rpaths=[], init=None)
-    if relative in {'libexec/hirsel/store_retain', 'libexec/hirsel/hirsel-precompile'}:
+    if relative in {'libexec/hirsel/store_retain', 'libexec/hirsel/hirsel-precompile', 'libexec/hirsel/prof'}:
         return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM}, rpaths=[], init=None)
-    if relative in {'libexec/hirsel/prof', 'libexec/hirsel/pack_host'}:
+    if relative == 'libexec/hirsel/pack_host':
         return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM, SYSTEM['CoreFoundation'], SYSTEM['Security'], LIBICONV},
                     subset=True, rpaths=[], init=None)
     if re.fullmatch(rf'runtime/{re.escape(TARGET)}/[0-9a-f]{{64}}/hirsel-exec-helper', relative):
@@ -320,14 +320,9 @@ def build(output, work, archives):
     helpers = compiler.parent / 'libexec/hirsel'
     retain = helpers / 'store_retain'
     validator = helpers / 'hirsel-precompile'
-    for binary in (helper_image, retain, validator):
+    profiler_image = helpers / 'prof'
+    for binary in (helper_image, retain, validator, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
-    # The profiler `hirsel prof` hands its jobs to; it alone links SQLite.
-    profiler = 'hirsel-prof'
-    run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', TARGET,
-         '--jobs', '8', '-p', profiler, '--bin', profiler], cwd=ROOT, env=env)
-    profiler_image = work / 'target' / TARGET / 'dist' / profiler
-    run(['/usr/bin/codesign', '--force', '--sign', '-', profiler_image])
     kit = link_kit_tree(work)
     scratch = work / 'install'
     if scratch.exists():

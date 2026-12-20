@@ -18,6 +18,7 @@ pub type DebugFunction: key {
 
 pub type ImageDebug {
     files: List[String],
+    digests: List[Bytes],
     functions: List[DebugFunction]
 }
 
@@ -199,7 +200,16 @@ fn frame_fdes(link: layout.Link, prefix_len: u64) -> List[UnwindFde] {
             continue
         }
         let code = list.slice(mem.bytes, sec.start, sec.start + sec.len)
-        if let Some(take p) = x86_frame_program(code, mem.exec) {
+        // The direct process entry exits through exit_group and has no
+        // caller frame. Mark RIP undefined (DW_CFA_undefined, register 16).
+        // Task adapters with returning callbacks need their own frame rules.
+        let program: Option[Bytes] = if mem.header.origin == member.Runtime(native.START)
+            && list.is_empty(mem.exec.returns) {
+            Some([0x07u8, 0x10])
+        } else {
+            x86_frame_program(code, mem.exec)
+        }
+        if let Some(take p) = take program {
             list.push(
                 mut out,
                 UnwindFde(pc_offset: prefix_len + link.starts[k] + sec.start, code_len: sec.len, program: take p),
@@ -241,7 +251,11 @@ fn def_origin(
                     } else {
                         None
                     }
-                    (clone(n), at)
+                    if option.is_some(at) && !list.is_empty(m.packages) {
+                        (check.def_path(m, i), at)
+                    } else {
+                        (clone(n), at)
+                    }
                 }
                 native.Lifted(k) => {
                     let at = if k < list.len(c.lifted) {
@@ -391,6 +405,7 @@ pub fn debug_info(
 ) -> ImageDebug {
     let runtime = direct.runtime_names()
     let mut files: List[String] = []
+    let mut digests: List[Bytes] = []
     let mut file_ids: Map[String, u64] = map.new()
     let mut lines: List[List[u32]] = []
     let mut functions: List[DebugFunction] = []
@@ -426,6 +441,9 @@ pub fn debug_info(
                 file = match known {
                     Some(id) => id,
                     None => {
+                        let unit = view m.units[check.source_file(m, offset)]
+                        let raw = list.slice(m.source, unit.start, unit.start + unit.len)
+                        list.push(mut digests, sha256_bytes(raw))
                         list.push(mut files, clone(path))
                         map.insert(mut file_ids, take path, list.len(files))
                         list.len(files)
@@ -446,7 +464,7 @@ pub fn debug_info(
         }
     }
     sort_functions(mut functions)
-    ImageDebug(files: take files, functions: take functions)
+    ImageDebug(files: take files, digests: take digests, functions: take functions)
 }
 
 fn put_unit_length(mut out: Bytes, at: u64) {
@@ -505,6 +523,38 @@ fn debug_line(d: ImageDebug, text: u64, text_len: u64) -> Bytes {
     take out
 }
 
+// The profiler reads a JSON object mapping DWARF file names to SHA-256
+// octet arrays. Write in file table order without a runtime JSON dependency.
+fn source_digests(d: ImageDebug) -> Bytes {
+    let mut out = clone(b"{")
+    let hex = b"0123456789abcdef"
+    for i in 0u64 .. list.len(d.files) {
+        if i != 0 { list.push(mut out, 44u8) }
+        list.push(mut out, 34u8)
+        for b in string.as_bytes(d.files[i]) {
+            if b < 32 || b == 34 || b == 92 {
+                list.append(mut out, b"\\u00")
+                list.push(mut out, hex[int.widen(b >> 4)])
+                list.push(mut out, hex[int.widen(b & 15)])
+            } else {
+                list.push(mut out, b)
+            }
+        }
+        list.push(mut out, 34u8)
+        list.append(mut out, b":[")
+        for j in 0u64 .. 32 {
+            if j != 0 { list.push(mut out, 44u8) }
+            let n = d.digests[i][j]
+            if n >= 100 { list.push(mut out, 48u8 + n / 100) }
+            if n >= 10 { list.push(mut out, 48u8 + n / 10 % 10) }
+            list.push(mut out, 48u8 + n % 10)
+        }
+        list.push(mut out, 93u8)
+    }
+    list.push(mut out, 125u8)
+    take out
+}
+
 // DWARF 4 with 32-bit offsets: one compile unit over the whole text, one
 // subprogram per function and a line row at each function start.
 fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Bytes)] {
@@ -556,6 +606,7 @@ fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Byte
         (".debug_info", take info),
         (".debug_line", debug_line(d, text, text_len)),
         (".debug_str", take strs),
+        (".debug_hirsel_source_digests", source_digests(d)),
     ]
 }
 

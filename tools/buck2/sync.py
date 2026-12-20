@@ -372,6 +372,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     ]
     out.append("\n" + call("hirsel_native_tool", name="hirsel-native", path="hirsel-native", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_runtime_build", name="hirsel-runtime-build", hirsel="//:hirsel-native", visibility=["PUBLIC"]))
+    out.append("\n" + call("alias", name="prof-helper", actual="toolchains//:prof-helper", visibility=["PUBLIC"]))
     # The serving host and private law compiler are independent host executables.
     # Neither is a member of the self-hosted CLI's toolchain/ tree.
     for name in ("hirsel-pack-host", "hirsel-fault-laws"):

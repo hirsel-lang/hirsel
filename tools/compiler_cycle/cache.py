@@ -179,6 +179,22 @@ def stage_hirsel(
             local = Path(work) / "shell"
             local.write_bytes(tasks_shell)
             cmd.extend(["--tasks-shell", str(local.relative_to(root))])
+        profiler = (target == native_cli_dir(root) and (root / "tools/prof/build.sh").is_file()
+                    and sys.platform == "linux" and platform.machine() == "x86_64")
+        if profiler:
+            # Bootstrap seeds may predate --prof-shell. Build the compiler that will pin the helper first.
+            if not (seed == target / "hirsel" and (target / "record.json").is_file()
+                    and "prof_digest" in json.loads(_read_regular_nofollow(target / "record.json"))):
+                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                if proc.returncode:
+                    raise Refused(f"profiler bootstrap failed: {proc.stderr.strip()}")
+                cmd[0] = str(target / "hirsel")
+            shell_dir = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".prof-shell-")))
+            build = subprocess.run(["bash", "tools/prof/build.sh", cmd[0], str(shell_dir.relative_to(root))], cwd=root,
+                                   capture_output=True, text=True)
+            if build.returncode:
+                raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
+            cmd.extend(["--prof-shell", str(shell_dir.relative_to(root) / "prof-shell")])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
         if proc.returncode and (root / "tools/sdk-bindings/client/protocol/codec.d.ts").is_file():
             missing = re.search(r"missing file: (crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts$", proc.stderr.strip())
@@ -191,6 +207,11 @@ def stage_hirsel(
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     doc = json.loads(proc.stdout)
+    if profiler:
+        record = json.loads(_read_regular_nofollow(target / "record.json"))
+        image = _read_regular_nofollow(target / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20)
+        if record.get("prof_digest") != sha256_bytes(image):
+            raise Refused("staged profiler does not match record.json")
     if tasks_shell is not None:
         digest = sha256_bytes(tasks_shell)
         record = json.loads(_read_regular_nofollow(target / "record.json"))

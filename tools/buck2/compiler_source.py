@@ -34,11 +34,3 @@ def bundle_inputs(reads, root: pathlib.Path):
     paths = [TOOLCHAIN_MANIFEST, "core/vendor/**"]
     paths.extend(f"core/programs/{name}/hirsel.hcfg" for name in sorted(directories))
     return paths, [], {PRODUCT: "//tools/toolchain-dist:product.hcfg"}
-
-
-def prof_inputs(reads, root: pathlib.Path):
-    std_manifest = "core/std/hirsel.hcfg"
-    reads.bytes(root / std_manifest)
-    sources = hcfg.read(root / std_manifest, "pkg_v1.Package")["sources"]
-    paths = [std_manifest, *(f"core/std/{file}" for file, _ in sources)]
-    return paths, ["core/std/tests/**"], None

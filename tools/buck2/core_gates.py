@@ -27,7 +27,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
             edition="2024", rustc_flags=["-Cpanic=abort", "-Copt-level=2", "-Cdebuginfo=2",
                                         "-Cforce-unwind-tables=yes", "-Cforce-frame-pointers=yes",
                                         f"-Clink-arg=-Wl,--build-id={build_id}",
-                                        "-Clink-arg=-Wl,--wrap=dl_iterate_phdr"] + (["--cfg=hirsel_prof"] if prof else []),
+                                        "-Clink-arg=-Wl,--wrap=dl_iterate_phdr"] + (["--cfg=runtime_prof"] if prof else []),
             exec_compatible_with=Raw("[default_budget()]"),
         ))
         out.append("\n" + call("configured_alias", name=target, actual=":" + target + "-bin",

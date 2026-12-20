@@ -48,7 +48,7 @@ slots() {
 
 file hirsel
 images=(hirsel "$lib" "$pq" toolchain/launcher-shell)
-for image in libexec/hirsel/{store_retain,hirsel-precompile}; do
+for image in libexec/hirsel/{store_retain,hirsel-precompile,prof}; do
     test -x "$image"
     llvm-objdump -h "$image" | grep -F "file format $format"
     if [[ $target == darwin-* ]]; then
@@ -74,6 +74,7 @@ if [[ $target == darwin-* ]]; then
     grep -E 'entryoff | nsyms | name /' <<<"$headers"
     test "$(awk '$1=="cmd" {cmd=$2} $1=="name" {print cmd, $2}' <<<"$headers")" = \
         $'LC_LOAD_DYLINKER /usr/lib/dyld\nLC_LOAD_DYLIB /usr/lib/libSystem.B.dylib'
+    llvm-nm -uj libexec/hirsel/prof | grep -Fx _thread_get_state
     slots hirsel hirsel 0x100000000
     slots toolchain/launcher-shell toolchain/launcher-shell 0x100000000
     cmp toolchain/shell toolchain/empty-shell

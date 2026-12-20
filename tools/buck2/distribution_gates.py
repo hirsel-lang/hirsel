@@ -422,7 +422,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                 helpers=f"//:{helpers}",
                                 pack_host="//:hirsel-pack-host",
                                 retain_helper="//:store-retain-dist" if name.endswith("-dist") else "//:store-retain",
-                                prof_helper="//:hirsel-prof-bin-hirsel-prof",
+                                prof_helper="//:prof-helper",
                                 toolchain_packages="//:toolchain-packages",
                                 visibility=["PUBLIC"]))
     land_packages = {"runner", "platform"}
@@ -500,7 +500,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=Raw('glob(["tools/tests/fixtures/replay/*"])'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     if "-linux-" in host:
-        out.append("\n" + call("hirsel_script_test", name="hirsel-prof-toolchain", script="tools/tests/prof_toolchain.py",
+        out.append("\n" + call("hirsel_script_test", name="prof-toolchain", script="tools/tests/prof_toolchain.py",
                                 host=True, needs_llvm=False, data=[],
                                 files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     # The shipped CLI publishes, adds, fetches and checks against the registry's

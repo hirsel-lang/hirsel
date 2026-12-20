@@ -78,6 +78,7 @@
 .endm
 
 .section .text.start,"ax"
+.Lstart:
     brk #2
     add x16, x16, #0
     tbnz w0, #31, .Lrefused
@@ -145,6 +146,26 @@
     load_state x10
     str x9, [x10, #24]
 1:
+    // Only standalone program entry owns the process environment.
+    tbz x20, #2, .Lready
+    ldr x10, [x25, #8]
+    ldr x11, [x25]
+    add x10, x10, x11, lsl #3
+    add x10, x10, #8
+.Lenv:
+    ldr x11, [x10], #8
+    cbz x11, .Lready
+    adr x12, .Lalloc_fd
+.Lcompare:
+    ldrb w13, [x11], #1
+    ldrb w14, [x12], #1
+    cmp w13, w14
+    b.ne .Lenv
+    cbnz w14, .Lcompare
+    load_state x15
+    adr x10, .Lstart
+    str x10, [x15, #2304]
+.Lready:
     mov x0, x25
     mov x28, #-1
     bl __hirsel_entry
@@ -207,6 +228,8 @@
 .Lfailed:
     mov w0, #101
     b .Lexit
+.Lalloc_fd:
+    .asciz "HIRSEL_PROF_ALLOC_FD=198"
 .Lcauses:
     .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division"
     .balign 8, 0
@@ -216,6 +239,60 @@
 .Llimit:
     // Complement of remaining root memory credit (0 keeps the default 64 MiB).
     .quad 0
+
+// Wire PC is relative to the Direct text entry, tagged in bit 63.
+// The allocation class describes aligned payload traffic, not RSS.
+.macro observe retire
+    load_state x15
+    ldr x15, [x15, #2304]
+    cbz x15, .Lskip\@
+    sub sp, sp, #64
+    sub x14, x30, x15
+    orr x14, x14, #0x8000000000000000
+.if \retire
+    mov x6, #0
+    mov x12, #256
+.else
+    cmp x6, #64, lsl #12
+    mov x13, #255
+    csel x12, x13, x12, hi
+.endif
+    stp x0, x6, [sp, #16]
+    stp x12, x14, [sp, #32]
+    stp x29, x30, [sp, #48]
+    mov w0, #6
+    mov x1, sp
+    bl clock_gettime
+    cbnz w0, .Lbad\@
+    ldp x9, x10, [sp]
+    mov x11, #0xca00
+    movk x11, #0x3b9a, lsl #16
+    madd x9, x9, x11, x10
+    str x9, [sp, #8]
+.Lwrite\@:
+    mov x0, #198
+    add x1, sp, #8
+    mov x2, #40
+    bl write
+    cmn x0, #1
+    b.ne .Lcount\@
+    bl __error
+    ldr w9, [x0]
+    cmp w9, #4
+    b.eq .Lwrite\@
+    b .Lbad\@
+.Lcount\@:
+    cmp x0, #40
+    b.ne .Lbad\@
+    ldr x0, [sp, #16]
+    ldp x29, x30, [sp, #48]
+    add sp, sp, #64
+    b .Lskip\@
+.Lbad\@:
+    mov x0, #74
+    bl _exit
+.Lskip\@:
+.endm
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 and x29/x30 survive.
 .macro allocate denied, charge=x6
@@ -273,14 +350,14 @@
     stp x7, x9, [sp, #16]
     stp x10, x11, [sp, #32]
     stp x12, x14, [sp, #48]
-    str x1, [sp, #64]
+    stp x1, x6, [sp, #64]           // mmap may clobber the observed payload size
     mov x0, #0
     mov w2, #3                      // PROT_READ | PROT_WRITE
     mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON
     mov x4, #-1
     mov x5, #0
     bl mmap
-    ldr x1, [sp, #64]
+    ldp x1, x6, [sp, #64]
     ldp x12, x14, [sp, #48]
     ldp x10, x11, [sp, #32]
     ldp x7, x9, [sp, #16]
@@ -297,11 +374,13 @@
     orr x12, x12, x13
     stp x12, x7, [x0], #16
     str x10, [x9, #24]
+    observe 0
 .endm
 
 // Refund to the nearest still-open payer at or before the block's epoch.
 .macro release
     cbz x0, .Ldone\@
+    observe 1
     sub x0, x0, #16
     ldp x2, x3, [x0]
     load_state x4
@@ -468,6 +547,7 @@
     mov x0, sp
     lsr x2, x21, #6
     bl __hirsel_sha256_blocks
+    ldr x30, [sp, #72]
     mov x0, #32
     allocate 8f
     mov x19, x0

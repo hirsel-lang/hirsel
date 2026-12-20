@@ -60,7 +60,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     helper=$(cd "$work" && ./manifest helper-path "$target")
     install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
     mkdir -p "$dest/libexec/hirsel"
-    install -m500 "$work/helpers/$target/libexec/hirsel/"{hirsel-precompile,store_retain} "$dest/libexec/hirsel/"
+    install -m500 "$work/helpers/$target/libexec/hirsel/"{hirsel-precompile,store_retain,prof} "$dest/libexec/hirsel/"
     bash tools/self-hosting/inspect_kit.sh "$dest"
     tar -C "$dest" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
         gzip -n >"$out/hirsel-$target.tar.gz"

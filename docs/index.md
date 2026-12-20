@@ -53,7 +53,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 - Hot reload: `hirsel dev` rebuilds on save and keeps the Store. Check the latest edit with `hirsel dev wait`. A failed build leaves the last working version live. `spec/cli#dev-loop`
 - Debugging: failing tests `spec/cli#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
-- CPU profile: `hirsel prof run --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot-with-hirsel-prof`, `spec/cli#cpu-profiles`
+- CPU profile: `hirsel prof run --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot`, `spec/cli#cpu-profiles`
 - Sample memory: `hirsel prof run --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
 
 ## Deploy and publish

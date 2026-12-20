@@ -1,0 +1,409 @@
+const fd_path: Inline[u64, 3] = [0x65732f636f72702f, 0x6c252f64662f666c, 0x75]
+
+@private_kernel
+pub fn hirsel_core_prof_now(buf: u64) -> u64 noalloc {
+    let rc = rt.syscall(228, 1, buf)
+    if rc == 0 {
+        rt.load64(buf) * 1000000000 + rt.load64(buf + 8)
+    } else {
+        rc
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_prof_child(
+    buf: u64,
+    image: u64,
+    argv: u64,
+    envp: u64,
+    heap: u64,
+    runner: u64,
+) noalloc {
+    let gate = rt.load32(buf + 4)
+    let closed = rt.syscall(3, rt.load32(buf))
+    let mut rc = rt.syscall(436, 3, 0xffffffff, 4)
+    if rc == 0 && heap != 0 {
+        if image == 198 || gate == 198 {
+            rc = 0 - 16
+        } else if heap == 198 {
+            rc = rt.syscall(72, heap, 2, 0)
+        } else if prof_dup(heap, 198) != 198 {
+            rc = 0 - 9
+        }
+    }
+    if rc == 0 {
+        if rt.syscall(0, gate, buf, 1) == 1 {
+            rt.store64(buf, 0)
+            if runner == 0 {
+                rc = rt.syscall(322, image, buf, argv, envp, 0x1000)
+            }
+            if runner != 0 || rc == 0 - 38 {
+                let name = rt.stack_alloc(48, 8)
+                let size = c.snprintf(name, 48, rt.global(fd_path), image)
+                if runner == 0 {
+                    rc = rt.syscall(59, name, argv, envp)
+                } else {
+                    rc = rt.syscall(72, image, 2, 0)
+                    if rc == 0 {
+                        rt.store64(argv, name)
+                        rc = rt.syscall(59, rt.load64(argv - 8), argv - 8, envp)
+                    }
+                }
+            }
+        } else {
+            rc = 0 - 5
+        }
+    }
+    rt.store64(buf, rc)
+    let sent = rt.syscall(44, gate, buf, 8, 0x4000, 0, 0)
+    let stop = rt.syscall(231, 127)
+}
+
+@private_kernel
+pub fn hirsel_core_prof_collect(
+    ring: u64,
+    pid: u64,
+    perf: u64,
+    status: u64,
+    image: u64,
+    facts: u64,
+    cpu: u64,
+    heap: u64,
+) -> u64 noalloc {
+    let pollfd = ring + 160
+    rt.store64(
+        pollfd,
+        if rt.load64(ring) == 0 {
+            0xffffffff
+        } else {
+            rt.load64(ring + 16) | 0x100000000
+        },
+    )
+    let mut live = 1
+    let mut rc = 0
+    while live != 0 {
+        let waited = rt.syscall(61, pid, status, 1, 0)
+        if waited == pid {
+            live = 0
+        } else if waited == 0 {
+            let ts = rt.stack_alloc(16, 8)
+            rt.store64(ts, 0)
+            rt.store64(ts + 8, 1000000)
+            let ready = rt.syscall(271, pollfd, 1, ts, 0, 8)
+            if ready > 1 {
+                if ready != 0 - 4 {
+                    rc = ready
+                }
+            } else {
+                if rt.load64(ring) != 0 {
+                    rc = group_drain(ring, perf, 1)
+                }
+                if rc == 0 && rt.load64(ring + 88) != 0 {
+                    rc = service_cuts(rt.load64(ring + 88))
+                    if rc == 0 {
+                        rc = flight_service(rt.load64(ring + 88))
+                    }
+                    if rc == 0 {
+                        rc = live_cuts(ring, image, facts, cpu, perf, heap)
+                    }
+                }
+            }
+        } else if waited != 0 - 4 {
+            rc = waited
+        }
+        if rc != 0 {
+            live = 0
+        }
+    }
+    rc
+}
+
+// The launcher owns this direct child exclusively. Release the exec gate
+// only after the perf mapping and stream are ready. EOF confirms exec.
+@private_kernel
+pub fn hirsel_core_prof_run(
+    ring: u64,
+    image: u64,
+    argv: u64,
+    envp: u64,
+    perf: u64,
+    plan: u64,
+    facts: u64,
+    status: u64,
+    flight: u64,
+    heap: u64,
+) -> u64 noalloc {
+    let buf = ring + 168
+    let mut rc = rt.syscall(53, 1, 0x80005, 0, buf)
+    if rc == 0 {
+        let gate = rt.load32(buf)
+        let args = ring + 256
+        rt.zero(args, 88)
+        rt.store64(args, 0x1000)
+        rt.store64(args + 8, args + 88)
+        rt.store64(args + 32, 17)
+        let mut pid = rt.syscall(435, args, 88)
+        let plain = pid == 0 - 38
+        if plain {
+            pid = prof_fork()
+        }
+        if pid == 0 {
+            hirsel_core_prof_child(
+                buf,
+                image,
+                argv,
+                envp,
+                heap,
+                if rt.load64(plan + 40) == 2 {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+        let closed_child = rt.syscall(3, rt.load32(buf + 4))
+        if pid >= 0xfffffffffffff001 {
+            rc = pid
+        } else {
+            let pidfd = if plain {
+                0
+            } else {
+                rt.load32(args + 88)
+            }
+            let sampled = rt.load64(plan + 24) != 0
+            let rolling = rt.load64(plan) == 6
+            rt.zero(ring, 160)
+            if sampled {
+                rc = sample_open(ring, pid, plan, 6)
+            }
+            if rc == 0 && sampled && rolling {
+                rc = history_start(ring, rt.load64(plan + 16))
+            }
+            let cpu = process_cpu()
+            let start = hirsel_core_prof_now(buf)
+            if start >= 0xfffffffffffff001 {
+                rc = start
+            }
+            if rc == 0 && flight != 0 {
+                rt.store64(ring + 88, flight)
+                rc = flight_begin(
+                    flight,
+                    pid,
+                    start,
+                    if rolling {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+            if rc == 0 && sampled && !rolling {
+                rc = hirsel_core_prof_header(perf, buf)
+            }
+            if rc == 0 && flight != 0 {
+                rt.store64(flight + 456, start)
+                rc = open_cuts(flight)
+            }
+            if rc == 0 {
+                if rt.syscall(44, gate, buf, 1, 0x4000, 0, 0) != 1 {
+                    rc = 0 - 5
+                } else {
+                    let report = rt.syscall(0, gate, buf, 8)
+                    if report == 8 {
+                        rc = rt.load64(buf)
+                    } else if report != 0 {
+                        rc = 0 - 5
+                    }
+                }
+            }
+            if rc == 0 {
+                if sampled || flight != 0 {
+                    rc = hirsel_core_prof_collect(ring, pid, perf, status, image, facts, cpu, heap)
+                } else {
+                    let mut wait = rt.syscall(61, pid, status, 0, 0)
+                    while wait == 0 - 4 {
+                        wait = rt.syscall(61, pid, status, 0, 0)
+                    }
+                    if wait != pid {
+                        rc = wait
+                    }
+                }
+            }
+            if rc != 0 {
+                if plain {
+                    let stopped = rt.syscall(62, pid, 9)
+                    let mut done = rt.syscall(61, pid, status, 0, 0)
+                    while done == 0 - 4 {
+                        done = rt.syscall(61, pid, status, 0, 0)
+                    }
+                } else {
+                    let killed = rt.syscall(424, pidfd, 9, 0, 0)
+                    let mut reaped = rt.syscall(247, 3, pidfd, args, 4, 0)
+                    while reaped == 0 - 4 {
+                        reaped = rt.syscall(247, 3, pidfd, args, 4, 0)
+                    }
+                }
+            } else {
+                let end = hirsel_core_prof_now(buf)
+                if end >= 0xfffffffffffff001 {
+                    rc = end
+                }
+                if rc == 0 && sampled {
+                    rc = group_drain(ring, perf, 0)
+                    if rc == 0 && rolling {
+                        rc = write_window(rt.load64(ring + 80), perf)
+                    }
+                }
+                if rc == 0 {
+                    rc = record_facts(
+                        facts,
+                        image,
+                        pid,
+                        start,
+                        end,
+                        cpu,
+                        if flight == 0 {
+                            0
+                        } else {
+                            rt.load64(flight + 448)
+                        },
+                    )
+                }
+            }
+            if !plain {
+                close_file(pidfd)
+            }
+            if rt.load64(ring) != 0 {
+                let closed_ring = group_close(ring)
+                if rc == 0 {
+                    rc = closed_ring
+                }
+            }
+        }
+        let closed_gate = rt.syscall(3, gate)
+    }
+    rc
+}
+
+@private_kernel
+fn sample_open(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
+    let mut rc = hirsel_core_prof_open(
+        ring,
+        pid,
+        0 - 1,
+        256,
+        0,
+        rt.load64(plan + 40),
+        rt.load64(plan + 48) & 15,
+        0,
+        rt.load64(plan + 24),
+        rt.load64(plan + 32),
+        flags | rt.load64(plan + 56),
+    )
+    if rc == 0 {
+        rc = group_start(ring, plan, pid, flags)
+    }
+    rc
+}
+
+@private_kernel
+fn process_cpu() -> u64 noalloc {
+    let buf = rt.stack_alloc(16, 8)
+    let rc = rt.syscall(228, 2, buf)
+    if rc == 0 {
+        rt.load64(buf) * 1000000000 + rt.load64(buf + 8)
+    } else {
+        rc
+    }
+}
+
+@private_kernel
+fn record_facts(
+    fd: u64,
+    image: u64,
+    pid: u64,
+    start: u64,
+    end: u64,
+    cpu: u64,
+    published: u64,
+) -> u64 noalloc {
+    let b = rt.stack_alloc(160, 8)
+    let used = process_cpu()
+    let rc = rt.syscall(5, image, b)
+    if rc != 0 {
+        rc
+    } else if rt.sys_errno(used) != 0 || rt.sys_errno(cpu) != 0 || used < cpu {
+        0 - 5
+    } else {
+        rt.store64(b + 24, rt.load64(b))
+        rt.store64(b + 32, rt.load64(b + 8))
+        rt.store64(b, pid)
+        rt.store64(b + 8, start)
+        rt.store64(b + 16, end)
+        rt.store64(b + 40, used - cpu)
+        rt.store64(b + 48, rt.linux_arm64())
+        rt.store64(b + 56, published)
+        if rt.syscall(18, fd, b, 64, 0) == 64 {
+            0
+        } else {
+            0 - 5
+        }
+    }
+}
+
+@private_kernel
+fn observe(ring: u64, image: u64, perf: u64, plan: u64, facts: u64, pidfd: u64) -> u64 noalloc {
+    let pid = rt.load64(plan + 8)
+    let duration = rt.load64(plan + 16)
+    let buf = rt.stack_alloc(64, 8)
+    let mut rc = sample_open(ring, pid, plan, 2)
+    if rc == 0 {
+        rc = hirsel_core_prof_header(perf, buf)
+        rt.store64(buf + 16, pidfd | 0x100000000)
+        rt.store64(buf + 24, rt.load64(ring + 16) | 0x100000000)
+        let cpu = process_cpu()
+        let start = hirsel_core_prof_now(buf)
+        if rt.sys_errno(start) != 0 {
+            rc = start
+        }
+        if rc == 0 {
+            rc = hirsel_core_prof_control(ring, 1)
+        }
+        let mut elapsed = 0
+        while rc == 0 && (duration == 0 || elapsed < duration) && rt.load16(buf + 22) == 0 {
+            let ns = if duration == 0 || duration - elapsed > 1000000 {
+                1000000
+            } else {
+                duration - elapsed
+            }
+            rt.store64(buf + 32, 0)
+            rt.store64(buf + 40, ns)
+            let ready = rt.syscall(271, buf + 16, 2, buf + 32, 0, 8)
+            if ready > 2 && ready != 0 - 4 {
+                rc = ready
+            } else {
+                rc = group_drain(ring, perf, 1)
+            }
+            let now = hirsel_core_prof_now(buf)
+            if rt.sys_errno(now) != 0 {
+                rc = now
+            }
+            elapsed = now - start
+        }
+        let disabled = hirsel_core_prof_control(ring, 0)
+        if rc == 0 {
+            rc = disabled
+        }
+        if rc == 0 {
+            rc = group_drain(ring, perf, 0)
+        }
+        if rc == 0 {
+            rc = record_facts(facts, image, pid, start, start + elapsed, cpu, 0)
+        }
+        let closed = group_close(ring)
+        if rc == 0 {
+            rc = closed
+        }
+    }
+    rc
+}

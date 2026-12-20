@@ -1,0 +1,369 @@
+// The kernel owns the connections. This worker owns all JSON, session identity,
+// thread lifetimes, sequence admission, and the bounded event history.
+pub type Producer {
+    source: u64,
+    windows: Map[u64, u64],
+    thresholds: Map[u64, (u64, u64)],
+}
+
+pub fn new_flight(id: String, pid: u64, now: u64) -> prof_rolling.FlightData {
+    prof_rolling.FlightData(
+        session: clone(id),
+        pid: pid,
+        evicted: 0,
+        rejected: 0,
+        late: 0,
+        overlaps: 0,
+        failures: 0,
+        published: 0,
+        observed_ns: now,
+        events: [],
+        incident: None,
+    )
+}
+
+fn optional(doc: std.json.Json, key: String) -> Result[Option[u64], String] {
+    if let Some(value) = std.json.field(doc, key) {
+        match value {
+            Null => {},
+            _ => return Ok(Some(integer(doc, key)?)),
+        }
+    }
+    Ok(None)
+}
+
+fn only(doc: std.json.Json, allowed: List[String]) -> Result[(), String] {
+    let Obj(ms) = doc else {
+        return Error("invalid event request")
+    }
+    let mut keys: List[String] = []
+    for m in ms {
+        let k = text.as_string(m.key)
+        if list.contains(keys, k)
+            || !(
+                list.contains(allowed, k)
+                    || list.contains(["op", "session", "source", "pid", "window", "sequence"], k)
+            ) {
+            return Error("invalid event request")
+        }
+        list.push(mut keys, clone(k))
+    }
+    Ok(())
+}
+
+pub fn apply_event(
+    mut fl: prof_rolling.FlightData,
+    mut p: Producer,
+    source: u64,
+    start: u64,
+    now: u64,
+    rolling: bool,
+    doc: std.json.Json,
+) -> Result[String, String] {
+    let Some(op) = std.json.as_text(field(doc, "op")?) else {
+        return Error("invalid event request")
+    }
+    if op == "hello" {
+        let Obj(ms) = doc else {
+            return Error("invalid hello")
+        }
+        if seq.len(ms) != 2 || integer(doc, "version")? != 1 || p.source == source {
+            return Error("unsupported or repeated hello")
+        }
+        p.source = source
+        p.windows = map.new()
+        p.thresholds = map.new()
+        return Ok(
+            "{\"ok\":true,\"version\":1,\"session\":\"\(fl.session)\",\"source\":\(source),\"pid\":\(fl.pid),\"clock\":\"CLOCK_MONOTONIC\",\"start_ns\":\(start),\"now_ns\":\(now),\"rolling\":\(rolling)}",
+        )
+    }
+    if p.source != source
+        || source == 0
+        || integer(doc, "source")? != source
+        || integer(doc, "pid")? != fl.pid
+        || std.json.as_text(field(doc, "session")?) != Some(view fl.session) {
+        return Error("wrong session, process or source")
+    }
+    let window = integer(doc, "window")?
+    let sequence = integer(doc, "sequence")?
+    if op == "snapshot" {
+        only(doc, ["trigger"])?
+        if rolling {
+            return Error("snapshot needs a streaming capture")
+        }
+        let Some(trigger) = std.json.as_text(field(doc, "trigger")?) else {
+            return Error("missing snapshot trigger")
+        }
+        if trigger != "manual" && trigger != "incident" {
+            return Error("invalid snapshot trigger")
+        }
+        if let Some(last) = map.get(p.windows, window) {
+            if sequence <= last {
+                return Error("sequence reuse")
+            }
+        } else if map.len(p.windows) >= 128 {
+            return Error("window capacity")
+        }
+        map.insert(mut p.windows, window, sequence)
+        return Ok(
+            if trigger == "manual" {
+                "{\"cut\":1,\"ok\":true}"
+            } else {
+                "{\"cut\":2,\"ok\":true}"
+            },
+        )
+    }
+    if op == "begin" {
+        only(
+            doc,
+            [
+                "kind",
+                "start_ns",
+                "tid",
+                "thread_start_ns",
+                "expected_ns",
+                "threshold_ns",
+                "correlation",
+                "unit_id",
+                "runtime_id",
+                "clipped",
+            ],
+        )?
+        let Some(kind) = std.json.as_text(field(doc, "kind")?) else {
+            return Error("invalid event kind")
+        }
+        let at = integer(doc, "start_ns")?
+        let tid = integer(doc, "tid")?
+        let born = integer(doc, "thread_start_ns")?
+        let unit = optional(doc, "unit_id")?
+        let task = optional(doc, "runtime_id")?
+        let expected = optional(doc, "expected_ns")?
+        let mut clipped = false
+        if let Some(value) = std.json.field(doc, "clipped") {
+            let Some(flag) = std.json.as_bool(value) else {
+                return Error("invalid clipped flag")
+            }
+            clipped = flag
+        }
+        if !list.contains(["frame", "input", "layout", "paint", "gpu", "work", "wait"], kind)
+            || at < start
+            || at > now
+            || born == 0
+            || born > at
+            || tid == 0
+            || tid > 4294967295
+            || option.is_some(unit) != option.is_some(task)
+            || expected == Some(0)
+            || (kind != "frame" && option.is_some(expected)) {
+            return Error("invalid event kind, clock, lifetime or task")
+        }
+        let threshold = optional(doc, "threshold_ns")?
+        if threshold == Some(0) || (rolling && option.is_some(threshold)) {
+            return Error("positive threshold requires a streaming capture")
+        }
+        if let Some(last) = map.get(p.windows, window) {
+            if sequence <= last {
+                return Error("sequence reuse")
+            }
+        } else if map.len(p.windows) >= 128 {
+            return Error("window capacity")
+        }
+        let row = hprof_format.ProducerEventRow(
+            source: source,
+            window: window,
+            sequence: sequence,
+            kind: clone(kind),
+            start_ns: at,
+            end_ns: None,
+            tid: int.truncate(tid),
+            thread_start_ns: born,
+            correlation: optional(doc, "correlation")?,
+            unit_id: unit,
+            runtime_id: task,
+            expected_ns: expected,
+            submitted_ns: None,
+            presentation: if kind == "frame" {
+                "pending"
+            } else {
+                "unavailable"
+            },
+            presented_ns: None,
+            callback_ns: None,
+            clipped: clipped,
+        )
+        if map.contains(p.thresholds, window) {
+            return Error("threshold already armed for window")
+        }
+        if list.len(fl.events) == 1024 {
+            let _ = list.remove(mut fl.events, 0)
+            fl.evicted += 1
+        }
+        if let Some(ns) = threshold {
+            map.insert(mut p.thresholds, window, (sequence, ns))
+        }
+        map.insert(mut p.windows, window, sequence)
+        list.push(mut fl.events, take row)
+        return Ok("{\"ok\":true}")
+    }
+    for i in 0u64 .. list.len(fl.events) {
+        let row = clone(fl.events[i])
+        if row.source != source || row.window != window || row.sequence != sequence {
+            continue
+        }
+        if op == "end" {
+            only(doc, ["end_ns", "submitted_ns"])?
+            let end = integer(doc, "end_ns")?
+            let submitted = optional(doc, "submitted_ns")?
+            if option.is_some(row.end_ns) || end < row.start_ns || end > now {
+                return Error("invalid or duplicate end")
+            }
+            if let Some(t) = submitted {
+                if row.kind != "frame" || t < row.start_ns || t > end {
+                    return Error("invalid submission")
+                }
+            } else {
+                fl.events[i].presentation = "unavailable"
+            }
+            fl.events[i].end_ns = Some(end)
+            fl.events[i].submitted_ns = submitted
+            if let Some((seq, ns)) = option.copied(map.get(p.thresholds, window)) {
+                if seq == sequence {
+                    let _ = map.remove(mut p.thresholds, window)
+                    if end - row.start_ns >= ns {
+                        return Ok("{\"cut\":2,\"ok\":true}")
+                    }
+                }
+            }
+        } else if op == "present" {
+            only(doc, ["presentation", "presented_ns", "callback_ns"])?
+            let Some(sub) = row.submitted_ns else {
+                return Error("no frame submission")
+            }
+            let cb = integer(doc, "callback_ns")?
+            if option.is_some(row.callback_ns) || cb < sub || cb > now {
+                return Error("invalid or duplicate callback")
+            }
+            let Some(state) = std.json.as_text(field(doc, "presentation")?) else {
+                return Error("invalid presentation")
+            }
+            let presented = optional(doc, "presented_ns")?
+            if let Some(t) = presented {
+                if state != "presented" || t == 0 || t < sub || t > cb {
+                    return Error("invalid presentation evidence")
+                }
+            } else if state != "missing" && state != "unavailable" {
+                return Error("missing presentation evidence")
+            }
+            fl.events[i].presentation = clone(state)
+            fl.events[i].presented_ns = presented
+            fl.events[i].callback_ns = Some(cb)
+        } else {
+            return Error("invalid event request")
+        }
+        return Ok("{\"ok\":true}")
+    }
+    fl.late += 1
+    Error("event unknown or evicted")
+}
+
+pub fn flight_bytes(fl: prof_rolling.FlightData) -> Bytes {
+    let mut w = std.wire.new(int.U64_MAX)
+    result.unwrap(std.wire.put_text(mut w, U32Le, fl.session, int.U64_MAX))
+    for n in [
+        fl.pid,
+        fl.evicted,
+        fl.rejected,
+        fl.late,
+        fl.overlaps,
+        fl.failures,
+        fl.published,
+        fl.observed_ns,
+    ] {
+        result.unwrap(std.wire.put_le::[u64](mut w, n))
+    }
+    hprof_format.put_producer_events(mut w, fl.events)
+    result.unwrap(std.wire.put_bool(mut w, false))
+    std.wire.finish(take w)
+}
+
+fn receive(input: Stdin, count: u64) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    while list.len(data) < count {
+        let mut chunk: Bytes = list.with_capacity(count - list.len(data))
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| "flight read failed"
+        if n == 0 {
+            return Error("short flight message")
+        }
+        list.append(mut data, chunk)
+    }
+    Ok(take data)
+}
+
+pub fn flight_worker(input: Stdin, out: Stdout) -> Result[(), String] waits {
+    let init = receive(input, 40)?
+    let mut c = std.cursor.new(init)
+    let pid = std.cursor.take_le::[u64](mut c) ?=> |_| "missing pid"
+    let start = std.cursor.take_le::[u64](mut c) ?=> |_| "missing start"
+    let rolling = std.cursor.take_le::[u64](mut c) ?=> |_| "missing mode"
+    let id = string.slice(std.digest.sha256_hex(init), 0, 32)
+    let mut fl = new_flight(id, pid, start)
+    let mut slots: List[Producer] = []
+    for _ in 0u64 .. 16 {
+        list.push(mut slots, Producer(source: 0, windows: map.new(), thresholds: map.new()))
+    }
+    loop {
+        let raw = receive(input, 32)?
+        let mut h = std.cursor.new(raw)
+        let slot = std.cursor.take_le::[u64](mut h) ?=> |_| "missing slot"
+        let source = std.cursor.take_le::[u64](mut h) ?=> |_| "missing source"
+        let now = std.cursor.take_le::[u64](mut h) ?=> |_| "missing clock"
+        let len = std.cursor.take_le::[u64](mut h) ?=> |_| "missing size"
+        fl.observed_ns = now
+        if slot == 17 {
+            fl.rejected += source
+            let data = flight_bytes(fl)
+            fl.rejected -= source
+            let mut size: Bytes = []
+            list.put_word_le(mut size, list.len(data))
+            stdout.write_bytes(out, size) ?=> |_| "flight size failed"
+            stdout.write_bytes(out, data) ?=> |_| "flight checkpoint failed"
+            continue
+        }
+        if slot == 16 {
+            fl.rejected += source
+            stdout.write_bytes(out, flight_bytes(fl)) ?=> |_| "flight output failed"
+            return Ok(())
+        }
+        if slot > 16 || len > 2048 {
+            return Error("invalid flight envelope")
+        }
+        let line = receive(input, len)?
+        let mut reply = clone("{\"ok\":false,\"error\":\"invalid event request\"}")
+        if let Ok(s) = string.from_utf8(take line) {
+            region heap {
+                if let Ok(doc) = std.json.parse(heap, s) {
+                    match apply_event(
+                        mut fl,
+                        mut slots[slot],
+                        source,
+                        start,
+                        now,
+                        rolling != 0,
+                        doc,
+                    ) {
+                        Ok(take text) => {
+                            reply = take text
+                        },
+                        Error(msg) => {
+                            reply = "{\"ok\":false,\"error\":\"\(msg)\"}"
+                        },
+                    }
+                }
+            }
+        }
+        if string.starts_with(reply, "{\"ok\":false") {
+            fl.rejected += 1
+        }
+        stdout.write(out, "\(reply)\n") ?=> |_| "flight reply failed"
+    }
+}

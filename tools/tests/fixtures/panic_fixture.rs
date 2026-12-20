@@ -6,7 +6,7 @@ fn panic_inline() {
 }
 
 fn main() {
-    assert_eq!(CALLS.swap(2, Relaxed), u8::from(cfg!(hirsel_prof)));
+    assert_eq!(CALLS.swap(2, Relaxed), u8::from(cfg!(runtime_prof)));
     panic_inline();
     std::hint::black_box(42);
 }

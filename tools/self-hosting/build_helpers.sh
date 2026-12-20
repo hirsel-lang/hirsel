@@ -16,6 +16,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 bash runtime/hirsel-exec-helper/build.sh "$work" "$out" "$sdk"
 bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
+bash tools/prof/build_3target.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
 receiver=runtime/hirsel-store-retain
 "$receiver/stage.sh" "$scratch/project" "$identity" "$identity" tools/hirsel-precompile
 for target in linux-x86_64 linux-arm64 darwin-arm64; do

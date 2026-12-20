@@ -979,7 +979,7 @@ fn simd_and_step_budget() -> Result[(), ()] {
 }
 ```
 
-### Find the hot spot with `hirsel prof`
+### Find the hot spot
 
 Profile before tuning, and never tune from `objdump` output. `prof run` builds the package,
 runs it with the same grants, flags, and `--` arguments that `hirsel run` takes, and samples

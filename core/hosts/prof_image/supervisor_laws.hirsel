@@ -1,0 +1,348 @@
+@test
+fn attach_plan_carries_exact_interval_and_pid() {
+    let r = result
+        .unwrap(supervisor
+        .parse(["attach", "73", "--duration", "0.001000001", "--out", "a", "--pmu", "cpu-clock"]))
+    let p = result.unwrap(supervisor.plan(r))
+    assert(object.word_at(p, 0, U64Le) == Some(2))
+    assert(object.word_at(p, 8, U64Le) == Some(73))
+    assert(object.word_at(p, 16, U64Le) == Some(1000001))
+    assert(object.word_at(p, 40, U64Le) == Some(1))
+    assert(std.list.starts_with(list.slice(p, 80, list.len(p)), b"/proc/73/exe\0"))
+}
+
+@test
+fn capture_job_preserves_unix_bytes_and_argument_boundaries() {
+    let job =
+        "{\"Capture\":{\"launch\":{\"executable\":{\"Unix\":[255,97]},\"arguments\":[\"a b\",\"\"],\"record\":null,\"observation\":null,\"sources\":{\"explicit\":null,\"workspace\":{},\"foreign\":null}},\"mode\":\"Run\",\"sampling\":{\"out\":{\"Unix\":[120]},\"freq\":17,\"pmu\":null,\"kernel\":false,\"stack_bytes\":8},\"outcome\":{\"Unix\":[121]},\"prof_image\":{\"path\":{\"Unix\":[122]},\"fd\":null}}}"
+    let r = result.unwrap(supervisor.parse([job]))
+    let p = result.unwrap(supervisor.plan(r))
+    assert(object.word_at(p, 24, U64Le) == Some(17))
+    assert(object.word_at(p, 32, U64Le) == Some(8))
+    assert(object.word_at(p, 64, U64Le) == Some(2))
+    assert(list.slice(p, 80, list.len(p)) == b"\xffa\0\0x\0y\0a b\0\0\0\0")
+}
+
+@test
+fn invalid_sampling_never_starts_a_target() {
+    let cases: List[
+        List[String],
+    ] = [
+        ["attach", "0", "--out", "result"],
+        ["attach", "2147483648", "--out", "result"],
+        ["attach", "17", "--duration", "1.0000000001", "--out", "result"],
+        ["run", ".", "--set", "host.prof.mem_rate=1", "--out", "result"],
+        ["run", ".", "--set", "host.prof.stack_bytes=65536", "--out", "result"],
+        ["run", ".", "--set", "host.prof.stack_bytes=9", "--out", "result"],
+        ["run", ".", "--set", "host.prof.cpu_hz=0", "--out", "result"],
+        ["run", ".", "--pmu", "unknown", "--out", "result"],
+    ]
+    for argv in cases {
+        if let Ok(r) = supervisor.parse(argv) {
+            if let Ok(_) = supervisor.plan(r) {
+                fail("accepted invalid profiling settings")
+            }
+        }
+    }
+}
+
+@test
+fn flight_incident_preserves_eviction_and_tail_evidence() {
+    let mut raw = clone(b"\x01\0\0\0s")
+    for n in [41u64, 12, 3, 5, 6, 8, 11, 900] {
+        list.put_word_le(mut raw, n)
+    }
+    list.put_word_le(mut raw, 0u32)
+    list.push(mut raw, 1u8)
+    for n in [7u64, 17, 91, 100, 105, 400] {
+        list.put_word_le(mut raw, n)
+    }
+    list.push(mut raw, 1u8)
+    list.put_word_le(mut raw, 3u64)
+    let mut c = std.cursor.new(raw)
+    let f = result.unwrap(prof_rolling.take_flight(mut c))
+    assert(f.pid == 41 && f.evicted == 12 && f.overlaps == 6 && f.published == 11)
+    let Some(incident) = f.incident else {
+        fail("missing incident")
+    }
+    assert(incident.sequence == 91 && incident.tail_complete && incident.replaced == 3)
+    for i in 0u64 .. list.len(raw) {
+        let mut partial = std.cursor.new(list.slice(raw, 0, i))
+        if let Ok(_) = prof_rolling.take_flight(mut partial) {
+            fail("accepted truncated flight")
+        }
+    }
+}
+
+@test
+fn image_digest_binds_even_non_code_bytes() {
+    assert(
+        std.digest.sha256_hex(b"abc")
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    let mut raw = synthetic_macho_arm64()
+    let img = result.unwrap(object.parse(raw))
+    list.push(mut raw, 0u8)
+    let changed = result.unwrap(object.parse(raw))
+    assert(img.digest != changed.digest)
+    assert(img.build_id == changed.build_id)
+}
+
+@test
+fn event_order_matches_perf_frame_indices() {
+    let events = result.unwrap(supervisor.event_list("instructions, cpu-clock, ref-cycles", false))
+    assert(events[0].config == 1 && events[1].kind == 1 && events[2].config == 9)
+    let r = result
+        .unwrap(supervisor
+        .parse(["exec", "app", "--out", "p", "--pmu", "instructions,cpu-clock,ref-cycles"]))
+    let plan = result.unwrap(supervisor.plan(r))
+    assert(object.word_at(plan, 48, U64Le) == Some(0xa81))
+    for spec in ["cycles, cycles", ",", "instructions,", "cpu-clock,cpu-clock", "bogus"] {
+        if let Ok(_) = supervisor.event_list(spec, false) {
+            fail("accepted invalid PMU list")
+        }
+    }
+}
+
+fn send_event(
+    mut fl: prof_rolling.FlightData,
+    mut p: supervisor.Producer,
+    line: String,
+) -> Result[String, String] {
+    region heap {
+        let doc = result.unwrap(std.json.parse(heap, line))
+        return supervisor.apply_event(mut fl, mut p, 7, 10, 200, false, doc)
+    }
+}
+
+@test
+fn producer_admission_and_frame_lifetime() {
+    let mut fl = supervisor.new_flight("a", 22, 10)
+    let mut p = supervisor.Producer(source: 0, windows: map.new(), thresholds: map.new())
+    let hello = "{\"op\":\"hello\",\"version\":1}"
+    let _ = result.unwrap(send_event(mut fl, mut p, hello))
+    if let Ok(_) = send_event(mut fl, mut p, hello) {
+        fail("accepted repeated hello")
+    }
+    let key = "\"source\":7,\"pid\":22,\"sequence\":1,\"window\":2"
+    let begin =
+        "\"op\":\"begin\",\"kind\":\"frame\",\"start_ns\":100,\"thread_start_ns\":9,\"tid\":33"
+    if let Ok(_) = send_event(mut fl, mut p, "{\(key),\(begin),\"session\":\"b\"}") {
+        fail("wrong session")
+    }
+    assert(list.is_empty(fl.events))
+    let start = "{\(key),\(begin),\"session\":\"a\"}"
+    let _ = result.unwrap(send_event(mut fl, mut p, start))
+    if let Ok(_) = send_event(mut fl, mut p, start) {
+        fail("accepted sequence reuse")
+    }
+    let end = "{\(key),\"session\":\"a\",\"op\":\"end\",\"end_ns\":180,\"submitted_ns\":160}"
+    let _ = result.unwrap(send_event(mut fl, mut p, end))
+    if let Ok(_) = send_event(mut fl, mut p, end) {
+        fail("duplicate frame end")
+    }
+    let present = "\(key),\"session\":\"a\",\"op\":\"present\",\"presentation\":\"presented\",\"callback_ns\":190"
+    if let Ok(_) = send_event(mut fl, mut p, "{\(present),\"presented_ns\":159}") {
+        fail("presentation before submission")
+    }
+    let _ = result.unwrap(send_event(mut fl, mut p, "{\(present),\"presented_ns\":170}"))
+    let raw = supervisor.flight_bytes(fl)
+    let mut cursor = std.cursor.new(raw)
+    let snapshot = result.unwrap(prof_rolling.take_flight(mut cursor))
+    assert(snapshot.events[0].tid == 33 && snapshot.events[0].start_ns == 100)
+    assert(
+        snapshot.events[0].presentation == "presented"
+            && snapshot.events[0].presented_ns == Some(170),
+    )
+    assert(
+        snapshot.events[0].submitted_ns == Some(160) && snapshot.events[0].callback_ns == Some(190),
+    )
+}
+
+@test
+fn rolling_exit_requires_complete_coverage_and_real_budget() {
+    for budget in [1048576u64, 1048575] {
+        let mut raw = clone(b"HIRSOBS5")
+        push_obs_rec(mut raw, 100, 0, 31, int.U64_MAX, [3, 0, 0, 0, budget, 4096, 0, 0, 0], b"")
+        if let Ok(_) = prof_rolling.decode_obs(raw, true) {
+            fail("accepted missing coverage")
+        }
+        push_obs_rec(mut raw, 101, 0, 65534, int.U64_MAX, [0, 1, 0], b"")
+        if budget < 1048576 {
+            if let Ok(_) = prof_rolling.decode_obs(raw, true) {
+                fail("accepted small recorder")
+            }
+        } else {
+            let stream = result.unwrap(prof_rolling.decode_obs(raw, true))
+            let Some(s) = stream.snapshot else {
+                fail("no snapshot")
+            }
+            assert(s.trigger == "exit" && s.at == 100 && s.charged == 4096)
+            list.push(mut raw, 0u8)
+            if let Ok(_) = prof_rolling.decode_obs(raw, true) {
+                fail("accepted trailing data")
+            }
+        }
+    }
+}
+
+@test
+fn workspace_source_names_stay_under_the_selected_root() {
+    assert(
+        prof_rolling.workspace_path("src/widgets/main.hirsel") == Some("src/widgets/main.hirsel"),
+    )
+    for name in [
+        "../secret.hirsel",
+        "/tmp/file.hirsel",
+        "src/../other.hirsel",
+        "@toolchain/std@1/io.hirsel",
+        "notes.txt",
+    ] {
+        assert(prof_rolling.workspace_path(name) == None)
+    }
+}
+
+@test
+fn snapshot_boundaries_preserve_trigger_and_reject_bad_ordinals() {
+    let mut raw: Bytes = []
+    for value in [7u64, 1, 15, 2, 20, 3] {
+        list.put_word_le(mut raw, value)
+    }
+    assert(result.unwrap(prof_rolling.read_cut(raw, 1, 7, 15)) == (7u64, "manual"))
+    assert(result.unwrap(prof_rolling.read_cut(raw, 2, 7, 15)) == (15u64, "incident"))
+    for n in [0u64, 3, 4, int.U64_MAX] {
+        if let Ok(_) = prof_rolling.read_cut(raw, n, 7, 21) {
+            fail("accepted invalid cut")
+        }
+    }
+    if let Ok(_) = prof_rolling.read_cut(raw, 2, 7, 14) {
+        fail("accepted future cut")
+    }
+}
+
+@test
+fn snapshot_ipc_requires_a_matching_session_and_unique_sequence() {
+    let mut fl = supervisor.new_flight("a", 22, 10)
+    let mut p = supervisor.Producer(source: 0, windows: map.new(), thresholds: map.new())
+    let _ = result.unwrap(send_event(mut fl, mut p, "{\"op\":\"hello\",\"version\":1}"))
+    let fields =
+        "\"source\":7,\"pid\":22,\"sequence\":1,\"window\":2,\"op\":\"snapshot\",\"trigger\":\"incident\""
+    if let Ok(_) = send_event(mut fl, mut p, "{\(fields),\"session\":\"b\"}") {
+        fail("wrong owner")
+    }
+    let valid = "{\(fields),\"session\":\"a\"}"
+    assert(result.unwrap(send_event(mut fl, mut p, valid)) == "{\"cut\":2,\"ok\":true}")
+    if let Ok(_) = send_event(mut fl, mut p, valid) {
+        fail("duplicate cut")
+    }
+}
+
+@test
+fn darwin_allocation_sites_resolve_arm64_symbols_and_reuse_only_retired_addresses() {
+    let img = result
+        .unwrap(image.parse(synthetic_macho_arm64(), image.SymtabOnly, true, Some(object.Aarch64)))
+    let mut trace: Bytes = []
+    for value in [
+        9u64,
+        10,
+        64,
+        32,
+        2,
+        0x100001011,
+        11,
+        80,
+        524288,
+        255,
+        0x100001011,
+        12,
+        80,
+        256,
+        256,
+        0,
+        13,
+        80,
+        16,
+        1,
+        0x100001011,
+    ] {
+        list.put_word_le(mut trace, value)
+    }
+    let p = result.unwrap(prof_rolling.allocation_profile(img, trace, 14))
+    assert(p.peak_snapshots[0].total_bytes == 524320 && p.peak_snapshots[1].total_bytes == 48)
+    assert(p.peak_callsites[0].live_count == 2 && p.peak_callsites[0].live_bytes == 524320)
+    assert(p.functions[0].name == "macho_entry")
+    assert(p.mem_alloc_agg[0].observed_bytes * 1000 == p.mem_alloc_agg[0].estimated_bytes_x1000)
+    let before = result.unwrap(prof_rolling.allocation_profile(img, trace, 10))
+    assert(before.peak_snapshots[0].total_bytes == 32)
+    for value in [14u64, 64, 16, 1, 0x100001011] {
+        list.put_word_le(mut trace, value)
+    }
+    if let Ok(_) = prof_rolling.allocation_profile(img, trace, 14) {
+        fail("accepted duplicate live address")
+    }
+}
+
+@test
+fn incident_threshold_fires_once_at_the_boundary() {
+    let mut fl = supervisor.new_flight("a", 22, 10)
+    let mut p = supervisor.Producer(source: 0, windows: map.new(), thresholds: map.new())
+    let _ = result.unwrap(send_event(mut fl, mut p, "{\"op\":\"hello\",\"version\":1}"))
+    for seq in [1u64, 2] {
+        let key = "\"source\":7,\"session\":\"a\",\"pid\":22,\"sequence\":\(seq),\"window\":2"
+        let begin = "{\(key),\"op\":\"begin\",\"kind\":\"work\",\"tid\":33,\"thread_start_ns\":1,\"start_ns\":100,\"threshold_ns\":50}"
+        let _ = result.unwrap(send_event(mut fl, mut p, begin))
+        let end = "{\(key),\"op\":\"end\",\"end_ns\":\(148 + seq)}"
+        let reply = result.unwrap(send_event(mut fl, mut p, end))
+        assert(
+            reply
+                == (
+                    if seq == 1 {
+                        "{\"ok\":true}"
+                    } else {
+                        "{\"cut\":2,\"ok\":true}"
+                    }
+                ),
+        )
+        if let Ok(_) = send_event(mut fl, mut p, end) {
+            fail("duplicate incident")
+        }
+    }
+}
+
+@test
+fn periodic_cuts_and_emulated_launch_are_explicit() {
+    let r = result
+        .unwrap(supervisor
+        .parse([
+        "exec",
+        "app",
+        "--mem",
+        "--no-cpu",
+        "--runner",
+        "qemu-aarch64-static",
+        "--snapshot-ms",
+        "250",
+        "--out",
+        "profile",
+    ]))
+    let plan = result.unwrap(supervisor.plan(r))
+    assert(object.word_at(plan, 16, U64Le) == Some(250000000))
+    assert(object.word_at(plan, 24, U64Le) == Some(0))
+    assert(object.word_at(plan, 40, U64Le) == Some(2))
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, 95u64)
+    list.put_word_le(mut raw, 4u64)
+    assert(result.unwrap(prof_rolling.read_cut(raw, 1, 90, 100)) == (95u64, "periodic"))
+    for args in [
+        ["--snapshot-ms", "0"],
+        ["--snapshot-ms", "18446744073709551615"],
+        ["--runner", "qemu-aarch64-static"],
+        ["--no-cpu", "--kernel"],
+    ] {
+        if let Ok(
+            _,
+        ) = supervisor.parse(["exec", "app", "--out", "profile", clone(args[0]), clone(args[1])]) {
+            fail("accepted inconsistent snapshot or CPU settings")
+        }
+    }
+}

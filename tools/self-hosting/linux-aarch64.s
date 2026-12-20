@@ -9,6 +9,7 @@
 .endm
 
 .section .text.start,"ax"
+.Lstart:
     brk #2
     add x16, x16, #0
     sub x25, x1, #8
@@ -104,6 +105,26 @@
     mov x10, #STATE
     str x9, [x10, #24]
 1:
+    // Only standalone program entry owns the process environment.
+    tbz x20, #2, .Lready
+    add x10, x25, #8
+    ldr x11, [x25]
+    add x10, x10, x11, lsl #3
+    add x10, x10, #8
+.Lenv:
+    ldr x11, [x10], #8
+    cbz x11, .Lready
+    adr x12, .Lalloc_fd
+.Lcompare:
+    ldrb w13, [x11], #1
+    ldrb w14, [x12], #1
+    cmp w13, w14
+    b.ne .Lenv
+    cbnz w14, .Lcompare
+    mov x15, #STATE
+    adr x10, .Lstart
+    str x10, [x15, #2304]
+.Lready:
     mov x0, x25
     mov x28, #-1
     .inst 0x94000000
@@ -161,6 +182,8 @@
 .Lfailed:
     mov x0, #101
     b .Lexit
+.Lalloc_fd:
+    .asciz "HIRSEL_PROF_ALLOC_FD=198"
 .Lcauses:
     .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division"
 .Lcpu_msgs:
@@ -174,6 +197,57 @@
 .Llimit:
     // Complement of remaining root memory credit (0 keeps the default 64 MiB).
     .quad 0
+
+// Wire PC is relative to the Direct text entry, tagged in bit 63.
+// The allocation class describes aligned payload traffic, not RSS.
+.macro observe retire
+    mov x15, #STATE
+    ldr x15, [x15, #2304]
+    cbz x15, .Lskip\@
+    sub sp, sp, #64
+    sub x14, x30, x15
+    orr x14, x14, #0x8000000000000000
+.if \retire
+    mov x6, #0
+    mov x12, #256
+.else
+    cmp x6, #64, lsl #12
+    mov x13, #255
+    csel x12, x13, x12, hi
+.endif
+    stp x0, x6, [sp, #16]
+    stp x12, x14, [sp, #32]
+    stp x29, x30, [sp, #48]
+    mov x0, #1
+    mov x1, sp
+    mov x8, #113
+    svc #0
+    cbnz w0, .Lbad\@
+    ldp x9, x10, [sp]
+    mov x11, #0xca00
+    movk x11, #0x3b9a, lsl #16
+    madd x9, x9, x11, x10
+    str x9, [sp, #8]
+.Lwrite\@:
+    mov x0, #198
+    add x1, sp, #8
+    mov x2, #40
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq .Lwrite\@
+    cmp x0, #40
+    b.ne .Lbad\@
+    ldr x0, [sp, #16]
+    ldp x29, x30, [sp, #48]
+    add sp, sp, #64
+    b .Lskip\@
+.Lbad\@:
+    mov x0, #74
+    mov x8, #94
+    svc #0
+.Lskip\@:
+.endm
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
 // Rounded payloads through 2048 use 16-byte classes, larger ones powers of two.
@@ -242,11 +316,13 @@
     orr x12, x12, x13
     stp x12, x7, [x0], #16
     str x10, [x9, #24]
+    observe 0
 .endm
 
 // Refund to the nearest still-open payer at or before the block's epoch.
 .macro release
     cbz x0, .Ldone\@
+    observe 1
     sub x0, x0, #16
     ldp x2, x3, [x0]
     mov x4, #STATE
@@ -906,6 +982,7 @@
     mov x0, sp
     lsr x2, x21, #6
     .inst 0x94000000
+    ldr x30, [sp, #72]
     mov x0, #32
     allocate 8f
     mov x19, x0

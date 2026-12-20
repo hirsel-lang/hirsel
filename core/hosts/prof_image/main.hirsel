@@ -44,7 +44,9 @@ fn read_file_string(d: Dir, p: String) -> Result[String, String] waits {
 }
 
 fn debug_search(d: Dir, debug: Option[String]) -> image.DebugSearch waits {
-    let Some(path) = debug else { return image.BesideImage }
+    let Some(path) = debug else {
+        return image.BesideImage
+    }
     if path == "." {
         return image.DebugDirectory(".")
     }
@@ -321,7 +323,7 @@ fn run_self_test(d: Dir, argv: List[String]) -> Result[String, String] waits {
     let dir = if list.len(argv) >= 2 {
         clone(argv[1])
     } else {
-        clone("crates/hirsel-prof/testdata")
+        clone("core/hosts/prof_image/testdata")
     }
 
     // 1. llvm-inline.debug: inlined Hirsel frames with abstract_origin + def_path + instance.
@@ -937,7 +939,11 @@ fn run_timeline_cmd(d: Dir, words: List[String], as_html: bool) -> Result[String
     }
 }
 
-fn run_detached_debug_bytes(d: Dir, input: Stdin, words: List[String]) -> Result[Bytes, String] waits {
+fn run_detached_debug_bytes(
+    d: Dir,
+    input: Stdin,
+    words: List[String],
+) -> Result[Bytes, String] waits {
     let search = if list.len(words) == 4 && words[2] == "--debug" {
         debug_search(d, Some(clone(words[3])))
     } else if list.len(words) == 3 && words[2] == "--system" {
@@ -1018,6 +1024,47 @@ fn write_error(err: Stderr, msg: String) -> Result[(), Exit] waits {
 
 pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
     let words = collect_args(argv)
+    if list.len(words) == 1 && words[0] == "sources" {
+        let mut raw: Bytes = []
+        let mut buf: Bytes = list.with_capacity(65536)
+        loop {
+            list.clear(mut buf)
+            if (stdin.read(input, mut buf, Never) ?=> |_| Exit(status: 74)) == 0 {
+                break
+            }
+            list.append(mut raw, buf)
+        }
+        return match prof_rolling.discover_sources(d, raw) {
+            Ok(data) => {
+                stdout.write_bytes(out, data) ?=> |_| Exit(status: 74)
+                Ok(())
+            },
+            Error(msg) => write_error(err, msg),
+        }
+    }
+    if list.len(words) == 1 && words[0] == "flight" {
+        return match supervisor.flight_worker(input, out) {
+            Ok(()) => Ok(()),
+            Error(msg) => write_error(err, msg),
+        }
+    }
+    if list.len(words) > 0
+        && (
+            words[0] == "plan"
+                || words[0] == "offline"
+                || words[0] == "mach-plan"
+                || string.starts_with(words[0], "heap=")
+                || words[0] == "finish"
+                || string.starts_with(words[0], "cut=")
+        ) {
+        return match native_command(d, words, err) {
+            Ok(raw) => {
+                stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74)
+                Ok(())
+            },
+            Error(msg) => write_error(err, msg),
+        }
+    }
     if list.len(words) > 0 && (words[0] == "export-pprof" || words[0] == "export-folded") {
         return match run_export_bytes(d, words) {
             Ok(pb) => {
@@ -1103,4 +1150,114 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
         },
         Error(msg) => write_error(err, msg),
     }
+}
+
+fn native_command(d: Dir, words: List[String], err: Stderr) -> Result[Bytes, String] waits {
+    let r = supervisor.parse(list.slice(words, 1, list.len(words)))?
+    if words[0] == "mach-plan" || string.starts_with(words[0], "heap=") {
+        if r.op != "exec"
+            || r.mem_rate == 0
+            || !string.is_empty(r.runner)
+            || r.duration != 0
+            || !list.is_empty(r.second)
+            || r.hz != 997 && !r.no_cpu
+            || r.kernel
+            || r.stack != 32768
+            || r.event != "cycles" {
+            return Error("Darwin exec requires --mem and supports allocation sampling only")
+        }
+        let _ = supervisor.plan(r)?
+        if let Some(path) = string.strip_prefix(words[0], "heap=") {
+            return prof_rolling.mach_memory(d, r, clone(path))
+        }
+        return Ok([])
+    }
+    if words[0] == "plan" {
+        return supervisor.plan(r)
+    }
+    if r.op == "exec" || r.op == "attach" || r.op == "run" {
+        let ordinal = if let Some(value) = string.strip_prefix(words[0], "cut=") {
+            let n = int.parse_uint(value, 10) ?=> |_| "invalid cut"
+            if n == 0 {
+                return Error("invalid cut")
+            }
+            n
+        } else {
+            0u64
+        }
+        let raw = prof_rolling.native_capture(d, r, ordinal)?
+        if !r.replay
+            && r.recorder == 0
+            && r.op != "run"
+            && (r.op != "exec" || list.is_empty(r.second)) {
+            let report = prof_rolling.format_report_capture(hprof_format.decode(raw)?)?
+            if !string.is_empty(report) {
+                stderr.write(err, report) ?=> |_| "cannot report capture quality"
+            }
+        }
+        return Ok(take raw)
+    }
+    let offline = words[0] == "offline"
+    let path = if offline {
+        string.from_utf8(clone(r.input)) ?=> |_| "invalid input path"
+    } else {
+        "main.exe"
+    }
+    if r.op == "snapshot" {
+        if !list.is_empty(r.args) {
+            return Error("unexpected snapshot argument")
+        }
+        let p = hprof_format.decode(read_file_bytes(d, path)?)?
+        return prof_rolling.snapshot_json(p)
+    }
+    if r.op == "export" {
+        if list.len(r.args) == 3
+            && r.args[0] == "--format"
+            && r.args[2] == "--mem"
+            && (r.args[1] == "folded" || r.args[1] == "collapsed") {
+            let p = hprof_format.decode(read_file_bytes(d, path)?)?
+            prof_rolling.validate_hprof(p)?
+            if hprof_format.meta_get(p, "memory_enabled") != Some("1") {
+                return Error("no allocation observations")
+            }
+            return prof_export.folded_metric(p, true)
+        }
+        if list.len(r.args) != 2
+            || r.args[0] != "--format"
+            || (r.args[1] != "pprof" && r.args[1] != "folded" && r.args[1] != "collapsed") {
+            return Error("expected --format pprof or folded")
+        }
+        if r.args[1] == "collapsed" {
+            return run_export_bytes(d, ["export-folded", clone(path)])
+        }
+        return run_export_bytes(d, ["export-\(r.args[1])", clone(path)])
+    }
+    let timeline = r.op == "view" || r.op == "timeline"
+    let mut query: List[String] = if timeline {
+        [clone(r.op), clone(path)]
+    } else {
+        ["query", clone(r.op), clone(path)]
+    }
+    if r.op == "diff" {
+        list.push(
+            mut query,
+            if offline {
+                string.from_utf8(clone(r.second)) ?=> |_| "invalid diff path"
+            } else {
+                "debug"
+            },
+        )
+    }
+    for arg in r.args {
+        list.push(mut query, clone(arg))
+    }
+    let value = if timeline {
+        run_timeline_cmd(d, query, r.op == "view")?
+    } else {
+        run_query(d, query)?
+    }
+    if r.json && r.op != "view" {
+        return Ok(string.into_bytes("{\"exit_class\":\"ok\",\"result\":\(value)}\n"))
+    }
+    Ok(string.into_bytes(take value))
 }

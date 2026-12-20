@@ -8,8 +8,63 @@
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 
+# The Direct observer writes (time, address, payload, class, caller) atomically.
+# Class 256 retires the address before it can be reused.
+.equ OBSERVE, STATE+2304
+.macro observe ptr, size, class, caller
+    mov ecx, OBSERVE
+    mov rcx, [rcx]
+    test rcx, rcx
+    je .Lskip_trace\@
+    sub rsp, 88
+    mov [rsp + 48], rax
+    mov [rsp + 56], rdi
+    mov [rsp + 64], rsi
+    mov [rsp + 72], rdx
+    mov [rsp + 80], r11
+    mov [rsp + 16], \ptr
+    mov [rsp + 24], \size
+    mov [rsp + 32], \class
+    mov rdx, [rsp + 88 + \caller]
+    mov [rsp + 40], rdx
+    mov edi, 1
+    mov rsi, rsp
+    mov eax, 228
+    syscall
+    test rax, rax
+    jne .Lbad_trace\@
+    mov rax, [rsp]
+    mov ecx, 1000000000
+    mul rcx
+    mov rcx, [rsp + 8]
+    add rax, rcx
+    mov [rsp + 8], rax
+.Ltrace_write\@:
+    mov edi, 198
+    lea rsi, [rsp + 8]
+    mov edx, 40
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Ltrace_write\@
+    cmp rax, 40
+    jne .Lbad_trace\@
+    mov rax, [rsp + 48]
+    mov rdi, [rsp + 56]
+    mov rsi, [rsp + 64]
+    mov rdx, [rsp + 72]
+    mov r11, [rsp + 80]
+    add rsp, 88
+    jmp .Lskip_trace\@
+.Lbad_trace\@:
+    mov edi, 74
+    mov eax, 231
+    syscall
+.Lskip_trace\@:
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive.
-.macro allocate charge, denied
+.macro allocate charge, denied, caller=0
     add rsi, 15
     jc \denied
     and rsi, -16
@@ -125,6 +180,7 @@
     add rax, 16
     mov ecx, LIMIT
     mov [rcx], r11
+    observe rax, rsi, r9, \caller
 .endm
 
 # The low byte names the size class. An allocation predating a still-open
@@ -132,6 +188,8 @@
 .macro release
     test rdi, rdi
     je .Ldone\@
+    mov r8d, 256
+    observe rdi, r8, r8, 0
     sub rdi, 16
     mov rax, [rdi]
     mov rsi, rax
@@ -261,7 +319,7 @@
     and rax, -8
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied
+    allocate rbx, .Lrestore_denied, 8
     pop rbx
     mov r9, rax
     mov rdi, rax
@@ -380,7 +438,7 @@
     mov [rbp - 16], rsi
     add rsi, 32
     jc .Lsha_denied
-    allocate rsi, .Lsha_denied
+    allocate rsi, .Lsha_denied, 104
     mov [rbp - 8], rax
     xor ecx, ecx
 .Lpad_copy:
@@ -412,7 +470,7 @@
     shr rdx, 6
     call .+5
     mov esi, 32
-    allocate rsi, .Lsha_cleanup
+    allocate rsi, .Lsha_cleanup, 104
     mov rbx, rax
     lea rsi, [rbp - 80]
     xor ecx, ecx

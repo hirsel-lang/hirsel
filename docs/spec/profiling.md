@@ -451,8 +451,8 @@ drag the timeline JSON onto [hirsel.ai/profiler/](https://hirsel.ai/profiler/).
 The page reads the file locally without uploading it.
 
 On a host with Chrome for Testing, run
-`python3 crates/hirsel-prof/tests/viewer_browser.py` for fixture tests or
-`python3 crates/hirsel-prof/tests/viewer_browser.py --report FILE.html --timeline FILE.json`
+`python3 core/hosts/prof_image/viewer_browser.py` for fixture tests or
+`python3 core/hosts/prof_image/viewer_browser.py --report FILE.html --timeline FILE.json`
 to check an embedded incident against the corresponding timeline output.
 
 Both `prof timeline` and `prof view` accept the same half-open range and
