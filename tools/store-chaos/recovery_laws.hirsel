@@ -1,0 +1,167 @@
+fn manifest(id: u8, gen: u64) -> Bytes {
+    let mut b = list.filled(72, 0u8)
+    list.copy_from_slice(mut b, 16, b"HIRSTORE")
+    b[28] = 1
+    b[32] = id
+    list.set_word_le(mut b, 56, gen)
+    take b
+}
+
+fn write_end(d: Dir, n: u64) waits {
+    let mut e = list.filled(96, 0u8)
+    list.set_word_le(mut e, 88, n)
+    result.unwrap(std.file.write(d, "j-2.end", e))
+}
+
+@test
+fn torn_tail_preserves_the_ack_floor(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let seed = result.unwrap(std.dir.create_dir_all(d, "torn"))
+    let live = result.unwrap(std.dir.create_dir_all(d, "mnt/s"))
+    let mut raw = list.filled(160, 0u8)
+    list.put_word_le(mut raw, 17u16)
+    list.put_word_le(mut raw, 1u16)
+    list.put_word_le(mut raw, 4u32)
+    list.put_word_le(mut raw, 0u64)
+    list.append(mut raw, b"data")
+    list.fill(mut raw, 400, 0)
+    result.unwrap(std.file.write(live, "j-2", raw))
+    result.unwrap(std.file.write(seed, "j-2", list.filled(560, 0u8)))
+    write_end(seed, 160)
+    let native = result.unwrap(tear(live, seed, 2, 160, 2, 180))
+    assert(native == "{\"segment\":2,\"valid_end\":160,\"covered\":160,\"frame_end\":180}")
+    let torn = result.unwrap(contents(seed, "j-2"))
+    assert(torn == list.slice(raw, 0, 179))
+    for slot in ["MANIFEST.a", "MANIFEST.b"] {
+        result.unwrap(std.file.write(seed, slot, manifest(42, 2)))
+    }
+    let prior = result.unwrap(inspect_seed(seed, false, native))
+    assert(prior.terminal == 2 && prior.valid_end == Some(160))
+    assert(published(seed, prior) == Error("recovery successor pair missing before reopen"))
+    result.unwrap(std.file.write(seed, "j-3.end", list.filled(96, 0u8)))
+    let mut successor = list.filled(72, 0u8)
+    result.unwrap(std.file.write(seed, "j-3", successor))
+    assert(published(seed, prior) == Error("recovery successor names the wrong torn-tail boundary"))
+    list.set_word_le(mut successor, 64, 160u64)
+    result.unwrap(std.file.write(seed, "j-3", successor))
+    assert(published(seed, prior) == Ok(()))
+    let refusal = "timeout frame does not extend the acknowledged prefix"
+    assert(tear(live, seed, 2, 160, 3, 180) == Error(clone(refusal)))
+    assert(tear(live, seed, 2, 160, 2, 181) == Error(clone(refusal)))
+    write_end(seed, 180)
+    assert(tear(live, seed, 2, 160, 2, 180) == Error(clone(refusal)))
+    write_end(seed, 160)
+    raw[3] = 1
+    result.unwrap(std.file.write(live, "j-2", raw))
+    assert(tear(live, seed, 2, 160, 2, 180) == Error(clone(refusal)))
+    assert(contents(seed, "j-2") == Ok(torn))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn split_manifest_requires_the_same_store_and_adjacent_generations(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    result.unwrap(std.file.write(d, "j-2", []))
+    result.unwrap(std.file.write(d, "j-10", []))
+    result.unwrap(std.file.write(d, "MANIFEST.a", manifest(1, 8)))
+    for other in [manifest(2, 7), manifest(1, 6), manifest(1, 8)] {
+        result.unwrap(std.file.write(d, "MANIFEST.b", other))
+        let Error(why) = inspect_seed(d, true, "{}") else {
+            fail("accepted unrelated manifest")
+        }
+        assert(why == "expected consecutive manifest generations of one Store")
+    }
+    for gen in [7u64, 9u64] {
+        result.unwrap(std.file.write(d, "MANIFEST.b", manifest(1, gen)))
+        let s = result.unwrap(inspect_seed(d, true, "{}"))
+        assert(s.terminal == 10 && s.winner == manifest(1, order.max(gen, 8)))
+        assert(
+            s.sibling
+                == (
+                    if gen == 7 {
+                        "MANIFEST.b"
+                    } else {
+                        "MANIFEST.a"
+                    }
+                ),
+        )
+        assert(published(d, s) == Error("durable manifest mirror missing before reopen"))
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+fn completion(op: u64, name: String, inode: u64) -> Completion {
+    Completion(operation: op, name: clone(name), inode, offset: 0)
+}
+
+@test
+fn publication_barriers_bind_the_same_inode_before_successor() {
+    let seed = Seed(terminal: 2, sibling: "MANIFEST.a", winner: [], valid_end: None)
+    let mut events: List[
+        Completion,
+    ] = [
+        completion(5, ".", 1),
+        completion(4, "j-2", 2),
+        completion(1, "MANIFEST.tmp", 3),
+        completion(4, "MANIFEST.tmp", 3),
+        completion(3, "MANIFEST.a", 3),
+        completion(5, ".", 1),
+        completion(1, "j-3", 4),
+        completion(5, ".", 1),
+    ]
+    assert(check_barriers(events, seed) == Ok(()))
+    events[4].inode = 9
+    let why = "missing ordered manifest barriers on the mirrored inode"
+    assert(check_barriers(events, seed) == Error(clone(why)))
+    events[4].inode = 3
+    events[5].name = "other"
+    assert(check_barriers(events, seed) == Error(clone(why)))
+    events[5].name = "."
+    events[6].offset = 1
+    assert(check_barriers(events, seed) == Error("successor before terminal sync"))
+    events[6].offset = 0
+    list.truncate(mut events, 7)
+    assert(check_barriers(events, seed) == Error("missing recovery operation 5 on ."))
+}
+
+@test
+fn recovery_capture_rejects_partial_io_and_out_of_order_cuts() {
+    let seed = Seed(terminal: 2, sibling: "", winner: [], valid_end: Some(160))
+    let part = "{\"phase\":2,\"errno\":0,\"result\":0,\"offered\":1}"
+    let Error(refusal) = capture("{\"events\":[\(part)]}", seed) else {
+        fail("partial I/O passed")
+    }
+    assert(refusal == "failed or partial native recovery operation")
+    let Error(
+        missing,
+    ) = capture("{\"events\":[{\"phase\":2,\"errno\":0,\"result\":0,\"offered\":0}]}", seed) else {
+        fail("accepted missing disk identity")
+    }
+    assert(missing == "invalid disk event fields")
+    let mut records = ""
+    for e in [completion(4, "j-2", 2), completion(1, "j-3", 3), completion(5, ".", 1)] {
+        if records != "" {
+            string.push(mut records, ",")
+        }
+        string.push(
+            mut records, "{\"phase\":2,\"errno\":0,\"result\":0,\"offered\":0,\"operation\":\(e.operation),\"name\":\"\(e.name)\",\"offset\":0,\"inode\":\(e.inode),\"role\":2,\"action\":0,\"ring\":0,\"invocation\":1,\"sequence\":1,\"ordinal\":1,\"device\":1}",
+        )
+    }
+    let a = "{\"phase\":\"during\",\"variant\":\"barrier\"}"
+    let b = "{\"phase\":\"replied\"}"
+    let c = "{\"phase\":\"continued\"}"
+    for cuts in ["\(a),\(c),\(b)", "\(b),\(c)", "\(a),\(b)", "\(a),\(b),\(c),\(a)"] {
+        let Error(why) = capture("{\"events\":[\(records)],\"cases\":[\(cuts)]}", seed) else {
+            fail("accepted broken recovery sequence")
+        }
+        assert(why == "missing recovery cut")
+    }
+    let valid = result.unwrap(capture("{\"events\":[\(records)],\"cases\":[\(a),\(b),\(c)]}", seed))
+    assert(valid[0].raw == a && valid[1].phase == "replied" && valid[2].phase == "continued")
+    assert(frame("READY\nFRAME 2 160\nACK 3 2 0 0\n") == Ok((2, 160)))
+    assert(frame("FRAME 2 160\nFRAME 3 180\n") == Error("duplicate frame"))
+    assert(witnessed(" [ ] ") == Ok(false))
+    assert(witnessed("true") == Error("expected native witness object or array"))
+}

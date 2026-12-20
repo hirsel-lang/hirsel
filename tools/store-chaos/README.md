@@ -1,6 +1,6 @@
 # Store chaos recovery checks
 
-The native `store-chaos` executable records the two-key workload and checks its recovered state. On Linux it also enumerates and replays dm-log-writes cuts. Build the controller's copy from the repository root.
+The native `store-chaos` executable records the two-key workload and checks its recovered state. On Linux it drives each fault sequence and checks recovery against dm-log-writes cuts. Build the controller's copy from the repository root.
 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
@@ -20,5 +20,9 @@ The working directory is the evidence directory. The controller runs `base FILE 
 Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FILE` and `observe FILE` read a fixture dump on standard input and return the checked counts and state digest as JSON. Only `observe` appends a successful open. Its order and the absence of earlier operations bind all later recoveries on that branch.
 
 ## Linux replay
+
+Run the Linux controller with the guest command as its arguments. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The controller starts `store-chaos linux FILESYSTEM FAULT` for each selection. It forwards guest calls and checks preserved copies with `hirsel store verify` before returning control to the native checker.
+
+For delayed allocation, the guest creates a torn journal from the last acknowledged frame and the interrupted frame. The checker exercises that seed and a checkpoint with split manifest generations. It records the first successful open before requesting the reply marker. Cuts during recovery inherit the original history. Later cuts must preserve the observed prefix and any acknowledged continuation. The checker inspects the cold manifest slots and successor journal before asking the guest to reopen the Store.
 
 After closing the log device, run `cuts checkpoint` or `cuts recovery` in the directory containing the frozen `writes` file. For each cut, copy the clean base image to `replay`, then run `replay WINDOW INDEX` using the same window and zero-based cut index. Mount the reconstructed image only after the command succeeds. Keep the log unchanged until all images have been reconstructed.

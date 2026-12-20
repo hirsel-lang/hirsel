@@ -1,0 +1,363 @@
+type Controller {
+    d: Dir,
+    clock: Clock,
+    input: std.io.BufferedInput,
+    out: Stdout
+}
+
+fn json(v: std.json.Json) -> String {
+    let mut s = string.new()
+    std.json.push_json(mut s, v)
+    take s
+}
+
+fn request(mut c: Controller, args: String) -> Result[String, String] waits {
+    stdout.write(c.out, "[\(args)]\n") ?=> |_| "cannot send guest request"
+    let mut raw: Bytes = []
+    let ok = std.io.read_until_lf(mut c.input, mut raw) ?=> |_| "cannot read guest reply"
+    if !ok || raw[list.len(raw) - 1] != 10 {
+        return Error("Linux controller disconnected")
+    }
+    list.truncate(mut raw, list.len(raw) - 1)
+    Ok(string.from_utf8(take raw) ?=> |_| "non-UTF8 guest reply")
+}
+
+fn response(mut c: Controller, args: String) -> Result[String, String] waits {
+    let raw = request(mut c, args)?
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid guest reply"
+        let Some(s) = std.json.as_text(row) else {
+            return Error("expected fixture output")
+        }
+        return Ok(string.from(s))
+    }
+}
+
+fn emit(c: Controller, status: String, fields: String) -> Result[(), String] waits {
+    stdout.write(c.out, "[\"row\",\"\(status)\",{\(fields)}]\n")
+        ?=> |_| "cannot send qualification result"
+    Ok(())
+}
+
+fn record(
+    c: Controller,
+    cmd: String,
+    file: String,
+    arg: String,
+    body: String,
+) -> Result[String, String] waits {
+    history(c.d, host.mono_ns(c.clock), cmd, file, arg, body)
+}
+
+fn tx(mut c: Controller, file: String, id: u64, mode: String) -> Result[String, String] waits {
+    let _ = record(c, "invoke", file, "\(id)", "")?
+    let flags = if mode == "timeout" {
+        "true,false"
+    } else if mode == "crash" {
+        "false,true"
+    } else {
+        "false,false"
+    }
+    let raw = response(mut c, "\"tx\",\(id),\(flags)")?
+    let _ = record(c, "reply", file, "\(id)", raw)?
+    Ok(take raw)
+}
+
+fn frame(lines: String) -> Result[(u64, u64), String] {
+    let mut at = 0u64
+    let mut found: Option[(u64, u64)] = None
+    while let Some((line, next)) = string.next_line(lines, at) {
+        at = next
+        if let Some(tail) = string.strip_prefix(line, "FRAME ") {
+            if found != None {
+                return Error("duplicate frame")
+            }
+            let xs = values(tail, 2)?
+            found = Some((xs[0], xs[1]))
+        }
+    }
+    let Some(pair) = found else {
+        return Error("missing transaction frame")
+    }
+    Ok(pair)
+}
+
+fn acknowledged(raw: String) -> bool {
+    string.starts_with(raw, "ACK ") || string.contains(raw, "\nACK ")
+}
+
+fn recovered(report: String) -> Result[u64, String] {
+    region r {
+        let row = std.json.parse(r, report) ?=> |_| "invalid history result"
+        return field(row, "recovered")
+    }
+}
+
+fn continuation(c: Controller, file: String, raw: String) -> Result[(), String] waits {
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid continuation"
+        let Arr(items) = row else {
+            return Error("missing continuation replies")
+        }
+        if seq.len(items) != 2 {
+            return Error("expected two continuation replies")
+        }
+        let mut op = 10u64
+        for item in items {
+            let Some(answer) = std.json.as_text(item) else {
+                return Error("invalid continuation reply")
+            }
+            if !acknowledged(answer) {
+                return Error("missing continuation ACK \(op)")
+            }
+            let _ = record(c, "reply", file, "\(op)", answer)?
+            op += 7
+        }
+    }
+    Ok(())
+}
+
+fn observe_recovery(
+    mut c: Controller,
+    root: String,
+    source: String,
+    split: String,
+) -> Result[(), String] waits {
+    let native = request(mut c, "\"seed\",\(std.json.quote(root)),\(split)")?
+    let dir = std.dir.narrow(c.d, root) ?=> |_| "cannot open seed"
+    let seed = inspect_seed(dir, split != "null", native)?
+    let replied = "\(root).history"
+    let _ = record(c, "branch", replied, source, "")?
+    let dump = response(mut c, "\"recover\"")?
+    let first = record(c, "observe", replied, "", dump)?
+    let expected = if split == "null" {
+        2u64
+    } else {
+        3u64
+    }
+    if recovered(first)? != expected {
+        return Error("wrong first recovery of controlled seed")
+    }
+    let _ = request(mut c, "\"observed\"")?
+    let continued = "\(root).continued"
+    let _ = record(c, "branch", continued, replied, "")?
+    // Both touch the same keys as the timed-out third operation.
+    for id in ["10", "17"] {
+        let _ = record(c, "invoke", continued, id, "")?
+    }
+    let answers = request(mut c, "\"continuation\",10,17")?
+    continuation(c, continued, answers)?
+    let raw = request(mut c, "\"finish_recovery\"")?
+    let Some(rest) = string.strip_prefix(raw, "{") else {
+        return Error("invalid recovery capture")
+    }
+    let evidence = "{\"seed\":\(native),\(rest)"
+    std.file.replace(c.d, "\(root).capture", string.as_bytes(evidence))
+        ?=> |_| "cannot save recovery capture"
+    let cuts = capture(raw, seed)?
+    for i in 0u64 .. list.len(cuts) {
+        let cut = view cuts[i]
+        let target = "\(root)-\(i)"
+        let file = "\(target).history"
+        let parent = if cut.phase == "during" {
+            clone(source)
+        } else if cut.phase == "replied" {
+            clone(replied)
+        } else {
+            clone(continued)
+        }
+        let _ = record(c, "branch", file, parent, "")?
+        let _ = request(mut c, "\"image\",\(std.json.quote(target)),\(cut.raw)")?
+        if cut.phase != "during" {
+            let cold = std.dir.narrow(c.d, target) ?=> |_| "cannot open cold recovery image"
+            published(cold, seed)?
+        }
+        let observed = response(mut c, "\"dump\"")?
+        let report = record(c, "observe", file, "", observed)?
+        emit(
+            c,
+            "pass", "\"recovery\":\(std.json.quote(root)),\"native\":\(cut.raw),\"history\":\(std.json.quote(file)),\(members(report))",
+        )?
+    }
+    Ok(())
+}
+
+fn members(report: String) -> String {
+    string.from(string.slice(report, 1, string.byte_len(report) - 1))
+}
+
+fn witnessed(raw: String) -> Result[bool, String] {
+    region r {
+        let v = std.json.parse(r, raw) ?=> |_| "invalid native witness"
+        match v {
+            Arr(items) => return Ok(seq.len(items) > 0),
+            Obj(fields) => return Ok(seq.len(fields) > 0),
+            Null => return Ok(false),
+            _ => return Error("expected native witness object or array"),
+        }
+    }
+}
+
+fn checkpoint_cuts(raw: String) -> Result[List[String], String] {
+    let mut cuts: List[String] = []
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid cold reply"
+        let Obj(_) = row else {
+            return Error("invalid cold reply")
+        }
+        let Some(value) = std.json.field(row, "cases") else {
+            return Ok(["null"])
+        }
+        let Arr(items) = value else {
+            return Error("invalid checkpoint cases")
+        }
+        for item in items {
+            list.push(mut cuts, json(item))
+        }
+    }
+    Ok(take cuts)
+}
+
+fn is_barrier(raw: String) -> Result[bool, String] {
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid checkpoint cut"
+        let variant = std.json.text_field(row, "variant") ?=> |_| "missing checkpoint variant"
+        return Ok(variant == "barrier")
+    }
+}
+
+fn exercise(
+    mut c: Controller,
+    name: String,
+    fault: String,
+    file: String,
+) -> Result[(), String] waits {
+    for id in [1u64, 2u64] {
+        if !acknowledged(tx(mut c, file, id, "")?) {
+            return Error("baseline transaction did not acknowledge")
+        }
+    }
+    let mut witness = request(mut c, "\"arm\"")?
+    let prefix = "\(name).prefix"
+    if fault == "log-writes" {
+        if tx(mut c, file, 3, "timeout")? != "" {
+            return Error("unexpected reply to timed-out transaction")
+        }
+        let reply = response(mut c, "\"tx\",0")?
+        if string.trim_ascii(reply) != "CUT" {
+            return Error("checkpoint did not complete")
+        }
+    } else if list.contains(["space-journal", "ring", "flakey-eio"], fault) {
+        let limit = if fault == "flakey-eio" {
+            16u64
+        } else {
+            255u64
+        }
+        for id in 3u64 .. limit {
+            if !acknowledged(tx(mut c, file, id, "")?) {
+                break
+            }
+        }
+    } else if fault == "damage-D6" {
+        let _ = record(c, "branch", prefix, file, "")?
+        let (segment, end) = frame(tx(mut c, file, 3, "crash")?)?
+        witness = request(mut c, "\"damage\",\(segment),\(end)")?
+    } else if string.starts_with(fault, "space-") || string.starts_with(fault, "dust-") {
+        let _ = request(mut c, "\"tx\",0")?
+    }
+    let cuts = checkpoint_cuts(request(mut c, "\"cold\"")?)?
+    if string.starts_with(fault, "space-") || fault == "ring" || fault == "flakey-eio" {
+        witness = request(mut c, "\"witness\"")?
+    }
+    if list.len(cuts) == 0 {
+        return emit(
+            c,
+            "incomplete",
+            "\"native\":[],\"reason\":\"no PREFLUSH/FUA in the marked window\"",
+        )
+    }
+    let continuing = name == "delalloc-log-writes"
+    let mut split = "null"
+    for i in 0u64 .. list.len(cuts) {
+        let cut = view cuts[i]
+        let target = "\(name)-\(i)"
+        let _ = request(mut c, "\"image\",\(std.json.quote(target)),\(cut)")?
+        if let Some(kind) = string.strip_prefix(fault, "dust-") {
+            let proof = request(mut c, "\"dust\",\(std.json.quote(kind))")?
+            let status = if witnessed(proof)? {
+                "pass"
+            } else {
+                "incomplete"
+            }
+            emit(c, status, "\"native\":\(proof)")?
+            continue
+        }
+        let dump = response(mut c, "\"dump\"")?
+        if fault == "damage-D6" && witnessed(witness)? {
+            let report = record(c, "observe", prefix, "", dump)?
+            emit(
+                c,
+                "pass", "\"native\":\(witness),\"surviving_prefix\":\(recovered(report)?),\"dropped\":1",
+            )?
+            continue
+        }
+        let mut branch = clone(file)
+        if cut != "null" {
+            branch = "\(target).history"
+            let _ = record(c, "branch", branch, file, "")?
+        }
+        let report = record(c, "observe", branch, "", dump)?
+        if continuing && split == "null" && is_barrier(cut)? {
+            let cold = std.dir.narrow(c.d, target) ?=> |_| "cannot open checkpoint image"
+            if contents(cold, "MANIFEST.a")? != contents(cold, "MANIFEST.b")? {
+                split = clone(cut)
+            }
+        }
+        let native = if cut == "null" {
+            clone(witness)
+        } else {
+            clone(cut)
+        }
+        let status = if witnessed(native)? {
+            "pass"
+        } else {
+            "incomplete"
+        }
+        let extra = if status == "incomplete" && fault == "space-rename" {
+            ",\"reason\":\"renameat over existing MANIFEST succeeded without ENOSPC\""
+        } else {
+            ""
+        }
+        emit(
+            c,
+            status, "\"native\":\(native),\"history\":\(std.json.quote(branch)),\(members(report))\(extra)",
+        )?
+    }
+    if continuing {
+        observe_recovery(mut c, "\(name)-torn", file, "null")?
+        if split == "null" {
+            return Error("no split manifest barrier in checkpoint log")
+        }
+        observe_recovery(mut c, "\(name)-split", file, split)?
+    }
+    Ok(())
+}
+
+fn qualify(mut c: Controller, fs: String, fault: String) -> Result[String, String] waits {
+    let name = "\(fs)-\(fault)"
+    if !std.path.is_name(name) {
+        return Error("invalid cell name")
+    }
+    let raw = request(mut c, "\"setup\",\(std.json.quote(fs)),\(std.json.quote(fault))")?
+    let file = "\(name).history"
+    region r {
+        let init = std.json.parse(r, raw) ?=> |_| "invalid guest setup"
+        if let Ok(reason) = std.json.text_field(init, "reason") {
+            emit(c, "incomplete", "\"native\":[],\"reason\":\(std.json.quote(reason))")?
+            return Ok("[\"done\"]")
+        }
+        let _ = record(c, "base", file, "\(field(init,"base")?)", "")?
+    }
+    exercise(mut c, name, fault, file)?
+    Ok("[\"done\"]")
+}

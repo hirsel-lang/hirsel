@@ -5,9 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
-from recover import History, require, verify_copy
-import linux_recovery as recovery
+from recover import require, verify_copy
 
 FAULTS = ('log-writes', 'flakey-drop', 'flakey-eio', 'space-journal', 'space-pack',
           'space-manifest', 'space-rename', 'ring', 'dust-pack', 'dust-journal', 'damage-D6')
@@ -17,82 +17,43 @@ def qualify(call, fs, fault, directory, hirsel):
     name = fs + '-' + fault
     results = directory / 'linux.ndjson'
     emitted = []
+
     def emit(status, **fields):
         emitted.append((status, fields.get('reason', '')))
         with results.open('a') as out:
             print(json.dumps(dict(law='D6' if fault == 'damage-D6' else 'N1',
                                   row=name, scheduled=fault, status=status, **fields)), file=out, flush=True)
+
+    tool = Path(os.environ.get('HIRSEL_CHAOS_TOOL', Path(__file__).resolve().parents[2] / 'target/store-chaos'))
     try:
-        init = call('setup', fs, fault)
-        if 'reason' in init:
-            emit('incomplete', native=[], reason=init['reason'])
-            return 'incomplete', init['reason']
-        history = History(directory / (name + '.history'), init['base'])
-        def tx(op, ambiguous=False, crash=False):
-            history.invoke(op)
-            response = call('tx', op, ambiguous, crash)
-            history.returned(op, response)
-            return response
-        for op in (1, 2):
-            require(any(line.startswith('ACK ') for line in tx(op).splitlines()),
-                    'baseline transaction did not acknowledge')
-        witness = call('arm')
-        if fault == 'log-writes':
-            require(not tx(3, ambiguous=True), 'unexpected reply to timed-out transaction')
-            require(call('tx', 0).strip() == 'CUT', 'checkpoint did not complete')
-        elif fault in ('space-journal', 'ring'):
-            for op in range(3, 255):
-                if 'ACK' not in tx(op):
+        with (tempfile.TemporaryFile(mode='w+') as errors,
+              subprocess.Popen([tool.resolve(), 'linux', fs, fault], cwd=directory, text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as oracle):
+            done = False
+            for line in oracle.stdout:
+                action, *args = json.loads(line)
+                if action == 'done':
+                    done = True
                     break
-        elif fault.startswith('space-'):
-            call('tx', 0)
-        elif fault == 'flakey-eio':
-            for op in range(3, 16):
-                if 'ACK' not in tx(op):
-                    break
-        elif fault == 'damage-D6':
-            before = history.branch(directory / (name + '.prefix'))
-            reply = tx(3, crash=True)
-            frame, = [line for line in reply.splitlines() if line.startswith('FRAME ')]
-            witness = call('damage', *map(int, frame.split()[1:]))
-        elif fault.startswith('dust'):
-            # Ensure the pack is in the published manifest before poisoning it.
-            call('tx', 0)
-        cuts = call('cold').get('cases', [None])
-        if fault in ('space-journal', 'space-pack', 'space-manifest', 'space-rename', 'ring', 'flakey-eio'):
-            witness = call('witness')
-        if not cuts:
-            emit('incomplete', native=[], reason='no PREFLUSH/FUA in the marked window')
-        continuing = name == 'delalloc-log-writes'
-        split = None
-        for i, case in enumerate(cuts):
-            target = directory / f'{name}-{i}'
-            raw = call('image', case)
-            verify_copy(raw, target, hirsel)
-            if fault.startswith('dust'):
-                witness = call('dust', fault.split('-')[1])
-                emit('pass' if witness else 'incomplete', native=witness)
-                continue
-            dump = call('dump')
-            if fault == 'damage-D6' and witness:
-                prefix = before.observe(dump)
-                emit('pass', native=witness, surviving_prefix=prefix['recovered'], dropped=1)
-                continue
-            branch = history.branch(target.with_suffix('.history')) if case is not None else history
-            oracle = branch.observe(dump)
-            if continuing and split is None and case['variant'] == 'barrier':
-                a, b = recovery.slots(target)
-                if a != b:
-                    split = case
-            native = case if case is not None else witness
-            extra = dict(history=branch.path.name)
-            if not native and fault == 'space-rename':
-                extra['reason'] = 'renameat over existing MANIFEST succeeded without ENOSPC'
-            emit('pass' if native else 'incomplete', native=native, **extra, **oracle)
-        if continuing and cuts:
-            recovery.exercise(call, history, directory / f'{name}-torn', hirsel, None, emit)
-            require(split is not None, 'no split manifest barrier in checkpoint log')
-            recovery.exercise(call, history, directory / f'{name}-split', hirsel, split, emit)
+                if action == 'row':
+                    status, fields = args
+                    emit(status, **fields)
+                    continue
+                if action in ('seed', 'image'):
+                    target, cut = args
+                    require(target not in ('', '.', '..') and Path(target).name == target, 'invalid image name')
+                    result = call(action, cut)
+                    files = result['image'] if action == 'seed' else result
+                    verify_copy(files, directory / target, hirsel)
+                    result = result['native'] if action == 'seed' else None
+                else:
+                    result = call(action, *args)
+                oracle.stdin.write(json.dumps(result, allow_nan=False, separators=(',', ':')) + '\n')
+                oracle.stdin.flush()
+            oracle.stdin.close()
+            if oracle.wait() or not done:
+                errors.seek(0)
+                raise ValueError(errors.read().strip() or 'Linux qualification stopped before completion')
         incomplete = [reason or 'missing native witness' for status, reason in emitted if status != 'pass']
         if not emitted or incomplete:
             return 'incomplete', '; '.join(incomplete) or 'no results emitted'

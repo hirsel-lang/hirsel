@@ -16,7 +16,8 @@ import sys
 import time
 
 import fault_disk as disk
-from linux_devices import Volume, run
+from linux_devices import ORACLE, Volume, run
+from recover import chaos
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
@@ -24,27 +25,6 @@ FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
 
 def pack(path):
     return base64.b64encode(gzip.compress(path.read_bytes(), compresslevel=1)).decode()
-
-
-def frame(reply):
-    row, = [line for line in reply.splitlines() if line.startswith('FRAME ')]
-    seq, end = map(int, row.split()[1:])
-    return seq, end
-
-
-def torn_tail(store, seed, floor, last):
-    seq, start = floor
-    number, end = last
-    journal = f'j-{seq}'
-    covered = struct.unpack_from('<Q', (seed / (journal + '.end')).read_bytes(), 88)[0]
-    raw = (store / journal).read_bytes()
-    kind, flags, length = struct.unpack_from('<HHI', raw, start)
-    if (number != seq or not 72 <= covered <= start or kind not in (0x11, 0x14) or flags != 1 or
-            not length or start + 16 + length != end or end > len(raw) or
-            (seed / journal).read_bytes()[:start] != raw[:start]):
-        raise ValueError('timeout frame does not extend the acknowledged prefix')
-    (seed / journal).write_bytes(raw[:end - 1])
-    return dict(segment=seq, valid_end=start, covered=covered, frame_end=end)
 
 
 class Guest:
@@ -132,9 +112,9 @@ class Guest:
             return ''
         reply = self.read_reply()
         if self.recovery and op == 2:
-            self.floor = frame(reply)
+            self.floor = reply
         if self.recovery and ambiguous:
-            self.tear = torn_tail(self.vol.store, self.torn, self.floor, frame(reply))
+            self.tear = chaos(ORACLE, self.vol.root, 'tear', self.floor, reply)
         if crash:
             self.stop()
         return '' if ambiguous else reply

@@ -22,7 +22,6 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
 from _support.harness import identity
 
 import fault_disk as disk
-from linux_guest import torn_tail
 import linux
 from recover import verify_copy
 from relay import running
@@ -108,23 +107,6 @@ class RelayTests(unittest.TestCase):
 
 
 class RecoveryControllerTests(unittest.TestCase):
-    def test_torn_tail_preserves_the_ack_floor(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            seed = root / 'seed'
-            seed.mkdir()
-            prefix = bytes(160)
-            frame = struct.pack('<HHIQ', 17, 1, 4, 0) + b'data'
-            (root / 'j-2').write_bytes(prefix + frame + bytes(400))
-            (seed / 'j-2').write_bytes(prefix + bytes(400))
-            end = seed / 'j-2.end'
-            end.write_bytes(bytes(88) + struct.pack('<Q', 160))
-            torn_tail(root, seed, (2, 160), (2, 180))
-            self.assertEqual((seed / 'j-2').read_bytes(), prefix + frame[:-1])
-            end.write_bytes(bytes(88) + struct.pack('<Q', 180))
-            with self.assertRaisesRegex(ValueError, 'does not extend the acknowledged prefix'):
-                torn_tail(root, seed, (2, 160), (2, 180))
-
     def run_cell(self, root, fault=None):
         def manifest(generation):
             return bytes(16) + b'HIRSTORE' + bytes(4) + b'\x01' + bytes(27) + struct.pack('<QQ', generation, 0)

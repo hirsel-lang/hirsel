@@ -1,0 +1,264 @@
+type Seed {
+    terminal: u64,
+    sibling: String,
+    winner: Bytes,
+    valid_end: Option[u64]
+}
+
+fn contents(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, name) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn generation(raw: Bytes) -> Result[u64, String] {
+    if list.len(raw) < 72 || list.slice(raw, 16, 24) != b"HIRSTORE" || raw[28] != 1 {
+        return Error("invalid manifest header")
+    }
+    let n: u64 = list.word_le(raw, 56)
+    Ok(n)
+}
+
+fn terminal_segment(d: Dir) -> Result[u64, String] waits {
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(d, mut files, None) ?=> |_| "cannot list Store image"
+    let mut last: Option[u64] = None
+    for f in files {
+        if let Some(tail) = string.strip_prefix(f.name, "j-") {
+            if let Ok(n) = number(tail) {
+                if last == None || n > option.unwrap(last) {
+                    last = Some(n)
+                }
+            }
+        }
+    }
+    let Some(n) = last else {
+        return Error("missing terminal journal")
+    }
+    if int.checked_add(n, 1) == None {
+        return Error("journal number overflow")
+    }
+    Ok(n)
+}
+
+fn valid_frame(raw: Bytes, start: u64, end: u64) -> bool {
+    if start > list.len(raw) || list.len(raw) - start < 8 || end <= start || end - start <= 16 {
+        return false
+    }
+    let kind: u16 = list.word_le(raw, start)
+    let flags: u16 = list.word_le(raw, start + 2)
+    let length: u32 = list.word_le(raw, start + 4)
+    let size: u64 = int.widen(length)
+    (kind == 0x11 || kind == 0x14) && flags == 1 && end - start - 16 == size
+}
+
+fn covered_end(d: Dir, journal: String) -> Result[u64, String] waits {
+    let raw = contents(d, "\(journal).end")?
+    if list.len(raw) < 96 {
+        return Error("truncated journal END")
+    }
+    let end: u64 = list.word_le(raw, 88)
+    Ok(end)
+}
+
+fn tear(
+    store: Dir,
+    seed: Dir,
+    segment: u64,
+    start: u64,
+    last: u64,
+    end: u64,
+) -> Result[String, String] waits {
+    let name = "j-\(segment)"
+    let covered = covered_end(seed, name)?
+    let raw = contents(store, name)?
+    let prior = contents(seed, name)?
+    if segment != last
+        || covered < 72
+        || covered > start
+        || end > list.len(raw)
+        || !valid_frame(raw, start, end)
+        || list.len(prior) < start
+        || list.slice(raw, 0, start) != list.slice(prior, 0, start) {
+        return Error("timeout frame does not extend the acknowledged prefix")
+    }
+    std.file.replace(seed, name, list.slice(raw, 0, end - 1)) ?=> |_| "cannot preserve torn journal"
+    Ok(
+        "{\"segment\":\(segment),\"valid_end\":\(start),\"covered\":\(covered),\"frame_end\":\(end)}",
+    )
+}
+
+fn inspect_seed(d: Dir, split: bool, native: String) -> Result[Seed, String] waits {
+    let a = contents(d, "MANIFEST.a")?
+    let b = contents(d, "MANIFEST.b")?
+    let terminal = terminal_segment(d)?
+    if split {
+        let ga = generation(a)?
+        let gb = generation(b)?
+        if int.checked_add(order.min(ga, gb), 1) != Some(order.max(ga, gb))
+            || list.slice(a, 32, 48) != list.slice(b, 32, 48) {
+            return Error("expected consecutive manifest generations of one Store")
+        }
+        if ga < gb {
+            return Ok(Seed(terminal, sibling: "MANIFEST.a", winner: take b, valid_end: None))
+        }
+        return Ok(Seed(terminal, sibling: "MANIFEST.b", winner: take a, valid_end: None))
+    }
+    let name = "j-\(terminal)"
+    let raw = contents(d, name)?
+    let covered = covered_end(d, name)?
+    region r {
+        let row = std.json.parse(r, native) ?=> |_| "invalid torn seed receipt"
+        let start = field(row, "valid_end")?
+        let end = field(row, "frame_end")?
+        if a != b
+            || terminal != field(row, "segment")?
+            || covered < 72
+            || covered != field(row, "covered")?
+            || covered > start
+            || end != list.len(raw) + 1
+            || !valid_frame(raw, start, end) {
+            return Error("missing torn commit beyond END")
+        }
+        return Ok(Seed(terminal, sibling: "", winner: take a, valid_end: Some(start)))
+    }
+}
+
+fn published(d: Dir, seed: Seed) -> Result[(), String] waits {
+    if contents(d, "MANIFEST.a")? != seed.winner || contents(d, "MANIFEST.b")? != seed.winner {
+        return Error("durable manifest mirror missing before reopen")
+    }
+    let name = "j-\(seed.terminal + 1)"
+    for part in [clone(name), "\(name).end"] {
+        let Ok(stat) = host.stat(d, part) else {
+            return Error("recovery successor pair missing before reopen")
+        }
+        let File = stat.kind else {
+            return Error("recovery successor pair missing before reopen")
+        }
+    }
+    if let Some(start) = seed.valid_end {
+        let raw = contents(d, name)?
+        if list.len(raw) < 72 {
+            return Error("truncated recovery successor")
+        }
+        let bound: u64 = list.word_le(raw, 64)
+        if bound != start {
+            return Error("recovery successor names the wrong torn-tail boundary")
+        }
+    }
+    Ok(())
+}
+
+type Completion {
+    operation: u64,
+    name: String,
+    inode: u64,
+    offset: i64
+}
+
+const WRITE: u64 = 1
+
+const RENAME: u64 = 3
+
+const DATA_SYNC: u64 = 4
+
+const DIR_SYNC: u64 = 5
+
+fn find_event(events: List[Completion], op: u64, name: String, start: u64) -> Result[u64, String] {
+    for i in start .. list.len(events) {
+        if events[i].operation == op && events[i].name == name {
+            return Ok(i)
+        }
+    }
+    Error("missing recovery operation \(op) on \(name)")
+}
+
+fn check_barriers(events: List[Completion], seed: Seed) -> Result[(), String] {
+    let synced = find_event(events, DATA_SYNC, "j-\(seed.terminal)", 0)?
+    let successor = find_event(events, WRITE, "j-\(seed.terminal+1)", 0)?
+    if synced >= successor || events[successor].offset != 0 {
+        return Error("successor before terminal sync")
+    }
+    let _ = find_event(events, DIR_SYNC, ".", successor + 1)?
+    if seed.sibling != "" {
+        let written = find_event(events, WRITE, "MANIFEST.tmp", 0)?
+        let flushed = find_event(events, DATA_SYNC, "MANIFEST.tmp", written + 1)?
+        let renamed = find_event(events, RENAME, seed.sibling, flushed + 1)?
+        let durable = find_event(events, DIR_SYNC, ".", renamed + 1)?
+        if find_event(events, DIR_SYNC, ".", 0)? >= written
+            || durable >= successor
+            || events[written].inode != events[flushed].inode
+            || events[written].inode != events[renamed].inode {
+            return Error("missing ordered manifest barriers on the mirrored inode")
+        }
+    }
+    Ok(())
+}
+
+type RecoveryCut {
+    phase: String,
+    raw: String
+}
+
+fn capture(raw: String, seed: Seed) -> Result[List[RecoveryCut], String] {
+    let mut cuts: List[RecoveryCut] = []
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid recovery capture"
+        let Ok(Arr(rows)) = std.json.array_field(doc, "events") else {
+            return Error("missing recovery events")
+        }
+        let mut events: List[Completion] = []
+        for e in rows {
+            if field(e, "phase")? != 2
+                || field(e, "errno")? != 0
+                || field(e, "result")? != field(e, "offered")? {
+                return Error("failed or partial native recovery operation")
+            }
+            let Obj(fields) = e else {
+                return Error("invalid disk event")
+            }
+            if seq.len(fields) != 15 {
+                return Error("invalid disk event fields")
+            }
+            for key in ["role", "action", "ring", "invocation", "sequence", "ordinal", "device"] {
+                let _ = field(e, key)?
+            }
+            let offset = std.json.i64_field(e, "offset") ?=> |_| "invalid disk offset"
+            let name = std.json.text_field(e, "name") ?=> |_| "invalid disk name"
+            list.push(
+                mut events,
+                Completion(
+                    operation: field(e, "operation")?,
+                    name: take name,
+                    inode: field(e, "inode")?,
+                    offset,
+                ),
+            )
+        }
+        check_barriers(events, seed)?
+        let Ok(Arr(items)) = std.json.array_field(doc, "cases") else {
+            return Error("missing recovery cut")
+        }
+        let mut barrier = false
+        let mut replied = false
+        let mut continued = false
+        for item in items {
+            let phase = std.json.text_field(item, "phase") ?=> |_| "missing recovery phase"
+            if phase == "during" && !replied {
+                barrier = barrier || std.json.text_field(item, "variant") == Ok("barrier")
+            } else if phase == "replied" && barrier && !replied {
+                replied = true
+            } else if phase == "continued" && replied && !continued {
+                continued = true
+            } else {
+                return Error("missing recovery cut")
+            }
+            list.push(mut cuts, RecoveryCut(phase: take phase, raw: json(item)))
+        }
+        if !continued {
+            return Error("missing recovery cut")
+        }
+    }
+    Ok(take cuts)
+}
