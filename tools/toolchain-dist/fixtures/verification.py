@@ -33,7 +33,7 @@ def run_driver():
             env['FIXTURE_VERIFY'] = str(hcfg.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
-        tools = {name: shutil.which(name, path=env['PATH']) for name in ('git', 'tar', 'chmod', 'ln')}
+        tools = {name: shutil.which(name, path=env['PATH']) for name in ('git', 'tar', 'chmod', 'ln', 'pwd')}
         tools['fixture'] = sys.executable
         if 'HIRSEL_RELEASE_TOOL' in env:
             tools['release'] = env['HIRSEL_RELEASE_TOOL']
@@ -134,12 +134,6 @@ def controller(op, args):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
         return cut['main']()
-    if op == 'stable':
-        proof = queue.read_json(q.candidates / args[0] / 'ready.json')['verification']
-        subprocess.run([sys.executable, '-B', DIST / 'release_decision.py'], check=True,
-                       env=dict(os.environ, GITHUB_REF_NAME=args[0], GITHUB_SHA=args[1],
-                                RELEASE_DECISION=json.dumps(proof)))
-        return
     if op == 'tag':
         return q.rolling_tag(args[0], time.time(), queue.channel_floor(json.loads(args[1])))
     if op == 'ready':
@@ -275,20 +269,11 @@ def catalog(op, args):
     signing = sign.__globals__
     signing['TRUST'] = root
 
-    def log(*words):
-        with open('calls', 'a') as calls:
-            print(*words, file=calls)
-
-    if op == 'hosted':
-        env = dict(os.environ, GITHUB_REF_NAME=args[0], GITHUB_SHA=args[1],
-                   RELEASE_DECISION=Path('decision.json').read_text())
-        subprocess.run([sys.executable, '-B', DIST / 'release_decision.py'], env=env, check=True)
-        return
     if op == 'mac':
         return signing['macos_run_ref'](settings, *args)
     if op == 'evidence':
         def receipt(*words):
-            log(*words)
+            trace(*words)
             return settings['receipt']
         jobs = [dict(name=name, head_sha=args[1], conclusion=settings['jobs'].get(name, 'success'))
                 for name in signing['required_jobs']().values()]
@@ -325,7 +310,7 @@ def catalog(op, args):
                     raise ValueError('wrong upload size')
             path = objects / key
             path.parent.mkdir(parents=True, exist_ok=True)
-            log('PUT', key)
+            trace('PUT', key)
             path.write_bytes(body)
 
     store = Store()
@@ -334,7 +319,7 @@ def catalog(op, args):
         for base in (api['DOWNLOAD'], api['LIVE']):
             if url.startswith(base):
                 key = url.removeprefix(base)
-                log(method, key)
+                trace(method, key)
                 body = store.get(key).body
                 if key == settings.get('corrupt'):
                     body = bytes([body[0] ^ 1]) + body[1:]
@@ -353,7 +338,7 @@ def catalog(op, args):
         publish = runpy.run_path(str(DIST / 'canary'))['publish']
 
         def run(python, script, *words, **kwargs):
-            log(script.name, *words[:2])
+            trace(script.name, *words[:2])
             if script.name == 'sign-release' and words[0] == 'canary':
                 return sign(list(map(str, words[1:])))
             if script.name == 'catalog' and words[:2] == ('--tool', tool):
@@ -392,7 +377,7 @@ def catalog(op, args):
         return cat.apply(pending)
     if op == 'rolling':
         def ancestry(old, new):
-            log('ancestry', old, new)
+            trace('ancestry', old, new)
             return False
         return cat.publish(record, Path(args[2]), lifetime=60, retention=120, ancestry=ancestry)
     raise ValueError(op)
@@ -409,8 +394,6 @@ def kit(op, args):
     import verified_kit as api
 
     root = Path.cwd()
-    if op == 'root':
-        return str(root)
     if op == 'freeze':
         return api.kit_tree(root / 'kit', freeze=True)
     if op == 'smoke':
