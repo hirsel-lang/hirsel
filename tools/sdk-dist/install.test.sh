@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 release=$(dirname "$cli")/hirsel-release
+fetch=$(dirname "$cli")/hirsel-install-mirror
 candidate=$(realpath "$(dirname "$0")/candidate.c")
 work=${2:-$(mktemp -d)}
 runtimes=${3:+$(realpath "$3")}
@@ -175,7 +176,41 @@ for i in 1 2 3 4; do
         test ! -e "$parent/staging-generation"
         break
     fi
-    run install "${args[@]}" home "$name" | grep -Fx "installed ${id[i]}"
+    if [[ $i == 1 ]]; then
+        mkdir assets
+        mirror_install=("${HIRSEL:-hirsel}" launcher run "$fetch" -- "${args[@]}" home)
+        mirror_refusal() {
+            local rc=0
+            "${mirror_install[@]}" "$2" >refused.out 2>refused.err || rc=$?
+            if [[ $rc != 1 ]] || ! grep -Fq "$1" refused.err; then
+                cat refused.out refused.err >&2
+                echo "expected mirror refusal: $1 (status $rc)" >&2
+                exit 1
+            fi
+            test ! -e "${dir[i]}"
+            test ! -e home/.install/default.json
+        }
+        mirror_refusal 'invalid HTTPS mirror' 'https://other@github.com/bytes'
+        test ! -e home/.install
+        mirror_refusal 'missing release archive' assets
+        cp tampered "assets/$name"
+        mirror_refusal 'checksum mismatch' assets
+        cp "$name" "assets/$name"
+        partial=home/.install/partial-${sha[i]}-$(stat -c%s "$name")
+        test ! -e "$partial"
+        head -c 384 "$name" >prefix
+        ln -s "$PWD/prefix" "$partial"
+        mirror_refusal 'partial' assets
+        rm "$partial"
+        ln prefix "$partial"
+        (flock -x 9; mirror_refusal 'busy' assets) 9<"$partial"
+        "${mirror_install[@]}" assets | grep -Fx "installed ${id[i]}"
+        test ! -e "$partial"
+        test "$(stat -c%s prefix)" = 384
+        cmp -n 384 prefix "$name"
+    else
+        run install "${args[@]}" home "$name" | grep -Fx "installed ${id[i]}"
+    fi
     alias_path[i]=${dir[i]}/bin/alias
     test "$(readlink "${alias_path[i]}")" = ../hirsel
     test "$(stat -Lc%a "${alias_path[i]}")" = 500

@@ -38,3 +38,8 @@ cd "$work/source"
 "$HIRSEL" build cli "${args[@]}" -o hirsel-sdk-dist
 "$HIRSEL" build release "${args[@]}" -o hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
+# The resumable client needs the host runtime's network grants.
+if [[ $SDK_ARCH == x86_64 ]]; then
+    "$HIRSEL" build install --frozen --no-debug-bundle -o hirsel-install-mirror
+    mv hirsel-install-mirror "$work/"
+fi

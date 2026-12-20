@@ -30,7 +30,7 @@ if [[ ${2:-} == hirsel-release ]]; then
 fi
 cp -RL compiler/hirsel-macho-input "$work/"
 cat tools/sdk-dist/macho.hirsel >> "$work/hirsel-macho-input/archive.hirsel"
-echo 'pkg_v1.Workspace(members: ["cli", "release", "net_client", "pack-ops", "hirsel-macho-input"])' > "$work/hirsel.hcfg"
+echo 'pkg_v1.Workspace(members: ["cli", "release", "install", "net_client", "pack-ops", "hirsel-macho-input"])' > "$work/hirsel.hcfg"
 cp tools/sdk-dist/{cli.hcfg,archive_check.hirsel,main.hirsel,approval.hirsel,release.hirsel,release_docs.hirsel,publication.hirsel,live.hirsel,probe.hirsel,bundles.hirsel,*_laws.hirsel} "$app/"
 mv "$app/cli.hcfg" "$app/hirsel.hcfg"
 cp compiler/hirsel-cli-args/ed25519_core.hirsel tools/distribution/*.hirsel tools/sdk-bindings/*.hirsel \
@@ -39,6 +39,9 @@ cp compiler/hirsel-cli-args/ed25519_core.hirsel tools/distribution/*.hirsel tool
     core/programs/runner/runner-manifest.hirsel \
     compiler/hirsel-guest-eval/{mcp_schema,mcp_schema_laws,sdk_*,compute_parity_plan,compute_parity_plan_laws}.hirsel "$app/"
 
+mkdir "$work/install"
+cp tools/sdk-dist/install.hcfg "$work/install/hirsel.hcfg"
+cp tools/sdk-dist/mirror.hirsel "$app"/{live,probe,ed25519_core,archive,assemble,dir_access,regular,maintenance,host,transaction,hirsel_install_catalog,hirsel_install_online,hirsel_install_statements,hirsel_install_transaction}.hirsel "$work/install/"
 mkdir "$work/release"
 cp tools/sdk-dist/release.hcfg "$work/release/hirsel.hcfg"
 cp "$app"/{release,release_docs,ed25519_core,archive,hirsel_install_catalog,hirsel_install_online,hirsel_install_statements}.hirsel "$work/release/"

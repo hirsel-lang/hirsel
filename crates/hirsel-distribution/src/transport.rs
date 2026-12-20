@@ -32,7 +32,41 @@ enum Assets {
 
 pub struct ReleaseSource {
     assets: Assets,
-    agent: OnceLock<std::result::Result<Agent, hirsel_http::NoTrustRoots>>,
+    agent: OnceLock<std::result::Result<Agent, String>>,
+}
+
+// Load platform trust lazily. Neither local mirrors nor retained generations
+// need a usable online trust store.
+fn release_agent() -> std::result::Result<Agent, String> {
+    use ureq::tls::{Certificate, RootCerts, TlsConfig};
+    let loaded = rustls_native_certs::load_native_certs();
+    let (anchors, ignored) =
+        rustls::RootCertStore::empty().add_parsable_certificates(loaded.certs.iter().cloned());
+    let errors = loaded.errors.len();
+    if std::env::var_os("HIRSEL_TRACE_TLS").as_deref() == Some(OsStr::new("1")) {
+        eprintln!("hirsel-http native roots: anchors={anchors} ignored={ignored} errors={errors}");
+    }
+    if anchors == 0 {
+        let mut reason = format!(
+            "no usable TLS trust roots in SSL_CERT_FILE, SSL_CERT_DIR or the platform store \
+             ({ignored} unusable certificates, {errors} load errors)"
+        );
+        for error in loaded.errors {
+            reason.push_str(&format!("; {error}"));
+        }
+        return Err(reason);
+    }
+    let roots = RootCerts::from(
+        loaded
+            .certs
+            .iter()
+            .map(|der| Certificate::from_der(der.as_ref()).to_owned()),
+    );
+    let tls = TlsConfig::builder()
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(hirsel_tls::public_provider())
+        .build();
+    Ok(Agent::config_builder().tls_config(tls).build().new_agent())
 }
 
 impl ReleaseSource {
@@ -254,7 +288,7 @@ impl ReleaseSource {
     ) -> Result<Body> {
         let agent = self
             .agent
-            .get_or_init(hirsel_http::release_agent)
+            .get_or_init(release_agent)
             .as_ref()
             .map_err(|error| Failure::new(Code::InvalidInput, format!("{name}: {error}")))?;
         let mut request = agent.get(url).header("accept-encoding", "identity");
@@ -265,11 +299,15 @@ impl ReleaseSource {
             request = request.header("authorization", format!("Bearer {token}"));
         }
         let mirror = matches!(self.assets, Assets::Https(_));
-        let mut request = hirsel_http::release_request(request);
-        if mirror {
-            request = request.config().max_redirects(0).build();
-        }
         let response = request
+            .config()
+            .https_only(true)
+            .max_redirects(if mirror { 0 } else { 5 })
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
             .call()
             .map_err(|error| request_failure(name, error))?;
         let headers = response.headers();
@@ -419,7 +457,11 @@ fn request_failure(name: &str, error: ureq::Error) -> Failure {
         Error::TooManyRedirects => "exceeded five redirects",
         Error::RedirectFailed => "could not follow redirect",
         Error::Rustls(_) | Error::Tls(_) => "TLS verification or handshake failed",
-        Error::Io(error) if hirsel_http::is_tls_io_error(&error) => {
+        Error::Io(error)
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>()) =>
+        {
             "TLS verification or handshake failed"
         }
         Error::Timeout(_) => "request timed out",

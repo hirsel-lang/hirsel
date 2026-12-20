@@ -238,15 +238,11 @@ pub fn bootstrap(request: &Bootstrap<'_>, authority: &Authority<'_>) -> Result<B
 }
 
 pub fn run() -> Result<i32> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let mirror = match download_mirror() {
-        Ok(mirror) => mirror,
-        Err(error) => return startup_json_failure(&args, &error).ok_or(error),
-    };
     let published = crate::ReleaseSource::published();
-    let authority =
-        Authority::production(&published).with_assets(mirror.as_ref().unwrap_or(&published));
-    run_with(&authority, args)
+    run_with(
+        &Authority::production(&published),
+        env::args_os().skip(1).collect(),
+    )
 }
 
 fn download_mirror() -> Result<Option<ReleaseSource>> {
@@ -265,6 +261,11 @@ pub fn run_at(
     executable: &Path,
     arguments: Vec<std::ffi::OsString>,
 ) -> Result<i32> {
+    let mirror = match download_mirror() {
+        Ok(mirror) => mirror,
+        Err(error) => return startup_json_failure(&arguments, &error).ok_or(error),
+    };
+    let authority = &authority.with_assets(mirror.as_ref().unwrap_or(authority.assets));
     let raw_arguments = arguments.clone();
     let cwd = env::current_dir().map_err(fsx::io_failure("locate invocation directory"))?;
     let invocation =

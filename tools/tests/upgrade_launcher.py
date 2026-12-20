@@ -17,7 +17,7 @@ if __name__ == "__main__":
 
 from tools.compiler_cycle.session import SessionV1Client
 from synthetic_releases import RESOURCE, write_release
-from upgrade_read import snapshot
+from upgrade_read import flat_mirror, mirror_upgrade, snapshot
 from product import installer, inventory_v1, load, minimum_roles
 
 
@@ -94,7 +94,8 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
     def bundled_role(inventory):
         roles = inventory["roles"]
         roles["certificates"] = sorted([*roles["certificates"], *bundled_packages])
-    for version in (A, B, C):
+    build = "1.1.1+build.1"
+    for version in (A, B, C, build):
         solo = root / version
         def native(archive):
             source = Path(os.environ["HIRSEL_UPGRADE_TEST_DRIVER"])
@@ -133,7 +134,7 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
         host = dict(name=archive.name, size=archive.stat().st_size, host=target, targets=[target],
                     assets=helpers, sha256=sha256(archive.read_bytes()).hexdigest())
         shutil.copyfile(archive, assets / archive.name)
-        if version == C:
+        if version in (C, build):
             host["assets"] = [{**a,"sha256":sha256(update_image).hexdigest()} if a["role"] == "launcher"
                               else a for a in helpers]
         record = dict(schema=3, tag=tag, commit="0"*40, published_at=1700000000,
@@ -160,6 +161,9 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
     installed = prefix / "bin/hirsel"
     def install(home, *args, code=0, base=qualification, **env):
         return command([*base,"--as-worker","install","--prefix",home,"--no-modify-path",*args],code=code,**env)
+    flat_mirror(root, qualification, command, install, target, A, B, records, digests, projects)
+    mirror_upgrade(root, qualification, command, install, target, A, B, build,
+                   records, digests, first_image, update_image)
     # Run hosted validation through the shell, worker, managed link and
     # compiler under a fixture-only root.
     validation = root / "validate-release"

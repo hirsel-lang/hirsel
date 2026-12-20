@@ -151,6 +151,104 @@ def serving(proxy):
         thread.join()
 
 
+def flat_mirror(root, qualification, command, install, target, old, new, records, digests, projects):
+    home = root / "flat-home"
+    mirror = root / "flat mirror"
+    mirror.mkdir()
+    base = f"file://{mirror}"
+    assets = root / "assets"
+    launcher = home / "bin/hirsel"
+    image = mirror / f"hirsel-launcher-{target}"
+    def copy_archive(version):
+        name = records[version]["hosts"][0]["name"]
+        shutil.copyfile(assets / name, mirror / name)
+    copy_archive(old)
+    worker = ("--version", old, "--asset-base", base)
+    image.symlink_to(assets / image.name)
+    assert "filesystem" in install(home, *worker, code=75).stderr
+    image.unlink()
+    os.mkfifo(image)
+    assert "integrity_failure" in install(home, *worker, code=1).stderr
+    image.unlink()
+    assert not launcher.exists()
+    shutil.copyfile(assets / image.name, image)
+    install(home, *worker)
+    assert launcher.read_bytes() == image.read_bytes()
+    copy_archive(new)
+    project = projects[new]
+    manifest = project / "hirsel.hcfg"
+    before = manifest.read_bytes()
+    def setup(*args, code=0, **env):
+        return command([*qualification, "--as-launcher", launcher, "toolchain", "setup", *args],
+                       cwd=project, code=code, HIRSEL_HOME=str(home), HIRSEL_DOWNLOAD_BASE=base, **env)
+    setup("resolve", "--checkout-root", project)
+    request = ("install", "--record", digests[new])
+    result = setup(*request, code=1, HIRSEL_OFFLINE="1")
+    assert "release_missing" in result.stderr, result
+    generation = home / "toolchains" / f"v{new}" / target / records[new]["hosts"][0]["sha256"]
+    assert not generation.exists()
+    setup(*request)
+    assert (generation / "hirsel").is_file() and manifest.read_bytes() == before
+    mirror.rename(root / "unavailable")
+    setup(*request, HIRSEL_OFFLINE="1")
+    setup(*request)
+
+
+def mirror_upgrade(root, qualification, command, install, target, old, skipped, new,
+                   records, digests, first_image, update_image):
+    """Run the actual worker and launcher against a counted HTTPS mirror."""
+    home = root / "mirror-upgrade"
+    state = home / ".install"
+    active = state / "default.json"
+    launcher = home / "bin/hirsel"
+    assets = root / "assets"
+    archive = assets / records[new]["hosts"][0]["name"]
+    # Leave valid fallback bytes in the qualification directory throughout.
+    helper = assets / f"hirsel-launcher-{target}"
+    install(home, "--version", old)
+    (state / "archives" / records[old]["hosts"][0]["sha256"]).unlink()
+    before = active.read_bytes()
+    helper.write_bytes(update_image)
+    try:
+        with serving(ReleaseProxy(make_tls_ca(root))) as proxy:
+            tag = f"v{new}".replace("+", "%2B")
+            image = (ASSETS, f"/bytes/{tag}/{helper.name}")
+            data = (ASSETS, f"/bytes/{tag}/{archive.name.replace('+', '%2B')}")
+            env = dict(HIRSEL_HOME=str(home), HIRSEL_DOWNLOAD_BASE="https://github.com/bytes",
+                       SSL_CERT_FILE=str(root / "ca.pem"), HTTPS_PROXY=proxy.url)
+            def upgrade(*flags, code=0, version=new):
+                return command([*qualification, "--as-launcher", launcher, "upgrade",
+                                "--version", version, *flags], code=code, **env)
+            for flag, code in (("--check", 1), ("--dry-run", 0)):
+                upgrade(flag, code=code)
+                proxy.take_requests([])
+                assert active.read_bytes() == before
+            def refused(reason, requests, code=1):
+                result = upgrade(code=code)
+                proxy.take_requests(requests)
+                assert reason in result.stderr, result
+                assert active.read_bytes() == before and launcher.read_bytes() == first_image
+            proxy.response(*image, status=404)
+            refused("release mirror is missing hirsel-launcher-", [image])
+            proxy.response(*image, status=302, location="https://github.com/other")
+            refused("mirror refused HTTP redirect 302", [image], 75)
+            proxy.response(*image, update_image)
+            proxy.response(*data, status=404)
+            refused("release mirror is missing hirsel-v", [image, data])
+            proxy.response(*data, bytes(archive.stat().st_size))
+            refused("checksum mismatch", [image, data])
+            proxy.response(*data, archive)
+            upgrade()
+            proxy.take_requests([image, data])
+            assert not (home / "toolchains" / f"v{skipped}").exists()
+            assert json.loads(active.read_bytes())["record"] == digests[new]
+            upgrade(version=old)
+            upgrade()
+            proxy.take_requests([])
+    finally:
+        helper.write_bytes(first_image)
+
+
 def register(tree, target):
     targets = [
         ("x86_64-unknown-linux-gnu", "Linux", "X86_64"),

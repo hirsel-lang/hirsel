@@ -71,6 +71,7 @@ hirsel-sdk-dist dist assemble HOST RELEASE_DIR COMMIT ARCHIVE_NAME
 hirsel-sdk-dist dist verify-catalog ROOT_HEX MIRROR TAG HOST
 hirsel-sdk-dist dist resolve-tagged ROOT_HEX MIRROR CORE HOST HOME NOW
 hirsel-sdk-dist dist install ROOT_HEX MIRROR TAG HOST HOME ARCHIVE
+hirsel launcher run hirsel-install-mirror -- ROOT_HEX MIRROR TAG HOST HOME ASSETS
 hirsel-sdk-dist dist activate ROOT_HEX MIRROR TAG HOST HOME EXPECTED_ID_OR_DASH
 hirsel-sdk-dist dist rollback ROOT_HEX MIRROR TAG HOST HOME EXPECTED_ID
 hirsel-sdk-dist dist gc ROOT_HEX MIRROR TAG HOST HOME
@@ -93,6 +94,13 @@ a signed catalog. Pass a MAJOR.MINOR.PATCH core and the current Unix time in
 seconds. It returns the canonical tag and record digest to pin for the launch.
 The command checks cached stable and pre tags before reading the mirror.
 It verifies the latest pointer and its matching tag if neither spelling exists.
+
+The x86-64 Linux build also produces `hirsel-install-mirror` with the installed
+compiler's host runtime. Only this executable receives network grants.
+Pass a relative flat directory or an HTTPS base on port 443 as `ASSETS`.
+The HTTPS client uses system trust and refuses redirects. The signed catalog
+determines the archive name, size and digest. Repeat the command to resume
+an interrupted transfer. Installation and activation are separate operations.
 
 Use `verify-host` to check the compiler digest, registration, host roles and
 library floor without publishing an archive. Assembly applies the same checks.

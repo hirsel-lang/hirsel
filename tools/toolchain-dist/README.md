@@ -46,9 +46,7 @@ compiler installed at `~/.hirsel/bin/hirsel`. To supply a different compiler
 and its matching core and std directory, set `HIRSEL_BOOTSTRAP` and
 `HIRSEL_BOOTSTRAP_LIBRARIES`. For all three targets, install the AArch64 GNU
 cross-driver and place the pinned Zig stub at `.buck2/libSystem.tbd` or set
-`HIRSEL_ZIG_TBD` to its path. Preparation generates the framework stubs
-from the repository's symbol lists and reuses helpers until their inputs
-change. Buck checks the kit compiler identity before installing the receiver.
+`HIRSEL_ZIG_TBD` to its path. Preparation reuses helpers until their inputs change. Buck checks the kit compiler identity before installing the receiver.
 The three-target kit builder uses the same
 inputs and packages these helpers directly.
 

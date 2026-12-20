@@ -1,0 +1,172 @@
+fn no_redirect(_from: client.client.Route, _url: String) -> Option[client.client.Route] {
+    None
+}
+
+fn source(
+    d: Dir,
+    scope: client.client_scope.Scope,
+    base: String,
+    plan: client.release_download.Plan,
+) -> Result[client.release_download.Source, String] waits {
+    if std.path.is_valid(base) && !string.contains(base, ":") {
+        let dir = host.open_dir(d, base) ?=> |_| "cannot open asset directory"
+        return Ok(Directory(dir))
+    }
+    let url = client.release_download.asset_url(Mirror(clone(base)), plan.tag, plan.name)
+        ?=> |_| "invalid HTTPS mirror"
+    let route = client.client_scope.Route(target: Release(take url), proxy: None, trust: System)
+    Ok(Online(client.release_download.Network(
+        scope,
+        base: Mirror(clone(base)),
+        authority: take route,
+        authorize: no_redirect,
+    )))
+}
+
+fn locked(state: Dir, name: String) -> Result[HostFile, String] waits {
+    let c = host.component(clone(string.as_bytes(name))) ?=> |_| "invalid scratch name"
+    let mut file = host.open_regular(state, c) ?=> |_| "cannot open regular manager file"
+    if !(host.try_lock(mut file) ?=> |_| "cannot lock manager file") {
+        return Error("manager file busy")
+    }
+    Ok(take file)
+}
+
+fn read_write(state: Dir, name: String, mut created: HostFile) -> Result[HostFile, IoError] waits {
+    let mut file = host.open(state, name, ReadWrite)?
+    if host.stat_file(mut file)?.inode != host.stat_file(mut created)?.inode
+        || !host.try_lock(mut file)? {
+        return Error(Denied)
+    }
+    Ok(take file)
+}
+
+// Never append through a name from a previous invocation. Copy the prefix
+// under its lock, then transfer the name to a fresh locked inode.
+fn fresh(state: Dir, name: String, mut old: HostFile, count: u64) -> Result[(), IoError] waits {
+    let mut temp = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".download-")
+    let mut created = host.mkstemp(state, mut temp)?
+    let prepare = scoped fn() -> Result[HostFile, IoError] waits {
+        let mut file = read_write(state, temp, mut created)?
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let mut at = 0u64
+        while at < count {
+            list.clear(mut chunk)
+            let n = host.read_at(mut old, at, mut chunk)?
+            if n == 0 || n > count - at { return Error(Denied) }
+            host.write_at(mut file, at, chunk) ?=> |e| e.error
+            at += n
+        }
+        if host.stat_file(mut old)?.inode != host.stat(state, name)?.inode {
+            return Error(Denied)
+        }
+        host.rename(state, temp, name)?
+        Ok(take file)
+    }
+    match prepare() {
+        Ok(take file) => drop(replace(mut old, take file)),
+        Error(e) => {
+            host.remove(state, temp)?
+            return Error(e)
+        },
+    }
+    Ok(())
+}
+
+fn partial(state: Dir, name: String, size: u64, clock: Clock) -> Result[HostFile, String] waits {
+    let _writer = locked(state, "lock")?
+    match host.stat(state, name) {
+        Error(NotFound) => {
+            let mut created = host.open(state, name, CreateNew) ?=> |_| "cannot create partial"
+            Ok(read_write(state, name, mut created) ?=> |_| "cannot lock partial")
+        },
+        Ok(Stat(kind: File, ..)) => {
+            let mut file = locked(state, name)?
+            let meta = host.stat_file(mut file) ?=> |_| "cannot inspect partial"
+            let now: i64 = int.narrow(host.wall_ms(clock))
+            let expired = meta.modified_ns < now * 1000000 - 604800000000000
+            let count = if meta.size >= size || expired { 0u64 } else { meta.size }
+            fresh(state, name, mut file, count) ?=> |_| "cannot stage partial"
+            Ok(take file)
+        },
+        _ => Error("invalid partial archive"),
+    }
+}
+
+fn install(
+    d: Dir,
+    f: Foreign[ops.pack.Host],
+    scope: client.client_scope.Scope,
+    a: Args,
+) -> Result[String, String] waits {
+    if args.len(a) != 6 {
+        return Error("expected ROOT_HEX CATALOG TAG HOST HOME ASSETS")
+    }
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(a) {
+        list.push(mut words, clone(option.unwrap(args.get(a, i))))
+    }
+    let (authority, release) = selection(d, words[0], words[1], words[2], words[3])?
+    let name = view words[4]
+    let prefix = prefix_path(f, name)?
+    let home = host.open_dir(d, name) ?=> |_| "missing manager directory"
+    let plan = client.release_download.Plan(
+        target: clone(release.host),
+        tag: clone(release.tag.canonical),
+        name: "hirsel-\(release.tag.canonical)-\(release.host).tar.gz",
+        size: release.size,
+        sha256: release.archive,
+    )
+    let assets = source(d, scope, words[5], plan)?
+    let _ = archive.initialize(home, prefix, "", scope.random)?
+    let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
+    let path = "partial-\(catalog.hex32(release.archive))-\(release.size)"
+    let mut file = partial(state, path, release.size, scope.clock)?
+    let mut interrupted = false
+    let download = client.release_download.download_to(
+        assets, plan, mut file, mut interrupted,
+        scoped fn(mut current: HostFile) -> Result[(), IoError] waits {
+            fresh(state, path, mut current, 0)
+        },
+    )
+    let held = host.stat_file(mut file) ?=> |_| "cannot inspect download"
+    let named = host.stat(state, path) ?=> |_| "missing partial"
+    if held.inode != named.inode { return Error("partial archive replaced") }
+    if interrupted {
+        host.sync(mut file) ?=> |_| "cannot sync partial"
+        return Error("interrupted download")
+    }
+    host.remove(state, path) ?=> |_| "cannot remove partial"
+    match download {
+        Error(Integrity(why)) | Error(Unavailable(why)) => return Error(clone(why)),
+        Error(ReleaseMissing) => return Error("missing release archive"),
+        Error(_) => return Error("cannot fetch signed archive"),
+        Ok(()) => {},
+    }
+    let mut raw: Bytes = list.with_capacity(release.size)
+    while list.len(raw) < release.size {
+        let at = list.len(raw)
+        if (host.read_at(mut file, at, mut raw) ?=> |_| "cannot read download") == 0 {
+            return Error("short download")
+        }
+    }
+    transact(home, f, name, prefix, authority, release, archive.Install(take raw))
+}
+
+pub fn main(
+    a: Args, d: Dir, out: Stdout, err: Stderr, clock: Clock, random: Random,
+    tasks: Tasks, network: Net, f: Foreign[ops.pack.Host],
+) -> Result[(), Exit] waits {
+    let scope = client.client_scope.Scope(
+        network, clock, random, tasks, budget: 16777216, deadline: host.mono_ns(clock) + 60000000000,
+    )
+    match install(d, f, scope, a) {
+        Ok(s) => stdout.write(out, "\(s)\n") ?=> |_| Exit(status: 74),
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    Ok(())
+}
