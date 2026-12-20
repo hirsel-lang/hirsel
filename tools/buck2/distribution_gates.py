@@ -369,7 +369,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             sources=Raw(f'glob({release_sources!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])'),
                             visibility=["PUBLIC"]))
     component_patterns = libraries + [
-        f"compiler/{package}/{file}" for package in ("hirsel-guest-eval", "hirsel-source")
+        f"compiler/{package}/{file}" for package in ("hirsel-guest-eval", "hirsel-source", "hirsel-unicode-text")
         for file in ("*.hirsel", "hirsel.hcfg")
     ]
     component_sources = Raw(f'glob({component_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')

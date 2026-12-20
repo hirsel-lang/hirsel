@@ -162,7 +162,7 @@ def evaluator_packages(scratch_sh):
     workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compiler_flags_plan", "cache_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_consent", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "foreign_header", "foreign_imports", "interface_view", "request_envelope", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
     for name in _COMPILER_WORKERS:
         workers[name] = "compiler/" + _COMPILER_WORKERS[name] + "/" + name + ".hirsel"
-    common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
+    common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel", "compiler/hirsel-unicode-text/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]
     _eval_package(

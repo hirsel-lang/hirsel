@@ -250,6 +250,8 @@ def worker_units(work, root, check_inventory):
         if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
         units.extend(f"eval.{n} {p}/{n}" for n, p in COMPILER_WORKERS.items() if n in members)
+        if members & {"diagnostic", "release_manifest", "test_report"}:
+            units.extend(f"unicode_text.unicode unicode-text/{f}" for f in ("grapheme", "width", "grapheme_tables"))
         if "release_manifest" in members:
             units.extend(lock); selected |= {"hook_ops", "hook_kernel", "hook_blake", "hook_block", "validate", "plan", "decode"}
         if "dns_providers" in members:
@@ -267,6 +269,11 @@ def worker_units(work, root, check_inventory):
             units.extend(["core.target target", *std_closure(root, re.findall(r"\bstd\.(\w+)\.", front))])
         if "docs_library" in members:
             units.extend(unit for unit in floats if unit not in units)
+        if group in ("testing", "preview"):
+            # These workers call std list and string functions the fixed rows above omit.
+            used = "".join((package / f"{name}.hirsel").read_text() for name in members if (package / f"{name}.hirsel").exists())
+            seeds = re.findall(r"(?<![\w.])(?:std\.)?([a-z_]\w*)\.[a-z_]", used)
+            units.extend(unit for unit in std_closure(root, seeds) if unit not in units)
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
@@ -282,8 +289,9 @@ def worker_reference(driver, work):
     wrapper = root / "worker-shell"
     wrapper.mkdir(parents=True)
     (root / "hirsel.hcfg").write_text(
-        'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
-    for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
+        'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-registry-check", '
+        '"hirsel-guest-eval", "worker-shell"])\n')
+    for package in ("hirsel-source", "hirsel-unicode-text", "hirsel-registry-check", "hirsel-guest-eval"):
         shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
     guest = root / "hirsel-guest-eval"
     for n, p in COMPILER_WORKERS.items():

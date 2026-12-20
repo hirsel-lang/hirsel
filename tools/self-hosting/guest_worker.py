@@ -74,7 +74,7 @@ def package_inputs(directory, *, workspace_root=False):
 def workspace_inputs(workspace):
     rows = [(Path(name), "workspace", (workspace / name).read_bytes())
             for name in ("hirsel.hcfg", "hirsel.test.lock")]
-    for package in ("hirsel-source", "hirsel-guest-eval", "hirsel-registry-check"):
+    for package in ("hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check"):
         rows.extend((package / path, unit, data)
                     for path, unit, data in package_inputs(workspace / package))
     return tuple(rows)

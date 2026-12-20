@@ -24,7 +24,7 @@ def stage(target, root, manifest, providers):
     guest_worker.stage_reference(root, target=target)
     sources = [(Path(name), "workspace", (root / name).read_bytes())
                for name in ("hirsel.hcfg", "hirsel.lock")]
-    for member in ("hirsel-source", "hirsel-guest-eval", "hirsel-compiler"):
+    for member in ("hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-compiler"):
         sources.extend((Path(member) / path, module, data)
                        for path, module, data in guest_worker.package_inputs(root / member))
     manifest.write_bytes(inventory(sources))

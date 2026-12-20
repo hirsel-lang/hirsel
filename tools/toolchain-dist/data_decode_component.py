@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGES = ('hirsel-guest-eval', 'hirsel-source')
+PACKAGES = ('hirsel-guest-eval', 'hirsel-source', 'hirsel-unicode-text')
 MEMBER = 'hirsel_data_decode_component.o'
 
 

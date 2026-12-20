@@ -100,7 +100,7 @@ def _package_archives(packages):
         archives.update(dep[ToolchainPackageInfo].archives)
     return archives
 
-_COMPILER_TOOLCHAIN_SOURCES = {"source": "compiler/hirsel-source/", "hcompiler": "compiler/hirsel-compiler/", "workspace_analysis": "compiler/hirsel-workspace-analysis/"}
+_COMPILER_TOOLCHAIN_SOURCES = {"source": "compiler/hirsel-source/", "unicode_text": "compiler/hirsel-unicode-text/", "hcompiler": "compiler/hirsel-compiler/", "workspace_analysis": "compiler/hirsel-workspace-analysis/"}
 
 def _toolchain_source_dest(package, short_path):
     prefix = _COMPILER_TOOLCHAIN_SOURCES.get(package)

@@ -9,6 +9,20 @@ use hirsel_core_resolve::{CorpusManifest, PackageManifest};
 use std::io;
 use std::path::Path;
 
+const UNICODE: &str = "hirsel.ai/unicode_text";
+
+// Closed workers whose domain is hirsel.<name, dashed>.v1.
+const V1_WORKERS: &str = "ci_oidc git_source graph_delta package_consent compute_descriptor \
+    compute_frame compute_map compute_operations compute_signature package_report \
+    release_manifest elf_strip archive_object release_partition std_partition \
+    std_record_select std_side_select launch_config test_report app_image cache_cli \
+    dev_classes dev_history_desk dev_history_image dev_session_plan diagnostic doc_examples \
+    docs_library eval_desk_package eval_replay foreign_header foreign_imports \
+    foreign_late_load interface_view request_envelope request_output_plan rebind_plan \
+    recipe_grants remote_build_plan remote_test_client_plan remote_test_snapshot_plan \
+    remote_test_worker_plan environment_plan compiler_flags_plan internal_route sim_boundary \
+    test_selection test_session_row sim_flags";
+
 fn modules(
     root: &Path,
     name: &str,
@@ -92,6 +106,16 @@ fn main() -> io::Result<()> {
             ],
             &["core"],
         ),
+        modules(
+            &sources.join("compiler/hirsel-unicode-text"),
+            "hirsel.ai/unicode_text",
+            &[
+                ("grapheme", "unicode"),
+                ("width", "unicode"),
+                ("grapheme_tables", "unicode"),
+            ],
+            &["core"],
+        ),
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
     let (worker, entry);
@@ -142,57 +166,11 @@ fn main() -> io::Result<()> {
     } else {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
-            "ci_oidc" => "hirsel.ci-oidc.v1",
-            "git_source" => "hirsel.git-source.v1",
-            "graph_delta" => "hirsel.graph-delta.v1",
-            "package_consent" => "hirsel.package-consent.v1",
-            "compute_descriptor" => "hirsel.compute-descriptor.v1",
-            "compute_frame" => "hirsel.compute-frame.v1",
-            "compute_map" => "hirsel.compute-map.v1",
-            "compute_operations" => "hirsel.compute-operations.v1",
-            "compute_signature" => "hirsel.compute-signature.v1",
-            "package_report" => "hirsel.package-report.v1",
-            "release_manifest" => "hirsel.release-manifest.v1",
-            "elf_strip" => "hirsel.elf-strip.v1",
-            "archive_object" => "hirsel.archive-object.v1",
-            "release_partition" => "hirsel.release-partition.v1",
-            "std_partition" => "hirsel.std-partition.v1",
-            "std_record_select" => "hirsel.std-record-select.v1",
-            "std_side_select" => "hirsel.std-side-select.v1",
-            "launch_config" => "hirsel.launch-config.v1",
-            "test_report" => "hirsel.test-report.v1",
-            "app_image" => "hirsel.app-image.v1",
-            "cache_cli" => "hirsel.cache-cli.v1",
-            "dev_classes" => "hirsel.dev-classes.v1",
-            "dev_history_desk" => "hirsel.dev-history-desk.v1",
-            "dev_history_image" => "hirsel.dev-history-image.v1",
-            "dev_session_plan" => "hirsel.dev-session-plan.v1",
-            "diagnostic" => "hirsel.diagnostic.v1",
-            "doc_examples" => "hirsel.doc-examples.v1",
-            "docs_library" => "hirsel.docs-library.v1",
-            "eval_desk_package" => "hirsel.eval-desk-package.v1",
-            "eval_replay" => "hirsel.eval-replay.v1",
-            "foreign_header" => "hirsel.foreign-header.v1",
-            "foreign_imports" => "hirsel.foreign-imports.v1",
-            "foreign_late_load" => "hirsel.foreign-late-load.v1",
-            "interface_view" => "hirsel.interface-view.v1",
-            "request_envelope" => "hirsel.request-envelope.v1",
-            "request_output_plan" => "hirsel.request-output-plan.v1",
-            "rebind_plan" => "hirsel.rebind-plan.v1",
-            "recipe_grants" => "hirsel.recipe-grants.v1",
-            "remote_build_plan" => "hirsel.remote-build-plan.v1",
-            "remote_test_client_plan" => "hirsel.remote-test-client-plan.v1",
-            "remote_test_snapshot_plan" => "hirsel.remote-test-snapshot-plan.v1",
-            "remote_test_worker_plan" => "hirsel.remote-test-worker-plan.v1",
-            "environment_plan" => "hirsel.environment-plan.v1",
-            "compiler_flags_plan" => "hirsel.compiler-flags-plan.v1",
-            "internal_route" => "hirsel.internal-route.v1",
-            "sim_boundary" => "hirsel.sim-boundary.v1",
-            "test_selection" => "hirsel.test-selection.v1",
-            "test_session_row" => "hirsel.test-session-row.v1",
-            "sim_flags" => "hirsel.sim-flags.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",
+            _ if V1_WORKERS.split_whitespace().any(|worker| worker == name) => {
+                format!("hirsel.{}.v1", name.replace('_', "-")).leak()
+            }
             _ => return Err(io::Error::other("unknown closed program")),
         };
         // The build stages core/std only for workers that import it, so the
@@ -204,9 +182,10 @@ fn main() -> io::Result<()> {
             packages.push(CheckRequest::source_std(&std)?);
         }
         let deps: &[&str] = match (staged, name) {
-            (true, "release_manifest") => &["core", "std", "hirsel.ai/source"],
+            (true, "release_manifest") => &["core", "std", "hirsel.ai/source", UNICODE],
+            (true, "test_report") => &["core", "std", UNICODE],
             (true, _) => &["core", "std"],
-            (false, "diagnostic") => &["core", "hirsel.ai/source"],
+            (false, "diagnostic") => &["core", "hirsel.ai/source", UNICODE],
             (false, _) => &["core"],
         };
         let mut files: Vec<(&str, &str)> = vec![(name, name)];

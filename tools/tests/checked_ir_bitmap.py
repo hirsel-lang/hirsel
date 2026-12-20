@@ -169,6 +169,7 @@ def _check_empty_path_build(c3_path: Path, c3_sha: str, kit: tuple[bytes, str],
 def _copy_compiler_tree(dst: Path) -> Path:
     shutil.copytree(ROOT / "compiler/hirsel-compiler", dst / "hirsel-compiler", ignore=shutil.ignore_patterns(".lake"))
     shutil.copytree(ROOT / "compiler/hirsel-source", dst / "hirsel-source")
+    shutil.copytree(ROOT / "compiler/hirsel-unicode-text", dst / "hirsel-unicode-text")
     for fname in ("hirsel.hcfg", "hirsel.lock"):
         src = ROOT / "compiler" / fname
         if src.is_file():

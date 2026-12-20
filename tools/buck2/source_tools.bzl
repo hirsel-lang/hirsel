@@ -25,7 +25,7 @@ def _source_tool_impl(ctx):
     if ctx.attrs.program == "hirsel-os-worker":
         bundled_core = ctx.actions.copied_dir(
             "bundled_core",
-            {k: v for k, v in files.items() if k.startswith(("core/", "compiler/hirsel-guest-eval/", "compiler/hirsel-source/"))},
+            {k: v for k, v in files.items() if k.startswith(("core/", "compiler/hirsel-guest-eval/", "compiler/hirsel-source/", "compiler/hirsel-unicode-text/"))},
         )
         bundled_std = ctx.actions.declare_output("bundled_std.hirsel")
         ctx.actions.run(
@@ -162,7 +162,7 @@ def hirsel_read_source_worker(name, hirsel, base_runtime, **kwargs):
                      srcs = native.glob(["core/core/**", "core/std/**", "compiler/hirsel-pin-source/**"]))
 
 def hirsel_plans_worker(name, hirsel, base_runtime, **kwargs):
-    members = ["hirsel-plans", "hirsel-guest-eval", "hirsel-source"]
+    members = ["hirsel-plans", "hirsel-guest-eval", "hirsel-source", "hirsel-unicode-text"]
     srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members]) + ["compiler/hirsel.lock"]
     if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):
         _staged_source_tool(name = name, program = "hirsel-plans",
@@ -175,7 +175,7 @@ def hirsel_plans_worker(name, hirsel, base_runtime, **kwargs):
 
 def hirsel_packed_place_worker(name, hirsel, base_runtime, **kwargs):
     members = ["hirsel-packed-place", "hirsel-compiler", "hirsel-code-admission", "hirsel-guest-eval",
-               "hirsel-read-source", "hirsel-registry-check", "hirsel-source"]
+               "hirsel-read-source", "hirsel-registry-check", "hirsel-source", "hirsel-unicode-text"]
     srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members]) + ["compiler/hirsel.lock"]
     if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):
         _staged_source_tool(name = name, program = "hirsel-packed-place",
@@ -185,7 +185,8 @@ def hirsel_packed_place_worker(name, hirsel, base_runtime, **kwargs):
                  members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)
 
 def hirsel_os_worker(name, hirsel, base_runtime, **kwargs):
-    members = ["hirsel-os-worker", "hirsel-compiler", "hirsel-read-source", "hirsel-guest-eval", "hirsel-format", "hirsel-source"]
+    members = ["hirsel-os-worker", "hirsel-compiler", "hirsel-read-source", "hirsel-guest-eval", "hirsel-format", "hirsel-source",
+               "hirsel-unicode-text"]
     srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members]) + ["compiler/hirsel.lock"]
     if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):
         _source_tool(name = name, program = "hirsel-os-worker", checker_only = True, hirsel = hirsel, runtime = base_runtime,
