@@ -258,6 +258,12 @@ pointers. TLS keys are borrowed Secret designations.
 | 243 | 0 | connect_probe | address* | 1 if allowed, 0 otherwise | 0 |
 | 243 | 1 | launch_word | index | launch word or 0 | 0 |
 | 243 | 2 | launch_emit | byte count | 1 on complete write, 0 on failure | 0 |
+| 244 | 0 | provide.secret | zero-based secret index | shared Secret handle | 0 |
+
+The global ELF function `hirsel_core_call_secret_io` marks op 244. Pass
+the held call ID in `handle` and the index in `operand`. Drop the returned
+share with `hirsel_core_secret_drop`. A withdrawn call or missing index
+returns cancellation status 1. Nonzero modes return error 1.
 
 The global ELF function `hirsel_core_launch_io` marks modes 1 and 2 for
 trusted Runner calls. The two scalar arguments occupy `handle` and

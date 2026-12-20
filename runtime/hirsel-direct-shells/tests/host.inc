@@ -20,5 +20,4 @@ extern fn hirsel_core_exec_spawn(ctx: u64, port: u64, program: u64, args: u64, e
 extern fn hirsel_core_exec_signal(ctx: u64, handle: u64, signal: u8, site: u64) -> Reply noalloc
 extern fn hirsel_core_exec_wait(ctx: u64, handle: u64, kind: u8, clock: u64, at: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_provide_net(ctx: u64, n: u64, site: u64) -> Reply noalloc
-extern fn hirsel_core_call_secret(ctx: u64, call: u64, index: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_tls_connect(ctx: u64, net: u64, key: u64, name: u64, trust: u8, roots: u64, alpn: u64, chain: u64, secret: u64, protocol: u64, peer: u64, kind: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
