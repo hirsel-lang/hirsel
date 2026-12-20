@@ -123,8 +123,8 @@ pub struct SecretOperations {
 #[repr(C)]
 pub struct CompilerOperations {
     pub(crate) table: &'static CompilerTable,
-    source_pin: [u8; 32],
-    guest_pin: [u8; 32],
+    pub(crate) source_pin: [u8; 32],
+    pub(crate) guest_pin: [u8; 32],
 }
 
 #[repr(C)]
@@ -135,14 +135,14 @@ pub(crate) struct CompilerTable {
 
 impl CompilerOperations {
     pub fn bind(
-        &self,
+        &'static self,
         worker: std::path::PathBuf,
         file: Option<&Path>,
         assignments: &[&str],
     ) -> io::Result<CompilerBinding> {
         // SAFETY: the immutable grant table binds the linked settings engine.
         unsafe { (self.table.install)() };
-        (self.table.methods.bind)(worker, file, assignments, self.source_pin, self.guest_pin)
+        (self.table.methods.bind)(worker, file, assignments, self)
     }
 }
 
@@ -151,8 +151,7 @@ pub(crate) struct CompilerMethods {
         std::path::PathBuf,
         Option<&Path>,
         &[&str],
-        [u8; 32],
-        [u8; 32],
+        &'static CompilerOperations,
     ) -> io::Result<CompilerBinding>,
     pub(crate) step: unsafe fn(&mut Request, u64, bool) -> hirsel_rt_kernel::provider::Step,
     pub(crate) abort: unsafe fn(&mut Request) -> Outcome,
@@ -253,7 +252,7 @@ pub struct OpenProcess {
 }
 pub use startup::{duplicate, duplicate_stream};
 
-unsafe fn bytes<'a>(view: View) -> &'a [u8] {
+pub(crate) unsafe fn bytes<'a>(view: View) -> &'a [u8] {
     if view.len == 0 {
         &[]
     } else {

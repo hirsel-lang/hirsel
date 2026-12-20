@@ -16,6 +16,7 @@ const HEADERS: &[&str] = &[
     "include/hirsel_core_rt.h",
     "include/hirsel_core_rt_host.h",
     "include/hirsel_core_rt_isolate.h",
+    "include/hirsel_core_rt_publication.h",
     "include/hirsel_core_rt_sites.h",
     "include/hirsel_core_rt_tasks.h",
 ];

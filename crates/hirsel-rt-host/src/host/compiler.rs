@@ -1,9 +1,11 @@
 //! Each designation has a funded helper pool and a bounded FIFO. Only owned
 //! input and completion state cross to helpers. The task owns its reply.
-use crate::entry::{CompilerBinding, CompilerMethods, CompilerOperations};
+use crate::entry::{
+    CompilerBinding, CompilerMethods, CompilerOperations, GrantKind, hirsel_core_entry_grant,
+};
 use crate::provider::{COMPILER_CHECK_LIBRARY_INPUT, COMPILER_LIBRARY_PIPE};
 use hirsel_rt_kernel::provider::{Outcome, Request, STEP_PENDING, Step};
-use hirsel_rt_kernel::tasks::Outside;
+use hirsel_rt_kernel::{process::View, tasks::Outside};
 use hirsel_rt_reactor::LibraryInputSocket;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,12 +16,18 @@ use std::sync::{
 
 type Answer = (u64, Vec<u8>);
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct Call {
     pub reply: Vec<u8>,
     pub(crate) loader: u64,
-    pub(crate) source: Option<(hirsel_rt_kernel::process::View, u64)>,
+    pub(crate) source: Option<(View, u64)>,
     receiver: Option<LibraryReceiver>,
     pub pending: Option<Arc<Completion>>,
 }
@@ -39,11 +47,8 @@ impl Call {
 /// # Safety
 /// `handle` names a live native Compiler binding.
 pub unsafe fn queue_usage(handle: u64) -> (usize, u64) {
-    let queue = unsafe { &*(handle as *const Binding) }
-        .0
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let binding = unsafe { &*(handle as *const Binding) };
+    let queue = lock(&binding.lane.queue);
     (queue.admitted, queue.bytes)
 }
 
@@ -72,10 +77,7 @@ pub struct Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         if let Some(lane) = self.lane.upgrade() {
-            let mut queue = lane
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queue = lock(&lane.queue);
             queue.bytes -= self.charge;
             queue.admitted -= 1;
         }
@@ -110,7 +112,43 @@ struct Lane {
     service: hirsel_compiler::grant::Designation,
 }
 
-pub(crate) struct Binding(Arc<Lane>);
+struct Binding {
+    lane: Arc<Lane>,
+    operations: &'static CompilerOperations,
+}
+
+// Only the receiver link supplies the expected immutable grant address.
+// SAFETY: the OS launch pins the context, capability table and binding.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __hirsel_compiler_bound_to_v1(
+    context: *const hirsel_rt_kernel::Context,
+    compiler: u64,
+    stdin: u64,
+    expected: *const CompilerOperations,
+) -> bool {
+    unsafe {
+        let run = (*context).run;
+        if run.is_null()
+            || compiler == 0
+            || stdin == 0
+            || hirsel_core_entry_grant(run, GrantKind::Compiler as u8, 0) != compiler
+            || hirsel_core_entry_grant(run, GrantKind::Stdin as u8, 0) != stdin
+        {
+            return false;
+        }
+        let grant = &*(*run).capabilities.add(compiler as usize - 1);
+        let input = &*(*run).capabilities.add(stdin as usize - 1);
+        let provider = grant.provider.as_ref();
+        grant.provider == (*run).provider
+            && input.provider == grant.provider
+            && input.handle != 0
+            && provider.is_some_and(crate::os::is_os_provider)
+            && !crate::net::recording_active(provider)
+            && (grant.handle as *const Binding)
+                .as_ref()
+                .is_some_and(|binding| std::ptr::eq(binding.operations, expected))
+    }
+}
 
 unsafe extern "C" {
     static hirsel_core_os_compiler_ops: CompilerOperations;
@@ -122,19 +160,15 @@ pub const fn operations() -> &'static CompilerOperations {
 }
 
 #[cfg(target_vendor = "apple")]
-core::arch::global_asm!(".private_extern ___hirsel_compiler_methods");
+core::arch::global_asm!(
+    ".private_extern ___hirsel_compiler_methods\n.private_extern ___hirsel_compiler_bound_to_v1"
+);
 #[cfg(not(target_vendor = "apple"))]
-core::arch::global_asm!(".hidden __hirsel_compiler_methods");
+core::arch::global_asm!(".hidden __hirsel_compiler_methods\n.hidden __hirsel_compiler_bound_to_v1");
 
 #[unsafe(export_name = "__hirsel_compiler_methods")]
 static METHODS: CompilerMethods = CompilerMethods {
-    bind: |worker, file, assignments, source_pin, guest_pin| {
-        let binding = Binding::new(worker, file, assignments, source_pin, guest_pin)?;
-        Ok(CompilerBinding {
-            handle: binding.handle(),
-            _owner: binding,
-        })
-    },
+    bind,
     step: |request, token, issue| unsafe {
         if issue {
             hirsel_rt_kernel::tasks::on_host_stack(
@@ -150,48 +184,49 @@ static METHODS: CompilerMethods = CompilerMethods {
     abort,
 };
 
-impl Binding {
-    pub(crate) fn new(
-        worker: PathBuf,
-        file: Option<&std::path::Path>,
-        assignments: &[&str],
-        source_pin: [u8; 32],
-        guest_pin: [u8; 32],
-    ) -> std::io::Result<Box<Self>> {
-        #[cfg(target_os = "ios")]
-        {
-            let _ = (worker, file, assignments, source_pin, guest_pin);
-            Err(std::io::Error::other(
-                "compiler workers are unavailable on iOS",
-            ))
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let memory = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()?
-                .memory_limit
-                .unwrap_or(isize::MAX as u64);
-            let settings = hirsel_compiler::GrantSettings::read(file, assignments, memory)
-                .map_err(std::io::Error::other)?;
-            Ok(Box::new(Self(Arc::new(Lane {
-                queue: Mutex::default(),
-                workers: settings.workers,
-                seats: settings.workers + settings.queue,
-                input_allowance: settings.input_allowance,
-                // An evaluate reply is its tag, its steps and the output.
-                reply_allowance: settings
-                    .check
-                    .output_bytes
-                    .max(settings.check.diagnostics_bytes as u64)
-                    .max(settings.evaluate.bytes.saturating_add(9)),
-                service: hirsel_compiler::grant::Designation::with_pins(
-                    worker, settings, source_pin, guest_pin,
-                ),
-            }))))
-        }
+fn bind(
+    worker: PathBuf,
+    file: Option<&std::path::Path>,
+    assignments: &[&str],
+    operations: &'static CompilerOperations,
+) -> std::io::Result<CompilerBinding> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (worker, file, assignments, operations);
+        Err(std::io::Error::other(
+            "compiler workers are unavailable on iOS",
+        ))
     }
-
-    pub(crate) fn handle(&self) -> u64 {
-        std::ptr::from_ref(self) as u64
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let memory = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()?
+            .memory_limit
+            .unwrap_or(isize::MAX as u64);
+        let settings = hirsel_compiler::GrantSettings::read(file, assignments, memory)
+            .map_err(std::io::Error::other)?;
+        let lane = Arc::new(Lane {
+            queue: Mutex::default(),
+            workers: settings.workers,
+            seats: settings.workers + settings.queue,
+            input_allowance: settings.input_allowance,
+            // An evaluate reply is its tag, its steps and the output.
+            reply_allowance: settings
+                .check
+                .output_bytes
+                .max(settings.check.diagnostics_bytes as u64)
+                .max(settings.evaluate.bytes.saturating_add(9)),
+            service: hirsel_compiler::grant::Designation::with_pins(
+                worker,
+                settings,
+                operations.source_pin,
+                operations.guest_pin,
+            ),
+        });
+        let binding = Box::new(Binding { lane, operations });
+        Ok(CompilerBinding {
+            handle: std::ptr::from_ref(&*binding) as u64,
+            _owner: binding,
+        })
     }
 }
 
@@ -230,10 +265,7 @@ impl Lane {
             .checked_add(self.reply_allowance)
             .ok_or((6, Vec::new()))?;
         {
-            let mut q = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut q = lock(&self.queue);
             if q.admitted == self.seats {
                 return Err((8, Vec::new()));
             }
@@ -262,10 +294,7 @@ impl Lane {
         };
         let input = input.to_vec();
         let source = source.map(|(path, limit)| (path.to_vec(), limit));
-        let mut q = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut q = lock(&self.queue);
         if q.helpers < self.workers {
             let lane = self.clone();
             std::thread::Builder::new()
@@ -290,10 +319,7 @@ impl Lane {
     fn work(&self) {
         loop {
             let job = {
-                let mut q = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut q = lock(&self.queue);
                 let Some(job) = q.jobs.pop_front() else {
                     q.helpers -= 1;
                     return;
@@ -336,11 +362,7 @@ impl Lane {
                 drop((job.input, job.source));
                 (9, b"compiler workers are unavailable on iOS".to_vec())
             };
-            let mut state = job
-                .completion
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = lock(&job.completion.state);
             if let Some(waiter) = state.0.take() {
                 state.1 = Some(answer);
                 waiter.complete(job.token);
@@ -410,59 +432,41 @@ pub(crate) unsafe fn step(row: &mut Request, token: u64, first: bool) -> Step {
     }
     let call = unsafe { &mut *row.path.cast_mut().cast::<Call>() };
     let binding = unsafe { (row.handle as *const Binding).as_ref() };
-    #[expect(
-        clippy::unwrap_used,
-        reason = "a later step finds the pending call its first step made"
-    )]
     let answer = if let Some(binding) = binding {
         if first {
-            let input = if row.buffer.len == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(row.buffer.data, row.buffer.len) }
+            // SAFETY: the provider pins both views until delivery or abort.
+            let input = unsafe {
+                crate::entry::bytes(View {
+                    data: row.buffer.data,
+                    len: row.buffer.len,
+                })
             };
-            let source = call.source.map(|(path, limit)| {
-                let bytes = if path.len == 0 {
-                    &[]
-                } else {
-                    // The borrowed path stays live until the provider delivers or aborts.
-                    unsafe { std::slice::from_raw_parts(path.data, path.len) }
-                };
-                (bytes, limit)
-            });
+            let source = call
+                .source
+                .map(|(path, limit)| (unsafe { crate::entry::bytes(path) }, limit));
             binding
-                .0
+                .lane
                 .submit(row.operation, token, input, source, call)
                 .err()
         } else {
-            call.pending
+            let pending = call
+                .pending
                 .as_ref()
-                .unwrap()
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .1
-                .take()
+                .expect("resuming an issued Compiler call");
+            lock(&pending.state).1.take()
         }
     } else {
         Some((9, b"compiler worker was not designated".to_vec()))
     };
+    let mut result = Step::default();
     if let Some((value, reply)) = answer {
         call.reply = reply;
         call.pending = None;
-        Step {
-            outcome: Outcome {
-                value,
-                ..Outcome::default()
-            },
-            ..Step::default()
-        }
+        result.outcome.value = value;
     } else {
-        Step {
-            kind: STEP_PENDING,
-            ..Step::default()
-        }
+        result.kind = STEP_PENDING;
     }
+    result
 }
 
 pub(crate) unsafe fn abort(row: &mut Request) -> Outcome {
@@ -475,19 +479,11 @@ impl Call {
     fn cancel_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.cancelled.store(true, Ordering::Release);
-            pending
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-                .take();
+            lock(&pending.state).0.take();
             let Some(lane) = pending.lane.upgrade() else {
                 return;
             };
-            let mut q = lane
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut q = lock(&lane.queue);
             if let Some(index) = q
                 .jobs
                 .iter()
