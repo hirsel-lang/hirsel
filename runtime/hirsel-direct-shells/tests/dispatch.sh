@@ -20,3 +20,5 @@ grep -Fq 'runtime.a(runtime.o)' dispatch.map
 echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/grants.c" runtime.a -pthread -Wl,-z,noexecstack -o grants
 "${runner[@]}" ./grants
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/directory.c" runtime.a -pthread -Wl,-z,noexecstack -o directory
+"${runner[@]}" ./directory
