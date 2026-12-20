@@ -24,7 +24,7 @@ OPENAT2_SUITE = 'root//:hirsel-core-rt-unittest-openat2'
 COMPILER = 'root//:hirsel-native'
 
 
-LAUNCH_SETTINGS_PATHS = ('tools/self-hosting/prepared_cli.hirsel', 'crates/hirsel-cli-launcher/src/launch_settings.rs',
+LAUNCH_SETTINGS_PATHS = ('tools/self-hosting/prepared_cli.hirsel', 'compiler/hirsel-cli-args/settings_data.hirsel',
                          'docs/launch-settings.md', 'core/tools/settings_reference.py')
 # `--libraries core` reads core and std whole; the scripts read the std API contracts and index there.
 COMPILER_METADATA_PATHS = ('core/core', 'core/std', 'core/tools/std_api_index.py',
