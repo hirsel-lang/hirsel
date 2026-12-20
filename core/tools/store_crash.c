@@ -6,25 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
-extern void *store_crash_new(uint64_t);
-extern void store_crash_damage_seed(void *,uint64_t);
-extern uint64_t store_crash_manifest_inode(void *, uint8_t);
-extern void store_crash_phase(void *, uint64_t);
-extern HirselCoreHostOutcome store_crash_op(void *, uint8_t, uint8_t, uint64_t,
-    const uint8_t *, size_t, uint8_t *, size_t, size_t);
-extern uint64_t store_crash_events(void *);
-extern uint8_t store_crash_acked(void *);
-extern uint64_t store_crash_floor(void *);
-extern void store_crash_sync_failure(void *, uint8_t);
-extern uint64_t store_crash_failed_syncs(void *);
-extern void store_crash_free(void *);
-extern uint8_t store_crash_crashed(void *);
-extern void store_crash_expect_read_only(void *);
-extern void store_crash_journal_fork(void *);
-extern uint8_t store_crash_intercepted(const void *);
-extern uint8_t store_crash_load_snapshot(void *, const char *, size_t);
-
-_Static_assert(sizeof(HirselCoreHostOutcome)==32, "provider outcome ABI");
+#include "store_crash.h"
 
 static HirselCoreWait ready(void *state,HirselCoreHostRequest *request,uint64_t token) {
     (void)state;
@@ -66,7 +48,7 @@ static HirselCoreStep issue(void *state,HirselCoreHostRequest *r,uint64_t token)
         used_path=path;
         path_len+=prefixes*n;
     }
-    HirselCoreHostOutcome out=store_crash_op(state,r->operation,r->mode,r->handle,
+    HirselCoreHostOutcome out=hirsel_core_store_crash_op(state,r->operation,r->mode,r->handle,
         used_path,path_len,r->buffer.data,r->buffer.len,r->buffer.capacity);
     if(!out.error.tag) {
         if(r->operation==1 || r->operation==37) r->buffer.len+=(size_t)out.value;
@@ -111,10 +93,10 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         if(errno==ERANGE) return 120;
     }
     int numeric=cut!=UINT64_MAX;
-    void *state=store_crash_new(cut);
-    if(input->args_len==4) store_crash_damage_seed(state,damage_seed);
-    store_crash_sync_failure(state,failure);
-    if(!strcmp(scenario,"journal-fork")) store_crash_journal_fork(state);
+    void *state=hirsel_core_store_crash_new(cut);
+    if(input->args_len==4) hirsel_core_store_crash_damage_seed(state,damage_seed);
+    hirsel_core_store_crash_sync_failure(state,failure);
+    if(!strcmp(scenario,"journal-fork")) hirsel_core_store_crash_journal_fork(state);
     HirselCoreProvider provider={state,ready,issue,resume,cancel,deliver};
     HirselCoreEntryGrant caps[16]; uint64_t grants[16];
     for(size_t i=0;i<input->parameters_len;i++) {
@@ -124,9 +106,9 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
     static const char *phases[]={"init","write","read"};
     const char *load_dir=getenv("HIRSEL_W2_LOAD_DIR");
     int load_only=load_dir && *load_dir;
-    if(load_only && !store_crash_load_snapshot(state,load_dir,strlen(load_dir))) {
+    if(load_only && !hirsel_core_store_crash_load_snapshot(state,load_dir,strlen(load_dir))) {
         fprintf(stderr,"W2 load snapshot failed: %s\n",load_dir);
-        store_crash_free(state);
+        hirsel_core_store_crash_free(state);
         return 120;
     }
     int read_only=!strcmp(scenario,"read-only");
@@ -136,31 +118,31 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
     uint64_t total_runs=load_only?1:3;
     for(uint64_t run=0;run<total_runs;run++) {
         uint64_t phase=load_only?2:run;
-        store_crash_phase(state,phase);
-        if(phase==2 && read_only) store_crash_expect_read_only(state);
+        hirsel_core_snapshot_phase(state,phase);
+        if(phase==2 && read_only) hirsel_core_store_crash_expect_read_only(state);
         if(phase==1 && (read_only || publication)) {
-            for(uint8_t slot=0;slot<2;slot++) original_manifest[slot]=store_crash_manifest_inode(state,slot);
+            for(uint8_t slot=0;slot<2;slot++) original_manifest[slot]=hirsel_core_store_crash_manifest_inode(state,slot);
         }
         unsigned replaced=0;
         if(phase==2 && (read_only || publication)) {
             for(uint8_t slot=0;slot<2;slot++)
-                replaced+=store_crash_manifest_inode(state,slot)!=original_manifest[slot];
+                replaced+=hirsel_core_store_crash_manifest_inode(state,slot)!=original_manifest[slot];
         }
-        const char *expected=store_crash_acked(state)||(read_only && replaced==2)?"new":"prefix";
+        const char *expected=hirsel_core_store_crash_acked(state)||(read_only && replaced==2)?"new":"prefix";
         if(phase==2 && publication) {
             int committed=replaced!=0;
-            if(store_crash_acked(state) && !committed) {
+            if(hirsel_core_store_crash_acked(state) && !committed) {
                 fprintf(stderr,"publication acknowledged before its MANIFEST was durable\n");status=120;break;
             }
             expected=committed?"new":"old";
         }
         if(false_ack && phase==2) {
-            if(!store_crash_intercepted(state) || store_crash_acked(state)) {status=120;break;}
+            if(!hirsel_core_store_crash_intercepted(state) || hirsel_core_store_crash_acked(state)) {status=120;break;}
             fprintf(stderr,"W2 false ack: no durable creation, requiring new\n");
             expected="new";
         }
         char floor[32];
-        snprintf(floor,sizeof floor,"%llu",(unsigned long long)store_crash_floor(state));
+        snprintf(floor,sizeof floor,"%llu",(unsigned long long)hirsel_core_store_crash_floor(state));
         HirselCoreBuffer args[4]={
             {(uint8_t*)phases[phase],strlen(phases[phase]),0},
             {(uint8_t*)scenario,strlen(scenario),0},
@@ -179,25 +161,25 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
             status=hirsel_core_os_run_config_with_units(&serial,&cfg,entry,NULL);
         } else status=hirsel_core_run(&cfg,entry);
         if(status) {fprintf(stderr,"store phase %s: status %u\n",phases[phase],status);break;}
-        if(phase==1 && failure==5 && uncut && store_crash_failed_syncs(state)!=1) {
+        if(phase==1 && failure==5 && uncut && hirsel_core_store_crash_failed_syncs(state)!=1) {
             fprintf(stderr,"named sync failure was not reached\n");status=120;break;
         }
-        if(phase==1 && failure==5 && store_crash_failed_syncs(state) &&
-            (store_crash_floor(state)!=2 || !store_crash_acked(state))) {
+        if(phase==1 && failure==5 && hirsel_core_store_crash_failed_syncs(state) &&
+            (hirsel_core_store_crash_floor(state)!=2 || !hirsel_core_store_crash_acked(state))) {
             fprintf(stderr,"byte split did not settle A as durable and B as failed\n");status=120;break;
         }
-        if(phase==1 && numeric && !store_crash_intercepted(state) &&
-            (store_crash_crashed(state) || store_crash_events(state)!=cut || !store_crash_acked(state))) {
+        if(phase==1 && numeric && !hirsel_core_store_crash_intercepted(state) &&
+            (hirsel_core_store_crash_crashed(state) || hirsel_core_store_crash_events(state)!=cut || !hirsel_core_store_crash_acked(state))) {
             fprintf(stderr,"W2 cut %llu was not reached: %llu steps, %s\n",(unsigned long long)cut,
-                (unsigned long long)store_crash_events(state),store_crash_acked(state)?"completed":"not completed");
+                (unsigned long long)hirsel_core_store_crash_events(state),hirsel_core_store_crash_acked(state)?"completed":"not completed");
             status=120;break;
         }
-        if(phase==1 && uncut && !store_crash_acked(state)) {
+        if(phase==1 && uncut && !hirsel_core_store_crash_acked(state)) {
             fprintf(stderr,"uncut store run did not acknowledge its checkpoint\n");status=120;break;
         }
     }
-    if(!status) printf("cuts %llu\n",(unsigned long long)store_crash_events(state));
-    store_crash_free(state);
+    if(!status) printf("cuts %llu\n",(unsigned long long)hirsel_core_store_crash_events(state));
+    hirsel_core_store_crash_free(state);
     return status;
 }
 

@@ -60,6 +60,25 @@ class NightlyReceipt(unittest.TestCase):
                               ("unstarted", False)])
             self.assertIsNone(rows[-1]["exit_status"])
 
+    def test_ace_requires_every_exhaustive_shard_to_execute_and_pass(self):
+        from vopr_nightly_receipt import summarize
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            rows = [dict(definition=f"store@1/store/test_ace_exhaustive_{i}", source="executed", passed=True)
+                    for i in range(1, 9)]
+
+            def report(tests):
+                (run / "ace.json").write_text(json.dumps({"result": {"tests": tests}}))
+                return summarize(run, run / "manifest.json", "commit")
+
+            refusal = dict(definition="refusals/visitor-row-result.hirsel", source="checked", refusal=True, passed=True)
+            self.assertEqual(report([refusal, *rows])["ace_enumeration"]["total_workloads"], 768)
+            for bad in ([], [refusal], [dict(refusal, passed=False), *rows], rows[:-1],
+                        [*rows[:-1], rows[0]], [*rows[:-1], dict(rows[-1], passed=False)],
+                        [*rows[:-1], dict(rows[-1], source="cached")]):
+                self.assertTrue(any("ace.json" in e for e in report(bad)["evidence_errors"]))
+
     def test_frequency_gate_includes_a_never_visited_rare_probe(self):
         from sim_campaign import selected_laws
         from vopr_nightly_receipt import frequency_missed, summarize

@@ -306,13 +306,15 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                                            "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-fault-laws",
                                            "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"},
              data=store_s1_data)
-    emit(out, "hirsel_library", name="core-store-crash-provider", crate="store_crash_bridge",
-         crate_root="core/tools/store_crash_bridge.rs",
-         srcs=["core/tools/store_crash_bridge.rs", "core/tools/store_crash_reach.rs", "core/tools/store_crash_snapshot.rs", "core/tools/store_crash_staged.rs", "core/tools/store_crash_sync.rs"],
-         features=[], deps=["//:hirsel-rt-crash-model", "//:hirsel-core-rt-native-fixture-native-host"], manifest_dir="core/tools",
-         package_name="store-crash-bridge", version="0.1.0", edition="2024")
-    emit(out, "hirsel_pic_staticlib", name="core-store-crash-runtime", library=":core-store-crash-provider",
-         fault_laws=True)
+    out.append("\n" + call("genrule", name="core-store-crash-provider",
+         srcs=Raw('glob(["compiler/*/hirsel.hcfg", "compiler/**/*.hirsel", '
+                  '"runtime/hirsel-crash-model/native/*.hirsel", "runtime/hirsel-crash-model/host/*.hirsel"]) '
+                  '+ ["compiler/hirsel.hcfg", "compiler/hirsel.lock", "runtime/hirsel-crash-model/provider.sh"]'),
+         out="store-crash.o",
+         cmd='bash "$SRCDIR/runtime/hirsel-crash-model/provider.sh" "$(location toolchains//:hirsel-native)/hirsel-native" "$OUT"'))
+    emit(out, "hirsel_pic_staticlib", name="core-store-crash-runtime",
+         library=":hirsel-core-rt-native-fixture-native-host", fault_laws=True,
+         provider=":core-store-crash-provider")
     # Disk crash cuts, count scenarios, and S3 laws run directly in the simulator
     # (store_w2_*_laws.hirsel, store_s3_*_laws.hirsel, steps-park-crash-laws.hirsel,
     # platform_crash_sim_laws.hirsel).

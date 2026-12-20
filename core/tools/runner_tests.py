@@ -21,7 +21,7 @@ from runner_rest import (
     split_subs,
 )
 from std_native import ROOT, simulation_support
-from store_tests import crash_inputs, place_fixture, runner_inputs, runner_manifest as manifest, split_entry
+from store_tests import place_fixture, runner_inputs, runner_manifest as manifest, split_entry
 
 
 LAWS = ('granted_tasks_copy_steps', 'p01_call', 'p02_start_finish', 'p09_describe', 'p13_duplicate_refused', 'p15_types_roundtrip',
@@ -301,10 +301,6 @@ def l10_holds(values):
 
 
 STOP_CASES = ('runner-stop-twice',)
-
-
-def drain_deadline(args, root, work, engine, name, runner=None, part='deadline'):
-    return crash_part(args, root, work, engine, name, manifest(root, work, name, runner, crash=True), STOP_CASES, part)
 
 
 EVENT_LAWS = {*(f'runner@1/runner_calls/law_{name}' for name in COUNTS), 'runner@1/runner/law_children_joined_on_close', 'runner@1/runner/law_shared_view_once'}
@@ -634,9 +630,10 @@ def main():
     p.add_argument('--observed', type=Path,
                    default=Path(os.environ['HIRSEL_CORE_RT_OBSERVED_ARCHIVES']) / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
                    if 'HIRSEL_CORE_RT_OBSERVED_ARCHIVES' in os.environ else None)
+    p.add_argument('--crash-compiler', type=Path, default=os.environ.get('HIRSEL_FAULT_TEST_COMPILER'))
     p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
-    p.add_argument('--backend', action='append', choices=['evaluator', 'direct'])
+    p.add_argument('--backend', action='append', choices=['evaluator', 'direct', 'cranelift'])
     p.add_argument('--stop-case', choices=STOP_CASES)
     p.add_argument('--case', action='append', help='run only these laws of --part (`buck2 test -- --filter`)')
     p.add_argument('--host-law', choices=HOST_LAWS)
@@ -691,6 +688,13 @@ def main():
     active_crashes = {k: v for k, v in R1_CRASH_LAWS.items()
                       if r1_all or part == k or (part == 'r1-crash' and k in ('deadline', 'activation'))}
     default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['direct']
+    if part in (*R1_CRASH_LAWS, 'r1-crash'):
+        args.crash_compiler = args.crash_compiler or args.compiler
+        default_engines = ['cranelift']
+        if args.backend and args.backend != default_engines:
+            p.error('crash fixtures require the private Cranelift compiler')
+    elif args.backend and 'cranelift' in args.backend:
+        p.error('Cranelift is only available for the private crash fixtures')
     engines = args.backend or default_engines
     natives = [e for e in engines if e != 'evaluator']
     needs_eval = (do_r0_eval_session or do_r0_eval_laws or do_r0_eval_l12 or do_r0_eval_l10
@@ -755,15 +759,15 @@ def main():
                     if not r['passed']:
                         print('FAIL', json.dumps(r)[:4000])
                 return int(not rows or any(not result['passed'] for result in rows))
-        if natives and active_crashes and not (args.compiler and args.crash_runtime):
-            p.error('crash laws require --compiler and --crash-runtime')
-        for crash_part_name, law in active_crashes.items():
-            for engine in natives:
+        if natives and active_crashes:
+            if not (args.crash_compiler and args.crash_runtime):
+                p.error('crash laws require --crash-compiler and --crash-runtime')
+            for crash_part_name, law in active_crashes.items():
                 try:
-                    result = drain_deadline(args, root, work, engine, f'{law}-{engine}', part=crash_part_name)
-                    row(engine=engine, law=law, passed=True, result=result)
+                    result = crash_part(args, root, work, args.crash_compiler, STOP_CASES, crash_part_name)
+                    row(engine='cranelift', law=law, passed=bool(result), result=result)
                 except RuntimeError as error:
-                    row(engine=engine, law=law, passed=False, result=str(error))
+                    row(engine='cranelift', law=law, passed=False, result=str(error))
         if part in (*R1_CRASH_LAWS, 'r1-crash'):
             if args.report:
                 args.report.write_text(json.dumps(rows, indent=2) + '\n')

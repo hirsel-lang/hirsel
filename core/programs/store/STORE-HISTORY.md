@@ -213,7 +213,7 @@ v2.98: text only, **not yet built**. It closes the recheck of v2.95 §3.3b (stor
 - **The capture key replaces the journal witness (2249 M2; BL10).** A capture with an unchanged key (MANIFEST digest, segments walked, terminal END bytes, bound) reads nothing more, with no `sync_dir` and no segment sync. An END-bounded capture never syncs a segment.
   - `log_journal_witness` and its laws are deleted. v2.95's bound bit is now the key's bound field.
   - A waiting follower no longer flushes the writer's device every 10 ms.
-- **Case (d) is two events (2249 H1; BL11–BL14).** The sim fs and the crash bridge give every issued direct write a readable event and a complete event, and a power cut may fall between them. Lock state is per handle on a file (inode), shared or exclusive. That is new work in `core/tools/store_crash_bridge.rs`, which today keys exclusive locks by name.
+- **Case (d) is two events (2249 H1; BL11–BL14).** The sim fs and the crash bridge give every issued direct write a readable event and a complete event, and a power cut may fall between them. Lock state is per handle on a file (inode), shared or exclusive.
   - New cases: (d1) a late group landing, (d2) a late landing that fails, and (d3) a creation block in flight.
 - **A free fence means completed, not durable (2249 M4; BL13).** A failed write releases the fence with bytes that are readable but not durable. The sync after the fence is what makes them durable, or it fails, so the sync is required on every provider. v2.95's reasons for keeping it are withdrawn. The page-cache residual of §3.8 is stated for a new process in the same boot.
 - **Lows (2249 L1–L3).**

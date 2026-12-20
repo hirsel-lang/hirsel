@@ -97,10 +97,10 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
         package = place_fixture(build / 'fixture', json.loads(manifest.read_text()), entry)
     command = [str(compiler.resolve()), 'build', *package, '--source-core', '--source-std',
                '--backend',
-               'direct' if engine == 'direct-release' else engine, '--runtime', str(build / 'law.a'),
+               'llvm' if engine == 'llvm-release' else engine, '--runtime', str(build / 'law.a'),
                '--cc', str(cc), '--store', str(build / 'objects'), '--set', f'build.root_limit={limit}',
                *entry_grants(manifest, entry, build), '-o', str(executable), '--json']
-    if engine == 'direct-release' or (engine == 'direct' and adapter == 'runner_crash.c'):
+    if engine == 'llvm-release' or (engine == 'llvm' and adapter == 'runner_crash.c'):
         command.append('--release')
     result = checked(command, environment, engine=engine, case=f'{entry}:build', fixture=False)
     report = json.loads(result.stdout)['result'] or {}
@@ -146,12 +146,12 @@ def run_damage(executable, scenario, cuts, seeds, env):
 
 
 def compile_damage(args, work, kind, engine):
-    from store_tests import crash_inputs
+    from store_tests import inputs
 
     root = Path(__file__).resolve().parents[2]
     work.mkdir()
     manifest = work / 'inputs.json'
-    manifest.write_text(json.dumps(crash_inputs(root)))
+    manifest.write_text(json.dumps(inputs(root, tests=True)))
     return build_crash(root, args.compiler, args.runtime, None, manifest, work, engine,
                        f'store@1/store/{kind}_crash_main', None, 'store_crash.c')
 
@@ -161,7 +161,7 @@ def prepare_sweep(args):
     bundle.mkdir()
     with tempfile.TemporaryDirectory(prefix='w2-build-') as scratch:
         for kind in ('disk', 'journal'):
-            executable = compile_damage(args, Path(scratch) / kind, kind, 'direct-release')
+            executable = compile_damage(args, Path(scratch) / kind, kind, 'llvm-release')
             shutil.copy2(executable, bundle / kind)
     for name in ('store_crash_tests.py', 'fault_fixture.py', 'case_progress.py'):
         shutil.copy2(Path(__file__).with_name(name), bundle / name)
@@ -175,7 +175,7 @@ def sweep(bundle, first_seed):
         executable = bundle / kind
         for scenario in scenarios:
             try:
-                count, _ = count_cuts(executable, scenario, 'direct-release', env)
+                count, _ = count_cuts(executable, scenario, 'llvm-release', env)
             except RuntimeError as error:
                 print(error, flush=True)
                 failed += 1

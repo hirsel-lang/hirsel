@@ -1,0 +1,297 @@
+// test-runner: runtime/hirsel-crash-model/tests/test.sh
+fn step(f: Foreign[Host], s: FileSystem, op: u8, id: u64, path: Bytes) -> u64 waits {
+    let r = issue(f, s, op, 0, id, path, [], 0)
+    assert(r.tag == 0)
+    r.value
+}
+
+fn open(f: Foreign[Host], s: FileSystem, name: Bytes, mode: u8) -> u64 waits {
+    let r = issue(f, s, 0, mode, 0, name, [], 0)
+    assert(r.tag == 0 && r.value > 0)
+    r.value
+}
+
+fn put(f: Foreign[Host], s: FileSystem, id: u64, b: Bytes) waits {
+    let r = issue(f, s, 2, 0, id, [], b, 0)
+    assert(r.tag == 0 && r.written == list.len(b))
+}
+
+fn save(f: Foreign[Host], s: FileSystem, name: Bytes, b: Bytes) waits {
+    let id = open(f, s, name, 1)
+    put(f, s, id, b)
+    let _ = step(f, s, 16, id, [])
+    let _ = step(f, s, 3, id, [])
+    let _ = step(f, s, 17, 0, [])
+}
+
+fn read(f: Foreign[Host], s: FileSystem, name: Bytes) -> Bytes waits {
+    let id = open(f, s, name, 0)
+    let r = issue(f, s, 1, 0, id, [], [], 4096)
+    assert(r.tag == 0)
+    let _ = step(f, s, 3, id, [])
+    clone(list.slice(r.data, 0, r.value))
+}
+
+@test
+fn rollback(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"db", b"before")
+    let id = open(f, s, b"db", 2)
+    put(f, s, id, b"tail")
+    let _ = step(f, s, 3, id, [])
+    assert(read(f, s, b"db") == b"beforetail")
+    phase(s, 2)
+    assert(read(f, s, b"db") == b"before")
+}
+
+@test
+fn directory_and_file_barriers_are_independent(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    let id = open(f, s, b"file", 3)
+    put(f, s, id, b"lost")
+    let _ = step(f, s, 17, 0, [])
+    let _ = step(f, s, 3, id, [])
+    let other = open(f, s, b"orphan", 3)
+    put(f, s, other, b"data")
+    let _ = step(f, s, 16, other, [])
+    let _ = step(f, s, 3, other, [])
+    phase(s, 2)
+    assert(read(f, s, b"file") == b"")
+    assert(issue(f, s, 0, 0, 0, b"orphan", [], 0).tag == 1)
+}
+
+@test
+fn every_publication_cut(f: Foreign[Host]) waits {
+    for cut in 0 .. 4u64 {
+        let s = start(f, cut)
+        save(f, s, b"a", b"new")
+        save(f, s, b"b", b"old")
+        phase(s, 1)
+        let r = issue(f, s, 14, 0, 0, [97, 0, 98], [], 0)
+        assert((r.errno == 125) == (cut == 0))
+        let barrier = issue(f, s, 17, 0, 0, [], [], 0)
+        assert((barrier.errno == 125) == (cut < 2))
+        let _ = issue(f, s, 8, 0, 0, b"b", [], 0)
+        assert(events(s) == cut)
+        phase(s, 2)
+        if cut < 2 {
+            assert(read(f, s, b"a") == b"new" && read(f, s, b"b") == b"old")
+        } else {
+            assert(issue(f, s, 0, 0, 0, b"a", [], 0).tag == 1)
+            assert(read(f, s, b"b") == b"new")
+        }
+    }
+}
+
+@test
+fn atomic_rename_survives_damage_as_one_event(f: Foreign[Host]) waits {
+    for seed in 0 .. 16u64 {
+        let s = start(f, 0)
+        save(f, s, b"a", b"new")
+        save(f, s, b"b", b"old")
+        let _ = step(f, s, 14, 0, [97, 0, 98])
+        damage(s, seed)
+        phase(s, 2)
+        let b = read(f, s, b"b")
+        if b == b"old" {
+            assert(read(f, s, b"a") == b"new")
+        } else {
+            assert(b == b"new" && issue(f, s, 46, 0, 0, b"a", [], 8).tag == 1)
+        }
+    }
+}
+
+@test
+fn skipped_create_cannot_be_revived_by_rename(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    let id = open(f, s, b"a", 3)
+    put(f, s, id, b"unpublished")
+    let _ = step(f, s, 16, id, [])
+    let _ = step(f, s, 3, id, [])
+    let _ = step(f, s, 14, 0, [97, 0, 98])
+    damage(s, 0)
+    phase(s, 2)
+    assert(issue(f, s, 46, 0, 0, b"a", [], 8).tag == 1)
+    assert(issue(f, s, 46, 0, 0, b"b", [], 8).tag == 1)
+}
+
+@test
+fn truncate_and_regrow_before_barrier(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"db", b"old")
+    let id = open(f, s, b"db", 1)
+    put(f, s, id, b"expanded")
+    let _ = step(f, s, 3, id, [])
+    damage(s, 1)
+    phase(s, 2)
+    assert(read(f, s, b"db") == b"old")
+}
+
+@test
+fn exclusive_lock_tracks_open_inode_after_replacement(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"a", b"data")
+    let id = open(f, s, b"a", 0)
+    let held = open(f, s, b"a", 0)
+    assert(step(f, s, 172, id, []) == 1)
+    assert(step(f, s, 4, held, []) == 0)
+    let _ = step(f, s, 8, 0, b"a")
+    let other = open(f, s, b"a", 3)
+    assert(step(f, s, 4, other, []) == 1)
+    assert(issue(f, s, 1, 0, id, [], [], 4).data == b"data")
+    let _ = step(f, s, 3, id, [])
+    assert(step(f, s, 4, held, []) == 1)
+    let _ = step(f, s, 3, held, [])
+    let _ = step(f, s, 3, other, [])
+}
+
+@test
+fn directory_cursor_is_a_sorted_snapshot(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"d/z", [])
+    save(f, s, b"d/a", [])
+    save(f, s, b"d/sub/file", [])
+    let id = step(f, s, 44, 0, b"d/")
+    let _ = step(f, s, 8, 0, b"d/z")
+    assert(issue(f, s, 45, 0, id, [], [], 3).written == 0)
+    assert(issue(f, s, 45, 0, id, [], [], 4).data == [0u8, 1, 0, 97])
+    assert(issue(f, s, 45, 0, id, [], [], 4).data == [0u8, 1, 0, 122])
+    let _ = step(f, s, 48, id, [])
+}
+
+@test
+fn enospc_and_eio_are_one_shot_before_mutation(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"file", b"x")
+    let id = open(f, s, b"file", 2)
+    abi.fault(f, s.owner.h, 0, 28)
+    let refused = issue(f, s, 2, 0, id, [], b"bad", 0)
+    assert(refused.tag == 5 && refused.errno == 28 && refused.written == 0)
+    abi.fault(f, s.owner.h, 1, 5)
+    put(f, s, id, b"y")
+    let failed = issue(f, s, 16, 0, id, [], [], 0)
+    assert(failed.tag == 5 && failed.errno == 5)
+    let _ = step(f, s, 3, id, [])
+    assert(read(f, s, b"file") == b"xy")
+    phase(s, 2)
+    assert(read(f, s, b"file") == b"x")
+}
+
+fn damaged(f: Foreign[Host], seed: u64) -> Bytes waits {
+    let s = start(f, 0)
+    let id = open(f, s, b"x", 5)
+    put(f, s, id, list.filled(1536, 1u8))
+    let _ = step(f, s, 3, id, [])
+    let _ = step(f, s, 17, 0, [])
+    let writer = open(f, s, b"x", 4)
+    put(f, s, writer, list.filled(1536, 2u8))
+    let _ = step(f, s, 3, writer, [])
+    damage(s, seed)
+    phase(s, 2)
+    read(f, s, b"x")
+}
+
+@test
+fn every_sector_subset_and_replay(f: Foreign[Host]) waits {
+    for mask in 0 .. 8u64 {
+        let seed = 0x4000000000000000u64 | mask
+        let image = damaged(f, seed)
+        assert(list.len(image) == 1536 && image == damaged(f, seed))
+        for i in 0 .. 3u64 {
+            let value = if mask & (1u64 << i) == 0 {
+                1u8
+            } else {
+                2u8
+            }
+            assert(list.slice(image, i * 512, (i + 1) * 512) == list.filled(512, value))
+        }
+    }
+}
+
+@test
+fn buffered_seed_vectors(f: Foreign[Host]) waits {
+    for seed in [0u64, 6u64] {
+        let s = start(f, 0)
+        save(f, s, b"x", b"old")
+        let id = open(f, s, b"x", 2)
+        put(f, s, id, b"append")
+        let _ = step(f, s, 3, id, [])
+        damage(s, seed)
+        phase(s, 2)
+        if seed == 0 {
+            assert(read(f, s, b"x") == b"oldappend")
+        } else {
+            assert(read(f, s, b"x") == b"old")
+        }
+    }
+}
+
+@test
+fn lock_spool_orders_runs_and_refuses_gaps() {
+    let mut p = spool.new()
+    assert(spool.acquire(mut p, "db", 1))
+    assert(!spool.acquire(mut p, "db", 2))
+    assert(!spool.release(mut p, "db", 2))
+    assert(spool.release(mut p, "db", 1) && spool.acquire(mut p, "db", 2))
+    assert(!spool.append(mut p, "reply", 1, 1, b"gap"))
+    assert(spool.append(mut p, "reply", 1, 0, b"first"))
+    assert(spool.append(mut p, "reply", 2, 0, b"second"))
+    assert(spool.pending(p, "reply") == 2)
+    let a = option.unwrap(spool.receive(mut p, "reply"))
+    let b = option.unwrap(spool.receive(mut p, "reply"))
+    assert(a.turn == 0 && a.run == 1 && a.data == b"first")
+    assert(b.turn == 1 && b.run == 2 && b.data == b"second")
+    assert(spool.pending(p, "reply") == 0)
+}
+
+fn fault_trace(f: Foreign[Host], seed: u64) -> (u64, u64) waits {
+    let s = start(f, 0)
+    let id = open(f, s, b"queue", 3)
+    seed_fault(s, seed, 8)
+    let mut trace = (8u64, 0u64)
+    for i in 0 .. 8u64 {
+        let r = issue(f, s, 2, 0, id, [], b"x", 0)
+        if r.tag == 5 {
+            assert(trace.0 == 8 && (r.errno == 5 || r.errno == 28))
+            trace = (i, r.errno)
+        } else {
+            assert(r.tag == 0 && r.written == 1)
+        }
+    }
+    let _ = step(f, s, 3, id, [])
+    assert(read(f, s, b"queue") == b"xxxxxxx")
+    trace
+}
+
+@test
+fn seeded_fault_replay(f: Foreign[Host]) waits {
+    assert(fault_trace(f, 0) == (7u64, 5u64))
+    for seed in 1 .. 8u64 {
+        assert(fault_trace(f, seed) == fault_trace(f, seed))
+    }
+}
+
+@test
+fn durable_range_zero_fills_holes(f: Foreign[Host]) waits {
+    let s = start(f, 0)
+    save(f, s, b"blob", b"stale")
+    let id = open(f, s, b"blob", 5)
+    let mut offset: Bytes = []
+    list.put_word_le(mut offset, 4u64)
+    assert(issue(f, s, 38, 0, id, offset, b"tail", 0).written == 4)
+    let _ = step(f, s, 3, id, [])
+    phase(s, 2)
+    assert(read(f, s, b"blob") == [0u8, 0, 0, 0, 116, 97, 105, 108])
+}
+
+@test
+fn cut_receipts_exclude_the_intercepted_mutation(f: Foreign[Host]) waits {
+    let s = start(f, 2)
+    phase(s, 1)
+    let id = open(f, s, b"j-004", 3)
+    let _ = step(f, s, 3, id, [])
+    let _ = step(f, s, 14, 0, b"j-004\x00j-007.end")
+    let blocked = issue(f, s, 17, 0, 0, [], [], 0)
+    assert(blocked.errno == 125 && events(s) == 2)
+    assert(abi.prefix(f, s.owner.h) == 0x5ac5f3fffc7af6c1u64)
+}

@@ -18,7 +18,7 @@ RUNNER_BASE_DATA = (
     '"core/programs/platform/hirsel.hcfg", "core/programs/store-crash/hirsel.hcfg", "core/programs/jwtbind/hirsel.hcfg", '
     '"core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", '
     '"core/tools/store_tests.py", "core/tools/runner_count.c", "core/tools/store_crash_tests.py", "core/tools/fault_fixture.py", '
-    '"core/tools/runner_crash.c", "core/tools/fault_fixture.h", "core/tools/case_progress.py"]'
+    '"core/tools/runner_crash.c", "core/tools/store_crash.h", "core/tools/fault_fixture.h", "core/tools/case_progress.py"]'
 )
 RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json", "core/tools/runner_mark.c"]'
 RUNNER_PLACES_ENV = {
@@ -88,7 +88,7 @@ RUNNER_R1_SPLITS = (
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
          {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
         for part in ("deadline", "activation")
-        for eng in ("direct",)
+        for eng in ("cranelift",)
     ),
     *(
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
@@ -108,7 +108,7 @@ def _emit_runner_splits(out, splits, data_expr):
         bin_exes = {}
         if need_compiler:
             args += ["--compiler", f"buck-out/tmp/cargo-bin-exe/{name}/hirsel"]
-            bin_exes["hirsel"] = "//:hirsel-native"
+            bin_exes["hirsel"] = "//:hirsel-fault-laws" if "HIRSEL_STORE_CRASH_RUNTIME" in files_env else "//:hirsel-native"
         args += ["--part", part]
         for backend in backends:
             args += ["--backend", backend]

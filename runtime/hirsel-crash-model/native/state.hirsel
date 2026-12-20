@@ -1,0 +1,211 @@
+type Model {
+    blocks: u64, cursor: u64, room: u64, names: u64, changes: u64, tail: u64, files: u64,
+    next_inode: u64, next_file: u64, phase: u64, events: u64, cut: u64,
+    crashed: u64, intercepted: u64, ack: u64, floor: u64, random: u64,
+    diagnostics: u64, prefix: u64, trace: u64,
+    damage: u64, seed: u64, rng: u64, candidates: u64,
+    fault: u64, after: u64, failures: u64, armed: u64, split: u64,
+    syncs: u64, split_at: u64, reader: u64, reads: u64, file_syncs: u64, dir_syncs: u64, fork: u64
+}
+type Name { next: u64, size: u64, live: u64, stable: u64 }
+type Change { next: u64, src: u64, dst: u64, old: u64, inode: u64 }
+type Node {
+    number: u64, live: u64, stable: u64, truncate: u64, direct: u64
+}
+type Buffer { data: u64, size: u64, capacity: u64 }
+type File {
+    next: u64, id: u64, name: u64, inode: u64, position: u64, mode: u64, lock: u64,
+    listing: u64
+}
+type Outcome { value: u64, tag: u8, code: u32, written: u64, status: u8 }
+
+@private_kernel
+fn require(ok: bool) noalloc {
+    if !ok {
+        let stop = rt.syscall(231, 120)
+    }
+}
+
+@private_kernel
+fn lesser(a: u64, b: u64) -> u64 noalloc {
+    if a < b { a } else { b }
+}
+
+@private_kernel
+fn greater(a: u64, b: u64) -> u64 noalloc {
+    if a > b { a } else { b }
+}
+
+@private_kernel
+fn same(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(a + i) == rt.load8(b + i) { i = i + 1 }
+    i == n
+}
+
+@private_kernel
+fn allocate(n: u64) -> u64 noalloc {
+    let p = rt.syscall(9, 0, n, 3, 34, 0 - 1, 0)
+    require(rt.sys_errno(p) == 0)
+    p
+}
+
+// Lifetime is the simulation. Buffers grow geometrically, keeping old copies
+// bounded by the high-water mark, independent of the number of overwrites.
+@private_kernel
+fn reserve(s: MutPtr[Model], n: u64) -> u64 noalloc {
+    require(n < 0x8000000000000000)
+    let size = (n + 7) & 0xfffffffffffffff8
+    if size > s.room {
+        let room = greater(size, 65520)
+        let p = allocate(room + 16)
+        rt.store64(p, s.blocks)
+        rt.store64(p + 8, room + 16)
+        s.blocks = p
+        s.cursor = p + 16
+        s.room = room
+    }
+    let at = s.cursor
+    s.cursor = at + size
+    s.room = s.room - size
+    at
+}
+
+@private_kernel
+fn resize(s: MutPtr[Model], p: u64, n: u64) noalloc {
+    let b = rt.borrow_mut(Buffer, p)
+    if n > b.capacity {
+        let cap = greater(n, 2 * b.capacity)
+        let data = reserve(s, cap)
+        rt.copy(data, b.data, b.size)
+        b.data = data
+        b.capacity = cap
+    } else if n > b.size {
+        rt.zero(b.data + b.size, n - b.size)
+    }
+    b.size = n
+}
+
+@private_kernel
+fn replace(s: MutPtr[Model], p: u64, source: u64) noalloc {
+    let b = rt.borrow(Buffer, source)
+    resize(s, p, b.size)
+    rt.copy(rt.load64(p), b.data, b.size)
+}
+
+@private_kernel
+fn persist(s: MutPtr[Model], inode: u64, at: u64, n: u64) noalloc {
+    let node = rt.borrow_mut(Node, inode)
+    let old = rt.borrow_mut(Buffer, node.stable)
+    if n != 0 {
+        if node.truncate != 0 {
+            old.size = node.truncate - 1
+            node.truncate = 0
+        }
+        resize(s, node.stable, greater(old.size, at + n))
+        rt.copy(old.data + at, rt.load64(node.live) + at, n)
+    }
+}
+
+@private_kernel
+fn before(name: u64, raw: u64, n: u64) -> bool noalloc {
+    let m = rt.borrow(Name, name)
+    let mut i = 0
+    while i < lesser(n, m.size) && rt.load8(name + bytes[Name] + i) == rt.load8(raw + i) {
+        i = i + 1
+    }
+    if i == lesser(n, m.size) { m.size < n }
+    else { rt.load8(name + bytes[Name] + i) < rt.load8(raw + i) }
+}
+
+// Intern names in byte order so damage draws never depend on allocation order.
+@private_kernel
+fn lookup(s: MutPtr[Model], raw: u64, n: u64, insert: bool) -> u64 noalloc {
+    let mut prev = 0
+    let mut p = s.names
+    while p != 0 && before(p, raw, n) {
+        prev = p
+        p = rt.load64(p)
+    }
+    if p == 0 || rt.borrow(Name, p).size != n || !same(p + bytes[Name], raw, n) {
+        if insert {
+            let at = reserve(s, bytes[Name] + n)
+            let m = rt.borrow_mut(Name, at)
+            m.size = n
+            m.next = p
+            rt.copy(at + bytes[Name], raw, n)
+            if prev == 0 { s.names = at } else { rt.store64(prev, at) }
+            p = at
+        } else { p = 0 }
+    }
+    p
+}
+
+@private_kernel
+fn change(s: MutPtr[Model], src: u64, dst: u64, inode: u64) noalloc {
+    let p = reserve(s, bytes[Change])
+    let row = rt.borrow_mut(Change, p)
+    row.src = src
+    row.dst = dst
+    row.inode = inode
+    if src != 0 {
+        let from = rt.borrow_mut(Name, src)
+        from.live = 0
+    }
+    if dst != 0 {
+        let to = rt.borrow_mut(Name, dst)
+        row.old = to.live
+        to.live = inode
+    }
+    if s.tail == 0 { s.changes = p } else { rt.store64(s.tail, p) }
+    s.tail = p
+}
+
+@private_kernel
+fn create(s: MutPtr[Model], name: u64) noalloc {
+    let p = reserve(s, bytes[Node])
+    let node = rt.borrow_mut(Node, p)
+    node.number = s.next_inode
+    s.next_inode = s.next_inode + 1
+    node.live = reserve(s, bytes[Buffer])
+    node.stable = reserve(s, bytes[Buffer])
+    change(s, 0, name, p)
+}
+
+@private_kernel
+fn sync_dir(s: MutPtr[Model]) noalloc {
+    let mut p = s.names
+    while p != 0 {
+        let m = rt.borrow_mut(Name, p)
+        m.stable = m.live
+        p = m.next
+    }
+    s.changes = 0
+    s.tail = 0
+}
+
+@private_kernel
+pub fn hirsel_core_store_crash_new(cut: u64) -> u64 noalloc {
+    let p = allocate(bytes[Model])
+    let s = rt.borrow_mut(Model, p)
+    s.prefix = 0xcbf29ce484222325
+    s.trace = reserve(s, bytes[Buffer])
+    s.cut = cut
+    s.next_file = 1
+    s.random = 1
+    p
+}
+
+@private_kernel
+pub fn hirsel_core_store_crash_free(p: u64) noalloc {
+    let s = rt.borrow(Model, p)
+    require(s.files == 0 && (s.reader == 0 || s.reads == 0 || (s.file_syncs > 0 && s.dir_syncs > 0)))
+    if s.reader != 0 && s.diagnostics == 2 { trace_reader(s) }
+    let mut block = s.blocks
+    while block != 0 {
+        let next = rt.load64(block)
+        let freed = rt.syscall(11, block, rt.load64(block + 8))
+        block = next
+    }
+    let freed = rt.syscall(11, p, bytes[Model])
+}

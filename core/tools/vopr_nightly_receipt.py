@@ -10,7 +10,7 @@ import sys
 from sim_campaign import CANARY
 from vopr_canary import expected_canary
 from vopr_failure_groups import publish, result_rows
-from vopr_nightly_negative import CONTROL_NAMES
+from vopr_nightly_negative import CONTROL_NAMES, store_laws_passed
 
 
 NOT_COVERED = (
@@ -194,15 +194,11 @@ def summarize(run, manifest, commit):
     ace_path = run / "ace.json"
     if ace_path.is_file():
         try:
-            raw_ace = json.loads(ace_path.read_text())
-            ace = {
-                field: raw_ace[field]
-                for field in ("alphabet_size", "max_len", "total_workloads",
-                              "clean_cuts_run", "sector_cuts_run", "total_cuts_run",
-                              "failed", "wall_seconds")
-                if field in raw_ace
-            }
-        except (OSError, ValueError) as error:
+            wanted = {f"store@1/store/test_ace_exhaustive_{i}" for i in range(1, 9)}
+            if not store_laws_passed(ace_path.read_text(), wanted):
+                raise ValueError("expected all eight ACE shards to execute and pass")
+            ace = {"max_len": 3, "total_workloads": 768, "failed": 0}
+        except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append(f"{ace_path.name}: {error}")
     focused = (run / "focused").exists()
     build_log_path = run / "build.log"

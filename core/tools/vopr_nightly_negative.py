@@ -9,7 +9,7 @@ import struct
 import subprocess
 
 from sim_campaign import CANARY, SEED, staged_libraries
-from store_crash_tests import compile_damage, run_fixture
+from fault_fixture import run_fixture
 
 
 STORE_CONTROLS = {
@@ -41,24 +41,34 @@ def run_controls(log, checks):
     return int(failed)
 
 
+def store_laws_passed(report, wanted):
+    executed = []
+    for test in json.loads(report)["result"]["tests"]:
+        if test["passed"] is not True:
+            return False
+        if test["source"] == "checked" and test.get("refusal") is True:
+            continue
+        if test["source"] != "executed":
+            return False
+        executed.append(test["definition"])
+    return len(executed) == len(wanted) and set(executed) == wanted
+
+
 def store_control(args, name):
     libraries = staged_libraries(args.manifest.parent)
     law = STORE_CONTROLS[name]
-    result = run([args.compiler, "test", "--all", "--backend", "direct", "--runtime", args.runtime,
+    cc = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin/hirsel-clang"
+    result = run([args.compiler, "test", "--backend", "cranelift", "--runtime", args.runtime,
+                  "--source-core", "--source-std", "--cc", cc, "--rerun",
                   "--libraries", libraries, "--store", args.work / "store-objects",
                   "--json", "--exact", law, libraries / "programs" / "store"], cwd=args.work)
     if result.returncode:
         return result, False
-    tests = json.loads(result.stdout)["result"]["tests"]
-    return result, (len(tests) == 1 and tests[0]["definition"] == law
-                    and tests[0]["source"] == "executed" and tests[0]["passed"] is True)
+    return result, store_laws_passed(result.stdout, {law})
 
 
 def w2_control(args):
-    executable = compile_damage(
-        argparse.Namespace(compiler=args.compiler, runtime=args.crash_runtime),
-        args.work / "w2", "disk", "direct",
-    )
+    executable = args.disk_bin
     env = dict(os.environ)
     clean = run_fixture([executable, "genesis", "0"], launch=run, env=env, cwd=args.work)
     if clean.returncode or not clean.stdout.startswith("cuts "):
@@ -113,17 +123,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "runtime", "manifest", "work", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--crash-runtime", type=Path)
+    parser.add_argument("--disk-bin", required=True, type=Path)
     args = parser.parse_args()
     args.work.mkdir()
 
-    def prefix():
-        if args.crash_runtime is None:
-            raise ValueError("the W2 crash runtime did not build")
-        return w2_control(args)
-
     checks = {name: lambda name=name: store_control(args, name) for name in STORE_CONTROLS}
-    checks["W2 prefix"] = prefix
+    checks["W2 prefix"] = lambda: w2_control(args)
     checks["SEM-8 replay"] = lambda: replay_control(args)
     return run_controls(args.output, checks)
 

@@ -153,11 +153,7 @@ class RunnerPartitionTest(unittest.TestCase):
             ),
             *((engine, "idle_stop_core") for engine in runner_tests.NATIVE_ENGINES),
             *((engine, "wake_report") for engine in runner_tests.NATIVE_ENGINES),
-            *(
-                (engine, law)
-                for engine in runner_tests.NATIVE_ENGINES
-                for law in runner_tests.R1_CRASH_LAWS.values()
-            ),
+            *(("cranelift", law) for law in runner_tests.R1_CRASH_LAWS.values()),
             *(
                 (engine, law)
                 for engine in runner_tests.NATIVE_ENGINES

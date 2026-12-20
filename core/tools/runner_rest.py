@@ -110,23 +110,21 @@ def no_secret_at_rest(args, work, engine, selection, row):
         result={'exit': ran.returncode, 'files': len(files), 'matches': found, 'stderr': ran.stderr})
 
 
-def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
+def crash_part(args, root, work, compiler, stop_cases, part):
     from store_crash_tests import run_crashes
-    build = work / name
+    from store_tests import inputs
+
+    build = work / part
     build.mkdir()
-    cases = {
-        'deadline': ('hirsel.ai/store_crash@1/runner_crash/stop_main', (),
-                     tuple(c for c in ((args.stop_case,) if args.stop_case else stop_cases) if c in stop_cases)),
-        'activation': ('hirsel.ai/store_crash@1/runner_crash/main', (),
-                       ('runner-unavailable-genesis', 'runner-unavailable-install')),
-    }
-    rows = []
-    if part in cases and (cases[part][1] or cases[part][2]):
-        entry, scenarios, count_only = cases[part]
-        rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,
-                                entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only,
-                                limit=128 * 1024 * 1024))
-    return rows
+    manifest = build / 'inputs.json'
+    manifest.write_text(json.dumps(inputs(root, package='store-crash')))
+    function, cases = {
+        'deadline': ('stop_main', (args.stop_case,) if args.stop_case else stop_cases),
+        'activation': ('main', ('runner-unavailable-genesis', 'runner-unavailable-install')),
+    }[part]
+    return run_crashes(root, compiler, args.crash_runtime, args.cc, manifest, build, 'cranelift',
+                       entry=f'hirsel.ai/store_crash@1/runner_crash/{function}', adapter='runner_crash.c',
+                       scenarios=(), count_only=cases, limit=128 * 1024 * 1024)
 
 
 CALLS = ('atomic_migration', 'serve_bounded_and_settled', 'duplicate_own_reply', 'release_digest', 'ready_after_activation', 'drain_answers_once', 'drain_reopened', 'lag_window', 'calls_two_streams', 'calls_group_version', 'calls_joiners', 'calls_duplicate', 'anonymous_fresh', 'granted_copied', 'bind_granted', 'calls_refusals',
@@ -246,7 +244,7 @@ def build_partitions(session_laws, laws, subs, calls, persistent_calls, counts, 
         ),
         'idle-stop-core': tuple((eng, 'idle_stop_core') for eng in NATIVE_ENGINES),
         'wake-report': tuple((eng, 'wake_report') for eng in NATIVE_ENGINES),
-        **{part: tuple((eng, law) for eng in NATIVE_ENGINES) for part, law in R1_CRASH_LAWS.items()},
+        **{part: (('cranelift', law),) for part, law in R1_CRASH_LAWS.items()},
         'rc1-secret': tuple((eng, 'no_secret_at_rest') for eng in NATIVE_ENGINES),
         'rc1-jwt': tuple((eng, 'no_jwt_at_rest') for eng in NATIVE_ENGINES),
     }

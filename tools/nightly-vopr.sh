@@ -22,7 +22,7 @@ cd "$(dirname "$(readlink -f "$0")")/.."
 checkout=$PWD
 release=nightly-vopr
 targets=(hirsel-toolchain runtime-contained-pic runtime-record-pic
-         core-store-crash-runtime)
+         core-store-crash-runtime hirsel-fault-laws)
 
 usage() {
   sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -61,7 +61,13 @@ with (built / "paths").open("w") as paths:
         source = Path(outputs["root//:" + target]).resolve(strict=True)
         copy = built / target / source.name
         copy.parent.mkdir(parents=True)
-        (shutil.copytree if source.is_dir() else shutil.copy2)(source, copy)
+        if source.is_dir():
+            shutil.copytree(source, copy)
+        else:
+            shutil.copy2(source, copy)
+            if source.suffix == ".a":
+                component = source.with_name("libhirsel_data_decode_component.a")
+                shutil.copy2(component, copy.parent / component.name)
         print(copy.relative_to(built), file=paths)
 ' "$built" "$outputs" "${targets[@]}"
 }
@@ -104,7 +110,7 @@ shard() {
   local paths
   readarray -t paths < "$built/paths"
   local compiler="$built/${paths[0]}/hirsel" runtime="$built/${paths[1]}" recording="$built/${paths[2]}"
-  local crash_runtime="$built/${paths[3]}"
+  local crash_runtime="$built/${paths[3]}" fault_compiler="$built/${paths[4]}"
 
   # The realtime members come from the one revision their pinset binds, so both the
   # inventory and the preparation read the pinset of this commit. Their fetched
@@ -149,27 +155,28 @@ shard() {
   "${step[@]}" "$phase" -- python3 tools/sim-campaign reds-first "$manifest" "$run" --inventory "$run/inventory" || status=$?
 
   if (( shard == 0 && ${#law_filter[@]} == 0 )); then
-    "${step[@]}" "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
-      "$manifest" "$scratch/negative" "$run/negative.jsonl" \
-      --crash-runtime "$crash_runtime" || status=$?
     fetch_asset last-green-w2.tar.zst "$scratch"
     mkdir "$scratch/last-green-w2"
     if [[ -f $scratch/last-green-w2.tar.zst ]]; then
       tar -C "$scratch/last-green-w2" --zstd -xf "$scratch/last-green-w2.tar.zst"
     fi
     "${step[@]}" "$phase" -- python3 core/tools/store_cross_build.py reopen \
-      --compiler "$compiler" --runtime "$crash_runtime" \
+      --compiler "$fault_compiler" --runtime "$crash_runtime" \
       --stage-bins "$scratch/w2-bins" --saved "$scratch/last-green-w2" \
       --output "$run/cross-build.jsonl" || status=$?
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_nightly_negative.py "$fault_compiler" "$runtime" \
+      "$manifest" "$scratch/negative" "$run/negative.jsonl" \
+      --disk-bin "$scratch/w2-bins/disk" || status=$?
     if [[ -x "$scratch/w2-bins/disk" && -x "$scratch/w2-bins/journal" ]]; then
       "${step[@]}" "$phase" -- python3 core/tools/store_cross_build.py capture \
         --disk-bin "$scratch/w2-bins/disk" --journal-bin "$scratch/w2-bins/journal" \
         --commit "$(git rev-parse HEAD)" \
         --stage "$run/cross-build-stage" || status=$?
     fi
-    "${step[@]}" "$phase" -- python3 core/tools/store_ace_tests.py \
-      --compiler "$compiler" --runtime "$crash_runtime" \
-      --max-len 3 --workers "$(nproc)" --report "$run/ace.json" || status=$?
+    "${step[@]}" "$phase" -- "$fault_compiler" test core/programs/store --libraries core \
+      --source-core --source-std --cc "$LLVM_SYS_231_PREFIX/bin/hirsel-clang" \
+      --backend cranelift --runtime "$runtime" --filter /test_ace_exhaustive_ --rerun --json \
+      >"$run/ace.json" || status=$?
     "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?
     "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \

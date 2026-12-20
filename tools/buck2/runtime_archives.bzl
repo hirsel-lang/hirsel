@@ -33,7 +33,7 @@ def _companion(ctx, target):
     key = runtime_target_key(target)
     return ctx.attrs._decode[DefaultInfo].sub_targets[key][DefaultInfo].default_outputs[0]
 
-def bundle_runtime(ctx, library, path, role, keep_dwarf = False, strip_eh_frame = False, fixture = None, companion = None):
+def bundle_runtime(ctx, library, path, role, keep_dwarf = False, strip_eh_frame = False, fixture = None, companion = None, provider = None):
     """`role` is `runtime_parts.py`'s: "program" for an archive the program link
     kit links into Hirsel images, "host" for a standalone host tool's main."""
     archive = ctx.actions.declare_output(path)
@@ -42,6 +42,8 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False, strip_eh_frame 
         "--archive", _pic_staticlib_archive(library), "--output", archive.as_output(),
         "--role", role,
     )
+    if provider:
+        command.add("--native-object", provider)
     if companion:
         command.add("--component", companion, "--table", ctx.attrs._table, "--adapter", ctx.attrs._adapter)
     if keep_dwarf:
@@ -93,7 +95,7 @@ _DECODE_INPUTS = {
 
 def _pic_staticlib_impl(ctx):
     archive = bundle_runtime(ctx, ctx.attrs.library, "libhirsel_core_rt.a", "program", fixture = ctx.attrs.fixture,
-                             companion = _companion(ctx, BUCK_HOST))
+                             companion = _companion(ctx, BUCK_HOST), provider = ctx.attrs.provider)
     return [DefaultInfo(default_output = archive)]
 
 _pic_staticlib = rule(
@@ -101,6 +103,7 @@ _pic_staticlib = rule(
     attrs = _DECODE_INPUTS | {
         "library": attrs.dep(providers = [MergedLinkInfo, RustLinkInfo]),
         "fixture": attrs.option(attrs.dep(providers = [MergedLinkInfo]), default = None),
+        "provider": attrs.option(attrs.source(), default = None),
         "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),
     },
@@ -123,8 +126,8 @@ def _fixture_provider(name, fixture, flags):
     )
     return ":" + name
 
-def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixture_flags = []):
-    if fixture != None and not fault_laws:
+def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixture_flags = [], provider = None):
+    if (fixture != None or provider != None) and not fault_laws:
         fail("a startup fixture requires the private fault runtime")
     if fixture != None:
         fixture = _fixture_provider(name + "-provider", fixture, fixture_flags)
@@ -135,7 +138,7 @@ def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixt
         platform = "root//tools/buck2:checked-fault-laws-panic-abort" if fault_laws else "root//tools/buck2:checked-panic-abort",
     )
     _pic_staticlib(name = name, library = ":" + configured,
-                   fixture = fixture, visibility = ["PUBLIC"])
+                   fixture = fixture, provider = provider, visibility = ["PUBLIC"])
 
 def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, arm64_only = False, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
     """The Core runtime, in its own archive namespace on every runtime target.

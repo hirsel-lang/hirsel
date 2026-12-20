@@ -11,16 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern void *store_crash_new(uint64_t);
-extern void store_crash_phase(void *,uint64_t);
-extern HirselCoreHostOutcome store_crash_op(void *,uint8_t,uint8_t,uint64_t,const uint8_t *,size_t,uint8_t *,size_t,size_t);
-extern uint64_t store_crash_events(void *);
-extern uint8_t store_crash_acked(void *);
-extern uint64_t store_crash_floor(void *);
-extern uint8_t store_crash_crashed(void *);
-extern void store_crash_process_exit(void *);
-extern void store_crash_signal_exit(void *);
-extern void store_crash_free(void *);
+#include "store_crash.h"
 
 typedef struct { uint64_t handle,path_len,len,capacity; uint8_t op,mode; } Request;
 typedef struct { HirselCoreHostOutcome out; uint64_t bytes; uint8_t crash; } Response;
@@ -135,9 +126,9 @@ static void service(void *state,Child *child,int phase,int twice) {
     int second=twice && phase==1 && q.op==12 && q.len==6 && !memcmp(data,"SECOND",6);
     if(twice && phase==1 && q.op==12 && q.len==7 && !memcmp(data,"FROZEN?",7))
         signal_child(child,SIGTERM);
-    HirselCoreHostOutcome out=store_crash_op(state,q.op,q.mode,q.handle,path,q.path_len,data,q.len,q.capacity);
+    HirselCoreHostOutcome out=hirsel_core_store_crash_op(state,q.op,q.mode,q.handle,path,q.path_len,data,q.len,q.capacity);
     uint64_t bytes=!out.error.tag?((q.op==1 || q.op==37)?out.value:q.op==18?out.written:q.op==47?8:0):0;
-    Response response={out,bytes,(uint8_t)(phase==1 && store_crash_crashed(state))};
+    Response response={out,bytes,(uint8_t)(phase==1 && hirsel_core_store_crash_crashed(state))};
     if(second) {
         signal_child(child,SIGTERM);
         ssize_t sent=send(child->fd,&response,sizeof response,MSG_NOSIGNAL);
@@ -148,8 +139,8 @@ static void service(void *state,Child *child,int phase,int twice) {
 }
 static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSourceTable *sources,HirselCoreEntry entry,const char *scenario,int number,int twice) {
     static const char *modes[]={"init","write","read"};
-    char floor[32];snprintf(floor,sizeof floor,"%llu",(unsigned long long)store_crash_floor(state));
-    const char *server_args[]={modes[number],scenario,store_crash_acked(state)?"new":"prefix",floor};
+    char floor[32];snprintf(floor,sizeof floor,"%llu",(unsigned long long)hirsel_core_store_crash_floor(state));
+    const char *server_args[]={modes[number],scenario,hirsel_core_store_crash_acked(state)?"new":"prefix",floor};
     Child server=launch(input,sources,entry,server_args,4);
     while(!server.finished) {
         pid_t ended=waitpid(server.pid,&server.status,WNOHANG);
@@ -159,10 +150,10 @@ static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSou
         int count=poll(&fd,1,100);if(count<0 && errno==EINTR) continue;if(count<0) abort();
         if(fd.revents) service(state,&server,number,twice);
     }
-    if(store_crash_crashed(state)) store_crash_process_exit(state);
+    if(hirsel_core_store_crash_crashed(state)) hirsel_core_store_crash_process_exit(state);
     if(twice && number==1) {
         if(WIFSIGNALED(server.status) && WTERMSIG(server.status)==SIGTERM) {
-            store_crash_signal_exit(state);
+            hirsel_core_store_crash_signal_exit(state);
             return 0;
         }
         fprintf(stderr,"second SIGTERM did not crash the place: wait status %d\n",server.status);
@@ -185,14 +176,14 @@ uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
     memcpy(scenario,input->args[0].data,input->args[0].len);memcpy(cut_text,input->args[1].data,input->args[1].len);
     int uncut=!strcmp(cut_text,"count");
     uint64_t cut=uncut?UINT64_MAX:strtoull(cut_text,NULL,10);
-    void *state=store_crash_new(cut);
+    void *state=hirsel_core_store_crash_new(cut);
     uint8_t status=0;
     int twice=!strcmp(scenario,"runner-stop-twice");
     for(int n=0;n<(twice?2:3);n++) {
-        store_crash_phase(state,(uint64_t)n);
+        hirsel_core_snapshot_phase(state,(uint64_t)n);
         if(phase(state,input,sources,entry,scenario,n,twice)) {status=120;break;}
-        if(n==1 && uncut && !twice && !store_crash_acked(state)) {fprintf(stderr,"uncut run did not acknowledge its checkpoint\n");status=120;break;}
+        if(n==1 && uncut && !twice && !hirsel_core_store_crash_acked(state)) {fprintf(stderr,"uncut run did not acknowledge its checkpoint\n");status=120;break;}
     }
-    if(!status) printf("cuts %llu\n",(unsigned long long)store_crash_events(state));
-    store_crash_free(state);return status;
+    if(!status) printf("cuts %llu\n",(unsigned long long)hirsel_core_store_crash_events(state));
+    hirsel_core_store_crash_free(state);return status;
 }
