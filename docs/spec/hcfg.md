@@ -751,7 +751,7 @@ backslashes, or empty, `.` or `..` path components. See
 [project-roots]: ../../crates/hirsel-config-schema/src/lib.rs
 [pkg-schema]: ../../crates/hirsel-config-schema/schemas/pkg_v1.hirsel
 [grant-schema]: ../../crates/hirsel-config-schema/schemas/grants.hirsel
-[manifest-loader]: ../../crates/hirsel-pkg/src/package_manifest.rs
+[manifest-loader]: ../../compiler/hirsel-cli-args/pkg_capture.hirsel
 [inventory]: ../../core/programs/toolchain-packages.hcfg
 [workloads-schema]: ../../crates/hirsel-config-schema/schemas/workloads_v1.hirsel
 

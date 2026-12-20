@@ -342,7 +342,7 @@ commands, profile provenance, interleaved measurements and the declined BOLT tri
 ```sh
 export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 build //:hirsel-repro --show-full-output  # installed host CLI with std
-.buck2/bin/buck2 test //:hirsel-pkg-unittest       # one crate's unit tests
+.buck2/bin/buck2 test //:hirsel-data-unittest      # one crate's unit tests
 hirsel test --all tools/sdk-compute --backend direct --exact hirsel.ai/sdk_compute@1/loader/scalar_compute_loader_fits_release_ceiling --test-timeout 300 -j 2
 .buck2/bin/buck2 test //:hirsel-core-rt-unittest-openat2   # bodies that need the host's openat2, on this host
 tools/affected                                    # every target the change can affect

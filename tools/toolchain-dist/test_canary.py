@@ -59,8 +59,8 @@ class CanaryTest(unittest.TestCase):
 
     def first_reader(self, core):
         major, minor, patch = core.split(".")
-        return self.commit("crates/hirsel-pkg/src/package_content.rs",
-                           f"pub const fn encoding_first_reader() -> Core {{\n    Core::new({major}, {minor}, {patch})\n}}\n")
+        return self.commit("compiler/hirsel-read-source/content.hirsel",
+                           f"pub const ENCODING_FIRST_READER: Release = Release(major: {major}, minor: {minor}, patch: {patch})\n")
 
     def vendor(self, encoding, core):
         # Canonical content opens with the encoding, then (from 7) min_hirsel, as unsigned LEB128.

@@ -43,8 +43,8 @@ class ReadyCutTest(unittest.TestCase):
         self.git("init", "--quiet", "-b", "main")
         self.git("remote", "add", "origin", str(self.origin))
         self.commit("docs/spec/package-minimum-base", "0.4.4\n")
-        self.commit("crates/hirsel-pkg/src/package_content.rs",
-                    "pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 4, 4)\n}\n")
+        self.commit("compiler/hirsel-read-source/content.hirsel",
+                    "pub const ENCODING_FIRST_READER: Release = Release(major: 0, minor: 4, patch: 4)\n")
         self.commit(CANARY_EVIDENCE, "schema 3")
         self.before_signer = self.commit("tools/toolchain-dist/archive_members.py", "packager")
         self.first = self.commit("tools/sdk-dist/build-candidate.sh", "signer")
@@ -157,8 +157,8 @@ class ReadyCutTest(unittest.TestCase):
         self.assertEqual(selected["commit"], self.first)
 
     def test_commit_distribution_floor_lifts_the_rolling_tag_and_refuses_one_below_it(self):
-        commit = self.commit("crates/hirsel-pkg/src/package_content.rs",
-                             "pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 6, 0)\n}\n")
+        commit = self.commit("compiler/hirsel-read-source/content.hirsel",
+                             "pub const ENCODING_FIRST_READER: Release = Release(major: 0, minor: 6, patch: 0)\n")
         floor = channel_floor({"pre": "v0.5.2-pre"})
         now = int(time.time())
         self.assertTrue(self.queue.rolling_tag(commit, now, floor).startswith("v0.6.0-canary."))

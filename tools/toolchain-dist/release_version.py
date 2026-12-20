@@ -18,15 +18,15 @@ import sys
 
 
 MINIMUM_FILE = Path('docs/spec/package-minimum-base')
-FIRST_READER_FILE = Path('crates/hirsel-pkg/src/package_content.rs')
+FIRST_READER_FILE = Path('compiler/hirsel-read-source/content.hirsel')
 VENDOR_DIR = Path('core/vendor')
 ROOT = Path(__file__).resolve().parents[2]
 NUMBER = r'(?:0|[1-9][0-9]*)'
 CORE = rf'{NUMBER}\.{NUMBER}\.{NUMBER}'
 IDENTIFIERS = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
 RELEASE_TAG = re.compile(rf'v({CORE})(?:-({IDENTIFIERS}))?(?:\+{IDENTIFIERS})?')
-FIRST_READER = re.compile(r'pub const fn encoding_first_reader\(\) -> Core \{\s*'
-                          r'Core::new\(([0-9]+), ([0-9]+), ([0-9]+)\)\s*\}')
+FIRST_READER = re.compile(r'pub const ENCODING_FIRST_READER: Release = '
+                          r'Release\(major: ([0-9]+), minor: ([0-9]+), patch: ([0-9]+)\)')
 # Encodings from this version on open with the encoding and the declared minimum.
 MINIMUM_ENCODING = 7
 
@@ -92,8 +92,8 @@ def floor_terms(source):
     terms = [(str(MINIMUM_FILE), tuple(map(int, minimum.split('.'))))]
     reader = FIRST_READER.search(source.read(FIRST_READER_FILE).decode())
     if reader is None:
-        raise ValueError(f'{FIRST_READER_FILE} no longer spells `encoding_first_reader` as `Core::new(MAJOR, MINOR, PATCH)`')
-    terms.append((f'encoding_first_reader in {FIRST_READER_FILE}', tuple(map(int, reader.groups()))))
+        raise ValueError(f'{FIRST_READER_FILE} no longer spells `ENCODING_FIRST_READER` as `Release(major: MAJOR, minor: MINOR, patch: PATCH)`')
+    terms.append((f'ENCODING_FIRST_READER in {FIRST_READER_FILE}', tuple(map(int, reader.groups()))))
     for path in source.files(VENDOR_DIR):
         try:
             declared = encoded_minimum(source.read(path))

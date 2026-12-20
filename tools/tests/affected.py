@@ -65,8 +65,7 @@ if sys.argv[1] == 'uquery' and os.environ['FIXTURE_TEST'] == '//:gate-distributi
 
     def test_packer_manifests_and_install_load_inputs_build_packages(self):
         for path in ('tools/toolchain-dist/toolchain_programs.py', self.manifest,
-                     'tools/self-hosting/prepared_self_host.hirsel', 'tools/self-hosting/prepared_pkg_add.hirsel',
-                     'crates/hirsel-pkg/src/package_manifest.rs'):
+                     'tools/self-hosting/prepared_self_host.hirsel', 'tools/self-hosting/prepared_pkg_add.hirsel'):
             with self.subTest(path=path):
                 source = self.write(path, 'changed\n')
                 self.assertEqual(self.affected(), [['build', '//:toolchain-packages', '--materializations', 'none']])

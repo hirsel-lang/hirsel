@@ -1,5 +1,3 @@
-import compiler_source
-
 # Workspace files each Cargo-style build script reads at run time.
 
 BUILD_SCRIPT_INPUTS = {
@@ -12,6 +10,4 @@ def workspace_inputs(reads, root, name, member, nodes, packages, members):
     if name == "hirsel-config-schema":
         generator = ".buck2/hirsel-config-export/schema-generator"
         return BUILD_SCRIPT_INPUTS[name], [], {generator: generator}
-    if name == "hirsel-pkg":
-        return compiler_source.bundle_inputs(reads, root)
     return BUILD_SCRIPT_INPUTS[name], [], None

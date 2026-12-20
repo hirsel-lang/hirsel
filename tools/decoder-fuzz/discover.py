@@ -225,14 +225,6 @@ def production(path):
 # code of `sources`, under `root`. A cohort of several `surfaces` takes one
 # selector byte before the surface's bytes, so an edited input keeps its parent's.
 HOSTS = {
-    "archive": {
-        "crate": "hirsel_pkg", "test": "package_content::archive::host_target::libfuzzer",
-        "bundle": "archive.json", "symbols": "15package_content7archive",
-        "root": "crates/hirsel-pkg/src/package_content", "sources": ("archive.rs",),
-        "accepted": ("decoded",), "limit": 1024, "reads": True,
-        "tokens": (b"\x28\xb5\x2f\xfd", b"\x00", b"\xff", b"\x01\x00\x00", b"\x20", b"\x60", b"\xe0", b"\x80"),
-        "pair": ("block-rle", "truncated-before-block"), "mismatch": ("block-rle", "refused"),
-    },
     "hcfg": {
         "crate": "hirsel_data", "test": "tests::host_target::libfuzzer", "bundle": "hcfg.json",
         "symbols": "11hirsel_data", "root": "crates/hirsel-data/src",
@@ -283,7 +275,6 @@ class Host:
     """A Rust decoder cohort: the libFuzzer host in its owner crate's test configuration."""
     warm = False
     surfaces = ()
-    reads = False
     reach_floors = {}
 
     def structured_cases(self):
@@ -306,15 +297,14 @@ class Host:
                 raw = len(secret).to_bytes(2, "little") + secret + raw
             if self.surfaces:
                 raw = bytes([self.surfaces.index(case["setup"]["surface"])]) + raw
-            # The archive reader's schedule is its largest read. The others read their input whole.
-            cases[name] = {"input": raw, "schedule": case["schedules"][1]["max_read"] if self.reads else 0}
+            cases[name] = {"input": raw, "schedule": 0}
         return cases
 
     def controls(self):
         return self.pair
 
     def schedule(self, raw, seed):
-        return 1 + seed % 7 if self.reads else 0
+        return 0
 
     def command(self):
         return [str(self.executable), "--exact", self.test, "--nocapture", "--test-threads", "1"]

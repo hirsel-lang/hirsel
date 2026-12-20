@@ -31,7 +31,7 @@ import doc_gate
 
 FLOOR_INPUTS = (
     'tools/toolchain-dist/release_version.py', 'docs/spec/package-minimum-base',
-    'crates/hirsel-pkg/src/package_content.rs', 'core/vendor',
+    'compiler/hirsel-read-source/content.hirsel', 'core/vendor',
 )
 EDITOR = 'editors/tree-sitter-hirsel'
 EDITOR_WORDS = 'compiler/hirsel-source/lex.hirsel'

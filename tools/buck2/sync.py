@@ -93,7 +93,7 @@ REINDEER = HERE / "bin/reindeer"
 READS = generated.Reads(ROOT)
 
 # What each build script reads besides its own file, as repository paths.
-BUILD_SCRIPT_SOURCES = {"hirsel-config-schema": ["crates/hirsel-config-schema/build.rs", "crates/hirsel-config-schema/src/rules.rs"], "hirsel-pkg": ["crates/hirsel-pkg/build.rs", "crates/hirsel-pkg/src/installed_bindings.rs", "crates/hirsel-pkg/build/vendor.rs"]}
+BUILD_SCRIPT_SOURCES = {"hirsel-config-schema": ["crates/hirsel-config-schema/build.rs", "crates/hirsel-config-schema/src/rules.rs"]}
 
 IGNORED = ("target", ".git", "buck-out", ".buck2")
 
