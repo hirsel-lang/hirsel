@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Edge Front 168-ESM-module cold/warm latency gate (E-latency).
 
-Builds the neutral 168-ES-module fixture (tools/tests/edge_latency_fixture.py), prepares
+Builds the neutral 168-ES-module fixture (tools/tests/edge-fixture), prepares
 it with A1 `core/tools/http_assets.py --gzip`, serves it through Hirsel's Edge Front
 (`core/programs/wire/edge_latency.hirsel`), and measures real Chromium cold and warm load
 latencies over an isolated Linux `ip netns` + `tc netem` 40 ms RTT link with independent
@@ -50,7 +50,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
-from edge_latency_fixture import MODULE_COUNT, build_fixture  # noqa: E402
+from edge_latency_peer import CHECKSUM, MODULE_COUNT, http_assets  # noqa: E402
 from _support.harness import build_wire, hirsel_argument
 from wire_process import read_port, stop_process  # noqa: E402
 
@@ -61,6 +61,35 @@ SERVER_IP = '10.209.0.1'
 CLIENT_IP = '10.209.0.2'
 DEFAULT_CHROME = Path.home() / '.local/share/hirsel-browser/current/chrome'
 DEFAULT_CHROMEDRIVER = Path.home() / '.local/share/hirsel-browser/current/chromedriver'
+
+
+@dataclass(frozen=True)
+class FixtureSummary:
+    prepared_dir: Path
+    module_count: int
+    expected_checksum: int
+    raw_total_bytes: int
+    prepared_total_bytes: int
+    prepared_gzip_bytes: int
+    preload_count: int
+
+
+def build_fixture(compiler, work):
+    raw, prepared = work / 'raw', work / 'dist'
+    raw.mkdir(parents=True)
+    shutil.copytree(ROOT / 'tools/tests/edge-fixture', work / 'generator')
+    subprocess.run([compiler, 'build', 'generator', '--frozen', '--dir', 'raw',
+                    '--grant', 'Stdout', '-o', 'generate'], cwd=work, check=True)
+    summary = json.loads(subprocess.check_output(['./generate'], cwd=work))
+    if (summary['module_count'], summary['depth'], summary['expected_checksum']) != (MODULE_COUNT, 6, CHECKSUM):
+        raise ValueError('unexpected module graph or checksum')
+    result = http_assets.prepare_directory(raw, prepared, mount='/', gzip_sidecars=True)
+    graph = result.graphs[Path('index.html')]
+    if len(graph.modules) != MODULE_COUNT or len(graph.preload_urls) != MODULE_COUNT:
+        raise ValueError('prepared fixture changed module or preload count')
+    return FixtureSummary(prepared, len(graph.modules), summary['expected_checksum'],
+                          summary['raw_total_bytes'], sum(map(len, result.files.values())),
+                          sum(map(len, result.gzip_files.values())), len(graph.preload_urls))
 
 
 @dataclass(frozen=True)
@@ -446,7 +475,7 @@ def run_prep_mode(
     _verify_flight_counter_unit()
     with tempfile.TemporaryDirectory(prefix='edge-latency-prep-') as tmp:
         out = Path(tmp)
-        summary = build_fixture(out / 'fixture', prepare=True)
+        summary = build_fixture(compiler, out / 'fixture')
         assert summary.prepared_dir is not None
         assert summary.module_count == MODULE_COUNT
         assert summary.preload_count == MODULE_COUNT
@@ -507,7 +536,7 @@ def run_prep_mode(
 
 
 def _validate_sample(sample, protocol, sizes):
-    from edge_latency_peer import CHECKSUM, HTML, IMMUTABLE
+    from edge_latency_peer import HTML, IMMUTABLE
 
     for phase in ('cold', 'warm', 'warm_fresh'):
         data = sample[phase]
@@ -575,7 +604,7 @@ def _stop_child(proc):
 
 
 def _measure_pairs(args, out, report):
-    from edge_latency_peer import CHECKSUM, HTML, PEER_PORT, asset_paths, nginx_config, peer_version
+    from edge_latency_peer import HTML, PEER_PORT, asset_paths, nginx_config, peer_version
 
     protocol = args.protocol
     nginx = args.nginx.resolve()
@@ -585,7 +614,7 @@ def _measure_pairs(args, out, report):
         return 'unsupported'
     report['browser'] = subprocess.check_output([args.chrome, '--version'], text=True).strip()
     report['chromedriver'] = subprocess.check_output([args.chromedriver, '--version'], text=True).strip()
-    summary = build_fixture(out / 'fixture')
+    summary = build_fixture(args.compiler.resolve(), out / 'fixture')
     assets = summary.prepared_dir
     if summary.expected_checksum != CHECKSUM or summary.preload_count != MODULE_COUNT:
         raise ValueError('prepared fixture changed checksum or modulepreload count')

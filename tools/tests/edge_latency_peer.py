@@ -11,8 +11,10 @@ import subprocess
 import sys
 import time
 
-from edge_latency_fixture import MODULE_COUNT, http_assets
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'core/tools'))
+import http_assets  # noqa: E402
 
+MODULE_COUNT = 168
 NGINX_VERSION = '1.30.8'
 OPENSSL_VERSION = '3.5.4'
 PEER_PORT = 18443
