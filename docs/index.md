@@ -6,8 +6,8 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Getting started
 
-- App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test` and `hirsel run`. `guide/first-day`
-- Place: `hirsel new notes --place`. In `notes/`, run `hirsel test` and `hirsel dev`, then open the sign-in link. `guide/places`
+- App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`
+- Place: `hirsel new notes --place`. In `notes/`, run `hirsel test --all` and `hirsel dev`, then open the sign-in link. `guide/places`
 - Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`
 - Working with a coding agent: `guide/with-agents`

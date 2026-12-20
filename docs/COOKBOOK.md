@@ -107,7 +107,7 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
 }
 ```
 
-Put `Dir(".")` in the `tests` `grants` list of `hirsel.hcfg`, then run `hirsel test`. Each test starts in an empty temporary folder so file writes stay isolated.
+Put `Dir(".")` in the `tests` `grants` list of `hirsel.hcfg`, then run `hirsel test --all`. Each test starts in an empty temporary folder so file writes stay isolated.
 
 ### Release a lock on every exit
 
@@ -600,7 +600,7 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
 }
 ```
 
-For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hcfg`, then run `hirsel test`.
+For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hcfg`, then run `hirsel test --all`.
 
 ### What crosses between units
 
@@ -844,7 +844,7 @@ fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
 ```
 
 Save this as `tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
-`grants` in `hirsel.hcfg`, and run `hirsel test`. The test creates its own `Clock` with `provide.clock`.
+`grants` in `hirsel.hcfg`, and run `hirsel test --all`. The test creates its own `Clock` with `provide.clock`.
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
 
 ### Index bytes and iterate up to a typed endpoint

@@ -32,7 +32,7 @@ You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to t
 
 If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hcfg`. A named test can override those grants through [`tests.runs`](spec/hcfg.md#tests).
 
-`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. Run `hirsel test` to verify that the test can start and run.
+`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. Run `hirsel test --all` to verify that the test can start and run.
 
 ## Read a file
 

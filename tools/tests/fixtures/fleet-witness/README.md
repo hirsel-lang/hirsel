@@ -16,7 +16,7 @@ its matching PIC runtime.
 ```bash
 python3 tools/tests/fixtures/fleet-witness/stage.py "$IROH" "$ARCHIVE" "$PACKAGES" "$DEST"
 "$HIRSEL" lock "$DEST" --offline --package-store "$DEST/packages"
-"$HIRSEL" test "$DEST/witness" --libraries "$PWD/core" --source-core --source-std \
+"$HIRSEL" test --all "$DEST/witness" --libraries "$PWD/core" --source-core --source-std \
     --offline --package-store "$DEST/packages" --rerun --no-cache-write \
     --backend cranelift --runtime "$RUNTIME" --cc "$CC" -j2 --test-timeout 300 \
     --test-outputs "$DEST/results" \

@@ -32,7 +32,7 @@ command's options and contract.
    rule IDs, spans, available line and column details, and applicable `fixes`.
    Use `hirsel explain OWN-7` for a rule and `hirsel fix` to apply safe fixes
    and recheck. Review optional edits before using `--maybe` or `--placeholder`.
-3. Run `hirsel fmt .` and `hirsel test`. Use `hirsel eval <expr>` for a pure
+3. Run `hirsel fmt .` and `hirsel test --all`. Use `hirsel eval <expr>` for a pure
    expression, `hirsel run` for a program, `hirsel dev` for a Place or App, or
    `hirsel inspect app.hirsel --json` to inspect an App composition without
    launching programs.

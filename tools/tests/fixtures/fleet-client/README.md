@@ -7,7 +7,7 @@ that SDK. It accepts an optional `--runner PATH` prefix for each CLI command.
 
 ```sh
 python3 tools/tests/fixtures/fleet-client/build.py "$KIT" "$BUILD"
-"$KIT/hirsel" test "$BUILD/workspace/client" --backend cranelift --exact local/fleet_client@1/main/work_log
+"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend cranelift --exact local/fleet_client@1/main/work_log
 ```
 
 Set `client` in the harness's `launch.json` to the absolute path of

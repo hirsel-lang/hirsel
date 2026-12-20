@@ -47,32 +47,27 @@ selected names, removed tests, resolved dependency paths and untested consumers.
 `All` with a baseline reports the same impact while retaining every requested
 test. A changed package conservatively includes all its selected tests.
 
-## Native cutover
+## Native clients
 
-Keep argument parsing and rendering at the launcher boundary. Wire
-`prepared_cli.launch_inner` and the driver argument parser to collect one
-snapshot and request per operation. Replace the repeated selection and
-planning in `prepared_driver.emit_run`, `prepared_run.prepare`,
-`prepared_results.run_tests` and `prepared_sdk.serve` as each command moves.
-Keep the existing emitter, test runtime and SDK generators. Delete displaced
-walkers, subprocess planning and reporting adapters in the same change.
-Compare selected definitions, exit codes, diagnostics and artifacts between
-direct calls and the installed commands.
+The standalone launcher includes the compiler and selected evaluator modules.
+The in-memory package reaches the same operations through its workspace and
+evaluator dependencies. The launcher does not open a second analysis session
+on top of its existing compilation.
 
-The launcher and editor now prepare expressions with `pure_eval.prepare`
-and share the bounded guest evaluator and value decoder. Pure evaluation
-refuses Store options before reading the operand. The compiler supplies repair spans and applicability directly.
-`fix` and `source.fixAll` use the same edit batch, overlap checks, byte
-splicing and diagnostic comparison. The editor rechecks unsaved buffers and
-returns versioned edits. Native tests render typed evidence directly.
-Tape replay accepts process output at the worker boundary and renders a
-typed verdict.
+| Operation | Shared decisions | Native boundary |
+| --- | --- | --- |
+| Check, build, watch | `check.capture_located` returns the required inputs. `check.member_metadata` resolves effective dependencies. `remote_build_plan.admit_target` checks executable targets. | `driver.plan` reads requested paths. `driver_call.compile_package` checks or emits. Watch retains its compiler cache. |
+| Lock, package, audit, vendor | `check.package_header` and `source.hcfg` check versions. The commands share `dep_edit_cli.ops_discover_at` and lock operations in `prepared_pkg_ops`. | Directory and store access, archive verification and writes stay with the command. Frozen in-memory checks require the supplied locks. |
+| Test and seeded simulation | `test_selection` validates selectors. `remote_test_client_plan.compare` computes impact and the frozen names per member. | `driver.freeze_tests` checks for source drift. `prepared_run.prepare` links those names. The existing runner supplies typed rows to `test_report.native`. |
+| SDK | Pass `remote_build_plan.SdkKind` to `Sdk`. `remote_build_plan.sdk` validates the target and distinguishes protocol generation from a program description. | `prepared_sdk.serve` emits Rust, TypeScript or browser-only protocol files. Commands requiring a Place description report the unavailable child operation. |
+| Fix | `request_fix.accept`, `splice_file` and `first_introduced` validate the combined edit and recheck. | The CLI checks before writing. The editor checks unsaved buffers and returns versioned edits. |
+| Eval | `pure_eval.prepare`, the bounded guest evaluator and the value decoder serve both clients. | Pure evaluation rejects Store options before reading the operand. Dev evaluation decodes a socket reply. |
 
-Share manifest and minimum-version checks. Exercise installed docs lookup
-and startup fallback separately. Produce typed diagnostics, explanations,
-inspect and dev-control results at their sources. Derive human and machine
-views from the same refusal, cap and incomplete-run data. Keep wire codecs
-at process boundaries.
+The native client calls `remote_build_plan.remote` and
+`remote_test_client_plan.remote` directly for request validation. A valid
+request still needs a separately authorized transport. The launcher has no
+network grant. The worker byte protocols remain at process boundaries.
+Replay decodes worker output into a typed verdict before rendering.
 
 ## Execution and consumer acceptance
 
