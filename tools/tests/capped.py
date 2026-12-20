@@ -229,7 +229,7 @@ class Capped(unittest.TestCase):
                                   capture_output=True, text=True)
         refused = run('cargo', 'check', '-p', 'hirsel-core', cwd=ROOT / 'crates')
         self.assertEqual(refused.returncode, 2, refused.stderr)
-        self.assertIn('only `apple_check.py` touches Cargo', refused.stderr)
+        self.assertIn('Never run bare local `cargo check`', refused.stderr)
         self.assertFalse(ran.exists())
         manifest = self.root / 'peer/Cargo.toml'
         manifest.parent.mkdir()

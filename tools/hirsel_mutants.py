@@ -289,8 +289,6 @@ def _run_hirsel_test(
         str(pkg_dir),
         "--libraries",
         str(libraries),
-        "--backend",
-        "cranelift",
         "--json",
         "--rerun",
         "--test-timeout",

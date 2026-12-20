@@ -53,13 +53,10 @@ WORKFLOWS = (TIER_M, TIER_N, VOPR, DARWIN)
 DARWIN_PATHS = (
     "*darwin*",                         # Darwin host modules, *_darwin.rs, the Darwin laws, this workflow
     "*macho*",                          # Mach-O split, link, stubs and debug paths the corpus cross-links
-    "*apple*",                          # Apple targets, sysroot fixture, apple_check.py and its rules
-    "crates/*/ios.rs",                  # iOS host modules apple_check.py compiles
     "tools/buck2/native-toolchain/*",   # the link kit, its laws and the proof job's target
     "tools/native-toolchain/*",         # pins.bzl and locks behind the kit and the toolchain proof
     "tools/buck2/runtime_archives.bzl",  # defines the _darwin_sync_ban and _darwin_import_law rules
     "core/tools/m1.py",                 # the corpus job's harness and DARWIN_HARVEST
-    "rust-toolchain.toml",              # the Rust std the macOS and iOS targets check against
 )
 # Each daily workflow's slot. The VOPR follows tier N so the two do not start together on the
 # organisation's shared concurrent-job cap.

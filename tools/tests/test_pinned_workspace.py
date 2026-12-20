@@ -104,7 +104,7 @@ class OfflineSources(unittest.TestCase):
                 return run(cmd, **kwargs)
             result = run(cmd, stderr=subprocess.PIPE, text=True, **kwargs)
             if after_lock:
-                after_lock(cmd[2] / 'hirsel.lock')
+                after_lock(Path(kwargs['cwd']) / cmd[2] / 'hirsel.lock')
             return result
 
         return patch.object(subprocess, 'run', observed)
@@ -129,7 +129,7 @@ class OfflineSources(unittest.TestCase):
         checkout = pins.realtime(self.work, self.compiler)
         self.assertNotEqual(stale, checkout)
         self.assertTrue((checkout / 'webrtc_sfu/nightly/run.py').is_file())
-        subprocess.run([self.compiler, 'check', checkout / 'webrtc_sfu', '--frozen'], check=True)
+        subprocess.run([self.compiler, 'check', 'webrtc_sfu', '--frozen'], cwd=checkout, check=True)
 
     def test_law_board_materializes_the_same_members(self):
         members = external_pins.pinned_members(self.compiler)

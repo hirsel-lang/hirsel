@@ -120,9 +120,17 @@ def verify_store(work, members, compiler):
             raise ValueError(f'{source["revision"]} did not reproduce {source["package"]} at {source["root"]}')
 
 
+def hirsel(compiler, command, workspace, *arguments, package='.', env=None):
+    """Run `hirsel COMMAND PACKAGE` from WORKSPACE: the native CLI takes a package path only
+    relative to, and inside, its working directory."""
+    subprocess.run([Path(compiler).absolute(), command, package, *arguments], cwd=workspace, check=True,
+                   env=env, stdout=sys.stderr)
+
+
 def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, env=None, package_store=None):
     url, rev, locator = revision
-    options = ['--package-store', package_store] if package_store else []
+    stage = stage.absolute()
+    options = ['--package-store', Path(package_store).absolute()] if package_store else []
     if locator == 'Git':
         checkout_revision(stage, url, rev, env=env)
         check_members(stage, members, compiler)
@@ -147,18 +155,17 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
         paths = [str(Path('source') / item['member']) for item in members.values()]
         hcfg.workspace(work, ['pins', *paths])
         offline = ['--offline', '--package-store', work / 'store']
-        subprocess.run([compiler, 'lock', work, *offline], check=True, env=env, stdout=sys.stderr)
+        hirsel(compiler, 'lock', work, *offline, env=env)
         verify_store(work, members, compiler)
 
         (work / 'hirsel.hcfg').unlink()
         if (url, rev) == REALTIME_SOURCE:
             hcfg.workspace(source, members)
-        subprocess.run([compiler, 'lock', source, *offline], check=True, env=env, stdout=sys.stderr)
+        hirsel(compiler, 'lock', source, *offline, env=env)
         # A test-only binding needs a separate hirsel.test.lock for frozen consumers.
         for item in members.values():
             if item['manifest']['tests']['dependencies']:
-                subprocess.run([compiler, 'check', item['directory'], *offline], check=True, env=env,
-                               stdout=sys.stderr)
+                hirsel(compiler, 'check', source, *offline, package=item['member'], env=env)
                 break
         if fetch:
             fetch_workspace(compiler, source, '--frozen', *options, env=env)
@@ -168,7 +175,7 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
 
 
 def fetch_workspace(compiler, checkout, *options, env=None):
-    subprocess.run([compiler, 'fetch', checkout, *options], check=True, env=env, stdout=sys.stderr)
+    hirsel(compiler, 'fetch', checkout, *options, env=env)
 
 
 def stage(pinset, stage, compiler=None, *, fetch=False, env=None, package_store=None):
