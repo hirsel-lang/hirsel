@@ -121,8 +121,6 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.calls.read_text().splitlines()[-1], 'probe')
 
     def test_editor_cut_checks_pinned_package_and_approval_for_the_hirsel_commit(self):
-        tools = Path(__file__).resolve().parents[1]
-        shutil.copyfile(tools / 'editor_clients.py', self.root / 'tools/editor_clients.py')
         self.file('vscode/package.json', '{"version":"1.2.3"}')
         self.git('add', 'vscode/package.json')
         self.git('commit', '-qm', 'pinned client')

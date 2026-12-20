@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the formatting, lint and Buck gate entry points."""
 
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-import hashlib
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -19,8 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools/buck2'), str(ROOT / 'tools')]
 import ci_gates
 import fmt
-import format_cases
-import format_printer
 import lint
 from gate_paths import Changes
 
@@ -42,25 +38,29 @@ class Fixture(unittest.TestCase):
         self.write('core/front/cases/case.hirsel', 'fn f() -> u64 {\n    1\n}\n')
         self.write('core/front/cases/deleted.hirsel', 'fn f() {}\n')
         self.write('core/front/cases/legacy.hirsel', 'fn old() {}\n')
-        self.printer_log = self.root / 'target/printer-invocations.jsonl'
-        printer = self.write('target/bin/direct-printer', f'''#!/usr/bin/env python3
-# The fixture's Direct printer: it refuses unbalanced parentheses and otherwise spaces `){{`,
-# collapses mid-line doubled spaces and ends with a newline. Selection is what these tests check.
-import json, re, sys
-data = sys.stdin.read()
-with open({str(self.printer_log)!r}, 'a') as log:
-    log.write(json.dumps([*sys.argv[1:], data]) + '\\n')
-if data.count('(') != data.count(')'):
-    sys.exit('refused')
-text = re.sub(r'(\\S)  +', r'\\1 ', data.replace('){{', ') {{'))
-sys.stdout.write(text if text.endswith('\\n') else text + '\\n')
+        self.tool_log = self.root / 'target/format-cases-invocations.jsonl'
+        self.write('compiler/hirsel.hcfg', 'pkg_v1.Workspace(members: [])\n')
+        # The fixture's format-cases tool logs the PATHs it is given and reports every listed or
+        # named case whose bytes contain `){`. Case selection itself is the tool's own law.
+        tool = f'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+root, paths = Path(sys.argv[2]), sys.argv[3:]
+with open({str(self.tool_log)!r}, 'a') as log:
+    log.write(json.dumps(paths) + '\\n')
+listed = [p for p in sys.stdin.buffer.read().decode().split('\\0') if p]
+bad = [p for p in (paths or listed) if p.endswith('.hirsel') and '){{' in (root / p).read_text()]
+print(*bad, sep='\\n') if bad else None
+sys.exit(int(bool(bad)))
+'''
+        compiler = self.write('target/bin/hirsel', f'''#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:2] == ['build']:
+    out = sys.argv[sys.argv.index('-o') + 1]
+    with open(out, 'w') as f:
+        f.write({tool!r})
+    os.chmod(out, 0o755)
 ''')
-        printer.chmod(0o755)
-        with patch.object(Path, 'home', return_value=Path(self.temp.name)):
-            self.projections = format_cases.hcfg.default_projection_path(self.root)
-        self.projections.parent.mkdir(parents=True)
-        self.projections.write_text('{}')
-        compiler = self.write('target/bin/hirsel', '#!/bin/sh\nexit 0\n')
         compiler.chmod(0o755)
         self.buck_log = self.root / 'target/buck.jsonl'
         buck = self.write('target/bin/buck2', f'''#!/usr/bin/env python3
@@ -127,20 +127,9 @@ sys.exit(index.read_text() != 'current')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         patches = ExitStack()
         self.addCleanup(patches.close)
-        for module in (fmt, lint, ci_gates, format_cases):
+        for module in (fmt, lint, ci_gates):
             patches.enter_context(patch.object(module, 'ROOT', self.root))
         patches.enter_context(patch.object(ci_gates, 'BUCK2', buck))
-
-        @contextmanager
-        def fixture_printer(root, output=None):
-            yield printer, 'fixture-pin'
-
-        @contextmanager
-        def fixture_projection():
-            yield lambda manifest, data=None: format_cases.hcfg.projected(
-                self.root / manifest, projections=self.projections, input_bytes=data)
-        patches.enter_context(patch.object(format_printer, 'development_printer', fixture_printer))
-        patches.enter_context(patch.object(format_cases, 'development_projection', fixture_projection))
         patches.enter_context(patch.dict(sys.modules, {'settings_reference': SimpleNamespace(
             DECLARATIONS=(), operator_inputs=lambda: ['docs/operator-settings.md'])}))
 
@@ -175,11 +164,8 @@ sys.exit(index.read_text() != 'current')
     def run_ci(self, *args):
         return ci_gates.main(args)
 
-    def printer_calls(self):
-        return self.log_rows(self.printer_log)
-
-    def printer_calls_with(self, text):
-        return [args for args in self.printer_calls() if args[-1] == text]
+    def tool_calls(self):
+        return self.log_rows(self.tool_log)
 
     def log_rows(self, path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -200,10 +186,10 @@ class ChangedCases(Fixture):
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         self.write('core/front/cases/case.hirsel', 'fn g() -> u64 {\n    1\n}\n')
         self.assertEqual(self.run_ci('--cases'), 0)
-        self.assertEqual(self.printer_calls(), [['source', 'fn g() -> u64 {\n    1\n}\n']])
-        self.assertEqual(legacy.read_text(), 'fn old(){1}')
+        self.assertEqual(self.tool_calls(), [['core/front/cases/case.hirsel']])
         status, output = self.run_ci_result('--full-tree', '--cases')
         self.assertEqual(status, 1, output)
+        self.assertEqual(self.tool_calls()[-1], [])
         self.assertIn('core/front/cases/legacy.hirsel', output)
         self.assertEqual(legacy.read_text(), 'fn old(){1}')
 
@@ -219,21 +205,18 @@ class ChangedCases(Fixture):
         self.git('add', 'core/front/cases/staged.hirsel')
         self.write('core/front/cases/untracked.hirsel', 'fn f(){4}')
         (self.root / 'core/front/cases/deleted.hirsel').unlink()
-        for file in ['core/front/cases/reports/old.hirsel', 'stdlib/std@1/string.hir',
-                     'native-tests/library/format-fixture.hirsel']:
-            self.write(file, 'fn old(){1}')
+        self.write('stdlib/std@1/string.hir', 'fn old(){1}')
         self.assertEqual(self.run_ci('--cases'), 1)
-        self.assertCountEqual(self.printer_calls(), [
-            call for n in range(1, 5)
-            for call in (['source', f'fn f(){{{n}}}'], ['source', f'fn f() {{{n}}}\n'])
-        ])
+        [paths] = self.tool_calls()
+        self.assertCountEqual(paths, [f'core/front/cases/{name}.hirsel'
+                                      for name in ('branch', 'case', 'staged', 'untracked')])
 
     def test_no_changed_cases_do_not_build_a_formatter(self):
-        with patch.object(format_printer, 'run_cases') as run_cases:
-            self.assertEqual(self.run_ci('--cases'), 0)
-            (self.root / 'core/front/cases/deleted.hirsel').unlink()
-            self.assertEqual(self.run_ci('--cases'), 0)
-        run_cases.assert_not_called()
+        self.assertEqual(self.run_ci('--cases'), 0)
+        (self.root / 'core/front/cases/deleted.hirsel').unlink()
+        self.assertEqual(self.run_ci('--cases'), 0)
+        self.assertEqual(self.log_rows(self.buck_log), [])
+        self.assertEqual(self.tool_calls(), [])
 
     def test_stale_std_index_fails_without_changing_it(self):
         index = self.write('core/std/API-INDEX.md', 'stale')
@@ -291,76 +274,6 @@ if __name__ == '__main__':
             self.assertFalse(Path(record['xdg_config']).exists(), 'temporary XDG_CONFIG_HOME must be cleaned up')
             self.assertEqual(record['xdg_cache'], cache_home)
             self.assertEqual(record['hirsel_cache'], cache_dir)
-
-    def test_refusal_fixtures_are_preserved_even_when_their_syntax_parses(self):
-        for text in ['// expect: refuse LANG-5 at 2:7\nfn f(\n',
-                     '// expect: refuse LANG-15 at 2:16\nfn f(){continue}\n',
-                     '// expect: gap OWN-1 at 2:7\nfn f(){}\n']:
-            with self.subTest(text=text):
-                path = self.write('core/front/cases/case.hirsel', text)
-                self.assertEqual(self.run_ci('--cases'), 0)
-                self.assertEqual(path.read_text(), text)
-
-    def test_unmarked_syntax_error_is_refused_without_modification(self):
-        path = self.write('core/std/broken.hirsel', 'fn broken(')
-        self.assertEqual(self.run_ci('--cases'), 1)
-        self.assertEqual(path.read_text(), 'fn broken(')
-
-    def test_modified_program_source_is_reported(self):
-        path = 'core/programs/store/cache.hirsel'
-        self.write(path, 'fn f(){1}')
-        status, output = self.run_ci_result('--cases')
-        self.assertEqual(status, 1)
-        self.assertIn(path, output)
-        self.assertEqual(self.printer_calls_with('fn f(){1}'), [['source', 'fn f(){1}']])
-
-    def test_modified_program_refusal_fixture_is_skipped(self):
-        path = 'core/programs/store/refusal.hirsel'
-        self.write(path, '// expect: refuse LANG-5 at 2:7\nfn f(\n')
-        status, _output = self.run_ci_result('--cases')
-        self.assertEqual(status, 0)
-        self.assertEqual(self.printer_calls(), [])
-
-    def test_foreign_source_reaches_the_restrictive_foreign_parser(self):
-        path = 'core/programs/ffi_laws/native.hirsel'
-        manifest = self.write('core/programs/ffi_laws/hirsel.hcfg', '''pkg_v1.Package(
-    name: "hirsel.ai/ffi_laws",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
-    charge: ChargeV1,
-    sources: [("native.hirsel", "native")],
-    dependencies: [],
-    foreign: Some([("native", Native(symbols: "hfl_", archives: []))]),
-)
-''')
-        projection = {'version': 1, 'root': 'pkg_v1.Package', 'value': {
-            'sources': [('native.hirsel', 'native')],
-            'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
-        }}
-        key = format_cases.hcfg.projection_key('--auto', manifest.read_bytes())
-        self.projections.write_text(json.dumps({
-            key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''},
-        }))
-        self.write(path, 'pub fn f(x: u64) -> u64\n')
-        status, output = self.run_ci_result('--cases')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(self.printer_calls_with('pub fn f(x: u64) -> u64\n'), [['foreign', 'pub fn f(x: u64) -> u64\n']])
-
-    def test_all_modes_are_dispatched_from_their_actual_file_roles(self):
-        cases = {
-            'core/core/int.hirsel': ('signatures', 'pub fn f(x: u64) -> u64\n'),
-            'core/core/tests/int.hirsel': ('source', 'fn a() {}\n'),
-            'core/std/int.hirsel': ('source', 'fn b() {}\n'),
-            'core/programs/m1/files/main.hirsel': ('source', 'fn c() {}\n'),
-            'core/langarena/sort.hirsel': ('source', 'fn d() {}\n'),
-            'deploy/example.hcfg': ('data', 'settings.Config(\n    enabled: true,\n)\n'),
-        }
-        for path, (_, source) in cases.items():
-            self.write(path, source)
-        status, output = self.run_ci_result('--cases')
-        self.assertEqual(status, 0, output)
-        self.assertCountEqual(self.printer_calls(), [
-            [source] if mode == 'data' else [mode, source] for mode, source in cases.values()])
 
 
 class NoticeRecords(Fixture):
@@ -533,7 +446,7 @@ if 'operator' in sys.argv and '--check' in sys.argv:
             self.assertEqual(self.run_ci('--changed'), 0)
             self.write(source, '')
             self.assertEqual(self.run_ci('--cases'), 0)
-            self.assertEqual(self.log_rows(self.buck_log), [])
+            self.assertEqual(self.log_rows(self.buck_log), [['build', '--show-json-output', ci_gates.COMPILER]] * 2)
             self.assertEqual(self.run_ci('--changed'), 7)
 
     def test_full_ci_runs_every_gate_and_builds_the_compiler_once(self):
@@ -556,212 +469,6 @@ if 'operator' in sys.argv and '--check' in sys.argv:
             self.assertEqual(self.run_ci('--heavy'), 7)
         self.assertEqual(self.log_rows(self.buck_log)[-1], ['test', ci_gates.DARWIN_IMPORT_LAW])
 
-
-class CorpusInventory(Fixture):
-    def test_pinned_printer_is_rechecked_before_warm_reuse_and_report_publication(self):
-        import fmt_corpus
-        import format_printer
-
-        binary = self.root / 'target/bin/direct'
-        report = self.write('report.json', 'previous')
-        original = b'\x7fELFprinter'
-        inputs = [('format.hirsel', 'format', 'first')]
-        pin = format_printer.printer_pin(inputs, original)
-
-        def publish(data):
-            binary.unlink(missing_ok=True)
-            binary.write_bytes(data)
-            binary.chmod(0o555)
-
-        def mutate(paths, blobs, program, project):
-            self.assertNotEqual(program, binary)
-            publish(b'\x7fELFother')
-            self.assertEqual(program.read_bytes(), original)
-            return []
-
-        projections = self.write('projections.json', '{}')
-        digest = hashlib.sha256(b'{}').hexdigest()
-        argv = ['fmt_corpus.py', 'HEAD',
-                '--printer', str(binary), '--printer-pin', pin, '--output', str(report),
-                '--config-projections', str(projections), '--config-projections-sha256', digest]
-        with patch.object(sys, 'argv', argv), patch.object(fmt_corpus, 'audit_rows', side_effect=mutate) as audit, \
-                patch.object(format_printer, 'printer_inputs', return_value=([], inputs)) as capture:
-            publish(original)
-            with patch.object(sys, 'argv', argv[:-1] + ['0' * 64]), self.assertRaisesRegex(ValueError, 'differ from pin'):
-                fmt_corpus.main()
-            binary.unlink()
-            with self.assertRaises(FileNotFoundError):
-                fmt_corpus.main()
-            publish(b'\x7fELFother')
-            with self.assertRaisesRegex(ValueError, 'wrong printer'):
-                fmt_corpus.main()
-            publish(original)
-            with self.assertRaisesRegex(ValueError, 'changed during use'):
-                fmt_corpus.main()
-            with self.assertRaisesRegex(ValueError, 'wrong printer'):
-                fmt_corpus.main()
-            publish(original)
-            capture.return_value = ([], [('format.hirsel', 'format', 'second')])
-            with self.assertRaisesRegex(ValueError, 'stale'):
-                fmt_corpus.main()
-            self.assertEqual(audit.call_count, 1)
-            self.assertEqual(report.read_text(), 'previous')
-
-    def test_corpus_printer_uses_each_mode_twice_without_oracle_printing(self):
-        import fmt_corpus
-
-        log = self.root / 'corpus-printer.jsonl'
-        printer = self.write('target/bin/printer', f"""#!/usr/bin/env python3
-import json, sys
-data = sys.stdin.buffer.read()
-with open({str(log)!r}, 'a') as out:
-    out.write(json.dumps([*sys.argv[1:], data.decode()]) + '\\n')
-if data.startswith(b'pub fn'):
-    assert sys.argv[1:] == ['foreign']
-elif data.startswith(b'fn') or b'fn f(' in data:
-    assert sys.argv[1:] == ['signatures' if b'header' in data else 'source']
-else:
-    assert not sys.argv[1:]
-if b'refuse' in data and b'// expect:' not in data:
-    sys.exit(65)
-if b'fn f(\\n' in data:
-    sys.exit(65)
-if b'changed' in data:
-    sys.exit(66)
-if b'unstable' in data:
-    data += b' '
-sys.stdout.buffer.write(data.replace(b'( ', b'('))
-""")
-        printer.chmod(0o755)
-        blobs = {
-            'clean.hcfg': b'a.B( 1)\n',
-            'changed.hcfg': b'a.B("changed")\n',
-            'refuse.hcfg': b'a.B("refuse")\n',
-            'unstable.hcfg': b'a.B("unstable")\n',
-            'original.hcfg': b'// expect: refuse\na.B("refuse")\n',
-            'app.hirsel': b'fn f() {}\n',
-            'core/core/lib.hirsel': b'fn header()\n',
-            'native.hirsel': b'pub fn native()\n',
-            'invalid.hirsel': b'// expect: refuse\nfn f(\n',
-        }
-        paths = {name: b'blob' for name in blobs}
-        with patch.object(format_cases, 'declared_foreign_sources', return_value={'native.hirsel'}):
-            rows = fmt_corpus.audit_rows(paths, blobs, printer, None)
-        self.assertEqual({r['path']: r['outcome'] for r in rows}, {
-            'clean.hcfg': 'canonical-drift', 'changed.hcfg': 'oracle-mismatch',
-            'refuse.hcfg': 'formatter-refusal', 'unstable.hcfg': 'non-idempotent',
-            'original.hcfg': 'original-only', 'invalid.hirsel': 'syntax-refusal',
-            'app.hirsel': 'stable', 'core/core/lib.hirsel': 'stable', 'native.hirsel': 'stable',
-        })
-        modes = {row[0] if len(row) == 2 else 'data' for row in self.log_rows(log)}
-        self.assertEqual(modes, set(fmt_corpus.MODES))
-
-    def test_inventory_reads_one_exact_git_tree_and_its_original_blobs(self):
-        import fmt_corpus
-
-        unusual = 'core/front/cases/space and newline\nname.hirsel'
-        source = self.write(unusual, '')
-        original = b'fn f() {}\r\n'
-        source.write_bytes(original)
-        self.write('config.hcfg', 'demo.Config()\n')
-        (self.root / 'link.hirsel').symlink_to(source)
-        self.git('add', '.')
-        self.git('commit', '-qm', 'inventory fixture')
-        candidate = self.git('rev-parse', 'HEAD').strip()
-        source.write_text('worktree bytes')
-        self.write('untracked.hirsel', 'untracked bytes')
-
-        sha, paths = fmt_corpus.tracked_corpus(candidate)
-        self.assertEqual(sha, candidate)
-        self.assertEqual(set(paths), {
-            'config.hcfg', 'core/front/cases/case.hirsel', 'core/front/cases/deleted.hirsel',
-            'core/front/cases/legacy.hirsel', unusual,
-        })
-        self.assertEqual(fmt_corpus.committed_bytes(paths)[unusual], original)
-
-    def test_modes_come_only_from_the_pinned_projection_of_the_exact_manifest_bytes(self):
-        manifest = self.write('core/programs/ffi_laws/hirsel.hcfg', 'pkg_v1.Package(foreign: Some(native))\n')
-        projection = {'version': 1, 'root': 'pkg_v1.Package', 'value': {
-            'sources': [('native.hirsel', 'native')],
-            'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
-        }}
-        key = format_cases.hcfg.projection_key('--auto', manifest.read_bytes())
-        raw = json.dumps({key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''}}).encode()
-        pinned = self.root / 'pinned.json'
-        pinned.write_bytes(raw)
-        digest = hashlib.sha256(raw).hexdigest()
-        other = self.write('other.json', '{}')
-        self.enterContext(patch.dict(os.environ, HIRSEL_CONFIG_PROJECTIONS=str(other)))
-        paths = ['core/programs/ffi_laws/hirsel.hcfg', 'core/programs/ffi_laws/native.hirsel',
-                 'core/core/int.hirsel', 'core/front/cases/bad.hirsel']
-        data = {paths[0]: manifest.read_bytes(), paths[1]: b'pub fn f()\n', paths[2]: b'pub fn g()\n',
-                paths[3]: b'// expect: refuse LANG-5 at 1:1\nfn f(\n'}
-        with format_cases.declared_projection(pinned, digest) as project:
-            self.assertEqual(format_cases.corpus(paths, data.__getitem__, project), {
-                paths[0]: ('data', None), paths[1]: ('foreign', None), paths[2]: ('signatures', None),
-                paths[3]: ('source', ('refuse', '// expect: refuse LANG-5 at 1:1')),
-            })
-            manifest.write_text('pkg_v1.Package(foreign: None)\n')
-            with self.assertRaisesRegex(ValueError, 'stale config projections'):
-                format_cases.corpus(paths, lambda path: (self.root / path).read_bytes(), project)
-        with self.assertRaisesRegex(ValueError, 'differ from pin'):
-            format_cases.declared_projection(pinned, '0' * 64).__enter__()
-        with self.assertRaises(FileNotFoundError):
-            format_cases.declared_projection(self.root / 'absent.json', digest).__enter__()
-
-    def test_direct_write_prepares_every_case_and_writes_nothing_after_any_refusal(self):
-        import format_printer
-        printer = self.write('printer', '#!/bin/sh\nread -r line\n'
-                             'case "$line" in *broken*) echo refused >&2; exit 65;; esac\n'
-                             'printf "%s\\n" "$line" | tr a-z A-Z\n')
-        printer.chmod(0o755)
-        cases = {'core/std/a.hirsel': 'source', 'core/std/b.hirsel': 'source'}
-        self.write('core/std/a.hirsel', 'fn a\n')
-        self.write('core/std/b.hirsel', 'broken\n')
-        stderr = io.StringIO()
-        with redirect_stderr(stderr):
-            self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=True), 1)
-        self.assertIn('core/std/b.hirsel: source formatter refused: refused', stderr.getvalue())
-        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'fn a\n')
-        self.write('core/std/b.hirsel', 'FN B\n')
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=False), 1)
-        self.assertEqual(stdout.getvalue(), 'core/std/a.hirsel\n')
-        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'fn a\n')
-        self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=True), 0)
-        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'FN A\n')
-        self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=False), 0)
-
-    def test_direct_check_and_write_reject_noncanonical_and_non_idempotent_outputs(self):
-        import format_printer
-        printer = self.write('idemp-printer', '#!/usr/bin/env python3\nimport sys\n'
-                             'data = sys.stdin.buffer.read()\n'
-                             'if b"unstable" in data:\n'
-                             '    sys.stdout.buffer.write(data + b" ")\n'
-                             'else:\n'
-                             '    sys.stdout.buffer.write(data.replace(b"( ", b"("))\n')
-        printer.chmod(0o755)
-        self.write('clean.hcfg', 'a.B( 1)\n')
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            status = format_printer.format_cases_with(self.root, printer, {'clean.hcfg': 'data'}, write=False)
-        self.assertEqual(status, 1)
-        self.assertEqual(stdout.getvalue(), 'clean.hcfg\n')
-        self.assertEqual(stderr.getvalue(), '')
-        self.assertEqual((self.root / 'clean.hcfg').read_text(), 'a.B( 1)\n')
-
-        self.write('unstable.hcfg', 'a.B("unstable")\n')
-        cases = {'clean.hcfg': 'data', 'unstable.hcfg': 'data'}
-        for write in (False, True):
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = format_printer.format_cases_with(self.root, printer, cases, write=write)
-            self.assertEqual(status, 1, f'write={write}')
-            self.assertIn('unstable.hcfg: data formatter refused: non-idempotent', stderr.getvalue(), f'write={write}')
-            self.assertEqual(stdout.getvalue(), '', f'write={write}')
-            self.assertEqual((self.root / 'clean.hcfg').read_text(), 'a.B( 1)\n', f'write={write}')
-            self.assertEqual((self.root / 'unstable.hcfg').read_text(), 'a.B("unstable")\n', f'write={write}')
 
 if __name__ == '__main__':
     unittest.main()

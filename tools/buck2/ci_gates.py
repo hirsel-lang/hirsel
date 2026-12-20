@@ -14,7 +14,6 @@ from gate_paths import Changes, ROOT, under
 
 sys.path.insert(0, str(ROOT / 'tools'))
 from check_ci_reach import check as check_ci_reach
-import format_printer
 
 
 DARWIN_IMPORT_LAW = 'root//:desktop-runtime-archives-darwin-import-law'
@@ -77,13 +76,28 @@ def check_settings_reference(launch, operator, build=build_executable):
         return subprocess.run(command, cwd=ROOT, env=env).returncode
 
 
-def check_cases(paths, full_tree):
-    """Check changed cases, or every tracked case, with Direct without rewriting them."""
-    present = [p for p in paths if p.endswith(format_printer.format_cases.SUFFIXES)
-               and (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
+FORMAT_CASES = 'compiler/hirsel-format-cases'
+CASE_SUFFIXES = ('.hirsel', '.hcfg')
+
+
+def check_cases(paths, full_tree, build=build_executable):
+    """Check changed cases, or every workspace case, with the tree's formatter without rewriting them."""
+    present = [p for p in paths if p.endswith(CASE_SUFFIXES) and (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
     if not full_tree and not present:
         return 0
-    return format_printer.run_cases(ROOT, [] if full_tree else [str(ROOT / p) for p in present], write=False)
+    listed = subprocess.run(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                            cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout.split(b'\0')
+    workspace = b'\0'.join(sorted({p for p in listed if p and (ROOT / os.fsdecode(p)).is_file()
+                                    and not (ROOT / os.fsdecode(p)).is_symlink()}))
+    compiler = build(COMPILER)
+    # The compiler writes only beneath its workspace, so the tool builds into a scratch member path.
+    with tempfile.TemporaryDirectory(prefix='format-cases-', dir=ROOT / 'compiler') as scratch:
+        tool = Path(scratch) / 'format-cases'
+        subprocess.run([str(compiler), 'build', FORMAT_CASES.removeprefix('compiler/'), '--frozen',
+                        '-o', str(tool.relative_to(ROOT / 'compiler')), '--grant', 'Stdout', '--grant', 'Stderr',
+                        '--grant', 'Stdin', '--grant', 'ReadOnlyDir=/'], cwd=ROOT / 'compiler', check=True)
+        return subprocess.run([str(tool), 'check', str(ROOT), *([] if full_tree else present)],
+                              input=workspace).returncode
 
 
 def settings_selection(paths):
@@ -160,7 +174,7 @@ def main(argv=None):
             ('settings', launch or operator, lambda: check_settings_reference(launch, operator, build)),
             ('compiler-metadata', 'compiler-metadata' in selected, lambda: check_compiler_metadata(build)),
             ('cases', 'cases' in selected and (args.full_tree or any(p.endswith(('.hirsel', '.hcfg')) for p in paths)),
-             lambda: check_cases(paths, args.full_tree)),
+             lambda: check_cases(paths, args.full_tree, build)),
         )
         for name, enabled, check in checks:
             if enabled:

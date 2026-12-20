@@ -1,0 +1,401 @@
+// format-cases: check the workspace's formatter cases with the formatter built from this tree.
+//
+//   format-cases check ROOT [PATH...] < NUL-separated workspace files
+//
+// Stdin lists the regular files of the workspace at the absolute path ROOT, relative to it. The
+// cases are every listed `.hcfg` file, and every `.hirsel` file under a source root or
+// declared as a foreign module by a listed manifest, except files under `reports` and
+// fixtures whose `// expect: refuse|gap|resource` line keeps their original bytes. With
+// PATHs only those listed files are checked. Each case is formatted twice in its mode; the
+// differing paths print to stdout and refusals to stderr, and either exits 1.
+
+fn source_roots() -> List[String] {
+    ["core/core", "core/std", "core/front/cases", "core/programs", "core/langarena"]
+}
+
+type Mode: key = Source | Signatures | Foreign | Data
+
+fn starts(b: Bytes, prefix: Bytes) -> bool {
+    list.len(b) >= list.len(prefix) && list.slice(b, 0, list.len(prefix)) == prefix
+}
+
+fn ends(b: Bytes, suffix: Bytes) -> bool {
+    let n = list.len(b)
+    let m = list.len(suffix)
+    n >= m && list.slice(b, n - m, n) == suffix
+}
+
+fn under(path: Bytes, root: String) -> bool {
+    let r = string.as_bytes(root)
+    starts(path, r) && (list.len(path) == list.len(r) || path[list.len(r)] == b'/')
+}
+
+fn has_part(path: Bytes, part: Bytes) -> bool {
+    let mut start = 0u64
+    for i in 0u64 .. list.len(path) + 1 {
+        if i == list.len(path) || path[i] == b'/' {
+            if list.slice(path, start, i) == part {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+fn parent(path: Bytes) -> Bytes {
+    let mut cut = 0u64
+    for i in 0u64 .. list.len(path) {
+        if path[i] == b'/' {
+            cut = i + 1
+        }
+    }
+    clone(list.slice(path, 0, cut))
+}
+
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == 0x0b || b == 0x0c
+}
+
+fn skip_space(text: Bytes, from: u64) -> u64 {
+    let mut at = from
+    while at < list.len(text) && is_space(text[at]) {
+        at += 1
+    }
+    at
+}
+
+/// A line `// expect: refuse|gap|resource` marks a fixture that keeps its original bytes.
+fn keeps_original(text: Bytes) -> bool {
+    let n = list.len(text)
+    let mut line = 0u64
+    while line < n {
+        let mut at = skip_space(text, line)
+        if at + 1 < n && text[at] == b'/' && text[at + 1] == b'/' {
+            at = skip_space(text, at + 2)
+            if starts(list.slice(text, at, n), b"expect:") {
+                at = skip_space(text, at + 7)
+                let rest = list.slice(text, at, n)
+                for word in [b"refuse", b"gap", b"resource"] {
+                    let w = list.len(word)
+                    if starts(rest, word) && (list.len(rest) == w || !word_byte(rest[w])) {
+                        return true
+                    }
+                }
+            }
+        }
+        while line < n && text[line] != b'\n' {
+            line += 1
+        }
+        line += 1
+    }
+    false
+}
+
+fn word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b >= 0x80
+}
+
+fn token_bytes(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> View[Bytes] in doc {
+    let t = source.hcfg.token(doc, source.hcfg.node(doc, id).token)
+    let start: u64 = int.widen(t.span.start)
+    list.slice(doc.source, start, source.lex.end(t.span))
+}
+
+/// The contents of a plain string literal node, or None.
+fn string_value(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[Bytes] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL || source.hcfg.token(doc, n.token).kind != source.lex.STRING {
+        return None
+    }
+    let spelled = token_bytes(doc, id)
+    let len = list.len(spelled)
+    if len < 2 || spelled[0] != b'"' {
+        return None
+    }
+    Some(clone(list.slice(spelled, 1, len - 1)))
+}
+
+/// The value of the labelled argument `label` of a call or root node.
+fn argument(doc: source.hcfg.Document, call: source.hcfg.NodeId, label: Bytes) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, call)
+    for k in 0u32 .. n.count {
+        let c = source.hcfg.child(doc, call, k)
+        if source.hcfg.node(doc, c).kind == source.hcfg.LABELLED && token_bytes(doc, c) == label {
+            return Some(source.hcfg.child(doc, c, 0))
+        }
+    }
+    None
+}
+
+/// The argument of `Some(x)`, or None for anything else.
+fn some(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind == source.hcfg.CALL && n.count == 1 && token_bytes(doc, id) == b"Some" {
+        return Some(source.hcfg.child(doc, id, 0))
+    }
+    None
+}
+
+/// The node's children when it is a list, else none.
+fn items(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> List[source.hcfg.NodeId] {
+    let mut out: List[source.hcfg.NodeId] = list.new()
+    let n = source.hcfg.node(doc, id)
+    if n.kind == source.hcfg.LIST {
+        for k in 0u32 .. n.count {
+            list.push(mut out, source.hcfg.child(doc, id, k))
+        }
+    }
+    take out
+}
+
+/// The first element of a tuple node and its second, when both are string literals.
+fn string_pair(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[(Bytes, Bytes)] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.TUPLE || n.count < 2 {
+        return None
+    }
+    let Some(take a) = string_value(doc, source.hcfg.child(doc, id, 0)) else { return None }
+    let Some(take b) = string_value(doc, source.hcfg.child(doc, id, 1)) else { return None }
+    Some((take a, take b))
+}
+
+fn module_name(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[Bytes] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.TUPLE || n.count < 1 {
+        return None
+    }
+    string_value(doc, source.hcfg.child(doc, id, 0))
+}
+
+/// Every source a package manifest declares as the only file of a foreign module.
+fn add_foreign(manifest: Bytes, text: Bytes, mut foreign: List[Bytes]) {
+    let Ok(doc) = source.hcfg.read(clone(text), source.hcfg.limits()) else { return }
+    let root = source.hcfg.root()
+    let type_at: u64 = int.widen(source.hcfg.node(doc, root).token.index) + 2
+    if type_at >= list.len(doc.tokens) {
+        return
+    }
+    let t = doc.tokens[type_at]
+    let start: u64 = int.widen(t.span.start)
+    let mut package = root
+    if list.slice(doc.source, start, source.lex.end(t.span)) == b"Workspace" {
+        let Some(field) = argument(doc, root, b"root_package") else { return }
+        let Some(inner) = some(doc, field) else { return }
+        package = inner
+    }
+    let Some(field) = argument(doc, package, b"foreign") else { return }
+    let Some(declared) = some(doc, field) else { return }
+    let Some(sources) = argument(doc, package, b"sources") else { return }
+    let dir = parent(manifest)
+    for entry in items(doc, declared) {
+        let Some(take module) = module_name(doc, entry) else { continue }
+        let mut matches: List[Bytes] = list.new()
+        for row in items(doc, sources) {
+            let Some((take file, take owner)) = string_pair(doc, row) else { continue }
+            if owner == module {
+                list.push(mut matches, take file)
+            }
+        }
+        if list.len(matches) == 1 {
+            let mut path = clone(dir)
+            list.append(mut path, matches[0])
+            list.push(mut foreign, take path)
+        }
+    }
+}
+
+/// Whether the path is a formatter case before its bytes are read.
+fn selected_case(path: Bytes, foreign: List[Bytes]) -> bool {
+    if !(ends(path, b".hirsel") || ends(path, b".hcfg")) || has_part(path, b"reports") {
+        return false
+    }
+    if ends(path, b".hcfg") || list.contains(foreign, path) {
+        return true
+    }
+    for r in source_roots() {
+        if under(path, r) {
+            return true
+        }
+    }
+    false
+}
+
+/// The mode a case is formatted in, or None when the path is no case or its bytes are kept.
+fn case_mode(path: Bytes, text: Bytes, foreign: List[Bytes]) -> Option[Mode] {
+    if !selected_case(path, foreign) || keeps_original(text) {
+        return None
+    }
+    if ends(path, b".hcfg") {
+        return Some(Data)
+    }
+    if list.contains(foreign, path) {
+        return Some(Foreign)
+    }
+    if under(path, "core/core") && !under(path, "core/core/tests") {
+        return Some(Signatures)
+    }
+    Some(Source)
+}
+
+fn mode_name(m: Mode) -> String {
+    match m {
+        Source => "source",
+        Signatures => "signatures",
+        Foreign => "foreign",
+        Data => "data",
+    }
+}
+
+fn format_once(m: Mode, raw: Bytes) -> Result[Bytes, String] {
+    let limits = source.hcfg.limits()
+    if list.len(raw) > limits.bytes {
+        return Error("exceeds the formatter's byte limit")
+    }
+    let result = match m {
+        Data => format.data(clone(raw), limits),
+        Source => format.program(clone(raw), limits.bytes, Source),
+        Signatures => format.program(clone(raw), limits.bytes, Signatures),
+        Foreign => format.program(clone(raw), limits.bytes, Foreign),
+    }
+    match result {
+        Ok(f) => Ok(clone(f.text)),
+        Error(failure) => {
+            let label = "input"
+            let detail = match m {
+                Data => match format.data_diagnostic(label, raw, failure) {
+                    Some((_, take text)) => Some(take text),
+                    None => None,
+                },
+                _ => format.diagnostic(label, raw, failure),
+            }
+            match detail {
+                Some(take text) => Error(take text),
+                None => Error(match failure {
+                    Changed => "layout changed the program",
+                    TooLarge => "output too large",
+                    _ => "refused",
+                }),
+            }
+        }
+    }
+}
+
+/// ROOT/rel as a path relative to the granted host root directory.
+fn joined(top: String, rel: Bytes) -> Option[String] {
+    let t = string.as_bytes(top)
+    if list.is_empty(t) || t[0] != b'/' {
+        return None
+    }
+    let mut path = clone(list.slice(t, 1, list.len(t)))
+    list.push(mut path, b'/')
+    list.append(mut path, rel)
+    match string.from_utf8(take path) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn main(a: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir) -> Result[(), Exit] waits {
+    let usage = "usage: format-cases check ROOT [PATH...] < NUL-separated workspace files\n"
+    let (Some(action), Some(top)) = (args.get(a, 0), args.get(a, 1)) else {
+        let _ = stderr.write(err, usage)
+        return Error(Exit(status: 2))
+    }
+    if action != "check" {
+        let _ = stderr.write(err, usage)
+        return Error(Exit(status: 2))
+    }
+    let mut listed: Bytes = list.new()
+    std.io.read_all(input, mut listed) ?=> |_| Exit(status: 74)
+    let mut present: List[Bytes] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(listed) {
+        if listed[i] == 0 {
+            if i > start {
+                list.push(mut present, clone(list.slice(listed, start, i)))
+            }
+            start = i + 1
+        }
+    }
+    if start < list.len(listed) {
+        list.push(mut present, clone(list.slice(listed, start, list.len(listed))))
+    }
+    let mut selected: List[Bytes] = list.new()
+    if args.len(a) == 2 {
+        selected = clone(present)
+    } else {
+        for i in 2u64 .. args.len(a) {
+            let Some(p) = args.get(a, i) else { break }
+            let name = clone(string.as_bytes(p))
+            if !list.contains(present, name) {
+                let _ = stderr.write(err, "format-cases: \(p): not a workspace file\n")
+                return Error(Exit(status: 2))
+            }
+            list.push(mut selected, take name)
+        }
+    }
+    let mut candidates: List[Bytes] = list.new()
+    for p in selected {
+        if ends(p, b".hirsel") || ends(p, b".hcfg") {
+            list.push(mut candidates, clone(p))
+        }
+    }
+    if list.is_empty(candidates) {
+        return Ok(())
+    }
+    let mut foreign: List[Bytes] = list.new()
+    for p in present {
+        if p == b"hirsel.hcfg" || ends(p, b"/hirsel.hcfg") {
+            let mut text: Bytes = list.new()
+            let Some(full) = joined(top, p) else { continue }
+            if let Ok(_) = std.file.read(root, mut text, full) {
+                add_foreign(p, text, mut foreign)
+            }
+        }
+    }
+    let mut failed = false
+    for p in candidates {
+        if !selected_case(p, foreign) {
+            continue
+        }
+        let Some(name) = string.view_utf8(p) else { continue }
+        let name = string.from(name)
+        let mut raw: Bytes = list.new()
+        let Some(full) = joined(top, p) else { continue }
+        if let Error(_) = std.file.read(root, mut raw, full) {
+            let _ = stderr.write(err, "\(name): cannot read\n")
+            failed = true
+            continue
+        }
+        let Some(m) = case_mode(p, raw, foreign) else { continue }
+        let first = match format_once(m, raw) {
+            Ok(take t) => take t,
+            Error(take reason) => {
+                let _ = stderr.write(err, "\(name): \(mode_name(m)) formatter refused: \(reason)\n")
+                failed = true
+                continue
+            }
+        }
+        if first == raw {
+            continue
+        }
+        match format_once(m, first) {
+            Ok(take second) => {
+                if second != first {
+                    let _ = stderr.write(err, "\(name): \(mode_name(m)) formatter refused: non-idempotent\n")
+                } else {
+                    let _ = stdout.write(out, "\(name)\n")
+                }
+            }
+            Error(take reason) => {
+                let _ = stderr.write(err, "\(name): \(mode_name(m)) formatter refused: second pass failed: \(reason)\n")
+            }
+        }
+        failed = true
+    }
+    if failed {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

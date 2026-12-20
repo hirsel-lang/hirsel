@@ -133,7 +133,7 @@ def python_gates(out, reads, root):
                            host=True, needs_llvm=False, data=qualification))
     out.append("\n" + call("hirsel_script_test", name="test-ci-dispatch", script="tools/tests/ci_dispatch.py",
                            host=True, needs_llvm=False,
-                           data=["tools/ci-dispatch", "tools/editor_clients.py", "//tools/toolchain-dist:release_version.py",
+                           data=["tools/ci-dispatch", "//tools/toolchain-dist:release_version.py",
                                  "//tools/toolchain-dist:release_decision.py", "//tools/toolchain-dist:fixtures/verification.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-bb9-accept", script="tools/bb9/test_accept.py",
                            needs_llvm=False, data=["tools/bb9/accept.py", "tools/bb9/observe.py"]))
@@ -143,8 +143,7 @@ def python_gates(out, reads, root):
                                  "tools/external-dx/fixtures/install.sh", "tools/external-dx/fixtures/curl",
                                  "tools/external-dx/fixtures/hirsel"]))
     out.append("\n" + call("hirsel_script_test", name="test-fmt", script="tools/tests/fmt.py", host=True,
-                           data=["//tools/buck2:" + file for file in ("fmt.py", "lint.py", "ci_gates.py", "gate_paths.py")]
-                                + ["tools/fmt_corpus.py", "tools/format_printer.py", "tools/format_cases.py"]))
+                           data=["//tools/buck2:" + file for file in ("fmt.py", "lint.py", "ci_gates.py", "gate_paths.py")]))
     out.append("\n" + call("genrule", name="test-identity", srcs=["tools/tests/_support/identity.go"],
                            remote=True, out="identity", executable=True,
                            cmd='export GOROOT="$PWD/$(location //tools/buck2:fixture-go)" GOCACHE="$TMP/cache" '
@@ -228,7 +227,7 @@ def python_gates(out, reads, root):
           "//tools/decoder-fuzz:fixtures.py", "core/tests/decoder-corpus/qpack.json",
           "core/tools/pinned_workspace.py", "//tools/toolchain-dist:hcfg.py"] + std_inputs),
         ("test-recovery-fuzz", "tools/tests/test_recovery_fuzz.py",
-         ["tools/recovery_fuzz.py", "tools/frontend_fuzz.py"]),
+         ["tools/recovery_fuzz.py"]),
         ("test-store-chaos", "tools/store-chaos/test_harness.py",
          ["tools/store-chaos/history.py", "tools/store-chaos/linux.py", "tools/store-chaos/log_writes.py",
           "tools/store-chaos/recover.py", "tools/store-chaos/relay.py", "tools/store-chaos/linux_recovery.py",
