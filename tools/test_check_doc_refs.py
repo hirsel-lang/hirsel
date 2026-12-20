@@ -68,20 +68,21 @@ class OnboardingReleaseVersionTest(unittest.TestCase):
             self.assertTrue(any('docs/FAQ.md' in err and 'v0.5.2-pre' in err for err in errors), errors)
             self.assertTrue(any('docs/FIRST-DAY.md' in err and 'v0.5.0-pre' in err for err in errors), errors)
 
-    def test_untagged_staged_release_note_ignored_in_git_repo(self) -> None:
+    def test_prospective_notes_require_a_tag_even_in_a_tagless_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _seed_onboarding(root, 'v0.5.2-pre')
-            _write(root, 'docs/releases/v0.6.0-pre.md', '# Staged Release\n')
             subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=root, check=True)
-            subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=root, check=True)
-            subprocess.run(['git', 'add', '.'], cwd=root, check=True)
-            subprocess.run(['git', 'commit', '-qm', 'init'], cwd=root, check=True)
-            subprocess.run(['git', 'tag', 'v0.5.2-pre'], cwd=root, check=True)
+            _write(root, 'docs/releases/v0.6.0-pre.md', '> Prospective release notes on `main`\n')
+            with self.assertRaisesRegex(ValueError, 'no published release notes'):
+                check_doc_refs.latest_release_tag(root)
+            _seed_onboarding(root, 'v0.5.2-pre')
+            self.assertEqual(list(check_doc_refs.check_onboarding_release_versions(root)), [])
+            blob = subprocess.check_output(['git', 'hash-object', '-w', 'README.md'], cwd=root, text=True).strip()
+            subprocess.run(['git', 'tag', 'v0.5.2-pre', blob], cwd=root, check=True)
+            _write(root, 'docs/releases/v0.5.3-pre.md', '# Staged Release\n')
             self.assertEqual(check_doc_refs.latest_release_tag(root), 'v0.5.2-pre')
             self.assertEqual(list(check_doc_refs.check_onboarding_release_versions(root)), [])
-            subprocess.run(['git', 'tag', 'v0.6.0-pre'], cwd=root, check=True)
+            subprocess.run(['git', 'tag', 'v0.6.0-pre', blob], cwd=root, check=True)
             self.assertEqual(check_doc_refs.latest_release_tag(root), 'v0.6.0-pre')
             errors = list(check_doc_refs.check_onboarding_release_versions(root))
             self.assertTrue(any('v0.6.0-pre' in err for err in errors), errors)

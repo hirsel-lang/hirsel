@@ -249,16 +249,20 @@ def git_release_tags(root):
 
 def latest_release_tag(root):
     releases_dir = root / 'docs/releases'
-    candidates = {}
+    git_tags = git_release_tags(root)
+    tagged = {}
+    published_notes = {}
     for path in releases_dir.glob('v*.md'):
         key = release_tag_key(path.stem)
-        if key is not None:
-            candidates[path.stem] = key
-    if not candidates:
-        raise ValueError('docs/releases: no release note files found')
-    git_tags = git_release_tags(root)
-    published = {tag: key for tag, key in candidates.items() if tag in git_tags}
-    pool = published or candidates
+        if key is None:
+            continue
+        if path.stem in git_tags:
+            tagged[path.stem] = key
+        elif not path.read_text(encoding='utf-8').startswith('> Prospective release notes'):
+            published_notes[path.stem] = key
+    pool = tagged or published_notes
+    if not pool:
+        raise ValueError('docs/releases: no published release notes found')
     return max(pool, key=pool.__getitem__)
 
 
