@@ -317,6 +317,11 @@ def build_reply(result):
         raise ValueError(f'build exit {result.returncode} without JSON: {result.stdout!r} {result.stderr!r}') from None
 
 
+def build_stop(reply):
+    reachable = (reply.get('result') or {}).get('reachable') or {}
+    return reachable.get('first_stops') or reply.get('diagnostics') or reply.get('error')
+
+
 def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=None, only=None, report=None,
         backend='direct', optimize=True):
     available = fixtures(root)
@@ -488,8 +493,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         else:
                             if not declared['steps_only']:
                                 if built.returncode or not product.get('accepted') or not product.get('native'):
-                                    stop = (product.get('reachable') or {}).get('first_stops') or reply.get('diagnostics') or reply.get('error')
-                                    raise ValueError(f'build exit {built.returncode}: {stop}; '
+                                    raise ValueError(f'build exit {built.returncode}: {build_stop(reply)}; '
                                                      f'{built.stderr.decode(errors="replace")}')
                                 if declared['relink_net'] and not product['native'].get('linked'):
                                     raise ValueError('primary build before relink-net did not link')
@@ -522,7 +526,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     re_reply = build_reply(re_built)
                                     re_product = re_reply['result'] or {}
                                     if re_built.returncode or not re_product.get('accepted') or not re_product.get('native'):
-                                        raise ValueError(f'relink-net build exit {re_built.returncode}: {re_reply.get("error")}')
+                                        raise ValueError(f'relink-net build exit {re_built.returncode}: {build_stop(re_reply)}')
                                     if not re_product['native'].get('linked'):
                                         raise ValueError('the executable key did not relink on changed Net rules')
                                     if re_product['native']['identity'] == prev_identity:
@@ -692,7 +696,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     b_reply = build_reply(b_res)
                                     b_prod = b_reply['result'] or {}
                                     if b_res.returncode or not b_prod.get('accepted') or not b_prod.get('native'):
-                                        raise ValueError(f'step build exit {b_res.returncode}: {b_reply.get("error")}')
+                                        raise ValueError(f'step build exit {b_res.returncode}: {build_stop(b_reply)}')
                                     nat = b_prod['native']
                                     if 'rechecked' in step:
                                         assert b_prod['rechecked'] == step['rechecked'], f'rechecked {b_prod["rechecked"]} != {step["rechecked"]}'
