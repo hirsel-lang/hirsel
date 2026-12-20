@@ -1,0 +1,192 @@
+fn extract(b: Build, dest: String, tree: String, paths: List[String]) -> Result[(), String] waits {
+    let dir = std.dir.create_dir_all(b.root, dest) ?=> |_| "cannot create \(dest)"
+    let mut args: List[
+        String,
+    ] = ["-C", "../..", "archive", "--output=\(b.base)/\(dest)/sources.tar", clone(tree)]
+    add_flags(mut args, paths)
+    let _ = run(b, "git", args)?
+    let _ = capture(b, command("tar", dest, ["-xf", "sources.tar"]))?
+    std.file.remove(dir, "sources.tar") ?=> |_| "cannot remove \(dest)/sources.tar"
+    Ok(())
+}
+
+fn compiler_identity(version: String) -> Result[String, String] {
+    let Some((_, rest)) = string.split_once(version, "\ncompiler ") else {
+        return Error("expected hirsel --version")
+    }
+    let Some((id, _)) = string.split_once(rest, "\n") else {
+        return Error("missing compiler identity")
+    }
+    let _ = std.hex.decode_fixed32(id) ?=> |_| "invalid compiler identity"
+    Ok(clone(id))
+}
+
+fn cli_source(name: String) -> String {
+    let revision = match name {
+        "startup_version_core"
+            | "startup_version_laws"
+            | "serve_settings_cli" => "5d6f88bc4061b54815c9f4dc2924140f12dd3166",
+        _ => "9e5339038af66a79f2042501b6f6584db60546de",
+    }
+    "\(revision):compiler/hirsel-cli-args/\(name).hirsel"
+}
+
+fn staged_cli(b: Build, args: List[String]) -> Result[String, String] waits {
+    let reply = tool.command.run(
+        b.tasks,
+        b.tools,
+        command("host-cli", "", args),
+        tool.command.Limits(stdout: 1048576, stderr: 1048576),
+        Never,
+    )?
+    tool.command.success("host-cli", take reply)
+}
+
+fn host_sources(b: Build, digest: String) -> Result[(), String] waits {
+    let _ = std.hex.decode_fixed32(digest) ?=> |_| "invalid resident compiler digest"
+    let _ = std.dir.create_dir_all(b.root, "host/args") ?=> |_| "cannot stage arguments"
+    let groups: List[
+        (String, String, List[String]),
+    ] = [
+        (
+            "hirsel-cli-args",
+            "host/args",
+            [
+                "types",
+                "pkg_archive_core",
+                "pkg_archive_lock",
+                "flags",
+                "tool_flags",
+                "commands",
+                "operate_commands",
+                "profile_commands",
+                "parse",
+                "schema",
+                "defs",
+                "describe",
+                "render",
+                "compiler_flags_core",
+                "show_settings_cli",
+                "serve_settings_cli",
+                "startup_cmds",
+                "startup_version_core",
+                "startup_version_laws",
+                "show_settings_laws",
+            ],
+        ),
+        ("hirsel-source", "source", ["lex", "number", "hcfg", "keys"]),
+        (
+            "hirsel-guest-eval",
+            "evaluator",
+            [
+                "docs_library",
+                "environment_plan",
+                "show_settings",
+                "saved_plan",
+                "remote_build_plan",
+                "remote_test_client_plan",
+            ],
+        ),
+        ("hirsel-unicode-text", "unicode", ["grapheme", "grapheme_tables", "width"]),
+    ]
+    for (from, to, sources) in groups {
+        let dest = std.dir.narrow(b.root, to) ?=> |_| "cannot open \(to)"
+        for name in sources {
+            let raw = if to == "host/args" {
+                run(b, "git", ["show", cli_source(name)])?
+            } else {
+                run(b, "cat", ["../../compiler/\(from)/\(name).hirsel"])?
+            }
+            std.file.replace(dest, "\(name).hirsel", raw) ?=> |_| "cannot stage \(name)"
+        }
+    }
+    let _ = run(
+        b,
+        "patch",
+        ["--quiet", "-p3", "-d", "host/args", "-i", "../../native/settings.patch"],
+    )?
+    let identity = compiler_identity(staged_cli(b, ["--version"])?)?
+    let mut unit = "pub fn compiler_identity() -> String { \"\(identity)\" }\n"
+    string.push(mut unit, "pub fn resident_digest() -> String { \"\(digest)\" }\n")
+    for name in ["operator", "launch"] {
+        let text = string.lossy_utf8(run(b, "cat", ["../../docs/\(name)-settings.md"])?)
+        string.push(mut unit, "pub fn \(name)_reference() -> String {\n    ")
+        std.json.push_quoted(mut unit, text)
+        string.push(mut unit, "\n}\n")
+    }
+    let out = std.dir.narrow(b.root, b.out) ?=> |_| "missing stage directory"
+    if let Error(NotFound) = std.dir.stat(out, "packed-place") {
+        tool.scratch.with_dir(
+            out,
+            "worker-",
+            scoped fn(_tmp: Dir, name: String) -> Result[(), String] waits {
+                let path = "\(b.out)/\(name)"
+                extract(b, path, "23b6f28e", ["compiler"])?
+                worker(b, "\(path)/compiler")
+            },
+        )?
+    }
+    let packed = std.sha256.hex_of(artifact(out, "packed-place")?.sha256)
+    string.push(mut unit, "pub fn packed_digest() -> String { \"\(packed)\" }\n")
+    write(b.root, "host/args/reference.hirsel", unit)
+}
+
+fn stage_packages(b: Build, digest: String) -> Result[(), String] waits {
+    extract(
+        b,
+        b.out,
+        "fa1f739c1ad11d763bca223d52ff5ebd40451844:crates/hirsel-core-rt",
+        ["include", "pack-runtime", "pack-ops"],
+    )?
+    for package in ["pack-ops", "pack-runtime"] {
+        let dest = std.dir.create_dir_all(b.root, package) ?=> |_| "missing \(package)"
+        let from = "\(b.out)/\(package)"
+        let mut files: List[std.dir.Entry] = []
+        std.dir.list(b.root, mut files, Some(clone(from))) ?=> |_| "cannot list \(from)"
+        for f in files {
+            if f.name == "hirsel.hcfg"
+                || string.ends_with(f.name, ".hirsel")
+                || string.ends_with(f.name, ".a") {
+                let mut raw: Bytes = []
+                std.file.read(b.root, mut raw, "\(from)/\(f.name)") ?=> |_| "cannot read \(f.name)"
+                std.file.replace(dest, f.name, raw) ?=> |_| "cannot stage \(f.name)"
+            }
+        }
+    }
+    host_sources(b, digest)?
+    for (name, extra) in [("native", "api"), ("exec", "worker")] {
+        let file = "pack-runtime/\(name).hirsel"
+        let mut data = read(b.root, file)?
+        string.push(mut data, read(b.root, "native/\(extra).hirsel")?)
+        write(b.root, file, data)?
+    }
+    Ok(())
+}
+
+fn required(argv: Args, index: u64, name: String) -> Result[String, String] {
+    let Some(value) = args.get(argv, index) else {
+        return Error("missing \(name)")
+    }
+    tool.verdict.expect(value != "", "missing \(name)")?
+    Ok(clone(value))
+}
+
+fn stage(b: Build, argv: Args) -> Result[(), String] waits {
+    let mut editor = "ld.lld"
+    let mut headers = ""
+    if b.target == "linux-x86_64" {
+        stage_packages(b, required(argv, 4, "compiler digest")?)?
+    } else if b.darwin {
+        editor = "ld64.lld"
+        headers = required(argv, 5, "Darwin headers")?
+        let stub = required(argv, 6, "libSystem.tbd")?
+        let frameworks = required(argv, 7, "Darwin frameworks")?
+        let _ = run(b, "ln", ["-sfn", take stub, "\(b.out)/libSystem.tbd"])?
+        for framework in ["CoreFoundation", "Security"] {
+            let _ = run(b, "cp", ["-R", "\(frameworks)/\(framework).framework", clone(b.out)])?
+        }
+    }
+    let _ = run(b, "ln", ["-sfn", "/usr/bin/\(editor)-21", "\(b.out)/\(editor)"])?
+    let _ = run(b, "install", ["-m", "500", "/usr/bin/clang-21", "\(b.out)/clang"])?
+    package_host(b, headers)
+}

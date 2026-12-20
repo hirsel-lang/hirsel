@@ -124,7 +124,7 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
 Use `hirsel_ci graph` to see the current packages, workspaces, edges and pins.
 Pack-host tracks its `mod` member in the workspace. Its `pack-ops` and
 `pack-runtime` members come from the
-pinned Git trees that [its staging script](../pack-host/native/stage.sh)
+pinned Git trees that [its staging driver](../pack-host/native/driver/stage.hirsel)
 uses. The graph reads their manifests from those trees, so Git must have the
 pinned commits, and refuses a tracked copy at a pinned member path. CI
 stages the host workspace separately and verifies its tracked lock. Building

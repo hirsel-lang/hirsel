@@ -5,6 +5,7 @@ platform=linux-x86_64
 extra=()
 case ${1:?expected rt-build or check} in
     kernel|static|retire|live|serving|places) step=$1 ;;
+    stage) tool=$(realpath -e "${2:?rt-build}"); platform=${3:-linux-x86_64} ;;
     targets)
         step=$1; tool=$(realpath -e "${2:?rt-build}"); extra=("$tool")
         workdir=$(realpath -m "${3:-tools/pack-host/.build/targets}") ;;
@@ -79,7 +80,7 @@ case $step in
         ;;
     system)
         names=(rt-build nm objcopy ar cc hirsel archive)
-        if [[ ${3:-} == stage ]]; then names+=(ln host-cli install); fi
+        if [[ $1 == stage ]]; then names+=(ln host-cli install git tar patch cat cp); fi
         case $platform in
             linux-x86_64)
                 out=$PWD/.build
@@ -191,3 +192,14 @@ if [[ $step != system ]]; then exit 0; fi
     "$tool" --runtime-build --emit=obj --target="$platform" "${inputs[@]}" services.hirsel operator/*.hirsel >"$out/core.o"
 )
 (cd "$out" && ./native-build "--hirsel-exec=$(<profiles)" ordinary "$platform" "$OLDPWD" "$HOME")
+
+if [[ $1 == stage ]]; then
+    stub=
+    frameworks=
+    if [[ $platform == darwin-arm64 ]]; then
+        stub=$(realpath -e "${LIBSYSTEM_TBD:?supply arm64 libSystem.tbd}")
+        frameworks=$(realpath -e "${DARWIN_FRAMEWORKS:?Apple framework search directory}")
+    fi
+    (cd "$out" && ./native-build "--hirsel-exec=$(<profiles)" stage "$platform" "$OLDPWD" "$HOME" \
+        "$(sha256sum "$H" | cut -d' ' -f1)" "${DARWIN_HEADERS:-$HOME/.local/share/zig-0.15.2/lib/libc/include/any-macos-any}" "$stub" "$frameworks")
+fi
