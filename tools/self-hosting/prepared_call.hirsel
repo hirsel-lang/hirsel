@@ -4,6 +4,8 @@ pub type Counts {
     files: u64,
     checked_definitions: u64,
     rechecked: u64,
+    compiled: u64,
+    reused: u64,
     source_bytes: u64,
     root: String,
     reachable: Option[check.BuildReach],
@@ -31,6 +33,8 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         files: files,
         checked_definitions: 0,
         rechecked: 0,
+        compiled: 0,
+        reused: 0,
         source_bytes: source_bytes,
         root: clone(root),
         reachable: None,
@@ -372,6 +376,7 @@ pub fn serve_resident(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit
 
 pub type WatchCheckCache {
     store: Option[self_host.BuildCache],
+    implicit: bool,
     reads: check.SourceReads,
     production_reads: check.SourceReads,
     members: List[String],
@@ -381,6 +386,7 @@ pub type WatchCheckCache {
 pub fn watch_check_cache() -> WatchCheckCache {
     WatchCheckCache(
         store: None,
+        implicit: false,
         reads: check.source_reads(true),
         production_reads: check.source_reads(true),
         members: list.new(),
@@ -533,6 +539,40 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
     Refused(take empty, [plain_diag("refusal", clone(why))])
 }
 
+// Bind a single last successful revision to this workspace and toolchain.
+// The source root deliberately changes on an edit. Per-body proofs, not
+// this locator, decide which checker rows and native members can be used.
+type Revision = (List[check.CachedBody], native.Members)
+
+fn revision_key(
+    store: self_host.BuildCache, member: String, input: check.MemberInput, shell: ShellInput,
+) -> Option[(Bytes, Bytes)] waits {
+    let Ok(take file) = host.open(store.workspace, clone(store.key_rel), Read) else { return None }
+    let mut f = take file
+    let meta = generation_platform.file(mut f)
+    let _ = host.close(take f)
+    let Ok(info) = meta else { return None }
+    if !info.effective_owner || info.links != 1 || info.mode & 511u32 != 384u32 { return None }
+    let Ok((dev, ino)) = stat_dir(store.workspace, ".") else { return None }
+    let scope = standalone.sha256_bytes(b"hirsel.build.revision.v1")
+    let mut key = clone(scope)
+    list.append(mut key, compiler_pin())
+    list.append(mut key, standard_pin())
+    list.append(mut key, shell.descriptor)
+    list.put_word_le(mut key, dev)
+    list.put_word_le(mut key, ino)
+    let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
+    if let Error(_) = std.codec.encode(codec, mut key, (clone(member), clone(input.module), clone(input.function))) { return None }
+    Some((take scope, standalone.sha256_bytes(key)))
+}
+
+fn fingerprint(body: ir.Body, target: u8) -> Option[Inline[u32, 8]] {
+    let codec: std.codec.Codec[ir.Body] = std.codec.of()
+    let mut data: Bytes = [target]
+    if let Error(_) = std.codec.encode(codec, mut data, body) { return None }
+    Some(check.digest_bytes(data))
+}
+
 fn compile_input(
     tools: Dir,
     shell_limit: u64,
@@ -594,6 +634,10 @@ fn compile_input(
     }
     if let Error(why) = prepared_run.program_grants(mut entry, grants) { return input_refusal(root_hex, why) }
     let key = if tests { "tests:\(member)" } else { clone(member) }
+    let revision = if let Some(store) = view cache.store {
+        if let Some(image) = view shell { revision_key(store, key, input, image) } else { None }
+    } else { None }
+    let mut previous: native.Members = map.new()
     let mut found = list.len(cache.members)
     for i in 0u64 .. list.len(cache.members) {
         if cache.members[i] == key {
@@ -601,7 +645,8 @@ fn compile_input(
             break
         }
     }
-    let mut sess = if found < list.len(cache.sessions) {
+    let resident = found < list.len(cache.sessions)
+    let mut sess = if resident {
         let last = list.len(cache.sessions) - 1
         if found != last {
             list.swap(mut cache.members, found, last)
@@ -614,6 +659,17 @@ fn compile_input(
         }
     } else {
         check.session()
+    }
+    if let Some((scope, identity)) = view revision {
+        if let Some(store) = view cache.store {
+            if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, identity) {
+                let codec: std.codec.Codec[Revision] = std.codec.of()
+                if let Ok((take rows, take members)) = std.codec.decode(codec, data) {
+                    if !resident { sess = check.resume(take rows) }
+                    previous = take members
+                }
+            }
+        }
     }
     let outcome = check.check_session_refusals_counted(mut sess, mut m, Some(entry), checking, mut counts.rechecked)
     list.push(mut cache.members, take key)
@@ -634,7 +690,7 @@ fn compile_input(
             return Refused(take counts, take diags)
         },
     }
-    if let Some(store) = view cache.store {
+    if let Some(store) = view cache.store && !cache.implicit {
         if let Error(why) = self_host.store_content(store, "source", capture) {
             return Failed(65, "hirsel: --store: \(why)")
         }
@@ -716,10 +772,28 @@ fn compile_input(
         sources_digest: list.new(),
         report: Emit,
     )
-    let mut code = native.one_shot()
+    let mut code = if revision != None {
+        native.incremental(code.describe(fingerprint), take previous)
+    } else { native.one_shot() }
     match emit_mode(mut code, "standalone", checked, req) {
         Ok(take image) => {
-            if let Some(store) = view cache.store {
+            counts.reused = code.inputs.reused
+            counts.compiled = list.len(code.inputs.rows) - counts.reused
+            if let Some((scope, identity)) = view revision {
+                if let Some(store) = view cache.store {
+                    let latest = list.len(cache.sessions) - 1
+                    let codec: std.codec.Codec[Revision] = std.codec.of()
+                    let mut data: Bytes = []
+                    let record = (replace(mut cache.sessions[latest].entries, []), native.checkpoint(code))
+                    let encoded = std.codec.encode(codec, mut data, record)
+                    let (take rows, _) = take record
+                    cache.sessions[latest].entries = take rows
+                    if let Ok(()) = encoded {
+                        let _ = self_host.cache_store(store, scope, identity, data)
+                    }
+                }
+            }
+            if let Some(store) = view cache.store && !cache.implicit {
                 if let Some(link) = native.checked_link(code) {
                     let mut objects: Bytes = []
                     for item in view link.members {

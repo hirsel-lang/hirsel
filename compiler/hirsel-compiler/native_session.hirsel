@@ -102,6 +102,8 @@ pub type Inputs {
     reach: Option[Reach],
     index: Map[u32, u64],
     lowered: u64,
+    prior: Option[(Fingerprint, Members)],
+    fingerprints: List[(u32, Digest)],
     reused: u64
 }
 
@@ -172,6 +174,8 @@ fn inputs(object: bool) -> Inputs {
         reach: None,
         index: map.new(),
         lowered: 0,
+        prior: None,
+        fingerprints: [],
         reused: 0,
     )
 }
@@ -190,6 +194,49 @@ pub fn one_shot() -> Session {
     let mut s = session()
     s.retain_ir = false
     take s
+}
+
+// Authenticated checkpoints hold only unlinked members. Every request
+// still checks admission, lowers, walks the call graph and validates the link.
+pub type Members = Map[u32, (Digest, Bytes)]
+
+pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
+
+pub fn incremental(fingerprint: Fingerprint, take previous: Members) -> Session {
+    let mut s = one_shot()
+    s.inputs.prior = Some((fingerprint, take previous))
+    take s
+}
+
+fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Member] {
+    let Some((fingerprint, prior)) = view batch.next.prior else { return None }
+    let target = match batch.target {
+        member.X86_64Linux => 0u8,
+        member.Aarch64Linux => 1u8,
+        member.Aarch64Darwin => 2u8,
+    }
+    let Some(digest) = (code.callable(fingerprint))(body, target) else { return None }
+    ir.push(mut batch.next.fingerprints, (id, digest))
+    let Some((saved, encoded)) = map.get(prior, id) else { return None }
+    if saved != digest { return None }
+    let mut ok = true
+    let mut pos = 0u64
+    let item = decode_member(encoded, mut pos, id, batch.target, mut ok)
+    if !ok || pos != list.len(encoded) { return None }
+    batch.next.reused += 1
+    Some(take item)
+}
+
+pub fn checkpoint(s: Session) -> Members {
+    let mut next: Members = map.new()
+    let Some(link) = checked_link(s) else { return take next }
+    for (id, digest) in s.inputs.fingerprints {
+        let Some(slot) = map.get(s.inputs.index, id) else { continue }
+        let mut encoded: Bytes = []
+        encode_member(mut encoded, link.members[slot + 1])
+        ir.map_insert(mut next, id, (digest, take encoded))
+    }
+    take next
 }
 
 fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
@@ -244,7 +291,10 @@ fn emit_member(
             return Ok(share(s, mut batch, id, old, take row))
         }
     }
-    let built = compile_target(row.body, id, batch.target)?
+    let built = match cached_member(mut batch, id, row.body) {
+        Some(take item) => take item,
+        None => compile_target(row.body, id, batch.target)?,
+    }
     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
     if s.retain_ir {
         // Compact the lowering scratch capacities before retaining this graph.
@@ -424,7 +474,8 @@ fn publish(
         let (slot, old) = pair
         ready.rows[slot].body = replace(mut s.inputs.rows[old].body, ir.empty())
     }
-    ready.reused = list.len(shared)
+    ready.reused += list.len(shared)
+    ready.prior = None
     s.inputs = take ready
     s.work = work
     s.marks = marks
@@ -557,7 +608,7 @@ pub fn scoped_executable(
     let mut trace = walk()
     trace.lost = lost
     let rows = declarations(m, diag, entry, mut trace)?
-    let result = linked_members(s, m, c, None, [], mut trace)
+    let result = linked_members(mut s, m, c, None, [], mut trace)
     let (batch, members) = match take result {
         Ok(take built) => take built,
         Error(take why) => {
