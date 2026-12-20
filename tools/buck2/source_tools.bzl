@@ -187,3 +187,14 @@ def hirsel_os_worker(name, hirsel, **kwargs):
         return
     _source_tool(name = name, program = "hirsel-os-worker", checker_only = True, hirsel = hirsel,
                  members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)
+
+def hirsel_runtime_build(name, hirsel, **kwargs):
+    members = ["hirsel-runtime-build", "hirsel-source", "hirsel-macho-input"]
+    _source_tool(
+        name = name,
+        program = "hirsel-runtime-build",
+        hirsel = hirsel,
+        members = members,
+        srcs = native.glob(["compiler/{}/**".format(m) for m in members]),
+        **kwargs
+    )

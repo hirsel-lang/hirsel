@@ -1,0 +1,366 @@
+// The low end of the admitted Net budget holds 32-byte socket records.
+// Concurrent fills share the remaining space. Designations are never raw peer ids.
+@private_kernel
+fn net_cell(ctx: u64, net: u64) -> u64 noalloc {
+    let mut p = rt.load64(rt.load64(ctx + 344) + 336)
+    while p != 0 && p != net {
+        p = rt.load64(p)
+    }
+    if p == 0 || rt.load64(p + 8) != 0x636f7265 || rt.load64(p + rt.offset_of(Cell, kind)) != 6 {
+        0
+    } else {
+        p
+    }
+}
+
+@private_kernel
+fn virtual_adopt(ctx: u64, net: u64, id: u64, kind: u64) -> Outcome noalloc {
+    let p = net_cell(ctx, net)
+    if p == 0 {
+        denied()
+    } else {
+        let cell = rt.borrow_mut(Cell, p)
+        let mut i = 0
+        let mut empty = 0
+        let mut found = false
+        while i < cell.length {
+            let row = p + bytes[Cell] + i
+            if rt.load64(row) == 0 {
+                empty = row
+            } else if rt.load64(row + 8) == id {
+                found = true
+            }
+            i = i + 32
+        }
+        let mut answer = result(0, 13, 0)
+        if !found && (empty != 0 || cell.a - cell.length - cell.boot >= 32) {
+            if empty == 0 {
+                empty = p + bytes[Cell] + cell.length
+                cell.length = cell.length + 32
+            }
+            let key = 0x8000000000000000 | (c.hirsel_core_dest_id() << 2)
+            rt.store64(empty, key)
+            rt.store64(empty + 8, id)
+            rt.store64(empty + 16, kind)
+            rt.store64(empty + 24, 4)
+            answer = result(key, 0, 0)
+        }
+        answer
+    }
+}
+
+@private_kernel
+fn virtual_row(ctx: u64, key: u64, kind: u64, parts: u64, port: u64) -> u64 noalloc {
+    let mut p = rt.load64(rt.load64(ctx + 344) + 336)
+    let mut found = 0
+    while p != 0 && found == 0 {
+        if rt.load64(p + 8) == 0x636f7265 {
+            let cell = rt.borrow(Cell, p)
+            if cell.kind == 6 {
+                let mut i = 0
+                while i < cell.length && found == 0 {
+                    let row = p + bytes[Cell] + i
+                    if rt.load64(row) == (key & 0xfffffffffffffffc)
+                        && (kind == 0 || rt.load64(row + 16) == kind)
+                        && (rt.load64(row + 24) & parts) == parts {
+                        found = row
+                        if port != 0 {
+                            rt.store64(port, p)
+                        }
+                    }
+                    i = i + 32
+                }
+            }
+        }
+        p = rt.load64(p)
+    }
+    found
+}
+
+@private_kernel
+pub fn hirsel_core_net_split(ctx: u64, key: u64, site: u64) -> Outcome noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_net_split(ctx, key, site)
+    } else {
+        let row = virtual_row(ctx, key, 2, 4, 0)
+        if row == 0 || (key & 3) != 0 {
+            denied()
+        } else {
+            rt.store64(row + 24, 3)
+            result(key + 1, 0, key + 2)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_net_join(ctx: u64, read: u64, write: u64, site: u64) -> Outcome noalloc {
+    if read >> 63 == 0 {
+        hirsel_core_live_net_join(ctx, read, write, site)
+    } else {
+        let row = virtual_row(ctx, read, 2, 3, 0)
+        if row == 0 || (read & 3) != 1 || write != read + 1 {
+            result(read, 1, write)
+        } else {
+            rt.store64(row + 24, 4)
+            result(read - 1, 0, 0)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_socket_drop(ctx: u64, key: u64) noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_socket_drop(ctx, key)
+    } else {
+        let port = rt.stack_alloc(8, 8)
+        let part = key & 3
+        let mask = if part == 0 {
+            4
+        } else {
+            part
+        }
+        let row = virtual_row(ctx, key, 0, mask, port)
+        if row != 0 && part != 3 {
+            if part != 1 {
+                release_writer(ctx, key - part)
+            }
+            let p = rt.load64(port)
+            let words = [8, rt.load64(row + 8), part, 0, 0, 0, 0, 0, 0]
+            let left = rt.load64(row + 24) ^ mask
+            rt.store64(row + 24, left)
+            if left == 0 {
+                rt.zero(row, 32)
+                let cell = rt.borrow_mut(Cell, p)
+                while cell.length >= 32 && rt.load64(p + bytes[Cell] + cell.length - 32) == 0 {
+                    cell.length = cell.length - 32
+                }
+            }
+            let reply = rt.stack_alloc(56, 8)
+            let released = dispatch(ctx, p, 6, rt.ptr(words), 0, reply, 0)
+        }
+    }
+}
+
+@private_kernel
+fn virtual_address(
+    ctx: u64,
+    net: u64,
+    words: u64,
+    expected: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> AddressOutcome noalloc {
+    let reply = rt.stack_alloc(56, 8)
+    let r = dispatch_until(ctx, net, 6, words, 0, reply, kind, clock, at, site)
+    if r.status != 0u8 || r.error != 0 {
+        no_address(r)
+    } else if rt.load64(reply) != expected
+        || rt.load64(reply + 16) > 1
+        || rt.load64(reply + 40) > 65535 {
+        no_address(denied())
+    } else {
+        let socket = virtual_adopt(
+            ctx,
+            net,
+            r.value,
+            if expected == 10 {
+                1
+            } else {
+                2
+            },
+        )
+        endpoint(
+            socket,
+            rt.u8(rt.load64(reply + 16)),
+            rt.load64(reply + 24),
+            rt.load64(reply + 32),
+            rt.u16(rt.load64(reply + 40)),
+        )
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_listen(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+    backlog: u16,
+    site: u64,
+) -> AddressOutcome noalloc {
+    if net == 2 && granted(ctx, net) {
+        hirsel_core_live_listen(ctx, net, family, hi, lo, port, backlog, site)
+    } else {
+        let words = [2, rt.u64(family), hi, lo, rt.u64(port), rt.u64(backlog), 0, 0, 0]
+        virtual_address(ctx, net, rt.ptr(words), 10, 0u8, 0, 0, site)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_accept(
+    ctx: u64,
+    key: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> AddressOutcome noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_accept(ctx, key, kind, clock, at, site)
+    } else {
+        let port = rt.stack_alloc(8, 8)
+        let row = virtual_row(ctx, key, 1, 4, port)
+        if row == 0 || (key & 3) != 0 {
+            no_address(denied())
+        } else {
+            let words = [3, rt.load64(row + 8), 0, 0, 0, 0, 0, 0, 0]
+            virtual_address(ctx, rt.load64(port), rt.ptr(words), 9, kind, clock, at, site)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_send_pair(
+    ctx: u64,
+    key: u64,
+    prefix: u64,
+    tail: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_send_pair(ctx, key, prefix, tail, kind, clock, at, site)
+    } else {
+        let port = rt.stack_alloc(8, 8)
+        let row = virtual_row(ctx, key, 2, 2, port)
+        if row == 0 || (key & 3) != 2 {
+            denied()
+        } else if writer_spent(ctx, key - 2) {
+            result(0, 5, 0)
+        } else {
+            let a = rt.load64(prefix + 8)
+            let b = rt.load64(tail + 8)
+            let words = [5, rt.load64(row + 8), a, b, 0, 0, 0, 0, 0]
+            let buffers = [prefix, tail]
+            let reply = rt.stack_alloc(56, 8)
+            let r = dispatch_until(
+                ctx,
+                rt.load64(port),
+                6,
+                rt.ptr(words),
+                rt.ptr(buffers),
+                reply,
+                kind,
+                clock,
+                at,
+                site,
+            )
+            if r.status != 0u8 || r.error != 0 {
+                r
+            } else if rt.load64(reply) != 3 || r.value > a + b {
+                denied()
+            } else {
+                result(r.value, 0, r.value)
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_recv_bounded(
+    ctx: u64,
+    key: u64,
+    buf: u64,
+    max: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_recv_bounded(ctx, key, buf, max, kind, clock, at, site)
+    } else {
+        let port = rt.stack_alloc(8, 8)
+        let row = virtual_row(ctx, key, 2, 1, port)
+        let used = rt.load64(buf + 8)
+        let cap = rt.load64(buf + 16)
+        if row == 0 || (key & 3) != 1 {
+            denied()
+        } else if max == 0 || used >= cap {
+            result(0, 14, 0)
+        } else {
+            let p = rt.load64(port)
+            let room = if cap - used < max {
+                cap - used
+            } else {
+                max
+            }
+            let staging = rt.stack_alloc(8, 8)
+            rt.store64(staging, 0)
+            let words = [4, rt.load64(row + 8), room, max, 0, 0, 0, 0, 0]
+            let reply = rt.stack_alloc(56, 8)
+            let r = dispatch_until(ctx, p, 6, rt.ptr(words), staging, reply, kind, clock, at, site)
+            let answer = if r.status != 0u8 || r.error != 0 {
+                r
+            } else if rt.load64(reply) != 3 || r.value != rt.load64(reply + 48) || r.value > room {
+                denied()
+            } else {
+                if r.value != 0 {
+                    rt.copy(rt.load64(buf) + used, rt.load64(staging), r.value)
+                }
+                rt.store64(buf + 8, used + r.value)
+                result(r.value, 0, r.value)
+            }
+            if rt.load64(staging) != 0 {
+                c_void.hirsel_core_free(rt.load64(staging), 0)
+            }
+            answer
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_recv_ready(
+    ctx: u64,
+    key: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if key >> 63 == 0 {
+        hirsel_core_live_recv_ready(ctx, key, kind, clock, at, site)
+    } else {
+        let port = rt.stack_alloc(8, 8)
+        let row = virtual_row(ctx, key, 2, 1, port)
+        if row == 0 || (key & 3) != 1 {
+            denied()
+        } else {
+            let words = [18, rt.load64(row + 8), 0, 0, 0, 0, 0, 0, 0]
+            let reply = rt.stack_alloc(56, 8)
+            let r = dispatch_until(
+                ctx,
+                rt.load64(port),
+                6,
+                rt.ptr(words),
+                0,
+                reply,
+                kind,
+                clock,
+                at,
+                site,
+            )
+            if r.status == 0u8 && r.error == 0 && rt.load64(reply) != 0 {
+                denied()
+            } else {
+                r
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 """The Direct target shells: real runtime programs linked by the pinned kit.
 
-Each shell is its startup object, the base Core runtime archive and the
+Each shell is its startup object, the matching runtime and the
 shell layout script, linked by the same pinned desktop link kit and recipe as
 the Exec helper. A shell is a target kit input (`KitInput::TargetShell`); the
 kit binds its `TargetShellDescriptor` digest, which
@@ -295,9 +295,15 @@ def _target_shells_impl(ctx):
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
+        direct = ctx.attrs.variant in ("network", "sim") and triple == "x86_64-unknown-linux-gnu"
         link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "network", "sim") else []
+        args = cmd_args("python3", ctx.attrs._link)
+        if direct:
+            args.add(kit, triple, "-", shell.as_output(), startup, runtime, ctx.attrs.direct_layout, "-z", "now", "-z", "relro")
+        else:
+            args.add(link_flags, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout)
         ctx.actions.run(
-            cmd_args("python3", ctx.attrs._link, link_flags, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
+            args.add(options),
             category = "target_shell_link",
             identifier = triple,
         )
@@ -312,6 +318,7 @@ hirsel_target_shells = rule(
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),
+        "direct_layout": attrs.source(),
         "_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
         "_link": attrs.source(default = "root//tools/toolchain-dist:link_exec_helper.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),

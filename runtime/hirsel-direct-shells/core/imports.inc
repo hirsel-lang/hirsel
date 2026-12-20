@@ -1,0 +1,3 @@
+extern fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc
+extern fn hirsel_core_secret_share(ctx: u64, id: u64) -> u64 noalloc
+extern fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc

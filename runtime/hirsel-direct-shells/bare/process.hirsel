@@ -1,0 +1,183 @@
+// Serialize the served Exec payload fields as u32 little-endian lengths
+// followed by the bytes. A suspended request keeps all five carriers live.
+@private_kernel
+fn encoded_length(list_ptr: u64, count: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut n = 0
+    while i < count && n <= 0xffffffff {
+        let part = list_ptr + 24 * i
+        let len = rt.load64(part + 8)
+        if len > 0xffffffff || !no_nul(rt.load64(part), len) {
+            n = 0x100000000
+        } else {
+            n = n + 4 + len
+        }
+        i = i + 1
+    }
+    n
+}
+
+@private_kernel
+fn encode_parts(list_ptr: u64, count: u64, dst: u64) noalloc {
+    let mut i = 0
+    let mut pos = dst
+    while i < count {
+        let part = list_ptr + 24 * i
+        let n = rt.load64(part + 8)
+        rt.store32(pos, n)
+        if n > 0 {
+            rt.copy(pos + 4, rt.load64(part), n)
+        }
+        pos = pos + 4 + n
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn launch_call(
+    ctx: u64,
+    port: u64,
+    program: u64,
+    args: u64,
+    env: u64,
+    dir: u64,
+    path: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let an = encoded_length(rt.load64(args), rt.load64(args + 8))
+    let en = encoded_length(rt.load64(env), 2 * rt.load64(env + 8))
+    let mut answer = denied()
+    if an <= 0xffffffff && en <= 0xffffffff {
+        let size = 48 + an + en
+        let a = c.hirsel_core_alloc(ctx, 0, size, 8, size, false, 0u8)
+        let h = a.ptr
+        if h == 0 {
+            answer = result(a.requested, 5, a.available)
+        } else {
+            rt.zero(h, 48)
+            rt.store64(h, h + 48)
+            rt.store64(h + 8, an)
+            rt.store64(h + 24, h + 48 + an)
+            rt.store64(h + 32, en)
+            encode_parts(rt.load64(args), rt.load64(args + 8), h + 48)
+            encode_parts(rt.load64(env), 2 * rt.load64(env + 8), h + 48 + an)
+            let fields = [program, h, h + 24, dir, path]
+            let words = [
+                0,
+                rt.load64(program + 8),
+                an,
+                en,
+                rt.load64(dir + 8),
+                rt.load64(path + 8),
+                0,
+                0,
+                0,
+            ]
+            let reply = rt.stack_alloc(56, 8)
+            let p = new_media(ctx, 14, 32)
+            if p != 0 {
+                let r = dispatch(ctx, port, 7, rt.ptr(words), rt.ptr(fields), reply, site)
+                if r.error == 0
+                    && r.status == 0u8
+                    && rt.load64(reply) == 17
+                    && r.value != 0
+                    && rt.load64(reply + 16) == 0
+                    && rt.load64(reply + 24) == 0
+                    && rt.load64(reply + 32) == 0 {
+                    rt.store64(p + 56, port)
+                    rt.store64(p + 64, r.value)
+                    answer = result(insert(config_of(ctx), p), 0, 0)
+                } else {
+                    if r.error != 0 || r.status != 0u8 {
+                        answer = r
+                    }
+                    destroy(p)
+                }
+            }
+            rt.wipe(h, size)
+            c_void.hirsel_core_free(h, size)
+        }
+    }
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_exec_spawn(
+    ctx: u64,
+    port: u64,
+    program: u64,
+    args: u64,
+    env: u64,
+    dir: u64,
+    path: u64,
+    mode: u8,
+    b: u16,
+    d: u16,
+    site: u64,
+) -> Process noalloc {
+    // These profiles have no pipe/terminal imports. Do not start a child
+    // whose requested stdio cannot be delivered.
+    let answer = if mode == 0u8
+        && b == 0u16
+        && d == 0u16
+        && rt.load64(args + 8) <= 0xffffffff
+        && rt.load64(env + 8) <= 0xffffffff {
+        launch_call(ctx, port, program, args, env, dir, path, site)
+    } else {
+        denied()
+    }
+    Process(outcome: answer, input: 0, output: 0, err: 0)
+}
+
+@private_kernel
+fn proc_call(ctx: u64, handle: u64, tag: u64, signal: u64, site: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let p = lookup(cfg, handle, 14)
+    release(cfg)
+    if p == 0 || signal > 2 {
+        denied()
+    } else if rt.load64(p + 16) != 0 {
+        if tag == 1 {
+            result(rt.load64(p + 24), 0, 0)
+        } else {
+            denied()
+        }
+    } else {
+        let words = [tag, rt.load64(p + 8), signal, 0, 0, 0, 0, 0, 0]
+        let reply = rt.stack_alloc(56, 8)
+        let r = dispatch(ctx, rt.load64(p), 7, rt.ptr(words), 0, reply, site)
+        if r.error != 0 || r.status != 0u8 {
+            r
+        } else if tag == 1 && rt.load64(reply) == 18 && r.value <= 511 {
+            rt.store64(p + 24, r.value)
+            rt.store64(p + 16, 1)
+            r
+        } else if tag == 2 && rt.load64(reply) == 0 {
+            result(0, 0, 0)
+        } else {
+            denied()
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_signal(ctx: u64, handle: u64, signal: u8, site: u64) -> Outcome noalloc {
+    proc_call(ctx, handle, 2, rt.u64(signal), site)
+}
+
+@private_kernel
+pub fn hirsel_core_exec_wait(
+    ctx: u64,
+    handle: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if kind == 0u8 {
+        proc_call(ctx, handle, 1, 0, site)
+    } else {
+        denied()
+    }
+}

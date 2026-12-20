@@ -1,0 +1,171 @@
+@private_kernel
+fn server_flight(p: u64) noalloc {
+    let f = rt.borrow(Flight, p)
+    let msg = f.wire + 9
+    let tmp = rt.stack_alloc(24, 8)
+    big_endian(msg, 2, 9)
+    big_endian(msg + 2, 4, 0x00100005)
+    rt.copy(msg + 6, rt.global(h2), 5)
+    send_message(p, 8, 11)
+    big_endian(msg, 4, f.size + 5)
+    big_endian(msg + 4, 3, f.size)
+    rt.copy(msg + 7, f.cert, f.size)
+    rt.store16(msg + 7 + f.size, 0)
+    send_message(p, 11, 9 + f.size)
+    big_endian(msg, 4, 0x08070040)
+    carrier(tmp, msg + 4, 0, 64)
+    require(
+        checked(c.hirsel_core_secret_sign_tls_server_verify(f.ctx, f.key, 0, 4, f.hash, tmp, 0), 56)
+            == 64,
+        57,
+    )
+    send_message(p, 15, 68)
+}
+
+@private_kernel
+fn authenticate(p: u64) noalloc {
+    let f = rt.borrow(Flight, p)
+    let msg = f.wire + 9
+    let n = read_message(p, 8)
+    require(n >= 2 && number(msg, 2) == n - 2, 58)
+    let mut at = 2
+    let mut alpn = false
+    while at < n {
+        require(n - at >= 4, 59)
+        let kind = number(msg + at, 2)
+        let len = number(msg + at + 2, 2)
+        at = at + 4
+        require(len <= n - at, 60)
+        if kind == 16 {
+            require(!alpn && len == 5 && same(msg + at, rt.global(h2), 5), 61)
+            alpn = true
+        } else {
+            require(kind == 0 && len == 0, 62)
+        }
+        at = at + len
+    }
+    require(alpn, 63)
+    remember(p, msg - 4, n + 4)
+    let size = read_message(p, 11)
+    require(
+        size == 9 + f.size
+            && number(msg, 4) == f.size + 5
+            && number(msg + 4, 3) == f.size
+            && same(msg + 7, f.cert, f.size)
+            && rt.load16(msg + 7 + f.size) == 0,
+        64,
+    )
+    remember(p, msg - 4, size + 4)
+    require(read_message(p, 15) == 68 && number(msg, 4) == 0x08070040, 65)
+    let data = rt.stack_alloc(152, 8)
+    let mut i = 0
+    while i < 64 {
+        rt.store8(data + i, 32)
+        i = i + 1
+    }
+    rt.copy(data + 64, rt.global(verify_prefix), 33)
+    rt.store8(data + 97, 0)
+    rt.copy(data + 98, rt.load64(f.hash), rt.load64(f.hash + 8))
+    require(c.hirsel_core_ed_verify(f.pin, data, 98 + rt.load64(f.hash + 8), msg + 4) == 1, 66)
+    remember(p, msg - 4, 72)
+}
+
+@private_kernel
+fn finished(p: u64, side: u64) noalloc {
+    let f = rt.borrow(Flight, p)
+    let msg = f.wire + 9
+    let tag = rt.stack_alloc(24, 8)
+    let size = rt.load64(f.hash + 8)
+    if side == f.side {
+        carrier(tag, msg, 0, 48)
+        require(
+            checked(c.hirsel_core_schedule_finished(f.ctx, f.schedule, side, f.hash, tag, 0), 67)
+                == size,
+            68,
+        )
+        send_message(p, 20, size)
+    } else {
+        require(read_message(p, 20) == size, 69)
+        carrier(tag, msg, size, 0)
+        require(
+            checked(
+                c.hirsel_core_schedule_verify_finished(f.ctx, f.schedule, side, f.hash, tag, 0),
+                70,
+            )
+                == 1,
+            71,
+        )
+        remember(p, msg - 4, size + 4)
+    }
+}
+
+@private_kernel
+fn tls_entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let p = rt.stack_alloc(2560, 8)
+    rt.zero(p, 2560)
+    let f = rt.borrow_mut(Flight, p)
+    let mode = p + 160
+    transfer(false, mode, 2)
+    f.ctx = ctx
+    f.side = rt.load8(mode)
+    f.suite = rt.load8(mode + 1)
+    f.group = if f.suite == 1 {
+        0x11ec
+    } else {
+        29
+    }
+    f.cert = p + 512
+    f.pin = p + 176
+    f.wire = rt.stack_alloc(16648, 8)
+    f.transcript = rt.stack_alloc(16384, 8)
+    f.hash = p + 208
+    carrier(
+        f.hash,
+        p + 232,
+        if f.suite == 1 {
+            48
+        } else {
+            32
+        },
+        0,
+    )
+    identity(p)
+    negotiate(p)
+    if f.side == 1 {
+        server_flight(p)
+    } else {
+        authenticate(p)
+    }
+    finished(p, 1)
+    let saved = p + 288
+    rt.copy(saved, rt.load64(f.hash), rt.load64(f.hash + 8))
+    finished(p, 0)
+    rt.copy(rt.load64(f.hash), saved, rt.load64(f.hash + 8))
+    traffic_keys(p, 2)
+    let body = f.wire + 5
+    require(read_record(p, 23) == 4 && rt.load32(body) == 0x676e6970, 72)
+    rt.store32(body, 0x676e6f70)
+    send_record(p, 23, 4)
+    require(read_record(p, 21) == 2 && rt.load16(body) == 1, 73)
+    rt.store16(body, 1)
+    send_record(p, 21, 2)
+    c_void.hirsel_core_media_drop(ctx, f.open)
+    c_void.hirsel_core_media_drop(ctx, f.seal)
+    c_void.hirsel_core_media_drop(ctx, f.schedule)
+    if f.side == 1 {
+        c_void.hirsel_core_secret_drop(ctx, f.key)
+    }
+    0u8
+}
+
+@private_kernel
+pub fn hirsel_core_tls_test() -> i32 noalloc {
+    let input = rt.stack_alloc(352, 8)
+    rt.zero(input, 352)
+    rt.store64(input, 67108864)
+    rt.store64(input + 40, 8)
+    rt.store64(input + 56, input + 320)
+    rt.store64(input + 64, 1)
+    rt.store64(input + 320, 3)
+    rt.i32(rt.u64(c.hirsel_core_os_run(input, 0, tls_entry)))
+}

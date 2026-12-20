@@ -1,0 +1,207 @@
+// A served port is a core-rt Cell in the scheduler's provider list. Its
+// address stays live until root teardown, just like a ClockHand.
+@private_kernel
+pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc {
+    let overflow = n > 0x7fffffffffffff00
+    let r = hirsel_core_alloc(ctx, 0, bytes[Cell] + n, 8, 32 + n, overflow, 0u8)
+    if r.ptr == 0 {
+        outcome(0, r.available, 0u8)
+    } else {
+        rt.zero(r.ptr, bytes[Cell])
+        let p = rt.borrow_mut(Cell, r.ptr)
+        p.family = 0x636f7265
+        p.kind = kind
+        p.id = r.ptr
+        p.hand = r.ptr
+        p.a = n
+        p.b = size
+        let root = rt.load64(ctx + 344)
+        lock(root + 352)
+        p.next = rt.load64(root + 336)
+        rt.store64(root + 336, r.ptr)
+        unlock(root + 352)
+        outcome(r.ptr, r.ptr, 0u8)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
+    let mut r = c.hirsel_core_poll_port(ctx, hand, site)
+    let mut done = false
+    while !done && r.status == 0u8 && r.written == 0 {
+        done = quiet_round(ctx) && !active_timer(ctx)
+        let status = hirsel_core_check_cancel(ctx, site)
+        r = if status == 0u8 {
+            c.hirsel_core_poll_port(ctx, hand, site)
+        } else {
+            outcome(0, 0, status)
+        }
+    }
+    if r.written != 0 {
+        progress(ctx)
+    }
+    r
+}
+
+@private_kernel
+fn unlink_request(head: u64, row: u64) noalloc {
+    let mut at = head
+    while rt.load64(at) != 0 && rt.load64(at) != row {
+        at = rt.load64(at)
+    }
+    if rt.load64(at) == row {
+        rt.store64(at, rt.load64(row))
+    }
+}
+
+// The issuing fiber owns the request and all borrowed data. Detach it
+// from either list before resuming the caller on cancellation or close.
+@private_kernel
+pub fn hirsel_core_serve(
+    ctx: u64,
+    handle: u64,
+    kind: u64,
+    words: u64,
+    payload: u64,
+    reply: u64,
+    clock: u64,
+    deadline: u64,
+    site: u64,
+) -> u8 noalloc {
+    let p = cell_of(ctx, handle)
+    let timer = if clock == 0 {
+        0
+    } else {
+        cell_of(ctx, clock)
+    }
+    let ticket = rt.stack_alloc(16, 8)
+    let valid = clock == 0
+        || (timer != 0 && rt.load64(timer + 8) == 2 && rt.load64(timer + 56) == 0)
+    let mut status = 2u8
+    if valid && p != 0 && rt.load64(p + 8) == 0x636f7265 {
+        let cell = rt.borrow_mut(Cell, p)
+        if cell.kind == kind && cell.closed == 0 {
+            let at = rt.stack_alloc(bytes[RequestRow], 8)
+            rt.zero(at, bytes[RequestRow])
+            let row = rt.borrow_mut(RequestRow, at)
+            rt.copy(at + 16, words, 72)
+            if kind == 7 && rt.load64(words) == 0 {
+                row.data = payload
+                row.length = 0xfffffffffffffffe
+            } else if kind == 6 && rt.load64(words) >= 5 && rt.load64(words) <= 7 {
+                row.data = payload
+                row.length = 0xffffffffffffffff
+                if rt.load64(words) == 7 {
+                    row.secret = rt.load64(payload + 16)
+                }
+            } else if kind == 6 && rt.load64(words) == 4 {
+                row.dst = payload
+                row.room = rt.load64(words + 16)
+            } else if payload != 0 {
+                row.data = rt.load64(payload)
+                row.length = rt.load64(payload + 8)
+            }
+            row.reply = reply
+            rt.store64(reply, 0xffffffffffffffff)
+            let mut tail = p + rt.offset_of(Cell, pending)
+            while rt.load64(tail) != 0 {
+                tail = rt.load64(tail)
+            }
+            rt.store64(tail, at)
+            progress(ctx)
+            if timer != 0 {
+                arm(timer, ticket, deadline)
+            }
+            // A cancelled writer still owes the peer its FIN. Release is
+            // cleanup and carries no borrowed payload.
+            let closing = kind == 6 && rt.load64(words) == 8
+            status = if closing {
+                0u8
+            } else {
+                hirsel_core_check_cancel(ctx, site)
+            }
+            while rt.load64(reply) == 0xffffffffffffffff && status == 0u8 && cell.closed == 0 {
+                if timer != 0 && rt.load64(timer + 24) >= deadline {
+                    status = 3u8
+                } else if !hirsel_core_direct_yield(ctx) {
+                    status = 2u8
+                }
+                if !closing && status == 0u8 && rt.load64(reply) == 0xffffffffffffffff {
+                    status = hirsel_core_check_cancel(ctx, site)
+                }
+            }
+            if timer != 0 {
+                retire(timer, ticket)
+            }
+            progress(ctx)
+            if row.room != 0 {
+                cell.boot = cell.boot - row.written
+                rt.store64(reply + 48, row.written)
+            }
+            if rt.load64(reply) == 0xffffffffffffffff {
+                unlink_request(p + rt.offset_of(Cell, pending), at)
+                if row.id != 0 {
+                    let mut link = p + rt.offset_of(Cell, held)
+                    while rt.load64(link) != 0 && rt.load64(link) != at {
+                        link = rt.load64(link)
+                    }
+                    if rt.load64(link) == at {
+                        // The server can still inspect the operation after withdrawal. No borrowed pointers survive.
+                        let saved = block(ctx, 0, bytes[RequestRow], 8, 0)
+                        rt.zero(saved, bytes[RequestRow])
+                        rt.copy(saved, at, 88)
+                        rt.store64(link, saved)
+                    }
+                }
+                if status == 0u8 {
+                    status = 2u8
+                }
+            }
+        }
+    }
+    status
+}
+
+@private_kernel
+pub fn hirsel_core_direct_yield(ctx: u64) -> bool noalloc {
+    let other = rt.load64(queue(ctx)) != 0 || rt.load64(ctx + 232) != 0
+    if other {
+        turn(ctx)
+    }
+    other
+}
+
+// Check the cell before the kernel's trusted clock reader dereferences it.
+@private_kernel
+pub fn hirsel_core_virtual_clock(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    let p = cell_of(ctx, handle)
+    if p == 0 || rt.load64(p + 8) != 2 {
+        Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    } else {
+        hirsel_core_kernel_clock(ctx, op, handle, operand, mode, site)
+    }
+}
+
+// A port can outlive a withdrawn request whose Call was never consumed.
+@private_kernel
+fn drop_withdrawn(p: u64) noalloc {
+    if rt.load64(p + 8) == 0x636f7265 {
+        let cell = rt.borrow(Cell, p)
+        let mut at = cell.held
+        while at != 0 {
+            let row = rt.borrow(RequestRow, at)
+            let next = row.next
+            if row.reply == 0 {
+                hirsel_core_free(at, 0)
+            }
+            at = next
+        }
+    }
+}

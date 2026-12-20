@@ -1,0 +1,147 @@
+@private_kernel
+fn auth_block(state: u64, chacha: bool, blk: u64) noalloc {
+    if chacha {
+        poly_block(state, blk)
+    } else {
+        ghash_block(state, blk)
+    }
+}
+
+// Pad once at the end of each AAD or ciphertext stream, even for split AAD.
+@private_kernel
+fn auth_parts(state: u64, chacha: bool, a: u64, n: u64, b: u64, m: u64) noalloc {
+    let tmp = rt.stack_alloc(16, 8)
+    let mut i = 0
+    while n - i >= 16 {
+        auth_block(state, chacha, a + i)
+        i = i + 16
+    }
+    let mut j = 0
+    if n > i {
+        rt.zero(tmp, 16)
+        rt.copy(tmp, a + i, n - i)
+        let space = 16 - (n - i)
+        j = if m < space {
+            m
+        } else {
+            space
+        }
+        if j != 0 {
+            rt.copy(tmp + n - i, b, j)
+        }
+        auth_block(state, chacha, tmp)
+    }
+    while m - j >= 16 {
+        auth_block(state, chacha, b + j)
+        j = j + 16
+    }
+    if j < m {
+        rt.zero(tmp, 16)
+        rt.copy(tmp, b + j, m - j)
+        auth_block(state, chacha, tmp)
+    }
+    rt.wipe(tmp, 16)
+}
+
+@private_kernel
+fn cipher_stream(
+    chacha: bool,
+    key: u64,
+    keys: u64,
+    end: u64,
+    iv: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) noalloc {
+    let buf = rt.stack_alloc(64, 8)
+    let mut i = 0
+    while i < n {
+        if chacha {
+            if (i & 63) == 0 {
+                chacha_block(key, 1 + (i >> 6), iv, buf)
+            }
+            rt.store8(dst + i, rt.load8(src + i) ^ rt.load8(buf + (i & 63)))
+        } else {
+            if (i & 15) == 0 {
+                big_endian(iv + 12, 4, 2 + (i >> 4))
+                aes_block(keys, end, iv, buf)
+            }
+            rt.store8(dst + i, rt.load8(src + i) ^ rt.load8(buf + (i & 15)))
+        }
+        i = i + 1
+    }
+    rt.wipe(buf, 64)
+}
+
+@private_kernel
+fn authenticated_cipher(
+    enc: bool,
+    suite: u64,
+    key: u64,
+    nonce: u64,
+    aad: u64,
+    len: u64,
+    extra: u64,
+    more: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let state = rt.stack_alloc(bytes[PolyState], 8)
+    let keys = rt.stack_alloc(240, 8)
+    let buf = rt.stack_alloc(96, 8)
+    let iv = buf + 64
+    let tag = buf + 80
+    let chacha = suite == 2
+    let mut end = 0
+    rt.copy(iv, nonce, 12)
+    if chacha {
+        chacha_block(key, 0, iv, buf)
+        poly_init(state, buf)
+    } else {
+        end = aes_expand(suite, key, keys)
+        rt.zero(state + 16, 16)
+        aes_block(keys, end, state + 16, state)
+        big_endian(iv + 12, 4, 1)
+        aes_block(keys, end, iv, tag)
+    }
+    auth_parts(state, chacha, aad, len, extra, more)
+    if enc {
+        cipher_stream(chacha, key, keys, end, iv, src, n, dst)
+    }
+    auth_parts(
+        state,
+        chacha,
+        if enc {
+            dst
+        } else {
+            src
+        },
+        n,
+        0,
+        0,
+    )
+    if chacha {
+        rt.store64(buf, len + more)
+        rt.store64(buf + 8, n)
+        poly_block(state, buf)
+        poly_finish(state, tag)
+    } else {
+        big_endian(buf, 8, (len + more) * 8)
+        big_endian(buf + 8, 8, n * 8)
+        ghash_block(state, buf)
+        rt.store64(tag, rt.load64(tag) ^ rt.load64(state + 16))
+        rt.store64(tag + 8, rt.load64(tag + 8) ^ rt.load64(state + 24))
+    }
+    let ok = enc || equal_tag(tag, src + n, 16)
+    if enc {
+        rt.copy(dst + n, tag, 16)
+    } else if ok {
+        cipher_stream(chacha, key, keys, end, iv, src, n, dst)
+    }
+    rt.wipe(buf, 96)
+    rt.wipe(keys, 240)
+    rt.wipe(state, bytes[PolyState])
+    ok
+}

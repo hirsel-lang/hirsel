@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+d=$(realpath "${1:?build directory}")
+here=$(dirname "$(realpath "$0")")
+arch=x86_64
+cc=cc
+runner=()
+link_flags=()
+target=$here/../../tools/target-shell
+nm -g --defined-only "$d/runtime.o" | awk 'NF==3 {print $3}' | sort > "$d/exports"
+if nm -u "$d/runtime.o" | grep hirsel_core_; then exit 1; fi
+ar rcs "$d/runtime.a" "$d/runtime.o"
+for kind in network sim; do
+    prefix=$d/$kind
+    sim=0
+    count=148
+    if [[ $kind = sim ]]; then sim=1; count=178; fi
+    awk -v sim="$sim" -v header="$prefix.header" -f "$here/slots.awk" "$target/shell.bzl" |
+        sort > "$prefix.slots"
+    test "$(wc -l < "$prefix.slots")" = "$count"
+    awk -f "$here/signatures.awk" "$prefix.slots" "$d"/{core,kernel,capabilities}.hirsel
+    awk '{print "hirsel_core_" $1}' "$prefix.slots" > "$prefix.names"
+    sort -cu "$prefix.names"
+    sort -cu "$d/exports"
+    comm -23 "$prefix.names" "$d/exports" > "$prefix.missing"
+    if test -s "$prefix.missing"; then cat "$prefix.missing"; exit 1; fi
+    lib=$d/runtime.a
+    {
+        echo '.set HIRSEL_TASKS, 1'
+        cat "$target/$arch-unknown-linux-gnu.s"
+        echo '.section .data.rel.ro.hirsel_host_imports,"awR",%progbits'
+        echo '.p2align 3'
+        echo '__hirsel_atom_host_imports:'
+        sed 's/^/.quad /' "$prefix.names"
+        echo '.size __hirsel_atom_host_imports, . - __hirsel_atom_host_imports'
+        echo '.section .hirsel_host_names,"R",%progbits'
+        awk '{printf ".ascii \"%s%s\"\n", (NR>1 ? "\\0" : ""), $1}' "$prefix.names"
+        echo '.section .hirsel_task_abi,"R",%progbits'
+        awk '{print ".ascii \"" $0 "\\n\""}' "$prefix.header" "$prefix.slots"
+    } | "$cc" -c -x assembler -o "$prefix.start.o" -
+    "$cc" "${link_flags[@]}" -B"${LLD_DIR:-/usr/lib/llvm-21/bin}/" -fuse-ld=lld -pie -Wl,--build-id=none,-z,relro,-z,now,-z,noexecstack,--eh-frame-hdr \
+        "-Wl,-T,$target/direct.ld,-Map,$prefix.map" "$prefix.start.o" "$lib" -pthread -o "$prefix.shell"
+    readelf -WlSr "$prefix.shell" > "$prefix.elf"
+    nm -g --defined-only "$prefix.shell" | awk '$2=="T" {print $3}' | sort > "$prefix.linked"
+    sort -cu "$prefix.linked"
+    status=0
+    "${runner[@]}" "$prefix.shell" || status=$?
+    test "$status" = 103
+    grep -Fq "$lib(runtime.o)" "$prefix.map"
+    comm -12 "$prefix.names" "$prefix.linked" | cmp "$prefix.names" -
+    if grep -F ".a(" "$prefix.map" | grep -Fv "$lib(runtime.o)"; then exit 1; fi
+    if grep -Ei 'rust_eh_personality|__rust_|\.rcgu\.o|lib(std|rustc|hirsel_core_rt).*\.a\b|\.rlib\b' "$prefix.map"; then exit 1; fi
+    echo "$kind $count slots"
+done

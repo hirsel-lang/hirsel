@@ -1,0 +1,276 @@
+// hirsel tls ticket v1
+const ticket_info: Inline[u64, 3] = [0x74206c6573726968, 0x656b63697420736c, 0x31762074]
+
+// hirsel secret.wrap 2 chacha20-poly1305
+const wrap_info: Inline[
+    u64,
+    5,
+] = [0x73206c6573726968, 0x72772e7465726365, 0x6168632032207061, 0x6f702d3032616863, 0x35303331796c]
+
+// hirsel secret.wrap 2
+const wrap_ad: Inline[u64, 3] = [0x73206c6573726968, 0x72772e7465726365, 0x32207061]
+
+// One HKDF expand block with the protocol's fixed info string.
+@private_kernel
+fn envelope_key(key: u64, salt: u64, ticket: bool, out: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(120, 8)
+    let size = if ticket {
+        20
+    } else {
+        38
+    }
+    let n = if ticket {
+        32
+    } else {
+        64
+    }
+    rt.copy(
+        tmp + 64,
+        if ticket {
+            rt.global(ticket_info)
+        } else {
+            rt.global(wrap_info)
+        },
+        size,
+    )
+    rt.store8(tmp + 64 + size, 1)
+    let ok = hmac(n, salt, 32, material(key), rt.load64(key + 24), tmp)
+        && hmac(n, tmp, n, tmp + 64, size + 1, out)
+    rt.wipe(tmp, 120)
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_secret_unwrap(
+    ctx: u64,
+    kek: u64,
+    blob: u64,
+    uses: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let data = rt.load64(blob)
+    let n = rt.load64(blob + 8)
+    let size = rt.load64(uses + 8)
+    let tmp = rt.stack_alloc(88, 8)
+    rt.zero(tmp, 88)
+    let mut p = 0
+    let mut ok = false
+    let mut answer = denied()
+    acquire(cfg)
+    let key = secret_at(cfg, kek)
+    if key != 0 && wrap_policy(key + 56, rt.load64(key + 48)) && rt.load64(key + 24) >= 32 {
+        answer = result(0, 3, 0)
+        if size <= 10
+            && n >= 53 + size
+            && n <= 0x7fffffff
+            && rt.load32(data + 1) == size
+            && (rt.load8(data) == 2 || rt.load8(data) == 3)
+            && same(data + 5, rt.load64(uses), size)
+            && (
+                seal_policy(data + 5, size)
+                    || (
+                        rt.load64(key + 40) == 1
+                            && matches_text(data + 5, size, rt.global(ticket_use), 10)
+                    )
+            ) {
+            let len = n - 53 - size
+            let a = secret_record(
+                ctx,
+                data + 5,
+                size,
+                len,
+                rt.load64(key + 40) & (rt.load8(data) - 2),
+            )
+            p = a.ptr
+            ok = p != 0
+                && envelope_key(key, data + 5 + size, false, tmp)
+                && crypt_body(
+                    false,
+                    2,
+                    tmp,
+                    tmp + 64,
+                    rt.global(wrap_ad),
+                    21,
+                    data,
+                    size + 37,
+                    data + size + 37,
+                    len,
+                    material(p),
+                )
+        }
+    }
+    release(cfg)
+    rt.wipe(tmp, 88)
+    if ok {
+        result(insert(cfg, p), 0, 0)
+    } else {
+        if p != 0 {
+            destroy(p)
+        }
+        answer
+    }
+}
+
+@private_kernel
+fn ticket_cipher(enc: bool, key: u64, header: u64, scope: u64, body: u64, n: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(120, 8)
+    rt.zero(tmp, 120)
+    let mut ok = hash_bytes(32, material(key), 32, tmp)
+    if enc && ok {
+        rt.copy(header, tmp, 16)
+        ok = draw(header + 17, 32)
+    }
+    ok = ok
+        && equal_tag(tmp, header, 16)
+        && envelope_key(key, header + 17, true, tmp)
+        && hash_pair(32, header, 49, rt.load64(scope), rt.load64(scope + 8), tmp + 32)
+        && crypt_body(
+            enc,
+            2,
+            tmp,
+            tmp + 64,
+            tmp + 32,
+            32,
+            0,
+            0,
+            if enc {
+                body
+            } else {
+                header + 49
+            },
+            n,
+            body,
+        )
+    rt.wipe(tmp, 120)
+    ok
+}
+
+@private_kernel
+fn ticket_key(p: u64) -> bool noalloc {
+    has_use(p, rt.global(ticket_use), 10) && rt.load64(p + 24) == 32 && rt.load64(p + 40) == 1
+}
+
+@private_kernel
+pub fn hirsel_core_secret_ticket_seal(
+    ctx: u64,
+    id: u64,
+    psk: u64,
+    scope: u64,
+    meta: u64,
+    out: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let mut answer = denied()
+    acquire(cfg)
+    let key = secret_at(cfg, id)
+    let h = secret_at(cfg, psk)
+    let len = rt.load64(meta + 8)
+    if ticket_key(key) && h != 0 && rt.load64(h + 40) == 1 && len <= 0x7fffff00 {
+        let n = rt.load64(h + 24)
+        if (n == 32 || n == 48) && has_use(h, psk_use(n), 15) {
+            let total = 65 + n + len
+            if spare(out) < total {
+                answer = result(total, 4, spare(out))
+            } else {
+                let wire = tail_ptr(out)
+                rt.store8(wire + 16, n)
+                rt.copy(wire + 49, material(h), n)
+                if len != 0 {
+                    rt.copy(wire + 49 + n, rt.load64(meta), len)
+                }
+                if ticket_cipher(true, key, wire, scope, wire + 49, n + len) {
+                    advance(out, total)
+                    answer = result(total, 0, 0)
+                } else {
+                    rt.wipe(wire, total)
+                    answer = result(0, 2, 0)
+                }
+            }
+        }
+    }
+    release(cfg)
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_secret_ticket_open(
+    ctx: u64,
+    id: u64,
+    ticket: u64,
+    scope: u64,
+    meta: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let wire = rt.load64(ticket)
+    let total = rt.load64(ticket + 8)
+    let mut answer = denied()
+    let mut p = 0
+    acquire(cfg)
+    let key = secret_at(cfg, id)
+    if ticket_key(key) {
+        answer = result(0, 3, 0)
+        if total >= 97 && total <= 0x7fffffff {
+            let n = rt.load8(wire + 16)
+            if (n == 32 || n == 48) && total >= 65 + n {
+                let len = total - 65 - n
+                if spare(meta) < len {
+                    answer = result(len, 4, spare(meta))
+                } else {
+                    let tmp = c.hirsel_core_alloc(ctx, 0, n + len, 8, n + len, false, 0u8)
+                    if tmp.ptr == 0 {
+                        answer = result(tmp.requested, 4, tmp.available)
+                    } else {
+                        if ticket_cipher(false, key, wire, scope, tmp.ptr, n + len) {
+                            let a = secret_record(ctx, psk_use(n), 15, n, 1)
+                            p = a.ptr
+                            if p != 0 {
+                                rt.copy(material(p), tmp.ptr, n)
+                                if len != 0 {
+                                    rt.copy(tail_ptr(meta), tmp.ptr + n, len)
+                                }
+                                advance(meta, len)
+                            } else {
+                                answer = result(a.requested, 4, a.available)
+                            }
+                        }
+                        rt.wipe(tmp.ptr, n + len)
+                        c_void.hirsel_core_free(tmp.ptr, n + len)
+                    }
+                }
+            }
+        }
+    }
+    release(cfg)
+    if p != 0 {
+        result(insert(cfg, p), 0, 0)
+    } else {
+        answer
+    }
+}
+
+@private_kernel
+fn encrypt(key: u64, secret: u64, header: u64, size: u64, dst: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(80, 8)
+    rt.zero(tmp + 64, 16)
+    let salt = header + size - 32
+    let ok = draw(salt, 32)
+        && envelope_key(key, salt, false, tmp)
+        && crypt_body(
+            true,
+            2,
+            tmp,
+            tmp + 64,
+            header - 21,
+            21 + size,
+            0,
+            0,
+            material(secret),
+            rt.load64(secret + 24),
+            dst,
+        )
+    rt.wipe(tmp, 80)
+    ok
+}

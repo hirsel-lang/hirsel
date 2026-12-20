@@ -1,0 +1,424 @@
+@private_kernel
+fn endpoint(o: Outcome, family: u8, hi: u64, lo: u64, port: u16) -> AddressOutcome noalloc {
+    AddressOutcome(
+        value: o.value,
+        error: o.error,
+        written: o.written,
+        status: o.status,
+        family: family,
+        hi: hi,
+        lo: lo,
+        port: port,
+    )
+}
+
+@private_kernel
+fn no_address(o: Outcome) -> AddressOutcome noalloc {
+    endpoint(o, 0u8, 0, 0, 0u16)
+}
+
+@private_kernel
+fn net_error(errno: u64) -> Outcome noalloc {
+    let code = if errno == 0 {
+        0
+    } else if errno == 13 || errno == 1 {
+        1
+    } else if errno
+        == (
+            if apple() {
+                61
+            } else {
+                111
+            }
+        ) {
+        2
+    } else if errno
+        == (
+            if apple() {
+                65
+            } else {
+                113
+            }
+        )
+        || errno
+            == (
+                if apple() {
+                    51
+                } else {
+                    101
+                }
+            ) {
+        3
+    } else if errno
+        == (
+            if apple() {
+                48
+            } else {
+                98
+            }
+        ) {
+        4
+    } else if errno
+        == (
+            if apple() {
+                54
+            } else {
+                104
+            }
+        )
+        || errno == 32 {
+        5
+    } else if errno
+        == (
+            if apple() {
+                60
+            } else {
+                110
+            }
+        ) {
+        6
+    } else if errno
+        == (
+            if apple() {
+                53
+            } else {
+                103
+            }
+        ) {
+        7
+    } else if errno == 23 || errno == 24 {
+        13
+    } else {
+        8 | (errno << 32)
+    }
+    result(0, code, 0)
+}
+
+@private_kernel
+fn adopt(ctx: u64, fd: u64, kind: u64) -> Outcome noalloc {
+    let p = c.calloc(1, 56)
+    if p == 0 {
+        let closed = c.hirsel_core_host_close(fd)
+        result(0, 13, 0)
+    } else {
+        rt.store64(p + 16, kind)
+        rt.store64(p + 24, fd)
+        rt.store64(p + 32, 4)
+        result(insert(config_of(ctx), p), 0, 0)
+    }
+}
+
+@private_kernel
+fn descriptor(ctx: u64, key: u64, kind: u64, part: u64) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let p = rt.load64(find_link(cfg, key & 0xfffffffffffffffc))
+    let mut fd = 0 - 1
+    if p != 0
+        && (key & 3) == (part & 3)
+        && rt.load64(p + 16) == kind
+        && (rt.load64(p + 32) & part) != 0 {
+        fd = rt.load64(p + 24)
+    }
+    release(cfg)
+    fd
+}
+
+@private_kernel
+pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let link = find_link(cfg, key & 0xfffffffffffffffc)
+    let p = rt.load64(link)
+    let part = if (key & 3) == 0 {
+        4
+    } else {
+        key & 3
+    }
+    if p != 0 && rt.load64(p + 16) < 4 && part != 3 && (rt.load64(p + 32) & part) != 0 {
+        let left = rt.load64(p + 32) ^ part
+        rt.store64(p + 32, left)
+        if left == 0 {
+            rt.store64(link, rt.load64(p))
+            destroy(p)
+        } else {
+            let rc = c.hirsel_core_host_shutdown(rt.load64(p + 24), part - 1)
+        }
+    }
+    release(cfg)
+}
+
+@private_kernel
+fn transition(ctx: u64, key: u64, before: u64, after: u64) -> bool noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let p = rt.load64(find_link(cfg, key))
+    let ok = p != 0 && rt.load64(p + 16) == 2 && rt.load64(p + 32) == before
+    if ok {
+        rt.store64(p + 32, after)
+    }
+    release(cfg)
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_live_net_split(ctx: u64, key: u64, site: u64) -> Outcome noalloc {
+    if transition(ctx, key, 4, 3) {
+        result(key | 1, 0, key | 2)
+    } else {
+        denied()
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_net_join(ctx: u64, read: u64, write: u64, site: u64) -> Outcome noalloc {
+    if (read & 3) == 1 && write == read + 1 && transition(ctx, read - 1, 3, 4) {
+        result(read - 1, 0, 0)
+    } else {
+        result(read, 1, write)
+    }
+}
+
+@private_kernel
+fn valid_until(ctx: u64, kind: u8, clock: u64) -> bool noalloc {
+    kind == 0u8 || (kind == 1u8 && clock == 3 && granted(ctx, clock))
+}
+
+@private_kernel
+fn wait_ready(
+    ctx: u64,
+    fd: u64,
+    events: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let row = rt.stack_alloc(8, 8)
+    rt.store64(row, fd | (events << 32))
+    let mut answer = denied()
+    let mut pending = valid_until(ctx, kind, clock)
+    while pending {
+        let ns = if kind == 0u8 {
+            0
+        } else {
+            now(monotonic())
+        }
+        let expired = kind != 0u8 && ns >= at
+        let ms = if expired {
+            0
+        } else if kind == 0u8 || at - ns >= 50000000 {
+            50
+        } else {
+            millis(at - ns - 1) + 1
+        }
+        if c.hirsel_core_check_cancel(ctx, site) != 0u8 {
+            answer = cancelled()
+            pending = false
+        } else {
+            let rc = c.hirsel_core_host_poll(row, 1, 0)
+            let rc_wait = if rc == 0 && !expired && !c.hirsel_core_direct_yield(ctx) {
+                c.hirsel_core_host_poll(row, 1, ms)
+            } else {
+                rc
+            }
+            if rc_wait == 1 {
+                answer = result(0, 0, 0)
+                pending = false
+            } else if rc_wait == 0 && expired {
+                answer = result(0, 6, 0)
+                pending = false
+            } else if rc_wait != 0 && rt.sys_errno(rc_wait) != 4 {
+                answer = net_error(rt.sys_errno(rc_wait))
+                pending = false
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn connect_fd(
+    ctx: u64,
+    fd: u64,
+    addr: u64,
+    n: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let rc = c.hirsel_core_sys_connect(fd, addr, n)
+    let err = rt.sys_errno(rc)
+    let mut answer = net_error(err)
+    if err
+        == (
+            if apple() {
+                36
+            } else {
+                115
+            }
+        ) {
+        answer = wait_ready(ctx, fd, 4, kind, clock, at, site)
+        if answer.error == 0 && answer.status == 0u8 {
+            let buf = rt.stack_alloc(8, 8)
+            rt.store64(buf, 4)
+            let level = if apple() {
+                65535
+            } else {
+                1
+            }
+            let option = if apple() {
+                0x1007
+            } else {
+                4
+            }
+            let s = c.hirsel_core_host_getsockopt(fd, level, option, buf + 4, buf)
+            answer = net_error(
+                if s == 0 {
+                    rt.load32(buf + 4)
+                } else {
+                    rt.sys_errno(s)
+                },
+            )
+        }
+    }
+    if answer.error == 0 && answer.status == 0u8 {
+        adopt(ctx, fd, 2)
+    } else {
+        let closed = c.hirsel_core_host_close(fd)
+        answer
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_accept(
+    ctx: u64,
+    key: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> AddressOutcome noalloc {
+    let fd = descriptor(ctx, key, 1, 4)
+    if rt.sys_errno(fd) != 0 {
+        no_address(denied())
+    } else {
+        let ready = wait_ready(ctx, fd, 1, kind, clock, at, site)
+        if ready.error != 0 || ready.status != 0u8 {
+            no_address(ready)
+        } else {
+            let addr = rt.stack_alloc(40, 8)
+            rt.store64(addr + 32, 32)
+            let peer = c.hirsel_core_host_accept4(fd, addr, addr + 32, 0x80800)
+            if rt.sys_errno(peer) != 0 {
+                no_address(net_error(rt.sys_errno(peer)))
+            } else {
+                unpack_addr(adopt(ctx, peer, 2), addr)
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_recv_ready(
+    ctx: u64,
+    key: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let fd = descriptor(ctx, key, 2, 1)
+    if rt.sys_errno(fd) != 0 {
+        denied()
+    } else {
+        wait_ready(ctx, fd, 1, kind, clock, at, site)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_recv_bounded(
+    ctx: u64,
+    key: u64,
+    buf: u64,
+    max: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let fd = descriptor(ctx, key, 2, 1)
+    let used = rt.load64(buf + 8)
+    let cap = rt.load64(buf + 16)
+    if rt.sys_errno(fd) != 0 {
+        denied()
+    } else if max == 0 || used >= cap {
+        result(0, 14, 0)
+    } else {
+        let ready = wait_ready(ctx, fd, 1, kind, clock, at, site)
+        if ready.error != 0 || ready.status != 0u8 {
+            ready
+        } else {
+            let n = if max < cap - used {
+                max
+            } else {
+                cap - used
+            }
+            let rc = c.hirsel_core_host_recv(fd, rt.load64(buf) + used, n, 0)
+            if rt.sys_errno(rc) != 0 {
+                net_error(rt.sys_errno(rc))
+            } else {
+                rt.store64(buf + 8, used + rc)
+                result(rc, 0, rc)
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_send_pair(
+    ctx: u64,
+    key: u64,
+    prefix: u64,
+    tail: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let fd = descriptor(ctx, key, 2, 2)
+    let mut answer = denied()
+    if rt.sys_errno(fd) == 0 {
+        answer = wait_ready(ctx, fd, 4, kind, clock, at, site)
+        if answer.error == 0 && answer.status == 0u8 {
+            let mut i = 0
+            let mut sent = 0
+            while i < 2 {
+                let b = if i == 0 {
+                    prefix
+                } else {
+                    tail
+                }
+                let n = rt.load64(b + 8)
+                if n != 0 {
+                    let rc = c.hirsel_core_host_socket_send(fd, rt.load64(b), n, 0)
+                    if rt.sys_errno(rc) != 0 {
+                        if sent == 0 {
+                            answer = net_error(rt.sys_errno(rc))
+                        }
+                        i = 2
+                    } else {
+                        sent = sent + rc
+                        answer = result(sent, 0, sent)
+                        if rc < n {
+                            i = 2
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    answer
+}

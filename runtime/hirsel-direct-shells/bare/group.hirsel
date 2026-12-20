@@ -1,0 +1,177 @@
+// SO_REUSEPORT is enabled before binding the first member. Publish
+// designations only once every socket has the same authorized endpoint.
+@private_kernel
+fn group_member(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+) -> AddressOutcome noalloc {
+    let fd = c.hirsel_core_host_socket(domain(family), 0x80802, 0)
+    if rt.sys_errno(fd) != 0 {
+        no_address(net_error(rt.sys_errno(fd)))
+    } else {
+        let addr = rt.stack_alloc(40, 8)
+        let n = pack_addr(addr, family, hi, lo, port)
+        rt.store32(addr + 32, 1)
+        let mut rc = c.hirsel_core_host_setsockopt(fd, 1, 15, addr + 32, 4)
+        if rc == 0 && family == 1u8 {
+            rc = c.hirsel_core_host_setsockopt(fd, 41, 26, addr + 32, 4)
+        }
+        if rc == 0 {
+            rc = c.hirsel_core_host_bind(fd, addr, n)
+        }
+        let bound = if rc == 0 {
+            local_addr(fd, result(0, 0, 0))
+        } else {
+            no_address(net_error(rt.sys_errno(rc)))
+        }
+        if bound.error != 0 || !permits(ctx, net, 6, family, hi, lo, bound.port) {
+            let closed = c.hirsel_core_host_close(fd)
+            if bound.error != 0 {
+                bound
+            } else {
+                no_address(denied())
+            }
+        } else {
+            endpoint(adopt(ctx, fd, 3), family, hi, lo, bound.port)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_udp_bind_group(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+    opts: u64,
+    members: u16,
+    steer: u32,
+    out: u64,
+    site: u64,
+) -> AddressOutcome noalloc {
+    let n = rt.u64(members)
+    let slots = if opts == 0 {
+        0
+    } else {
+        rt.load32(opts)
+    }
+    if n < 2
+        || steer != 0u32
+        || spare(out) < n
+        || slots == 0
+        || slots > 32768
+        || (slots & (slots - 1)) != 0
+        || rt.load32(opts + 4) < 1536
+        || rt.load32(opts + 4) > 65792
+        || (rt.load32(opts + 4) & 7) != 0
+        || rt.load64(opts + 8) != 0
+        || rt.load64(opts + 16) != 0
+        || rt.load64(opts + 24) != 0
+        || !permits(ctx, net, 6, family, hi, lo, port) {
+        no_address(denied())
+    } else {
+        let handles = rt.load64(out) + 8 * rt.load64(out + 8)
+        let mut answer = endpoint(result(0, 0, 0), family, hi, lo, port)
+        let mut i = 0
+        while i < n && answer.error == 0 && answer.status == 0u8 {
+            answer = if c.hirsel_core_check_cancel(ctx, site) != 0u8 {
+                no_address(cancelled())
+            } else {
+                group_member(ctx, net, family, hi, lo, answer.port)
+            }
+            if answer.error == 0 && answer.status == 0u8 {
+                rt.store64(handles + i * 8, answer.value)
+                i = i + 1
+            }
+        }
+        if i == n {
+            advance(out, n)
+            endpoint(result(0, 0, 0), family, hi, lo, answer.port)
+        } else {
+            while i != 0 {
+                i = i - 1
+                hirsel_core_socket_drop(ctx, rt.load64(handles + 8 * i))
+                rt.store64(handles + 8 * i, 0)
+            }
+            answer
+        }
+    }
+}
+
+// Bootstrap-only adapter for an already-owned, nonblocking AF_UNIX
+// listener. This helper is not in the Direct import table.
+@private_kernel
+pub fn hirsel_core_adopt_unix_listener(ctx: u64, fd: u64) -> Outcome noalloc {
+    let tmp = rt.stack_alloc(128, 8)
+    rt.store64(tmp + 112, 110)
+    let flags = rt.syscall(72, fd, 3)
+    if rt.sys_errno(flags) == 0
+        && (flags & 2048) != 0
+        && c.hirsel_core_host_getsockname(fd, tmp, tmp + 112) == 0
+        && rt.load16(tmp) == 1 {
+        rt.store64(tmp + 112, 4)
+        if rt.syscall(55, fd, 1, 30, tmp, tmp + 112) == 0 && rt.load32(tmp) == 1 {
+            adopt(ctx, fd, 1)
+        } else {
+            denied()
+        }
+    } else {
+        denied()
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_accept_unix(
+    ctx: u64,
+    key: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if key >> 63 != 0 {
+        let port = rt.stack_alloc(8, 8)
+        let row = virtual_row(ctx, key, 1, 4, port)
+        if row == 0 || kind != 0u8 || (key & 3) != 0 {
+            denied()
+        } else {
+            let words = [11, rt.load64(row + 8), 0, 0, 0, 0, 0, 0, 0]
+            let reply = rt.stack_alloc(56, 8)
+            let r = dispatch(ctx, rt.load64(port), 6, rt.ptr(words), 0, reply, site)
+            if r.status != 0u8 || r.error != 0 {
+                r
+            } else if rt.load64(reply) == 12 {
+                virtual_adopt(ctx, rt.load64(port), r.value, 2)
+            } else {
+                denied()
+            }
+        }
+    } else {
+        let fd = descriptor(ctx, key, 1, 4)
+        let buf = rt.stack_alloc(120, 8)
+        rt.store64(buf + 112, 110)
+        if rt.sys_errno(fd) != 0
+            || c.hirsel_core_host_getsockname(fd, buf, buf + 112) != 0
+            || rt.load16(buf) != 1 {
+            denied()
+        } else {
+            let ready = wait_ready(ctx, fd, 1, kind, clock, at, site)
+            if ready.error != 0 || ready.status != 0u8 {
+                ready
+            } else {
+                let peer = c.hirsel_core_host_accept4(fd, 0, 0, 0x80800)
+                if rt.sys_errno(peer) != 0 {
+                    net_error(rt.sys_errno(peer))
+                } else {
+                    adopt(ctx, peer, 2)
+                }
+            }
+        }
+    }
+}

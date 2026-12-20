@@ -1,0 +1,477 @@
+// Schedule payload: profile, suite, local side, active spaces, directions,
+// exported master, early-only, then the current extract (offset 64).
+// Each 200-byte space holds client/server traffic, the original secrets
+// for QUIC header protection, and the sealer issuance flag.
+@private_kernel
+fn epoch(s: u64, space: u64) -> u64 noalloc {
+    s + 112 + space * 200
+}
+
+@private_kernel
+fn schedule(ctx: u64, profile: u64, suite: u64, side: u64, spaces: u64, dirs: u64) -> u64 noalloc {
+    let p = new_media(ctx, 10, 712)
+    if p != 0 {
+        let s = p + 56
+        rt.store64(s, profile)
+        rt.store64(s + 8, suite)
+        rt.store64(s + 16, side)
+        rt.store64(s + 24, spaces)
+        rt.store64(s + 32, dirs)
+    }
+    p
+}
+
+@private_kernel
+fn active(s: u64, space: u64) -> bool noalloc {
+    s != 0 && space < 3 && (rt.load64(s + 24) & (1 << space)) != 0
+}
+
+@private_kernel
+fn traffic(s: u64, space: u64, hash: u64) -> bool noalloc {
+    let n = digest_size(rt.load64(s + 8))
+    let dst = epoch(s, space)
+    let client = if space == 1 {
+        rt.global(c_hs)
+    } else {
+        rt.global(c_ap)
+    }
+    let server = if space == 1 {
+        rt.global(s_hs)
+    } else {
+        rt.global(s_ap)
+    }
+    let ok = expand_label(rt.load64(s), n, s + 64, client, 12, rt.load64(hash), n, dst, n)
+        && expand_label(rt.load64(s), n, s + 64, server, 12, rt.load64(hash), n, dst + 48, n)
+    if ok {
+        rt.copy(dst + 96, dst, 96)
+    }
+    ok
+}
+
+@private_kernel
+fn handshake(
+    ctx: u64,
+    profile: u64,
+    suite: u64,
+    side: u64,
+    share: u64,
+    peer: u64,
+    hash: u64,
+    early: u64,
+    hybrid: bool,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let n = digest_size(suite)
+    let tmp = rt.stack_alloc(208, 8)
+    rt.zero(tmp, 208)
+    let mut valid = profile <= 3
+        && suite <= 2
+        && side < 2
+        && rt.load64(hash + 8) == n
+        && (!hybrid || (profile != 1 && suite == 1))
+    if early != 0 {
+        acquire(cfg)
+        let e = secret_at(cfg, early)
+        valid = valid && profile != 1 && has_use(e, rt.global(kdf_use), 3) && rt.load64(e + 24) == n
+        if valid {
+            rt.copy(tmp + 48, material(e), n)
+        }
+        release(cfg)
+    } else {
+        valid = valid && extract_key(n, tmp, tmp, n, tmp + 48)
+    }
+    let mut answer = result(0, 0x100000002, 0)
+    if valid {
+        let p = schedule(ctx, profile, suite, side, 2, 3)
+        if p == 0 {
+            answer = result(712, 0x100000005, 0)
+        } else {
+            let held = detach(
+                cfg,
+                share,
+                if hybrid {
+                    8 + side
+                } else {
+                    6
+                },
+            )
+            let mut ok = held != 0
+            if ok {
+                if hybrid {
+                    rt.copy(tmp + 96, held + 56, 64)
+                } else {
+                    ok = rt.load64(peer + 8) == 32
+                        && hirsel_core_x25519(held + 56, rt.load64(peer), tmp + 96) != 0
+                }
+                destroy(held)
+            }
+            ok = ok
+                && next_secret(
+                    profile,
+                    n,
+                    tmp + 48,
+                    tmp + 96,
+                    if hybrid {
+                        64
+                    } else {
+                        32
+                    },
+                    p + 120,
+                )
+                && traffic(p + 56, 1, hash)
+            answer = issue(cfg, p, ok)
+        }
+    }
+    rt.wipe(tmp, 208)
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_tls13(
+    ctx: u64,
+    profile: u64,
+    suite: u64,
+    side: u64,
+    share: u64,
+    peer: u64,
+    hash: u64,
+    site: u64,
+) -> Outcome noalloc {
+    handshake(ctx, profile, suite, side, share, peer, hash, 0, false, site)
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_tls13_pq(
+    ctx: u64,
+    profile: u64,
+    suite: u64,
+    side: u64,
+    input: u64,
+    hash: u64,
+    site: u64,
+) -> Outcome noalloc {
+    handshake(ctx, profile, suite, side, input, 0, hash, 0, true, site)
+}
+
+@private_kernel
+pub fn hirsel_core_tls_handshake_psk(
+    ctx: u64,
+    profile: u64,
+    suite: u64,
+    side: u64,
+    share: u64,
+    peer: u64,
+    hash: u64,
+    early: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if early == 0 {
+        result(0, 0x100000002, 0)
+    } else {
+        handshake(ctx, profile, suite, side, share, peer, hash, early, false, site)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_quic_initial(
+    ctx: u64,
+    side: u64,
+    dcid: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let tmp = rt.stack_alloc(64, 8)
+    rt.store64(tmp, 0xb33459f5f72c7638)
+    rt.store64(tmp + 8, 0xad0cc8a4e69a174d)
+    rt.store32(tmp + 16, 0x0a7fbbcc)
+    let p = schedule(ctx, 0, 0, side, 1, 3)
+    let dst = epoch(p + 56, 0)
+    let ok = p != 0
+        && side < 2
+        && rt.load64(dcid + 8) <= 20
+        && hmac(32, tmp, 20, rt.load64(dcid), rt.load64(dcid + 8), tmp + 32)
+        && expand_label(0, 32, tmp + 32, rt.global(c_in), 9, 0, 0, dst, 32)
+        && expand_label(0, 32, tmp + 32, rt.global(s_in), 9, 0, 0, dst + 48, 32)
+    if ok {
+        rt.copy(dst + 96, dst, 96)
+    }
+    rt.wipe(tmp, 64)
+    issue(config_of(ctx), p, ok)
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_import_traffic(
+    ctx: u64,
+    profile: u64,
+    suite: u64,
+    key: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let n = digest_size(suite)
+    acquire(cfg)
+    let h = secret_at(cfg, key)
+    let send = has_use(h, rt.global(send_use), 20)
+        || (profile == 0 && has_use(h, rt.global(early_send), 23))
+    let recv = has_use(h, rt.global(recv_use), 23)
+        || (profile == 0 && has_use(h, rt.global(early_recv), 26))
+    let mut p = 0
+    if profile <= 3 && suite <= 2 && (send || recv) && rt.load64(h + 24) == n {
+        p = schedule(
+            ctx,
+            profile,
+            suite,
+            0,
+            4,
+            if send {
+                1
+            } else {
+                2
+            },
+        )
+        if p != 0 {
+            let dst = epoch(p + 56, 2)
+                + if send {
+                    0
+                } else {
+                    48
+                }
+            if has_use(h, rt.global(early_send), 23) || has_use(h, rt.global(early_recv), 26) {
+                rt.store64(p + 104, 1)
+            }
+            rt.copy(dst, material(h), n)
+            rt.copy(dst + 96, material(h), n)
+            // All aliases share this mark. Only one import can issue.
+            rt.wipe(h + 56, rt.load64(h + 48) + n)
+        }
+    }
+    release(cfg)
+    if p != 0 {
+        hirsel_core_secret_drop(ctx, key)
+    }
+    issue(cfg, p, p != 0)
+}
+
+@private_kernel
+fn finish(ctx: u64, handle: u64, side: u64, hash: u64, buf: u64, verify: bool) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let tmp = rt.stack_alloc(96, 8)
+    let mut answer = result(0, 2, 0)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    if active(s, 1) && side < 2 {
+        let n = digest_size(rt.load64(s + 8))
+        if rt.load64(hash + 8) == n
+            && expand_label(
+                rt.load64(s),
+                n,
+                epoch(s, 1) + side * 48,
+                rt.global(finished_label),
+                8,
+                0,
+                0,
+                tmp,
+                n,
+            )
+            && extract_key(n, tmp, rt.load64(hash), n, tmp + 48) {
+            if verify {
+                let good = rt.load64(buf + 8) == n && equal_tag(rt.load64(buf), tmp + 48, n)
+                answer = result(
+                    if good {
+                        1
+                    } else {
+                        0
+                    },
+                    0,
+                    0,
+                )
+            } else if spare(buf) < n {
+                answer = result(n, 5, spare(buf))
+            } else {
+                rt.copy(tail_ptr(buf), tmp + 48, n)
+                advance(buf, n)
+                answer = result(n, 0, 0)
+            }
+        }
+    }
+    release(cfg)
+    rt.wipe(tmp, 96)
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_finished(
+    ctx: u64,
+    id: u64,
+    side: u64,
+    hash: u64,
+    out: u64,
+    site: u64,
+) -> Outcome noalloc {
+    finish(ctx, id, side, hash, out, false)
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_verify_finished(
+    ctx: u64,
+    id: u64,
+    side: u64,
+    hash: u64,
+    input: u64,
+    site: u64,
+) -> Outcome noalloc {
+    finish(ctx, id, side, hash, input, true)
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_application(
+    ctx: u64,
+    handle: u64,
+    hash: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let mut ok = false
+    if active(s, 1) && !active(s, 2) {
+        let n = digest_size(rt.load64(s + 8))
+        let tmp = rt.stack_alloc(96, 8)
+        rt.zero(tmp, 96)
+        if rt.load64(hash + 8) == n && next_secret(rt.load64(s), n, s + 64, tmp, n, tmp + 48) {
+            rt.copy(tmp, s + 64, n)
+            rt.copy(s + 64, tmp + 48, n)
+            ok = traffic(s, 2, hash)
+            if ok {
+                rt.store64(s + 24, 6)
+            } else {
+                rt.copy(s + 64, tmp, n)
+            }
+        }
+        rt.wipe(tmp, 96)
+    }
+    release(cfg)
+    result(
+        0,
+        if ok {
+            0
+        } else {
+            2
+        },
+        0,
+    )
+}
+
+@private_kernel
+pub fn hirsel_core_tls_resumption_master(
+    ctx: u64,
+    handle: u64,
+    hash: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let mut child = 0
+    let mut ok = false
+    let issued = active(s, 1) && rt.load64(s + 40) != 0
+    if active(s, 1) && active(s, 2) && rt.load64(s) != 1 && !issued {
+        let n = digest_size(rt.load64(s + 8))
+        if rt.load64(hash + 8) == n {
+            let a = secret_record(ctx, rt.global(kdf_use), 3, n, 1)
+            child = a.ptr
+            ok = child != 0
+                && expand_label(
+                    rt.load64(s),
+                    n,
+                    s + 64,
+                    rt.global(res_master),
+                    10,
+                    rt.load64(hash),
+                    n,
+                    material(child),
+                    n,
+                )
+            if ok {
+                rt.store64(s + 40, 1)
+                rt.wipe(s + 64, 48)
+            }
+        }
+    }
+    release(cfg)
+    if issued {
+        result(0, 3, 0)
+    } else {
+        issue(cfg, child, ok)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_space_info(
+    ctx: u64,
+    handle: u64,
+    space: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let answer = if active(s, space) {
+        result(rt.load64(s + 8) + 1, 0, rt.load64(s + 32))
+    } else {
+        result(0, 2, 0)
+    }
+    release(cfg)
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_key_update(
+    ctx: u64,
+    handle: u64,
+    local: bool,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let mut ok = false
+    if active(s, 2)
+        && rt.load64(s + 48) == 0
+        && (
+            rt.load64(s + 32)
+                & (
+                    if local {
+                        1
+                    } else {
+                        2
+                    }
+                )
+        )
+            != 0 {
+        let e = epoch(s, 2)
+        let side = rt.load64(s + 16)
+            ^ (
+                if local {
+                    0
+                } else {
+                    1
+                }
+            )
+        let key = e + 48 * side
+        ok = update_secret(rt.load64(s), digest_size(rt.load64(s + 8)), key, key)
+        if ok && local {
+            rt.store64(e + 192, 0)
+        }
+    }
+    release(cfg)
+    result(
+        0,
+        if ok {
+            0
+        } else {
+            2
+        },
+        0,
+    )
+}

@@ -1,0 +1,26 @@
+# Linux Direct shells
+
+Network and Sim use the same bare Hirsel runtime. The startup table in
+`tools/target-shell/shell.bzl` selects 148 or 178 entries. The protected
+entry denies calls while the qualification list is empty.
+
+The native build takes a new output directory and a bootstrap Hirsel CLI.
+It requires Linux x86-64, GNU binutils, a C compiler and LLD. Set
+`LLD_DIR` to the directory containing `ld.lld` if needed.
+
+```sh
+shells=runtime/hirsel-direct-shells
+"$shells/build.sh" "$out" "$cli"
+"$shells/tests/dispatch.sh" "$out"
+"$shells/tests/tls.sh" "$out"
+"$shells/tests/linkage.sh" "$out"
+```
+
+Only the external TLS 1.3 peer needs OpenSSL 3 development files. The peer
+uses the same ML-KEM implementation. The endpoint runs in a separate
+process and exchanges handshake and application records in both roles.
+
+From a scratch copy of the checkout, run `tests/stage.sh "$out" "$cli"`
+with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`
+with `HIRSEL_CONFIG_PROJECTIONS` set to the configuration export. The latter
+selects 20 simulated and two live TCP laws and requires uncached execution.
