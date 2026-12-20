@@ -45,19 +45,16 @@ if [[ ${1:-} == --install ]]; then
 fi
 cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 tsc=$(realpath "$(command -v "${TSC:-tsc}")")
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+mkdir -p target
+work=$(mktemp -d target/sdk-smoke.XXXXXXXX)
+trap 'rm -rf -- "$repo/$work"' EXIT
 node tools/sdk-dist/release.test.mjs "$(dirname "$cli")/hirsel-release"
 install_test
 cp -R tools/sdk-dist/http "$work"
 cp -R tools/tests/native_compute/fixtures/digest "$work"
-git archive c72bf05a4d3160883f84764a3f956083db8460ed \
-    compiler/hirsel-runtime-build compiler/hirsel-macho-input compiler/hirsel-source \
-    runtime/hirsel-rt-host-darwin | tar -x -C "$work"
+"$hirsel" build compiler/hirsel-runtime-build --frozen -o "$work/rt-build"
+"$work/rt-build" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >"$work/runtime.a"
 cd "$work"
-echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source"])' > compiler/hirsel.hdata
-"$hirsel" build compiler/hirsel-runtime-build -o rt-build
-./rt-build --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >runtime.a
 "$cli" dist assemble darwin-arm64 runtime.a runtime-kit
 entry=local/native_digest@1/digest/fold
 LLVM_SYS_231_PREFIX=${LLVM_SYS_231_PREFIX:-$(dirname "$hirsel")} \
