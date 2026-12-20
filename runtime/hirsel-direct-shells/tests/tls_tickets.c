@@ -35,9 +35,20 @@ static Buffer file(const char *path, void *p) {
     return b;
 }
 
-static void serve(Word ctx, Word listener, Word old, Word fresh, int scenario) {
-    Address a = hirsel_core_host_accept(ctx, listener, 0,0,0,0);
-    assert(!a.status && !a.error);
+// Local port probes can reach the listener between cases. Select the connection
+// announced by the child before handing any bytes to the TLS implementation.
+static Address accept_peer(Word ctx, Word listener, int ports) {
+    uint16_t source;
+    assert(read(ports, &source, sizeof source) == sizeof source);
+    for (;;) {
+        Address a = hirsel_core_host_accept(ctx, listener, 0,0,0,0);
+        assert(!a.status && !a.error);
+        if (a.family == 0 && a.lo == 0x7f000001 && a.port == source) return a;
+        hirsel_core_socket_drop(ctx, a.value);
+    }
+}
+
+static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
     Word input[] = {a.value, 0,0,0};
     Word hello = ok(hirsel_core_host_io(ctx, 224, 0, input, 0, 0));
     char der[4096], doc[4096];
@@ -93,19 +104,28 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     Address a = hirsel_core_host_listen(ctx, 2, 0,0,0x7f000001, 0, 4, 0);
     assert(!a.status && !a.error && a.port);
+    int ports[2];
+    assert(!pipe(ports));
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        close(ports[0]);
+        assert(dup2(ports[1], STDOUT_FILENO) == STDOUT_FILENO);
+        close(ports[1]);
         char port[16];
         snprintf(port, sizeof port, "%u", a.port);
         execl("./tls_ticket_peer", "./tls_ticket_peer", port, (char *)NULL);
         _exit(127);
     }
+    close(ports[1]);
     Word old = ok(hirsel_core_secret_ticket_key(ctx, 4, 0));
     Word fresh = ok(hirsel_core_secret_ticket_key(ctx, 4, 0));
     for (int suite = 0; suite < 2; suite++) {
-        for (int scenario = EMPTY; scenario < TICKET_CASES; scenario++) serve(ctx, a.value, old, fresh, scenario);
+        for (int scenario = EMPTY; scenario < TICKET_CASES; scenario++) {
+            serve(ctx, accept_peer(ctx, a.value, ports[0]), old, fresh, scenario);
+        }
     }
+    close(ports[0]);
     int status;
     assert(waitpid(pid, &status, 0) == pid && status == 0);
     hirsel_core_secret_drop(ctx, fresh);

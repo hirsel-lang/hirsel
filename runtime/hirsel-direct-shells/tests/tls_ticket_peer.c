@@ -24,9 +24,20 @@ static int ticket(SSL *ssl, SSL_SESSION *s) {
 }
 
 static void connect_case(SSL_CTX *ctx, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK), .sin_port=htons(port)};
+    if (scenario == EMPTY) {
+        // Queue an unrelated HTTP probe ahead of the first TLS connection.
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        assert(probe >= 0 && !connect(probe, (void *)&addr, sizeof addr));
+        assert(write(probe, "GET /", 5) == 5);
+        close(probe);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0 && !connect(fd, (void *)&addr, sizeof addr));
+    socklen_t len = sizeof addr;
+    assert(!getsockname(fd, (void *)&addr, &len));
+    uint16_t source = ntohs(addr.sin_port);
+    assert(write(STDOUT_FILENO, &source, sizeof source) == sizeof source);
     SSL *s = SSL_new(ctx);
     const char *name = scenario == OTHER_SNI ? "beta.test" : "alpha.test";
     assert(s && SSL_set_fd(s, fd) && SSL_set_tlsext_host_name(s, name));
