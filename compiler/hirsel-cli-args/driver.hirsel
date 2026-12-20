@@ -178,27 +178,6 @@ fn capture_archive(d: Dir, request: String, mut contents: Map[String, Bytes], mu
     Ok(())
 }
 
-// The installed archive file of toolchain package `id` (`name@major`), or None
-// when `id` cannot name one.
-fn toolchain_archive_file(id: String) -> Option[String] {
-    let b = string.as_bytes(id)
-    let mut at = 0u64
-    while at < list.len(b) && b[at] != b'@' { at += 1 }
-    if at == 0 || at + 1 >= list.len(b) || !(b[0] >= b'a' && b[0] <= b'z') { return None }
-    for i in 0u64 .. list.len(b) {
-        let ch = b[i]
-        let ok = if i < at {
-            (ch >= b'a' && ch <= b'z') || (ch >= b'0' && ch <= b'9') || ch == b'_'
-        } else if i == at {
-            true
-        } else {
-            ch >= b'0' && ch <= b'9'
-        }
-        if !ok { return None }
-    }
-    Some("\(string.slice(id, 0, at))-\(string.slice(id, at + 1, list.len(b))).hpkg")
-}
-
 // A toolchain request names an installed toolchain package. Its archive among
 // the installation's toolchain packages is verified as an `@archive/` locator
 // is; its head enters the capture under its store key, where the check binds it
@@ -210,7 +189,8 @@ pub fn capture_toolchain(
     mut contents: Map[String, Bytes],
 ) -> Result[(), render.Output] waits {
     let not_installed = render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id) is not installed\n")
-    let Some(file) = toolchain_archive_file(id) else { return Error(not_installed) }
+    let Some((name, major)) = compiler_flags_core.toolchain_identity(id) else { return Error(not_installed) }
+    let file = "\(name)-\(major).hpkg"
     let dir = match view packages {
         Ok(dir) => dir,
         Error(why) => return Error(render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id) is not installed: \(why)\n")),
@@ -241,7 +221,7 @@ pub fn capture_toolchain(
 
 fn round(
     d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String], mut capture: Bytes, sources: bool,
+    pkg_store: Option[String], libraries: Option[String], mut capture: Bytes, sources: bool,
     mut diagnostic: Option[diagnostic.Diagnostic], mut files: List[String],
 ) -> Result[bool, render.Output] waits {
     let plan = driver_call.plan_paths(member, purpose, sources, capture, mut diagnostic)?
@@ -273,6 +253,12 @@ fn round(
         let mut packages: Option[Result[Dir, String]] = None
         for path in wanted {
             if let Some(id) = string.strip_prefix(path, "@toolchain/") {
+                if let Some(root) = view libraries {
+                    let (pin, take data) = pkg_archive.source_library(root, id)
+                        ?=> |why| render.Output(status: 2, out: "", err: "\(id): --libraries \(root) cannot supply it: \(why)")
+                    record(mut capture, "@store/\(hex(pin))", data)
+                    continue
+                }
                 if option.is_none(packages) { packages = Some(driver_call.open_toolchain_packages(e)) }
                 let Some(opened) = view packages else { continue }
                 capture_toolchain(clone(opened), clone(id), mut capture, mut contents)?
@@ -315,6 +301,13 @@ pub fn capture_member(
     d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
     pkg_store: Option[String], mut diagnostic: Option[diagnostic.Diagnostic], mut files: List[String],
 ) -> Result[Planned, render.Output] waits {
+    capture_from(d, e, member, purpose, pkg_store, None, mut diagnostic, mut files)
+}
+
+fn capture_from(
+    d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
+    pkg_store: Option[String], libraries: Option[String], mut diagnostic: Option[diagnostic.Diagnostic], mut files: List[String],
+) -> Result[Planned, render.Output] waits {
     list.push(mut files, "hirsel.hcfg")
     let mut root: Bytes = []
     if let Error(_) = std.file.read_bounded(d, mut root, "hirsel.hcfg", source.hcfg.limits().bytes) {
@@ -322,17 +315,17 @@ pub fn capture_member(
     }
     let mut capture: Bytes = []
     record(mut capture, "hirsel.hcfg", root)
-    let _ = round(d, e, member, purpose, pkg_store, mut capture, false, mut diagnostic, mut files)?
-    let standard = round(d, e, member, purpose, pkg_store, mut capture, true, mut diagnostic, mut files)?
+    let _ = round(d, e, member, purpose, pkg_store, libraries, mut capture, false, mut diagnostic, mut files)?
+    let standard = round(d, e, member, purpose, pkg_store, libraries, mut capture, true, mut diagnostic, mut files)?
     Ok(Planned(capture: take capture, standard: standard))
 }
 
 fn plan(
     d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String], mut diagnostic: Option[diagnostic.Diagnostic],
+    pkg_store: Option[String], libraries: Option[String], mut diagnostic: Option[diagnostic.Diagnostic],
 ) -> Result[Planned, render.Output] waits {
     let mut files: List[String] = []
-    capture_member(d, e, member, purpose, pkg_store, mut diagnostic, mut files)
+    capture_from(d, e, member, purpose, pkg_store, libraries, mut diagnostic, mut files)
 }
 
 pub fn standard(_t: Dir, wanted: bool) -> Result[Bytes, render.Output] waits {
@@ -592,7 +585,7 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
         if flag == "--all" || flag == "--affected" || flag == "--since" { continue }
-        if flag == "--laws" || flag == "--test-outputs" { continue }
+        if flag == "--laws" || flag == "--fail-fast" || flag == "--test-outputs" { continue }
         if flag == "--set" || flag == "--libraries" || flag == "--store" {
             list.push(mut repro, clone(flag))
             list.push(mut repro, clone(option.value)?)
@@ -1137,7 +1130,7 @@ fn compile(
             },
             Error(why) => return Shown(package_error("build", "execute", 65, "hirsel: --inputs: \(why)", pkg_json)),
         }
-    } else { match plan(d, e, name, purpose, pkg_store, mut diagnostic) {
+    } else { match plan(d, e, name, purpose, pkg_store, None, mut diagnostic) {
         Ok(take p) => take p,
         Error(take o) => {
             if pkg_json { return Shown(json_plan_error(pkg_cmd, pkg_contract, take diagnostic, take o)) }
@@ -1391,7 +1384,7 @@ pub fn capture_package(
     let base = if is_root(path) { "" } else { clone(path) }
     let enclosing = find_enclosing_workspace(dir, base) ?=> |o| clone(string.trim(o.err))
     let (root, member) = option.unwrap_or(take enclosing, (dir, "."))
-    let Planned(capture: take raw, ..) = plan(root, e, member, driver_call.Production, None, mut diagnostic)
+    let Planned(capture: take raw, ..) = plan(root, e, member, driver_call.Production, None, None, mut diagnostic)
         ?=> |o| clone(string.trim(o.err))
     Ok((take raw, take member))
 }
@@ -1677,7 +1670,7 @@ fn checked_graph(
     for key in fixtures { list.push(mut revisions, ("fixture", clone(key))) }
     for name in dirs {
         let mut diagnostic: Option[diagnostic.Diagnostic] = None
-        let Planned(capture: take data, ..) = plan(root, e, name, driver_call.Tests(true), opts.package_store, mut diagnostic)
+        let Planned(capture: take data, ..) = plan(root, e, name, driver_call.Tests(true), opts.package_store, opts.inputs.libraries, mut diagnostic)
             ?=> |o| TestProblem(o.status, clone(o.err))
         let revision = std.sha256.hex(data)
         let (take row, cases, take groups) = prepared_run.discover_tests(e, data, revision, name, fixtures, opts)?
@@ -1690,7 +1683,7 @@ fn checked_graph(
     {
         for run in runs {
             let mut diagnostic: Option[diagnostic.Diagnostic] = None
-            let current = plan(root, e, run.member, driver_call.Tests(true), opts.package_store, mut diagnostic)
+            let current = plan(root, e, run.member, driver_call.Tests(true), opts.package_store, opts.inputs.libraries, mut diagnostic)
                 ?=> |o| TestProblem(o.status, clone(o.err))
             let (dev, ino) = driver_call.stat_dir(root, clone(run.member)) ?=> |_| TestProblem(1, "member moved during planning")
             if current.capture != run.capture || run.location != "\(dev):\(ino)" { return Error(TestProblem(1, "workspace changed during test planning")) }

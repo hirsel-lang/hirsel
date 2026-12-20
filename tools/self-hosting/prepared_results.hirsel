@@ -147,14 +147,6 @@ fn finish_active(
     Ok(take row)
 }
 
-fn one_test(p: Prepared, name: String, argv: List[Bytes]) -> Result[evaluator.test_report.TestResult, ExecError] waits {
-    let (take proc, take slot) = spawn_test(p, 0, name, argv)?
-    let mut child = take proc
-    let status = exec.wait(mut child, Never)?
-    let elapsed_ns = sample_time() - slot.start_ns
-    finish_active(take slot, status, elapsed_ns, false, 0)
-}
-
 pub fn watch_wait(timeout_ms: i64) -> bool waits {
     let empty: List[Proc] = list.new()
     match poll_ready(empty, timeout_ms) {
@@ -184,8 +176,19 @@ fn test_argv(
     Ok(take argv)
 }
 
+pub type Progress {
+    stopped: bool,
+}
+
+pub fn progress() -> Progress { Progress(stopped: false) }
+
+fn observed(mut row: evaluator.test_report.TestResult, opts: driver.TestOptions, mut progress: Progress) {
+    if opts.inputs.laws { evaluator.test_report.observe_laws(mut row) }
+    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) { progress.stopped = true }
+}
+
 fn dispatch_suite(
-    p: Prepared,
+    p: Prepared, opts: driver.TestOptions, mut progress: Progress,
     seed: Option[u64],
     names: List[String],
     jobs: Option[u64],
@@ -196,10 +199,6 @@ fn dispatch_suite(
     let total = list.len(names)
     let mut rows: List[evaluator.test_report.TestResult] = list.new()
     if total == 0 {
-        return Ok(Some(take rows))
-    }
-    if !watching && total == 1 && timeout_secs == None {
-        list.push(mut rows, one_test(p, names[0], test_argv(p, names, 0, seed)?)?)
         return Ok(Some(take rows))
     }
     if watching && cancel() {
@@ -236,14 +235,26 @@ fn dispatch_suite(
     let mut procs: List[Proc] = list.with_capacity(limit)
     let mut active: List[ActiveTest] = list.with_capacity(limit)
     let mut next = 0u64
-    while list.len(procs) < limit && next < total {
-        let argv = test_argv(p, names, next, seed)?
-        let (take proc, take item) = spawn_test(p, next, names[next], argv)?
-        list.push(mut procs, take proc)
-        list.push(mut active, take item)
-        next += 1
-    }
-    while !list.is_empty(procs) {
+    while next < total || !list.is_empty(procs) {
+        while list.len(procs) < limit && next < total {
+            let idx = next
+            next += 1
+            if progress.stopped {
+                let _ = list.set(mut slots, idx, Some(evaluator.test_report.not_run(names[idx], seed)))
+                continue
+            }
+            if let Some(store) = view p.store {
+                if let Some(take hit) = cached_pass(store, names[idx], opts.inputs.laws, timeout_secs)? {
+                    let _ = list.set(mut slots, idx, Some(take hit))
+                    continue
+                }
+            }
+            let argv = test_argv(p, names, idx, seed)?
+            let (take proc, take item) = spawn_test(p, idx, names[idx], argv)?
+            list.push(mut procs, take proc)
+            list.push(mut active, take item)
+        }
+        if list.is_empty(procs) { break }
         let mut poll_ms: i64 = match limit_ns {
             None => if watching { 40i64 } else { -1i64 },
             Some(max_ns) => {
@@ -286,7 +297,8 @@ fn dispatch_suite(
             let status = exec.wait(mut child, Never)?
             let elapsed_ns = sample_time() - slot.start_ns
             let idx = slot.index
-            let row = finish_active(take slot, status, elapsed_ns, false, 0)?
+            let mut row = finish_active(take slot, status, elapsed_ns, false, 0)?
+            observed(mut row, opts, mut progress)
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
                 break
@@ -312,19 +324,13 @@ fn dispatch_suite(
                     let _ = take proc
                     let elapsed_ns = now - slot.start_ns
                     let idx = slot.index
-                    let row = finish_active(take slot, Signalled(9u8), elapsed_ns, true, timeout_label)?
+                    let mut row = finish_active(take slot, Signalled(9u8), elapsed_ns, true, timeout_label)?
+                    observed(mut row, opts, mut progress)
                     let _ = list.set(mut slots, idx, Some(take row))
                 } else {
                     i += 1
                 }
             }
-        }
-        while list.len(procs) < limit && next < total {
-            let argv = test_argv(p, names, next, seed)?
-            let (take proc, take item) = spawn_test(p, next, names[next], argv)?
-            list.push(mut procs, take proc)
-            list.push(mut active, take item)
-            next += 1
         }
     }
     for i in 0u64 .. total {
@@ -337,6 +343,7 @@ fn dispatch_suite(
 pub fn run_tests(
     take p: Prepared,
     stdio: Stdio,
+    mut progress: Progress,
     jobs: Option[u64],
     timeout_secs: Option[u64],
 ) -> Result[Outcome, ExecError] waits {
@@ -344,7 +351,7 @@ pub fn run_tests(
         return Ok(Program(execute(p, p.argv)?))
     }
     let never = scoped fn() -> bool waits { false }
-    match run_suite_inner(p, names, jobs, timeout_secs, false, never)? {
+    match run_suite_inner(p, names, mut progress, jobs, timeout_secs, false, never)? {
         Some(take rows) => Ok(Suite(take rows)),
         None => Error(Other(4)),
     }
@@ -353,6 +360,7 @@ pub fn run_tests(
 pub fn run_tests_watching(
     take p: Prepared,
     stdio: Stdio,
+    mut progress: Progress,
     jobs: Option[u64],
     timeout_secs: Option[u64],
     cancel: scoped fn() -> bool waits,
@@ -360,14 +368,15 @@ pub fn run_tests_watching(
     let Tests(names, _, _) = view p.invocation else {
         return Ok(Some(Program(execute(p, p.argv)?)))
     }
-    match run_suite_inner(p, names, jobs, timeout_secs, true, cancel)? {
+    match run_suite_inner(p, names, mut progress, jobs, timeout_secs, true, cancel)? {
         Some(take rows) => Ok(Some(Suite(take rows))),
         None => Ok(None),
     }
 }
 
 pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
-    run_tests(take p, stdio, None, None)
+    let mut state = progress()
+    run_tests(take p, stdio, mut state, None, None)
 }
 
 type TestStore {
@@ -392,37 +401,29 @@ fn failed_before(store: TestStore, name: String) -> Result[bool, PrepareError] w
     Error(CheckFailed("invalid test history"))
 }
 
-fn cached_passes(store: TestStore, names: List[String]) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
-    if !store.eligible || store.rerun { return Ok(None) }
-    let mut results: List[evaluator.test_report.TestResult] = []
-    for name in names {
-        let key = store_key(store, name, store.image)
-        let prior = self_host.cache_lookup(store.cache, store.scope, key) ?=> |_| Other(5)
-        let Some((body, _)) = prior else { return Ok(None) }
-        if body == b"failed" { return Ok(None) }
-        if list.len(body) != 8 { return Error(Other(5)) }
-        list.push(mut results, evaluator.test_report.TestResult(
-            witnessed: None,
-            name: clone(name), status: Exited(0), elapsed_ns: list.word_le::[u64](body, 0),
-            stdout: [], stderr: [], timed_out: false, cause: None, site: None, detail: None,
-            refusal: None, cached: true, seed: None,
-        ))
-    }
-    Ok(Some(take results))
+fn pass_key(store: TestStore, name: String, timeout: Option[u64]) -> Bytes {
+    store_key(store, name, "\(store.image)/\(option.unwrap_or(timeout, 0u64))")
 }
 
-fn remember_results(store: TestStore, results: List[evaluator.test_report.TestResult]) -> Result[(), ExecError] waits {
+fn cached_pass(
+    store: TestStore, name: String, laws: bool, timeout: Option[u64],
+) -> Result[Option[evaluator.test_report.TestResult], ExecError] waits {
+    if !store.eligible || store.rerun { return Ok(None) }
+    let prior = self_host.cache_lookup(store.cache, store.scope, pass_key(store, name, timeout)) ?=> |_| Other(5)
+    let Some((body, _)) = prior else { return Ok(None) }
+    Ok(evaluator.test_report.restore_pass(name, body, laws) ?=> |_| Other(5))
+}
+
+fn remember_results(
+    store: TestStore, results: List[evaluator.test_report.TestResult], timeout: Option[u64],
+) -> Result[(), ExecError] waits {
     if !store.write { return Ok(()) }
     for row in results {
+        if row.cause == Some("not_run") { continue }
         let passed = evaluator.test_report.succeeded(row)
         if store.eligible && !row.cached {
-            let mut body: Bytes = []
-            if passed && list.is_empty(row.stdout) && list.is_empty(row.stderr) {
-                list.put_word_le(mut body, row.elapsed_ns)
-            } else {
-                body = b"failed"
-            }
-            let key = store_key(store, row.name, store.image)
+            let body = evaluator.test_report.encode_pass(row) ?=> |_| Other(5)
+            let key = pass_key(store, row.name, timeout)
             let _ = self_host.cache_store(store.cache, store.scope, key, body) ?=> |_| Other(5)
         }
         let history = store_key(store, row.name, "history")
@@ -447,7 +448,7 @@ pub fn write_test_outputs(
 }
 
 fn run_suite_inner(
-    p: Prepared, names: List[String], jobs: Option[u64], timeout_secs: Option[u64],
+    p: Prepared, names: List[String], mut progress: Progress, jobs: Option[u64], timeout_secs: Option[u64],
     watching: bool, cancel: scoped fn() -> bool waits,
 ) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
     let mut rows: List[evaluator.test_report.TestResult] = []
@@ -457,34 +458,30 @@ fn run_suite_inner(
         if let Some(plan) = view p.cases {
             for (path, data) in plan.inputs {
                 if watching && cancel() { return Ok(None) }
+                if progress.stopped {
+                    list.push(mut rows, evaluator.test_report.not_run(path, seed))
+                    continue
+                }
                 let failures = match check_case(plan.parent, path, data, plan.standard, plan.shell) {
                     Ok(take issues) => take issues,
                     Error(take why) => [take why],
                 }
                 let mut row = checked_case(path, take failures)
+                if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) { progress.stopped = true }
                 row.seed = seed
                 list.push(mut rows, take row)
             }
         }
         if watching && cancel() { return Ok(None) }
-        let cached = match view p.store {
-            Some(store) => cached_passes(store, names)?,
-            None => None,
-        }
-        let mut results = if let Some(take hits) = take cached {
-            take hits
-        } else {
-            let Some(take ran) = dispatch_suite(p, seed, names, jobs, timeout_secs, watching, cancel)? else { return Ok(None) }
-            take ran
+        let Some(mut results) = dispatch_suite(p, opts, mut progress, seed, names, jobs, timeout_secs, watching, cancel)? else {
+            return Ok(None)
         }
         if let Some(store) = view p.store {
-            if seed == None { remember_results(store, results)? }
+            if seed == None { remember_results(store, results, timeout_secs)? }
         }
         for i in 0u64 .. list.len(results) {
             results[i].seed = seed
-            if opts.inputs.laws {
-                evaluator.test_report.observe_laws(mut results[i])
-            } else if seed != None {
+            if !opts.inputs.laws && seed != None && results[i].cause != Some("not_run") {
                 let data = replace(mut results[i].stdout, [])
                 match evaluator.test_report.read_witnesses(take data) {
                     Ok(take labels) => if !list.is_empty(labels) { results[i].witnessed = Some(take labels) },

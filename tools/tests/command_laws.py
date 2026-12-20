@@ -111,9 +111,10 @@ def library_tree(host: Host, packages: list[str]) -> Path:
     libs = host.path("work")
     libs.mkdir()
     core_dir = Path(host.libraries)
-    for entry in core_dir.iterdir():
-        if entry.name != "programs":
-            os.symlink(entry, libs / entry.name)
+    # Direct opens captured files beneath the supplied root without following links.
+    for name in ("core", "std", "vendor"):
+        shutil.copytree(core_dir / name, libs / name, copy_function=shutil.copyfile)
+    shutil.copytree(libs / "vendor", host.path("packages"), dirs_exist_ok=True)
     for pkg in packages:
         dst = libs / "programs" / pkg
         shutil.copytree(core_dir / "programs" / pkg, dst, copy_function=shutil.copyfile)
@@ -141,6 +142,7 @@ def run_refusal_corpus(law, law_bytes, make_host) -> None:
     host = make_host("refusal-corpus")
     libs = str(library_tree(host, ["claim_rule", "store", "runner"]))
     root = "work/programs/runner"
+    host.pass_("lock", "work/programs")
     cases = [tuple(line.split("\t")) for line in law("refusal-list").splitlines() if line]
     res = host.run("test", "--all", root, "--libraries", libs, "--filter", "no test has this name")
     law_bytes("refusal-check-filter", stdin=frame_strs(str(res.returncode), res.stderr))
@@ -164,6 +166,7 @@ def run_libraries(law, law_bytes, make_host) -> None:
     write(host.path("app/hirsel.hcfg"), law("lib-app-manifest"))
     write(host.path("app/main.hirsel"), law("lib-app-main"))
     write(host.path("app/laws.hirsel"), law("lib-app-laws"))
+    host.pass_("lock", "app")
     res = host.run("test", "--all", "app", "--libraries", libs)
     law_bytes("lib-check-mutant", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     manifest = host.path("work/programs/store/hirsel.hcfg")
@@ -316,10 +319,14 @@ def run_http_assets(law, make_host) -> None:
             "--grant", "Tasks", "--grant", "Clock", "--grant", "Stderr", "--grant", "Stdout",
             "--grant", "Net=Listen 127.0.0.1/32 0-65535",
         )
-        child = subprocess.Popen([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child = subprocess.Popen([str(exe)], cwd=host.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             assert child.stdout is not None
-            port = int(child.stdout.readline().decode("utf-8").strip())
+            ready = child.stdout.readline()
+            if not ready:
+                _, errors = child.communicate(timeout=10)
+                raise AssertionError(f"{exe.name} exited {child.returncode} before announcing a port: {errors!r}")
+            port = int(ready)
             html_url = f"{prefix}/index.html"
             st, hdrs, body = http_get(port, html_url)
             assert st == 200 and hdrs.get("cache-control") == "no-cache" and body == html.encode("utf-8"), (case_name, st, hdrs)
@@ -397,6 +404,16 @@ def tape_request(compiler: str, args: list[str], cwd: Path, base_env: dict[str, 
 
 
 def run_panic_trace(law, law_bytes, compiler: str, work: Path, base_env: dict[str, str]) -> None:
+    base_env = dict(base_env)
+    for name in ("ordinary", "fixture", "no-id", "long-id"):
+        stem = "panic_" + name.replace("-", "_")
+        key = "HIRSEL_" + stem.upper()
+        if key in base_env:
+            continue
+        images = list((ROOT / "buck-out/v2/art/root").glob(f"*/__panic-{name}-bin__/{stem}_bin"))
+        if len(images) != 1 or not images[0].is_file() or not os.access(images[0], os.X_OK):
+            raise SystemExit(f"command_laws: set {key} to the //:panic-{name} executable")
+        base_env[key] = str(images[0])
     cwd = work / "panic"
     cwd.mkdir()
 
@@ -418,7 +435,8 @@ def run_panic_trace(law, law_bytes, compiler: str, work: Path, base_env: dict[st
         code, out, err = symbolize("panic.txt", fixture)
         law_bytes("panic-check-matching", stdin=frame_strs(str(code), out, err))
     fixture, _ = capture("HIRSEL_PANIC_FIXTURE")
-    code, _, err = symbolize("panic.txt", compiler)
+    # The Direct CLI need not carry a GNU build ID. Compare two identified images.
+    code, _, err = symbolize("panic.txt", resolve_input(base_env["HIRSEL_PANIC_ORDINARY"]))
     law_bytes("panic-check-refusal", "mismatch", stdin=frame_strs(str(code), err))
 
     for key in ("HIRSEL_PANIC_NO_ID", "HIRSEL_PANIC_LONG_ID"):
