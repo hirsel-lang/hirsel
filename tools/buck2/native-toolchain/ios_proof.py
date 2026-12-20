@@ -1,5 +1,6 @@
 """Check the iOS rows as part of the native toolchain proof."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -7,6 +8,13 @@ import subprocess
 import sys
 
 from link_kit import IOS_RUNTIME_EXPORTS, symbol_names, tbd_exports
+
+COMPONENT = "libhirsel_data_decode_component.a"
+COMPONENT_MEMBER = "hirsel_data_decode_component.o"
+SEAL = b"HDWseal1"
+EMBED_EXPORTS = {"___hirsel_default_embed", "_hirsel_embed_archive_start", *(
+    f"_hirsel_embed_v4_{operation}"
+    for operation in ("manifest", "start", "dial", "hangup", "send", "recv", "wait", "stop"))}
 
 
 def undefined(nm, obj):
@@ -20,20 +28,35 @@ def same_symbols(label, actual, expected):
         raise SystemExit(f"{label}: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}")
 
 
+def defined(nm, archive):
+    command = [nm, "-gj", "--defined-only", "--no-demangle", archive]
+    return set(subprocess.check_output(command, text=True).split())
+
+
 def prove_runtime(llvm, runtime, target, lists):
     nm = llvm / "bin/llvm-nm"
-    definitions = subprocess.check_output([nm, "--defined-only", "--no-demangle", "--format=posix", runtime], text=True)
-    for symbol in ("CRYPTO_memcmp", "ChaCha20_ctr32_neon"):
-        pattern = rf"^_ring_core_\d+_\d+_\d+__{symbol} [Tt] "
-        if not re.search(pattern, definitions, re.M):
-            raise SystemExit(f"{runtime}: missing native ring definition {symbol}")
+    ar = llvm / "bin/llvm-ar"
+    members = subprocess.check_output([ar, "t", runtime], text=True).split()
+    if members != ["runtime.o", "entry.c.pic.o"]:
+        raise SystemExit(f"{runtime}: expected the Hirsel runtime.o and the decode entry, found {members}")
+    exports = defined(nm, runtime)
+    same_symbols(f"{runtime} embed entry points", EMBED_EXPORTS - exports, set())
+    gate = {name for name in exports if name.startswith("_hirsel_embed_gate_")}
+    same_symbols(f"{runtime} shipping gate controls", gate, set())
 
-    imports = undefined(nm, runtime)
-    for prefix, library in ((("_CF", "_kCF"), "CoreFoundation"), (("_Sec",), "Security")):
-        framework_imports = {name for name in imports if name.startswith(prefix)}
-        if not framework_imports:
-            raise SystemExit(f"{runtime}: no {library} verifier imports")
-        same_symbols(f"{runtime} {library} verifier import coverage", framework_imports - lists[library], set())
+    # The seal binds the decode table, then the component object and archive digests.
+    component = runtime.with_name(COMPONENT)
+    data = runtime.read_bytes()
+    at = data.find(SEAL)
+    if data.count(SEAL) != 1 or data[at + 40:at + 104] != (
+            hashlib.sha256(subprocess.check_output([ar, "p", component, COMPONENT_MEMBER])).digest()
+            + hashlib.sha256(component.read_bytes()).digest()):
+        raise SystemExit(f"{runtime}: the decode seal does not bind {component}")
+    provided = exports | defined(nm, component)
+    imports = (undefined(nm, runtime) | undefined(nm, component)) - provided
+    same_symbols(f"{runtime} imports outside libSystem", imports - lists["libSystem"], set())
+    if "_hirsel_data_decode_component" not in provided or any(name.startswith("_hirsel") for name in imports):
+        raise SystemExit(f"{runtime}: the archive pair leaves Hirsel symbols unresolved: {sorted(imports)}")
 
     tool = llvm / "bin/llvm-readobj"
     headers = subprocess.check_output([tool, "--file-headers", "--macho-version-min", runtime], text=True)
@@ -45,18 +68,14 @@ def prove_runtime(llvm, runtime, target, lists):
     for header in objects:
         member = header.splitlines()[0]
         versions = re.findall(r"Cmd: LC_BUILD_VERSION\s+Size: \d+\s+Platform: (\w+)\s+Version: ([\d.]+)", header)
-        # The pinned device std was built for iOS 10. Its legacy command
-        # identifies the device on arm64. A simulator always has platform 7.
-        if platform == "ios":
-            versions.extend(("ios", version) for version in re.findall(
-                r"Cmd: LC_VERSION_MIN_IPHONEOS\s+Size: \d+\s+Version: ([\d.]+)", header))
         if ("Format: Mach-O arm64\n" not in header or "FileType: Relocatable" not in header
                 or len(versions) != 1 or versions[0][0] != platform):
             raise SystemExit(f"{member}: expected one relocatable arm64 {platform} build version")
         version = tuple(map(int, versions[0][1].split(".")))
         if version > floor:
             raise SystemExit(f"{member}: minimum {versions[0][1]} exceeds {target['floor']}")
-    print(f"{target['triple']}: checked {len(objects)} runtime members, ring C and assembly, and verifier imports", flush=True)
+    print(f"{target['triple']}: checked {len(objects)} runtime members, {len(EMBED_EXPORTS)} embed entry points, "
+          f"the bound decode entry and {len(imports)} libSystem imports", flush=True)
 
 
 def main():

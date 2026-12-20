@@ -10,7 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-IOS_TARGETS = ("aarch64-apple-ios", "aarch64-apple-ios-sim")
+APPLE_TARGETS = ("aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim")
 PACKAGES = {
     "SimGate": ("fixture.hirsel", "sim_gate"),
     "SimGateAlternate": ("fixture.hirsel", "sim_gate"),
@@ -85,22 +85,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=PACKAGES)
     parser.add_argument("output", type=Path)
-    for name in ("driver", "kit", "mac-runtime", "mac-embed", "ios-embed"):
+    for name in ("driver", "kit", "embed"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hirsel-swift-installation-") as directory:
         prefix = Path(directory) / "prefix"
-        install = [args.driver.resolve(), "core-product", "--install", prefix,
-                   "--link-kit", args.kit.resolve()]
-        subprocess.run(
-            [*install, "--target", "aarch64-apple-darwin", "--runtime", args.mac_runtime.resolve(),
-             "--embed-runtime", args.mac_embed.resolve()],
-            cwd=ROOT, check=True,
-        )
-        for triple in IOS_TARGETS:
-            archive = args.ios_embed.resolve() / triple / "libhirsel_core_rt.a"
-            subprocess.run([*install, "--target", triple, "--embed-runtime", archive],
-                           cwd=ROOT, check=True)
+        for triple in APPLE_TARGETS:
+            archive = args.embed.resolve() / triple / "libhirsel_core_rt.a"
+            subprocess.run([args.driver.resolve(), "core-product", "--install", "prefix",
+                            "--link-kit", args.kit.resolve(), "--target", triple, "--embed-runtime", archive],
+                           cwd=directory, check=True)
         export(prefix / "hirsel", args.package, args.output.resolve())
 
 

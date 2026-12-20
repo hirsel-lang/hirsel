@@ -155,7 +155,7 @@ _toolchain_proof = rule(impl = _proof, attrs = {
     "interpreter": attrs.string(default = "bash"),
     "_ios_proof": attrs.source(default = "//tools/buck2/native-toolchain:ios_proof.py"),
     "_link_kit_source": attrs.source(default = "//tools/buck2/native-toolchain:link-kit-source"),
-    "_ios_runtimes": attrs.dep(default = "root//:hirsel-core-rt-ios-embed-archives"),
+    "_ios_runtimes": attrs.dep(default = "root//:apple-embed-archives"),
     "_ios_symbols": attrs.dict(attrs.string(), attrs.source(), default = IOS_SYMBOLS),
     "_apple_fixtures": attrs.dict(attrs.string(), attrs.dep(), default = {
         row["platform_version_name"].replace("-", ""): "//tools/buck2/native-toolchain:" + variant + "-sysroot-proof"

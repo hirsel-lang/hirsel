@@ -1,6 +1,32 @@
-"""iOS SDK gate package and symbol fixture rules."""
+"""iOS SDK gate package, Apple embed runtime and symbol fixture rules."""
 
 load("@toolchains//:apple.bzl", "APPLE_TARGETS")
+
+def _apple_embed_archives_impl(ctx):
+    output = ctx.actions.declare_output(ctx.label.name, dir = True)
+    ctx.actions.run(
+        cmd_args(
+            "/bin/bash", ctx.attrs.script, ctx.attrs._rt_build, output.as_output(), ctx.attrs.profile,
+            ctx.attrs._components[DefaultInfo].default_outputs[0], ctx.attrs._llvm,
+            hidden = ctx.attrs.sources + ctx.attrs._tls[DefaultInfo].default_outputs,
+        ),
+        category = "apple_embed_archives",
+        identifier = ctx.attrs.profile,
+    )
+    return [DefaultInfo(default_output = output)]
+
+hirsel_apple_embed_archives = rule(
+    impl = _apple_embed_archives_impl,
+    attrs = {
+        "profile": attrs.enum(["embed", "embed-gate"]),
+        "sources": attrs.list(attrs.source()),
+        "script": attrs.source(),
+        "_rt_build": attrs.source(default = "//:hirsel-runtime-build"),
+        "_components": attrs.dep(default = "//:hirsel-data-decode-component"),
+        "_llvm": attrs.source(default = "//tools/buck2/native-toolchain:llvm"),
+        "_tls": attrs.dep(default = "//runtime/hirsel-rt-tls:runtime-sources"),
+    },
+)
 
 def _ios_gate_inputs_impl(ctx):
     entries = {}
@@ -9,15 +35,13 @@ def _ios_gate_inputs_impl(ctx):
     for package in ("SimGate", "SimGateAlternate", "InputsGate", "CounterGate"):
         output = ctx.actions.declare_output("sdks/" + package, dir = True)
         # The probe packages link the gate's Pipe controls; CounterGate measures the shipping archive.
-        gate = package != "CounterGate"
+        embed = ctx.attrs._embed_gate if package != "CounterGate" else ctx.attrs._embed
         ctx.actions.run(
             cmd_args(
                 "python3", ctx.attrs.script, package, output.as_output(),
                 "--driver", ctx.attrs._driver,
                 "--kit", ctx.attrs._kit,
-                "--mac-runtime", ctx.attrs._mac_runtime,
-                "--mac-embed", ctx.attrs._mac_embed_gate if gate else ctx.attrs._mac_embed,
-                "--ios-embed", ctx.attrs._ios_embed_gate if gate else ctx.attrs._ios_embed,
+                "--embed", embed,
                 hidden = ctx.attrs.sources + ctx.attrs._llvm_libraries[DefaultInfo].default_outputs,
             ),
             env = {"HIRSEL_JOBS": "1"},
@@ -68,11 +92,7 @@ hirsel_ios_gate_inputs = rule(
         "_llvm": attrs.source(default = "//tools/buck2/native-toolchain:llvm"),
         "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
         "_link_kit_source": attrs.source(default = "//tools/buck2/native-toolchain:link-kit-source"),
-        # Rust-built runtimes: runtime/build.sh has no iOS target and no embed gate (Pipe controls).
-        "_mac_runtime": attrs.source(default = "//:hirsel-core-rt-archives[aarch64-apple-darwin]"),
-        "_mac_embed": attrs.source(default = "//:hirsel-core-rt-embed-archives[aarch64-apple-darwin]"),
-        "_ios_embed": attrs.source(default = "//:hirsel-core-rt-ios-embed-archives"),
-        "_mac_embed_gate": attrs.source(default = "//:hirsel-core-rt-embed-gate-archives[aarch64-apple-darwin]"),
-        "_ios_embed_gate": attrs.source(default = "//:hirsel-core-rt-ios-embed-gate-archives"),
+        "_embed": attrs.source(default = "//:apple-embed-archives"),
+        "_embed_gate": attrs.source(default = "//:apple-embed-gate-archives"),
     },
 )

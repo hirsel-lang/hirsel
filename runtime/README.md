@@ -60,9 +60,11 @@ Only `embed-gate` exports the four Pipe controls. The test links all six
 archives against the project's libSystem stubs with `ld64.lld`
 (override with `LD64_LLD`).
 
-These are bare archives. The installation step still needs the verified
-data-decode entry and companion described below. Cross-linking does not
-exercise the Swift fixtures or provide their launch grants.
+These are bare archives. [embed-install.sh](embed-install.sh)
+makes them installable. It seals the [data-decode entry](hirsel-core-rt/decode_entry.c)
+into each slice as `entry.c.pic.o` and places the closed component archive
+beside it. Cross-linking does not exercise the Swift fixtures or provide
+their launch grants.
 
 ## Desktop kits
 

@@ -180,7 +180,7 @@ linker names and the original source for each contract. They do not prove
 behavioral equivalence. The 86 Rust-ABI hooks listed afterward still need
 their callers migrated.
 
-The independent [decode entry](../../crates/hirsel-core-rt/src/data_decode/entry.c)
+The independent [decode entry](decode_entry.c)
 also supplies `hirsel_core_data_decode`, `__hirsel_settings_bind` and the
 HDW seal, and imports `hirsel_data_decode_component`. Preserve its linkage
 and seal contract when replacing the component and the two hidden Rust entries.
