@@ -9,12 +9,12 @@ const CA: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts-ca.pem")
 const LEAF: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts.pem");
 const KEY: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts.key.pem");
 
-fn connect(profile: OwnedKex) -> rustls::ClientConfig {
+fn connect(provider: Arc<CryptoProvider>) -> rustls::ClientConfig {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(CA).unwrap())
         .unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(profile.provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
@@ -59,7 +59,7 @@ fn owned_tcp_connections_report_authenticated_negotiation() {
                 .unwrap();
             evidence
         });
-        let mut config = connect(profile);
+        let mut config = connect(profile.provider());
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mut socket = TcpStream::connect(addr).unwrap();
         let mut session =
@@ -113,24 +113,13 @@ fn owned_tcp_refuses_classical_peers_in_both_roles() {
 
     for profile in [OwnedKex::Hybrid, OwnedKex::Level5] {
         for owned_server in [false, true] {
-            let client = if owned_server {
-                let mut roots = RootCertStore::empty();
-                roots
-                    .add(CertificateDer::from_pem_slice(CA).unwrap())
-                    .unwrap();
-                rustls::ClientConfig::builder_with_provider(classical())
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .unwrap()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+            let (client_provider, server_provider) = if owned_server {
+                (classical(), profile.provider())
             } else {
-                connect(profile)
+                (profile.provider(), classical())
             };
-            let server = serve(if owned_server {
-                profile.provider()
-            } else {
-                classical()
-            });
+            let client = connect(client_provider);
+            let server = serve(server_provider);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let accept = thread::spawn(move || {
