@@ -904,3 +904,110 @@ fn compiler_grant_compile_standalone_and_fail_closed_matrix() -> Result[(), ()] 
     }
     Ok(())
 }
+
+fn scoped_view(pool: Bytes, at: u64, expected: String) {
+    let pos = list.word_le::[u64](pool, at) - check.STATIC
+    let size = list.word_le::[u64](pool, at + 8)
+    assert(size == string.byte_len(expected))
+    assert(list.slice(pool, pos, pos + size) == string.as_bytes(expected))
+}
+
+@test
+fn scoped_net_keeps_unix_roots_directions_and_public_tls_rules() -> Result[(), ()] {
+    let (m, c) = st_check_source("pub fn main(n: Net, d: Dir) -> Result[(), Exit] { Ok(()) }\n")?
+    let rules = "Net=UnixRoot ctl .;UnixConnect ctl launcher.sock;UnixListen ctl operator.sock;Connect 127.0.0.0/8 1-65535;Connect ::1/128 1-65535;Resolve *;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Tls * 443-443 System;Tls *.example.test 1-2 Roots=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let Some(take net) = native.grant(rules) else { fail("network") }
+    let dir = option.unwrap(native.grant("ReadOnlyDir=./catalog"))
+    assert(dir.read_only && !dir.installed)
+    let mut session = native.session()
+    let data = match native.standalone_link(mut session, m, c, [take net, take dir]) {
+        Ok(take encoded) => take encoded,
+        Error(why) => fail(why),
+    }
+    let pool = list.slice(data, 8 + list.len(c.statics), list.len(data))
+    assert(list.word_le::[u64](pool, 40) == 2 && list.word_le::[u64](pool, 64) == 1)
+    assert(list.word_le::[u64](pool, 80) == 10)
+    let base = list.word_le::[u64](pool, 72) - check.STATIC
+    assert(pool[base] == 5 && list.word_le::[u64](pool, base + 8) == 3)
+    scoped_view(pool, base + 32, "ctl.")
+    for (i, direction, path) in [(1u64, 0u8, "ctllauncher.sock"), (2u64, 1u8, "ctloperator.sock")] {
+        let row = base + 88 * i
+        assert(pool[row] == 4 && pool[row + 1] == direction)
+        assert(list.word_le::[u64](pool, row + 8) == 3)
+        scoped_view(pool, row + 32, path)
+    }
+    for i in [3u64, 4u64, 6u64, 7u64] {
+        let row = base + 88 * i
+        assert(pool[row] == 0)
+        assert(pool[row + 1] == (if i == 3 || i == 6 { 0u8 } else { 1u8 }))
+        assert(pool[row + 25] == (if i < 6 { 0u8 } else { 1u8 }))
+    }
+    assert(pool[base + 5 * 88] == 3)
+    scoped_view(pool, base + 5 * 88 + 32, "*")
+    let tls = base + 8 * 88
+    assert(pool[tls] == 2 && pool[tls + 48] == 0)
+    assert(list.word_le::[u16](pool, tls + 26) == 443 && list.word_le::[u16](pool, tls + 28) == 443)
+    scoped_view(pool, tls + 32, "*")
+    let pin = tls + 88
+    scoped_view(pool, pin + 32, "*.example.test")
+    assert(pool[pin + 48] == 1 && pool[pin + 49] == 1 && pool[pin + 80] == 239)
+    Ok(())
+}
+
+@test
+fn scoped_named_records_do_not_become_mask_grants() -> Result[(), ()] {
+    let src = "pub fn main(credential: Cred, p: Process, t: Telemetry, key: Secret[Bytes], env: Env, d: Dir) -> Result[(), Exit] waits { host.stopped(p); Ok(()) }\n"
+    let (m, c) = st_check_source(src)?
+    let mut grants: List[native.Grant] = []
+    for spec in ["Cred:other=sealed:writer kdf", "Process", "Telemetry", "Secret:key=sealed:checkpoint sign(ed25519)", "Env=BUCKET", "ReadOnlyDir=."] {
+        let Some(take g) = native.grant(spec) else { fail(clone(spec)) }
+        assert(check.program_capability(g.kind) != 0)
+        list.push(mut grants, take g)
+    }
+    let mut session = native.session()
+    assert(native.standalone_link(mut session, m, c, grants) == Error("Cred grant does not match the entry parameter"))
+    let None = native.checked_link(session) else { fail("published a mismatched credential") }
+    grants[0] = option.unwrap(native.grant("Cred:credential=sealed:writer kdf"))
+    let data = match native.standalone_link(mut session, m, c, grants) {
+        Ok(take encoded) => take encoded,
+        Error(why) => fail(why),
+    }
+    let pool = list.slice(data, 8 + list.len(c.statics), list.len(data))
+    assert(list.word_le::[u64](pool, 40) == (1u64 << 8 | 1u64 << 19))
+    assert(list.word_le::[u64](pool, 64) == 4)
+    let req = list.word_le::[u64](pool, 56) - check.STATIC
+    assert(pool[req] == 14 && pool[req + 16] == 8 && pool[req + 32] == 19 && pool[req + 48] == 11)
+    assert(list.word_le::[u64](pool, 208) == 1 && list.word_le::[u64](pool, 136) == 1)
+    let cred = list.word_le::[u64](pool, 200) - check.STATIC
+    scoped_view(pool, cred, "credential")
+    scoped_view(pool, cred + 16, "sealed:writer")
+    scoped_view(pool, cred + 32, "kdf")
+    let key = list.word_le::[u64](pool, 128) - check.STATIC
+    scoped_view(pool, key, "key")
+    scoped_view(pool, key + 16, "sealed:checkpoint")
+    scoped_view(pool, key + 32, "sign(ed25519)")
+    let Some(link) = native.checked_link(session) else { fail("missing scoped link") }
+    let Ok(sites) = native.task_imports(link, true) else { fail("unresolved imports") }
+    let mut stopped = false
+    for (_, name) in sites { if name == "hirsel_core_host_io" { stopped = true } }
+    assert(stopped)
+    Ok(())
+}
+
+@test
+fn scoped_helper_specs_refuse_ambiguous_or_unbound_authority() {
+    for spec in [
+        "Net=UnixRoot a .;UnixRoot a /run", "Net=UnixRoot a ../run", "Net=UnixRoot a .;UnixConnect b sock",
+        "Net=UnixRoot a .;UnixListen a ../sock", "Net=UnixRoot a .;UnixSend a /sock", "Net=UnixBind a sock",
+        "Net=Listen 0.0.0.0/0 1-2 public", "Net=Connect ::/0 443-443 private", "Net=Resolve a,,b",
+        "Net=Resolve *.127.0.0.1", "Net=Resolve a.123", "Net=Tls * 1-2 Any", "Net=Tls * 2-1 System",
+        "Net=Tls * 1-2 Roots=sha256:abc", "Net=TlsClient * 1-2 System", "Net=Resolve *;UnixRoot a .\0",
+        "Cred:=sealed:key kdf", "Cred:k=sealed: kdf", "Cred:k=sealed:../key kdf", "Cred:k=sealed:key bogus",
+        "TelemetrySource", "Telemetry=read", "ReadOnlyDir=.\0bad", "Secret:x=sealed:bad/name store_restore",
+    ] {
+        if let Some(_) = native.grant(spec) { fail(clone(spec)) }
+    }
+    for spec in ["Net=UnixBind a sock;UnixSend a sock;UnixRoot a /run", "Secret:x=sealed:opener store_restore"] {
+        if let None = native.grant(spec) { fail(clone(spec)) }
+    }
+}

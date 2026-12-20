@@ -159,9 +159,8 @@ fn net_address(text: String) -> Option[(u8, u64, u64)] {
     Some((1, hi, lo))
 }
 
-fn net_address_rule(text: String) -> Option[(u8, u8, u64, u64, u8, u16, u16)] {
-    let fields = parts(string.trim_ascii(text), b' ')
-    if list.len(fields) != 3 {
+fn net_address_rule(fields: List[String]) -> Option[(u8, u8, u64, u64, u8, u16, u16)] {
+    if list.len(fields) != 3 && !(list.len(fields) == 4 && fields[0] == "Connect" && fields[3] == "public") {
         return None
     }
     let direction: u8 = match fields[0] {
@@ -208,28 +207,141 @@ fn net_address_rule(text: String) -> Option[(u8, u8, u64, u64, u8, u16, u16)] {
     Some((direction, family, hi, lo, int.narrow(bits), int.narrow(first), int.narrow(last)))
 }
 
-fn file_wrap(value: String) -> Option[(View[String], View[String])] in value {
-    let (name, source) = string.split_once(value, "=file:")?
-    let (path, policy) = string.split_once(source, " ")?
-    if policy != "wrap"
-        || string.is_empty(path)
-        || !label(name, [])
-        || string.contains(path, "\0") {
-        return None
+fn net_pattern(pattern: String) -> bool {
+    if pattern == "*" { return true }
+    let wildcard = string.starts_with(pattern, "*.")
+    let start = if wildcard { 2u64 } else { 0u64 }
+    let mut end = string.byte_len(pattern)
+    if end > start && string.as_bytes(pattern)[end - 1] == b'.' { end -= 1 }
+    if end <= start || end - start > 253 { return false }
+    let name = string.slice(pattern, start, end)
+    if let Some(_) = net_address(name) { return !wildcard }
+    let labels = parts(name, b'.')
+    for part in labels {
+        if string.is_empty(part) || string.byte_len(part) > 63 || string.starts_with(part, "-")
+            || string.as_bytes(part)[string.byte_len(part) - 1] == b'-' { return false }
+        for b in string.as_bytes(part) {
+            if b != b'-' && !int.is_ascii_digit(b) && !(b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z') {
+                return false
+            }
+        }
     }
-    Some((name, path))
+    let suffix = view labels[list.len(labels) - 1]
+    let hex = string.starts_with(suffix, "0x") || string.starts_with(suffix, "0X")
+    let at = if hex { 2u64 } else { 0u64 }
+    for i in at .. string.byte_len(suffix) {
+        if int.ascii_digit(string.as_bytes(suffix)[i], if hex { 16u32 } else { 10u32 }) == None {
+            return true
+        }
+    }
+    false
+}
+
+// Reserve the whole RuleView array before writing any variable-length backing text.
+fn net_rules(mut pool: Bytes, value: String, room: u64) -> Option[u64] {
+    if string.contains(value, "\0") { return None }
+    let rules = parts(value, b';')
+    let base = list.len(pool)
+    if base + list.len(rules) * 88 > room { return None }
+    list.fill(mut pool, list.len(rules) * 88, 0u8)
+    let mut roots: Map[String, bool] = map.new()
+    let mut endpoints: List[String] = []
+    for i in 0u64 .. list.len(rules) {
+        let at = base + 88 * i
+        let fields = parts(string.trim_ascii(rules[i]), b' ')
+        let op = view fields[0]
+        if string.starts_with(op, "Unix") {
+            if list.len(fields) != 3 || string.is_empty(fields[1]) { return None }
+            let root = view fields[1]
+            let path = view fields[2]
+            if op == "UnixRoot" {
+                if path != "." && !string.starts_with(path, "/") || map.get(roots, root) != None { return None }
+                map.insert(mut roots, clone(root), true)
+                pool[at] = 5
+            } else {
+                if path == "." || !valid_installed_dir(path) { return None }
+                list.push(mut endpoints, clone(root))
+                pool[at] = 4
+                pool[at + 1] = match op {
+                    "UnixConnect" => 0,
+                    "UnixListen" => 1,
+                    "UnixBind" => 2,
+                    "UnixSend" => 3,
+                    _ => return None,
+                }
+            }
+            list.set_word_le(mut pool, at + 8, string.byte_len(root))
+            launch_view(mut pool, at + 32, "\(root)\(path)")
+        } else if op == "Resolve" || op == "Tls" || op == "TlsClient" {
+            if list.len(fields) != (if op == "Resolve" { 2u64 } else { 4u64 }) { return None }
+            for pattern in parts(fields[1], b',') {
+                if !net_pattern(pattern) { return None }
+            }
+            launch_view(mut pool, at + 32, fields[1])
+            pool[at] = 3
+            if op != "Resolve" {
+                pool[at] = if op == "Tls" { 2 } else { 8 }
+                let (first, last) = string.split_once(fields[2], "-")?
+                let low = net_number(first, 10)?
+                let high = net_number(last, 10)?
+                if low > high { return None }
+                list.set_word_le(mut pool, at + 26, int.narrow::[u64, u16](low))
+                list.set_word_le(mut pool, at + 28, int.narrow::[u64, u16](high))
+                if fields[3] != "System" || op == "TlsClient" {
+                    let digest = string.strip_prefix(fields[3], "Roots=sha256:")?
+                    if string.byte_len(digest) != 64 { return None }
+                    pool[at + 48] = 1
+                    for j in 0u64 .. 32 {
+                        let hi = int.ascii_digit(string.as_bytes(digest)[j * 2], 16)?
+                        let lo = int.ascii_digit(string.as_bytes(digest)[j * 2 + 1], 16)?
+                        pool[at + 49 + j] = hi * 16 + lo
+                    }
+                }
+            }
+        } else {
+            let (dir, family, hi, lo, bits, start, end) = net_address_rule(fields)?
+            pool[at] = dir
+            pool[at + 1] = family
+            list.set_word_le(mut pool, at + 8, hi)
+            list.set_word_le(mut pool, at + 16, lo)
+            pool[at + 24] = bits
+            if list.len(fields) == 4 { pool[at + 25] = 1 }
+            list.set_word_le(mut pool, at + 26, start)
+            list.set_word_le(mut pool, at + 28, end)
+        }
+        if list.len(pool) > room { return None }
+    }
+    for name in endpoints {
+        if map.get(roots, name) == None { return None }
+    }
+    Some(list.len(rules))
+}
+
+fn binding_record(ty: u32, value: String) -> Option[(View[String], View[String], View[String])] in value {
+    let (name, spec) = string.split_once(value, "=")?
+    if !label(name, []) || string.contains(value, "\0") { return None }
+    let (source, policy) = string.split_once(spec, " ")?
+    if let Some(key) = string.strip_prefix(source, "sealed:") {
+        if string.byte_len(key) > 255 || !label(key, []) { return None }
+        if ty == types.CRED {
+            if policy != "kdf" { return None }
+        } else if policy != "sign(ed25519)" && policy != "store_restore" { return None }
+    } else {
+        let path = string.strip_prefix(source, "file:")?
+        if ty != types.SECRET_BYTES_GRANT || string.is_empty(path) || policy != "wrap" { return None }
+    }
+    Some((name, source, policy))
 }
 
 pub fn grant(text: String) -> Option[Grant] {
-    if let Some(binding) = string.strip_prefix(text, "Secret:") {
-        let _ = file_wrap(binding)?
-        return Some(Grant(
-            kind: types.SECRET_BYTES_GRANT,
-            value: clone(binding),
-            read_only: false,
-            installed: false,
-            policy: None,
-        ))
+    for (prefix, ty) in [("Secret:", types.SECRET_BYTES_GRANT), ("Cred:", types.CRED)] {
+        if let Some(binding) = string.strip_prefix(text, prefix) {
+            let _ = binding_record(ty, binding)?
+            return Some(Grant(kind: ty, value: clone(binding), read_only: false, installed: false, policy: None))
+        }
+    }
+    if text == "Telemetry" {
+        return Some(Grant(kind: types.TELEMETRY, value: "Telemetry", read_only: false, installed: false, policy: None))
     }
     if text == "Tasks" {
         return Some(Grant(kind: types.TASKS, value: "", read_only: false, installed: false, policy: None))
@@ -249,9 +361,8 @@ pub fn grant(text: String) -> Option[Grant] {
             let name = string.slice(text, 0, i)
             let value = clone(string.slice(text, i + 1, list.len(b)))
             if name == "Net" {
-                for rule in parts(value, b';') {
-                    let _ = net_address_rule(rule)?
-                }
+                let mut pool: Bytes = []
+                let _ = net_rules(mut pool, value, check.STATIC_ROOM)?
                 return Some(Grant(
                     kind: types.NET,
                     value: take value,
@@ -269,6 +380,7 @@ pub fn grant(text: String) -> Option[Grant] {
                 return Some(Grant(kind: types.ENV, value: take value, read_only: false, installed: false, policy: None))
             }
             if name == "Dir" || name == "ReadOnlyDir" {
+                if string.contains(value, "\0") { return None }
                 return Some(Grant(kind: types.DIR, value: take value, read_only: name == "ReadOnlyDir", installed: false, policy: None))
             }
             if name == "InstalledDir" {
@@ -294,7 +406,7 @@ fn grant_data(
     let mut exec = false
     let mut compiler = false
     for g in grants {
-        if g.kind == types.NET || g.kind == types.SECRET_BYTES_GRANT {
+        if lower.requires_scope(g.kind) {
             return Error("scoped grant requires a network shell")
         }
         if g.kind == types.TASKS {
@@ -793,6 +905,9 @@ fn launch_kind(ty: u32) -> Option[u64] {
     if ty == types.RANDOM {
         return Some(3)
     }
+    if ty == types.PROCESS { return Some(8) }
+    if ty == types.CRED { return Some(14) }
+    if ty == types.TELEMETRY { return Some(19) }
     if ty == types.TASKS {
         return Some(9)
     }
@@ -853,7 +968,7 @@ fn scoped_data(
 ) -> Result[List[(u32, u64, bool, bool)], String] {
     let mut count = 0u64
     for g in grants {
-        if g.kind != types.DIR {
+        if g.kind != types.DIR && g.kind != types.ENV {
             count += 1
         }
     }
@@ -876,7 +991,7 @@ fn scoped_data(
             return Error("entry capability requires a matching grant")
         }
         let g = view grants[next]
-        if ty == types.DIR {
+        if ty == types.DIR || ty == types.ENV {
             while list.len(pool) % 8 != 0 {
                 list.push(mut pool, 0u8)
             }
@@ -900,40 +1015,24 @@ fn scoped_data(
         }
         let off = list.len(pool)
         if ty == types.NET {
-            let rules = parts(g.value, b';')
-            if list.is_empty(rules) || off + list.len(rules) * 88 > room {
-                return Error("invalid Net grant")
-            }
+            let Some(n) = net_rules(mut pool, g.value, room) else { return Error("invalid Net grant") }
             list.set_word_le(mut pool, 72, check.STATIC + off)
-            list.set_word_le(mut pool, 80, list.len(rules))
-            for rule in rules {
-                let Some((dir, family, hi, lo, bits, start, end)) = net_address_rule(rule) else {
-                    return Error("invalid Net grant")
-                }
-                // RuleView.address, Reach::Any, no text, trust or roots.
-                let at = list.len(pool)
-                list.fill(mut pool, 88, 0u8)
-                pool[at] = dir
-                pool[at + 1] = family
-                list.set_word_le(mut pool, at + 8, hi)
-                list.set_word_le(mut pool, at + 16, lo)
-                pool[at + 24] = bits
-                list.set_word_le(mut pool, at + 26, start)
-                list.set_word_le(mut pool, at + 28, end)
-            }
-        } else if ty == types.SECRET_BYTES_GRANT {
-            let Some((param, path)) = file_wrap(g.value) else {
-                return Error("invalid Secret grant")
+            list.set_word_le(mut pool, 80, n)
+        } else if ty == types.SECRET_BYTES_GRANT || ty == types.CRED {
+            let title = if ty == types.CRED { "Cred" } else { "Secret" }
+            let Some((param, source, policy)) = binding_record(ty, g.value) else {
+                return Error("invalid \(title) grant")
             }
             if param != name {
-                return Error("Secret grant does not match the entry parameter")
+                return Error("\(title) grant does not match the entry parameter")
             }
-            list.set_word_le(mut pool, 128, check.STATIC + off)
-            list.set_word_le(mut pool, 136, 1u64)
+            let slot = if ty == types.CRED { 200u64 } else { 128u64 }
+            list.set_word_le(mut pool, slot, check.STATIC + off)
+            list.set_word_le(mut pool, slot + 8, 1u64)
             list.fill(mut pool, 48, 0u8)
             launch_view(mut pool, off, name)
-            launch_view(mut pool, off + 16, "file:\(path)")
-            launch_view(mut pool, off + 32, "wrap")
+            launch_view(mut pool, off + 16, source)
+            launch_view(mut pool, off + 32, policy)
         }
         list.push(mut args, (ty, 0u64, false, false))
         index += 1
@@ -941,8 +1040,8 @@ fn scoped_data(
     if list.len(args) != list.len(grants) {
         return Error("unused entry grant")
     }
-    // Secret is bound by the record above, never by a mask bit.
-    list.set_word_le(mut pool, 40, seen & ~(1u64 << 11))
+    // Secret and Cred are bound by named records, never by mask bits.
+    list.set_word_le(mut pool, 40, seen & ~((1u64 << 11) | (1u64 << 14)))
     while list.len(pool) % 8 != 0 {
         list.push(mut pool, 0u8)
     }
@@ -954,7 +1053,7 @@ fn scoped_data(
 
 fn has_scope(grants: List[Grant]) -> bool {
     for g in grants {
-        if g.kind == types.NET || g.kind == types.SECRET_BYTES_GRANT {
+        if lower.requires_scope(g.kind) {
             return true
         }
     }
