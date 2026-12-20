@@ -536,3 +536,253 @@ pub fn worker(input: Bytes) -> Bytes {
     if at != list.len(input) { fail("trailing remote test client input") }
     take out
 }
+
+pub type Scope: key + codec = All | Affected(String)
+
+pub type Edge: key + codec {
+    alias: String,
+    target: String,
+    binding: String,
+    local: bool,
+    test_only: bool,
+}
+
+pub type Member: key + codec {
+    id: String,
+    directory: String,
+    production: String,
+    test_inputs: String,
+    edges: List[Edge],
+    names: List[String],
+}
+
+pub type Graph: key + codec {
+    revision: String,
+    launch: String,
+    members: List[Member],
+}
+
+pub type Reason: key =
+    Requested | Unchanged | Added | Removed | Production | TestInputs | Launch
+    | Binding | MissingBaseline | Incomplete
+
+pub type Decision: key {
+    package: String,
+    name: String,
+    reason: Reason,
+    path: List[String],
+    selected: bool,
+}
+
+pub type MemberSelection: key {
+    directory: String,
+    declared: u64,
+    selected: List[String],
+}
+
+pub type Comparison: key {
+    members: List[MemberSelection],
+    scope: Scope,
+    base: Option[String],
+    head: String,
+    complete: bool,
+    requested: List[String],
+    selected: List[String],
+    decisions: List[Decision],
+    uncovered: List[String],
+}
+
+fn index(graph: Graph) -> Result[Map[String, u64], String] {
+    let mut ids: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(graph.members) {
+        let id = view graph.members[i].id
+        if string.is_empty(id) || map.contains(ids, id) { return Error("ambiguous package \(id)") }
+        map.insert(mut ids, clone(id), i)
+    }
+    Ok(take ids)
+}
+
+type Visit { id: String, path: List[String] }
+type Change { reason: Reason, path: List[String] }
+
+fn extend(path: List[String], id: String) -> List[String] {
+    let mut next = clone(path)
+    list.push(mut next, clone(id))
+    take next
+}
+
+// Walk each actual resolution separately. Combining their edges could invent a path
+// that existed in neither revision. A dependency's own tests never enter this walk.
+fn walk(
+    owner: String, graph: Graph, ids: Map[String, u64], other: Graph, prior: Map[String, u64],
+) -> Change {
+    let mut seen: Map[String, bool] = map.new()
+    let mut queue: List[Visit] = [Visit(id: clone(owner), path: [clone(owner)])]
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let Visit(id: take id, path: take path) = clone(queue[at])
+        at += 1
+        if map.contains(seen, id) { continue }
+        map.insert(mut seen, clone(id), true)
+        let Some(i) = map.get(ids, id) else { return Change(reason: Incomplete, path: take path) }
+        let Some(j) = map.get(prior, id) else { return Change(reason: Production, path: take path) }
+        let m = view graph.members[i]
+        let prev = view other.members[j]
+        if string.is_empty(m.production) || string.is_empty(prev.production)
+            || (owner == id && (string.is_empty(m.test_inputs) || string.is_empty(prev.test_inputs))) {
+            return Change(reason: Incomplete, path: take path)
+        }
+        for edge in m.edges {
+            if edge.test_only && owner != id { continue }
+            if !list.contains(prev.edges, edge) {
+                return Change(reason: Binding, path: extend(path, edge.target))
+            }
+            if edge.local {
+                list.push(mut queue, Visit(id: clone(edge.target), path: extend(path, edge.target)))
+            }
+        }
+        if m.directory != prev.directory || m.production != prev.production {
+            return Change(reason: Production, path: take path)
+        }
+        if owner == id && m.test_inputs != prev.test_inputs {
+            return Change(reason: TestInputs, path: take path)
+        }
+    }
+    Change(reason: Unchanged, path: [])
+}
+
+fn change(
+    id: String, head: Graph, ids: Map[String, u64], base: Graph, prior: Map[String, u64],
+) -> Change {
+    if string.is_empty(head.launch) || string.is_empty(base.launch) {
+        return Change(reason: Incomplete, path: [clone(id)])
+    }
+    if head.launch != base.launch { return Change(reason: Launch, path: [clone(id)]) }
+    if !map.contains(prior, id) { return Change(reason: Added, path: [clone(id)]) }
+    let old = walk(id, base, prior, head, ids)
+    let new = walk(id, head, ids, base, prior)
+    if old.reason == Incomplete || new.reason == Unchanged { return take old }
+    if new.reason == Incomplete || old.reason == Unchanged { return take new }
+    if old.reason == Binding && new.reason == Production { return take old }
+    if new.reason == Binding && old.reason == Production { return take new }
+    if list.len(old.path) < list.len(new.path) { take old } else { take new }
+}
+
+pub fn compare(
+    scope: Scope, base: Option[Graph], head: Graph, requested: List[String],
+) -> Result[Comparison, String] {
+    let ids = index(head)?
+    let mut prior: Map[String, u64] = map.new()
+    let mut revision: Option[String] = None
+    if string.is_empty(head.revision) { return Error("missing checked head") }
+    if let Affected(want) = scope {
+        if string.is_empty(string.trim(want)) { return Error("affected selection requires a base") }
+        if let Some(b) = view base {
+            if b.revision != want { return Error("baseline revision mismatch") }
+        }
+    }
+    if let Some(b) = view base {
+        if string.is_empty(b.revision) { return Error("missing checked base") }
+        prior = index(b)?
+        revision = Some(clone(b.revision))
+    }
+    let mut selected: List[String] = []
+    let mut rows: List[Decision] = []
+    let mut uncovered: List[String] = []
+    let mut complete = true
+    let mut matched = 0u64
+    let mut members: List[MemberSelection] = []
+    for m in head.members {
+        let delta = match view base {
+            Some(b) => change(m.id, head, ids, b, prior),
+            None => Change(reason: if scope == All { Requested } else { MissingBaseline }, path: []),
+        }
+        if delta.reason == MissingBaseline || delta.reason == Incomplete { complete = false }
+        if delta.reason != Requested && delta.reason != Unchanged && list.is_empty(m.names) {
+            list.push(mut uncovered, clone(m.id))
+        }
+        let mut kept: List[String] = []
+        for name in m.names {
+            let mut reason = delta.reason
+            if let Some(b) = view base {
+                if let Some(i) = map.get(prior, m.id) {
+                    if !list.contains(b.members[i].names, name) { reason = Added }
+                }
+            }
+            let wanted = list.contains(requested, name)
+            if wanted { matched += 1 }
+            let keep = wanted && (scope == All || reason != Unchanged)
+            if keep {
+                list.push(mut selected, clone(name))
+                list.push(mut kept, clone(name))
+            }
+            list.push(mut rows, Decision(package: clone(m.id), name: clone(name), reason: reason,
+                path: clone(delta.path), selected: keep))
+        }
+        list.push(mut members, MemberSelection(directory: clone(m.directory), declared: list.len(m.names), selected: take kept))
+    }
+    if matched != list.len(requested) { return Error("selection does not match checked tests") }
+    if let Some(b) = view base {
+        for m in b.members {
+            for name in m.names {
+                if let Some(i) = map.get(ids, m.id) {
+                    if list.contains(head.members[i].names, name) { continue }
+                }
+                list.push(mut rows, Decision(package: clone(m.id), name: clone(name), reason: Removed,
+                    path: [clone(m.id)], selected: false))
+            }
+        }
+    }
+    Ok(Comparison(members: take members, scope: clone(scope), base: take revision, head: clone(head.revision),
+        complete: complete, requested: clone(requested), selected: take selected,
+        decisions: take rows, uncovered: take uncovered))
+}
+
+
+pub fn binding(
+    alias: String, target: String, test_only: bool, local: bool, authority: u32,
+    base: String, path: String, root: String,
+) -> Edge {
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, authority)
+    put_str(mut raw, base)
+    put_str(mut raw, path)
+    put_str(mut raw, root)
+    Edge(alias: clone(alias), target: clone(target), binding: std.sha256.hex(raw),
+        local: local, test_only: test_only)
+}
+
+pub type Contents {
+    production: List[(String, String)],
+    tests: List[(String, String)],
+}
+
+pub fn contents(manifest: Bytes, span: Option[(u64, u64)]) -> Contents {
+    let mut tests: List[(String, String)] = []
+    let mut prod = clone(manifest)
+    if let Some((at, len)) = span {
+        prod = clone(list.slice(manifest, 0, at))
+        list.append(mut prod, list.slice(manifest, at + len, list.len(manifest)))
+        list.push(mut tests, ("hirsel.hcfg", std.sha256.hex(list.slice(manifest, at, at + len))))
+    }
+    Contents(production: [("hirsel.hcfg", std.sha256.hex(prod))], tests: take tests)
+}
+
+pub fn add(mut files: Contents, path: String, data: Bytes, test_paths: List[String]) {
+    let row = (clone(path), std.sha256.hex(data))
+    if list.contains(test_paths, path) { list.push(mut files.tests, take row) }
+    else { list.push(mut files.production, take row) }
+}
+
+pub fn digest(take files: List[(String, String)]) -> String {
+    let mut ordered = take files
+    list.sort(mut ordered, scoped fn(a: (String, String), b: (String, String)) -> Order {
+        order.compare(a.0, b.0)
+    })
+    let mut data: Bytes = []
+    for (name, value) in ordered {
+        put_str(mut data, name)
+        put_str(mut data, value)
+    }
+    std.sha256.hex(data)
+}

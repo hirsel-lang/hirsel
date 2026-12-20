@@ -14,7 +14,8 @@ The laws in [laws.hirsel](laws.hirsel) use a complete in-memory workspace.
    proposal. A source error produces diagnostics and blocks planning.
 3. `check` returns the report, coverage and identity. `plan` takes a member,
    operation, target, profile, engine, explicit grant names and nonzero limits.
-   Supply `impact.All` or `impact.Affected(revision)` in every test selection.
+   Supply `All` or `Affected(revision)` from the guest evaluator’s
+   `remote_test_client_plan` module in every test selection.
    Selection uses the compiler's exact and filter semantics. A bad selector
    is an error. A valid empty suite stops with `ZeroSelected`.
 4. The source identity binds the proposal, base and canonical file tree,
