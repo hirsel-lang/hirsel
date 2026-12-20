@@ -16,7 +16,6 @@ from tempfile import TemporaryDirectory
 import time
 import traceback
 
-from wire_migration import dry_run_conflict
 from wire_process import accept_from, start_listening, stop_process
 from wire_wsock import REQUEST, connect, credential_env, frame, head, read_frame, upgrade_request, upgrade_response, wait_ready
 
@@ -865,7 +864,24 @@ def cli_call_fingerprint_mismatch():
 
 
 def cli_dry_run_conflict():
-    dry_run_conflict(CLI)
+    root = Path(__file__).resolve().parents[2]
+    compiler, server = CLI['compiler'], CLI['server']
+    store = Path(server).with_name('migration-store')
+    subprocess.run([server, 'seed'], check=True)
+    (root / 'target').mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix='wire-snapshot-', dir=root / 'target') as tmp:
+        work = Path(tmp).relative_to(root)
+        policy = work / 'exec.hcfg'
+        image = json.dumps(compiler, ensure_ascii=False)
+        digest = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
+        (root / policy).write_text(f'''exec_v1.Policy(profiles: [("hirsel", Profile(
+            image: {image}, sha256: "{digest}", argv0: {image}, args: [[Lit("store"), Rest]],
+            env: [("HOME", Fixed({json.dumps(str(Path.home()), ensure_ascii=False)})), ("PATH", Fixed("/usr/bin:/bin"))],
+            dirs: [("work", {json.dumps(tmp, ensure_ascii=False)})]))])''')
+        subprocess.run([compiler, 'build', 'tools/tests/wire-migration', '--frozen', '--grant', 'Tasks',
+                        '--grant', f'Exec={policy} hirsel', '--grant', f'ReadOnlyDir={store}', '--dir', tmp,
+                        '--grant', 'Stderr', '-o', work / 'gate'], cwd=root, check=True)
+        subprocess.run([work / 'gate', f'--hirsel-exec={policy} hirsel', store, server], cwd=root, check=True)
 
 
 def cli_dev_restores_subscription():

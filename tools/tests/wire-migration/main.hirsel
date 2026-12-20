@@ -1,0 +1,168 @@
+// The fixture inserts 9 and 3 with value 22, and 5 with value 17.
+const CONFLICT: String =
+    "refuse SE301 rows.unique: two rows give one Unique key (3 rows, keys 0000000000000003 and 0000000000000009); remedy: change one of the two rows, or declare the index `Many`"
+
+const BACKFILL: String = "backfill rows.unique (new index): read 3, wrote 2"
+
+fn lines(text: String) -> List[String] {
+    let mut rows: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        list.push(mut rows, clone(line))
+        at = next
+    }
+    take rows
+}
+
+// A catalog describes the plan, without the data-dependent diagnostics or work.
+fn plan(text: String) -> Result[List[String], String] {
+    let report = lines(text)
+    for expected in ["add index unique", BACKFILL, CONFLICT] {
+        if !list.contains(report, expected) {
+            return Error("missing \(expected) in \(text)")
+        }
+    }
+    let mut expected: List[String] = []
+    for line in report {
+        if !string.starts_with(line, "store sizes ") && !string.starts_with(line, "refuse SE301 ") {
+            let mut row = string.new()
+            std.string.push_replaced(mut row, line, "read 3, wrote 2", "read 0, wrote 0")
+            list.push(mut expected, take row)
+        }
+    }
+    Ok(take expected)
+}
+
+fn previous(mut raw: Bytes) -> Result[u64, String] {
+    if list.len(raw) < 8 {
+        return Error("missing format word")
+    }
+    let release: u64 = list.word_le(raw, 0)
+    if release == 0 {
+        return Error("no previous format word")
+    }
+    list.set_word_le(mut raw, 0, release - 1)
+    Ok(release)
+}
+
+fn foreign(release: u64, out: String, err: String) -> Result[(), String] {
+    let message = "new store: the store's format word is \(release - 1) and this release's is \(release): no upgrade exists; this release needs a new Store"
+    if lines(out) != [clone(message)]
+        || !string.contains(err, "this release needs a new Store: ")
+        || string.contains(err, "migration failed") {
+        return Error("expected only \(message), got \(out) \(err)")
+    }
+    Ok(())
+}
+
+type Gate {
+    tasks: Tasks,
+    cli: Exec,
+    store: Dir,
+    work: Dir,
+    path: String,
+    release: String
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 536870912) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn contents(d: Dir) -> Result[List[(String, Bytes)], String] waits {
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(d, mut files, None) ?=> |_| "cannot list store"
+    if list.is_empty(files) {
+        return Error("empty seeded store")
+    }
+    let mut rows: List[(String, Bytes)] = []
+    for f in files {
+        list.push(mut rows, (clone(f.name), read(d, f.name)?))
+    }
+    Ok(take rows)
+}
+
+fn command(g: Gate, words: List[String], code: u8) -> Result[(String, String), String] waits {
+    let mut argv: List[Bytes] = [b"store"]
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let cmd = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let ran = std.exec.output(g.tasks, g.cli, cmd, bytes 4194304, bytes 4194304, Never)
+        ?=> |_| "cannot execute store \(words[0])"
+    let out = string.lossy_utf8(ran.stdout.data)
+    let err = string.lossy_utf8(ran.stderr.data)
+    let Exited(status) = ran.termination else {
+        return Error("store command was signalled")
+    }
+    if status != code || ran.stdout.truncated || ran.stderr.truncated {
+        return Error("expected store \(words[0]) to exit \(code): \(out) \(err)")
+    }
+    Ok((take out, take err))
+}
+
+fn snapshot(g: Gate, name: String, code: u8) -> Result[(String, String), String] waits {
+    command(g, ["rehearse", "--snapshot", clone(name), "--release", clone(g.release)], code)
+}
+
+fn verify(g: Gate) -> Result[(), String] waits {
+    let before = contents(g.store)?
+    let (text, _) = command(g, ["rehearse", clone(g.path), "--release", clone(g.release)], 1)?
+    let expected = plan(text)?
+    if contents(g.store)? != before {
+        return Error("rehearsal changed the store")
+    }
+    let _ = command(
+        g,
+        ["snapshot", clone(g.path), "--release", clone(g.release), "-o", "store.snapshot"],
+        0,
+    )?
+    let _ = command(g, ["snapshot", "--release", clone(g.release), "-o", "release.snapshot"], 0)?
+    let (taken, _) = snapshot(g, "store.snapshot", 0)?
+    let (released, _) = snapshot(g, "release.snapshot", 0)?
+    if lines(taken) != expected || lines(released) != [clone(expected[list.len(expected) - 1])] {
+        return Error("wrong snapshot plans: \(taken) \(released)")
+    }
+    let mut raw = read(g.work, "store.snapshot")?
+    let release = previous(mut raw)?
+    std.file.write(g.work, "other.snapshot", raw) ?=> |_| "cannot write other.snapshot"
+    let (out, err) = snapshot(g, "other.snapshot", 1)?
+    if contents(g.store)? != before {
+        return Error("snapshot operations changed the store")
+    }
+    foreign(release, out, err)
+}
+
+pub fn main(
+    a: Args,
+    t: Tasks,
+    cli: Exec,
+    store: Dir,
+    work: Dir,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if args.len(a) != 2 {
+        return Error(Exit(status: 2))
+    }
+    let g = Gate(
+        tasks: t,
+        cli: cli,
+        store: store,
+        work: work,
+        path: clone(option.unwrap(args.get(a, 0))),
+        release: clone(option.unwrap(args.get(a, 1))),
+    )
+    if let Error(m) = verify(g) {
+        let _ = stderr.write_line(err, m)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
