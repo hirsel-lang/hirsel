@@ -162,7 +162,7 @@ def _release_codegen_units(name):
     # Core request measurements favor one unit: all 18 product requests save
     # 2.92-4.17K instructions/line; both all-source controls improve. This
     # release-only exception retains the measured compile reservations.
-    if name in ["hirsel-core-ir", "hirsel-core-ids", "hirsel-core-layout"]:
+    if name in ["hirsel-core-ids", "hirsel-core-layout"]:
         return ["-Ccodegen-units=1"]
     if name not in COMPILE_REQUESTS["release"] and not (PROBE_CPUS and name in COMPILE_CLASSES["release"]):
         return []

@@ -45,6 +45,4 @@ RUNTIME_DATA = {}
 DOC_REGISTRY = "docs/gated-documents.txt"
 
 
-TEST_DATA = {
-    "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
-}
+TEST_DATA = {}

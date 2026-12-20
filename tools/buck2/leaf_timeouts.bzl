@@ -84,7 +84,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-compiler-unittest": 1293,
     "hirsel-config-schema-unittest": 600,
     "hirsel-core-ids-unittest": 600,
-    "hirsel-core-ir-unittest": 600,
     "hirsel-core-layout-unittest": 600,
     "hirsel-core-rt-test-compiler_input-user-scope.library_input_queue_custody_and_hcl2": 600,
     "hirsel-core-rt-unittest-file-ring.host.host.linux.file_tests.file_issuer_writes_and_reaps": 600,

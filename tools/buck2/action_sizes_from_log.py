@@ -86,9 +86,7 @@ MAX_CPUS = 2
 # The slowest worker runs the same Rust action about 1.6x slower than the fast
 # ones, which matters only for these. A row routes every action of its target.
 CPU_CLASSES = {
-    "dev": {
-        "hirsel-core-ir": "fast",
-    },
+    "dev": {},
     "release": {},
 }
 
@@ -99,10 +97,7 @@ CPU_CLASSES = {
 # a 20% cut; old probes are not permanent floors. Measured 2026-12-07: three
 # runs per arm on the pool, the four crates' roots edited per run.
 CALIBRATED_CPUS = {
-    "dev": {
-        "hirsel-core-ir": {"cpu_count": 4, "date": "2026-12-07", "sha": "60b71e45",
-                           "median_wall_seconds": {1: 37.4, 4: 21.7}},
-    },
+    "dev": {},
     "release": {},
 }
 

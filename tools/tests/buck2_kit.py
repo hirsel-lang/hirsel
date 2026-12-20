@@ -12,7 +12,7 @@ class NativeKitAliases(unittest.TestCase):
     def test_execution_units_stay_on_the_producer(self):
         platforms = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
         graph = Resolution.__new__(Resolution)
-        graph.preferred = {'hirsel-code-admission': 'admission'}
+        graph.preferred = {'hirsel-rt-contained-unittest': 'admission'}
         graph.runtime_unit = lambda features: 'base'
         graph.label = lambda key: '//:' + key
         graph.units = {'base': {'variants': {}}, 'admission': {'variants': {}}}
