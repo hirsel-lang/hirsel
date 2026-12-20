@@ -13,7 +13,8 @@ def _source_tool_impl(ctx):
                      't = pathlib.Path(sys.argv[1]).read_text().split("\\n    tests:", 1)[0]; ' +
                      'keep = {"ir","types","check","patterns","intrinsic","pack_export","driver","diagnostic","closed","test_selection"}; ' +
                      'rows = [f\'        ("{f}", "{u}"),\\n\' for f, u in re.findall(r\'\\("([^"]+)",\\s*"([^"]+)"\\)\', t) ' +
-                     'if u in keep or (u == "standalone" and f == "standalone_sha256.hirsel") or (u == "native" and f == "native_par.hirsel")]; ' +
+                     'if u in keep or (u == "release" and f == "release_address.hirsel") ' +
+                     'or (u == "standalone" and f == "standalone_sha256.hirsel") or (u == "native" and f == "native_par.hirsel")]; ' +
                      'm = re.search(r"(    sources:\\s*\\[\\n).*?(\\n    \\],)", t, re.S); ' +
                      't = t[:m.start(1)] + m.group(1) + "".join(rows) + "    ]," + t[m.end(2):]; ' +
                      't = t.replace("    dependencies: [\\n", \'    dependencies: [\\n        ("std", Toolchain(package: "std", major: 1, authority: [])),\\n\', 1); ' +

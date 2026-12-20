@@ -457,12 +457,14 @@ class SeedAndManifestTest(unittest.TestCase):
                 '        ("driver.hirsel", "driver"),\n'
                 '        ("test_selection.hirsel", "test_selection"),\n'
                 '        ("body.hirsel", "closed"),\n'
+                '        ("release_address.hirsel", "release"), ("release.hirsel", "release"),\n'
                 '        ("standalone.hirsel", "standalone"),\n'
                 '        ("compact.hirsel", "closed"),\n'
                 '        ("standalone_sha256.hirsel", "standalone"),',
             ))
             (package / "driver.hirsel").write_bytes(b"pkg fn instances() {}")
             (package / "test_selection.hirsel").write_bytes(b"pub fn select_tests() {}")
+            (package / "release_address.hirsel").write_bytes(b"pkg fn revision() {}")
             (package / "body.hirsel").write_bytes(b"fn body() { driver.instances() }")
             (package / "compact.hirsel").write_bytes(b"fn compact() { body() }")
             (package / "standalone_sha256.hirsel").write_bytes(b"fn digest() {}")
@@ -473,12 +475,13 @@ class SeedAndManifestTest(unittest.TestCase):
                 ("driver", b"pkg fn instances() {}"),
                 ("test_selection", b"pub fn select_tests() {}"),
                 ("closed", b"fn body() { driver.instances() }"),
+                ("release", b"pkg fn revision() {}"),
                 ("closed", b"fn compact() { body() }"),
                 ("standalone", b"fn digest() {}"),
             ))
             with self.assertRaisesRegex(Refused, "missing input: .*main.hirsel"):
                 seed.package_units(package)
-            for name in ("driver", "test_selection", "compact"):
+            for name in ("driver", "test_selection", "release_address", "compact"):
                 path = package / f"{name}.hirsel"
                 content = path.read_bytes()
                 path.unlink()
