@@ -188,189 +188,68 @@ unsafe fn mac(
     }
 }
 
-/// # Safety
-/// The Secret is live, `data` is pinned, and `out` is writable for 20 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_hmac_sha1(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    out: *mut u8,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            None,
-            out,
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha1)),
-        )
-    }
+macro_rules! raw_hmac {
+    ($alg:ident, $sign:ident, $verify:ident) => {
+        /// # Safety
+        /// The Secret is live, data is pinned and out is writable for this algorithm's full tag.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $sign(
+            context: *mut Context,
+            s: u64,
+            data: *const Buffer,
+            out: *mut u8,
+            site: u64,
+        ) -> Outcome {
+            let profile = Some(MacProfile::Raw(HmacAlgorithm::$alg));
+            unsafe { mac(context, s, data, None, out, site, profile) }
+        }
+
+        /// # Safety
+        /// The Secret is live and both input carriers stay pinned through delivery.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $verify(
+            context: *mut Context,
+            s: u64,
+            data: *const Buffer,
+            tag: *const Buffer,
+            site: u64,
+        ) -> Outcome {
+            let profile = Some(MacProfile::Raw(HmacAlgorithm::$alg));
+            unsafe {
+                mac(
+                    context,
+                    s,
+                    data,
+                    Some(tag),
+                    std::ptr::null_mut(),
+                    site,
+                    profile,
+                )
+            }
+        }
+    };
 }
 
-/// # Safety
-/// The Secret is live and both input carriers are pinned through delivery.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_verify_hmac_sha1(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    tag: *const Buffer,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            Some(tag),
-            std::ptr::null_mut(),
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha1)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live, `data` is pinned, and `out` is writable for 32 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_hmac_sha256(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    out: *mut u8,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            None,
-            out,
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha256)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live and both input carriers are pinned through delivery.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_verify_hmac_sha256(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    tag: *const Buffer,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            Some(tag),
-            std::ptr::null_mut(),
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha256)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live, `data` is pinned, and `out` is writable for 48 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_hmac_sha384(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    out: *mut u8,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            None,
-            out,
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha384)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live and both input carriers are pinned through delivery.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_verify_hmac_sha384(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    tag: *const Buffer,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            Some(tag),
-            std::ptr::null_mut(),
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha384)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live, `data` is pinned, and `out` is writable for 64 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_hmac_sha512(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    out: *mut u8,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            None,
-            out,
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha512)),
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live and both input carriers are pinned through delivery.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_verify_hmac_sha512(
-    context: *mut Context,
-    s: u64,
-    data: *const Buffer,
-    tag: *const Buffer,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        mac(
-            context,
-            s,
-            data,
-            Some(tag),
-            std::ptr::null_mut(),
-            site,
-            Some(MacProfile::Raw(HmacAlgorithm::Sha512)),
-        )
-    }
-}
+raw_hmac!(
+    Sha1,
+    hirsel_core_secret_hmac_sha1,
+    hirsel_core_secret_verify_hmac_sha1
+);
+raw_hmac!(
+    Sha256,
+    hirsel_core_secret_hmac_sha256,
+    hirsel_core_secret_verify_hmac_sha256
+);
+raw_hmac!(
+    Sha384,
+    hirsel_core_secret_hmac_sha384,
+    hirsel_core_secret_verify_hmac_sha384
+);
+raw_hmac!(
+    Sha512,
+    hirsel_core_secret_hmac_sha512,
+    hirsel_core_secret_verify_hmac_sha512
+);
 
 /// # Safety
 /// The Secret is live, `data` is pinned, and `out` is writable for 64 bytes.

@@ -160,6 +160,7 @@ _NETWORK_FUNCTIONS = {
     "secret_aead_open": "Outcome(ctx,u64,u64,u8,ptr,u64,u64,ptr,ptr,ptr,u64)",
     "secret_aead_seal": "Outcome(ctx,u64,u64,u8,ptr,u64,u64,ptr,ptr,ptr,u64)",
     "secret_answer_server": "Outcome(ctx,u64,ptr,u64,ptr,u64)",
+    "secret_derive_hkdf_sha256": "Outcome(ctx,u64,ptr,ptr,u64,ptr,u64)",
     "secret_drop": "void(ctx,u64)",
     "secret_finish_client": "Outcome(ctx,u64,ptr,u64)",
     "secret_hmac_sha256": "Outcome(ctx,u64,ptr,ptr,u64)",

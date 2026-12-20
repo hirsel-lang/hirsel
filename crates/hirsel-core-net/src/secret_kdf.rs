@@ -26,6 +26,7 @@ pub enum Derivation {
         step: tls_kdf::PskStep,
     },
     Hmac,
+    Hkdf(u64),
     Digest {
         alg: DigestAlg,
         inner: Inner,
@@ -83,6 +84,13 @@ impl Derivation {
         match self {
             Self::Tls13 { hash, step } => step.child(*hash, parent, requested),
             Self::Base64 { affixes } => parent.encoded(requested, *affixes),
+            Self::Hkdf(len) => {
+                if !parent.uses().permits(SecretUse::KDF) {
+                    return None;
+                }
+                let mask = crate::protected::requested_uses(requested.as_bytes()).ok()?;
+                crate::protected::derived_policy(mask, *len)
+            }
             Self::Digest { .. } => parent.derived(SecretUse::DIGEST, requested),
             _ => parent.derived(SecretUse::KDF, requested),
         }
@@ -111,6 +119,7 @@ impl Derivation {
         match self {
             Self::Tls13 { hash, .. } => (hash.output_len() as u64, 0, 0),
             Self::Hmac => (32, 0, 0),
+            Self::Hkdf(len) => (*len, 0, 0),
             Self::Digest { alg, .. } => match alg {
                 DigestAlg::Md5 => (16, 0, 0),
                 DigestAlg::Sha256 => (32, 0, 0),
@@ -130,6 +139,21 @@ impl Derivation {
         match self {
             Self::Tls13 { hash, step } => {
                 step.derive(hash, parent, info_or_data).ok_or(Error::Params)
+            }
+            Self::Hkdf(len) => {
+                if !(1..=255 * 32).contains(&len) {
+                    return Err(Error::Params);
+                }
+                let mut out = Zeroizing::new(vec![0; len as usize]);
+                tls_kdf::hkdf(
+                    TlsHash::Sha256,
+                    salt_or_prefix,
+                    parent,
+                    &[info_or_data],
+                    &mut out,
+                )
+                .map_err(|_| Error::Params)?;
+                Ok(out)
             }
             Self::Hmac => Ok(crate::derive_hmac_sha256(
                 parent,

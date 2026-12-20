@@ -156,6 +156,15 @@ pub fn requested_uses(bytes: &[u8]) -> Result<u64, ProtectedDeny> {
         .map_err(|_| Invalid)
 }
 
+/// Only a sealed nonce may be shorter than the prefix-derived key floor.
+pub(crate) fn derived_policy(mask: u64, len: u64) -> Option<SecretPolicy> {
+    let policy = output_policy(mask)?;
+    match policy {
+        SecretPolicy::Nonce(_) => (len == 12).then_some(policy),
+        _ => DERIVED_LENGTHS.contains(&len).then_some(policy),
+    }
+}
+
 fn output_policy(mask: u64) -> Option<SecretPolicy> {
     if mask.is_power_of_two() && mask >= 1 << 32 {
         return AeadAlg::from_case(u64::from(mask.trailing_zeros() - 32)).map(SecretPolicy::Nonce);
@@ -520,18 +529,7 @@ impl Inventory {
         let policy = match &c.output {
             Rule::None if requested_uses == 0 => None,
             Rule::Restricted if requested_uses == 0 => output_policy(SecretUse::KDF.0.into()),
-            Rule::Inherit => {
-                let policy = output_policy(requested_uses).ok_or(Invalid)?;
-                // Prefix-derived keys have a floor. A sealed nonce reaches only
-                // the nonce position and must have precisely its wire length.
-                if !match policy {
-                    SecretPolicy::Nonce(_) => n == 12,
-                    _ => DERIVED_LENGTHS.contains(&n),
-                } {
-                    return Err(Invalid);
-                }
-                Some(policy)
-            }
+            Rule::Inherit => Some(derived_policy(requested_uses, n).ok_or(Invalid)?),
             Rule::Exact {
                 mask,
                 min,

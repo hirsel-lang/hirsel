@@ -1,7 +1,7 @@
 use super::*;
 use hirsel_core_net::{argon2id::Error as Argon2Error, secret_kdf::Derivation};
 
-const PROTECTED_MODE: u8 = 0x80;
+const HKDF_MODE: u8 = 0x80;
 pub const ARGON2ID_MODE: u8 = 0x81;
 pub const TLS13_MODE: u8 = 0x84;
 const DIGEST_MODE: u8 = 0x82;
@@ -63,6 +63,33 @@ unsafe extern "C" fn kdf_issue(_: *mut u8, request: *mut Request, _: u64) -> Ste
         kind: STEP_DONE,
         outcome,
         deadline_ns: 0,
+    }
+}
+
+/// # Safety
+/// The Secret is live and all three input carriers stay pinned through delivery.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_secret_derive_hkdf_sha256(
+    context: *mut Context,
+    s: u64,
+    salt: *const Buffer,
+    info: *const Buffer,
+    len: u64,
+    uses: *const Buffer,
+    site: u64,
+) -> Outcome {
+    unsafe {
+        let salt = crate::tls::bytes(&*salt);
+        let info = crate::tls::bytes(&*info);
+        derive(
+            context,
+            s,
+            Some(Derivation::Hkdf(len)),
+            salt,
+            info,
+            uses,
+            site,
+        )
     }
 }
 
@@ -232,9 +259,10 @@ pub(super) unsafe fn deliver(
 ) -> Outcome {
     unsafe {
         let mode = match derivation {
-            Delivery::Staged(_) => PROTECTED_MODE,
+            Delivery::Staged(_) => HKDF_MODE,
             Delivery::Compute(ref op) => match op {
                 Derivation::Hmac => 0,
+                Derivation::Hkdf(_) => HKDF_MODE,
                 Derivation::Tls13 { .. } => TLS13_MODE,
                 Derivation::Argon2id { .. } => ARGON2ID_MODE,
                 Derivation::Digest { .. } => DIGEST_MODE,

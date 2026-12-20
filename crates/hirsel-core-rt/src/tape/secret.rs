@@ -153,6 +153,7 @@ pub(super) unsafe fn kdf_args(r: &Request) -> Args {
         Delivery::Compute(op) => match op {
             Derivation::Tls13 { hash, step } => head.extend([hash.output_len() as u8, *step as u8]),
             Derivation::Hmac | Derivation::Base64 { .. } => {}
+            Derivation::Hkdf(len) => put_varint(&mut head, *len),
             Derivation::Digest { alg, inner } => head.extend([*alg as u8, *inner as u8]),
             Derivation::Argon2id { len, cost, .. } => {
                 put_varint(&mut head, *len as u64);
