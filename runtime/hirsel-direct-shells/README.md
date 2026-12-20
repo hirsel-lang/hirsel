@@ -614,8 +614,50 @@ The global ELF function `hirsel_core_provide_exec_op` marks support for
 including zero. The existing `hirsel_core_provide_exec` charges a saturating
 `n + 32`. Success returns a virtual Exec in `value` and its port in `written`.
 Capacity returns zero in `value` and the available bytes in `written`.
-Spawn, signal and wait dispatch to the kind 7 port. No process is started
-by the shell. A nonzero handle or mode is denied.
+The kind 7 port models a child entirely in the run. Spawn words 6 through 8
+select stdin, stdout and stderr (0 for Discard, 1 for Piped). Started reserves
+32 bytes per issued id in one operation, including the eventual Released
+notice. The caller pays 8 bytes per handle. A served reply can issue only
+logical ids. The port cannot supply a native descriptor.
+
+Use `hirsel_core_host_send_pair` for stdin and `hirsel_core_host_recv_bounded`
+for either output. Drop halves with `hirsel_core_socket_drop` and the Proc
+with `hirsel_core_media_drop`. A deadline or cancellation withdraws an
+outstanding wait without releasing custody. An observed status is cached
+while the Proc retains the right to signal the group. Proc release asks the
+supervisor to kill the group and reap its leader.
+
+### Host Exec binding
+
+The optional kind 13 grant (mask bit 13, handle 14) requires one
+`OsConfig.exec_bindings` entry and a trusted `exec_ops` table. Direct
+refuses startup when this grant lacks its loader. The table is three
+machine words, version `0x31434558454c5248`, `prepare` and `finish`.
+The [private declarations](bare/imports.inc) describe the layouts. The
+ordinary Network and Sim export tables are unchanged.
+
+* `prepare(binding, fields, mask, plan)` receives the binding pointer,
+  five borrowed buffer headers by pointer (program, args, env, dir, path),
+  and a three-bit stream mask in stdin to stderr order. The loader must
+  verify the grant, argument form, environment, image pin and cwd beneath
+  the chosen root. Nonzero denies the call and leaves ownership with the
+  loader. Zero transfers a fresh connected Unix stream to Direct.
+* The five plan words are the stream fd, borrowed cwd fd, body pointer,
+  byte length and loader token. Both descriptors must be above 2. The
+  body is the [helper](../hirsel-exec-helper/README.md) spawn tail starting
+  with the length-prefixed 88-byte pin, then image, argv and envp. Direct
+  checks READY and supplies the request id and stream fields. Only byte
+  zero carries rights, one cwd on send and one fd per set mask bit in
+  ascending order on success.
+* Direct calls `finish(plan)` once after every successful prepare, including
+  transport and spawn failures. It releases the borrowed plan and cwd.
+  The loader must reap the private helper after disconnect. A Proc owns
+  its stream until release, so a failed session cannot affect another child.
+
+The [dispatch probe](tests/exec.c) supplies a fixture loader. Production
+launches need the trusted loader and Direct call lowering in their host.
+
+### Places prefixes
 
 The global ELF function `hirsel_core_places_within` marks support for
 `hirsel_core_host_io(ctx, 231, parent, bytes, 0, site)`. The operand borrows

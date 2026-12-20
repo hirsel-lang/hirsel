@@ -14,7 +14,11 @@ pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcom
         p.id = r.ptr
         p.hand = r.ptr
         p.a = n
-        if kind == 5 { p.dir_rights = size & 15 } else { p.b = size }
+        if kind == 5 {
+            p.dir_rights = size & 15
+        } else {
+            p.b = size
+        }
         let root = rt.load64(ctx + 344)
         lock(root + 352)
         p.next = rt.load64(root + 336)
@@ -76,15 +80,36 @@ pub fn hirsel_core_serve(
 }
 
 @private_kernel
-fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, reply: u64, clock: u64, deadline: u64, site: u64) -> u8 noalloc {
+fn request_cancel(ctx: u64, kind: u64, site: u64) -> u8 noalloc {
+    if kind == 7 {
+        rt.u8(rt.atomic_load8(ctx + 176, Acquire))
+    } else {
+        hirsel_core_poll_cancel(ctx, site)
+    }
+}
+
+@private_kernel
+fn serve_request(
+    ctx: u64,
+    handle: u64,
+    kind: u64,
+    words: u64,
+    payload: u64,
+    reply: u64,
+    clock: u64,
+    deadline: u64,
+    site: u64,
+) -> u8 noalloc {
     let p = cell_of(ctx, handle)
-    let timer = if clock == 0 {
+    let live_clock = kind == 7 && clock == 3 && granted(ctx, clock)
+    let timer = if clock == 0 || live_clock {
         0
     } else {
         cell_of(ctx, clock)
     }
     let ticket = rt.stack_alloc(16, 8)
     let valid = clock == 0
+        || live_clock
         || (timer != 0 && rt.load64(timer + 8) == 2 && rt.load64(timer + 56) == 0)
     let mut status = 2u8
     if valid && p != 0 && rt.load64(p + 8) == 0x636f7265 {
@@ -92,7 +117,11 @@ fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, rep
         let secret = kind == 6 && rt.load64(words) == 7
         // After enqueue a failed SendSecret spends the writer. Refuse an
         // already cancelled or expired send before publishing its designations.
-        if cell.kind != kind || cell.closed != 0 {
+        if cell.kind != kind {
+            status = 2u8
+        } else if kind == 7 && cell.closed != 0 {
+            status = 4u8
+        } else if cell.closed != 0 {
             status = 2u8
         } else if secret && hirsel_core_poll_cancel(ctx, site) != 0u8 {
             status = 1u8
@@ -104,18 +133,44 @@ fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, rep
             let row = rt.borrow_mut(RequestRow, at)
             let op = rt.load64(words)
             let receiving = kind == 6 && (op == 23 || op == 29)
-            rt.copy(at + 16, words, if kind == 6 && op == 22 { 88 } else { 72 })
+            rt.copy(
+                at + 16,
+                words,
+                if kind == 6 && op == 22 {
+                    88
+                } else {
+                    72
+                },
+            )
             if kind == 5 {
                 row.data = payload
                 row.length = 0xffffffffffffffff
                 row.dst = payload + 16
-                row.room = if op == 2 || op == 11 || op == 21 { rt.load64(words + 24) }
-                    else if op == 29 { rt.load64(payload + 32) }
-                    else if op == 10 || op == 19 { rt.load64(words + 16) } else { 0 }
+                row.room = if op == 2 || op == 11 || op == 21 {
+                    rt.load64(words + 24)
+                } else if op == 29 {
+                    rt.load64(payload + 32)
+                } else if op == 10 || op == 19 {
+                    rt.load64(words + 16)
+                } else {
+                    0
+                }
             } else if (kind == 7 && op == 0) || (kind == 6 && op == 9) {
                 // Spawn and ConnectUnix payload fields start at zero.
                 row.data = payload
                 row.length = 0xfffffffffffffffe
+            } else if kind == 7 && op == 3 {
+                row.dst = payload
+                let room = rt.load64(words + 16)
+                let max = rt.load64(words + 24)
+                row.room = if room < max {
+                    room
+                } else {
+                    max
+                }
+            } else if kind == 7 && op == 4 {
+                row.data = payload
+                row.length = 0xffffffffffffffff
             } else if kind == 6 && op == 25 {
                 row.dst = payload
             } else if receiving {
@@ -143,6 +198,17 @@ fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, rep
                 row.length = rt.load64(payload + 8)
             }
             row.reply = reply
+            if kind == 7 {
+                // Default to the sealed-provider error on an unanswered Call.
+                rt.store64(
+                    reply + 8,
+                    if op == 3 || op == 4 {
+                        5
+                    } else {
+                        4
+                    },
+                )
+            }
             rt.store64(reply, 0xffffffffffffffff)
             append_request(p, at)
             progress(ctx)
@@ -155,30 +221,35 @@ fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, rep
             status = if closing || secret {
                 0u8
             } else {
-                hirsel_core_poll_cancel(ctx, site)
+                request_cancel(ctx, kind, site)
             }
             while rt.load64(reply) == 0xffffffffffffffff && status == 0u8 && cell.closed == 0 {
-                if timer != 0 && rt.load64(timer + 24) >= deadline {
+                if (timer != 0 && rt.atomic_load64(timer + 24, Acquire) >= deadline)
+                    || (live_clock && clock_read(ctx, clock, 11u8) >= deadline) {
                     status = 3u8
                 } else if !hirsel_core_direct_yield(ctx) {
                     status = 2u8
                 }
                 if !closing && status == 0u8 && rt.load64(reply) == 0xffffffffffffffff {
-                    status = hirsel_core_poll_cancel(ctx, site)
+                    status = request_cancel(ctx, kind, site)
                 }
             }
             if timer != 0 {
                 retire(timer, ticket)
             }
             progress(ctx)
-            if kind == 5 && rt.load64(words) == 18 { rt.store64(reply + 40, row.id) }
+            if kind == 5 && rt.load64(words) == 18 {
+                rt.store64(reply + 40, row.id)
+            }
             if receiving {
                 cell.boot = cell.boot - 64 * rt.load64(payload + 16)
             }
             if row.room != 0 {
                 cell.boot = cell.boot - row.written
                 // Secured uses all four trailing reply words for the peer digest.
-                if kind != 5 && !(kind == 6 && rt.load64(words) == 6) { rt.store64(reply + 48, row.written) }
+                if kind != 5 && !(kind == 6 && rt.load64(words) == 6) {
+                    rt.store64(reply + 48, row.written)
+                }
             }
             if rt.load64(reply) == 0xffffffffffffffff {
                 unlink_request(p + rt.offset_of(Cell, pending), at)
@@ -196,7 +267,11 @@ fn serve_request(ctx: u64, handle: u64, kind: u64, words: u64, payload: u64, rep
                     }
                 }
                 if status == 0u8 {
-                    status = 2u8
+                    status = if kind == 7 && cell.closed != 0 {
+                        4u8
+                    } else {
+                        2u8
+                    }
                 }
             }
         }
@@ -236,6 +311,16 @@ pub fn hirsel_core_virtual_clock(
 fn drop_withdrawn(p: u64) noalloc {
     if rt.load64(p + 8) == 0x636f7265 {
         let cell = rt.borrow(Cell, p)
+        if cell.kind == 7 {
+            let mut offset = 0
+            while offset < cell.b {
+                let notice = rt.load64(p + bytes[Cell] + offset + 16)
+                if notice != 0 {
+                    hirsel_core_free(notice, 0)
+                }
+                offset = offset + 32
+            }
+        }
         if cell.kind == 6 {
             let mut i = 0
             while i < cell.length {
@@ -251,7 +336,9 @@ fn drop_withdrawn(p: u64) noalloc {
         while pending != 0 {
             let row = rt.borrow(RequestRow, pending)
             let next = row.next
-            if row.reply == 0 { hirsel_core_free(pending, 0) }
+            if row.reply == 0 {
+                hirsel_core_free(pending, 0)
+            }
             pending = next
         }
         let mut at = cell.held
@@ -276,5 +363,9 @@ pub fn hirsel_core_resolve_cell(ctx: u64, size: u64) -> Allocation noalloc {
 @private_kernel
 pub fn hirsel_core_resolve_view(ctx: u64, handle: u64) -> u64 noalloc {
     let p = cell_of(ctx, handle)
-    if p != 0 && rt.load64(p + 8) == 0x6e6574 { p } else { 0 }
+    if p != 0 && rt.load64(p + 8) == 0x6e6574 {
+        p
+    } else {
+        0
+    }
 }

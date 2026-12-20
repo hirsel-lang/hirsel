@@ -1,0 +1,424 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { void *data; Word len, cap; } Buffer;
+typedef struct { Outcome outcome; Word input, output, err; } Process;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_causes_drop(Word);
+extern bool hirsel_core_direct_yield(Word);
+extern void hirsel_core_drop_call(Word, Word);
+extern void hirsel_core_cancel(Word, Word);
+extern Outcome hirsel_core_provide_exec(Word, Word, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
+extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
+                                     uint8_t, uint16_t, uint16_t, Word);
+extern Outcome hirsel_core_exec_signal(Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
+extern void hirsel_core_socket_drop(Word, Word);
+extern void hirsel_core_media_drop(Word, Word);
+
+static Word ok(Outcome r) {
+    assert(!r.error && !r.status);
+    return r.value;
+}
+
+static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
+
+static Word start(Word ctx, Body body, Word arg) {
+    Value word = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &arg, body, (Layout){word,word}, 0);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+static Word join(Word ctx, Word task, bool failed) {
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 0);
+    assert(!j.status && j.kind == failed);
+    if (failed) { assert(j.causes); hirsel_core_causes_drop(j.causes); }
+    return value;
+}
+
+static Process launch(Word ctx, Word port, char *name, unsigned mask) {
+    Buffer prog = text(name), empty = {0};
+    return hirsel_core_exec_spawn(ctx, port, &prog, &empty, &empty, &empty, &empty,
+                                  mask & 1, (mask >> 1) & 1, mask >> 2, 0);
+}
+
+static Outcome recv_bytes(Word ctx, Word key, Buffer *buf, Word n) {
+    return hirsel_core_host_recv_bounded(ctx, key, buf, n, 0, 0, 0, 0);
+}
+
+static Outcome send_bytes(Word ctx, Word key, Buffer *a, Buffer *b) {
+    return hirsel_core_host_send_pair(ctx, key, a, b, 0, 0, 0, 0);
+}
+
+static Word word(Word ctx, Word call, Word i) {
+    return ok(hirsel_core_call_word(ctx, call, i, 0));
+}
+
+static Word next(Word ctx, Word port, Word op, Word id) {
+    Word call = ok(hirsel_core_port_next(ctx, port, 0));
+    assert(call && word(ctx,call,0) == op && word(ctx,call,1) == id);
+    return call;
+}
+
+static Word reply(Word ctx, Word port, Word call, Word tag, Word a) {
+    return ok(hirsel_core_port_reply(ctx, port, call, tag, a, 0,0,0,0,0,0));
+}
+
+static Word clock_hand;
+static uint8_t serve(Word ctx, Word *out, Word *in) {
+    Word port = *in, call = next(ctx,port,0,4);
+    for (Word i = 6; i <= 8; ++i) assert(word(ctx,call,i) == 1);
+    ok(hirsel_core_port_reply(ctx, port, call, 17, 91,92,93,94,0,0,0));
+    call = next(ctx,port,4,92);
+    assert(word(ctx,call,2) == 3 && word(ctx,call,3) == 2);
+    char b[8];
+    Buffer buf = {b,0,sizeof b};
+    for (Word i = 1; i <= 2; ++i) assert(!ok(hirsel_core_call_payload(ctx,call,i,&buf,0)));
+    assert(buf.len == 5 && !memcmp(b,"abcde",5));
+    reply(ctx,port,call,3,4);
+    call = next(ctx,port,4,92);
+    reply(ctx,port,call,16,5);
+    call = next(ctx,port,5,92);
+    assert(word(ctx,call,2) == 2);
+    reply(ctx,port,call,0,0);
+    call = next(ctx,port,3,93);
+    assert(word(ctx,call,2) == 7 && word(ctx,call,3) == 4);
+    assert(ok(hirsel_core_port_fill(ctx,port,call,&buf,0)) == 4);
+    reply(ctx,port,call,3,4);
+    call = next(ctx,port,3,94);
+    assert(ok(hirsel_core_port_fill(ctx,port,call,&buf,0)) == 3);
+    reply(ctx,port,call,16,5);
+    call = next(ctx,port,3,94);
+    assert(ok(hirsel_core_port_fill(ctx,port,call,&buf,0)) == 3);
+    ok(hirsel_core_clock_advance_to(ctx,clock_hand,50,0));
+    assert(hirsel_core_direct_yield(ctx));
+    assert(reply(ctx,port,call,3,3) == 1);
+    hirsel_core_drop_call(ctx,next(ctx,port,3,94));
+    reply(ctx,port,next(ctx,port,3,93),3,0);
+    call = next(ctx,port,1,91);
+    ok(hirsel_core_clock_advance_to(ctx,clock_hand,100,0));
+    assert(hirsel_core_direct_yield(ctx));
+    assert(reply(ctx,port,call,18,23) == 1);
+    reply(ctx,port,next(ctx,port,1,91),18,37);
+    reply(ctx,port,next(ctx,port,2,91),0,0);
+    for (Word i = 0; i < 3; ++i) {
+        call = next(ctx,port,5,i == 2 ? 91 : 93+i);
+        assert(word(ctx,call,2) == (i == 2 ? 0 : 1));
+        reply(ctx,port,call,0,0);
+    }
+    *out = 1;
+    return 0;
+}
+
+static uint8_t reject(Word ctx, Word *out, Word *in) {
+    (void)out;
+    Word call = next(ctx,*in,0,4);
+    Outcome r = hirsel_core_port_reply(ctx,*in,call,17,1,2,3,4,0,0,0);
+    assert(r.status == 1);
+    return r.status;
+}
+
+static uint8_t withdrawn(Word ctx, Word *out, Word *in) {
+    Buffer prog = text("echo"), empty = {0};
+    Buffer pairs[] = {text("Z"),text("3"),text("AB"),text("2"),text("A"),text("1")};
+    Buffer env = {pairs,3,3};
+    Process p = hirsel_core_exec_spawn(ctx,*in,&prog,&empty,&env,&empty,&empty,1,1,1,0);
+    assert(!p.outcome.status && !p.input && !p.output && !p.err);
+    *out = p.outcome.error;
+    return 0;
+}
+
+static uint8_t served(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    Outcome clock = hirsel_core_provide_clock(ctx,1,0,0);
+    clock_hand = clock.written;
+    Outcome port = hirsel_core_provide_exec(ctx,136,0);
+    Word task = start(ctx,withdrawn,ok(port));
+    Word call = next(ctx,port.written,0,4);
+    char keys[32];
+    Buffer encoded = {keys,0,sizeof keys};
+    assert(!ok(hirsel_core_call_payload(ctx,call,2,&encoded,0)));
+    const char expected[] = "\1\0\0\0A\1\0\0\0""1\2\0\0\0AB\1\0\0\0""2\1\0\0\0Z\1\0\0\0""3";
+    assert(encoded.len == sizeof expected - 1 && !memcmp(keys,expected,encoded.len));
+    hirsel_core_cancel(ctx,task);
+    assert(join(ctx,task,false) == 3);
+    assert(ok(hirsel_core_port_reply(ctx,port.written,call,17,91,92,93,94,0,0,0)) == 1);
+    task = start(ctx,serve,port.written);
+    Process p = launch(ctx,ok(port),"echo",7);
+    Word proc = ok(p.outcome);
+    assert(proc && p.input && p.output && p.err && p.input != p.output && p.output != p.err);
+    assert(hirsel_core_net_join(ctx,p.output,p.input,0).error);
+    assert(hirsel_core_exec_signal(ctx,p.input,1,0).error);
+    Buffer a = text("abc"), b = text("de");
+    assert(ok(send_bytes(ctx,p.input,&a,&b)) == 4);
+    assert(send_bytes(ctx,p.input,&a,&b).error == 5);
+    hirsel_core_socket_drop(ctx,p.input);
+    hirsel_core_socket_drop(ctx,p.input);
+    assert(send_bytes(ctx,p.input,&a,&b).error == 1);
+    char data[8] = {'x'};
+    Buffer buf = {data,1,sizeof data};
+    assert(recv_bytes(ctx,p.output,&buf,0).error == 14);
+    assert(ok(recv_bytes(ctx,p.output,&buf,4)) == 4);
+    assert(recv_bytes(ctx,p.err,&buf,8).error == 5);
+    assert(buf.len == 5 && !memcmp(data,"xabcd",5) && data[5] == 0);
+    assert(hirsel_core_host_recv_bounded(ctx,p.err,&buf,8,1,ok(clock),50,0).error == 6);
+    assert(buf.len == 5 && data[5] == 0);
+    assert(recv_bytes(ctx,p.err,&buf,8).error == 5);
+    for (int i = 0; i < 2; ++i) assert(!ok(recv_bytes(ctx,p.output,&buf,1)));
+    assert(hirsel_core_exec_wait(ctx,proc,1,ok(clock),100,0).error == 2);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,1,clock.value,101,0)) == 37);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
+    ok(hirsel_core_exec_signal(ctx,proc,1,0));
+    hirsel_core_socket_drop(ctx,p.output);
+    hirsel_core_socket_drop(ctx,p.err);
+    hirsel_core_media_drop(ctx,proc);
+    hirsel_core_media_drop(ctx,proc);
+    assert(hirsel_core_exec_wait(ctx,proc,0,0,0,0).error == 1);
+    assert(join(ctx,task,false) == 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        port = hirsel_core_provide_exec(ctx,i ? 128 : 127,0);
+        task = start(ctx,reject,port.written);
+        assert(launch(ctx,ok(port),"echo",i ? 3 : 7).outcome.error == 4);
+        join(ctx,task,true);
+    }
+    return 0;
+}
+
+// A trusted launcher supplies only the named fixture, with a pinned image,
+// empty environment, fixed cwd and a fresh helper connection per launch.
+typedef struct { Word channel, cwd; char *body; Word length, token; } Plan;
+static pid_t helpers[16], descendant;
+static unsigned count;
+static Word binding[8];
+static char *put_string(char *p, const char *s, uint32_t len) {
+    memcpy(p,&len,4);
+    memcpy(p+4,s,len);
+    return p + 4 + len;
+}
+
+static Word prepare(Word *grant, Buffer **fields, Word mask, Plan *plan) {
+    assert(grant == binding && mask < 8);
+    Buffer name = *fields[0];
+    for (int i = 1; i < 5; ++i) if (fields[i]->len) return 1;
+    if (!((name.len == 4 && (!memcmp(name.data,"echo",4) || !memcmp(name.data,"exit",4)))
+          || (name.len == 5 && !memcmp(name.data,"group",5)))) return 1;
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM | SOCK_CLOEXEC,0,pair));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(dup2(pair[1],3) == 3);
+        assert(fcntl(3,F_SETFD,0) == 0);
+        int null = open("/dev/null",O_RDWR);
+        for (int i = 0; i < 3; ++i) assert(dup2(null,i) == i);
+        execl("./exec-helper","exec-helper",(char *)NULL);
+        _exit(125);
+    }
+    close(pair[1]);
+    helpers[count++] = pid;
+    plan->channel = pair[0];
+    int cwd = open(".",O_DIRECTORY | O_CLOEXEC);
+    assert(cwd >= 0);
+    plan->cwd = cwd;
+    struct stat s;
+    assert(!stat("exec-worker",&s));
+    Word stamp[11] = {s.st_dev,s.st_ino,s.st_size,s.st_mtim.tv_sec,s.st_mtim.tv_nsec,
+                      s.st_ctim.tv_sec,s.st_ctim.tv_nsec};
+    plan->body = calloc(1,256);
+    char *p = put_string(plan->body,(char *)stamp,88);
+    p = put_string(p,"exec-worker",11);
+    *p = 2;
+    p = put_string(p+8,"worker",6);
+    p = put_string(p,name.data,name.len);
+    plan->length = p+8-plan->body;
+    return 0;
+}
+
+static void finish(Plan *plan) {
+    free(plan->body);
+    assert(!close(plan->cwd));
+}
+
+static Word deadline(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC,&t));
+    return t.tv_sec * 1000000000UL + t.tv_nsec;
+}
+
+static uint8_t wait_task(Word ctx, Word *out, Word *arg) {
+    Outcome r = hirsel_core_exec_wait(ctx,*arg,0,0,0,0);
+    assert(!r.status);
+    *out = r.error;
+    return 0;
+}
+
+static uint8_t read_task(Word ctx, Word *out, Word *arg) {
+    char data[1];
+    Buffer buf = {data,0,1};
+    Outcome r = recv_bytes(ctx,*arg,&buf,1);
+    assert(!r.status && !buf.len);
+    *out = r.error;
+    return 0;
+}
+
+static char payload[262145];
+static uint8_t writer(Word ctx, Word *out, Word *arg) {
+    Word pos = 0;
+    while (pos < sizeof payload) {
+        size_t first = pos == 0 ? 13 : 0;
+        Buffer a = {payload+pos,first,0}, b = {payload+pos+first,sizeof payload-pos-first,0};
+        Word n = ok(send_bytes(ctx,*arg,&a,&b));
+        assert(n && n <= sizeof payload-pos);
+        pos += n;
+    }
+    hirsel_core_socket_drop(ctx,*arg);
+    *out = pos;
+    return 0;
+}
+
+static uint8_t reader(Word ctx, Word *out, Word *arg) {
+    char b[8192];
+    Word pos = 0;
+    for (;;) {
+        Buffer buf = {b,0,sizeof b};
+        Word n = ok(recv_bytes(ctx,*arg,&buf,6701));
+        assert(n == buf.len && n <= 6701 && pos+n <= sizeof payload);
+        if (!n) break;
+        assert(!memcmp(payload+pos,b,n));
+        pos += n;
+    }
+    hirsel_core_socket_drop(ctx,*arg);
+    *out = pos;
+    return 0;
+}
+
+static uint8_t live(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(launch(ctx,14,"denied",7).outcome.error == 1 && count == 0);
+    Process p = launch(ctx,14,"echo",7);
+    Word proc = ok(p.outcome);
+    assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+1000000,0).error == 2);
+    Word wait = start(ctx,wait_task,proc), read = start(ctx,read_task,p.output);
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_direct_yield(ctx));
+    hirsel_core_cancel(ctx,wait);
+    hirsel_core_cancel(ctx,read);
+    assert(join(ctx,wait,false) == 3 && join(ctx,read,false) == 7);
+    for (size_t i = 0; i < sizeof payload; ++i) payload[i] = (char)(i*71);
+    Word w = start(ctx,writer,p.input), a = start(ctx,reader,p.output), b = start(ctx,reader,p.err);
+    assert(join(ctx,w,false) == sizeof payload);
+    assert(join(ctx,a,false) == sizeof payload);
+    assert(join(ctx,b,false) == sizeof payload);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+5000000000UL,0)) == 17);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 17);
+    hirsel_core_media_drop(ctx,proc);
+    p = launch(ctx,14,"exit",1);
+    proc = ok(p.outcome);
+    assert(!p.output && !p.err && ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
+    Buffer data = text("broken");
+    assert(send_bytes(ctx,p.input,&data,&data).error == 5);
+    hirsel_core_socket_drop(ctx,p.input);
+    hirsel_core_media_drop(ctx,proc);
+    p = launch(ctx,14,"echo",3);
+    Process other = launch(ctx,14,"echo",3);
+    proc = ok(p.outcome);
+    Word retained = ok(other.outcome);
+    assert(proc != retained);
+    ok(hirsel_core_exec_signal(ctx,proc,2,0));
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 265);
+    hirsel_core_media_drop(ctx,proc);
+    assert(hirsel_core_exec_signal(ctx,proc,1,0).error == 1);
+    assert(hirsel_core_exec_wait(ctx,retained,1,3,deadline(),0).error == 2);
+    hirsel_core_media_drop(ctx,retained);
+    char ch;
+    Buffer one = {&ch,0,1};
+    assert(!ok(recv_bytes(ctx,other.output,&one,1)));
+    hirsel_core_socket_drop(ctx,p.input);
+    hirsel_core_socket_drop(ctx,p.output);
+    hirsel_core_socket_drop(ctx,other.input);
+    hirsel_core_socket_drop(ctx,other.output);
+    p = launch(ctx,14,"group",2);
+    proc = ok(p.outcome);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 41);
+    Buffer id = {&descendant,0,sizeof descendant};
+    assert(ok(recv_bytes(ctx,p.output,&id,sizeof descendant)) == sizeof descendant);
+    assert(descendant > 1);
+    ok(hirsel_core_exec_signal(ctx,proc,1,0));
+    assert(ok(recv_bytes(ctx,p.output,&one,1)) == 1 && ch == 'T');
+    hirsel_core_media_drop(ctx,proc);
+    one.len = 0;
+    assert(!ok(recv_bytes(ctx,p.output,&one,1)));
+    hirsel_core_socket_drop(ctx,p.output);
+    // Run teardown also owns any handles still registered at the boundary.
+    ok(launch(ctx,14,"echo",7).outcome);
+    return 0;
+}
+
+static unsigned fd_count(void) {
+    DIR *d = opendir("/proc/self/fd");
+    assert(d);
+    unsigned n = 0;
+    while (readdir(d)) ++n;
+    closedir(d);
+    return n;
+}
+
+int main(void) {
+    alarm(30);
+    unsigned n = fd_count();
+    Word input[40] = {1048576};
+    assert(!hirsel_core_os_run(input,0,served));
+    Word params[] = {13,0,2,0};
+    Word ops[] = {0x31434558454c5248UL,(Word)prepare,(Word)finish};
+    input[5] = (1 << 13) | (1 << 2);
+    input[7] = (Word)params;
+    input[8] = 2;
+    assert(hirsel_core_os_run(input,0,live) == 103);
+    input[22] = (Word)binding;
+    input[23] = 1;
+    input[24] = (Word)ops;
+    assert(!hirsel_core_os_run(input,0,live));
+    for (unsigned i = 0; i < count; ++i) {
+        int status;
+        assert(waitpid(helpers[i],&status,0) == helpers[i] && status == 0);
+    }
+    assert(kill(descendant,0) == -1 && errno == ESRCH);
+    assert(n == fd_count());
+    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation and custody passed");
+}

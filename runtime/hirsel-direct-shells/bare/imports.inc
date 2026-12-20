@@ -25,3 +25,20 @@ struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc
 struct Growth { first: u64, second: u64 }
 extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge: u64, moved: u64, refund: u64) -> Growth noalloc
+
+// The trusted launcher's Exec binding resolves the logical call to a pinned
+// plan and a private helper session. A virtual provider can never supply an
+// fd. The loader owns the borrowed cwd and plan through finish, and reaps
+// the helper on disconnect. The Proc alone owns the connected endpoint.
+struct ExecLoader {
+    version: u64, prepare: fn(u64, u64, u64, u64) -> u64, finish: fn(u64)
+}
+struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64 }
+
+// The registry owns the descriptor (encoded as fd + 1) or served slot.
+// The high bits distinguish these handles from sockets, even across runs.
+// A native Proc retains a partially received exit frame across withdrawals.
+struct ExecResource {
+    next: u64, key: u64, kind: u64, port: u64, target: u64, cached: u64,
+    id: u64, have: u64, wait_error: u64, frame: Inline[u64,4]
+}
