@@ -26,6 +26,7 @@ extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t,
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, Buffer *, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern uint8_t hirsel_core_step_out(Word, Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
 extern Outcome hirsel_core_call_payload_prefix(Word, Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
@@ -149,6 +150,30 @@ static void cancelled_stat(Word ctx, Word dir) {
 }
 
 static unsigned fault;
+
+static uint8_t patient_server(Word ctx, Word *result, Word *input) {
+    Word call = request(ctx, *input, 3, 0, 4, 0);
+    reply(ctx, *input, call, 1, 1, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+// A client preempted mid-computation is still running: the server's next
+// must keep waiting for its request rather than answer quiescence.
+static void preempted_client(Word ctx, Buffer *target) {
+    Outcome port = hirsel_core_provide_dir(ctx, 39, 0);
+    Word task = spawn(ctx, port.written, patient_server);
+    for (int slice = 0; slice < 4; slice++) {
+        *(Word *)(ctx + 16) = 0;
+        assert(!hirsel_core_step_out(ctx, 0));
+    }
+    StatOutcome stat = hirsel_core_host_stat(ctx, 46, port.value, target, 0, 0);
+    assert(!stat.outcome.status && stat.outcome.error == 1);
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && value == 1);
+    hirsel_core_hostfile_drop(ctx, port.value);
+}
 
 static uint8_t invalid_server(Word ctx, Word *result, Word *input) {
     (void)result;
@@ -434,6 +459,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     rejected_views(ctx);
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 4; fault++) rejected(ctx, &target);
+    preempted_client(ctx, &target);
     return 0;
 }
 
@@ -441,5 +467,5 @@ int main(void) {
     Word params[] = {9, 0};
     Word input[40] = {1048576, [5] = 1UL << 9, [7] = (Word)params, [8] = 1};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Served Dir views, nested handles, locks, links, fills, rename, stat, listing, release and errors passed");
+    puts("Served Dir views, nested handles, locks, links, fills, rename, stat, listing, release, errors and preempted clients passed");
 }
