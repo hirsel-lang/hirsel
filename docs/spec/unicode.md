@@ -33,7 +33,14 @@ and in replay ([SEM-8](semantics.md#sem-8-determinism)).
   The files are © Unicode, Inc. and licensed under the Unicode License v3
   (`https://www.unicode.org/license.txt`, SPDX `Unicode-3.0`). std's source states the notice
   beside the tables, so a distribution's notices can cite it.
-  `core/tools/unicode_tables.py` pins the version and digests, and generates the tables and conformance vectors.
+  The `core/tools/unicode_tables` package checks the version and digests, and generates the
+  tables and conformance vectors (`hirsel run core/tools/unicode_tables --frozen -- --check` or
+  `--write` from the repository root). Its `ucd/` directory holds an extract of each pinned file:
+  the records without comments or character names, pinned by their own digests, beside the
+  Unicode license in `ucd/LICENSE`. `--extract DIR`
+  rebuilds the extracts from upstream files in `DIR` (relative to the repository root) after
+  checking the digests above. The package's laws regenerate every table region and require it to
+  match std byte for byte.
 - **One version for std.** The version moves for all of std at once or not at all.
   `char.UNICODE_VERSION` is `(18, 0, 0)`. The [regex package](https://github.com/hirsel-lang/regex/blob/main/SPEC.md) generates its tables
   from the same 18.0.0 database, so its `\w`, `\d`, `\s` and `(?i)` read what the functions here read.
