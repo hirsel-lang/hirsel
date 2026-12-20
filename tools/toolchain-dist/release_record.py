@@ -25,7 +25,6 @@ MAX_HOST_MEMBER_BYTES = 1 << 30
 MAX_HOST_HEADER_BYTES = 1 << 20
 MAX_HOST_PATH_BYTES = 64 << 20
 
-HEX = r"[0-9a-f]{64}"
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?"
 # A tagged candidate has no publication time. Signing replaces this value.
 CANDIDATE_PUBLISHED_AT = 1
@@ -57,13 +56,8 @@ def sha(path):
 
 def checksums(body):
     """Parse a sealed SHA256SUMS inventory into {name: digest}."""
-    check(len(body) <= 1 << 20 and body.endswith(b"\n"), "invalid checksum inventory")
-    sums = {}
-    for line in body.decode("ascii").splitlines():
-        match = re.fullmatch(rf"({HEX}) [ *]([A-Za-z0-9.+_-]+)", line)
-        check(match and match[2] not in sums, "invalid checksum row")
-        sums[match[2]] = match[1]
-    return sums
+    check(len(body) <= 1 << 20, "invalid checksum inventory")
+    return query("checksums", body=body.decode("ascii"))
 
 
 class HostMember(tarfile.TarInfo):

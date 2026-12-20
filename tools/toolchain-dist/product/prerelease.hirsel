@@ -1,0 +1,168 @@
+const SUM_LIMIT: u64 = 1048576
+
+fn checksums(body: String) -> Result[J, String] {
+    if string.byte_len(body) > SUM_LIMIT || !string.ends_with(body, "\n") {
+        return Error("invalid checksum inventory")
+    }
+    let mut at = 0u64
+    let mut rows: List[(String, J)] = []
+    let mut seen: Map[String, bool] = map.new()
+    while let Some((line, next)) = string.next_line(body, at) {
+        at = next
+        let Some((digest, rest)) = string.split_once(line, " ") else {
+            return Error("invalid checksum row")
+        }
+        let bytes_ = string.as_bytes(rest)
+        if !images.main.lower_hex(digest, 64)
+            || list.len(bytes_) < 2
+            || (bytes_[0] != b' ' && bytes_[0] != b'*') {
+            return Error("invalid checksum row")
+        }
+        let name = string.slice(rest, 1, list.len(bytes_))
+        if !std.path.is_name(name) || map.contains(seen, name) {
+            return Error("invalid checksum row")
+        }
+        for c in string.as_bytes(name) {
+            if !std.int.is_ascii_alnum(c) && c != b'+' && c != b'-' && c != b'_' && c != b'.' {
+                return Error("invalid checksum row")
+            }
+        }
+        map.insert(mut seen, clone(name), true)
+        list.push(mut rows, (clone(name), Str(clone(digest))))
+    }
+    Ok(Obj(take rows))
+}
+
+fn sealed_sums(
+    root: Dir,
+    dir: String,
+    file: String,
+    record: J,
+    mut all: String,
+) -> Result[J, String] waits {
+    let path = "\(dir)/\(file)"
+    let mut body = ""
+    std.file.read_string_bounded(root, mut body, path, SUM_LIMIT) ?=> |_| "cannot read \(path)"
+    let digest = text(record, "sums_sha256")?
+    if std.sha256.hex(string.as_bytes(body)) != digest {
+        return Error("\(dir) checksum inventory changed")
+    }
+    let sums = checksums(body)?
+    if doc.json.has(sums, file) {
+        return Error("checksum inventory includes itself")
+    }
+    string.push(mut all, body)
+    Ok(overlay(sums, Obj([(clone(file), Str(take digest))]))?)
+}
+
+fn darwin_payload(record: J, proof: J, sums: J, combined: String) -> Result[J, String] {
+    if text(proof, "tag")? != text(record, "tag")?
+        || text(proof, "commit")? != text(record, "commit")? {
+        return Error("Darwin receipt names another candidate")
+    }
+    let hosts = items(proof, "hosts")?
+    if list.len(hosts) != 1 || text(hosts[0], "host")? != "aarch64-apple-darwin" {
+        return Error("Darwin receipt must bind exactly the Apple Silicon host")
+    }
+    let mut assets = items(hosts[0], "assets")?
+    list.push(mut assets, clone(hosts[0]))
+    for asset in assets {
+        if doc.json.str_at(sums, text(asset, "name")?) != Some(text(asset, "sha256")?) {
+            return Error("Darwin receipt differs from the archive or worker")
+        }
+    }
+    let mut merged = items(record, "hosts")?
+    list.push(mut merged, clone(hosts[0]))
+    let mut by_host: List[(String, J)] = []
+    for row in merged {
+        let host = text(row, "host")?
+        for (prior, _) in by_host {
+            if host == prior {
+                return Error("duplicate qualified host \(host)")
+            }
+        }
+        list.push(mut by_host, (take host, clone(row)))
+    }
+    let mut rows: List[J] = []
+    for (_, row) in ordered(Obj(take by_host))? {
+        list.push(mut rows, clone(row))
+    }
+    overlay(
+        record,
+        Obj([
+            ("sums_sha256", Str(std.sha256.hex(string.as_bytes(combined)))),
+            ("hosts", Arr(take rows)),
+        ]),
+    )
+}
+
+fn staged_assets(
+    root: Dir,
+    dir: String,
+    sums: J,
+    mut paths: List[(String, J)],
+    mut expected: List[(String, J)],
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(root, mut entries, Some(clone(dir))) ?=> |_| "cannot list \(dir)"
+    if list.len(entries) != list.len(fields(sums)?) {
+        return Error("\(dir) differs from its sealed inventory")
+    }
+    for entry in entries {
+        let name = view entry.name
+        let path = "\(dir)/\(name)"
+        let pin = artifact(root, path) ?=> |_| "changed release asset \(name)"
+        let digest = std.sha256.hex_of(pin.sha256)
+        if doc.json.str_at(sums, name) != Some(clone(digest)) {
+            return Error("changed release asset \(name)")
+        }
+        list.push(mut paths, (clone(name), Str(take path)))
+        list.push(mut expected, (clone(name), Arr([doc.json.num(pin.size), Str(take digest)])))
+    }
+    Ok(())
+}
+
+fn prerelease(root: Dir, req: J) -> Result[J, String] waits {
+    let record = need(req, "record")?
+    let mut combined = ""
+    let linux = sealed_sums(root, "release", "SHA256SUMS", record, mut combined)?
+    let mut paths: List[(String, J)] = []
+    let mut expected: List[(String, J)] = []
+    let stage = doc.json.is_true(req, "stage")
+    let receipt = "darwin/receipt.json"
+    let payload = match host.stat(root, receipt) {
+        Error(NotFound) => {
+            if doc.json.is_true(req, "require_darwin") {
+                return Error(
+                    "host-complete publication requires the exact qualified Darwin attachment",
+                )
+            }
+            clone(record)
+        },
+        Error(_) => return Error("cannot inspect Darwin receipt"),
+        Ok(stat) => {
+            let File = stat.kind else {
+                return Error("invalid Darwin receipt")
+            }
+            let proof = doc.json.parse(load_text(root, receipt)?)?
+            let dir = "darwin/assets"
+            let mac = sealed_sums(root, dir, "SHA256SUMS-macos", proof, mut combined)?
+            for (name, _) in fields(mac)? {
+                if doc.json.has(linux, name) {
+                    return Error("Darwin assets would replace a Linux asset")
+                }
+            }
+            let payload = darwin_payload(record, proof, mac, combined)?
+            staged_assets(root, dir, mac, mut paths, mut expected)?
+            take payload
+        },
+    }
+    if stage {
+        staged_assets(root, "release", linux, mut paths, mut expected)?
+    }
+    Ok(Obj([
+        ("record", take payload),
+        ("paths", Obj(take paths)),
+        ("expected", Obj(take expected)),
+    ]))
+}

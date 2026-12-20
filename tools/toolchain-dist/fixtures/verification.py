@@ -133,8 +133,7 @@ def controller(op, args):
         return
     ready = dict(candidate=queue.read_json(directory / 'candidate/candidate.json'))
     if op == 'darwin':
-        cut['require_darwin'](directory, request, ready)
-        return publisher.prerelease_payload(directory, ready)
+        return cut['require_darwin'](directory, request, ready)
     if op == 'stage':
         return publisher.github_stage(q, directory, request, ready)
     if op == 'publish':

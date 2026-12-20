@@ -13,9 +13,9 @@ from urllib.request import Request, urlopen
 
 import release_prepare
 import release_decision
-from hdata import verify
+from hdata import query, verify
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
-from release_record import check, checksums, encode, sha
+from release_record import check, encode, sha
 
 TOOLS = Path(__file__).resolve().parent
 TRUST = TOOLS / "release-trust"
@@ -92,52 +92,17 @@ def prepare_darwin(directory, request, run):
     return read_json(target / "receipt.json")
 
 
-def darwin_inventory(directory, record):
-    tree = directory / "darwin"
-    if not (proof := read_json(tree / "receipt.json")):
-        return None, {}
-    check(proof["tag"] == record["tag"] and proof["commit"] == record["commit"],
-          "Darwin receipt names another candidate")
-    check([host["host"] for host in proof["hosts"]] == ["aarch64-apple-darwin"],
-          "Darwin receipt must bind exactly the Apple Silicon host")
-    assets = tree / "assets"
-    sums = assets / "SHA256SUMS-macos"
-    body = sums.read_bytes()
-    check(hashlib.sha256(body).hexdigest() == proof["sums_sha256"], "Darwin checksum inventory changed")
-    expected = checksums(body) | {sums.name: proof["sums_sha256"]}
-    check({path.name for path in assets.iterdir()} == expected.keys(), "Darwin assets differ from their inventory")
-    for host in proof["hosts"]:
-        for asset in (host, *host["assets"]):
-            check(expected[asset["name"]] == asset["sha256"], "Darwin receipt differs from the archive or worker")
-    return proof, {name: (assets / name, digest) for name, digest in expected.items()}
-
-
-def prerelease_payload(directory, ready):
-    record = ready["candidate"]
-    proof, assets = darwin_inventory(directory, record)
-    if proof is None:
-        return record
-    archive = directory / "release/SHA256SUMS"
-    sums = archive.read_bytes() + assets["SHA256SUMS-macos"][0].read_bytes()
-    return dict(record, sums_sha256=hashlib.sha256(sums).hexdigest(),
-                hosts=sorted([*record["hosts"], *proof["hosts"]], key=lambda row: row["host"]))
+def prerelease_inventory(directory, ready, *, stage=False, require_darwin=False):
+    return query("prerelease", directory=directory, record=ready["candidate"],
+                 stage=stage, require_darwin=require_darwin)
 
 
 def github_stage(queue, directory, request, ready):
     tag, commit = request["tag"], request["commit"]
     check(tag_on_origin(queue, tag) == commit, f"origin tag {tag} points to a different commit")
-    release = directory / "release"
-    sums_path = release / "SHA256SUMS"
-    sums = checksums(sums_path.read_bytes()) | {"SHA256SUMS": ready["candidate"]["sums_sha256"]}
-    check({path.name for path in release.iterdir()} == sums.keys(), "release differs from its sealed inventory")
-    _, darwin = darwin_inventory(directory, ready["candidate"])
-    check(sums.keys().isdisjoint(darwin), "Darwin assets would replace a Linux asset")
-    sources = {name: (release / name, digest) for name, digest in sums.items()} | darwin
-    expected = {}
-    for name, (path, digest) in sources.items():
-        check(not path.is_symlink() and path.is_file() and sha(path) == digest, f"changed release asset {name}")
-        expected[name] = path.stat().st_size, digest
-    marker = f"<!-- hirsel-candidate-sha256 {prerelease_payload(directory, ready)['sums_sha256']} -->"
+    inventory = prerelease_inventory(directory, ready, stage=True)
+    expected = inventory["expected"]
+    marker = f"<!-- hirsel-candidate-sha256 {inventory['record']['sums_sha256']} -->"
     pages = output("gh", "api", "--paginate", "--slurp", RELEASES_API)
     metadata = verify("github-metadata", tag=tag, pages=pages)
     if metadata is None:
@@ -160,7 +125,7 @@ def github_stage(queue, directory, request, ready):
             transfers = [pool.submit(invoke, "gh", "api", "--method", "POST",
                                      f"https://uploads.github.com/{endpoint}/assets",
                                      "--header", "Content-Type: application/octet-stream", "--silent",
-                                     "-f", f"name={name}", "--input", sources[name][0])
+                                     "-f", f"name={name}", "--input", directory / inventory["paths"][name])
                          for name in plan["upload"]]
             for transfer in transfers:
                 transfer.result()
@@ -228,7 +193,7 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
     if request["kind"] == "pre" and not bootstrap_format_cutover:
         stranger_gate(directory, ready["candidate"])
     envelope = directory / "record.json"
-    expected = ready["candidate"] if request["kind"] == "canary" else prerelease_payload(directory, ready)
+    expected = ready["candidate"] if request["kind"] == "canary" else prerelease_inventory(directory, ready)["record"]
     if not envelope.is_file():
         with TemporaryDirectory(prefix="record-", dir=directory) as raw:
             pending = Path(raw) / "record.json"
