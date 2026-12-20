@@ -530,15 +530,20 @@
     mov x2, #0
     finish
 
-.macro read_spare file
+.macro read_spare file, positioned=0
     ldp x4, x5, [x1]
     mov x6, x1
     ldr x2, [x1, #16]
     add x1, x4, x5
     subs x2, x2, x5
     b.eq 2f
-1:  mov w0, w3
-    mov x8, #63
+1:  .if \positioned
+        mov w0, w7
+        mov x8, #67             // pread64, offset in x3
+    .else
+        mov w0, w3
+        mov x8, #63
+    .endif
     svc #0
     .if \file
         cmn x0, #4
@@ -583,6 +588,15 @@
 4:  mov x0, #-13
     finish
 
+.section .text.file_read_at,"ax"
+    tbz x0, #32, 4f
+    mov w7, w0
+    mov x3, x1
+    mov x1, x2
+    read_spare 1, 1
+4:  mov x0, #-13
+    finish
+
 .section .text.file_close,"ax"
     mov w0, w0
     mov x8, #57
@@ -606,13 +620,10 @@
     mov x0, #-100
     mov x10, #0x280000
     orr x10, x10, #0x4000
-    stp x10, xzr, [sp, #-32]!
-    str xzr, [sp, #16]
-    mov x2, sp
-    mov x3, #24
-    mov x8, #437
+    mov x2, x10
+    mov x3, #0
+    mov x8, #56
     svc #0
-    add sp, sp, #32
     tbnz x0, #63, 1f
     orr x0, x0, x9
     finish
@@ -697,8 +708,26 @@
     b.lo 5f
     strb wzr, [x1, x6]
     mov x3, #24
+    mov x13, x0
     mov x8, #437
     svc #0
+    // On kernels without openat2 a validated single component can
+    // be opened relative to the granted fd without following links.
+    cmn x0, #38
+    b.ne .Lopened
+    mov x4, #0
+.Lsingle:
+    ldrb w6, [x1, x4]
+    cmp w6, #47
+    b.eq .Lopened
+    add x4, x4, #1
+    cbnz w6, .Lsingle
+    mov x0, x13
+    orr x2, x11, #0x8000
+    mov x3, x12
+    mov x8, #56
+    svc #0
+.Lopened:
     add sp, sp, #4096
     add sp, sp, #32
     tbnz x0, #63, .Ldone

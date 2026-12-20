@@ -10,5 +10,5 @@ printf '%s\n' 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-source
 "$cli" lock hirsel-runtime-build --offline
 "$cli" build hirsel-runtime-build --frozen -o rt-build
 mv rt-build "$out/rt-build"
-"$here/components.sh" "$out" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
-"$here/link.sh" "$out"
+"$here/components.sh" "$out" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" "${3:-x86_64}"
+"$here/link.sh" "$out" "${3:-x86_64}"

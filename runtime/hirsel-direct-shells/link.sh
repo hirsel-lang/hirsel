@@ -3,10 +3,15 @@ set -euo pipefail
 export LC_ALL=C
 d=$(realpath "${1:?build directory}")
 here=$(dirname "$(realpath "$0")")
-arch=x86_64
+arch=${2:-x86_64}
 cc=cc
 runner=()
 link_flags=()
+if [[ $arch == aarch64 ]]; then
+    cc=aarch64-linux-gnu-gcc
+    runner=(qemu-aarch64-static -L /usr/aarch64-linux-gnu)
+    link_flags=(-Wl,-z,common-page-size=65536)
+fi
 target=$here/../../tools/target-shell
 nm -g --defined-only "$d/runtime.o" | awk 'NF==3 {print $3}' | sort > "$d/exports"
 if nm -u "$d/runtime.o" | grep hirsel_core_; then exit 1; fi

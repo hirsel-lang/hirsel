@@ -295,8 +295,8 @@ def _target_shells_impl(ctx):
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
-        direct = ctx.attrs.variant in ("network", "sim") and triple == "x86_64-unknown-linux-gnu"
-        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "network", "sim") else []
+        direct = ctx.attrs.variant in ("network", "sim")
+        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec") else []
         args = cmd_args("python3", ctx.attrs._link)
         if direct:
             args.add(kit, triple, "-", shell.as_output(), startup, runtime, ctx.attrs.direct_layout, "-z", "now", "-z", "relro")

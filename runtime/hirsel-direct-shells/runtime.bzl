@@ -8,7 +8,7 @@ def _runtime_impl(ctx):
     kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
     objects = {}
     views = {}
-    for arch in ["x86_64"]:
+    for arch in ["x86_64", "aarch64"]:
         obj = ctx.actions.declare_output(arch + "/runtime.o")
         ctx.actions.run(
             cmd_args(

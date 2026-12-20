@@ -10,9 +10,9 @@ cd "$here"
 cat core/imports.inc core/services/*.hirsel core/*.hirsel > "$out/core.hirsel"
 cat kernel/base/*.hirsel kernel/imports.inc kernel/*.hirsel "arch/$arch/isa.hirsel" kernel/scheduled/*.hirsel > "$out/kernel.hirsel"
 cat platform/host/*.hirsel platform/reactor/*.hirsel platform/tls/*.hirsel > "$out/platform.hirsel"
-cat adapters/*.hirsel bare/imports.inc bare/*.hirsel > "$out/capabilities.hirsel"
+cat "arch/$arch/files.hirsel" adapters/*.hirsel bare/imports.inc bare/*.hirsel > "$out/capabilities.hirsel"
 cd "$out"
 for unit in core kernel platform capabilities; do
-    "$builder" --runtime-build --emit=obj --target="linux-$arch" < "$unit.hirsel" > "$unit.o"
+    "$builder" --runtime-build --emit=obj --target="linux-${arch/aarch64/arm64}" < "$unit.hirsel" > "$unit.o"
 done
 "$lld" -r kernel.o platform.o capabilities.o core.o -o runtime.o

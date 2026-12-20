@@ -15,7 +15,7 @@ inspect() {
     if grep -i 'hirsel' "$file.undefined"; then exit 1; fi
     if [[ $file == *.a || $file == *.o ]]; then return; fi
     readelf -Wd "$file" > "$file.dynamic"
-    if [[ $mode == arm64* ]]; then
+    if [[ $mode == aarch64 ]]; then
         readelf -h "$file" | grep -q AArch64
         qemu-aarch64-static -L /usr/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 --list "./$file" > "$file.ldd"
     else

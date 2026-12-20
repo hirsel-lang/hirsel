@@ -24,3 +24,9 @@ From a scratch copy of the checkout, run `tests/stage.sh "$out" "$cli"`
 with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`
 with `HIRSEL_CONFIG_PROJECTIONS` set to the configuration export. The latter
 selects 20 simulated and two live TCP laws and requires uncached execution.
+
+For Linux ARM64 pass `aarch64` after the CLI in the build command and after
+the output directory in the three checks. The TLS check also takes the
+absolute path of the native peer executable as its last argument. The cross
+toolchain uses `aarch64-linux-gnu-gcc` and `qemu-aarch64-static` with
+`/usr/aarch64-linux-gnu` as its sysroot.

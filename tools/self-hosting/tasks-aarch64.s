@@ -1042,3 +1042,83 @@
     stp x9, x10, [x21]
     mov x0, xzr
     b .Ltmta_ret
+
+.section .text.scoped_start
+    brk #2
+    add x16, x16, #0
+    mov x19, x16
+    ldr x9, [x1, #-8]
+    cmp x9, w0, uxtw
+    b.ne .Lsrefused
+    sub x24, x1, #8
+    mov x22, #0x100000
+    mov x23, #0x300000
+    mov x0, x22
+    mov x1, x23
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x22
+    b.ne .Lsrefused
+    add x20, x22, x23
+    sub x20, x20, #4096
+    str x24, [x20]
+    ldr x9, [x19], #8
+    sub x21, x20, x9
+.Lsheaders:
+    cmp x20, x21
+    b.eq .Lsgrants
+    ldp w9, w10, [x19], #8
+    stp x9, x10, [x20, #-16]!
+    str x19, [x20, #-8]!
+    add x19, x19, x9
+    add x19, x19, #7
+    and x19, x19, #-8
+    b .Lsheaders
+.Lsgrants:
+    ldr x10, .Lssize
+    mov x11, x22
+.Lscopy:
+    ldr x9, [x19], #8
+    str x9, [x11], #8
+    subs x10, x10, #8
+    b.ne .Lscopy
+    mov x0, x22
+    sub x1, x23, #4096
+    mov x2, #1
+    mov x8, #226
+    svc #0
+    cbnz x0, .Lsrefused
+    mov x0, x22
+    add x1, x22, #320
+    adr x2, .Lsroot
+    IMPORT
+    and w0, w0, #255
+    b .Lsexit
+.Lsrefused:
+    mov w0, #103
+.Lsexit:
+    mov x8, #94
+    svc #0
+    brk #0
+.Lsroot:
+    ENTER_TASK
+    mov x9, #0x400000
+    sub x9, x9, #4096
+    ldr x0, [x9]
+    str x2, [sp, #-16]!
+    bl .
+    ldr x9, [sp], #16
+    cbnz x1, .Lsend
+    cbz x0, .Lsend
+    mov w10, #2
+    strb w10, [x9]
+    strb w2, [x9, #1]
+.Lsend:
+    FINISH
+    LEAVE_TASK
+.Lssize:
+    .quad 0
