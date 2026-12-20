@@ -36,7 +36,7 @@ def synthetic_zig_libsystem_tbd():
     row = link_kit.system_list(
         ROOT / 'tools/native-toolchain/darwin/libSystem.symbols', 'libSystem', install_name, apple['floor']
     )
-    names = sorted([*row['symbols'], *link_kit.DARWIN_RUNTIME_EXPORTS])
+    names = sorted([*row['symbols'], *row['host_imports'], *link_kit.DARWIN_RUNTIME_EXPORTS])
     return link_kit.darwin_library('libSystem', names, None, apple['platform_version_name'], install_name)
 
 

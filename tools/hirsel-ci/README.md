@@ -183,7 +183,7 @@ HEAD. Workflow and runner edits select every gate.
 | std-api-index | Compare every operation row, ordering, extensions, contracts and related links to declarations lexed from the std source list. Check std module coverage in the capability table. |
 | metadata | Parse tracked locks, disallow duplicate keys and dangling edges |
 | perf-smoke | Execute the native performance verdict laws uncached and require complete JSON verdicts. Measured performance budgets remain separate. |
-| darwin-archive | Build the host archive, inspect the BSD member and arm64 object, require unwind and exported runtime names, and check undefined symbols against libSystem. Native linking and execution remain separate. |
+| darwin-archive | Build the host archive, inspect the BSD member and arm64 object, require unwind and exported runtime names, and check undefined symbols against libSystem. The host imports supplement the base symbols only for the runtime. Native linking and execution remain separate. |
 
 ## Runtime archive and bootstrap seed
 

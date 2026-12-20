@@ -95,15 +95,11 @@ DARWIN_RUNTIME_EXPORTS = (
     "___memset_chk",
     "_bsearch",
     "_dlsym",
-    "_pthread_getspecific",
-    "_pthread_key_create",
     "_pthread_rwlock_destroy",
     "_pthread_rwlock_init",
     "_pthread_rwlock_rdlock",
     "_pthread_rwlock_unlock",
     "_pthread_rwlock_wrlock",
-    "_pthread_setspecific",
-    "_recvfrom",
     "_sscanf",
     "_strpbrk",
     "_strtol",
@@ -461,7 +457,13 @@ def darwin_kit(output, allowlists, zig_tbd, apple, registry):
         else:
             row = system_list(path, library, install_name, apple["floor"])
             names = []
-            for name, entry in sorted(row["symbols"].items()):
+            symbols = row["symbols"]
+            if library == "libSystem":
+                host = row["host_imports"]
+                if symbols.keys() & host.keys():
+                    raise SystemExit(f"{path}: duplicated host import")
+                symbols = symbols | host
+            for name, entry in sorted(symbols.items()):
                 if (not name or any(ord(char) < 32 for char in name) or refused_darwin_symbol(name)
                         or entry["kind"] not in ("function", "object", None)):
                     raise SystemExit(f"{path}: invalid Darwin import {name}")
