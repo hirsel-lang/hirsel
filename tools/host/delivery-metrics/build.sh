@@ -33,7 +33,7 @@ $profiles])
 key=$(
     {
         cat "$src/delivery-metrics" "$src/build.sh" "$src/hirsel.hcfg" "$src"/*.hirsel \
-            "$workspace/hirsel.hcfg" "$workspace/hirsel.lock" "$workspace/protowire/hirsel.hcfg" "$workspace"/protowire/*.hirsel
+            "$workspace/hirsel.hcfg" "$workspace/hirsel.lock"
         printf '%s\n%s' "$home" "$policy"
     } | sha256sum | cut -c1-24
 )
