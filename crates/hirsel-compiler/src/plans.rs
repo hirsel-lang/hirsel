@@ -19,11 +19,11 @@ pub const PACKED_PLACE_NAME: &str = "hirsel-packed-place";
 pub const PACKED_PLACE_PIN_NAME: &str = "hirsel-packed-place.pin";
 
 const CAPS: Caps = Caps {
-    cpu_seconds: 120,
+    cpu_seconds: 600,
     memory_bytes: 4 << 30,
-    wall_ms: 300_000,
-    input_bytes: 256 << 20,
-    output_bytes: 256 << 20,
+    wall_ms: 900_000,
+    input_bytes: 1 << 30,
+    output_bytes: 1 << 30,
     diagnostics_bytes: 64 << 10,
 };
 
