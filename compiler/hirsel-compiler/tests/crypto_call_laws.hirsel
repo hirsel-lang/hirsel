@@ -1149,8 +1149,9 @@ fn rn_crypto_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> boo
         rn_live_connect(mut vm, args[0], args[1], ir.spelled(b, r, "task_host_tls_connect_presenting"))
         return true
     }
-    if ir.spelled(b, r, "task_host_tls_server") {
-        rn_tls_server(mut vm, args[0], args[1])
+    let tickets = ir.spelled(b, r, "task_host_tls_accept_with_tickets")
+    if tickets || ir.spelled(b, r, "task_host_tls_server") {
+        rn_tls_server(mut vm, args[0], args[1], tickets)
         return true
     }
     if ir.spelled(b, r, "task_hostfile_drop") {
@@ -1395,9 +1396,10 @@ fn rn_live_connect(mut vm: RnVm, input: u64, out: u64, presenting: bool) {
 
 // Op 224: socket 41 is cancelled after its hello. The views are a 12-byte
 // name and 3 offers. Accept selects the first ALPN without a client certificate.
-fn rn_tls_server(mut vm: RnVm, input: u64, out: u64) {
+fn rn_tls_server(mut vm: RnVm, input: u64, out: u64, tickets: bool) {
     assert(rn_load(vm, input) == 224 && rn_load(vm, input + 8) == 0)
     let mode = rn_load(vm, input + 24)
+    assert(tickets == (mode == 4))
     let data = rn_load(vm, input + 16)
     if mode == 0 {
         let socket = rn_load(vm, data)
@@ -1421,12 +1423,29 @@ fn rn_tls_server(mut vm: RnVm, input: u64, out: u64) {
         list.push(mut vm.out, 7)
         return
     }
-    assert(mode == 3)
+    assert(mode == 3 || mode == 4)
     let code = rn_load(vm, data + 56)
     assert(code == 0 || code == 0x0102)
     let request: List[u64] = [60, 600, 700, 300, 1, 400, 500, code, 0]
     for i in 0u64 .. list.len(request) { assert(rn_load(vm, data + 8 * i) == request[i]) }
-    list.push(mut vm.out, 8)
+    if tickets {
+        let keys = rn_load(vm, data + 72)
+        let rows = rn_load(vm, keys)
+        let count = rn_load(vm, keys + 8)
+        assert(code == 0 && count <= 2)
+        for i in 0u64 .. count {
+            assert(rn_load(vm, rows + 16 * i) == 710 + i)
+            assert(rn_load(vm, rows + 16 * i + 8) == 1700000000000 + i)
+        }
+        list.push(mut vm.out, 10)
+        if count == 1 {
+            rn_store(mut vm, out + 8, 9 | ((3 | (7 << 8)) << 32))
+            return
+        }
+        rn_store(mut vm, out + 16, count)
+    } else {
+        list.push(mut vm.out, 8)
+    }
     rn_store(mut vm, out, 80)
     if code != 0 {
         rn_store(mut vm, out + 16, 1)
@@ -1459,6 +1478,11 @@ fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result
         #|    let h = tls.hello(take s, o.until)?
         #|    tls.accept(take h, chain, key, o.alpn, o.until)
         #|}
+        #|fn ticketed(take s: Socket, o: Options, chain: List[Bytes], key: Secret[Bytes], keys: List[tls.TicketKey])
+        #|    -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits {
+        #|    let h = tls.hello(take s, o.until)?
+        #|    tls.accept_with_tickets(take h, chain, key, o.alpn, keys, o.until)
+        #|}
         #|fn open(n: Net) -> Socket waits {
         #|    result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never))
         #|}
@@ -1472,6 +1496,7 @@ fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result
         #|    drop(offered(take open(n), o))
         #|    drop(serve(take open(n), o, chain, key))
         #|    drop(plain(take open(n), o, chain, key))
+        #|    drop(ticketed(take open(n), o, chain, key, []))
         #|}
         #|
     let grant = "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535))"
@@ -1488,7 +1513,7 @@ fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result
     let net: List[native.Grant] = [option.unwrap(native.grant("Net=Connect 127.0.0.1/32 1-65535"))]
     if let Error(why) = native.shell_target(mut session, m, c, net, member.X86_64Linux, false) { fail(why) }
     let Some(link) = native.checked_link(session) else { fail("missing live link") }
-    for op in ["task_host_tls_connect_live", "task_host_tls_connect_presenting", "task_host_tls_server"] {
+    for op in ["task_host_tls_connect_live", "task_host_tls_connect_presenting", "task_host_tls_server", "task_host_tls_accept_with_tickets"] {
         assert(native.needs_task_op(link, op))
     }
     assert(!native.needs_task_op(link, "task_host_tls_connect_profiled"))
@@ -1507,6 +1532,10 @@ fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result
             [0, 81, 82, 2, 0x0304, 0, 0, 0x1302, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0], [6, 8, 2]),
         ("plain", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700], [0, 81, 82, 0, 0], [6, 8, 2]),
         ("serve", 41, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700], [], [6, 9]),
+        ("ticketed", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700, 2], [0, 81, 82, 1, 1], [6, 10, 2]),
+        ("ticketed", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700, 1], [1, 8, 3, 7], [6, 10]),
+        ("ticketed", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700, 0], [0, 81, 82, 0, 0], [6, 10, 2]),
+        ("ticketed", 41, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700, 2], [], [6, 9]),
     ]
     for (name, first, fields, extra, expected, calls) in runs {
         let mut vm = rn_vm()
@@ -1515,12 +1544,25 @@ fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result
         for i in 0u64 .. list.len(fields) { rn_store(mut vm, opts + 8 * i, fields[i]) }
         let mut args: List[u64] = [result, opts, first]
         list.append(mut args, extra)
+        if name == "ticketed" {
+            let count = extra[2]
+            let keys = rn_alloc(mut vm, 24)
+            let rows = rn_alloc(mut vm, 32)
+            rn_store(mut vm, keys, rows)
+            rn_store(mut vm, keys + 8, count)
+            rn_store(mut vm, keys + 16, 2)
+            for i in 0u64 .. count {
+                rn_store(mut vm, rows + 16 * i, 710 + i)
+                rn_store(mut vm, rows + 16 * i + 8, 1700000000000 + i)
+            }
+            args[5] = keys
+        }
         let mut f = list.len(m.functions)
         for i in 0u64 .. list.len(m.functions) {
             if check.spelled(m, m.functions[i].name, name) { f = i }
         }
         let ran = rn_body(mut vm, graph, f, args)
-        assert(vm.out == calls)
+        assert(vm.out == calls && list.is_empty(vm.secret_drops))
         if list.is_empty(expected) {
             assert(ran == None)
             continue
