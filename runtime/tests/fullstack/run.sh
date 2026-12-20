@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-export base out
-base=$(realpath "${1:?pass the directory containing master-577 and the other prepared components}")
+export kits out build qemu
+kits=$(realpath "${1:?pass the kits directory}")
 out=$(realpath -m "${2:?pass a fresh output directory}")
-cli=$(realpath "${3:?pass the staged native CLI}")
-test -x "$cli"
-export cli
+build=$(realpath "${3:?pass the directory with rt-build and runtime archives}")
+qemu=$(realpath "${4:?pass static qemu-aarch64}")
 mkdir -m700 "$out"
 cd "$(dirname "$(realpath "$0")")"
 . ./config.sh
@@ -27,7 +26,7 @@ stage sources bash prepare.sh
 test "$status" = 0 || exit 1
 mkdir "$out/x86_64" "$out/arm64"
 stage supervision bash exec.sh
-stage consumer bash guest.sh "$src" "$kit" "$out"
+stage consumer bash guest.sh
 stage admission bash admission.sh
 stage direct bash network.sh
 stage cross bash cross.sh

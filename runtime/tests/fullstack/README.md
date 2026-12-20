@@ -1,19 +1,27 @@
 # Linux integration suite
 
-Run from the repository root on an unprivileged x86-64 Linux host with local Git objects for the
-revisions in `prepare.sh`, the corresponding staged inputs, GNU binutils,
-GCC and static glibc for both Linux targets, xxd and OpenSSL 3.0.13.
-The staged static QEMU must support openat2 and execveat. Set `base` to the
-directory containing the pinned components listed in `prepare.sh` and
-`cli` to the staged Linux x86-64 executable.
+Run from the repository root on unprivileged x86-64 Linux with GNU binutils,
+GCC and static glibc for both Linux targets, LLD 21, xxd and the OpenSSL
+3.0.13 development files for the external peer. Use the pinned static
+QEMU with openat2 and execveat support.
+
+Use the same checkout for the sources, build and Linux stages.
+Set `build` to the directory containing `rt-build`, target archives and export lists
+from `tools/self-hosting/bootstrap_zero_rust.sh`. Set `kits` to the parent
+of `linux-x86_64` and `linux-arm64` in the layout of
+`tools/self-hosting/build_3target_kits.sh`. Each stage supplies `hirsel`,
+`toolchain/launcher-shell`, `lib/libhirsel_core_rt.a`, the target PQ archive,
+`runtime/*/*/hirsel-exec-helper` and `libexec/hirsel/hirsel-precompile`.
+The x86-64 stage also needs the locked `toolchain/compiler` workspace
+and the Tasks shell bound at staging time (see below).
 
 ```bash
-out=$(mktemp -d "$base/stack.XXXXXX")
+out=$(mktemp -d)
 tools/host/run-consumer-bounded/run-consumer-bounded \
-  --stats -- runtime/tests/fullstack/run.sh "$base" "$out/run" "$cli"
+  --stats -- runtime/tests/fullstack/run.sh "$kits" "$out/run" "$build" "$qemu"
 ```
 
-The runner extracts the exact source subsets and checks the prepared inputs.
+The runner compares both pairs of staged archives with the build outputs.
 It builds the test programs in the new output directory. Each stage has its
 own log. Any failure makes the suite exit nonzero. The installed receiver
 must execute all five laws. A driver that refuses this invocation leaves
@@ -27,7 +35,7 @@ the gate red even if standalone guest execution succeeds.
   permits the original request body to reach the admission package's Wasm
   interpreter. The target plan selects validation. The host selects the
   interpreter architecture.
-* The x86 Direct fixture uses the pinned TLS record and handshake routines.
+* The x86 Direct fixture builds the checkout's TLS record and handshake routines.
   The forked peers share a fresh test wrapping key and transfer the
   certificate pin over a private pipe. TCP carries hybrid TLS and HTTP.
   UDP carries a protected RFC 9001 client Initial. The cross-ISA pair
@@ -40,24 +48,26 @@ the gate red even if standalone guest execution succeeds.
   32 output bytes contain both lengths and frame checksums. The last 32
   are the runtime trace digest. This tests WAL durability and replay,
   without opening a complete Store or recording a private operation.
-* The audit checks the Linux products and archives with full symbols.
-  The candidate CLI supplies the build and test commands. It uses Hirsel TLS.
-  The stripped compiler launcher and emulator are host tools with limited
-  inspection. The independent interop oracle is the only test peer that
-  links libssl and libcrypto.
+* The audit compares the 587 unique runtime exports and 10 disjoint PQ
+  exports across architectures. It checks all 35 addresses in each
+  `HIRSEL_LSH_ABI02` table against the order in `prepared_link.hirsel`,
+  both in the shells and in the bound CLIs. The stripped x86-64 CLI
+  uses its shell's symbols. The audit checks ELF dependencies, symbols
+  when present and embedded strings for Rust, SQLite, libcurl and OpenSSL.
+  Only the external peer may link libssl and libcrypto.
 
 ## Native law runner
 
-Stage the CLI in a private directory with its adjacent `toolchain/tasks-shell`.
+Stage the x86-64 CLI in a private directory with its adjacent `toolchain/tasks-shell`.
 For the receiver, build that shell from the prepared Sim178 inputs using
-`runtime/tests/fullstack/link-tasks.sh "$base/direct-177-1d6d/run2/main" target/cooperative`.
+`runtime/tests/fullstack/link-tasks.sh "$sim" target/cooperative`.
 It exposes the existing scheduler yield function and pins the resulting
 179-entry ABI. Use a native reader built from this revision to stage with
 `--tasks-shell target/cooperative/tasks-shell`. An older reader can bootstrap
 the new reader with its own supported shell. The receiver uses Linux x86-64
 Exec policy and process adapters.
 
-Run `runtime/tests/fullstack/test-cli.sh "$cli"` for the
+Run `runtime/tests/fullstack/test-cli.sh "$kits/linux-x86_64/hirsel"` for the
 focused package, workspace, cache, failure, grant and registration checks.
 It requires jq, xxd, GNU coreutils and the staged record.json. Both test
 scripts use private temporary directories.

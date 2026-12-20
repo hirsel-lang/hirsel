@@ -12,20 +12,19 @@ for arch in x86_64 arm64; do
     mkdir "$arch/child"
     cd "$arch"
     cc=gcc
+    target=$kits/linux-$arch
+    helper=helper
     if [[ $arch == arm64 ]]; then
         cc=aarch64-linux-gnu-gcc
         install -m555 "$qemu" child/emulator
         ln -s child/emulator helper
-        cp "$helpers/linux-$arch/hirsel-exec-helper" subject
-        engine="$base/precompile-3target/live/linux-arm64/libexec/hirsel/hirsel-precompile"
-    else
-        cp "$helpers/linux-$arch/hirsel-exec-helper" helper
-        engine="$base/precompile/hirsel-precompile"
+        helper=subject
     fi
-    install -m555 "$engine" child/validate
+    install -m555 "$target"/runtime/*/*/hirsel-exec-helper "$helper"
+    install -m555 "$target/libexec/hirsel/hirsel-precompile" child/validate
     cat "$abi" "$here/worker.hirsel" | "$builder" --runtime-build --emit=obj --target="linux-$arch" >worker.o
     "$cc" -static -no-pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_worker worker.o \
-        "$libs/libhirsel_rt_linux_$arch.a" -o child/worker
+        "$target/lib/libhirsel_core_rt.a" -o child/worker
     chmod 555 child/worker
     printf OK >child/marker
     (umask 077; head -c32 /dev/urandom >child/key)

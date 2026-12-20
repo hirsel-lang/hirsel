@@ -8,14 +8,14 @@ bare=$src/runtime/hirsel-core-rt/bare
     echo 'struct Reply { value: u64, error: u64, written: u64, status: u8, kind: u8 }'
     grep '^struct ReplayStep ' "$bare/record.hirsel" | sed 's/Outcome/Reply/g'
     sed -n '/^struct TapeRequest /,/^}$/p' "$bare/grants.hirsel" | sed 's/Outcome/Reply/g'
-    cat "$model"/native/{state,damage,events,provider}.hirsel "$here/recovery.hirsel"
+    cat "$model"/native/{state,damage,events,provider,trace}.hirsel "$here/recovery.hirsel"
 } >recovery-unit.hirsel
 for arch in x86_64 arm64; do
     cc=gcc
     if [[ $arch == arm64 ]]; then cc=aarch64-linux-gnu-gcc; fi
     "$builder" --runtime-build --emit=obj --target="linux-$arch" <recovery-unit.hirsel >"$arch/recovery.o"
     "$cc" -static -no-pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_recover "$arch/recovery.o" \
-        "$libs/libhirsel_rt_linux_$arch.a" -o "$arch/recover"
+        "$kits/linux-$arch/lib/libhirsel_core_rt.a" -o "$arch/recover"
 done
 for arch in x86_64 arm64; do
     cd "$out/$arch"
