@@ -206,15 +206,25 @@ pub struct OsProcess {
 unsafe extern "C" {
     /// The runtime's run of a Config and its entry.
     fn hirsel_core_run(config: *const Config, entry: Entry) -> u8;
+    /// As hirsel_core_run, binding the run's native-call state (FFI-5).
+    fn hirsel_core_run_with_foreign(config: *const Config, entry: Entry, waits: bool) -> u8;
 }
 
 pub use launch_options::{ServingStartup, launch_with};
 
-/// An OS launch's run: the registered test launch, else `hirsel_core_run`.
+/// An OS launch's run: the registered test launch, else `hirsel_core_run`,
+/// which binds foreign state when the launch grants Foreign.
 /// # Safety
 /// As hirsel_core_run.
 unsafe fn launch(config: &Config, entry: Entry) -> u8 {
-    unsafe { launch_with(config, entry, |c, e| hirsel_core_run(c, e)) }
+    // SAFETY: the launch pins Config and its capability table through the run.
+    unsafe {
+        let foreign = hirsel_core_entry_grant(config, GrantKind::Foreign as u8, 0) != 0;
+        launch_with(config, entry, |c, e| match foreign {
+            true => hirsel_core_run_with_foreign(c, e, true),
+            false => hirsel_core_run(c, e),
+        })
+    }
 }
 
 /// Private runner metadata transport. Missing metadata is source-only identity.
@@ -747,16 +757,7 @@ pub unsafe extern "C" fn hirsel_core_os_run_with_sources(
     entry: hirsel_rt_kernel::process::Entry,
 ) -> u8 {
     // SAFETY: all configuration and source storage is pinned by the caller.
-    unsafe {
-        run_os_with_sources::<false>(
-            input,
-            parameter_names,
-            sources,
-            entry,
-            native_metadata,
-            |config, entry| launch(config, entry),
-        )
-    }
+    unsafe { run_os_with_sources::<false>(input, parameter_names, sources, entry, native_metadata) }
 }
 
 /// The sourced OS entry for a program that can spawn a helper unit.
@@ -778,16 +779,7 @@ pub unsafe extern "C" fn hirsel_core_os_run_with_units(
         native_metadata
     };
     // SAFETY: the caller pins configuration and sources for the OS entry.
-    unsafe {
-        run_os_with_sources::<true>(
-            input,
-            parameter_names,
-            sources,
-            entry,
-            metadata,
-            |config, entry| launch(config, entry),
-        )
-    }
+    unsafe { run_os_with_sources::<true>(input, parameter_names, sources, entry, metadata) }
 }
 
 /// Run a custom [`Config`] inside the unit pool for a C test harness wrapping
@@ -837,14 +829,7 @@ pub unsafe extern "C" fn hirsel_core_os_run_without_digest(
 ) -> u8 {
     // SAFETY: all configuration and source storage is pinned by the caller.
     unsafe {
-        run_os_with_sources::<false>(
-            input,
-            parameter_names,
-            sources,
-            entry,
-            Metadata::source,
-            |config, entry| launch(config, entry),
-        )
+        run_os_with_sources::<false>(input, parameter_names, sources, entry, Metadata::source)
     }
 }
 
@@ -854,19 +839,11 @@ unsafe fn run_os_with_sources<const UNITS: bool>(
     sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
     entry: hirsel_rt_kernel::process::Entry,
     launch_metadata: fn(&str, u64, bool) -> Metadata,
-    run: impl Fn(&Config, hirsel_rt_kernel::process::Entry) -> u8 + Sync,
 ) -> u8 {
     let launch = |input| {
         // SAFETY: the launch pins all tables and either startup configuration.
         unsafe {
-            run_with_sources::<UNITS>(
-                input,
-                parameter_names,
-                sources,
-                entry,
-                launch_metadata,
-                &run,
-            )
+            run_with_sources::<UNITS>(input, parameter_names, sources, entry, launch_metadata)
         }
     };
     #[cfg(all(hirsel_fault_laws, feature = "testing"))]
@@ -885,7 +862,6 @@ unsafe fn run_with_sources<const UNITS: bool>(
     sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
     entry: hirsel_rt_kernel::process::Entry,
     launch_metadata: fn(&str, u64, bool) -> Metadata,
-    run: impl Fn(&Config, hirsel_rt_kernel::process::Entry) -> u8 + Sync,
 ) -> u8 {
     #[cfg(feature = "prof")]
     let _profile = hirsel_rt_kernel::prof::Run::start();
@@ -899,7 +875,9 @@ unsafe fn run_with_sources<const UNITS: bool>(
         let (config, shared) = unsafe { (&*input, Shared((&*input, parameter_names, sources))) };
         return config.launch_units(config.dedicated_config(), &|| unsafe {
             let &Shared((config, names, sources)) = std::convert::identity(&shared);
-            run_sourced(config, names, sources, entry, launch_metadata, &run)
+            run_sourced(config, names, sources, entry, launch_metadata, |c, e| {
+                launch(c, e)
+            })
         });
     }
     // SAFETY: all configuration and source storage is pinned by the caller.
@@ -910,7 +888,7 @@ unsafe fn run_with_sources<const UNITS: bool>(
             sources,
             entry,
             launch_metadata,
-            &run,
+            |c, e| launch(c, e),
         )
     }
 }

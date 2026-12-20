@@ -5,6 +5,54 @@ use hirsel_rt_kernel::context;
 use hirsel_rt_kernel::{Context, cause, entry::*, isolate, process::*, provider::*};
 use std::{fs::File, os::fd::AsRawFd, ptr};
 
+// Every table empty and every count zero; each case sets what it grants.
+fn os_config() -> OsConfig {
+    let none = View {
+        data: ptr::null(),
+        len: 0,
+    };
+    OsConfig {
+        root_limit: 0,
+        args: ptr::null(),
+        args_len: 0,
+        directories: ptr::null(),
+        directories_len: 0,
+        grant_mask: 0,
+        stdout_fd: -1,
+        stderr_fd: 2,
+        parameters: ptr::null(),
+        parameters_len: 0,
+        net_rules: ptr::null(),
+        net_rules_len: 0,
+        directory_ops: ptr::null(),
+        process_ops: ptr::null(),
+        socket_activation: ptr::null(),
+        secret_grants: ptr::null(),
+        secret_grants_len: 0,
+        env_patterns: none,
+        secret_ops: ptr::null(),
+        env_ops: ptr::null(),
+        exec_bindings: ptr::null(),
+        exec_bindings_len: 0,
+        exec_ops: ptr::null(),
+        cred_grants: ptr::null(),
+        cred_grants_len: 0,
+        revision: ptr::null(),
+        place: 0,
+        compiler_ops: ptr::null(),
+        stdin_secret_ops: ptr::null(),
+        cred_ops: ptr::null(),
+        loaders: ptr::null(),
+        places_ops: ptr::null(),
+        place_ops: ptr::null(),
+        workers: 0,
+        foreign_pins: ptr::null(),
+        foreign_pins_len: 0,
+        cores: 0,
+        target: none,
+    }
+}
+
 fn launch_config(launch: &hirsel_core_ids::launch::Metadata) -> Config {
     unsafe extern "C" fn diagnostic(_: *mut u8, _: *const u8, _: usize) {
         panic!("launch identity emitted a diagnostic");
@@ -251,45 +299,15 @@ fn describe_launch_skips_directory_grants_and_owns_only_transport_fds() {
         args_len: views.len(),
         directories: dirs.as_ptr(),
         directories_len: dirs.len(),
-        grant_mask: 0,
         stdout_fd: out.as_raw_fd(),
         stderr_fd: out.as_raw_fd(),
         parameters: parameters.as_ptr(),
         parameters_len: parameters.len(),
-        net_rules: std::ptr::null(),
-        net_rules_len: 0,
-        directory_ops: std::ptr::null(),
-        process_ops: std::ptr::null(),
-        socket_activation: std::ptr::null(),
-        secret_grants: core::ptr::null(),
-        secret_grants_len: 0,
-        env_patterns: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
-        },
-        secret_ops: std::ptr::null(),
-        env_ops: std::ptr::null(),
-        exec_bindings: std::ptr::null(),
-        exec_bindings_len: 0,
-        exec_ops: std::ptr::null(),
-        revision: std::ptr::null(),
-        place: 0,
-        compiler_ops: std::ptr::null(),
-        stdin_secret_ops: std::ptr::null(),
-        cred_ops: std::ptr::null(),
-        loaders: std::ptr::null(),
-        places_ops: std::ptr::null(),
-        place_ops: std::ptr::null(),
-        workers: 0,
-        foreign_pins: std::ptr::null(),
-        foreign_pins_len: 0,
-        cores: 0,
-        cred_grants: std::ptr::null(),
-        cred_grants_len: 0,
         target: View {
             data: target.as_ptr(),
             len: target.len(),
         },
+        ..os_config()
     };
     let fds = || {
         std::fs::read_dir(hirsel_rt_kernel::host::sys::FD_DIR)
@@ -377,37 +395,9 @@ fn c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv() {
         hirsel_core_net::Rule::parse("Connect 0.0.0.0/0 0-65535").unwrap(),
     );
     let config = OsConfig {
-        directory_ops: std::ptr::null(),
-        process_ops: std::ptr::null(),
-        socket_activation: std::ptr::null(),
-        secret_grants: core::ptr::null(),
-        secret_grants_len: 0,
         env_patterns: hirsel_rt_kernel::process::View {
             data: b"APPENV_FIXTURE_*".as_ptr(),
             len: b"APPENV_FIXTURE_*".len(),
-        },
-        secret_ops: std::ptr::null(),
-        env_ops: std::ptr::null(),
-        exec_bindings: std::ptr::null(),
-        exec_bindings_len: 0,
-        exec_ops: std::ptr::null(),
-        revision: std::ptr::null(),
-        place: 0,
-        compiler_ops: std::ptr::null(),
-        stdin_secret_ops: std::ptr::null(),
-        cred_ops: std::ptr::null(),
-        loaders: std::ptr::null(),
-        places_ops: std::ptr::null(),
-        place_ops: std::ptr::null(),
-        workers: 0,
-        foreign_pins: std::ptr::null(),
-        foreign_pins_len: 0,
-        cores: 0,
-        cred_grants: std::ptr::null(),
-        cred_grants_len: 0,
-        target: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
         },
         root_limit: 4096,
         args: argv.as_ptr(),
@@ -421,6 +411,7 @@ fn c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv() {
         parameters_len: parameters.len(),
         net_rules: &net_rule,
         net_rules_len: 1,
+        ..os_config()
     };
     // SAFETY: constructor copies bytes and pins all descriptors before returning.
     unsafe {
@@ -536,50 +527,12 @@ fn c_constructor_refuses_missing_grants_bad_descriptors_and_invalid_argv_before_
         index: 0,
     }];
     let config = OsConfig {
-        directory_ops: std::ptr::null(),
-        process_ops: std::ptr::null(),
-        socket_activation: std::ptr::null(),
-        secret_grants: core::ptr::null(),
-        secret_grants_len: 0,
-        env_patterns: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
-        },
-        secret_ops: std::ptr::null(),
-        env_ops: std::ptr::null(),
-        exec_bindings: std::ptr::null(),
-        exec_bindings_len: 0,
-        exec_ops: std::ptr::null(),
-        revision: std::ptr::null(),
-        place: 0,
-        compiler_ops: std::ptr::null(),
-        stdin_secret_ops: std::ptr::null(),
-        cred_ops: std::ptr::null(),
-        loaders: std::ptr::null(),
-        places_ops: std::ptr::null(),
-        place_ops: std::ptr::null(),
-        workers: 0,
-        foreign_pins: std::ptr::null(),
-        foreign_pins_len: 0,
-        cores: 0,
-        cred_grants: std::ptr::null(),
-        cred_grants_len: 0,
-        target: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
-        },
         root_limit: 1,
-        args: ptr::null(),
-        args_len: 0,
-        directories: ptr::null(),
-        directories_len: 0,
-        grant_mask: 0,
         stdout_fd: sink.as_raw_fd(),
         stderr_fd: sink.as_raw_fd(),
         parameters: missing.as_ptr(),
         parameters_len: 1,
-        net_rules: std::ptr::null(),
-        net_rules_len: 0,
+        ..os_config()
     };
     // SAFETY: missing external configuration is refused before a task exists.
     unsafe {
@@ -653,50 +606,13 @@ fn c_u64_capability_operands_feed_host_requests_and_ok_is_initialized() {
         index: 0,
     }];
     let config = OsConfig {
-        directory_ops: std::ptr::null(),
-        process_ops: std::ptr::null(),
-        socket_activation: std::ptr::null(),
-        secret_grants: core::ptr::null(),
-        secret_grants_len: 0,
-        env_patterns: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
-        },
-        secret_ops: std::ptr::null(),
-        env_ops: std::ptr::null(),
-        exec_bindings: std::ptr::null(),
-        exec_bindings_len: 0,
-        exec_ops: std::ptr::null(),
-        revision: std::ptr::null(),
-        place: 0,
-        compiler_ops: std::ptr::null(),
-        stdin_secret_ops: std::ptr::null(),
-        cred_ops: std::ptr::null(),
-        loaders: std::ptr::null(),
-        places_ops: std::ptr::null(),
-        place_ops: std::ptr::null(),
-        workers: 0,
-        foreign_pins: std::ptr::null(),
-        foreign_pins_len: 0,
-        cores: 0,
-        cred_grants: std::ptr::null(),
-        cred_grants_len: 0,
-        target: hirsel_rt_kernel::process::View {
-            data: std::ptr::null(),
-            len: 0,
-        },
         root_limit: 1024,
-        args: ptr::null(),
-        args_len: 0,
-        directories: ptr::null(),
-        directories_len: 0,
         grant_mask: GrantKind::Clock.bit(),
         stdout_fd: sink.as_raw_fd(),
         stderr_fd: sink.as_raw_fd(),
         parameters: parameters.as_ptr(),
         parameters_len: 1,
-        net_rules: std::ptr::null(),
-        net_rules_len: 0,
+        ..os_config()
     };
     // SAFETY: process owner lives through run, including its non-failing grant close.
     unsafe {
@@ -867,50 +783,13 @@ fn broken_pipe_child() {
             index: 0,
         }];
         let config = OsConfig {
-            directory_ops: std::ptr::null(),
-            process_ops: std::ptr::null(),
-            socket_activation: std::ptr::null(),
-            secret_grants: core::ptr::null(),
-            secret_grants_len: 0,
-            env_patterns: hirsel_rt_kernel::process::View {
-                data: std::ptr::null(),
-                len: 0,
-            },
-            secret_ops: std::ptr::null(),
-            env_ops: std::ptr::null(),
-            exec_bindings: std::ptr::null(),
-            exec_bindings_len: 0,
-            exec_ops: std::ptr::null(),
-            revision: std::ptr::null(),
-            place: 0,
-            compiler_ops: std::ptr::null(),
-            stdin_secret_ops: std::ptr::null(),
-            cred_ops: std::ptr::null(),
-            loaders: std::ptr::null(),
-            places_ops: std::ptr::null(),
-            place_ops: std::ptr::null(),
-            workers: 0,
-            foreign_pins: std::ptr::null(),
-            foreign_pins_len: 0,
-            cores: 0,
-            cred_grants: std::ptr::null(),
-            cred_grants_len: 0,
-            target: hirsel_rt_kernel::process::View {
-                data: std::ptr::null(),
-                len: 0,
-            },
             root_limit: 1024,
-            args: ptr::null(),
-            args_len: 0,
-            directories: ptr::null(),
-            directories_len: 0,
             grant_mask: GrantKind::Stdout.bit(),
             stdout_fd: write.as_raw_fd(),
             stderr_fd: sink.as_raw_fd(),
             parameters: parameters.as_ptr(),
             parameters_len: 1,
-            net_rules: std::ptr::null(),
-            net_rules_len: 0,
+            ..os_config()
         };
         let owner = hirsel_core_os_process_new(&config);
         assert_eq!(owner.error, IoError::OK);
@@ -939,4 +818,65 @@ fn broken_pipe_is_a_typed_write_error_from_native_process_entry() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stderr.is_empty());
+}
+#[test]
+#[ignore = "run only by os_entries_bind_foreign_state_for_a_foreign_grant"]
+fn foreign_grant_child() {
+    unsafe extern "C" fn entry(
+        context: *mut Context,
+        _: *const Config,
+        out: *mut MainResult,
+    ) -> u8 {
+        // SAFETY: main owns its context and result slot through the call.
+        unsafe {
+            let exit = if (*context).foreign.is_null() { 1 } else { 7 };
+            *out = MainResult {
+                kind: 2,
+                exit,
+                ..Default::default()
+            };
+        }
+        0
+    }
+    let parameters = [Requirement {
+        kind: GrantKind::Foreign as u8,
+        index: 0,
+    }];
+    let names = [View {
+        data: b"ffi".as_ptr(),
+        len: 3,
+    }];
+    let input = OsConfig {
+        root_limit: 1 << 20,
+        grant_mask: GrantKind::Foreign.bit(),
+        parameters: parameters.as_ptr(),
+        parameters_len: 1,
+        ..os_config()
+    };
+    let run = match std::env::var_os("FOREIGN_ENTRY").is_some() {
+        true => hirsel_core_os_run_without_digest,
+        false => hirsel_core_os_run_with_sources,
+    };
+    // SAFETY: input, names and entry stay pinned through the run.
+    assert_eq!(
+        unsafe { run(&input, names.as_ptr(), ptr::null(), entry) },
+        7
+    );
+}
+#[test]
+fn os_entries_bind_foreign_state_for_a_foreign_grant() {
+    for without_digest in [false, true] {
+        let mut child = hirsel_test_platform::process::command();
+        child.args(["--exact", "entry_tests::foreign_grant_child", "--ignored"]);
+        if without_digest {
+            child.env("FOREIGN_ENTRY", "without_digest");
+        }
+        let out = child.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{without_digest}: {:?}: {stderr}",
+            out.status
+        );
+    }
 }
