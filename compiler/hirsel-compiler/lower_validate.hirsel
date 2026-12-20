@@ -1,0 +1,343 @@
+// Destination forwarding changes the storage for a private result and
+// removes its copy chain. Check the original program against the compacted
+// one in block order. Renaming must preserve each
+// instruction, integer width, failure continuation and source location.
+pkg type ForwardNames {
+    values: List[u32],
+    addresses: List[u32],
+    edges: List[u32],
+}
+
+fn fv(n: ForwardNames, v: ir.ValueId) -> ir.ValueId {
+    ir.ValueId(id: n.values[int.widen(v.id)])
+}
+
+fn fa(n: ForwardNames, a: ir.AddressId) -> ir.AddressId {
+    ir.AddressId(id: n.addresses[int.widen(a.id)])
+}
+
+fn same_values(
+    a: ir.Body,
+    b: ir.Body,
+    n: ForwardNames,
+    x: ir.Range,
+    y: ir.Range,
+    skip: List[u64],
+) -> bool {
+    let mut at: u64 = int.widen(y.start)
+    for i in 0u64 .. int.widen(x.len) {
+        if is_in_list(skip, i) {
+            continue
+        }
+        if at >= ir.end(y) || b.pool[at] != fv(n, a.pool[int.widen(x.start) + i]) {
+            return false
+        }
+        at += 1
+    }
+    at == ir.end(y)
+}
+
+fn same_call(a: ir.Body, b: ir.Body, n: ForwardNames, id: u64) -> bool {
+    let x = a.calls[id]
+    let y = b.calls[id]
+    let target = match x.callee {
+        ir.Indirect(v) => ir.Indirect(fv(n, v)),
+        ir.Closure(p) => ir.Closure(fa(n, p)),
+        other => other,
+    }
+    if target != y.callee
+        || x.fail != y.fail
+        || x.args.len != y.args.len
+        || !same_values(a, b, n, x.results, y.results, []) {
+        return false
+    }
+    for i in 0u64 .. int.widen(x.args.len) {
+        let expected = match a.args[int.widen(x.args.start) + i] {
+            ir.ByAddress(p) => ir.ByAddress(fa(n, p)),
+            ir.ByValue(v) => ir.ByValue(fv(n, v)),
+        }
+        if expected != b.args[int.widen(y.args.start) + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn expected_inst(n: ForwardNames, inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Const(result: r, bits: bits) => ir.Const(result: fv(n, r), bits),
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+            fail: f,
+        ) => ir.Binary(op, ty, result: fv(n, r), left: fv(n, l), right: fv(n, x), fail: f),
+        ir.Compare(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+        ) => ir.Compare(op, ty, result: fv(n, r), left: fv(n, l), right: fv(n, x)),
+        ir.Place(address: p, fail: f) => ir.Place(address: fa(n, p), fail: f),
+        ir.Read(result: r, address: p) => ir.Read(result: fv(n, r), address: fa(n, p)),
+        ir.Locate(result: r, address: p) => ir.Locate(result: fv(n, r), address: fa(n, p)),
+        ir.Store(address: p, value: v) => ir.Store(address: fa(n, p), value: fv(n, v)),
+        ir.Drop(address: p, fail: f) => ir.Drop(address: fa(n, p), fail: f),
+        ir.Tick(..) | ir.Call(..) => inst,
+    }
+}
+
+fn expected_cause(n: ForwardNames, c: ir.Cause) -> ir.Cause {
+    match c {
+        ir.Fail(p) => ir.Fail(fa(n, p)),
+        ir.Unwrap(Some(p)) => ir.Unwrap(Some(fa(n, p))),
+        ir.Capacity(
+            requested: r,
+            available: v,
+        ) => ir.Capacity(requested: fv(n, r), available: fv(n, v)),
+        ir.Assert(
+            op: op,
+            text: t,
+            left: l,
+            right: r,
+        ) => ir.Assert(op, text: fa(n, t), left: fa(n, l), right: fa(n, r)),
+        ir.Bounds | ir.Recorded | ir.Unwrap(None) => c,
+    }
+}
+
+fn same_term(a: ir.Body, b: ir.Body, n: ForwardNames, t: u64) -> bool {
+    let term = b.blocks[t].term
+    match a.blocks[t].term {
+        ir.Jump(e) => term == ir.Jump(moved_edge(n.edges, e)),
+        ir.Branch(
+            condition: v,
+            yes: y,
+            no: z,
+        ) => term
+            == ir.Branch(
+                condition: fv(n, v),
+                yes: moved_edge(n.edges, y),
+                no: moved_edge(n.edges, z),
+            ),
+        ir.Switch(value: v, arms: r, otherwise: e) => {
+            if term != ir.Switch(value: fv(n, v), arms: r, otherwise: moved_edge(n.edges, e)) {
+                return false
+            }
+            for i in int.widen(r.start) .. ir.end(r) {
+                if b.arms[i].key != a.arms[i].key
+                    || b.arms[i].edge != moved_edge(n.edges, a.arms[i].edge) {
+                    return false
+                }
+            }
+            true
+        }
+        ir.Raise(cause: c, cleanup: f) => term == ir.Raise(cause: expected_cause(n, c), cleanup: f),
+        ir.Return(r) => {
+            let ir.Return(s) = term else {
+                return false
+            }
+            same_values(a, b, n, r, s, [])
+        }
+        ir.Unreachable | ir.Propagate => term == a.blocks[t].term,
+    }
+}
+
+fn same_address(
+    a: ir.Body,
+    b: ir.Body,
+    n: ForwardNames,
+    i: u64,
+    j: u64,
+    ranges: List[(u64, u64)],
+) -> bool {
+    let x = a.addresses[i]
+    let y = b.addresses[j]
+    let base = match x.base {
+        ir.ValueBase(v) => ir.ValueBase(fv(n, v)),
+        ir.BaseAddress(p) => ir.BaseAddress(fa(n, p)),
+        ir.SlotBase(slot) => {
+            let s: u64 = int.widen(slot.id)
+            ir.SlotBase(ir.SlotId(id: ir.narrow(s - slot_shift(ranges, s))))
+        }
+        other => other,
+    }
+    if base != y.base || x.steps.len != y.steps.len {
+        return false
+    }
+    for k in 0u64 .. int.widen(x.steps.len) {
+        let step = match a.steps[int.widen(x.steps.start) + k] {
+            ir.Element(v) => ir.Element(fv(n, v)),
+            ir.Index(v) => ir.Index(fv(n, v)),
+            ir.Byte(v) => ir.Byte(fv(n, v)),
+            other => other,
+        }
+        if step != b.steps[int.widen(y.steps.start) + k] {
+            return false
+        }
+    }
+    true
+}
+
+fn check_inst(
+    b: ir.Body,
+    n: ForwardNames,
+    at: u64,
+    limit: u64,
+    inst: ir.Inst,
+    origin: ir.Origin,
+) -> Result[(), ir.Invalid] {
+    if at >= limit || b.insts[at] != expected_inst(n, inst) || b.origins[at] != origin {
+        return Error(ir.invalid(
+            ir.After,
+            "insts",
+            at,
+            "changed operation, type, operands, failure or cleanup order",
+        ))
+    }
+    Ok(())
+}
+
+pkg fn validate_forward(
+    a: ir.Body,
+    b: ir.Body,
+    n: ForwardNames,
+    deleted: List[bool],
+    insert: List[u32],
+    returned: List[bool],
+    touched: List[bool],
+    preds: List[u64],
+    extra: List[List[ir.Inst]],
+    params: List[List[u64]],
+    args: List[List[u64]],
+    ranges: List[(u64, u64)],
+    plans: List[ForwardPlan],
+    out: u32,
+) -> Result[(), ir.Invalid] {
+    if a.task_base != b.task_base
+        || a.sites != b.sites
+        || a.raises != b.raises
+        || a.spelling != b.spelling
+        || a.slot_words != b.slot_words
+        || list.len(a.calls) != list.len(b.calls)
+        || list.len(a.blocks) != list.len(b.blocks) {
+        return Error(ir.invalid(ir.After, "body", 0, "changed sites, slots, calls or blocks"))
+    }
+    let mut rewritten: List[bool] = ir.empty_list()
+    ir.fill(mut rewritten, list.len(a.addresses), false)
+    for plan in plans {
+        let i: u64 = int.widen(plan.out_addr)
+        let p = ir.AddressId(id: n.addresses[i])
+        if int.widen(p.id) >= list.len(b.addresses) {
+            return Error(ir.invalid(ir.After, "addresses", i, "missing result destination"))
+        }
+        let ok = match plan.dst {
+            DstOut(offset: k) => addr_out_field(b, p, n.values[int.widen(out)]) == Some(k),
+            DstSlot(
+                first: s,
+            ) => addr_slot(b, p) == Some(s - ir.narrow(slot_shift(ranges, int.widen(s)))),
+        }
+        if !ok {
+            return Error(ir.invalid(ir.After, "addresses", i, "wrong result destination"))
+        }
+        rewritten[i] = true
+    }
+    for i in 0u64 .. list.len(a.addresses) {
+        let j: u64 = int.widen(n.addresses[i])
+        if !rewritten[i]
+            && n.addresses[i] != check.NONE
+            && (j >= list.len(b.addresses) || !same_address(a, b, n, i, j, ranges)) {
+            return Error(ir.invalid(
+                ir.After,
+                "addresses",
+                i,
+                "changed storage or bounds computation",
+            ))
+        }
+    }
+    for i in 0u64 .. list.len(a.calls) {
+        if !same_call(a, b, n, i) {
+            return Error(ir.invalid(
+                ir.After,
+                "calls",
+                i,
+                "changed callee, arguments, results or failure",
+            ))
+        }
+    }
+    for i in 0u64 .. list.len(a.edges) {
+        if n.edges[i] == check.NONE {
+            continue
+        }
+        let j: u64 = int.widen(n.edges[i])
+        if j >= list.len(b.edges)
+            || b.edges[j].target != a.edges[i].target
+            || !same_values(a, b, n, a.edges[i].args, b.edges[j].args, args[i]) {
+            return Error(ir.invalid(ir.After, "edges", i, "changed target or arguments"))
+        }
+    }
+    let generated = ir.Origin(site: 0, cleaning: false)
+    for t in 0u64 .. list.len(a.blocks) {
+        let x = a.blocks[t]
+        let y = b.blocks[t]
+        if touched[t] && preds[t] == 0 {
+            if y.term != ir.Unreachable || y.params.len != 0 || y.insts.len != 0 {
+                return Error(ir.invalid(ir.After, "blocks", t, "invalid retired return join"))
+            }
+            continue
+        }
+        let terminator = if returned[t] {
+            match (x.term, y.term) {
+                (ir.Jump(_), ir.Return(r)) => r.len == 0,
+                _ => false,
+            }
+        } else {
+            same_term(a, b, n, t)
+        }
+        if !terminator || !same_values(a, b, n, x.params, y.params, params[t]) {
+            return Error(ir.invalid(
+                ir.After,
+                "blocks",
+                t,
+                "changed parameters, control flow, refusal or cleanup",
+            ))
+        }
+        let mut at: u64 = int.widen(y.insts.start)
+        let limit = ir.end(y.insts)
+        for k in int.widen(x.insts.start) .. ir.end(x.insts) {
+            if insert[k] != check.NONE {
+                let place = ir.Place(address: ir.AddressId(id: insert[k]), fail: None)
+                check_inst(b, n, at, limit, place, generated)?
+                at += 1
+            }
+            if deleted[k] {
+                match a.insts[k] {
+                    ir.Place(fail: None, ..) | ir.Store(..) | ir.Read(..) => {}
+                    _ => return Error(ir.invalid(
+                        ir.After,
+                        "insts",
+                        k,
+                        "removed effect or checked operation",
+                    )),
+                }
+            } else {
+                check_inst(b, n, at, limit, a.insts[k], a.origins[k])?
+                at += 1
+            }
+        }
+        for inst in extra[t] {
+            match inst {
+                ir.Place(fail: None, ..) | ir.Store(..) | ir.Const(..) => {}
+                _ => return Error(ir.invalid(ir.After, "insts", at, "introduced effect")),
+            }
+            check_inst(b, n, at, limit, inst, generated)?
+            at += 1
+        }
+        if at != limit {
+            return Error(ir.invalid(ir.After, "insts", at, "unexpected instruction"))
+        }
+    }
+    Ok(())
+}

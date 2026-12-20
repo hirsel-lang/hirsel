@@ -639,3 +639,277 @@ pkg fn truncate[T](mut items: List[T], n: u64) noalloc {
 pkg fn clear[T](mut items: List[T]) noalloc {
     list.clear(mut items)
 }
+
+fn opt_blk_ok(b: Option[BlockId], blocks: u64) -> bool {
+    match b {
+        Some(id) => int.widen(id.id) < blocks,
+        None => true,
+    }
+}
+
+pub type Phase: key = Before | After
+
+pub type Invalid: key {
+    phase: Phase,
+    table: String,
+    row: u64,
+    reason: String,
+}
+
+pub fn invalid(phase: Phase, table: String, row: u64, reason: String) -> Invalid {
+    Invalid(phase, table: dup(table), row, reason: dup(reason))
+}
+
+pub fn diagnostic(take fault: Invalid) -> String {
+    let side = if fault.phase == Before {
+        "before"
+    } else {
+        "after"
+    }
+    cat6(
+        "checked IR ",
+        side,
+        " destination forwarding: ",
+        fault.table,
+        numbered("[", fault.row, "]: "),
+        fault.reason,
+    )
+}
+
+// Both lowering and evidence export require located, completely assembled IR.
+// Check the rows before following references, including on the no-rewrite path.
+pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
+    let blocks = list.len(b.blocks)
+    let insts = list.len(b.insts)
+    if blocks == 0 || list.len(b.origins) != insts || list.len(b.raises) != blocks {
+        return Error(invalid(phase, "body", 0, "missing entry or misaligned origins/raises"))
+    }
+    let addrs = list.len(b.addresses)
+    let steps = list.len(b.steps)
+    let calls = list.len(b.calls)
+    let edges = list.len(b.edges)
+    let arms = list.len(b.arms)
+    let pool = list.len(b.pool)
+    let args = list.len(b.args)
+    let spell = string.byte_len(b.spelling)
+    let sites = list.len(b.sites)
+    let vals = b.values
+    // A task body numbers its sites from `task_base` in the program's task-site table.
+    let local = b.task_base == 0
+    for i in 0u64 .. list.len(b.origins) {
+        let o = b.origins[i]
+        if local && int.widen(o.site) > sites {
+            return Error(invalid(phase, "origins", i, "unknown instruction site"))
+        }
+    }
+    for i in 0u64 .. list.len(b.raises) {
+        let r = b.raises[i]
+        if local && int.widen(r) > sites {
+            return Error(invalid(phase, "raises", i, "unknown raise site"))
+        }
+    }
+    for i in 0u64 .. list.len(b.pool) {
+        let v = b.pool[i]
+        if v.id >= vals {
+            return Error(invalid(phase, "pool", i, "value outside namespace"))
+        }
+    }
+    for i in 0u64 .. list.len(b.args) {
+        let a = b.args[i]
+        let ok = match a {
+            ByValue(v) => v.id < vals,
+            ByAddress(x) => int.widen(x.id) < addrs,
+        }
+        if !ok {
+            return Error(invalid(phase, "args", i, "argument outside namespace"))
+        }
+    }
+    for i in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[i]
+        let base_ok = match row.base {
+            SlotBase(_) | FunctionBase(_) | DataBase(_) | StackBase | ContextBase => true,
+            ValueBase(v) => v.id < vals,
+            BaseAddress(x) => int.widen(x.id) < addrs,
+        }
+        if end(row.steps) > steps || !base_ok {
+            return Error(invalid(phase, "addresses", i, "invalid address base or step range"))
+        }
+    }
+    for i in 0u64 .. list.len(b.steps) {
+        let s = b.steps[i]
+        let ok = match s {
+            Index(v) | Element(v) | Byte(v) => v.id < vals,
+            Field(_) | Deref => true,
+            Lane(width: w, ..) => w == 1 || w == 2 || w == 4 || w == 8,
+        }
+        if !ok {
+            return Error(invalid(phase, "steps", i, "invalid operand or scalar width"))
+        }
+    }
+    let mut check_transfers = false
+    for i in 0u64 .. list.len(b.edges) {
+        let e = b.edges[i]
+        if int.widen(e.target.id) >= blocks || end(e.args) > pool {
+            return Error(invalid(phase, "edges", i, "invalid target or argument range"))
+        }
+        let count = b.blocks[int.widen(e.target.id)].params.len
+        if e.args.len > count {
+            return Error(invalid(phase, "edges", i, "more arguments than target parameters"))
+        }
+        if e.args.len < count {
+            check_transfers = true
+        }
+    }
+    for i in 0u64 .. list.len(b.arms) {
+        let arm = b.arms[i]
+        if int.widen(arm.edge.id) >= edges {
+            return Error(invalid(phase, "arms", i, "invalid switch edge"))
+        }
+    }
+    for i in 0u64 .. list.len(b.calls) {
+        let row = b.calls[i]
+        let callee_ok = match row.callee {
+            Indirect(v) => v.id < vals,
+            Closure(x) => int.widen(x.id) < addrs,
+            Runtime(r) => end(r) <= spell,
+            Direct(_) | TaskEntry(_) | Import(..) => true,
+        }
+        if end(row.args) > args
+            || end(row.results) > pool
+            || !opt_blk_ok(row.fail, blocks)
+            || !callee_ok {
+            return Error(invalid(
+                phase,
+                "calls",
+                i,
+                "invalid callee, signature range or failure target",
+            ))
+        }
+    }
+    for i in 0u64 .. list.len(b.insts) {
+        let inst = b.insts[i]
+        let ok = match inst {
+            Const(result: r, ..) => r.id < vals,
+            Binary(result: r, left: l, right: x, fail: f, ..) => {
+                r.id < vals && l.id < vals && x.id < vals && opt_blk_ok(f, blocks)
+            }
+            Compare(result: r, left: l, right: x, ..) => r.id < vals && l.id < vals && x.id < vals,
+            Place(address: a, fail: f) | Drop(address: a, fail: f) => {
+                int.widen(a.id) < addrs && opt_blk_ok(f, blocks)
+            }
+            Read(result: r, address: a) | Locate(result: r, address: a) => {
+                r.id < vals && int.widen(a.id) < addrs
+            }
+            Store(address: a, value: v) => int.widen(a.id) < addrs && v.id < vals,
+            Tick(fail: f) => opt_blk_ok(f, blocks),
+            Call(call: id) => int.widen(id.id) < calls,
+        }
+        if !ok {
+            return Error(invalid(phase, "insts", i, "invalid operand, result or failure target"))
+        }
+        if let Some(f) = fail_of(b, inst) && b.blocks[int.widen(f.id)].params.len != 0 {
+            return Error(invalid(phase, "insts", i, "failure target requires arguments"))
+        }
+    }
+    let mut cursor = 0u64
+    for i in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[i]
+        if int.widen(blk.insts.start) != cursor
+            || end(blk.params) > pool
+            || end(blk.insts) > insts {
+            return Error(invalid(phase, "blocks", i, "invalid parameter or instruction range"))
+        }
+        cursor = end(blk.insts)
+        let ok = match blk.term {
+            Jump(e) => int.widen(e.id) < edges,
+            Branch(condition: cond, yes: y, no: n) => {
+                cond.id < vals && int.widen(y.id) < edges && int.widen(n.id) < edges
+            }
+            Switch(value: v, arms: ar, otherwise: ow) => {
+                v.id < vals && end(ar) <= arms && int.widen(ow.id) < edges
+            }
+            Raise(cause: cause, cleanup: cl) => {
+                let c_ok = match cause {
+                    Bounds | Recorded => true,
+                    Unwrap(a) => match a {
+                        Some(x) => int.widen(x.id) < addrs,
+                        None => true
+                    },
+                    Fail(a) => int.widen(a.id) < addrs,
+                    Assert(text: t, left: l, right: r, ..) => {
+                        int.widen(t.id) < addrs
+                            && int.widen(l.id) < addrs
+                            && int.widen(r.id) < addrs
+                    }
+                    Capacity(requested: req, available: avail) => req.id < vals && avail.id < vals,
+                }
+                if let Some(f) = cl {
+                    int.widen(f.id) < blocks && b.blocks[int.widen(f.id)].params.len == 0 && c_ok
+                } else {
+                    c_ok
+                }
+            }
+            Return(r) => end(r) <= pool,
+            Propagate | Unreachable => true,
+        }
+        if !ok {
+            return Error(invalid(phase, "blocks", i, "invalid terminator or cleanup target"))
+        }
+    }
+    if cursor != insts {
+        return Error(invalid(phase, "insts", cursor, "instruction outside all blocks"))
+    }
+    if check_transfers {
+        validate_transfers(b, phase)?
+    }
+    Ok(())
+}
+
+// Lowering can close an unreachable arm without producing a value. Its
+// unused jump has no incoming state. Check argument completeness on every
+// executable transfer, following both ordinary and exceptional control.
+fn transfer(b: Body, phase: Phase, e: EdgeId) -> Result[(), Invalid] {
+    let i: u64 = int.widen(e.id)
+    let row = b.edges[i]
+    let want = b.blocks[int.widen(row.target.id)].params.len
+    if row.args.len != want {
+        let why = cat4("passed ", int_text(row.args.len), " arguments, expected ", int_text(want))
+        return Error(invalid(phase, "edges", i, why))
+    }
+    Ok(())
+}
+
+fn validate_transfers(b: Body, phase: Phase) -> Result[(), Invalid] {
+    let mut seen: List[bool] = empty_list()
+    fill(mut seen, list.len(b.blocks), false)
+    let mut pending: List[u64] = [0u64]
+    while let Some(t) = pop(mut pending) {
+        if seen[t] {
+            continue
+        }
+        seen[t] = true
+        let blk = b.blocks[t]
+        match blk.term {
+            Jump(e) => transfer(b, phase, e)?,
+            Branch(yes: y, no: n, ..) => {
+                transfer(b, phase, y)?
+                transfer(b, phase, n)?
+            }
+            Switch(arms: r, otherwise: e, ..) => {
+                for i in int.widen(r.start) .. end(r) {
+                    transfer(b, phase, b.arms[i].edge)?
+                }
+                transfer(b, phase, e)?
+            }
+            _ => {}
+        }
+        successors(b, t, mut pending)
+        for k in int.widen(blk.insts.start) .. end(blk.insts) {
+            if let Some(f) = fail_of(b, b.insts[k]) {
+                let target: u64 = int.widen(f.id)
+                push(mut pending, target)
+            }
+        }
+    }
+    Ok(())
+}
