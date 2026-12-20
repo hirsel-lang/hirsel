@@ -32,37 +32,37 @@ The runner's wsock.defaults remains 256 KiB. The endpoint has a one-item notice
 channel and joins its reader and close timer before accepting the next session.
 It releases pending admission at protocol upgrade because it has no runner Hello.
 
-`//:core-wire-autobahn` builds the LLVM echo and runs the pinned independent
-Autobahn fuzzingclient in Docker, sections 1-7 and 9 (Linux CI: every scheduled
-and dispatched run, and pull requests touching std WebSocket or this package).
+Linux CI runs `python3 tools/tests/wire_autobahn.py --compiler "$HIRSEL_BIN"`
+to build the Direct release echo and run the pinned independent Autobahn
+fuzzingclient in Docker, sections 1-7 and 9.
 The client offers the `hirsel.17` subprotocol the wsock server requires. Every
 case's behavior and close verdicts must be OK or INFORMATIONAL, and every case
 pattern must produce verdicts. The UTF-8 section is split into bounded
 invocations; `--reports <dir> --resume` keeps completed groups. Compression
 sections are excluded.
-That check and the TLS ingress check use private Docker network namespaces.
-They use `sudo -n nsenter` to run the local peers in those namespaces.
+The `--compiler` run uses `sudo -n nsenter` to run the echo inside a private
+Docker network namespace. The manual `--echo` command above uses host networking.
 
 W3b's dormant runner session has a service fixture in `session.hirsel`. Build it
-with the same compiler, runtime and linker, using `wire_build.py --session-only`
-and either native backend. It listens on loopback under a 64 MiB
-logical root. Run `wire_wsock.py --session <output>/session-<backend>` for
+with the same compiler, runtime and linker, using `wire_build.py --session-only
+--backend direct`. It listens on loopback under a 64 MiB
+logical root. Run `wire_wsock.py --session <output>/session-direct` for
 concurrent upgrades, strict Frame decoding, blocked output and bounded Close.
-Add --idle-session <output>/session-idle-<backend> to check idle Ping and Close;
---session-codes-only selects just the text and idle Close-code cases.
+Add `--idle-session <output>/session-idle-direct` to check idle Ping and Close.
+`--session-codes-only` selects just the text and idle Close-code cases.
 Its test service returns deterministic Batches and Resets and refuses Hello;
 the production service is exercised by the W3c fixture below.
 
 
 W3c's `admission.hirsel` starts the shared ingress policy and real store head.
 Build with `wire_build.py --admission-only` and run `wire_admission.py --server
-<output>/admission-<backend>`. It uses a 1.5 GiB logical root
+<output>/admission-direct`. It uses a 1.5 GiB logical root
 inside the unchanged 2 GiB process ceiling, covering the 32-session admission
 law's reservations. The hand-written codec derives identities from PROG-9 and
 fingerprints from SEM-10 schema bytes; store versions and reply sizes are fixed
-by the spec. `--case` selects individual laws. The shared runner harness's
-`--part admission` checks the exact outcome reserve and Reset retention on all
-engines. `//:core-runner-r1-admission` runs those state laws.
+by the spec. `--case` selects individual laws. The shared runner harness
+[`runner_tests.py`](../../tools/runner_tests.py) selects the state laws for
+the exact outcome reserve and Reset retention with `--part admission`.
 
 For the migration fixture, build with `wire_build.py --migration-only`, then
 run `wire_admission.py --case cli_dry_run_conflict --compiler <hirsel> --server
