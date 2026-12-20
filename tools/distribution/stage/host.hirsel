@@ -1,0 +1,171 @@
+const LAUNCHER: String = "runtime/hirsel-launcher-shell"
+
+fn source_text(dir: Dir, path: String) -> Result[String, String] waits {
+    Ok(string.from_utf8(load(dir, path)?) ?=> |_| "invalid source text: \(path)")
+}
+
+fn kernel(mut out: String, raw: String, first: String, last: String) -> Result[(), String] {
+    let Some(start) = std.string.find(raw, 0, "@private_kernel\nfn \(first)(") else {
+        return Error("missing launcher function \(first)")
+    }
+    let Some(end) = std.string.find(raw, start, "@private_kernel\nfn \(last)(") else {
+        return Error("missing launcher function \(last)")
+    }
+    let close = option.unwrap_or(
+        std.string.find(raw, end + 1, "\n@private_kernel"),
+        string.byte_len(raw),
+    )
+    string.push(mut out, string.slice(raw, start, close))
+    string.push(mut out, "\n")
+    Ok(())
+}
+
+fn imports(mut out: String, raw: String, constants: bool) {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some(decl) = string.strip_prefix(line, "extern fn ") {
+            if string.starts_with(decl, "fsync(")
+                || string.starts_with(decl, "proc_pidpath(")
+                || string.starts_with(decl, "mkstemp(") {
+                continue
+            }
+        } else if !constants || !string.starts_with(line, "const ") {
+            continue
+        }
+        string.push(mut out, line)
+        string.push(mut out, "\n")
+    }
+}
+
+fn host_source(repo: Dir, out: Dir, arch: String) -> Result[(), String] waits {
+    let pack = create(out, "pack-ops")?
+    for path in ["pack.hirsel", "native.hirsel"] {
+        put(pack, path, load(repo, "\(SDK)/\(path)")?)?
+    }
+    let mut raw = ""
+    for path in [
+        "\(LAUNCHER)/native/abi.hirsel", "\(LAUNCHER)/local.hirsel", "\(SDK)/host/current.hirsel", "\(SDK)/host/files.hirsel", "\(SDK)/host/probe.hirsel",
+    ] {
+        string.push(mut raw, source_text(repo, path)?)
+    }
+    let os = if arch == "darwin-arm64" {
+        let files = source_text(repo, "\(LAUNCHER)/darwin/files.hirsel")?
+        imports(mut raw, files, false)
+        kernel(mut raw, files, "status", "chmod_fd")?
+        kernel(mut raw, files, "rename_file", "pid")?
+        kernel(mut raw, files, "fd_path", "fd_path")?
+        kernel(mut raw, source_text(repo, "\(LAUNCHER)/native/files.hirsel")?, "held", "held")?
+        let watch = source_text(repo, "\(LAUNCHER)/darwin/watch.hirsel")?
+        imports(mut raw, watch, false)
+        kernel(mut raw, watch, "process_event", "process_event")?
+        let process = source_text(repo, "\(LAUNCHER)/darwin/process.hirsel")?
+        imports(mut raw, process, true)
+        kernel(mut raw, process, "temporary", "snapshot")?
+        "darwin"
+    } else {
+        let first = match arch {
+            "arm64" => "mount_id",
+            "x86_64" => "launcher_open",
+            _ => return Error("unknown SDK host \(arch)"),
+        }
+        string.push(mut raw, source_text(repo, "\(LAUNCHER)/linux/files.hirsel")?)
+        kernel(mut raw, source_text(repo, "\(LAUNCHER)/\(arch).hirsel")?, first, "launcher_open")?
+        let process = source_text(repo, "\(LAUNCHER)/linux/process.hirsel")?
+        let Some((_, rest)) = string.split_once(process, "const str_run:") else {
+            return Error("missing Linux run name")
+        }
+        let Some((decl, _)) = string.split_once(rest, "\n") else {
+            return Error("incomplete Linux run name")
+        }
+        string.push(mut raw, "const str_run:\(decl)\n")
+        kernel(mut raw, process, "memory_file", "sealed")?
+        "linux"
+    }
+    for suffix in ["", "_probe"] {
+        string.push(mut raw, source_text(repo, "\(SDK)/host/\(os)\(suffix).hirsel")?)
+    }
+    put(out, "launcher.hirsel", string.as_bytes(raw))
+}
+
+fn lines(raw: String, prefix: String) -> List[String] {
+    let mut names: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let name = if let Some(s) = string.strip_prefix(line, "_") {
+            string.from(s)
+        } else {
+            string.from(line)
+        }
+        if string.starts_with(name, prefix) {
+            list.push(mut names, string.from(name))
+        }
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    take names
+}
+
+fn abi(header: String, exports: String) -> Result[String, String] {
+    let Some((_, rest)) = string.split_once(header, "section(HIRSEL_ABI_SECTION))) = \"") else {
+        return Error("missing SDK host ABI")
+    }
+    let Some((encoded, _)) = string.split_once(rest, "\";") else {
+        return Error("unterminated SDK host ABI")
+    }
+    let mut body = ""
+    std.string.push_replaced(mut body, encoded, "\\n", "\n")
+    let mut names = ""
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(body, at) {
+        at = next
+        let Some((name, _)) = string.split_once(line, " ") else {
+            return Error("invalid SDK ABI line")
+        }
+        if !string.starts_with(name, "hirsel_core_sdk_") {
+            return Error("invalid SDK host symbol")
+        }
+        string.push(mut names, "\(name)\n")
+    }
+    if string.is_empty(names) || lines(names, "") != lines(exports, "hirsel_core_sdk_") {
+        return Error("SDK host exports differ from the declared foreign header")
+    }
+    Ok(take body)
+}
+
+fn host_manifest(repo: Dir, out: Dir, triple: String) -> Result[(), String] waits {
+    let template = source_text(repo, "\(SDK)/host.hcfg.in")?
+    let digest = std.sha256.hex(load(out, "pack-ops/host.a")?)
+    let mut pinned = ""
+    std.string.push_replaced(mut pinned, template, "@HASH@", digest)
+    let mut data = ""
+    std.string.push_replaced(mut data, pinned, "x86_64-unknown-linux-gnu", triple)
+    std.file.write(out, "pack-ops/hirsel.hcfg", string.as_bytes(data))
+        ?=> |_| "cannot write host manifest"
+    Ok(())
+}
+
+fn project(repo: Dir, out: Dir, mode: String) -> Result[(), String] waits {
+    if let Some(arch) = string.strip_prefix(mode, "host-") {
+        return host_source(repo, out, arch)
+    }
+    if let Some(triple) = string.strip_prefix(mode, "bind-") {
+        if !list.contains(
+            ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            triple,
+        ) {
+            return Error("invalid host target")
+        }
+        return host_manifest(repo, out, triple)
+    }
+    if mode == "abi" {
+        let body = abi(source_text(out, "native.h")?, source_text(out, "exports")?)?
+        return put(out, "abi", string.as_bytes(body))
+    }
+    stage(repo, out, mode)
+}
