@@ -10,7 +10,7 @@
 //!    `hirsel_core_host_shared_take_selected`.
 use crate::shared_detach_tests::{run_in_task, scalar_u64_layout};
 use hirsel_rt_host::{entry::*, net::*};
-use hirsel_rt_kernel::{Context, channel::*, provider::*};
+use hirsel_rt_kernel::{Context, Joined, channel::*, provider::*};
 use std::{
     collections::HashMap,
     io::Write,
@@ -215,7 +215,7 @@ unsafe extern "C" fn key_reuse_audit_root(context: *mut Context, _: *mut u8, _: 
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        server.join().unwrap();
+        server.joined();
         0
     }
 }
@@ -470,7 +470,7 @@ unsafe extern "C" fn service_class_and_rearm_root(
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        server.join().unwrap();
+        server.joined();
         0
     }
 }

@@ -66,10 +66,9 @@ pub(super) unsafe fn on_pool(
 /// Start the unit pool alongside the native foreign helper pool/lanes for a
 /// live recording run that spawns opaque native-reaching helper units.
 /// # Safety
-/// `input` and its `foreign_pins` slice remain pinned for the run.
+/// `input` and its nonempty `foreign_pins` slice remain pinned for the run.
 pub(super) unsafe fn on_pool_foreign(
     input: *const OsConfig,
-    waits: bool,
     run: &dyn Fn(*const OsConfig, &hirsel_rt_kernel::foreign::Run) -> u8,
 ) -> u8 {
     struct Root<'a>(&'a dyn Fn(*const OsConfig, &hirsel_rt_kernel::foreign::Run) -> u8);
@@ -82,14 +81,10 @@ pub(super) unsafe fn on_pool_foreign(
     unsafe impl Sync for Pinned {}
     // SAFETY: the caller pins the configuration and its foreign pin table.
     let config = unsafe { &*input };
-    let pins = if config.foreign_pins_len == 0 {
-        &[]
-    } else {
-        // SAFETY: `foreign_pins` is pinned for `foreign_pins_len` bytes.
-        unsafe { std::slice::from_raw_parts(config.foreign_pins, config.foreign_pins_len) }
-    };
+    // SAFETY: the caller checked the pin table is nonempty and pins it for the run.
+    let pins = unsafe { std::slice::from_raw_parts(config.foreign_pins, config.foreign_pins_len) };
     let settings = hirsel_core_ids::foreign_settings::ForeignSettings::default();
-    let plan = match hirsel_rt_kernel::foreign::Plan::new(waits, pins, settings) {
+    let plan = match hirsel_rt_kernel::foreign::Plan::new(false, pins, settings) {
         Ok(plan) => plan,
         Err(error) => {
             let msg = format!("not started: foreign helpers: {error}\n");
@@ -148,82 +143,16 @@ pub unsafe extern "C" fn hirsel_core_os_run_recording(
     revision: *const [u8; 32],
     build: *const [u8; 32],
 ) -> u8 {
-    // SAFETY: the caller pins every startup operand for the call.
-    unsafe {
-        run_recording::<false>(
-            input, names, sources, entry, identity, revision, build, false,
-        )
-    }
-}
-
-/// Recording entry for a program whose ordinary run can spawn helper units.
-/// `descriptors` is the link's descriptor index and `spawns` its spawn table
-/// ([`identities`]).
-///
-/// # Safety
-/// As hirsel_core_os_run_recording; `descriptors` and `spawns` are pinned for
-/// the process.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_run_recording_with_units(
-    input: *const OsConfig,
-    names: *const View,
-    sources: *const SourceTable,
-    entry: Entry,
-    identity: *const libc::c_char,
-    revision: *const [u8; 32],
-    build: *const [u8; 32],
-    descriptors: *const u64,
-    spawns: *const u64,
-    foreign_waits: bool,
-) -> u8 {
-    // SAFETY: the caller pins every startup operand for the call.
-    unsafe {
-        identities::install(descriptors);
-        identities::install_spawns(spawns);
-        run_recording::<true>(
-            input,
-            names,
-            sources,
-            entry,
-            identity,
-            revision,
-            build,
-            foreign_waits,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn run_recording<const UNITS: bool>(
-    input: *const OsConfig,
-    names: *const View,
-    sources: *const SourceTable,
-    entry: Entry,
-    identity: *const libc::c_char,
-    revision: *const [u8; 32],
-    build: *const [u8; 32],
-    foreign_waits: bool,
-) -> u8 {
     let launch = |input| {
         // SAFETY: the entry pins these operands for the entire recording.
         unsafe {
-            super::run_recording_config::<UNITS>(
-                input,
-                names,
-                sources,
-                entry,
-                identity,
-                revision,
-                build,
-                foreign_waits,
-            )
+            super::run_recording_config(input, names, sources, entry, identity, revision, build)
         }
     };
     #[cfg(all(hirsel_fault_laws, feature = "testing"))]
     // SAFETY: the launcher pins the configuration and entry operands through startup.
     if let Some(status) =
-        unsafe { entry::fixture::start(input, names, sources, entry, UNITS, launch) }
+        unsafe { entry::fixture::start(input, names, sources, entry, false, launch) }
     {
         return status;
     }

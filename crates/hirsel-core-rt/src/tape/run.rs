@@ -322,7 +322,6 @@ impl Run {
 
 #[expect(
     clippy::expect_used,
-    clippy::unwrap_used,
     reason = "a prepared run holds its tape and checked secret policies"
 )]
 unsafe extern "C" fn invoke(
@@ -607,10 +606,9 @@ unsafe extern "C" fn invoke(
     }
 }
 
-pub use start::{hirsel_core_os_run_recording, hirsel_core_os_run_recording_with_units};
+pub use start::hirsel_core_os_run_recording;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn run_recording_config<const UNITS: bool>(
+unsafe fn run_recording_config(
     input: *const OsConfig,
     names: *const View,
     sources: *const SourceTable,
@@ -618,7 +616,6 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
     identity: *const libc::c_char,
     revision: *const [u8; 32],
     build: *const [u8; 32],
-    foreign_waits: bool,
 ) -> u8 {
     // SAFETY: process startup is single-threaded before any task or grant snapshot.
     unsafe {
@@ -630,7 +627,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
             }
             #[cfg(feature = "prof")]
             let _profile = hirsel_rt_kernel::prof::Run::start_replay();
-            return on_pool(UNITS, false, input, &|input| {
+            return on_pool(false, false, input, &|input| {
                 run_taped(
                     input,
                     names,
@@ -645,7 +642,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                     None,
                     None,
                     unit.clone(),
-                    UNITS,
+                    false,
                     None,
                 )
             });
@@ -660,17 +657,11 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         std::env::remove_var("HIRSEL_RECORD");
         std::env::remove_var("HIRSEL_RECORD_ID");
         std::env::remove_var("HIRSEL_RECORD_KEEP_EPOCHS");
-        let pooled = UNITS || (*input).dedicated_config().cores != 0;
-        let has_native_foreign = (*input).foreign_pins_len > 0 || foreign_waits;
+        let pooled = (*input).dedicated_config().cores != 0;
+        let has_native_foreign = (*input).foreign_pins_len > 0;
         let Some(path) = path else {
             return if pooled && has_native_foreign {
-                entry::hirsel_core_os_run_foreign_with_units(
-                    input,
-                    names,
-                    sources,
-                    entry,
-                    foreign_waits,
-                )
+                entry::hirsel_core_os_run_foreign_with_units(input, names, sources, entry, false)
             } else if pooled {
                 entry::hirsel_core_os_run_with_units(input, names, sources, entry, false)
             } else {
@@ -702,47 +693,29 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         let _profile = hirsel_rt_kernel::prof::Run::start();
         super::panic_trace::install();
         super::writer::start();
-        // Each helper unit's recorder writes its own stream of this file.
+        let record = |input, foreign: Option<&hirsel_rt_kernel::foreign::Run>| {
+            run_taped(
+                input,
+                names,
+                sources,
+                entry,
+                path.as_os_str().as_bytes().to_vec(),
+                0,
+                identity,
+                revision,
+                build,
+                record_id,
+                file_limit,
+                keep_epochs,
+                None,
+                false,
+                foreign,
+            )
+        };
         let status = if pooled && has_native_foreign {
-            start::on_pool_foreign(input, foreign_waits, &|input, foreign_state| {
-                run_taped(
-                    input,
-                    names,
-                    sources,
-                    entry,
-                    path.as_os_str().as_bytes().to_vec(),
-                    0,
-                    identity,
-                    revision,
-                    build,
-                    record_id,
-                    file_limit,
-                    keep_epochs,
-                    None,
-                    UNITS,
-                    Some(foreign_state),
-                )
-            })
+            start::on_pool_foreign(input, &|input, state| record(input, Some(state)))
         } else {
-            on_pool(UNITS, true, input, &|input| {
-                run_taped(
-                    input,
-                    names,
-                    sources,
-                    entry,
-                    path.as_os_str().as_bytes().to_vec(),
-                    0,
-                    identity,
-                    revision,
-                    build,
-                    record_id,
-                    file_limit,
-                    keep_epochs,
-                    None,
-                    UNITS,
-                    None,
-                )
-            })
+            on_pool(false, true, input, &|input| record(input, None))
         };
         super::writer::flush_and_finalize();
         report_truncation((*input).stderr_fd);
@@ -756,8 +729,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
 /// The generated config, names, source tables, entry, 32-byte revision and
 /// 32-byte build digest stay pinned for the call. Path and identity are NUL-terminated native strings.
 /// `descriptors` and `spawns` are null, or, for a program that spawns units,
-/// the link's static descriptor index and spawn table, as the recording
-/// entry takes them: a replayed spawn names its helper by the same rows.
+/// the link's static descriptor index and spawn table.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_os_replay(

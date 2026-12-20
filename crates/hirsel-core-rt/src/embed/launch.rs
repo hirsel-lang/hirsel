@@ -580,7 +580,6 @@ impl LaunchedPlace {
     )]
     pub(crate) fn start(
         program: &EmbedProgram,
-        parameter_names: &[&str],
         digest: Option<[u8; 32]>,
         n_place: u64,
         start_timeout_ms: u32,
@@ -600,7 +599,7 @@ impl LaunchedPlace {
             dir_bases,
             grants,
             program.parameters,
-            parameter_names,
+            program.parameter_names,
             &program.ops,
             &mut inputs,
             n_place.min(program.root_limit),
@@ -952,7 +951,6 @@ fn embedded_place_retires_parked_units_and_idle_peer_before_restart() {
     for generation in 1..=2 {
         let (place, client, frame) = LaunchedPlace::start(
             &program,
-            &[],
             None,
             1 << 20,
             10_000,

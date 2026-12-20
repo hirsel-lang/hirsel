@@ -53,7 +53,8 @@ class EmbedAbiLaws(unittest.TestCase):
         cls.scratch.cleanup()
 
     def _link_flags(self):
-        return ["-lgcc_s", "-lpthread", "-ldl", "-lm", "-lrt", "-lutil"]
+        return [str(self.archive.with_name("libhirsel_data_decode_component.a")),
+                "-lgcc_s", "-lpthread", "-ldl", "-lm", "-lrt", "-lutil"]
 
     def _compile_strict_c11(self, source: Path) -> Path:
         binary = source.with_suffix("")

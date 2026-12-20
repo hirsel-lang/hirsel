@@ -184,78 +184,11 @@ pub extern "C" fn hirsel_embed_v4_manifest() -> HirselBytes {
 /// # Safety
 /// `config` and `out` follow the `hirsel_embed.h` ABI v4 contract.
 #[unsafe(no_mangle)]
+#[expect(clippy::unwrap_used, reason = "a 32-byte slice converts to its array")]
 pub unsafe extern "C" fn hirsel_embed_v4_start(
     config: *const HirselEmbedConfig,
     out: *mut HirselRuntime,
     reason: *mut HirselBuffer,
-) -> HirselStatus {
-    // SAFETY: forwards the C ABI's caller requirements.
-    unsafe { start(config, out, reason, current_program(), None) }
-}
-
-/// # Safety
-/// `config` and `out` follow the C ABI. The remaining arguments refer to
-/// immutable tables and code emitted together in one native Hirsel archive.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_archive_start(
-    config: *const HirselEmbedConfig,
-    out: *mut HirselRuntime,
-    reason: *mut HirselBuffer,
-    manifest: *const u8,
-    manifest_len: usize,
-    target: *const u8,
-    target_len: usize,
-    root_limit: u64,
-    parameters: *const hirsel_rt_kernel::entry::Requirement,
-    parameters_len: usize,
-    names: *const hirsel_rt_kernel::process::View,
-    revision: *const [u8; 32],
-    place: u64,
-    foreign_waits: u64,
-    foreign_pins: *const u8,
-    foreign_pins_len: usize,
-    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
-    entry: hirsel_rt_kernel::process::Entry,
-    ops: *const super::EmbedGrantOps,
-) -> HirselStatus {
-    // SAFETY: the emitter supplies these immutable static tables.
-    unsafe {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "target is the compiler-emitted target name, UTF-8 by construction"
-        )]
-        let program = super::EmbedProgram {
-            manifest: std::slice::from_raw_parts(manifest, manifest_len),
-            target: std::str::from_utf8_unchecked(std::slice::from_raw_parts(target, target_len)),
-            root_limit,
-            parameters: std::slice::from_raw_parts(parameters, parameters_len),
-            parameter_names: &[],
-            revision: Some(*revision),
-            place: place != 0,
-            foreign_waits: foreign_waits != 0,
-            foreign_pins: if foreign_pins_len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(foreign_pins, foreign_pins_len)
-            },
-            sources,
-            entry,
-            probe_dir: None,
-            ops: *ops,
-        };
-        let names = std::slice::from_raw_parts(names, parameters_len);
-        start(config, out, reason, Some(&program), Some(names))
-    }
-}
-
-#[expect(clippy::unwrap_used, reason = "a 32-byte slice converts to its array")]
-unsafe fn start(
-    config: *const HirselEmbedConfig,
-    out: *mut HirselRuntime,
-    reason: *mut HirselBuffer,
-    program: Option<&super::EmbedProgram>,
-    names: Option<&[hirsel_rt_kernel::process::View]>,
 ) -> HirselStatus {
     if out.is_null() {
         return HIRSEL_ABI_MISMATCH;
@@ -266,7 +199,7 @@ unsafe fn start(
     }
 
     // Validate ABI v4 inputs before touching the registry.
-    let Some(program) = program else {
+    let Some(program) = current_program() else {
         return HIRSEL_ABI_MISMATCH;
     };
     let Some(mut report) = (unsafe { Output::from_ptr(reason) }) else {
@@ -320,37 +253,14 @@ unsafe fn start(
         Err(StartError::Status(status)) => return status,
         Err(StartError::Refused(text)) => return report.write(&[text.as_bytes()], HIRSEL_REFUSED),
     };
-    let mut linked_names = Vec::new();
-    let parameter_names = match names {
-        Some(names) => {
-            if linked_names.try_reserve_exact(names.len()).is_err() {
-                return HIRSEL_HOST_MEMORY;
-            }
-            for name in names {
-                // SAFETY: the linked table holds immutable UTF-8 views.
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the linked table's names are compiler-emitted parameter names, UTF-8 by construction"
-                )]
-                let text = unsafe {
-                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.len))
-                };
-                linked_names.push(text);
-            }
-            &linked_names
-        }
-        None => program.parameter_names,
-    };
-
     let Some(gen_id) = registry::reserve_start() else {
         return HIRSEL_ALREADY_RUNNING;
     };
 
     let result = (|| -> Result<_, StartError> {
-        let inputs = rows.own(program, parameter_names)?;
+        let inputs = rows.own(program)?;
         let (place, dialer, max_frame) = LaunchedPlace::start(
             program,
-            parameter_names,
             digest,
             cfg.n_place,
             cfg.start_timeout_ms,

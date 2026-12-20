@@ -27,6 +27,10 @@ fn io_err(err: io::Error) -> IoError {
     }
 }
 
+fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..)?.first_chunk().copied()
+}
+
 fn read_at_retry(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         match file.read_at(buf, offset) {
@@ -164,21 +168,19 @@ impl EpochRing {
     }
 
     fn write_one(&mut self, bytes: &[u8]) -> Result<(), IoError> {
+        let invalid = IoError::from_errno(libc::EINVAL);
         if bytes.len() < format::BLOCK_HEAD + format::BLOCK_CHECK {
-            return Err(IoError {
-                tag: 5,
-                code: libc::EINVAL as u32,
-            });
+            return Err(invalid);
         }
         let flags = bytes[0];
-        let stream_id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let stream_id = u32::from_le_bytes(field(bytes, 4).ok_or(invalid)?);
+        let seq = u64::from_le_bytes(field(bytes, 8).ok_or(invalid)?);
 
         if stream_id == 0 {
             if seq == 0 {
                 let start = format::BLOCK_HEAD + format::TAPE_ID_AT;
-                if let Some(id_slice) = bytes.get(start..start + 16) {
-                    self.tape_id = Some(id_slice.try_into().unwrap());
+                if let Some(id) = field(bytes, start) {
+                    self.tape_id = Some(id);
                 }
             }
             let file = self.root_file.as_mut().ok_or(IoError {
@@ -217,20 +219,9 @@ impl EpochRing {
 
         // Recorded helper stream (`stream_id >= 1`).
         if seq == 0 {
-            let payload_start = format::BLOCK_HEAD;
-            if bytes.len() < payload_start + 12 + format::BLOCK_CHECK {
-                return Err(IoError {
-                    tag: 5,
-                    code: libc::EINVAL as u32,
-                });
-            }
-            let parent_stream =
-                u32::from_le_bytes(bytes[payload_start..payload_start + 4].try_into().unwrap());
-            let spawn_index = u64::from_le_bytes(
-                bytes[payload_start + 4..payload_start + 12]
-                    .try_into()
-                    .unwrap(),
-            );
+            let payload = &bytes[format::BLOCK_HEAD..bytes.len() - format::BLOCK_CHECK];
+            let parent_stream = u32::from_le_bytes(field(payload, 0).ok_or(invalid)?);
+            let spawn_index = u64::from_le_bytes(field(payload, 4).ok_or(invalid)?);
             let path = self.staging_dir.join(format!("stream-{stream_id}.spool"));
             let mut file = create_private_file(&path).map_err(io_err)?;
             file.write_all(bytes).map_err(io_err)?;
@@ -433,6 +424,10 @@ impl EpochRing {
             writer.flush().map_err(io_err)?;
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a recording is an unsynced debug trace, atomically replaced for live readers only"
+        )]
         fs::rename(&assembled_path, &self.final_path).map_err(io_err)?;
         Ok(())
     }
@@ -454,7 +449,7 @@ fn split_root_blocks(raw: &[u8]) -> Option<(&[u8], Vec<&[u8]>, Option<&[u8]>)> {
         if raw.len() - at < format::BLOCK_HEAD + format::BLOCK_CHECK {
             break;
         }
-        let len = u32::from_le_bytes(raw[at + 16..at + 20].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(field(raw, at + 16)?) as usize;
         let size = format::BLOCK_HEAD + len + format::BLOCK_CHECK;
         if raw.len() - at < size {
             break;
@@ -512,6 +507,24 @@ mod tests {
         v.extend_from_slice(&d);
         put_varint(&mut v, 0);
         v
+    }
+
+    #[test]
+    fn short_helper_headers_cannot_consume_checksum_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ring = EpochRing::new(dir.path().join("flight.tape"), 1).unwrap();
+        let header = [7; 12];
+        for len in 0..header.len() {
+            let block = stream_block(&[1; 16], 0, 1, 0, &header[..len]);
+            assert_eq!(
+                ring.write_one(&block),
+                Err(IoError::from_errno(libc::EINVAL))
+            );
+        }
+        assert!(!ring.staging_dir.join("stream-1.spool").exists());
+        ring.write_one(&stream_block(&[1; 16], 0, 1, 0, &header))
+            .unwrap();
+        assert_eq!(ring.active[&1].spawn_index, u64::from_le_bytes([7; 8]));
     }
 
     #[test]

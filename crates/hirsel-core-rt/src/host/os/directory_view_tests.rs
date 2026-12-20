@@ -4,6 +4,14 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+fn move_aside(dir: &std::path::Path, from: &str, to: &str) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "swap a test path under an open descriptor without publishing data"
+    )]
+    fs::rename(dir.join(from), dir.join(to)).unwrap();
+}
+
 fn selection(mask: u8) -> DirRights {
     DirRights::from_bits(mask).unwrap()
 }
@@ -89,7 +97,7 @@ fn pinned_parent_and_opaque_links_never_redirect_or_return_a_prefix() {
     fs::create_dir(p.join("replacement")).unwrap();
     let parent = root(p, 15);
     let pinned = parent.child(b"old", selection(15)).unwrap();
-    fs::rename(p.join("old"), p.join("moved")).unwrap();
+    move_aside(p, "old", "moved");
     symlink("replacement", p.join("old")).unwrap();
     #[cfg(target_os = "linux")]
     denied(parent.child(b"old", selection(15)));
@@ -175,7 +183,7 @@ fn mode_failure_preserves_created_phase_and_never_unlinks_a_replacement() {
     let p = scratch.path();
     let view = root(p, 4);
     let failure = view.create_with_mode(b"x", |_| {
-        fs::rename(p.join("x"), p.join("original")).unwrap();
+        move_aside(p, "x", "original");
         fs::write(p.join("x"), b"replacement").unwrap();
         Err(io::Error::from_raw_os_error(libc::EPERM))
     });
@@ -204,7 +212,7 @@ fn regular_capture_binds_bytes_and_classification_before_a_name_swap() {
     fs::write(p.join("file"), b"original").unwrap();
     fs::set_permissions(p.join("file"), Permissions::from_mode(0o601)).unwrap();
     let pin = view.pin_regular(b"file").unwrap();
-    fs::rename(p.join("file"), p.join("old")).unwrap();
+    move_aside(p, "file", "old");
     fs::write(p.join("next"), b"different").unwrap();
     symlink("next", p.join("file")).unwrap();
     denied(view.open_regular(b"file"));

@@ -4,7 +4,7 @@
 use crate::shared_detach_tests::{run_in_task, scalar_u64_layout};
 use hirsel_core_net::tcp_options::OPTION_UNSUPPORTED;
 use hirsel_rt_host::{entry::*, net::*};
-use hirsel_rt_kernel::{Context, channel::*, provider::*};
+use hirsel_rt_kernel::{Context, Joined, channel::*, provider::*};
 use std::{
     io::Write,
     net::{Shutdown, TcpListener, TcpStream},
@@ -279,7 +279,7 @@ unsafe extern "C" fn selective_root(context: *mut Context, _: *mut u8, _: *mut u
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        server.join().unwrap();
+        server.joined();
         0
     }
 }
@@ -363,7 +363,7 @@ unsafe extern "C" fn selective_io_sweep_root(context: *mut Context, _: *mut u8, 
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        drop(server.join().unwrap());
+        drop(server.joined());
         0
     }
 }
@@ -463,7 +463,7 @@ unsafe extern "C" fn selective_reclaim_256_root(
             assert_eq!(hirsel_rt_host::net::shared_retained_entries(), 0);
             done_tx.send(()).unwrap();
         }
-        server.join().unwrap();
+        server.joined();
         0
     }
 }

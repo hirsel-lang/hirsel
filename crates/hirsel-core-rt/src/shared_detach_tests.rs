@@ -13,7 +13,7 @@ use hirsel_core_net::{
 };
 use hirsel_rt_host::{entry::*, host_file::Files, net::*};
 use hirsel_rt_kernel::{
-    Context, block, causes,
+    Context, Joined, block, causes,
     channel::*,
     context,
     process::View,
@@ -158,8 +158,8 @@ unsafe extern "C" fn detach_load_rejoin_root(context: *mut Context, _: *mut u8, 
                 }
                 sibling_peer.shutdown(Shutdown::Write).unwrap();
             });
-            t1.join().unwrap();
-            t2.join().unwrap();
+            t1.joined();
+            t2.joined();
         });
 
         // Open target with explicit TcpOptions to verify options survive detach + rejoin.
@@ -344,7 +344,7 @@ unsafe extern "C" fn detach_load_rejoin_root(context: *mut Context, _: *mut u8, 
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        server.join().unwrap();
+        server.joined();
         0
     }
 }
@@ -498,7 +498,7 @@ unsafe extern "C" fn detach_errors_and_done_root(
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);
         hirsel_core_receiver_drop(context, chan.receiver);
-        server.join().unwrap();
+        server.joined();
         0
     }
 }

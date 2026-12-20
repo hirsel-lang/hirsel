@@ -2,8 +2,8 @@
 //! value's layout and adapts the stage's callable to the fixed transform ABI.
 use super::*;
 use hirsel_core_layout::flow::Op;
+use hirsel_rt_kernel::tasks::Storage;
 use hirsel_rt_kernel::{Context, cause, causes};
-use hirsel_rt_kernel::{context, tasks::Storage};
 
 #[cfg(test)]
 #[path = "fixtures.rs"]
@@ -354,83 +354,4 @@ pub unsafe extern "C" fn hirsel_core_flow(
 pub unsafe extern "C" fn hirsel_core_flow_drop(flow: *mut u8) {
     // SAFETY: the compiler transfers the live resource to its mechanical drop.
     unsafe { drop(Box::from_raw(flow.cast::<NativeFlow>())) };
-}
-
-#[cfg(feature = "testing")]
-type FlowCases = unsafe extern "C" fn(*mut Context, *mut u8);
-
-/// # Safety
-/// The fixture pins its state through the synchronous callback.
-#[cfg(feature = "testing")]
-#[expect(clippy::unwrap_used, reason = "a flow case starts on a fresh context")]
-unsafe fn run_flow_cases(bytes: u64, state: *mut u8, body: FlowCases) {
-    #[derive(Clone, Copy)]
-    struct Call {
-        state: *mut u8,
-        body: FlowCases,
-    }
-    unsafe extern "C" fn invoke(context: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
-        // SAFETY: run_root copies Call into aligned storage on entry.
-        unsafe {
-            let call = input.cast::<Call>().read();
-            (call.body)(context, call.state);
-        }
-        0
-    }
-    let mut context = context::new(bytes);
-    causes::task_start(&mut context).unwrap();
-    let mut call = Call { state, body };
-    // SAFETY: the root and callback state are pinned until the run ends.
-    unsafe {
-        hirsel_rt_kernel::tasks::run_root(
-            &mut context,
-            invoke,
-            (&raw mut call).cast(),
-            std::ptr::null_mut(),
-            size_of::<Call>(),
-            0,
-            hirsel_rt_kernel::tasks::SchedulerProvider::default(),
-        );
-    }
-}
-
-/// # Safety
-/// The fixture pins its state through the synchronous callback.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_flow_run(
-    lazy: bool,
-    bytes: u64,
-    state: *mut u8,
-    body: FlowCases,
-) {
-    use hirsel_rt_kernel::schedule_script::{FlowMode, ScheduleScript};
-    let mode = if lazy {
-        FlowMode::Lazy
-    } else {
-        FlowMode::Eager
-    };
-    let script = std::sync::Arc::new(ScheduleScript::new(0).with_flow_mode(mode));
-    // SAFETY: by the contract.
-    script.install(|| unsafe { run_flow_cases(bytes, state, body) });
-}
-
-/// The cases unscripted, as the root unit of a `workers`-thread pool, so a
-/// flow's stage calls run on helper units. A process launches one pool.
-/// # Safety
-/// The fixture pins its state through the synchronous callback.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_flow_run_pool(
-    workers: u64,
-    bytes: u64,
-    state: *mut u8,
-    body: FlowCases,
-) {
-    let state = state.expose_provenance();
-    hirsel_rt_kernel::units::launch(1, host_size(workers), 0, 0, &|| {
-        // SAFETY: by the contract.
-        unsafe { run_flow_cases(bytes, std::ptr::with_exposed_provenance_mut(state), body) };
-        0
-    });
 }

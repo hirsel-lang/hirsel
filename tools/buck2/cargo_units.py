@@ -601,6 +601,12 @@ class Resolution:
                                   if 'variants' in unit else sorted(deps + native_deps(package, unit['features'])))
                     if call.func.id == 'hirsel_build_script':
                         fields['compile_features'] = compiled['features']
+                    # Top-level builds (including Clippy twins) have no parent
+                    # to select the platform of an ARM-only Cargo dependency.
+                    if call.func.id == 'hirsel_library' and 'variants' in unit:
+                        linux = unit['variants'].keys() - CROSS_ONLY_PLATFORMS
+                        if linux == {'linux-arm64'}:
+                            fields['default_target_platform'] = 'root//tools/buck2:runtime-aarch64'
                     if call.func.id != 'hirsel_build_script':
                         fields['build_script'] = (platform_value({p: self.script(key, p) for p in unit['variants']})
                                                   if 'variants' in unit else self.script(key))

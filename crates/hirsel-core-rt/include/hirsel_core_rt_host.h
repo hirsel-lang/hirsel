@@ -486,7 +486,6 @@ HirselCoreHostOutcome hirsel_core_provide_random(HirselCoreContext *, uint64_t s
 HirselCoreHostOutcome hirsel_core_provide_random_tape(HirselCoreContext *, const HirselCoreBuffer *, uint64_t);
 /* Deterministic test-entry providers (CA-verification V4). */
 uint64_t hirsel_core_entry_sim_clock(HirselCoreContext *, uint64_t start_mono_ns, uint64_t start_wall_ms);
-uint64_t hirsel_core_entry_sim_random(HirselCoreContext *, uint64_t param_ordinal);
 uint64_t hirsel_core_entry_sim_telemetry(HirselCoreContext *, uint64_t granted);
 HirselCoreHostOutcome hirsel_core_provide_process(HirselCoreContext *, uint64_t);
 HirselCoreHostOutcome hirsel_core_clock_advance_to(HirselCoreContext *, uint64_t hand, uint64_t mono, uint64_t);

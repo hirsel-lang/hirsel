@@ -463,7 +463,6 @@ unsafe fn spawn(
         Vec::new()
     } else {
         // SAFETY: as above.
-        // SAFETY: as above.
         unsafe { units::item_grants::resolve(context, &(*files).registry, &words) }
     };
     let cell = cell();
@@ -474,11 +473,23 @@ unsafe fn spawn(
     };
     let mut state = spawner.cell().lock();
     let current = state.generation == spawner.generation;
-    let parent = state
-        .live
-        .as_mut()
-        .filter(|live| current && matches!(live.side, Side::Record(_) | Side::Opaque(_)));
-    let Some(parent) = parent else {
+    let parent = state.live.as_mut().filter(|_| current);
+    let Some((parent, index, parent_stream, parent_writer_stream)) = parent.and_then(|live| {
+        let (spawns, stream, writer) = match &mut live.side {
+            Side::Record(from) => {
+                let writer = match &from.sink {
+                    Some(Sink::Writer(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                (&mut from.spawns, from.stream, writer)
+            }
+            Side::Opaque(from) => (&mut from.spawns, from.stream, from.writer_stream.clone()),
+            Side::Entering(_) | Side::Replay(_) => return None,
+        };
+        let index = *spawns;
+        *spawns += 1;
+        Some((live, index, stream, writer))
+    }) else {
         drop(fresh);
         super::FREE.with_borrow_mut(|f| f.push(cell));
         return None;
@@ -486,23 +497,6 @@ unsafe fn spawn(
     let parent_is_record = matches!(parent.side, Side::Record(_));
     let tape_id = parent.tape_id;
     let parent_chooser = parent.schedule.chooser();
-    let (index, parent_stream, parent_writer_stream) = match &mut parent.side {
-        Side::Record(from) => {
-            let index = from.spawns;
-            from.spawns += 1;
-            let ws = match &from.sink {
-                Some(Sink::Writer(s)) => Some(s.clone()),
-                _ => None,
-            };
-            (index, from.stream, ws)
-        }
-        Side::Opaque(from) => {
-            let index = from.spawns;
-            from.spawns += 1;
-            (index, from.stream, from.writer_stream.clone())
-        }
-        _ => unreachable!(),
-    };
     let parent_blobs = parent_writer_stream
         .as_ref()
         .map(|stream| stream.blob_handle(tape_id));

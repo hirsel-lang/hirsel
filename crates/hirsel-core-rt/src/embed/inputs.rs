@@ -253,7 +253,7 @@ impl<'a> InputRows<'a> {
         })
     }
 
-    pub fn own(self, program: &EmbedProgram, names: &[&str]) -> Result<Inputs, StartError> {
+    pub fn own(self, program: &EmbedProgram) -> Result<Inputs, StartError> {
         let Self {
             argv,
             env,
@@ -271,7 +271,7 @@ impl<'a> InputRows<'a> {
             program
                 .parameters
                 .iter()
-                .zip(names)
+                .zip(program.parameter_names)
                 .find_map(|(r, &n)| (r.is(kind) && n == name).then_some(r.index))
                 .ok_or_else(|| StartError::from("Undeclared input parameter"))
         };

@@ -327,7 +327,7 @@ _pool_opener = rule(
     },
 )
 
-def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None, staticlib = False, doctests = False):
+def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None, staticlib = False, doctests = False, default_target_platform = None):
     """A workspace library. With `doctests` it is also the test of its
     documentation examples, as `cargo test` runs them (label `doctest`)."""
     if name == "hirsel-cli-launcher":
@@ -378,6 +378,7 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         env = _compile_env(package_name, crate, version, build_script),
         rustc_flags = _flags(manifest_dir, target = name),
         exec_compatible_with = _compile_constraints(name),
+        default_target_platform = default_target_platform,
         doctests = doctests,
         doc_remote_execution = doctest_properties() if doctests else None,
         labels = ["doctest"] if doctests else [],

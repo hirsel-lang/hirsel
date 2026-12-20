@@ -6,7 +6,7 @@ use hirsel_rt_host::{
     stdin::{ReadRequest, Stream, hirsel_core_stdin_read, stats},
 };
 use hirsel_rt_kernel::{
-    Context, causes, context, entry, process,
+    Context, Joined, causes, context, entry, process,
     provider::{ABORT_CANCEL, ABORT_DEADLINE, IoError, Provider, Request, STEP_DONE, STEP_PENDING},
     tasks::{
         self, SchedulerProvider, clock, hirsel_core_cancel, hirsel_core_join, hirsel_core_spawn,
@@ -242,7 +242,7 @@ fn stdin_bulk_profile_fixture() {
     let (pipe_r, pipe_w) = make_pipe();
     let writer = spawn_writer(pipe_w, total_bytes, 0xA5);
     let (got, calls, snap, elapsed) = drain_bulk(pipe_r.as_raw_fd(), buf_size);
-    writer.join().unwrap();
+    writer.joined();
     assert_eq!(got, total_bytes as u64);
     if hirsel_rt_host::host::file::SUPPORTS_PIPE_NOWAIT {
         assert_eq!(
@@ -261,7 +261,7 @@ fn stdin_bulk_profile_fixture() {
     let (sock_r, sock_w) = UnixStream::pair().unwrap();
     let writer = spawn_writer(sock_w, total_bytes, 0x3C);
     let (got, calls, snap, elapsed) = drain_bulk(sock_r.as_raw_fd(), buf_size);
-    writer.join().unwrap();
+    writer.joined();
     assert_eq!(got, total_bytes as u64);
     assert_eq!(
         (
@@ -279,7 +279,7 @@ fn stdin_bulk_profile_fixture() {
     let (fifo_r, fifo_w) = make_blocking_fifo(dir.path(), "bulk.fifo");
     let writer = spawn_writer(fifo_w, total_bytes, 0x6D);
     let (got, calls, snap, elapsed) = drain_bulk(fifo_r.as_raw_fd(), buf_size);
-    writer.join().unwrap();
+    writer.joined();
     assert_eq!(got, total_bytes as u64);
     assert!(
         snap.staging_allocs <= 1,
@@ -386,7 +386,7 @@ fn stdin_pipe_irregular_chunks_partial_order_and_blocking_flags() {
         assert_eq!(buf.len, 4 + ans.value as usize);
         received.extend_from_slice(&storage[4..buf.len]);
     }
-    writer.join().unwrap();
+    writer.joined();
     assert_eq!(received, expected);
     let flags_after = unsafe { libc::fcntl(pipe_r.as_raw_fd(), libc::F_GETFL) };
     assert_eq!(flags_after, flags_before, "blocking flag untouched");
@@ -480,7 +480,7 @@ fn stdin_buffered_fallback_reuses_buffer_zeroizes_and_preserves_fragments() {
         }
         got.extend_from_slice(&scratch[..buf.len]);
     }
-    writer.join().unwrap();
+    writer.joined();
     assert_eq!(got, payload);
     assert!(stream.staging_is_zeroed());
     let snap = stream.stats();
@@ -762,7 +762,7 @@ fn stdin_concurrent_tasks_fifo_and_cancel_handoff() {
                 0
             );
         }
-        writer.join().unwrap();
+        writer.joined();
         assert_eq!(res, 1);
         let got = collected.into_inner().unwrap();
         assert_eq!(
@@ -890,7 +890,7 @@ fn stdin_recording_and_replay_parity_and_fail_closed() {
         (o2.error, recorded2.as_slice()),
         (IoError::OK, b"parked-async-part".as_slice())
     );
-    writer.join().unwrap();
+    writer.joined();
 
     // Read 3: EOF.
     let (o3, _) = run_read(rec_provider, rec_handle, 64);

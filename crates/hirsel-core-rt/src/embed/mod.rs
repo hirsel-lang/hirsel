@@ -22,7 +22,7 @@ use std::sync::RwLock;
 
 /// Descriptor of the compiled Hirsel program linked into this embedded library.
 ///
-/// The archive entry supplies this descriptor from its link tables. ABI
+/// The harness supplies this descriptor from its link tables. ABI
 /// fixture hosts can register a descriptor directly.
 pub struct EmbedProgram {
     pub manifest: &'static [u8],

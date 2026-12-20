@@ -369,6 +369,37 @@ class CargoUnits(unittest.TestCase):
                 sync.check_production_features(first, policy, strict=True)
             self.assertEqual(set(targets), {'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'})
 
+    def test_arm_only_library_defaults_to_its_cargo_platform_when_built_directly(self):
+        from cargo_units import Resolution, calls, configured, literal
+
+        def unit(name, features=(), deps=()):
+            return dict(pkg_id=name, target=dict(name=name, kind=['lib']), mode='build',
+                        platform='target', features=list(features), dependencies=list(deps))
+
+        def graphs(root, meta, platform_source, commands):
+            for command in commands:
+                package = command[2]
+                if package == 'app' and command[command.index('--target') + 1].startswith('aarch64-'):
+                    yield dict(roots=[1], units=[
+                        unit('runtime', ['contained']),
+                        unit('app', deps=[dict(index=0, extern_crate_name='runtime')]),
+                    ])
+                else:
+                    yield dict(roots=[0], units=[unit(package)])
+
+        members = ['app', 'runtime']
+        meta = dict(packages=[dict(id=n, name=n, version='1.0.0') for n in members], workspace_members=members)
+        with patch('cargo_units.unit_graphs', side_effect=graphs):
+            resolution = Resolution(sync.ROOT, meta)
+        source = ''.join(sync.call('hirsel_library', name=n, features=[], deps=[]) for n in members)
+        rules = {literal(call, 'name'): attrs for _, call, attrs in calls(resolution.first_party(source, sync.starlark))}
+        runtime, = configured(rules['app']['deps'], 'linux-arm64')
+        self.assertEqual(configured(rules['app']['deps'], 'linux-x86_64'), [])
+        self.assertEqual(ast.literal_eval(rules[runtime.removeprefix('//:')]['default_target_platform']),
+                         'root//tools/buck2:runtime-aarch64')
+        self.assertNotIn('default_target_platform', rules['runtime'])
+        self.assertNotIn('default_target_platform', rules['app'])
+
     def test_doctest_units_are_not_compiled_as_libraries(self):
         from cargo_units import Resolution, calls, configured, literal
 

@@ -359,7 +359,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
     };
     const HOSTED_ASK: &[u8] = &[21, 3, 0, 0, 0, 0, 0, 0, 0, b'a', b's', b'k'];
     use hirsel_rt_kernel::{
-        Context,
+        Context, Joined,
         process::{Config, MainResult, View},
         provider::{Buffer, IoError},
         run_stop::{Execution, run_contained_worker},
@@ -529,7 +529,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         unsafe { run_contained_worker(&execution, &config_ok, accept_only_entry) },
         Ok(0)
     );
-    hosted_peer.join().expect("hosted peer")?;
+    hosted_peer.joined()?;
 
     // 2. A run without `accepts_place_links` refuses the places stream at open, and
     //    without a stream refuses op 228 with Unavailable (5).
@@ -645,7 +645,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
             Ok(0)
         );
         done.store(true, std::sync::atomic::Ordering::Release);
-        assert_eq!(received.join().expect("recording peer")?, 0);
+        assert_eq!(received.joined()?, 0);
     }
     Ok(())
 }
