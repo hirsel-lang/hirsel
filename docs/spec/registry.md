@@ -134,6 +134,16 @@ The bytes to authorize are
 `min_hirsel` is the head's minimum Hirsel as `MAJOR.MINOR.PATCH`
 ([packages MIN-1](packages.md#minimum-hirsel)). The description is the released package's own
 manifest `description`, or empty when it has none ([packages §2](packages.md#2-hirselhcfg)).
+**`publish-v5` (unimplemented).** The next publish body is
+`["publish-v5",identity,version,min_hirsel,description,license,source_commit,enrollment,ceilings,docs]`:
+`publish-v4` with `license` after `description`. `license` is the released package's own
+manifest [declared license](packages.md#declared-license) as written, or null when it has
+none, which means unknown. The registry checks it with the same SPDX grammar and pinned
+list, refuses the intent on a malformed value, and records it in the release entry after
+`description`; readers show it with the release and treat null as unknown. The signer, the
+registry (intent check, release entry, replay) and the registry reader own this version.
+Until they ship it, `hirsel publish` sends `publish-v4`, which carries no license, and replay
+refuses `publish-v5`.
 `enrollment` is the initial grant set when the
 publish enrolls the scope, otherwise null. An `enroll` commits the scope-bind entry alone. A
 publish that carries enrollment commits the same scope-bind entry, followed by its release, in

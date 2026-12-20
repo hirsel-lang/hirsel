@@ -304,6 +304,22 @@ member source identities ([APP-2](app.md#app-2-discovery-and-selection)).
 directly. Capture each file once, including those outside the input file's directory.
 Both modes read no manifest or lock. Section 8 specifies their lock flag refusals.
 
+### Declared license
+
+`license: Some("MIT OR Apache-2.0")` declares the package's license as one SPDX license
+expression (SPDX 3.0 Annex B): license ids from SPDX License List 3.29.0 with an optional
+`+`, `LicenseRef-` and `DocumentRef-…:LicenseRef-` references, `WITH` an exception id from
+that list or an `AdditionRef-` reference, `AND`, `OR` and parentheses, with `NONE` and
+`NOASSERTION` combining only through `AND`. Ids, references and operators match without
+regard to ASCII case, and each operator has whitespace on both sides. An omitted or `None`
+license is unknown, never a default. Package checking refuses any other text at the value,
+naming the field `license` and the reason, so `check`, `build`, `test` and `publish` all
+refuse it. The `pkg_v1` schema field, and with it the readers that decode manifests
+through the schema, is unimplemented until a staged compiler seed checks `license`. The
+license stays outside C: a license-only edit changes neither P nor any
+build, image or cache key. Registry publication carries it from `publish-v5`
+([registry intents](registry.md#intents)).
+
 ## 3. Finding the workspace
 
 A command that takes a package directory D (the current directory by default) finds its
