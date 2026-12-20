@@ -47,6 +47,13 @@ fn field(doc: std.json.Json, k: String) -> Result[String, String] {
     }
 }
 
+fn flag(doc: std.json.Json, k: String) -> Result[bool, String] {
+    match std.json.bool_field(doc, k) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("field \(k) is missing or not a boolean"),
+    }
+}
+
 fn count(doc: std.json.Json, k: String) -> Result[u64, String] {
     match std.json.u64_field(doc, k) {
         Ok(v) => Ok(v),
@@ -59,6 +66,7 @@ pub fn cache_name(c: model.baseline.Cache) -> String {
         Cold => string.from("cold"),
         Warm => string.from("warm"),
         Hit => string.from("hit"),
+        Finished => string.from("finished"),
     }
 }
 
@@ -69,6 +77,8 @@ pub fn cache_of(s: String) -> Result[model.baseline.Cache, String] {
         Ok(Warm)
     } else if s == "hit" {
         Ok(Hit)
+    } else if s == "finished" {
+        Ok(Finished)
     } else {
         Error("unknown cache state \(s)")
     }
@@ -78,13 +88,17 @@ pub fn step_name(s: model.baseline.Step) -> String {
     match s {
         SelfBuild => string.from("self-build"),
         ColdApp => string.from("cold-app"),
+        ColdCheckpoint => string.from("cold-checkpoint"),
         WarmEdit => string.from("warm-edit"),
         CacheHit => string.from("cache-hit"),
+        ArtifactHit => string.from("artifact-hit"),
     }
 }
 
 pub fn step_of(s: String) -> Result[model.baseline.Step, String] {
-    let steps: List[model.baseline.Step] = [SelfBuild, ColdApp, WarmEdit, CacheHit]
+    let steps: List[
+        model.baseline.Step,
+    ] = [SelfBuild, ColdApp, ColdCheckpoint, WarmEdit, CacheHit, ArtifactHit]
     for st in steps {
         if step_name(st) == s {
             return Ok(st)
@@ -95,13 +109,18 @@ pub fn step_of(s: String) -> Result[model.baseline.Step, String] {
 
 // ---- build evidence -----------------------------------------------------------------------
 
-/// What a `hirsel build --json` response proves: units compiled and reused, the executable's
-/// sha256 identity, and the engine it names, if it names one.
+/// What a `hirsel build --json` response proves: units compiled and reused, whether the whole
+/// build was a finished-artifact hit (`artifact_hit`, absent before compilers reported it), the executable's
+/// sha256 identity, the engine it names, if it names one, the source root it built and the
+/// phases it measured, if asked to report them.
 pub type Built: key {
     compiled: u64,
     reused: u64,
+    artifact_hit: bool,
     artifact: String,
-    producer: Option[String]
+    producer: Option[String],
+    root: String,
+    phases: List[model.baseline.Phase]
 }
 
 pub fn built(response: String) -> Result[Built, String] {
@@ -123,13 +142,43 @@ pub fn built(response: String) -> Result[Built, String] {
             Ok(p) => p,
             Error(_) => return Error(string.from("field backend is not text")),
         }
+        let artifact_hit = match std.json.opt_bool_field(native, "artifact_hit") {
+            Ok(Some(h)) => h,
+            Ok(None) => false,
+            Error(_) => return Error(string.from("field artifact_hit is not a boolean")),
+        }
+        let phases = match std.json.field(result, "phases") {
+            Some(_) => phases_of(result)?,
+            None => list.new(),
+        }
         Ok(Built(
             compiled: count(native, "compiled")?,
             reused: count(native, "reused")?,
+            artifact_hit: artifact_hit,
             artifact: "sha256:\(identity)",
             producer: producer,
+            root: "sha256:\(field(result, "root")?)",
+            phases: phases,
         ))
     }
+}
+
+/// The `phases` array of `{"name", "ns"}` objects in a build response or row line.
+fn phases_of(doc: std.json.Json) -> Result[List[model.baseline.Phase], String] {
+    let Some(ps) = std.json.field(doc, "phases") else {
+        return Error(string.from("field phases is missing"))
+    }
+    let Some(n) = std.json.array_len(ps) else {
+        return Error(string.from("phases are not an array"))
+    }
+    let mut out: List[model.baseline.Phase] = list.new()
+    for i in 0u64 .. n {
+        let Some(ph) = std.json.array_get(ps, i) else {
+            return Error(string.from("phases are not an array"))
+        }
+        list.push(mut out, model.baseline.Phase(name: field(ph, "name")?, ns: count(ph, "ns")?))
+    }
+    Ok(out)
 }
 
 /// GNU time's `-f "%M %e"` line: peak RSS in KiB and elapsed seconds to the hundredth. A
@@ -242,6 +291,11 @@ pub fn build_row(
     image: Bytes,
 ) -> Result[model.baseline.BuildRow, String] {
     let b = built(response)?
+    // A hit builds nothing, so only the installed bytes show which executable it reused.
+    let installed = "sha256:\(std.sha256.hex(image))"
+    if installed != b.artifact {
+        return Error("the executable is \(installed), not the \(b.artifact) its build reported")
+    }
     let (rss, wall) = time(timed)?
     let mut a = clone(at)
     a.artifact = clone(b.artifact)
@@ -255,6 +309,8 @@ pub fn build_row(
         executable_bytes: load_bytes(image)?,
         compiled: b.compiled,
         reused: b.reused,
+        artifact_hit: b.artifact_hit,
+        phases: clone(b.phases),
     )
     match model.baseline.check_build(row) {
         Ok(()) => Ok(row),
@@ -356,6 +412,177 @@ pub fn runtime_row(
     }
 }
 
+// ---- edit scenarios -----------------------------------------------------------------------
+
+pub fn scenario_name(s: model.baseline.Scenario) -> String {
+    match s {
+        SecondRoot => string.from("second-root"),
+        Divergent => string.from("divergent"),
+        Concurrent => string.from("concurrent"),
+    }
+}
+
+pub fn scenario_of(s: String) -> Result[model.baseline.Scenario, String] {
+    let all: List[model.baseline.Scenario] = [SecondRoot, Divergent, Concurrent]
+    for x in all {
+        if scenario_name(x) == s {
+            return Ok(x)
+        }
+    }
+    Error("unknown scenario \(s)")
+}
+
+pub fn arm_name(a: model.baseline.Arm) -> String {
+    match a {
+        Shared => string.from("shared"),
+        Seeded => string.from("seeded"),
+        Isolated => string.from("isolated"),
+    }
+}
+
+pub fn arm_of(s: String) -> Result[model.baseline.Arm, String] {
+    if s == "shared" {
+        Ok(Shared)
+    } else if s == "seeded" {
+        Ok(Seeded)
+    } else if s == "isolated" {
+        Ok(Isolated)
+    } else {
+        Error("unknown arm \(s)")
+    }
+}
+
+/// One cgroup scope's accounting files, as read inside the scope.
+pub type Scope: key {
+    peak: String,
+    events: String,
+    cpu: String,
+    cpu_pressure: String,
+    memory_pressure: String,
+    io_pressure: String
+}
+
+/// One probe's evidence: the root it built in, its build response, the response of a clean
+/// cold build of the same sources, a `STARTED FINISHED` nanosecond clock line, and its scope
+/// before and after the build.
+pub type ProbeEvidence: key {
+    root: String,
+    response: String,
+    clean: String,
+    clock: String,
+    before: Scope,
+    after: Scope
+}
+
+fn scope_text(e: host.resources.CgroupError) -> String {
+    host.resources.cgroup_error_text(e)
+}
+
+fn stall(file: String, before: String, after: String) -> Result[u64, String] {
+    let b = host.resources.parse_pressure(file, before) ?=> |e| scope_text(e)
+    let a = host.resources.parse_pressure(file, after) ?=> |e| scope_text(e)
+    match int.checked_sub(a, b) {
+        Some(d) => Ok(d),
+        None => Error("\(file) decreased during the build"),
+    }
+}
+
+fn clock(text: String) -> Result[(u64, u64), String] {
+    let line = string.trim(text)
+    let Some(space) = string.find(line, 0u64, " ") else {
+        return Error(string.from("clock is not \"STARTED FINISHED\""))
+    }
+    let a = string.slice(line, 0u64, space)
+    let b = string.slice(line, space + 1u64, string.byte_len(line))
+    match (digits(a), digits(b)) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Error(string.from("clock is not \"STARTED FINISHED\"")),
+    }
+}
+
+/// One probe from its evidence. The clean response must be a cold build of the same source
+/// root; whether the artifacts match is the model's check.
+pub fn probe(e: ProbeEvidence) -> Result[(model.baseline.Probe, Option[String]), String] {
+    let b = built(e.response)?
+    let c = built(e.clean)?
+    if c.reused != 0u64 || c.artifact_hit {
+        return Error(string.from("the clean build reused units"))
+    }
+    if c.root != b.root {
+        return Error("the clean build built \(c.root), not \(b.root)")
+    }
+    let (started, finished) = clock(e.clock)?
+    let before = host.resources.snapshot_of(e.before.peak, e.before.events, e.before.cpu, None)
+        ?=> |x| scope_text(x)
+    let after = host.resources.snapshot_of(e.after.peak, e.after.events, e.after.cpu, None)
+        ?=> |x| scope_text(x)
+    let u = host.resources.usage(before, after) ?=> |x| scope_text(x)
+    Ok((
+        model.baseline.Probe(
+            root: clone(e.root),
+            inputs: clone(b.root),
+            compiled: b.compiled,
+            reused: b.reused,
+            artifact_hit: b.artifact_hit,
+            artifact: clone(b.artifact),
+            clean: clone(c.artifact),
+            started_ns: started,
+            finished_ns: finished,
+            cpu_usec: u.cpu_usage_usec,
+            peak_bytes: u.peak,
+            cpu_wait_usec: stall("cpu.pressure", e.before.cpu_pressure, e.after.cpu_pressure)?,
+            memory_wait_usec: stall(
+                "memory.pressure",
+                e.before.memory_pressure,
+                e.after.memory_pressure,
+            )?,
+            io_wait_usec: stall("io.pressure", e.before.io_pressure, e.after.io_pressure)?,
+        ),
+        clone(b.producer),
+    ))
+}
+
+/// A scenario row from its probes, in the order they started.
+pub fn scenario_row(
+    at: Baseline,
+    scenario: model.baseline.Scenario,
+    arm: model.baseline.Arm,
+    evidence: List[ProbeEvidence],
+) -> Result[model.baseline.ScenarioRow, String] {
+    let mut probes: List[model.baseline.Probe] = list.new()
+    let mut a = clone(at)
+    let mut i = 0u64
+    for e in evidence {
+        i += 1u64
+        let (p, producer) = probe(e) ?=> |why| "probe \(i): \(why)"
+        a.inputs = clone(p.inputs)
+        a.artifact = clone(p.artifact)
+        if i > 1u64 && a.producer != producer {
+            return Error("probe \(i) names another producer")
+        }
+        a.producer = producer
+        list.push(mut probes, take p)
+    }
+    let r = model.baseline.ScenarioRow(at: a, scenario: scenario, arm: arm, probes: probes)
+    match model.baseline.check_scenario(r) {
+        Ok(()) => Ok(r),
+        Error(e) => Error("scenario row refused: \(scenario_error_text(e))"),
+    }
+}
+
+/// The shared arm beside its isolated control, one line per probe.
+pub fn arms_table(
+    shared: model.baseline.ScenarioRow,
+    isolated: model.baseline.ScenarioRow,
+) -> String {
+    let mut out = "\(scenario_name(shared.scenario)): \(arm_name(shared.arm)) | isolated\n"
+    for i in 0u64 .. list.len(shared.probes) {
+        let (s, x) = (clone(shared.probes[i]), clone(isolated.probes[i]))
+        out = "\(out)probe \(i + 1u64) \(s.root)/\(x.root): compiled \(s.compiled) | \(x.compiled), reused \(s.reused) | \(x.reused), answer_ns \(s.finished_ns - s.started_ns) | \(x.finished_ns - x.started_ns), cpu_usec \(s.cpu_usec) | \(x.cpu_usec), peak_bytes \(s.peak_bytes) | \(x.peak_bytes), waits_usec cpu \(s.cpu_wait_usec) | \(x.cpu_wait_usec) memory \(s.memory_wait_usec) | \(x.memory_wait_usec) io \(s.io_wait_usec) | \(x.io_wait_usec)\n"
+    }
+    out
+}
+
 // ---- refusal text -------------------------------------------------------------------------
 
 pub fn attribution_text(e: model.baseline.AttributionError) -> String {
@@ -379,6 +606,44 @@ pub fn build_error_text(e: model.baseline.BuildError) -> String {
             compiled,
             reused,
         ) => "a \(cache_name(c)) build compiled \(compiled) and reused \(reused) units",
+        PhasesOverWall(p, w) => "phases sum to \(p) ns, past the \(w) ns wall",
+        Unexplained(w) => work_text(w),
+    }
+}
+
+fn work_text(w: model.baseline.Work) -> String {
+    match w {
+        HitWithUnits(c, r) => "a finished-artifact hit also compiled \(c) and reused \(r) units",
+        NoWork => string.from(
+            "the build compiled and reused nothing without a finished-artifact hit",
+        ),
+    }
+}
+
+pub fn scenario_error_text(e: model.baseline.ScenarioError) -> String {
+    match e {
+        ScenarioPins(a) => attribution_text(a),
+        ScenarioCache(c) => "a scenario starts warm, not \(cache_name(c))",
+        Shape(s) => "the probes do not form a \(scenario_name(s)) scenario",
+        ProbeDigest(i) => "probe \(i + 1u64) lacks a sha256 inputs, artifact or clean digest",
+        NoSpan(i) => "probe \(i + 1u64) finished before it started",
+        NotClean(i) => "probe \(i + 1u64) differs from a clean build of its sources",
+        NotIsolated(i) => "probe \(i + 1u64) is an isolated root's first build but reused units",
+        ProbeWork(i, w) => "probe \(i + 1u64): \(work_text(w))",
+        Crowded(i, n) => "probe \(i + 1u64) started with \(n) builds running",
+        OverCap(i, b) => "probe \(i + 1u64) peaked at \(b) bytes, past the per-build cap",
+        LastDiffers => string.from("the row's inputs or artifact are not its last probe's"),
+    }
+}
+
+pub fn arms_text(e: model.baseline.ArmsError) -> String {
+    match e {
+        ArmsSwapped => string.from(
+            "the first row is not the shared arm or the second not isolated",
+        ),
+        ScenarioDiffers => string.from("the arms measure different scenarios"),
+        ArmsDiffer(k) => "the arms differ in \(k)",
+        ProbesDiffer(i) => "probe \(i + 1u64) built different sources in each arm",
     }
 }
 
@@ -444,6 +709,41 @@ pub fn line(r: model.baseline.Row) -> String {
             std.json.builder_field_u64(mut b, "executable_bytes", x.executable_bytes)
             std.json.builder_field_u64(mut b, "compiled", x.compiled)
             std.json.builder_field_u64(mut b, "reused", x.reused)
+            std.json.builder_field_bool(mut b, "artifact_hit", x.artifact_hit)
+            std.json.builder_field_array(mut b, "phases")
+            for ph in x.phases {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "name", ph.name)
+                std.json.builder_field_u64(mut b, "ns", ph.ns)
+                std.json.end_object(mut b)
+            }
+            std.json.end_array(mut b)
+        },
+        Edit(x) => {
+            std.json.builder_field_str(mut b, "baseline", "scenario")
+            put_at(mut b, x.at)
+            std.json.builder_field_str(mut b, "scenario", scenario_name(x.scenario))
+            std.json.builder_field_str(mut b, "arm", arm_name(x.arm))
+            std.json.builder_field_array(mut b, "probes")
+            for p in x.probes {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "root", p.root)
+                std.json.builder_field_str(mut b, "inputs", p.inputs)
+                std.json.builder_field_u64(mut b, "compiled", p.compiled)
+                std.json.builder_field_u64(mut b, "reused", p.reused)
+                std.json.builder_field_bool(mut b, "artifact_hit", p.artifact_hit)
+                std.json.builder_field_str(mut b, "artifact", p.artifact)
+                std.json.builder_field_str(mut b, "clean", p.clean)
+                std.json.builder_field_u64(mut b, "started_ns", p.started_ns)
+                std.json.builder_field_u64(mut b, "finished_ns", p.finished_ns)
+                std.json.builder_field_u64(mut b, "cpu_usec", p.cpu_usec)
+                std.json.builder_field_u64(mut b, "peak_bytes", p.peak_bytes)
+                std.json.builder_field_u64(mut b, "cpu_wait_usec", p.cpu_wait_usec)
+                std.json.builder_field_u64(mut b, "memory_wait_usec", p.memory_wait_usec)
+                std.json.builder_field_u64(mut b, "io_wait_usec", p.io_wait_usec)
+                std.json.end_object(mut b)
+            }
+            std.json.end_array(mut b)
         },
         Runtime(x) => {
             std.json.builder_field_str(mut b, "baseline", "runtime")
@@ -526,6 +826,7 @@ pub fn row(text: String) -> Result[model.baseline.Row, String] {
         let kind = field(doc, "baseline")?
         let at = read_at(doc)?
         if kind == "build" {
+            let phases = phases_of(doc)?
             let x = model.baseline.BuildRow(
                 at: at,
                 step: step_of(field(doc, "step")?)?,
@@ -535,10 +836,55 @@ pub fn row(text: String) -> Result[model.baseline.Row, String] {
                 executable_bytes: count(doc, "executable_bytes")?,
                 compiled: count(doc, "compiled")?,
                 reused: count(doc, "reused")?,
+                artifact_hit: flag(doc, "artifact_hit")?,
+                phases: phases,
             )
             return match model.baseline.check_build(x) {
                 Ok(()) => Ok(Build(x)),
                 Error(e) => Error("build row refused: \(build_error_text(e))"),
+            }
+        }
+        if kind == "scenario" {
+            let Some(ps) = std.json.field(doc, "probes") else {
+                return Error(string.from("field probes is missing"))
+            }
+            let Some(n) = std.json.array_len(ps) else {
+                return Error(string.from("probes are not an array"))
+            }
+            let mut probes: List[model.baseline.Probe] = list.new()
+            for i in 0u64 .. n {
+                let Some(p) = std.json.array_get(ps, i) else {
+                    return Error(string.from("probes are not an array"))
+                }
+                list.push(
+                    mut probes,
+                    model.baseline.Probe(
+                        root: field(p, "root")?,
+                        inputs: field(p, "inputs")?,
+                        compiled: count(p, "compiled")?,
+                        reused: count(p, "reused")?,
+                        artifact_hit: flag(p, "artifact_hit")?,
+                        artifact: field(p, "artifact")?,
+                        clean: field(p, "clean")?,
+                        started_ns: count(p, "started_ns")?,
+                        finished_ns: count(p, "finished_ns")?,
+                        cpu_usec: count(p, "cpu_usec")?,
+                        peak_bytes: count(p, "peak_bytes")?,
+                        cpu_wait_usec: count(p, "cpu_wait_usec")?,
+                        memory_wait_usec: count(p, "memory_wait_usec")?,
+                        io_wait_usec: count(p, "io_wait_usec")?,
+                    ),
+                )
+            }
+            let x = model.baseline.ScenarioRow(
+                at: at,
+                scenario: scenario_of(field(doc, "scenario")?)?,
+                arm: arm_of(field(doc, "arm")?)?,
+                probes: probes,
+            )
+            return match model.baseline.check_scenario(x) {
+                Ok(()) => Ok(Edit(x)),
+                Error(e) => Error("scenario row refused: \(scenario_error_text(e))"),
             }
         }
         if kind == "runtime" {

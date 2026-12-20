@@ -4,8 +4,10 @@
 
 // ---- attribution ----------------------------------------------------------------------
 
-/// The cache state a build started from.
-pub type Cache: key = Cold | Warm | Hit
+/// The cache state a build started from. `Hit` is an all-member hit: every unit reused, none
+/// compiled. `Finished` is an explicit finished-artifact hit: the whole build was reused
+/// before any frontend work, so no unit was compiled or reused.
+pub type Cache: key = Cold | Warm | Hit | Finished
 
 /// Where a row came from. An archived row counts only once a fresh build reproduced its
 /// artifact digest; `reproduced` is that fresh digest.
@@ -77,7 +79,16 @@ fn digest(s: String) -> bool {
 
 // ---- build baseline -------------------------------------------------------------------
 
-pub type Step: key = SelfBuild | ColdApp | WarmEdit | CacheHit
+/// `ColdApp` builds with no code store; `ColdCheckpoint` builds into an empty one, which the
+/// compiler treats as a prior checkpoint and so takes its unfused path. `CacheHit` is the
+/// all-member hit; `ArtifactHit` is the finished-artifact hit it is measured against.
+pub type Step: key = SelfBuild | ColdApp | ColdCheckpoint | WarmEdit | CacheHit | ArtifactHit
+
+/// One compiler phase as `hirsel build --report-phases` measured it.
+pub type Phase: key {
+    name: String,
+    ns: u64
+}
 
 pub type BuildRow: key {
     at: Attribution,
@@ -87,7 +98,9 @@ pub type BuildRow: key {
     installed_bytes: u64,
     executable_bytes: u64,
     compiled: u64,
-    reused: u64
+    reused: u64,
+    artifact_hit: bool,
+    phases: List[Phase]
 }
 
 pub type BuildError: key =
@@ -96,14 +109,32 @@ pub type BuildError: key =
     | Zero(String)
     | ExecutableOverInstalled(u64, u64)
     | CacheUnproven(Cache, u64, u64)
+    | PhasesOverWall(u64, u64)
+    | Unexplained(Work)
 
-/// Whether the build's own unit counts show the cache state it claims: a cold build reuses
-/// nothing, a warm edit reuses some units and compiles some, and a hit compiles nothing.
-pub fn cache_shown(c: Cache, compiled: u64, reused: u64) -> bool {
+/// Work evidence no build can produce: a finished-artifact hit that also compiled or reused
+/// units, or a member build that did neither.
+pub type Work: key = HitWithUnits(u64, u64) | NoWork
+
+pub fn work_error(compiled: u64, reused: u64, artifact_hit: bool) -> Option[Work] {
+    if artifact_hit && (compiled > 0u64 || reused > 0u64) {
+        Some(HitWithUnits(compiled, reused))
+    } else if !artifact_hit && compiled == 0u64 && reused == 0u64 {
+        Some(NoWork)
+    } else {
+        None
+    }
+}
+
+/// Whether the build's own evidence shows the cache state it claims: a cold build reuses
+/// nothing, a warm edit reuses some units and compiles some, an all-member hit compiles
+/// nothing, and only a finished-artifact hit says it reused the finished artifact.
+pub fn cache_shown(c: Cache, compiled: u64, reused: u64, artifact_hit: bool) -> bool {
     match c {
-        Cold => reused == 0u64 && compiled > 0u64,
-        Warm => reused > 0u64 && compiled > 0u64,
-        Hit => reused > 0u64 && compiled == 0u64,
+        Cold => !artifact_hit && reused == 0u64 && compiled > 0u64,
+        Warm => !artifact_hit && reused > 0u64 && compiled > 0u64,
+        Hit => !artifact_hit && reused > 0u64 && compiled == 0u64,
+        Finished => artifact_hit && reused == 0u64 && compiled == 0u64,
     }
 }
 
@@ -112,8 +143,10 @@ pub fn step_cache(s: Step) -> Cache {
     match s {
         SelfBuild => Cold,
         ColdApp => Cold,
+        ColdCheckpoint => Cold,
         WarmEdit => Warm,
         CacheHit => Hit,
+        ArtifactHit => Finished,
     }
 }
 
@@ -125,7 +158,11 @@ pub fn check_build(r: BuildRow) -> Result[(), BuildError] {
     if step_cache(r.step) != r.at.cache {
         return Error(CacheDiffers(r.step, r.at.cache))
     }
-    if !cache_shown(r.at.cache, r.compiled, r.reused) {
+    match work_error(r.compiled, r.reused, r.artifact_hit) {
+        Some(w) => return Error(Unexplained(w)),
+        None => (),
+    }
+    if !cache_shown(r.at.cache, r.compiled, r.reused, r.artifact_hit) {
         return Error(CacheUnproven(r.at.cache, r.compiled, r.reused))
     }
     for (
@@ -143,6 +180,194 @@ pub fn check_build(r: BuildRow) -> Result[(), BuildError] {
     }
     if r.executable_bytes > r.installed_bytes {
         return Error(ExecutableOverInstalled(r.executable_bytes, r.installed_bytes))
+    }
+    // Phases run one after another inside the build, so together they fit its wall time.
+    let mut phased = 0u64
+    for ph in r.phases {
+        phased = int.saturating_add(phased, ph.ns)
+    }
+    if phased > r.wall_ns {
+        return Error(PhasesOverWall(phased, r.wall_ns))
+    }
+    Ok(())
+}
+
+// ---- edit scenarios -------------------------------------------------------------------
+
+/// Builds of one scenario that may run at once, and the peak memory each measured build may
+/// reach.
+pub const CONCURRENT_MAX: u64 = 2
+
+pub const MEMORY_CAP_BYTES: u64 = 2147483648
+
+/// How edits reach a code store. `SecondRoot`: a root builds, a second root with identical
+/// sources builds, then makes its first edit. `Divergent`: one root builds branch A, then B,
+/// then A again. `Concurrent`: a base build, then two roots build different edits at once.
+pub type Scenario: key = SecondRoot | Divergent | Concurrent
+
+/// `Shared`: every root builds into one code store. `Seeded`: each later root starts from a
+/// copy of the first root's store, for when roots cannot open one store. `Isolated`: each
+/// root starts from an empty store of its own.
+pub type Arm: key = Shared | Seeded | Isolated
+
+/// One build of a scenario, measured in its own cgroup scope. `inputs` is the source root
+/// the build reported; `clean` is the artifact a cold build of the same sources produced
+/// with no code store. Waits are pressure-stall microseconds the scope spent runnable but
+/// waiting for CPU, memory or IO.
+pub type Probe: key {
+    root: String,
+    inputs: String,
+    compiled: u64,
+    reused: u64,
+    artifact_hit: bool,
+    artifact: String,
+    clean: String,
+    started_ns: u64,
+    finished_ns: u64,
+    cpu_usec: u64,
+    peak_bytes: u64,
+    cpu_wait_usec: u64,
+    memory_wait_usec: u64,
+    io_wait_usec: u64
+}
+
+/// The attribution's inputs and artifact are those of the last probe.
+pub type ScenarioRow: key {
+    at: Attribution,
+    scenario: Scenario,
+    arm: Arm,
+    probes: List[Probe]
+}
+
+pub type ScenarioError: key =
+    ScenarioPins(AttributionError)
+    | ScenarioCache(Cache)
+    | Shape(Scenario)
+    | ProbeDigest(u64)
+    | NoSpan(u64)
+    | NotClean(u64)
+    | NotIsolated(u64)
+    | ProbeWork(u64, Work)
+    | Crowded(u64, u64)
+    | OverCap(u64, u64)
+    | LastDiffers
+
+fn overlap(a: Probe, b: Probe) -> bool {
+    a.started_ns < b.finished_ns && b.started_ns < a.finished_ns
+}
+
+fn shaped(s: Scenario, ps: List[Probe]) -> bool {
+    if list.len(ps) != 3u64 {
+        return false
+    }
+    let (a, b, c) = (clone(ps[0u64]), clone(ps[1u64]), clone(ps[2u64]))
+    match s {
+        SecondRoot => a.root != b.root
+            && b.root == c.root
+            && a.inputs == b.inputs
+            && c.inputs != b.inputs,
+        Divergent => a.root == c.root && a.inputs == c.inputs && b.inputs != a.inputs,
+        Concurrent => b.root != c.root
+            && b.inputs != a.inputs
+            && c.inputs != a.inputs
+            && overlap(b, c)
+            && a.finished_ns <= b.started_ns
+            && a.finished_ns <= c.started_ns,
+    }
+}
+
+/// A scenario row counts only when every probe's artifact is byte-identical to a clean build
+/// of its sources, its work evidence is possible, an isolated root's first build reused
+/// nothing (neither units nor a finished artifact), no probe started while more than
+/// CONCURRENT_MAX builds ran, and no probe peaked past MEMORY_CAP_BYTES.
+pub fn check_scenario(r: ScenarioRow) -> Result[(), ScenarioError] {
+    match check_attribution(r.at) {
+        Error(e) => return Error(ScenarioPins(e)),
+        Ok(()) => (),
+    }
+    if r.at.cache != Warm {
+        return Error(ScenarioCache(r.at.cache))
+    }
+    if !shaped(r.scenario, r.probes) {
+        return Error(Shape(r.scenario))
+    }
+    let n = list.len(r.probes)
+    let last = clone(r.probes[n - 1u64])
+    if r.at.inputs != last.inputs || r.at.artifact != last.artifact {
+        return Error(LastDiffers)
+    }
+    let mut seen: List[String] = list.new()
+    for i in 0u64 .. n {
+        let p = clone(r.probes[i])
+        if !digest(p.inputs) || !digest(p.artifact) || !digest(p.clean) {
+            return Error(ProbeDigest(i))
+        }
+        if p.finished_ns <= p.started_ns {
+            return Error(NoSpan(i))
+        }
+        match work_error(p.compiled, p.reused, p.artifact_hit) {
+            Some(w) => return Error(ProbeWork(i, w)),
+            None => (),
+        }
+        if p.artifact != p.clean {
+            return Error(NotClean(i))
+        }
+        if !list.contains(seen, p.root) {
+            if r.arm == Isolated && (p.reused != 0u64 || p.artifact_hit) {
+                return Error(NotIsolated(i))
+            }
+            list.push(mut seen, clone(p.root))
+        }
+        if p.peak_bytes > MEMORY_CAP_BYTES {
+            return Error(OverCap(i, p.peak_bytes))
+        }
+        let mut running = 0u64
+        for q in r.probes {
+            if q.started_ns <= p.started_ns && p.started_ns < q.finished_ns {
+                running += 1u64
+            }
+        }
+        if running > CONCURRENT_MAX {
+            return Error(Crowded(i, running))
+        }
+    }
+    Ok(())
+}
+
+pub type ArmsError: key = ArmsSwapped | ScenarioDiffers | ArmsDiffer(String) | ProbesDiffer(u64)
+
+/// A shared or seeded arm and its isolated control: the same scenario, producer and pins,
+/// building the same sources probe for probe.
+pub fn arms(shared: ScenarioRow, isolated: ScenarioRow) -> Result[(), ArmsError] {
+    if shared.arm == Isolated || isolated.arm != Isolated {
+        return Error(ArmsSwapped)
+    }
+    if shared.scenario != isolated.scenario {
+        return Error(ScenarioDiffers)
+    }
+    let (a, b) = (clone(shared.at), clone(isolated.at))
+    for (
+        name,
+        x,
+        y,
+    ) in [
+        ("source", clone(a.source), clone(b.source)),
+        ("target", clone(a.target), clone(b.target)),
+        ("cpu", clone(a.cpu), clone(b.cpu)),
+        ("machine", clone(a.machine), clone(b.machine)),
+        ("requested", clone(a.requested), clone(b.requested)),
+    ] {
+        if x != y {
+            return Error(ArmsDiffer(clone(name)))
+        }
+    }
+    if a.producer != b.producer {
+        return Error(ArmsDiffer("producer"))
+    }
+    for i in 0u64 .. list.len(shared.probes) {
+        if shared.probes[i].inputs != isolated.probes[i].inputs {
+            return Error(ProbesDiffer(i))
+        }
     }
     Ok(())
 }
@@ -291,7 +516,7 @@ pub fn runtime_row(
 
 // ---- comparison -----------------------------------------------------------------------
 
-pub type Row: key = Build(BuildRow) | Runtime(RuntimeRow)
+pub type Row: key = Build(BuildRow) | Runtime(RuntimeRow) | Edit(ScenarioRow)
 
 pub type CompareError: key =
     MixedBaselines
@@ -310,6 +535,12 @@ pub fn compare(base: Row, head: Row, retired: List[String]) -> Result[(), Compar
     let (a, b) = match (base, head) {
         (Build(x), Build(y)) => {
             if x.step != y.step {
+                return Error(StepDiffers)
+            }
+            (clone(x.at), clone(y.at))
+        },
+        (Edit(x), Edit(y)) => {
+            if x.scenario != y.scenario || x.arm != y.arm {
                 return Error(StepDiffers)
             }
             (clone(x.at), clone(y.at))
