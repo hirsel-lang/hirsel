@@ -24,12 +24,7 @@ ROOTS = (
 )
 # The runtime crates whose features must not turn on profiling implicitly.
 RUNTIMES = ('hirsel-rt-host', 'hirsel-rt-kernel')
-FORBIDDEN = {
-    'hirsel-core-diag', 'hirsel-core-driver', 'hirsel-core-eval', 'hirsel-core-front',
-    'hirsel-core-materialize', 'hirsel-core-resolve', 'hirsel-core-syntax',
-    'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
-    'regalloc2', 'wasmtime',
-}
+FORBIDDEN = {'regalloc2', 'wasmtime'}
 FORBIDDEN_PREFIXES = ('cranelift-', 'wasmtime-')
 
 

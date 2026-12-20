@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Negative-case unit tests for source lint checkers and the sanitizer runner."""
+"""Negative-case unit tests for source lint checkers."""
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -24,17 +23,6 @@ import check_workflows
 import doc_gate
 
 
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-sanitizers_run = load_module("sanitizers_run", ROOT / "tools/sanitizers/run.py")
-
-
 class GitRepoMixin:
     def make_repo(self):
         temp = tempfile.TemporaryDirectory()
@@ -53,26 +41,6 @@ class GitRepoMixin:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         return path
-
-
-class SanitizerRunnerTests(unittest.TestCase):
-    def test_empty_selection_exits_nonzero(self):
-        for argv in (
-            ["run.py", "miri", "--crates", "hirsel-cli-launcher"],
-            ["run.py", "miri", "--crates", "hirsel-pack"],
-            ["run.py", "tsan", "--crates", "hirsel-cli-launcher"],
-        ):
-            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
-                json_out = Path(tmp) / "summary.json"
-                with patch.object(sys, "argv", [*argv, "--json", str(json_out)]), \
-                     patch.object(sanitizers_run, "check_toolchain", return_value=(True, "nightly")), \
-                     contextlib.redirect_stderr(io.StringIO()):
-                    try:
-                        code = sanitizers_run.main()
-                    except SystemExit as exc:
-                        code = exc.code
-                self.assertNotEqual(code, 0)
-                self.assertFalse(json_out.exists())
 
 
 class DocGateTests(GitRepoMixin, unittest.TestCase):

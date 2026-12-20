@@ -34,7 +34,7 @@ TEST_FILES_ENV = {
 # paths they reach from CARGO_MANIFEST_DIR. A test runs from the project root
 # and sees only its declared inputs on the pool. Those inputs are part of its
 # cached verdict's key.
-RUNTIME_DATA = {}
+RUNTIME_DATA = {"hirsel-cli-launcher": ["core/programs/fleet/netns/socket_activation.py"]}
 
 # What a test binary reads at run time from its own crate, beyond the non-Rust
 # files in its own directory (`src/` or `tests/<name>/`: snapshots, ratchets

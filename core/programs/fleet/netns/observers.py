@@ -23,7 +23,7 @@ import sys
 NETWORK, RUNTIME, SR, COMPILER = 'network-4777e', 'runtime-9850', 'sr-30947h', 'compiler'
 HUBS = ('hub-a', 'hub-b')
 HTTPS_PORT = 8443
-ACTIVATE = Path(__file__).resolve().parents[4] / 'crates/hirsel-cli-launcher/src/launcher/fixtures/socket_activation.py'
+ACTIVATE = Path(__file__).resolve().with_name('socket_activation.py')
 
 
 def stub(source, observations):

@@ -35,7 +35,7 @@ with socket.socket(socket.AF_UNIX) as ctl:
 
     let edge_state = dir.path().join("edge-state");
     let edge_out = Command::new("python3")
-        .arg(manifest.join("src/launcher/fixtures/socket_activation.py"))
+        .arg(manifest.join("../../core/programs/fleet/netns/socket_activation.py"))
         .args(["127.0.0.1", "0", "0"])
         .arg(&driver)
         .args(["dev", "launcher"])

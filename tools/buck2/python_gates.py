@@ -25,8 +25,7 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-ownership-soundness-fuzz",
                             script="core/tools/test_ownership_soundness_fuzz.py", needs_llvm=False,
                             data=Raw('glob(["core/tools/ownership_soundness_*.py"]) + '
-                                     '["core/tools/contract_exec.py", "core/tools/case_progress.py", '
-                                     '"tools/sanitizers/run.py"]')))
+                                     '["core/tools/contract_exec.py", "core/tools/case_progress.py"]')))
     netns ="core/programs/fleet/netns"
     hooks = [f"{netns}/{name}.py" for name in ("observers", "holder", "two_hub", "run")]
     hooks.extend(["core/tools/bench_cpus.py", "//tools/toolchain-dist:hcfg.py", "//tools/lib:hcfg.py"])
@@ -34,7 +33,7 @@ def python_gates(out, reads, root):
                             needs_llvm=False, data=hooks))
     out.append("\n" + call("hirsel_script_test", name="test-fleet-launch", script=f"{netns}/test_launch.py",
                             needs_llvm=False, data=hooks + [f"{netns}/wake_holder.py",
-                            "crates/hirsel-cli-launcher/src/launcher/fixtures/socket_activation.py"]))
+                            f"{netns}/socket_activation.py"]))
     receipt = "tools/tests/fixtures/fleet-receipt"
     out.append("\n" + call("hirsel_script_test", name="test-fleet-receipt", script=f"{receipt}/test_receipt.py",
                             data=[f"{receipt}/{name}" for name in ("build.py", "hirsel.hcfg", "main.hirsel")],
@@ -403,7 +402,7 @@ def python_gates(out, reads, root):
          ["tools/capped", "tools/test-filter", "tools/consumers", event_log_source, "//tools/buck2:stall_watch.py"]),
         ("test-fmt-checkers", "tools/tests/fmt_checkers.py",
          ["tools/check_agent_docs.py", "tools/check_doc_refs.py", "tools/check_repo_hygiene.py", "tools/check_spec_narration.py",
-          "tools/check_workflows.py", "tools/doc_gate.py", "tools/doc_constants.py", "tools/sanitizers/run.py"]),
+          "tools/check_workflows.py", "tools/doc_gate.py", "tools/doc_constants.py"]),
         ("test-check-doc-refs", "tools/test_check_doc_refs.py", ["tools/check_doc_refs.py"]),
         ("test-check-file-lengths", "tools/test_check_file_lengths.py", source_checks),
         ("test-check-bug-classes", "tools/test_check_bug_classes.py",

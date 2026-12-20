@@ -28,16 +28,16 @@ class EngineFree(unittest.TestCase):
             crate(root, 'hirsel-compiler', '[dependencies]\nhirsel-check = { path = "../hirsel-check" }\n')
             crate(root, 'hirsel-check',
                   '[target.\'cfg(unix)\'.dependencies]\nlexer = { workspace = true }\n'
-                  '[build-dependencies]\nhirsel-core-driver = { path = "../hirsel-core-driver" }\n'
-                  '[dev-dependencies]\nhirsel-cranelift = { path = "../hirsel-cranelift" }\n')
-            crate(root, 'hirsel-core-driver')
-            crate(root, 'hirsel-cranelift')
+                  '[build-dependencies]\nwasmtime = { path = "../wasmtime" }\n'
+                  '[dev-dependencies]\ncranelift-codegen = { path = "../cranelift-codegen" }\n')
+            crate(root, 'wasmtime')
+            crate(root, 'cranelift-codegen')
             (root / 'Cargo.lock').write_text(
                 'version = 4\n\n'
                 + locked('hirsel-compiler', '0.1.0', ['hirsel-check'])
-                + locked('hirsel-check', '0.1.0', ['hirsel-core-driver', 'hirsel-cranelift', 'lexer 2.0.0'])
-                + locked('hirsel-core-driver', '0.1.0', [])
-                + locked('hirsel-cranelift', '0.1.0', [])
+                + locked('hirsel-check', '0.1.0', ['wasmtime', 'cranelift-codegen', 'lexer 2.0.0'])
+                + locked('wasmtime', '0.1.0', [])
+                + locked('cranelift-codegen', '0.1.0', [])
                 + locked('lexer', '1.0.0', [], registry=True)
                 + locked('lexer', '2.0.0', ['regalloc2'], registry=True)
                 + locked('regalloc2', '0.13.0', [], registry=True))

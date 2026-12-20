@@ -28,8 +28,7 @@ CRATES = 'crates/'
 # Crates the native runtime and compiler replace, deleted whole; nothing reads their platform
 # decisions any more. Delete this with them.
 RETIRING = tuple(f'crates/{name}/' for name in (
-    'hirsel-code-admission', 'hirsel-core-contained', 'hirsel-core-ir', 'hirsel-core-rt', 'hirsel-pack',
-    'hirsel-rt-contained'))
+    'hirsel-core-contained', 'hirsel-core-rt', 'hirsel-pack', 'hirsel-rt-contained'))
 # Directories whose whole purpose is one host OS (one file or directory per host).
 HOST_SEAMS = (
     'crates/hirsel-rt-kernel/src/host/',
