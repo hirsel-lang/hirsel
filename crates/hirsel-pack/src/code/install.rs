@@ -240,17 +240,17 @@ impl Loader {
         // whose sites or literals a cause can outlive never installs without one.
         let literals = module.literals();
         let cause_data = match config.cause_data {
-            Some(ops) if !module.sites().is_empty() || !literals.is_empty() => {
+            Some(create) if !module.sites().is_empty() || !literals.is_empty() => {
                 // SAFETY: `data_ptr..data_ptr + data_len` is Access::Write and exclusively ours.
                 let data_view = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
                 Some(
-                    (ops.create)(&data_view[literals.clone()], module.sites())
+                    create(&data_view[literals.clone()], module.sites())
                         .ok_or(Refusal::Capacity)?,
                 )
             }
             _ => None,
         };
-        if let Some(handle) = cause_data
+        if let Some(handle) = &cause_data
             && slots.iter().any(|s| s.0 == cause_owner_row)
         {
             let slot_off = 8 * cause_owner_row as usize;
@@ -258,15 +258,19 @@ impl Loader {
             host::write(&mut || unsafe {
                 let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
                 data_dst[slot_off..slot_off + 8]
-                    .copy_from_slice(&(handle.slot_addr as u64).to_le_bytes());
+                    .copy_from_slice(&(handle.slot_addr() as u64).to_le_bytes());
             });
         }
-        let data_range = match cause_data {
-            Some(handle) if handle.ro_literals_len != 0 => {
-                (words + literals.start, handle.ro_literals_len)
-            }
-            _ => (0, 0),
-        };
+        let data_row = cause_data.as_ref().and_then(|owner| {
+            let (base, len) = owner.literals();
+            (len != 0).then(|| DataRow {
+                start: (words + literals.start) as u32,
+                length: len as u32,
+                owner: owner.as_ptr().expose_provenance(),
+                ro_base: base.expose_provenance(),
+            })
+        });
+        let data_range = data_row.map_or((0, 0), |row| (row.start as usize, row.length as usize));
         let serial = room.slab.installs;
         let image = Arc::new(Image {
             private_runner_row,
@@ -276,7 +280,6 @@ impl Loader {
             text: t,
             data: d,
             bytes,
-            cause_data,
             entries: ImageEntries::Native {
                 entries: module.entries().collect(),
                 bindable: bindable.into_boxed_slice(),
@@ -301,13 +304,8 @@ impl Loader {
             .cohorts
             .get_mut(&cohort)
             .ok_or(Refusal::Capacity)?;
-        if let (Some(handle), true) = (cause_data, data_range.1 != 0) {
-            record.data_owners.push(DataRow {
-                start: data_range.0 as u32,
-                length: data_range.1 as u32,
-                owner: handle.owner,
-                ro_base: handle.ro_literals_base,
-            });
+        if let Some(row) = data_row {
+            record.data_owners.push(row);
         }
         let row = Owner {
             start: at as u32,

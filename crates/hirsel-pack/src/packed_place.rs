@@ -1,9 +1,9 @@
 use crate::binding::{Adapters, BoundRow, Storage};
+use crate::code::{BindingPublication, BindingSlot, Bindings, Checkout, Loader, Refusal, Worker};
 use crate::{
     ActivationError,
     bound_worker::{self, RunError},
 };
-use hirsel_code::{BindingPublication, BindingSlot, Bindings, Checkout, Loader, Refusal, Worker};
 use hirsel_core_ids::module_build::ExportSelection;
 use hirsel_mod::{BindingCandidate, ServingRecipe};
 use hirsel_rt_host::entry::ExecutionGrants;
@@ -36,7 +36,7 @@ pub struct PackedImage {
 
 impl PackedImage {
     pub fn open(
-        installer: &hirsel_code::ServingInstaller,
+        installer: &crate::code::ServingInstaller,
         recipe: &ServingRecipe,
         source: &(impl hirsel_mod::Source + ?Sized),
         assembly_digest: hirsel_core_ids::ContentHash,
@@ -56,7 +56,7 @@ impl PackedImage {
     }
 
     pub fn live(
-        installer: &hirsel_code::ServingInstaller,
+        installer: &crate::code::ServingInstaller,
         recipe: &ServingRecipe,
         assembly_digest: hirsel_core_ids::ContentHash,
     ) -> Result<Option<Self>, Refusal> {
@@ -172,7 +172,7 @@ impl From<std::io::Error> for PackedError {
 pub enum PackedError {
     Entry(Refusal),
     Activation(ActivationError),
-    Slot(hirsel_code::Stop),
+    Slot(crate::code::Stop),
     Worker(RunError),
     Admission(std::io::ErrorKind),
     Draining(u64),
@@ -311,7 +311,7 @@ impl PackedSlot {
             Registration::Replacement(execution, _) => Arc::clone(execution),
             _ => Arc::new(
                 Execution::in_pool(image.pool)
-                    .ok_or(PackedError::Slot(hirsel_code::Stop::WrongPool))?,
+                    .ok_or(PackedError::Slot(crate::code::Stop::WrongPool))?,
             ),
         };
         let candidate = match &registration {
@@ -477,7 +477,7 @@ struct ServingDirectory {
     routes: Arc<Routes>,
     captures: Box<[Capture]>,
     table: usize,
-    transfer: hirsel_code::BindingHandoff,
+    transfer: crate::code::BindingHandoff,
 }
 
 impl hirsel_rt_host::runner_bindings::Installed for ServingDirectory {
@@ -548,10 +548,6 @@ impl PlaceStop {
 
     pub fn request_drain(&self, request: &hirsel_rt_host::entry::StopRequest) {
         request.request(&self.0)
-    }
-
-    pub fn end_reason(&self) -> Option<hirsel_rt_kernel::run_stop::EndReason> {
-        self.0.end_reason()
     }
 }
 

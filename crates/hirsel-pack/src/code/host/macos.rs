@@ -23,7 +23,7 @@ pub(crate) fn page() -> usize {
 fn failed(what: &str) -> io::Error {
     let error = io::Error::last_os_error();
     #[cfg(test)]
-    eprintln!("hirsel-code: {what}: {error}");
+    eprintln!("hirsel-pack: {what}: {error}");
     let _ = what;
     error
 }
@@ -33,7 +33,7 @@ pub(crate) fn register() -> io::Result<()> {
     match unsafe { pthread_jit_write_protect_supported_np() } {
         0 => {
             #[cfg(test)]
-            eprintln!("hirsel-code: this process has no JIT write window");
+            eprintln!("hirsel-pack: this process has no JIT write window");
             Err(io::ErrorKind::Unsupported.into())
         }
         _ => Ok(()),
@@ -142,7 +142,7 @@ pub(crate) fn write(work: &mut dyn FnMut()) {
             }
         };
         std::thread::Builder::new()
-            .name("hirsel-code-loader".into())
+            .name("hirsel-pack-loader".into())
             .spawn(run)
             .expect("the loader thread");
         Mutex::new(jobs)
@@ -225,7 +225,7 @@ pub(crate) fn stopped(thread: u32) -> i32 {
 
 fn refused(what: &str, code: i32) -> io::Error {
     #[cfg(test)]
-    eprintln!("hirsel-code: {what}: kern_return {code:#x}");
+    eprintln!("hirsel-pack: {what}: kern_return {code:#x}");
     io::Error::other(format!("{what}: kern_return {code:#x}"))
 }
 

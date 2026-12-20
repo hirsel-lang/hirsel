@@ -1,31 +1,8 @@
+use crate::code::{Config, Loader, Refusal};
 use crate::runtime;
-use hirsel_code::{CauseDataHandle, CauseDataOps, Config, Loader, Refusal};
 use hirsel_mod::Mask;
-use hirsel_rt_kernel::cause_data::{CauseData, CauseDataRef};
+use hirsel_rt_kernel::cause_data::CauseData;
 use hirsel_rt_kernel::fiber::ArmError;
-
-fn create_cause_data(literals: &[u8], sites: &[u8]) -> Option<CauseDataHandle> {
-    let data = CauseData::new(literals, sites)?;
-    let slot_addr = data.slot_addr();
-    let (ro_ptr, ro_len) = data.literals();
-    let owner = CauseDataRef::into_raw(data).addr();
-    Some(CauseDataHandle {
-        owner,
-        slot_addr,
-        ro_literals_base: ro_ptr.addr(),
-        ro_literals_len: ro_len,
-    })
-}
-
-unsafe fn retain_cause_data(owner: usize) {
-    // SAFETY: `hirsel-code` calls this under hazard protection while the owner is live.
-    unsafe { CauseData::retain(std::ptr::with_exposed_provenance(owner)) };
-}
-
-unsafe fn release_cause_data(owner: usize) {
-    // SAFETY: `hirsel-code` transfers the image's owned count after hazard drain.
-    unsafe { CauseData::release(std::ptr::with_exposed_provenance(owner)) };
-}
 
 pub(crate) fn config(
     row: fn(u32) -> Option<usize>,
@@ -36,7 +13,7 @@ pub(crate) fn config(
     retired_bytes: u64,
 ) -> Config {
     Config {
-        abi: Config::module_abi(),
+        abi: hirsel_mod::abi(),
         policy,
         mask,
         band_bytes,
@@ -45,11 +22,7 @@ pub(crate) fn config(
         batch: Config::BATCH,
         row: Box::new(row),
         prelinked: &[],
-        cause_data: Some(CauseDataOps {
-            create: create_cause_data,
-            retain: retain_cause_data,
-            release: release_cause_data,
-        }),
+        cause_data: Some(CauseData::new),
     }
 }
 
@@ -120,11 +93,7 @@ pub(super) fn register(loader: &'static Loader, serving: bool) -> Result<(), Ref
 /// `loader` is the loader of the band this was registered with.
 unsafe fn resolve(loader: *const (), pc: usize) -> Option<hirsel_rt_kernel::code::Hit> {
     // SAFETY: the caller passes the loader `start` registered, which is never dropped.
-    let hit = unsafe { &*loader.cast::<Loader>() }.resolve(pc)?;
-    Some(hirsel_rt_kernel::code::Hit {
-        digest: hit.digest,
-        offset: hit.offset,
-    })
+    unsafe { &*loader.cast::<Loader>() }.resolve(pc)
 }
 
 /// The loader's lock-free data-band literal lookup in the shape the runtime calls.
@@ -139,7 +108,7 @@ unsafe fn resolve_literal(
     // SAFETY: the caller passes the loader `start` registered, which is never dropped.
     let (owner, relocated) = unsafe { &*loader.cast::<Loader>() }.resolve_literal(ptr, len)?;
     Some(hirsel_rt_kernel::code::LiteralOwner {
-        owner: std::ptr::with_exposed_provenance(owner),
+        owner: owner.into_raw(),
         relocated: std::ptr::with_exposed_provenance(relocated),
     })
 }

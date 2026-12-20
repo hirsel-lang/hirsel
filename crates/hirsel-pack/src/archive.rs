@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+pub mod code;
 mod pools;
+pub use pools::Refused;
 use pools::pool;
 mod runtime;
 

@@ -41,18 +41,28 @@ impl RawCode {
     }
 
     /// The owning image's module digest, if dynamically loaded or prelinked.
-    pub fn digest(&self) -> Option<ContentHash> {
+    #[cfg(test)]
+    pub(super) fn digest(&self) -> Option<ContentHash> {
         self.image.as_ref().map(|img| img.digest)
     }
 
     /// The owning image's independent R/NX cause data owner pointer, if established.
-    pub fn cause_owner(&self) -> Option<usize> {
-        self.image
-            .as_ref()
-            .and_then(|img| img.cause_data.map(|h| h.owner))
+    #[cfg(test)]
+    pub(crate) fn cause_owner(&self) -> Option<usize> {
+        Some(
+            self.image
+                .as_ref()?
+                .retire
+                .as_ref()?
+                .cause_data
+                .as_ref()?
+                .as_ptr()
+                .addr(),
+        )
     }
 
-    pub fn data(&self) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> Option<usize> {
         self.image.as_ref().map(|image| image.data)
     }
 }
@@ -204,7 +214,7 @@ impl Loader {
     /// Used when a Unit spawns onto loaded code so the Unit owns its generation
     /// through end publication (PACK-14).
     pub fn pin_pc(&self, pc: usize) -> Option<CodePin> {
-        Some(CodePin(Some(self.image_at(pc)?)))
+        self.image_at(pc).map(Image::pin)
     }
 
     pub fn raw_slot(&self) -> RawSlot {

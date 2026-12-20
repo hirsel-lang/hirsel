@@ -318,7 +318,7 @@ def python_gates(out, reads, root):
                            data=["tools/rust_mutants.py",
                                  "crates/hirsel-rt-host/src/os_tls/cache.rs",
                                  "crates/hirsel-guard/src/admission/budget.rs",
-                                 "crates/hirsel-code/src/slot.rs",
+                                 "crates/hirsel-pack/src/code/slot.rs",
                                  "crates/hirsel-client/src/tap.rs"]))
     out.append("\n" + call("hirsel_script_test", name="test-hirsel-mutants", script="tools/test_hirsel_mutants.py", needs_llvm=False,
                            data=["tools/hirsel_mutants.py", "core/programs/store/store-tiered-cache.hirsel"]))

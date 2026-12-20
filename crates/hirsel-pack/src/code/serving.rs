@@ -53,6 +53,7 @@ impl super::Slab {
 
 pub(crate) struct Place {
     recipe: ServingRecipe,
+    #[cfg(test)]
     class_install: usize,
     bindings: Weak<Bindings>,
 }
@@ -61,6 +62,7 @@ pub(crate) struct Place {
 pub struct ServingInstallation {
     root: ContentHash,
     bindings: Arc<Bindings>,
+    #[cfg(test)]
     class_install: usize,
 }
 
@@ -70,7 +72,8 @@ impl ServingInstallation {
     }
 
     /// Host entry in the process-entry ABI, pinned through this installation.
-    pub fn class_install(&self) -> usize {
+    #[cfg(test)]
+    fn class_install(&self) -> usize {
         self.class_install
     }
 
@@ -82,16 +85,12 @@ impl ServingInstallation {
 /// Pins the Prepare wrapper and its binding table through the last Unit.
 pub struct PrepareInstallation {
     prepare: usize,
-    bindings: Arc<Bindings>,
+    _bindings: Bindings,
 }
 
 impl PrepareInstallation {
     pub fn prepare(&self) -> usize {
         self.prepare
-    }
-
-    pub fn bindings(&self) -> &Arc<Bindings> {
-        &self.bindings
     }
 }
 
@@ -179,7 +178,7 @@ impl ServingInstaller {
         let bindings = installed.directory(&module)?.ok_or(Refusal::NoEntry)?;
         Ok(PrepareInstallation {
             prepare: installed.0.text + entry.text as usize,
-            bindings: Arc::new(bindings),
+            _bindings: bindings,
         })
     }
 
@@ -206,6 +205,7 @@ impl ServingInstaller {
         if place.recipe != *recipe {
             return Ok(None);
         }
+        #[cfg(test)]
         let class_install = place.class_install;
         if slab.quarantined.contains(&assembly_digest) {
             return Err(Refusal::Quarantined);
@@ -219,10 +219,11 @@ impl ServingInstaller {
         if !live.is_some_and(|live| Arc::ptr_eq(&live, &image)) {
             return Ok(None);
         }
-        let image = shared.settled(slab, image, true)?;
+        let _image = shared.settled(slab, image, true)?;
         Ok(Some(ServingInstallation {
             root: recipe.root,
-            class_install: image.text + class_install,
+            #[cfg(test)]
+            class_install: _image.text + class_install,
             bindings,
         }))
     }
@@ -401,6 +402,7 @@ impl ServingInstaller {
                     assembly_digest,
                     Place {
                         recipe: recipe.clone(),
+                        #[cfg(test)]
                         class_install: install.text as usize,
                         bindings: Arc::downgrade(&bindings),
                     },
@@ -411,6 +413,7 @@ impl ServingInstaller {
         drop(slab);
         Ok(ServingInstallation {
             root: recipe.root,
+            #[cfg(test)]
             class_install: installed.0.text + install.text as usize,
             bindings,
         })

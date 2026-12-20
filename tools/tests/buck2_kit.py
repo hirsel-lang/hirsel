@@ -12,7 +12,7 @@ class NativeKitAliases(unittest.TestCase):
     def test_execution_units_stay_on_the_producer(self):
         platforms = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
         graph = Resolution.__new__(Resolution)
-        graph.preferred = {'hirsel-code-admission': 'admission', 'hirsel-code': 'loader'}
+        graph.preferred = {'hirsel-code-admission': 'admission'}
         graph.runtime_unit = lambda features: 'base'
         graph.label = lambda key: '//:' + key
         graph.units = {'base': {'variants': {}}, 'admission': {'variants': {}}}
@@ -34,7 +34,7 @@ class NativeKitAliases(unittest.TestCase):
                 rules[name] = (ast.literal_eval(attrs['actual']), ast.literal_eval(attrs['platform']))
             expected = {}
             for name in ('kernel', 'provider', 'supervisor', 'loader'):
-                label = name if name == 'loader' else name + '-' + arch
+                label = 'hirsel-core-rt-standalone-base-native-host' if name == 'loader' else name + '-' + arch
                 expected['kit-' + name] = ('//:' + label, 'root//tools/buck2:runtime-' + arch)
             for output in platforms.values():
                 expected['kit-provider-' + output] = ('//:provider-' + output, 'root//tools/buck2:runtime-' + output)

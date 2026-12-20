@@ -4,9 +4,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use hirsel_code::{
-    BorrowToken, CodePin as LoaderPin, Loader, RawCode, RawSlot, Refusal, Stop, Worker,
-};
+use crate::code::{BorrowToken, Loader, RawCode, RawSlot, Refusal, Stop, Worker};
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::Malformed;
 use hirsel_rt_kernel::code::CodeOps;
@@ -72,16 +70,6 @@ impl ThreadDispatch {
 
 thread_local! {
     static DISPATCH: RefCell<ThreadDispatch> = RefCell::new(ThreadDispatch::new());
-}
-
-fn wrap_pin(pin: LoaderPin) -> RtPin {
-    let boxed = Box::into_raw(Box::new(pin));
-    unsafe fn drop_pin(ptr: *const ()) {
-        // SAFETY: created by `Box::into_raw(Box::new(pin))` in `wrap_pin`.
-        drop(unsafe { Box::from_raw(ptr.cast_mut().cast::<LoaderPin>()) });
-    }
-    // SAFETY: `drop_pin` matches `boxed` and runs at most once.
-    unsafe { RtPin::from_raw(boxed.cast(), drop_pin) }
 }
 
 fn malformed_str(m: Malformed) -> &'static str {
@@ -211,7 +199,7 @@ pub(crate) unsafe fn prelinked_bind(
 pub(crate) unsafe fn pin(loader: *const (), pc: usize) -> Option<RtPin> {
     // SAFETY: `start` leaked that loader.
     let loader = unsafe { &*loader.cast::<Loader>() };
-    loader.pin_pc(pc).map(wrap_pin)
+    loader.pin_pc(pc)
 }
 
 unsafe fn code_share(code: *mut u8) -> *mut u8 {
@@ -328,7 +316,7 @@ unsafe fn promote_borrows(task: usize, out: &mut Vec<(u64, RtPin)>) {
                 let mut borrow = state.active.remove(i);
                 if let Some(worker) = state.workers.get_mut(&borrow.pool_id) {
                     let pin = worker.promote(&mut borrow.token);
-                    out.push((borrow.id, wrap_pin(pin)));
+                    out.push((borrow.id, pin));
                 }
             } else {
                 i += 1;

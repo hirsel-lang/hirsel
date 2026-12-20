@@ -1,6 +1,6 @@
-use hirsel_code::{Loader, RawCode, RawSlot, TARGET, Worker};
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Backend, Entry, Fixup, Header, Image, Kind, NO_DESCRIPTOR, Span};
+use hirsel_pack::{Loader, RawCode, RawSlot, TARGET, Worker};
 
 const SIGNATURE: ContentHash = ContentHash([9; 32]);
 const IDENTITY: ContentHash = ContentHash([0xaa; 32]);

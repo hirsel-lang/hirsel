@@ -1,4 +1,4 @@
-use super::{Image, Refusal, Shared, Stop};
+use super::{CodePin, Image, Refusal, Shared, Stop};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -298,17 +298,6 @@ impl RawSlot {
     }
 }
 
-/// Owning pin on a loaded image generation, used when a parked continuation
-/// leaves worker custody or a Unit owns its generation through end publication.
-#[derive(Clone)]
-pub struct CodePin(pub(super) Option<Arc<Image>>);
-
-impl CodePin {
-    pub const fn static_pin() -> Self {
-        Self(None)
-    }
-}
-
 pub struct BorrowToken {
     worker: u64,
     kind: BorrowKind,
@@ -463,12 +452,12 @@ impl Worker {
     pub fn promote(&mut self, token: &mut BorrowToken) -> CodePin {
         self.assert_owns(token);
         let pin = match &mut token.kind {
-            BorrowKind::Row(at) => self.release_row(*at, |row| CodePin(row.code.0.clone())),
-            BorrowKind::Owned(image) => CodePin(image.take()),
-            BorrowKind::Promoted => CodePin::static_pin(),
+            BorrowKind::Row(at) => self.release_row(*at, |row| row.code.0.clone()),
+            BorrowKind::Owned(image) => image.take(),
+            BorrowKind::Promoted => None,
         };
         token.kind = BorrowKind::Promoted;
-        pin
+        pin.map_or_else(CodePin::empty, Image::pin)
     }
 
     fn release_row<R>(&mut self, at: usize, keep: impl FnOnce(&Row) -> R) -> R {

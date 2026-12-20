@@ -171,25 +171,12 @@ fn pure_loader_refuses_staged_compiler_socket_imports() {
 
 static REFUSES_OWNER: AtomicBool = AtomicBool::new(false);
 
-fn owner(literals: &[u8], _: &[u8]) -> Option<CauseDataHandle> {
+fn owner(literals: &[u8], sites: &[u8]) -> Option<CauseDataRef> {
     if REFUSES_OWNER.load(Ordering::Relaxed) {
         return None;
     }
-    let copy: &'static [u8] = Box::leak(literals.into());
-    let word: &'static usize = Box::leak(Box::new(copy.as_ptr() as usize));
-    Some(CauseDataHandle {
-        owner: std::ptr::from_ref(word) as usize,
-        slot_addr: std::ptr::from_ref(word) as usize,
-        ro_literals_base: copy.as_ptr() as usize,
-        ro_literals_len: copy.len(),
-    })
+    hirsel_rt_kernel::cause_data::CauseData::new(literals, sites)
 }
-
-const OWNERS: CauseDataOps = CauseDataOps {
-    create: owner,
-    retain: |_| {},
-    release: |_| {},
-};
 
 fn load(loader: &Loader, bytes: &[u8]) -> Result<RawCode, Refusal> {
     if let Ok(module) = Module::parse(bytes) {
@@ -442,7 +429,7 @@ fn a_loaded_entry_runs_and_a_refused_module_installs_nothing() {
     assert_eq!(refused(&|_| {}, &full), Some(Refusal::Capacity));
 
     let owned = Loader::new(Config {
-        cause_data: Some(OWNERS),
+        cause_data: Some(owner),
         ..config()
     })
     .unwrap();
@@ -457,7 +444,11 @@ fn a_loaded_entry_runs_and_a_refused_module_installs_nothing() {
     let literal = owned
         .resolve_literal(kept.data().unwrap() + hirsel_mod::SLOTS, 8)
         .unwrap();
-    // SAFETY: the law owner's copy of the literal word lives as long as the process.
+    assert_eq!(literal.0.ref_count(), 2);
+    drop(kept);
+    owned.reclaim().unwrap();
+    assert_eq!(literal.0.ref_count(), 1);
+    // SAFETY: the retained owner in literal.0 pins the copied word through this read.
     assert_eq!(unsafe { *(literal.1 as *const u64) }, 2000);
 
     let next = load(&loader, &image(3000).encode()).unwrap();
@@ -500,7 +491,7 @@ fn a_dead_cohort_faults_and_its_range_is_published_again() {
     assert_eq!(loader.installed(), 0);
     assert_eq!(host::protection(text), host::LIVE);
     assert_eq!(host::protection(loader.0.data(0)), "---p");
-    let name = "tests::a_dead_cohort_faults_and_its_range_is_published_again";
+    let name = "code::tests::a_dead_cohort_faults_and_its_range_is_published_again";
     let ended = child(name, "jump".as_ref());
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&ended),
@@ -717,8 +708,8 @@ fn a_code_address_resolves_to_its_image_and_a_fault_quarantines_it() {
         }
         std::process::exit(1);
     }
-    let path = std::env::temp_dir().join(format!("hirsel-code-law-{}", std::process::id()));
-    let name = "tests::a_code_address_resolves_to_its_image_and_a_fault_quarantines_it";
+    let path = std::env::temp_dir().join(format!("hirsel-pack-law-{}", std::process::id()));
+    let name = "code::tests::a_code_address_resolves_to_its_image_and_a_fault_quarantines_it";
     assert_eq!(child(name, path.as_os_str()).code(), Some(0));
     let said = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();

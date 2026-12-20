@@ -1,4 +1,4 @@
-use hirsel_code::Config;
+mod code;
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::Mask;
 use hirsel_rt_kernel::run_stop::Execution;
@@ -6,10 +6,12 @@ use hirsel_rt_kernel::run_stop::Execution;
 mod binding;
 mod bound_worker;
 pub mod packed_place;
+pub use crate::code::{
+    BindingSlot, Config, Loader, RawCode, RawSlot, Refusal, ServingInstaller, Stop, TARGET, Worker,
+};
 pub use binding::{ActivationError, RegisterRefusal};
 pub use bound_worker::RunError;
-pub use hirsel_code::{BindingSlot, Refusal, ServingInstaller, Stop, TARGET};
-pub mod rows;
+mod rows;
 mod runtime;
 
 #[cfg(test)]
@@ -72,10 +74,7 @@ pub fn report(execution: &Execution) -> Option<Report> {
         let (_, band) = hirsel_rt_kernel::code::pools()
             .find(|(_, band)| (band.low..band.high).contains(&fault.pc))?;
         // SAFETY: a registered band is one of `start`'s.
-        unsafe { loader_of(band) }.fault(hirsel_code::Hit {
-            digest: hit.digest,
-            offset: hit.offset,
-        })
+        unsafe { loader_of(band) }.fault(hit)
     });
     Some(Report {
         pc: fault.pc,

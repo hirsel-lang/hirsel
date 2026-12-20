@@ -1,7 +1,7 @@
 //! What the loader does with dead code (PACK-4 step 5): retiring a dead image and
 //! recycling a dead cohort.
 
-use super::{CauseDataHandle, ContentHash, Image, Refusal, Shared, Slab, State, TARGET, host};
+use super::{CauseDataRef, ContentHash, Image, Refusal, Shared, Slab, State, TARGET, host};
 use hirsel_core_layout::Arch;
 use host::Access;
 use std::ptr::null_mut;
@@ -24,7 +24,7 @@ pub(super) struct Retire {
     pub(super) data: (usize, usize),
     pub(super) bytes: u64,
     pub(super) retired: bool,
-    pub(super) cause_data: Option<CauseDataHandle>,
+    pub(super) cause_data: Option<CauseDataRef>,
 }
 
 // SAFETY: `next` is read only by the thread that took the whole pending list.
@@ -39,10 +39,6 @@ impl Drop for Shared {
             // SAFETY: the list owns each record on it and nothing else reaches the list.
             let record = unsafe { Box::from_raw(next) };
             next = record.next;
-            if let (Some(handle), Some(ops)) = (record.cause_data, &self.config.cause_data) {
-                // SAFETY: `Shared` is being dropped so no lookup can observe this owner.
-                unsafe { (ops.release)(handle.owner) };
-            }
         }
         if self.config.band_bytes > 0 {
             host::release(self.base, 2 * self.config.band_bytes);
@@ -143,6 +139,8 @@ impl Shared {
             let record = unsafe { Box::from_raw(next) };
             next = record.next;
             self.retire(slab, &record);
+            // The row is gone and every reader that could have observed it has drained.
+            drop(record.cause_data);
         }
         match self.unrevoked.load(Ordering::Relaxed) {
             0 => Ok(()),
@@ -178,11 +176,6 @@ impl Shared {
             self.table.change((at, at + length), &[]);
             // Returns when no reader holds the row, so the owner can go below.
             self.data_table.change((from, from + bytes), &[]);
-        }
-        if let (Some(handle), Some(ops)) = (record.cause_data, &self.config.cause_data) {
-            // SAFETY: the image's data-table row is gone and no reader holds it;
-            // this is the image's one count (surviving causes hold their own).
-            unsafe { (ops.release)(handle.owner) };
         }
         let Some((id, cohort)) = cohort else { return };
         cohort.live -= 1;

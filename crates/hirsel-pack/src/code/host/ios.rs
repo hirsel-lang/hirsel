@@ -3,10 +3,7 @@
 use super::Access;
 use std::io;
 
-#[cfg(target_os = "macos")]
-pub(crate) const HOST_TARGET: hirsel_core_layout::Target =
-    hirsel_core_layout::Target::Aarch64Darwin;
-#[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+#[cfg(not(target_abi = "sim"))]
 pub(crate) const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::Aarch64Ios;
 #[cfg(target_abi = "sim")]
 pub(crate) const HOST_TARGET: hirsel_core_layout::Target =

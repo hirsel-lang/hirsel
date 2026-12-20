@@ -24,7 +24,7 @@ const DEV: DevBinding = DevBinding {
 fn module(name: &str) -> hirsel_mod::Image {
     let mut image = hirsel_mod::Image {
         header: hirsel_mod::Header {
-            target: hirsel_code::TARGET,
+            target: crate::code::TARGET,
             backend: hirsel_mod::Backend::Cranelift,
             policy: 0,
             abi: hirsel_mod::abi(),
@@ -113,7 +113,7 @@ fn module(name: &str) -> hirsel_mod::Image {
     image
 }
 
-fn install(installer: &hirsel_code::ServingInstaller, name: &str) -> PackedImage {
+fn install(installer: &crate::code::ServingInstaller, name: &str) -> PackedImage {
     let bytes = module(name).encode();
     let digest = hirsel_mod::digest(&bytes);
     let installed = installer.install(&bytes, digest).unwrap();

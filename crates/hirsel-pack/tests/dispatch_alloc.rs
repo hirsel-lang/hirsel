@@ -1,7 +1,7 @@
 #[path = "../examples/gates/leaf.rs"]
 mod leaf;
 
-use hirsel_code::{Config, Loader};
+use hirsel_pack::{Config, Loader};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 

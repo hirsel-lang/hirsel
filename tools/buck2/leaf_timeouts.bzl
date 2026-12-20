@@ -81,7 +81,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-cli-launcher-unittest-openat2.launcher.spawn.tests.socket_activation_works_without_operator_listen_and_refuses_unlistened": 2806,
     "hirsel-cli-launcher-unittest-openat2.sealed_laws.secret_status_manifest_reconciliation": 2806,
     "hirsel-client-test-live": 1301,
-    "hirsel-code-unittest": 600,
     "hirsel-compiler-unittest": 1293,
     "hirsel-config-schema-unittest": 600,
     "hirsel-core-ids-unittest": 600,

@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use hirsel_code::{Loader, RawCode};
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Backend, Entry, Fixup, Header, Kind, Mask, NO_DESCRIPTOR, SLOTS, Span};
 use hirsel_rt_kernel::run_stop::EndReason;
@@ -44,7 +43,7 @@ fn loader() -> &'static Loader {
 }
 
 fn x86() -> bool {
-    match hirsel_code::TARGET.arch() {
+    match crate::code::TARGET.arch() {
         hirsel_core_layout::Arch::X86_64 => true,
         hirsel_core_layout::Arch::Aarch64 => false,
     }
@@ -116,7 +115,7 @@ fn module(
 ) -> Vec<u8> {
     hirsel_mod::Image {
         header: Header {
-            target: hirsel_code::TARGET,
+            target: crate::code::TARGET,
             backend: Backend::Cranelift,
             policy: 0,
             abi: hirsel_mod::abi(),
@@ -446,7 +445,7 @@ fn cause_module(seed: u64, literal: &[u8], sites: Vec<u8>) -> Vec<u8> {
     coreir[..8].copy_from_slice(&seed.to_le_bytes());
     hirsel_mod::Image {
         header: Header {
-            target: hirsel_code::TARGET,
+            target: crate::code::TARGET,
             backend: Backend::Cranelift,
             policy: 0,
             abi: hirsel_mod::abi(),

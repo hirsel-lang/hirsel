@@ -1,11 +1,11 @@
 use super::{BorrowKind, RawSlot, Worker};
-use crate::{Config, Loader, RawCode};
+use crate::code::{Config, Loader, RawCode};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn slot() -> (Loader, RawSlot) {
     let loader = Loader::new(Config {
         band_bytes: 0,
-        ..crate::tests::config()
+        ..crate::code::tests::config()
     })
     .unwrap();
     let slot = loader.raw_slot();

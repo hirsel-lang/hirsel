@@ -1,4 +1,4 @@
-use hirsel_code::Bindings;
+use crate::code::Bindings;
 use hirsel_mod::{BindingCandidate, BindingOperation};
 use hirsel_rt_kernel::Context;
 use std::alloc::Layout;

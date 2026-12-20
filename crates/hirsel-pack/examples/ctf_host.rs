@@ -1,7 +1,7 @@
-use hirsel_code::{Loader, RawCode};
 use hirsel_compiler::{Caps, Refusal, Request, Service};
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Backend, Mask, Module};
+use hirsel_pack::{Loader, RawCode};
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::process::Config;
 use hirsel_rt_kernel::run_stop::EndReason;
@@ -172,7 +172,7 @@ impl Host {
 
         let request = Request {
             files: &[(file, source)],
-            target: hirsel_code::TARGET,
+            target: hirsel_pack::TARGET,
             backend: self.backend,
             policy: 0,
         };

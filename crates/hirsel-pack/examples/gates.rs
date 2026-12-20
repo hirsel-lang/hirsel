@@ -11,8 +11,8 @@
 
 #[path = "gates/leaf.rs"]
 mod leaf;
-use hirsel_code::{Config, Loader, RawCode, TARGET};
 use hirsel_mod::{Class, Mask, Module};
+use hirsel_pack::{Config, Loader, RawCode, TARGET};
 use leaf::{call, dispatch, load, shaped};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

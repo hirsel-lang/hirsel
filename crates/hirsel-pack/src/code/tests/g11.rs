@@ -205,7 +205,7 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
     assert_eq!(loader.unrevoked(), 0);
     for role in ["entry", "tail"] {
         let status = child(
-            "tests::g11::retired_text_traps_while_its_shared_page_neighbor_runs",
+            "code::tests::g11::retired_text_traps_while_its_shared_page_neighbor_runs",
             role.as_ref(),
         );
         assert_eq!(

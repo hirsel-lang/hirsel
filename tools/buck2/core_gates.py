@@ -2,6 +2,7 @@
 
 
 from distribution_gates import buck_host_triple
+from starlark_emit import Raw
 
 
 # Buck resolves these feature sets against the same Cargo units it links.
@@ -283,10 +284,12 @@ def native_host(call, library: str, features: list, fixture_deps) -> str:
     """Bundle the optional pack join against exactly the archived runtime's kernel."""
     return call("hirsel_library", name=library + "-native-host", crate="hirsel_pack",
                 crate_root="crates/hirsel-pack/src/archive.rs",
-                srcs=[f"crates/hirsel-pack/src/{module}.rs" for module in ("archive", "pools", "runtime")],
+                srcs=Raw('glob(["crates/hirsel-pack/src/code/**/*.rs"]) + '
+                         '["crates/hirsel-pack/src/archive.rs", "crates/hirsel-pack/src/pools.rs", "crates/hirsel-pack/src/runtime.rs"]'),
                 features=[],
-                deps=fixture_deps(library, features, "hirsel_rt_kernel",
-                                  extra=["//:hirsel-code", "//:hirsel-core-ids", "//:hirsel-mod", "//:hirsel-compiler"]),
+                # Loader types cross hirsel-mod's API, so use its IDs and layout units.
+                deps=fixture_deps(library, features, "hirsel_rt_kernel", "libc",
+                                  extra=["//:hirsel-core-ids", "//:hirsel-core-layout", "//:hirsel-mod", "//:hirsel-compiler"]),
                 manifest_dir="crates/hirsel-pack", package_name="hirsel-pack",
                 version="0.1.0", edition="2024")
 

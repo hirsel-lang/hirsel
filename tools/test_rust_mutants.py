@@ -24,7 +24,7 @@ class RustMutantsTests(unittest.TestCase):
             {
                 "crates/hirsel-rt-host/src/os_tls/cache.rs",
                 "crates/hirsel-guard/src/admission/budget.rs",
-                "crates/hirsel-code/src/slot.rs",
+                "crates/hirsel-pack/src/code/slot.rs",
                 "crates/hirsel-client/src/tap.rs",
             },
         )

@@ -1,6 +1,6 @@
 use super::*;
-use crate::tests::config;
-use crate::{Config, Loader, Refusal, TARGET};
+use crate::code::tests::config;
+use crate::code::{Config, Loader, Refusal, TARGET};
 use hirsel_core_ids::{CODE_IDENTITY_VERSION, ContentHash};
 use hirsel_mod::{
     ACTIVATOR, BLOCK, Backend, BindingTable, DESCRIPTOR, Density, Entry, EntryRole, Fixup, Header,
@@ -342,7 +342,7 @@ impl Source for Counted<'_> {
 
 #[test]
 fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
-    if !crate::host::slab() {
+    if !crate::code::host::slab() {
         return;
     }
     let loader = Loader::new(Config {
@@ -484,7 +484,7 @@ fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
 
 #[test]
 fn serving_install_place_uses_file_backed_base_and_preserves_incremental_hotswap() {
-    if !crate::host::slab() {
+    if !crate::code::host::slab() {
         return;
     }
     let installer = ServingInstaller::new(Config {
@@ -556,7 +556,7 @@ fn serving_install_place_uses_file_backed_base_and_preserves_incremental_hotswap
 
 #[test]
 fn checkout_pins_the_outgoing_image_and_refuses_stale_or_foreign_dispatch() {
-    if !crate::host::slab() {
+    if !crate::code::host::slab() {
         return;
     }
     let installer = ServingInstaller::new(Config {
@@ -565,7 +565,7 @@ fn checkout_pins_the_outgoing_image_and_refuses_stale_or_foreign_dispatch() {
     })
     .unwrap();
     let loader = installer.loader();
-    let slot = crate::BindingSlot::new(loader);
+    let slot = crate::code::BindingSlot::new(loader);
     let publish = |version, edit| {
         let (bytes, recipe) = serving_module(Density::Packed, 4, edit);
         let installed = installer
@@ -602,7 +602,7 @@ fn checkout_pins_the_outgoing_image_and_refuses_stale_or_foreign_dispatch() {
 
 #[test]
 fn edited_place_checks_the_current_binding_directory_before_publication() {
-    if !crate::host::slab() {
+    if !crate::code::host::slab() {
         return;
     }
     let installer = ServingInstaller::new(Config {
@@ -648,7 +648,7 @@ fn edited_place_checks_the_current_binding_directory_before_publication() {
 
 #[test]
 fn retired_candidate_only_leaves_blocks_shared_with_its_live_predecessor() {
-    if !crate::host::slab() {
+    if !crate::code::host::slab() {
         return;
     }
     let installer = ServingInstaller::new(Config {

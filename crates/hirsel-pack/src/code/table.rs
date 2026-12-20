@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 const CHUNK: usize = 2 << 20;
 
-pub(crate) trait Row: Clone {
+pub(super) trait Row: Clone {
     fn range(&self) -> (u32, u32);
 }
 
@@ -24,11 +24,11 @@ pub(crate) trait Row: Clone {
 /// its module digest and the image itself, which a reader may pin while its hazard
 /// slot names the row's array.
 #[derive(Clone)]
-pub(crate) struct Owner {
-    pub(crate) start: u32,
-    pub(crate) length: u32,
-    pub(crate) digest: [u8; 16],
-    pub(crate) image: Weak<Image>,
+pub(super) struct Owner {
+    pub(super) start: u32,
+    pub(super) length: u32,
+    pub(super) digest: [u8; 16],
+    pub(super) image: Weak<Image>,
 }
 
 impl Row for Owner {
@@ -37,20 +37,12 @@ impl Row for Owner {
     }
 }
 
-/// The image that owns a code address and the address's offset in the image's text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Hit {
-    /// The first 16 bytes of the module digest.
-    pub digest: [u8; 16],
-    pub offset: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DataRow {
-    pub(crate) start: u32,
-    pub(crate) length: u32,
-    pub(crate) owner: usize,
-    pub(crate) ro_base: usize,
+pub(super) struct DataRow {
+    pub(super) start: u32,
+    pub(super) length: u32,
+    pub(super) owner: usize,
+    pub(super) ro_base: usize,
 }
 
 impl Row for DataRow {
@@ -61,7 +53,7 @@ impl Row for DataRow {
 
 type Rows<R> = AtomicPtr<Vec<R>>;
 
-pub(crate) struct Table<R> {
+pub(super) struct Table<R> {
     base: usize,
     bytes: usize,
     chunks: Box<[Rows<R>]>,
@@ -70,7 +62,7 @@ pub(crate) struct Table<R> {
 }
 
 impl<R: Row> Table<R> {
-    pub(crate) fn new(base: usize, bytes: usize) -> Self {
+    pub(super) fn new(base: usize, bytes: usize) -> Self {
         Self {
             base,
             bytes,
@@ -86,7 +78,7 @@ impl<R: Row> Table<R> {
     /// range's offset in that row. `with` runs while this reader is counted, so the
     /// writer that removes the row has not returned. Wait-free, and async-signal-safe
     /// when `with` is.
-    pub(crate) fn find<T>(
+    pub(super) fn find<T>(
         &self,
         at: usize,
         length: usize,
@@ -122,7 +114,7 @@ impl<R: Row> Table<R> {
     /// Replace the rows that start in `[from, to)` of the band with `rows`, which lie
     /// in it. One writer runs at a time; it returns when no reader holds an array it
     /// replaced. A signal handler must not be the writer.
-    pub(crate) fn change(&self, (from, to): (usize, usize), rows: &[R]) {
+    pub(super) fn change(&self, (from, to): (usize, usize), rows: &[R]) {
         if to <= from {
             return;
         }

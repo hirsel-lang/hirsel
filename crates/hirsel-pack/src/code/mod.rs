@@ -8,6 +8,8 @@
 
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Malformed, Mask, Module};
+use hirsel_rt_kernel::cause_data::CauseDataRef;
+use hirsel_rt_kernel::code::{CodePin, Hit};
 use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -20,12 +22,7 @@ mod host;
 mod install;
 mod raw;
 mod serving;
-pub use serving::{PrepareInstallation, ServingInstallation, ServingInstaller};
-/// Development slab images, which only a Linux host runs.
-pub mod slab {
-    pub use crate::host::install_slab as install;
-    pub use crate::host::set_slab_process_name as set_process_name;
-}
+pub use serving::ServingInstaller;
 mod retire;
 mod runs;
 mod slot;
@@ -36,12 +33,9 @@ use host::Access;
 pub use raw::RawCode;
 use retire::Retire;
 use runs::Runs;
-pub use slot::{BindingPublication, BindingSlot, BorrowToken, Checkout, CodePin, RawSlot, Worker};
-pub use table::Hit;
+pub use slot::{BindingPublication, BindingSlot, BorrowToken, Checkout, RawSlot, Worker};
 use table::{DataRow, Owner, Table};
 
-#[cfg(test)]
-hirsel_guard::install!();
 #[cfg(test)]
 mod tests;
 
@@ -78,32 +72,6 @@ pub enum Stop {
     Capacity,
 }
 
-/// Opaque handle to one image's independent R/NX cause data owner (PACK-9.7).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CauseDataHandle {
-    /// Non-zero aligned pointer to the host's native `CauseData`.
-    pub owner: usize,
-    /// Address of the immutable 8-byte word holding `owner`, bound to
-    /// `hirsel_core_cause_owner` in the image's import table.
-    pub slot_addr: usize,
-    /// Base address of the copied RO literal bytes inside `owner`'s mapping.
-    pub ro_literals_base: usize,
-    /// Byte length of the copied RO literal bytes.
-    pub ro_literals_len: usize,
-}
-
-/// Host callbacks managing per-image independent R/NX cause data owners (PACK-9.7).
-/// `hirsel-code` does not link `hirsel-core-rt`; `hirsel-pack` supplies these.
-#[derive(Clone, Copy)]
-pub struct CauseDataOps {
-    /// Establish an independent R/NX data owner before publishing an entry.
-    pub create: fn(literals: &[u8], sites: &[u8]) -> Option<CauseDataHandle>,
-    /// Retain one count on `owner` while a table reader holds its row.
-    pub retain: unsafe fn(owner: usize),
-    /// Release the image's count on `owner` after its data-table row is gone.
-    pub release: unsafe fn(owner: usize),
-}
-
 /// What a loader admits and how much it may hold.
 pub struct Config {
     pub abi: ContentHash,
@@ -120,8 +88,8 @@ pub struct Config {
     pub row: Box<dyn Fn(u32) -> Option<usize> + Send + Sync>,
     /// The images compiled into the host image (PACK-5).
     pub prelinked: &'static [Prelinked],
-    /// Independent R/NX cause data owner callbacks (PACK-9.7).
-    pub cause_data: Option<CauseDataOps>,
+    /// Independent R/NX owner for loaded sites and literals (PACK-9.7).
+    pub cause_data: Option<fn(&[u8], &[u8]) -> Option<CauseDataRef>>,
 }
 
 /// An image that was compiled ahead of time and linked into the host image.
@@ -172,9 +140,6 @@ impl PrelinkedEntry {
 }
 
 impl Config {
-    pub const fn module_abi() -> ContentHash {
-        hirsel_mod::abi()
-    }
     pub const BATCH: Duration = Duration::from_micros(250);
 }
 
@@ -242,10 +207,10 @@ struct Shared {
     unrevoked: AtomicU64,
 }
 
-pub(crate) struct Want<'a> {
-    pub(crate) identity: &'a ContentHash,
-    pub(crate) signature: &'a ContentHash,
-    pub(crate) waits: bool,
+struct Want<'a> {
+    identity: &'a ContentHash,
+    signature: &'a ContentHash,
+    waits: bool,
 }
 
 impl Want<'_> {
@@ -267,6 +232,15 @@ enum ImageEntries {
 }
 
 impl Image {
+    fn pin(self: Arc<Self>) -> CodePin {
+        unsafe fn release(ptr: *const ()) {
+            // SAFETY: the pin owns exactly one strong reference from Arc::into_raw.
+            drop(unsafe { Arc::from_raw(ptr.cast::<Image>()) });
+        }
+        // SAFETY: Image is Send + Sync and CodePin calls release once, on drop.
+        unsafe { CodePin::from_raw(Arc::into_raw(self).cast(), release) }
+    }
+
     fn entry(&self, want: &Want<'_>) -> Option<(usize, usize)> {
         match &self.entries {
             ImageEntries::Native { entries, .. } => {
@@ -306,7 +280,6 @@ struct Image {
     text: usize,
     data: usize,
     bytes: u64,
-    cause_data: Option<CauseDataHandle>,
     entries: ImageEntries,
     slots: AtomicU32,
     retired: AtomicBool,
@@ -474,7 +447,8 @@ impl Loader {
     }
 
     /// Refuse every later load of `digest` (PACK-9).
-    pub fn quarantine(&self, digest: ContentHash) {
+    #[cfg(test)]
+    fn quarantine(&self, digest: ContentHash) {
         let mut slab = self.0.slab.lock().unwrap();
         slab.quarantined.insert(digest);
         slab.base = slab
@@ -511,14 +485,14 @@ impl Loader {
     /// Resolve a static literal range `[ptr, ptr + len)` inside the data band to its
     /// independent `CauseData` owner (retaining one count while pinned) and its
     /// corresponding byte address inside that owner's R/NX mapping (PACK-9.7).
-    pub fn resolve_literal(&self, ptr: usize, len: usize) -> Option<(usize, usize)> {
-        let ops = self.0.config.cause_data?;
+    pub(crate) fn resolve_literal(&self, ptr: usize, len: usize) -> Option<(CauseDataRef, usize)> {
         self.0.data_table.find(ptr, len, |row, offset| {
             // SAFETY: the row's image holds a count on its owner until the row is out
             // of the table and every reader that could see it has finished.
-            unsafe { (ops.retain)(row.owner) };
-            (row.owner, row.ro_base + offset)
-        })
+            let owner =
+                unsafe { CauseDataRef::retain_raw(std::ptr::with_exposed_provenance(row.owner)) }?;
+            Some((owner, row.ro_base + offset))
+        })?
     }
 
     /// Record a hardware fault in the image `hit` names, as the fault handler resolved
@@ -680,7 +654,6 @@ impl Loader {
             text: held.text,
             data: 0,
             bytes: 0,
-            cause_data: None,
             entries: ImageEntries::Prelinked(held.entries),
             slots: AtomicU32::new(0),
             retired: AtomicBool::new(false),

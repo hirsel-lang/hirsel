@@ -1966,7 +1966,7 @@ woken Unit runs. A wake on a warm pool makes no mapping call.
 
 ## Gates
 
-The [slot activation law](../../crates/hirsel-code/src/tests.rs) checks
+The [slot activation law](../../crates/hirsel-pack/src/code/tests.rs) checks
 `activate_swaps_at_the_expected_version_within_the_retired_budget`.
 
 | gate | target |

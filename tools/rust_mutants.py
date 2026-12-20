@@ -4,7 +4,7 @@
 Runs nightly (zero PR drag) against the four high-risk Rust state-machine files:
   - crates/hirsel-rt-host/src/os_tls/cache.rs
   - crates/hirsel-guard/src/admission/budget.rs
-  - crates/hirsel-code/src/slot.rs
+  - crates/hirsel-pack/src/code/slot.rs
   - crates/hirsel-client/src/tap.rs
 """
 
@@ -48,8 +48,8 @@ ALLOWLIST: tuple[RustMutantTarget, ...] = (
     ),
     RustMutantTarget(
         name="code_slot",
-        file="crates/hirsel-code/src/slot.rs",
-        packages=("hirsel-code",),
+        file="crates/hirsel-pack/src/code/slot.rs",
+        packages=("hirsel-pack",),
         test_args=("--lib",),
     ),
     RustMutantTarget(

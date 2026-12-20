@@ -7,7 +7,6 @@ use hirsel_mod::{BindingCandidate, EntryRole, Module};
 /// The private, same-image transfer from the registration table to its factory.
 #[derive(Clone, Copy)]
 pub struct BindingHandoff {
-    pub identity: hirsel_core_ids::ContentHash,
     pub descriptor: usize,
     pub entry: usize,
     pub output: hirsel_core_ids::ContentHash,
@@ -25,12 +24,7 @@ pub struct Bindings {
     fact: usize,
     key: usize,
     release: usize,
-    handoff: Option<(
-        hirsel_core_ids::ContentHash,
-        usize,
-        usize,
-        hirsel_core_ids::ContentHash,
-    )>,
+    handoff: Option<BindingHandoff>,
     dev: Option<(hirsel_mod::DevBinding, usize, hirsel_core_ids::ContentHash)>,
     size: usize,
     align: usize,
@@ -104,12 +98,11 @@ impl Installed {
                         .iter()
                         .find(|e| e.descriptor == h.descriptor)
                         .ok_or(Refusal::NoEntry)?;
-                    Ok::<_, Refusal>((
-                        row.identity,
-                        h.descriptor as usize,
-                        row.text as usize,
-                        h.output,
-                    ))
+                    Ok::<_, Refusal>(BindingHandoff {
+                        descriptor: self.0.data + h.descriptor as usize,
+                        entry: self.0.text + row.text as usize,
+                        output: h.output,
+                    })
                 })
                 .transpose()?,
             dev: table
@@ -181,12 +174,6 @@ impl Bindings {
     /// Descriptor and entry addresses and the verified return type.
     pub fn handoff(&self) -> Option<BindingHandoff> {
         self.handoff
-            .map(|(identity, descriptor, entry, output)| BindingHandoff {
-                identity,
-                descriptor: self.image.0.data + descriptor,
-                entry: self.text(entry),
-                output,
-            })
     }
 
     /// The private development adapter is callable only while this image is pinned.

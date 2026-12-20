@@ -410,10 +410,10 @@ def measure_code_bytes(hirsel, runtime, engine, tmp, env):
 
 
 def measure_loader():
-    """The rows `crates/hirsel-code/examples/gates.rs` prints, in microseconds."""
+    """The rows `crates/hirsel-pack/examples/gates.rs` prints, in microseconds."""
     wait_for_load()
     said = subprocess.check_output(
-        ['cargo', 'run', '--offline', '--release', '-q', '-p', 'hirsel-code', '--example', 'gates'],
+        ['cargo', 'run', '--offline', '--release', '-q', '-p', 'hirsel-pack', '--example', 'gates'],
         cwd=ROOT, text=True)
     units = {'ns': 1e-3, 'µs': 1.0, 'ms': 1e3, 's': 1e6}
     rows = {}

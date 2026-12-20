@@ -558,9 +558,10 @@ class Resolution:
             'kernel': dependency(base, 'hirsel_rt_kernel'),
             'provider': host,
             'supervisor': dependency(host, 'hirsel_compiler'),
-            'loader': self.preferred['hirsel-code'],
         }.items():
             yield configured(name, self.label(key), 'runtime-' + producer)
+        # The loader is part of the archive join, without the launcher's contained runtime.
+        yield configured('loader', '//:hirsel-core-rt-standalone-base-native-host', 'runtime-' + producer)
         for platform, arch in linux.items():
             provider = dependency(base, 'hirsel_rt_host', platform)
             yield configured('provider-' + arch, self.label(provider), 'runtime-' + arch)
