@@ -1,0 +1,42 @@
+# core/tools/store_bench
+
+Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for the
+`store/` rows ([bench/perf-sr.md](../../../bench/perf-sr.md)):
+
+```text
+store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
+store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
+store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
+```
+
+- `memory` builds R1-R3 from `core/programs/store` plus `bench.hirsel` (entry
+  `store@1/bench/main`). `--store-source` freezes another `store.hirsel` in its place.
+- `disk` builds R4-R8, RB and BL15 with `disk_bench.hirsel` appended to the store module and the
+  store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
+  `--runtime` with `--cc` builds the allocation-counting `hirsel-<profile>-allocations`.
+- `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
+  that `resource_refused.hirsel` is refused under LANG-12.
+
+`DIR` is the absolute directory grant the binaries are built with; mount the same directory on
+the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the Store arms use a
+copy of `core/vendor` as the package store), and leaves `hirsel-dev` and `hirsel-release` there.
+It prints each binary's sha256 for the row's `pins.image`.
+
+Run it from the repository root. It launches only `hirsel`, under an Exec policy that pins the
+compiler image and names one directory per arm:
+
+```bash
+store_bench() {
+    local i
+    i=$(realpath "$(command -v hirsel)")
+    mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/omap
+    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("omap", "%s/target/store-bench/omap")]))])\n' \
+        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hcfg
+    hirsel run core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
+        --grant "Exec=target/store-bench.exec.hcfg hirsel" --dir . -- "$@"
+}
+
+store_bench memory --profile release --host "$PWD/target/store-bench/host"
+```
+
+`hirsel test core/tools/store_bench --all --grant Fs` runs the laws.

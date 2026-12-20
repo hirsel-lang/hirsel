@@ -1,7 +1,7 @@
 # Ordered persistent map benchmark
 
-`core/tools/omap_bench.py` builds this program and `core/twins/omap.rs` in
-Cranelift development / LLVM optimized and Rust development / optimized modes.
+The `omap` arm of `core/tools/store_bench` builds this program in development and
+release profiles; `core/twins/omap.rs` is its Rust twin.
 Each workload runs in a separate process. `insert` measures 100,000 ascending
 u64 inserts from empty. `lookup`, `range` and `snapshots` populate 100,000 rows
 before the measured region. The operations are 100,000 permuted lookups, a
@@ -13,14 +13,12 @@ Capacity, currently a shared-path copy even with unique ownership.
 FromIterator uses repeated unique inserts; BTreeMap uses its sorted collector.
 `unwrap` is a separate wrapper-cost control with 32 child Arcs.
 
-Pass `--compiler`, `--runtime` and `--out` to `core/tools/omap_bench.py`.
-`--prepare` builds the programs; `--check-refusal` checks the resource fixture;
-`--measure` takes one sample, or `--samples 5` takes the requested five
-independent samples for a median; `--profile` records sampled instruction IPs.
-`--only-workload`, `--only-profile` and `--only-implementation` select cases.
-`--reuse-rust DIR` reuses exact dependency rlibs, rebuilding only the twin.
-Evidence belongs outside the repository. Each measurement tag directory must
-be new; the runner never overwrites a sample. Retain censored rows.
+`store_bench omap --host DIR` (see its README) first checks that
+`resource_refused.hirsel` is refused under LANG-12, then builds `hirsel-dev` and
+`hirsel-release` with the `DIR` grant and an optional `--runtime ARCHIVE`.
+`hirsel-perf`'s gated host takes the samples. Evidence belongs outside the repository.
+Each measurement tag directory must be new; the runner never overwrites a sample.
+Retain censored rows.
 
 The target opens a FIFO in its explicit Dir grant. It prints READY after
 setup and waits for the harness. After READY it waits two capped CPU-quota periods outside the measured region

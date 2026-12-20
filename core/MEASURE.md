@@ -130,8 +130,9 @@ runtime lanes report their curves separately from these physical-memory baseline
 
 For Store phase allocation counts, supply the instrumented archive with
 `measurement_artifacts.py --allocation-runtime PATH` or use `--allocation-counter`
-when the kit provides `lib/libhirsel_core_rt_allocation_count.a`. Add
-`--allocations` to both preparation and sampling in `store_disk_bench.py`.
+when the kit provides `lib/libhirsel_core_rt_allocation_count.a`, then
+prepare the disk arm of `core/tools/store_bench` with that archive as `--runtime` and the
+allocation linker driver as `--cc`; it builds `hirsel-<profile>-allocations`.
 Use `--workload migrate` for the 100,000-row table
 migration. The separate archive counts successful task-heap block allocations,
 new region backing chunks, and standalone Rust allocator calls including

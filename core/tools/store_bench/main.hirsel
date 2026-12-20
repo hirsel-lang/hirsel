@@ -1,0 +1,226 @@
+// Prepare the Store and std.omap bench binaries the perf ledger's store rows measure. Run from
+// the repository root with hirsel under an Exec policy (see README.md):
+//
+//   store_bench memory|disk|omap --host ABSOLUTE_DIR [--profile dev|release]...
+//       [--runtime ARCHIVE [--cc LINKER]] [--store-source FILE]
+//
+// Each arm copies its sources into target/store-bench/ARM as a small locked workspace (the store
+// arms with core/vendor as the package store), builds `hirsel-<profile>` there with the bench
+// entry and the --host directory grant, and prints the binary's digest. The omap arm first
+// checks that std.omap refuses a non-shareable value under LANG-12. `hirsel-perf` runs the
+// gated samples.
+
+const WORK: String = "target/store-bench"
+
+type Host {
+    root: Dir,
+    out: Stdout,
+    programs: Exec
+}
+
+fn drain(mut pipe: ReadHalf, mut data: Bytes) -> Result[(), String] waits {
+    let mut scratch: Bytes = list.with_capacity(65536)
+    while true {
+        list.clear(mut scratch)
+        let n = host.recv_bounded(mut pipe, mut scratch, 65536, Never)
+            ?=> |_| "cannot read a child pipe"
+        if n == 0 {
+            break
+        }
+        list.append(mut data, scratch)
+    }
+    Ok(())
+}
+
+fn text(take data: Bytes) -> String {
+    match string.from_utf8(data) {
+        Ok(s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+// Runs hirsel ARGS in the policy directory dir (the arm) and returns its exit code, stdout and
+// stderr.
+fn launch(h: Host, dir: String, args: List[String]) -> Result[(u64, String, String), String] waits {
+    let mut words: List[Bytes] = list.new()
+    for a in args {
+        list.push(mut words, string.into_bytes(clone(a)))
+    }
+    let env: List[(String, Bytes)] = list.new()
+    let cmd = Launch(
+        program: "hirsel",
+        args: take words,
+        env: env,
+        dir: clone(dir),
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, cmd) else {
+        return Error("cannot launch hirsel in \(dir) (is it in the Exec policy?)")
+    }
+    let mut proc = take child
+    let mut out: Bytes = list.new()
+    if let Some(take half) = take o {
+        let mut pipe = take half
+        drain(mut pipe, mut out)?
+    }
+    let mut noise: Bytes = list.new()
+    if let Some(take half) = take e {
+        let mut pipe = take half
+        drain(mut pipe, mut noise)?
+    }
+    let status = exec.wait(mut proc, Never) ?=> |_| "cannot wait for hirsel"
+    let code: u64 = match status {
+        Exited(c) => int.widen(c),
+        Signalled(_) => 128,
+    }
+    Ok((code, text(take out), text(take noise)))
+}
+
+fn hirsel(h: Host, dir: String, args: List[String]) -> Result[(), String] waits {
+    let (code, out, noise) = launch(h, dir, args)?
+    if code != 0 {
+        let mut line = string.new()
+        string.join(mut line, args, " ")
+        return Error(
+            "hirsel \(line) failed in \(WORK)/\(dir):\n\(string.trim(noise))\n\(string.trim(out))",
+        )
+    }
+    Ok(())
+}
+
+fn exists(h: Host, path: String) -> bool waits {
+    match std.dir.stat(h.root, path) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn read(h: Host, path: String) -> Result[String, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(h.root, mut data, path) ?=> |_| "cannot read \(path)"
+    let s = string.from_utf8(take data) ?=> |_| "\(path) is not UTF-8"
+    Ok(take s)
+}
+
+fn write(h: Host, path: String, content: String) -> Result[(), String] waits {
+    std.file.write(h.root, path, string.as_bytes(content)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn copy_dir(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let source = std.dir.narrow(h.root, from) ?=> |_| "cannot open \(from)"
+    let dest = std.dir.create_dir_all(h.root, to) ?=> |_| "cannot create \(to)"
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 1048576, bytes: 17179869184)
+    let _ = std.dir.copy_tree(source, dest, limits, mut scratch)
+        ?=> |_| "cannot copy \(from) to \(to)"
+    Ok(())
+}
+
+fn say(h: Host, line: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(line)\n") ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+// Rewrites the arm's work workspace, keeping earlier binaries.
+fn stage(h: Host, r: Request) -> Result[(), String] waits {
+    let work = "\(WORK)/\(r.arm)"
+    for name in ["store", "claim_rule", "vendor", "omap", "refused"] {
+        let _ = std.dir.remove_all(h.root, "\(work)/\(name)")
+    }
+    for name in ["hirsel.hcfg", "hirsel.lock"] {
+        let _ = std.file.remove(h.root, "\(work)/\(name)")
+    }
+    write(h, "\(work)/hirsel.hcfg", workspace(r.arm))?
+    if r.arm == "omap" {
+        for (
+            member,
+            name,
+            file,
+        ) in [
+            ("omap", "omap_bench", "main.hirsel"),
+            ("refused", "omap_refused", "resource_refused.hirsel"),
+        ] {
+            let _ = std.dir.create_dir_all(h.root, "\(work)/\(member)")
+                ?=> |_| "cannot create \(work)/\(member)"
+            write(h, "\(work)/\(member)/hirsel.hcfg", single(name))?
+            write(h, "\(work)/\(member)/main.hirsel", read(h, "bench/programs/omap/\(file)")?)?
+        }
+        return Ok(())
+    }
+    let store = "\(work)/store"
+    copy_dir(h, "core/programs/store", store)?
+    copy_dir(h, "core/programs/claim_rule", "\(work)/claim_rule")?
+    copy_dir(h, "core/vendor", "\(work)/vendor")?
+    let manifest = read(h, "core/programs/store/hirsel.hcfg")?
+    let _ = std.file.remove(h.root, "\(store)/hirsel.hcfg")
+    let _ = std.file.remove(h.root, "\(store)/store.hirsel")
+    if r.arm == "memory" {
+        write(h, "\(store)/hirsel.hcfg", memory_manifest(manifest)?)?
+        let source = match r.store_source {
+            Some(path) => clone(path),
+            None => "core/programs/store/store.hirsel",
+        }
+        write(h, "\(store)/store.hirsel", read(h, source)?)?
+    } else {
+        write(h, "\(store)/hirsel.hcfg", disk_manifest(manifest)?)?
+        let joined = disk_store(
+            read(h, "core/programs/store/store.hirsel")?,
+            read(h, "core/programs/store/disk_bench.hirsel")?,
+        )
+        write(h, "\(store)/store.hirsel", joined)?
+    }
+    Ok(())
+}
+
+fn prepare(h: Host, r: Request) -> Result[(), String] waits {
+    let work = "\(WORK)/\(r.arm)"
+    if !exists(h, work) {
+        return Error("\(work) is missing; create it and name it in the Exec policy (README.md)")
+    }
+    stage(h, r)?
+    hirsel(h, r.arm, lock_args(r.arm))?
+    if r.arm == "omap" {
+        let (code, out, _) = launch(h, r.arm, refusal_args())?
+        if !refused(code, out) {
+            return Error("the std.omap resource bound did not refuse with LANG-12:\n\(out)")
+        }
+        say(h, "omap resource bound: refused as LANG-12")?
+    }
+    for profile in r.profiles {
+        hirsel(h, r.arm, build_args(r, profile))?
+        let built = "\(work)/\(binary(r, profile))"
+        let mut data: Bytes = list.new()
+        std.file.read(h.root, mut data, built) ?=> |_| "cannot read \(built)"
+        say(h, "prepared \(r.arm) \(profile) \(built) sha256:\(std.sha256.hex(data))")?
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    x: Exec,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let _ = input
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    let request = match parse(words) {
+        Ok(r) => r,
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            return Error(Exit(status: 2))
+        },
+    }
+    if let Error(why) = prepare(Host(root: root, out: out, programs: x), request) {
+        let _ = stderr.write_line(err, "store_bench: \(why)")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

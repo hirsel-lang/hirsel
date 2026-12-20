@@ -8,8 +8,8 @@ the suite inputs below, and records its target digests alongside the evidence.
 
 ## Prepared inputs
 
-- **Store.** Use `core/tools/store_bench.py --prepare --only-language hirsel`
-  or `core/tools/store_disk_bench.py --prepare` with the release compiler
+- **Store.** Build the binaries with the `core/tools/store_bench` program
+  (`memory` or `disk` arm; its README gives the Exec policy) under the release compiler
   and shipping runtime from `core/tools/measurement_artifacts.py`. Each
   arm supplies its `image`, baked `grant` directory, `profile`, `backend`
   and `runtime_archive_profile`. Include the binary digest under

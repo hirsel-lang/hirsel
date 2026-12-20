@@ -1,0 +1,347 @@
+// The pure half of store_bench: the command line, the work workspace each arm builds in, the
+// source edits that put the bench entry into a copy of core/programs/store, the exact
+// `hirsel lock` and `hirsel build` lines, and the omap resource-bound refusal oracle.
+
+pub const USAGE: String =
+    "usage: store_bench memory|disk|omap --host ABSOLUTE_DIR [--profile dev|release]... [--runtime ARCHIVE [--cc LINKER]] [--store-source FILE]"
+
+/// One preparation: an arm (`memory` R1-R3, `disk` R4-R8, `omap` std.omap), the profiles to
+/// build in dev-then-release order, the absolute directory grant baked into each binary, an omap
+/// runtime archive, a disk allocation-counting runtime with its linker driver (built as
+/// `hirsel-<profile>-allocations`), and a memory store.hirsel replacement (relative to the
+/// repository root).
+pub type Request {
+    arm: String,
+    profiles: List[String],
+    host: String,
+    runtime: Option[String],
+    cc: Option[String],
+    store_source: Option[String]
+}
+
+pub fn parse(words: List[String]) -> Result[Request, String] {
+    if list.is_empty(words) {
+        return Error(USAGE)
+    }
+    let arm = clone(words[0])
+    if arm != "memory" && arm != "disk" && arm != "omap" {
+        return Error("unknown arm \(arm); \(USAGE)")
+    }
+    let mut chosen: List[String] = []
+    let mut host: Option[String] = None
+    let mut runtime: Option[String] = None
+    let mut cc: Option[String] = None
+    let mut store_source: Option[String] = None
+    let mut i: u64 = 1
+    while i < list.len(words) {
+        let flag = clone(words[i])
+        if i + 1 >= list.len(words) {
+            return Error("\(flag) needs a value")
+        }
+        let value = clone(words[i + 1])
+        i = i + 2
+        if flag == "--profile" {
+            if value != "dev" && value != "release" {
+                return Error("unknown profile \(value)")
+            }
+            if list.contains(chosen, value) {
+                return Error("profile \(value) given twice")
+            }
+            list.push(mut chosen, take value)
+        } else if flag == "--host" {
+            if option.is_some(host) {
+                return Error("--host given twice")
+            }
+            if !string.starts_with(value, "/") {
+                return Error("--host must be an absolute directory: \(value)")
+            }
+            host = Some(take value)
+        } else if flag == "--runtime" {
+            if arm == "memory" {
+                return Error("--runtime applies only to omap and disk")
+            }
+            if option.is_some(runtime) {
+                return Error("--runtime given twice")
+            }
+            runtime = Some(take value)
+        } else if flag == "--cc" {
+            if arm != "disk" {
+                return Error("--cc applies only to disk")
+            }
+            if option.is_some(cc) {
+                return Error("--cc given twice")
+            }
+            cc = Some(take value)
+        } else if flag == "--store-source" {
+            if arm != "memory" {
+                return Error("--store-source applies only to memory")
+            }
+            if option.is_some(store_source) {
+                return Error("--store-source given twice")
+            }
+            store_source = Some(take value)
+        } else {
+            return Error("unknown option \(flag); \(USAGE)")
+        }
+    }
+    let Some(take dir) = take host else {
+        return Error("--host is required")
+    }
+    if arm == "disk" && option.is_some(cc) != option.is_some(runtime) {
+        return Error("disk takes --runtime and --cc together, for the allocation-counting build")
+    }
+    let mut profiles: List[String] = []
+    for p in ["dev", "release"] {
+        if list.is_empty(chosen) || list.contains(chosen, p) {
+            list.push(mut profiles, string.from(p))
+        }
+    }
+    Ok(Request(
+        arm: take arm,
+        profiles: take profiles,
+        host: take dir,
+        runtime: take runtime,
+        cc: take cc,
+        store_source: take store_source,
+    ))
+}
+
+/// The workspace members of an arm's work directory.
+pub fn members(arm: String) -> List[String] {
+    if arm == "omap" {
+        return ["omap", "refused"]
+    }
+    ["claim_rule", "store"]
+}
+
+pub fn workspace(arm: String) -> String {
+    let mut quoted: List[String] = []
+    for m in members(arm) {
+        list.push(mut quoted, "\"\(m)\"")
+    }
+    let mut rows = string.new()
+    string.join(mut rows, quoted, ", ")
+    "pkg_v1.Workspace(members: [\(rows)])\n"
+}
+
+/// A one-file package whose main module is main.hirsel.
+pub fn single(name: String) -> String {
+    "pkg_v1.Package(\n    name: \"local/\(name)\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n)\n"
+}
+
+const SOURCES: String = "\n    sources: [\n"
+
+const TESTS: String = "\n    tests: Some(Tests(\n        sources: [\n"
+
+const TESTS_END: String = "\n    )),"
+
+/// The store manifest with rows inserted at the head of its top-level source list.
+fn with_rows(manifest: String, rows: String) -> Result[String, String] {
+    let Some(at) = string.find(manifest, 0, SOURCES) else {
+        return Error("store manifest has no top-level source list")
+    }
+    let cut = at + string.byte_len(SOURCES)
+    let raw = string.as_bytes(manifest)
+    let head = string.from_utf8(clone(list.slice(raw, 0, cut))) ?=> |_| "invalid manifest"
+    let tail = string.from_utf8(clone(list.slice(raw, cut, list.len(raw))))
+        ?=> |_| "invalid manifest"
+    Ok("\(head)\(rows)\(tail)")
+}
+
+/// The memory arm's manifest: bench.hirsel joins the package as module bench.
+pub fn memory_manifest(manifest: String) -> Result[String, String] {
+    if string.contains(manifest, "\"bench.hirsel\"") {
+        return Error("store manifest already lists bench.hirsel")
+    }
+    with_rows(manifest, "        (\"bench.hirsel\", \"bench\"),\n")
+}
+
+/// The disk arm's manifest: the test sources the disk bench calls become ordinary sources and
+/// the tests block is dropped.
+pub fn disk_manifest(manifest: String) -> Result[String, String] {
+    let Some(start) = string.find(manifest, 0, TESTS) else {
+        return Error("store manifest has no test source list")
+    }
+    let first = start + string.byte_len(TESTS)
+    let Some(close) = string.find(manifest, first - 1, "\n        ],\n") else {
+        return Error("store manifest test source list is not closed")
+    }
+    let Some(end) = string.find(manifest, start, TESTS_END) else {
+        return Error("store manifest tests block is not closed")
+    }
+    let raw = string.as_bytes(manifest)
+    let rows = string.from_utf8(clone(list.slice(raw, first, close + 1))) ?=> |_| "invalid manifest"
+    let head = string.from_utf8(clone(list.slice(raw, 0, start))) ?=> |_| "invalid manifest"
+    let tail = string
+        .from_utf8(clone(list.slice(raw, end + string.byte_len(TESTS_END), list.len(raw))))
+        ?=> |_| "invalid manifest"
+    with_rows("\(head)\(tail)", rows)
+}
+
+/// The disk arm's store module: disk_bench.hirsel appended to store.hirsel, so it reaches the
+/// module's private open path.
+pub fn disk_store(store: String, disk: String) -> String {
+    "\(store)\n\(disk)"
+}
+
+fn store_arm(arm: String) -> bool {
+    arm != "omap"
+}
+
+/// `hirsel lock` for the arm's work workspace, run in that directory.
+pub fn lock_args(arm: String) -> List[String] {
+    let mut out: List[String] = ["lock", ".", "--offline"]
+    if store_arm(arm) {
+        list.push(mut out, "--package-store")
+        list.push(mut out, "vendor")
+    }
+    take out
+}
+
+/// The binary one profile of an arm builds in its work directory.
+pub fn binary(r: Request, profile: String) -> String {
+    if option.is_some(r.cc) {
+        return "hirsel-\(profile)-allocations"
+    }
+    "hirsel-\(profile)"
+}
+
+/// `hirsel build` for one profile of an arm, run in its work directory; it writes
+/// `binary(r, profile)` there.
+pub fn build_args(r: Request, profile: String) -> List[String] {
+    let output = binary(r, profile)
+    let host = clone(r.host)
+    let mut out: List[String] = if r.arm == "memory" {
+        [
+            "build",
+            "store",
+            "--entry",
+            "store@1/bench/main",
+            "--backend",
+            "direct",
+            "--dir",
+            take host,
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Clock",
+            "--grant",
+            "Random",
+            "--grant",
+            "Tasks",
+            "--set",
+            "build.root_limit=134217728",
+            "-o",
+            take output,
+            "--json",
+        ]
+    } else if r.arm == "disk" {
+        [
+            "build",
+            "store",
+            "--entry",
+            "store@1/store/disk_bench_main",
+            "--backend",
+            "direct",
+            "--dir",
+            take host,
+            "--set",
+            "build.root_limit=1073741824",
+            "--set",
+            "build.workers=1",
+            "-o",
+            take output,
+            "--json",
+            "--grant",
+            "Clock",
+            "--grant",
+            "Random",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Stdout",
+        ]
+    } else {
+        [
+            "build",
+            "omap",
+            "--entry",
+            "local/omap_bench@1/main/main",
+            "--backend",
+            "direct",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Clock",
+            "--dir",
+            take host,
+            "--json",
+            "-o",
+            take output,
+        ]
+    }
+    if let Some(linker) = r.cc {
+        list.push(mut out, "--cc")
+        list.push(mut out, clone(linker))
+    }
+    if let Some(runtime) = r.runtime {
+        list.push(mut out, "--runtime")
+        list.push(mut out, clone(runtime))
+    }
+    list.push(mut out, "--frozen")
+    if store_arm(r.arm) {
+        list.push(mut out, "--package-store")
+        list.push(mut out, "vendor")
+    }
+    if profile == "release" {
+        list.push(mut out, "--release")
+        if r.arm == "omap" {
+            list.push(mut out, "--set")
+            list.push(mut out, "build.root_limit=67108864")
+        }
+    }
+    take out
+}
+
+/// `hirsel check` on the omap resource-bound fixture.
+pub fn refusal_args() -> List[String] {
+    ["check", "refused", "--json"]
+}
+
+/// Whether `hirsel check --json` output refuses the fixture under LANG-12 because a map value
+/// must be shareable.
+pub fn refused(exit: u64, output: String) -> bool {
+    if exit != 1 {
+        return false
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, output) else {
+            return false
+        }
+        let Some(diags) = std.json.field(doc, "diagnostics") else {
+            return false
+        }
+        let n = option.unwrap_or(std.json.array_len(diags), 0)
+        for i in 0 .. n {
+            let d = option.unwrap(std.json.array_get(diags, i))
+            let rule = match std.json.field(d, "rule") {
+                Some(x) => match std.json.as_text(x) {
+                    Some(s) => string.from(s),
+                    None => string.new(),
+                },
+                None => string.new(),
+            }
+            let message = match std.json.field(d, "message") {
+                Some(x) => match std.json.as_text(x) {
+                    Some(s) => string.from(s),
+                    None => string.new(),
+                },
+                None => string.new(),
+            }
+            if rule == "LANG-12" && string.contains(message, "shareable") {
+                return true
+            }
+        }
+    }
+    false
+}
