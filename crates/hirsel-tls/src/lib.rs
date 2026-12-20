@@ -212,21 +212,6 @@ pub fn owned_client(
     Ok(tls)
 }
 
-pub fn owned_server(
-    profile: OwnedKex,
-    certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
-) -> Result<rustls::ServerConfig, rustls::Error> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(profile.provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)?;
-    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    tls.send_tls13_tickets = 0;
-    tls.max_early_data_size = 0;
-    Ok(tls)
-}
-
 #[cfg(test)]
 hirsel_guard::install!();
 

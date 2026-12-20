@@ -17,13 +17,20 @@ fn connect(profile: OwnedKex) -> rustls::ClientConfig {
     owned_client(profile, roots.into()).unwrap()
 }
 
-fn serve(profile: OwnedKex) -> rustls::ServerConfig {
-    owned_server(
-        profile,
-        vec![CertificateDer::from_pem_slice(LEAF).unwrap()],
-        PrivateKeyDer::from_pem_slice(KEY).unwrap(),
-    )
-    .unwrap()
+fn serve(provider: Arc<CryptoProvider>) -> rustls::ServerConfig {
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(LEAF).unwrap()],
+            PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+        )
+        .unwrap();
+    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    tls.send_tls13_tickets = 0;
+    tls.max_early_data_size = 0;
+    tls
 }
 
 #[test]
@@ -31,7 +38,7 @@ fn owned_tcp_connections_report_authenticated_negotiation() {
     for profile in [OwnedKex::Hybrid, OwnedKex::Level5] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut server = serve(profile);
+        let mut server = serve(profile.provider());
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
         let peer = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
@@ -112,19 +119,11 @@ fn owned_tcp_refuses_classical_peers_in_both_roles() {
             } else {
                 connect(profile)
             };
-            let server = if owned_server {
-                serve(profile)
+            let server = serve(if owned_server {
+                profile.provider()
             } else {
-                rustls::ServerConfig::builder_with_provider(classical())
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .unwrap()
-                    .with_no_client_auth()
-                    .with_single_cert(
-                        vec![CertificateDer::from_pem_slice(LEAF).unwrap()],
-                        PrivateKeyDer::from_pem_slice(KEY).unwrap(),
-                    )
-                    .unwrap()
-            };
+                classical()
+            });
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let accept = thread::spawn(move || {
