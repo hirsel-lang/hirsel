@@ -34,7 +34,7 @@ target/minio "--hirsel-exec=$grant" "$PWD" --case put_lost_reply
 
 The offline relay check exercises a one-shot HTTP refusal, a retry, and a corrupt TLS record. The lost reply check starts disposable MinIO with Docker, OpenSSL and curl with SigV4 support. The host generates a local CA and fresh credentials, binds only to loopback, and removes its container by ID. Omit `--case` for all signed controls, HTTP faults and TCP faults. The controller checks each relay observation. The host aborts multipart uploads, deletes objects and lists both sets again to prove the run prefix is empty.
 
-To include Store histories, build the fixture with a compiler that accepts two workers and the file-backed KDF Secret grant. Build it before generating the policy so the policy pins `target/bucket`. The fixture's network grant pins the local CA. The host supplies `bucket.key` in a private working directory and removes it with the other scratch files.
+To include Store histories, build the fixture before generating the policy. The policy pins the Hirsel launcher and restricts it to the staged copy named by the digest of `target/bucket`. The launcher supplies the resolver. The fixture reads the public CA from a read-only `certs/CAs` directory and checks it against its network grant. The host keeps `bucket.key` outside that directory and removes it with the other scratch files.
 
 ```bash
 set -e
