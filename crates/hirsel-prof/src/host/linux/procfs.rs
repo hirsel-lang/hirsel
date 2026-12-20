@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use object::Object;
 
 use crate::Result;
-use crate::capture::SymbolSource;
 use crate::record::{Identity, Mapping, parse_mappings};
 
 /// The `/proc/PID/maps` name of a slab host's text (`hirsel_code::host::slab_linux`).
@@ -80,11 +79,10 @@ fn image_path(path: &Path) -> &Path {
     Path::new(OsStr::from_bytes(relative))
 }
 
-pub(crate) fn mapped_debug(pid: u32, path: &Path, image: &[u8]) -> Option<SymbolSource> {
+pub(crate) fn mapped_debug(pid: u32, path: &Path, image: &[u8]) -> Option<Vec<u8>> {
     let root = process(pid).join("root");
-    let debug = detached_debug(&root, image_path(path), image)
-        .or_else(|| detached_debug(Path::new("/"), image_path(path), image))?;
-    Some(SymbolSource::DetachedDwarf(debug))
+    detached_debug(&root, image_path(path), image)
+        .or_else(|| detached_debug(Path::new("/"), image_path(path), image))
 }
 
 #[cfg(target_arch = "x86_64")]

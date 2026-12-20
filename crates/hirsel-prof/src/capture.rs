@@ -20,8 +20,6 @@ use crate::prof_image::{
 use crate::record::{Event, Identity, Kind, Mapping, RUNTIME, Record, parse_mappings};
 use crate::sources::Snapshot;
 
-pub(crate) use hirsel_native_link::native_debug::SymbolSource;
-
 /// The settings common to launching or attaching to a native process.
 pub struct CaptureOptions<'a> {
     pub out: &'a Path,
@@ -137,28 +135,11 @@ pub struct Launch<'a> {
     pub record: Option<&'a OsStr>,
     pub observation: Option<ObservationOptions<'a>>,
     pub source_roots: &'a crate::SourceRoots,
-    pub stdio: Option<&'a [File; 2]>,
-}
-
-impl Launch<'_> {
-    pub(crate) fn redirect(&self, command: &mut std::process::Command) -> io::Result<()> {
-        if let Some([stdout, stderr]) = self.stdio {
-            command
-                .stdout(stdout.try_clone()?)
-                .stderr(stderr.try_clone()?);
-        }
-        Ok(())
-    }
 }
 
 /// Launch the existing native tape-replay entry without CPU sampling.
 /// Its own verifier decides the exit status and no profile is published on refusal.
-pub fn replay(
-    launch: &Launch<'_>,
-    out: &Path,
-    prof_image: &ProfImageExec,
-    resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
-) -> Result<ExitStatus> {
+pub fn replay(launch: &Launch<'_>, out: &Path, prof_image: &ProfImageExec) -> Result<ExitStatus> {
     let path = launch.executable.canonicalize()?;
     let mut file = File::open(&path)?;
     let start = crate::host::monotonic_ns()?;
@@ -175,7 +156,6 @@ pub fn replay(
     if let Some(options) = launch.observation {
         command.envs(options.environment(true)?);
     }
-    launch.redirect(&mut command)?;
     let mut child = command.spawn()?;
     let pid = child.id();
     let status = child.wait()?;
@@ -184,7 +164,7 @@ pub fn replay(
     }
     let end = crate::host::monotonic_ns()?;
     let profiler_cpu_ns = process_cpu_ns()?.saturating_sub(cpu);
-    let mut stage = Stage::new(prof_image, out, pid, &path, &mut file, resolve)?;
+    let mut stage = Stage::new(prof_image, out, pid, &path, &mut file, None)?;
     if let Some(options) = launch.observation {
         stage.observations(
             options,
@@ -335,7 +315,7 @@ impl<'a> Stage<'a> {
         pid: u32,
         path: &Path,
         file: &mut File,
-        resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
+        debug: Option<&Path>,
     ) -> Result<Self> {
         let directory = out
             .parent()
@@ -344,17 +324,8 @@ impl<'a> Stage<'a> {
         let scratch = tempfile::Builder::new()
             .prefix(".hirsel-prof")
             .tempdir_in(directory)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
         let main_identity = Identity::read(file)?;
-        let sidecar = match resolve(path, &bytes)? {
-            SymbolSource::DetachedDwarf(debug) => {
-                fs::write(scratch.path().join("main.debug"), debug)?;
-                true
-            }
-            _ => false,
-        };
-        fs::write(scratch.path().join("main.exe"), &bytes)?;
+        let sidecar = prof_image.stage_main(scratch.path(), file, path, debug)?;
         Ok(Self {
             prof_image,
             out: out.to_owned(),
@@ -578,18 +549,18 @@ impl<'a> Stage<'a> {
         identity: (u32, u32, u64),
         path: String,
         bytes: &[u8],
-        debug: Option<SymbolSource>,
+        debug: Option<Vec<u8>>,
     ) -> Result<()> {
         let n = self.aux.len();
         let staged = format!("image{n}");
         fs::write(self.scratch.path().join(&staged), bytes)?;
         let debug = match debug {
-            Some(SymbolSource::DetachedDwarf(debug)) => {
+            Some(debug) => {
                 let name = format!("image{n}.debug");
                 fs::write(self.scratch.path().join(&name), debug)?;
                 name
             }
-            _ => String::new(),
+            None => String::new(),
         };
         self.aux.push(Aux {
             identity,

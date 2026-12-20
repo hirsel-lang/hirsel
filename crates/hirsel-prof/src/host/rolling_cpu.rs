@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::capture::{CaptureOptions, Launch};
+use crate::capture::CaptureOptions;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -108,15 +108,10 @@ impl RollingCpu {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn spawn(
-        &mut self,
-        mut command: Command,
-        launch: &Launch<'_>,
-        start: u64,
-    ) -> Result<Child> {
+    pub(crate) fn spawn(&mut self, mut command: Command, start: u64) -> Result<Child> {
         self.pin_ns = start;
         let child = if let Some(producer) = self.producer.as_mut() {
-            let mut child = SuspendedLaunchedProcess::fork_command(&command, launch.stdio)?;
+            let mut child = SuspendedLaunchedProcess::fork_command(&command)?;
             if let Err(error) = producer.arm(child.pid() as u32, self.freq) {
                 self.reason = error.to_string();
                 self.producer = None;
@@ -134,7 +129,6 @@ impl RollingCpu {
     pub(crate) fn spawn(
         &mut self,
         mut command: Command,
-        _launch: &Launch<'_>,
         start: u64,
     ) -> Result<std::process::Child> {
         self.pin_ns = start;

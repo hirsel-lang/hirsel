@@ -39,7 +39,7 @@ impl ProfImageExec {
         })
     }
 
-    pub(crate) fn command(&self, args: &[&OsStr]) -> Command {
+    fn command(&self, args: &[&OsStr]) -> Command {
         let mut cmd = crate::host::helper_command(&self.path, self.fd.as_ref());
         cmd.args(args).stdin(Stdio::null());
         cmd
@@ -47,7 +47,11 @@ impl ProfImageExec {
 
     /// Runs one subcommand in `dir` and returns its standard output.
     pub(crate) fn output(&self, dir: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
-        let output = self.command(args).current_dir(dir).output()?;
+        Self::checked(self.command(args).current_dir(dir), args[0])
+    }
+
+    fn checked(command: &mut Command, name: &OsStr) -> Result<Vec<u8>> {
+        let output = command.output()?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             let err = err.trim();
@@ -55,8 +59,7 @@ impl ProfImageExec {
             return Err(if err.is_empty() {
                 format!(
                     "prof-image {} failed with status {}",
-                    args.first()
-                        .map_or_else(Default::default, |a| a.to_string_lossy()),
+                    name.to_string_lossy(),
                     output.status
                 )
                 .into()
@@ -65,6 +68,61 @@ impl ProfImageExec {
             });
         }
         Ok(output.stdout)
+    }
+
+    pub(crate) fn stage_main(
+        &self,
+        scratch: &Path,
+        file: &mut fs::File,
+        image: &Path,
+        debug: Option<&Path>,
+    ) -> Result<bool> {
+        // The sampled mapping can outlive its path. Resolve against exactly what we publish.
+        let snapshot = scratch.join("main.exe");
+        io::copy(file, &mut fs::File::create_new(&snapshot)?)?;
+        let name = image.file_name().and_then(OsStr::to_str).unwrap_or("image");
+        let lookup = |dir: &Path, args: &[&OsStr]| -> Result<Vec<u8>> {
+            let op = OsStr::new("detached-debug");
+            let mut cmd = self.command(&[op, OsStr::new(name)]);
+            cmd.args(args)
+                .current_dir(dir)
+                .stdin(fs::File::open(&snapshot)?);
+            Self::checked(&mut cmd, op)
+        };
+        let bytes = if let Some(debug) = debug {
+            let path = match debug.canonicalize() {
+                Ok(path) => path,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            let flag = OsStr::new("--debug");
+            if path.metadata()?.is_dir() {
+                lookup(&path, &[flag, OsStr::new(".")])?
+            } else if let Some(file) = path.file_name().and_then(OsStr::to_str) {
+                lookup(path.parent().unwrap(), &[flag, OsStr::new(file)])?
+            } else {
+                stage_readonly_file(&path, &scratch.join("debug"))?;
+                lookup(scratch, &[flag, OsStr::new("debug")])?
+            }
+        } else {
+            let dir = image.parent().ok_or("missing executable directory")?;
+            let local = if dir.try_exists()? {
+                lookup(dir, &[])?
+            } else {
+                Vec::new()
+            };
+            let system = Path::new("/usr/lib/debug");
+            if local.is_empty() && system.join(".build-id").try_exists()? {
+                lookup(system, &[OsStr::new("--system")])?
+            } else {
+                local
+            }
+        };
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        fs::write(scratch.join("main.debug"), bytes)?;
+        Ok(true)
     }
 
     pub fn report_capture(&self, profile_path: &Path) -> Result<()> {

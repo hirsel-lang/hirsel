@@ -37,7 +37,7 @@ pub(crate) fn kernel_address(pc: u64) -> bool {
 /// Execs the verified helper through its open fd, so a replaced path cannot swap the image.
 #[expect(
     clippy::disallowed_methods,
-    reason = "spawns the inventory-verified prof-image helper with Stdio::null()"
+    reason = "spawns the inventory-verified prof-image helper with null or snapshot input"
 )]
 pub(crate) fn helper_command(path: &OsStr, fd: Option<&OwnedFd>) -> Command {
     match fd {

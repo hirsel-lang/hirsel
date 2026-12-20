@@ -14,8 +14,7 @@ use std::process::{Command, ExitStatus};
 
 use crate::Result;
 use crate::capture::{
-    Capture, CaptureOptions, Launch, MemMode, ObservationImport, ObservationOptions, Stage,
-    SymbolSource, cmdline,
+    Capture, CaptureOptions, Launch, MemMode, ObservationImport, ObservationOptions, Stage, cmdline,
 };
 use crate::prof_image::ProfImageExec;
 use crate::record::{CPU_CLOCK, Identity, Mapping};
@@ -31,7 +30,6 @@ pub fn run(
     launch: &Launch<'_>,
     options: &CaptureOptions<'_>,
     prof_image: &ProfImageExec,
-    resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     if options.kernel {
         return Err("--kernel is available only on Linux".into());
@@ -100,18 +98,10 @@ pub fn run(
     }
     let start = monotonic_ns()?;
     let cpu = crate::capture::process_cpu_ns()?;
-    launch.redirect(&mut command)?;
     let mut child = command.spawn()?;
     let pid = child.id();
     let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
-    let staged = Stage::new(
-        prof_image,
-        options.out,
-        pid,
-        &path,
-        &mut executable,
-        resolve,
-    );
+    let staged = Stage::new(prof_image, options.out, pid, &path, &mut executable, None);
     let status = child.wait()?;
     let end = monotonic_ns()?;
     let mut stage = staged?;
@@ -164,7 +154,7 @@ pub fn attach(
     _options: &CaptureOptions<'_>,
     _sources: &crate::SourceRoots,
     _prof_image: &ProfImageExec,
-    _resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
+    _debug: Option<&Path>,
 ) -> Result<()> {
     Err("hirsel prof attach is not available on macOS: sampling another process needs task_for_pid, which an ad-hoc signed hirsel is not granted; use 'hirsel prof run'".into())
 }
@@ -192,7 +182,7 @@ pub(crate) fn kallsyms() -> Option<Vec<u8>> {
 }
 
 /// The file a mapping names, refused when it is no longer the mapped image.
-pub(crate) fn mapped_debug(_pid: u32, _path: &Path, _image: &[u8]) -> Option<SymbolSource> {
+pub(crate) fn mapped_debug(_pid: u32, _path: &Path, _image: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
@@ -215,7 +205,7 @@ pub(crate) fn vdso(_pid: u32, _mapping: &Mapping) -> Result<Vec<u8>> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "spawns the inventory-verified prof-image helper with Stdio::null()"
+    reason = "spawns the inventory-verified prof-image helper with null or snapshot input"
 )]
 pub(crate) fn helper_command(path: &OsStr, _fd: Option<&OwnedFd>) -> Command {
     Command::new(path)

@@ -1,14 +1,12 @@
 use std::fs::File;
 use std::io;
-use std::path::Path;
 use std::process::ExitStatus;
 
 use super::launch::SuspendedLaunchedProcess;
 use super::perf::{self, Event, PerfGroup, PerfSettings};
 use crate::Result;
 use crate::capture::{
-    Capture, CaptureOptions, LIVE_EXACT, Launch, MemMode, ObservationImport, Stage, SymbolSource,
-    cmdline,
+    Capture, CaptureOptions, LIVE_EXACT, Launch, MemMode, ObservationImport, Stage, cmdline,
 };
 use crate::prof_image::ProfImageExec;
 
@@ -17,7 +15,6 @@ pub fn run(
     launch: &Launch<'_>,
     options: &CaptureOptions<'_>,
     prof_image: &ProfImageExec,
-    resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     let mem = launch.observation.and_then(|options| options.mem);
     if mem == Some(MemMode::Exact) {
@@ -53,7 +50,6 @@ pub fn run(
         &arguments,
         launch.record,
         launch.observation,
-        launch.stdio,
         endpoint.as_ref().map(|e| e.path.as_path()),
     )?;
     let pid = child.pid() as u32;
@@ -63,7 +59,7 @@ pub fn run(
         pid,
         &program,
         &mut executable,
-        resolve,
+        None,
     )?;
     stage.slab(slab);
     let sampling = perf::online_cpus().and_then(|cpus| open_perf(pid, &cpus, options, true));

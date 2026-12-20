@@ -9,7 +9,7 @@ use super::capture::{kernel_capture, open_perf, open_rings};
 use super::perf::{self, Kind};
 use super::procfs;
 use crate::Result;
-use crate::capture::{Capture, CaptureOptions, Stage, SymbolSource};
+use crate::capture::{Capture, CaptureOptions, Stage};
 use crate::prof_image::ProfImageExec;
 
 /// Profile a live process without stopping its threads.
@@ -19,7 +19,7 @@ pub fn attach(
     options: &CaptureOptions<'_>,
     sources: &crate::SourceRoots,
     prof_image: &ProfImageExec,
-    resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
+    debug: Option<&Path>,
 ) -> Result<()> {
     let pid_arg = i32::try_from(pid)?;
     if pid_arg == 0 {
@@ -76,7 +76,7 @@ pub fn attach(
     let maps = procfs::mappings(pid)?;
     let proc = procfs::process(pid);
     let (path, mut exe) = procfs::executable(pid)?;
-    let mut stage = Stage::new(prof_image, options.out, pid, &path, &mut exe, resolve)?;
+    let mut stage = Stage::new(prof_image, options.out, pid, &path, &mut exe, debug)?;
     let cmdline = std::fs::read(proc.join("cmdline"))?;
     let cmdline = serde_json::to_string(
         &cmdline

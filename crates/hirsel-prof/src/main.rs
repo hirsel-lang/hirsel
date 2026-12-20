@@ -7,14 +7,6 @@ hirsel_guard::install!();
 
 // Prints go through `hirsel_guard::output`: Rust's ignored SIGPIPE stays, and a
 // reader that closes early (`| head`) ends the process quietly there.
-macro_rules! println {
-    () => {
-        ::hirsel_guard::output::write(false, format_args!("\n"))
-    };
-    ($($arg:tt)*) => {
-        ::hirsel_guard::output::write(false, format_args!("{}\n", format_args!($($arg)*)))
-    };
-}
 macro_rules! eprintln {
     ($($arg:tt)*) => {
         ::hirsel_guard::output::write(true, format_args!("{}\n", format_args!($($arg)*)))
@@ -26,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hirsel_core_ids::prof_job::{self, Job, Outcome};
-use hirsel_native_link::native_debug::resolve_symbols;
 use hirsel_prof::{CaptureOptions, Launch, ObservationOptions, ProfImageExec, SourceRoots};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -84,7 +75,7 @@ fn run(job: Job) -> Result<()> {
                 &options(&sampling, &out),
                 &source_roots(sources),
                 &exec,
-                |path, image| resolve_symbols(path, image, debug.as_deref().map(Path::new)),
+                debug.as_deref().map(Path::new),
             )?;
             exec.report_capture(&out)?;
             eprintln!("hirsel: wrote {}", out.display());
@@ -117,16 +108,14 @@ fn capture(
         record: launch.record.as_deref(),
         observation,
         source_roots: &sources,
-        stdio: None,
     };
-    let resolve = |path: &Path, image: &[u8]| resolve_symbols(path, image, None);
     let out = PathBuf::from(&sampling.out);
     let options = options(sampling, &out);
     let status = match mode {
         prof_job::Mode::Replay(out) => {
-            return hirsel_prof::replay(&launch, Path::new(&out), &exec, resolve);
+            return hirsel_prof::replay(&launch, Path::new(&out), &exec);
         }
-        prof_job::Mode::Run => hirsel_prof::run(&launch, &options, &exec, resolve)?,
+        prof_job::Mode::Run => hirsel_prof::run(&launch, &options, &exec)?,
         prof_job::Mode::Rolling(recorder) => {
             return hirsel_prof::run_rolling(
                 &launch,
@@ -134,7 +123,6 @@ fn capture(
                 recorder.recorder_bytes,
                 recorder.snapshot_after_ns,
                 &exec,
-                resolve,
             );
         }
     };

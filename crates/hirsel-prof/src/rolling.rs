@@ -2,16 +2,16 @@
 //! checked Hirsel `prof-image` decodes observations, unwinds CPU samples,
 //! validates rolling invariants and encodes framed `.hprof` v1 cuts.
 use crate::Result;
-use crate::capture::{CaptureOptions, Launch, ObservationOptions, SymbolSource, cmdline};
+use crate::capture::{CaptureOptions, Launch, ObservationOptions, cmdline};
 use crate::flight::{FlightSnapshot, Observer};
 use crate::prof_image::{
-    ProfImageExec, push_bytes, push_str, push_u8, push_u16, push_u32, push_u64, stage_readonly_file,
+    ProfImageExec, push_bytes, push_str, push_u8, push_u16, push_u32, push_u64,
 };
 use crate::record::Identity;
 use crate::rolling_cpu::{PinnedCpu, RollingCpu};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -65,8 +65,7 @@ struct Publisher<'a> {
     start: u64,
     runtime_bytes: u64,
     main_identity: Identity,
-    main_exe_file: &'a str,
-    sidecar_file: &'a str,
+    sidecar: bool,
     observer: &'a Observer,
     cpu: RollingCpu,
 }
@@ -100,8 +99,8 @@ impl Publisher<'_> {
         push_str(&mut buf, crate::host::TARGET)?;
         push_str(&mut buf, crate::host::CLOCK)?;
         push_str(&mut buf, self.command)?;
-        push_str(&mut buf, self.main_exe_file)?;
-        push_str(&mut buf, self.sidecar_file)?;
+        push_str(&mut buf, "main.exe")?;
+        push_str(&mut buf, if self.sidecar { "main.debug" } else { "" })?;
         push_str(&mut buf, &pinned.fallback_reason)?;
 
         crate::prof_image::push_flight(&mut buf, flight)?;
@@ -185,7 +184,6 @@ pub fn run_rolling(
     recorder_bytes: u64,
     snapshot_after_ns: Option<u64>,
     prof_image: &ProfImageExec,
-    resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     if !(1 << 20..=isize::MAX as u64).contains(&recorder_bytes) || snapshot_after_ns == Some(0) {
         return Err(
@@ -204,16 +202,8 @@ pub fn run_rolling(
     }
     let path = launch.executable.canonicalize()?;
     let program = hirsel_mod::slab::script_host_of(&path)?.unwrap_or_else(|| path.clone());
-    let mut exe_file = File::open(&program)?;
-    let main_identity = Identity::read(&exe_file)?;
-    let mut exe_bytes = Vec::new();
-    exe_file.read_to_end(&mut exe_bytes)?;
-    let sidecar_bytes = match resolve(&program, &exe_bytes)? {
-        SymbolSource::DetachedDwarf(bytes) => Some(bytes),
-        _ => None,
-    };
-    drop(exe_bytes);
-    drop(exe_file);
+    let mut executable = File::open(&program)?;
+    let main_identity = Identity::read(&executable)?;
 
     let command = cmdline(&path, launch.arguments)?;
     let directory = sibling(out, ".control");
@@ -234,15 +224,8 @@ pub fn run_rolling(
         return Err("incident destination already exists".into());
     }
     let scratch = tempfile::tempdir_in(&control.0)?;
-    let main_exe_file = "main.exe";
-    stage_readonly_file(&program, &scratch.path().join(main_exe_file))?;
-    let sidecar_file = if let Some(dbg) = sidecar_bytes {
-        fs::write(scratch.path().join("sidecar.debug"), &dbg)?;
-        "sidecar.debug"
-    } else {
-        ""
-    };
-
+    let sidecar = prof_image.stage_main(scratch.path(), &mut executable, &program, None)?;
+    drop(executable);
     let raw = scratch.path().join("capture");
     File::create_new(&raw)?;
     let idle = raw.with_extension("idle");
@@ -280,9 +263,8 @@ pub fn run_rolling(
         child.env("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS", delay.to_string());
     }
     child.env("HIRSEL_PROFILE_EVENTS", &endpoint.path);
-    launch.redirect(&mut child)?;
     let start = crate::host::monotonic_ns()?;
-    let mut child = cpu.spawn(child, launch, start)?;
+    let mut child = cpu.spawn(child, start)?;
     let pid = child.id();
     let observer = endpoint.start(pid, start, true)?;
     let mut publisher = Publisher {
@@ -293,8 +275,7 @@ pub fn run_rolling(
         start,
         runtime_bytes,
         main_identity,
-        main_exe_file,
-        sidecar_file,
+        sidecar,
         observer: &observer,
         cpu,
     };
