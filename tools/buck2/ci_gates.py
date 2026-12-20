@@ -22,7 +22,6 @@ DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 
 OPENAT2_SUITE = 'root//:hirsel-core-rt-unittest-openat2'
 COMPILER = 'root//:hirsel-native'
-RUNTIME_PIC = 'root//:runtime-contained-pic'
 
 
 LAUNCH_SETTINGS_PATHS = ('tools/self-hosting/prepared_cli.hirsel', 'crates/hirsel-cli-launcher/src/launch_settings.rs',
@@ -71,13 +70,10 @@ def check_settings_reference(launch, operator, build=build_executable):
     command = [sys.executable, str(ROOT / 'core/tools/settings_reference.py'), '--check', '--compiler', str(compiler)]
     if launch:
         command.append('launch')
+    if operator:
+        command.append('operator')
     with tempfile.TemporaryDirectory(prefix='hirsel-settings-config-') as config:
         env = dict(os.environ, XDG_CONFIG_HOME=config)
-        if operator:
-            runtime = build(RUNTIME_PIC)
-            command.extend(('operator', '--runtime', str(runtime)))
-            # The bare driver links the probe with the prepared LLVM, not an installed toolchain's.
-            env['LLVM_SYS_231_PREFIX'] = str(ROOT / 'tools/buck2/toolchains/llvm-files')
         return subprocess.run(command, cwd=ROOT, env=env).returncode
 
 

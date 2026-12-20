@@ -64,8 +64,7 @@ import json, os, sys
 with open({str(self.buck_log)!r}, 'a') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
 if '--show-json-output' in sys.argv:
-    artifacts = {{'{ci_gates.COMPILER}': {str(compiler)!r},
-                  '{ci_gates.RUNTIME_PIC}': 'fixture-runtime.a'}}
+    artifacts = {{'{ci_gates.COMPILER}': {str(compiler)!r}}}
     target = sys.argv[-1]
     print(json.dumps({{target: artifacts[target]}}))
 elif sys.argv[-1] == '{ci_gates.DARWIN_IMPORT_LAW}':
@@ -546,7 +545,6 @@ if 'operator' in sys.argv and '--check' in sys.argv:
             ['build', '--target-platforms', '//tools/buck2:release', '--materializations', 'none',
              'root//:native-host-release-archives'],
             ['build', '--show-json-output', ci_gates.COMPILER],
-            ['build', '--show-json-output', ci_gates.RUNTIME_PIC],
         ])
 
     def test_explicit_heavy_gate_propagates_buck_failure(self):

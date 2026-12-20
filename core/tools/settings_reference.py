@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Generate operator and launch settings references."""
 import argparse
-import json
-import os
 import re
 from pathlib import Path
 import subprocess
@@ -12,7 +10,7 @@ from store_tests import ROOT, inputs
 
 
 PROBE = """pub fn main(out: Stdout) -> Result[(), Exit] waits {
-    stdout.write(out, runner.operator.reference()) ?=> |_| Exit(status: 1u8)
+    stdout.write(out, operator.reference()) ?=> |_| Exit(status: 1u8)
     Ok(())
 }
 """
@@ -60,27 +58,29 @@ def operator_inputs():
                    "docs/operator-settings.md", *DECLARATIONS, *compiled})
 
 
-def generate(compiler, runtime):
+def generate(compiler):
     with tempfile.TemporaryDirectory(prefix="hirsel-settings-reference-") as directory:
         work = Path(directory)
-        source = work / "probe.hirsel"
-        source.write_text(PROBE)
-        manifest = inputs(ROOT, package="runner")
-        manifest["packages"].append({
-            "package": {"name": "settings_reference", "version": "1"},
-            "dependencies": [{"name": name, "version": "1"} for name in ("core", "std", "runner")],
-            "sources": [{"file": str(source), "modules": ["probe"], "signatures": False}],
-        })
-        path = work / "inputs.json"
-        path.write_text(json.dumps(manifest))
-        command = [
-            compiler, "run", "--source-core", "--source-std", "--inputs", path,
-            "--entry", "settings_reference@1/probe/main", "--grant", "Stdout",
-            "--store", work / "store", "-o", work / "probe",
-        ]
-        if runtime:
-            command.extend(["--runtime", runtime])
-        return subprocess.check_output(command, cwd=work)
+        (work / "probe.hirsel").write_text(PROBE)
+        for name in ("runner-settings-reference.hirsel", "runner-wire-limits.hirsel"):
+            (work / name).write_bytes((ROOT / "core/programs/runner" / name).read_bytes())
+        (work / "hirsel.hcfg").write_text("""pkg_v1.Package(
+    name: "local/settings_reference", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [
+        ("probe.hirsel", "probe"),
+        ("runner-settings-reference.hirsel", "operator"),
+        ("runner-wire-limits.hirsel", "runner"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    program: Some(Program(module: Some("probe"), grants: Some([Stdout]))),
+)
+""")
+        subprocess.run([compiler, "lock", "--offline"], cwd=work, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run([compiler, "build", ".", "--frozen", "--backend", "direct", "-o", "probe"],
+                       cwd=work, stdout=subprocess.DEVNULL, check=True)
+        return subprocess.check_output([work / "probe"], cwd=work)
 
 
 def store_reference():
@@ -363,27 +363,25 @@ def transport_references():
             + b"".join(record_reference(*declaration) for declaration in rest))
 
 
-def operator_reference(compiler, runtime):
+def operator_reference(compiler):
     declarations = (store_reference() + store_tool_reference() + stack_reserve_reference()
                     + local_reference() + place_references()
                     + client_host_reference() + network_reference() + transport_references())
-    return generate(compiler, runtime) + declarations
+    return generate(compiler) + declarations
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("documents", nargs="*", metavar="{operator,launch}")
     parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     selected = args.documents or ["operator", "launch"]
     if not set(selected) <= {"operator", "launch"}:
         parser.error(f"unknown documents: {' '.join(sorted(set(selected) - {'operator', 'launch'}))}")
     compiler = args.compiler.resolve()
-    runtime = args.runtime.resolve() if args.runtime else None
     documents = {
-        "operator": (ROOT / "docs/operator-settings.md", lambda: operator_reference(compiler, runtime)),
+        "operator": (ROOT / "docs/operator-settings.md", lambda: operator_reference(compiler)),
         "launch": (ROOT / "docs/launch-settings.md",
                    lambda: subprocess.check_output([compiler, "settings", "describe", "launch"])),
     }
