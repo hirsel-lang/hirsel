@@ -1,0 +1,229 @@
+// A checked shape keeps the source labels, even when the target puts
+// the fields in a different order. Indices below refer to writer rows.
+type DataField = ScalarField(u8) | InlineField(u32)
+
+type DataCase {
+    name: String,
+    fields: List[(String, DataField)],
+}
+
+type DataShape {
+    name: String,
+    cases: List[DataCase],
+    variant: bool,
+    word: Option[u8],
+    empty: bool,
+}
+
+fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[u32, DataShape] {
+    let mut shapes: Map[u32, DataShape] = map.new()
+    for i in 0u64 .. list.len(c.tys) {
+        let t: u32 = int.narrow(i)
+        let Some(layout) = map.get(ids.fixed, t) else {
+            continue
+        }
+        match c.tys[i] {
+            types.RecordOf(..)
+                | types.SumOf(..)
+                | types.TupleOf(..)
+                | types.OptionOf(..)
+                | types.ResultOf(..) => (),
+            _ if t == types.UNIT || t == types.EXIT || t == types.CAPACITY => (),
+            _ => continue,
+        }
+        if !types.plain(m, c.tys, c.field_ty, t) {
+            continue
+        }
+        if let Some(take shape) = checked_data(m, c, ids, t) {
+            map.insert(mut shapes, layout.row, take shape)
+        }
+    }
+    take shapes
+}
+
+fn checked_data(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    t: u32,
+) -> Option[DataShape] {
+    let name = check.normal_type(m, c, t)?
+    let tags = types.tags(m, c.tys, t)
+    let count = if tags == 0 {
+        1u32
+    } else {
+        tags
+    }
+    let mut cases: List[DataCase] = []
+    for arm in 0u32 .. count {
+        let mut start = check.NONE
+        let label = match c.tys[int.widen(t)] {
+            types.RecordOf(r) => {
+                start = m.records[int.widen(r)].fields.start
+                ""
+            },
+            types.SumOf(s) => {
+                let item = m.variants[int.widen(m.sums[int.widen(s)].variants.start + arm)]
+                start = item.fields.start
+                check.token_text(m, item.name)
+            },
+            types.OptionOf(_) => if arm == 0 {
+                "None"
+            } else {
+                "Some"
+            },
+            types.ResultOf(..) => if arm == 0 {
+                "Ok"
+            } else {
+                "Error"
+            },
+            _ => "",
+        }
+        let items = layout_fields(m, c, t, arm)
+        let mut fields: List[(String, DataField)] = []
+        for k in 0u64 .. list.len(items) {
+            let item = items[k]
+            let token = if start == check.NONE {
+                source.syntax.NO_TOKEN
+            } else {
+                m.fields[int.widen(start) + k].name
+            }
+            let field = if t == types.EXIT {
+                "status"
+            } else if t == types.CAPACITY {
+                if k == 0 {
+                    "requested"
+                } else {
+                    "available"
+                }
+            } else if token == source.syntax.NO_TOKEN {
+                "\(k)"
+            } else {
+                check.token_text(m, token)
+            }
+            let data = match tag(item) {
+                Ok(s) => ScalarField(s),
+                Error(_) => InlineField(map.get(ids.fixed, item)?.row),
+            }
+            list.push(mut fields, (take field, take data))
+        }
+        list.push(mut cases, DataCase(name: take label, fields: take fields))
+    }
+    let mut word: Option[u8] = None
+    if let Some(w) = map.get(ids.tag_words, t) {
+        let Ok(k) = tag(w) else {
+            return None
+        }
+        word = Some(k)
+    }
+    Some(DataShape(
+        name: take name,
+        cases: take cases,
+        variant: tags != 0,
+        word: word,
+        empty: t == types.UNIT,
+    ))
+}
+
+fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
+    let mut out: Bytes = []
+    shape_name(mut out, shape.name, wide)
+    shape_word(mut out, 0, wide)
+    if shape.empty {
+        shape_word(mut out, 2, wide)
+    } else if let Some(k) = shape.word {
+        shape_word(mut out, 1, wide)
+        shape_word(mut out, 0, wide)
+        shape_word(mut out, int.widen(k), wide)
+    } else {
+        shape_word(mut out, 0, wide)
+    }
+    if shape.variant {
+        shape_word(mut out, 1, wide)
+        shape_length(mut out, list.len(shape.cases), wide)
+    } else {
+        shape_word(mut out, 0, wide)
+    }
+    for arm in shape.cases {
+        if shape.variant {
+            shape_name(mut out, arm.name, wide)
+        }
+        shape_length(mut out, list.len(arm.fields), wide)
+        for (name, field) in arm.fields {
+            shape_name(mut out, name, wide)
+            match field {
+                ScalarField(k) => {
+                    shape_word(mut out, 0, wide)
+                    shape_word(mut out, int.widen(k), wide)
+                },
+                InlineField(row) => {
+                    shape_word(mut out, 1, wide)
+                    shape_word(mut out, number_row(mut rows, row), wide)
+                },
+            }
+        }
+    }
+    list.fill(
+        mut out,
+        if wide {
+            11u64
+        } else {
+            12u64
+        },
+        0u8,
+    )
+    list.push(mut out, 1u8)
+    if wide {
+        list.fill(mut out, 4, 0u8)
+    }
+    take out
+}
+
+// Closure identities enumerate a row's children together, then visit
+// newly encountered children in stack order. Body tables use DFS instead.
+fn data_digest(ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
+    let mut rows = numbering()
+    let _ = number_row(mut rows, root)
+    let mut pending: List[u32] = [root]
+    let mut wire: Map[u32, Bytes] = map.new()
+    while let Some(row) = list.pop(mut pending) {
+        let Some(shape) = map.get(ids.data, row) else {
+            return Error(normal_problem(Layout(row)))
+        }
+        let before = list.len(rows.order)
+        let data = data_row(shape, mut rows, true)
+        map.insert(mut wire, row, take data)
+        for i in before .. list.len(rows.order) {
+            list.push(mut pending, rows.order[i])
+        }
+    }
+    let mut out: Bytes = []
+    list.put_word_le(mut out, list.len(rows.order))
+    for row in rows.order {
+        let Some(data) = map.get(wire, row) else {
+            return Error(normal_problem(Layout(row)))
+        }
+        list.append(mut out, data)
+    }
+    list.fill(mut out, 16, 0u8)
+    Ok(normal_hash(b"hirsel.core-closure.v4", out))
+}
+
+fn data_layout(ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
+    let Some(shape) = map.get(ids.data, row) else {
+        return Error(normal_problem(Layout(row)))
+    }
+    for arm in shape.cases {
+        for (_, field) in arm.fields {
+            if let InlineField(child) = field {
+                if option.is_none(map.get(p.shapes.ids, child)) {
+                    let _ = number_row(mut p.shapes, child)
+                    data_layout(ids, mut p, child)?
+                }
+            }
+        }
+    }
+    let data = data_row(shape, mut p.shapes, false)
+    map.insert(mut p.shape_rows, row, take data)
+    Ok(())
+}
