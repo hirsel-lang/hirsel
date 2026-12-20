@@ -128,10 +128,10 @@ contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
 
-## Direct host I/O operations
+## TLS, signature verification and terminal queries on Direct
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 ignores the handle. Ops 232 and 234 require handle zero.
+takes a Net handle. Op 224 ignores the handle. Op 232 requires handle zero.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
@@ -147,20 +147,6 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
 | 233 | 8 / 9 | stdout / stderr terminal query | 0 | terminal word | 0 |
-| 234 | 0 | ML-KEM-768 KeyGen | seed* (64), ek_out* (1184), dk_out* (2400) | 1 on success | 0 |
-| 234 | 1 | ML-KEM-768 Encaps | ek* (1184), m* (32), ct_out* (1088), key_out* (32) | 1 on success | 0 |
-| 234 | 2 | ML-KEM-768 Decaps | dk* (2400), ct* (1088), key_out* (32) | 1 on success | 0 |
-| 234 | 3 | ML-KEM-1024 KeyGen | seed* (64), ek_out* (1568), dk_out* (3168) | 1 on success | 0 |
-| 234 | 4 | ML-KEM-1024 Encaps | ek* (1568), m* (32), ct_out* (1568), key_out* (32) | 1 on success | 0 |
-| 234 | 5 | ML-KEM-1024 Decaps | dk* (3168), ct* (1568), key_out* (32) | 1 on success | 0 |
-
-The global ELF function `hirsel_core_mlkem_io` marks support for op 234.
-The caller supplies the random inputs (seed = d followed by z, or m)
-and disjoint buffers of the exact byte lengths shown, including outputs.
-The operation needs no grant or allocation and leaves the headers unchanged.
-Invalid arguments and noncanonical encapsulation keys return zero.
-Implicit rejection of a ciphertext still returns one and writes the
-replacement shared secret. Cancellation uses the ordinary outcome status.
 
 The global ELF function `hirsel_core_terminal_query` marks support for
 op 233. A nonterminal returns zero. A terminal returns
