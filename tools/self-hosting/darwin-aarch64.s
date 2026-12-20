@@ -2027,3 +2027,15 @@
     bl munmap
     ldp x29, x30, [sp], #16
     finish
+
+.section .text.exec_resize,"ax"
+    mov x9, #1
+    mov x10, #3
+    stp x9, x10, [x1]
+    mov x9, #25
+    str x9, [x1, #16]
+    finish
+
+.section .text.zero_extension,"ax"
+    mov x0, #0
+    finish

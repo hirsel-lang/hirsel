@@ -2314,3 +2314,54 @@
 .Lcr_long:
     mov x0, #-36
     finish
+
+.section .text.exec_resize,"ax"
+    mov x9, #1
+    mov x10, #3
+    stp x9, x10, [x1]
+    mov x9, #25
+    str x9, [x1, #16]
+    finish
+
+.section .text.zero_extension,"ax"
+    sub sp, sp, #144
+    mov w9, w0
+    mov x10, x1
+    mov w0, w9
+    mov x1, sp
+    mov x8, #44
+    svc #0
+    tbnz x0, #63, .Lze_done
+    ldr x11, [sp]
+    mov x0, #1
+    mov x12, #0x1994
+    movk x12, #0x0102, lsl #16
+    cmp x11, x12
+    b.eq .Lze_done
+    mov x0, #0
+    mov x12, #0xef53
+    cmp x11, x12
+    b.ne .Lze_done
+    mov w0, w9
+    mov x8, #80
+    svc #0
+    tbnz x0, #63, .Lze_done
+    ldr x9, [sp]
+    mov x11, #0x702f
+    movk x11, #0x6f72, lsl #16
+    movk x11, #0x63, lsl #32
+    str x11, [sp]
+    mov x0, #-100
+    mov x2, #0x290000
+    mov x3, #0
+    mov x8, #56
+    svc #0
+    tbnz x0, #63, .Lze_unavailable
+    stp x0, x9, [x10]
+    mov x0, #2
+    b .Lze_done
+.Lze_unavailable:
+    mov x0, #0
+.Lze_done:
+    add sp, sp, #144
+    finish

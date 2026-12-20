@@ -3986,3 +3986,57 @@
     syscall
     finish
 .endif
+
+# Proc owns a pid and pidfd. Neither is a terminal master. Both admission
+# paths accept Streams only, for which resize returns Other(ENOTTY).
+.section .text.exec_resize,"ax"
+    mov QWORD PTR [rsi], 1
+    add rsi, 8
+    mov QWORD PTR [rsi], 3
+    add rsi, 8
+    mov QWORD PTR [rsi], 25
+    finish
+
+# 0/1 is final, 2 transfers (/proc fd, st_dev) for ext4 option lookup.
+.section .text.zero_extension,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 144
+    mov r8, rsi
+    mov edi, edi
+    mov rsi, rsp
+    mov eax, 138
+    syscall
+    test rax, rax
+    js .Lze_done
+    mov rcx, [rsp]
+    mov eax, 1
+    cmp rcx, 0x01021994
+    je .Lze_done
+    xor eax, eax
+    cmp rcx, 0xef53
+    jne .Lze_done
+    mov eax, 5
+    syscall
+    test rax, rax
+    js .Lze_done
+    mov r9, [rsp]
+    mov rax, 0x636f72702f
+    mov [rsp], rax
+    mov rdi, -100
+    mov edx, 0x290000
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    test rax, rax
+    js .Lze_unavailable
+    mov [r8], rax
+    add r8, 8
+    mov [r8], r9
+    mov eax, 2
+    jmp .Lze_done
+.Lze_unavailable:
+    xor eax, eax
+.Lze_done:
+    leave
+    finish
