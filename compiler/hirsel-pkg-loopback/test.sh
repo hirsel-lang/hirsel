@@ -93,11 +93,11 @@ reject() {
     cat "$tmp/result"
     grep -Fq "$expected" "$tmp/result"
 }
-cat >hirsel.hcfg <<'MANIFEST'
+cat >hirsel.hdata <<'MANIFEST'
 pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.6.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[])
 MANIFEST
 echo 'pub fn value() -> u64 { 1 }' >main.hirsel
-cp hirsel.hcfg before
+cp hirsel.hdata before
 cp roots.pem trusted.pem
 cp "$tmp/two.test/ca.pem" roots.pem
 reject "TLS verification failed" publish 1 one.test.seed one.test-0.hpkg first
@@ -126,11 +126,11 @@ reject "invalid checkpoint signature" add one one.test/lib@1.0.0
 rm "$tmp/one.test/bad-signature"
 touch "$tmp/one.test/corrupt"
 reject 'does not match computed' add one one.test/lib@1.0.0
-cmp before hirsel.hcfg
+cmp before hirsel.hdata
 test ! -e hirsel.lock
 rm "$tmp/one.test/corrupt"
 mkdir shorthand
-cp hirsel.hcfg main.hirsel roots.pem shorthand/
+cp hirsel.hdata main.hirsel roots.pem shorthand/
 (cd shorthand && pkg add one.test/lib@1.0.0 --json | jq -e '.v == 2 and .exit == 0 and .outcome.kind == "Applied"' && pkg verify)
 pkg add one one.test/lib@1.0.0
 pkg add two two.test/lib@1.0.0
@@ -139,13 +139,13 @@ reject '"code":"audit_findings"' audit --json
 jq -e '.v == 2 and .exit == 2 and .error.code == "audit_findings" and .outcome.effect == "none"' "$tmp/result"
 reject 'one.test/lib@1 1.0.0 TEST-001' audit
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.hcfg
+    grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.hdata
     grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.lock
     submit publish 1 "$scope.seed" "$scope-1.hpkg" second
 done
 pkg upgrade
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.hcfg
+    grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.hdata
     grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.lock
 done
 pkg verify
@@ -154,25 +154,25 @@ for scope in one.test two.test; do
     submit publish 1 "$scope.seed" "$scope-2.hpkg" third
 done
 cp hirsel.lock original
-cp hirsel.hcfg old
+cp hirsel.hdata old
 reject 'no eligible release' upgrade --major one@2.0.0 two@2.0.1
-cmp old hirsel.hcfg
+cmp old hirsel.hdata
 cmp original hirsel.lock
 pkg upgrade --major one@2.0.0 two@2.0.0
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/2.root")" hirsel.hcfg
+    grep -Fq "$(cat "$tmp/$scope/2.root")" hirsel.hdata
     grep -Fq "$(cat "$tmp/$scope/2.root")" hirsel.lock
     grep -Fq "$scope/lib@2" hirsel.lock
     if grep -Fq "$scope/lib@1" hirsel.lock; then exit 1; fi
 done
 pkg audit
 cp hirsel.lock pinned
-cp hirsel.hcfg upgraded
+cp hirsel.hdata upgraded
 submit yank 1 one.test.seed one.test/lib@2 "$(cat "$tmp/one.test/2.root")" deprecated retired
 reject 'no eligible release' add fresh one.test/lib@2.0.0
 pkg verify
 cmp pinned hirsel.lock
-cmp upgraded hirsel.hcfg
+cmp upgraded hirsel.hdata
 reject 'one.test/lib@2 2.0.0 retired' audit
 if [[ -n ${HIRSEL_TEST_GROUP:-} ]]; then
     for scope in one.test two.test; do

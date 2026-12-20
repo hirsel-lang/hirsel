@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "compiler/hirsel-compiler"
 
 
-def hcfg_list(text: str, key: str) -> str | None:
-    """Return the body of the top-level `key: [...]` field of an hcfg text, or None."""
+def hdata_list(text: str, key: str) -> str | None:
+    """Return the body of the top-level `key: [...]` field of an hdata text, or None."""
     m = re.search(rf"^    {key}:\s*\[", text, re.M)
     if not m:
         return None
@@ -44,28 +44,28 @@ def hcfg_list(text: str, key: str) -> str | None:
 
 
 def _package_inventory(package: Path, *, select=None) -> tuple[str, list[tuple[Path, str]]]:
-    config = package / "hirsel.hcfg"
+    config = package / "hirsel.hdata"
     if not config.is_file():
         raise Refused(f"missing input: {config}")
     text = config.read_text().split("\n    tests:", 1)[0]
     units: list[tuple[Path, str]] = []
-    deps = hcfg_list(text, "dependencies") or ""
+    deps = hdata_list(text, "dependencies") or ""
     for alias, kind, body in re.findall(r'\(\s*"([^"]+)",\s*(\w+)\((.*?)\)\s*,?\s*\)', deps, re.S):
         path = re.search(r'path:\s*"([^"]+)"', body)
         if kind != "Path" or not path:
             raise Refused(f"{config}: dependency `{alias}` is not a path dependency")
         dep = (package / path.group(1)).resolve()
-        dep_config = dep / "hirsel.hcfg"
+        dep_config = dep / "hirsel.hdata"
         if not dep_config.is_file():
             raise Refused(f"missing input: {dep_config}")
         dep_text = dep_config.read_text().split("\n    tests:", 1)[0]
-        if (hcfg_list(dep_text, "dependencies") or "").strip():
+        if (hdata_list(dep_text, "dependencies") or "").strip():
             raise Refused(f"{dep_config}: a path dependency with dependencies of its own")
         units += [
             (dep / f, f"{alias}.{u}")
-            for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hcfg_list(dep_text, "sources") or "")
+            for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hdata_list(dep_text, "sources") or "")
         ]
-    for file, unit in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hcfg_list(text, "sources") or ""):
+    for file, unit in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hdata_list(text, "sources") or ""):
         if select is None or select(file, unit):
             units.append((package / file, unit))
     if not units:
@@ -77,7 +77,7 @@ def _package_inventory(package: Path, *, select=None) -> tuple[str, list[tuple[P
 
 
 def package_units(package: Path | str) -> list[tuple[Path, str]]:
-    """`(path, unit)` for every source of `package`, path dependencies first, as `hirsel.hcfg` orders them."""
+    """`(path, unit)` for every source of `package`, path dependencies first, as `hirsel.hdata` orders them."""
     return _package_inventory(Path(package))[1]
 
 
@@ -111,7 +111,7 @@ class GuestProducer:
                 dest = directory / path.relative_to("hirsel-compiler")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
-        (directory / "hirsel.hcfg").write_text(self.manifest)
+        (directory / "hirsel.hdata").write_text(self.manifest)
         staged = tuple(
             (path.relative_to(directory.parent), unit, path.read_bytes())
             for path, unit in package_units(directory)
@@ -146,7 +146,7 @@ def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
         for path, unit, _ in sources
         if path.parts[0] == package.name
     )
-    manifest = text.replace(hcfg_list(text, "sources") or "", "\n" + rows + "    ", 1) + "\n)\n"
+    manifest = text.replace(hdata_list(text, "sources") or "", "\n" + rows + "    ", 1) + "\n)\n"
     return GuestProducer(manifest, tuple(sources))
 
 
@@ -200,14 +200,14 @@ def read_sources(compiler_root: Path):
     """Snapshot the verification inputs in the driver's unit order."""
     compiler_root = compiler_root.resolve()
     units = []
-    manifests = {compiler_root / "hirsel.hcfg", compiler_root / "hirsel.lock"}
+    manifests = {compiler_root / "hirsel.hdata", compiler_root / "hirsel.lock"}
     seen = set()
     for path, name in package_units(compiler_root / "hirsel-compiler"):
         resolved = path.resolve()
         if not resolved.is_relative_to(compiler_root) or resolved in seen:
             raise Refused(f"duplicate or out-of-tree source: {resolved}")
         seen.add(resolved)
-        manifests.add(resolved.parent / "hirsel.hcfg")
+        manifests.add(resolved.parent / "hirsel.hdata")
         units.append((name, resolved.read_bytes()))
     if any(path.is_symlink() or not path.is_file() for path in manifests):
         raise Refused("missing or symlinked compiler manifest")

@@ -80,7 +80,7 @@ def deploy_fixture(directory, name, address, recording=False, front=None, tenant
     if tenant:
         bindings.extend(["--set", f"deploy.tenant={tenant}"])
     if not recording and not front:
-        (directory / "hirsel.hcfg").write_text(package)
+        (directory / "hirsel.hdata").write_text(package)
         return [str(directory), *bindings]
 
     member_dir = directory / name
@@ -89,9 +89,9 @@ def deploy_fixture(directory, name, address, recording=False, front=None, tenant
         f'pkg_v1.Package(name: {json.dumps("local/" + name)}, version: "1.0.0", min_hirsel: "0.6.0", '
         'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program()))\n'
     )
-    (member_dir / "hirsel.hcfg").write_text(member_package)
+    (member_dir / "hirsel.hdata").write_text(member_package)
     (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
-    (directory / "hirsel.hcfg").write_text(f'pkg_v1.Workspace(members: [{json.dumps(name)}])\n')
+    (directory / "hirsel.hdata").write_text(f'pkg_v1.Workspace(members: [{json.dumps(name)}])\n')
     setup = [f'    let root = app.place({json.dumps(name)}, {json.dumps(name)})']
     decls = ['        app.host(root),']
     if recording:
@@ -212,12 +212,12 @@ def render_app_plan():
 def check_app_plan(compiler, pin, recipe, code_store, work):
     app_dir = work / "app"
     app_dir.mkdir()
-    (app_dir / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["control", "media"])\n')
+    (app_dir / "hirsel.hdata").write_text('pkg_v1.Workspace(members: ["control", "media"])\n')
     (app_dir / "app.hirsel").write_text(render_app_plan())
     for name in ("control", "media"):
         member_dir = app_dir / name
         member_dir.mkdir()
-        (member_dir / "hirsel.hcfg").write_text(
+        (member_dir / "hirsel.hdata").write_text(
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", '
             'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program()))\n'
         )

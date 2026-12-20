@@ -158,7 +158,7 @@ nothing of it, for one of these reasons:
 A run of the applier proceeds in rounds. A round takes the diagnostics of the
 current check in order of module, span and rule and resolves every fix it does
 not refuse, giving one candidate text per changed file. The toolchain's
-manifest, `hirsel.hcfg`, is one of those files: a grant fix edits it like a
+manifest, `hirsel.hdata`, is one of those files: a grant fix edits it like a
 source. The round then checks all its candidate files together, with the
 files it did not change, before it writes any of them. That check runs against
 a scratch copy of the store and reads neither the files on disk nor the
@@ -218,7 +218,7 @@ element of `refused` is `{ rule, module, span, reason }` and describes a fix
 the last round left unapplied. Its site is in the files the run's diagnostics
 describe.
 
-Each element of `grants` is one grant list of `hirsel.hcfg` that an applied
+Each element of `grants` is one grant list of `hirsel.hdata` that an applied
 round changed: `{ round, declaration, run, variant, before, after }`.
 `declaration` is `program.grants`, `tests.grants` or
 `tests.runs[<test>].grants`. For a `tests.runs` entry, `run` names its test

@@ -77,10 +77,10 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
     corpus = json.loads(manifest.read_text())
     exports = []
     if entry.startswith('hirsel.ai/store_crash@1/runner_crash/'):
-        from store_tests import hcfg
+        from store_tests import hdata
 
-        declared = hcfg.package(root / 'core/programs/store-crash', compiler)['program']['exports']
-        exports = [(label, hcfg.option(row['module']) or 'main', row['function'])
+        declared = hdata.package(root / 'core/programs/store-crash', compiler)['program']['exports']
+        exports = [(label, hdata.option(row['module']) or 'main', row['function'])
                    for label, row in declared if row['role']['case'] == 'Replay']
     package = native_fixture(compiler, build / 'fixture', corpus, entry, exports)
     executable = build / 'store'

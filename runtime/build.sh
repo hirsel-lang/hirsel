@@ -18,6 +18,6 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 "$tool" --runtime-build --emit=obj <"$here/tests/native/host.hirsel" >"$work/host.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main "$work/host.o" -o "$work/host"
-cp -R "$here/tests"/{hirsel.hcfg,hirsel.lock,driver} "$work/"
+cp -R "$here/tests"/{hirsel.hdata,hirsel.lock,driver} "$work/"
 (cd "$work" && "$cli" build driver --frozen -o run --grant Stdin --grant Stdout --grant Stderr --grant 'Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LLD_DIR,LD64_LLD,LD64') >&2
 "$work/host" "$work/run" "$suite" "$here" "$@"

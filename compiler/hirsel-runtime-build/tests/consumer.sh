@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 cd "$scratch"
-cat >hirsel.hcfg <<'EOF_CFG'
+cat >hirsel.hdata <<'EOF_CFG'
 pkg_v1.Package(
     name: "local/ordinary",
     version: "0.1.0",

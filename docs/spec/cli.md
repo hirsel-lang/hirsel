@@ -59,14 +59,14 @@ running daemon is reused only when its profile matches.
 Passing `--invitation FILE` creates a mode-0600 pairing invitation once
 the service is ready. The invoking user owns the file (root under `sudo`). Use a
 directory that other users cannot write. This requires `host.operator_listen` in
-`/etc/hirsel/host.hcfg`. Repeating `hirsel up` preserves an unchanged running
+`/etc/hirsel/host.hdata`. Repeating `hirsel up` preserves an unchanged running
 service, updates Hirsel-managed unit files in place when options or the binary
 path change, and refuses to overwrite foreign unit files. `hirsel host ready [--state DIR]`
 runs as `ExecStartPost` and fails immediately if `$MAINPID` exits before readiness.
 The external controller unit uses `hirsel host ready --fleet-only` to wait for its
 Fleet status response before the host starts. If the controller refuses to start,
 `hirsel up` reports the refusal from that invocation's journal when available.
-The host reads `/etc/hirsel/host.hcfg` if present.
+The host reads `/etc/hirsel/host.hdata` if present.
 The service account owns the local operator socket in the state directory.
 
 `hirsel host run [--state DIR] [--ports HTTP[,HTTPS[,QUIC]]]` adopts the
@@ -79,7 +79,7 @@ To stop an installed host and all its public sockets, run
 `sudo systemctl start hirsel.service`.
 
 `sudo hirsel up --role runner [--runner-profile FILE] [--units DIR]` installs
-a dedicated HTTPS test or build runner. The optional HCFG profile sets the installation's
+a dedicated HTTPS test or build runner. The optional HDATA profile sets the installation's
 resource limits and attempt custody. Serving and joined hosts reject
 `--runner-profile`. A changed installation refuses with `RunnerBusy` while a
 slot holds custody. See [Runner installation and profiles](launch.md#runner-installation).
@@ -342,7 +342,7 @@ integrity and availability-of-release refusals exit 1, and retryable busy,
 transport or filesystem failures exit 75. The standalone `hirsel upgrade`
 operation targets the user default, including inside a pinned project.
 Its check, dry-run and explicit downgrade semantics apply to that default.
-A project update uses the pin command. [Inline pin](hcfg.md#project-toolchain)
+A project update uses the pin command. [Inline pin](hdata.md#project-toolchain)
 
 ### Automation setup
 
@@ -577,7 +577,7 @@ authority, completion, receipt and output properties. Both work offline.
 ### Submitting a release
 
 `hirsel deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]`
-deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hcfg` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). Installed-App (`.hpkg` or registry `REF --as NAME`) deployment always plans and refuses direct `--approve` and `--wait`; review the saved plan and submit it with `hirsel op decide @PLAN.json [--wait]` ([APP-9](app.md#portable-app-archives)).
+deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hdata` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). Installed-App (`.hpkg` or registry `REF --as NAME`) deployment always plans and refuses direct `--approve` and `--wait`; review the saved plan and submit it with `hirsel op decide @PLAN.json [--wait]` ([APP-9](app.md#portable-app-archives)).
 
 For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified
 library store for discovery, package-backed assets and revalidation. A missing or
@@ -746,7 +746,7 @@ launch grants are refused. With the same target and entries, `sdk ts` writes
 the module and its typed companion to the output directory. Both commands
 derive entry IDs from sorted qualified definition identities and give each
 entry the same [role](#compute-export-roles).
-The package manifest's [`compute`](hcfg.md#compute) field declares the
+The package manifest's [`compute`](hdata.md#compute) field declares the
 module's memory, stack and cleanup extents.
 The compiler lowers the module with its own LLVM engine and links it with the
 installation's `ld.lld`. The installed compute kit, `compute/`, holds the
@@ -1036,7 +1036,7 @@ fixes of a package's diagnostics to its files and checks it again, as
 [Applying fixes](diagnostics.md#prog-7-one-rule-one-site) specifies. It applies
 `safe` fixes only. `--maybe` also admits `maybe` fixes and `--placeholder` also
 admits `placeholder` fixes. It writes only source files of the workspace's own
-packages and their `hirsel.hcfg`, where a `safe` fix adds a missing grant.
+packages and their `hirsel.hdata`, where a `safe` fix adds a missing grant.
 It checks each round's changed files together before it writes any of them, and
 writes nothing of a round that check refuses. After a run that wrote files, a
 last `check` request reads the files again. The command exits as `check` does
@@ -1180,7 +1180,7 @@ resolves a package (`check`, `build`, `run`, `test`, `inspect`, `lock`, `update`
 - A toolchain package the closure binds, whether a member's `Toolchain` dependency or a
   published library's toolchain binding, resolves to `ROOT/programs/NAME` when that
   directory exists, with its path dependencies there. Only a package the root does not
-  hold resolves to the installed copy. `ROOT/programs/hirsel.hcfg` names its source
+  hold resolves to the installed copy. `ROOT/programs/hirsel.hdata` names its source
   workspace; without one, the packages `ROOT/programs` holds form it.
 - A held package that cannot stand in for the binding is refused, naming the package and
   the reason, and the request exits 2: a directory without a readable package manifest,
@@ -1296,9 +1296,9 @@ path is not embedded in the executable or sent to a shared cache.
 ### Remote cache
 
 A build or test request can also read a remote cache, configured in
-`$XDG_CONFIG_HOME/hirsel/config.hcfg` (default `~/.config/hirsel`):
+`$XDG_CONFIG_HOME/hirsel/config.hdata` (default `~/.config/hirsel`):
 
-```hcfg
+```hdata
 user_v1.Config(
     routes: [],
     cache: Some(Remote(url: "https://cache.example.test", trusted: ["<64 hex digits>"],
@@ -2212,7 +2212,7 @@ destination profile. Use the same context for `op get` and `op decide`.
 For a single hosted root declared in an App, `hirsel host adopt --as PATH` accepts
 `--package-store DIR` to resolve that composition locally.
 
-`hirsel host adopt @RESTORE.json --as MANIFEST.hcfg --assembly HEX --context NAME`
+`hirsel host adopt @RESTORE.json --as MANIFEST.hdata --assembly HEX --context NAME`
 proposes a restored child as a new group. A Directory child must have been restored into the
 new group's directory `STATE/groups/LEAF`; adoption refuses a receipt whose Directory is
 anywhere else. A standalone Bucket child names its profile with
@@ -2697,7 +2697,7 @@ under [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay).
 ## Registry publication and routing
 
 Phase 1 routes each scoped package by longest whole-component prefix in the invoking user's
-`hirsel/config.hcfg`. A route pins its HTTPS origin, both log keys and a trust policy.
+`hirsel/config.hdata`. A route pins its HTTPS origin, both log keys and a trust policy.
 The toolchain ships a built-in `Global` route to `https://pkg.hirsel.ai` with the public log and
 legal keys and the deployed quorum; today that is `Preview`, the single-operator signed-log
 wipeable preview (quorum 0). A user `Global` row replaces it, and longer user prefixes win over
@@ -2963,13 +2963,13 @@ the package store and bound to the store), a `sha256:` root already in the packa
 `NAME@MAJOR` (a bare name), a listed member's directory, or a scoped registry name with optional major or exact version.
 `hirsel add --help` and every refused `SOURCE` list these forms with one example each.
 
-For private HTTPS repositories, set an [exact Git credential route](hcfg.md#private-git-credentials)
+For private HTTPS repositories, set an [exact Git credential route](hdata.md#private-git-credentials)
 in your user configuration. No command-line option or package manifest carries
 the token. `add`, `update` and online locked fetch use the same binding; verified
 copies remain usable in `--frozen` mode without the token file.
 
 New dependency rows use the `hirsel fmt --data` layout. Rebinding an existing row
-preserves the bytes outside the edited values ([HCFG editing](hcfg.md#editing)).
+preserves the bytes outside the edited values ([HDATA editing](hdata.md#editing)).
 `add` never moves a root already
 bound to the same source; that is `hirsel update`. `--workspace` declares it in the root's
 workspace's dependency table and binds the member with `Inherit`. It verifies any archive and
@@ -2989,7 +2989,7 @@ needs `--allow`, and 75 means the edit is blocked. [Packages](packages.md#adding
 re-reads the named dependency rows' sources (a git row's `ref`, a URL or archive's bytes),
 rebinds rows whose source now yields another root, and, for every identity whose edges do not
 agree on one root, selects the highest root every edge accepts and writes it to the root
-manifest's [`selections` field](hcfg.md#selections). It checks the edited workspace
+manifest's [`selections` field](hdata.md#selections). It checks the edited workspace
 on an overlay first and writes nothing when the check fails. It prints each changed package's versions and roots, each
 library now built against another version than it was published with, and each package's
 per-export authority diff. Named registry selection verifies inclusion and replays the status
@@ -3197,7 +3197,7 @@ bytes on standard input and prints the public recipient in hex. On the target, r
 `hirsel secret init --recovery-recipient HEX --state DIR`. Keep the printed host
 recipient with the target's trusted pin. `hirsel secret status` opens the host seal
 and reports the active mode, host recipient and recovery recipient. With `--manifest PATH`
-(a directory, an `app.hirsel` file or a standalone `.hcfg` manifest),
+(a directory, an `app.hirsel` file or a standalone `.hdata` manifest),
 `hirsel secret status` compares the manifest's declared sealed secret bindings against the
 host's sealed secret inventory without exposing secret values, reporting each binding as
 `present`, `missing` or `stale` (in a human-readable table by default, or structured JSON
@@ -3273,8 +3273,8 @@ Pass one or more positional front `NAME` arguments (including wildcards such as
 `app.hirsel` file) to reconcile every DNS front name the App publishes. Only the
 manifest form accepts `--package-store DIR` to select the local library store. `--address`
 accepts a comma-separated IPv4 (`A`) and/or IPv6 (`AAAA`) address (at most one of each).
-Host settings are read from `--settings FILE`, otherwise `STATE/host.hcfg` (or
-`/etc/hirsel/host.hcfg` for the default host state). When `--provider NAME` is omitted,
+Host settings are read from `--settings FILE`, otherwise `STATE/host.hdata` (or
+`/etc/hirsel/host.hdata` for the default host state). When `--provider NAME` is omitted,
 the longest matching zone suffix in `host.certs.dns` is selected (or the sole configured
 entry). Each record is created when absent, updated in place when the address, TTL, or
 proxy flag differs, and left untouched as `unchanged` when already matching. `--ttl N`
@@ -3323,7 +3323,7 @@ before bounded zstd decompression.
   directory `DIR`. Existing paths are refused with exit `2`. Third-party dependencies are
   never written into a dump.
 
-When invoked inside a package with `hirsel.hcfg` and `hirsel.lock`, `search` and `show`
+When invoked inside a package with `hirsel.hdata` and `hirsel.lock`, `search` and `show`
 overlay public Hirsel declarations (`pub fn`, `pub type`, `pub const`) from direct locked
 dependencies read-only and offline: `hirsel.lock` is never modified and no network request
 is made. Missing local dependency bytes produce a non-fatal warning diagnostic while

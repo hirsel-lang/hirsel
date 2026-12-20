@@ -31,7 +31,7 @@ fi
 stage="$data/build/elf-census"
 rm -rf "$stage" && mkdir -p "$stage"
 for p in bench_stats elf64 elf_census; do cp -R "$repo/core/programs/$p" "$stage/$p"; done
-echo 'pkg_v1.Workspace(members: ["bench_stats", "elf64", "elf_census"])' > "$stage/hirsel.hcfg"
+echo 'pkg_v1.Workspace(members: ["bench_stats", "elf64", "elf_census"])' > "$stage/hirsel.hdata"
 # A package builds from inside its workspace, against that workspace's lock, into a path inside
 # it; the binary is then installed out. HIRSEL_BUILD_FLAGS carries host-local cache flags such
 # as --core-product, never grants. elf-census declares its own grants (stdout, stderr, the

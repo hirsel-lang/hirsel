@@ -13,7 +13,7 @@ install_test() (
     cd "${2:-$scratch}"
     test -z "$(ls -A)"
     trap 'rm -f keys/record.der wrong/record.der; if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
-    (cd "$sdk" && "$HIRSEL" config export host-inventory-v1.hcfg --json) >inventory.json
+    (cd "$sdk" && "$HIRSEL" config export host-inventory-v1.hdata --json) >inventory.json
     cp -R "$sdk/../toolchain-dist/ready" ready
     for i in 1 2 3; do
         clang-21 -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
@@ -65,5 +65,5 @@ for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \
     grep -Fq "pass executed local/sdk_dist@1/$law " "$sdk/laws.log"
 done
 install_test "$sdk/hirsel-sdk-dist"
-if [[ -z ${HIRSEL_CONFIG_PROJECTIONS:-} ]]; then python3 -B tools/lib/hcfg.py; fi
+if [[ -z ${HIRSEL_CONFIG_PROJECTIONS:-} ]]; then python3 -B tools/lib/hdata.py; fi
 HIRSEL_RELEASE_TOOL="$sdk/hirsel-release" python3 -B tools/toolchain-dist/fixtures/verification.py --catalog

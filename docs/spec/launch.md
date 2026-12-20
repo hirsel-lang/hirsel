@@ -338,7 +338,7 @@ when it is a workspace member whose directory is `programs/<name>` under the lib
 invoker names (`--libraries ROOT`, or a checkout's `core` when the compiler is not installed), or
 when the invoker's `--inputs` manifest marks it `"toolchain": true`. The library root and the
 `"toolchain"` mark are the invoker's trust, exactly as supplying `core@1` is: whoever chooses them
-already chooses the core the program is built on. Any other `hirsel.hcfg` member or published
+already chooses the core the program is built on. Any other `hirsel.hdata` member or published
 archive named `runner@1` is a plain package, its program gets no bit, and its `launch_*`
 functions are not bound to the launch words. The native link reads the provenance from the
 check, the recipe link from the recipe's toolchain part (below). `hirsel store rehearse`, `hirsel store verify --release` and `hirsel store repair --release` read
@@ -1442,7 +1442,7 @@ sets the pack host's retirement budget. When the selection includes a hosted Pla
 (`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
 its grants in `Program.grants`. For an ordinary package with `program: Some(Program(…))`,
 dev uses the usual build rules for
-[`Program.grants`](hcfg.md#program) and command-line grants. Otherwise dev puts the
+[`Program.grants`](hdata.md#program) and command-line grants. Otherwise dev puts the
 store's `--dir` first, followed by the user's `--dir` and `--grant`, and adds `Clock`,
 `Random`, `Tasks`, `Process` and `Stderr`. It also adds `Net=Listen 127.0.0.1/32 0-65535`
 unless the user gives a `Net` grant. See [`build.root_limit`](../launch-settings.md#build-root-limit)
@@ -2342,7 +2342,7 @@ the certificate issuer. The HTTPS listener defaults to `[::]:8443`. Set
 `HIRSEL_TEST_LISTEN` in the supervisor's systemd environment to change the bind
 address. Restart the supervisor to apply a certificate or token change.
 
-The profile is a closed HCFG `runner_profile_v1.RunnerProfileV1` record. Each
+The profile is a closed HDATA `runner_profile_v1.RunnerProfileV1` record. Each
 field accepts a positive decimal `u64`. Omitted fields use these defaults.
 
 | Field | Default | Enforced limit |
@@ -2401,7 +2401,7 @@ disposable machine with the installed compiler.
 
 A runner can publish determined native passes to a tester Depot. Provision
 `/etc/hirsel-runner/signing_key` as a mode-0600 PKCS#8 Ed25519 key and
-`verdict.hcfg` as a mode-0600 `user_v1.Config` listing that public key in
+`verdict.hdata` as a mode-0600 `user_v1.Config` listing that public key in
 `cache.trusted_testers` as `Tester(key: "<hex>", tier: Sentinel)`. For an authenticated Depot, set
 `write_auth: Some(Bearer(File("depot-token")))` and provision the corresponding
 mode-0600 file in the same directory. The system manager supplies these
@@ -2414,17 +2414,17 @@ or interrupted attempt publishes zero verdicts. The signer sends verified
 records and their evidence blobs through one background publisher. A busy or
 unavailable Depot can miss a publication. The guest result remains authoritative.
 The publisher also writes each verified batch to a signed `file://` mirror in
-`/var/cache/hirsel-runner`, beside a copy of `verdict.hcfg` as `trust.hcfg`.
+`/var/cache/hirsel-runner`, beside a copy of `verdict.hdata` as `trust.hdata`.
 The directory is group-readable by the attempt account. An attempt has no
 network, so it reads passes from this mirror through `HIRSEL_TEST_DEPOT`. It
 trusts the same testers, tiers, epochs and namespace and holds no signing key
 or Depot token. The second attempt on an unchanged test is served from the
 mirror instead of starting cold. An attempt never writes to the mirror.
 
-A runner host with `builder.hcfg` in place of `verdict.hcfg` is a build
+A runner host with `builder.hdata` in place of `verdict.hdata` is a build
 runner instead; see [Remote build runner](../remote-build-runner.md).
 
-The launcher reads optional overrides from `/etc/hirsel/host.hcfg` (type `host_v1.Host`).
+The launcher reads optional overrides from `/etc/hirsel/host.hdata` (type `host_v1.Host`).
 The [launch settings](../launch-settings.md) specify bounds including `host.max_places`
 and `host.idle_ms`. Reopening a catalog refuses a live-group limit below its durable Dirty count.
 The host pages its group catalog by [`host.operator.workload_page`](../launch-settings.md#host-operator-workload-page).
@@ -2435,7 +2435,7 @@ The service uses `/var/lib/hirsel` as its state directory `S`. The launcher bind
 `S/launcher.sock` and `S/operator.sock` with mode 0600 and creates `S/catalog`. The released `hirsel` executable embeds the native
 `platform_main` image in an ELF section on Linux and a signed Mach-O section on macOS.
 Each attached Front debits its quoted grant from the ingress root for the lifetime of the
-attachment. The stock platform image's root allowance is set in the [toolchain product](../../tools/toolchain-dist/product.hcfg).
+attachment. The stock platform image's root allowance is set in the [toolchain product](../../tools/toolchain-dist/product.hdata).
 On Linux the launcher copies the section once per session into a close-on-exec memfd named
 `platform_main` (mode 0500), seals it against writes, size changes and further seals, and
 compares every byte with the running section before any child can use it. It starts each
@@ -2856,7 +2856,7 @@ as the `hirsel` service user. Repeating `hirsel up` preserves an unchanged runni
 updates Hirsel-managed unit files in place when options or binary paths change, and refuses
 to overwrite foreign unit files or occupy an already-bound public port.
 
-Set `operator_listen: Some("IP:PORT")` in `/etc/hirsel/host.hcfg` to enable
+Set `operator_listen: Some("IP:PORT")` in `/etc/hirsel/host.hdata` to enable
 pairing and operator exchanges over QUIC. The listener is off by default.
 
 The client uses the active login context or the one named by `--context`.
@@ -2985,7 +2985,7 @@ nothing:
 
 1. **The authority check, before any test runs.** Gate tests run as the launcher's OS user.
    The gate first reads the suite grants and per-test overrides from the tree's
-   [`tests: Some(Tests(…))`](hcfg.md#tests) entry. A test may be granted only `Clock`,
+   [`tests: Some(Tests(…))`](hdata.md#tests) entry. A test may be granted only `Clock`,
    `Random`, `Stdout`, `Stderr`, `Tasks`, `Telemetry`, `Dir` and `ReadOnlyDir`. A directory grant must
    use a relative path with no `..` component that resolves inside the test's own fresh
    working directory (PROG-4). The gate stops with `Denied`, naming the test and the grant,
@@ -3287,7 +3287,7 @@ What the host does where the rules above leave a choice, and why:
   another H fails `Invalid`. Bug: the tests checked other code than the code that cut over.
 - `gate_red_never_cuts_over`. A tree with one failing test fails `Red` naming it, no
   `Assemble` is sent, and OLD serves unchanged. Bug: a red gate is skipped or ignored.
-- `gate_test_authority_closed` (launcher). A tree whose [`Tests` configuration](hcfg.md#tests)
+- `gate_test_authority_closed` (launcher). A tree whose [`Tests` configuration](hdata.md#tests)
   grants a test `Net`, `Exec` or an absolute `Dir` fails `Denied`, and no test child starts.
   Bug: agent-written
   test code runs with the launcher user's ambient reach.
@@ -4616,7 +4616,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
 
   The same collection removes generations of immutable release files: each staged release asset
   set (`app.place_assets`, [APP-5](app.md#app-5-files-and-private-executables),
-  [hcfg](hcfg.md#deployment-declarations)) is an immutable generation
+  [hdata](hdata.md#deployment-declarations)) is an immutable generation
   `STATE/assets/generations/<digest>`, copied
   from content-addressed blobs in `STATE/assets/blobs`. `Collect(roots)` names the generation each root release was staged with:
   the group's current release and, while a deploy is Preparing, ColdInstalling, Pending or
@@ -5270,7 +5270,7 @@ executable these services:
 | compiler worker | `HIRSEL_LAUNCH_COMPILER` (an absolute path) | a `Compiler` parameter |
 | places | `HIRSEL_PLACES` (the decimal number of an inherited descriptor, a connected Unix stream to the platform host) | `Places`, `places.Seed` or `places.Hub[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
-| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hcfg](hcfg.md#deployment-declarations)) |
+| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run` and the serving launcher
 supply each service the executable's grants need. Install and prepare children resolve
@@ -5324,7 +5324,7 @@ its position, approved at its first request. The harness registers each Place an
 starts it. Its `Reach.base` is the Place's Front route alone.
 
 A run that declares a `places.Seed` is a child of the harness's class `seed`. A test can
-choose its application key and seed bytes in its named `TestRun` in `hirsel.hcfg`, for
+choose its application key and seed bytes in its named `TestRun` in `hirsel.hdata`, for
 example `place_seed: Some(PlaceSeed(key: b"repo", body: b"seed"))`. Both byte strings
 are empty when the field is omitted and in dev sessions. At the first seed request the
 harness registers the child with the catalog's `ensure`. Every start reads that row.

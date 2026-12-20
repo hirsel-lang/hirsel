@@ -1,6 +1,6 @@
 #!/bin/sh
 # Rebuilds box.wasm from box.c and box_traps.s byte for byte (FFI-10), then
-# repins it in hirsel.hcfg. CLANG, WASM_LD and LLVM_OBJCOPY name LLVM 21 tools
+# repins it in hirsel.hdata. CLANG, WASM_LD and LLVM_OBJCOPY name LLVM 21 tools
 # with the WebAssembly target.
 set -eu
 cd "$(dirname "$0")"
@@ -27,6 +27,6 @@ awk -v pin="$pin" '
     /^[[:space:]]*sha256: "[0-9a-f]+",$/ { sub(/"[0-9a-f]+"/, "\"" pin "\""); ++pins }
     { print }
     END { if (pins != 1) exit 1 }
-' hirsel.hcfg > "$stage/hirsel.hcfg"
+' hirsel.hdata > "$stage/hirsel.hdata"
 cp "$stage/box.wasm" box.wasm
-cp "$stage/hirsel.hcfg" hirsel.hcfg
+cp "$stage/hirsel.hdata" hirsel.hdata

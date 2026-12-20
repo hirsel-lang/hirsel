@@ -12,10 +12,10 @@ import time
 from case_progress import Case
 
 try:
-    from tools.lib.hcfg import library_sources
+    from tools.lib.hdata import library_sources
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.lib.hcfg import library_sources
+    from tools.lib.hdata import library_sources
 
 
 class Evaluator:

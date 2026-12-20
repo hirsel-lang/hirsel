@@ -147,7 +147,7 @@ designates a set of launch profiles. A profile has these parts:
 
 A profile file is an `exec_v1.Policy` containing named `Profile` records.
 
-```hcfg
+```hdata
 exec_v1.Policy(profiles: [
     ("git", Profile(
         image: "/usr/bin/git",
@@ -197,7 +197,7 @@ names its image and cwd labels by root-relative paths. Its image must be a recor
 with the profile's pin, and each label is `.` (the root) or a directory that holds a
 recorded file.
 
-```hcfg
+```hdata
 exec_v1.Policy(
     install: Some(Install(target: "aarch64-apple-darwin", files: [
         ("bin/indexer", "<64 lowercase hex digits>"),
@@ -867,7 +867,7 @@ cwd label `dir`, an empty relative path and no caller environment values.
 For example, to allow package `child` to print to stdout, the operator can
 authorize this argument form in that profile.
 
-```hcfg
+```hdata
 [Lit("run"), Lit("--built-program"), Lit("child"), Lit("--grant"), Lit("Stdout"), Lit("--"), Rest]
 ```
 

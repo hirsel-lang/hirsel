@@ -127,7 +127,7 @@ def run_case(hirsel, work, interrupt_close):
                XDG_CONFIG_HOME=str(work / "config"), TMPDIR=str(work))
     seal_writer(hirsel, control, env)
     host_addr, controller_addr = address(), address()
-    pin = work / "context.hcfg"
+    pin = work / "context.hdata"
     fixture = work / "objects.json"
     fixture.write_text("{}")
     log = work / "host.log"

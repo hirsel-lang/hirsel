@@ -8,7 +8,7 @@ reader over a private Unix socket. It and the two-hub observer share the
 
 ```bash
 set -eu
-target/fleet-build "--hirsel-exec=target/fleet-exec.hcfg hirsel" receipt "$PWD/core/vendor"
+target/fleet-build "--hirsel-exec=target/fleet-exec.hdata hirsel" receipt "$PWD/core/vendor"
 h="$KIT/hirsel"
 scratch=$(mktemp -d target/receipt-XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
@@ -16,7 +16,7 @@ hub="$PWD/$scratch"
 mkdir "$hub/state"
 reader="$BUILD/fleet-receipt"
 peer="$hub/peer"
-policy="$scratch/exec.hcfg"
+policy="$scratch/exec.hdata"
 "$h" build tools/tests/receipt-peer --frozen --entry local/receipt_peer@1/main/peer \
     --grant "ReadOnlyDir=$PWD/tools/tests/receipt-peer" \
     --grant "Net=UnixRoot hub .;UnixListen hub state/operator.sock" \

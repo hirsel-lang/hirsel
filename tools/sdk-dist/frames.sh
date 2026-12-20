@@ -6,7 +6,7 @@ cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 hirsel=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp tools/sdk-dist/frames.hcfg "$work/hirsel.hcfg"
+cp tools/sdk-dist/frames.hdata "$work/hirsel.hdata"
 cp tools/sdk-dist/frames.hirsel "$work/main.hirsel"
 cp core/programs/runner/tests/codec_frames.hirsel "$work/"
 cd "$work"

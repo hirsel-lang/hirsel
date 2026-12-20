@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 sys.path[:0] = [str(ROOT / 'tools/toolchain-dist'), str(ROOT / 'core/tools')]
-import hcfg
+import hdata
 from timing_shield import cpu_list
 
 
@@ -34,7 +34,7 @@ def build(args):
     corpus = inputs(ROOT, package='fleet')
     fleet = corpus['packages'][-1]
     # inputs() uses dependency aliases. CorpusManifest needs package identities.
-    bindings = hcfg.package(HERE.parent)['dependencies']
+    bindings = hdata.package(HERE.parent)['dependencies']
     for edge in fleet['dependencies']:
         alias = edge['name']
         edge['name'] = bindings.get(alias, {}).get('package', alias)

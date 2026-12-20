@@ -673,7 +673,7 @@ unit ends. Any worker may run any general-pool unit, a unit moves between worker
 at most one worker is inside a unit at a time. No general-pool unit has an OS thread of its
 own; a helper spawned with `task.spawn_unit_on` runs on a dedicated shard owned by its lent
 core for its lifetime, and placement on a dedicated shard is not observable
-([SEM-8](semantics.md#sem-8-determinism)). [`build.workers`](hcfg.md#build-and-place) gives the
+([SEM-8](semantics.md#sem-8-determinism)). [`build.workers`](hdata.md#build-and-place) gives the
 number of workers and is its only source: no environment variable, argument or host file
 changes it. When the setting is omitted the count is `max(1, C − P)`. `C` is the number of
 CPUs the process may run on when it starts, and `P` is the number of pinned foreign

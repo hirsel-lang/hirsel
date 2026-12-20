@@ -88,9 +88,9 @@ inside the checkout. Use `target/qns/work`, which is ignored by git.
 ```bash
 work=$PWD/target/qns/work
 hirsel build tools/qns/gate --offline --grant Stdout --grant Clock --grant Random \
-  --grant ReadOnlyDir=/ --dir "$work" --grant "Exec=target/qns/exec.hcfg hirsel,endpoint,identity" \
+  --grant ReadOnlyDir=/ --dir "$work" --grant "Exec=target/qns/exec.hdata hirsel,endpoint,identity" \
   -o target/qns/qns-gate
-target/qns/qns-gate "--hirsel-exec=target/qns/exec.hcfg hirsel,endpoint,identity" loopback \
+target/qns/qns-gate "--hirsel-exec=target/qns/exec.hdata hirsel,endpoint,identity" loopback \
   --repo "$PWD" --work "$work" --h3-src H3 --quic-src QUIC --bitpack-src BITPACK
 ```
 

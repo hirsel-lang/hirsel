@@ -365,7 +365,7 @@ class BucketHost:
         cmd = [os.environ.get('HIRSEL', 'hirsel'), 'launcher', 'run', a.bucket_fixture.resolve(), '--',
                mode, endpoint, 'auto' if a.tigris else 'us-east-1', self.bucket, self.path(name),
                os.environ['AWS_ACCESS_KEY_ID']]
-        with tempfile.NamedTemporaryFile(suffix='.hcfg') as settings:
+        with tempfile.NamedTemporaryFile(suffix='.hdata') as settings:
             env = bucket_env(self.ca, settings)
             if mode == 'serve':
                 proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

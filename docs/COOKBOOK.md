@@ -107,7 +107,7 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
 }
 ```
 
-Put `Dir(".")` in the `tests` `grants` list of `hirsel.hcfg`, then run `hirsel test --all`. Each test starts in an empty temporary folder so file writes stay isolated.
+Put `Dir(".")` in the `tests` `grants` list of `hirsel.hdata`, then run `hirsel test --all`. Each test starts in an empty temporary folder so file writes stay isolated.
 
 ### Release a lock on every exit
 
@@ -249,9 +249,9 @@ fn routes_user_json(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[()
 }
 ```
 
-Configure loopback listen and connect permissions in the `tests` block of `hirsel.hcfg`. That gives your test server and client a local socket pair without opening external network access.
+Configure loopback listen and connect permissions in the `tests` block of `hirsel.hdata`. That gives your test server and client a local socket pair without opening external network access.
 
-```hcfg
+```hdata
 tests: Some(Tests(
     sources: [],
     root_limit: Some(67108864),
@@ -325,7 +325,7 @@ fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] w
 In the test manifest, port zero requests an ephemeral port, so the loopback Listen grant
 covers `0-65535` and Connect covers `1-65535`:
 
-```hcfg
+```hdata
 tests: Some(Tests(
     sources: [],
     root_limit: Some(67108864),
@@ -347,7 +347,7 @@ hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.
 
 ## 4. Store: typed table, secondary index, and transactions
 
-Bind `store@1` in `hirsel.hcfg` by adding `("store", Toolchain(package: "store", major: 1, authority: []))` to `dependencies`. Declare tables and secondary indexes in a `store.declare` block, seal the schema, write rows atomically through `store.run`, and query snapshots with `store.get` and `store.find`. For durable on-disk storage, pass a `Dir` capability to `store.open(tasks, dir, clock, random, opts)`.
+Bind `store@1` in `hirsel.hdata` by adding `("store", Toolchain(package: "store", major: 1, authority: []))` to `dependencies`. Declare tables and secondary indexes in a `store.declare` block, seal the schema, write rows atomically through `store.run`, and query snapshots with `store.get` and `store.find`. For durable on-disk storage, pass a `Dir` capability to `store.open(tasks, dir, clock, random, opts)`.
 
 If an operation refuses a request and still needs to record a state change,
 return the refusal inside `Ok`. For example, put the spent marker in the
@@ -438,7 +438,7 @@ fn store_table_and_index(clock: Clock, random: Random) -> Result[(), store.Error
 }
 ```
 
-Include `("store", Toolchain(package: "store", major: 1, authority: []))` in `dependencies` and put `Clock` and `Random` in `tests`'s `grants` in `hirsel.hcfg`.
+Include `("store", Toolchain(package: "store", major: 1, authority: []))` in `dependencies` and put `Clock` and `Random` in `tests`'s `grants` in `hirsel.hdata`.
 
 ### Read several primary keys together
 
@@ -600,7 +600,7 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
 }
 ```
 
-For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hcfg`, then run `hirsel test --all`.
+For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hdata`, then run `hirsel test --all`.
 
 ### What crosses between units
 
@@ -844,7 +844,7 @@ fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
 ```
 
 Save this as `tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
-`grants` in `hirsel.hcfg`, and run `hirsel test --all`. The test creates its own `Clock` with `provide.clock`.
+`grants` in `hirsel.hdata`, and run `hirsel test --all`. The test creates its own `Clock` with `provide.clock`.
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
 
 ### Index bytes and iterate up to a typed endpoint

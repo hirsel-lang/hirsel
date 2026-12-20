@@ -31,14 +31,14 @@ serves those paths from the `sdk/` directory under `Site.path`.
 from the same manifest, over the C embed ABI instead of WebSocket.
 
 A server using `runner` lists `("runner", Toolchain(package: "runner", major: 1, authority: []))`
-in `Package.dependencies` in `hirsel.hcfg`.
+in `Package.dependencies` in `hirsel.hdata`.
 
 ## Library Places
 
 `hirsel sdk ts DIR --locked -o OUT` can describe a library Place directly. The
 package exposes a closed `pub fn place(mut reg: runner.Registry[G, H]) ->
 Result[(), runner.RegisterError]`. Select it with `program.module` and
-`program.function` in `hirsel.hcfg`, or let the command discover the package's
+`program.function` in `hirsel.hdata`, or let the command discover the package's
 sole public registration when it has no executable entry. If several
 registrations match, pass `--entry PACKAGE@MAJOR/MODULE/DEFINITION`.
 
@@ -1882,7 +1882,7 @@ host owns instance storage. Status 8 reports an engine fault.
 `hirsel build DIR --product compute --emit staticlib --target TRIPLE -o OUT`
 builds the selected compute exports for one native target. It takes the
 `--entry`, `--state` and `--opt-goal` options and the package's
-`compute_exports`, `compute_state` and [`compute`](hcfg.md#compute) profile, as
+`compute_exports`, `compute_state` and [`compute`](hdata.md#compute) profile, as
 a Wasm32 build does ([output kinds](cli.md#output-kinds)). Without `--product compute`,
 a native `--emit staticlib` still builds the [embed](embed.md#emb-1-output-kinds)
 Place archive. A selection with a [directional grant open](#browser-packet-grants)
@@ -1983,7 +1983,7 @@ dangling pointer.
 ### Stack requirement
 
 Guest recursion runs on the activation stack in instance memory, under
-[`stack_bytes`](hcfg.md#compute). It fails with `Stack` as on Wasm32. Every
+[`stack_bytes`](hdata.md#compute). It fails with `Stack` as on Wasm32. Every
 other frame runs on the caller's native stack. The build measures the
 emitted machine code. It reads the frame size of each function in the final
 object and sums them along every path from an exported operation, counting an

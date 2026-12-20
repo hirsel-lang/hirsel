@@ -42,9 +42,9 @@ proofs_check() {
             names+=("$tool")
         done
         echo '])'
-    } > target/proofs-gate/exec.hcfg
+    } > target/proofs-gate/exec.hdata
     hirsel run proofs/gate/check --grant Stdout --grant Stderr \
-        --grant "Exec=target/proofs-gate/exec.hcfg $(IFS=,; echo "${names[*]}")" \
+        --grant "Exec=target/proofs-gate/exec.hdata $(IFS=,; echo "${names[*]}")" \
         --dir . --dir target/proofs-gate/tools -- --root "$PWD" --tools "$tools" "$@"
 }
 
@@ -76,7 +76,7 @@ the two input pairs and the installed tools.
 
 ```bash
 hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr \
-  --grant 'Exec=policy.hcfg lake,recheck' --dir . --grant ReadOnlyDir=inputs -- \
+  --grant 'Exec=policy.hdata lake,recheck' --dir . --grant ReadOnlyDir=inputs -- \
   --root "$PWD" --tools "$PWD/inputs" lean evidence
 ```
 
@@ -105,7 +105,7 @@ unchanged through both commands.
 ```bash
 umask 022
 hirsel run proofs/gate/check --grant Stdout --grant Stderr \
-  --grant "Exec=target/producer-exec.hcfg git,builder,recheck" \
+  --grant "Exec=target/producer-exec.hdata git,builder,recheck" \
   --dir . --dir target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
   lean produce --base "$base" --candidate "$head"
 ```
@@ -127,7 +127,7 @@ could change any files in it.
 
 ```bash
 hirsel run proofs/gate/check --grant Stdout --grant Stderr \
-  --grant "Exec=target/producer-exec.hcfg git,lean,checker,recheck" \
+  --grant "Exec=target/producer-exec.hdata git,lean,checker,recheck" \
   --dir . --grant ReadOnlyDir=target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
   lean admission --base "$base" --candidate "$head"
 ```

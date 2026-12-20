@@ -54,7 +54,7 @@ the maximum unsigned 64-bit value.
 ## Compute-specific checks
 
 Compute registers the seeded draw and zero-duration recovery checks in
-its [own manifest](../compute/hirsel.hcfg). Run them with
+its [own manifest](../compute/hirsel.hdata). Run them with
 `hirsel test --all core/programs/compute --rerun --json`.
 
 Run the whole lab package with `hirsel test --all core/programs/compute_lab --rerun --json`.

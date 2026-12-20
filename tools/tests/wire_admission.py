@@ -936,7 +936,7 @@ def cli_dry_run_conflict():
     (root / 'target').mkdir(exist_ok=True)
     with TemporaryDirectory(prefix='wire-snapshot-', dir=root / 'target') as tmp:
         work = Path(tmp).relative_to(root)
-        policy = work / 'exec.hcfg'
+        policy = work / 'exec.hdata'
         image = json.dumps(compiler, ensure_ascii=False)
         digest = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
         (root / policy).write_text(f'''exec_v1.Policy(profiles: [("hirsel", Profile(
@@ -955,7 +955,7 @@ def cli_dev_restores_subscription():
         work = Path(tmp)
         server = work / 'board'
         server.mkdir()
-        shutil.copyfile(root / 'tools/tests/fixtures/wire-board.hcfg', server / 'hirsel.hcfg')
+        shutil.copyfile(root / 'tools/tests/fixtures/wire-board.hdata', server / 'hirsel.hdata')
         source = server / 'main.hirsel'
         shutil.copyfile(root / 'core/programs/wire/dev.hirsel', source)
         shutil.copyfile(root / 'core/programs/runner/fixtures/ingress.hirsel', server / 'ingress_fixture.hirsel')

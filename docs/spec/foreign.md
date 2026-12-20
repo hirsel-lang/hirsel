@@ -124,11 +124,11 @@ call expression. Naming it from another package, as a function value, or as the 
 `code.describe` is refused here, at the name. The owning package's other modules are its
 **wrapper**, and they are the only way any other package reaches the native code.
 
-[The package manifest](hcfg.md#foreign-modules) lists the module in `Package.foreign`.
+[The package manifest](hdata.md#foreign-modules) lists the module in `Package.foreign`.
 Its `Package.sources` supplies exactly one file for the module. `Tests.sources`
 cannot add a file to it.
 
-```hcfg
+```hdata
 foreign: Some([
     ("native", Native(symbols: "hsq_", archives: [
         ArchiveFile(target: "x86_64-unknown-linux-gnu",
@@ -170,11 +170,11 @@ foreign: Some([
   is the empty list. The list's order means nothing: the names are taken, encoded and listed
   in ascending order bytewise. A name given twice, or a name FFI-3 does not define for the
   row's target, is refused as a bad field, at the name, for example
-  `hirsel: window/hirsel.hcfg: foreign.window: Cocoa is not a system library of aarch64-apple-darwin`.
+  `hirsel: window/hirsel.hdata: foreign.window: Cocoa is not a system library of aarch64-apple-darwin`.
 - A `Package.foreign` key that names no source module, a module formed by more than one
   source file, or a module that a test-only file joins is refused as a bad field
   ([packages](packages.md#9-diagnostics)), for example
-  `hirsel: sqlite/hirsel.hcfg: foreign.native: module native is formed by 2 files`.
+  `hirsel: sqlite/hirsel.hdata: foreign.native: module native is formed by 2 files`.
 
 A published library's content `C` holds each foreign module's prefix, its thread declaration,
 its archive table with each row's system libraries and the archives' bytes ([packages](packages.md#1-canonical-library-content)), so its root pins
@@ -904,7 +904,7 @@ Apple Silicon macOS. iOS devices and simulators refuse contained modules.
 
 A `Package.foreign` row selects the `Contained` variant to bind a Wasm module.
 
-```hcfg
+```hdata
 foreign: Some([
     ("native", Contained(symbols: "hpng_", file: "native/png.wasm", sha256: "<64 lower-case hex digits>")),
 ]),
@@ -971,7 +971,7 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 | the chosen initializer exists if declared and has type `[] -> []` | `… does not export N, declared at FFI-10` or `… exports N with a type other than [] -> []` |
 | each reached guest export exists with the core type derived from its header, and the allocator for any reached loan has type `[i32] -> [i32]` | `… does not export S, declared at SITE`, `… exports S as T, but its header gives U` or `… has loan parameters but no declared allocator` |
 
-**Static binding.** In `hirsel.hcfg`, the `Contained` row's optional field
+**Static binding.** In `hirsel.hdata`, the `Contained` row's optional field
 `imports: Some([("env", "host")])` maps the Wasm namespace `env` to the ordinary
 Hirsel module `host` of the same package. Each pair binds the namespace's fields
 by name to public functions of that module. The mapping belongs to canonical

@@ -32,8 +32,8 @@ $profiles])
 "
 key=$(
     {
-        cat "$src/delivery-metrics" "$src/build.sh" "$src/hirsel.hcfg" "$src"/*.hirsel \
-            "$workspace/hirsel.hcfg" "$workspace/hirsel.lock"
+        cat "$src/delivery-metrics" "$src/build.sh" "$src/hirsel.hdata" "$src"/*.hirsel \
+            "$workspace/hirsel.hdata" "$workspace/hirsel.lock"
         printf '%s\n%s' "$home" "$policy"
     } | sha256sum | cut -c1-24
 )
@@ -48,11 +48,11 @@ if [[ ! -x $dir/delivery-metrics ]]; then
     if [[ ! -x $dir/delivery-metrics ]]; then
         tmp=$(mktemp -d "$cache/.build.XXXXXX")
         trap 'rm -rf "$tmp"' EXIT
-        printf '%s' "$policy" >"$tmp/exec.hcfg"
+        printf '%s' "$policy" >"$tmp/exec.hdata"
         (
             cd "$tmp"
             "$hirsel" build "$src" -o "$tmp/delivery-metrics" --grant Stdout --grant Stderr --grant Clock \
-                --grant ReadOnlyDir=/ --dir "$scratch" --grant 'InstalledExec=exec.hcfg git,sqlite3'
+                --grant ReadOnlyDir=/ --dir "$scratch" --grant 'InstalledExec=exec.hdata git,sqlite3'
         ) >&2 || die "building $src failed"
         rm -rf "$tmp/.hirsel-debug" "$tmp"/*.hirsel-debug
         mv -T "$tmp" "$dir"

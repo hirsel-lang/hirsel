@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import release_decision
-from hcfg import verify
+from hdata import verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, decode, encode, sha
 
@@ -145,7 +145,7 @@ def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, asset
     if not rolling:
         script = release / 'install.sh'
         with script.open('wb') as stream:
-            invoke(sys.executable, DIST / 'hcfg.py', 'installer', tag, release, '--linux', stdout=stream)
+            invoke(sys.executable, DIST / 'hdata.py', 'installer', tag, release, '--linux', stdout=stream)
         asset_digests[script.name] = sha(script)
     (release / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
                                              for name, digest in sorted(asset_digests.items())))

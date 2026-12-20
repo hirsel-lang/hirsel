@@ -28,7 +28,7 @@ def call(args, *, check=True, env=None):
     return result
 
 def build_archives(args, package, env):
-    manifest = package / "hirsel.hcfg"
+    manifest = package / "hirsel.hdata"
     text = manifest.read_text()
     target = "aarch64-apple-darwin" if platform.system() == "Darwin" else "x86_64-unknown-linux-gnu"
     for module, prefix, source, defines in (
@@ -61,7 +61,7 @@ def run(args, package, work, env):
               "--store", work / "store"]
     def release_image(image, extra, backend):
         code = work / "code"
-        manifest = package / "hirsel.hcfg"
+        manifest = package / "hirsel.hdata"
         fixture = manifest.read_text()
         manifest.write_text(fixture.replace(", workers: Some(1)", ""))
         try:

@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 mkdir app edited
-cp "$app"/{hirsel.hcfg,main.hirsel} app/
+cp "$app"/{hirsel.hdata,main.hirsel} app/
 "$cli" lock app
 "$cli" build app --frozen -o spin
 readelf -SW spin | grep -F .debug_hirsel_source_digests

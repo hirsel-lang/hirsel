@@ -14,7 +14,7 @@ mkdir -p target
 scratch=$(mktemp -d target/development-XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 work="$PWD/$scratch"
-policy="$scratch/exec.hcfg"
+policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(
   image: "$h", sha256: "$(sha256sum "$h" | cut -d' ' -f1)", argv0: "$h",

@@ -11,7 +11,7 @@ import subprocess
 from tempfile import NamedTemporaryFile
 import time
 
-from hcfg import verify
+from hdata import verify
 from release_record import check, rolling_instant, tag_class
 from release_version import RELEASE_TAG, distribution_floor
 
@@ -157,7 +157,7 @@ class Queue:
         check(self.git("ls-tree", commit, "--", "tools/toolchain-dist/archive_members.py"),
               "commit predates the ready-candidate packager")
         signer = {"tools/distribution/stage/main.hirsel", "tools/sdk-dist/build.sh",
-                  "tools/sdk-dist/candidate.hcfg", "tools/sdk-dist/candidate.hirsel"}
+                  "tools/sdk-dist/candidate.hdata", "tools/sdk-dist/candidate.hirsel"}
         check(set(self.git("ls-tree", "--name-only", commit, "--", *sorted(signer)).splitlines()) == signer,
               "commit predates the Hirsel candidate signer")
 

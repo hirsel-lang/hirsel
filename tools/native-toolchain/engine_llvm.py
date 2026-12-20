@@ -51,7 +51,7 @@ sys.path[:0] = [str(ROOT / 'core/tools'), str(ARENA / 'layout'), str(ARENA), str
 import langarena  # noqa: E402
 import m1  # noqa: E402
 import m2b  # noqa: E402
-import hcfg  # noqa: E402
+import hdata  # noqa: E402
 import service_build  # noqa: E402
 
 # langarena/run.py by path: service_build imports the layout directory's own run module.
@@ -59,8 +59,8 @@ _spec = importlib.util.spec_from_file_location('arena_run', ARENA / 'run.py')
 arena_run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(arena_run)
 
-HOSTS = hcfg.release_product()['hosts']
-TARGET = hcfg.host_target(HOSTS)
+HOSTS = hdata.release_product()['hosts']
+TARGET = hdata.host_target(HOSTS)
 VERSION = next(line.split()[1] for line in Path(__file__).with_name('llvm-23.lock').read_text().splitlines()
                if line.startswith('llvm_version '))
 ENGINE = Path('engine') / ('libLLVM.so.' + VERSION.rsplit('.', 1)[0])

@@ -148,7 +148,7 @@ def exec_fixture(scratch, host):
     image = Path('/usr/bin/true').resolve()
     contents = image.read_bytes()
     pin = hashlib.sha256(contents)
-    policy = scratch / 'exec.hcfg'
+    policy = scratch / 'exec.hdata'
     policy.write_text(f'exec_v1.Policy(profiles: [("parity", Profile(image: {json.dumps(str(image))}, '
                       f'sha256: "{pin.hexdigest()}", argv0: "true", args: [[]], env: [], '
                       f'dirs: [("work", {json.dumps(str(host))})]))])')

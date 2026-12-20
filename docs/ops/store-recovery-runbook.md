@@ -39,11 +39,11 @@ hirsel op inspect "@$EVIDENCE/plan.json"
 Check the destination, parent StoreId, release binding, selected version and physical boundary. If they match the intended recovery, approve the saved plan. Use a new file for the decision.
 
 ```sh
-hirsel op decide "@$EVIDENCE/plan.json" --approve "$EVIDENCE/decision.hcfg" --json > "$EVIDENCE/restore.json"
+hirsel op decide "@$EVIDENCE/plan.json" --approve "$EVIDENCE/decision.hdata" --json > "$EVIDENCE/restore.json"
 hirsel store verify "$CHILD" --release "$EXE" > "$EVIDENCE/release-verify.txt"
 ```
 
-If publication loses its reply, use `hirsel op get "@$EVIDENCE/plan.json" --json`. If publication is still pending, repeat `op decide` with the same plan and `--decision "$EVIDENCE/decision.hcfg"`. A new plan allocates another attempt. Save the actual exit of each command. Preserve the receipt, the verifier identity and the exact data compared. Without independent source attestation, report “restored and verified; source equality unmeasured.”
+If publication loses its reply, use `hirsel op get "@$EVIDENCE/plan.json" --json`. If publication is still pending, repeat `op decide` with the same plan and `--decision "$EVIDENCE/decision.hdata"`. A new plan allocates another attempt. Save the actual exit of each command. Preserve the receipt, the verifier identity and the exact data compared. Without independent source attestation, report “restored and verified; source equality unmeasured.”
 
 ## Adopt a verified child
 
@@ -59,7 +59,7 @@ hirsel op inspect "@$EVIDENCE/adoption.json"
 Compare the creation plan's child, parent, destination, release binding and attempt with the restore receipt. If they match, approve creation.
 
 ```sh
-hirsel op decide "@$EVIDENCE/adoption.json" --context "$CONTEXT" --approve "$EVIDENCE/create.hcfg" --wait --json > "$EVIDENCE/admission.json"
+hirsel op decide "@$EVIDENCE/adoption.json" --context "$CONTEXT" --approve "$EVIDENCE/create.hdata" --wait --json > "$EVIDENCE/admission.json"
 ```
 
 An exit of 75 with `AwaitDecision` can mean the host now holds an admission plan. Read the current stage with `hirsel op get "@$EVIDENCE/adoption.json" --context "$CONTEXT" --json`. Run `hirsel op decide OP --context "$CONTEXT" --wait` with the operation ID shown by inspect. Check the assembly, grants and plan digest at the terminal before entering a verdict. When planning adoption with `hirsel host adopt`, pass `--assembly HEX` to select among retained assemblies with the same image or to bootstrap an unactivated Store. The launcher checks the immutable assembly and the stopped child's recorded provenance. The host records the expected child identity and waits for the Place to open that Store before routing clients.
@@ -105,5 +105,5 @@ hirsel op inspect "@$EVIDENCE/retirement.json"
 Check the predecessor and assembly against the incarnation you intend to retire, then approve.
 
 ```sh
-hirsel op decide "@$EVIDENCE/retirement.json" --context "$CONTEXT" --approve "$EVIDENCE/retire.hcfg" --wait --json > "$EVIDENCE/retired.json"
+hirsel op decide "@$EVIDENCE/retirement.json" --context "$CONTEXT" --approve "$EVIDENCE/retire.hdata" --wait --json > "$EVIDENCE/retired.json"
 ```

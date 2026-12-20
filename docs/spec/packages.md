@@ -1,7 +1,7 @@
 # Packages, workspaces and the lock
 
 A package has the identity `name@major` (PROG-1). The tool resolves the manifest
-(`hirsel.hcfg`) and derives the workspace lock (`hirsel.lock`) before name resolution.
+(`hirsel.hdata`) and derives the workspace lock (`hirsel.lock`) before name resolution.
 The compiler receives the sources and exact dependencies of each resolved package.
 Lock flags govern whether a command proceeds. An accepted program has one meaning
 ([PROG-6](programs.md#prog-6-one-meaning)).
@@ -30,7 +30,7 @@ SHA-256 and is never shortened.
 - a **local name**, `local/NAME`, with `NAME` as above. `local` has no `.`, so it is never a
   host. A local package is only ever a workspace member: it is never packed, never published
   and never decoded from `C` (sections 6 and 7);
-- a **bare name**, `NAME` alone, which is a toolchain package's ([HCFG](hcfg.md#dependency-bindings)). A package
+- a **bare name**, `NAME` alone, which is a toolchain package's ([HDATA](hdata.md#dependency-bindings)). A package
   outside the toolchain never has a bare name.
 
 A name never contains `@`, so the identity `name@major` and every path that starts with it
@@ -39,7 +39,7 @@ module `json`, item `parse` (PROG-1). Test-run keys, affected-test queries and
 foreign grants use that same split. PROG-9 defines the on-disk path escaping.
 
 **Versions.** Every package has a **version** `MAJOR.MINOR.PATCH[-PRE]`, written in its
-manifest ([HCFG](hcfg.md#package-fields)). `MAJOR`, `MINOR` and `PATCH` are decimal numbers from 0 to 4294967295
+manifest ([HDATA](hdata.md#package-fields)). `MAJOR`, `MINOR` and `PATCH` are decimal numbers from 0 to 4294967295
 without leading zeros. `PRE`, a prerelease, is one or more identifiers joined by `.`, each
 1 to 64 bytes of `[0-9A-Za-z-]`, and an identifier of digits alone has no leading zero; the
 whole prerelease is at most 255 bytes. There is no build metadata (`+…`). Versions are
@@ -265,7 +265,7 @@ single authenticated tagged compiler whose numeric core equals the declaration, 
 that compiler's bundled libraries. No matching signed release or a failed check refuses
 publication. A local, nightly or canary compiler cannot supply this proof.
 
-## 2. `hirsel.hcfg`
+## 2. `hirsel.hdata`
 
 A package, including a workspace root package, may declare
 `comptime: Some(Comptime(steps: 50000000, package_steps: 80000000))`.
@@ -274,7 +274,7 @@ Explicit defaults produce identical content. A workspace, build, test or depende
 cannot supply another package’s limits. A changed tuple requires a new root and new image;
 only the publisher can repack an old source archive.
 
-The [HCFG specification](hcfg.md#project-and-workspace-manifests) defines the
+The [HDATA specification](hdata.md#project-and-workspace-manifests) defines the
 package and workspace roots, their fields, and how the reader checks them.
 Every package is a library and can be bound as a dependency. A program also
 has an entry. A build whose selected entry registers a Place requires a
@@ -284,7 +284,7 @@ An executable build with an ungranted `main` parameter exits with status 2
 before writing the output. The diagnostic names each ungranted parameter on
 its own line, in declaration order. This applies to builds from the selected
 package and to assembly from a stored recipe. Declare the grants in
-[`Program.grants`](hcfg.md#grants) in `hirsel.hcfg`, or use `--dir` and
+[`Program.grants`](hdata.md#grants) in `hirsel.hdata`, or use `--dir` and
 `--grant` when the package declares no program grants.
 
 Source visibility controls lookup. Canonical content includes internal library sources, so
@@ -323,7 +323,7 @@ build, image or cache key. Registry publication carries it from `publish-v5`
 A command that takes a package directory D (the current directory by default) finds its
 workspace as follows:
 
-1. The **package manifest** M is the nearest `hirsel.hcfg` at D or above it. With none, D uses
+1. The **package manifest** M is the nearest `hirsel.hdata` at D or above it. With none, D uses
    the directory convention.
 2. If M has a workspace record, the workspace root is M's directory. Otherwise the tool looks
    further up for the nearest manifest with a workspace record. If that manifest lists M's
@@ -374,7 +374,7 @@ member, and its bindings are roots, so published content forms no cycle either.
 **Selections.** The workspace root's manifest, and only it, may have `selections`: the root
 workspace's choice of one exact root for an identity that the closure binds to more than one
 root. A single-package workspace's root is its one manifest. Every edge to an identity in
-the [selection map](hcfg.md#selections) binds the selected root (section 5).
+the [selection map](hdata.md#selections) binds the selected root (section 5).
 Only `hirsel update` writes `selections`, and `hirsel remove` drops the rows no edge reaches any
 more (section 12). A member's manifest with
 `selections` is refused. A selection of a member's identity is refused, because a member is
@@ -793,7 +793,7 @@ and import packages pinned by a workspace lock instead, use the separate
 
 The commit locates the content. The library root authenticates it (GIT-12).
 
-**GIT-1. The binding.** The [HCFG Git locator](hcfg.md#dependency-bindings)
+**GIT-1. The binding.** The [HDATA Git locator](hdata.md#dependency-bindings)
 identifies a repository, a commit and its package directory.
 
 1. `url` is an `https://` URL with a lower-case host, an optional port and a path, and no
@@ -826,7 +826,7 @@ diagnostic uses `git:<git>#<rev>/<path>`, with the path relative to the commit t
    reads `rev` and the objects it reaches from the repository, refused as `git protocol`
    with cause `<path> has no commit <rev>` when it is not there;
 2. reads the commit tree as a snapshot under GIT-3 without writing it to disk;
-3. finds the package: its manifest is `<dir>/hirsel.hcfg` in the snapshot, and its workspace
+3. finds the package: its manifest is `<dir>/hirsel.hdata` in the snapshot, and its workspace
    is found by section 3 with the snapshot's top as the highest directory searched. So a
    workspace record above `dir` that does not list `dir` refuses, as it would in a checkout, and
    nothing above the top of the tree is ever consulted. A `dir` without a manifest, or whose
@@ -969,7 +969,7 @@ over smart HTTPS with the trust roots and proxy settings used for archive URLs.
    Band 1 bytes after the pack's
    trailing checksum refuse as `trailing bytes at <offset>`.
 4. Only a repository named in a local workspace binding or selection, or explicitly
-   passed to `hirsel add`, may use an [operator credential](hcfg.md#private-git-credentials).
+   passed to `hirsel add`, may use an [operator credential](hdata.md#private-git-credentials).
    Read the credential file only when starting an online acquisition for an exact route;
    neither a cache hit nor `--offline` opens it. Use verified HTTPS and attach the
    credential only to that repository's discovery and `git-upload-pack` requests. Refuse
@@ -1105,7 +1105,7 @@ The checks run by `pack` and `publish` use only production sources and bindings.
 A test-only alias cannot be used by a production file, even in a module shared with
 `tests.sources`. Test-only bindings and sources never enter a published library's `C`.
 
-**Rows.** The lock is a typed `.hcfg` document with root `pkg_v1.Lock` (`packages: Map[String, LockRow]`). It has one entry per `name@major` of the closure, sorted by name bytewise and then by major numerically. `core@1` has no entry and appears in no edge list. Each `LockRow` has:
+**Rows.** The lock is a typed `.hdata` document with root `pkg_v1.Lock` (`packages: Map[String, LockRow]`). It has one entry per `name@major` of the closure, sorted by name bytewise and then by major numerically. `core@1` has no entry and appears in no edge list. Each `LockRow` has:
 
 - `kind: LockRowKind`, an exhaustive sum eliminating cross-kind optional fields:
   - `Toolchain`, for an installed toolchain package (no version, root, source, or `tested`);
@@ -1128,11 +1128,11 @@ the root (section 5), or `Store` if there is none.
 A Git reference name never enters the lock. Member rows use `Member(version, dir, exact_root)`.
 Keep an exact coalesced pin visible as `exact_root: Some(...)`. An ordinary member row omits `exact_root`.
 Use normalized `/` paths without trailing slash, `.` or `..` components, except
-`.` for the root member. Deriving the [lexical archive path](hcfg.md#dependency-bindings) performs no I/O.
+`.` for the root member. Deriving the [lexical archive path](hdata.md#dependency-bindings) performs no I/O.
 
-**Bytes.** The lock has exactly one canonical `.hcfg` encoding, so comparing locks is comparing bytes:
+**Bytes.** The lock has exactly one canonical `.hdata` encoding, so comparing locks is comparing bytes:
 
-```hcfg
+```hdata
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
@@ -1160,7 +1160,7 @@ pkg_v1.Lock(
 ```
 
 An empty lock writes `// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(packages: [])\n`.
-Every string uses the `.hcfg` canonical escapes (`\"`, `\\`, and `\u{...}` for control and
+Every string uses the `.hdata` canonical escapes (`\"`, `\\`, and `\u{...}` for control and
 bidirectional-formatting code points). Absent optional fields (`exact_root`, `tested`, `Git.dir`)
 are omitted rather than written as `None`, and lines end with a line feed alone.
 
@@ -1283,7 +1283,7 @@ Roots are always written in full.
 | two sources | `hirsel: <manifest>: dependencies.<alias>: give at most one of url, archive, git or registry` |
 | git fields | `hirsel: <manifest>: dependencies.<alias>: <field> needs git`, for `rev`, `ref` or `dir` without `git`, and `git needs rev` |
 | bad git field | `hirsel: <manifest>: dependencies.<alias>.<field>: <what is wrong>`: for `git`, `"<url>" is not an https:// URL`, `has user information`, `has a query` or `has a fragment`; for `rev`, `"<r>" is not a full commit id of 40 or 64 lower-case hex digits`; for `ref`, `"<r>" is not refs/heads/<name> or refs/tags/<name>`; for `dir`, `"<d>" breaks the path rules: <which rule>` |
-| git package missing | `hirsel: <manifest>: dependencies.<alias>: <source> has no hirsel.hcfg`, or `<source> is a workspace root, not a package` |
+| git package missing | `hirsel: <manifest>: dependencies.<alias>: <source> has no hirsel.hdata`, or `<source> is a workspace root, not a package` |
 | reaches submodule | `hirsel: <snapshot manifest>: sources: "<path>" reaches submodule "<entry>", and hirsel does not fetch submodules` (and the `archive file` and member forms) |
 | bad pack | `hirsel: <id>: <source> sent a bad pack: <first failure>`, the failure one of `bad header`, `checksum mismatch`, `truncated at <offset>`, `trailing bytes at <offset>`, `object <oid> is a SHA-1 collision attack`, `delta base <oid> is not in the pack`, `delta base at <offset> is not an earlier entry`, `commit <rev> is not in the pack`, `object <oid> is not in the pack`, `object <oid> is a <type>, not a <type>`, `object <oid> is not a well-formed <type>`, `tree <oid> has mode <mode>`, `tree <oid> names "<entry>" twice`, `object at <offset> inflates to <n> bytes, not <m>`, `over the limit of <limit>` with `<limit>` one of `<archive byte limit> object`, `<object count limit> objects`, `<inflated pack limit> inflated` or `<delta depth limit> delta links` |
 | git protocol | `hirsel: <id>: fetching <source> failed: <cause>`, with the causes of GIT-7 and GIT-8 in their words: `the server does not speak Git protocol version 2`, `the server's object format is <f>, not <g>`, `the server would not send commit <rev>`, `redirected to <url>, which is not https`, `redirected to <url>, which is not a Git endpoint`, `too many redirects`, `the server answered <status>` (any status other than 200 on a request, 401 and 403 aside), `the repository does not exist or requires authentication; no Git credential was sent`, `the server answered with Content-Encoding <coding>`, `the server sent an unexpected <name> section`, `the server sent nothing for <read idle timeout>`, `the response is over the limit of <limit>` with `<limit>` `<advertisement limit>`, `<reference listing limit>`, or `<archive byte limit>; hirsel fetches the whole commit, so a repository whose commit is larger cannot be a git source` (GIT-7 step 2), `over the limit of <received byte limit> received` (GIT-6), `the server said: <text>` |
@@ -1663,7 +1663,7 @@ These two forms and listed members fetch nothing. An archive inside the workspac
 is bound by its path from the manifest (`archive`), its read confined to the workspace. An
 archive outside the workspace is verified, its entries put in the package store, and its
 head bound to the store (`locator: Store`), so `--package-store` must hold it for later
-commands. See [HCFG bindings](hcfg.md#dependency-bindings)
+commands. See [HDATA bindings](hdata.md#dependency-bindings)
 and [Git sources](#git-sources).
 
 To distribute an archive with the workspace, keep the archive inside the
@@ -1712,7 +1712,7 @@ with its test edges and publish the manifest and `hirsel.test.lock` together,
 leaving `hirsel.lock` untouched.
 
 **Paths and placement.** Resolve input paths from the invocation directory. Write
-member and archive paths relative to the [declaring manifest](hcfg.md#dependency-bindings).
+member and archive paths relative to the [declaring manifest](hdata.md#dependency-bindings).
 | Context | Without `--workspace` | With it |
 |---|---|---|
 | listed member | the member's `dependencies` | the workspace dependency map, then the member's `Inherit`: two operations |
@@ -1760,7 +1760,7 @@ the add completes it with the root step `unchanged`. A crash between a manifest
 rename and its lock commit leaves a stale lock. The next unlocked command or add
 repairs it; a locked command reports it.
 
-Follow the [HCFG editing rule](hcfg.md#editing). Record the URL as
+Follow the [HDATA editing rule](hdata.md#editing). Record the URL as
 typed (or the constructed GitHub URL), never a redirect target.
 
 **Consent (`--allow`).** `add` writes every non-toolchain row's ceiling as exactly
@@ -2093,14 +2093,14 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L16 (L6.2) | §12 | Independent head root witness |
 | L17 (L6.3) | §8 | Warm and cold use of the committed binding |
 | L18 (L6.4) | §12 | Changed bytes at a bound source |
-| L19 (L6.5) | [HCFG editing](hcfg.md#editing) | Comment-keeping manifest insertion in `fmt --data` layout |
+| L19 (L6.5) | [HDATA editing](hdata.md#editing) | Comment-keeping manifest insertion in `fmt --data` layout |
 | L20 (L6.6) | §12 | Single source capture, including a renamed head |
 | L21 (L6.7) | §7 | Bounded admission and partial cache write |
 | L22 (L6.8) | §12 | Concurrent edits and repair after rename |
 | L23 (L7.1) | GIT-10 | GitHub reference and default branch selection |
 | L24 (L7.2) | §11, §12 | Source grammar, the listed SOURCE forms and ambiguous references |
 | L25 (L8.1) | §4 | Shared workspace binding |
-| L26 (L8.2) | [HCFG locators](hcfg.md#dependency-bindings) | Archive path relative to its declaration |
+| L26 (L8.2) | [HDATA locators](hdata.md#dependency-bindings) | Archive path relative to its declaration |
 | L27 (L8.3) | §4 | Virtual-root declaration without an edge |
 | L28 (L8.4) | §12 | Interrupted two-manifest add and retry |
 | L29 (S9) | §12 | Fetch-free toolchain and member forms |

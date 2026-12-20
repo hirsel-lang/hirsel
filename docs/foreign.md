@@ -23,9 +23,9 @@ Writing a library in pure Hirsel gives every consumer deterministic simulation (
 
 ## Wasmtime-contained `Foreign` (`FFI-10` to `FFI-16`)
 
-For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module and bind it with `Contained` in `hirsel.hcfg`:
+For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module and bind it with `Contained` in `hirsel.hdata`:
 
-```hcfg
+```hdata
 foreign: Some([
     ("native", Contained(
         symbols: "hpng_",
@@ -93,7 +93,7 @@ Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize 
 
 ## Audited native `Foreign` (`FFI-1` to `FFI-9`)
 
-When a library needs direct native performance or host OS calls, such as [`hirsel-lang/sqlite`](https://github.com/hirsel-lang/sqlite) or the AV1, Opus, and H.264 bindings in [`hirsel-lang/codecs`](/gallery/#codecs), bind a static archive per target triple in `hirsel.hcfg` and expose a safe wrapper package.
+When a library needs direct native performance or host OS calls, such as [`hirsel-lang/sqlite`](https://github.com/hirsel-lang/sqlite) or the AV1, Opus, and H.264 bindings in [`hirsel-lang/codecs`](/gallery/#codecs), bind a static archive per target triple in `hirsel.hdata` and expose a safe wrapper package.
 
 Three enforcement gates keep native FFI visible from manifest to launch:
 

@@ -285,11 +285,11 @@ The optional second argument is the Direct fixture described below.
 ## Checked laws
 
 Run `"$runner/host" "$runner/driver" workspace` from the repository root.
-It copies the [runtime workspace](hirsel.hcfg) and its locks into a fresh
+It copies the [runtime workspace](hirsel.hdata) and its locks into a fresh
 temporary directory, runs all members with `--locked --all --laws --rerun`
 and uses a private test cache. The default libraries come from the checkout's
 `core` directory. Set `HIRSEL_LIBRARIES` to select another compatible tree.
-The [driver workspace](tests/hirsel.hcfg) has its own lock. Its four tests
+The [driver workspace](tests/hirsel.hdata) has its own lock. Its four tests
 exercise framing, prepared records, guest input and profiler symbol lookup.
 
 The 190 laws cover core (60), kernel (15), contained (44), host (24),

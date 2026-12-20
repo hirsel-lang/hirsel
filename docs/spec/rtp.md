@@ -1224,6 +1224,6 @@ no NACK. Multiple losses in a protected group still need RTP-6 and RTP-7.
 
 ## Build laws
 
-- [RTP law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/rtp/hirsel.hcfg)
+- [RTP law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/rtp/hirsel.hdata)
 - [Media unit adapter laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/media_bits/vp8-laws.hirsel)
 - [SRTP integration laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/laws.hirsel)

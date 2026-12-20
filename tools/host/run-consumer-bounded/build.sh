@@ -29,8 +29,8 @@ policy="exec_v1.Policy(profiles: [
 "
 key=$(
     {
-        cat "$src/run-consumer-bounded" "$src/build.sh" "$src/hirsel.hcfg" "$src"/*.hirsel \
-            "$workspace/hirsel.hcfg" "$workspace/hirsel.lock" "$workspace/cgroup/hirsel.hcfg" "$workspace"/cgroup/*.hirsel
+        cat "$src/run-consumer-bounded" "$src/build.sh" "$src/hirsel.hdata" "$src"/*.hirsel \
+            "$workspace/hirsel.hdata" "$workspace/hirsel.lock" "$workspace/cgroup/hirsel.hdata" "$workspace"/cgroup/*.hirsel
         printf '%s' "$policy"
     } | sha256sum | cut -c1-24
 )
@@ -45,13 +45,13 @@ if [[ ! -x $dir/worker ]]; then
     if [[ ! -x $dir/worker ]]; then
         tmp=$(mktemp -d "$cache/.build.XXXXXX")
         trap 'rm -rf "$tmp"' EXIT
-        printf '%s' "$policy" >"$tmp/exec.hcfg"
+        printf '%s' "$policy" >"$tmp/exec.hdata"
         common=(--grant Stdout --grant Stderr --grant 'Env=*' --grant ReadOnlyDir=/ --dir /run/user)
         (
             cd "$tmp"
             "$hirsel" build "$src" -o "$tmp/control" "${common[@]}" --grant Random
             "$hirsel" build "$src" -o "$tmp/worker" --entry local/run_consumer_bounded@1/worker/main \
-                "${common[@]}" --grant Tasks --grant Clock --grant 'InstalledExec=exec.hcfg env'
+                "${common[@]}" --grant Tasks --grant Clock --grant 'InstalledExec=exec.hdata env'
         ) >&2 || die "building $src failed"
         rm -rf "$tmp/.hirsel-debug" "$tmp"/*.hirsel-debug
         mv -T "$tmp" "$dir"

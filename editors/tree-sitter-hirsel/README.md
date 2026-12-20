@@ -17,7 +17,7 @@ ts_query_ls check -f queries/ data/queries/ --config "{\"parser_install_director
 npm ci
 ```
 
-The corpus check parses every `.hirsel` and `.hcfg` file under `core/`, every Hirsel fence
+The corpus check parses every `.hirsel` and `.hdata` file under `core/`, every Hirsel fence
 in the spec, `core/std/api/**/*.md`, and the gated guides (including the primer when present). It also reads the compiler's keyword
 table in `crates/hirsel-core-syntax/src/symbols.rs`: the grammar must reserve
 exactly the compiler's keywords, and every other fixed word must parse as an

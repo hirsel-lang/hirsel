@@ -33,11 +33,11 @@ store_bench() {
     i=$HOME/.cache/hirsel/self-host/hirsel
     mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/omap
     printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("omap", "%s/target/store-bench/omap")]))])\n' \
-        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hcfg
+        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
     "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
         --grant Env=PWD,HIRSEL_BENCHMARKS_DIR --grant ReadOnlyDir=/ \
-        --grant "Exec=target/store-bench.exec.hcfg hirsel" --dir . -o target/store-bench/prepare
-    target/store-bench/prepare "--hirsel-exec=target/store-bench.exec.hcfg hirsel" "$@"
+        --grant "Exec=target/store-bench.exec.hdata hirsel" --dir . -o target/store-bench/prepare
+    target/store-bench/prepare "--hirsel-exec=target/store-bench.exec.hdata hirsel" "$@"
 }
 
 store_bench memory --profile release --host "$PWD/target/store-bench/host"

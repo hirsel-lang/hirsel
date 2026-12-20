@@ -93,7 +93,7 @@ def loopback_case(hirsel):
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
                XDG_CONFIG_HOME='/var/lib/hirsel-credentials',
                **scratch_xdg(work / 'operator-cache', work / 'operator'))
-    pin = work / 'context.hcfg'
+    pin = work / 'context.hdata'
     identity = run(sys.executable, Path(__file__).resolve(), '--pin', pin, env=env, **user)
 
     def operator(*args):

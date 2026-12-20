@@ -236,7 +236,7 @@ def measure(hirsel, idle_ms, work, *, wake_phases=False, json_out=None, cold_rep
     assert re.fullmatch("[0-9a-f]{64}", recipe), recipe
     state = work / "host"
     state.mkdir(mode=0o700)
-    pin = work / "context.hcfg"
+    pin = work / "context.hdata"
     addr = address()
     launcher = [hirsel, "dev", "launcher", "--control", state / "launcher.sock", "--state", state, "--operator-listen", state / "operator.sock", "--set", "host.max_places=4"]
     if wake_log is not None:

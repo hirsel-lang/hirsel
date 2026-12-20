@@ -14,11 +14,11 @@ outside the checkout and check the CLI's OWN-7 byte span. This suite checks
 the same columns and each revision's symbol ranges. It replays the old
 diagnostic against the corrected version and rejects a stale quick fix.
 
-To run just the editor suite, write the ignored `lsp-kit.hcfg` here. Pin the
+To run just the editor suite, write the ignored `lsp-kit.hdata` here. Pin the
 candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
 `work` (an empty directory also works for the open buffers alone).
 
-```hcfg
+```hdata
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
     sha256: "<sha256 of that file>",
@@ -32,5 +32,5 @@ exec_v1.Policy(profiles: [("hirsel", Profile(
 Then, from this directory, run:
 
 ```bash
-"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hcfg hirsel' --no-cache
+"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hdata hirsel' --no-cache
 ```

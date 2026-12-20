@@ -41,7 +41,7 @@ pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] waits {
 }
 ```
 
-`hirsel build --release` makes this a 1.9 MB (1,897,488 byte) static-pie executable with no garbage collector. It can reach only what `hirsel.hcfg` grants: standard output and the current directory.
+`hirsel build --release` makes this a 1.9 MB (1,897,488 byte) static-pie executable with no garbage collector. It can reach only what `hirsel.hdata` grants: standard output and the current directory.
 
 Record a run of a program like this, edit one of its input files, and replay the tape offline: the replay reproduces the recorded standard output byte for byte and leaves the edited file as it is. [Record, edit, replay](docs/recording.md#example-replay-keeps-the-recorded-inputs)
 
@@ -253,11 +253,11 @@ hirsel dev
 
 Open the loopback sign-in link and save a note.
 
-`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)); on `main` (upcoming `v0.6.0`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hcfg`.
+`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)); on `main` (upcoming `v0.6.0`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`.
 
 ### Publish a library
 
-Give the package a scoped name in `hirsel.hcfg`, such as `github.com/acme/json`.
+Give the package a scoped name in `hirsel.hdata`, such as `github.com/acme/json`.
 From the package directory, run `hirsel publish --json`. Use `--dry-run` to print
 the plan before signing. See the [CLI contract](docs/spec/cli.md#agent-contract)
 for scope enrollment, recovery files, and the verified release receipt.

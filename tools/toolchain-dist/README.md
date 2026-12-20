@@ -1,9 +1,9 @@
 # Distribution compiler experiments
 
-`product.hcfg` declares the published hosts, the macOS linker library, the
+`product.hdata` declares the published hosts, the macOS linker library, the
 supported runtime targets and feature variants, and the installed helper
 entries and socket names. Stage each host's `hirsel-install-<target>` worker and
-`hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/hcfg.py installer
+`hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/hdata.py installer
 "$RELEASE_TAG" "$RELEASE_DIR" > "$RELEASE_DIR/install.sh"`. The generated script
 pins the bootstrap tag and each selected host's worker digest. The worker installs the launcher
 the signed record names at `bin/hirsel`. `candidate build` runs the host's
@@ -12,7 +12,7 @@ root and signing key in memory and writes the public catalog beside
 `candidate.json`. `candidate stage` takes the target host's fault worker to
 exercise the same install and launch paths under that root. The [release product](product) uses the native compiler to project
 the checkout's config, resolve roles and check inventory. Set `HIRSEL_BIN` to
-the host compiler and run `python3 tools/toolchain-dist/hcfg.py test` for its laws.
+the host compiler and run `python3 tools/toolchain-dist/hdata.py test` for its laws.
 
 ### Compute kit checks
 
@@ -264,7 +264,7 @@ its sums. Scheduled validation also compares the served bytes with the published
 asset named by the site's `X-Hirsel-Bootstrap-Tag` response header.
 
 The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
-Regenerate both with `python3 tools/toolchain-dist/hcfg.py notices --write`.
+Regenerate both with `python3 tools/toolchain-dist/hdata.py notices --write`.
 Add `--bundle DIR` to check a local installation before writing its record.
 
 `notice-sources.json` classifies each shipped file. Linux notices use the
@@ -275,7 +275,7 @@ and retains the upstream texts selected by `native_text_rule`. Set
 `HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
 it under `$XDG_CACHE_HOME/hirsel/llvm-source`.
 
-Run `python3 tools/toolchain-dist/hcfg.py notices --check` to check the declared
+Run `python3 tools/toolchain-dist/hdata.py notices --check` to check the declared
 files and vendored texts offline. Packaging refuses a stale record, an
 unclassified file or a mismatched native binary. Distribute the whole prefix
 including the `notices/` directory.
@@ -286,8 +286,8 @@ file's hash. It has no timestamps, checkout paths or host identifiers. Notice
 collection checks that existing file bytes did not change; compiler identity,
 ordinary std products remain untouched. `hirsel-build.json` records the
 notice manifest hash and a canonical digest of the `core-packages` file map.
-The product selects an inventory version and declares its release-specific additions in `product.hcfg`. The build and installer
-share `tools/sdk-dist/host-inventory-v1.hcfg`, which fixes the
+The product selects an inventory version and declares its release-specific additions in `product.hdata`. The build and installer
+share `tools/sdk-dist/host-inventory-v1.hdata`, which fixes the
 minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
 It lists the platform and catalog, ingress, serving pack host, certificates, Fleet,
@@ -320,7 +320,7 @@ On Linux, export the Darwin runtime archives from an unpacked bundle built at
 the same commit.
 
 ```sh
-python3 tools/toolchain-dist/hcfg.py export-runtimes aarch64-apple-darwin \
+python3 tools/toolchain-dist/hdata.py export-runtimes aarch64-apple-darwin \
   /tmp/hirsel-linux /tmp/darwin-runtime-archives
 ```
 

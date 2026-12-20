@@ -1,6 +1,6 @@
 ---
 name: hirsel
-description: Write, check, test and fix Hirsel programs with the installed hirsel binary. Use when editing .hirsel or hirsel.hcfg files or fixing a Hirsel refusal.
+description: Write, check, test and fix Hirsel programs with the installed hirsel binary. Use when editing .hirsel or hirsel.hdata files or fixing a Hirsel refusal.
 ---
 
 # Hirsel
@@ -36,7 +36,7 @@ command's options and contract.
    expression, `hirsel run` for a program, `hirsel dev` for a Place or App, or
    `hirsel inspect app.hirsel --json` to inspect an App composition without
    launching programs.
-   Supply program grants in `hirsel.hcfg` or with `--grant KIND` and `--dir PATH`.
+   Supply program grants in `hirsel.hdata` or with `--grant KIND` and `--dir PATH`.
    Tests receive grants from `tests.grants` and any per-test override.
 
 ## Language essentials

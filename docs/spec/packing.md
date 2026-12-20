@@ -507,7 +507,7 @@ export is `fn(I) -> O` with no `waits`. The worker adds a source member
 calls `std.guest.adapt` with the export; a guest that submits that path is refused
 with a `PACK-3` diagnostic. The worker checks the guest and admits the
 adapter's whole call graph, the export, its codecs and everything they reach, under the
-[closed call graph rule](hcfg.md#hcfg-validate-1-witnessed-document-validation)
+[closed call graph rule](hdata.md#hdata-validate-1-witnessed-document-validation)
 of validation hooks: an entry that reaches a closed-list function other than
 `code.revision`, a function with no body, a host operation, a granted authority, a wait or task channel, `isolate`,
 a `bound` scope, or a call through a function value whose target is not named in
@@ -531,7 +531,7 @@ steps the evaluation spent are charged to the caller's own step bound when the
 reply is delivered. A cached reply charges the same steps.
 
 `step_limit` and `byte_limit` may not exceed the designation's
-[`host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`](hcfg.md#pack-host-compiler-settings).
+[`host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`](hdata.md#pack-host-compiler-settings).
 A larger request returns `Refused(Limit(Input))`. A worker that a process cap stops
 during an evaluation returns that cap's refusal, never a canonical stop.
 

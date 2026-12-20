@@ -40,9 +40,9 @@ and Fleet helpers, Store and Runner, and the inputs for bounded assembly jobs.
 and shared libraries the machine supplies. Host startup needs no downloads after
 the installer verifies and publishes the generation. See the [release contract](spec/release-statements.md#records).
 
-The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hcfg`](../core/programs/toolchain-packages.hcfg): `store@1`, `runner@1`, `platform@1`, `claim_rule@1`, `reservation@1`, `fleet_kernel@1`, `runner_driver@1`, `jwtbind@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, `telemetry@1`, `source@1`, `hcompiler@1`, and `workspace_analysis@1`.
+The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hdata`](../core/programs/toolchain-packages.hdata): `store@1`, `runner@1`, `platform@1`, `claim_rule@1`, `reservation@1`, `fleet_kernel@1`, `runner_driver@1`, `jwtbind@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, `telemetry@1`, `source@1`, `hcompiler@1`, and `workspace_analysis@1`.
 
-Bind a bundled library by major version in `hirsel.hcfg`, for example
+Bind a bundled library by major version in `hirsel.hdata`, for example
 `("runner", Toolchain(package: "runner", major: 1, authority: []))` in `dependencies`.
 The installed prefix supplies its toolchain dependencies.
 
@@ -144,7 +144,7 @@ hirsel build
 
 A package is a directory of `.hirsel` files. `check`, `test`, `run` and `build`
 default to the current directory. `new` creates a runnable `main`, a test and its
-limit in `hirsel.hcfg`. With `--lib` it also creates `lib.hirsel`.
+limit in `hirsel.hdata`. With `--lib` it also creates `lib.hirsel`.
 `hirsel check DIR` checks every definition and declaration in it; `--json` prints one
 versioned document whose `result` holds the outcome, diagnostics, incomplete features, and
 resource refusals; `hirsel build DIR --json` prints the same document with the build's `native`
@@ -165,24 +165,24 @@ differing paths for a file or directory, and writing no formatted bytes for stdi
 Suppose `app` depends on the published package `fixture.test/wrap@1`, and
 `wrap` has a floor edge to `fixture.test/json@1` tested at `1.0.0`. To try
 an unpublished change to `json`, put the checkout next to `app` inside the
-workspace and list both directories in the root `hirsel.hcfg`.
+workspace and list both directories in the root `hirsel.hdata`.
 
-```hcfg
+```hdata
 pkg_v1.Workspace(members: ["app", "json"])
 ```
 
-Keep `name: "fixture.test/json"` and major `1` in `json/hirsel.hcfg`. Give
+Keep `name: "fixture.test/json"` and major `1` in `json/hirsel.hdata`. Give
 the edited checkout a distinct version such as `1.0.1`. A different content
 root can replace the tested root of a floor edge if the member's version is
 a release at or above the bound version. For major `0`, the minor version
 must also match. The member must satisfy every incoming edge.
 
-Keep the published `wrap` binding in `app/hirsel.hcfg`. Hirsel resolves
+Keep the published `wrap` binding in `app/hirsel.hdata`. Hirsel resolves
 `wrap`'s edge to the workspace member by package identity. If `app` also
 imports `json` directly, bind that alias with `Path`. The path is relative
-to `app/hirsel.hcfg`.
+to `app/hirsel.hdata`.
 
-```hcfg
+```hdata
 ("json", Path(package: "fixture.test/json", major: 1, path: "../json", authority: []))
 ```
 
@@ -247,11 +247,11 @@ to be started with `hirsel run` or `hirsel launcher run`
 ([launcher services](spec/launch.md#launcher-services)). Everything after `--` is passed
 to the program as `Args`.
 
-See [program grants in HCFG](spec/hcfg.md#grants) for manifest grants and
+See [program grants in HDATA](spec/hdata.md#grants) for manifest grants and
 their command-line rules. If any `main` parameter lacks a grant, `hirsel build`
 exits with status 2 before writing the executable and names each missing
 parameter in declaration order. Supply grants through `Program.grants` in
-`hirsel.hcfg`, or pass `--dir` and `--grant` when no manifest grants are set.
+`hirsel.hdata`, or pass `--dir` and `--grant` when no manifest grants are set.
 When assembling with `--recipe`, use a recipe that binds each required grant.
 `hirsel run` exits with the guest's status ([PROG-3](spec/programs.md#prog-3-entry)):
 0 for `Ok(())`, `s` for `Error(Exit(status: s))` with `s` from 1 to 100, 1 for any
@@ -341,7 +341,7 @@ hirsel test --all app
 
 `hirsel test` discovers each `@test` function ([test functions](spec/programs.md#prog-4-tests))
 in the package and runs each execution in its own process. A package whose
-`hirsel.hcfg` has a [`tests: Some(Tests(…))`](spec/hcfg.md#tests) entry, as the scaffold
+`hirsel.hdata` has a [`tests: Some(Tests(…))`](spec/hdata.md#tests) entry, as the scaffold
 from `hirsel new` does, runs under that configuration. It refuses a test root limit,
 `--dir` or competing `--grant` values on the command line.
 Without that entry, `--set tests.root_limit=BYTES` is required and `--dir`
@@ -383,7 +383,7 @@ profiling (`inspect`, `prof`, `explain primer`; [Profiling](spec/profiling.md)),
 `manifest show`; [Launch](spec/launch.md), [CLI](spec/cli.md)).
 
 Run `sudo hirsel up` from a complete installation on a systemd host. Set optional
-[host bounds](launch-settings.md#host-max-places) in `/etc/hirsel/host.hcfg`.
+[host bounds](launch-settings.md#host-max-places) in `/etc/hirsel/host.hdata`.
 The launcher starts the `platform_main` image embedded in the released executable.
 [Host startup](spec/launch.md#starting-the-host) describes direct launcher use.
 

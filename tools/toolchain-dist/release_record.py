@@ -11,7 +11,7 @@ import json
 import os
 import re
 import tarfile
-from hcfg import host_inventory, release_product, query
+from hdata import host_inventory, release_product, query
 
 DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
 DOCS_PREFIX = 'share/hirsel/docs'

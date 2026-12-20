@@ -13,7 +13,7 @@ The same applies to modules that track vendors or fast-moving protocols, such as
 cloud, and LLM SDKs, or that are heavy or specific to one domain, such as media, HTML,
 YAML, XML, and domain engines.
 
-[`hirsel.hcfg`](hirsel.hcfg) maps each module to one or more `.hirsel` files.
+[`hirsel.hdata`](hirsel.hdata) maps each module to one or more `.hirsel` files.
 Each public module has a contract in `api/<module>.md`. This document explains how
 to read contracts, name modules and run contract tests. Signatures and implementations
 live in the source files. Generate the [operation index](API-INDEX.md),

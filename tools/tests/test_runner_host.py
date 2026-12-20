@@ -127,8 +127,8 @@ def signing_depot(root, *, build=False):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         url = f"https://localhost:{server.server_port}"
     Thread(target=server.serve_forever, daemon=True).start()
-    key, credential, policy = (("builder_key", "builder-depot-token", "builder.hcfg") if build
-                               else ("signing_key", "depot-token", "verdict.hcfg"))
+    key, credential, policy = (("builder_key", "builder-depot-token", "builder.hdata") if build
+                               else ("signing_key", "depot-token", "verdict.hdata"))
     pub = identity("ed25519", CONFIG / key).hex()
     builders = f'"{pub}"' if build else ""
     testers = "" if build else f'Tester(key: "{pub}", tier: Sentinel)'
@@ -141,7 +141,7 @@ def signing_depot(root, *, build=False):
         (CONFIG / name).chmod(0o600)
     reader = root / "reader-config/hirsel"
     reader.mkdir(parents=True)
-    (reader / "config.hcfg").write_text(config(""))
+    (reader / "config.hdata").write_text(config(""))
     return server, objects, reader.parent
 
 
@@ -222,7 +222,7 @@ def build_attempt(driver, root, token):
         assert request(token, "GET", "0"*32) == 404
         package = root / "app"
         package.mkdir()
-        (package / "hirsel.hcfg").write_text('pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], build: Some(Build(root_limit: Some(67108864))), program: Some(Program(grants: Some([]))))\n')
+        (package / "hirsel.hdata").write_text('pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], build: Some(Build(root_limit: Some(67108864))), program: Some(Program(grants: Some([]))))\n')
         (package / "main.hirsel").write_text("pub fn main() -> Result[(), Exit] { Error(Exit(status: 7u8)) }\n")
         run(driver, "lock", package)
         journal = Path("/var/lib/hirsel-runner/admitted")
@@ -234,7 +234,7 @@ def build_attempt(driver, root, token):
             args = [] if arm == "local" else ["--remote", URL]
             output = root / (arm + ".exe")
             if arm == "remote":
-                policy = reader / "hirsel/config.hcfg"
+                policy = reader / "hirsel/config.hdata"
                 original = policy.read_text()
                 wrong = identity("ed25519").hex()
                 trusted = original.split('trusted: ["')[1].split('"')[0]
@@ -301,13 +301,13 @@ def exercise(driver, root):
         "test ! -r /run/credentials/hirsel-runner.service/signing_key; "
         "test ! -r /run/credentials/hirsel-runner.service/depot-token; "
         "test ! -e /var/lib/hirsel-runner/collected; "
-        "test -r /var/cache/hirsel-runner/trust.hcfg; "
-        "test ! -w /var/cache/hirsel-runner/trust.hcfg'\n")
+        "test -r /var/cache/hirsel-runner/trust.hdata; "
+        "test ! -w /var/cache/hirsel-runner/trust.hdata'\n")
     (override / "queue.conf").write_text(f"[Unit]\nRequires={delay}\nAfter={delay}\n")
     run("systemctl", "daemon-reload")
     package = root / "pkg"
     package.mkdir()
-    (package / "hirsel.hcfg").write_text('pkg_v1.Package(name: "local/check", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], tests: Some(Tests(sources: [("checks.hirsel", "main")], root_limit: Some(67108864), grants: [], runs: [])))\n')
+    (package / "hirsel.hdata").write_text('pkg_v1.Package(name: "local/check", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], tests: Some(Tests(sources: [("checks.hirsel", "main")], root_limit: Some(67108864), grants: [], runs: [])))\n')
     (package / "main.hirsel").write_text("fn value() -> u64 { 1u64 }\n")
     (package / "checks.hirsel").write_text('@test fn a_pass() -> Result[(), ()] { Ok(()) }\n@test fn b_fail() -> Result[(), ()] { fail("runner original") }\n')
     env = dict(os.environ, SSL_CERT_FILE=str(CONFIG / "tls.pem"), HIRSEL_TEST_REMOTE_TOKEN=token,
@@ -353,19 +353,19 @@ def exercise(driver, root):
     assert request(token, "PUT", secrets.token_hex(16), body) == 429
     assert (GROUP / "memory.max").read_text().strip() == str(2 << 30)
     assert (GROUP / "pids.max").read_text().strip() == "128"
-    profile = root / "runner-profile.hcfg"
+    profile = root / "runner-profile.hdata"
     profile.write_text("runner_profile_v1.RunnerProfileV1(memory_bytes: 1610612736, cpu_percent: 150,"
                        " scratch_bytes: 805306368, scratch_inodes: 32768, tasks: 80, nofile: 384,"
                        " file_bytes: 671088640, execution_ms: 120000, custody_ms: 150000, stop_ms: 1000)")
     install = [driver, "up", "--role", "runner", "--runner-profile", profile]
-    original = (CONFIG / "profile.hcfg").read_bytes()
+    original = (CONFIG / "profile.hdata").read_bytes()
     inode = (CONFIG / "admission.lock").stat().st_ino
     pid = run("systemctl", "show", "-p", "MainPID", "--value", SUPERVISOR)
     run(driver, "up", "--role", "runner")
     busy = subprocess.run(install, capture_output=True)
     assert busy.returncode and b"RunnerBusy" in busy.stderr, busy
     assert run("systemctl", "show", "-p", "MainPID", "--value", SUPERVISOR) == pid
-    assert (CONFIG / "profile.hcfg").read_bytes() == original
+    assert (CONFIG / "profile.hdata").read_bytes() == original
     assert all(Path("/proc", pid).exists() for pid in pids), pids
     run("systemctl", "restart", SUPERVISOR)
     empty(pids)

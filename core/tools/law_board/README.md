@@ -20,9 +20,9 @@ image=$(realpath "$HIRSEL_BIN"); sha=$(sha256sum "$image" | cut -d' ' -f1)
 scratch=$(mktemp -d "$RUNNER_TEMP/law-board.XXXXXXXX")
 ln -sfn "$scratch" "$work/scratch"
 printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_JOBS", Fixed("4")), ("TMPDIR", Caller)], dirs: [("repo", "%s")])),])\n' \
-  "$image" "$sha" "$PATH" "$HOME" "$PWD" > "$work/exec.hcfg"
+  "$image" "$sha" "$PATH" "$HOME" "$PWD" > "$work/exec.hdata"
 "$HIRSEL_BIN" run core/tools/law_board --offline --grant Stdout --grant Stderr \
-  --grant "Exec=$work/exec.hcfg hirsel" --dir . --dir "$work/scratch" -- \
+  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/scratch" -- \
   --root "$PWD" --scratch "$scratch" --logs "$work/logs" --test-cache target/law-board-cache \
   --labels "$work/labels.json" --part "$PART/8" --bodies "$work/bodies.json"
 ```

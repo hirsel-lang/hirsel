@@ -13,10 +13,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 try:
-    from tools.lib import hcfg
+    from tools.lib import hdata
 except ModuleNotFoundError:
     sys.path.insert(0, str(ROOT))
-    from tools.lib import hcfg
+    from tools.lib import hdata
 
 from case_progress import Case, run_case
 from std_native import build_result, library_sources
@@ -81,10 +81,10 @@ def stage_packages(workspace, inputs, authorities=None):
             elif dep != 'core':
                 authority = ', '.join(authorities.get(dep, ()))
                 deps.append(f'("{dep}", Path(package: "local/{dep}", major: 1, path: "../{dep}", authority: [{authority}]))')
-        (directory / 'hirsel.hcfg').write_text(
+        (directory / 'hirsel.hdata').write_text(
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
             f'sources: [{", ".join(sources)}], dependencies: [{", ".join(deps)}])\n')
-    (workspace / 'hirsel.hcfg').write_text(f'pkg_v1.Workspace(members: {json.dumps(members)})\n')
+    (workspace / 'hirsel.hdata').write_text(f'pkg_v1.Workspace(members: {json.dumps(members)})\n')
 
 
 def package_build(name, engine, workspace, command):
@@ -372,7 +372,7 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
             lib_workspace = temp / 'canonical-library-check'
             lib_workspace.mkdir()
             (lib_workspace / 'lib.hirsel').write_text('pub fn ok() -> u64 { 1u64 }\n')
-            (lib_workspace / 'hirsel.hcfg').write_text(
+            (lib_workspace / 'hirsel.hdata').write_text(
                 'pkg_v1.Package(name: "local/library_check", version: "1.0.0", min_hirsel: "0.6.0", '
                 'charge: ChargeV1, sources: [("lib.hirsel", "lib")], '
                 'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))])\n')
@@ -473,7 +473,7 @@ def darwin_links(compiler, runtime, engines, root, store, packages, cc=None, deb
     for package in packages:
         directory = (external if package in DARWIN_REALTIME else root / 'core/programs') / package
         try:
-            tests = hcfg.package(directory, compiler=compiler).get('tests', {})
+            tests = hdata.package(directory, compiler=compiler).get('tests', {})
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             rows.extend(dict(program=package, engine=engine, definition=None, linked=False,
                              stopped=str(error)) for engine in engines)

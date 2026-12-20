@@ -35,7 +35,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
         tar --null -T "$inputs/compiler.list" -cf - | tar -xf - -C "$t"
         (
             cd "$t/compiler"
-            echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hcfg
+            echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hdata
             "$work/hirsel" lock .
         )
     else

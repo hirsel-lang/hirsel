@@ -151,7 +151,7 @@ def controlling_host(hirsel, state, env):
     command = [hirsel, "dev", "launcher", "--control", state / "launcher.sock", "--state", state,
                "--operator-listen", state / "operator.sock", "--set", "host.max_places=1"]
     with process(command, env, state / "operator.sock"):
-        identity = pin_host(state, state / "context.hcfg")
+        identity = pin_host(state, state / "context.hdata")
         yield struct.pack("<QQ", int(identity[:16], 16), int(identity[16:], 16))
 
 
@@ -190,7 +190,7 @@ def enroll_host(worker, receipt):
 
 def register_catalog_group(hirsel, control, manifest, name, recipe, code, env, *, tenant=None):
     """Create the controlling catalog's group row and leave release admission held."""
-    context = control / "context.hcfg"
+    context = control / "context.hdata"
     binding = deploy_fixture(manifest, name, address(), tenant=tenant)
     held = subprocess.run(
         [hirsel, "deploy", "--recipe", recipe, "--code-store", code, *binding,
@@ -480,7 +480,7 @@ def drill(hirsel, work, recipe, code, credentials=True):
     state.mkdir(mode=0o700)
     control.mkdir(mode=0o700)
     (control / "identity").mkdir(mode=0o700, parents=True)
-    pin = work / "context.hcfg"
+    pin = work / "context.hdata"
     env = dict(os.environ, **scratch_xdg(work / "operator-cache", work / "operator"), XDG_CONFIG_HOME=str(work / "config"), TMPDIR=str(work))
 
     def run(*args, code=0, stdin=None):

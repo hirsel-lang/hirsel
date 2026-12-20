@@ -17,7 +17,7 @@ work="$PWD/$scratch"
 echo "$work"
 cp -R "$d/spin" "$d/alloc" "$work/"
 "$h" build "$d" --frozen --entry local/prof_gate@1/main/workload --grant ReadOnlyDir=/proc/self --grant Stdout --grant Clock -o "$scratch/workload"
-policy="$scratch/exec.hcfg"
+policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [
   ("hirsel", Profile(image: "$h", sha256: "$(sha256sum "$h" | cut -d' ' -f1)", argv0: "$h",

@@ -36,8 +36,8 @@ workspace() {
     mkdir "$work"
     cp -R tools/hirsel-ci "$work/ci"
     cp -R compiler/hirsel-source "$work/source"
-    sed -i 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../source"|' "$work/ci/hirsel.hcfg"
-    echo 'pkg_v1.Workspace(members: ["ci", "source"])' >"$work/hirsel.hcfg"
+    sed -i 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../source"|' "$work/ci/hirsel.hdata"
+    echo 'pkg_v1.Workspace(members: ["ci", "source"])' >"$work/hirsel.hdata"
     "${HIRSEL:?pass the native CLI}" lock "$work" --offline
 }
 
@@ -127,7 +127,7 @@ build() {
     mv -f "$stage/rt-build" "$RT_BUILD"
     workspace "$stage/work"
     cp "$native/process.hirsel" "$stage/work/ci/"
-    sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hcfg"
+    sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
     cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-compiler} "$stage/compiler/"
     cat "$native/emit.hirsel" tools/hirsel-ci/exec_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
@@ -135,7 +135,7 @@ build() {
     cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
     (
         cd "$stage/compiler"
-        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hcfg
+        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hdata
         "$HIRSEL" lock . --offline
         "$HIRSEL" build hirsel-compiler --frozen -o emit
     )
@@ -147,7 +147,7 @@ build() {
             sub contents { open my $f, "<", $_[0] or die "$_[0]: $!"; local $/; return scalar <$f> }
             print pack("Q<", -s $std), contents($std);
             for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_law)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
-        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hcfg hirsel.lock {ci,source}/{hirsel.hcfg,*.hirsel} >../package
+        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
     )
     # Exec opens each profile image without following links, so pin real paths and their digests.
     local images=() image
@@ -160,7 +160,7 @@ build() {
         d=$PWD/$work/$target
         mkdir -p "$d"
         "$stage/compiler/emit" "$target" <"$stage/package" >"$d/program"
-        "$stage/compiler/emit" policy "$d" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "${images[@]}" >"$d/exec.hcfg"
+        "$stage/compiler/emit" policy "$d" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "${images[@]}" >"$d/exec.hdata"
         "$stage/compiler/emit" profiles "$d" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "${images[@]}" >"$d/profiles.hirsel"
         link "$target" "$work/$target"
     done
@@ -206,10 +206,10 @@ runner() {
         HIRSEL_CI_DIR="$GITHUB_WORKSPACE/target/hirsel-ci/linux-x86_64"
     fi
     test -x "${HIRSEL_CI_DIR:?provide the native runner directory}/native-ci"
-    test -f "$HIRSEL_CI_DIR/exec.hcfg"
+    test -f "$HIRSEL_CI_DIR/exec.hdata"
     echo "HIRSEL_CI_DIR=$HIRSEL_CI_DIR" >>"$GITHUB_ENV"
     printf '%s\n' '#!/usr/bin/env bash' 'set -eu' 'd="$HIRSEL_CI_DIR"' \
-        'exec "$d/native-ci" "--hirsel-exec=$d/exec.hcfg git,hirsel,rt-build" "$@"' >"$RUNNER_TEMP/hirsel-ci"
+        'exec "$d/native-ci" "--hirsel-exec=$d/exec.hdata git,hirsel,rt-build" "$@"' >"$RUNNER_TEMP/hirsel-ci"
     chmod +x "$RUNNER_TEMP/hirsel-ci"
     echo "$RUNNER_TEMP" >>"$GITHUB_PATH"
     echo "HIRSEL=${HIRSEL:?set HIRSEL to the host CLI}" >>"$GITHUB_ENV"

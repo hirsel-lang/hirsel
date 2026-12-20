@@ -23,8 +23,8 @@ tiers() {
             echo "    (\"$t\", Profile(image: \"$i\", sha256: \"$(sha256sum "$i" | cut -d' ' -f1)\", argv0: \"$t\", args: [[Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"GH_TOKEN\", Fixed(\"${GH_TOKEN:-}\"))], dirs: [(\"repo\", \"$PWD\")])),"
         done
         echo '])'
-    } > target/tiers/exec.hcfg)
-    hirsel run tools/ci/tiers --grant Stdout --grant Stderr --grant Tasks --grant "Exec=target/tiers/exec.hcfg gh,git" --dir . -- "$@"
+    } > target/tiers/exec.hdata)
+    hirsel run tools/ci/tiers --grant Stdout --grant Stderr --grant Tasks --grant "Exec=target/tiers/exec.hdata gh,git" --dir . -- "$@"
 }
 
 tiers tested "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"

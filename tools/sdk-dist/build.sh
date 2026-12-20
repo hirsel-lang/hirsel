@@ -11,8 +11,8 @@ project() (
     cp -R "$repo/tools/distribution/stage" "$repo/compiler/hirsel-source" "$bootstrap/"
     cd "$bootstrap"
     sed 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../hirsel-source"|' \
-        "$repo/tools/distribution/stage/hirsel.hcfg" >stage/hirsel.hcfg
-    echo 'pkg_v1.Workspace(members: ["stage", "hirsel-source"])' >hirsel.hcfg
+        "$repo/tools/distribution/stage/hirsel.hdata" >stage/hirsel.hdata
+    echo 'pkg_v1.Workspace(members: ["stage", "hirsel-source"])' >hirsel.hdata
     "$HIRSEL" lock . --offline
     "$HIRSEL" build stage --frozen --dir "$repo" --dir "$output" --grant Stderr -o project
     ./project "$2"

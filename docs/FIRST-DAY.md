@@ -30,7 +30,7 @@ You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to t
 
 ### Grant a capability to a test
 
-If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hcfg`. A named test can override those grants through [`tests.runs`](spec/hcfg.md#tests).
+If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hdata`. A named test can override those grants through [`tests.runs`](spec/hdata.md#tests).
 
 `hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. Run `hirsel test --all` to verify that the test can start and run.
 
@@ -64,9 +64,9 @@ fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
 }
 ```
 
-In `hirsel.hcfg`, update the `tests` block. Each test starts in an empty temporary directory, so putting `Dir(".")` in `grants` gives your test access to that scratch directory.
+In `hirsel.hdata`, update the `tests` block. Each test starts in an empty temporary directory, so putting `Dir(".")` in `grants` gives your test access to that scratch directory.
 
-```hcfg
+```hdata
 tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(".")], runs: [])),
 ```
 
@@ -86,18 +86,18 @@ hirsel audit
 hirsel test --all
 ```
 
-Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hcfg` and `hirsel.lock` with the change.
+Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hdata` and `hirsel.lock` with the change.
 
 ### Add a test-only dependency
 
 Run `hirsel add SOURCE --test` from the package directory to add a binding to
-[`tests.dependencies`](spec/hcfg.md#tests). For example, if `../support` is a
+[`tests.dependencies`](spec/hdata.md#tests). For example, if `../support` is a
 member of your workspace, `hirsel add ../support --test --as probe` makes
 `probe` available only in the files listed in `tests.sources`. This holds even
 when they share a module with production files. Use `hirsel remove probe --test`
 to drop the binding.
 
-Commit `hirsel.hcfg` and [`hirsel.test.lock`](spec/packages.md#8-hirsellock)
+Commit `hirsel.hdata` and [`hirsel.test.lock`](spec/packages.md#8-hirsellock)
 together. Both commands leave the production lock unchanged.
 
 ## Develop a Place
@@ -120,7 +120,7 @@ the dev terminal to stop it. To extend the starter, [add a recovered transaction
 Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0`), `app.hirsel` declares an App release and its members. Deploy saves each App release on the host as a deployment revision. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
 
 ```sh
-hirsel data check hirsel.hcfg --json
+hirsel data check hirsel.hdata --json
 hirsel deploy . --context "$HIRSEL_CONTEXT" --plan --json > deploy-plan.json
 hirsel op inspect @deploy-plan.json
 hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
@@ -136,7 +136,7 @@ or `hirsel explain cookbook`.
 
 To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).
 
-Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hcfg`. On `main` (upcoming `v0.6.0` package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
+Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hdata`. On `main` (upcoming `v0.6.0` package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
 
 ```sh
 hirsel test --all

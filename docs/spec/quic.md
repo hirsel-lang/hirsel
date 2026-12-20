@@ -684,7 +684,7 @@ without debiting the new grant.
 
 ## Laws
 
-- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/hirsel.hcfg)
+- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/hirsel.hdata)
 - [QUIC interoperability runner](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/interop.py)
 - Release gate (QUIC-10): `release_gate_holds_stream_packets` in
   [the stream laws](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/stream_laws.hirsel) holds new and

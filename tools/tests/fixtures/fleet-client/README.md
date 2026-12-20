@@ -12,7 +12,7 @@ set -euo pipefail
 BUILD=$(mktemp -d)
 mkdir -p target
 pin=$(sha256sum "$KIT/hirsel" | cut -d' ' -f1)
-cat >target/fleet-exec.hcfg <<EOF
+cat >target/fleet-exec.hdata <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "$KIT/hirsel", sha256: "$pin", argv0: "$KIT/hirsel",
     args: [[Lit("lock"), Rest], [Lit("build"), Rest], [Lit("sdk"), Rest]],
@@ -20,10 +20,10 @@ exec_v1.Policy(profiles: [("hirsel", Profile(
     dirs: [("build", "$BUILD")]))])
 EOF
 "$KIT/hirsel" build tools/tests/fleet-build --frozen --grant Tasks \
-  --grant "Exec=target/fleet-exec.hcfg hirsel" --grant "ReadOnlyDir=$PWD/tools/tests/fixtures" \
+  --grant "Exec=target/fleet-exec.hdata hirsel" --grant "ReadOnlyDir=$PWD/tools/tests/fixtures" \
   --grant "ReadOnlyDir=$(dirname "$KIT")" --dir "$BUILD" --grant Stdout --grant Stderr \
   -o target/fleet-build
-target/fleet-build "--hirsel-exec=target/fleet-exec.hcfg hirsel" client "$PWD/core/vendor"
+target/fleet-build "--hirsel-exec=target/fleet-exec.hdata hirsel" client "$PWD/core/vendor"
 "$KIT/hirsel" test --all "$BUILD/workspace/client" --backend direct --package-store core/vendor \
   --exact local/fleet_client@1/main/work_log
 ```

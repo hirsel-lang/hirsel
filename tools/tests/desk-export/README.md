@@ -12,8 +12,8 @@ test ! -e "$work/programs"
 cp -R core/programs "$work/"
 d=$work/programs/platform
 cp tools/tests/desk-export/series.hirsel "$d/"
-sed -i '/("store-desk.hirsel", "store_desk"),/a\        ("series.hirsel", "store_desk"),' "$d/hirsel.hcfg"
-sed -i '/^    tests: Some/i\    build: Some(Build(root_limit: Some(134217728))),' "$d/hirsel.hcfg"
+sed -i '/("store-desk.hirsel", "store_desk"),/a\        ("series.hirsel", "store_desk"),' "$d/hirsel.hdata"
+sed -i '/^    tests: Some/i\    build: Some(Build(root_limit: Some(134217728))),' "$d/hirsel.hdata"
 hirsel build "$d" --entry platform@1/store_desk/series_main --release --frozen \
   --package-store "$PWD/core/vendor" --grant Stdout --grant Clock \
   --dir . --grant ReadOnlyDir=/proc/self -o "$work/desk"

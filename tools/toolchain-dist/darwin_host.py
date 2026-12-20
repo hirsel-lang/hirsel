@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import hcfg
+import hdata
 from fixture_dist import compute_smoke, programs
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +21,7 @@ INPUTS = runpy.run_path(str(NATIVE / 'darwin/prepare-inputs.py'))
 APPLE = AppleRecords((ROOT / SOURCE).read_text()).rows['macos']
 TARGET = APPLE['triple']
 FLOOR = APPLE['floor']
-PRODUCT = hcfg.product(Path(__file__).with_name('product.hcfg'), hcfg.compiler())
+PRODUCT = hdata.product(Path(__file__).with_name('product.hdata'), hdata.compiler())
 REGISTRY = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
 DARWIN = link_kit.darwin_libraries(REGISTRY)
 SYSTEM = {name: DARWIN[name] for name in REGISTRY['apple_runtime']}
@@ -64,7 +64,7 @@ def check_machos(root, images, *, witness=False):
 
 
 def llvm_tree(work):
-    plan = hcfg.verify('darwin-bootstrap', lock=(NATIVE / 'llvm-23.lock').read_text(), library=LIBLLVM)
+    plan = hdata.verify('darwin-bootstrap', lock=(NATIVE / 'llvm-23.lock').read_text(), library=LIBLLVM)
     cache = work / 'cache'
     cache.mkdir(exist_ok=True)
     llvm = work / 'llvm'
@@ -144,7 +144,7 @@ def build(output, work, archives, images):
         shutil.copy2(llvm / name, output / name)
     run([NATIVE / 'build-compute-kit', llvm, output, work / 'compute-kit',
          '--jobs', str(jobs)], cwd=ROOT)
-    hcfg.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
+    hdata.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     # Register the final signed executable. Neither tool holds Compiler.
     reader = output / 'libexec/hirsel/hirsel-read-source'

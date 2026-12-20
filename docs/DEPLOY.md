@@ -33,7 +33,7 @@ For this exercise, keep `.dev-issuer.jwk` on your workstation. The Place needs t
 Before deploying, pair an operator context with the target host:
 
 - On the host itself, run `hirsel login /var/lib/hirsel --local` to save a local socket context.
-- For remote workstation access, set `host.operator_listen` in `/etc/hirsel/host.hcfg`, create an invitation on the host with `hirsel host pair /tmp/pair.inv` (or pass `--invitation FILE` to `sudo hirsel up`), transfer the mode-0600 file privately to the workstation, and run `hirsel login HOST:PORT --invitation pair.inv`.
+- For remote workstation access, set `host.operator_listen` in `/etc/hirsel/host.hdata`, create an invitation on the host with `hirsel host pair /tmp/pair.inv` (or pass `--invitation FILE` to `sudo hirsel up`), transfer the mode-0600 file privately to the workstation, and run `hirsel login HOST:PORT --invitation pair.inv`.
 
 ## Review and apply the plan
 

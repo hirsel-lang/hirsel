@@ -211,7 +211,7 @@ def load_frozen_dir(corpus_dir, zstd1=True):
 
 
 def update_fixture_source(root, fmt):
-    manifest_path = root / 'core/programs/store/hirsel.hcfg'
+    manifest_path = root / 'core/programs/store/hirsel.hdata'
     text = manifest_path.read_text(encoding='utf-8')
     target = f'("store_corpus_format{fmt}.hirsel", "store")'
     replaced, count = re.subn(r'\("store_corpus_format[0-9]+\.hirsel", "store"\)', target, text)

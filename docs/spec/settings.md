@@ -5,7 +5,7 @@
 ### SET-1: Declaration and scope
 
 Each setting has one typed declaration in the package that owns its behavior.
-Its qualified name identifies the same field in a settings file (`.hcfg`), a
+Its qualified name identifies the same field in a settings file (`.hdata`), a
 scoped CLI assignment and a programmatic opener. The declaration gives the
 field's type, unit, applicable configurations, legal values and binding time.
 It identifies fields that enter Store genesis or entry registration identity.

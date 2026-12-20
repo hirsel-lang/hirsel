@@ -34,7 +34,7 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
   argument beyond argv[0].
 * For test service, KIT names an absolute, root-managed, read-only mount of
   the operator-verified native kit. Include `test-worker`, `hirsel`, the full
-  matching toolchain and Exec helper, and `exec.hcfg`. Make them accessible
+  matching toolchain and Exec helper, and `exec.hdata`. Make them accessible
   to WORKER_UID. Keep the top level and both images root-owned. The compiler
   expects its private `toolchain/` subtree to be owned by WORKER_UID with
   installed modes preserved. Provision it offline and expose it only through
@@ -43,8 +43,8 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
   The supervisor checks both executable pins at startup and
   again on the isolated mount. Direct checks the helper and policy pins.
   The test worker runs in `/` with one argument
-  `--hirsel-exec=kit/exec.hcfg hirsel`. Build from a directory containing
-  `kit/exec.hcfg` with `Exec=kit/exec.hcfg hirsel`. The policy file is relative
+  `--hirsel-exec=kit/exec.hdata hirsel`. Build from a directory containing
+  `kit/exec.hdata` with `Exec=kit/exec.hdata hirsel`. The policy file is relative
   to the build directory and to the worker root at launch. Configure it for
   `/kit/hirsel`, cwd key `work` bound to `/work`. Each attempt gets a
   read-only `/kit`, a fresh writable `/work`, private procfs and `/dev/null`.
@@ -105,7 +105,7 @@ The ARM64 VM law additionally links `tests/guest.hirsel` with the above
 sources and entry `hirsel_core_executor_guest`. Boot a disposable cgroup v2
 initramfs with this image as `/init`, `/source/hirsel` and `/source/test-worker`
 (0755, separate copies), its 64 lowercase SHA-256 digits without a newline in
-`/pin`, a nonempty `/source/exec.hcfg`, a synthetic single byte 42 at the
+`/pin`, a nonempty `/source/exec.hdata`, a synthetic single byte 42 at the
 signing-key path (0400), the target loader and libc at their multiarch paths,
 and empty `/proc`, `/dev`, `/scratch` and `/cgroup2` directories. Use root
 ownership and mode 0755 for directories. Expect `executor guest passed` and

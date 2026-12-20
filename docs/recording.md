@@ -560,10 +560,10 @@ pub fn main(out: Stdout, inputs: Dir) -> Result[(), Exit] waits {
 }
 ```
 
-Replace its `hirsel.hcfg` so the program gets standard output and `inputs` read-only,
+Replace its `hirsel.hdata` so the program gets standard output and `inputs` read-only,
 and drop `tests.hirsel`:
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [

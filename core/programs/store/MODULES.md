@@ -10,7 +10,7 @@ identities.
 
 ## 1. Summary
 
-`core/programs/store/hirsel.hcfg` lists **127** production sources:
+`core/programs/store/hirsel.hdata` lists **127** production sources:
 - 125 are in module `"store"`;
 - `store-health-types.hirsel` is in `"status"`;
 - `main.hirsel` is in `"main"`.
@@ -836,14 +836,14 @@ Notes:
 
 **Root surface gate.** L1's first commit added a root surface check, which printed the full public contract of every `pub` declaration of modules `"store"` and `"status"`, sorted by name: kind and capability bounds, generic parameters and bounds, every parameter with its mode and type, the result with its anchors, `waits`, the finalizer and its grant, and the fields and variants of every non-opaque public type. Opaque types contribute their kind, bounds and finalizer only; their private backing is ignored, and so are file and line. Each step runs it before and after; the outputs must be byte-identical. v3's `inventory.py` comparison printed only file, module, kind, visibility, name and line, so a changed parameter or public field passed it.
 
-**Placement gate.** L1's first commit also added a placement check. It read each declaration's module from the tree's real `hirsel.hcfg` file assignments (the module column of `inventory.py`). It then compared that module with the committed placement inventory for every declaration whose landing is at or before the current step. It failed on any mismatch, unless the declaration is listed in the step's recorded lower-owner moves (§3.5). The build's own module-dependency check remains the acyclicity oracle; this gate checked declaration placement against §3.5 on the way. Both gates were retired once the split completed.
+**Placement gate.** L1's first commit also added a placement check. It read each declaration's module from the tree's real `hirsel.hdata` file assignments (the module column of `inventory.py`). It then compared that module with the committed placement inventory for every declaration whose landing is at or before the current step. It failed on any mismatch, unless the declaration is listed in the step's recorded lower-owner moves (§3.5). The build's own module-dependency check remains the acyclicity oracle; this gate checked declaration placement against §3.5 on the way. Both gates were retired once the split completed.
 
 ---
 
 ## 10. Cutover Sequence
 
 Each step of the split:
-- updates `hirsel.hcfg`;
+- updates `hirsel.hdata`;
 - runs its laws, O1 and its O4 control;
 - runs the placement gate and the root surface gate (§9.2);
 - passes the source lints in the `lint` job of `.github/workflows/linux-ci.yml`.

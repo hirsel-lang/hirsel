@@ -14,7 +14,7 @@ definition's identity, so two aliases of one package name one set of types. A pa
 records, for each dependency, the root it was checked against (an exact binding) or a floor
 version that the root workspace may raise ([packages §1](packages.md#1-canonical-library-content));
 the manifest format is outside the language, and the `hirsel` tool's is
-[`hirsel.hcfg`](hcfg.md#project-and-workspace-manifests). A package states the charge policy it was
+[`hirsel.hdata`](hdata.md#project-and-workspace-manifests). A package states the charge policy it was
 written for ([MEM-24](budgets.md#mem-24-logical-charges)); in v1 that is `charge-v1`.
 
 ### PROG-2: Visibility
@@ -290,7 +290,7 @@ test beside this outcome: how strong the evidence of the test's `std.prop` and `
 calls was (held, truncated, vacuous, closed, to depth, …). A row never changes the outcome
 above, and no program reads it (R28).
 
-See [test configuration in HCFG](hcfg.md#tests) for suite grants and per-test
+See [test configuration in HDATA](hdata.md#tests) for suite grants and per-test
 overrides, or follow the first-day examples to [grant a test capability](../FIRST-DAY.md#grant-a-capability-to-a-test)
 and [add a test-only dependency](../FIRST-DAY.md#add-a-test-only-dependency).
 The `test` command accepts `--grant` and `--dir` when the package has no manifest
@@ -300,7 +300,7 @@ invoking process's current directory.
 #### Refusal cases
 
 A package tests that misuse of its API is refused with refusal cases. A refusal case is a
-source file its test configuration lists in [`tests.refusals`](hcfg.md#tests). A case is
+source file its test configuration lists in [`tests.refusals`](hdata.md#tests). A case is
 not a module of the package and not a test source, and no check of the package, build or
 archive reads it. `hirsel test` reads each listed case. It checks the case as the only
 module, `main`, of a dependent package `app@1`. That package depends on `core`, on the package
@@ -540,7 +540,7 @@ positions or optimisation hints. So:
 The revision is never part of equality: two `StaticFn` values with equal identity bytes are
 equal whatever their revisions. It is `None` only when the program was assembled without its
 revisions, which a program `hirsel build` links never is; a validation hook's or evaluated
-guest's code always is (HCFG-VALIDATE-1); a core function the compiler
+guest's code always is (HDATA-VALIDATE-1); a core function the compiler
 implements has its revision in any program. A store, registry or recording that keeps only
 identity bytes matches by identity alone, so a changed body under an unchanged identity is
 not detected; one that keeps the revision as well detects it. Storage identity is not the

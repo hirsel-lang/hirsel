@@ -690,7 +690,7 @@ class Build:
         """Build the digest source with only its freestanding arm exported; return the refusal."""
         package = self.dir / 'digest-freestanding'
         shutil.copytree(HERE / 'fixtures' / 'digest', package)
-        config = package / 'hirsel.hcfg'
+        config = package / 'hirsel.hdata'
         config.chmod(0o644)
         text = config.read_text()
         start, end = text.index('compute_exports: Some(['), text.index(']),', text.index('compute_exports'))

@@ -52,7 +52,7 @@ class Guest:
         init = run(FIXTURE, 'init', cwd=self.vol.store).decode()
         reactor = os.environ.get('HIRSEL_CHAOS_REACTOR', 'auto' if fault == 'ring' else 'epoll')
         backend = {'epoll': 'Epoll', 'auto': 'Auto', 'io_uring': 'IoUring'}[reactor]
-        settings = self.vol.root / 'network.hcfg'
+        settings = self.vol.root / 'network.hdata'
         settings.write_text(f'host_v1.Network(udp: Some(UdpSettings(backend: Some({backend}))))')
         self.env = dict(os.environ, HIRSEL_NETWORK_SETTINGS=str(settings))
         cmd = [str(FIXTURE), 'serve']

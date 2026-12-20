@@ -1729,7 +1729,7 @@ up to the refresh lead and bounds each fetch and validation deadline by the curr
 credential's expiry. The object client binds both settings in its checked refresh source.
 Decode a `host_credentials.RefreshSettings` document using
 `std.cred.read_refresh_settings` before binding it. The registry's dynamic-credential
-entry reads `credentials.hcfg` from its configuration directory. The SigV4 `Signer`
+entry reads `credentials.hdata` from its configuration directory. The SigV4 `Signer`
 uses wall time to rotate the date-derived signing key.
 
 ### TLS-8: Packet ciphers and key agreement

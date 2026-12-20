@@ -11,7 +11,7 @@ from threading import Lock
 
 DIST = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIST.parents[1]))
-from tools.lib.hcfg import ROOT, host_target, package, product, read  # noqa: E402
+from tools.lib.hdata import ROOT, host_target, package, product, read  # noqa: E402
 from tools.compiler_cycle.cache import find_hirsel_seed  # noqa: E402
 
 
@@ -26,7 +26,7 @@ def workspace():
     packages = ['toolchain-dist/verification', 'toolchain-dist/product', 'toolchain-dist/images', 'distribution', 'ci/projection', 'ci/tooling']
     for src in packages:
         shutil.copytree(ROOT / 'tools' / src, work / src)
-    (work / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ' + json.dumps(packages) + ')\n')
+    (work / 'hirsel.hdata').write_text('pkg_v1.Workspace(members: ' + json.dumps(packages) + ')\n')
     subprocess.run([compiler(), 'lock', '.', '--offline'], cwd=work, check=True)
     return scratch
 
@@ -70,8 +70,8 @@ def ask(binary, command, directory, data):
 
 
 def release_product():
-    data = product(DIST / 'product.hcfg', compiler())
-    contract = read(ROOT / 'tools/sdk-dist/host-inventory-v1.hcfg', 'product_v1.HostInventoryV1', compiler())
+    data = product(DIST / 'product.hdata', compiler())
+    contract = read(ROOT / 'tools/sdk-dist/host-inventory-v1.hdata', 'product_v1.HostInventoryV1', compiler())
     config = query('model', product=data, contract=contract)
     floors = config.pop('floors')
     for target, host in data['hosts'].items():
@@ -81,7 +81,7 @@ def release_product():
 
 
 def libraries(names):
-    return {name: [] if name == 'hcfg_schemas@1' else
+    return {name: [] if name == 'hdata_schemas@1' else
             list(package(ROOT / 'core' / name.partition('@')[0], compiler())['sources']) for name in names}
 
 
@@ -90,7 +90,7 @@ def host_inventory(product, target, files, registration, recipe):
     return query('inventory', target=target, files=files, registration=registration, recipe=recipe,
                  host=product['hosts'][target], slots=product['slots'][target],
                  roles=product['host_payload'], certificates=product['certificate_packages'],
-                 libraries=libraries(('std@1', 'hcfg_schemas@1')) if installed else {})
+                 libraries=libraries(('std@1', 'hdata_schemas@1')) if installed else {})
 
 
 def inventory_at(product, target, prefix):
@@ -232,7 +232,7 @@ def notice_command(args):
             sys.stdout.writelines(difflib.unified_diff(path.read_text().splitlines(True), markdown.splitlines(True),
                                                        fromfile='committed ' + name, tofile='rendered ' + name))
     if changes and args.action != 'write':
-        print('Stale distribution notices. Run python3 tools/toolchain-dist/hcfg.py notices --write', file=sys.stderr)
+        print('Stale distribution notices. Run python3 tools/toolchain-dist/hdata.py notices --write', file=sys.stderr)
         return 2
 
 

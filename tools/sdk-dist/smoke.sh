@@ -15,7 +15,7 @@ git archive c72bf05a4d3160883f84764a3f956083db8460ed \
     compiler/hirsel-runtime-build compiler/hirsel-macho-input compiler/hirsel-source \
     runtime/hirsel-rt-host-darwin | tar -x -C "$work"
 cd "$work"
-echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source"])' > compiler/hirsel.hcfg
+echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source"])' > compiler/hirsel.hdata
 "$hirsel" build compiler/hirsel-runtime-build -o rt-build
 ./rt-build --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >runtime.a
 "$cli" dist assemble darwin-arm64 runtime.a runtime-kit

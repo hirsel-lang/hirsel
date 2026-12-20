@@ -20,6 +20,6 @@ reference](../../docs/spec/core.md) and [std operation index](API-INDEX.md).
 
 ## Toolchain packages
 
-See the [toolchain inventory](../programs/toolchain-packages.hcfg) for bundled
+See the [toolchain inventory](../programs/toolchain-packages.hdata) for bundled
 packages such as Store and Runner. Use `hirsel docs search <topic>` for
 installed symbol summaries and inspect an exact interface before using it.

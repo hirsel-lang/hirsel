@@ -260,7 +260,7 @@ Store resolves schema changes by comparing each table's append-only stored schem
 
 ## Add a recovered transaction
 
-From a Place created with `hirsel new notes --place`, inspect the toolchain packages by their aliases in `hirsel.hcfg`:
+From a Place created with `hirsel new notes --place`, inspect the toolchain packages by their aliases in `hirsel.hdata`:
 
 ```sh
 hirsel inspect store --interface

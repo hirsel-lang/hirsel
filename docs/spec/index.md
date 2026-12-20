@@ -81,7 +81,7 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Profiling](profiling.md) | |
 | [Packages](packages.md) | |
 | [App](app.md) | APP-1 to APP-9 |
-| [HCFG](hcfg.md) | |
+| [HDATA](hdata.md) | |
 | [Launch](launch.md) | |
 | [Operator settings](settings.md) | SET-1 to SET-5 (built for Place, Store and Host owners) |
 | [Foreign calls](foreign.md) | FFI-1 to FFI-16 |
@@ -128,8 +128,8 @@ Examples that require a package manifest link to their fixtures.
 module. Each declaration must match the exported spelling, including the parameter names,
 parameter modes and types, and result type. A `` ```hirsel run `` block is a complete
 program. The next fence is `text` with its exact stdout, followed by an `Outcome:`
-line that states success or failure. A `` ```hcfg `` block that names a schema root
-validates against the shipped schema. A `` ```hcfg unbuilt `` block shows a document the
+line that states success or failure. A `` ```hdata `` block that names a schema root
+validates against the shipped schema. A `` ```hdata unbuilt `` block shows a document the
 shipped schema does not take yet, and the spec test fails once it validates.
 
 The [Net socket declarations and ownership rules](net.md) define the network
@@ -160,8 +160,8 @@ The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end
 The [packages specification](packages.md) defines `hirsel.lock`, local workspaces,
 library roots and package archives. The [App specification](app.md) defines single-file
 `app.hirsel` composition, discovery, checked plans, local tools, sites, and hosted releases
-(APP-1 to APP-9). The [HCFG specification](hcfg.md) defines the
-configuration language and `hirsel.hcfg` schemas.
+(APP-1 to APP-9). The [HDATA specification](hdata.md) defines the
+configuration language and `hirsel.hdata` schemas.
 The [Unicode text specification](unicode.md) defines std's Unicode character classification,
 general category and case conversion in `char` and `string`, pinned to Unicode 18.0.0.
 The standard library contracts define [scripted simulation plans](../../core/std/api/sim/world.md#scripted-plans)

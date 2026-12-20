@@ -132,7 +132,7 @@ shard() {
     touch "$run/focused"
   fi
   TMPDIR=$scratch/tmp
-  HIRSEL_NETWORK_SETTINGS="$scratch/network.hcfg"
+  HIRSEL_NETWORK_SETTINGS="$scratch/network.hdata"
   mkdir "$TMPDIR"
   printf '%s\n' 'host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))' > "$HIRSEL_NETWORK_SETTINGS"
   export TMPDIR HIRSEL_NETWORK_SETTINGS

@@ -19,9 +19,9 @@ pins() {
     i=$(realpath "$(command -v hirsel)")
     mkdir -p target/toolchain-pins/package
     printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s"))], dirs: [("repo", "%s"), ("package", "%s/target/toolchain-pins/package")]))])\n' \
-        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" > target/toolchain-pins.exec.hcfg
+        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" > target/toolchain-pins.exec.hdata
     hirsel run core/tools/toolchain_pins --grant Stdin --grant Stdout --grant Stderr \
-        --grant "Exec=target/toolchain-pins.exec.hcfg hirsel" --dir . -- "$@"
+        --grant "Exec=target/toolchain-pins.exec.hdata hirsel" --dir . -- "$@"
 }
 
 pins --check

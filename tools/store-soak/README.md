@@ -62,7 +62,7 @@ On the receiving host, build the native sync client from the checkout root. The 
 mkdir -p target "$RUN_PARENT"
 image=$(realpath "$(command -v rsync)")
 digest=$(sha256sum "$image" | cut -d' ' -f1)
-cat > target/soak-rsync.hcfg <<EOF
+cat > target/soak-rsync.hdata <<EOF
 exec_v1.Policy(profiles: [
     ("rsync", Profile(image: "$image", sha256: "$digest", argv0: "rsync",
         args: [[Lit("--recursive"), Lit("--times"), Lit("--include=*.json"), Lit("--exclude=*"),
@@ -72,8 +72,8 @@ exec_v1.Policy(profiles: [
 EOF
 "$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
   --entry local/store_soak@1/main/sync_receipts --grant Clock --grant Stderr \
-  --grant Env=SSH_AUTH_SOCK --dir "$RUN_PARENT" --grant "Exec=target/soak-rsync.hcfg rsync" -o target/soak-sync
-target/soak-sync "--hirsel-exec=target/soak-rsync.hcfg rsync" USER@HOST:/absolute/run/receipts control/receipts
+  --grant Env=SSH_AUTH_SOCK --dir "$RUN_PARENT" --grant "Exec=target/soak-rsync.hdata rsync" -o target/soak-sync
+target/soak-sync "--hirsel-exec=target/soak-rsync.hdata rsync" USER@HOST:/absolute/run/receipts control/receipts
 ```
 
 The client pulls every 30 seconds, checks the receipt chain after each successful transfer and stops on a verified `complete` or `failed` receipt. A broken chain or a transfer that fails or exceeds 45 seconds stops the client with an error. Run `"$BIN/soak" check --live control/receipts` from the run parent to evaluate the current prefix.

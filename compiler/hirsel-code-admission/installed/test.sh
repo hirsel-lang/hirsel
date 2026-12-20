@@ -9,7 +9,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 cp -R "$root"/compiler/{hirsel-code-admission,hirsel-native-archive,hirsel-read-source,hirsel-source} .
-cat > hirsel.hcfg <<'END'
+cat > hirsel.hdata <<'END'
 pkg_v1.Workspace(members: ["hirsel-code-admission", "hirsel-native-archive", "hirsel-read-source", "hirsel-source"])
 END
 awk '
@@ -18,7 +18,7 @@ awk '
     row { print }
     /^        \)\),$/ { row=0 }
 ' "$root/compiler/hirsel.lock" > hirsel.lock
-cat > engine.hcfg <<END
+cat > engine.hdata <<END
 exec_v1.Policy(profiles: [
     ("hirsel-precompile", Profile(
         image: "$image",
@@ -37,12 +37,12 @@ sed -i '
     /("tests\/publication.hirsel", "publication"),/a\
             ("installed/laws.hirsel", "publication"),
     s/root_limit: Some(16777216)/root_limit: Some(268435456)/
-    s/grants: \[Tasks/grants: [Tasks, Compiler, Stdin, Exec(policy: "engine.hcfg", profiles: ["hirsel-precompile"])/
-' hirsel-code-admission/hirsel.hcfg
+    s/grants: \[Tasks/grants: [Tasks, Compiler, Stdin, Exec(policy: "engine.hdata", profiles: ["hirsel-precompile"])/
+' hirsel-code-admission/hirsel.hdata
 "$hirsel" test hirsel-code-admission --all --grant Compiler --grant Stdin --grant Tasks \
     --exact local/hirsel_code_admission@0/publication/publication_installed_entry \
     --exact local/hirsel_code_admission@0/publication/publication_installation_is_not_caller_data \
     --exact local/hirsel_code_admission@0/publication/publication_bound_index \
     --exact local/hirsel_code_admission@0/publication/publication_engine_real \
     --exact local/hirsel_code_admission@0/publication/publication_engine_cancel \
-    --grant "Exec=engine.hcfg hirsel-precompile" -j 2 --test-timeout 300 --rerun "$@"
+    --grant "Exec=engine.hdata hirsel-precompile" -j 2 --test-timeout 300 --rerun "$@"

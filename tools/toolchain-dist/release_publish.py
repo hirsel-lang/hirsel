@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 import release_prepare
 import release_decision
-from hcfg import verify
+from hdata import verify
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
 from release_record import check, checksums, encode, sha
 

@@ -15,4 +15,4 @@ LC_ALL=C perl -e '
   sub contents { open my $f, "<", $_[0] or die "$_[0]: $!"; local $/; return scalar <$f> }
   print pack("Q<", -s $std), contents($std);
   for my $p (sort @ARGV) { next if $p =~ /_laws[.-]/; print pack("V/a*V/a*", $p, contents($p)) }
-' "$kit/toolchain/std@1.capture" hirsel.hcfg hirsel.lock *.hirsel > "$work/package"
+' "$kit/toolchain/std@1.capture" hirsel.hdata hirsel.lock *.hirsel > "$work/package"

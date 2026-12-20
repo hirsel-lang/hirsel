@@ -237,7 +237,7 @@ def direct(hirsel, scratch):
     def product(name, source):
         package = scratch / name
         package.mkdir()
-        (package / "hirsel.hcfg").write_text(DIRECT_MANIFEST)
+        (package / "hirsel.hdata").write_text(DIRECT_MANIFEST)
         (package / "main.hirsel").write_text(source)
         return build(hirsel, package, scratch / f"{name}-front", grants)
 
@@ -519,21 +519,21 @@ def hup(hirsel, package, work):
     upstream = Upstream()
     old = settings(port, upstream.port, "one.txt", 1, "old", 2)
     new = settings(port, upstream.port, "two.txt", 2, "next", 1)
-    (config / "baseline.hcfg").write_text(old)
+    (config / "baseline.hdata").write_text(old)
     for name, body in (("one.txt", "old\n"), ("two.txt", "new\n"), ("ready.txt", "ready\n")):
         (config / name).write_text(body)
     (assets / "asset.txt").write_text("static asset\n")
 
     def bundle(data):
         digest = hashlib.sha256(data).hexdigest()
-        (state / f"bundle-{digest}.hcfg").write_bytes(data)
+        (state / f"bundle-{digest}.hdata").write_bytes(data)
         return digest
 
     old_digest, new_digest = bundle(old.encode()), bundle(new.encode())
-    invalid = bundle(b"not an HCFG document")
+    invalid = bundle(b"not an HDATA document")
     moved = bundle(new.replace('"origin.sock"', '"moved.sock"').encode())
     mismatched = "0" * 64
-    (state / f"bundle-{mismatched}.hcfg").write_text(new)
+    (state / f"bundle-{mismatched}.hdata").write_text(new)
 
     net = (f"UnixRoot tunnel {tunnel};UnixListen tunnel origin.sock;"
            f"UnixRoot control {control};UnixListen control reload.sock;"

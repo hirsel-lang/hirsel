@@ -16,9 +16,9 @@ ln -sfn "$scratch" "$work/scratch"
 exporter=""
 [[ -n "${HIRSEL_CONFIG_EXPORTER:-}" ]] && exporter=", (\"HIRSEL_CONFIG_EXPORTER\", Fixed(\"$HIRSEL_CONFIG_EXPORTER\"))"
 printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_CACHE_DIR", Caller), ("TMPDIR", Caller)%s], dirs: [("repo", "%s")])),])\n' \
-  "$image" "$sha" "$PATH" "$HOME" "$exporter" "$PWD" > "$work/exec.hcfg"
+  "$image" "$sha" "$PATH" "$HOME" "$exporter" "$PWD" > "$work/exec.hdata"
 "$HIRSEL_BIN" run tools/ci/hirsel_test --offline --grant Stdout --grant Stderr --grant Tasks \
-  --grant "Exec=$work/exec.hcfg hirsel" --dir . --dir "$work/scratch" -- \
+  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/scratch" -- \
   --root "$PWD" --scratch "$scratch" --hirsel "$HIRSEL_BIN" --hirsel-sha256 "$sha" \
   --suite-group store-runner-nightly --part 3/16 --cache-dir "$RUNNER_TEMP/hirsel-cache" \
   --report "$work/report.json" --labels "$work/labels.json" --bodies "$work/bodies" --allow-known-reds

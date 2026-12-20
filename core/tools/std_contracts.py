@@ -158,7 +158,7 @@ def direct_suites(root, compiler, work, contracts, wrappers):
             host = package / 'host'
             host.mkdir()
             contract_dir_fixture(case, host, package)
-        (package / 'hirsel.hcfg').write_text(
+        (package / 'hirsel.hdata').write_text(
             'pkg_v1.Package(name: "local/contracts", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
             f'sources: [{", ".join(units)}], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], '
             f'tests: Some(Tests(sources: [], grants: [{", ".join(grants)}], root_limit: Some({limit}), runs: [])))\n')
@@ -554,9 +554,9 @@ def authority_contract(compiler, runtime, libraries, scratch, run, cc, engine, p
     app, dep = project / 'app', project / 'dep'
     for directory in (app, dep):
         directory.mkdir(parents=True)
-    (project / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["app", "dep"])\n')
+    (project / 'hirsel.hdata').write_text('pkg_v1.Workspace(members: ["app", "dep"])\n')
     for directory in (app, dep):
-        (directory / 'hirsel.hcfg').write_text(
+        (directory / 'hirsel.hdata').write_text(
             f'pkg_v1.Package(name: "fixture.test/{directory.name}", version: "1.0.0", min_hirsel: "0.4.4", '
             'charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])\n')
     (dep / 'api.hirsel').write_text(
@@ -566,7 +566,7 @@ def authority_contract(compiler, runtime, libraries, scratch, run, cc, engine, p
         'pub fn main(admission: Compiler) -> Result[(), Exit] waits {\n'
         '    let request = compiler.CheckLibrary(root: "", content: b"", closure: list.new(), history: list.new())\n'
         '    if dep.api.inspect(admission, request) { Ok(()) } else { fail("missing refusal") }\n}\n')
-    manifest = app / 'hirsel.hcfg'
+    manifest = app / 'hirsel.hdata'
     template = manifest.read_text()
     common = [str(app), '--libraries', str(libraries), '--store', str(scratch / 'ceiling-store'),
               '--package-store', str(scratch / 'packages')]

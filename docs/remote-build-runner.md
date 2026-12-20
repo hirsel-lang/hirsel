@@ -23,7 +23,7 @@ builder identity from the table below.
 
 | File in `/etc/hirsel-runner` | Mode | Contents |
 |---|---|---|
-| `builder.hcfg` | 0600 | A `user_v1.Config` whose `cache` names the builder Depot |
+| `builder.hdata` | 0600 | A `user_v1.Config` whose `cache` names the builder Depot |
 | `builder_key` | 0600 | A PKCS#8 Ed25519 private key used only for builds |
 | `builder-depot-token` | 0600 | Optional bearer token for an authenticated Depot |
 
@@ -65,13 +65,13 @@ start if it cannot open the Depot.
 Then install as root with the target-native toolchain:
 
 ```sh
-sudo hirsel up --role runner --runner-profile /etc/hirsel-runner/runner-profile.hcfg
+sudo hirsel up --role runner --runner-profile /etc/hirsel-runner/runner-profile.hdata
 ```
 
-The installer chooses the role from the files present. With `builder.hcfg` it
+The installer chooses the role from the files present. With `builder.hdata` it
 installs `hirsel-build-attempt.service` and removes any
-`hirsel-test-attempt.service`. A host with both `builder.hcfg` and
-`verdict.hcfg` is refused. Changing role uses the same drain fence and recovery
+`hirsel-test-attempt.service`. A host with both `builder.hdata` and
+`verdict.hdata` is refused. Changing role uses the same drain fence and recovery
 as a profile change, and requires an empty attempt slot.
 
 The installer also provisions the `hirsel-build` account. It runs the build

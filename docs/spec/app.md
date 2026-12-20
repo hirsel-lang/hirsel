@@ -112,7 +112,7 @@ File selection and member selection are independent.
 
 - **Positional path.** A command accepts a directory or an explicit `.hirsel` file resolved once relative to the invocation directory. A manifest-backed directory defaults to its unclaimed root `app.hirsel`. An explicit missing file, two claims on one file, or a broken default is an error.
 - **Package artifacts.** After validating the directory's default App, `build DIR --emit KIND` builds the requested artifact of the package in that directory. An explicit composition file or `--member` selects an App bundle and refuses `--emit`.
-- **Ordinary sources and manifest-free packages.** An explicitly mapped source module stays ordinary. In a manifest-backed project, an unclaimed root `app.hirsel` is excluded from member source identities. The [manifest-free directory convention](packages.md#2-hirselhcfg) continues to compile ordinary modules without a manifest. The toolchain never discovers executable hooks in dependencies or ancestor directories. Paths inside `app.hirsel` resolve relative to the owning workspace or standalone package root, and helper modules bind through the ordinary package resolver and lockfile.
+- **Ordinary sources and manifest-free packages.** An explicitly mapped source module stays ordinary. In a manifest-backed project, an unclaimed root `app.hirsel` is excluded from member source identities. The [manifest-free directory convention](packages.md#2-hirselhdata) continues to compile ordinary modules without a manifest. The toolchain never discovers executable hooks in dependencies or ancestor directories. Paths inside `app.hirsel` resolve relative to the owning workspace or standalone package root, and helper modules bind through the ordinary package resolver and lockfile.
 - **Explicit source files.** When given an explicit `.hirsel` file, the toolchain distinguishes a composition unit by its checked `compose` entry from an ordinary program. A composition file with a malformed `compose` entry diagnoses that entry without retrying as another project. The selected file path enters cache keys and receipts.
 
 | Command | Selection and effect for `notes` |
@@ -249,7 +249,7 @@ line. Explicit roots must agree and fit the host envelope. A Place's root must a
 roots must fit that release allowance. None of these declarations grants compiler or
 publication resources.
 
-**Hosted root limits.** A hosted `Host`, `Job` or template takes its root limit from `build.root_limit` in its own package's `hirsel.hcfg`, and the App declares no `app.root_limit`, `app.program_root_limit` or `app.template_root_limit` for it. Declaration and deploy differ here:
+**Hosted root limits.** A hosted `Host`, `Job` or template takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit`, `app.program_root_limit` or `app.template_root_limit` for it. Declaration and deploy differ here:
 
 - Planning accepts all three declarations. `hirsel inspect` and `hirsel deploy --plan` check each limit against the [`build.root_limit`](../launch-settings.md#build-root-limit) range and record it in the plan.
 - Hosted deploy lowering reads only the configuration facts keyed to a hosted `Host` or `Job` and carries no `RootLimit`. A `RootLimit` fact among them refuses the deploy as `<key>: RootLimit is not supported by this host`, so a plan that passes `inspect` can still be refused at deploy.
@@ -266,7 +266,7 @@ publication resources.
 | Hosted roots, jobs, templates, and class bindings | `app.host`, `app.job`, `app.template`, and `app.class` declarations in `app.hirsel`. |
 | Hosted placement, memory limits, retention, class policy, staged assets, readiness, and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
 | Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
-| Requested authority and operator settings | `Program.grants` in `hirsel.hcfg` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
+| Requested authority and operator settings | `Program.grants` in `hirsel.hdata` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
 **Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`, `DeploymentJobResult`) remain inspectable and recoverable independently of the authoring reader. A replacement names its predecessor revision with the `deploy.previous_revision` setting.
 

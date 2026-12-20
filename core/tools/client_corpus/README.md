@@ -23,9 +23,9 @@ work=target/client-corpus; mkdir -p "$work"
 pin() { local i; i=$(realpath "$2"); printf '("%s", Profile(image: "%s", sha256: "%s", argv0: "%s", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s"))%s], dirs: [("repo", "%s")])),' \
   "$1" "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$1" "$PATH" "$HOME" "${3:-}" "$PWD"; }
 printf 'exec_v1.Policy(profiles: [%s%s%s])\n' "$(pin hirsel "$HIRSEL_BIN")" \
-  "$(pin sdk-dist "$SDK_DIST")" "$(pin node "$(command -v node)")" > "$work/exec.hcfg"
+  "$(pin sdk-dist "$SDK_DIST")" "$(pin node "$(command -v node)")" > "$work/exec.hdata"
 run() { "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
-  --grant "Exec=$work/exec.hcfg $1" --dir . -- --root "$PWD" "${@:2}"; }
+  --grant "Exec=$work/exec.hdata $1" --dir . -- --root "$PWD" "${@:2}"; }
 
 run hirsel --room-playout                                     # replay the playout traces only
 run hirsel                                                    # rewrite client-corpus.json
@@ -58,9 +58,9 @@ Place.
 ```bash
 run hirsel,swift --swift build
 profiles=$(while read -r name image; do pin "$name" "$image"; done < "$work/swift/images.txt")
-printf 'exec_v1.Policy(profiles: [%s])\n' "$profiles" > "$work/swift.hcfg"
+printf 'exec_v1.Policy(profiles: [%s])\n' "$profiles" > "$work/swift.hdata"
 "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
-  --grant "Exec=$work/swift.hcfg place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
+  --grant "Exec=$work/swift.hdata place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
 ```
 
 The Rust consumer (`--rust`, `--frames`, `--frame-seconds`) is retired. It checked the customer

@@ -63,9 +63,9 @@ fi
 # the target was compiled and inspected. Product grants come from Hirsel.
 serving=$tests/serving
 mkdir "$serving"
-"$kit/hirsel" config export tools/toolchain-dist/product.hcfg --json >"$serving/product.json"
+"$kit/hirsel" config export tools/toolchain-dist/product.hdata --json >"$serving/product.json"
 for package in fleet platform local_bucket; do
-    "$kit/hirsel" config export "core/programs/$package/hirsel.hcfg" --json >"$serving/$package.json"
+    "$kit/hirsel" config export "core/programs/$package/hirsel.hdata" --json >"$serving/$package.json"
 done
 "$kit/hirsel" build tools/toolchain-dist/programs --entry local/dist_programs@1/main/serving \
     --frozen --dir . --grant Stdout --grant Stderr -o "$serving/flags"

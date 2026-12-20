@@ -570,6 +570,6 @@ to each resulting PUBLISH. Law `relay_request_decisions`.
 
 ## Laws
 
-- [MoQ law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/moq/hirsel.hcfg)
+- [MoQ law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/moq/hirsel.hdata)
 - [Codec, scheduling and relay laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/moq/laws.hirsel)
 - [MoQ end-to-end encryption laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/moq/e2ee_laws.hirsel)

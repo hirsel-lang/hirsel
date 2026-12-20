@@ -26,11 +26,11 @@ def std_kit(root):
     """std@1 as the Direct driver takes it: the std package in manifest order,
     the core verifiers its bound driver checks and the std.data decoder."""
     std = root / "core/std"
-    manifest = (std / "hirsel.hcfg").read_bytes()
+    manifest = (std / "hirsel.hdata").read_bytes()
     listed = re.search(rb"\n    sources: \[\n(.*?)\n    \],\n", manifest, re.S)
     if listed is None:
-        raise Refused("core/std/hirsel.hcfg has no sources list")
-    files = {"hirsel.hcfg": manifest}
+        raise Refused("core/std/hirsel.hdata has no sources list")
+    files = {"hirsel.hdata": manifest}
     for path in re.findall(rb'^        \("([^"]+)", "[^"]+"\),$', listed.group(1), re.M):
         files[path.decode()] = (std / path.decode()).read_bytes()
     files.update((f"core@1/{module}.hirsel", (root / "core/core" / f"{module}.hirsel").read_bytes())
@@ -69,7 +69,7 @@ def workspace_member(command, workspace, member, store):
         head, *paths = proc.stdout.decode("utf-8").splitlines() or [""]
         return head, paths
 
-    files["hirsel.hcfg"] = regular(workspace / "hirsel.hcfg")
+    files["hirsel.hdata"] = regular(workspace / "hirsel.hdata")
     head = ""
     for sources, expected in ((False, ("manifests",)), (True, ("sources", "sources std@1"))):
         head, paths = plan(sources)

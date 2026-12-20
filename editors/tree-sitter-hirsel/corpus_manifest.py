@@ -39,7 +39,7 @@ def is_doc_path(root: Path, rel: str, gated: set[str] | None = None) -> bool:
 
 def is_editor_input(root: Path, rel: str, gated: set[str] | None = None) -> bool:
     file = Path(rel)
-    if file.suffix == ".hcfg":
+    if file.suffix == ".hdata":
         return True
     if file.suffix == ".hirsel" and file.is_relative_to(Path("core")):
         return True

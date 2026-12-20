@@ -308,9 +308,9 @@ static uint8_t reader(Word ctx, Word *out, Word *arg) {
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     Word request = binding[0], len = binding[1];
-    binding[0] = (Word)"exec.hcfg second";
+    binding[0] = (Word)"exec.hdata second";
     assert(launch(ctx,14,"echo",7).outcome.error == 1);
-    binding[0] = (Word)"exec.hcfg worker,second";
+    binding[0] = (Word)"exec.hdata worker,second";
     binding[1] = strlen((char *)binding[0]);
     assert(launch(ctx,14,"echo",7).outcome.error == 1);
     binding[0] = request;
@@ -422,7 +422,7 @@ int main(void) {
     assert(!hirsel_core_os_run(input,0,served));
     Word params[] = {13,0,2,0};
     assert(hirsel_core_os_exec_ops[0] == 0x31434558454c5248UL);
-    load_binding("exec.binding","exec.hcfg worker");
+    load_binding("exec.binding","exec.hdata worker");
     input[5] = (1 << 13) | (1 << 2);
     input[7] = (Word)params;
     input[8] = 2;
@@ -436,7 +436,7 @@ int main(void) {
     assert(!hirsel_core_os_run(input,0,live));
     no_children();
     assert(kill(descendant,0) == -1 && errno == ESRCH);
-    load_binding("installed.binding","installed.hcfg worker");
+    load_binding("installed.binding","installed.hdata worker");
     assert(!chdir("files"));
     assert(!hirsel_core_os_run(input,0,installed));
     no_children();

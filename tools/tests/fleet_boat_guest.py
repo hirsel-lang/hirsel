@@ -131,7 +131,7 @@ def worker(bridge, work, state, env):
     token, public = bridge.expect("invite")
     assert token.startswith("hj2_")
     receipt = redeem(state, env, bridge.listen, token)
-    pin = work / "context.hcfg"
+    pin = work / "context.hdata"
     settings = ("--set", "host.max_places=4", "--set", f"host.fleet.listen={bridge.listen}",
                 "--set", "host.bucket.cred=sealed:fleet_bucket")
 

@@ -8,10 +8,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 try:
-    from tools.lib import hcfg
+    from tools.lib import hdata
 except ModuleNotFoundError:
     sys.path.insert(0, str(ROOT))
-    from tools.lib import hcfg
+    from tools.lib import hdata
 
 REALTIME = ROOT / 'core/programs/realtime_cohort'
 
@@ -34,7 +34,7 @@ def verify_vendor(vendor, root):
 
 def repositories(pinset, compiler):
     groups = {}
-    package = hcfg.read(pinset / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+    package = hdata.read(pinset / 'hirsel.hdata', 'pkg_v1.Package', compiler)
     for alias, binding in package['dependencies']:
         if binding['case'] == 'Toolchain':
             continue
@@ -51,9 +51,9 @@ def repositories(pinset, compiler):
         elif locator['case'] == 'Git':
             fields = locator['fields']
             url, rev = fields['url'], fields['rev']
-            if not re.fullmatch(r'[0-9a-f]{40}', rev) or hcfg.option(fields['reference']) is not None:
+            if not re.fullmatch(r'[0-9a-f]{40}', rev) or hdata.option(fields['reference']) is not None:
                 raise ValueError(f'{pinset}: {alias} must name a full commit without a reference')
-            member = hcfg.option(fields['dir'])
+            member = hdata.option(fields['dir'])
         else:
             raise ValueError(f'{pinset}: {alias} is not an exact Git or Store binding')
         revision = f'git:{url}#{rev}' + (f'/{member}' if member is not None else '')
@@ -81,7 +81,7 @@ def checkout_revision(stage, url, rev, *, env=None):
 
 
 def store_manifests(pinset, stage, members, compiler):
-    lock = hcfg.read(pinset.parent / 'hirsel.lock', 'pkg_v1.Lock', compiler)
+    lock = hdata.read(pinset.parent / 'hirsel.lock', 'pkg_v1.Lock', compiler)
     roots = {key: row['kind']['fields']['root'] for key, row in lock['packages']
              if row['kind']['case'] == 'Published'}
 
@@ -94,7 +94,7 @@ def store_manifests(pinset, stage, members, compiler):
     for source in members.values():
         if roots.get(source['package']) != source['root']:
             raise ValueError(f'{pinset}: {source["package"]} does not match the locked root')
-        path = stage / source['member'] / 'hirsel.hcfg'
+        path = stage / source['member'] / 'hirsel.hdata'
         text = path.read_text().replace('min_hirsel: "0.5.0"', 'min_hirsel: "0.6.0"')
         text = re.sub(r'(Published\(\s*package: "([^"]+)",\s*major: (\d+),\s*)'
                       r'root: "sha256:[0-9a-f]{64}",\s*locator: .*?authority:', binding, text, flags=re.S)
@@ -104,19 +104,19 @@ def store_manifests(pinset, stage, members, compiler):
 def check_members(stage, members, compiler):
     for source in members.values():
         source['directory'] = stage / source['member']
-        manifest = source['manifest'] = hcfg.package(source['directory'], compiler)
+        manifest = source['manifest'] = hdata.package(source['directory'], compiler)
         found = f'{manifest["name"]}@{manifest["version"].split(".")[0]}'
         if found != source['package']:
             raise ValueError(f'{source["revision"]} holds {found}, but the pinset binds {source["package"]}')
 
 
 def verify_store(work, members, compiler):
-    lock = hcfg.read(work / 'hirsel.lock', 'pkg_v1.Lock', compiler)
+    lock = hdata.read(work / 'hirsel.lock', 'pkg_v1.Lock', compiler)
     rows = {key: row['kind']['fields'] for key, row in lock['packages'] if row['kind']['case'] == 'Member'}
     for source in members.values():
         row = rows.get(source['package'])
         if (not row or row['dir'] != str(Path('source') / source['member'])
-                or hcfg.option(row['exact_root']) != source['root']):
+                or hdata.option(row['exact_root']) != source['root']):
             raise ValueError(f'{source["revision"]} did not reproduce {source["package"]} at {source["root"]}')
 
 
@@ -146,21 +146,21 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
         store_manifests(pinset, source, members, compiler)
         check_members(source, members, compiler)
         if (url, rev) == REALTIME_SOURCE:
-            (source / 'hirsel.hcfg').unlink()
+            (source / 'hirsel.hdata').unlink()
 
         # Resolve the source members alongside the exact published bindings. The
         # resolver computes each member's canonical root before coalescing them.
         shutil.copytree(pinset, work / 'pins')
         shutil.copytree(pinset.parents[1] / 'vendor', work / 'store')
         paths = [str(Path('source') / item['member']) for item in members.values()]
-        hcfg.workspace(work, ['pins', *paths])
+        hdata.workspace(work, ['pins', *paths])
         offline = ['--offline', '--package-store', work / 'store']
         hirsel(compiler, 'lock', work, *offline, env=env)
         verify_store(work, members, compiler)
 
-        (work / 'hirsel.hcfg').unlink()
+        (work / 'hirsel.hdata').unlink()
         if (url, rev) == REALTIME_SOURCE:
-            hcfg.workspace(source, members)
+            hdata.workspace(source, members)
         hirsel(compiler, 'lock', source, *offline, env=env)
         # A test-only binding needs a separate hirsel.test.lock for frozen consumers.
         for item in members.values():

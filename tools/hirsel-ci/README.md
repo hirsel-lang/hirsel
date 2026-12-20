@@ -47,7 +47,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
   tools/hirsel-ci/build.sh inspect "$target"
 done
 D="$PWD/target/hirsel-ci/linux-x86_64"
-hirsel_ci() { "$D/native-ci" "--hirsel-exec=$D/exec.hcfg git,hirsel,rt-build" "$@"; }
+hirsel_ci() { "$D/native-ci" "--hirsel-exec=$D/exec.hdata git,hirsel,rt-build" "$@"; }
 hirsel_ci graph
 hirsel_ci affected HEAD^
 hirsel_ci fmt --dry-run
@@ -69,7 +69,7 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
 * Native commands and gates skip the retired trees that `verify-clean`
   refuses (`crates/`, `tools/buck2/` and Buck, Cargo and Rust
   files). Changes there select no package.
-* `graph` reads every tracked `hirsel.hcfg` with the toolchain's HCFG parser.
+* `graph` reads every tracked `hirsel.hdata` with the toolchain's HDATA parser.
   Nodes are package directories, so fixtures may reuse a package name.
   Edges include test and driver paths, normalized relative to the declaring
   manifest, and toolchain dependencies resolved by name. Published roots
@@ -82,7 +82,7 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   with `[package].name`, `[workspace].members`, inline path dependencies,
   `[dependencies.name].path` and inline dev paths. Use literal strings
   without escapes. There is no registry resolver for TOML. Native gates
-  require native HCFG manifests.
+  require native HDATA manifests.
 * `affected [BASE]` uses `git diff --no-renames --name-only -z BASE --`.
   The default is HEAD. Use a two-revision range for a committed comparison.
   Both rename endpoints participate. Stage new manifests first. The longest
@@ -95,7 +95,7 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   all packages. Commands run sequentially. Test reports each failed package,
   continues through the selection and exits unsuccessfully if any package
   failed. The other commands stop at the first failure.
-  Formatting checks HCFG data, package sources and, for full selections,
+  Formatting checks HDATA data, package sources and, for full selections,
   core signatures. Lint checks graph resolution and verifies each distinct
   selected workspace lock with `hirsel lock --frozen`. Check and test also
   use frozen resolution. Test runs packages declaring tests, two children
@@ -230,7 +230,7 @@ policy above whenever the builder changes.
 
 ```bash
 mkdir "$D/bin"
-printf '#!/bin/sh\nexec "%s/native-ci" --hirsel-exec="%s/exec.hcfg git,hirsel,rt-build" "$@"\n' "$D" "$D" > "$D/bin/hirsel-ci"
+printf '#!/bin/sh\nexec "%s/native-ci" --hirsel-exec="%s/exec.hdata git,hirsel,rt-build" "$@"\n' "$D" "$D" > "$D/bin/hirsel-ci"
 chmod +x "$D/bin/hirsel-ci"
 export PATH="$D/bin:$PATH"
 tools/hirsel-ci/build.sh kit linux-x86_64 "$HIRSEL"

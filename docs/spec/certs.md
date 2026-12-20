@@ -477,7 +477,7 @@ it does any group's serving child.
 field takes the default above, and a budget is `{ count, window_s }`.
 For the built-in helper, set `certs: Some(CertSettings(contact:
 Some("mailto:operator@example.org"), terms_agreed: Some(true)))` in the operator's
-`/etc/hirsel/host.hcfg` `Host` record. The catalog supplies the names for which the helper
+`/etc/hirsel/host.hdata` `Host` record. The catalog supplies the names for which the helper
 orders certificates.
 
 ## Build slices

@@ -1579,7 +1579,7 @@ package bounds. Other rows identify the policy quantity used in the rule.
 
 - [Nightly pool scenario](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/nightly/run.py)
 
-- [WebRTC law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/hirsel.hcfg)
+- [WebRTC law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/hirsel.hdata)
 - [WebRTC browser qualification runner](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/service/run.py)
 - [Browser fixtures and scenarios](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/service/n1.mjs)
 - [SRTP ingress and path-move laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu/ingress_laws.hirsel)

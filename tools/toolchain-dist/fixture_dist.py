@@ -61,8 +61,8 @@ def programs(compiler, work, *arguments, node=None, output=None):
                 f'("{name}", Profile(image: {json.dumps(str(path), ensure_ascii=False)}, sha256: "{digest}", '
                 f'argv0: "{name}", args: [[Rest]], dirs: [("work", {cwd})], env: [("PATH", Fixed("")), '
                 f'("HOME", Fixed({cwd})), ("TMPDIR", Fixed({cwd})), ("HIRSEL_JOBS", Fixed("1"))]))')
-        (scratch / 'exec.hcfg').write_text('exec_v1.Policy(profiles: [' + ','.join(profiles) + '])\n')
-        grant = 'exec.hcfg ' + ','.join(images)
+        (scratch / 'exec.hdata').write_text('exec_v1.Policy(profiles: [' + ','.join(profiles) + '])\n')
+        grant = 'exec.hdata ' + ','.join(images)
         shutil.copytree(ROOT / 'tools/toolchain-dist/programs', scratch / 'programs')
         subprocess.run([Path(host).resolve(), 'build', 'programs', '--frozen',
                         '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Tasks',

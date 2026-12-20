@@ -693,7 +693,7 @@ fn law_tiers_swept(e: Env, tasks: Tasks) -> Result[(), ()] waits {
 }
 ```
 
-- The test's grants must include `Env=HIRSEL_TEST_SIM_SEED`, in `hirsel.hcfg` or by
+- The test's grants must include `Env=HIRSEL_TEST_SIM_SEED`, in `hirsel.hdata` or by
   `--grant`.
 - A property without tasks sets `c.seed` only.
 - Each test and seed has its own result and profile under [PROG-4](spec/programs.md#prog-4-tests).

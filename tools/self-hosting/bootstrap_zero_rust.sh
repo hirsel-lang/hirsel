@@ -77,12 +77,12 @@ source "$root/runtime/inputs.sh"
 desktop_targets "$sdk"
 git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$lists/core.list"
 git ls-files -z -- compiler/{hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-registry-check} |
-    grep -zE '(\.hirsel|\.hcfg|/LICENSE|/NOTICES.md)$' >"$lists/compiler.list"
+    grep -zE '(\.hirsel|\.hdata|/LICENSE|/NOTICES.md)$' >"$lists/compiler.list"
 mkdir "$stage/builder"
 cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-unicode-text} "$stage/builder/"
 (
     cd "$stage/builder"
-    echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source", "hirsel-unicode-text"])' >hirsel.hcfg
+    echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source", "hirsel-unicode-text"])' >hirsel.hdata
     "$stage/hirsel" lock .
     "$stage/hirsel" build hirsel-runtime-build --frozen -o rt-build
 )

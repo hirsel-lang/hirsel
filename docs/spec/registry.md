@@ -133,7 +133,7 @@ The bytes to authorize are
 
 `min_hirsel` is the head's minimum Hirsel as `MAJOR.MINOR.PATCH`
 ([packages MIN-1](packages.md#minimum-hirsel)). The description is the released package's own
-manifest `description`, or empty when it has none ([packages §2](packages.md#2-hirselhcfg)).
+manifest `description`, or empty when it has none ([packages §2](packages.md#2-hirselhdata)).
 **`publish-v5` (unimplemented).** The next publish body is
 `["publish-v5",identity,version,min_hirsel,description,license,source_commit,enrollment,ceilings,docs]`:
 `publish-v4` with `license` after `description`. `license` is the released package's own
@@ -555,14 +555,14 @@ return while the stage owner settles any outstanding read.
 
 The supervisor counts [`host.registry.check.history_bytes`](../operator-settings.md#host-registry-check-history-bytes) separately from package bytes. Worker confinement enforces [`host.registry.check.cpu_seconds`](../operator-settings.md#host-registry-check-cpu-seconds), [`host.registry.check.wall_ms`](../operator-settings.md#host-registry-check-wall-ms) and [`host.registry.check.memory_bytes`](../operator-settings.md#host-registry-check-memory-bytes). The supervisor bounds the result and diagnostic channels with [`host.registry.check.output_bytes`](../operator-settings.md#host-registry-check-output-bytes) and [`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes).
 
-An operator can pass the registry configuration file to a designated compiler with `hirsel run --settings FILE`. Grant settings also accept scoped `--set` assignments. The registry reads `settings.hcfg` from its configuration directory and refuses an explicit compiler limit that differs from its grant. Omitted compiler limits inherit the designation. The writer and discovery service accept their registry settings as program arguments, for example `--set host.registry.upload.frame_bytes=1048576`. An assignment that repeats a field in the settings file refuses startup.
+An operator can pass the registry configuration file to a designated compiler with `hirsel run --settings FILE`. Grant settings also accept scoped `--set` assignments. The registry reads `settings.hdata` from its configuration directory and refuses an explicit compiler limit that differs from its grant. Omitted compiler limits inherit the designation. The writer and discovery service accept their registry settings as program arguments, for example `--set host.registry.upload.frame_bytes=1048576`. An assignment that repeats a field in the settings file refuses startup.
 
-The discovery supervisor reads `registry_readiness` from `/etc/hirsel/host.hcfg`
+The discovery supervisor reads `registry_readiness` from `/etc/hirsel/host.hdata`
 when the file exists. To use a different file, start the discovery image with
 `hirsel launcher run IMAGE -- --hirsel-registry-host-settings=FILE`.
 The recorder is off unless the host settings explicitly enable it.
 
-```hcfg
+```hdata
 host_v1.Host(registry_readiness: Some(RegistryReadiness(
     enabled: Some(true),
     threshold_ms: Some(1000),
@@ -1046,7 +1046,7 @@ verified C offline. Retirement alone does not remove the frame.
 
 ## 5. Client selection and transport
 
-Trust configuration belongs to the invoking user's `hirsel/config.hcfg` under XDG_CONFIG_HOME
+Trust configuration belongs to the invoking user's `hirsel/config.hdata` under XDG_CONFIG_HOME
 (default `~/.config`). Each `Route` in `user_v1.Config.routes` has `prefix`, `url`,
 `release_key`, `status_key`, `legal_key` and `quorum`. Use `Preview` for quorum 0 or
 `Witnessed(first: ..., second: ...)` for two independent pinned C2SP note-verifier keys.

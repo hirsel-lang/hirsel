@@ -989,7 +989,7 @@ can request local founder placement, which also verifies its Catalog attestation
   exits 75 when the receipt is refused as stale, when the controller stops answering for
   5 seconds, or when DURATION passes first; the same command then rereads the drain.
   A node the roster does not hold exits 1.
-- With `DIR/identity/dns.hcfg` present, the controller publishes the configured public
+- With `DIR/identity/dns.hdata` present, the controller publishes the configured public
   addresses of healthy, serving edge hosts. The file is a `host_v1.FleetDnsSteering`
   with `record_name`, `address_zone`, `provider` and `edges`. The provider uses the
   same `Cloudflare(zone_id, token)` or `Route53(hosted_zone, access_key_id, secret_key)`

@@ -16,7 +16,7 @@ contacted.
 
 **Known roots.** Two one-file packages, `jx` and `jy`. `jx`'s manifest is:
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "fixture.test/json",
     version: "1.0.0",
@@ -67,7 +67,7 @@ ending in one line feed: `api.hirsel` (module `api`) is `pub opaque type A {}` a
 `pub fn ping(f: Foreign[api.A]) -> u64` (38 bytes) and `b.hirsel` (module `b`) is
 `pub fn pong(f: Foreign[api.B]) -> u64` (38 bytes). Its manifest adds
 
-```hcfg
+```hdata
 foreign: Some([
     ("aa", Native(
         symbols: "ha_",
@@ -198,7 +198,7 @@ to choose one root for every edge, run: hirsel update fixture.test/json@1
 ```
 
 Then `hirsel update fixture.test/json@1` selects Y, the only candidate
-both edges accept (`jy` is 1.0.1, at least the floor), adds to `app/hirsel.hcfg` the table
+both edges accept (`jy` is 1.0.1, at least the floor), adds to `app/hirsel.hdata` the table
 `selections` with the one row
 `"fixture.test/json@1" = { root = "<Y>", archive = "vendor/jy.hpkg" }`, prints
 `fixture.test/wrap@1: published against fixture.test/json 1.0.0, built with 1.0.1`, and
@@ -268,7 +268,7 @@ Run from `p`'s parent, `hirsel check p` and `hirsel pack p --output p.hpkg` both
 2, before the lock is derived:
 
 ```text
-hirsel: p/hirsel.hcfg: sources: "a.hirsel" resolves outside the package
+hirsel: p/hirsel.hdata: sources: "a.hirsel" resolves outside the package
 ```
 
 In the control case `a.hirsel` links to `real/a.hirsel` inside `p`: the check passes, and the printed root equals the root of a copy of `p` in which `a.hirsel` is a regular file
@@ -325,7 +325,7 @@ real indexed archive built from the FFI law adapter, with its pin). Every step b
 with one private cache and one code store kept across the steps, and is compared with the
 same command run cold, with an empty cache and an empty code store, on the same files.
 
-- `hirsel check app` passes. Delete the `native` entry in `Package.foreign` from `math/hirsel.hcfg` and leave every
+- `hirsel check app` passes. Delete the `native` entry in `Package.foreign` from `math/hirsel.hdata` and leave every
   `.hirsel` file unchanged: the warm `hirsel check app` is refused, as the cold one is,
   because `native`'s bodyless headers now stand in an ordinary module.
 - Restore the table and change only the prefix to `hn_`: the warm `hirsel build app --emit recipe --code-store DIR` prints
@@ -396,10 +396,10 @@ identity only on a cold archive head, or once per root instead of once per edge.
 **L12. Member files are read inside their directories.** Workspace root `W` lists `app` and
 `lib`, where `W/lib` is a symbolic link to `../elsewhere/lib`, a valid package outside `W`.
 `hirsel lock ./W` exits 2 with exactly
-`hirsel: W/hirsel.hcfg: workspace.members: "lib" resolves outside the workspace`. Separately,
+`hirsel: W/hirsel.hdata: workspace.members: "lib" resolves outside the workspace`. Separately,
 package `p` lists `"a.hirsel" = "a"`, where `p/up` is a link to `..` and `a.hirsel` is a
 link to `up/p/real.hirsel`, which names `p/real.hirsel` again: `hirsel check p`, run from
-`p`'s parent, exits 2 with `hirsel: p/hirsel.hcfg: sources: "a.hirsel" resolves outside the
+`p`'s parent, exits 2 with `hirsel: p/hirsel.hdata: sources: "a.hirsel" resolves outside the
 package`, because the walk left the package although the final file is inside. The law catches
 containment checked on a normalised pathname instead of on the walk actually opened. The
 concurrent-replacement case that the capture rule closes has no deterministic CLI oracle, and
@@ -431,7 +431,7 @@ one function every object id goes through (GIT-9 step 2) is given the raw bytes 
 published `shattered-1.pdf` (SHA-1 `38762cf7f55934b34d179ae6a4c80cadccbb7f0a`) and must report
 a collision.
 X and Y are `jx`'s and `jy`'s roots and W is `fixture.test/wrap@1`'s (L6). Each `add` runs in a workspace
-whose `hirsel.hcfg` and `hirsel.lock` bytes the law records before it starts.
+whose `hirsel.hdata` and `hirsel.lock` bytes the law records before it starts.
 
 **L15 (L6.1). A refused add changes no file.** The workspace resolves `fixture.test/json@1` at X through
 member `a`. Package `app` runs `hirsel add` on an archive whose closure holds `fixture.test/json@1` at Y
@@ -537,12 +537,12 @@ hash to them.
 
 Repository r1 holds five files, each ending in one line feed:
 
-- `hirsel.hcfg` contains `pkg_v1.Workspace(members: ["json", "wrap"])`.
-- `json/hirsel.hcfg` contains `pkg_v1.Package(name: "fixture.test/json", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("json.hirsel", "json")], dependencies: [])`.
+- `hirsel.hdata` contains `pkg_v1.Workspace(members: ["json", "wrap"])`.
+- `json/hirsel.hdata` contains `pkg_v1.Package(name: "fixture.test/json", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("json.hirsel", "json")], dependencies: [])`.
 - `json/json.hirsel` contains the source of `jx` (see **Known roots**).
-- `wrap/hirsel.hcfg` contains the following bytes.
+- `wrap/hirsel.hdata` contains the following bytes.
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "fixture.test/wrap",
     version: "1.0.0",
@@ -575,7 +575,7 @@ and is served with its own commit as `refs/tags/v1`, `refs/heads/main` and `HEAD
   `real/wrap.hirsel`, and `wrap/real/wrap.hirsel` holds the bytes;
 - r4 = `bfef5244336958a3cbdf8b577c3a8d51699c79cb`: adds the three files below and the
   submodule entry `vendor/evil` (mode `160000`, commit C2); every other blob is r1's;
-- r5 = `faec3e1a012ea982daba2e93a877fcabc4e9cc3c`: `wrap/hirsel.hcfg` has the line
+- r5 = `faec3e1a012ea982daba2e93a877fcabc4e9cc3c`: `wrap/hirsel.hdata` has the line
   `"ext/x.hirsel" = "x"` right after `"wrap.hirsel" = "wrap"`, and `wrap/ext` is a submodule
   entry (commit C2).
 
@@ -600,9 +600,9 @@ wrap/wrap.hirsel export-ignore
 
 r6 = `1e9048d71fb05b321d0789b1f880b56885e4a44d` (time `1700000000 +0000`, message `v1`, no
 parent; its own commit is `refs/tags/v1`, `refs/heads/main` and `HEAD`'s target) is `fixture.test/demo@1`
-listed under **Known roots** at the top of the tree. Its `hirsel.hcfg` is:
+listed under **Known roots** at the top of the tree. Its `hirsel.hdata` is:
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "fixture.test/demo",
     version: "1.0.0",
@@ -690,7 +690,7 @@ whose only `want` is C1. `hirsel pack wrap --output w.hpkg`, run in a checkout o
 prints `fixture.test/wrap@1 1.0.0 <W>` then `fixture.test/json@1 1.0.0 <X>`: the same roots. Three variants keep W:
 
 - the server sends the same objects as a pack with `OFS_DELTA` and `REF_DELTA` entries;
-- r1 with a third member `broken` listed, whose `broken/hirsel.hcfg` is invalid: `broken`
+- r1 with a third member `broken` listed, whose `broken/hirsel.hdata` is invalid: `broken`
   is never reached, so it is never read;
 - `wrap` binds `json = { package = "fixture.test/json", major = 1, root = "<X>", archive = "../vendor/jx.hpkg" }` and the
   commit holds `vendor/jx.hpkg`, `jx`'s archive: X is read from the snapshot, and the request
@@ -730,7 +730,7 @@ check.
 
 **L32. A link that leaves the package.** `hirsel add git+https://alpha.test/r2?dir=wrap#v1`
 exits 2, writes nothing and leaves the store empty, with exactly
-`hirsel: git:https://alpha.test/r2#43d5b8b3733bcab14d5b56be6387504525f37ac9/wrap/hirsel.hcfg: sources: "wrap.hirsel" resolves outside the package`,
+`hirsel: git:https://alpha.test/r2#43d5b8b3733bcab14d5b56be6387504525f37ac9/wrap/hirsel.hdata: sources: "wrap.hirsel" resolves outside the package`,
 although the target is inside the commit. In the control r3, the link stays inside `wrap`, and
 the add writes root W: the link's bytes are never hashed and the unlisted `real` directory
 never enters. A server-built commit in which `wrap/wrap.hirsel` reaches its file through a
@@ -745,7 +745,7 @@ regular file`. Three more cases:
   package`, although the final file is inside, as L12 is for a member;
 - the workspace at `ws/` lists `lib`, `ws/lib` is a link to `../elsewhere/lib` holding a
   valid package, and `ws/app` binds it by `path`, with `dir = "ws/app"`: refused as
-  `hirsel: git:https://alpha.test/<repo>#<rev>/ws/hirsel.hcfg: workspace.members: "lib" resolves outside the workspace`.
+  `hirsel: git:https://alpha.test/<repo>#<rev>/ws/hirsel.hdata: workspace.members: "lib" resolves outside the workspace`.
 
 The law catches a walk that contains links only to the commit instead of the package or the
 workspace, containment decided on a normalised path, a tree flattened into a map of paths, a
@@ -813,10 +813,10 @@ from a new source, and one that calls a branch's change progress.
 
 **L36. Submodules and LFS pointers.** `hirsel add git+https://alpha.test/r5?dir=wrap#v1` exits
 2 with exactly
-`hirsel: git:https://alpha.test/r5#faec3e1a012ea982daba2e93a877fcabc4e9cc3c/wrap/hirsel.hcfg: sources: "ext/x.hirsel" reaches submodule "ext", and hirsel does not fetch submodules`,
+`hirsel: git:https://alpha.test/r5#faec3e1a012ea982daba2e93a877fcabc4e9cc3c/wrap/hirsel.hdata: sources: "ext/x.hirsel" reaches submodule "ext", and hirsel does not fetch submodules`,
 and the request log holds no second repository. With r6 tagged `v1`,
 `hirsel add git+https://alpha.test/r6#v1` exits 2 with exactly
-`hirsel: git:https://alpha.test/r6#1e9048d71fb05b321d0789b1f880b56885e4a44d/hirsel.hcfg: foreign.b: archive "native/b.a" for x86_64-unknown-linux-gnu does not match its pin: expected sha256 3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d, found sha256 70edffc238bc4d1e48b82fd69143269662f8daf7556f399d76669f3976dad323; it is a Git LFS pointer, and hirsel does not fetch LFS content`.
+`hirsel: git:https://alpha.test/r6#1e9048d71fb05b321d0789b1f880b56885e4a44d/hirsel.hdata: foreign.b: archive "native/b.a" for x86_64-unknown-linux-gnu does not match its pin: expected sha256 3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d, found sha256 70edffc238bc4d1e48b82fd69143269662f8daf7556f399d76669f3976dad323; it is a Git LFS pointer, and hirsel does not fetch LFS content`.
 r4's unread submodule entry was ignored in L33. The law catches submodule recursion and a
 pointer packed as if it were the archive.
 
@@ -935,12 +935,12 @@ reference encoder, as L1b's is. A single-package workspace `app` binds `reader` 
 3. With `app`'s exact row on `<R 0.4.0>` instead, step 1's refusal names both edges and ends
    with `no single root satisfies every edge; the exact edges of local/app@1 must name one root`,
    because 0.4.0 is outside the floor's minor, and `hirsel update` refuses with the same block.
-4. With `app`'s exact row removed and `hirsel.hcfg` holding the step 2 selection rewritten by
+4. With `app`'s exact row removed and `hirsel.hdata` holding the step 2 selection rewritten by
    hand to `<R 0.3.0>`, a 0.3.0 whose `n` is `30u64`, the build refuses as
    `selection below a floor` (`requires 0.3.1 or a later 0.3.x`).
 5. `fixture.test/num` 0.3.9, whose `num.hirsel` has no `n`, is bound exactly by `app` in place
    of 0.3.4: `hirsel update` selects 0.3.9, its overlay check of `reader` fails on the missing
-   `num.n`, it exits 2 with that check diagnostic, and `app/hirsel.hcfg` and `hirsel.lock` are
+   `num.n`, it exits 2 with that check diagnostic, and `app/hirsel.hdata` and `hirsel.lock` are
    byte-identical to their state before it ran.
 
 The law catches a build that solves, a `0.x` selection that crosses a minor, a selection under
@@ -949,7 +949,7 @@ a floor, and an `update` that writes before its check.
 **L40. `pack` checks before it publishes.** In a workspace with members `lib` and `app`:
 
 - `lib`'s only file holds `pub fn f() -> u64 { true }`. `hirsel pack lib --output l.hpkg` exits
-  2 with the check's type diagnostic and `hirsel: pack: lib/hirsel.hcfg does not check; nothing
+  2 with the check's type diagnostic and `hirsel: pack: lib/hirsel.hdata does not check; nothing
   was written`, and neither `l.hpkg` nor any store entry exists afterwards.
 - `lib` checks but binds L41's `netpkg` with no `authority`: `pack` refuses with
   `authority exceeded`, as `check` does.

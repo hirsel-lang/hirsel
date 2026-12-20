@@ -28,9 +28,9 @@ def run_driver():
             for name in ('corpus.json', 'oracle.json'):
                 shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
             if selection == ['catalog'] or 'catalog_assets' in selection[0]:
-                env['FIXTURE_POLICY'] = str(hcfg.policy())
+                env['FIXTURE_POLICY'] = str(hdata.policy())
         if selection != ['catalog']:
-            env['FIXTURE_VERIFY'] = str(hcfg.verifier())
+            env['FIXTURE_VERIFY'] = str(hdata.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
         tools = {name: shutil.which(name, path=env['PATH']) for name in ('git', 'tar', 'chmod', 'ln', 'pwd')}
@@ -42,8 +42,8 @@ def run_driver():
             path = Path(tool).resolve(strict=True)
             with path.open('rb') as stream:
                 images[name] = dict(path=str(path), sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
-        plan = hcfg.verify('fixture-profiles', script=str(SCRIPT), work=str(work), env=env, images=images)
-        (scratch / 'exec.hcfg').write_text(plan['policy'])
+        plan = hdata.verify('fixture-profiles', script=str(SCRIPT), work=str(work), env=env, images=images)
+        (scratch / 'exec.hdata').write_text(plan['policy'])
         grant = plan['grant']
         subprocess.run([compiler, 'build', 'ready', '--frozen', '--grant', 'Tasks', '--grant', 'Stderr',
                         '--grant', 'Stdout', '--grant', 'Exec=' + grant, '--dir', work, '-o', 'check'],
@@ -280,9 +280,9 @@ def catalog(op, args):
         signing.update(api=lambda _: settings['run'], attempt_jobs=lambda _: jobs, receipt=receipt)
         return signing['evidence'](args[0], args[1], int(args[2]))
     if op == 'product':
-        return hcfg.release_product()
+        return hdata.release_product()
     if op == 'inventory':
-        return hcfg.inventory_at(hcfg.release_product(), args[0], Path('prefix'))
+        return hdata.inventory_at(hdata.release_product(), args[0], Path('prefix'))
     if op == 'sign':
         return sign(['--tool', str(tool), *args])
 
@@ -432,8 +432,8 @@ def build_api():
     from unittest.mock import patch
     hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
              'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'}}
-    with (patch.object(hcfg, 'release_product', return_value={'hosts': hosts}),
-          patch.object(hcfg, 'host_target', return_value=next(iter(hosts)))):
+    with (patch.object(hdata, 'release_product', return_value={'hosts': hosts}),
+          patch.object(hdata, 'host_target', return_value=next(iter(hosts)))):
         return runpy.run_path(str(DIST / 'build'))['main'].__globals__
 
 
@@ -461,7 +461,7 @@ def build(op, args):
         dest.write_text(command)
 
     def collect(action, prefix, target, _):
-        files = hcfg.file_inventory(prefix)
+        files = hdata.file_inventory(prefix)
         trace(action, target, 'core-packages/platform/release.hpack' in files, 'hirsel-build.json' in files)
         (prefix / 'notices').mkdir()
         (prefix / 'notices/manifest.json').write_text('notices')
@@ -541,11 +541,11 @@ if __name__ == '__main__':
     SCRIPT = Path(__file__).resolve()
     DIST = SCRIPT.parents[1]
     sys.path.insert(0, str(DIST))
-    import hcfg
+    import hdata
     if policy := os.environ.get('FIXTURE_POLICY'):
-        hcfg.policy = lambda _: Path(policy)
+        hdata.policy = lambda _: Path(policy)
     if verifier := os.environ.get("FIXTURE_VERIFY"):
-        hcfg.verifier = lambda: Path(verifier)
+        hdata.verifier = lambda: Path(verifier)
     if sys.argv[1:] == ['--catalog']:
         sys.exit(run_driver())
     if len(sys.argv) == 1 or sys.argv[1] == '--case':

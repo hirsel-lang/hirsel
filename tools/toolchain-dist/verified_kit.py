@@ -26,7 +26,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from lib.hashutil import sha256_bytes, sha256_file
-from hcfg import verify as check_kit
+from hdata import verify as check_kit
 
 PYTHON = sys.executable or '/usr/bin/python3'
 TARGET = 'x86_64-unknown-linux-gnu'
@@ -70,8 +70,8 @@ def build_kit(source, kit, scratch, cache):
     for name in ('HIRSEL_CONFIG_PROJECTIONS', 'HIRSEL_CONFIG_EXPORTER', 'HIRSEL_DOCS_SIGNING_KEY',
                  'HIRSEL_DOCS_TRUST_ROOT', 'HIRSEL_DOCS_TRUST_KEYS'):
         env.pop(name, None)
-    command(PYTHON, source / 'tools/lib/hcfg.py', cwd=source, env=env)
-    command(PYTHON, source / 'tools/toolchain-dist/hcfg.py', 'notices', '--check', cwd=source, env=env)
+    command(PYTHON, source / 'tools/lib/hdata.py', cwd=source, env=env)
+    command(PYTHON, source / 'tools/toolchain-dist/hdata.py', 'notices', '--check', cwd=source, env=env)
     print('verified kit: notices passed', file=sys.stderr)
     # The dist assembler stamps an unpublished display version.
     env['RELEASE_TAG'] = 'v0.0.0-local'

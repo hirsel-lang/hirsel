@@ -11,10 +11,10 @@ import tempfile
 import threading
 
 try:
-    from tools.lib import hcfg
+    from tools.lib import hdata
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.lib import hcfg
+    from tools.lib import hdata
 
 from case_progress import run_case
 from std_native import ROOT, Evaluator, library_sources
@@ -160,7 +160,7 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None, *, 
     for name in ('core', 'std'):
         packages.append({
             'package': {'name': name, 'version': '1'},
-            'comptime': {} if name == 'core' else hcfg.package(root / 'core/std', compiler)['comptime'],
+            'comptime': {} if name == 'core' else hdata.package(root / 'core/std', compiler)['comptime'],
             'dependencies': [] if name == 'core' else [{'name': 'core', 'version': '1'}],
             'sources': library_sources(root / 'core' / name, name == 'core', compiler=compiler)})
     placed = set()
@@ -181,7 +181,7 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None, *, 
         if directory in placed:
             return
         placed.add(directory)
-        manifest = hcfg.package(directory, compiler)
+        manifest = hdata.package(directory, compiler)
         with_own_tests = (tests and selected) or manifest['name'] in with_tests
         if with_own_tests:
             manifest['dependencies'].update(manifest['tests']['dependencies'])
@@ -253,7 +253,7 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
     libraries.mkdir(parents=True)
     programs = libraries / 'programs'
     programs.mkdir()
-    hcfg.workspace(programs, paths.values())
+    hdata.workspace(programs, paths.values())
     for package in packages:
         name = package['package']['name']
         sources = package['sources']
@@ -293,8 +293,8 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
             fields = f'tests: Some(Tests(sources: [], root_limit: Some({test_limit}), grants: [{grants}], runs: [])),'
         elif name == package_name:
             if exports is None:
-                declared = hcfg.package(Path(sources[0]['file']).parent)['program']['exports']
-                exports = [(label, hcfg.option(row['module']) or 'main', row['function'])
+                declared = hdata.package(Path(sources[0]['file']).parent)['program']['exports']
+                exports = [(label, hdata.option(row['module']) or 'main', row['function'])
                            for label, row in declared if row['role']['case'] == 'Replay']
             rows = ', '.join(f'("{label}", Export(role: Replay, module: Some("{mod}"), function: "{fn}"))'
                              for label, mod, fn in exports)
@@ -302,7 +302,7 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
                       f' exports: Some([{rows}]))),')
         tag = package['package']['version']
         minimum = ' min_hirsel: "0.4.4",' if '/' in name else ''
-        (directory / 'hirsel.hcfg').write_text(
+        (directory / 'hirsel.hdata').write_text(
             f'pkg_v1.Package(name: "{name}", version: "{tag}.0.0",{minimum} charge: ChargeV1,\n'
             f'    sources: [{", ".join(source_rows)}],\n'
             f'    dependencies: [{", ".join(dependencies)}],\n'

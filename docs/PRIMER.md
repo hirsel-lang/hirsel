@@ -280,7 +280,7 @@ secrets, credentials, foreign interfaces, child processes (`Exec`), and tasks ar
 only through capability parameters (full list in [capabilities](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/capabilities.md)).
 A function holds exactly the authority it is passed, and no constant holds any. `main`'s
 parameters are granted at launch with `--grant` and `--dir`, or listed in
-[`Program.grants`](spec/hcfg.md#program) in `hirsel.hcfg`, for example
+[`Program.grants`](spec/hdata.md#program) in `hirsel.hdata`, for example
 `program: Some(Program(grants: Some([Clock])))`.
 `Args` comes from arguments after `--` and needs no grant flag.
 
@@ -331,11 +331,11 @@ fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n
 `assert(cond)` fails with `Fail("assert")`. Return a callee's error with `?`
 so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
 
-In `hirsel.hcfg`, [`tests.grants`](spec/hcfg.md#tests) takes `[Stdout]` for
-`greets`. Separately, [`program.grants`](spec/hcfg.md#program) takes
+In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) takes `[Stdout]` for
+`greets`. Separately, [`program.grants`](spec/hdata.md#program) takes
 `Some([Stdout])` for a main function that needs it:
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
@@ -382,7 +382,7 @@ before writing a library. [Capability map](../core/std/CAPABILITIES.md).
 
 A Place has durable state and named entries. Use `hirsel new notes --place` to create
 one and `hirsel dev` from the package directory to serve it locally. Declare multi-member
-composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hcfg`).
+composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hdata`).
 A `Places` capability admits calls to
 configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, request_id)`
 accepts `Latest`, `Version(u64)`, `At(u64)`, or `Cut(CutId)` as the `ForkAt`

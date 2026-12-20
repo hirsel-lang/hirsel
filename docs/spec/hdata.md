@@ -1,6 +1,6 @@
-# HCFG
+# HDATA
 
-HCFG is Hirsel's typed configuration format. A `.hcfg` file is a UTF-8 document
+HDATA is Hirsel's typed configuration format. A `.hdata` file is a UTF-8 document
 with one qualified record constructor, written `module.Root(field: value, ...)`.
 The reader matches the root against the schemas the caller accepts. The reader
 uses the schema to interpret values and does not evaluate code. [Data parser][data-parser]
@@ -8,7 +8,7 @@ and [reader][data-reader].
 
 ## Syntax
 
-HCFG uses Hirsel's [source text and comments](syntax.md#lang-1-source-text) and
+HDATA uses Hirsel's [source text and comments](syntax.md#lang-1-source-text) and
 [literal spelling](syntax.md#lang-3-literals). Commas separate fields and elements.
 Line breaks are whitespace inside parentheses and brackets. A trailing comma is
 allowed. Each record field uses `name: value`, in any order.
@@ -17,7 +17,7 @@ A variant with named fields uses the same field syntax. A positional variant use
 arguments in schema order, as in `Dir("data")`. A variant without fields is a bare
 name, as in `ChargeV1`. [Data parser][data-parser] and [reader][data-reader].
 
-| Schema type | HCFG form |
+| Schema type | HDATA form |
 |---|---|
 | Scalars | Booleans, characters, strings, bytes and numeric literals of the expected type. The reader checks numeric range and refuses non-finite floats. |
 | Unit and tuples | `()` for unit and comma-separated elements in parentheses for a tuple. A single parenthesized value without a comma groups a value. |
@@ -38,7 +38,7 @@ The reader also refuses when a decoding limit is exceeded. Limits cover input
 bytes, syntax nodes, nesting, collection length, decoded bytes, key comparisons,
 and diagnostics. A rejected document returns a bounded report. Issues carry schema paths and byte origins. Duplicate keys identify both spellings. An omitted field points to the enclosing record's closing delimiter. [UTF-8 and parser checks][input], [reader][data-reader], and [limits and diagnostics][data-limits].
 
-## HCFG-VALIDATE-1. Witnessed document validation
+## HDATA-VALIDATE-1. Witnessed document validation
 
 A structural nominal declaration may attach one `@validate(function)` in its
 declaring module. The witness binds the concrete type, its document alias,
@@ -242,8 +242,8 @@ A validator-local resource stop returns `Limit(validation_steps)`,
 ## Checking documents
 
 `hirsel data check FILE` and the editor read a document through one check.
-A fixed-role file (`hirsel.hcfg`, `hirsel.lock`, `config.hcfg`, `product.hcfg`,
-`toolchain-packages.hcfg`, `workloads.hcfg`) is read with its built-in roots.
+A fixed-role file (`hirsel.hdata`, `hirsel.lock`, `config.hdata`, `product.hdata`,
+`toolchain-packages.hdata`, `workloads.hdata`) is read with its built-in roots.
 Any other document is read with the built-in module its `alias.Type` head
 names. A head never shadows a built-in module, and a package cannot register
 a built-in module's alias.
@@ -286,13 +286,13 @@ the end otherwise. [Data editor][data-editor].
 
 ## Project and workspace manifests
 
-The file name is `hirsel.hcfg`. The project loader accepts `pkg_v1.Package` and
+The file name is `hirsel.hdata`. The project loader accepts `pkg_v1.Package` and
 `pkg_v1.Workspace`. A workspace can include a package at its root via
 `root_package: Some(Package(...))`. Each other member has its own
-`hirsel.hcfg` with a `pkg_v1.Package` root. See [workspace discovery](packages.md#3-finding-the-workspace)
+`hirsel.hdata` with a `pkg_v1.Package` root. See [workspace discovery](packages.md#3-finding-the-workspace)
 for which file a command reads. [Accepted roots][project-roots] and [project schema][pkg-schema].
 
-```hcfg
+```hdata
 pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
@@ -303,7 +303,7 @@ pkg_v1.Package(
 )
 ```
 
-```hcfg
+```hdata
 pkg_v1.Workspace(
     members: ["app"],
 )
@@ -642,7 +642,7 @@ Omission and `None` both mean the manifest supplies no pin. A workspace member
 or an embedded `root_package` that declares its own pin is refused. The
 package loader enforces ownership when resolving or packing the workspace.
 
-```hcfg
+```hdata
 pkg_v1.Workspace(
     members: ["app"],
     toolchain: Some(ToolchainPin(
@@ -661,7 +661,7 @@ bytes. Every host uses this same pin. A commit request also binds the full
 source commit. The reader refuses a malformed or contradictory decision.
 Local paths and private overrides belong in user-owned state.
 
-The launcher parses bounded HCFG literal syntax, selects the package or
+The launcher parses bounded HDATA literal syntax, selects the package or
 workspace nominal root, and decodes only its top-level `toolchain` field.
 Other fields may use later labels, types and constructors. A duplicate
 `toolchain`, invalid literal or exceeded reader limit fails discovery.
@@ -707,28 +707,28 @@ are its caller's `bound` scopes.
 
 A pack host sets them in its session:
 
-```hcfg
+```hdata
 host_v1.PackSession(
     host: PackHost(compiler: Some(ModuleSettings(evaluate_steps: Some(50000000),
         evaluate_bytes: Some(16777216)))),
 )
 ```
 
-## Other HCFG documents
+## Other HDATA documents
 
 Other consumers choose their own roots. Workspace lockfiles (`hirsel.lock`) use
 the [`pkg_v1.Lock` root][pkg-schema] ([Packages §8](packages.md#8-hirsellock)).
 The [user CLI configuration](cli.md) and [operator settings](settings.md) have
-their own field and validation rules. Store's workload tools read `workloads.hcfg`
+their own field and validation rules. Store's workload tools read `workloads.hdata`
 with the [`workloads_v1.Config` root][workloads-schema].
 
 ### Private Git credentials
 
-Only the operator's `user_v1.Config` (`$XDG_CONFIG_HOME/hirsel/config.hcfg`,
-or `~/.config/hirsel/config.hcfg`) accepts `git_auth`. The list defaults to `[]`.
+Only the operator's `user_v1.Config` (`$XDG_CONFIG_HOME/hirsel/config.hdata`,
+or `~/.config/hirsel/config.hdata`) accepts `git_auth`. The list defaults to `[]`.
 For example:
 
-```hcfg
+```hdata
 user_v1.Config(
     routes: [],
     git_auth: [
@@ -752,16 +752,16 @@ backslashes, or empty, `.` or `..` path components. See
 [Git sources](packages.md#git-sources) for when a route can be used.
 
 [input]: ../../compiler/hirsel-source/lex.hirsel
-[data-parser]: ../../compiler/hirsel-source/hcfg.hirsel
+[data-parser]: ../../compiler/hirsel-source/hdata.hirsel
 [scalar-reader]: ../../compiler/hirsel-source/number.hirsel
 [data-reader]: ../../compiler/hirsel-source/schema.hirsel
-[data-limits]: ../../compiler/hirsel-source/hcfg.hirsel
+[data-limits]: ../../compiler/hirsel-source/hdata.hirsel
 [data-editor]: ../../compiler/hirsel-cli-args/dep_edit_core.hirsel
 [project-roots]: ../../compiler/hirsel-os-worker/dp_workspace.hirsel
 [pkg-schema]: ../../config/schema/schemas/pkg_v1.hirsel
 [grant-schema]: ../../config/schema/schemas/grants.hirsel
 [manifest-loader]: ../../compiler/hirsel-cli-args/pkg_capture.hirsel
-[inventory]: ../../core/programs/toolchain-packages.hcfg
+[inventory]: ../../core/programs/toolchain-packages.hdata
 [workloads-schema]: ../../config/schema/schemas/workloads_v1.hirsel
 
 ### Deployment declarations
@@ -769,8 +769,8 @@ backslashes, or empty, `.` or `..` path components. See
 Hosted release composition, serving sites, memory limits, class bindings,
 retention, placement, readiness prerequisites, jobs, and staged assets are
 declared in [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity)
-rather than in `hirsel.hcfg` ([APP-9](app.md#app-9-single-authoring-surface)).
-`Program.grants` in `hirsel.hcfg` remains the sole source of requested program
+rather than in `hirsel.hdata` ([APP-9](app.md#app-9-single-authoring-surface)).
+`Program.grants` in `hirsel.hdata` remains the sole source of requested program
 authority, and operator settings supply sealed secret names, tenancy, trusted
 publisher approval, and target selection.
 
@@ -786,7 +786,7 @@ leaving absolute, `.`, and writable grants outside the tree.
 
 Desired rows are keyed by App member key (or by package name for a standalone
 Place). Their SHA-256 covers the UTF-8 JSON encoding of the pair
-`["hirsel.deploy.desired.v1", rows]`, with object keys in sorted order and HCFG
+`["hirsel.deploy.desired.v1", rows]`, with object keys in sorted order and HDATA
 integers in their decimal projection. Explicit target and memory settings take
 part in lowering. Host allocation occurs after this step. The host separately
 binds approval to the request, catalog, observed predecessor, and reviewed facts.

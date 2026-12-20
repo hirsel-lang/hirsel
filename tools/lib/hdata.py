@@ -11,7 +11,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = 'python3 tools/lib/hcfg.py'
+PROJECT = 'python3 tools/lib/hdata.py'
 
 
 class ProjectionUnavailable(ValueError):
@@ -71,9 +71,9 @@ def native_exporter():
 def refresh(projections):
     exporter = native_exporter()
     from tools.lib.atomic import atomic_write_bytes
-    print(f'hcfg: regenerating {projections} with the native config exporter', file=sys.stderr, flush=True)
+    print(f'hdata: regenerating {projections} with the native config exporter', file=sys.stderr, flush=True)
     files = subprocess.check_output(
-        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.hcfg'], cwd=ROOT)
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.hdata'], cwd=ROOT)
     records = {}
     for rel in filter(None, files.split(b'\0')):
         path = ROOT / os.fsdecode(rel)
@@ -171,7 +171,7 @@ def product_fields(data):
 
 
 def workspace(directory, members):
-    (directory / 'hirsel.hcfg').write_text(
+    (directory / 'hirsel.hdata').write_text(
         'pkg_v1.Workspace(members: ' + json.dumps(list(members), ensure_ascii=False) + ')\n')
 
 
@@ -183,7 +183,7 @@ def path_closure(roots, siblings, compiler=None, *, include_tests=False):
     pending = list(sources)
     while pending:
         member = pending.pop()
-        manifest = read(sources[member] / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+        manifest = read(sources[member] / 'hirsel.hdata', 'pkg_v1.Package', compiler)
         dependencies = list(manifest['dependencies'])
         if include_tests:
             tests = option(manifest['tests']) or {}
@@ -208,7 +208,7 @@ def library_sources(directory, signatures, *, compiler=None):
     """The sources of an installed library, in package path order."""
     directory = Path(directory)
     if directory.name == 'std':
-        path = directory / 'hirsel.hcfg'
+        path = directory / 'hirsel.hdata'
         stat = path.stat()
         inventory = std_sources(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size), compiler)
         return [dict(file=str((directory / file).absolute()), package_path=file,
@@ -222,7 +222,7 @@ def library_sources(directory, signatures, *, compiler=None):
 
 def package(directory, compiler=None):
     """Index the checked fields used when assembling compiler inputs."""
-    return package_fields(read(directory / 'hirsel.hcfg', 'pkg_v1.Package', compiler))
+    return package_fields(read(directory / 'hirsel.hdata', 'pkg_v1.Package', compiler))
 
 
 def package_fields(data):

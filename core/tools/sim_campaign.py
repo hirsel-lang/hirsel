@@ -15,10 +15,10 @@ import subprocess
 import tempfile
 
 try:
-    from tools.lib import hcfg
+    from tools.lib import hdata
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.lib import hcfg
+    from tools.lib import hdata
 from pinned_workspace import stage as external_workspace
 
 import scratch_owner
@@ -111,7 +111,7 @@ def source_probes(source, path, laws):
 
 
 def seeded_package_laws(directory, probes=None, manifest=None):
-    manifest = manifest or hcfg.package(directory)
+    manifest = manifest or hdata.package(directory)
     version = manifest['version'].split('.')[0]
     laws = {}
     for file, module in manifest.get('tests', {}).get('sources', {}).items():
@@ -130,7 +130,7 @@ def seeded_package_laws(directory, probes=None, manifest=None):
 
 def seeded_package_inventory(probes=None, external=None):
     external = external or {}
-    workspace = hcfg.read(ROOT / 'core/programs/hirsel.hcfg', 'pkg_v1.Workspace')
+    workspace = hdata.read(ROOT / 'core/programs/hirsel.hdata', 'pkg_v1.Workspace')
     directories = {member: ROOT / 'core/programs' / member for member in workspace['members']}
     directories |= {member: source['directory'] for member, source in external.items()}
     inventory = {}
@@ -274,11 +274,11 @@ fn seed_residue(seed_grant: Env) -> Result[(), ()] {
 
 
 def runner_batches(group):
-    tests = hcfg.option(hcfg.read(ROOT / 'core/programs/runner/hirsel.hcfg', 'pkg_v1.Package')['tests'])
-    limits = {name: hcfg.option(run['root_limit']) for name, run in tests['runs']}
+    tests = hdata.option(hdata.read(ROOT / 'core/programs/runner/hirsel.hdata', 'pkg_v1.Package')['tests'])
+    limits = {name: hdata.option(run['root_limit']) for name, run in tests['runs']}
     batches = defaultdict(dict)
     for law, types in group.items():
-        limit = limits.get(law.replace('/law_', '/test_')) or hcfg.option(tests['root_limit'])
+        limit = limits.get(law.replace('/law_', '/test_')) or hdata.option(tests['root_limit'])
         queue = 8192 if law == 'runner@1/runner_calls/law_repair_delivered' else None
         batches[int(limit), queue][law] = types
     return batches
