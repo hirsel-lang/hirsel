@@ -7,29 +7,21 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import tempfile
-import sys
 
-
-ROOT = Path(__file__).resolve().parents[2]
-try:
-    from tools.lib import hcfg
-except ModuleNotFoundError:
-    sys.path.insert(0, str(ROOT))
-    from tools.lib import hcfg
+from store_tests import ROOT, inputs, native_fixture
 
 RUNNER = ROOT / "core/programs/runner"
 NET = "Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535"
 
 
-def run(command, *, expected=None, json_output=False):
+def run(command, *, expected=None, json_output=False, cwd=ROOT):
     env = dict(os.environ)
     if expected is not None:
         env["HIRSEL_L15_BODY_RUNS"] = str(expected)
     result = subprocess.run(
-        command, cwd=ROOT, env=env, text=True, capture_output=True,
+        command, cwd=cwd, env=env, text=True, capture_output=True,
     )
     if result.returncode:
         output = result.stdout + result.stderr or "(no stdout or stderr)\n"
@@ -42,54 +34,23 @@ def run(command, *, expected=None, json_output=False):
     return result.stderr
 
 
-def runner_fixture_sources(work, compiler):
-    libraries = work / "libraries"
-    programs = libraries / "programs"
-    programs.mkdir(parents=True)
-    for library in ("core", "std"):
-        (libraries / library).symlink_to(ROOT / "core" / library, target_is_directory=True)
-    source = programs / "runner"
-    declared = hcfg.package(RUNNER, compiler)
-    tests = declared["tests"]["sources"]
-    existing = declared["sources"]
-    test_packages = [Path(dep["path"]).name for dep in declared["tests"]["dependencies"].values()
-                     if "path" in dep]
-    hcfg.workspace(programs, ["runner", "store", "claim_rule", *test_packages])
-    for path in ["hirsel.hcfg", *existing, *tests]:
-        (source / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(RUNNER / path, source / path)
-    for package in ("store", "claim_rule", *test_packages):
-        shutil.copytree(RUNNER.parent / package, programs / package,
-                        ignore=shutil.ignore_patterns(".hirsel-core"))
-    manifest_file = source / "hirsel.hcfg"
-    sources = ", ".join(f"({json.dumps(path)}, {json.dumps(module)})" for path, module in (tests | existing).items())
-    manifest = manifest_file.read_text()
-    start = manifest.index("\n    sources: [")
-    dependencies = manifest.index("\n    dependencies: [", start)
-    tests_start = manifest.index("\n    tests: Some(", dependencies)
-    test_deps = ""
-    if declared["tests"]["dependencies"]:
-        deps_start = manifest.index("dependencies: Some([", tests_start) + len("dependencies: Some([")
-        test_deps = manifest[deps_start:manifest.index("\n        ]),", deps_start)]
-    main_deps = manifest[dependencies:tests_start]
-    close = main_deps.rindex("\n    ],")
-    manifest_file.write_text(manifest[:start] + f"\n    sources: [{sources}]," +
-                             main_deps[:close] + test_deps + main_deps[close:] + "\n)\n")
-    return source, libraries
+def runner_fixture_sources(work, compiler, entry):
+    corpus = inputs(ROOT, package="runner", tests=True, compiler=compiler)
+    return native_fixture(compiler, work / "fixture", corpus, f"runner@1/runner/{entry}", [])
 
 
 def fixture(work, compiler, cc, runtime):
-    source, libraries = runner_fixture_sources(work, compiler)
+    source = runner_fixture_sources(work, compiler, "l15_process")
     directory = work / "disk"
     directory.mkdir()
     binary = work / "restart"
     run([
-        compiler, "build", source, "--entry", "runner@1/runner/l15_process",
-        "--backend", "direct", "--libraries", libraries, "--source-std",
+        compiler, "build", source,
+        "--backend", "direct",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
-        *runtime, "-o", binary,
-    ])
+        *runtime, "-o", binary.name,
+    ], cwd=work)
     for phase, expected in (("cut", 3), ("recover", 0)):
         trace = run([binary, phase], expected=expected)
         if f"L15 body runs: {expected}\n" not in trace:
@@ -98,22 +59,22 @@ def fixture(work, compiler, cc, runtime):
 
 
 def keyed_claim_rebuild(work, compiler, runtime, engine, cc):
-    source, libraries = runner_fixture_sources(work, compiler)
+    source = runner_fixture_sources(work, compiler, "keyed_http_claim_deploy")
     directory = work / "disk"
     directory.mkdir()
     command = [
-        compiler, "build", source, "--entry", "runner@1/runner/keyed_http_claim_deploy",
-        "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--libraries", libraries, "--source-std", "--set", "build.recording=true",
+        compiler, "build", source,
+        "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--set", "build.recording=true",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
     ]
     if runtime is not None:
         command.extend(["--runtime", runtime])
     before = work / "before"
-    run([*command, "-o", before])
+    run([*command, "-o", before.name], cwd=work)
     run([before, "seed"])
 
-    claim = source / "runner-keyed-http-law.hirsel"
+    claim = work / source / "runner-keyed-http-law.hirsel"
     changed = claim.read_text()
     for old, new in (
         ('fn keyed_http_other_token() -> Bytes {\n    b"other"', 'fn keyed_http_other_token() -> Bytes {\n    b"new-helper"'),
@@ -124,7 +85,7 @@ def keyed_claim_rebuild(work, compiler, runtime, engine, cc):
         changed = changed.replace(old, new)
     claim.write_text(changed)
     after = work / "after"
-    run([*command, "-o", after])
+    run([*command, "-o", after.name], cwd=work)
     run([after, "replay"])
     print(f"{engine} runner | rebuilt claim replays from the seeded Store")
     for variant in DEPLOY_REFUSALS:
@@ -249,8 +210,7 @@ def keyed_clock_linker(work):
     obj = work / "clock.o"
     run(["cc", "-c", "-fPIC", RUNNER / "tests/http_keyed_clock_trace.c",
          "-I", ROOT / "crates/hirsel-core-rt/include", "-o", obj])
-    llvm = os.environ.get("LLVM_SYS_231_PREFIX")
-    linker = Path(llvm) / "bin/clang" if llvm else "cc"
+    linker = os.environ.get("CC", "cc")
     wrapper = work / "cc-clock"
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(linker))} "$@" {shlex.quote(str(obj))}'
                        " -Wl,--wrap=hirsel_core_provide_clock -Wl,--wrap=hirsel_core_host_clock"
@@ -263,8 +223,8 @@ def keyed_replay(compiler, runtime, engine, cc, work, part):
     for package, cases in KEYED_REPLAY_CASES.items():
         if part not in ("all", package):
             continue
-        command = [compiler, "test", "--all", RUNNER.parent / package, "--libraries", ROOT / "core",
-                   "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--source-std", "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
+        command = [compiler, "test", "--all", RUNNER.parent.relative_to(ROOT) / package, "--package-store", "core/vendor",
+                   "--backend", "direct", *(["--release"] if engine == "direct-release" else []), "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
                    "--test-timeout", "300", "--test-outputs", work / "test-outputs" / package]
         if runtime is not None:
             command.extend(["--runtime", runtime])
@@ -298,7 +258,7 @@ def delivery_linker(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     install = os.environ.get("HIRSEL_RUNNER_TEST_INSTALL")
-    compiler = Path(install) / "hirsel" if install else os.environ.get("HIRSEL_HTTP_COMPILER")
+    compiler = os.getenv("HIRSEL_BIN") or (Path(install) / "hirsel" if install else os.getenv("HIRSEL_HTTP_COMPILER"))
     parser.add_argument("--compiler", required=not compiler, type=Path, default=compiler)
     parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"),
                         help="ordinary runtime for an uninstalled compiler")
@@ -306,10 +266,6 @@ def main():
     parser.add_argument("--record-runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_RECORD_ARCHIVE"))
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    prepared_llvm = ROOT / "tools/buck2/toolchains/llvm-files"
-    if (args.runtime or args.record_runtime) and prepared_llvm.is_dir():
-        # An uninstalled compiler links with the prepared LLVM, not an installed toolchain's.
-        os.environ.setdefault("LLVM_SYS_231_PREFIX", str(prepared_llvm))
     if args.keyed_replay:
         if args.runtime:
             parser.error("--keyed-replay takes --record-runtime")
@@ -330,9 +286,9 @@ def main():
         work = Path(temp)
         cc = delivery_linker(work)
         verdict = run([
-            compiler, "test", "--all", RUNNER, "--backend", "direct", "--source-std", *runtime,
-            "--libraries", ROOT / "core", "--exact", "runner@1/runner/test_l15", "--cc", cc,
-            "-o", work / "l15-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
+            compiler, "test", "--all", RUNNER.relative_to(ROOT), "--backend", "direct", *runtime,
+            "--package-store", "core/vendor", "--exact", "runner@1/runner/test_l15", "--cc", cc,
+            "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l15-outputs",
         ], expected=3, json_output=True)
         test, = executed_laws(verdict, {"runner@1/runner/test_l15"})
@@ -340,9 +296,9 @@ def main():
             raise RuntimeError(f"L15 trace missing from test verdict {verdict}")
         print("L15 | 3 body runs, bounded expiry and retirement")
         joined = run([
-            compiler, "test", "--all", RUNNER, "--backend", "direct", "--source-std", *runtime,
-            "--libraries", ROOT / "core", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
-            "-o", work / "l17-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
+            compiler, "test", "--all", RUNNER.relative_to(ROOT), "--backend", "direct", *runtime,
+            "--package-store", "core/vendor", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
+            "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l17-outputs",
         ], expected=2, json_output=True)
         test, = executed_laws(joined, {"runner@1/runner/keyed_http_join_on_cold_read"})

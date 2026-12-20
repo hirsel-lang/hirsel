@@ -14,7 +14,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from std_native import ROOT
-from store_tests import inputs
+from store_tests import inputs, native_fixture
 
 STORE_DIR = ROOT / 'core/programs/store'
 CORPUS_ROOT = STORE_DIR / 'corpus'
@@ -250,17 +250,12 @@ def freeze(args):
         meta_out = work / 'meta'
         for d in (dir_out, bucket_out, meta_out):
             d.mkdir()
-        manifest = work / 'inputs.json'
-        manifest.write_text(json.dumps(inputs(root, tests=True)), encoding='utf-8')
+        compiler = args.compiler.resolve()
+        package = native_fixture(compiler, work / 'fixture', inputs(root, tests=True, compiler=compiler),
+                                 'store@1/store/corpus_freeze_main', [])
         exe = work / 'freeze'
         cmd = [
-            str(args.compiler.resolve()), 'build',
-            '--inputs', str(manifest),
-            '--source-core', '--source-std',
-            '--entry', 'store@1/store/corpus_freeze_main',
-            '--backend', args.backend,
-            '--runtime', str(args.runtime.resolve()),
-            '--store', str(work / 'objects'),
+            compiler, 'build', package, '--backend', 'direct',
             '--set', f'build.root_limit={256 * 1024 * 1024}',
             '--dir', str(dir_out),
             '--dir', str(bucket_out),
@@ -269,21 +264,18 @@ def freeze(args):
             '--grant', 'Random',
             '--grant', 'Tasks',
             '--grant', 'Stdout',
-            '-o', str(exe), '--json',
+            '-o', exe.name, '--json',
         ]
-        if args.cc:
-            cmd += ['--cc', str(args.cc.resolve())]
-        env = dict(os.environ)
-        llvm = Path(env.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
-        if (llvm / 'lib').is_dir():
-            env['LD_LIBRARY_PATH'] = str(llvm / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
-        built = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if args.runtime:
+            cmd.extend(['--runtime', args.runtime.resolve()])
+        built = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
         if built.returncode:
             raise RuntimeError(f'freeze build failed ({built.returncode}):\n{built.stdout}\n{built.stderr}')
-        report = json.loads(built.stdout)['result'] or {}
-        if not report.get('accepted') or not report.get('native', {}).get('linked'):
+        report = json.loads(built.stdout)
+        report = report.get('result', report) or {}
+        if not report.get('accepted') or not report.get('native', {}).get('linked') or not os.access(exe, os.X_OK):
             raise RuntimeError(f'freeze build rejected:\n{built.stdout}')
-        ran = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=300)
+        ran = subprocess.run([str(exe)], cwd=work, capture_output=True, text=True, timeout=300)
         if ran.returncode:
             raise RuntimeError(f'freeze run failed ({ran.returncode}):\n{ran.stdout}\n{ran.stderr}')
 
@@ -363,10 +355,8 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     p_freeze = sub.add_parser('freeze')
     p_freeze.add_argument('--root', type=Path, default=ROOT)
-    p_freeze.add_argument('--compiler', type=Path, required=True)
-    p_freeze.add_argument('--runtime', type=Path, required=True)
-    p_freeze.add_argument('--cc', type=Path)
-    p_freeze.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
+    p_freeze.add_argument('--compiler', type=Path, default=os.getenv('HIRSEL_BIN'), required=not os.getenv('HIRSEL_BIN'))
+    p_freeze.add_argument('--runtime', type=Path, help='matching Direct target shell')
     p_check = sub.add_parser('check')
     p_check.add_argument('--root', type=Path, default=ROOT)
     p_zstd1 = sub.add_parser('zstd1', help='re-derive the A-L9 libzstd vectors of the frozen corpus')

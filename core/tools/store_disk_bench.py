@@ -12,13 +12,14 @@ import shutil
 from struct import Struct, error as StructError
 import subprocess
 import sys
+import tempfile
 import time
 
 from measurement_artifacts import allocation_linker, check, phase_allocations
-from omap_bench import PHASE_EVENTS, OutputReader, PhaseTimeout, command, kill_process_group, measure, timeout_fields, wait_process
+from omap_bench import PHASE_EVENTS, OutputReader, PhaseTimeout, check_kit_runtime, command, kill_process_group, measure, timeout_fields, wait_process
 from std_native import ROOT
 from store_r6 import Manifest, check_r6
-from store_tests import inputs
+from store_tests import inputs, native_fixture
 from timing_shield import BOARD, REGIMES, hold
 
 PROFILES = ('dev', 'release')
@@ -73,31 +74,32 @@ def parse_deadlines(parser, values):
     return deadlines
 
 
-def disk_inputs(out):
+def disk_inputs(compiler, out):
     store = ROOT / 'core/programs/store/store.hirsel'
     frozen = out / 'store.hirsel'
     frozen.write_text(store.read_text() + '\n' + (store.parent / 'disk_bench.hirsel').read_text())
-    corpus = inputs(ROOT, tests=True)
+    corpus = inputs(ROOT, tests=True, compiler=compiler)
     store_input, = (item for item in corpus['packages'][-1]['sources'] if item['file'] == str(store))
     store_input['file'] = str(frozen)
-    manifest = out / 'inputs.json'
-    manifest.write_text(json.dumps(corpus))
-    return manifest
+    return corpus
 
 
-def build_hirsel(compiler, runtime, cc, out, manifest, profile, host, env, *,
+def build_hirsel(compiler, runtime, cc, out, corpus, profile, host, env, *,
                  suffix='', launcher=(ROOT / 'tools/capped',)):
     binary = out / (profile + suffix)
-    argv = [*launcher, compiler, 'build', '--inputs', manifest,
-            '--source-core', '--source-std', '--entry', 'store@1/store/disk_bench_main',
-            '--backend', 'llvm' if profile == 'release' else 'cranelift', '--runtime', runtime,
-            '--dir', host, '--set', 'build.root_limit=1073741824', '--set', 'build.workers=1',
-            '--store', out / 'objects', '--cc', cc, '-o', binary, '--json']
-    for grant in ('Clock', 'Random', 'Tasks', 'Stdout'):
-        argv += ['--grant', grant]
-    if profile == 'release':
-        argv.append('--release')
-    command(argv, binary.with_name(binary.name + '-build.json'), env, admit=bool(launcher))
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        package = native_fixture(compiler, Path(tmp) / 'fixture', corpus, 'store@1/store/disk_bench_main', [])
+        argv = [*launcher, compiler, 'build', package, '--backend', 'direct',
+                '--dir', host, '--set', 'build.root_limit=1073741824', '--set', 'build.workers=1',
+                '-o', binary.name, '--json']
+        if cc:
+            argv += ['--cc', cc, '--runtime', runtime]
+        for grant in ('Clock', 'Random', 'Tasks', 'Stdout'):
+            argv += ['--grant', grant]
+        if profile == 'release':
+            argv.append('--release')
+        command(argv, binary.with_name(binary.name + '-build.json'), env, cwd=tmp, admit=bool(launcher))
+        Path(tmp, binary.name).replace(binary)
     return binary
 
 
@@ -496,7 +498,7 @@ def main():
     host = args.host_directory.absolute() if args.host_directory else out / 'host'
     host.mkdir(exist_ok=True)
     identity = json.loads(args.artifacts.read_text())
-    cc = ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang'
+    cc = None
     runtime = identity['runtime']
     suffix = ''
     if args.allocations:
@@ -504,8 +506,7 @@ def main():
             p.error('--allocations needs artifacts built with --allocation-counter')
         runtime = identity['allocation_runtime']
         suffix = '-allocations'
-    env = os.environ | {'HIRSEL_MEMORY_LIMIT': '2G',
-                        'LD_LIBRARY_PATH': str(ROOT / 'tools/buck2/toolchains/llvm-files/lib')}
+    env = os.environ | {'HIRSEL_MEMORY_LIMIT': '2G'}
     profiles = [FSYNC_PROFILE] if args.fsync else args.profile or PROFILES
     if args.fsync:
         deadlines[FSYNC_PHASE] = FSYNC_DEADLINE_S
@@ -514,8 +515,10 @@ def main():
         check(runtime, identity)
         build_env = env | {'HIRSEL_MEMORY_LIMIT': os.environ.get('HIRSEL_MEMORY_LIMIT', '2G')}
         if args.allocations:
-            cc = allocation_linker(cc, out)
-        manifest = disk_inputs(out)
+            cc = allocation_linker(os.getenv('CC', 'cc'), out)
+        else:
+            check_kit_runtime(identity)
+        manifest = disk_inputs(identity['compiler'], out)
         for profile in profiles:
             binary = build_hirsel(identity['compiler'], runtime, cc, out, manifest, profile, host,
                                   build_env, suffix=suffix)

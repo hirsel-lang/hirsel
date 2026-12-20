@@ -36,8 +36,6 @@ S4_DURABLE = {
     "runner": ("runner@1/runner/test_release_after_durable",),
     "store": ("store@1/store/journal_test_streams", "store@1/store/stream_quota_reopen_lost_response"),
 }
-SDK_INPUTS = ("//:runtime-contained-pic", "//tools/buck2:sdk-node", "//tools/buck2:sdk-typescript",
-              "//tools/buck2:sdk-node-types", "//tools/buck2:sdk-undici-types")
 FOREIGN_GRANTS = {
     "ffi_laws": ("Foreign=hirsel.ai/ffi_laws@1/laws/Laws",),
 }
@@ -109,12 +107,10 @@ def members(compiler):
     return hcfg.read(WORKSPACE / "hirsel.hcfg", "pkg_v1.Workspace", compiler)["members"]
 
 
-def run_test_report(command, env, output, errors):
-    output.write_bytes(b"")
-    env = env | {"HIRSEL_LAW_REPORT": str(output)}
-    with errors.open("w") as stderr:
+def run_test_report(command, env, output, errors, cwd=ROOT):
+    with output.open("w") as stdout, errors.open("w") as stderr:
         start_ns = time.monotonic_ns()
-        status = subprocess.run(command, cwd=ROOT, env=env, stdout=stderr, stderr=stderr).returncode
+        status = subprocess.run(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr).returncode
         wall_ns = time.monotonic_ns() - start_ns
     try:
         evidence = read_test_report(output)
@@ -141,28 +137,22 @@ def law_labels(package, status, tests):
     return labels or ([f"law:{package}:infra"] if status or not tests else [])
 
 
-def run_package(args, member, env, compiler_scratch):
+def run_package(args, member, env):
     package = WORKSPACE / member
-    inputs = [str(package), "--libraries", str(ROOT / "core")]
     logs = args.logs / member
     logs.mkdir(parents=True, exist_ok=True)
-    command = [str(args.compiler), "test", "--all", *inputs,
-               "--locked", "--laws", "--json", "--test-timeout", "300",
-               "--test-cache", str(args.test_cache), "--store", str(compiler_scratch / member)]
+    command = [str(args.compiler), "test", "--all", str(package.relative_to(ROOT)), "--backend", "direct",
+               "--locked", "--laws", "--json", "--test-timeout", "300", "--package-store", "core/vendor",
+               "--test-cache", str(args.test_cache)]
     manifest = hcfg.read(package / "hirsel.hcfg", "pkg_v1.Package", args.compiler)
     if hcfg.option(manifest["tests"]) is None:
         command += ['--set', 'tests.root_limit=67108864']
     for grant in FOREIGN_GRANTS.get(member, ()):
         command += ["--grant", grant]
-    with removed(compiler_scratch / member):
-        if args.mode != "workspace":
-            # The workspace lock includes content-only pins, even for a dependency-free member.
-            packages = compiler_scratch / "nightly-packages"
-            if not packages.exists():
-                shutil.copytree(ROOT / "core/vendor", packages)
-            return run_tests(member, command + ["--package-store", str(packages)], env, logs)
-        status, tests = run_test_report(command + ["--rerun"], env, logs / "tests.jsonl",
-                                        logs / "stderr.log")
+    if args.mode != "workspace":
+        return run_tests(member, command, env, logs)
+    status, tests = run_test_report(command + ["--rerun"], env, logs / "tests.jsonl",
+                                    logs / "stderr.log")
     labels = law_labels(package_id(manifest), status, tests)
     print(f"{member}: {'no tests' if status == 2 and not labels else f'exit {status}'}", flush=True)
     for label in labels:
@@ -172,15 +162,15 @@ def run_package(args, member, env, compiler_scratch):
     return labels
 
 
-def run_tests(label, command, env, logs):
-    status, tests = run_test_report(command, env, logs / "tests.jsonl", logs / "stderr.log")
+def run_tests(label, command, env, logs, cwd=ROOT):
+    status, tests = run_test_report(command, env, logs / "tests.jsonl", logs / "stderr.log", cwd)
     executed = sum(test.ran_body for test in tests or ())
     cached = sorted({test.definition for test in tests or () if test.source is Source.CACHED})
     if cached:
         test = cached[date.today().toordinal() % len(cached)]
         print(f"  repeat {test}", flush=True)
         repeated, replay = run_test_report(command + ["--exact", test, "--rerun"], env,
-                                      logs / "repeat.jsonl", logs / "repeat.stderr")
+                                      logs / "repeat.jsonl", logs / "repeat.stderr", cwd)
         status = status or repeated
         if not any(row.definition == test and row.ran_body for row in replay or ()):
             print(f"{label}: missing repeated body for {test}", flush=True)
@@ -210,11 +200,10 @@ def run_pins(args, compiler_scratch, cohorts=external_pins.COHORTS, pinset=None)
         for member, directory in located:
             logs = args.logs / "pins" / member.label
             logs.mkdir(parents=True, exist_ok=True)
-            frozen = ["--frozen", "--package-store", str(store)]
-            command = [str(args.compiler), "test", "--all", str(directory), *frozen,
+            frozen = ["--frozen", "--package-store", str(store.relative_to(compiler_scratch))]
+            command = [str(args.compiler), "test", "--all", str(directory.relative_to(compiler_scratch)), *frozen, "--backend", "direct",
                        "--laws", "--json", "--test-timeout", "300", "--test-cache", str(args.test_cache)]
-            with removed(compiler_scratch / "pins-builds" / member.label) as build:
-                tested = run_tests(member.label, command + ["--store", str(build)], env, logs)
+            tested = run_tests(member.label, command, env, logs, compiler_scratch)
             (logs / "exit.json").write_text(json.dumps(tested))
             status |= int(tested != 0)
     return status
@@ -247,10 +236,9 @@ def run_sdk_counts(compiler, logs, env, compiler_scratch, artifacts=None):
     error = None
     try:
         if artifacts is None:
-            targets = subprocess.check_output([ROOT / ".buck2/bin/buck2", "build", "-j4", "--show-json-output",
-                                               *SDK_INPUTS], cwd=ROOT, text=True)
-            outputs = json.loads(targets)
-            artifacts = [ROOT / outputs["root" + target] for target in SDK_INPUTS]
+            artifacts = [compiler.resolve().parent / "toolchain/shell",
+                         *(Path(env["HIRSEL_SDK_" + name]).resolve(strict=True)
+                           for name in ("NODE_DIST", "TYPESCRIPT", "NODE_TYPES", "UNDICI_TYPES"))]
         runtime, node, *tarballs = artifacts
         with output.open("w") as stdout, removed(compiler_scratch / "sdk") as store:
             sdk_package.check(ROOT, compiler, runtime, node, tarballs, packed_stdout=stdout,
@@ -278,11 +266,9 @@ def run_durable_counts(compiler, logs, compiler_scratch):
     for package, expected in S4_DURABLE.items():
         output = logs / f"durable-{package}.json"
         try:
-            with package_environment(package, compiler_scratch) as env, \
-                    removed(compiler_scratch / package) as store:
-                command = [compiler, "test", "--all", WORKSPACE / package, "--libraries", ROOT / "core",
-                           "--locked", "--backend", "direct", "--json", "--rerun", "--test-timeout", "300",
-                           "--store", store]
+            with package_environment(package, compiler_scratch) as env:
+                command = [compiler, "test", "--all", (WORKSPACE / package).relative_to(ROOT), "--package-store", "core/vendor",
+                           "--locked", "--backend", "direct", "--json", "--rerun", "--test-timeout", "300"]
                 for case in expected:
                     command += ["--exact", case]
                 with output.open("w") as stdout, output.with_suffix(".stderr").open("w") as stderr:
@@ -361,14 +347,14 @@ def collect_s4(compiler, logs, compiler_scratch, *, sdk=None, subjects=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("nightly", "workspace", "s4"))
-    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--compiler", type=Path, default=os.getenv("HIRSEL_BIN"), required=not os.getenv("HIRSEL_BIN"))
     parser.add_argument("--logs", type=Path, required=True)
     parser.add_argument("--test-cache", type=Path,
                         default=default_compiler_store())
     parser.add_argument("--labels", type=Path, help="workspace: write the red labels here as a JSON list")
     parser.add_argument("--compiler-scratch", type=Path, default=Path.home() / ".cache/hirsel-scratch",
-                        help="Disk directory for the run's Stores, each deleted when its member "
-                             "finishes. A law's TMPDIR uses HIRSEL_LAWS_SCRATCH_DIR or /dev/shm.")
+                        help="Scratch for external checkouts and SDK builds. A law's TMPDIR uses "
+                             "HIRSEL_LAWS_SCRATCH_DIR or /dev/shm.")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--packages", nargs="+", help="Run these nightly members alone")
     selection.add_argument("--pinset", help="Run only this nightly external cohort")
@@ -390,7 +376,6 @@ def main():
     args.compiler = args.compiler.absolute()
     args.test_cache = args.test_cache.absolute()
     args.logs = args.logs.absolute()
-    # Stores grow to many GiB, so they stay on disk, never in the tmpfs TMPDIR.
     parent = args.compiler_scratch.absolute()
     parent.mkdir(parents=True, exist_ok=True)
     scratch_owner.sweep_orphaned("law-board-", parent)
@@ -430,7 +415,7 @@ def main():
             publish([BOARD_INFRA])
             for member in selected:
                 with package_environment(member, compiler_scratch) as env:
-                    labels += run_package(args, member, env, compiler_scratch)
+                    labels += run_package(args, member, env)
                 publish(labels + [BOARD_INFRA])
 
             def completed_body(member):
@@ -438,7 +423,7 @@ def main():
                     evidence = read_test_report(args.logs / member / "tests.jsonl")
                 except ValueError:
                     return False
-                return bool(evidence.report) and any(row["phase"] == "body" for row in evidence.phases)
+                return bool(evidence.report) and any(test.ran_body for test in evidence.tests)
             bodies = sum(completed_body(member) for member in selected)
             if args.bodies is not None:
                 args.bodies.write_text(f"{bodies}\n")
@@ -449,7 +434,7 @@ def main():
             return int(bool(labels))
         for member in selected:
             with package_environment(member, compiler_scratch) as env:
-                status |= int(run_package(args, member, env, compiler_scratch) != 0)
+                status |= int(run_package(args, member, env) != 0)
         if args.packages is None:
             status |= run_pins(args, compiler_scratch)
     return status

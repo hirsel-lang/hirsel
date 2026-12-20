@@ -7,24 +7,19 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
-import sys
 import subprocess
+import sys
+import tempfile
 import time
 
-from std_native import ROOT, library_sources, wait_load
-from store_tests import vendored_package
+from measurement_artifacts import RUNTIME, sha256
+from std_native import ROOT, wait_load
+from store_tests import native_fixture
 
 PROGRAM = ROOT / 'bench/programs/omap'
 
-DEPENDENCIES = [
-    ('typenum', '1.20.1', [], []),
-    ('bitmaps', '2.1.0', ['typenum'], ['std']),
-    ('sized-chunks', '0.6.5', ['typenum', 'bitmaps'], ['std']),
-    ('rand_core', '0.6.4', [], []),
-    ('rand_xoshiro', '0.6.0', ['rand_core'], []),
-    ('im', '15.1.0', ['typenum', 'bitmaps', 'sized_chunks', 'rand_core', 'rand_xoshiro'], []),
-]
 HARDWARE_EVENTS = {'cycles:u': 'cycles', 'cache-misses:u': 'cache_misses', 'dTLB-load-misses:u': 'dtlb_load_misses'}
 PHASE_EVENTS = ','.join(('instructions:u', *HARDWARE_EVENTS))
 
@@ -37,74 +32,52 @@ def hardware_counts(row):
 EXPECTED = {'overwrite': 5000050000, 'insert': 100000, 'lookup': 5000050000, 'range': 5000000000, 'snapshots': 500500, 'bulk': 100000, 'unwrap': 100000, 'unique': 100000}
 
 
-def inputs(source, pinned=()):
-    core, std, app = [dict(name=n, version='1') for n in ('core', 'std', 'omap_bench')]
-    def library(package, signatures):
-        return dict(package=package, dependencies=[] if package == core else [core],
-                    sources=library_sources(ROOT / 'core' / package['name'], signatures))
-    pins = [vendored_package(ROOT, name) for name in pinned]
-    return dict(core=core, packages=[library(core, True), library(std, False), *pins,
-                dict(package=app, dependencies=[core, std, *(pin['package'] for pin in pins)],
-                     sources=[dict(file=str(source), modules=['main'], signatures=False)])])
+def check_kit_runtime(identity):
+    archive = Path(identity['compiler']).parent / RUNTIME
+    if sha256(archive) != identity['runtime_archive_sha256']:
+        raise ValueError(f'{archive} differs from the pinned runtime')
 
 
-def command(argv, log, env, *, admit=True):
+def omap_package(compiler, work, source):
+    package = dict(package=dict(name='local/omap_bench', version='1'),
+                   dependencies=[dict(name='std', version='1')],
+                   sources=[dict(file=str(PROGRAM / source), modules=['main'], signatures=False)])
+    return native_fixture(compiler, work / 'fixture', dict(packages=[package]),
+                          'local/omap_bench@1/main/main', [],
+                          test_limit=None if source == 'main.hirsel' else 64 << 20)
+
+
+def command(argv, log, env, *, cwd, admit=True):
     if admit:
         wait_load()
     with log.open('w') as output:
-        result = subprocess.run([str(v) for v in argv], env=env, cwd=ROOT,
+        result = subprocess.run([str(v) for v in argv], env=env, cwd=cwd,
                                 stdout=output, stderr=subprocess.STDOUT)
     if result.returncode:
         raise RuntimeError(f'{log}: exit {result.returncode}\n{log.read_text()[-5000:]}')
 
 
-def rust_build(registry, directory, profile, env, reuse=None):
-    directory.mkdir(exist_ok=True)
-    flags = ['-Copt-level=' + ('3' if profile == 'release' else '0'), '-Coverflow-checks=yes', '-Ccodegen-units=1']
-    for name, version, deps, features in DEPENDENCIES:
-        crate = name.replace('-', '_')
-        target = directory / ('lib' + crate + '.rlib')
-        if reuse:
-            target.symlink_to(reuse / target.name)
-            continue
-        source = registry / (name + '-' + version) / 'src/lib.rs'
-        if not source.is_file():
-            raise ValueError(f'missing {source}; supply --registry with the exact pinned crates')
-        argv = ['rustc', '--edition=2018', '--crate-name', crate, '--crate-type=rlib', source,
-                *flags, '-Ldependency=' + str(directory), '-o', target, '--cap-lints=allow']
-        for feature in features:
-            argv += ['--cfg', 'feature="' + feature + '"']
-        if name == 'im':
-            argv += ['--cfg', 'threadsafe']
-        for dep in deps:
-            argv += ['--extern', dep + '=' + str(directory / ('lib' + dep + '.rlib'))]
-        command([ROOT / 'tools/capped', *argv], directory / (crate + '-build.log'), env)
-    command([ROOT / 'tools/capped', 'rustc', '--edition=2024', ROOT / 'core/twins/omap.rs',
-             '--extern', 'im=' + str(directory / 'libim.rlib'), '-Ldependency=' + str(directory),
-             *flags, '-o', directory / 'omap'], directory / 'twin-build.log', env)
-
-
-def prepare_hirsel(compiler, runtime, directory, profile, env, *, cc, grant, launcher):
-    manifest = directory / 'inputs.json'
-    if not manifest.exists():
-        manifest.write_text(json.dumps(inputs(PROGRAM / 'main.hirsel')))
+def prepare_hirsel(compiler, runtime, directory, profile, env, *, grant, launcher):
     binary = directory / ('hirsel-' + profile)
-    backend = 'llvm' if profile == 'release' else 'cranelift'
-    argv = [*launcher, compiler, 'build', '--inputs', manifest,
-            '--entry', 'omap_bench@1/main/main', '--backend', backend, '--runtime', runtime,
-            '--cc', cc, '--grant', 'Stdout', '--grant', 'Clock', '--dir', grant,
-            '--debug-lines', 'on', '--store', directory / 'store', '--json', '-o', binary]
-    if profile == 'release':
-        argv += ['--release', '--set', f'build.root_limit={64 << 20}']
-    command(argv, binary.with_name(binary.name + '-build.log'), env, admit=bool(launcher))
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        package = omap_package(compiler, Path(tmp), 'main.hirsel')
+        argv = [*launcher, compiler, 'build', package, '--backend', 'direct',
+                '--grant', 'Stdout', '--grant', 'Clock', '--dir', grant,
+                '--json', '-o', binary.name]
+        if runtime:
+            argv += ['--runtime', runtime]
+        if profile == 'release':
+            argv += ['--release', '--set', f'build.root_limit={64 << 20}']
+        command(argv, binary.with_name(binary.name + '-build.log'), env, cwd=tmp, admit=bool(launcher))
+        Path(tmp, binary.name).replace(binary)
     return binary
 
 
 def refusal(compiler, directory, env):
-    manifest = directory / 'refused-inputs.json'
-    manifest.write_text(json.dumps(inputs(PROGRAM / 'resource_refused.hirsel')))
-    result = subprocess.run([str(compiler), 'check', '--inputs', str(manifest), '--json',
-                             '--store', str(directory / 'store')], env=env, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        package = omap_package(compiler, Path(tmp), 'resource_refused.hirsel')
+        result = subprocess.run([compiler, 'check', package, '--json'], cwd=tmp,
+                                env=env, capture_output=True, text=True)
     (directory / 'resource-refusal.json').write_text(result.stdout)
     (directory / 'resource-refusal.stderr').write_text(result.stderr)
     envelope = json.loads(result.stdout)
@@ -380,11 +353,10 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--compiler', type=Path, default=os.getenv('HIRSEL_BIN'), required=not os.getenv('HIRSEL_BIN'))
+    parser.add_argument('--runtime', type=Path, help='matching Direct target shell')
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--registry', type=Path)
-    parser.add_argument('--reuse-rust', type=Path)
+    parser.add_argument('--twins', type=Path, help='prebuilt controls under rust-{dev,release}/omap')
     parser.add_argument('--binary-dir', type=Path, help='measure existing frozen executables without rebuilding')
     parser.add_argument('--only-implementation', action='append', choices=['hirsel', 'btree', 'im', 'im-unique', 'arc-rewrap', 'arc-unique'])
     parser.add_argument('--samples', type=int, choices=range(1, 6), default=1)
@@ -398,12 +370,12 @@ def main():
     args = parser.parse_args()
     directory = args.out.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    env = os.environ | dict(HIRSEL_MEMORY_LIMIT='2G', HIRSEL_JOBS='1',
-                            LD_LIBRARY_PATH=str(ROOT / 'tools/buck2/toolchains/llvm-files/lib'),
-                            XDG_CACHE_HOME=str(directory / 'cache'), XDG_STATE_HOME=str(directory / 'state'),
-                            XDG_DATA_HOME=str(directory / 'data'))
-    compiler, runtime = args.compiler.resolve(), args.runtime.resolve()
-    registry = args.registry or next((Path.home() / '.cargo/registry/src').glob('*/im-15.1.0')).parent
+    env = os.environ | dict(HIRSEL_MEMORY_LIMIT='2G', HIRSEL_JOBS='1')
+    compiler = args.compiler.resolve()
+    runtime = args.runtime.resolve() if args.runtime else None
+    controls = not args.only_implementation or set(args.only_implementation) != {'hirsel'}
+    if args.prepare and controls and not args.twins:
+        parser.error('supply --twins or select --only-implementation hirsel')
     if args.check_refusal:
         refusal(compiler, directory, env)
     if args.prepare:
@@ -411,11 +383,13 @@ def main():
         for profile in ('dev', 'release'):
             if args.only_profile and args.only_profile != profile:
                 continue
-            prepare_hirsel(compiler, runtime, directory, profile, env,
-                           cc=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang',
-                           grant=directory / 'host', launcher=[ROOT / 'tools/capped'])
-            rust_build(registry, directory / ('rust-' + profile), profile, env,
-                       args.reuse_rust.resolve() / ('rust-' + profile) if args.reuse_rust else None)
+            if not args.only_implementation or 'hirsel' in args.only_implementation:
+                prepare_hirsel(compiler, runtime, directory, profile, env,
+                               grant=directory / 'host', launcher=[ROOT / 'tools/capped'])
+            if controls:
+                relative = Path('rust-' + profile) / 'omap'
+                (directory / relative.parent).mkdir(exist_ok=True)
+                shutil.copy2(args.twins / relative, directory / relative)
     if args.measure or args.profile:
         binaries = args.binary_dir.resolve() if args.binary_dir else directory
         rows = []

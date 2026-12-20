@@ -14,7 +14,6 @@ from fault_fixture import checked, run_fixture
 SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'index-build', 'catch-up',
              'publication-retain', 'publication-release')
 CRASH_LIMIT = 64 * 1024 * 1024
-DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
 NIGHTLY_SEEDS = 4
@@ -69,43 +68,38 @@ def entry_grants(manifest, entry, directory):
 
 def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                 limit=CRASH_LIMIT, *, output=None):
-    build = work / (engine + '-crash' + ('' if limit == CRASH_LIMIT else f'-{limit}'))
-    build.mkdir()
-    prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files')).resolve()
-    cc = (cc or (prefix / 'bin/hirsel-clang')).resolve()
-    support = build / 'fixture.o'
-    headers = root / 'crates/hirsel-core-rt/include'
-    checked([str(cc), '-c', '-fPIC', '-ffunction-sections', '-fdata-sections', '-I', str(headers),
-             str(root / 'core/tools' / adapter), '-o', str(support)], environment,
-            engine=engine, case=f'{entry}:provider', fixture=False)
-    (build / 'runtime.a').symlink_to(runtime.resolve())
-    # The compiler links the sealed data decode component it finds beside the
-    # runtime archive, so law.a keeps the runtime's companion.
-    component = runtime.resolve().with_name(DECODE_COMPONENT)
-    if not component.is_file():
-        raise RuntimeError(f'{runtime}: no {DECODE_COMPONENT} beside the crash runtime')
-    (build / DECODE_COMPONENT).symlink_to(component)
-    link_env = dict(os.environ if environment is None else environment)
-    link_env['LD_LIBRARY_PATH'] = f"{prefix / 'lib'}:{link_env.get('LD_LIBRARY_PATH', '')}"
-    subprocess.run([prefix / 'bin/llvm-ar', '-M'], cwd=build, env=link_env, text=True, check=True,
-                   input='CREATE law.a\nADDLIB runtime.a\nADDMOD fixture.o\nSAVE\nEND\n')
-    executable = build / 'store' if output is None else output.resolve()
-    package = ['--inputs', str(manifest), '--entry', entry]
-    if entry.startswith('hirsel.ai/store_crash@1/runner_crash/'):
-        from store_tests import place_fixture
+    from case_progress import run_case
+    from store_tests import native_fixture
 
-        package = place_fixture(build / 'fixture', json.loads(manifest.read_text()), entry)
-    command = [str(compiler.resolve()), 'build', *package, '--source-core', '--source-std',
-               '--backend',
-               'llvm' if engine == 'llvm-release' else engine, '--runtime', str(build / 'law.a'),
-               '--cc', str(cc), '--store', str(build / 'objects'), '--set', f'build.root_limit={limit}',
-               *entry_grants(manifest, entry, build), '-o', str(executable), '--json']
-    if engine == 'llvm-release' or (engine == 'llvm' and adapter == 'runner_crash.c'):
+    compiler = compiler.resolve()
+    build = work / ('direct-crash' + ('' if limit == CRASH_LIMIT else f'-{limit}'))
+    build.mkdir()
+    corpus = json.loads(manifest.read_text())
+    exports = []
+    if entry.startswith('hirsel.ai/store_crash@1/runner_crash/'):
+        from store_tests import hcfg
+
+        declared = hcfg.package(root / 'core/programs/store-crash', compiler)['program']['exports']
+        exports = [(label, hcfg.option(row['module']) or 'main', row['function'])
+                   for label, row in declared if row['role']['case'] == 'Replay']
+    package = native_fixture(compiler, build / 'fixture', corpus, entry, exports)
+    executable = build / 'store'
+    command = [compiler, 'build', package, '--backend', 'direct', '--runtime', runtime.resolve(),
+               '--set', f'build.root_limit={limit}', *entry_grants(manifest, entry, build.resolve()),
+               '-o', executable.name, '--json']
+    if engine.endswith('-release') or (engine == 'llvm' and adapter == 'runner_crash.c'):
         command.append('--release')
-    result = checked(command, environment, engine=engine, case=f'{entry}:build', fixture=False)
+    if cc:
+        command.extend(['--cc', cc.resolve()])
+    result = run_case(f'{entry}:build', 'direct', command, cwd=build, env=environment,
+                      capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f'{shlex.join(map(str, command))} exited {result.returncode}\n{result.stdout}{result.stderr}')
     report = json.loads(result.stdout)['result'] or {}
     if not report.get('accepted') or not report.get('native', {}).get('linked'):
         raise RuntimeError(result.stdout)
+    if output is not None:
+        return Path(shutil.copy2(executable, output.resolve()))
     return executable
 
 
@@ -151,7 +145,7 @@ def compile_damage(args, work, kind, engine):
     root = Path(__file__).resolve().parents[2]
     work.mkdir()
     manifest = work / 'inputs.json'
-    manifest.write_text(json.dumps(inputs(root, tests=True)))
+    manifest.write_text(json.dumps(inputs(root, tests=True, compiler=args.compiler.resolve())))
     return build_crash(root, args.compiler, args.runtime, None, manifest, work, engine,
                        f'store@1/store/{kind}_crash_main', None, 'store_crash.c')
 
@@ -161,7 +155,8 @@ def prepare_sweep(args):
     bundle.mkdir()
     with tempfile.TemporaryDirectory(prefix='w2-build-') as scratch:
         for kind in ('disk', 'journal'):
-            executable = compile_damage(args, Path(scratch) / kind, kind, 'llvm-release')
+            executable = compile_damage(args, Path(scratch) / kind, kind, 'direct-release')
+            count_cuts(executable, 'genesis' if kind == 'disk' else 'journal', 'direct-release', None)
             shutil.copy2(executable, bundle / kind)
     for name in ('store_crash_tests.py', 'fault_fixture.py', 'case_progress.py'):
         shutil.copy2(Path(__file__).with_name(name), bundle / name)
@@ -175,7 +170,7 @@ def sweep(bundle, first_seed):
         executable = bundle / kind
         for scenario in scenarios:
             try:
-                count, _ = count_cuts(executable, scenario, 'llvm-release', env)
+                count, _ = count_cuts(executable, scenario, 'direct-release', env)
             except RuntimeError as error:
                 print(error, flush=True)
                 failed += 1
@@ -188,8 +183,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     build = commands.add_parser('prepare')
-    build.add_argument('--compiler', type=Path, required=True)
-    build.add_argument('--runtime', type=Path, required=True)
+    build.add_argument('--compiler', type=Path, default=os.getenv('HIRSEL_BIN'), required=not os.getenv('HIRSEL_BIN'))
+    build.add_argument('--runtime', type=Path, required=True, help='Direct shell with the W2 fault provider')
     build.add_argument('--bundle', type=Path, required=True)
     campaign = commands.add_parser('sweep')
     campaign.add_argument('first_seed', type=int)

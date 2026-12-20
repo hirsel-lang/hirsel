@@ -342,7 +342,7 @@ def check_host(arm):
     require(os.geteuid() != 0, "use an unprivileged user on a disposable guest")
     home = Path.home()
     for path in (".hirsel", ".config/hirsel", ".local/share/hirsel", ".local/state/hirsel",
-                 ".cache/hirsel", ".local/state/hirsel-boat", ".config/hirsel/buck2-remote-config",
+                 ".cache/hirsel", ".local/state/hirsel-boat",
                  ".ssh/id_ed25519"):
         require(not (home / path).exists(), f"clean guest required, found {home / path}")
     require(not shutil.which("hirsel"), "clean guest required, found hirsel on PATH")

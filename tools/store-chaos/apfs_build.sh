@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
-# Cross-link the same checkout's real Directory Store and Darwin provider.
 set -euo pipefail
 
+cd "$(dirname "$0")/../.."
+source tools/store-chaos/linux_build.sh
 output=$1
-driver=//:hirsel-native
-runtime='//:core-disk-fault-runtime-archives[aarch64-apple-darwin]'
-kit=//tools/buck2/native-toolchain:kit
-outputs=$(.buck2/bin/buck2 build -j4 --show-json-output "$driver" "$runtime" "$kit")
-path_for() { jq -er --arg target "root$1" '.[$target]' <<< "$outputs"; }
-compiler=$(path_for "$driver")
-archive=$(path_for "$runtime")
-link_kit=$(path_for "$kit")
-prefix="$output/toolchain"
-fixture="$output/fixture"
-mkdir -p "$output"
-python3 tools/buck2/native-toolchain/darwin_sync_ban.py \
-  tools/buck2/native-toolchain/link_kit.py tools/buck2/toolchains/llvm-files "$archive"
-"$compiler" core-product --install "$prefix" --runtime "$archive" \
-  --target aarch64-apple-darwin --link-kit "$link_kit"
-python3 tools/store-chaos/build.py "$prefix/hirsel" "$fixture" --target aarch64-apple-darwin
-file "$fixture"
+compiler=$(realpath -- "${HIRSEL_BIN:-$(command -v hirsel)}")
+runtime=${HIRSEL_DISK_FAULT_RUNTIME:?supply the Darwin Direct shell with the disk fault provider}
+archive=${HIRSEL_DISK_FAULT_ARCHIVE:?supply the Darwin runtime archive for the durability check}
+[[ -s $archive ]] || { echo "missing Darwin archive: $archive" >&2; exit 1; }
+
+# Check every member, including those the fixture link does not reach.
+symbols=$(mktemp)
+trap 'rm -f -- "$symbols" "$symbols.err"' EXIT
+"${LLVM_NM:-llvm-nm}" --undefined-only --print-file-name --no-sort "$archive" >"$symbols" 2>"$symbols.err" || {
+  cat "$symbols.err" >&2
+  exit 1
+}
+if grep -Ev '^$|: no symbols$' "$symbols.err" >&2; then
+  exit 1
+fi
+if grep -E '[[:space:]]_(fsync|fdatasync)$' "$symbols" >&2; then
+  echo 'Darwin durability requires fcntl(F_FULLFSYNC)' >&2
+  exit 1
+fi
+build_disk_fixture "$output" aarch64-apple-darwin "$compiler" "$runtime"
+file "$output/fixture"

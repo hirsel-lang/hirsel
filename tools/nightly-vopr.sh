@@ -2,8 +2,8 @@
 # The nightly VOPR's steps, run by .github/workflows/vopr.yml:
 #
 #   nightly-vopr.sh build BUILT
-#     Build the toolchain, both runtimes and the W2 crash
-#     runtime once, and stage them in BUILT for every shard.
+#     Stage the installed native kit and the private W2 crash
+#     runtime in BUILT for every shard.
 #   nightly-vopr.sh shard RUN SHARD SHARDS BLOCK BUILT [--law DEFINITION]...
 #     Prepare the shard's laws, replay their earlier reds, run the night's
 #     controls on shard 0, then sweep fresh seeds until HIRSEL_VOPR_MINUTES
@@ -21,8 +21,6 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 checkout=$PWD
 release=nightly-vopr
-targets=(hirsel-toolchain runtime-contained-pic runtime-record-pic
-         core-store-crash-runtime hirsel-fault-laws)
 
 usage() {
   sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -47,29 +45,22 @@ build() {
   local built
   built=$(realpath -m -- "$1")
   mkdir -p "$built"
-  local log="$built/build.log" outputs
-  outputs=$(.buck2/bin/buck2 build -j4 --show-json-output "${targets[@]/#/root//:}" 2> >(tee -a "$log" >&2))
-  printf '%s\n' "$outputs" >> "$log"
-  # One line per target: its staged output, relative to BUILT.
-  python3 -c '
-import json, shutil, sys
-from pathlib import Path
-built = Path(sys.argv[1])
-outputs = json.loads(sys.argv[2])
-with (built / "paths").open("w") as paths:
-    for target in sys.argv[3:]:
-        source = Path(outputs["root//:" + target]).resolve(strict=True)
-        copy = built / target / source.name
-        copy.parent.mkdir(parents=True)
-        if source.is_dir():
-            shutil.copytree(source, copy)
-        else:
-            shutil.copy2(source, copy)
-            if source.suffix == ".a":
-                component = source.with_name("libhirsel_data_decode_component.a")
-                shutil.copy2(component, copy.parent / component.name)
-        print(copy.relative_to(built), file=paths)
-' "$built" "$outputs" "${targets[@]}"
+  (
+    local compiler kit
+    compiler=$(realpath -- "${HIRSEL_BIN:-$(command -v hirsel)}")
+    kit=$(dirname "$compiler")
+    [[ -x $compiler && -s $kit/toolchain/shell ]] || {
+      echo "set HIRSEL_BIN to a native Hirsel kit" >&2
+      exit 1
+    }
+    "$compiler" version --json
+    mkdir "$built/kit"
+    cp -L "$compiler" "$built/kit/hirsel"
+    cp -RL "$kit"/{toolchain,lib,libexec,runtime} "$built/kit/"
+    if [[ -n ${HIRSEL_STORE_CRASH_RUNTIME:-} ]]; then
+      install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
+    fi
+  ) 2>&1 | tee "$built/build.log"
 }
 
 shard() {
@@ -105,12 +96,12 @@ shard() {
   mkdir "$TMPDIR"
   printf '%s\n' 'host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))' > "$HIRSEL_NETWORK_SETTINGS"
   export TMPDIR HIRSEL_NETWORK_SETTINGS
-  export LLVM_SYS_231_PREFIX="$checkout/tools/buck2/toolchains/llvm-files"
-  export LD_LIBRARY_PATH="$LLVM_SYS_231_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  local paths
-  readarray -t paths < "$built/paths"
-  local compiler="$built/${paths[0]}/hirsel" runtime="$built/${paths[1]}" recording="$built/${paths[2]}"
-  local crash_runtime="$built/${paths[3]}" fault_compiler="$built/${paths[4]}"
+  local compiler="$built/kit/hirsel" runtime="$built/kit/toolchain/shell"
+  local crash_runtime="$built/w2-shell"
+  if (( shard == 0 && ${#law_filter[@]} == 0 )) && [[ ! -s $crash_runtime ]]; then
+    echo "full VOPR needs HIRSEL_STORE_CRASH_RUNTIME at build time (private Direct W2 shell)" >&2
+    exit 1
+  fi
 
   # The realtime members come from the one revision their pinset binds, so both the
   # inventory and the preparation read the pinset of this commit. Their fetched
@@ -136,7 +127,7 @@ shard() {
   fi
   phase=prepare
   "${step[@]}" prepare -- python3 core/tools/sim_campaign.py --compiler "$compiler" \
-    --runtime "$runtime" --recording-runtime "$recording" --work "$scratch/prepared" \
+    --work "$scratch/prepared" \
     --nightly-results "$run" "${external[@]}" "${seed_budget[@]}" "${law_args[@]}"
   manifest="$scratch/prepared/manifest.json"
   if [[ ! -s $manifest ]]; then
@@ -161,10 +152,10 @@ shard() {
       tar -C "$scratch/last-green-w2" --zstd -xf "$scratch/last-green-w2.tar.zst"
     fi
     "${step[@]}" "$phase" -- python3 core/tools/store_cross_build.py reopen \
-      --compiler "$fault_compiler" --runtime "$crash_runtime" \
+      --compiler "$compiler" --runtime "$crash_runtime" \
       --stage-bins "$scratch/w2-bins" --saved "$scratch/last-green-w2" \
       --output "$run/cross-build.jsonl" || status=$?
-    "${step[@]}" "$phase" -- python3 core/tools/vopr_nightly_negative.py "$fault_compiler" "$runtime" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
       "$manifest" "$scratch/negative" "$run/negative.jsonl" \
       --disk-bin "$scratch/w2-bins/disk" || status=$?
     if [[ -x "$scratch/w2-bins/disk" && -x "$scratch/w2-bins/journal" ]]; then
@@ -173,13 +164,12 @@ shard() {
         --commit "$(git rev-parse HEAD)" \
         --stage "$run/cross-build-stage" || status=$?
     fi
-    "${step[@]}" "$phase" -- "$fault_compiler" test core/programs/store --libraries core \
-      --source-core --source-std --cc "$LLVM_SYS_231_PREFIX/bin/hirsel-clang" \
-      --backend cranelift --runtime "$runtime" --filter /test_ace_exhaustive_ --rerun --json \
+    "${step[@]}" "$phase" -- "$compiler" test core/programs/store --all --package-store core/vendor \
+      --backend direct --filter /test_ace_exhaustive_ --rerun --json \
       >"$run/ace.json" || status=$?
-    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?
-    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
       "$scratch/runner-events-witness" "$run/runner-events-witness.jsonl" --runner-events || status=$?
   fi
 
