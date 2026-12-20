@@ -855,3 +855,466 @@ fn built_program_limits_the_plan_to_package_and_explicit_grants() {
         assert(!option.is_some(compiler_flags_core.built_request(commands, bad)))
     }
 }
+
+// Refusal envelopes, checked against the schema `help COMMAND --json` publishes for COMMAND.
+
+fn schema_get(v: schema.Value, k: String) -> Option[schema.Value] {
+    let Obj(members) = v else {
+        return None
+    }
+    for m in members {
+        if m.key == k {
+            return Some(clone(m.value))
+        }
+    }
+    None
+}
+
+fn json_kind(x: std.json.Json) -> String {
+    match x {
+        Null => "null",
+        False | True => "boolean",
+        Num(_) => if std.json.as_u64(x) != None {
+            "integer"
+        } else {
+            "number"
+        },
+        Str(_) => "string",
+        Arr(_) => "array",
+        Obj(_) => "object",
+    }
+}
+
+fn same_value(s: schema.Value, x: std.json.Json) -> bool {
+    match s {
+        Null() => json_kind(x) == "null",
+        Bool(b) => std.json.as_bool(x) == Some(b),
+        Int(n) => std.json.as_u64(x) == Some(n),
+        Str(t) => match std.json.as_text(x) {
+            Some(given) => given == t,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn type_admits(name: String, kind: String) -> bool {
+    name == kind || (name == "number" && kind == "integer")
+}
+
+fn conforms_all(defs: schema.Value, s: schema.Value, key: String, x: std.json.Json) -> u64 {
+    let Some(Arr(options)) = schema_get(s, key) else {
+        return 0
+    }
+    let mut passed = 0u64
+    for o in options {
+        if conforms(defs, o, x) {
+            passed += 1
+        }
+    }
+    passed
+}
+
+fn count_of(s: schema.Value, key: String) -> u64 {
+    match schema_get(s, key) {
+        Some(Arr(options)) => list.len(options),
+        _ => 0,
+    }
+}
+
+/// JSON Schema 2020-12 for the keywords the published CLI schema uses; `pattern` is
+/// left to `enum`, which every pattern in it accompanies.
+fn conforms(defs: schema.Value, s: schema.Value, x: std.json.Json) -> bool {
+    if let Some(Str(target)) = schema_get(s, "$ref") {
+        let Some(name) = string.strip_prefix(target, "#/$defs/") else {
+            return false
+        }
+        let Some(def) = schema_get(defs, name) else {
+            return false
+        }
+        if !conforms(defs, def, x) {
+            return false
+        }
+    }
+    let kind = json_kind(x)
+    match schema_get(s, "type") {
+        Some(Str(name)) => if !type_admits(name, kind) {
+            return false
+        },
+        Some(Arr(names)) => {
+            let mut admitted = false
+            for n in names {
+                if let Str(name) = n {
+                    admitted = admitted || type_admits(name, kind)
+                }
+            }
+            if !admitted {
+                return false
+            }
+        },
+        _ => {},
+    }
+    if let Some(Arr(choices)) = schema_get(s, "enum") {
+        let mut found = false
+        for c in choices {
+            found = found || same_value(c, x)
+        }
+        if !found {
+            return false
+        }
+    }
+    if let Some(c) = schema_get(s, "const") {
+        if !same_value(c, x) {
+            return false
+        }
+    }
+    if let Some(Int(n)) = schema_get(s, "minLength") {
+        if let Some(t) = std.json.as_text(x) {
+            if string.byte_len(t) < n {
+                return false
+            }
+        }
+    }
+    if let Some(Int(n)) = schema_get(s, "minimum") {
+        if kind == "integer" && std.json.as_u64(x) == None {
+            return false
+        }
+        if let Some(v) = std.json.as_u64(x) {
+            if v < n {
+                return false
+            }
+        }
+    }
+    if let Obj(ms) = x {
+        if let Some(Arr(required)) = schema_get(s, "required") {
+            for r in required {
+                if let Str(name) = r {
+                    if let None = std.json.find(ms, name) {
+                        return false
+                    }
+                }
+            }
+        }
+        let properties = schema_get(s, "properties")
+        for m in ms {
+            let key = core.text.as_string(m.key)
+            let declared = match view properties {
+                Some(p) => schema_get(p, key),
+                None => None,
+            }
+            match declared {
+                Some(d) => if !conforms(defs, d, m.value) {
+                    return false
+                },
+                None => if let Some(Bool(false)) = schema_get(s, "additionalProperties") {
+                    return false
+                },
+            }
+        }
+    }
+    if let Some(n) = std.json.array_len(x) {
+        if let Some(Int(least)) = schema_get(s, "minItems") {
+            if n < least {
+                return false
+            }
+        }
+        if let Some(Int(most)) = schema_get(s, "maxItems") {
+            if n > most {
+                return false
+            }
+        }
+        let items = schema_get(s, "items")
+        let contains = schema_get(s, "contains")
+        let mut contained = false
+        for i in 0u64 .. n {
+            let Some(item) = std.json.array_get(x, i) else {
+                return false
+            }
+            if let Some(each) = view items {
+                if !conforms(defs, clone(each), item) {
+                    return false
+                }
+            }
+            if let Some(c) = view contains {
+                contained = contained || conforms(defs, clone(c), item)
+            }
+        }
+        if option.is_some(contains) && !contained {
+            return false
+        }
+    }
+    if conforms_all(defs, s, "allOf", x) != count_of(s, "allOf") {
+        return false
+    }
+    if count_of(s, "anyOf") > 0 && conforms_all(defs, s, "anyOf", x) == 0 {
+        return false
+    }
+    if count_of(s, "oneOf") > 0 && conforms_all(defs, s, "oneOf", x) != 1 {
+        return false
+    }
+    if let Some(condition) = schema_get(s, "if") {
+        if conforms(defs, condition, x) {
+            if let Some(then) = schema_get(s, "then") {
+                return conforms(defs, then, x)
+            }
+        }
+    }
+    true
+}
+
+fn def(name: String) -> schema.Value {
+    schema.object([("$ref", schema.text("#/$defs/\(name)"))])
+}
+
+fn u64_at(x: std.json.Json, key: String) -> Option[u64] {
+    match std.json.field(x, key) {
+        Some(v) => std.json.as_u64(v),
+        None => None,
+    }
+}
+
+fn text_at(x: std.json.Json, key: String) -> String {
+    match std.json.field(x, key) {
+        Some(v) => match std.json.as_text(v) {
+            Some(t) => clone(t),
+            None => "",
+        },
+        None => "",
+    }
+}
+
+/// Why `out` is not a refusal `help COMMAND --json` admits for `command`, or Ok.
+fn refusal_fault(
+    commands: List[table.Command],
+    command: String,
+    out: String,
+) -> Result[(), String] {
+    let Some(index) = table.find(commands, command) else {
+        return Error("no command \(command)")
+    }
+    let published = schema.record(describe.describe(commands, index))
+    let Some(result) = schema_get(published, "result") else {
+        return Error("no published result")
+    }
+    let defs = schema.shared_defs()
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(out)) else {
+            return Error("not JSON")
+        }
+        let Obj(ms) = doc else {
+            return Error("not an object")
+        }
+        for m in ms {
+            let key = core.text.as_string(m.key)
+            if !list.contains(
+                [
+                    "v",
+                    "command",
+                    "contract",
+                    "exit",
+                    "exit_class",
+                    "outcome",
+                    "result",
+                    "diagnostics",
+                    "error",
+                    "next",
+                ],
+                key,
+            ) {
+                return Error("unpublished member \(key)")
+            }
+        }
+        if u64_at(doc, "v") != Some(2) {
+            return Error("v is not 2")
+        }
+        if text_at(doc, "command") != command {
+            return Error("command is not \(command)")
+        }
+        let contract = text_at(doc, "contract")
+        let advertised = match schema_get(result, "contract") {
+            Some(Str(c)) => c,
+            _ => "",
+        }
+        if contract != advertised && contract != "plan" {
+            return Error("contract \(contract) is not \(advertised) or plan")
+        }
+        let checks = [("exit_class", "ExitClass"), ("outcome", "Outcome"), ("error", "Refusal")]
+        for (key, name) in checks {
+            let Some(v) = std.json.field(doc, key) else {
+                return Error("missing \(key)")
+            }
+            if !conforms(defs, def(name), v) {
+                return Error("\(key) is not a published \(name)")
+            }
+        }
+        let Some(outcome) = std.json.field(doc, "outcome") else {
+            return Error("missing outcome")
+        }
+        if text_at(outcome, "effect") != "none" {
+            return Error("a refusal reports an effect")
+        }
+        let Some(error) = std.json.field(doc, "error") else {
+            return Error("missing error")
+        }
+        let class = text_at(doc, "exit_class")
+        if text_at(error, "exit_class") != class {
+            return Error("error.exit_class differs from exit_class")
+        }
+        let Some(diagnostics) = std.json.field(doc, "diagnostics") else {
+            return Error("missing diagnostics")
+        }
+        let listed = schema
+            .object([
+            ("type", schema.text("array")),
+            ("minItems", Int(1)),
+            ("items", def("Diagnostic")),
+        ])
+        if !conforms(defs, listed, diagnostics) {
+            return Error("diagnostics are not published Diagnostics")
+        }
+        let Some(next) = std.json.field(doc, "next") else {
+            return Error("missing next")
+        }
+        if std.json.array_len(next) == None {
+            return Error("next is not an array")
+        }
+        let Some(exit) = u64_at(doc, "exit") else {
+            return Error("exit is not a status")
+        }
+        let forwards = match schema_get(result, "exit_forwarded") {
+            Some(Bool(b)) => b,
+            _ => false,
+        }
+        if class == "forwarded" {
+            if !forwards {
+                return Error("\(command) does not forward a status")
+            }
+            return Ok(())
+        }
+        let mut advertised_exit = false
+        if let Some(Arr(codes)) = schema_get(result, "exit_codes") {
+            for c in codes {
+                if let Int(n) = c {
+                    advertised_exit = advertised_exit || n == exit
+                }
+            }
+        }
+        if !advertised_exit {
+            return Error("exit \(exit) is not advertised for \(command)")
+        }
+        for c in table.exit_classes() {
+            if table.exit_name(c) == class && table.exit_code(c) != exit {
+                return Error("exit \(exit) is not \(class)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn conforming(commands: List[table.Command], command: String, out: render.Output) {
+    if let Error(why) = refusal_fault(commands, command, out.out) {
+        fail("\(command): \(why): \(out.out)")
+    }
+}
+
+@test
+fn every_refusal_conforms_to_the_published_schema() {
+    let commands = table.table()
+    // The parser's refusals.
+    conforming(commands, "check", expect_done(commands, ["check", "--no-such-option", "--json"]))
+    conforming(commands, "check", expect_done(commands, ["check", "--watch", "--remote", "--json"]))
+    // `check --watch --show-settings` and `test --watch` without a local package.
+    conforming(
+        commands,
+        "check",
+        watch_cli.json_watch_invalid(
+            "check",
+            "read",
+            "--watch requires a local check or test of the current sources",
+        ),
+    )
+    // Package edits: invalid operands, a refused fetch, an ungranted update.
+    conforming(
+        commands,
+        "add",
+        dep_edit_core.dep_error_output(
+            "add",
+            true,
+            Class(Invalid()),
+            "invalid_input",
+            "add requires at least one SOURCE",
+            None,
+            true,
+        ),
+    )
+    conforming(
+        commands,
+        "add",
+        dep_edit_core.dep_error_output(
+            "add",
+            false,
+            Class(Negative()),
+            "network",
+            "remote sources are refused offline",
+            Some("arguments"),
+            true,
+        ),
+    )
+    conforming(
+        commands,
+        "update",
+        dep_edit_core.dep_error_output(
+            "update",
+            true,
+            Class(NeedsFlag()),
+            "authority_denied",
+            "lib reaches Net",
+            None,
+            true,
+        ),
+    )
+    // `fix` and `fix --dry-run` outside a package.
+    conforming(
+        commands,
+        "fix",
+        dep_edit_core.fix_error_output("fix", false, true, "no hirsel.hdata found"),
+    )
+    conforming(
+        commands,
+        "fix",
+        dep_edit_core.fix_error_output("fix", true, true, "no hirsel.hdata found"),
+    )
+    // `secret status` on a host without machine sealing; it reads no secret.
+    let supplied.Secret(request) = main.answer(commands, ["secret", "status", "--json"]) else {
+        fail("expected supplied.Secret")
+    }
+    let Ok(secret_cli.Boundary(output: sealed)) = secret_cli.plan_secret(commands, request) else {
+        fail("expected the secret status boundary")
+    }
+    conforming(commands, "secret status", sealed)
+
+    // The malformed shapes the checker must refuse.
+    let good = dep_edit_core.fix_error_output("fix", false, true, "no hirsel.hdata found").out
+    let malformed = [
+        replace_once(good, "\"retry\":{\"kind\":\"none\"}", "\"retry\":\"none\""),
+        replace_once(good, ",\"retry\":{\"kind\":\"none\"}", ""),
+        replace_once(good, "\"retry\":{\"kind\":\"none\"}", "\"retry\":{\"kind\":\"after\"}"),
+        replace_once(
+            good,
+            "\"code\":\"edit_failed\",\"exit_class\"",
+            "\"code\":\"refused\",\"exit_class\"",
+        ),
+        replace_once(good, "\"kind\":\"refusal\"", "\"kind\":\"package\""),
+        replace_once(good, "\"exit\":1,", "\"exit\":2,"),
+        replace_once(good, "\"exit\":1,", "\"exit\":3,"),
+        replace_once(good, "\"effect\":\"none\"", "\"effect\":\"committed\""),
+        replace_once(good, "\"diagnostics\":[{", "\"diagnostics\":[],\"x\":[{"),
+        replace_once(good, ",\"message\":\"no hirsel.hdata found\",\"retry\"", ",\"retry\""),
+    ]
+    for bad in malformed {
+        assert(bad != good)
+        if let Ok(()) = refusal_fault(commands, "fix", bad) {
+            fail("admitted: \(bad)")
+        }
+    }
+}
