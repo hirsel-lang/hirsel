@@ -10,7 +10,7 @@ link_flags=()
 if [[ $arch == aarch64 ]]; then
     cc=aarch64-linux-gnu-gcc
     runner=(qemu-aarch64-static -L /usr/aarch64-linux-gnu)
-    link_flags=(-Wl,-z,common-page-size=65536)
+    link_flags=("-Wl,-z,common-page-size=65536")
 fi
 target=$here/../../tools/target-shell
 nm -g --defined-only "$d/runtime.o" | awk 'NF==3 {print $3}' | sort > "$d/exports"
@@ -51,6 +51,8 @@ for kind in network sim; do
     sort -cu "$prefix.linked"
     grep -Fxq hirsel_core_secret_sign_key_from_seed "$prefix.linked"
     grep -Fxq hirsel_core_provide_process "$prefix.linked"
+    grep -Fxq hirsel_core_provide_exec_op "$prefix.linked"
+    grep -Fxq hirsel_core_places_within "$prefix.linked"
     grep -Fxq hirsel_core_schedule_retire "$prefix.linked"
     status=0
     "${runner[@]}" "$prefix.shell" || status=$?

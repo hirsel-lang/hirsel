@@ -385,3 +385,31 @@ and Capacity (5, with requested and available in `value` and `written`).
 Retirement denies a missing schedule or unsupported mode, returns Invalid
 for an inapplicable space and returns Spent on repeated retirement.
 Both operations use the existing host I/O slot.
+
+## Served Exec and Places prefixes
+
+The global ELF function `hirsel_core_provide_exec_op` marks support for
+`hirsel_core_host_io(ctx, 230, 0, n, 0, site)`. The operand is a byte count,
+including zero. The existing `hirsel_core_provide_exec` charges a saturating
+`n + 32`. Success returns a virtual Exec in `value` and its port in `written`.
+Capacity returns zero in `value` and the available bytes in `written`.
+Spawn, signal and wait dispatch to the kind 7 port. No process is started
+by the shell. A nonzero handle or mode is denied.
+
+The global ELF function `hirsel_core_places_within` marks support for
+`hirsel_core_host_io(ctx, 231, parent, bytes, 0, site)`. The operand borrows
+a Bytes header. The new Places in `value` retains a copy of the binary
+prefix, its parent and the original provider until run teardown. Its
+operation mask is empty when the prefix conflicts with any ancestor or
+the caller birth. A shorter or empty prefix cannot widen authority.
+The current limit pays 32 bytes plus the new prefix length. Capacity
+returns error 2 with requested and available in `value` and `written`.
+An invalid parent, null header or nonzero mode returns error 1.
+
+A kind 17 launch parameter needs the launcher's connected Unix stream in
+`HIRSEL_PLACES`. The requirement index selects the provider parameter.
+The high bit of the ordinal denotes a called grant. Direct has no caller
+birth metadata at OS startup, so these grants start with no operations.
+A trusted native provider can bind a validated, length-prefixed caller
+birth. Narrowing performs no stream I/O. Both operations reuse the
+existing host I/O slot.
