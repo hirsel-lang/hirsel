@@ -1,0 +1,241 @@
+// Match WSL mount records by the open descriptor's mount id. The directory
+// may have been renamed or removed since the launcher granted it.
+extern fn fopen(path: u64, mode: u64) -> u64 noalloc
+extern fn getline(line: u64, capacity: u64, stream: u64) -> u64 noalloc
+extern fn fclose(stream: u64) -> i32 noalloc
+
+const mountinfo_path: Inline[u64,3] = [0x65732f636f72702f, 0x746e756f6d2f666c, 0x6f666e69]
+const virtio_path: Inline[u64,3] = [0x6c73772f6e75722f, 0x666f69747269762f, 0x2f73]
+
+@private_kernel
+fn token_end(p: u64, end: u64, delimiter: u64) -> u64 noalloc {
+    let mut i = p
+    while i < end && rt.load8(i) != delimiter { i = i + 1 }
+    i
+}
+
+@private_kernel
+fn drive_path(p: u64, n: u64) -> bool noalloc {
+    n >= 2 && (rt.load8(p) | 32) >= 97 && (rt.load8(p) | 32) <= 122 && rt.load8(p + 1) == 58
+}
+
+@private_kernel
+fn windows_share(p: u64, n: u64) -> bool noalloc {
+    let braces = n == 38 && rt.load8(p) == 123 && rt.load8(p + 37) == 125
+    let mut ok = braces || n == 36
+    let start = if braces { p + 1 } else { p }
+    let mut i = 0
+    while ok && i < 36 {
+        let ch = rt.load8(start + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { ok = ch == 45 }
+        else { ok = (48 <= ch && ch <= 57) || (97 <= (ch | 32) && (ch | 32) <= 102) }
+        i = i + 1
+    }
+    if ok {
+        let path = rt.stack_alloc(64, 8)
+        let dest = rt.stack_alloc(8, 8)
+        rt.copy(path, rt.global(virtio_path), 18)
+        rt.copy(path + 18, p, n)
+        rt.store8(path + 18 + n, 0)
+        let r = rt.syscall(267, 0 - 100, path, dest, 8)
+        ok = r >= 2 && r <= 8 && (drive_path(dest, r) || rt.load16(dest) == 0x5c5c)
+    }
+    ok
+}
+
+@private_kernel
+fn windows_9p(options: u64, end: u64) -> bool noalloc {
+    let mut p = options
+    let mut found = false
+    while !found && p < end {
+        let next = token_end(p, end, 44)
+        // aname=drvfs;path=...
+        if next - p >= 12 && rt.load64(p) == 0x72643d656d616e61 && rt.load32(p + 8) == 0x3b736676 {
+            let mut field = p + 12
+            while !found && field < next {
+                let last = token_end(field, next, 59)
+                if last - field >= 7 && rt.load32(field) == 0x68746170 && rt.load8(field + 4) == 61 {
+                    found = drive_path(field + 5, last - field - 5) ||
+                        (last - field >= 9 && rt.load32(field + 5) == 0x5c434e55)
+                }
+                field = last + 1
+            }
+        }
+        p = next + 1
+    }
+    found
+}
+
+@private_kernel
+fn windows_record(root: u64, end: u64) -> bool noalloc {
+    let last = token_end(root, end, 32)
+    let mut p = last + 1
+    while p + 2 < end && rt.load16(p) != 0x202d { p = token_end(p, end, 32) + 1 }
+    let fs = p + 2
+    let src = token_end(fs, end, 32) + 1
+    let stop = token_end(src, end, 32)
+    let n = stop - src
+    let mut found = false
+    if stop < end {
+        if src - fs == 6 && rt.load32(fs) == 0x66767264 && rt.load8(fs + 4) == 115 { found = true }
+        else if src - fs == 3 && rt.load16(fs) == 0x7039 { found = windows_9p(stop + 1, end) }
+        else if src - fs == 9 && rt.load64(fs) == 0x73666f6974726976 {
+            let drive = n >= 5 && rt.load32(src) == 0x66767264 && rt.load8(src + 4) == 115
+            let prefix = if n > 5 && rt.load8(src + 5) == 97 { 6 } else { 5 }
+            if drive && n == prefix && root < last {
+                found = last == root + 1 || windows_share(root + 1, token_end(root + 1, last, 47) - root - 1)
+            } else if drive && n == prefix + 1 {
+                found = rt.load8(src + prefix) >= 65 && rt.load8(src + prefix) <= 90
+            } else { found = windows_share(src, n) }
+        }
+    }
+    found
+}
+
+// /proc/partitions
+const partitions_path: Inline[u64,3] = [0x61702f636f72702f, 0x736e6f6974697472, 0x0]
+// /proc/fs/ext4/
+const ext4_path: Inline[u64,2] = [0x73662f636f72702f, 0x2f347478652f]
+// /options
+const options_suffix: Inline[u64,2] = [0x736e6f6974706f2f, 0x0]
+// data=ordered
+const ordered_data: Inline[u64,2] = [0x64726f3d61746164, 0x64657265]
+// data=journal
+const journal_data: Inline[u64,2] = [0x756f6a3d61746164, 0x6c616e72]
+
+@private_kernel
+fn proc_open(path: u64) -> u64 noalloc {
+    let mode = [114]
+    c.fopen(path, rt.ptr(mode))
+}
+
+@private_kernel
+fn proc_close(f: u64, line: u64) noalloc {
+    c_void.free(rt.load64(line))
+    let ignored = c.fclose(f)
+}
+
+@private_kernel
+fn proc_number(start: u64, end: u64) -> u64 noalloc {
+    let mut p = start
+    let mut n = 0
+    while p < end && rt.load8(p) >= 48 && rt.load8(p) <= 57 {
+        n = n * 10 + rt.load8(p) - 48
+        p = p + 1
+    }
+    if p == end && p != start { n } else { 0xffffffffffffffff }
+}
+
+@private_kernel
+fn windows_mount(id: u64) -> bool noalloc {
+    let f = proc_open(rt.global(mountinfo_path))
+    let mut found = false
+    if f != 0 {
+        let line = rt.stack_alloc(16, 8)
+        rt.zero(line, 16)
+        let mut more = true
+        while more {
+            let n = c.getline(line, line + 8, f)
+            more = n != 0 - 1 && n != 0
+            if more {
+                let p = rt.load64(line)
+                let end = p + n - 1
+                let last = token_end(p, end, 32)
+                if proc_number(p, last) == id {
+                    let device = token_end(last + 1, end, 32) + 1
+                    found = windows_record(token_end(device, end, 32) + 1, end)
+                    more = false
+                }
+            }
+        }
+        proc_close(f, line)
+    }
+    found
+}
+
+// ext4 writeback mode does not promise zeros after a crash. Require
+// affirmative evidence from the options of this specific block device.
+@private_kernel
+fn ext4_options(name: u64, n: u64) -> bool noalloc {
+    let path = rt.stack_alloc(288, 8)
+    rt.copy(path, rt.global(ext4_path), 14)
+    rt.copy(path + 14, name, n)
+    rt.copy(path + 14 + n, rt.global(options_suffix), 9)
+    let f = proc_open(path)
+    let mut safe = false
+    if f != 0 {
+        let line = rt.stack_alloc(16, 8)
+        rt.zero(line, 16)
+        let mut more = true
+        while more && !safe {
+            let len = c.getline(line, line + 8, f)
+            more = len != 0 - 1 && len != 0
+            if len == 13 && rt.load8(rt.load64(line) + 12) == 10 {
+                safe = matches_text(rt.load64(line), 12, rt.global(ordered_data), 12)
+                    || matches_text(rt.load64(line), 12, rt.global(journal_data), 12)
+            }
+        }
+        proc_close(f, line)
+    }
+    safe
+}
+
+@private_kernel
+fn skip_spaces(start: u64, end: u64) -> u64 noalloc {
+    let mut i = start
+    while i < end && rt.load8(i) == 32 { i = i + 1 }
+    i
+}
+
+@private_kernel
+fn ext4_zero(major: u64, minor: u64) -> bool noalloc {
+    let f = proc_open(rt.global(partitions_path))
+    let mut safe = false
+    if f != 0 {
+        let line = rt.stack_alloc(16, 8)
+        rt.zero(line, 16)
+        let mut more = true
+        while more {
+            let n = c.getline(line, line + 8, f)
+            more = n != 0 - 1 && n != 0
+            if more {
+                let end = rt.load64(line) + n - 1
+                let a = skip_spaces(rt.load64(line), end)
+                let b = token_end(a, end, 32)
+                let second = skip_spaces(b, end)
+                let d = token_end(second, end, 32)
+                if proc_number(a, b) == major && proc_number(second, d) == minor {
+                    let name = skip_spaces(token_end(skip_spaces(d, end), end, 32), end)
+                    safe = name < end && end - name <= 255 && token_end(name, end, 47) == end
+                        && ext4_options(name, end - name)
+                    more = false
+                }
+            }
+        }
+        proc_close(f, line)
+    }
+    safe
+}
+
+@private_kernel
+fn volume_flag(fd: u64, op: u8) -> Outcome noalloc {
+    let buf = rt.stack_alloc(264, 8)
+    let rc = c.hirsel_core_host_fstatfs(fd, buf)
+    if rc != 0 { file_error(rc) } else {
+        let kind = rt.load64(buf)
+        let ext4 = kind == 0xef53
+        let tmpfs = kind == 0x01021994
+        let mut yes = false
+        if op == 124u8 && !ext4 { yes = tmpfs }
+        else if op == 215u8 && (ext4 || tmpfs || kind == 0x58465342) { yes = false }
+        else {
+            rt.zero(buf, 264)
+            let stat = c.hirsel_core_host_statx(fd, buf + 256, 4096, 0x17ff, buf)
+            if stat == 0 {
+                if op == 124u8 { yes = ext4_zero(rt.load32(buf + 136), rt.load32(buf + 140)) }
+                else if (rt.load32(buf) & 4096) != 0 { yes = windows_mount(rt.load64(buf + 144)) }
+            }
+        }
+        result(if yes { 1 } else { 0 }, 0, 0)
+    }
+}

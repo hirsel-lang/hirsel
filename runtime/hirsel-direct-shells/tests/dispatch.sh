@@ -23,6 +23,9 @@ for probe in grants directory shared sign hmac tls_connect; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
     "${runner[@]}" "./$probe"
 done
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/volume.c" capabilities.o kernel.o core.o platform.o -pthread \
+    -Wl,-z,noexecstack,--wrap=hirsel_core_host_fstatfs,--wrap=hirsel_core_host_statx,--wrap=fopen -o volume
+"${runner[@]}" ./volume
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/resolve.c" runtime.a -pthread -ldl -Wl,-z,noexecstack,--wrap=dlopen -o resolve
 "${runner[@]}" ./resolve
 "$here/resolver.sh" "$PWD" "${2:-}"

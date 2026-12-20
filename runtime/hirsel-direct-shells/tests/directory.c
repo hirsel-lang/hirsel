@@ -1,6 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 typedef uintptr_t Word;
@@ -13,6 +16,7 @@ typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { char *data; Word len, cap; } Buffer;
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
@@ -138,6 +142,91 @@ static uint8_t stat_waiter(Word ctx, Word *result, Word *input) {
     return r.outcome.status;
 }
 
+// host_dir_entry has two pointer-sized slots. For positional operations
+// the fourth argument is the raw offset and ZeroAt takes a raw length.
+static Outcome file_at(Word ctx, uint8_t op, Word file, Word at, Word data) {
+    return hirsel_core_host_dir_entry(ctx, op, file, (Buffer *)at, (Buffer *)data, 0);
+}
+
+static const Word far_at = (1UL << 40) + 77;
+
+static uint8_t position_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    reply(ctx, port, request(ctx, port, 0, 0, 3, 4), 6, 74, 0, 0);
+    Word call = request(ctx, port, 11, 74, far_at, 5);
+    fill(ctx, port, call, "abc", 3, 3);
+    reply(ctx, port, call, 3, 3, 0, 0);
+    call = request(ctx, port, 11, 74, 0, 2);
+    fill(ctx, port, call, "zz", 2, 2);
+    reply(ctx, port, call, 1, 5, 5, 0);
+    call = request(ctx, port, 13, 74, 0, 4);
+    field(ctx, call, 1, "");
+    field(ctx, call, 2, "!abc");
+    reply(ctx, port, call, 2, 2, 5, 28);
+    reply(ctx, port, request(ctx, port, 13, 74, far_at, 4), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 24, 74, far_at, 4097), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 24, 74, 0, 0), 1, 5, 5, 0);
+    reply(ctx, port, request(ctx, port, 18, 74, 0, 0), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 0, 0, 3, 2), 6, 75, 0, 0);
+    reply(ctx, port, request(ctx, port, 18, 75, 0, 0), 0, 0, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+static void served_positions(Word ctx) {
+    Word dir = ok(hirsel_core_provide_dir(ctx, 128, 0));
+    Word task = spawn(ctx, dir, position_server);
+    Buffer name = {"log", 3, 0};
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    char bytes[6] = "!";
+    Buffer buf = {bytes, 1, 1};
+    assert(file_at(ctx, 37, file, 0, (Word)&buf).error == 6);
+    buf.cap = sizeof bytes;
+    Outcome r = file_at(ctx, 37, file, far_at, (Word)&buf);
+    assert(ok(r) == 3 && !r.written && buf.len == 4 && !memcmp(bytes, "!abc", 4));
+    r = file_at(ctx, 37, file, 0, (Word)&buf);
+    assert(r.error == (5 | (5UL << 32)) && !r.status && !r.value && !r.written);
+    assert(buf.len == 4 && !bytes[4] && !bytes[5]);
+    r = file_at(ctx, 38, file, 0, (Word)&buf);
+    assert(r.error == (5 | (28UL << 32)) && r.written == 2 && !r.status && !r.value);
+    r = file_at(ctx, 38, file, far_at, (Word)&buf);
+    assert(!ok(r) && r.written == 4);
+    assert(file_at(ctx, 173, file, INT64_MAX, 1).error == (5 | (27UL << 32)));
+    assert(!ok(file_at(ctx, 173, file, far_at, 4097)));
+    assert(file_at(ctx, 173, file, 0, 0).error == (5 | (5UL << 32)));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    assert(file_at(ctx, 173, file, 0, 1).error == 4);
+    file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 2, 0));
+    assert(file_at(ctx, 37, file, 0, (Word)&buf).error == 2);
+    assert(file_at(ctx, 38, file, 0, (Word)&buf).error == 2);
+    assert(file_at(ctx, 173, file, 0, 1).error == 2);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && value == 1);
+    hirsel_core_hostfile_drop(ctx, dir);
+}
+
+static void local_positions(Word ctx, Word dir) {
+    char path[] = "position-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    Buffer name = {path, strlen(path), 0};
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    assert(!unlink(path));
+    Buffer data = {"xyz", 3, 3};
+    Outcome r = file_at(ctx, 38, file, 4095, (Word)&data);
+    assert(!ok(r) && r.written == 3);
+    assert(!ok(file_at(ctx, 173, file, 0, 4097)));
+    char bytes[4] = "!";
+    Buffer buf = {bytes, 1, 4};
+    assert(ok(file_at(ctx, 37, file, 4095, (Word)&buf)) == 3);
+    assert(buf.len == 4 && !memcmp(bytes, "!\0\0z", 4));
+    assert(pread(fd, bytes, 3, 4095) == 3 && !memcmp(bytes, "\0\0z", 3));
+    assert(!close(fd));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+}
+
 static void cancelled_stat(Word ctx, Word dir) {
     Word task = spawn(ctx, dir, stat_waiter);
     Word call = request(ctx, dir, 3, 0, 4, 0);
@@ -178,8 +267,12 @@ static void preempted_client(Word ctx, Buffer *target) {
 static uint8_t invalid_server(Word ctx, Word *result, Word *input) {
     (void)result;
     Word port = *input;
-    Word call = request(ctx, port, 0, 0, 4, 0);
+    Word call = fault == 5 ? request(ctx, port, 22, 0, 0, 0)
+              : fault == 6 ? request(ctx, port, 26, 0, 0, 0)
+              : request(ctx, port, 0, 0, 4, 0);
     Word tag = 6, value = 42;
+    if (fault == 5) tag = 10;
+    if (fault == 6) tag = 9;
     if (fault == 0) value = 0;
     if (fault == 1) tag = 8;
     if (fault == 2 || fault == 3) {
@@ -202,7 +295,9 @@ static uint8_t invalid_server(Word ctx, Word *result, Word *input) {
 static void rejected(Word ctx, Buffer *target) {
     Outcome port = hirsel_core_provide_dir(ctx, fault == 4 ? 31 : 64, 0);
     Word task = spawn(ctx, port.written, invalid_server);
-    Outcome r = hirsel_core_host_op(ctx, 0, port.value, target, 0, 0);
+    Outcome r = fault == 5 ? hirsel_core_host_op(ctx, 124, port.value, NULL, 0, 0)
+              : fault == 6 ? hirsel_core_host_op(ctx, 215, port.value, NULL, 0, 0)
+              : hirsel_core_host_op(ctx, 0, port.value, target, 0, 0);
     if (fault == 2 || fault == 3) {
         Word f = ok(r);
         char bytes[6] = "!";
@@ -228,6 +323,12 @@ static uint8_t views_server(Word ctx, Word *result, Word *input) {
     Word call = request(ctx, port, 1, 0, 3, 0);
     field(ctx, call, 1, "sub");
     reply(ctx, port, call, 7, 61, 0, 0);
+    reply(ctx, port, request(ctx, port, 26, 61, 0, 0), 10, 1, 0, 0);
+    reply(ctx, port, request(ctx, port, 26, 0, 0, 0), 10, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 26, 0, 0, 0), 1, 5, 5, 0);
+    reply(ctx, port, request(ctx, port, 22, 61, 0, 0), 9, 7, 0, 0);
+    reply(ctx, port, request(ctx, port, 22, 0, 0, 0), 9, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 22, 0, 0, 0), 1, 2, 0, 0);
     call = request(ctx, port, 2, 61, 3, 32);
     field(ctx, call, 1, "tmp");
     fill(ctx, port, call, "A7", 2, 2);
@@ -282,6 +383,11 @@ static void denied(Outcome r) {
     assert(!r.status && r.error == 2 && !r.value && !r.written);
 }
 
+static void volume(Word ctx, uint8_t op, Word dir, Word value, Word error) {
+    Outcome r = hirsel_core_host_op(ctx, op, dir, NULL, 0, 0);
+    assert(!r.status && !r.kind && !r.written && r.value == value && r.error == error);
+}
+
 static void views(Word ctx) {
     Buffer sub = {"sub", 3, 0}, app = {"app", 3, 0}, bin = {"bin", 3, 0};
     Buffer bad = {"a/b", 3, 0}, target = {"../x", 4, 0}, nul = {"a\0b", 3, 0};
@@ -298,6 +404,13 @@ static void views(Word ctx) {
     Word root = ok(hirsel_core_served_cell(ctx, 5, 160, 15));
     Word task = spawn(ctx, root, views_server);
     Word dir = ok(hirsel_core_host_op(ctx, 43, root, &sub, 0, 0));
+    Word readonly = dir | (1UL << 62);
+    volume(ctx, 215, readonly, 1, 0);
+    volume(ctx, 215, root, 0, 0);
+    volume(ctx, 215, root, 0, 5 | (5UL << 32));
+    volume(ctx, 124, readonly, 1, 0);
+    volume(ctx, 124, root, 0, 0);
+    volume(ctx, 124, root, 0, 2);
     Word temp = ok(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
     assert(dir && dir != 61 && temp && temp != 62 && dir != temp);
     assert(tmp.len == 5 && !memcmp(name, "tmpA7", 5));
@@ -400,8 +513,13 @@ static void rejected_views(Word ctx) {
 }
 
 static uint8_t run(Word ctx, Word cfg, Word out) {
-    (void)cfg;
     (void)out;
+    Word local = hirsel_core_entry_grant(cfg, 0, 0);
+    assert(local);
+    volume(ctx, 215, local, 0, 0);
+    volume(ctx, 124, local | (1UL << 62), 1, 0);
+    local_positions(ctx, hirsel_core_entry_grant(cfg, 0, 1));
+    served_positions(ctx);
     Outcome port = hirsel_core_provide_dir(ctx, 39, 0);
     Word dir = port.value;
     assert(dir && port.written == dir);
@@ -458,14 +576,14 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     views(ctx);
     rejected_views(ctx);
     hirsel_core_hostfile_drop(ctx, dir);
-    for (fault = 0; fault <= 4; fault++) rejected(ctx, &target);
+    for (fault = 0; fault <= 6; fault++) rejected(ctx, &target);
     preempted_client(ctx, &target);
     return 0;
 }
 
 int main(void) {
-    Word params[] = {9, 0};
-    Word input[40] = {1048576, [5] = 1UL << 9, [7] = (Word)params, [8] = 1};
+    Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Served Dir views, nested handles, locks, links, fills, rename, stat, listing, release, errors and preempted clients passed");
+    puts("Dir volume flags, positional I/O, served views, nested handles, locks, links, fills, rename, stat, listing, release, errors and preempted clients passed");
 }
