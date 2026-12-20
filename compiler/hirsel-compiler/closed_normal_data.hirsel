@@ -4,6 +4,7 @@ type DataItem: plain =
     ViewField(u32)
     | ArrayField(u8, u64)
     | ScalarField(u8)
+    | FunctionField(u32)
     | InlineField(u32)
     | HandleField(u8)
     | NodeField(u8, u32)
@@ -49,6 +50,8 @@ fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
         NodeField(5, node_payload_row(c, ids, payload))
     } else if let types.LatestOf(_) = c.tys[int.widen(t)] {
         HandleField(3)
+    } else if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
+        FunctionField(row_for(ids.signatures, t)?)
     } else if t == types.STRING {
         lists += 1
         ScalarField(6)
@@ -272,18 +275,31 @@ fn checked_data(
     ))
 }
 
-fn data_field(mut out: Bytes, field: DataField, mut rows: Numbering, wide: bool) {
+fn data_field(
+    mut out: Bytes,
+    field: DataField,
+    mut rows: Numbering,
+    signatures: Map[Atom, u32],
+    wide: bool,
+) -> Result[(), String] {
     match field {
-        Edge(x) => data_edge(mut out, x, mut rows, wide),
+        Edge(x) => data_edge(mut out, x, mut rows, signatures, wide)?,
         MapField(key, value) => {
             shape_word(mut out, 13, wide)
-            data_edge(mut out, key, mut rows, wide)
-            data_edge(mut out, value, mut rows, wide)
+            data_edge(mut out, key, mut rows, signatures, wide)?
+            data_edge(mut out, value, mut rows, signatures, wide)?
         },
     }
+    Ok(())
 }
 
-fn data_edge(mut out: Bytes, edge: DataEdge, mut rows: Numbering, wide: bool) {
+fn data_edge(
+    mut out: Bytes,
+    edge: DataEdge,
+    mut rows: Numbering,
+    signatures: Map[Atom, u32],
+    wide: bool,
+) -> Result[(), String] {
     for _ in 0u64 .. edge.lists {
         shape_word(mut out, 3, wide)
     }
@@ -298,6 +314,13 @@ fn data_edge(mut out: Bytes, edge: DataEdge, mut rows: Numbering, wide: bool) {
             shape_word(mut out, 0, wide)
             shape_word(mut out, int.widen(k), wide)
             list.put_word_le(mut out, n)
+        },
+        FunctionField(number) => {
+            let Some(index) = map.get(signatures, Callback(number)) else {
+                return Error("missing field callback signature")
+            }
+            shape_word(mut out, 8, wide)
+            shape_word(mut out, index, wide)
         },
         ScalarField(k) => {
             shape_word(mut out, 0, wide)
@@ -316,18 +339,31 @@ fn data_edge(mut out: Bytes, edge: DataEdge, mut rows: Numbering, wide: bool) {
             shape_word(mut out, number_row(mut rows, row), wide)
         },
     }
+    Ok(())
 }
 
-fn held_field(mut out: Bytes, shape: DataShape, mut rows: Numbering, wide: bool) {
+fn held_field(
+    mut out: Bytes,
+    shape: DataShape,
+    mut rows: Numbering,
+    signatures: Map[Atom, u32],
+    wide: bool,
+) -> Result[(), String] {
     if shape.held {
         list.push(mut out, 1u8)
-        data_field(mut out, shape.cases[0].fields[0].1, mut rows, wide)
+        data_field(mut out, shape.cases[0].fields[0].1, mut rows, signatures, wide)?
     } else {
         list.push(mut out, 0u8)
     }
+    Ok(())
 }
 
-fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
+fn data_row(
+    shape: DataShape,
+    mut rows: Numbering,
+    signatures: Map[Atom, u32],
+    wide: bool,
+) -> Result[Bytes, String] {
     let mut out: Bytes = []
     shape_name(mut out, shape.name, wide)
     let is_view = shape.held
@@ -366,13 +402,13 @@ fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
         shape_length(mut out, list.len(arm.fields), wide)
         for (name, field) in arm.fields {
             shape_name(mut out, name, wide)
-            data_field(mut out, field, mut rows, wide)
+            data_field(mut out, field, mut rows, signatures, wide)?
         }
     }
     // The compact body carries the held field before hooks. Expanded
     // closure identities place it after the grant and send flag.
     if !wide {
-        held_field(mut out, shape, mut rows, wide)
+        held_field(mut out, shape, mut rows, signatures, wide)?
     }
     list.fill(mut out, 11, 0u8)
     list.push(
@@ -384,17 +420,54 @@ fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
         },
     )
     if wide {
-        held_field(mut out, shape, mut rows, wide)
+        held_field(mut out, shape, mut rows, signatures, wide)?
         list.fill(mut out, 3, 0u8)
     }
-    take out
+    Ok(take out)
+}
+
+// A signature is visited at its first field reference, before subsequent
+// fields. Its aggregates join the same pending stack as inline children.
+type DataSignatures {
+    ids: Map[Atom, u32],
+    seen: Map[Bytes, u32],
+    wire: Bytes,
+}
+
+fn wide_edge(
+    c: check.Checked,
+    ids: Indices,
+    edge: DataEdge,
+    mut rows: Numbering,
+    mut sigs: DataSignatures,
+) -> Result[(), String] {
+    if let InlineField(child) | ViewField(child) | NodeField(_, child) = edge.item {
+        let _ = number_row(mut rows, child)
+    } else if let FunctionField(number) = edge.item {
+        if option.is_none(map.get(sigs.ids, Callback(number))) {
+            let mut wire: Bytes = []
+            let sig = view ids.callables[int.widen(number - ids.direct)].1
+            wide_scope_signature(c, ids, mut wire, sig, mut rows)?
+            let index = if let Some(id) = map.get(sigs.seen, wire) {
+                clone(id)
+            } else {
+                let id: u32 = int.narrow(map.len(sigs.seen))
+                list.append(mut sigs.wire, wire)
+                map.insert(mut sigs.seen, take wire, id)
+                id
+            }
+            map.insert(mut sigs.ids, Callback(number), index)
+        }
+    }
+    Ok(())
 }
 
 // Closure identities enumerate a row's children together, then visit
 // newly encountered children in stack order. Body tables use DFS instead.
-fn data_digest(ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
+fn data_digest(c: check.Checked, ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
     let mut rows = numbering()
     let _ = number_row(mut rows, root)
+    let mut sigs = DataSignatures(ids: map.new(), seen: map.new(), wire: [])
     let mut pending: List[u32] = [root]
     let mut wire: Map[u32, Bytes] = map.new()
     while let Some(row) = list.pop(mut pending) {
@@ -402,7 +475,18 @@ fn data_digest(ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
             return Error(normal_problem(Layout(row)))
         }
         let before = list.len(rows.order)
-        let data = data_row(shape, mut rows, true)
+        for arm in shape.cases {
+            for (_, field) in arm.fields {
+                match field {
+                    Edge(x) => wide_edge(c, ids, x, mut rows, mut sigs)?,
+                    MapField(key, value) => {
+                        wide_edge(c, ids, key, mut rows, mut sigs)?
+                        wide_edge(c, ids, value, mut rows, mut sigs)?
+                    },
+                }
+            }
+        }
+        let data = data_row(shape, mut rows, sigs.ids, true)?
         map.insert(mut wire, row, take data)
         for i in before .. list.len(rows.order) {
             list.push(mut pending, rows.order[i])
@@ -416,36 +500,48 @@ fn data_digest(ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
         }
         list.append(mut out, data)
     }
-    list.fill(mut out, 16, 0u8)
+    list.put_word_le(mut out, map.len(sigs.seen))
+    list.append(mut out, sigs.wire)
+    if map.is_empty(sigs.seen) {
+        list.put_word_le(mut out, 0u64)
+    } else {
+        // Every plain callback borrows the same opaque environment.
+        list.put_word_le(mut out, 1u64)
+        list.put_word_le(mut out, 10u32)
+        list.put_word_le(mut out, 7u32)
+    }
     Ok(normal_hash(b"hirsel.core-closure.v4", out))
 }
 
-fn edge_layout(ids: Indices, mut p: Plan, edge: DataEdge) -> Result[(), String] {
+fn edge_layout(c: check.Checked, ids: Indices, mut p: Plan, edge: DataEdge) -> Result[(), String] {
     if let InlineField(child) | ViewField(child) | NodeField(_, child) = edge.item {
         if option.is_none(map.get(p.shapes.ids, child)) {
             let _ = number_row(mut p.shapes, child)
-            data_layout(ids, mut p, child)?
+            data_layout(c, ids, mut p, child)?
         }
+    } else if let FunctionField(number) = edge.item {
+        let sig = view ids.callables[int.widen(number - ids.direct)].1
+        let _ = normal_intern(c, ids, sig, mut p, Callback(number), ENV)?
     }
     Ok(())
 }
 
-fn data_layout(ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
+fn data_layout(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
     let Some(shape) = map.get(ids.data, row) else {
         return Error(normal_problem(Layout(row)))
     }
     for arm in shape.cases {
         for (_, field) in arm.fields {
             match field {
-                Edge(x) => edge_layout(ids, mut p, x)?,
+                Edge(x) => edge_layout(c, ids, mut p, x)?,
                 MapField(key, value) => {
-                    edge_layout(ids, mut p, key)?
-                    edge_layout(ids, mut p, value)?
+                    edge_layout(c, ids, mut p, key)?
+                    edge_layout(c, ids, mut p, value)?
                 },
             }
         }
     }
-    let data = data_row(shape, mut p.shapes, false)
+    let data = data_row(shape, mut p.shapes, p.signatures, false)?
     map.insert(mut p.shape_rows, row, take data)
     Ok(())
 }
