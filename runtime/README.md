@@ -43,10 +43,14 @@ rows and relocations before publishing the entry. A pool limits installed
 images to 64 MiB and retired images to 256 MiB. Eviction removes key lookup
 while outstanding handles, dispatches and PC pins keep their image live.
 
-Run [archive.sh](hirsel-native-host/tests/archive.sh) with the output
-directory and an arm64 macOS libSystem.tbd. Set `HIRSEL` to a compiler
-that can build the packed module fixture. Linux runs both native and
-QEMU probes. Darwin checks member selection, visibility and cross-linking.
+Run the [native test driver](hirsel-native-tests/README.md) with all three
+archives in the tools directory. The `native-archive` mode builds the
+packed module frames, runs the Linux native and QEMU probes and checks
+Darwin member selection, visibility and cross-linking.
+
+```sh
+"$d/launch" "$d/driver" "$d" native-archive "$H" "$LIBSYSTEM_TBD" "${LD64_LLD:-ld64.lld-21}"
+```
 
 Each kit also includes `libhirsel_pq_<target>.a`. Link it for the ten
 [SHA-3, SHAKE, ML-KEM-768 and hybrid functions](hirsel-rt-tls/native/pq.h).

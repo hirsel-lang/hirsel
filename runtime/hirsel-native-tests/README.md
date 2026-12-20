@@ -14,6 +14,7 @@ If you already have `rt-build` and the Linux x86-64 archive, put them in
 
 ```sh
 set -eu
+export LC_ALL=C
 H=$HOME/.cache/hirsel/self-host/hirsel
 CLI=$HOME/.hirsel/bin/hirsel
 d=target/runtime-laws
@@ -30,6 +31,10 @@ Build both parts of the test runner with the self-hosted toolchain.
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
 "$H" build runtime/hirsel-native-tests --frozen -o "$d/driver"
 ```
+
+For `native-archive`, omit the final `linux-x86_64` argument from the archive
+build to produce all three desktop archives. The driver accepts the macOS
+arm64 libSystem stub and an optional linker path after the CLI path.
 
 Only `programs` needs `kernel-direct`. Only `profile` needs `prof-image`.
 
@@ -58,3 +63,10 @@ Choose a mode from the table. Use the installed development CLI for
 | [reactor](../hirsel-rt-reactor/README.md) | Static epoll and io_uring consumers. Both backends must work. |
 | [contained](../hirsel-rt-contained/README.md) | Build and run the checked guest client and static supervisor with a delegated user systemd unit. |
 | [profile](../hirsel-prof-native/README.md) | Darwin snapshot, CFI, ring laws and live child sampling with perf. |
+| [frames](archive.hirsel) | Build and run the packed module fixture and write its binary output to `$d/frames`. |
+| [native-archive](../README.md) | Run both Linux slab and pool clients, then cross-link the Darwin clients. Pass `"$LIBSYSTEM_TBD"` and optionally a linker (default `ld64.lld-21`). |
+| [crash-build](crash.hirsel) | Build the foreign package and provider, keeping the staged directory printed on stderr. |
+| [crash](../hirsel-crash-model/README.md) | Link both C callers, check snapshot recovery and run all 15 laws with a CLI supporting Foreign test grants and Cranelift. |
+| [faults](../private-faults/README.md) | Use the Linux x86-64 private archives under `$d/private-faults` to check W2 and disk receipts, holds, cuts and launch refusals. |
+| [exec-inspect](exec.hirsel) | Pass a desktop target and helper image to check its executable format, imports, symbols and linkage. |
+| [exec](../hirsel-exec-helper/README.md) | Run the Linux helper protocol and injected wait failure. Optionally pass a helper image and an emulator path. |

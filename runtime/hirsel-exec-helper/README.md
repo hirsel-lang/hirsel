@@ -5,14 +5,19 @@ the ARM64 libSystem SDK stub used by the [kit builder](../../tools/self-hosting/
 The helper entry is part of each unified runtime archive. The kit builder
 installs it under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
 
+Build the [native test driver](../hirsel-native-tests/README.md) first.
+Use its relative tool directory for the archives and an absolute CLI path.
+The helper build runs `exec-inspect` on each linked image. It uses
+`hirsel` and `rt-build` from the archive directory unless `HIRSEL` and
+`RT_BUILD` specify their locations. Run `exec` without an image to build
+and probe the standalone x86-64 helper.
+
 ```sh
-set -euo pipefail
-out=$(mktemp -d)
-bash runtime/build.sh "$RT_BUILD" "$out/lib"
-bash runtime/hirsel-exec-helper/build.sh "$out/lib" "$out" "$LIBSYSTEM_TBD"
-test_client=runtime/hirsel-exec-helper/tests/native.sh
-bash "$test_client" "$RT_BUILD" "$out/linux-x86_64/hirsel-exec-helper"
-bash "$test_client" "$RT_BUILD" "$out/linux-arm64/hirsel-exec-helper" "$QEMU_AARCH64_STATIC"
+set -eu
+bash runtime/build.sh "$d/rt-build" "$d"
+HIRSEL="$H" bash runtime/hirsel-exec-helper/build.sh "$d" "$d/helpers" "$LIBSYSTEM_TBD"
+"$d/launch" "$d/driver" "$d" exec "$H" "$d/helpers/linux-x86_64/hirsel-exec-helper"
+"$d/launch" "$d/driver" "$d" exec "$H" "$d/helpers/linux-arm64/hirsel-exec-helper" "$QEMU_AARCH64_STATIC"
 ```
 
 The same x86-64 client and child fixtures exercise both Linux helpers.

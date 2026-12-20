@@ -1,0 +1,191 @@
+const HELPER: String = "runtime/hirsel-exec-helper"
+
+fn rejects_rows(h: Host, path: String, pattern: String) waits {
+    expect(h, "", [], ["grep", "-E", clone(pattern), clone(path)], 1)
+}
+
+fn exec_inspect(h: Host, target: String, image: String) waits {
+    let w = view h.work
+    let headers = "\(w)/headers"
+    let darwin = target == "darwin-arm64"
+    let nm = if darwin {
+        "llvm-nm"
+    } else {
+        "nm"
+    }
+    let imports = capture(h, [clone(nm), "-uj", clone(image)])
+    if darwin {
+        expect(
+            h,
+            "",
+            [(1, ">\(headers)")],
+            ["llvm-objdump", "--macho", "--private-headers", clone(image)],
+            0,
+        )
+        matches_row(h, headers, "^MH_MAGIC_64 +ARM64 .* EXECUTE ")
+        for cmd in ["LC_MAIN", "LC_SYMTAB", "LC_LOAD_DYLIB", "LC_CODE_SIGNATURE"] {
+            matches_row(h, headers, "cmd \(cmd)($|[[:space:]])")
+        }
+        matches_row(h, headers, "entryoff | nsyms | name /")
+        let mut current = string.new()
+        let mut names: List[String] = []
+        for line in lines(text(h, headers)) {
+            let row = string.trim_ascii(line)
+            if let Some(cmd) = string.strip_prefix(row, "cmd ") {
+                current = clone(cmd)
+            }
+            if let Some(tail) = string.strip_prefix(row, "name ") {
+                let (name, _) = option.unwrap(string.split_once(tail, " "))
+                list.push(mut names, "\(current) \(name)")
+            }
+        }
+        assert(
+            names == ["LC_LOAD_DYLINKER /usr/lib/dyld", "LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib"],
+        )
+        for name in ["_posix_spawn", "_waitid", "_kevent", "_recvmsg", "_sendmsg"] {
+            assert(list.contains(lines(imports), name))
+        }
+    } else {
+        expect(h, "", [(1, ">\(headers)")], ["readelf", "-Whl", clone(image)], 0)
+        let machine = if target == "linux-arm64" {
+            "AArch64"
+        } else {
+            "X86-64"
+        }
+        matches_row(h, headers, "Machine:.*\(machine)")
+        matches_row(h, headers, "Type: +EXEC ")
+        rejects_rows(h, headers, "INTERP|DYNAMIC")
+        assert(capture(h, ["nm", "-u", clone(image)]) == "")
+    }
+    let symbols = lines(capture(h, [clone(nm), "-g", "--defined-only", "-j", clone(image)]))
+    assert(
+        list.contains(symbols, "hirsel_core_exec_main")
+            || list.contains(symbols, "_hirsel_core_exec_main"),
+    )
+    for name in lines(imports) {
+        assert(!string.starts_with(name, "hirsel_") && !string.starts_with(name, "_hirsel_"))
+    }
+    expect(h, "", [(1, ">\(w)/strings")], ["strings", "-a", clone(image)], 0)
+    rejects_rows(
+        h, "\(w)/strings",
+        "lib(crypto|ssl)\\.(a|so|dylib)|__rust_|rust_eh_personality|_ZN.*17h[0-9a-f]{16}E|\\.rlib|/rustc/|^_?((OPEN|LIBRE)?SSL_|EVP_|CRYPTO_|HMAC_)",
+    )
+    let size = capture(h, ["stat", "-c%s", clone(image)])
+    let digest = capture(h, ["sha256sum", clone(image)])
+    note(
+        h, "\(target) \(string.trim_ascii(size)) bytes, no unresolved Hirsel, Rust or external TLS linkage markers\n\(digest)",
+    )
+}
+
+fn exec_client(h: Host, command: List[String], fault: bool) waits {
+    let w = view h.work
+    let mut argv: Bytes = []
+    if fault {
+        for arg in [
+            "/usr/bin/strace",
+            "-qq",
+            "-e",
+            "trace=waitid",
+            "-e",
+            "inject=waitid:error=EIO:when=2",
+            "-o",
+            "waits",
+        ] {
+            field(mut argv, arg)
+        }
+    }
+    for arg in command {
+        field(mut argv, arg)
+    }
+    put(h, "\(w)/argv", argv)
+    if fault {
+        expect(h, w, [(10, "<\(w)/argv")], ["./fault"], 0)
+        matches_row(h, "\(w)/waits", "EIO .*INJECTED")
+        note(h, "Exec reported WAIT_FAILED once and reaped on JOIN")
+    } else {
+        expect(h, w, [(8, "<\(w)/pin"), (9, "<\(w)/protocol"), (10, "<\(w)/argv")], ["./client"], 0)
+        note(
+            h,
+            "Exec identity, rights, pins, framing, child I/O, PTY, signals, join, adoption and disconnect passed",
+        )
+    }
+}
+
+fn exec_laws(h: Host) waits {
+    let w = view h.work
+    let image = arg_or(h, 3, "")
+    let emulator = arg_or(h, 4, "")
+    linux_host(h)
+    let mut command: List[String] = []
+    if image == "" {
+        let mut inputs: List[String] = ["--entry=hirsel_core_exec_main"]
+        for path in lines(capture(h, ["git", "ls-files", ":(glob)\(HELPER)/*.hirsel"])) {
+            list.push(mut inputs, clone(path))
+        }
+        emit(h, "helper.o", "obj", inputs)
+        static_link(h, "helper", "exec_main", ["helper.o", "host.a"])
+        list.push(mut command, "./helper")
+    } else {
+        assert(capture(h, ["nm", "-u", clone(image)]) == "")
+        if emulator != "" {
+            list.push(
+                mut command,
+                clone(string.trim_ascii(capture(h, ["realpath", clone(emulator)]))),
+            )
+        }
+        list.push(mut command, clone(string.trim_ascii(capture(h, ["realpath", clone(image)]))))
+    }
+    for (
+        name,
+        entry,
+        source,
+    ) in [
+        ("client", "client", "client"),
+        ("fault", "wait_error", "client"),
+        ("orphan", "orphan", "orphan"),
+    ] {
+        emit(
+            h, "\(name).o",
+            "obj",
+            ["--entry=hirsel_core_\(entry)", "\(HELPER)/tests/\(source).hirsel"],
+        )
+        let mut objects: List[String] = ["\(name).o"]
+        if name != "orphan" {
+            list.push(mut objects, "host.a")
+        }
+        static_link(h, name, entry, objects)
+    }
+    emit(h, "worker.o", "obj", ["\(HELPER)/tests/worker.hirsel"])
+    let mut protocol: Bytes = []
+    for part in ["wire", "serve", "client"] {
+        list.append(mut protocol, load(h, "crates/hirsel-rt-host/src/host/exec_helper/\(part).rs"))
+    }
+    put(h, "\(w)/protocol", protocol)
+    result.unwrap(std.dir.create_dir(h.root, "\(w)/child"))
+    put(h, "\(w)/child/marker", b"")
+    expect(
+        h,
+        w,
+        [],
+        [
+            "gcc",
+            "-static",
+            "-no-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_worker",
+            "worker.o",
+            "-o",
+            "child/worker",
+        ],
+        0,
+    )
+    expect(h, w, [], ["cp", "child/worker", "child/unsafe"], 0)
+    expect(h, w, [], ["cp", "orphan", "other"], 0)
+    expect(h, w, [], ["ln", "-s", "worker", "child/linked"], 0)
+    expect(h, w, [], ["chmod", "555", "orphan", "child/worker", "other"], 0)
+    expect(h, w, [], ["chmod", "755", "child/unsafe"], 0)
+    expect(h, w, [(3, "</dev/null")], command, 2)
+    let (digest, _) = option.unwrap(string.split_once(capture(h, ["sha256sum", "/bin/cat"]), " "))
+    put(h, "\(w)/pin", result.unwrap(std.hex.decode_string(digest)))
+    exec_client(h, command, false)
+    exec_client(h, command, true)
+}

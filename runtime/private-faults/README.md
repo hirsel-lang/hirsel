@@ -3,11 +3,12 @@
 Use a native `hirsel-runtime-build` executable, LLVM tools on PATH and the
 Direct shell's Linux linker prerequisites. Darwin also needs a native
 `hirsel-compiler` executable for its branch veneer. The builds print the
-paths to pass to the fixture drivers.
+paths to pass to the fixture drivers. Build the [native test driver](../hirsel-native-tests/README.md)
+in the same relative output directory for the Linux x86-64 checks.
 
 ```sh
 bash runtime/build.sh --private-faults "$rt_build" "$out" linux-x86_64
-bash runtime/private-faults/tests/test.sh "$out"
+"$out/launch" "$out/driver" "$out" faults "$H"
 bash runtime/build.sh --private-faults "$rt_build" "$out" linux-arm64
 bash runtime/build.sh --private-faults "$rt_build" "$out" darwin-arm64 "$compiler"
 ```

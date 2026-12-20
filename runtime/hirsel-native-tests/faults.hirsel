@@ -1,0 +1,390 @@
+const OBSERVE: u8 = 0
+
+const JOURNAL_POSITIONED: u8 = 2
+
+const MANIFEST_WRITE: u8 = 4
+
+const RENAME_SLOT: u8 = 5
+
+const CUT_BEFORE: u8 = 6
+
+const CUT_AFTER: u8 = 7
+
+fn fixture_start(h: Host, cwd: String, cmd: List[String], plan: Bytes) waits {
+    let w = view h.work
+    launch(h, cwd, [(0, "<\(w)/in"), (1, ">\(w)/out"), (2, ">\(w)/err")], "@", "", cmd)
+    let mut packet: Bytes = []
+    list.put_word_le(mut packet, list.len(plan))
+    list.append(mut packet, plan)
+    result.unwrap(stdout.write_bytes(h.out, packet))
+}
+
+fn socket_op(h: Host, op: u64, n: u64, data: Bytes) waits {
+    let mut wire: Bytes = []
+    list.put_word_le(mut wire, op)
+    list.put_word_le(mut wire, n)
+    list.append(mut wire, data)
+    result.unwrap(stdout.write_bytes(h.out, wire))
+}
+
+fn receipt(h: Host, n: u64) -> Bytes waits {
+    socket_op(h, 2, n, b"")
+    if receive(h.input, 1) == b"\x00" {
+        return []
+    }
+    receive(h.input, n)
+}
+
+fn finish_fixture(h: Host, expected: u64) waits {
+    socket_op(h, 0, 0, b"")
+    let status: u64 = list.word_le(receive(h.input, 8), 0)
+    if status != expected {
+        note(h, text(h, "\(h.work)/err"))
+    }
+    assert(status == expected)
+}
+
+fn invocation(h: Host) -> u64 waits {
+    let path = "\(h.work)/nonce"
+    expect(h, "", [(1, ">\(path)")], ["head", "-c", "8", "/dev/urandom"], 0)
+    let id: u64 = list.word_le(load(h, path), 0)
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+fn w2_case(h: Host, operands: List[String], setting: String, status: u64) waits {
+    let mut plan = b"HFL1"
+    list.put_word_le(mut plan, invocation(h))
+    list.append(mut plan, [14, 15, 1, 0])
+    let mut ack = b"\x00\x01\x07"
+    list.append(mut ack, plan)
+    assert(list.len(operands) <= 4)
+    list.push(mut plan, int.narrow(list.len(operands)))
+    for operand in operands {
+        let n = string.byte_len(operand)
+        assert(n > 0 && n < 128 && !string.contains(operand, "\0"))
+        list.push(mut plan, int.narrow(n))
+        list.append(mut plan, string.as_bytes(operand))
+    }
+    let mut cmd: List[String] = []
+    if setting != "" {
+        cmd = ["env", clone(setting)]
+    }
+    list.push(mut cmd, "./w2")
+    list.push(mut cmd, "--hirsel-fault-fixture=32")
+    fixture_start(h, h.work, cmd, plan)
+    socket_op(h, 3, 0, b"")
+    assert(receipt(h, 19) == ack)
+    finish_fixture(h, status)
+}
+
+fn w2_laws(h: Host) waits {
+    let w = view h.work
+    for i in 0u64 .. 3 {
+        let args_in: List[String] = if i == 0 {
+            ["probe", "count"]
+        } else if i == 1 {
+            ["probe", "0"]
+        } else {
+            ["probe", "0", "0", "42"]
+        }
+        w2_case(h, args_in, "", 0)
+        assert(
+            load(h, "\(w)/out")
+                == if i == 0 {
+                    b"cuts 6\n"
+                } else {
+                    b"cuts 0\n"
+                },
+        )
+        absent(h, "MANIFEST.a")
+    }
+    w2_case(h, ["probe", "count"], "HIRSEL_W2_DUMP_DIR=snapshot", 0)
+    assert(load(h, "\(w)/snapshot/fs/MANIFEST.a") == b"abc")
+    w2_case(h, ["probe", "count"], "HIRSEL_W2_LOAD_DIR=snapshot", 0)
+    w2_case(h, ["genesis", "false-ack"], "", 33)
+    assert(string.ends_with(
+        text(h, "\(w)/err"),
+        "W2 false ack: no durable creation, requiring new\nstore phase read: status 33\n",
+    ))
+    w2_case(h, ["probe", "bad"], "", 120)
+    expect(h, w, [], ["./w2", "probe", "count"], 120)
+    note(h, "W2 cuts, snapshot recovery, false acknowledgement and bad launches passed")
+}
+
+fn file_ids(h: Host, path: String) -> (u64, u64) waits {
+    let info = capture(h, ["stat", "-c", "%d %i", clone(path)])
+    let (dev, ino) = option.unwrap(string.split_once(string.trim_ascii(info), " "))
+    (result.unwrap(int.parse_uint(dev, 10)), result.unwrap(int.parse_uint(ino, 10)))
+}
+
+fn disk_plan(h: Host, path: String, root: String, rule: u8) -> Bytes waits {
+    let (device, inode) = file_ids(h, root)
+    let mut plan = b"HFD1"
+    list.put_word_le(mut plan, invocation(h))
+    let digest = std.sha256.hash(load(h, path))
+    list.append(mut plan, inline.as_list(digest))
+    list.put_word_le(mut plan, device)
+    list.put_word_le(mut plan, inode)
+    let deferred = rule == JOURNAL_POSITIONED || rule == RENAME_SLOT
+    list.push(mut plan, rule)
+    list.push(
+        mut plan,
+        if rule == OBSERVE {
+            0
+        } else {
+            1
+        },
+    )
+    list.push(
+        mut plan,
+        if deferred {
+            1
+        } else {
+            0
+        },
+    )
+    list.push(mut plan, 0)
+    if deferred {
+        list.push(mut plan, 1)
+    }
+    take plan
+}
+
+fn resume_hold(h: Host, dir: String, name: String, event: Bytes) waits {
+    let source = if event[0] == 3 {
+        "MANIFEST.tmp"
+    } else {
+        clone(name)
+    }
+    let path = "\(dir)/\(source)"
+    socket_op(h, 4, string.byte_len(path), string.as_bytes(path))
+    assert(receive(h.input, 16) == list.slice(event, 30, 46))
+    socket_op(h, 1, 1, b"\x02")
+}
+
+fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
+    assert(receipt(h, 8) == list.slice(plan, 4, 12))
+    let rule = plan[60]
+    let journal = rule == JOURNAL_POSITIONED
+    let mut inodes: List[u64] = []
+    let mut before: Bytes = []
+    let mut selected = false
+    let mut sequence = 0u64
+    let mut prior = string.new()
+    loop {
+        let event = receipt(h, 74)
+        if list.is_empty(event) {
+            break
+        }
+        sequence += 1
+        let n: u64 = int.widen(event[5])
+        assert(n > 0)
+        let raw = receipt(h, n)
+        for b in raw {
+            assert(b < 128)
+        }
+        let name = result.unwrap(string.from_utf8(take raw))
+        assert(!string.is_empty(name) && !string.contains(name, "/") && name != "..")
+        assert(list.slice(event, 6, 14) == list.slice(plan, 4, 12))
+        assert(
+            list.word_le(event, 14) == sequence
+                && list.slice(event, 30, 38) == list.slice(plan, 44, 52),
+        )
+        let inode: u64 = list.word_le(event, 38)
+        let ordinal: u64 = list.word_le(event, 22)
+        let offset: i64 = list.word_le(event, 46)
+        let offered: u64 = list.word_le(event, 54)
+        let rc: i64 = list.word_le(event, 62)
+        let errno: i32 = list.word_le(event, 70)
+        let i = list.len(inodes)
+        let op = event[0]
+        let role = event[1]
+        let phase = event[2]
+        let action = event[3]
+        assert(inode != 0 && event[4] == 0 && errno == 0)
+        if journal {
+            assert(i < 3 && role == 2 && name == "j-17")
+            assert(
+                op
+                    == if i < 2 {
+                        1
+                    } else {
+                        4
+                    },
+            )
+            assert(
+                ordinal
+                    == if i == 1 {
+                        2
+                    } else {
+                        1
+                    },
+            )
+            if i == 1 {
+                assert(offset == 4096)
+            }
+        } else {
+            assert(i < 4 && ordinal == 1)
+            assert(op == [1u8, 4, 3, 5][i] && role == [4u8, 4, 5, 1][i])
+            if role == 1 {
+                assert(name == "." && list.slice(event, 38, 46) == list.slice(plan, 52, 60))
+            }
+        }
+        if phase == 1 {
+            assert(list.is_empty(before) && rc == 0)
+            before = clone(event)
+            prior = clone(name)
+        } else {
+            assert(phase == 2 && !list.is_empty(before))
+            assert(list.slice(before, 0, 2) == list.slice(event, 0, 2) && name == prior)
+            assert(list.slice(before, 22, 62) == list.slice(event, 22, 62))
+            assert(
+                rc
+                    == if op == 1 {
+                        3
+                    } else {
+                        0
+                    },
+            )
+            if op == 1 {
+                assert(offered >= 3)
+            }
+            list.push(mut inodes, inode)
+            before = []
+        }
+        if action != 0 {
+            assert(!selected)
+            selected = true
+            if action == 1 {
+                assert(
+                    phase == 1
+                        && (
+                            (rule == MANIFEST_WRITE && op == 1 && role == 4)
+                                || (rule == RENAME_SLOT && op == 3 && role == 5)
+                                || (
+                                    journal
+                                        && op == 1
+                                        && role == 2
+                                        && offset == 4096
+                                        && ordinal == 2
+                                )
+                        ),
+                )
+                resume_hold(h, dir, name, event)
+            } else {
+                assert(action == 2 && op == 3 && ordinal == 1)
+                assert(
+                    (rule == CUT_BEFORE && phase == 1)
+                        || (rule == CUT_AFTER && phase == 2 && rc == 0),
+                )
+            }
+        }
+    }
+    assert(selected == (rule != OBSERVE))
+    assert(
+        sequence
+            == if journal {
+                6
+            } else if rule == CUT_BEFORE {
+                5
+            } else if rule == CUT_AFTER {
+                6
+            } else {
+                8
+            },
+    )
+    take inodes
+}
+
+fn disk_laws(h: Host) waits {
+    let w = view h.work
+    let disk = "\(w)/disk"
+    for rule in [OBSERVE, MANIFEST_WRITE, RENAME_SLOT, CUT_BEFORE, CUT_AFTER, JOURNAL_POSITIONED] {
+        let dir = "\(w)/case-\(rule)"
+        result.unwrap(std.dir.create_dir(h.root, dir))
+        let plan = disk_plan(h, disk, dir, rule)
+        let verb = if rule == JOURNAL_POSITIONED {
+            "journal"
+        } else {
+            "disk"
+        }
+        fixture_start(h, dir, ["../disk", "--hirsel-fault-disk=32", clone(verb)], plan)
+        let inodes = disk_receipts(h, dir, plan)
+        let cut = rule == CUT_BEFORE || rule == CUT_AFTER
+        finish_fixture(
+            h,
+            if cut {
+                86
+            } else {
+                0
+            },
+        )
+        if rule == JOURNAL_POSITIONED {
+            let mut data = b"abc"
+            list.fill(mut data, 4093, 0u8)
+            list.append(mut data, b"abc")
+            assert(load(h, "\(dir)/j-17") == data)
+        } else {
+            let filename = if rule == CUT_BEFORE {
+                "MANIFEST.tmp"
+            } else {
+                "MANIFEST.a"
+            }
+            let path = "\(dir)/\(filename)"
+            assert(load(h, path) == b"abc")
+            if !cut {
+                assert(load(h, "\(w)/out") == b"DONE")
+                let (_, inode) = file_ids(h, path)
+                for i in 0u64 .. 3 {
+                    assert(inodes[i] == inode)
+                }
+            }
+        }
+        note(h, "disk rule \(rule) passed")
+    }
+    for wrong_image in [true, false] {
+        let dir = "\(w)/refuse-\(wrong_image)"
+        result.unwrap(std.dir.create_dir(h.root, dir))
+        let plan = if wrong_image {
+            disk_plan(h, "\(w)/w2", dir, OBSERVE)
+        } else {
+            disk_plan(h, disk, w, OBSERVE)
+        }
+        fixture_start(h, dir, ["../disk", "--hirsel-fault-disk=32", "disk"], plan)
+        finish_fixture(h, 120)
+        let mut entries: List[std.dir.Entry] = []
+        result.unwrap(std.dir.list(h.root, mut entries, Some(clone(dir))))
+        assert(list.is_empty(entries))
+    }
+    result.unwrap(std.dir.create_dir(h.root, "\(w)/plain"))
+    expect(h, "\(w)/plain", [(0, "<\(w)/in"), (1, ">\(w)/out")], ["../disk", "disk"], 0)
+    assert(load(h, "\(w)/out") == b"DONE")
+}
+
+fn faults(h: Host) waits {
+    let lib = "\(h.tools)/private-faults/linux-x86_64"
+    for profile in ["disk", "w2"] {
+        run(
+            h,
+            [
+                "cc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pie",
+                "runtime/private-faults/tests/entry.c", "\(lib)/\(profile).a",
+                "-pthread",
+                "-o", "\(h.work)/\(profile)",
+            ],
+        )
+        let globals = capture(h, ["nm", "-g", "\(lib)/\(profile).shell"])
+        assert(string.contains(globals, " T hirsel_core_fault_\(profile)\n"))
+    }
+    put(h, "\(h.work)/in", b"x")
+    w2_laws(h)
+    disk_laws(h)
+}

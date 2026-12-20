@@ -9,12 +9,15 @@ companion.
 .buck2/bin/buck2 build //:core-store-crash-runtime
 ```
 
-For the standalone laws, use a Hirsel CLI with foreign header support.
+Build the [native test driver](../hirsel-native-tests/README.md) and put
+`rt-build` in its tools directory. Pass an absolute path to a Hirsel CLI
+with foreign header inspection, Foreign test grants and Cranelift support.
+The `crash` mode requires an executed pass for each of the 15 laws. To keep
+just the staged package, ABI header and provider objects, use `crash-build`
+and read the output path on stderr.
 
 ```sh
-H=${HIRSEL:-$HOME/.hirsel/bin/hirsel}
-(cd compiler && "$H" build hirsel-runtime-build -o rt-build)
-tools/capped runtime/hirsel-crash-model/tests/test.sh compiler/rt-build
+"$d/launch" "$d/driver" "$d" crash "$H"
 ```
 
 The test builds a native Hirsel package and the Store and Runner provider.
@@ -51,6 +54,6 @@ The host reports a receipt for the first intercepted mutation. Set
 The hash includes each completed label and newline, excluding the intercepted
 step. Damage reports distinguish the old, new and partial images.
 
-The standalone script links both C callers with `ld -r` and runs a separate
+The driver links both C callers with `ld -r` and runs a separate
 native callback consumer. End-to-end Store and Runner campaigns require the
 complete runtime archive.

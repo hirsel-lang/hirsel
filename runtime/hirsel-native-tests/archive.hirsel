@@ -1,0 +1,141 @@
+const NATIVE_TESTS: String = "runtime/hirsel-native-host/tests"
+
+fn frames(h: Host, out: String) waits {
+    let path = "\(h.work)/fixture"
+    result.unwrap(std.dir.create_dir(h.root, path))
+    put(h, "\(path)/main.hirsel", load(h, "\(NATIVE_TESTS)/main.hirsel"))
+    put(h, "\(path)/hirsel.hcfg", load(h, "\(NATIVE_TESTS)/hirsel.hcfg.in"))
+    for name in ["hirsel_mod", "hirsel_mod_binding", "rows"] {
+        put(h, "\(path)/\(name).hirsel", load(h, "compiler/hirsel-packed-place/\(name).hirsel"))
+    }
+    expect(h, path, [], [clone(h.cli), "lock", ".", "--offline"], 0)
+    expect(h, path, [], [clone(h.cli), "build", ".", "--frozen", "-o", "emit"], 0)
+    expect(h, path, [(1, ">\(out)")], ["./emit"], 0)
+    assert(!list.is_empty(load(h, out)))
+}
+
+fn linux_archive(h: Host, arch: String) waits {
+    let w = view h.work
+    let archive = "\(h.tools)/libhirsel_rt_linux_\(arch).a"
+    let arm = arch == "arm64"
+    let cc = if arm {
+        "aarch64-linux-gnu-gcc"
+    } else {
+        "gcc"
+    }
+    expect(h, "", [(1, ">\(w)/symbols")], ["readelf", "-Ws", clone(archive)], 0)
+    for symbol in ["__hirsel_pool_address", "__hirsel_open_bound"] {
+        matches_row(h, "\(w)/symbols", "GLOBAL +HIDDEN +[0-9]+ +\(symbol)$")
+    }
+    for test in ["slab", "pools"] {
+        let path = "\(w)/\(test)"
+        run(
+            h,
+            [
+                clone(cc),
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Iruntime/include",
+                "-static",
+                "-pthread",
+                "-Wl,-z,noexecstack", "\(NATIVE_TESTS)/\(test).c",
+                clone(archive),
+                "-lm",
+                "-o",
+                clone(path),
+            ],
+        )
+        assert(capture(h, ["nm", "-u", clone(path)]) == "")
+        let symbols = lines(capture(h, ["nm", "-j", clone(path)]))
+        if test == "slab" {
+            for name in [
+                "hirsel_pack_open_pool",
+                "__hirsel_open_bound",
+                "hirsel_core_data_decode",
+            ] {
+                assert(!list.contains(symbols, name))
+            }
+        } else {
+            assert(list.contains(symbols, "hirsel_pack_open_pool"))
+        }
+        let command: List[String] = if arm {
+            ["qemu-aarch64-static", "-cpu", "max", "./\(test)"]
+        } else {
+            ["./\(test)"]
+        }
+        expect(h, w, [(0, "<\(w)/frames")], command, 0)
+    }
+    note(h, "Linux \(arch) with and without Loader passed")
+}
+
+fn native_archive(h: Host) waits {
+    let w = view h.work
+    frames(h, "\(w)/frames")
+    linux_archive(h, "x86_64")
+    linux_archive(h, "arm64")
+    let archive = "\(h.tools)/libhirsel_rt_darwin_arm64.a"
+    let sdk = option.unwrap(args.get(h.args_in, 3))
+    let ld = arg_or(h, 4, "ld64.lld-21")
+    expect(h, "", [(1, ">\(w)/symbols")], ["llvm-nm", "-m", clone(archive)], 0)
+    for symbol in ["___hirsel_pool_address", "___hirsel_open_bound"] {
+        matches_row(h, "\(w)/symbols", "private external \(symbol)$")
+    }
+    matches_row(h, "\(w)/symbols", "external _hirsel_pack_open_pool$")
+    put(
+        h, "\(w)/component.s",
+        b".globl _hirsel_data_decode_component\n_hirsel_data_decode_component: ret\n",
+    )
+    run(
+        h,
+        [
+            "llvm-mc",
+            "-triple=arm64-apple-macos26",
+            "-filetype=obj",
+            "-o", "\(w)/component.o", "\(w)/component.s",
+        ],
+    )
+    for test in ["slab", "pools"] {
+        let image = "\(w)/\(test).dylib"
+        let mut link: List[
+            String,
+        ] = [
+            clone(ld),
+            "-dylib",
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "macos",
+            "26.0",
+            "26.0",
+            "-fatal_warnings",
+            "-fixup_chains",
+            "-u",
+        ]
+        if test == "slab" {
+            list.push(mut link, "_hirsel_core_slab_main")
+        } else {
+            list.push(mut link, "_hirsel_pack_open_pool")
+            list.push(mut link, "\(w)/component.o")
+        }
+        for word in [clone(archive), clone(sdk), "-o", clone(image)] {
+            list.push(mut link, clone(word))
+        }
+        run(h, link)
+        if test == "slab" {
+            let names = capture(h, ["llvm-nm", "-j", clone(image)])
+            assert(list.contains(lines(names), "_hirsel_core_slab_main"))
+            assert(!string.contains(names, "_hirsel_pack_open_pool"))
+        } else {
+            let names = lines(capture(h, ["llvm-nm", "-gj", "--defined-only", clone(image)]))
+            assert(list.contains(names, "_hirsel_pack_open_pool"))
+            assert(
+                !list.contains(names, "___hirsel_pool_address")
+                    && !list.contains(names, "___hirsel_open_bound"),
+            )
+        }
+    }
+    note(h, "Darwin arm64 archive extraction, private externs and cross-link passed")
+}
