@@ -1,0 +1,280 @@
+fn extract(h: Host, mut data: Bytes, cwd: String, cmd: List[String]) -> Result[(), String] waits {
+    let chunk = capture(h, cwd, cmd, b"")?
+    verify(!list.is_empty(chunk), "empty fixture section from \(cmd[0])")?
+    list.append(mut data, chunk)
+    Ok(())
+}
+
+fn guest(h: Host, s: Suite) -> Result[(), String] waits {
+    let dir = "compiler/hirsel-code-admission"
+    let mut unit: Bytes = []
+    extract(
+        h,
+        mut unit,
+        dir,
+        [
+            "sed",
+            "-n",
+            "1,5p; /^pub type DigestKey =/,/^pub fn digest_bytes/{ /^pub fn digest_bytes/!p; }",
+            "identity.hirsel",
+        ],
+    )?
+    extract(h, mut unit, dir, ["head", "-1", "prepared.hirsel"])?
+    extract(h, mut unit, dir, ["sed", "-n", "/^fn lane_name(/,/^}/p", "contained.hirsel"])?
+    extract(h, mut unit, dir, ["sed", "/^fn number(/,$d", "wire.hirsel"])?
+    extract(h, mut unit, dir, ["sed", "-n", "/^fn box_debit(/,/^}/p", "tests/wasm_box.hirsel"])?
+    extract(
+        h,
+        mut unit,
+        dir,
+        [
+            "cat",
+            "wasm.hirsel",
+            "wasm_code.hirsel",
+            "wasm_exec.hirsel",
+            "wasm_values.hirsel",
+            "wasm_run.hirsel",
+        ],
+    )?
+    list.append(mut unit, get(h, "\(FIXTURES)/guest.hirsel")?)
+    put(h, "\(s.out)/guest-unit.hirsel", unit)?
+    let compiler = "\(s.out)/compiler"
+    run(h, s.out, ["cp", "-R", "\(s.kits)/linux-x86_64/toolchain/compiler", clone(compiler)])?
+    run(
+        h,
+        compiler,
+        [
+            "chmod",
+            "u+w",
+            ".",
+            "hirsel-compiler",
+            "hirsel-compiler/main.hirsel",
+            "hirsel-compiler/native_object.hirsel",
+        ],
+    )?
+    run(
+        h,
+        ".",
+        [
+            "cp",
+            "tools/hirsel-precompile/native/emit.hirsel", "\(compiler)/hirsel-compiler/main.hirsel",
+        ],
+    )?
+    let _ = capture(
+        h,
+        compiler,
+        ["tee", "-a", "hirsel-compiler/native_object.hirsel"],
+        get(h, "tools/hirsel-precompile/native/arm.hirsel")?,
+    )?
+    run(h, compiler, [clone(s.cli), "build", "hirsel-compiler", "--frozen", "-o", "emit"])?
+    for arch in ["x86_64", "arm64"] {
+        let name = if arch == "arm64" {
+            "guest-arm"
+        } else {
+            "guest"
+        }
+        binary(h, compiler, ["./emit", "linux-\(arch)"], unit, "\(s.out)/\(name).o")?
+        let flags = if arch == "arm64" {
+            run(
+                h,
+                s.out,
+                [
+                    "aarch64-linux-gnu-objcopy",
+                    "--redefine-sym",
+                    "hirsel_core_validate_entry=main",
+                    "guest-arm.o",
+                ],
+            )?
+            "-Wl,-Ttext-segment=0x800000,-z,noexecstack"
+        } else {
+            "-Wl,-z,noexecstack"
+        }
+        run(
+            h,
+            s.out,
+            [
+                compiler_for(arch),
+                "-static",
+                "-no-pie",
+                clone(flags), "\(name).o", "\(s.kits)/linux-\(arch)/lib/libhirsel_core_rt.a",
+                "-o",
+                clone(name),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+fn network(h: Host, s: Suite) -> Result[(), String] waits {
+    let direct = "\(s.out)/direct"
+    let lld = variable(h, "LLD_DIR", "/usr/lib/llvm-21/bin")
+    run(h, s.out, ["mkdir", "direct"])?
+    run(h, direct, ["ln", "-s", clone(s.tool), "rt-build"])?
+    run(
+        h,
+        DIRECT,
+        ["bash", "components.sh", clone(direct), clone(s.tool), "\(lld)/ld.lld", "x86_64"],
+    )?
+    run(h, direct, ["ar", "rcsD", "runtime.a", "runtime.o"])?
+    let mut unit: Bytes = []
+    extract(h, mut unit, DIRECT, ["cat", "tests/abi.inc", "tests/crypto.inc", "tests/tls.inc"])?
+    for name in ["big_endian", "number", "same"] {
+        list.append(mut unit, b"@private_kernel\n")
+        extract(
+            h,
+            mut unit,
+            DIRECT,
+            [
+                "sed",
+                "-n", "/^fn \(name)(/,/^}/p",
+                "adapters/address.hirsel",
+                "adapters/secret.hirsel",
+            ],
+        )?
+    }
+    list.append(mut unit, get(h, "\(DIRECT)/tests/shared.hirsel")?)
+    extract(
+        h,
+        mut unit,
+        DIRECT,
+        ["sed", "-n", "/^const verify_prefix:/,/^] =/p", "bare/sign.hirsel"],
+    )?
+    extract(
+        h,
+        mut unit,
+        DIRECT,
+        [
+            "sed",
+            "-n",
+            "/^const kdf:/p; /^const wrapping:/p; /^const client_initial:/,/^]$/p",
+            "tests/crypto.hirsel",
+        ],
+    )?
+    extract(h, mut unit, DIRECT, ["cat", "tests/records.hirsel", "tests/identity.hirsel"])?
+    let alpn =
+        "s/0x00100005/0x0010000b/g; s/rt.global(h2), 5/rt.global(alpn), 11/g; s/len == 5/len == 11/g"
+    extract(
+        h,
+        mut unit,
+        DIRECT,
+        [
+            "sed",
+            "-e",
+            clone(alpn),
+            "-e",
+            "/rt.copy(a + 22, rt.global(alpn)/a\\        a = a + 6",
+            "tests/hello.hirsel",
+        ],
+    )?
+    let handshake = capture(
+        h,
+        DIRECT,
+        [
+            "sed",
+            "-e",
+            "/^fn tls_entry/,$d",
+            "-e",
+            clone(alpn),
+            "-e",
+            "s/big_endian(msg, 2, 9)/big_endian(msg, 2, 15)/; s/send_message(p, 8, 11)/send_message(p, 8, 17)/",
+            "tests/handshake.hirsel",
+        ],
+        b"",
+    )?
+    list.append(mut unit, capture(h, ".", ["sed", "$d"], handshake)?)
+    list.append(mut unit, get(h, "\(FIXTURES)/network.hirsel")?)
+    put(h, "\(s.out)/network-unit.hirsel", unit)?
+    binary(h, s.out, [clone(s.tool), "--runtime-build", "--emit=obj"], unit, "\(s.out)/network.o")?
+    run(
+        h,
+        s.out,
+        [
+            "gcc",
+            "-no-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_loopback",
+            "network.o",
+            "direct/runtime.a",
+            "-pthread",
+            "-o",
+            "network",
+        ],
+    )?
+    run(h, s.out, ["./network"])?
+    verify(
+        string.contains(text(h, ".", ["openssl", "version"])?, "OpenSSL 3.0.13 "),
+        "wrong OpenSSL peer version",
+    )?
+    run(h, DIRECT, ["bash", "tests/tls.sh", clone(direct)])
+}
+
+fn recovery(h: Host, s: Suite) -> Result[(), String] waits {
+    let dir = "runtime/hirsel-core-rt/bare"
+    let mut unit = string.into_bytes(
+        "struct Pair { first: u64, second: u64 }\nstruct Reply { value: u64, error: u64, written: u64, status: u8, kind: u8 }\n",
+    )
+    extract(
+        h,
+        mut unit,
+        dir,
+        ["sed", "-n", "/^struct ReplayStep /s/Outcome/Reply/gp", "record.hirsel"],
+    )?
+    extract(
+        h,
+        mut unit,
+        dir,
+        ["sed", "-n", "/^struct TapeRequest /,/^}$/ {s/Outcome/Reply/g;p;}", "grants.hirsel"],
+    )?
+    extract(
+        h,
+        mut unit,
+        "runtime/hirsel-crash-model/native",
+        [
+            "cat",
+            "state.hirsel",
+            "damage.hirsel",
+            "events.hirsel",
+            "provider.hirsel",
+            "trace.hirsel",
+        ],
+    )?
+    list.append(mut unit, get(h, "\(FIXTURES)/recovery.hirsel")?)
+    put(h, "\(s.out)/recovery-unit.hirsel", unit)?
+    for arch in ["x86_64", "arm64"] {
+        build_unit(h, s, arch, "recover", "recover", unit, false)?
+    }
+    for arch in ["x86_64", "arm64"] {
+        let cwd = "\(s.out)/\(arch)"
+        let other = if arch == "arm64" {
+            "x86_64"
+        } else {
+            "arm64"
+        }
+        let mut cmd: List[String] = ["env", "HIRSEL_RECORD=wal.htb"]
+        extend(mut cmd, target_cmd(arch, s.qemu, ["./recover"]))
+        let recorded = capture(h, cwd, cmd, b"")?
+        verify(list.len(recorded) == 64, "wrong recovery length")?
+        put(h, "\(cwd)/recorded", recorded)?
+        let tape = get(h, "\(cwd)/wal.htb")?
+        verify(
+            list.len(tape) >= 22
+                && list.slice(tape, 0, 4) == b"\0HTB"
+                && list.slice(tape, 20, 22) == b"\x24\0",
+            "expected Format 36",
+        )?
+        let pin = checksum(h, "\(cwd)/wal.htb")?
+        save(h, "\(cwd)/pin", "\(pin)  wal.htb\n")?
+        run(h, cwd, ["mv", "child/j-4", "recovered"])?
+        let replay = target_cmd(other, s.qemu, ["../\(other)/recover", "replay"])
+        let data = capture(h, cwd, replay, decoded(pin)?)?
+        put(h, "\(cwd)/replayed", data)?
+        verify(data == recorded, "cross replay differs")?
+        run(h, cwd, ["sha256sum", "-c", "pin"])?
+        let mut wrong: Bytes = []
+        list.fill(mut wrong, 32, 0)
+        let r = invoke(h, cwd, replay, wrong)?
+        verify(list.is_empty(expect(h, replay, take r, 2)?), "wrong pin produced output")?
+        run(h, cwd, ["sha256sum", "recorded", "replayed", "wal.htb", "recovered"])?
+        report(h, std.hex.encode_slice(recorded, 32, 64))?
+    }
+    run(h, s.out, ["cmp", "x86_64/recorded", "arm64/recorded"])
+}

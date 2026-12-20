@@ -71,6 +71,33 @@ conformance on those vectors. Side-channel review and certification are separate
 
 See [private Direct fault shells](private-faults/README.md) for the Store crash and disk fault fixtures.
 
+## Runtime test driver
+
+Build the [test driver](tests/driver) once from the repository root on x86-64
+Linux. Set `rt_build` to a native [rt-build](../compiler/hirsel-runtime-build/README.md).
+The [process host](tests/native/host.hirsel) starts tools with argument
+vectors and connects the two cross-architecture peers with a pipe. It can
+also pass descriptors 7 through 10 to the containment and supervision tests.
+It runs with the caller's privileges and environment. Use only a trusted
+driver, checkout and toolchain.
+
+```sh
+export LC_ALL=C HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+runner=$(mktemp -d)
+"$rt_build" --runtime-build --emit=obj runtime/tests/native/host.hirsel >"$runner/host.o"
+cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main "$runner/host.o" -o "$runner/host"
+"$HIRSEL" build runtime/tests/driver --frozen -o runtime-tests \
+    --grant Stdin --grant Stdout --grant Stderr \
+    --grant 'Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LLD_DIR,LD64_LLD'
+mv runtime-tests "$runner/driver"
+"$HIRSEL" test runtime/tests/driver --all --rerun --no-cache -j 2 --test-timeout 300
+```
+
+Use `"$runner/host" "$runner/driver" COMMAND` in the same shell for the
+commands below. The [Linux integration suite](tests/fullstack/README.md)
+covers the staged CLI, archives, supervised workers and recovery.
+
 ## Apple embed archives
 
 On a Linux host with LLVM, use separate output directories for shipping and
@@ -80,7 +107,7 @@ subset, append one or more triples after the profile.
 ```sh
 runtime/build.sh "$rt_build" "$out/embed" embed
 runtime/build.sh "$rt_build" "$out/embed-gate" embed-gate
-runtime/tests/ios-embed.sh "$out/embed" "$out/embed-gate"
+"$runner/host" "$runner/driver" ios-embed "$out/embed" "$out/embed-gate"
 ```
 
 Each profile produces `<triple>/libhirsel_core_rt.a` for
@@ -130,16 +157,16 @@ for arch in x86_64 arm64; do
     ln -s "$lib/libhirsel_core_rt.a" "$out/libhirsel_rt_linux_$arch.a"
     ln -s "$lib/libhirsel_pq_linux_$arch.a" "$out/"
 done
-bash runtime/tests/parity.sh "$rt" "$out"
-bash runtime/tests/arm64_qemu.sh "$rt" "$out"
+"$runner/host" "$runner/driver" parity "$out"
+"$runner/host" "$runner/driver" arm64-qemu "$rt" "$out"
 bash runtime/hirsel-rt-tls/tests/pq.sh "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
 bash runtime/hirsel-rt-tls/tests/mldsa.sh "$rt" "$out"
 ```
 
 ## Build and run
 
-From the repository root on Linux x86-64 with the native compiler installed,
-run the following commands. The inspection tools only read the emitted code.
+From the repository root on Linux x86-64, build the runtime and profiler.
+Use the [test driver](#runtime-test-driver) with a delegated systemd user session.
 
 ```sh
 set -eu
@@ -150,10 +177,10 @@ out=$(mktemp -d)
 runtime/build.sh "$out/rt-build" "$out"
 cp -R core/hosts/prof_image "$out/prof_image"
 (cd "$out/prof_image" && "$H" build . -o prof-image)
-runtime/tests/unified.sh "$out/rt-build" "$out" "$out/prof_image/prof-image"
+"$runner/host" "$runner/driver" unified "$out/rt-build" "$out" "$out/prof_image/prof-image"
 ```
 
-The [static consumer](tests/unified.c) and [parity suite](tests/parity.sh)
+The [static consumer](tests/unified.c) and [parity suite](tests/driver/linux.hirsel)
 link the runtime, pthreads and libc. Both stage the checked workspace
 and build the reader. Set `HIRSEL_LIBRARIES` to a prepared core directory and `HIRSEL` to
 select another compatible installed CLI. The live test
@@ -216,32 +243,23 @@ and with the entire following chain recomputed. The checked reader also
 reconstructs the final cell and digest from the HTB file.
 
 [grants.c](tests/grants.c) exercises the live launch ABI. To run the static
-checks without the cgroup, TLS and profiler suite, use the following command.
-The optional third argument is the Direct fixture described below.
+checks and tape reader without the cgroup, TLS and profiler suite, use
+the following command. Use `static` in place of `parity` for static checks alone.
+The optional second argument is the Direct fixture described below.
 
 ```sh
-runtime/tests/parity.sh "$out/rt-build" "$out"
+"$runner/host" "$runner/driver" parity "$out"
 ```
 
 ## Checked laws
 
-Run `runtime/tests/workspace.sh` from the repository root for the full
-uncached suite, including the kernel in a temporary workspace.
-
-[hirsel.hcfg](hirsel.hcfg) owns both workspace locks and the contained test
-driver. Run `hirsel test --workspace runtime --locked --laws --rerun -j 2`
-with a kit containing `std.sim.world.word` and `reach`. The installed
-development CLI at 393fe697 needs its own core declarations and the updated
-world module. The following reproduces that configuration without changing
-the installed kit or reusing law results.
-
-```sh
-laws=$(mktemp -d)
-git archive 393fe697 core/core core/std | tar -x -C "$laws"
-cp core/std/sim/world.hirsel "$laws/core/std/sim/"
-"$HOME/.hirsel/bin/hirsel" test --workspace runtime --locked --laws --rerun \
-    --libraries "$laws/core" --test-cache "$laws/tests" -j 2 --test-timeout 300
-```
+Run `"$runner/host" "$runner/driver" workspace` from the repository root.
+It copies the [runtime workspace](hirsel.hcfg) and its locks into a fresh
+temporary directory, runs all members with `--locked --all --laws --rerun`
+and uses a private test cache. The default libraries come from the checkout's
+`core` directory. Set `HIRSEL_LIBRARIES` to select another compatible tree.
+The [driver workspace](tests/hirsel.hcfg) has its own lock. Its four tests
+exercise framing, prepared records, guest input and profiler symbol lookup.
 
 The 190 laws cover core (60), kernel (15), contained (44), host (24),
 reactor (12), simulation (26) and TLS (9). The compiler's separate `hirsel-runtime-build` package has 25 laws.
@@ -260,8 +278,8 @@ The host primitives use `hirsel_core_host_sys_listen`,
 The [header](include/hirsel_rt.h) supplies the result and callback layouts.
 
 Pass the Linux x86-64 Direct fixture as the optional fourth argument of
-[unified.sh](tests/unified.sh). The 16-import object expects a Secret
-named `kek` from `file:demo.key` with the `wrap` policy. The script runs it
+[unified](tests/driver/unified.hirsel). The 16-import object expects a Secret
+named `kek` from `file:demo.key` with the `wrap` policy. The driver runs it
 with a private synthetic source and requires exit 0. It also checks exit
 103 when the source is missing. This fixture ignores several operation
 results. The grant test separately checks exact Env values and denials,

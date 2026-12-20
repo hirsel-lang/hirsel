@@ -1,0 +1,226 @@
+type Suite {
+    kits: String,
+    out: String,
+    build: String,
+    tool: String,
+    qemu: String,
+    cli: String
+}
+
+const FIXTURES: String = "runtime/tests/fullstack"
+
+const DIRECT: String = "runtime/hirsel-direct-shells"
+
+const WAL: String = "core/programs/store/corpus/format-25/directory/j-4"
+
+fn helper_path(h: Host, target: String) -> Result[String, String] waits {
+    let paths = text(
+        h,
+        ".",
+        [
+            "find",
+            "-H", "\(target)/runtime",
+            "-mindepth",
+            "3",
+            "-maxdepth",
+            "3",
+            "-name",
+            "hirsel-exec-helper",
+        ],
+    )?
+    verify(list.len(lines(paths)) == 1, "expected one installed exec helper in \(target)")?
+    Ok(take paths)
+}
+
+fn sources(h: Host, s: Suite) -> Result[(), String] waits {
+    run(h, ".", ["test", "-x", clone(s.tool)])?
+    run(h, ".", ["test", "-x", clone(s.qemu)])?
+    verify(
+        checksum(h, s.qemu)? == "df346b13a48b9e5026906b8dbd3597505b670572d2c2c7a2817bc2cf302b4bae",
+        "wrong static QEMU digest",
+    )?
+    run(h, ".", ["test", "-s", "\(s.kits)/linux-x86_64/toolchain/tasks-shell"])?
+    for arch in ["x86_64", "arm64"] {
+        let target = "\(s.kits)/linux-\(arch)"
+        run(h, target, ["test", "-x", "hirsel"])?
+        run(h, target, ["test", "-s", "toolchain/launcher-shell"])?
+        run(h, target, ["test", "-x", "libexec/hirsel/hirsel-precompile"])?
+        run(h, target, ["test", "-x", helper_path(h, target)?])?
+        run(
+            h,
+            target,
+            ["cmp", "\(s.build)/libhirsel_rt_linux_\(arch).a", "lib/libhirsel_core_rt.a"],
+        )?
+        run(
+            h,
+            target,
+            ["cmp", "\(s.build)/libhirsel_pq_linux_\(arch).a", "lib/libhirsel_pq_linux_\(arch).a"],
+        )?
+    }
+    run(h, s.out, [clone(s.cli), "--version"])
+}
+
+fn installed(h: Host, s: Suite) -> Result[(), String] waits {
+    let cmd: List[
+        String,
+    ] = [
+        "bash",
+        "compiler/hirsel-code-admission/installed/test.sh", "\(s.out)/x86_64/child/validate",
+        clone(s.cli),
+        "--no-cache",
+    ]
+    let response = invoke(h, ".", cmd, b"")?
+    put(h, "\(s.out)/receiver.log", response.data)?
+    let log = expect(h, cmd, take response, 0)?
+    report(h, string.lossy_utf8(log))?
+    let rows = lines(string.lossy_utf8(log))
+    verify(
+        list.contains(rows, "test result: 5 passed, 0 failed, 0 timed out, 0 cached, 0 not run"),
+        "receiver summary",
+    )?
+    for law in [
+        "installed_entry",
+        "installation_is_not_caller_data",
+        "bound_index",
+        "engine_real",
+        "engine_cancel",
+    ] {
+        let mut count = 0u64
+        for line in rows {
+            if string.starts_with(
+                line, "pass executed local/hirsel_code_admission@0/publication/publication_\(law) ",
+            ) {
+                count += 1
+            }
+        }
+        verify(count == 1, "receiver did not run \(law) exactly once")?
+    }
+    Ok(())
+}
+
+fn full_stage(h: Host, s: Suite, name: String) -> Result[(), String] waits {
+    match name {
+        "sources" => sources(h, s),
+        "supervision" => supervision(h, s),
+        "consumer" => guest(h, s),
+        "admission" => admission(h, s),
+        "direct" => network(h, s),
+        "cross" => cross(h, s),
+        "recovery" => recovery(h, s),
+        "audit" => audit(h, s),
+        "installed" => installed(h, s),
+        _ => Error("unknown stage \(name)"),
+    }
+}
+
+fn fullstack(h: Host, a: List[String]) -> Result[(), String] waits {
+    let kits = absolute(h, a[1])?
+    let out = absolute(h, a[2])?
+    let build = absolute(h, a[3])?
+    let s = Suite(
+        kits: clone(kits),
+        out: clone(out),
+        build: clone(build),
+        tool: "\(build)/rt-build",
+        qemu: absolute(h, a[4])?,
+        cli: "\(kits)/linux-x86_64/hirsel",
+    )
+    if list.len(a) == 6 {
+        return full_stage(h, s, a[5])
+    }
+    run(h, ".", ["mkdir", "-m700", clone(out)])?
+    let mut passed = true
+    let mut results = string.new()
+    for name in [
+        "sources",
+        "supervision",
+        "consumer",
+        "admission",
+        "direct",
+        "cross",
+        "recovery",
+        "audit",
+        "installed",
+    ] {
+        let stage_host = Host(
+            input: h.input,
+            output: h.output,
+            err: h.err,
+            vars: h.vars,
+            launcher: clone(h.launcher),
+            driver: clone(h.driver),
+            log: "\(out)/\(name).log",
+        )
+        report(stage_host, "== \(name) ==")?
+        let status = match full_stage(stage_host, s, name) {
+            Ok(()) => "PASS \(name)",
+            Error(why) => {
+                passed = false
+                report(stage_host, why)?
+                "FAIL \(name)"
+            },
+        }
+        report(stage_host, status)?
+        string.push(mut results, "\(status)\n")
+        save(h, "\(out)/results", results)?
+        if name == "sources" {
+            verify(passed, "fullstack input check failed")?
+            run(h, out, ["mkdir", "x86_64", "arm64"])?
+        }
+    }
+    report(h, results)?
+    verify(passed, "fullstack failed")
+}
+
+fn build_unit(
+    h: Host,
+    s: Suite,
+    arch: String,
+    name: String,
+    entry: String,
+    code: Bytes,
+    pq: bool,
+) -> Result[(), String] waits {
+    let dir = "\(s.out)/\(arch)"
+    let lib = "\(s.kits)/linux-\(arch)/lib"
+    binary(
+        h,
+        dir,
+        [clone(s.tool), "--runtime-build", "--emit=obj", "--target=linux-\(arch)"],
+        code, "\(dir)/\(entry).o",
+    )?
+    let mut cmd: List[
+        String,
+    ] = [
+        compiler_for(arch),
+        "-static",
+        "-no-pie", "-Wl,-z,noexecstack,--defsym,main=hirsel_core_\(entry)", "\(entry).o", "\(lib)/libhirsel_core_rt.a",
+    ]
+    if pq {
+        list.push(mut cmd, "\(lib)/libhirsel_pq_linux_\(arch).a")
+    }
+    extend(mut cmd, ["-o", clone(name)])
+    run(h, dir, cmd)
+}
+
+fn cross(h: Host, s: Suite) -> Result[(), String] waits {
+    let mut unit = capture(h, FIXTURES, ["grep", "^const request:", "network.hirsel"], b"")?
+    list.append(mut unit, get(h, "\(FIXTURES)/cross.hirsel")?)
+    put(h, "\(s.out)/cross-unit.hirsel", unit)?
+    for arch in ["x86_64", "arm64"] {
+        build_unit(h, s, arch, "cross", "cross", unit, true)?
+    }
+    for arch in ["x86_64", "arm64"] {
+        let peer = if arch == "arm64" {
+            "x86_64"
+        } else {
+            "arm64"
+        }
+        let server = target_cmd(arch, s.qemu, ["./\(arch)/cross"])
+        let client = target_cmd(peer, s.qemu, ["./\(peer)/cross", "client"])
+        let r = request(h, s.out, server, client, ["", "", "", ""], b"")?
+        let _ = expect(h, server, take r, 0)?
+        report(h, "\(peer) client to \(arch) server HTTP, QUIC VN and X25519MLKEM768 passed")?
+    }
+    Ok(())
+}

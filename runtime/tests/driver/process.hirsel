@@ -1,0 +1,230 @@
+type Host {
+    input: Stdin,
+    output: Stdout,
+    err: Stderr,
+    vars: Env,
+    launcher: String,
+    driver: String,
+    log: String
+}
+
+type Reply {
+    code: u64,
+    data: Bytes,
+    diagnostics: Bytes
+}
+
+fn read_exact(h: Host, n: u64) -> Result[Bytes, String] waits {
+    let mut buf: Bytes = list.with_capacity(n)
+    while list.len(buf) < n {
+        let got = stdin.read(h.input, mut buf, Never) ?=> |_| "cannot read process response"
+        if got == 0 {
+            return Error("process host closed")
+        }
+    }
+    Ok(take buf)
+}
+
+fn send(h: Host, data: Bytes) -> Result[(), String] waits {
+    stdout.write_bytes(h.output, data) ?=> |_| "cannot send process request"
+    Ok(())
+}
+
+fn request(
+    h: Host,
+    cwd: String,
+    cmd: List[String],
+    pipe: List[String],
+    fds: List[String],
+    input: Bytes,
+) -> Result[Reply, String] waits {
+    verify(!list.is_empty(cmd) && list.len(fds) == 4, "expected a command and fd slots 7 to 10")?
+    let mut fields: Bytes = list.new()
+    let groups: List[List[String]] = [[clone(cwd)], clone(fds), clone(cmd), clone(pipe)]
+    for words in groups {
+        for word in words {
+            if string.contains(word, "\0") {
+                return Error("NUL in argument")
+            }
+            list.append(mut fields, string.as_bytes(word))
+            list.push(mut fields, 0)
+        }
+    }
+    let mut header: Bytes = list.new()
+    list.put_word_le(mut header, list.len(fields))
+    list.put_word_le(mut header, 5u64 + list.len(cmd))
+    list.put_word_le(mut header, list.len(input))
+    send(h, header)?
+    send(h, fields)?
+    send(h, input)?
+    let reply = read_exact(h, 24)?
+    let code: u64 = list.word_le(reply, 0)
+    let data = read_exact(h, list.word_le(reply, 8))?
+    let errors = read_exact(h, list.word_le(reply, 16))?
+    Ok(Reply(code: code, data: take data, diagnostics: take errors))
+}
+
+fn invoke(h: Host, cwd: String, cmd: List[String], input: Bytes) -> Result[Reply, String] waits {
+    request(h, cwd, cmd, [], ["", "", "", ""], input)
+}
+
+fn verify(ok: bool, message: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(clone(message))
+    }
+}
+
+fn joined(words: List[String], sep: String) -> String {
+    let mut text = string.new()
+    string.join(mut text, words, sep)
+    text
+}
+
+fn report(h: Host, text: String) -> Result[(), String] waits {
+    let line = "\(text)\n"
+    stderr.write(h.err, line) ?=> |_| "cannot print status"
+    if !string.is_empty(h.log) {
+        let logged = invoke(h, ".", ["tee", "-a", clone(h.log)], string.as_bytes(line))?
+        verify(logged.code == 0, "cannot append stage log")?
+    }
+    Ok(())
+}
+
+fn expect(h: Host, cmd: List[String], take reply: Reply, code: u64) -> Result[Bytes, String] waits {
+    if !list.is_empty(reply.diagnostics) {
+        report(h, string.lossy_utf8(reply.diagnostics))?
+    }
+    if reply.code != code {
+        let label = joined(cmd, " ")
+        if !list.is_empty(reply.data) && list.len(reply.data) < 32768 {
+            report(h, string.lossy_utf8(reply.data))?
+        }
+        return Error("\(label) exited \(reply.code), expected \(code)")
+    }
+    let Reply(data: take data, ..) = take reply
+    Ok(take data)
+}
+
+fn capture(h: Host, cwd: String, cmd: List[String], input: Bytes) -> Result[Bytes, String] waits {
+    let reply = invoke(h, cwd, cmd, input)?
+    expect(h, cmd, take reply, 0)
+}
+
+fn run(h: Host, cwd: String, cmd: List[String]) -> Result[(), String] waits {
+    let data = capture(h, cwd, cmd, b"")?
+    if !list.is_empty(data) {
+        report(h, string.trim(string.lossy_utf8(data)))?
+    }
+    Ok(())
+}
+
+fn text(h: Host, cwd: String, cmd: List[String]) -> Result[String, String] waits {
+    let data = capture(h, cwd, cmd, b"")?
+    let value = string.from_utf8(take data) ?=> |_| "expected UTF-8 output"
+    Ok(clone(string.trim(value)))
+}
+
+fn put(h: Host, name: String, data: Bytes) -> Result[(), String] waits {
+    let result = capture(h, ".", ["tee", "--", clone(name)], data)?
+    verify(result == data, "short write to \(name)")
+}
+
+fn save(h: Host, name: String, value: String) -> Result[(), String] waits {
+    put(h, name, string.as_bytes(value))
+}
+
+fn get(h: Host, name: String) -> Result[Bytes, String] waits {
+    capture(h, ".", ["cat", "--", clone(name)], b"")
+}
+
+fn variable(h: Host, name: String, fallback: String) -> String {
+    match env.get(h.vars, name) {
+        Ok(Some(s)) => clone(s),
+        _ => clone(fallback),
+    }
+}
+
+fn absolute(h: Host, path: String) -> Result[String, String] waits {
+    text(h, ".", ["realpath", "-m", "--", clone(path)])
+}
+
+fn lines(value: String) -> List[String] {
+    let mut rows: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(value, at, "\n") {
+        if !string.is_empty(line) {
+            list.push(mut rows, clone(line))
+        }
+        at = next
+    }
+    rows
+}
+
+fn checksum(h: Host, path: String) -> Result[String, String] waits {
+    let row = text(h, ".", ["sha256sum", "--", clone(path)])?
+    let Some((pin, _)) = string.split_once(row, " ") else {
+        return Error("missing SHA-256")
+    }
+    Ok(clone(pin))
+}
+
+fn require_match(h: Host, data: Bytes, pattern: String, present: bool) -> Result[(), String] waits {
+    let r = invoke(h, ".", ["grep", "-Ea", "--", clone(pattern)], data)?
+    let wanted = if present {
+        0u64
+    } else {
+        1u64
+    }
+    if r.code != wanted {
+        if !list.is_empty(r.data) {
+            report(h, string.lossy_utf8(r.data))?
+        }
+        return Error("unexpected grep status \(r.code) for \(pattern)")
+    }
+    Ok(())
+}
+
+fn binary(
+    h: Host,
+    cwd: String,
+    cmd: List[String],
+    input: Bytes,
+    dest: String,
+) -> Result[(), String] waits {
+    let data = capture(h, cwd, cmd, input)?
+    put(h, dest, data)
+}
+
+fn decoded(value: String) -> Result[Bytes, String] {
+    Ok(std.hex.decode_string(value) ?=> |_| "invalid hex")
+}
+
+fn extend(mut argv: List[String], more: List[String]) {
+    for s in more {
+        list.push(mut argv, clone(s))
+    }
+}
+
+fn compiler_for(arch: String) -> String {
+    if arch == "arm64" {
+        "aarch64-linux-gnu-gcc"
+    } else {
+        "gcc"
+    }
+}
+
+fn target_cmd(arch: String, qemu: String, args: List[String]) -> List[String] {
+    let mut cmd: List[String] = []
+    if arch == "arm64" {
+        extend(mut cmd, [clone(qemu), "-cpu", "max"])
+    }
+    extend(mut cmd, args)
+    cmd
+}
+
+fn hirsel(h: Host) -> String {
+    let home = variable(h, "HOME", "")
+    variable(h, "HIRSEL", "\(home)/.cache/hirsel/self-host/hirsel")
+}

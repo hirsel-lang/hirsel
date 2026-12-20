@@ -1,10 +1,11 @@
 # Linux integration suite
 
 Run from the repository root on unprivileged x86-64 Linux with GNU binutils,
-GCC and static glibc for both Linux targets, LLD 21, xxd and the OpenSSL
+GCC and static glibc for both Linux targets, LLD 21, jq and the OpenSSL
 3.0.13 development files for the external peer. Use the pinned static
 QEMU with openat2 and execveat support.
 
+Build the [runtime test driver](../../README.md#runtime-test-driver) first.
 Use the same checkout for the sources, build and Linux stages.
 Set `build` to the directory containing `rt-build`, target archives and export lists
 from `tools/self-hosting/bootstrap_zero_rust.sh`. Set `kits` to the parent
@@ -18,12 +19,18 @@ and the Tasks shell bound at staging time (see below).
 ```bash
 out=$(mktemp -d)
 tools/host/run-consumer-bounded/run-consumer-bounded \
-  --stats -- runtime/tests/fullstack/run.sh "$kits" "$out/run" "$build" "$qemu"
+  --stats -- env LC_ALL=C "$runner/host" "$runner/driver" fullstack \
+    "$kits" "$out/run" "$build" "$qemu"
 ```
 
 The runner compares both pairs of staged archives with the build outputs.
 It builds the test programs in the new output directory. Each stage has its
-own log. Any failure makes the suite exit nonzero. The installed receiver
+own log and an entry in `results`. Any failure makes the suite exit nonzero.
+A failed source check stops the run before any fixture executes. For diagnosis,
+`stage "$kits" "$out/run" "$build" "$qemu" NAME` runs one stage against
+existing inputs and outputs. The stage names are `sources`, `supervision`,
+`consumer`, `admission`, `direct`, `cross`, `recovery`, `audit` and `installed`.
+Only `fullstack` runs the entire gate. The installed receiver
 must execute all five laws. A driver that refuses this invocation leaves
 the gate red even if standalone guest execution succeeds.
 
@@ -60,17 +67,22 @@ the gate red even if standalone guest execution succeeds.
 
 Stage the x86-64 CLI in a private directory with its adjacent `toolchain/tasks-shell`.
 For the receiver, build that shell from the prepared Sim178 inputs using
-`runtime/tests/fullstack/link-tasks.sh "$sim" target/cooperative`.
+`"$runner/host" "$runner/driver" link-tasks "$sim" target/cooperative`.
+Append `aarch64` for an ARM64 shell.
 It exposes the existing scheduler yield function and pins the resulting
 179-entry ABI. Use a native reader built from this revision to stage with
 `--tasks-shell target/cooperative/tasks-shell`. An older reader can bootstrap
 the new reader with its own supported shell. The receiver uses Linux x86-64
 Exec policy and process adapters.
 
-Run `runtime/tests/fullstack/test-cli.sh "$kits/linux-x86_64/hirsel"` for the
-focused package, workspace, cache, failure, grant and registration checks.
-It requires jq, xxd, GNU coreutils and the staged record.json. Both test
-scripts use private temporary directories.
+Run the focused package, workspace, cache, failure, grant and registration
+checks with the staged CLI and its adjacent `record.json`. The standalone
+audit takes a fresh output directory for the ELF and launcher reports.
+
+```sh
+"$runner/host" "$runner/driver" test-cli "$kits/linux-x86_64/hirsel"
+"$runner/host" "$runner/driver" audit-cli "$kits/linux-x86_64/hirsel" "$out/cli-audit"
+```
 
 Use `hirsel test --all --workspace` for the workspace, or select a directory
 with `--member DIR`. Repeat `--exact DEFINITION` to select specific laws.

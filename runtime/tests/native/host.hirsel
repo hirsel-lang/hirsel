@@ -1,0 +1,219 @@
+// Linux x86-64 process host for the checked test driver. Ordinary Exec
+// streams cannot express a child with fd 8 or the four containment fds.
+// Only the child driver has the other end of the command socket.
+@private_kernel
+fn require(ok: bool) noalloc {
+    if !ok {
+        let stop = rt.syscall(231, 125)
+    }
+}
+
+@private_kernel
+fn transfer(fd: u64, p: u64, n: u64, writing: bool) noalloc {
+    let mut at = 0
+    while at < n {
+        let count = rt.syscall(
+            if writing {
+                1
+            } else {
+                0
+            },
+            fd,
+            p + at,
+            n - at,
+        )
+        if count != 0 - 4 {
+            require(count != 0 && count <= n - at)
+            at = at + count
+        }
+    }
+}
+
+@private_kernel
+fn copy_stream(src: u64, dst: u64, n: u64) noalloc {
+    let buf = rt.stack_alloc(16384, 8)
+    let mut left = n
+    while left != 0 {
+        let count = if left > 16384 {
+            16384
+        } else {
+            left
+        }
+        transfer(src, buf, count, false)
+        transfer(dst, buf, count, true)
+        left = left - count
+    }
+}
+
+@private_kernel
+fn file_descriptor(file: u64) -> u64 noalloc {
+    require(file != 0)
+    let fd = c.fileno(file)
+    require(fd >= 3 && fd < 0x80000000 && rt.syscall(72, fd, 2, 1) == 0)
+    fd
+}
+
+@private_kernel
+fn start(argv: u64, env: u64, dir: u64, input: u64, out: u64, err: u64, extra: u64) -> u64 noalloc {
+    let actions = rt.stack_alloc(128, 8)
+    let pid = rt.stack_alloc(8, 8)
+    require(c.posix_spawn_file_actions_init(actions) == 0)
+    if dir != 0 {
+        require(c.posix_spawn_file_actions_addchdir_np(actions, dir) == 0)
+    }
+    require(c.posix_spawn_file_actions_adddup2(actions, input, 0) == 0)
+    require(c.posix_spawn_file_actions_adddup2(actions, out, 1) == 0)
+    if err != 2 {
+        require(c.posix_spawn_file_actions_adddup2(actions, err, 2) == 0)
+    }
+    require(c.posix_spawn_file_actions_addclosefrom_np(actions, 3) == 0)
+    let mut i = 0
+    while extra != 0 && i < 4 {
+        let name = rt.load64(extra + 8 * i)
+        if rt.load8(name) != 0 {
+            require(
+                c.posix_spawn_file_actions_addopen(
+                    actions,
+                    7 + i,
+                    name,
+                    if i == 3 {
+                        2
+                    } else {
+                        0
+                    },
+                    0,
+                )
+                    == 0,
+            )
+        }
+        i = i + 1
+    }
+    let code = c.posix_spawnp(pid, rt.load64(argv), actions, 0, argv, env)
+    require(c.posix_spawn_file_actions_destroy(actions) == 0)
+    if code == 0 {
+        rt.load32(pid)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn join_child(pid: u64) -> u64 noalloc {
+    let status = rt.stack_alloc(8, 8)
+    if pid == 0 {
+        127
+    } else {
+        let mut got = 0 - 4
+        while got == 0 - 4 {
+            got = rt.syscall(61, pid, status, 0, 0)
+        }
+        require(got == pid)
+        let code = rt.load32(status)
+        if (code & 127) == 0 {
+            code >> 8
+        } else {
+            128 + (code & 127)
+        }
+    }
+}
+
+@private_kernel
+fn rewind_file(fd: u64) -> u64 noalloc {
+    let n = rt.syscall(8, fd, 0, 2)
+    require(n <= 268435456 && rt.syscall(8, fd, 0, 0) == 0)
+    n
+}
+
+// The length-delimited argument block contains cwd, paths for 7..10,
+// producer argv and consumer argv. Both argv lists have a null sentinel.
+@private_kernel
+fn command(socket: u64, env: u64, header: u64) noalloc {
+    let n = rt.load64(header)
+    let split = rt.load64(header + 8)
+    let size = rt.load64(header + 16)
+    require(n > 0 && n <= 1048576 && split > 5 && split < 1024 && size <= 268435456)
+    let block = c.malloc(n)
+    require(block != 0)
+    transfer(socket, block, n, false)
+    let args = rt.stack_alloc(8208, 8)
+    let mut count = 0
+    let mut at = 0
+    while at < n {
+        require(count < 1024)
+        rt.store64(args + 8 * count, block + at)
+        while at < n && rt.load8(block + at) != 0 {
+            at = at + 1
+        }
+        require(at < n)
+        at = at + 1
+        count = count + 1
+        if count == split {
+            rt.store64(args + 8 * count, 0)
+            count = count + 1
+        }
+    }
+    require(count > split)
+    rt.store64(args + 8 * count, 0)
+    let source = c.tmpfile()
+    let target = c.tmpfile()
+    let diagnostics = c.tmpfile()
+    let input = file_descriptor(source)
+    let out = file_descriptor(target)
+    let err = file_descriptor(diagnostics)
+    copy_stream(socket, input, size)
+    require(rewind_file(input) == size)
+    let dir = rt.load64(args)
+    let mut code = 0
+    if count == split + 1 {
+        code = join_child(start(args + 40, env, dir, input, out, err, args + 8))
+    } else {
+        let pipe = rt.stack_alloc(8, 8)
+        require(rt.syscall(293, pipe, 0x80000) == 0)
+        let a = start(args + 40, env, dir, input, rt.load32(pipe + 4), err, args + 8)
+        let b = start(args + 8 * (split + 1), env, dir, rt.load32(pipe), out, err, 0)
+        let rx = rt.syscall(3, rt.load32(pipe))
+        let tx = rt.syscall(3, rt.load32(pipe + 4))
+        code = join_child(a) | join_child(b)
+    }
+    let len = rewind_file(out)
+    let errors = rewind_file(err)
+    rt.store64(header, code)
+    rt.store64(header + 8, len)
+    rt.store64(header + 16, errors)
+    transfer(socket, header, 24, true)
+    copy_stream(out, socket, len)
+    copy_stream(err, socket, errors)
+    c_void.free(block)
+    let left = c.fclose(source)
+    let right = c.fclose(target)
+    let closed = c.fclose(diagnostics)
+}
+
+@private_kernel
+pub fn hirsel_core_test_main(argc: u64, argv: u64, env: u64) -> u64 noalloc {
+    require(argc >= 2)
+    let pair = rt.stack_alloc(8, 8)
+    require(rt.syscall(53, 1, 0x80001, 0, pair) == 0)
+    let fd = rt.load32(pair)
+    let other = rt.load32(pair + 4)
+    let words = c.malloc((argc + 2) * 8)
+    require(words != 0)
+    rt.store64(words, rt.load64(argv + 8))
+    rt.copy(words + 8, argv, (argc + 1) * 8)
+    let driver = start(words, env, 0, other, other, 2, 0)
+    let closed = rt.syscall(3, other)
+    c_void.free(words)
+    let header = rt.stack_alloc(24, 8)
+    let mut more = true
+    while more {
+        let got = rt.syscall(0, fd, header, 24)
+        if got == 0 {
+            more = false
+        } else if got != 0 - 4 {
+            require(got <= 24)
+            transfer(fd, header + got, 24 - got, false)
+            command(fd, env, header)
+        }
+    }
+    join_child(driver)
+}

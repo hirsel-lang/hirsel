@@ -1,0 +1,165 @@
+fn delegated(h: Host, low: String, high: String) -> Result[(), String] waits {
+    let membership = text(h, ".", ["cat", "/proc/self/cgroup"])?
+    let Some(relative) = string.strip_prefix(membership, "0::/") else {
+        return Error("requires cgroup v2")
+    }
+    let Some(service) = string.strip_suffix(relative, "/control") else {
+        return Error("missing delegated control subgroup")
+    }
+    let root = "/sys/fs/cgroup/\(service)"
+    let group = "\(root)/worker"
+    run(h, ".", ["mkdir", clone(group)])?
+    put(h, "\(root)/cgroup.subtree_control", b"+memory +pids\n")?
+    put(h, "\(group)/memory.max", b"16777216\n")?
+    put(h, "\(group)/memory.swap.max", b"0\n")?
+    put(h, "\(group)/pids.max", b"1\n")?
+    let cmd: List[String] = ["./unified", clone(low), clone(high)]
+    let r = request(h, ".", cmd, [], [clone(group), ".", "guest", "/dev/null"], b"")?
+    let reply = expect(h, cmd, take r, 0)?
+    report(h, string.lossy_utf8(reply))?
+    verify(text(h, ".", ["cat", "\(group)/pids.current"])? == "0", "contained pids remain")?
+    verify(list.is_empty(get(h, "\(group)/cgroup.procs")?), "contained processes remain")?
+    run(h, ".", ["rmdir", clone(group)])
+}
+
+fn symbol_bounds(symbols: String, name: String) -> Result[(String, String), String] {
+    let mut lo = string.new()
+    for row in lines(symbols) {
+        let Some((address, rest)) = string.split_once(row, " ") else {
+            continue
+        }
+        let Some((kind, symbol)) = string.split_once(rest, " ") else {
+            continue
+        }
+        if symbol == name {
+            lo = clone(address)
+        } else if !string.is_empty(lo) && (kind == "t" || kind == "T") {
+            return Ok((take lo, clone(address)))
+        }
+    }
+    Error("missing bounds for \(name)")
+}
+
+fn hex_address(s: String) -> Result[u64, String] {
+    let value = match string.strip_prefix(s, "0x") {
+        Some(rest) => clone(rest),
+        None => clone(s)
+    }
+    Ok(int.parse_uint(value, 16) ?=> |_| "invalid address \(s)")
+}
+
+fn sample_fields(s: String) -> Result[List[String], String] {
+    let mut words: List[String] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(s, at, " ") {
+        if !string.is_empty(word) {
+            list.push(mut words, clone(word))
+        }
+        at = next
+    }
+    verify(list.len(words) == 4, "invalid unwind sample")?
+    Ok(take words)
+}
+
+fn unwind(h: Host, work: String, prof: String, symbols: String) -> Result[(), String] waits {
+    let fields = sample_fields(text(h, work, ["cat", "sample"])?)?
+    let mut pc = clone(fields[0])
+    let mut sp = clone(fields[1])
+    let mut fp = clone(fields[2])
+    let mut stack = clone(fields[3])
+    let mut sampled = "1"
+    for caller in ["hirsel_core_crc32", "sample_crc"] {
+        let line = text(
+            h,
+            work,
+            [
+                clone(prof),
+                "unwind",
+                "unified",
+                clone(pc),
+                clone(sp),
+                clone(fp),
+                "0x0",
+                clone(sampled),
+                clone(stack),
+            ],
+        )?
+        let step = sample_fields(line)?
+        let (lo, hi) = symbol_bounds(symbols, caller)?
+        let address = hex_address(step[1])?
+        let next = hex_address(step[2])?
+        let prev = hex_address(sp)?
+        verify(
+            step[0] == "Caller"
+                && address > hex_address(lo)?
+                && address <= hex_address(hi)?
+                && next > prev, "incorrect caller \(caller): \(line)",
+        )?
+        verify(next - prev <= string.byte_len(stack) / 2, "stack exhausted")?
+        stack = clone(string.slice(stack, 2 * (next - prev), string.byte_len(stack)))
+        sp = clone(step[2])
+        fp = clone(step[3])
+        pc = clone(step[1])
+        sampled = "0"
+        report(h, ".eh_frame caller \(caller) \(pc)")?
+    }
+    Ok(())
+}
+
+fn unified(h: Host, a: List[String], work: String) -> Result[(), String] waits {
+    let tool = absolute(h, a[1])?
+    let out = absolute(h, a[2])?
+    let prof = absolute(h, a[3])?
+    let direct = if list.len(a) == 5 {
+        absolute(h, a[4])?
+    } else {
+        ""
+    }
+    reader(h, work)?
+    binary(
+        h,
+        "runtime",
+        [
+            clone(tool),
+            "--runtime-build",
+            "--emit=obj",
+            "--entry=hirsel_core_guest",
+            "hirsel-rt-contained/tests/guest.hirsel",
+        ],
+        b"", "\(work)/guest.o",
+    )?
+    run(h, work, ["ld", "-static", "-e", "hirsel_core_guest", "guest.o", "-o", "guest"])?
+    static_checks(h, work, out, direct)?
+    replay_test(h, out, "unified")?
+    run(h, work, ["cp", "\(out)/unified", "."])?
+    static_elf(h, "\(work)/unified", true)?
+    let symbols = text(h, work, ["nm", "-n", "unified"])?
+    let (lo, hi) = symbol_bounds(symbols, "crc_reflected")?
+    run(
+        h,
+        work,
+        [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "-p",
+            "Delegate=yes",
+            "-p",
+            "DelegateSubgroup=control",
+            "-p",
+            "RuntimeMaxSec=30s",
+            "--working-directory",
+            clone(work),
+            absolute(h, h.launcher)?,
+            absolute(h, h.driver)?,
+            "delegated",
+            clone(lo),
+            clone(hi),
+        ],
+    )?
+    run(h, work, ["./runtime/tape-reader"])?
+    run(h, work, ["cp", "native.htb", "units.htb", "trace.bin", clone(out)])?
+    unwind(h, work, prof, symbols)
+}

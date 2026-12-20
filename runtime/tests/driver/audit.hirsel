@@ -1,0 +1,261 @@
+const BANNED: String =
+    "__rust_|rust_eh_personality|rust_begin_unwind|core::panicking|_RN[vCsNt]|_ZN[0-9]+(std|core|alloc)|_ZN.*17h[0-9a-f]{16}E|\\.rlib\\b|\\.rcgu\\.o|/rustc/|/\\.cargo/|/buck-out/|libwasmtime|wasmtime_engine|cranelift_codegen|lib(curl|sqlite3?)\\.(so|a|dylib)|(^|[[:space:]])_?(curl_|sqlite3?_)"
+
+const SSL_SYMBOLS: String =
+    "|lib(ssl|crypto)\\.(so|a|dylib)|(^|[[:space:]])_?(EVP_|SSL_|OPENSSL_|CRYPTO_|HMAC_|X509_|BIO_)"
+
+const CORE_IMPORTS: String =
+    "^(__errno_location|bcmp|bzero|close|closedir|fdopendir|freeifaddrs|getenv|getifaddrs|getpagesize|getpid|hirsel_data_decode_component|memcmp|memcpy|memmove|memset|mprotect|open|personality|pthread_create|pthread_getspecific|pthread_join|pthread_key_create|pthread_setspecific|readdir_r|round|roundf|sched_yield|unsetenv|write)$"
+
+const HOST_IMPORTS: String =
+    "^(__errno_location|calloc|close|closedir|fdopendir|free|freeifaddrs|getenv|getifaddrs|getpid|lseek|open|pthread_create|pthread_getspecific|pthread_join|pthread_key_create|pthread_setspecific|readdir_r|unsetenv|write)$"
+
+fn reject(h: Host, cmd: List[String]) -> Result[(), String] waits {
+    let r = invoke(h, ".", cmd, b"")?
+    let _ = expect(h, cmd, take r, 1)?
+    Ok(())
+}
+
+fn sorted_symbols(h: Host, file: String, dest: String) -> Result[(), String] waits {
+    let defs = capture(h, ".", ["nm", "-gj", "--defined-only", clone(file)], b"")?
+    binary(h, ".", ["sort"], defs, dest)
+}
+
+fn archive(h: Host, file: String, log: String) -> Result[(), String] waits {
+    binary(h, ".", ["awk", "$1 == \"U\" {print $2}", "\(log).undef"], b"", "\(log).imports")?
+    let members = text(h, ".", ["ar", "t", clone(file)])?
+    if !string.ends_with(file, "/libhirsel_core_rt.a") {
+        verify(members == "runtime.o", "unexpected archive members in \(file)")?
+        return reject(h, ["grep", "-Ev", clone(HOST_IMPORTS), "\(log).imports"])
+    }
+    verify(
+        members == "runtime.o\nslab.o\npools.o\nhirsel_pack_open_pool.o\nentry.c.pic.o",
+        "runtime members changed",
+    )?
+    sorted_symbols(h, file, "\(log).globals")?
+    let imports = capture(h, ".", ["sort", "-u", "\(log).imports"], b"")?
+    binary(h, ".", ["comm", "-23", "-", "\(log).globals"], imports, "\(log).external")?
+    let hirsel_names = text(h, ".", ["grep", "^_*hirsel_", "\(log).external"])?
+    verify(hirsel_names == "hirsel_data_decode_component", "unexpected external Hirsel imports")?
+    reject(h, ["grep", "-Ev", clone(CORE_IMPORTS), "\(log).external"])
+}
+
+fn audit_file(
+    h: Host,
+    dir: String,
+    file: String,
+    kind: String,
+    label: String,
+) -> Result[(), String] waits {
+    let log = "\(dir)/\(label)"
+    let bad = if kind == "oracle" {
+        clone(BANNED)
+    } else {
+        "\(BANNED)\(SSL_SYMBOLS)"
+    }
+    run(h, ".", ["test", "-s", clone(file)])?
+    let digest = capture(h, ".", ["sha256sum", clone(file)], b"")?
+    let _ = capture(h, dir, ["tee", "-a", "sha256"], digest)?
+    report(h, string.trim(string.lossy_utf8(digest)))?
+    binary(h, ".", ["readelf", "-hlWd", clone(file)], b"", "\(log).elf")?
+    let mut diagnostics: Bytes = []
+    for option in ["-a", "-u"] {
+        let r = invoke(h, ".", ["nm", clone(option), clone(file)], b"")?
+        let suffix = if option == "-a" {
+            "nm"
+        } else {
+            "undef"
+        }
+        put(h, "\(log).\(suffix)", r.data)?
+        list.append(mut diagnostics, r.diagnostics)
+        put(h, "\(log).diagnostics", diagnostics)?
+        verify(r.code == 0, "nm failed for \(file)")?
+    }
+    binary(h, ".", ["strings", "-a", clone(file)], b"", "\(log).strings")?
+    reject(h, ["grep", "-Ei", "wasmtime|cranelift|sqlite3_|curl_", "\(log).elf", "\(log).nm"])?
+    reject(h, ["grep", "-E", clone(bad), "\(log).elf", "\(log).nm", "\(log).strings"])?
+    if kind != "stripped" && kind != "emulator" {
+        run(h, ".", ["test", "-s", "\(log).nm"])?
+    }
+    if kind == "archive" {
+        return archive(h, file, log)
+    }
+    if kind == "static" || kind == "stripped" || kind == "emulator" {
+        let pattern = if kind == "emulator" {
+            "^[[:space:]]+INTERP|\\(NEEDED\\)"
+        } else {
+            "^[[:space:]]+(INTERP|DYNAMIC)|\\(NEEDED\\)"
+        }
+        reject(h, ["grep", "-E", clone(pattern), "\(log).elf"])?
+        return run(h, ".", ["test", "!", "-s", "\(log).undef"])
+    }
+    let expected = match kind {
+        "oracle" => "libc.so.6,libcrypto.so.3,libssl.so.3",
+        "dynamic" => "libc.so.6",
+        _ => {
+            return Error("unknown audit kind \(kind)")
+        },
+    }
+    let mut needed = lines(
+        text(h, ".", ["sed", "-n", "s/.*(NEEDED).*\\[\\(.*\\)\\].*/\\1/p", "\(log).elf"])?,
+    )
+    list.sort_ordered(mut needed)
+    verify(joined(needed, ",") == expected, "unexpected shared libraries in \(file)")?
+    binary(h, ".", ["ldd", clone(file)], b"", "\(log).ldd")?
+    reject(h, ["grep", "-E", "\(bad)|not found", "\(log).ldd"])?
+    report(h, "\(kind) NEEDED \(expected)")
+}
+
+fn slots(
+    h: Host,
+    image: String,
+    symbols: String,
+    base: u64,
+    log: String,
+) -> Result[(), String] waits {
+    let order = capture(
+        h,
+        ".",
+        [
+            "sed",
+            "-nE",
+            "/^    let specs:/,/^    \\]$/s/^        \\([012], \"([a-z_]+)\", (true|false)\\),$/hirsel_core_\\1/p",
+            "tools/self-hosting/prepared_link.hirsel",
+        ],
+        b"",
+    )?
+    put(h, "\(log).order", order)?
+    verify(list.len(lines(string.lossy_utf8(order))) == 35, "expected 35 launcher slots")?
+    let address = capture(
+        h,
+        ".",
+        ["awk", "$3==\"hirsel_launcher_abi\" {print $1}", clone(symbols)],
+        b"",
+    )?
+    verify(list.len(address) == 17, "expected one launcher address")?
+    require_match(h, address, "^[0-9a-f]{16}$", true)?
+    let start = hex_address(string.trim(string.lossy_utf8(address)))?
+    verify(start >= base, "launcher below image base")?
+    let offset = start - base
+    let table = capture(
+        h,
+        ".",
+        ["dd", "if=\(image)", "bs=1", "skip=\(offset)", "count=336", "status=none"],
+        b"",
+    )?
+    verify(
+        list.len(table) == 336
+            && list.slice(table, 0, 16) == b"HIRSEL_LSH_ABI02"
+            && list.word_le(table, 16) == 1u64
+            && list.word_le(table, 24)
+                == 35u64, "expected 35 launcher slots in \(image) with HIRSEL_LSH_ABI02 version 1",
+    )?
+    let expected = capture(
+        h,
+        ".",
+        [
+            "awk",
+            "NR==FNR && $2==\"T\" {addr[$3]=$1} NR!=FNR {if (!addr[$1] || seen[addr[$1]]++) exit 1; print addr[$1]}",
+            clone(symbols), "\(log).order",
+        ],
+        b"",
+    )?
+    put(h, "\(log).expected", expected)?
+    let mut pos = 56u64
+    for line in lines(string.lossy_utf8(expected)) {
+        verify(
+            pos < 336
+                && list.word_le(table, pos)
+                    == hex_address(line)?, "launcher slot mismatch at \(pos)",
+        )?
+        pos += 8
+    }
+    verify(pos == 336, "incomplete launcher symbol list")?
+    report(h, "\(image) 35/35 launcher slots")
+}
+
+fn audit_cli(h: Host, cli: String, dir: String) -> Result[(), String] waits {
+    let parent = text(h, ".", ["dirname", clone(cli)])?
+    let shell = "\(parent)/toolchain/launcher-shell"
+    run(h, ".", ["mkdir", clone(dir)])?
+    audit_file(h, dir, cli, "stripped", "hirsel")?
+    audit_file(h, dir, shell, "static", "launcher-shell")?
+    audit_file(h, dir, "\(parent)/toolchain/tasks-shell", "dynamic", "tasks-shell")?
+    slots(h, shell, "\(dir)/launcher-shell.nm", 0x400000, "\(dir)/launcher-shell")?
+    slots(h, cli, "\(dir)/launcher-shell.nm", 0x400000, "\(dir)/hirsel")
+}
+
+fn audit_target(h: Host, s: Suite, dir: String, arch: String) -> Result[(), String] waits {
+    let target = "\(s.kits)/linux-\(arch)"
+    let lib = "\(target)/lib/libhirsel_core_rt.a"
+    let pq = "\(target)/lib/libhirsel_pq_linux_\(arch).a"
+    let rt_exports = "\(dir)/\(arch)-rt.exports"
+    let pq_exports = "\(dir)/\(arch)-pq.exports"
+    audit_file(h, dir, lib, "archive", "\(arch)-rt")?
+    sorted_symbols(h, lib, rt_exports)?
+    run(h, dir, ["sort", "-cu", clone(rt_exports)])?
+    run(h, dir, ["cmp", "\(s.build)/libhirsel_rt_linux_\(arch).exports", clone(rt_exports)])?
+    audit_file(h, dir, pq, "archive", "\(arch)-pq")?
+    run(h, dir, ["test", "!", "-s", "\(arch)-pq.imports"])?
+    sorted_symbols(h, pq, pq_exports)?
+    verify(
+        text(h, dir, ["wc", "-l", "--total=only", clone(rt_exports)])? == "599",
+        "runtime export count",
+    )?
+    verify(
+        text(h, dir, ["wc", "-l", "--total=only", clone(pq_exports)])? == "10",
+        "PQ export count",
+    )?
+    let combined = capture(h, dir, ["sort", "-m", clone(rt_exports), clone(pq_exports)], b"")?
+    let _ = capture(h, dir, ["sort", "-cu"], combined)?
+    report(h, "\(arch) 599 runtime exports, 10 PQ exports")?
+    let helper = if arch == "arm64" {
+        "subject"
+    } else {
+        "helper"
+    }
+    let cwd = "\(s.out)/\(arch)"
+    run(h, cwd, ["cmp", helper_path(h, target)?, clone(helper)])?
+    run(h, cwd, ["cmp", "\(target)/libexec/hirsel/hirsel-precompile", "child/validate"])?
+    for path in [clone(helper), "child/worker", "child/validate", "recover", "cross"] {
+        let label = text(h, ".", ["basename", clone(path)])?
+        audit_file(h, dir, "\(cwd)/\(path)", "static", "\(arch)-\(label)")?
+    }
+    Ok(())
+}
+
+fn audit(h: Host, s: Suite) -> Result[(), String] waits {
+    let dir = "\(s.out)/audit"
+    let arm = "\(s.kits)/linux-arm64"
+    run(h, s.out, ["mkdir", "audit"])?
+    audit_cli(h, s.cli, "\(dir)/native-cli")?
+    audit_file(h, dir, "\(arm)/hirsel", "static", "arm64-cli")?
+    audit_file(h, dir, "\(arm)/toolchain/launcher-shell", "static", "arm64-launcher")?
+    for arch in ["x86_64", "arm64"] {
+        audit_target(h, s, dir, arch)?
+    }
+    for kind in ["rt", "pq"] {
+        run(h, dir, ["cmp", "x86_64-\(kind).exports", "arm64-\(kind).exports"])?
+    }
+    audit_file(h, dir, "\(s.out)/host.a", "archive", "host")?
+    for name in ["client", "guest", "guest-arm"] {
+        audit_file(h, dir, "\(s.out)/\(name)", "static", name)?
+    }
+    audit_file(h, dir, "\(s.out)/network", "dynamic", "network")?
+    audit_file(h, dir, s.tool, "dynamic", "rt-build")?
+    audit_file(h, dir, "\(s.out)/compiler/emit", "dynamic", "emit")?
+    audit_file(h, dir, "\(s.out)/direct/tls", "dynamic", "tls")?
+    run(h, s.out, ["cmp", "arm64/child/emulator", clone(s.qemu)])?
+    audit_file(h, dir, "\(s.out)/arm64/child/emulator", "emulator", "qemu")?
+    audit_file(h, dir, "\(s.out)/direct/peer", "oracle", "oracle")?
+    slots(h, "\(arm)/hirsel", "\(dir)/arm64-cli.nm", 0x800000, "\(dir)/arm64-cli")?
+    slots(
+        h, "\(arm)/toolchain/launcher-shell", "\(dir)/arm64-launcher.nm",
+        0x400000, "\(dir)/arm64-launcher",
+    )?
+    audit_file(h, dir, "\(s.out)/direct/runtime.a", "archive", "direct")?
+    let pins = capture(h, dir, ["cut", "-d ", "-f1", "sha256", "native-cli/sha256"], b"")?
+    let unique = capture(h, dir, ["sort", "-u"], pins)?
+    let count = list.len(lines(string.lossy_utf8(unique)))
+    report(h, "audited \(count) distinct images and archives")
+}

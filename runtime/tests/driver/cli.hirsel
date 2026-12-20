@@ -1,0 +1,279 @@
+// Exercise the installed CLI as an external consumer. Each run verifies
+// the whole JSON envelope as well as the case-specific predicate.
+fn cli_case(
+    h: Host,
+    work: String,
+    cli: String,
+    code: u64,
+    predicate: String,
+    args: List[String],
+) -> Result[(), String] waits {
+    let mut cmd: List[String] = [clone(cli), "test", "--all", "--json"]
+    extend(mut cmd, args)
+    report(h, joined(cmd, " "))?
+    let r = invoke(h, work, cmd, b"")?
+    let data = expect(h, cmd, take r, code)?
+    report(h, string.lossy_utf8(data))?
+    let contract =
+        ".v == 2 and .command == \"test\" and .contract == \"execute\" and .exit == $rc and has(\"exit_class\") and has(\"outcome\") and has(\"diagnostics\") and has(\"next\") and has(\"error\")"
+    let _ = capture(
+        h,
+        work,
+        ["jq", "-e", "--argjson", "rc", "\(code)", "(\(contract)) and (\(predicate))"],
+        data,
+    )?
+    Ok(())
+}
+
+fn make_package(
+    h: Host,
+    work: String,
+    name: String,
+    grants: String,
+    laws: String,
+) -> Result[(), String] waits {
+    run(h, work, ["mkdir", clone(name)])?
+    let manifest = "pkg_v1.Package(name:\"local/\(name)\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,sources:[(\"lib.hirsel\",\"laws\")],dependencies:[],tests:Some(Tests(sources:[(\"laws.hirsel\",\"laws\")],grants:[\(grants)],runs:[])))\n"
+    save(h, "\(work)/\(name)/hirsel.hcfg", manifest)?
+    save(h, "\(work)/\(name)/lib.hirsel", "pub fn value() -> u64 { 42 }\n")?
+    save(h, "\(work)/\(name)/laws.hirsel", "\(laws)\n")
+}
+
+fn test_cli(h: Host, work: String, cli: String) -> Result[(), String] waits {
+    let alpha_laws =
+        #|@test
+        #|fn first() { assert(value() == 42) }
+        #|@test
+        #|fn second() { assert(value() > 0) }
+    make_package(h, work, "alpha", "", alpha_laws)?
+    let beta_laws =
+        #|@test
+        #|fn third() { assert(value() != 0) }
+    make_package(h, work, "beta", "", beta_laws)?
+    run(h, work, [clone(cli), "lock", "alpha"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 2", ["alpha", "--test-cache", "cache"])?
+    cli_case(h, work, cli, 0, ".result.summary.cached == 2", ["alpha", "--test-cache", "cache"])?
+    cli_case(
+        h,
+        work,
+        cli,
+        0,
+        ".result.summary.passed == 2 and .result.summary.cached == 0",
+        ["alpha", "--test-cache", "cache", "--no-cache"],
+    )?
+    cli_case(
+        h,
+        work,
+        cli,
+        0,
+        ".result.tests | map(.definition) == [\"local/alpha@1/laws/first\"]",
+        ["alpha", "--exact", "local/alpha@1/laws/first"],
+    )?
+    cli_case(h, work, cli, 2, ".error != null", ["alpha", "--exact", "local/alpha@1/laws/absent"])?
+    cli_case(h, work, cli, 2, ".error != null", ["alpha", "--filter", "missing"])?
+    cli_case(h, work, cli, 2, ".error != null", ["alpha", "--grant", "Unknown"])?
+    run(h, work, ["rm", "alpha/hirsel.lock"])?
+    save(h, "\(work)/hirsel.hcfg", "pkg_v1.Workspace(members:[\"alpha\",\"beta\"])\n")?
+    run(h, work, [clone(cli), "lock"])?
+    cli_case(
+        h,
+        work,
+        cli,
+        0,
+        ".result.summary.passed == 3 and (.result.members | length == 2)",
+        ["--workspace", "--rerun"],
+    )?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["--member", "beta"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["--workspace", "--filter", "second"])?
+    cli_case(h, work, cli, 2, ".error != null", ["--member", "absent"])?
+    let _ = capture(
+        h,
+        work,
+        ["tee", "-a", "beta/laws.hirsel"],
+        b"@test\nfn broken() { assert(value() == 41) }\n",
+    )?
+    cli_case(
+        h,
+        work,
+        cli,
+        1,
+        ".result.summary.failed == 1 and .error.code == \"test_failed\"",
+        ["beta", "--filter", "broken"],
+    )?
+    run(h, work, ["rm", "hirsel.hcfg", "hirsel.lock"])?
+    let dirs_laws =
+        #|@test
+        #|fn read(d: Dir) waits { assert(result.is_ok(host.stat(d, "proof"))) }
+    make_package(h, work, "dirs", "ReadOnlyDir(\".\")", dirs_laws)?
+    run(h, work, ["touch", "proof"])?
+    run(h, work, [clone(cli), "lock", "dirs"])?
+    cli_case(h, work, cli, 1, ".error.message | contains(\"--grant Fs\")", ["dirs"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["dirs", "--grant", "Fs"])?
+    let web_laws =
+        #|@test
+        #|fn scoped_net(n: Net) { assert(value() == 42) }
+    make_package(
+        h,
+        work,
+        "web",
+        "Net(Connect(cidr:\"127.0.0.1/32\", first_port:443, last_port:443))",
+        web_laws,
+    )?
+    run(h, work, [clone(cli), "lock", "web"])?
+    cli_case(h, work, cli, 1, ".error.message | contains(\"--grant Net\")", ["web"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["web", "--grant", "Net"])?
+    let child_laws =
+        #|@test
+        #|fn run_child(engine: Exec) waits {
+        #|    let launch = core.Launch(
+        #|        program: "worker", args: [], env: [], dir: "work", path: "",
+        #|        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard),
+        #|    )
+        #|    let Ok(Spawned(take child, _, _, _)) = exec.spawn(engine, launch) else { fail("spawn") }
+        #|    let mut proc = take child
+        #|    let Ok(Exited(0)) = exec.wait(mut proc, Never) else { fail("wait") }
+        #|}
+    make_package(h, work, "child", "Exec(policy:\"child.hcfg\",profiles:[\"worker\"])", child_laws)?
+    let pin = checksum(h, "/usr/bin/true")?
+    save(
+        h, "\(work)/child.hcfg", "exec_v1.Policy(profiles: [(\"worker\", Profile(image: \"/usr/bin/true\", sha256: \"\(pin)\", argv0: \"worker\", args: [[]], env: [], dirs: [(\"work\", \"\(work)\")]))])\n",
+    )?
+    run(h, work, [clone(cli), "lock", "child"])?
+    cli_case(h, work, cli, 1, ".error.message | contains(\"--grant Exec\")", ["child"])?
+    cli_case(
+        h,
+        work,
+        cli,
+        1,
+        ".error.message | contains(\"--grant Exec\")",
+        ["child", "--grant", "Exec=child.hcfg other"],
+    )?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["child", "--grant", "Exec"])?
+    cli_case(
+        h,
+        work,
+        cli,
+        0,
+        ".result.summary.passed == 1",
+        ["child", "--grant", "Exec=child.hcfg worker"],
+    )?
+    run(
+        h,
+        work,
+        [
+            "sed",
+            "-i",
+            "s/sha256: \"[0-9a-f]*\"/sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"/",
+            "child.hcfg",
+        ],
+    )?
+    cli_case(h, work, cli, 1, ".result.summary.failed == 1", ["child", "--grant", "Exec"])?
+    let clock_laws =
+        #|@test
+        #|fn sample(clock: Clock) waits { assert(host.mono_ns(clock) > 0) }
+    make_package(h, work, "clock", "Clock", clock_laws)?
+    run(h, work, [clone(cli), "lock", "clock"])?
+    cli_case(h, work, cli, 1, ".error.message | contains(\"--grant Clock\")", ["clock"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["clock", "--grant", "Clock"])?
+    let compiler_laws =
+        #|@test
+        #|fn installed(c: Compiler) waits {
+        #|    let Error(PreparedDigest) = compiler.prepared_index(c, "other", "x86_64-unknown-linux-gnu", "missing", 0, 4096) else {
+        #|        fail("unregistered digest")
+        #|    }
+        #|}
+    make_package(h, work, "compiler", "Compiler", compiler_laws)?
+    run(h, work, [clone(cli), "lock", "compiler"])?
+    cli_case(h, work, cli, 1, ".error.message | contains(\"--grant Compiler\")", ["compiler"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["compiler", "--grant", "Compiler"])?
+    let scheduler_laws =
+        #|@test
+        #|fn selected(t: Tasks, input: Stdin) { assert(value() == 42) }
+        #|@test
+        #|fn plain() { assert(value() == 42) }
+    make_package(h, work, "scheduler", "Tasks, Stdin", scheduler_laws)?
+    run(h, work, [clone(cli), "lock", "scheduler"])?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["scheduler", "--filter", "plain"])?
+    cli_case(
+        h,
+        work,
+        cli,
+        1,
+        ".error.message | contains(\"--grant Tasks\")",
+        ["scheduler", "--filter", "selected"],
+    )?
+    cli_case(
+        h,
+        work,
+        cli,
+        1,
+        ".error.message | contains(\"--grant Stdin\")",
+        ["scheduler", "--filter", "selected", "--grant", "Tasks"],
+    )?
+    cli_case(
+        h,
+        work,
+        cli,
+        0,
+        ".result.summary.passed == 1",
+        ["scheduler", "--filter", "selected", "--grant", "Tasks", "--grant", "Stdin"],
+    )?
+    prepared_cases(h, work, cli)
+}
+
+fn prepared_record(owner: Bytes, image: Bytes, triple: String) -> (Bytes, String) {
+    let mut record: Bytes = []
+    list.put_word_le(mut record, 9u32)
+    list.append(mut record, image)
+    list.append(mut record, owner)
+    let size: u16 = int.narrow(string.byte_len(triple))
+    list.put_word_le(mut record, size)
+    list.append(mut record, string.as_bytes(triple))
+    let mut framed: Bytes = []
+    for part in [
+        b"hirsel.prepared-library.v9",
+        clone(owner),
+        clone(string.as_bytes(triple)),
+        clone(record),
+    ] {
+        list.put_word_le(mut framed, list.len(part))
+        list.append(mut framed, part)
+    }
+    (take record, std.digest.sha256_hex(framed))
+}
+
+fn prepared_cases(h: Host, work: String, original: String) -> Result[(), String] waits {
+    let kit = text(h, ".", ["dirname", clone(original)])?
+    let owner = text(h, kit, ["jq", "-er", ".driver_digest", "record.json"])?
+    let image = "0000000000000000000000000000000000000000000000000000000000000011"
+    let triple = "x86_64-unknown-linux-gnu"
+    let (record, digest) = prepared_record(decoded(owner)?, decoded(image)?, triple)
+    let size = list.len(record)
+    let used = size + 1
+    let cli = "\(work)/private/hirsel"
+    let dir = "\(work)/private/toolchain"
+    let path = "\(dir)/core-packages/prepared/\(digest)"
+    let index = "\(dir)/hirsel-core-toolchain.json"
+    run(h, work, ["mkdir", "-p", "\(dir)/core-packages/prepared"])?
+    run(h, work, ["cp", clone(original), clone(cli)])?
+    put(h, path, record)?
+    save(
+        h,
+        index, "{\"version\":12,\"prepared\":{\"\(triple)\":[{\"image\":\"\(image)\",\"record\":\"\(digest)\"}]}}\n",
+    )?
+    run(h, work, ["chmod", "400", clone(index), clone(path)])?
+    let laws = "@test\nfn read_registered(c: Compiler) waits {\n    let owner = \"\(owner)\"\n    let digest = \"\(digest)\"\n    let Ok(data) = compiler.prepared_index(c, owner, \"\(triple)\", digest, 0, \(size)) else { fail(\"record\") }\n    assert(list.len(data) == \(size) && data[0] == 9 && data[35] == 17)\n    let Error(PreparedBytes(used, limit)) = compiler.prepared_index(c, owner, \"\(triple)\", digest, 1, \(size)) else {\n        fail(\"limit\")\n    }\n    assert(used == \(used) && limit == \(size))\n    let Error(PreparedDigest) = compiler.prepared_index(c, owner, \"other\", digest, 0, \(size)) else {\n        fail(\"target\")\n    }\n}\n"
+    save(h, "\(work)/compiler/laws.hirsel", laws)?
+    cli_case(h, work, cli, 0, ".result.summary.passed == 1", ["compiler", "--grant", "Compiler"])?
+    run(h, work, ["chmod", "600", clone(path)])?
+    let _ = capture(h, work, ["tee", "-a", clone(path)], b"x")?
+    run(h, work, ["chmod", "400", clone(path)])?
+    cli_case(
+        h,
+        work,
+        cli,
+        1,
+        ".error.message | contains(\"invalid installed prepared record\")",
+        ["compiler", "--grant", "Compiler"],
+    )
+}
