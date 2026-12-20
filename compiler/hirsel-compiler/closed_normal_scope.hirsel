@@ -1,0 +1,279 @@
+// Layouts referenced by a scoped callable consist of a code/environment
+// pair and, for each capturing definition, a record of typed loans.
+type ScopeShape =
+    ScopePair(name: String, signature: u32)
+    | ScopeFrame(name: String, fields: List[(u32, u8, bool)])
+
+type ScopeTables {
+    shapes: Map[u32, ScopeShape],
+    code: Map[u32, (u32, u32)],
+    env: Map[u32, u32],
+}
+
+fn scope_tables(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+) -> Result[ScopeTables, String] {
+    let mut scopes = ScopeTables(shapes: map.new(), code: map.new(), env: map.new())
+    for k in 0u64 .. list.len(ids.callables) {
+        let ty = ids.callables[k].0
+        if !types.scoped_callable(c.tys, ty) {
+            continue
+        }
+        let Some(layout) = declared(c, ids, ty) else {
+            return Error(normal_problem(Layout(ty)))
+        }
+        let name = types.type_text(m, c.tys, ty)
+        map.insert(
+            mut scopes.shapes,
+            layout.row,
+            ScopePair(name: take name, signature: ids.direct + int.narrow(k)),
+        )
+    }
+    for id in graph.lifted {
+        let literal = view c.lifted[int.widen(id)]
+        if list.is_empty(literal.captures) {
+            continue
+        }
+        if !types.scoped_callable(c.tys, literal.ty) {
+            return Error(normal_problem(Layout(literal.ty)))
+        }
+        let Some(frame) = map.get(ids.environments, id) else {
+            return Error("missing closure environment")
+        }
+        let Some((_, code)) = map.get(ids.captures, id) else {
+            return Error("missing closure code")
+        }
+        let Some(n) = map.get(ids.lifted, id) else {
+            return Error("missing closure definition")
+        }
+        let Some(number) = map.get(ids.signatures, literal.ty) else {
+            return Error("missing closure signature")
+        }
+        let mut fields: List[(u32, u8, bool)] = []
+        for key in literal.captures {
+            let t = c.local_ty[int.widen(key)]
+            let Some(pt) = map.get(ids.pointers, t) else {
+                return Error(normal_problem(Layout(t)))
+            }
+            let Ok(scalar) = tag(t) else {
+                return Error(normal_problem(Layout(t)))
+            }
+            let mut written = false
+            for local in literal.writes {
+                if local == key {
+                    written = true
+                }
+            }
+            list.push(mut fields, (pt, scalar, written))
+        }
+        let name = "$scoped_env_\(frame.row)"
+        map.insert(mut scopes.shapes, frame.row, ScopeFrame(name: take name, fields: take fields))
+        map.insert(mut scopes.code, code, (n, number))
+        map.insert(mut scopes.env, n, frame.row)
+    }
+    Ok(take scopes)
+}
+
+fn scope_env(scopes: ScopeTables, n: u32) -> u32 {
+    if let Some(row) = map.get(scopes.env, n) {
+        return clone(row)
+    }
+    ENV
+}
+
+fn shape_word(mut data: Bytes, v: u32, wide: bool) {
+    if wide {
+        list.put_word_le(mut data, v)
+    } else {
+        index_v14(mut data, v)
+    }
+}
+
+fn shape_length(mut data: Bytes, v: u64, wide: bool) {
+    if wide {
+        list.put_word_le(mut data, v)
+    } else {
+        bytebuf.append_uleb(mut data, v)
+    }
+}
+
+fn shape_name(mut data: Bytes, name: String, wide: bool) {
+    shape_length(mut data, string.byte_len(name), wide)
+    list.append(mut data, string.as_bytes(name))
+}
+
+fn wide_scope_signature(mut out: Bytes, sig: check.Signature) -> Result[(), String] {
+    let mut n = 1u64
+    for t in sig.params {
+        if t != types.UNIT {
+            n += 1
+        }
+    }
+    list.put_word_le(mut out, n)
+    for v in [3u32, 0, 1] {
+        list.put_word_le(mut out, v)
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        let t = sig.params[i]
+        if t == types.UNIT {
+            continue
+        }
+        let Ok(k) = tag(t) else {
+            return Error(normal_problem(Layout(t)))
+        }
+        let scalar: u32 = int.widen(k)
+        if sig.modes[i] == source.syntax.MUT {
+            for v in [1u32, 0, 0, scalar, 0] {
+                list.put_word_le(mut out, v)
+            }
+        } else {
+            for v in [0u32, 0, scalar] {
+                list.put_word_le(mut out, v)
+            }
+        }
+    }
+    if sig.result == types.UNIT {
+        list.put_word_le(mut out, 0u64)
+    } else {
+        let Ok(k) = tag(sig.result) else {
+            return Error(normal_problem(Layout(sig.result)))
+        }
+        list.put_word_le(mut out, 1u64)
+        for v in [0u32, 0, int.widen::[u8, u32](k)] {
+            list.put_word_le(mut out, v)
+        }
+    }
+    list.fill(mut out, 10, 0u8)
+    Ok(())
+}
+
+fn scope_wire(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    shape: ScopeShape,
+    wide: bool,
+) -> Result[Bytes, String] {
+    let mut out: Bytes = []
+    let mut pointers = numbering()
+    if wide {
+        list.put_word_le(mut out, 1u64)
+    }
+    let name = match shape {
+        ScopeFrame(name: n, ..) | ScopePair(name: n, ..) => clone(n)
+    }
+    shape_name(mut out, name, wide)
+    for v in [4u32, 0, 0] {
+        shape_word(mut out, v, wide)
+    }
+    match shape {
+        ScopeFrame(fields: fields, ..) => {
+            shape_length(mut out, list.len(fields), wide)
+            for i in 0u64 .. list.len(fields) {
+                let (row, _, written) = fields[i]
+                shape_name(mut out, "c\(i)", wide)
+                if written {
+                    shape_word(mut out, 31, wide)
+                } else {
+                    shape_word(mut out, 11, wide)
+                    shape_word(mut out, 27, wide)
+                }
+                let index = if wide {
+                    number_row(mut pointers, row)
+                } else {
+                    number_row(mut p.pointees, row)
+                }
+                shape_word(mut out, index, wide)
+            }
+        },
+        ScopePair(signature: number, ..) => {
+            let sig = view ids.callables[int.widen(number - ids.direct)].1
+            shape_length(mut out, 1, wide)
+            shape_name(mut out, "callable", wide)
+            shape_word(mut out, 10, wide)
+            let index = if wide {
+                0u32
+            } else {
+                normal_intern(c, ids, sig, mut p, Callback(number), ENV)?
+            }
+            shape_word(mut out, index, wide)
+        }
+    }
+    if !wide {
+        list.fill(mut out, 13, 0u8)
+        return Ok(take out)
+    }
+    list.fill(mut out, 16, 0u8)
+    match shape {
+        ScopePair(signature: number, ..) => {
+            list.put_word_le(mut out, 1u64)
+            wide_scope_signature(mut out, ids.callables[int.widen(number - ids.direct)].1)?
+            list.put_word_le(mut out, 1u64)
+            list.put_word_le(mut out, 10u32)
+            list.put_word_le(mut out, 7u32)
+        },
+        ScopeFrame(fields: fields, ..) => {
+            list.put_word_le(mut out, 0u64)
+            list.put_word_le(mut out, list.len(pointers.order))
+            for row in pointers.order {
+                for (id, k, _) in fields {
+                    if id == row {
+                        list.fill(mut out, 12, 0u8)
+                        list.put_word_le(mut out, int.widen::[u8, u32](k))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn normal_shape(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    row: u32,
+    expand: bool,
+) -> Result[Bytes, String] {
+    if !expand {
+        if let Some(id) = map.get(p.shapes.ids, row) {
+            let mut result: Bytes = []
+            index_v14(mut result, id)
+            return Ok(take result)
+        }
+    }
+    let mut result: Bytes = []
+    if !expand {
+        index_v14(mut result, number_row(mut p.shapes, row))
+    }
+    if row == 0 {
+        if expand {
+            let hash = byte_layout_digest()
+            list.append(mut result, inline.as_list(hash))
+        } else {
+            let mut data: Bytes = []
+            normal_text(mut data, "core@1/core/List[u8]")
+            list.append(mut data, [0u8, 0, 0, 1, 0, 3, 0, 6, 0, 0, 0, 0])
+            list.put_word_le(mut data, 0u64)
+            list.push(mut data, 1u8)
+            map.insert(mut p.shape_rows, row, take data)
+        }
+    } else {
+        let shape = match map.get(p.scopes.shapes, row) {
+            Some(s) => clone(s),
+            None => return Error(normal_problem(Layout(row))),
+        }
+        let data = scope_wire(c, ids, mut p, shape, expand)?
+        if expand {
+            let hash = normal_hash(b"hirsel.core-closure.v4", data)
+            list.append(mut result, inline.as_list(hash))
+        } else {
+            map.insert(mut p.shape_rows, row, take data)
+        }
+    }
+    Ok(take result)
+}

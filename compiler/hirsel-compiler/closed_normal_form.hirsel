@@ -51,7 +51,7 @@ fn normal_signature(
     sig: check.Signature,
     mut p: Plan,
     expand: bool,
-    env: bool,
+    env: u32,
 ) -> Result[Bytes, String] {
     let mut out: Bytes = []
     let mut n = 0u64
@@ -60,13 +60,13 @@ fn normal_signature(
             n += 1
         }
     }
-    if env {
+    if env != check.NONE {
         n += 1
     }
     bytebuf.append_uleb(mut out, n)
-    if env {
+    if env != check.NONE {
         list.push(mut out, 3u8)
-        normal_pointer_ref(c, ids, mut p, mut out, ENV, expand)?
+        normal_pointer_ref(c, ids, mut p, mut out, env, expand)?
         list.push(mut out, 1u8)
     }
     for i in 0u64 .. list.len(sig.params) {
@@ -75,6 +75,15 @@ fn normal_signature(
             continue
         }
         let mode = sig.modes[i]
+        if types.scoped_callable(c.tys, t) {
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(normal_problem(Layout(t)))
+            }
+            list.append(mut out, [1u8, 1])
+            list.append(mut out, normal_shape(c, ids, mut p, layout.row, expand)?)
+            list.push(mut out, 1u8)
+            continue
+        }
         if let Some(row) = code_row(ids, t) {
             if mode != source.syntax.PLAIN || environment_callable(c, t) {
                 return Error(normal_problem(Layout(t)))
@@ -95,7 +104,7 @@ fn normal_signature(
                 return Error(normal_problem(Mode(mode)))
             }
             list.append(mut out, [1u8, 1])
-            byte_layout_ref(mut out, mut p, expand)
+            list.append(mut out, normal_shape(c, ids, mut p, 0, expand)?)
             list.push(mut out, loan)
             continue
         }
@@ -118,7 +127,7 @@ fn normal_signature(
     }
     if octets(c, sig.result) {
         list.append(mut out, [0u8, 1])
-        byte_layout_ref(mut out, mut p, expand)
+        list.append(mut out, normal_shape(c, ids, mut p, 0, expand)?)
     } else if sig.result == types.UNIT {
         list.append(mut out, [0u8, 0])
     } else {
@@ -129,16 +138,6 @@ fn normal_signature(
     }
     list.append(mut out, [0u8, 0])
     Ok(take out)
-}
-
-fn byte_layout_ref(mut out: Bytes, mut p: Plan, expand: bool) {
-    p.bytes = true
-    if expand {
-        let hash = byte_layout_digest()
-        list.append(mut out, inline.as_list(hash))
-    } else {
-        list.push(mut out, 0u8)
-    }
 }
 
 fn normal_hash(domain: Bytes, data: Bytes) -> Inline[u8, 32] {
@@ -215,6 +214,7 @@ fn normal_annex(
 fn normal_locals(
     mut out: Bytes,
     w: Writer,
+    places: NormalPlaces,
     c: check.Checked,
     ids: Indices,
     mut p: Plan,
@@ -263,7 +263,7 @@ fn normal_locals(
             list.push(mut out, w.values[at])
         }
     }
-    normal_addresses(mut out, w, mut p)?
+    normal_addresses(mut out, places, mut p)?
     let mut table: Bytes = []
     let mut k = 0u64
     while k < list.len(p.pointees.order) {
@@ -273,16 +273,28 @@ fn normal_locals(
             list.append(mut table, [10u8, 7])
             continue
         }
+        let captured = match map.get(p.scopes.code, row) {
+            Some(pair) => Some(clone(pair)),
+            None => None,
+        }
+        if let Some((n, number)) = captured {
+            let env = scope_env(p.scopes, n)
+            let sig = view ids.callables[int.widen(number - ids.direct)].1
+            let id = normal_intern(c, ids, sig, mut p, Signature(n), env)?
+            list.push(mut table, 5u8)
+            index_v14(mut table, id)
+            continue
+        }
         if let Some((kind, number)) = normal_code_type(ids, row) {
             let sig = view ids.callables[int.widen(number - ids.direct)].1
-            let id = normal_intern(c, ids, sig, mut p, Callback(number), true)?
+            let id = normal_intern(c, ids, sig, mut p, Callback(number), ENV)?
             list.push(mut table, kind)
             index_v14(mut table, id)
             continue
         }
-        if row == 0 {
-            p.bytes = true
-            list.append(mut table, [0u8, 1, 0])
+        if row == 0 || option.is_some(map.get(p.scopes.shapes, row)) {
+            list.append(mut table, [0u8, 1])
+            list.append(mut table, normal_shape(c, ids, mut p, row, false)?)
         } else if row == ids.storage {
             list.append(mut table, [3u8, 3, 0, 6])
         } else if let Some(k) = map.get(pointers, row) {
@@ -318,7 +330,9 @@ fn normal_member(
         seen: map.new(),
         table: [],
         signatures: map.new(),
-        bytes: false,
+        shapes: numbering(),
+        shape_rows: map.new(),
+        scopes: scope_tables(m, c, graph, ids)?,
         calls: 0,
         edges: 0,
         insts: 0,
@@ -327,27 +341,22 @@ fn normal_member(
     let _ = number_row(mut p.functions, n)
     let _ = member_signature(c, ids, graph, mut p, n)?
     let expanded = if n < ids.direct {
-        normal_signature(c, ids, c.signatures[int.widen(function)], mut p, true, false)?
+        normal_signature(c, ids, c.signatures[int.widen(function)], mut p, true, check.NONE)?
     } else {
         let number = normal_callback(c, ids, graph, n)?
-        normal_signature(
-            c,
-            ids,
-            ids.callables[int.widen(number - ids.direct)].1,
-            mut p,
-            true,
-            true,
-        )?
+        let env = scope_env(p.scopes, n)
+        normal_signature(c, ids, ids.callables[int.widen(number - ids.direct)].1, mut p, true, env)?
     }
     let hash = normal_hash(b"hirsel.code-signature.v4", expanded)
-    plan_signatures(c, ids, graph, blocks, mut p)?
+    let places = normal_places(w)?
+    plan_signatures(c, ids, graph, blocks, places, mut p)?
     let mut local: Bytes = []
     bytebuf.append_uleb(mut local, list.len(blocks))
     for b in blocks {
         emit_fields(mut local, b.fields, mut p)?
     }
     list.push(mut local, 0u8)
-    let pointers = normal_locals(mut local, w, c, ids, mut p)?
+    let pointers = normal_locals(mut local, w, places, c, ids, mut p)?
     index_v14(mut local, p.calls)
     for b in blocks {
         for row in b.calls {
@@ -369,14 +378,12 @@ fn normal_member(
         }
     }
     let mut out = b"HIRBODY\x00\x0e\x00"
-    if p.bytes {
-        list.push(mut out, 1u8)
-        normal_text(mut out, "core@1/core/List[u8]")
-        list.append(mut out, [0u8, 0, 0, 1, 0, 3, 0, 6, 0, 0, 0, 0])
-        list.put_word_le(mut out, 0u64)
-        list.push(mut out, 1u8)
-    } else {
-        list.push(mut out, 0u8)
+    bytebuf.append_uleb(mut out, list.len(p.shapes.order))
+    for row in p.shapes.order {
+        let Some(data) = map.get(p.shape_rows, row) else {
+            return Error(normal_problem(Layout(row)))
+        }
+        list.append(mut out, data)
     }
     bytebuf.append_uleb(mut out, list.len(p.table))
     for row in p.table {
@@ -575,4 +582,95 @@ fn is_cancel_check(m: source.syntax.Module, callee: source.syntax.ExprId) -> boo
         return false
     }
     check.spelled(m, t, "task") && check.spelled(m, n, "check_cancel")
+}
+
+fn clock_tag(m: source.syntax.Module, callee: source.syntax.ExprId) -> Option[u8] {
+    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, callee) else {
+        return None
+    }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else {
+        return None
+    }
+    if !check.spelled(m, t, "host") {
+        return None
+    }
+    if check.spelled(m, n, "boot_ns") {
+        return Some(188u8)
+    }
+    if check.spelled(m, n, "sleep_until") {
+        return Some(15u8)
+    }
+    if check.spelled(m, n, "sleep_until_wall") {
+        return Some(116u8)
+    }
+    None
+}
+
+fn clock_results(host: u8) -> List[u32] {
+    if host == 15 || host == 116 {
+        [types.U64, types.U8, types.U32, types.U64]
+    } else {
+        [types.U64]
+    }
+}
+
+fn clock_signature(host: u8) -> Result[Bytes, String] {
+    let results = clock_results(host)
+    let count: u8 = if list.len(results) == 1 {
+        1
+    } else {
+        2
+    }
+    let mut row: Bytes = [count]
+    for _ in 0u8 .. count {
+        list.append(mut row, [0u8, 0, 9])
+    }
+    bytebuf.append_uleb(mut row, list.len(results))
+    for ty in results {
+        let Ok(k) = tag(ty) else {
+            return Error(normal_problem(Layout(ty)))
+        }
+        list.append(mut row, [0u8, 0, k])
+    }
+    list.append(mut row, [0u8, 0, 0])
+    Ok(take row)
+}
+
+fn clock_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    host: u8,
+) -> Result[u32, Issue] {
+    let mut values: List[u32] = []
+    for k in check.low(args) .. check.high(args) {
+        let v = expression(m, c, ids, mut w, m.args[k].value)?
+        list.push(mut values, v)
+    }
+    step(mut w)
+    op(mut w, 17)
+    byte(mut w, 5)
+    byte(mut w, host)
+    id(mut w, args.len)
+    for v in values {
+        byte(mut w, 0)
+        id(mut w, v)
+    }
+    let results = clock_results(host)
+    id(mut w, int.narrow(list.len(results)))
+    let first = w.registers
+    for ty in results {
+        let result = register(mut w, ty)?
+        id(mut w, result)
+    }
+    failure_edge(mut w)
+    Ok(
+        if list.len(results) == 1 {
+            first
+        } else {
+            check.NONE
+        },
+    )
 }
