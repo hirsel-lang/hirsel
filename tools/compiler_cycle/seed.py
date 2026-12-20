@@ -108,11 +108,11 @@ class GuestProducer:
         return digest.digest()
 
     def write_package(self, directory: Path | str) -> None:
-        """Stage beside the reference worker's existing hirsel-source dependency."""
+        """Stage beside the reference worker's existing path dependencies."""
         directory = Path(directory).resolve()
         directory.mkdir()
         for path, unit, data in self.sources:
-            if not unit.startswith("source."):
+            if path.parts[0] == "hirsel-compiler":
                 dest = directory / path.relative_to("hirsel-compiler")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
@@ -128,7 +128,7 @@ class GuestProducer:
 def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
     """Select the closed checker from the compiler inventory, preserving source order."""
     package = Path(package).resolve()
-    modules = {"ir", "types", "check", "patterns", "intrinsic", "pack_export", "driver", "closed", "test_selection"}
+    modules = {"ir", "types", "check", "patterns", "intrinsic", "pack_export", "driver", "diagnostic", "closed", "test_selection"}
 
     def selected(file: str, unit: str) -> bool:
         name = Path(file).name
@@ -138,8 +138,9 @@ def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
     text, inventory = _package_inventory(package, select=selected)
     sources = []
     for path, unit in inventory:
-        if unit.startswith("source."):
-            if path.parent != package.parent / "hirsel-source":
+        if unit.startswith(("source.", "unicode_text.")):
+            expected = "hirsel-source" if unit.startswith("source.") else "hirsel-unicode-text"
+            if path.parent != package.parent / expected:
                 raise Refused(f"unexpected guest source dependency: {path}")
         elif path.parent != package:
             raise Refused(f"unexpected guest producer path: {path}")
@@ -147,7 +148,7 @@ def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
     rows = "".join(
         f'        ("{path.relative_to(package.name)}", "{unit}"),\n'
         for path, unit, _ in sources
-        if not unit.startswith("source.")
+        if path.parts[0] == package.name
     )
     manifest = text.replace(hcfg_list(text, "sources") or "", "\n" + rows + "    ", 1) + "\n)\n"
     return GuestProducer(manifest, tuple(sources))

@@ -11,7 +11,7 @@ def _source_tool_impl(ctx):
             cmd_args("python3", "-c",
                      'import pathlib, re, sys; ' +
                      't = pathlib.Path(sys.argv[1]).read_text().split("\\n    tests:", 1)[0]; ' +
-                     'keep = {"ir","types","check","patterns","intrinsic","pack_export","driver","closed","test_selection"}; ' +
+                     'keep = {"ir","types","check","patterns","intrinsic","pack_export","driver","diagnostic","closed","test_selection"}; ' +
                      'rows = [f\'        ("{f}", "{u}"),\\n\' for f, u in re.findall(r\'\\("([^"]+)",\\s*"([^"]+)"\\)\', t) ' +
                      'if u in keep or (u == "standalone" and f == "standalone_sha256.hirsel") or (u == "native" and f == "native_par.hirsel")]; ' +
                      'm = re.search(r"(    sources:\\s*\\[\\n).*?(\\n    \\],)", t, re.S); ' +
