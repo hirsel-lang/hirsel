@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VALUE_OPTIONS = {'--isolation-dir', '-v', '--verbose', '--oncall', '--client-metadata',
                  '--setting', '--agent-context'}
 TOOLCHAIN_TARGETS = {'//:hirsel-toolchain', 'root//:hirsel-toolchain', ':hirsel-toolchain'}
+RECOVERY_TARGETS = {'//:core-sdk-recovery', 'root//:core-sdk-recovery', ':core-sdk-recovery'}
 HEX_LOWER = set('0123456789abcdef')
 # The installed Kiln executor's manifest, as the remote-execution hook finds it first.
 KILN_MANIFEST = '/opt/kiln-executor/current/manifest.env'
@@ -53,6 +54,25 @@ def command_position(arguments):
 
 def command(arguments):
     return command_position(arguments)[1]
+
+
+def stage_recovery_shell(arguments, installation, executable, offline):
+    if installation is None or sys.platform != 'linux' or os.uname().machine != 'x86_64':
+        return
+    position, _ = command_position(arguments)
+    options = arguments[position + 1:]
+    if '--' in options:
+        options = options[:options.index('--')]
+    if not any(arg.removesuffix('[inputs]') in RECOVERY_TARGETS for arg in options):
+        return
+    # Direct checks the shell pin compiled into the CLI. A test-time environment
+    # variable cannot supply it after Buck has projected the installation.
+    record = installation / 'record.json'
+    if record.is_file() and json.loads(record.read_bytes()).get('tasks_shell_digest'):
+        return
+    import prepare
+
+    prepare.stage_sim(ROOT / '.buck2', buck=executable, offline=offline)
 
 
 def git_head_commit(root):
@@ -381,10 +401,11 @@ def main():
             stage_fma()
         except (OSError, Refused, ValueError) as error:
             sys.exit(f'buck2: {error}')
+        installation = None
         if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
             from tools.compiler_cycle import cache as cc_cache
             try:
-                cc_cache.stage_native_cli(ROOT)
+                installation = cc_cache.stage_native_cli(ROOT)
             except (OSError, Refused, ValueError, SystemExit) as error:
                 sys.exit(f'buck2: {error}')
         if (ROOT / 'compiler/hirsel-core-diag').is_dir():
@@ -428,6 +449,10 @@ def main():
             sys.exit(f'buck2: {problem}; run python3 tools/buck2/prepare.py')
         if not offline:
             refresh_stale_runtime(ROOT)
+        try:
+            stage_recovery_shell(sys.argv[1:], installation, executable, offline)
+        except (OSError, Refused, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f'buck2: {error}')
     argv = [str(executable), *with_toolchain_commit(sys.argv[1:])]
     if detaches(sys.argv[1:], os.environ):
         try:

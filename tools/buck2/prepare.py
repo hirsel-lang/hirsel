@@ -168,14 +168,16 @@ def configure_test_executor(root):
     return True
 
 
-def stage_sim(state):
+def stage_sim(state, *, buck=None, offline=False):
     from tools.compiler_cycle import cache as cc_cache
 
     # The shell's runtime needs the bootstrap CLI for the decode component.
     # Resolve it before taking the preparation lock shared with the Buck client.
     label = '//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]'
-    shell = subprocess.check_output([state / 'bin/buck2', 'build', '--show-simple-output', label],
-                                    cwd=ROOT, text=True).strip()
+    command = [buck or state / 'bin/buck2', 'build', '--show-simple-output']
+    if offline:
+        command.extend(['--local-only', '--no-remote-cache'])
+    shell = subprocess.check_output([*command, label], cwd=ROOT, text=True).strip()
     key = 'HIRSEL_TARGET_SHELL_X86_64'
     previous = os.environ.get(key)
     try:

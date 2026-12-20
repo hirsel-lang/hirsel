@@ -28,6 +28,8 @@ after preparation. The bootstrap CLI builds the decode component needed by
 `//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]`. The second stage
 passes that shell to `self-host stage --tasks-shell` and checks the installed
 bytes before `//:hirsel-native` projects the compiler and its toolchain.
+When you request `//:core-sdk-recovery` directly, the Buck client runs this
+second stage automatically if the prepared compiler lacks a live shell pin.
 
 ## Generated files
 

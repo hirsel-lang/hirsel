@@ -109,6 +109,28 @@ class ClientCheckout(unittest.TestCase):
 
 
 class BuckClient(ClientCheckout):
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'Linux Direct shell')
+    def test_sdk_recovery_stages_a_missing_shell_before_invoking_buck(self):
+        generated.write(self.root / 'tools/self-hosting/prepared_cli.hirsel', 'source')
+        install = self.root / 'tools/buck2/toolchains/hirsel-native'
+        generated.write(install / 'hirsel', 'bootstrap')
+        generated.write(install / 'toolchain/shell', 'development')
+        generated.write(install / 'record.json', '{"tasks_shell_digest": null}')
+        generated.write(self.root / 'tools/buck2/prepare.py',
+                        'def stage_sim(state, *, buck, offline):\n'
+                        '    assert buck.parent == state / "bin" and buck.name.startswith("buck2-")\n'
+                        '    raise ValueError("shell build refused")\n')
+        for args in (['test', 'root//:core-sdk-recovery'], ['build', '//:core-sdk-recovery[inputs]']):
+            result = self.run_client(*args)
+            self.assertIn('shell build refused', result.stderr)
+            self.assertFalse(self.called.exists())
+        other = self.run_client('test', '//:target', '--', '//:core-sdk-recovery')
+        self.assertEqual(other.returncode, 17, other.stderr)
+        generated.write(install / 'record.json', json.dumps({'tasks_shell_digest': '1' * 64}))
+        pinned = self.run_client('test', '//:core-sdk-recovery')
+        self.assertEqual(pinned.returncode, 17, pinned.stderr)
+        self.assertEqual(self.called.read_text().splitlines(), ['test', '//:core-sdk-recovery'])
+
     def test_native_fma_is_staged_only_from_the_pinned_bytes(self):
         self.cached.parent.mkdir(parents=True)
         self.cached.write_bytes(self.object_bytes + b'!')
