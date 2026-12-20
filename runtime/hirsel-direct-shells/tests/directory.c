@@ -7,6 +7,7 @@ typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef uint8_t (*Body)(Word, Word *, Word *);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Outcome outcome; Word inode; } StatOutcome;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
@@ -15,13 +16,16 @@ typedef struct { char *data; Word len, cap; } Buffer;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, Buffer *, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
+extern Outcome hirsel_core_call_payload_prefix(Word, Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
@@ -57,6 +61,8 @@ static void reply(Word ctx, Word port, Word call, Word tag, Word a, Word b, Word
     assert(!ok(hirsel_core_port_reply(ctx, port, call, tag, a, b, d, 0, 0, 0, 0)));
 }
 
+static char wake[] = "__hirsel_sim_fs_park_wake__";
+
 static uint8_t server(Word ctx, Word *result, Word *input) {
     Word port = *input;
     Word call = request(ctx, port, 21, 0, 3, 5);
@@ -76,6 +82,15 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
     reply(ctx, port, call, 0, 0, 0, 0);
     call = request(ctx, port, 8, 0, 0, 0);
     reply(ctx, port, call, 1, 5, 28, 0);
+    call = request(ctx, port, 3, 0, 4, 0);
+    field(ctx, call, 1, "save");
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 5, 2, 123, UINT64_MAX, 4294967297UL, 0, 0, 0)));
+    call = request(ctx, port, 3, 0, 27, 0);
+    char path[27];
+    Buffer buf = {path, 0, sizeof path};
+    assert(!ok(hirsel_core_call_payload_prefix(ctx, call, 1, 27, &buf, 0)));
+    assert(buf.len == 27 && !memcmp(path, wake, 27));
+    reply(ctx, port, call, 1, 1, 0, 0);
     call = request(ctx, port, 0, 0, 4, 4);
     field(ctx, call, 1, "save");
     reply(ctx, port, call, 6, 42, 0, 0);
@@ -110,6 +125,25 @@ static Word spawn(Word ctx, Word port, Body body) {
     Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, body, (Layout){word, word}, 1);
     assert(s.task && !s.status);
     return s.task;
+}
+
+static uint8_t stat_waiter(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Buffer name = {"save", 4, 0};
+    StatOutcome r = hirsel_core_host_stat(ctx, 46, *input, &name, 0, 0);
+    assert(r.outcome.status == 1 && !r.outcome.error && !r.outcome.value && !r.inode);
+    return r.outcome.status;
+}
+
+static void cancelled_stat(Word ctx, Word dir) {
+    Word task = spawn(ctx, dir, stat_waiter);
+    Word call = request(ctx, dir, 3, 0, 4, 0);
+    hirsel_core_cancel(ctx, task);
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(ok(hirsel_core_port_reply(ctx, dir, call, 5, 0, 1, 2, 3, 0, 0, 0)) == 1);
 }
 
 static unsigned fault;
@@ -185,6 +219,13 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     ok(hirsel_core_host_dir_entry(ctx, 14, dir, &tmp, &target, 0));
     Word full = 5 | (28UL << 32);
     assert(hirsel_core_host_op(ctx, 17, dir, NULL, 0, 0).error == full);
+    StatOutcome stat = hirsel_core_host_stat(ctx, 46, ro, &target, 0, 0);
+    assert(ok(stat.outcome) == 123 && stat.outcome.kind == 2);
+    assert(stat.outcome.written == UINT64_MAX && stat.inode == 4294967297UL);
+    Buffer park = {wake, sizeof wake - 1, 0};
+    stat = hirsel_core_host_stat(ctx, 46, dir, &park, 0, 0);
+    assert(!stat.outcome.status && stat.outcome.error == 1 && !stat.inode);
+    assert(!stat.outcome.value && !stat.outcome.written && !stat.outcome.kind);
     Word next = ok(hirsel_core_host_op(ctx, 0, dir, &target, 4, 0));
     assert(next && next != f && next != 42);
     assert(ok(hirsel_core_host_op(ctx, 1, next, &buf, 0, 0)) == 5);
@@ -210,6 +251,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     Word value = 0;
     Join j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && value == 1);
+    cancelled_stat(ctx, dir);
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 4; fault++) rejected(ctx, &target);
     return 0;
@@ -219,5 +261,5 @@ int main(void) {
     Word params[] = {9, 0};
     Word input[40] = {1048576, [5] = 1UL << 9, [7] = (Word)params, [8] = 1};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Served Dir fields, file lifecycle, fills, rename, listing, release and errors passed");
+    puts("Served Dir fields, file lifecycle, fills, rename, stat, listing, release and errors passed");
 }
