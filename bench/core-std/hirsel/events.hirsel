@@ -1,0 +1,167 @@
+// V2: decode little-endian u16 length-prefixed events from arbitrarily split chunks.
+// Payload bytes are hashed in place; only one split header byte is ever carried.
+pub const MAX: u64 = 4096
+
+const P: u64 = 0x100000001b3
+
+pub const H0: u64 = 0xcbf29ce484222325
+
+pub type Summary {
+    events: u64,
+    checksum: u64
+}
+
+pub type DecodeError: key =
+    Oversized(at: u64, len: u64)
+    | TruncatedHeader(at: u64)
+    | TruncatedPayload(at: u64, len: u64, have: u64)
+
+pub type Failed {
+    error: DecodeError,
+    before: Summary
+}
+
+// Application-level work counters. They are not compiler copies.
+pub type Work {
+    header_bytes: u64,
+    hashed_bytes: u64,
+    events_folded: u64
+}
+
+// Where the next byte belongs. `HeaderHi` carries the one low header byte across a chunk boundary.
+type Phase = HeaderLo | HeaderHi(lo: u8) | Payload(left: u64) | Stopped(DecodeError)
+
+pub type Decoder {
+    at: u64, // absolute offset of the next input byte
+    event_at: u64, // absolute offset of the current header
+    len: u64, // length of the current event
+    done: Summary, // complete events only
+    running: u64, // checksum including the current partial event
+    phase: Phase,
+    work: Work,
+    feeds: u64, // feed calls
+    max_carried: u64, // peak bytes held between feed calls
+}
+
+pub fn new() -> Decoder noalloc {
+    Decoder(
+        at: 0,
+        event_at: 0,
+        len: 0,
+        done: Summary(events: 0, checksum: H0),
+        running: H0,
+        phase: HeaderLo,
+        work: Work(header_bytes: 0, hashed_bytes: 0, events_folded: 0),
+        feeds: 0,
+        max_carried: 0,
+    )
+}
+
+pub fn fold_len(h: u64, len: u64) -> u64 noalloc {
+    int.wrapping_mul(h ^ len, P)
+}
+
+pub fn fold_bytes(h: u64, b: Bytes, lo: u64, hi: u64) -> u64 noalloc {
+    let mut x = h
+    for i in lo .. hi {
+        x = int.wrapping_mul(x ^ int.widen(b[i]), P)
+    }
+    x
+}
+
+// A complete header at `event_at`: start its payload or stop.
+fn header(mut d: Decoder, len: u64) noalloc {
+    d.work.header_bytes += 2
+    if len > MAX {
+        d.phase = Stopped(Oversized(at: d.event_at, len: len))
+        return
+    }
+    d.len = len
+    d.running = fold_len(d.done.checksum, len)
+    d.phase = Payload(left: len)
+    if len == 0 {
+        complete(mut d)
+    }
+}
+
+fn complete(mut d: Decoder) noalloc {
+    d.done = Summary(events: d.done.events + 1, checksum: d.running)
+    d.work.events_folded += 1
+    d.event_at = d.at
+    d.phase = HeaderLo
+}
+
+pub fn feed(mut d: Decoder, chunk: Bytes) noalloc {
+    d.feeds += 1
+    let n = list.len(chunk)
+    let mut i: u64 = 0
+    while i < n {
+        match d.phase {
+            Stopped(_) => return,
+            HeaderLo => {
+                d.event_at = d.at
+                if n - i >= 2 {
+                    let len: u64 = int.widen(list.word_le::[u16](chunk, i))
+                    i += 2
+                    d.at += 2
+                    header(mut d, len)
+                } else {
+                    d.phase = HeaderHi(lo: chunk[i])
+                    i += 1
+                    d.at += 1
+                }
+            },
+            HeaderHi(lo: lo) => {
+                let len: u64 = int.widen(lo) | (int.widen(chunk[i]) << 8)
+                i += 1
+                d.at += 1
+                header(mut d, len)
+            },
+            Payload(left: left) => {
+                let take_n = if n - i < left {
+                    n - i
+                } else {
+                    left
+                }
+                d.running = fold_bytes(d.running, chunk, i, i + take_n)
+                d.work.hashed_bytes += take_n
+                i += take_n
+                d.at += take_n
+                if take_n == left {
+                    complete(mut d)
+                } else {
+                    d.phase = Payload(left: left - take_n)
+                }
+            },
+        }
+    }
+    let carried: u64 = match d.phase {
+        HeaderHi(..) => 1,
+        _ => 0
+    }
+    if carried > d.max_carried {
+        d.max_carried = carried
+    }
+}
+
+pub fn finish(d: Decoder) -> Result[Summary, Failed] noalloc {
+    match d.phase {
+        HeaderLo => Ok(d.done),
+        HeaderHi(..) => Error(Failed(error: TruncatedHeader(at: d.event_at), before: d.done)),
+        Payload(
+            left: left,
+        ) => Error(Failed(
+            error: TruncatedPayload(at: d.event_at, len: d.len, have: d.len - left),
+            before: d.done,
+        )),
+        Stopped(e) => Error(Failed(error: e, before: d.done)),
+    }
+}
+
+// V1 entry point, kept for the original callers: one chunk, then end of input.
+pub fn decode(input: Bytes, mut w: Work) -> Result[Summary, Failed] noalloc {
+    let mut d = new()
+    feed(mut d, input)
+    w = d.work
+    finish(d)
+}

@@ -105,3 +105,19 @@ RESULT size counts operations and its checksum stays deterministic.
 - Each route sample checks eight lookups against an index prepared once
   from 256 literals and two parameter routes. It includes HEAD fallback,
   precedence and misses. It excludes path decoding and handler execution.
+
+### Streaming decoder cases
+
+`decoder-checksum-{short,long,mixed}` and `decoder-stream-{short,long,mixed}` run under
+`compare --only` like the latency cases and have no SOTA counterpart. The canonical workload
+lives in `hirsel/stream_decoder.hirsel`: 4,000 length-prefixed events (2,820,865 bytes) from a
+splitmix64 seeded 20261220, decoded by `hirsel/events.hirsel`. Chunks are 64 bytes (`short`),
+64 KiB (`long`), or `1 + next() % 8191` bytes from a splitmix64 seeded 7 (`mixed`, 658 chunks).
+
+Before READY every case decodes the clean stream and the stream with a truncated trailer in
+its own chunking. It refuses to time unless the event count, checksum `172dd8c453c1654a`,
+byte and event tallies, and the `TruncatedPayload(at 2820865, len 100, have 37)` prefix match
+the independent oracle values. `checksum` times the length and payload folds over the spans the
+decoder hashes, cut where the chunks cut them. `stream` times `events.feed` over every chunk and
+`events.finish`. Both flip the last payload byte on each pass so no pass is hoisted, and both
+report the stream length as RESULT size.

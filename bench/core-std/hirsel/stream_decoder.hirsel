@@ -1,0 +1,230 @@
+// The streaming event decoder workload: 4,000 generated length-prefixed events (2,820,865 bytes)
+// fed to `events` in short, long or mixed chunks. Two rows per regime: `decoder-checksum-*` times
+// the per-event length fold and payload byte fold over the exact spans the decoder hashes, and
+// `decoder-stream-*` times the complete decoder. Before READY each case decodes the clean and the
+// truncated-trailer stream in its own chunking and refuses to time on any mismatch with the
+// independent oracle values below.
+const SEED: u64 = 20261220
+
+const EVENTS: u64 = 4000
+
+const BYTES: u64 = 2820865
+
+const PAYLOAD: u64 = 2812865
+
+const EMPTIES: u64 = 257
+
+const MAXES: u64 = 239
+
+const CHECKSUM: u64 = 0x172dd8c453c1654a
+
+const TRAILER_LEN: u64 = 100
+
+const TRAILER_HAVE: u64 = 37
+
+const MIXED_CHUNKS: u64 = 658
+
+pub const SHORT: u64 = 64
+
+pub const LONG: u64 = 65536
+
+/// Chunk sizes 1 + next() % 8191 from a splitmix64 seeded 7.
+pub const MIXED: u64 = 0
+
+type Rng {
+    s: u64
+}
+
+fn next(mut r: Rng) -> u64 noalloc {
+    r.s = int.wrapping_add(r.s, 0x9e3779b97f4a7c15)
+    let mut z = r.s
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+/// The stream bytes and their counts of empty and maximal events.
+fn generate(trailer: bool) -> (Bytes, u64, u64) {
+    let mut r = Rng(s: SEED)
+    let mut out: Bytes = list.with_capacity(BYTES + 2 + TRAILER_HAVE)
+    let mut empties = 0u64
+    let mut maxes = 0u64
+    for _ in 0u64 .. EVENTS {
+        let x = next(mut r)
+        let k = x & 15
+        let len: u64 = if k == 0 {
+            0
+        } else if k == 1 {
+            events.MAX
+        } else {
+            (x >> 8) % 1024
+        }
+        if len == 0 {
+            empties += 1
+        }
+        if len == events.MAX {
+            maxes += 1
+        }
+        let len16: u16 = int.narrow(len)
+        list.put_word_le(mut out, len16)
+        for _ in 0u64 .. len {
+            list.push(mut out, int.truncate(next(mut r) >> 56))
+        }
+    }
+    if trailer {
+        let len16: u16 = int.narrow(TRAILER_LEN)
+        list.put_word_le(mut out, len16)
+        for _ in 0u64 .. TRAILER_HAVE {
+            list.push(mut out, int.truncate(next(mut r) >> 56))
+        }
+    }
+    (take out, empties, maxes)
+}
+
+/// The end offset of each chunk of an `n`-byte stream.
+fn cuts(n: u64, chunk: u64) -> List[u64] {
+    let mut sizes = Rng(s: 7)
+    let mut out: List[u64] = list.new()
+    let mut at = 0u64
+    while at < n {
+        let want: u64 = if chunk == MIXED {
+            1 + next(mut sizes) % 8191
+        } else {
+            chunk
+        }
+        at = if n - at < want {
+            n
+        } else {
+            at + want
+        }
+        list.push(mut out, at)
+    }
+    take out
+}
+
+fn feed_all(input: Bytes, ends: List[u64]) -> events.Decoder noalloc {
+    let mut d = events.new()
+    let mut lo = 0u64
+    for hi in ends {
+        events.feed(mut d, list.slice(input, lo, hi))
+        lo = hi
+    }
+    d
+}
+
+type Corpus {
+    input: Bytes,
+    ends: List[u64]
+}
+
+/// The generated stream in this chunking, after the oracle check of the clean and trailer streams.
+fn checked(chunk: u64) -> Corpus {
+    let (clean, empties, maxes) = generate(false)
+    assert(list.len(clean) == BYTES && empties == EMPTIES && maxes == MAXES)
+    let ends = cuts(BYTES, chunk)
+    assert(chunk != MIXED || list.len(ends) == MIXED_CHUNKS)
+    let d = feed_all(clean, ends)
+    let Ok(s) = events.finish(d) else {
+        fail("decoder: clean stream failed")
+    }
+    assert(s.events == EVENTS && s.checksum == CHECKSUM)
+    assert(d.at == BYTES && d.feeds == list.len(ends) && d.max_carried <= 1)
+    assert(
+        d.work.header_bytes == 2 * EVENTS
+            && d.work.hashed_bytes == PAYLOAD
+            && d.work.events_folded == EVENTS,
+    )
+    let (tail, _, _) = generate(true)
+    let n = list.len(tail)
+    assert(n == BYTES + 2 + TRAILER_HAVE)
+    let Error(f) = events.finish(feed_all(tail, cuts(n, chunk))) else {
+        fail("decoder: trailer decoded")
+    }
+    assert(f.error == TruncatedPayload(at: BYTES, len: TRAILER_LEN, have: TRAILER_HAVE))
+    assert(f.before.events == EVENTS && f.before.checksum == CHECKSUM)
+    Corpus(input: take clean, ends: take ends)
+}
+
+/// One checksum step: fold `len` first when `start` (an event begins), then bytes `lo .. hi`.
+type Span {
+    lo: u64,
+    hi: u64,
+    start: bool,
+    len: u64
+}
+
+/// The payload pieces the decoder hashes, cut where the chunks cut them.
+fn spans(input: Bytes, ends: List[u64]) -> List[Span] {
+    let mut out: List[Span] = list.new()
+    let mut c = 0u64
+    let mut at = 0u64
+    while at < list.len(input) {
+        let len: u64 = int.widen(list.word_le::[u16](input, at))
+        let mut lo = at + 2
+        let end = lo + len
+        let mut start = true
+        loop {
+            while ends[c] <= lo && ends[c] < end {
+                c += 1
+            }
+            let hi = if ends[c] < end {
+                ends[c]
+            } else {
+                end
+            }
+            list.push(mut out, Span(lo: lo, hi: hi, start: start, len: len))
+            start = false
+            lo = hi
+            if lo == end {
+                break
+            }
+        }
+        at = end
+    }
+    take out
+}
+
+fn fold_spans(input: Bytes, xs: List[Span]) -> u64 noalloc {
+    let mut h = events.H0
+    for s in xs {
+        if s.start {
+            h = events.fold_len(h, s.len)
+        }
+        h = events.fold_bytes(h, input, s.lo, s.hi)
+    }
+    h
+}
+
+pub fn checksum(chunk: u64, iters: u64, mut g: support.Gate) -> support.Outcome waits {
+    let mut c = checked(chunk)
+    let xs = spans(c.input, c.ends)
+    let last = xs[list.len(xs) - 1]
+    assert(last.hi == BYTES && last.hi > last.lo)
+    assert(fold_spans(c.input, xs) == CHECKSUM)
+    let mut h = support.FOLD_INIT
+    let t = support.start(mut g)
+    for _ in 0u64 .. iters {
+        // Flip the last payload byte so no pass can be hoisted out of the loop.
+        c.input[BYTES - 1] = c.input[BYTES - 1] ^ 1
+        support.fold(mut h, fold_spans(c.input, xs))
+    }
+    support.stop(mut g, t)
+    support.outcome(iters * BYTES, h)
+}
+
+pub fn stream(chunk: u64, iters: u64, mut g: support.Gate) -> support.Outcome waits {
+    let mut c = checked(chunk)
+    let mut h = support.FOLD_INIT
+    let t = support.start(mut g)
+    for _ in 0u64 .. iters {
+        c.input[BYTES - 1] = c.input[BYTES - 1] ^ 1
+        let d = feed_all(c.input, c.ends)
+        let Ok(s) = events.finish(d) else {
+            fail("decoder: stream failed")
+        }
+        support.fold(mut h, s.events)
+        support.fold(mut h, s.checksum)
+    }
+    support.stop(mut g, t)
+    support.outcome(iters * BYTES, h)
+}
