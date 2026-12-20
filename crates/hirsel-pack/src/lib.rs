@@ -3,14 +3,9 @@ use hirsel_core_ids::ContentHash;
 use hirsel_mod::Mask;
 use hirsel_rt_kernel::run_stop::Execution;
 
-mod binding;
-mod bound_worker;
-pub mod packed_place;
 pub use crate::code::{
     BindingSlot, Config, Loader, RawCode, RawSlot, Refusal, ServingInstaller, Stop, TARGET, Worker,
 };
-pub use binding::{ActivationError, RegisterRefusal};
-pub use bound_worker::RunError;
 mod rows;
 mod runtime;
 
