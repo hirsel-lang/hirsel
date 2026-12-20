@@ -751,6 +751,7 @@ pub type TestOverride: key {
     name: String,
     limit: Option[u64],
     non_dir: Option[u32],
+    dirs: Option[List[DirGrant]],
     net: String,
     unsupported: bool,
 }
@@ -768,19 +769,41 @@ fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: Strin
     }
     let mut net = string.new()
     let mut non_dir: Option[u32] = None
+    let mut dirs: Option[List[DirGrant]] = None
     if let Some(change) = cfg_option(doc, run, "grant_change")? {
-        if cfg_is(doc, change, source.hcfg.CALL, "ReplaceNonDir") {
-            if source.hcfg.node(doc, change).count != 1 { return Error("expected ReplaceNonDir list") }
-            let (mask, dirs, take rules) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
-            if !list.is_empty(dirs) { return Error("directory in ReplaceNonDir") }
+        let all = cfg_is(doc, change, source.hcfg.CALL, "ReplaceAll")
+        let only_dirs = cfg_is(doc, change, source.hcfg.CALL, "ReplaceDirs")
+        if all || only_dirs || cfg_is(doc, change, source.hcfg.CALL, "ReplaceNonDir") {
+            if source.hcfg.node(doc, change).count != 1 { return Error("expected grant replacement list") }
+            let (mask, take paths, take rules) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
+            if !all && !only_dirs && !list.is_empty(paths) { return Error("directory in ReplaceNonDir") }
+            if only_dirs && (mask & ~16u32) != 0 { return Error("non-directory in ReplaceDirs") }
             if (mask & (SECRET_USE | EXEC_USE)) != 0 { unsupported = true }
-            non_dir = Some(mask)
-            net = take rules
+            if !only_dirs {
+                non_dir = Some(mask & ~16u32)
+                net = take rules
+            }
+            if all || only_dirs { dirs = Some(take paths) }
         } else {
             unsupported = true
         }
     }
-    Ok(TestOverride(name: clone(name), limit: limit, non_dir: non_dir, net: take net, unsupported: unsupported))
+    Ok(TestOverride(name: clone(name), limit, non_dir, dirs: take dirs, net: take net, unsupported))
+}
+
+fn override_streams(base: u32, run: TestOverride) -> u32 {
+    let bits = option.unwrap_or(run.non_dir, base) & ~16u32
+    if let Some(paths) = view run.dirs {
+        return if list.is_empty(paths) { bits } else { bits | 16 }
+    }
+    bits | (base & 16)
+}
+
+pub fn test_dirs(input: MemberInput, name: String) -> List[DirGrant] {
+    for run in input.runs {
+        if let Some(paths) = view run.dirs && run.name == name { return clone(paths) }
+    }
+    clone(input.dirs)
 }
 
 pub fn test_network(input: MemberInput, name: String) -> String {
@@ -790,20 +813,40 @@ pub fn test_network(input: MemberInput, name: String) -> String {
     clone(input.net)
 }
 
-fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], String), (u8, String)] {
+fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], String, List[DirGrant]), (u8, String)] {
     let mut streams = input.streams
     let mut limit = input.root_limit
     for run in input.runs {
         if run.name != name { continue }
         if run.unsupported { return Error((65, "tests.runs: unsupported override for \(name)")) }
-        if let Some(bits) = run.non_dir { streams = (streams & 16) | bits }
+        streams = override_streams(streams, run)
         if run.limit != None { limit = run.limit }
     }
     // A check-only declaration cannot supply a live host handle to Direct.
     let env = if streams & TEST_SEED_NAME != 0 { ENV_USE } else { 0u32 }
     let net = test_network(input, name)
     let live = if string.is_empty(net) { 0u32 } else { streams & (NET_USE | CLOCK_USE) }
-    Ok(((streams & (127 | EXEC_USE | CLOCK_USE | RANDOM_USE)) | env | live, limit, take net))
+    Ok(((streams & (127 | EXEC_USE | CLOCK_USE | RANDOM_USE)) | env | live, limit, take net, test_dirs(input, name)))
+}
+
+// A Direct image has one launch policy. Partition before emission, using
+// the same effective policy that the checker revalidates for every entry.
+pub fn test_groups(input: MemberInput, names: List[String]) -> Map[String, u64] {
+    let mut groups: Map[String, u64] = map.new()
+    if list.is_empty(input.runs) { return take groups }
+    let mut policies: List[(u32, Option[u64], String, List[DirGrant])] = []
+    for name in names {
+        let Ok(take settings) = test_settings(input, name) else {
+            // Unsupported overrides fail only if selected.
+            index_name(mut groups, clone(name), 0u64)
+            continue
+        }
+        let mut i = 0u64
+        while i < list.len(policies) && policies[i] != settings { i += 1 }
+        if i == list.len(policies) { list.push(mut policies, take settings) }
+        index_name(mut groups, clone(name), i + 1)
+    }
+    take groups
 }
 
 pub type ManifestKind: key = UnknownLabel | RepeatedLabel | MissingLabel | UnsupportedSetting | InvalidValue(String)
@@ -1224,10 +1267,16 @@ pub fn member_metadata(
         },
         None => [],
     }
-    let doc = cfg_document(take data, "Package", [])?
-    let root = source.hcfg.root()
-    validate_manifest(doc, member_file(dir, "hirsel.hcfg"), "Package", false, true, mut issue)?
-    let row = package_member(dir, doc, root, false, tests, true, inherited)?
+    let (take doc, root, take bindings) = if dir == "." && is_pkg_v1_kind(data, "Workspace") {
+        let Workspace(doc: take ws, root_package, inherited: take edges, ..) = workspace_dirs(take data, mut issue)?
+        let Some(at) = root_package else { return Error("workspace has no root package") }
+        (take ws, at, take edges)
+    } else {
+        let package = cfg_document(take data, "Package", [])?
+        validate_manifest(package, member_file(dir, "hirsel.hcfg"), "Package", false, true, mut issue)?
+        (take package, source.hcfg.root(), take inherited)
+    }
+    let row = package_member(dir, doc, root, false, tests, true, bindings)?
     let mut paths: List[String] = []
     let mut span: Option[(u64, u64)] = None
     if tests {

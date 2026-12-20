@@ -20,6 +20,19 @@ fn enclosing_workspace_member_discovery_and_unlisted_refusal() -> Result[(), ()]
     assert(ws_contains_member(members, "app") && ws_contains_member(members, "lib"))
     assert(!ws_contains_member(members, "stray"))
 
+    let with_root =
+        #|pkg_v1.Workspace(members: ["tap"], root_package: Some(Package(
+        #|    name: "local/client", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        #|    sources: [("lib.hirsel", "client")], dependencies: [],
+        #|    tests: Some(Tests(sources: [("laws.hirsel", "laws")], grants: [], runs: [])),
+        #|)))
+        #|
+    let raw = string.as_bytes(with_root)
+    assert(check.root_workspace_members(raw) == Ok(Some(["tap"])))
+    assert(check.test_workspace_members(raw) == Ok(Some([".", "tap"])))
+    let Ok(meta) = check.member_metadata(".", clone(raw), None, true) else { fail("workspace root metadata") }
+    assert(meta.id == "local/client@1" && meta.test_paths == ["laws.hirsel"] && meta.test_span != None)
+
     let empty_ws = b"pkg_v1.Workspace(members: [])\n"
     assert(check.root_workspace_members(empty_ws) == Ok(Some([])))
 
@@ -445,5 +458,62 @@ fn compiler_packages_plan_the_installed_unicode_library() -> Result[(), String] 
         "(\"unicode_text\", Toolchain(package: \"unicode_text\", major: 1, authority: []))"
     let plan = check.capture_paths_for_check(toolchain_manifests(binding, "unicode_text@1"), "app")?
     assert(string.contains(plan, "@toolchain/unicode_text@1\n"))
+    Ok(())
+}
+
+@test
+fn test_groups_keep_directory_rights_and_limits_local_to_each_run() -> Result[(), ()] {
+    let manifest =
+        #|pkg_v1.Package(name: "local/demo", version: "1.0.0", min_hirsel: "0.6.0",
+        #|    charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
+        #|    tests: Some(Tests(sources: [("laws.hirsel", "laws")], grants: [Dir("data"), Tasks], runs: [
+        #|        ("local/demo@1/laws/b", TestRun(grant_change: Some(ReplaceDirs([ReadOnlyDir("data")])))),
+        #|        ("local/demo@1/laws/c", TestRun(grant_change: Some(ReplaceAll([Tasks, Dir("data")])))),
+        #|        ("local/demo@1/laws/d", TestRun(grant_change: Some(ReplaceDirs([])))),
+        #|        ("local/demo@1/laws/e", TestRun(root_limit: Some(4096))),
+        #|    ])))
+        #|
+    let mut raw: Bytes = []
+    capture_record(mut raw, "hirsel.hcfg", manifest)
+    capture_record(mut raw, "main.hirsel", "pub fn answer() -> u32 { 42 }")
+    capture_record(mut raw, "laws.hirsel", "@test\nfn a(d: Dir) {}\n@test\nfn b(d: Dir) {}\n@test\nfn c(d: Dir) {}\n@test\nfn d(d: Dir) {}\n@test\nfn e(d: Dir) {}\n")
+    let input = check.member_test_input(raw, ".", b"") ?=> |_| ()
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 1048576, check.source_reads(false), mut next) ?=> |_| ()
+    let names = check.discover_tests(input, m, []) ?=> |_| ()
+    let groups = check.test_groups(input, names)
+    assert(list.len(names) == 5)
+    for (i, group) in [(0u64, 1u64), (1u64, 2u64), (2u64, 1u64), (3u64, 3u64), (4u64, 4u64)] {
+        assert(option.copied(map.get(groups, names[i])) == Some(group))
+    }
+    assert(check.test_dirs(input, names[1])[0].read_only)
+    assert(check.test_dirs(input, names[2]) == input.dirs)
+    assert(list.is_empty(check.test_dirs(input, names[3])))
+    assert(!result.is_ok(check.member_test_suite(input, m, [clone(names[0]), clone(names[1])])))
+    let same = check.member_test_suite(input, m, [clone(names[0]), clone(names[2])]) ?=> |_| ()
+    assert(same.dir_count == 1 && same.streams == 48)
+    let denied = check.member_test_suite(input, m, [clone(names[3])]) ?=> |_| ()
+    assert(denied.dir_count == 0 && denied.streams == 32)
+    let Error(r) = check.check_entry(mut m, Some(take denied)) else { return Error(()) }
+    assert(r.message == "test parameters exceed declared test stream grants")
+    Ok(())
+}
+
+@test
+fn derived_codec_references_do_not_bind_std_in_the_declaring_package() -> Result[(), ()] {
+    let app = scope_package("local/app@1", "app", [("rows", 3u32)])
+    let rows = source.syntax.Package(id: "local/rows@1", root: "rows", aliases: [])
+    let names: List[String] = ["std.float", "app.hirsel", "rows.hirsel"]
+    let use_row = "fn read() -> std.codec.Codec[rows.Row] { std.codec.of() }\n"
+    let record = "pub type Row: codec { n: u64 }\n"
+    let mut units: List[(u32, List[String], String)] = [
+        (check.STD_PACKAGE, ["float"], ""), (2, ["app"], use_row), (3, ["rows"], clone(record)),
+    ]
+    let packages: List[source.syntax.Package] = [take app, take rows]
+    if let Error(why) = scope_checked(packages, names, units) { fail(why) }
+    units[2].2 = "\(record)fn read() -> std.codec.Codec[Row] { std.codec.of() }\n"
+    let Some(r) = scope_refusal(packages, names, units) else { return Error(()) }
+    let Some(f) = check.finding(r) else { return Error(()) }
+    assert(f.rule == "LANG-7" && f.message == "`std` is not a local, module, package or constant")
     Ok(())
 }
