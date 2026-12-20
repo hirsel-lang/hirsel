@@ -22,9 +22,11 @@ if [[ $target == darwin-* ]]; then
     driver=clang
     editor=ld64.lld
     cp "${7:?pass libSystem.tbd}" "$d/libSystem.tbd"
-    for f in Security CoreFoundation; do
-        mkdir "$d/$f.framework"
-        cp "${8:?pass the Darwin framework stub directory}/$f.tbd" "$d/$f.framework/"
+    # The bootstrap inserts these names after driver capture. Resolve both
+    # to the same sole provider as the final link, with no framework exports.
+    for name in CoreFoundation Security; do
+        mkdir "$d/$name.framework"
+        ln -s ../libSystem.tbd "$d/$name.framework/$name.tbd"
     done
 fi
 install "$here/driver.sh" "$d/$driver"

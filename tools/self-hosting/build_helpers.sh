@@ -8,7 +8,6 @@ desktop_targets "$3"
 out=$(realpath -m "${4:?pass a fresh output directory}")
 bootstrap=$(realpath "${HIRSEL_BOOTSTRAP:?set the standalone bootstrap compiler}")
 libraries=$(realpath "${HIRSEL_BOOTSTRAP_LIBRARIES:?set its core and std directory}")
-frameworks=${HIRSEL_DARWIN_FRAMEWORKS:-}
 cd "$(dirname "$0")/../.."
 identity=$("$kit/hirsel" --version | awk '$1 == "compiler" {print $2}')
 [[ $identity =~ ^[0-9a-f]{64}$ && $identity != "$(printf '%064d' 0)" ]]
@@ -24,7 +23,7 @@ receiver=runtime/hirsel-store-retain
 "$receiver/stage.sh" "$scratch/project" "$identity" "$identity" tools/hirsel-precompile
 for target in "${targets[@]}"; do
     "$receiver/build.sh" "$work/rt-build" "$bootstrap" "$scratch/project" "$libraries" \
-        "$target" "$scratch/$target" "$sdk" "$frameworks"
+        "$target" "$scratch/$target" "$sdk"
     install -m500 "$scratch/$target/hirsel-store-retain" "$out/$target/libexec/hirsel/store_retain"
 done
 printf '%s\n' "$identity" >"$out/compiler"

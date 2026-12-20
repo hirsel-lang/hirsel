@@ -17,9 +17,9 @@ registrations or relocating the records requires restaging.
 
 Use a standalone bootstrap compiler, its matching core declarations and std,
 the runtime compiler and the Hirsel precompiler sources. The build driver uses
-LLVM 21, Linux native and AArch64 GNU drivers and the Darwin SDK stubs. The
-bootstrap driver needs framework stubs for argument resolution. The final
-Darwin link takes only libSystem. Keep each output directory fresh.
+LLVM 21, Linux native and AArch64 GNU drivers and the Darwin libSystem.tbd
+stub. Keep each output directory fresh. For a single build, run
+`tests/linkage.sh BUILD_DIR` to check the image and link map.
 
 ```bash
 set -euo pipefail
@@ -29,7 +29,7 @@ work=$(mktemp -d)
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
     for run in 1 2; do
         "$p/build.sh" "$RT_BUILD" "$HIRSEL" "$work/project" "$LIBRARIES" \
-            "$target" "$work/$target.$run" "$LIBSYSTEM_TBD" "$FRAMEWORK_STUBS"
+            "$target" "$work/$target.$run" "$LIBSYSTEM_TBD"
     done
     "$p/tests/inspect.sh" "$work/$target.1" "$work/$target.2"
 done

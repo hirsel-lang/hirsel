@@ -11,8 +11,8 @@ if [[ -n ${5:-} ]]; then installation=$(realpath "$5"); fi
 [[ $compiler =~ ^[0-9a-f]{64}$ && $checker =~ ^[0-9a-f]{64}$ ]]
 mkdir "$src"
 cd "$root"
-cp -R compiler/{hirsel-source,hirsel-read-source,hirsel-code-admission} core/programs/{store,claim_rule} "$src/"
-echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-read-source", "hirsel-code-admission", "store", "claim_rule", "retain"])' >"$src/hirsel.hcfg"
+cp -R compiler/{hirsel-source,hirsel-read-source,hirsel-native-archive,hirsel-code-admission} core/programs/{store,claim_rule} "$src/"
+echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-read-source", "hirsel-native-archive", "hirsel-code-admission", "store", "claim_rule", "retain"])' >"$src/hirsel.hcfg"
 cd "$src"
 mkdir retain
 cp "$here/hirsel.hcfg.in" retain/hirsel.hcfg
