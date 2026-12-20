@@ -61,6 +61,8 @@ apple_metadata_check = rule(impl = _check, attrs = {
     "_script": attrs.source(default = "root//tools/buck2:apple_action.py"),
 })
 
+_SCHEMA_GENERATOR = ".buck2/hirsel-config-export/schema-generator"
+
 def apple_metadata_checks(targets):
     cargo_sealed_fixtures(
         name = "cargo-sealed-fixtures",
@@ -85,6 +87,10 @@ def apple_metadata_checks(targets):
         "tools/sdk-bindings/client/http-subscribe.d.ts",
         "tools/sdk-bindings/client/dist/**",
         "tools/sdk-bindings/client/protocol/**",
+        "tools/sdk-bindings/client/tests/board/describe.hex",
+        "tools/sdk-bindings/client/tests/local-reads.json",
+        "tools/reviewed-corpus/**",
+        "tools/sdk-dist/host-inventory-v1.hcfg",
         "tools/native-toolchain/system-libraries.json",
         "tools/native-toolchain/darwin/*.symbols",
         "tools/native-toolchain/ios/libSystem.symbols",
@@ -110,7 +116,8 @@ def apple_metadata_checks(targets):
             triple = triple,
             check_args = args,
             srcs = sources,
-            mapped_srcs = GENERATED_MAPPED_SRCS,
+            # hirsel-config-schema/build.rs runs the prepared schema generator.
+            mapped_srcs = GENERATED_MAPPED_SRCS | {_SCHEMA_GENERATOR: _SCHEMA_GENERATOR},
             sysroot = "toolchains//:" + name,
             exec_compatible_with = [special_budget("apple_metadata_check")],
         )

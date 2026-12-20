@@ -301,39 +301,25 @@ _place_products = rule(
     },
 )
 
-PlaceImagesInfo = provider(fields = ["prefix", "objects"])
-
-def _place_prefix(ctx, name, prefix, objects, extras = None):
-    # One RE Tree for all prepared objects exceeds the cache's 10 MiB decode
-    # limit. Buck merges the individual trees without another upload.
-    return ctx.actions.copied_dir(name, {"": prefix} | {
-        "core-packages/prepared/objects/" + family: directory
-        for family, directory in objects.items()
-    } | (extras or {}))
+PlaceImagesInfo = provider(fields = ["prefix"])
 
 def _place_images_impl(ctx):
+    # The native launcher opens verified archives in PREFIX/core-packages directly.
     prefix = ctx.actions.declare_output("prefix", dir = True)
-    objects = {family: ctx.actions.declare_output(family, dir = True) for family in ["annexes", "bodies", "groups"]}
     ctx.actions.run(
-        cmd_args("/bin/sh", "-c", _PLACE_ENV_SH +
-                 'cp -RPp "$2/." "$root/"; chmod -R u+w "$root"; ' +
-                 'cp "$3"/*.hpkg "$root/core-packages/"; "$1" toolchain-images "$root"; shift 3; ' +
-                 'for dest do mv "$root/core-packages/prepared/objects/${dest##*/}" "$dest"; done', "sh",
-                 ctx.attrs._llvm[DefaultInfo].default_outputs[0], prefix.as_output(),
-                 ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+        cmd_args("/bin/sh", "-c",
+                 'set -eu; root="$1"; mkdir -p "$root"; cp -RPp "$2/." "$root/"; chmod -R u+w "$root"; ' +
+                 'mkdir -p "$root/core-packages"; cp "$3"/*.hpkg "$root/core-packages/"', "sh",
+                 prefix.as_output(),
                  ctx.attrs.products[DefaultInfo].default_outputs[0],
-                 ctx.attrs.packages[DefaultInfo].default_outputs[0],
-                 [directory.as_output() for directory in objects.values()],
-                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
-        env = _product_env(ctx),
+                 ctx.attrs.packages[DefaultInfo].default_outputs[0]),
         category = "place_images",
     )
-    return [DefaultInfo(default_output = _place_prefix(ctx, "imaged", prefix, objects)),
-            PlaceImagesInfo(prefix = prefix, objects = objects)]
+    return [DefaultInfo(default_output = prefix), PlaceImagesInfo(prefix = prefix)]
 
 _place_images = rule(
     impl = _place_images_impl,
-    attrs = _PLACE_PRODUCT_ATTRS | {"products": attrs.dep(), "packages": attrs.dep()},
+    attrs = {"product_jobs": attrs.int(), "products": attrs.dep(), "packages": attrs.dep()},
 )
 
 def _place_test_install_impl(ctx):
@@ -368,7 +354,7 @@ def _place_test_install_impl(ctx):
         native_cli = ctx.attrs.native_cli[DefaultInfo].default_outputs[0]
         extras["libexec/hirsel/hirsel-native"] = native_cli.project("hirsel-native")
         extras["libexec/hirsel/toolchain"] = native_cli.project("toolchain")
-    install = _place_prefix(ctx, "install", prefix, images.objects, extras)
+    install = ctx.actions.copied_dir("install", {"": prefix} | extras)
     views = {}
     if "platform_main" in ctx.attrs.helpers:
         views["platform-host"] = [DefaultInfo(default_output = install.project("libexec/hirsel"))]
@@ -394,7 +380,7 @@ def hirsel_place_test_install(name, hirsel, runtime, packages, pack_host, instal
     images = name + "-images"
     native_cli = "toolchains//:hirsel-native" if BUCK_HOST == "x86_64-unknown-linux-gnu" else None
     _product_rule(_place_products, "place_test_install", name = products, hirsel = hirsel, runtime = runtime)
-    _product_rule(_place_images, "toolchain_images", name = images, hirsel = hirsel,
+    _product_rule(_place_images, "toolchain_images", name = images,
                   products = ":" + products, packages = packages)
     for target, helpers in installs.items():
         _place_test_install(name = target, images = ":" + images, pack_host = pack_host,
