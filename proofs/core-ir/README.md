@@ -45,6 +45,7 @@ theorem of "What is proved" is removed or its statement changes (`OwnSoundness/S
 | `OwnSoundness/Fixture.lean` | What a fixture verdict states; `rejected_of_faults`, which turns a run the search finds into `¬ Accepted`. |
 | `OwnSoundness/ProgFixture.lean` | Frozen bodies read off the earlier analysis, with their verdicts. Nothing regenerates it. |
 | `OwnSoundness/Correspondence.lean` | Source bodies over one resource, their `Prog`s, verdicts and source-rule refusals, and the table the shipping agreement law runs. |
+| `OwnSoundness/ShippingBinding.lean` | Pointer joins (`joins := [0]`), anchor rewrites and view holds (OWN-20, R3), failing-path finalization, and checked-body/revision evidence binding (`CheckedBinding`). |
 | `OwnSoundness/ExplicitDrop.lean` | One slot under explicit drop and its source rule. |
 | `OwnSoundness/Statements.lean` | The full statement of each theorem under "What is proved", proved by the theorem. |
 
@@ -72,6 +73,11 @@ from the entry of the body to the configuration `c`.
 | `pass_sound` | One edge `check_edges` passes, over gives `wfGive` admits: the state after `transfer` describes the store and the owners after the edge gives its owning parameters their arguments. |
 | `refine_sound` | A branch on a flag read that is not stale: the state kept for the edge taken describes the store. |
 | `reach_of_exec` | A body that faults when `exec` runs it along a list of moves reaches that fault in the machine. |
+| `ShippingBinding.join_accepted_sound`, `join_refused_faults` | All 80 `(BranchOp × BranchOp × AfterOp)` combinations of the 3-state `LIVE`/`MOVED`/`MAYBE` lattice: accepted cases lower to an `Accepted` 4-block CFG with exact-once finalization on both branches; refused cases reach `.useAfterDrop`/`.doubleDrop` and are `¬ Accepted`. |
+| `ShippingBinding.ptr_join_accepted_sound`, `ptr_join_refused_faults` | Pointer-join CFG cases (`joins := [0]`) across two slots: accepted cases are `Accepted`; refused cases reach `.useAfterDrop`/`.doubleDrop` and are `¬ Accepted`. |
+| `ShippingBinding.anchor_accepted_sound`, `anchor_refused_faults` | Anchor/view-hold cases (OWN-20, R3): accepted cases are `Accepted`; refused cases reach `.danglingView` or `.viewDrop` and are `¬ Accepted`. |
+| `ShippingBinding.fail_path_accepted_sound`, `fail_path_refused_faults` | Failing-path cleanup CFG cases: accepted cases are `Accepted` and finalize exact-once on both normal and error paths; refused cases reach `.doubleDrop`/`.useAfterDrop` and are `¬ Accepted`. |
+| `ShippingBinding.binding_matches_iff` | A well-formed `CheckedBinding` matches iff selector, `sourcesSha256`, `bodySha256`, `codeSha256`, `imageSha256`, `producerSha256`, and `memberRevision` all agree; unanchored or stale bindings are rejected. |
 
 All rest on `propext`, `Classical.choice` and `Quot.sound` at most.
 
@@ -115,6 +121,14 @@ and scoped `view` anchors. For each:
 
 The expected values come from `rules` and `output` in Lean, which are written from the
 source rules, not from the checker or the lowering.
+
+In addition, `compiler/hirsel-compiler/tests/ownership_correspondence_laws.hirsel` exercises
+accepted and refused joins/moves, anchor rewrites and view holds (`check_freeze.hirsel`),
+failing-path `?`/`match` finalization (`lower_drop.hirsel`, `lower_resource.hirsel`), and
+cryptographic checked-body/revision anchoring in `compiler/hirsel-compiler/evidence.hirsel`
+(`hirsel.evidence.v2` refuses unanchored inputs, binds `sources_sha256`, `body_sha256`,
+`code_sha256`, `image_sha256`, and `member.revision`, invalidates stale revisions on body
+edits, and emits zero evidence on ownership refusal).
 
 ### Uncovered
 

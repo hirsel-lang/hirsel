@@ -1,6 +1,7 @@
 import OwnSoundness.Sound
 import OwnSoundness.Exec
 import OwnSoundness.ExplicitDrop
+import OwnSoundness.ShippingBinding
 
 /-!
 # The statements of the headline theorems
@@ -81,5 +82,55 @@ open ExplicitDrop in
 example {view : Bool} {ops : List Op} {k : Fault} (h : trace view ops = .error k) :
     Reachable (body view ops) (.fault k) ∧ ¬ Accepted (body view ops) :=
   fault_rejected h
+
+open ShippingBinding in
+example {t e : BranchOp} {a : AfterOp} {evT evE : List JoinEvent}
+    (h : checkJoin t e a = .ok (evT, evE)) :
+    Accepted (joinProg t e a) ∧
+    evT.count .finalize = evT.count .create ∧
+    evE.count .finalize = evE.count .create :=
+  join_accepted_sound h
+
+open ShippingBinding in
+example {t e : BranchOp} {a : AfterOp} {k : Fault}
+    (h : checkJoin t e a = .error k) :
+    Reachable (joinProg t e a) (.fault k) ∧ ¬ Accepted (joinProg t e a) :=
+  join_refused_faults h
+
+open ShippingBinding in
+example {c : PtrJoinCase} (h : ptrJoinVerdict c = .ok ()) :
+    Accepted (ptrJoinProg c) :=
+  ptr_join_accepted_sound h
+
+open ShippingBinding in
+example {c : PtrJoinCase} {k : Fault} (h : ptrJoinVerdict c = .error k) :
+    Reachable (ptrJoinProg c) (.fault k) ∧ ¬ Accepted (ptrJoinProg c) :=
+  ptr_join_refused_faults h
+
+open ShippingBinding in
+example {c : AnchorCase} (h : anchorVerdict c = .ok ()) :
+    Accepted (anchorProg c) :=
+  anchor_accepted_sound h
+
+open ShippingBinding in
+example {c : AnchorCase} {k : Fault} (h : anchorVerdict c = .error k) :
+    Reachable (anchorProg c) (.fault k) ∧ ¬ Accepted (anchorProg c) :=
+  anchor_refused_faults h
+
+open ShippingBinding in
+example {c : FailCase} {evOk evFail : List FailEvent}
+    (h : failVerdict c = .ok (evOk, evFail)) :
+    Accepted (failProg c) ∧ evOk.count .finalize = 1 ∧ evFail.count .finalize = 1 :=
+  fail_path_accepted_sound h
+
+open ShippingBinding in
+example {c : FailCase} {k : Fault} (h : failVerdict c = .error k) :
+    Reachable (failProg c) (.fault k) ∧ ¬ Accepted (failProg c) :=
+  fail_path_refused_faults h
+
+open ShippingBinding in
+example (expected actual : CheckedBinding) :
+    expected.matches actual = true ↔ expected.wellFormed = true ∧ expected = actual :=
+  binding_matches_iff expected actual
 
 end Hirsel.CoreIR.Own

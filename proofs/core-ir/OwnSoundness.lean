@@ -2,6 +2,7 @@ import OwnSoundness.Simd
 import OwnSoundness.ProgFixture
 import OwnSoundness.Statements
 import OwnSoundness.Correspondence
+import OwnSoundness.ShippingBinding
 
 /-!
 # Soundness of an ownership analysis over CoreIR-shaped bodies, joins included
@@ -52,6 +53,10 @@ analysis that passes every check, over tables that pass the checks of `Prog.wf`.
 * `Correspondence`: source bodies over one resource, lowered to `Prog`s, with the model's
   verdict and the source rules' refusal kernel-checked for each, and the table the
   shipping agreement law runs.
+* `ShippingBinding`: pointer joins (`joins := [0]`), anchor rewrites and view holds
+  (OWN-20, R3), failing-path finalization, and checked-body/revision evidence binding
+  corresponding to `check_moves.hirsel`, `check_freeze.hirsel`, `lower_drop.hirsel`,
+  `lower_resource.hirsel`, and `evidence.hirsel`.
 * `ExplicitDrop`: one slot under explicit drop and its source rule.
 
 ## Axioms
@@ -187,5 +192,59 @@ info: 'Hirsel.CoreIR.Own.Correspondence.model_refusal_is_refused' depends on axi
 -/
 #guard_msgs in
 #print axioms Correspondence.model_refusal_is_refused
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.join_accepted_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.join_accepted_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.join_refused_faults' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.join_refused_faults
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.ptr_join_accepted_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.ptr_join_accepted_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.ptr_join_refused_faults' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.ptr_join_refused_faults
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.anchor_accepted_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.anchor_accepted_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.anchor_refused_faults' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.anchor_refused_faults
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.fail_path_accepted_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.fail_path_accepted_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.fail_path_refused_faults' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.fail_path_refused_faults
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.binding_matches_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.binding_matches_iff
 
 end Hirsel.CoreIR.Own

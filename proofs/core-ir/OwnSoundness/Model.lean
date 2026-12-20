@@ -1,19 +1,17 @@
 /-!
-# The model: places, the tables, the analysis and the machine
+# The model: places, the tables `check` builds, the analysis and the machine
 
-`OwnSoundness.lean` says what is proved of this model, and `README.md` lists what the
-model leaves out. A file name such as `own.rs` in a comment below names the item of the
-earlier Rust CoreIR analysis a definition was written from. That analysis no longer
-ships, and nothing in the shipping compiler implements these definitions.
--/
+`OwnSoundness.lean` says what is proved of this model, and `README.md` maps each
+definition to the shipping Hirsel compiler (`compiler/hirsel-compiler/`) and states the
+uncovered boundary explicitly. -/
 
 namespace Hirsel.CoreIR.Own
 
-/-- One static step, as `own_names.rs` `Steps` holds it: `(0, field, 0)`,
+/-- One static step along a place path: `(0, field, 0)`,
 `(1, case, field)` or `(2, seq word, 0)`. -/
 abbrev PStep := Nat × Nat × Nat
 
-/-- `own_names.rs` `Pl`: a root (a slot, an entry value's place at `slots + k`, or a join's
+/-- A place: a root (a slot, an entry value's place at `slots + k`, or a join's
 root at `roots + k`), its static steps, and `cut` when a run-time offset stands for some
 part of the place. -/
 structure Pl where
@@ -22,7 +20,8 @@ structure Pl where
   cut : Bool
 deriving DecidableEq, Repr
 
-/-- `own_names.rs` `overlap`: one root, and one's steps a prefix of the other's. -/
+/-- Two places overlap when they share a root and one's steps are a prefix of the other's
+(cf. `check_freeze.hirsel` `overlaps`). -/
 def overlap (a b : Pl) : Bool :=
   a.root == b.root && (b.steps.isPrefixOf a.steps || a.steps.isPrefixOf b.steps)
 
@@ -30,7 +29,7 @@ def overlap (a b : Pl) : Bool :=
 def inside (r p : Pl) : Bool :=
   r.root == p.root && r.steps.isPrefixOf p.steps
 
-/-- `ledger.rs` `covers`: a write of element place `w` gives the dead place `h` a value:
+/-- A write of element place `w` gives the dead place `h` a value:
 `h` lies at or under `w`, both at static steps. -/
 def fills (w h : Pl) : Bool := !w.cut && !h.cut && inside w h
 
@@ -44,16 +43,16 @@ deriving DecidableEq, Repr
 /-- `x` with the steps of `r` after its own, as `expand` and `transfer` build a place. -/
 def Pl.app (x : Pl) (r : Path) : Pl := ⟨x.root, x.steps ++ r.steps, x.cut || r.cut⟩
 
-/-- `own_names.rs` `step` along `r`: a place under a run-time offset takes no more
-steps. -/
+/-- Step a place along `r`: a place under a run-time offset takes no more steps. -/
 def Pl.step (x : Pl) (r : Path) : Pl := if x.cut then x else x.app r
 
 def Pl.path (t : Pl) : Path := ⟨t.steps, t.cut⟩
 
-/-! ## Pairing states (`own.rs` `halves`, `dropped`, `begun`, `flag`)
+/-! ## Pairing states (`half`, `drops`, `begun`, `flag`)
 
-A state is the set of reachable (dropped, flag) pairs: `zt` is `own.rs` `ZT` (not dropped,
-flag true), `zf` is `ZF`, `dt` is `DT` and `df` is `DF`. A bind state reads `D` as "the
+A state is the set of reachable `(dropped, flag)` pairs: `zt` (not dropped,
+flag true), `zf` (not dropped, flag false), `dt` (dropped, flag true) and `df`
+(dropped, flag false). A bind state reads `D` as "the
 join may be bound to the place" and `Z` as "it may be bound elsewhere". -/
 
 structure Bits where
@@ -65,12 +64,12 @@ deriving DecidableEq, Repr
 
 namespace Bits
 
-/-- `own.rs` `Z`: not dropped, under either flag value. The entry state. -/
+/-- Not dropped, under either flag value. The entry state. -/
 def Z : Bits := ⟨true, true, false, false⟩
 
 def zero : Bits := ⟨false, false, false, false⟩
 
-/-- `own.rs` `halves`: whether the half for flag value `b` is reachable. -/
+/-- Whether the half for flag value `b` is reachable. -/
 def half (s : Bits) (b : Bool) : Bool := if b then s.zt || s.dt else s.zf || s.df
 
 /-- The dropped bit of the half for flag value `b`. -/
@@ -86,13 +85,13 @@ def isZero (s : Bits) : Bool := !(s.zt || s.zf || s.dt || s.df)
 
 def or (s t : Bits) : Bits := ⟨s.zt || t.zt, s.zf || t.zf, s.dt || t.dt, s.df || t.df⟩
 
-/-- `dropped(s, true)`: dropped in each reachable half. -/
+/-- Dropped in each reachable half. -/
 def drops (s : Bits) : Bits := ⟨false, false, s.half true, s.half false⟩
 
-/-- `own.rs` `begun`: not dropped in each reachable half. -/
+/-- Not dropped in each reachable half. -/
 def begun (s : Bits) : Bits := ⟨s.half true, s.half false, false, false⟩
 
-/-- `own.rs` `flag`: a store of the flag moves both of its states to the stored half. -/
+/-- A store of the flag moves both of its states to the stored half. -/
 def flag (s : Bits) (v : Option Bool) : Bits :=
   let z := s.zt || s.zf
   let dd := s.dt || s.df
@@ -101,8 +100,7 @@ def flag (s : Bits) (v : Option Bool) : Bits :=
   | some false => ⟨false, z, false, dd⟩
   | none => ⟨z, z, dd, dd⟩
 
-/-- `s & T` or `s & F`: the pairs of one edge of a branch on the flag (`own_flow.rs`
-`solve`). -/
+/-- `s & T` or `s & F`: the pairs kept on one edge of a branch on the flag. -/
 def keep (s : Bits) (b : Bool) : Bits :=
   if b then ⟨s.zt, false, s.dt, false⟩ else ⟨false, s.zf, false, s.df⟩
 
@@ -118,8 +116,7 @@ inductive Tgt where
   | slot (s : Nat)
 deriving DecidableEq, Repr
 
-/-- `own.rs` `Act`, by address. `CopyToDest` is left out: it feeds only the return checks,
-which the model does not have. -/
+/-- Ownership actions, by address. Return-escape checks are not modelled here. -/
 inductive Act where
   | use (a : Nat)
   | drop (a : Nat)
@@ -131,32 +128,32 @@ inductive Act where
   | fresh (ri : Nat)
   | lend (k : Nat)
   | derive (dest source : Nat)
-  /-- `own.rs` `Consume`: value `v` gives up the block it owns. -/
+  /-- Value `v` gives up the heap block it owns. -/
   | consume (v : Nat)
-  /-- `own.rs` `Define`: owner `v` is made, owning a new block. -/
+  /-- Owner `v` is made, owning a new heap block. -/
   | define (v : Nat)
-  /-- `own.rs` `Define` of a `pointer` result: pointer `r` is made into what `t` holds. -/
+  /-- Pointer `r` is made into what `t` holds. -/
   | point (r : Nat) (t : Tgt)
-  /-- `own.rs` `Live`: pointer `r` is walked. -/
+  /-- Pointer `r` is walked. -/
   | live (r : Nat)
-  /-- `ledger.rs` `Open`: a drop, take or move out of element place `p` of an owning
+  /-- Element-ledger open: a drop, take or move out of element place `p` of an owning
   carrier leaves it dead until a write covers it. -/
   | hole (p : Pl)
-  /-- `ledger.rs` `Close`: a whole write of element place `p`; it covers a hole at or
+  /-- Element-ledger close: a whole write of element place `p`; it covers a hole at or
   under `p`. -/
   | fill (p : Pl)
-  /-- `ledger.rs` `Walk`: a walk to element place `p`, which must not pass through a dead
+  /-- Element-ledger walk: a walk to element place `p`, which must not pass through a dead
   one. -/
   | reach (p : Pl)
-  /-- `ledger.rs` `Elem` and `Seal`: an element read, a call, a closed length
+  /-- Element-ledger seal: an element read, a call, a closed length
   instruction, a failure edge or a block's end, where no element may be dead. -/
   | sealed
-  /-- `ledger.rs` `Guard`: a length change, `ok` when `facts` proves its precondition. -/
+  /-- Element-ledger guard: a length change, `ok` when its precondition holds. -/
   | guard (ok : Bool)
 deriving DecidableEq, Repr
 
-/-- An instruction: its acts (`own.rs` `acts`), the failure block it names, and whether it
-is a `drop` (whose failure edge leaves after its acts, `own_flow.rs` `solve`). -/
+/-- An instruction: its acts, the failure block it names, and whether it
+is a `drop` (whose failure edge leaves after its acts). -/
 structure Inst where
   acts : List Act
   fail : Option Nat
@@ -174,16 +171,15 @@ inductive Src where
   | none
 deriving DecidableEq, Repr
 
-/-- An edge: its target and, for each pointer parameter of the target, its argument
-(`own_names.rs` `ptr_args`), and for each owning parameter of the target the value it
-is given (`own_flow.rs` `transfer`). A failure edge and a terminator's other successors
-have no arguments. -/
+/-- An edge: its target, for each pointer parameter of the target its argument,
+and for each owning parameter of the target the value it is given. A failure edge
+and a terminator's other successors have no arguments. -/
 structure Edge where
   target : Nat
   args : List (Nat × Src)
   gives : List (Nat × Nat)
 
-/-- A terminator, as `solve` reads it: a branch on flag read `ri`, or anything else, with
+/-- A terminator: a branch on flag read `ri`, or anything else, with
 the acts it applies first (`raise fail a` uses `a`) and its edges. -/
 inductive Term where
   | flagBranch (ri : Nat) (yes no : Edge)
@@ -197,36 +193,33 @@ structure Block where
   insts : List Inst
   term : Term
 
-/-- A call whose dest views its anchors (OWN-20): the dest's tracked places (`own.rs`
-`borrows[k]`) and the anchor arguments' places. -/
+/-- A call whose dest views its anchors (OWN-20): the dest's tracked places
+and the anchor arguments' places (cf. `check_freeze.hirsel` `Frozen`). -/
 structure Borrow where
   dest : List Pl
   anchor : List Pl
 
-/-- One state index of `now` below `base`: a pairing of tracked place `q` (in `pairs[q]`,
-and in `guards[g]` when `g` is a flag slot), or the bind state of `binds[q]`'s entry
-`(t, p, _)`, which `check` puts in the guard list of its pairing `p`. -/
+/-- One state index of `now` below `base`: a pairing of tracked place `q`,
+or the bind state of a join place `t` against `q` under pairing `p` and flag `g`. -/
 inductive Cell where
   | pair (q : Pl) (g : Option Nat)
   | bind (q t : Pl) (p : Nat) (g : Option Nat)
 deriving DecidableEq, Repr
 
-/-- A body as `check` sees it.
+/-- A CoreIR body as the ownership model sees it.
 
 * `roots` is the first join root and `joins[k]` the parameter of join `k`.
-* `under v` is `n.vals[v]` for a pointer block parameter or entry value `v`: the places
-  it may point at.
-* `names a` is `n.addrs[a]`. `base a` is the parameter `a` is based on, through any
-  `pointer`s, and the path from it; `none` for an address into a slot. The `deref` read
-  of an address is an address of its own here.
-* `sole t` says the place `t` is a single-field record that is not a resource
-  (`own_names.rs` `covers`).
+* `under v` is the places a pointer block parameter or entry value `v` may point at.
+* `names a` is the places address `a` names. `base a` is the parameter `a` is based on,
+  through any `pointer`s, and the path from it; `none` for an address into a slot. The
+  `deref` read of an address is an address of its own here.
+* `sole t` says the place `t` is a single-field record that is not a resource.
 * `cells` are the state indices of `now` below `base`; borrow `k`'s state is `lend k`, and
   flag read `ri`'s stale bit is `stale ri`, for flag slot `reads[ri]`.
-* `owned` are the values whose mode is `Owned` and `nulls` those whose mode is `Null`
-  (`own/modes.rs`); every other block pointer owns nothing.
-* `refs[r]` are what end pointer `r` (`own/stale.rs` `consumes` and `deads`): a consume
-  of one of its owners, a `dead` of one of its slots. -/
+* `owned` are the values whose mode is `Owned` and `nulls` those whose mode is `Null`;
+  every other block pointer owns nothing.
+* `refs[r]` are what end pointer `r`: a consume of one of its owners, a `dead` of one
+  of its slots. -/
 structure Prog where
   slots : Nat
   roots : Nat
@@ -252,11 +245,12 @@ def one : List Pl → Option Pl
 
 namespace Prog
 
-/-- `own.rs` `Act::Drop`'s first check: the root is a `view` parameter's pointer. -/
+/-- Drop check R3: the root is a `view` parameter's pointer (cf. `check_moves.hirsel`
+`view_parameter`). -/
 def isView (P : Prog) (root : Nat) : Bool :=
   decide (P.slots ≤ root) && P.views.getD (root - P.slots) false
 
-/-- `joins.iter().position(..)`. -/
+/-- Index of `v` among join parameters. -/
 def joinOf (P : Prog) (v : Nat) : Option Nat := P.joins.findIdx? (· == v)
 
 /-- The parameter of the join a place is rooted at. -/
@@ -266,33 +260,33 @@ def paramOf (P : Prog) (t : Pl) : Option Nat :=
 /-- Join `k`'s root. -/
 def jroot (P : Prog) (k : Nat) : Pl := ⟨P.roots + k, [], false⟩
 
-/-- `j.addrs[a]`: the join place an address based on a join's parameter names. -/
+/-- The join place an address based on a join's parameter names. -/
 def jname (P : Prog) (a : Nat) : Option Pl :=
   match P.base a with
   | some (v, rel) => (P.joinOf v).map fun k => (P.jroot k).app rel
   | none => none
 
-/-- `j.addrs[a]` when `routed[a]`, else `n.addrs[a]`. -/
+/-- The join place when routed through a join, else the direct names of address `a`. -/
 def places (P : Prog) (a : Nat) : List Pl :=
   match P.jname a with
   | some r => [r]
   | none => P.names a
 
-/-- `own.rs` `hits[a]`: the tracked places an address overlaps. -/
+/-- The tracked places an address overlaps. -/
 def hits (P : Prog) (a : Nat) : List Pl :=
   P.tracked.filter fun q => (P.places a).any fun r => overlap r q
 
-/-- `own.rs` `reach`: routed hits and exact tracked names under the join. -/
+/-- Routed hits and exact tracked names under the join. -/
 def reaches (P : Prog) (a : Nat) : List Pl :=
   P.hits a ++ (P.names a).filter P.tracked.contains
 
-/-- `check`'s `expand`: the places a join place stands for. -/
+/-- The places a join place stands for. -/
 def expand (P : Prog) (t : Pl) : List Pl :=
   match P.paramOf t with
   | some v => (P.under v).map fun x => x.app t.path
   | none => []
 
-/-- `own.rs` `shadow[q]`: the tracked join places that may be `q`, in part. -/
+/-- The tracked join places that may be `q`, in part. -/
 def shadow (P : Prog) (q : Pl) : List Pl :=
   P.tracked.filter fun t => (P.expand t).any fun x => overlap x q
 
@@ -307,19 +301,19 @@ def guard (P : Prog) (x : Nat) : Option Nat :=
   | some (.bind _ _ _ g) => g
   | none => none
 
-/-- `pairs[q]`. -/
+/-- Pairing cells owned by tracked place `q`. -/
 def pairsOf (P : Prog) (q : Pl) : List Nat :=
   (List.range P.cells.length).filter fun x => P.owner x == some q
 
-/-- `k ∈ lent[q]`: borrow `b` is anchored on a place overlapping `q`. -/
+/-- Borrow `b` is anchored on a place overlapping `q`. -/
 def lent (P : Prog) (q : Pl) (b : Borrow) : Bool :=
   decide (q.root < P.roots) && b.anchor.any fun f => overlap f q
 
-/-- `own.rs` `enqueue`: the dests of the borrows in force among those `seed` picks. -/
+/-- The dests of the borrows in force among those `seed` picks. -/
 def seeds (P : Prog) (on : Nat → Bool) (seed : Borrow → Bool) : List Pl :=
   P.borrows.zipIdx.flatMap fun bk => if on bk.2 && seed bk.1 then bk.1.dest else []
 
-/-- One step of `invalidate`'s walk from `q`: `enqueue(lent[q])`. -/
+/-- One step of `invalidate`'s walk from `q`. -/
 def succs (P : Prog) (on : Nat → Bool) (q : Pl) : List Pl := P.seeds on (P.lent q)
 
 /-- The sole-field chain of `covers`: each further step is field 0 of a single-field
@@ -329,7 +323,7 @@ def soleChain (P : Prog) (root : Nat) : List PStep → List PStep → Bool
   | at_, st :: rest =>
     st == (0, 0, 0) && P.sole ⟨root, at_, false⟩ && soleChain P root (at_ ++ [st]) rest
 
-/-- `own_names.rs` `covers`: writing `w` overwrites all of `t`. -/
+/-- Writing `w` overwrites all of `t` (cf. `check_freeze.hirsel` `covers`). -/
 def covers (P : Prog) (w t : Pl) : Bool :=
   !w.cut && w.root == t.root &&
     (w.steps.isPrefixOf t.steps ||
@@ -378,15 +372,14 @@ def addrs (P : Prog) : List Nat :=
     | .derive dest source => [dest, source]
     | _ => []
 
-/-- An edge argument that names a place and is not made from a join: not `mixed` in
-`own_names.rs` `names`. -/
+/-- An edge argument that names a place and is not made from a join. -/
 def named (P : Prog) : Src → Bool
   | .param u | .ptr u _ => (P.joinOf u).isNone && !(P.under u).isEmpty
   | .at _ => true
   | .none => false
 
-/-- A drop's names, by slot and by join, are tracked unless under a run-time offset
-(`check`), and `live` and `dead` name slots. -/
+/-- A drop's names, by slot and by join, are tracked unless under a run-time offset,
+and `begin` and `dead` name slots. -/
 def wfAct (P : Prog) : Act → Bool
   | .drop a => (P.names a ++ (P.jname a).toList).all fun r => r.cut || P.tracked.contains r
   | .begin s | .dead s => decide (s < P.slots)
@@ -394,17 +387,16 @@ def wfAct (P : Prog) : Act → Bool
   | .live r => decide (r < P.refs.length)
   | _ => true
 
-/-- What ends a pointer an owner's block ends ends it when the edge gives that block on:
-the `consume` of each owning parameter given the owner (`own_names.rs` spreads an owner's
-places to the parameter it is given to). -/
+/-- What ends a pointer an owner's block ends also ends it when the edge gives that block on:
+the `consume` of each owning parameter given the owner. -/
 def wfGive (P : Prog) (g : Nat × Nat) : Bool :=
   (List.range P.refs.length).all fun r =>
     !(P.refs.getD r []).contains (.owner g.2) || (P.refs.getD r []).contains (.owner g.1)
 
 /-- An address names places below the join roots. One based on a parameter names that
 path from each place the parameter may point at, and names one place only when the
-parameter does (`own_names.rs` `spread`). The join place it reaches is tracked when a
-place that stands for overlaps a tracked one (`check`). -/
+parameter does. The join place it reaches is tracked when a
+place that stands for overlaps a tracked one. -/
 def wfAddr (P : Prog) (a : Nat) : Bool :=
   ((P.names a).all fun r => decide (r.root < P.roots)) &&
   (match P.base a with
@@ -424,11 +416,11 @@ def wfAddr (P : Prog) (a : Nat) : Bool :=
 
 /-- An edge's argument for parameter `w`.
 
-* What it names, `w` names (`spread` along the edge).
-* A join given to the join `w` tracks every place `w` does (`check`).
-* The join rule of `own_names.rs` `names`: when `w` names one place and is not a join,
-  the argument names a place and is not made from a join. `names` makes every other
-  parameter of a later block a join, and takes no edge that gives an entry parameter
+* What it names, `w` names.
+* A join given to the join `w` tracks every place `w` does.
+* The join rule: when `w` names one place and is not a join,
+  the argument names a place and is not made from a join. Every other
+  parameter of a later block is a join, and no edge gives an entry parameter
   anything but itself. -/
 def wfArg (P : Prog) (w : Nat) (src : Src) : Bool :=
   ((P.srcNames src).all fun x => (P.under w).contains x) &&
@@ -482,10 +474,10 @@ def wf (P : Prog) : Bool :=
 
 end Prog
 
-/-- The analysis state: `bits x` is `now[x]` for cell `x`, `lend k` is `now[base + k] != 0`,
-`stale ri` is `now[stale_base + ri] != 0`, and `derived` is the may-view-derived bit
-for a tracked place. `gone r` says pointer `r` may be stale (`own/stale.rs`). `hole` is
-the element place `ledger.rs` holds dead, which never leaves a block. -/
+/-- The analysis state: `bits x` is the pairing state for cell `x`, `lend k` says borrow `k`
+is active, `stale ri` says flag read `ri` is stale, and `derived` is the may-view-derived bit
+for a tracked place. `gone r` says pointer `r` may be stale. `hole` is
+the single-hole sequence-ledger dead element place, which never leaves a block. -/
 structure AState where
   bits : Nat → Bits
   lend : Nat → Bool
@@ -495,7 +487,7 @@ structure AState where
   gone : Nat → Bool
   hole : Option Pl
 
-/-- `solve`'s `init`: every cell `Z`, no borrow in force, every flag read stale. -/
+/-- Initial analysis state: every cell `Z`, no borrow in force, every flag read stale. -/
 def AState.init : AState :=
   ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false, fun _ => false,
     fun _ => false, none⟩
@@ -509,7 +501,7 @@ def AState.le (P : Prog) (s t : AState) : Bool :=
   ((List.range P.refs.length).all fun r => !s.gone r || t.gone r) &&
   s.hole == t.hole
 
-/-- `own.rs` `may_drop`: every pairing of `q` has a dropped state. -/
+/-- Whether every pairing of `q` has a dropped state. -/
 def mayDrop (P : Prog) (s : AState) (q : Pl) : Bool :=
   (List.range P.cells.length).all fun x => P.owner x != some q || (s.bits x).anyD
 
@@ -522,11 +514,11 @@ def dfs (P : Prog) (on : Nat → Bool) : Nat → Pl → List Pl → List Pl
     if seen.contains q then seen
     else (P.succs on q).foldl (fun acc d => dfs P on fuel d acc) (q :: seen)
 
-/-- The dests `invalidate(loans)` reaches, `seed` saying which borrows `loans` holds. -/
+/-- The dests `invalidate` reaches, `seed` saying which borrows trigger invalidation. -/
 def reach (P : Prog) (on : Nat → Bool) (seed : Borrow → Bool) : List Pl :=
   (P.seeds on seed).foldl (fun acc d => dfs P on (P.tracked.length + 1) d acc) []
 
-/-- `own.rs` `mark(q, f, strong)` for every `q` in `Q`. -/
+/-- Mark every `q` in `Q` with `f` (strongly or joined with existing bits). -/
 def mark (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) (strong : Bool) : AState :=
   { s with bits := fun x =>
       match P.owner x with
@@ -542,30 +534,30 @@ def mayBind (P : Prog) (s : AState) (q t : Pl) : Bool :=
     | some (.bind q' t' _ _) => !(q' == q && t' == t) || (s.bits i).anyD
     | _ => true
 
-/-- `own.rs` `invalidate`: each dest reached, and each join place that may be bound to it,
+/-- Invalidate active borrows: each dest reached, and each join place that may be bound to it,
 may be dropped. -/
 def invalidate (P : Prog) (s : AState) (seed : Borrow → Bool) : AState :=
   let R := reach P s.lend seed
   mark P s (R ++ R.flatMap fun d => (P.shadow d).filter (mayBind P s d)) Bits.drops false
 
-/-- `own.rs` `drop`. -/
+/-- Drop a tracked place and invalidate borrows anchored on it. -/
 def dropPlace (P : Prog) (s : AState) (q : Pl) (strong : Bool) : AState :=
   invalidate P (mark P s [q] Bits.drops strong) (P.lent q)
 
 /-- Whether a join place of `own` may be bound to `q`, in the half for `b` of `q`'s
-pairing `x`: the `D` bit of `bound` in `bound_drop`. -/
+pairing `x`. -/
 def bindD (P : Prog) (s : AState) (q : Pl) (x : Nat) (own : List Pl) (b : Bool) : Bool :=
   (List.range P.cells.length).any fun y =>
     match P.cells[y]? with
     | some (.bind q' t p _) => q' == q && p == x && own.contains t && (s.bits y).d b
     | _ => false
 
-/-- `own_flow.rs` `bound_drop`. -/
+/-- Dropped bits contributed to pairing `x` of `q` through bound join places `own`. -/
 def boundDrop (P : Prog) (s : AState) (q : Pl) (x : Nat) (own : List Pl) : Bits :=
   ⟨false, false, (s.bits x).half true && bindD P s q x own true,
     (s.bits x).half false && bindD P s q x own false⟩
 
-/-- `own_flow.rs` `drop_bound`. -/
+/-- Drop `q` conditioned on `own` being bound to it, invalidating anchored borrows if any. -/
 def dropBound (P : Prog) (s : AState) (q : Pl) (own : List Pl) : AState :=
   let s' : AState :=
     { s with bits := fun x =>
@@ -573,12 +565,11 @@ def dropBound (P : Prog) (s : AState) (q : Pl) (own : List Pl) : AState :=
   if (P.pairsOf q).any (fun x => (boundDrop P s q x own).anyD) then invalidate P s' (P.lent q)
   else s'
 
-/-- `own_flow.rs` `drop_shadow`'s `same`: the pairing of `q` under the flag of pairing
-`x`. -/
+/-- The pairing of `q` under the same flag guard as pairing `x`. -/
 def Prog.same (P : Prog) (q : Pl) (x : Nat) : Option Nat :=
   (P.guard x).bind fun g => (P.pairsOf q).find? fun p => P.guard p == some g
 
-/-- What `drop_shadow` adds to pairing `x` of a join place that may be `q`. -/
+/-- What `dropShadow` adds to pairing `x` of a join place that may be `q`. -/
 def shadowDrop (P : Prog) (s : AState) (q : Pl) (own : List Pl) (x : Nat) : Bits :=
   let d := (s.bits x).drops
   match P.same q x with
@@ -587,7 +578,7 @@ def shadowDrop (P : Prog) (s : AState) (q : Pl) (own : List Pl) (x : Nat) : Bits
     ⟨false, false, d.dt && bd.dt, d.df && bd.df⟩
   | none => d
 
-/-- `own_flow.rs` `drop_shadow`. -/
+/-- Propagate a bound drop of `q` to shadow join place `t`. -/
 def dropShadow (P : Prog) (s : AState) (q t : Pl) (own : List Pl) : AState :=
   { s with bits := fun x =>
       if P.owner x == some t then (s.bits x).or (shadowDrop P s q own x) else s.bits x }
@@ -598,7 +589,7 @@ def Prog.own (P : Prog) (a : Nat) : List Pl :=
   | some r => if !r.cut && P.tracked.contains r then [r] else []
   | none => []
 
-/-- `own_flow.rs` `drop_shadows`'s `finer`: join place `u` is a finer place of `t`'s join,
+/-- Join place `u` is a finer place of `t`'s join,
 and from every place the join may point at where `t` reaches `q`, `u` lies whole over
 `q`. -/
 def Prog.finer (P : Prog) (q t u : Pl) : Bool :=
@@ -609,14 +600,14 @@ def Prog.finer (P : Prog) (q t u : Pl) : Bool :=
         x.cut || !overlap (x.app t.path) q || inside (x.app u.path) q
     | none => false
 
-/-- `own_flow.rs` `drop_shadows`: the join places that may be `r`, not overlapping the
+/-- The join places that may be `r`, not overlapping the
 join the drop goes through, and, when the drop is not through a join bound to `r`, that
 may be bound to it. -/
 def shadowMarks (P : Prog) (own : List Pl) (bound : Bool) (s : AState) (r : Pl) : List Pl :=
   (P.shadow r).filter fun t => !own.any (fun o => overlap o t) && (bound || mayBind P s r t)
 
-/-- `own.rs` `Act::Drop`, for one name `r` of the address. A marked join place with a
-finer marked place over `r` leaves the mark to it (`own_flow.rs` `drop_shadows`). -/
+/-- Drop update for one name `r` of the address. A marked join place with a
+finer marked place over `r` leaves the mark to it. -/
 def dropName (P : Prog) (own : List Pl) (routed strong : Bool) (s : AState) (r : Pl) :
     AState :=
   if !r.cut && P.tracked.contains r then
@@ -630,14 +621,13 @@ def dropName (P : Prog) (own : List Pl) (routed strong : Bool) (s : AState) (r :
       if bound then dropShadow P s r t own else dropPlace P s t false) s
   else s
 
-/-- `own.rs` `Act::Drop`. -/
+/-- State transition for `Act.drop`. -/
 def applyDrop (P : Prog) (s : AState) (a : Nat) : AState :=
   let routed := (P.jname a).isSome
   let s := (P.own a).foldl (fun s t => dropPlace P s t true) s
   (P.names a).foldl (dropName P (P.own a) routed (!routed && (P.names a).length == 1)) s
 
-/-- `own.rs` `end`, for every place of `Q`: a new value in a place ends the borrows whose
-one dest it is. -/
+/-- End borrows whose single dest is in `Q` when those places get a new value. -/
 def endAll (P : Prog) (lend : Nat → Bool) (Q : List Pl) : Nat → Bool := fun k =>
   lend k && !(match P.borrows[k]? with
     | some b =>
@@ -646,8 +636,7 @@ def endAll (P : Prog) (lend : Nat → Bool) (Q : List Pl) : Nat → Bool := fun 
         | _ => false)
     | none => false)
 
-/-- `end(q); mark(q, f, true)`, and `mark(t, f, false)` for each `t` in `shadow[q]`, for
-every `q` in `Q`. -/
+/-- End single-dest borrows and mark each `q` in `Q` strongly (and shadows weakly). -/
 def renew (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) : AState :=
   { bits := fun x =>
       match P.owner x with
@@ -663,18 +652,18 @@ def renew (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) : AState :=
     gone := s.gone
     hole := s.hole }
 
-/-- `rewrites[a]`: the borrows a write through `a` rewrites an anchor of. -/
+/-- The borrows a write through `a` rewrites an anchor of. -/
 def rewrites (P : Prog) (a : Nat) (b : Borrow) : Bool :=
   b.anchor.any fun f => (P.names a).any fun r => overlap f r
 
-/-- `anchor_slots[slot]`. -/
+/-- Whether borrow `b` is anchored in `slot`. -/
 def anchored (slot : Nat) (b : Borrow) : Bool := b.anchor.any fun f => f.root == slot
 
 /-- A flag slot a write through `a` may touch. -/
 def touches (P : Prog) (a f : Nat) : Bool :=
   decide (f < P.slots) && (P.names a).any fun r => r.root == f
 
-/-- `own.rs` `Act::Write`, up to the places it begins: a rewritten anchor's views dangle,
+/-- Write invalidation before reviving covered places: a rewritten anchor's views dangle,
 and a flag slot the write may touch holds either value. -/
 def havoc (P : Prog) (s : AState) (a : Nat) : AState :=
   let s := invalidate P s (rewrites P a)
@@ -688,14 +677,14 @@ def havoc (P : Prog) (s : AState) (a : Nat) : AState :=
         | some f => touches P a f
         | none => false) }
 
-/-- `own.rs` `Act::Write`. -/
+/-- State transition for `Act.write`. -/
 def applyWrite (P : Prog) (s : AState) (a : Nat) : AState :=
   let s := havoc P s a
   match P.places a with
   | [r] => if r.cut then s else renew P s ((P.hits a).filter fun q => P.covers r q) Bits.begun
   | _ => s
 
-/-- `own.rs` `Act::Begin` and `Act::Dead`. -/
+/-- State transition for `Act.begin` and `Act.dead`. -/
 def applySlot (P : Prog) (s : AState) (slot : Nat) (f : Bits → Bits) : AState :=
   renew P (invalidate P s (anchored slot)) (P.tracked.filter fun q => q.root == slot) f
 
@@ -717,7 +706,7 @@ def Prog.stillborn (P : Prog) (s : AState) : Tgt → Bool
   | .owner v => !P.owned.contains v || s.consumed v
   | .slot _ => false
 
-/-- `own.rs` `apply`, without its checks. -/
+/-- State transition for one action, without its checks. -/
 def applyAct (P : Prog) (s : AState) : Act → AState
   | .use _ => s
   | .drop a => applyDrop P s a
@@ -746,7 +735,7 @@ def applyAct (P : Prog) (s : AState) : Act → AState
   | .fill p => { s with hole := if s.hole.all (fills p) then none else s.hole }
   | .reach _ | .sealed | .guard _ => s
 
-/-- The checks of `own.rs` `apply` and `ledger.rs` `Hole::apply`. -/
+/-- Ownership and element-ledger checks for one action. -/
 def checkAct (P : Prog) (s : AState) : Act → Bool
   | .use a => (P.hits a).all fun q => !mayDrop P s q
   | .drop a =>
@@ -824,7 +813,7 @@ def bindBits (P : Prog) (s : AState) (src : Src) (q t : Pl) (p x : Nat) : Bits :
   let v := (P.srcs src).foldl (fun v x0 => v.or (bindOne P s q p x (x0.app t.path))) Bits.zero
   if v.isZero then (s.bits x).begun else v
 
-/-- `own_flow.rs` `transfer`: an edge binds each join parameter it gives an argument. -/
+/-- Edge transfer: an edge binds each join parameter it gives an argument. -/
 def transfer (P : Prog) (s : AState) (args : List (Nat × Src)) : AState :=
   { s with
     derived := fun t =>
@@ -844,7 +833,7 @@ def transfer (P : Prog) (s : AState) (args : List (Nat × Src)) : AState :=
           | none => s.bits x)
       | none => s.bits x }
 
-/-- `own_flow.rs` `transfer`, for owners: each owned argument is consumed, and its
+/-- Edge transfer for owners: each owned argument is consumed, and its
 parameter takes the argument's state. -/
 def give (P : Prog) (s : AState) (gives : List (Nat × Nat)) : AState :=
   { s with consumed := fun x =>
@@ -852,7 +841,7 @@ def give (P : Prog) (s : AState) (gives : List (Nat × Nat)) : AState :=
       | some u => P.owned.contains u && s.consumed u
       | none => s.consumed x || gives.any fun g => g.2 == x }
 
-/-- `own_flow.rs` `check_edges`: an edge gives an owning parameter an owner that is not
+/-- Edge check for owners: an edge gives an owning parameter an owner that is not
 consumed, or null, and no owner twice. -/
 def giveOk (P : Prog) (s : AState) (e : Edge) : Bool :=
   (e.gives.all fun g =>
@@ -885,7 +874,7 @@ def blockOuts (P : Prog) (s : AState) (b : Block) : List (Nat × AState) :=
 def blockOk (P : Prog) (s : AState) (b : Block) : Bool :=
   instsOk P s b.insts && termOk P (applyInsts P s b.insts) b.term
 
-/-- `start` is a fixed point of `solve` that passes every check: the entry state is in
+/-- `start` is a fixed point of the analysis that passes every check: the entry state is in
 block 0's start, every reached block passes with its start state, and every state a
 block sends is in its target's start, the entry block's included. -/
 def validate (P : Prog) (start : Nat → Option AState) : Bool :=
@@ -902,8 +891,8 @@ def validate (P : Prog) (start : Nat → Option AState) : Bool :=
         | none => false
     | _, _ => true
 
-/-- The model's `wf::own` accepts the body. The block start states `solve` computes are
-meant to be such a `start`; that `solve` ends at one is not proved. -/
+/-- The ownership model accepts the body when its tables pass `Prog.wf` and some
+assignment of block start states is a passing fixed point. -/
 def Accepted (P : Prog) : Prop := ∃ start, validate P start = true
 
 /-- A place's contents: live, dropped, or a view whose anchor was dropped or rewritten. -/

@@ -4,9 +4,10 @@ import OwnSoundness.Edge
 /-!
 # Soundness
 
-A body `wf::own` accepts reaches no fault: no double drop (R1), no use after a drop (R2),
-no drop of a view (R3), no use of a dangling view (OWN-20). The theorems take no
-hypothesis besides `Accepted`.
+A body accepted by the CoreIR ownership model (`Accepted`) reaches no fault: no double
+drop (R1), no use after a drop (R2), no drop of a view (R3), no use of a dangling view
+(OWN-20), no double consume, no forged owner, no stale borrow, and no dead element. The
+theorems take no hypothesis besides `Accepted`.
 -/
 
 namespace Hirsel.CoreIR.Own
@@ -415,7 +416,7 @@ theorem inv_steps {P : Prog} {start : Nat → Option AState} (hv : validate P st
   | refl => exact hinv
   | tail _ hstep ih => exact preservation hv ih hstep
 
-/-- **Soundness.** A body `wf::own` accepts reaches no fault. -/
+/-- **Soundness.** A body accepted by the CoreIR ownership model reaches no fault. -/
 theorem sound {P : Prog} (hacc : Accepted P) (k : Fault) : ¬ Reachable P (.fault k) := by
   intro ⟨σ, hi, hsteps⟩
   obtain ⟨start, hv⟩ := hacc
