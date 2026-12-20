@@ -86,12 +86,12 @@ def libraries(names):
             list(package(ROOT / 'core' / name.partition('@')[0], compiler())['sources']) for name in names}
 
 
-def host_inventory(product, target, files, registration, recipe):
+def inventory_inputs(product, target, files, registration, recipe):
     installed = ('libexec/hirsel/hirsel-lsp' in files or 'libexec/hirsel/hirsel-native' in files)
-    return query('inventory', target=target, files=files, registration=registration, recipe=recipe,
-                 host=product['hosts'][target], slots=product['slots'][target],
-                 roles=product['host_payload'], certificates=product['certificate_packages'],
-                 libraries=libraries(('std@1', 'hdata_schemas@1')) if installed else {})
+    return dict(target=target, files=files, registration=registration, recipe=recipe,
+                host=product['hosts'][target], slots=product['slots'][target],
+                roles=product['host_payload'], certificates=product['certificate_packages'],
+                libraries=libraries(('std@1', 'hdata_schemas@1')) if installed else {})
 
 
 def inventory_at(product, target, prefix):
@@ -101,7 +101,7 @@ def inventory_at(product, target, prefix):
     recipe = None
     if target == 'aarch64-apple-darwin':
         recipe = json.loads((prefix / 'link' / f'{target}.json').read_bytes())
-    return host_inventory(product, target, files, registration, recipe)
+    return query('inventory', **inventory_inputs(product, target, files, registration, recipe))
 
 
 def installer(hosts, tag, release):

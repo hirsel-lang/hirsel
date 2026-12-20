@@ -11,7 +11,7 @@ import json
 import os
 import re
 import tarfile
-from hdata import host_inventory, release_product, query
+from hdata import inventory_inputs, release_product, query
 
 DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
 DOCS_PREFIX = 'share/hirsel/docs'
@@ -139,7 +139,6 @@ def targets(archive, tag, commit, host):
     manifest = None
     link = f"link/{host}.json"
     product = release_product()
-    pack, = product["host_payload"]["serving-pack"]
     identities = {}
     for bundle, entry in host_members(archive):
         name = entry.name.removeprefix("./")
@@ -162,32 +161,15 @@ def targets(archive, tag, commit, host):
                 body = bundle.extractfile(entry).read()
                 docs[name] = decode(body)
                 if entry.mode & 0o100:
-                    identities[name] = hashlib.sha256(body).digest()
+                    identities[name] = hashlib.sha256(body).hexdigest()
             elif entry.mode & 0o100:
                 with bundle.extractfile(entry) as stream:
-                    identities[name] = hashlib.file_digest(stream, "sha256").digest()
+                    identities[name] = hashlib.file_digest(stream, "sha256").hexdigest()
         elif in_docs and not entry.isdir():
             raise ValueError(f"{name}: docs sidecar member must be a regular file or directory")
-    build = docs["hirsel-build.json"]
-    check(build["commit"] == commit and build["patch_sha256"] == hashlib.sha256(b"").hexdigest(),
-          "archive was built from a different source")
-    check(build.get("version") == tag.removeprefix("v"), "archive stamps a different version")
-    runtimes = docs["hirsel-core-toolchain.json"]["runtimes"]
-    check(all(row["path"] in files for row in runtimes), "registered runtime absent from archive")
-    registration = docs["hirsel-core-toolchain.json"]
-    links = registration.get("links", {})
-    check(host in links or "linux_floor" in product["hosts"][host], "missing registered link path")
-    check(host not in links or (links[host] == link and link in docs), "invalid registered link path")
-    check(link not in files or host in links, "unregistered link recipe")
-    recipe = docs[link] if host in links else None
-    check(docs[HOST_INVENTORY] == host_inventory(product, host, files, registration, recipe),
-          "archive differs from its declared host inventory")
-    assembly = docs[HOST_INVENTORY]["roles"]["assembly"]
-    check(identities["hirsel"] != identities.get("bin/ld.lld")
-          and all(identities[pack] != identities[path] for path in assembly if path in identities),
-          "invalid or overlapping host assembly payload")
-    query("docs", files=docs_sidecar, build=build, tag=tag, compiler=identities["hirsel"].hex(), manifest=manifest)
-    return sorted({row["target"] for row in runtimes})
+    inputs = inventory_inputs(product, host, files, docs["hirsel-core-toolchain.json"], docs.get(link))
+    return query("archive-targets", **inputs, build=docs["hirsel-build.json"], declared=docs[HOST_INVENTORY],
+                 commit=commit, tag=tag, identities=identities, sidecar=docs_sidecar, manifest=manifest)
 
 
 def hosts(tag, commit, directory, sums, qualified):
