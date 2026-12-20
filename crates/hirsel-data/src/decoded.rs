@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-pub enum Decoded<'s> {
+pub(crate) enum Decoded<'s> {
     Scalar(Value),
     Default(&'s Value),
     Bytes(Vec<u8>),
@@ -12,7 +12,7 @@ pub enum Decoded<'s> {
     Map(Vec<(String, Decoded<'s>)>),
 }
 
-pub enum Members<'s> {
+pub(crate) enum Members<'s> {
     Positional(Vec<Decoded<'s>>),
     Labelled(Vec<(&'s str, Decoded<'s>)>),
 }

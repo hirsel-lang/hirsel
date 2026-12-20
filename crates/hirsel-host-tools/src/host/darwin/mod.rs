@@ -15,14 +15,6 @@ use std::{
 
 pub const CGROUPS: bool = false;
 
-pub fn release_command(_file: &File, executable: &Path) -> Command {
-    Command::new(executable)
-}
-
-pub fn reflink(_to: &File, _from: &File) -> bool {
-    false
-}
-
 /// Nothing to do: nothing in the driver forks on Darwin. Children start with
 /// `posix_spawn` (the launcher with `POSIX_SPAWN_CLOEXEC_DEFAULT`, `Command`
 /// with its own spawn), and every descriptor the driver opens is close-on-exec.
@@ -43,16 +35,6 @@ pub(crate) fn errno_ptr() -> *mut libc::c_int {
 
 const SOL_LOCAL: libc::c_int = 0;
 const LOCAL_PEERPID: libc::c_int = 0x002;
-
-/// The result of setting a socket option. Darwin refuses every option on a socket whose
-/// peer has closed, with EINVAL. The read or write the option was to bound then ends at
-/// once, with the end of input or EPIPE, so that refusal is no failure.
-pub fn socket_option(set: io::Result<()>) -> io::Result<()> {
-    match set {
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
-        set => set,
-    }
-}
 
 pub fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
     let mut pid: libc::pid_t = 0;
@@ -141,78 +123,6 @@ pub fn fd_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
     }
     let path = CStr::from_bytes_until_nul(&buffer).map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(PathBuf::from(OsString::from_vec(path.to_bytes().to_vec())))
-}
-
-/// A file that, once sealed, no one can change: Darwin has no memfd, so it
-/// lives in a private 0700 directory, is made read-only when sealed and is
-/// kept only through a read-only descriptor. The directory goes with it.
-pub struct SealedFile {
-    file: File,
-    directory: PathBuf,
-    path: PathBuf,
-}
-
-impl SealedFile {
-    pub fn new(name: &CStr) -> io::Result<Self> {
-        let mut template = std::env::temp_dir()
-            .join("hirsel-sealed-XXXXXX")
-            .into_os_string()
-            .into_vec();
-        template.push(0);
-        // SAFETY: the template is NUL-terminated and writable.
-        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        template.pop();
-        let directory = PathBuf::from(OsString::from_vec(template));
-        let path = directory.join(OsString::from_vec(name.to_bytes().to_vec()));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path);
-        match file {
-            Ok(file) => Ok(Self {
-                file,
-                directory,
-                path,
-            }),
-            Err(error) => {
-                let _ = std::fs::remove_dir(&directory);
-                Err(error)
-            }
-        }
-    }
-
-    pub fn file(&self) -> &File {
-        &self.file
-    }
-
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
-
-    pub fn seal(&mut self) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        self.file
-            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        let position = std::io::Seek::stream_position(&mut self.file)?;
-        let mut sealed = File::open(&self.path)?;
-        std::io::Seek::seek(&mut sealed, std::io::SeekFrom::Start(position))?;
-        self.file = sealed;
-        Ok(())
-    }
-
-    pub fn path(&self) -> io::Result<PathBuf> {
-        Ok(self.path.clone())
-    }
-}
-
-impl Drop for SealedFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.directory);
-    }
 }
 
 fn owned(fd: RawFd) -> io::Result<File> {

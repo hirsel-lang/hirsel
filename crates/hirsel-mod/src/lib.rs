@@ -17,8 +17,7 @@ pub use geometry::{BLOCK, Density, Geometry, SectionId};
 
 pub use read::{
     ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, DevBinding, Handoff,
-    InstallEntry, Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind,
-    ServingRecipe,
+    InstallEntry, Malformed, Module, PinnedDescriptor, RegistrationKind, ServingRecipe,
 };
 pub use rows::{ROWS, abi, private_runner_row, registered_row, rows_digest};
 
@@ -27,9 +26,9 @@ hirsel_guard::install!();
 #[cfg(test)]
 mod tests;
 
-pub const MAGIC: [u8; 8] = *b"HIRMOD\0\x03";
-pub const HEADER: usize = 136;
-pub const SECTIONS: usize = 10;
+pub(crate) const MAGIC: [u8; 8] = *b"HIRMOD\0\x03";
+pub(crate) const HEADER: usize = 136;
+pub(crate) const SECTIONS: usize = 10;
 /// The import slots at the start of every module's data: the slot of row `r` is the
 /// word at `8 * r`, so the prefix is a runtime ABI constant.
 pub const SLOTS: usize = 8 * ROWS.len();
@@ -96,7 +95,7 @@ pub fn row(symbol: &str) -> Option<u32> {
 
 /// The runtime ABI revision: the layouts and calling rules loaded code shares with the
 /// runtime. A change to either adds one.
-pub const ABI: u32 = 21;
+pub(crate) const ABI: u32 = 21;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -107,7 +106,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub const fn of(byte: u8) -> Option<Self> {
+    pub(crate) const fn of(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Cranelift),
             1 => Some(Self::Llvm),
@@ -181,7 +180,7 @@ impl Kind {
             _ => return None,
         })
     }
-    pub const fn width(self) -> u32 {
+    pub(crate) const fn width(self) -> u32 {
         match self {
             Self::Abs64Text | Self::Abs64Data | Self::Rel64Text => 8,
             Self::Rel32Data | Self::PageData | Self::Low12AddData | Self::Low12LoadData => 4,

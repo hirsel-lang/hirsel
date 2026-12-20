@@ -36,7 +36,7 @@ fn success_emits_only_the_end_record() {
 
 #[test]
 fn refusal_is_self_contained_and_end_keeps_diagnostics_outside_error() {
-    let mut env: Envelope = Envelope::read("upgrade");
+    let mut env: Envelope = Envelope::ok("upgrade", ContractMode::Read, None);
     env.fail(
         Refusal::new(
             RefusalCode::RegistryBusy,
@@ -69,7 +69,7 @@ fn refusal_is_self_contained_and_end_keeps_diagnostics_outside_error() {
 
 #[test]
 fn a_forwarded_exit_synthesizes_one_runtime_diagnostic() {
-    let mut env: Envelope = Envelope::read("run");
+    let mut env: Envelope = Envelope::ok("run", ContractMode::Read, None);
     env.exit = 42;
     env.normalize();
     env.normalize();

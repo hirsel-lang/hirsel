@@ -112,8 +112,8 @@ impl Effect {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
-    pub kind: String,
-    pub effect: Effect,
+    pub(crate) kind: String,
+    pub(crate) effect: Effect,
 }
 
 impl Outcome {
@@ -131,21 +131,21 @@ impl Outcome {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Envelope<R = Value> {
-    pub v: u8,
+    pub(crate) v: u8,
     pub command: Cow<'static, str>,
-    pub contract: ContractMode,
+    pub(crate) contract: ContractMode,
     pub exit: i32,
-    pub exit_class: ExitClass,
+    pub(crate) exit_class: ExitClass,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation: Option<Value>,
+    pub(crate) operation: Option<Value>,
     pub outcome: Outcome,
-    pub result: Option<R>,
+    pub(crate) result: Option<R>,
     /// Empty on clean exit 0; contains at least one `Error` diagnostic on every non-zero exit.
-    pub diagnostics: Vec<Diagnostic>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
     /// `None` on exit 0; `Some(Refusal)` on every non-zero refusal. Never duplicates `diagnostics`.
-    pub error: Option<Refusal>,
+    pub(crate) error: Option<Refusal>,
     pub next: Vec<NextAction>,
 }
 
@@ -171,15 +171,11 @@ impl<R> Envelope<R> {
         }
     }
 
-    pub fn read(command: impl Into<Cow<'static, str>>) -> Self {
-        Self::ok(command, ContractMode::Read, None)
-    }
-
     pub fn fail(&mut self, refusal: Refusal, diagnostics: Vec<Diagnostic>) {
         self.fail_with_exit(refusal.exit_class.code(), refusal, diagnostics);
     }
 
-    pub fn fail_with_exit(
+    pub(crate) fn fail_with_exit(
         &mut self,
         exit: i32,
         refusal: Refusal,
@@ -251,10 +247,10 @@ impl<R> Envelope<R> {
 pub struct Refusal {
     pub code: RefusalCode,
     pub exit_class: ExitClass,
-    pub message: String,
+    pub(crate) message: String,
     pub retry: RetryPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    pub(crate) field: Option<String>,
 }
 
 impl Refusal {

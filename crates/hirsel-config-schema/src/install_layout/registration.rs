@@ -19,9 +19,9 @@ pub enum Observation {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Flavour {
-    pub observation: Observation,
-    pub record: bool,
-    pub embedded: bool,
+    pub(crate) observation: Observation,
+    pub(crate) record: bool,
+    pub(crate) embedded: bool,
 }
 
 impl Flavour {
@@ -64,19 +64,19 @@ impl Flavour {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PreparedSelection {
-    pub directory: PathBuf,
+    pub(crate) directory: PathBuf,
     pub image: ContentHash,
     pub record: ContentHash,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlatformSelection {
-    pub image: ContentHash,
+    pub(crate) image: ContentHash,
     /// A rebuild can reuse this public signature only for the identical index.
-    pub signature: Vec<u8>,
-    pub public: [u8; 32],
-    pub root: ContentHash,
-    pub index_bytes: u64,
+    pub(crate) signature: Vec<u8>,
+    pub(crate) public: [u8; 32],
+    pub(crate) root: ContentHash,
+    pub(crate) index_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]

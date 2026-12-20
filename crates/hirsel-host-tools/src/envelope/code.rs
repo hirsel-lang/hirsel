@@ -10,7 +10,7 @@ macro_rules! refusal_codes {
 
         impl RefusalCode {
             #[cfg(test)]
-            pub const ALL: &'static [Self] = &[
+            pub(crate) const ALL: &'static [Self] = &[
                 $( Self::$variant, )*
             ];
 

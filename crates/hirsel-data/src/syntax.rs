@@ -53,8 +53,8 @@ impl TokenKind {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Token {
-    pub kind: TokenKind,
-    pub span: Span,
+    pub(crate) kind: TokenKind,
+    pub(crate) span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,22 +72,22 @@ pub(crate) enum NodeKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NodeOrigin {
-    pub span: Span,
-    pub tokens: Range<u32>,
+    pub(crate) span: Span,
+    pub(crate) tokens: Range<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Node {
-    pub kind: NodeKind,
-    pub token: Option<TokenId>,
-    pub origin: NodeOrigin,
+    pub(crate) kind: NodeKind,
+    pub(crate) token: Option<TokenId>,
+    pub(crate) origin: NodeOrigin,
     children: Range<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tree {
-    pub tokens: Vec<Token>,
-    pub nodes: Vec<Node>,
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) nodes: Vec<Node>,
     children: Vec<NodeId>,
 }
 
@@ -132,16 +132,16 @@ impl Tree {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
-    pub text: &'a str,
-    pub tree: &'a Tree,
-    pub root: NodeId,
+    pub(crate) text: &'a str,
+    pub(crate) tree: &'a Tree,
+    pub(crate) root: NodeId,
 }
 
 #[derive(Debug)]
 pub(crate) struct Syntax<S> {
-    pub source: S,
-    pub root: NodeId,
-    pub tree: Tree,
+    pub(crate) source: S,
+    pub(crate) root: NodeId,
+    pub(crate) tree: Tree,
 }
 
 pub(crate) type SyntaxFile = Syntax<String>;

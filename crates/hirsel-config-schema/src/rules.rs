@@ -2,7 +2,7 @@ use hirsel_core_ids::{ContentHash, encoding};
 use hirsel_data::Descriptor;
 use std::{fs, io, path::Path};
 
-pub const MODULES: &[(&str, &[&str], bool)] = &[
+pub(crate) const MODULES: &[(&str, &[&str], bool)] = &[
     (
         "pkg_v1",
         &[
@@ -37,7 +37,7 @@ pub const MODULES: &[(&str, &[&str], bool)] = &[
     ("workloads_v1", &["Config"], true),
 ];
 
-pub const LOCK_SCHEMA: &str = "../../../core/std/lock-schema.hirsel";
+pub(crate) const LOCK_SCHEMA: &str = "../../../core/std/lock-schema.hirsel";
 
 fn parts(module: &str, with_grants: bool) -> Vec<String> {
     let mut parts = vec![if module == "registry" {
@@ -58,10 +58,10 @@ fn parts(module: &str, with_grants: bool) -> Vec<String> {
     parts
 }
 
-pub struct Sources(Vec<(String, String)>);
+pub(crate) struct Sources(Vec<(String, String)>);
 
 impl Sources {
-    pub fn read(base: &Path, module: &str, with_grants: bool) -> io::Result<Self> {
+    pub(crate) fn read(base: &Path, module: &str, with_grants: bool) -> io::Result<Self> {
         parts(module, with_grants)
             .into_iter()
             .map(|path| {
@@ -72,7 +72,7 @@ impl Sources {
             .map(Self)
     }
 
-    pub fn joined(&self) -> String {
+    pub(crate) fn joined(&self) -> String {
         self.0
             .iter()
             .map(|(_, text)| text.as_str())
@@ -135,7 +135,7 @@ fn open_artifact<'a>(
 }
 
 impl Sources {
-    pub fn witness(
+    pub(crate) fn witness(
         &self,
         schema: &Descriptor,
         path: &Path,

@@ -17,9 +17,9 @@ pub struct Diagnostic {
     severity: &'static str,
     kind: DiagnosticKind,
     pub code: RefusalCode,
-    pub message: String,
+    pub(crate) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    pub(crate) field: Option<String>,
 }
 
 impl Diagnostic {

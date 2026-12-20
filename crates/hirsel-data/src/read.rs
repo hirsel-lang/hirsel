@@ -7,12 +7,12 @@ use unknown::Unknowns;
 
 #[derive(Debug)]
 pub(super) struct Index<'s> {
-    pub span: Span,
-    pub field: Option<&'s str>,
-    pub children: Vec<Index<'s>>,
-    pub map: bool,
-    pub record: bool,
-    pub tagged: bool,
+    pub(crate) span: Span,
+    pub(crate) field: Option<&'s str>,
+    pub(crate) children: Vec<Index<'s>>,
+    pub(crate) map: bool,
+    pub(crate) record: bool,
+    pub(crate) tagged: bool,
 }
 
 impl Index<'_> {
@@ -26,7 +26,7 @@ impl Index<'_> {
             tagged: false,
         }
     }
-    pub fn written(&self) -> bool {
+    pub(crate) fn written(&self) -> bool {
         // Omitted fields have a zero-width anchor at the closing delimiter.
         self.span.start != self.span.end
     }

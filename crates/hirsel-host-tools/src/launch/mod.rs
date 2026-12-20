@@ -48,16 +48,16 @@ pub struct PlacesService {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub enum SealedSlot {
+pub(crate) enum SealedSlot {
     Secret(u32),
     Cred(u32),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SealedGrant {
-    pub slot: SealedSlot,
-    pub name: String,
-    pub policy: String,
+    pub(crate) slot: SealedSlot,
+    pub(crate) name: String,
+    pub(crate) policy: String,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -77,20 +77,6 @@ pub struct Services {
 }
 
 impl Services {
-    pub fn process_service(&self) -> Option<hirsel_core_ids::launch::GrantKind> {
-        use hirsel_core_ids::launch::GrantKind::*;
-        [
-            (Handover, self.handover.is_some()),
-            (Cores, self.cores.is_some()),
-            (Compiler, self.compiler),
-            (Exec, self.exec),
-        ]
-        .into_iter()
-        .find_map(|(kind, present)| {
-            (present && kind.process_parameter(self.cores.unwrap_or_default())).then_some(kind)
-        })
-    }
-
     fn compiler_worker(&self) -> io::Result<Option<std::path::PathBuf>> {
         self.compiler.then(crate::compiler_executable).transpose()
     }
@@ -103,12 +89,6 @@ impl Services {
             command.env_remove(key);
         }
         Ok(())
-    }
-
-    pub fn has_places_grants(&self) -> bool {
-        self.places.as_ref().is_some_and(|places| {
-            !places.params.is_empty() || !places.called.is_empty() || places.seed
-        })
     }
 
     pub fn places_param(&self, position: u64) -> Option<&str> {
@@ -139,10 +119,6 @@ fn is_executable(executable: &std::fs::File) -> bool {
     place_word(executable).is_some()
 }
 
-pub fn is_place(executable: &std::fs::File) -> bool {
-    place_word(executable).is_some_and(|word| word != 0)
-}
-
 fn place_word(executable: &std::fs::File) -> Option<u64> {
     launch_data(executable, |data| {
         Some(u64::from_le_bytes(data.get(..8)?.try_into().ok()?))
@@ -155,7 +131,7 @@ pub fn services(path: &Path) -> io::Result<Services> {
     read_services(&std::fs::File::open(path)?)
 }
 
-pub fn read_services(file: &std::fs::File) -> io::Result<Services> {
+pub(crate) fn read_services(file: &std::fs::File) -> io::Result<Services> {
     launch_data(file, |data| data.get(8..).map(<[u8]>::to_vec))?
         .filter(|bytes| !bytes.is_empty())
         .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))

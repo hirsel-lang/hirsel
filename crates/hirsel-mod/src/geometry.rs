@@ -183,24 +183,24 @@ fn robin_hood_slots(homes: &[usize], cap: usize) -> Vec<usize> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Part {
-    pub cap: u32,
-    pub count: u32,
+pub(crate) struct Part {
+    pub(crate) cap: u32,
+    pub(crate) count: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Geometry {
-    pub density: Density,
-    pub text: u32,
-    pub data: u32,
-    pub imports: Part,
-    pub entries: Part,
-    pub cfi: Part,
-    pub sites: Part,
-    pub text_fixups: Vec<Part>,
-    pub spans: Vec<Part>,
-    pub names: Vec<Part>,
-    pub data_fixups: Vec<Part>,
+    pub(crate) density: Density,
+    pub(crate) text: u32,
+    pub(crate) data: u32,
+    pub(crate) imports: Part,
+    pub(crate) entries: Part,
+    pub(crate) cfi: Part,
+    pub(crate) sites: Part,
+    pub(crate) text_fixups: Vec<Part>,
+    pub(crate) spans: Vec<Part>,
+    pub(crate) names: Vec<Part>,
+    pub(crate) data_fixups: Vec<Part>,
 }
 
 pub(crate) fn block_digest(
@@ -511,7 +511,7 @@ pub struct File {
     pub front: usize,
     pub blocks: usize,
     pub sections: [(usize, usize); SECTIONS],
-    pub len: usize,
+    pub(crate) len: usize,
 }
 
 impl File {
@@ -535,14 +535,14 @@ impl File {
 }
 
 pub(crate) struct Counts {
-    pub imports: usize,
-    pub entries: usize,
-    pub cfi: usize,
-    pub sites: usize,
-    pub text_fixups: Vec<usize>,
-    pub spans: Vec<usize>,
-    pub names: Vec<usize>,
-    pub data_fixups: Vec<usize>,
+    pub(crate) imports: usize,
+    pub(crate) entries: usize,
+    pub(crate) cfi: usize,
+    pub(crate) sites: usize,
+    pub(crate) text_fixups: Vec<usize>,
+    pub(crate) spans: Vec<usize>,
+    pub(crate) names: Vec<usize>,
+    pub(crate) data_fixups: Vec<usize>,
 }
 
 pub(crate) fn front_lengths(head: &[u8]) -> (usize, usize) {

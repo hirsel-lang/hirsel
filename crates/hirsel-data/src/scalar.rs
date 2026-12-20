@@ -24,7 +24,7 @@ macro_rules! scalars {
             pub(crate) fn parse(name: &str) -> Option<Self> {
                 Some(match name { $($name => Self::$variant,)* _ => return None })
             }
-            pub fn name(self) -> &'static str { match self { $(Self::$variant => $name,)* } }
+            pub(crate) fn name(self) -> &'static str { match self { $(Self::$variant => $name,)* } }
         }
     }
 }

@@ -42,10 +42,6 @@ pub fn config_home() -> Option<PathBuf> {
     config_home_in(process_env)
 }
 
-pub fn cache_home() -> Option<PathBuf> {
-    cache_home_in(process_env)
-}
-
 pub fn state_home() -> Option<PathBuf> {
     state_home_in(process_env)
 }

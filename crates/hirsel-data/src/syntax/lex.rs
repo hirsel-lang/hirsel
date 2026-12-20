@@ -4,8 +4,8 @@ use std::collections::TryReserveError;
 
 #[derive(Default)]
 pub(super) struct LexOutput {
-    pub tokens: Vec<Token>,
-    pub significant: Vec<usize>,
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) significant: Vec<usize>,
 }
 
 pub(super) fn lex_data(text: &str) -> Result<Result<LexOutput, Span>, TryReserveError> {

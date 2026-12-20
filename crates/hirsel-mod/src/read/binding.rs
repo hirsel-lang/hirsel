@@ -36,14 +36,14 @@ pub use hirsel_core_ids::binding::{BindingOperation, RegistrationKind};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BindingCandidate {
     pub identity: ContentHash,
-    pub signature: ContentHash,
+    pub(crate) signature: ContentHash,
     pub operation: BindingOperation,
     pub capture_type: ContentHash,
-    pub waits: bool,
-    pub plain: bool,
+    pub(crate) waits: bool,
+    pub(crate) plain: bool,
     pub adapter: u32,
-    pub size: u32,
-    pub align: u32,
+    pub(crate) size: u32,
+    pub(crate) align: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

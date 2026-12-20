@@ -5,7 +5,7 @@ pub mod launch;
 
 pub use hirsel_core_layout::COMPUTE_WIRE_BYTES_MAX;
 use hirsel_data::{Descriptor, quote};
-pub use hirsel_data::{Document, Limits, PathPart, decode_with_root};
+pub use hirsel_data::{Document, Limits, decode_with_root};
 use serde_json::Value;
 #[cfg(test)]
 hirsel_guard::install!();

@@ -12,7 +12,7 @@ pub use binding::{
     RegistrationKind,
 };
 mod descriptor;
-pub use descriptor::{Descriptor, InstallEntry, PinnedDescriptor, PrepareRecipe, ServingRecipe};
+pub use descriptor::{Descriptor, InstallEntry, PinnedDescriptor, ServingRecipe};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Malformed {

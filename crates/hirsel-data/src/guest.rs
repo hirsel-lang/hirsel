@@ -71,9 +71,9 @@ pub struct Plan {
 }
 
 pub(crate) struct Node {
-    pub size: u64,
-    pub align: u64,
-    pub body: Construction,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) body: Construction,
 }
 
 pub(crate) enum Construction {
@@ -89,9 +89,9 @@ pub(crate) enum Construction {
 }
 
 pub(crate) struct Field {
-    pub offset: u64,
-    pub name: String,
-    pub node: usize,
+    pub(crate) offset: u64,
+    pub(crate) name: String,
+    pub(crate) node: usize,
 }
 
 /// Work for opening the static descriptor and scanning an admitted source.

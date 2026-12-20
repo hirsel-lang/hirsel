@@ -2,7 +2,7 @@ use super::{ErrorKind, Field, ReadFault, Span};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
+pub(crate) enum Role {
     Value,
     Label,
     MapKey,
@@ -12,18 +12,18 @@ pub enum Role {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Origin {
-    pub role: Role,
+    pub(crate) role: Role,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
-    pub code: String,
+    pub(crate) code: String,
     pub message: String,
-    pub path: Vec<String>,
+    pub(crate) path: Vec<String>,
     pub primary: Origin,
-    pub related: Option<Origin>,
-    pub hint: Option<String>,
+    pub(crate) related: Option<Origin>,
+    pub(crate) hint: Option<String>,
 }
 
 impl fmt::Display for Issue {
@@ -49,8 +49,8 @@ impl fmt::Display for Issue {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleSite {
-    pub source: String,
-    pub span: Span,
+    pub(crate) source: String,
+    pub(crate) span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +84,7 @@ impl Outcome {
 pub struct Report {
     pub outcome: Outcome,
     pub issues: Vec<Issue>,
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 impl Report {

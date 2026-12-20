@@ -13,7 +13,7 @@ pub struct Edit {
     pub replacement: String,
 }
 impl Edit {
-    pub fn apply(&self, source: &str) -> String {
+    pub(crate) fn apply(&self, source: &str) -> String {
         let mut out = source.to_owned();
         out.replace_range(
             self.span.start as usize..self.span.end as usize,

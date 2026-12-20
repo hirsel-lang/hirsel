@@ -28,7 +28,7 @@ pub fn cred_binding(source: &str) -> Binding {
     hirsel_core_ids::ContentHash::of_parts("hirsel.resolver.cred", [source.as_bytes()]).0
 }
 
-pub fn getaddrinfo(name: &CStr, capacity: usize) -> Answer {
+pub(crate) fn getaddrinfo(name: &CStr, capacity: usize) -> Answer {
     struct AddrInfo(*mut libc::addrinfo);
     impl Drop for AddrInfo {
         fn drop(&mut self) {

@@ -4,25 +4,12 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{ffi::OsStringExt, net::UnixStream, process::CommandExt},
+        unix::{ffi::OsStringExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub const CGROUPS: bool = true;
-
-pub fn release_command(file: &File, executable: &Path) -> Command {
-    let mut command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    command.arg0(executable);
-    command
-}
-
-pub fn reflink(to: &File, from: &File) -> bool {
-    // SAFETY: FICLONE reads two descriptors, both open for the call. A failed
-    // clone leaves the destination unchanged.
-    unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) == 0 }
-}
 
 pub fn private_descriptors() -> io::Result<()> {
     // Docker's default seccomp profile blocks unshare. Use the close_range
@@ -53,7 +40,8 @@ pub fn private_descriptors() -> io::Result<()> {
 }
 
 #[cfg(any(test, feature = "launch"))]
-pub(crate) fn guard_run_entry(command: &mut Command) {
+pub(crate) fn guard_run_entry(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
     command.env_remove("HIRSEL_HOST_PID");
     let parent = std::process::id();
     // SAFETY: these syscalls only set this child's parent-death signal and
@@ -101,10 +89,6 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     }
 }
 
-pub fn socket_option(set: io::Result<()>) -> io::Result<()> {
-    set
-}
-
 pub fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
     peer_credentials(stream).ok().map(|cred| cred.pid)
 }
@@ -141,52 +125,6 @@ pub fn own_orphans() -> io::Result<()> {
 
 pub fn fd_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())))
-}
-
-fn shared_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
-    Ok(PathBuf::from(format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        fd.as_raw_fd()
-    )))
-}
-
-pub struct SealedFile(File);
-
-impl SealedFile {
-    pub fn new(name: &CStr) -> io::Result<Self> {
-        // SAFETY: the name is NUL-terminated and these flags take no other arguments.
-        let fd = unsafe {
-            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: memfd_create returned a fresh owned descriptor.
-        Ok(Self(unsafe { File::from_raw_fd(fd) }))
-    }
-
-    pub fn file(&self) -> &File {
-        &self.0
-    }
-
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.0
-    }
-
-    pub fn seal(&mut self) -> io::Result<()> {
-        let seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        // SAFETY: the file is open and F_ADD_SEALS takes a single integer argument.
-        if unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn path(&self) -> io::Result<PathBuf> {
-        shared_path(&self.0)
-    }
 }
 
 fn owned(fd: RawFd) -> io::Result<File> {

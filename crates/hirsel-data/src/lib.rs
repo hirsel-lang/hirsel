@@ -82,7 +82,7 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadFault {
     pub kind: ErrorKind,
-    pub span: Span,
+    pub(crate) span: Span,
 }
 impl ReadFault {
     pub fn resource(kind: ErrorKind) -> Self {
@@ -119,9 +119,9 @@ enum Scalar {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Field {
-    pub name: String,
-    pub shape: Shape,
-    pub default: Option<Value>,
+    pub(crate) name: String,
+    pub(crate) shape: Shape,
+    pub(crate) default: Option<Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Fields {
@@ -130,8 +130,8 @@ enum Fields {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Case {
-    pub name: String,
-    pub fields: Fields,
+    pub(crate) name: String,
+    pub(crate) fields: Fields,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Body {
@@ -140,13 +140,13 @@ enum Body {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Nominal {
-    pub module: String,
-    pub name: String,
+    pub(crate) module: String,
+    pub(crate) name: String,
     body: Body,
     /// The `@validate(function)` hook of the declaration (HCFG-VALIDATE-1), a
     /// function of `module`. A hooked nominal is part of the schema identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validate: Option<String>,
+    pub(crate) validate: Option<String>,
 }
 #[derive(Debug)]
 pub struct Descriptor {
@@ -208,7 +208,7 @@ fn digest_hex(bytes: &[u8]) -> String {
 
 #[derive(Debug)]
 pub struct Document<'s> {
-    pub schema: &'s Descriptor,
+    pub(crate) schema: &'s Descriptor,
     pub value: Value,
     syntax: SyntaxFile,
     index: read::Index<'s>,

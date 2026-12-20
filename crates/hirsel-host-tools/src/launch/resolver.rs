@@ -1,4 +1,4 @@
-use hirsel_resolver::{self as wire, Instance, ResolveRule, StsSource};
+use hirsel_resolver::{self as wire, Instance, ResolveRule};
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -21,8 +21,9 @@ impl Ceiling {
         self.patterns.push(pattern);
     }
 
-    pub fn credential(&mut self, source: &str) {
-        if let Some(sts) = StsSource::parse(source)
+    #[cfg(test)]
+    pub(crate) fn credential(&mut self, source: &str) {
+        if let Some(sts) = wire::StsSource::parse(source)
             && sts.needs_resolver()
         {
             self.endpoints.insert(
@@ -46,7 +47,10 @@ impl Ceiling {
         Ok(child)
     }
 
-    pub fn channel(&self, lifecycle: Option<&UnixStream>) -> io::Result<(UnixStream, Instance)> {
+    pub(crate) fn channel(
+        &self,
+        lifecycle: Option<&UnixStream>,
+    ) -> io::Result<(UnixStream, Instance)> {
         let (host, child) = UnixStream::pair()?;
         let mut instance = Instance::default();
         std::fs::File::open("/dev/urandom")?.read_exact(&mut instance)?;
@@ -67,7 +71,7 @@ impl Ceiling {
         Ok((child, instance))
     }
 
-    pub fn direct(&self, command: &mut Command) -> io::Result<()> {
+    pub(crate) fn direct(&self, command: &mut Command) -> io::Result<()> {
         command.env_remove(wire::INSTANCE_ENV);
         if !self.needed() {
             return Ok(());

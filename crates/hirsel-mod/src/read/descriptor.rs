@@ -18,13 +18,6 @@ pub struct ServingRecipe {
     pub schema: hirsel_core_ids::ContentHash,
 }
 
-#[derive(Clone, Debug)]
-pub struct PrepareRecipe {
-    pub root: hirsel_core_ids::ContentHash,
-    pub factory: PinnedDescriptor,
-    pub entry: InstallEntry,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallEntry {
     pub member: hirsel_core_ids::ContentHash,
