@@ -1,0 +1,869 @@
+// What a selection's runs prove: the CLI listings and reports read into one receipt
+// (`hirsel-ci-test/1`), its red labels against tools/ci/known-reds.toml, and the exit code.
+
+/// A listing the CLI refused (exit 2 stays 2), or one this runner refuses.
+pub type ListFailure = ListRefused(Refusal) | ListBad(String)
+
+fn tail(s: String, n: u64) -> String {
+    let len = string.byte_len(s)
+    if len <= n {
+        return clone(s)
+    }
+    let mut from = len - n
+    let b = string.as_bytes(s)
+    while from < len && b[from] >= 0x80 && b[from] < 0xC0 {
+        from = from + 1
+    }
+    string.from(string.slice(s, from, len))
+}
+
+fn bad(why: String, err: String) -> ListFailure {
+    ListBad("invalid hirsel test --all --list --json output: \(why) \(err)")
+}
+
+/// The sorted definitions of a `hirsel test --list --json` run.
+pub fn listing(code: u64, out: String, err: String) -> Result[List[String], ListFailure] {
+    let stderr_tail = tail(err, 2000)
+    let envelope = match parse_json(string.from(string.trim(out))) {
+        Ok(e) => e,
+        Error(e) => return Error(bad(e, stderr_tail)),
+    }
+    if let Some(r) = test_refusal(envelope) {
+        return Error(ListRefused(r))
+    }
+    let env_exit = match get(envelope, "exit") {
+        Some(x) => as_int(x) != Some(0),
+        None => false,
+    }
+    if code != 0 || env_exit {
+        let text = if err != "" {
+            err
+        } else {
+            out
+        }
+        return Error(bad(
+            "exit \(code): \(tail(string.from(string.trim(text)), 2000))",
+            stderr_tail,
+        ))
+    }
+    let body = if int_at(envelope, "v") == Some(2) {
+        match get(envelope, "result") {
+            Some(r) => r,
+            None => return Error(bad("'result'", stderr_tail)),
+        }
+    } else {
+        clone(envelope)
+    }
+    let Some(rows) = items(body, "tests") else {
+        return Error(bad("expected test definitions", stderr_tail))
+    }
+    let incomplete = match get(body, "complete") {
+        Some(False) => true,
+        _ => false,
+    }
+    if incomplete || field_truthy(body, "uncovered") {
+        return Error(bad("incomplete test listing", stderr_tail))
+    }
+    let mut defs: List[String] = list.new()
+    for row in rows {
+        let Some(d) = str_at(row, "definition") else {
+            return Error(bad("expected test definitions", stderr_tail))
+        }
+        if string.trim(d) == "" {
+            return Error(bad("expected test definitions", stderr_tail))
+        }
+        list.push(mut defs, take d)
+    }
+    let defs = sorted_set(defs)
+    if list.len(defs) == 0 {
+        return Error(ListBad("zero-selection refused: hirsel test --all --list discovered 0 tests"))
+    }
+    Ok(defs)
+}
+
+/// The labels under `[reds]` of a known-reds file, each with a ticket, owner and first_red.
+/// Reads the TOML this file uses: comments, `[table]` headers with bare or quoted keys and
+/// `key = "string"` pairs; anything else is refused rather than guessed at.
+pub fn known_reds(text: String) -> Result[List[String], String] {
+    let mut labels: List[String] = list.new()
+    let mut fields: List[(String, List[String])] = list.new()
+    let mut current: Option[String] = None
+    let mut in_reds_root = false
+    let mut saw_reds = false
+    let mut saw_areas = false
+    let mut at = 0u64
+    let mut number = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        number = number + 1
+        let line = string.from(string.trim(raw))
+        if line == "" || string.starts_with(line, "#") {
+            continue
+        }
+        if string.starts_with(line, "[") {
+            let Some(head) = string.strip_suffix(line, "]") else {
+                return Error("known reds line \(number): unsupported table header")
+            }
+            let head = string.from(string.trim(string.slice(head, 1, string.byte_len(head))))
+            current = None
+            in_reds_root = false
+            if head == "areas" {
+                saw_areas = true
+            } else if head == "reds" {
+                saw_reds = true
+                in_reds_root = true
+            } else if let Some(rest) = string.strip_prefix(head, "reds.") {
+                saw_reds = true
+                let label = key_of(string.from(rest)) ?=> |e| "known reds line \(number): \(e)"
+                if list.contains(labels, label) {
+                    return Error("known reds line \(number): duplicate red \(label)")
+                }
+                list.push(mut labels, clone(label))
+                list.push(mut fields, (clone(label), list.new()))
+                current = Some(label)
+            } else {
+                return Error("known reds line \(number): unsupported table \(head)")
+            }
+            continue
+        }
+        let Some((k, v)) = string.split_once(line, "=") else {
+            return Error("known reds line \(number): expected key = value")
+        }
+        let key = key_of(string.from(string.trim(k))) ?=> |e| "known reds line \(number): \(e)"
+        let value = string.from(string.trim(v))
+        let text_value = string_value(value)
+        if in_reds_root {
+            return Error("known reds line \(number): [reds] holds only tables")
+        }
+        if let Some(label) = current {
+            let Some(s) = text_value else {
+                return Error("known red \(label) needs a ticket, owner and first_red")
+            }
+            if s != "" {
+                for i in 0u64 .. list.len(fields) {
+                    if fields[i].0 == label {
+                        list.push(mut fields[i].1, clone(key))
+                    }
+                }
+            }
+        } else if option.is_none(text_value) {
+            return Error("known reds line \(number): unsupported value")
+        }
+    }
+    if !saw_reds || !saw_areas {
+        return Error("known reds file needs [reds] and [areas]")
+    }
+    for (label, keys) in fields {
+        for need in ["ticket", "owner", "first_red"] {
+            if !list.contains(keys, need) {
+                return Error("known red \(label) needs a ticket, owner and first_red")
+            }
+        }
+    }
+    Ok(labels)
+}
+
+fn key_of(k: String) -> Result[String, String] {
+    if string.starts_with(k, "\"") {
+        return match string_value(k) {
+            Some(s) => Ok(s),
+            None => Error("unsupported key \(k)"),
+        }
+    }
+    let b = string.as_bytes(k)
+    if list.len(b) == 0 {
+        return Error("empty key")
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'-'
+        if !ok {
+            return Error("unsupported key \(k)")
+        }
+    }
+    Ok(clone(k))
+}
+
+/// A one-line basic string with an optional trailing comment, unescaped.
+fn string_value(v: String) -> Option[String] {
+    let b = string.as_bytes(v)
+    let n = list.len(b)
+    if n < 2 || b[0] != b'"' {
+        return None
+    }
+    let mut s = string.new()
+    let mut i = 1u64
+    let mut start = 1u64
+    while i < n {
+        let c = b[i]
+        if c == b'"' {
+            string.push(mut s, string.slice(v, start, i))
+            let rest = string.trim(string.slice(v, i + 1, n))
+            if rest == "" || string.starts_with(rest, "#") {
+                return Some(s)
+            }
+            return None
+        }
+        if c == b'\\' {
+            if i + 1 >= n {
+                return None
+            }
+            string.push(mut s, string.slice(v, start, i))
+            let e = b[i + 1]
+            if e == b'"' {
+                string.push(mut s, "\"")
+            } else if e == b'\\' {
+                string.push(mut s, "\\")
+            } else if e == b'n' {
+                string.push(mut s, "\n")
+            } else if e == b't' {
+                string.push(mut s, "\t")
+            } else {
+                return None
+            }
+            i = i + 2
+            start = i
+            continue
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// The package id (`name@major`) and the automatic grants (Tasks, Clock, Random, Stdin, Stdout,
+/// Stderr) its tests declare, from `hirsel config export ./hirsel.hcfg --json`.
+pub fn native_policy(out: String) -> Result[(String, List[String]), String] {
+    let doc = parse_json(string.from(string.trim(out)))?
+    let Some(result) = get(doc, "result") else {
+        return Error("'result'")
+    }
+    let Some(manifest) = get(result, "value") else {
+        return Error("'value'")
+    }
+    let (Some(name), Some(version)) = (str_at(manifest, "name"), str_at(manifest, "version")) else {
+        return Error("'name'")
+    }
+    let major = match string.split_once(version, ".") {
+        Some((m, _)) => string.from(m),
+        None => clone(version),
+    }
+    let id = "\(name)@\(major)"
+    let Some(tests) = get(manifest, "tests") else {
+        return Error("'tests'")
+    }
+    let Some(tests) = some_of(tests) else {
+        return Ok((id, list.new()))
+    }
+    let mut declared: List[J] = list.new()
+    let Some(grants) = items(tests, "grants") else {
+        return Error("'grants'")
+    }
+    for g in grants {
+        list.push(mut declared, clone(g))
+    }
+    let Some(runs) = items(tests, "runs") else {
+        return Error("'runs'")
+    }
+    for run in runs {
+        let Arr(pair) = run else {
+            return Error("invalid run")
+        }
+        if list.len(pair) != 2 {
+            return Error("invalid run")
+        }
+        let Some(change) = get(pair[1], "grant_change") else {
+            return Error("'grant_change'")
+        }
+        let Some(c) = some_of(change) else {
+            continue
+        }
+        let case = str_at(c, "case")
+        let widens = case == Some("ReplaceAll")
+            || case == Some("ReplaceNonDir")
+            || case == Some("Add")
+        if widens {
+            let Some(fs) = items(c, "fields") else {
+                return Error("'fields'")
+            }
+            if list.len(fs) == 0 {
+                return Error("list index out of range")
+            }
+            let Arr(more) = fs[0] else {
+                return Error("invalid grant list")
+            }
+            for g in more {
+                list.push(mut declared, clone(g))
+            }
+        }
+    }
+    let mut found: List[String] = list.new()
+    for g in declared {
+        let Some(case) = str_at(g, "case") else {
+            return Error("'case'")
+        }
+        let automatic: List[String] = ["Tasks", "Clock", "Random", "Stdin", "Stdout", "Stderr"]
+        if list.contains(automatic, case) {
+            list.push(mut found, take case)
+        }
+    }
+    Ok((id, sorted_set(found)))
+}
+
+/// The payload of an hcfg `Option` (`{"case": "Some", "fields": [x]}`), None for `None`.
+fn some_of(o: J) -> Option[J] {
+    if str_at(o, "case") != Some("Some") {
+        return None
+    }
+    let fs = items(o, "fields")?
+    if list.len(fs) == 0 {
+        return None
+    }
+    Some(clone(fs[0]))
+}
+
+/// What one selection asks of `hirsel test`.
+pub type Plan {
+    suite: Option[String],
+    package: String,
+    backend: String,
+    selected: List[String],
+    selection_mode: String,
+    rerun: bool,
+    seed: Option[u64],
+    repeat: u64,
+    check_crash_sim_trace: bool,
+    pkg_prefix: String,
+    grants: List[String],
+}
+
+/// The evidence gathered over a selection's runs.
+pub type Tally {
+    problems: List[String],
+    failed: List[String],
+    details: List[(String, String)],
+    executed: List[String],
+    cached: List[String],
+    refusal_defs: List[String],
+    reported: u64,
+    executed_count: u64,
+    cached_count: u64,
+    passed: u64,
+    failed_bodies: u64,
+    refusal_passed: u64,
+    refusal_failed: u64,
+    cli_exit: u64,
+    stderr_tail: String,
+    trace: Option[(String, String)],
+    refusal: Option[Refusal],
+}
+
+pub fn tally() -> Tally {
+    Tally(
+        problems: list.new(),
+        failed: list.new(),
+        details: list.new(),
+        executed: list.new(),
+        cached: list.new(),
+        refusal_defs: list.new(),
+        reported: 0,
+        executed_count: 0,
+        cached_count: 0,
+        passed: 0,
+        failed_bodies: 0,
+        refusal_passed: 0,
+        refusal_failed: 0,
+        cli_exit: 0,
+        stderr_tail: string.new(),
+        trace: None,
+        refusal: None,
+    )
+}
+
+/// The listing refused before any run.
+pub fn list_refused(mut t: Tally, r: Refusal) {
+    t.cli_exit = r.exit
+    list.push(mut t.problems, "hirsel test --list refused (exit \(r.exit)): \(refusal_text(r))")
+    t.refusal = Some(clone(r))
+}
+
+fn label_of(prefix: String, definition: String) -> String {
+    if string.starts_with(definition, "\(prefix)/") {
+        "law:\(definition)"
+    } else {
+        "law:\(prefix)/\(definition)"
+    }
+}
+
+fn set_detail(mut t: Tally, key: String, text: String) {
+    for i in 0u64 .. list.len(t.details) {
+        if t.details[i].0 == key {
+            t.details[i].1 = clone(text)
+            return
+        }
+    }
+    list.push(mut t.details, (clone(key), clone(text)))
+}
+
+/// The crash sim body's one witnessed trace and one reached fault.
+pub fn crash_sim_trace(row: J) -> Result[(String, String), String] {
+    let mut traces: List[String] = list.new()
+    let mut faults: List[String] = list.new()
+    if let Some(laws) = items(row, "laws") {
+        for law in laws {
+            if str_at(law, "callee") != Some("sometimes") {
+                continue
+            }
+            let Some(Obj(witnessed)) = get(law, "witnessed") else {
+                continue
+            }
+            for (label, count) in witnessed {
+                let once = match count {
+                    True => true,
+                    Num(n) => n == "1" || n == "1.0",
+                    _ => false,
+                }
+                if !once {
+                    continue
+                }
+                if string.starts_with(label, "crash sim trace world=") {
+                    list.push(mut traces, clone(label))
+                }
+                if let Some(f) = string.strip_prefix(label, "crash sim reached fault ") {
+                    list.push(mut faults, string.from(f))
+                }
+            }
+        }
+    }
+    if list.len(traces) != 1 || list.len(faults) != 1 {
+        return Error(
+            "expected one crash sim trace and one reached fault, got \(list.len(traces)) trace(s) and \(list.len(faults)) fault(s)",
+        )
+    }
+    Ok((clone(traces[0]), clone(faults[0])))
+}
+
+fn sorted_eq(a: List[String], b: List[String]) -> bool {
+    sorted_set(a) == sorted_set(b)
+}
+
+fn minus(a: List[String], b: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for x in sorted_set(a) {
+        if !list.contains(b, x) {
+            list.push(mut out, clone(x))
+        }
+    }
+    out
+}
+
+/// Folds one `hirsel test` run (iteration of plan.repeat) into the tally. False stops the runs:
+/// the CLI refused.
+pub fn absorb(
+    mut t: Tally,
+    p: Plan,
+    iteration: u64,
+    code: u64,
+    err: String,
+    report: String,
+) -> bool {
+    let prefix = if p.repeat > 1 {
+        "run \(iteration)/\(p.repeat): "
+    } else {
+        string.new()
+    }
+    let iter_tail = tail(err, 4000)
+    if code != 0 && t.cli_exit == 0 {
+        t.cli_exit = code
+        t.stderr_tail = clone(iter_tail)
+    } else if t.stderr_tail == "" && iter_tail != "" {
+        t.stderr_tail = clone(iter_tail)
+    }
+    let mut problems: List[String] = list.new()
+    let evidence = match read_report(report, "report.jsonl") {
+        Refused(r) => {
+            list.push(
+                mut t.problems, "\(prefix)hirsel test refused (exit \(code)): \(refusal_text(r))",
+            )
+            t.refusal = Some(r)
+            return false
+        },
+        Bad(e) => {
+            list.push(mut problems, "\(prefix)invalid test report: \(e)")
+            None
+        },
+        Got(ev) => {
+            if option.is_none(ev.report) {
+                list.push(
+                    mut problems, "\(prefix)test report incomplete (missing final v2 envelope)",
+                )
+            }
+            Some(ev)
+        },
+    }
+    let mut refusals: List[Verdict] = list.new()
+    let mut bodies: List[Verdict] = list.new()
+    if let Some(ev) = evidence {
+        if let Some(report) = ev.report {
+            for v in ev.tests {
+                if is_refusal(v) {
+                    list.push(mut refusals, clone(v))
+                } else {
+                    list.push(mut bodies, clone(v))
+                }
+            }
+            let mut unfinished = match get(report, "impact_complete") {
+                Some(False) => true,
+                _ => false,
+            }
+            let mut passed = true
+            let mut mixed_source = false
+            for v in ev.tests {
+                match v.terminal {
+                    NotRun => {
+                        unfinished = true
+                    },
+                    Unfinished => {
+                        unfinished = true
+                    },
+                    Stopped => {
+                        unfinished = true
+                    },
+                    _ => {},
+                }
+                if fails_run(v.terminal) {
+                    passed = false
+                }
+                let checked = match v.source {
+                    Some(FromCheck) => true,
+                    _ => false,
+                }
+                if checked != is_refusal(v) {
+                    mixed_source = true
+                }
+            }
+            if unfinished {
+                list.push(mut problems, "\(prefix)incomplete test run")
+            }
+            let claimed = match get(report, "passed") {
+                Some(True) => true == passed,
+                Some(False) => false == passed,
+                Some(_) => false,
+                None => true,
+            }
+            if !claimed || (code == 0) != passed {
+                list.push(
+                    mut problems, "\(prefix)test verdicts disagree with report or process status",
+                )
+            }
+            if let Some(x) = ev.exit_code {
+                if x != code {
+                    list.push(mut problems, "\(prefix)test envelope exit \(x) != \(code)")
+                }
+            }
+            if mixed_source {
+                list.push(mut problems, "\(prefix)inconsistent refusal source")
+            }
+            if code != 0 && code != 1 {
+                list.push(mut problems, "\(prefix)unexpected hirsel test exit \(code)")
+            }
+        }
+    }
+    if list.len(problems) == 0 && list.len(bodies) == 0 {
+        list.push(mut problems, "\(prefix)zero-selection refused: 0 test bodies reported")
+    }
+    let mut body_defs: List[String] = list.new()
+    for v in bodies {
+        list.push(mut body_defs, clone(v.definition))
+    }
+    if list.len(problems) == 0 && list.len(sorted_set(body_defs)) != list.len(body_defs) {
+        list.push(mut problems, "\(prefix)duplicate test body definitions reported")
+    }
+    if list.len(problems) == 0 && !sorted_eq(body_defs, p.selected) {
+        let missing = minus(p.selected, body_defs)
+        let extra = minus(body_defs, p.selected)
+        list.push(
+            mut problems, "\(prefix)selection mismatch (missing=\(py_list5(missing)), extra=\(py_list5(extra)))",
+        )
+    }
+    if list.len(problems) == 0 && p.rerun {
+        let mut cached: List[String] = list.new()
+        for v in bodies {
+            if !ran_body(v) && is_cached_pass(v) {
+                list.push(mut cached, clone(v.definition))
+            }
+        }
+        list.sort_ordered(mut cached)
+        if list.len(cached) != 0 {
+            list.push(
+                mut problems, "\(prefix)--rerun returned cached verdict(s): \(py_list5(cached))",
+            )
+        }
+    }
+    if list.len(problems) == 0 {
+        if let Some(seed) = p.seed {
+            let mut wrong: List[String] = list.new()
+            for v in bodies {
+                let ok = match get(v.row, "seed") {
+                    Some(x) => as_int(x) == Some(seed),
+                    None => false,
+                }
+                if !ok {
+                    let shown = match get(v.row, "seed") {
+                        Some(x) => py_repr(x),
+                        None => "None",
+                    }
+                    list.push(mut wrong, "\(v.definition)=\(shown)")
+                }
+            }
+            if list.len(wrong) != 0 {
+                list.push(
+                    mut problems, "\(prefix)seed mismatch (expected \(seed)): \(py_list5(wrong))",
+                )
+            }
+        }
+    }
+    let mut iter_failed = false
+    for v in bodies {
+        if is_green(v) || (is_cached_pass(v) && !p.rerun) {
+            continue
+        }
+        iter_failed = true
+        let key = label_of(p.pkg_prefix, v.definition)
+        list.push(mut t.failed, clone(key))
+        set_detail(mut t, key, describe(v))
+    }
+    for v in refusals {
+        if !is_green(v) {
+            iter_failed = true
+            let key = label_of(p.pkg_prefix, v.definition)
+            list.push(mut t.failed, clone(key))
+            set_detail(mut t, key, describe(v))
+        }
+    }
+    if p.check_crash_sim_trace && list.len(problems) == 0 && !iter_failed && code == 0 {
+        if list.len(bodies) != 1 {
+            list.push(mut problems, "\(prefix)expected 1 crash sim body, got \(list.len(bodies))")
+        } else {
+            match crash_sim_trace(bodies[0].row) {
+                Error(e) => list.push(mut problems, "\(prefix)\(e)"),
+                Ok((trace, fault)) => {
+                    match t.trace {
+                        None => {
+                            t.trace = Some((clone(trace), clone(fault)))
+                        },
+                        Some((first_trace, first_fault)) => {
+                            if trace != first_trace || fault != first_fault {
+                                list.push(
+                                    mut problems, "\(prefix)nondeterministic crash sim trace: run 1=(\(py_repr_str(first_trace)), \(py_repr_str(first_fault))) vs run \(iteration)=(\(py_repr_str(trace)), \(py_repr_str(fault)))",
+                                )
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    for x in problems {
+        list.push(mut t.problems, clone(x))
+    }
+    let mut passed = 0u64
+    for v in bodies {
+        if ran_body(v) {
+            list.push(mut t.executed, clone(v.definition))
+            t.executed_count = t.executed_count + 1
+        }
+        if from_cache(v) {
+            list.push(mut t.cached, clone(v.definition))
+            t.cached_count = t.cached_count + 1
+        }
+        if is_green(v) || (is_cached_pass(v) && !p.rerun) {
+            passed = passed + 1
+        }
+    }
+    let mut refusal_passed = 0u64
+    for v in refusals {
+        list.push(mut t.refusal_defs, clone(v.definition))
+        if is_green(v) {
+            refusal_passed = refusal_passed + 1
+        }
+    }
+    t.reported = t.reported + list.len(bodies)
+    t.passed = t.passed + passed
+    t.failed_bodies = t.failed_bodies + list.len(bodies) - passed
+    t.refusal_passed = t.refusal_passed + refusal_passed
+    t.refusal_failed = t.refusal_failed + list.len(refusals) - refusal_passed
+    true
+}
+
+/// The labels, exit code and receipt of a finished selection.
+pub type Verdicts {
+    exit_code: u64,
+    failed_labels: List[String],
+    known: List[String],
+    new: List[String],
+}
+
+pub fn judge(t: Tally, p: Plan, reds: List[String], allow_known_reds: bool) -> Verdicts {
+    let mut failed = sorted_set(t.failed)
+    if (list.len(t.problems) != 0 || t.cli_exit != 0) && list.len(failed) == 0 {
+        list.push(mut failed, "law:\(p.pkg_prefix):infra")
+    }
+    let mut known: List[String] = list.new()
+    let mut new: List[String] = list.new()
+    for l in failed {
+        if list.contains(reds, l) {
+            list.push(mut known, clone(l))
+        } else {
+            list.push(mut new, clone(l))
+        }
+    }
+    let refused_two = match t.refusal {
+        Some(r) => r.exit == 2,
+        None => false,
+    }
+    let exit_code: u64 = if refused_two {
+        2
+    } else if list.len(t.problems) != 0 {
+        1
+    } else if list.len(failed) != 0 {
+        if allow_known_reds && list.len(new) == 0 {
+            0
+        } else {
+            1
+        }
+    } else {
+        t.cli_exit
+    }
+    Verdicts(exit_code: exit_code, failed_labels: failed, known: known, new: new)
+}
+
+pub fn receipt(t: Tally, p: Plan, v: Verdicts, producer: J) -> J {
+    let mut details: List[(String, J)] = list.new()
+    for (k, d) in t.details {
+        list.push(mut details, (clone(k), Str(clone(d))))
+    }
+    let mut fs: List[
+        (String, J),
+    ] = [
+        ("schema", Str("hirsel-ci-test/1")),
+        ("suite", opt_str(p.suite)),
+        ("producer", clone(producer)),
+        ("package", Str(clone(p.package))),
+        ("backend", Str(clone(p.backend))),
+        (
+            "release",
+            if p.backend == "direct-release" {
+                True
+            } else {
+                False
+            },
+        ),
+        ("selection_mode", Str(clone(p.selection_mode))),
+        (
+            "rerun",
+            if p.rerun {
+                True
+            } else {
+                False
+            },
+        ),
+        ("cli_exit", num(t.cli_exit)),
+        ("exit_code", num(v.exit_code)),
+        (
+            "counts",
+            Obj([
+                ("selected", num(list.len(p.selected) * p.repeat)),
+                ("reported_bodies", num(t.reported)),
+                ("executed", num(t.executed_count)),
+                ("cached", num(t.cached_count)),
+                ("passed", num(t.passed)),
+                ("failed", num(t.failed_bodies)),
+                ("refusal_passed", num(t.refusal_passed)),
+                ("refusal_failed", num(t.refusal_failed)),
+            ]),
+        ),
+        ("selected_definitions", strs(p.selected)),
+        ("executed_definitions", strs(sorted_set(t.executed))),
+        ("cached_definitions", strs(sorted_set(t.cached))),
+        ("grants", strs(p.grants)),
+        ("refusal_definitions", strs(sorted_set(t.refusal_defs))),
+        ("failed_labels", strs(v.failed_labels)),
+        ("failure_details", Obj(take details)),
+        ("known_red_labels", strs(v.known)),
+        ("new_red_labels", strs(v.new)),
+        ("problems", strs(t.problems)),
+    ]
+    if let Some(r) = t.refusal {
+        list.push(mut fs, ("error", clone(r.error)))
+        list.push(mut fs, ("diagnostics", clone(r.diagnostics)))
+    }
+    if let Some(seed) = p.seed {
+        list.push(mut fs, ("seed", num(seed)))
+    }
+    if p.repeat > 1 {
+        list.push(mut fs, ("repeat", num(p.repeat)))
+    }
+    if let Some((trace, fault)) = t.trace {
+        list.push(mut fs, ("crash_sim_trace", Str(clone(trace))))
+        list.push(mut fs, ("crash_sim_reached_fault", Str(clone(fault))))
+    }
+    if v.exit_code != 0 && t.stderr_tail != "" {
+        list.push(mut fs, ("stderr_tail", Str(clone(t.stderr_tail))))
+    }
+    Obj(take fs)
+}
+
+/// The receipt of a `--list-only` selection.
+pub fn list_receipt(p: Plan, producer: J) -> J {
+    Obj([
+        ("schema", Str("hirsel-ci-test/1")),
+        ("suite", opt_str(p.suite)),
+        ("producer", clone(producer)),
+        ("package", Str(clone(p.package))),
+        ("backend", Str(clone(p.backend))),
+        (
+            "release",
+            if p.backend == "direct-release" {
+                True
+            } else {
+                False
+            },
+        ),
+        ("selection_mode", Str(clone(p.selection_mode))),
+        ("selected_count", num(list.len(p.selected))),
+        ("selected_definitions", strs(p.selected)),
+    ])
+}
+
+/// The package prefix of red labels when no config export named it.
+pub fn package_prefix(definitions: List[String], package: String) -> String {
+    if list.len(definitions) != 0 {
+        let d = definitions[0]
+        let head = match string.split_once(d, "/") {
+            Some((h, _)) => string.from(h),
+            None => clone(d),
+        }
+        if string.contains(head, "@") {
+            return head
+        }
+        let mut parts: List[String] = list.new()
+        let mut at = 0u64
+        while let Some((part, next)) = string.next_split(d, at, "/") {
+            at = next
+            list.push(mut parts, string.from(part))
+            if string.contains(part, "@") {
+                let mut s = string.new()
+                string.join(mut s, parts, "/")
+                return s
+            }
+        }
+    }
+    let base = match string.rsplit_once(package, "/") {
+        Some((_, b)) => string.from(b),
+        None => clone(package),
+    }
+    "\(base)@1"
+}

@@ -39,6 +39,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Stage the tiers status runner
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The pinned seed stages this checkout's CLI, which runs tools/ci/tiers with gh and git under a pinned Exec policy.
+          hirsel=$(tools/compiler-cycle native)
+          mkdir -p target/tiers
+          (umask 077; {
+            echo 'exec_v1.Policy(profiles: ['
+            for t in gh git; do
+              i=$(realpath "$(command -v "$t")")
+              echo "  (\"$t\", Profile(image: \"$i\", sha256: \"$(sha256sum "$i" | cut -d' ' -f1)\", argv0: \"$t\", args: [[Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"GH_TOKEN\", Fixed(\"$GH_TOKEN\"))], dirs: [(\"repo\", \"$PWD\")])),"
+            done
+            echo '])'
+          } > target/tiers/exec.hcfg)
+          printf 'tiers() { %q run tools/ci/tiers --grant Stdout --grant Stderr --grant "Exec=target/tiers/exec.hcfg gh,git" --dir . -- "$@"; }\n' "$hirsel" > "$RUNNER_TEMP/tiers.bash"
       - name: Find the tested base
         id: base
         env:
@@ -51,7 +68,8 @@ jobs:
             echo "base=$PR_BASE" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tested=$(python3 tools/ci/tiers.py tested "$GITHUB_REPOSITORY" "$HEAD_SHA")
+          source "$RUNNER_TEMP/tiers.bash"
+          tested=$(tiers tested "$GITHUB_REPOSITORY" "$HEAD_SHA")
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
           echo "base=$tested" >> "$GITHUB_OUTPUT"
 
@@ -108,15 +126,16 @@ jobs:
             sudo install -m 0755 -- "$RUNNER_TEMP/hirsel-cat" /bin/cat
           fi
           [[ -f /bin/cat && -x /bin/cat && ! -L /bin/cat ]]
-      - name: Test the direct Hirsel CI runner
-        id: hirsel-ci-runner
-        run: python3 tools/ci/test_hirsel_test.py
       - name: Stage this checkout's native Hirsel compiler
         id: native-cli
         run: |
           compiler=$(tools/compiler-cycle native)
           test -x "$compiler"
           echo "HIRSEL_BIN=$compiler" >> "$GITHUB_ENV"
+      - name: Test the direct Hirsel CI runner
+        id: hirsel-ci-runner
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        run: '"$HIRSEL_BIN" test tools/ci/hirsel_test --all'
       - name: Select the Runner Front law gate
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         id: runner-front
@@ -126,7 +145,7 @@ jobs:
               core/programs/hirsel.lock core/programs/hirsel.test.lock core/vendor core/core/net.hirsel core/std/net.hirsel \
               'core/std/http*.hirsel' 'core/std/stream*.hirsel' core/programs/platform runtime \
               tools/toolchain-dist/toolchain_programs.py tools/toolchain-dist/product.hcfg \
-              core/tools/runner_tests.py core/tools/runner_rest.py tools/ci/hirsel_test.py \
+              core/tools/runner_tests.py core/tools/runner_rest.py tools/ci/hirsel_test \
               .github/workflows/linux-ci.yml | grep -q .; then
             echo run=true >> "$GITHUB_OUTPUT"
           fi
@@ -141,9 +160,18 @@ jobs:
           python3 tools/toolchain-dist/toolchain_programs.py helper tools/toolchain-dist/product.hcfg \
             "$(dirname "$HIRSEL_BIN")" core/programs/platform "$helper/work" places_harness "$helper/out"
           cp -p "$helper/out/places_harness" "$(dirname "$HIRSEL_BIN")/libexec/hirsel/places_harness"
-          python3 tools/ci/hirsel_test.py --hirsel "$HIRSEL_BIN" \
-            --suite-group runner-front-pr --cache-dir "$RUNNER_TEMP/hirsel-cache" \
-            --report "$RUNNER_TEMP/runner-front-pr.json"
+          work=target/hirsel-test
+          mkdir -p "$work"
+          image=$(realpath "$HIRSEL_BIN"); sha=$(sha256sum "$image" | cut -d' ' -f1)
+          # A served run takes only relative --dir grants, so the scratch is linked into the checkout.
+          scratch=$(mktemp -d "${HIRSEL_LAWS_SCRATCH_DIR:-/dev/shm}/hirsel-test.XXXXXXXX")
+          ln -sfn "$scratch" "$work/scratch"
+          printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_CACHE_DIR", Caller), ("TMPDIR", Caller), ("HIRSEL_CONFIG_EXPORTER", Fixed("%s"))], dirs: [("repo", "%s")])),])\n' \
+            "$image" "$sha" "$PATH" "$HOME" "$HIRSEL_CONFIG_EXPORTER" "$PWD" > "$work/exec.hcfg"
+          "$HIRSEL_BIN" run tools/ci/hirsel_test --offline --grant Stdout --grant Stderr \
+            --grant "Exec=$work/exec.hcfg hirsel" --dir . --dir "$work/scratch" -- \
+            --root "$PWD" --scratch "$scratch" --hirsel "$HIRSEL_BIN" --hirsel-sha256 "$sha" \
+            --suite-group runner-front-pr --cache-dir "$RUNNER_TEMP/hirsel-cache" --report "$work/runner-front-pr.json"
       - name: Check repository policies, CLI references and agent documentation budgets
         id: agent-docs
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
@@ -485,7 +513,15 @@ jobs:
         id: lint
         run: |
           python3 editors/tree-sitter-hirsel/check-local --prepare
-          python3 tools/ci/lint.py --full-tree
+          failed=0
+          check() { echo "::group::$1"; shift; "$@" || { echo "::error::lint failed: $*"; failed=1; }; echo "::endgroup::"; }
+          check "workflows" python3 tools/check_workflows.py
+          check "format projection" python3 compiler/hirsel-compiler/project_format.py --check
+          check "codec projection" python3 compiler/hirsel-compiler/project_codec.py --check
+          check "heap projection" python3 compiler/hirsel-compiler/project_heap.py --check
+          check "distribution floor" python3 tools/toolchain-dist/release_version.py --floor
+          check "editor corpus" python3 editors/tree-sitter-hirsel/check-local --check-only
+          exit "$failed"
       - name: Record each gate's outcome for ci/main
         id: gates
         if: ${{ always() && !inputs.release_cut }}
@@ -685,12 +721,33 @@ jobs:
           persist-credentials: false
           # ci/watchdog walks main's first-parent history back to the newest ci/main.
           fetch-depth: 0
+      - name: Stage the tiers status runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The pinned seed stages this checkout's CLI, which runs tools/ci/tiers with gh and git under a pinned Exec policy.
+          hirsel=$(tools/compiler-cycle native)
+          mkdir -p target/tiers
+          (umask 077; {
+            echo 'exec_v1.Policy(profiles: ['
+            for t in gh git; do
+              i=$(realpath "$(command -v "$t")")
+              echo "  (\"$t\", Profile(image: \"$i\", sha256: \"$(sha256sum "$i" | cut -d' ' -f1)\", argv0: \"$t\", args: [[Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"GH_TOKEN\", Fixed(\"$GH_TOKEN\"))], dirs: [(\"repo\", \"$PWD\")])),"
+            done
+            echo '])'
+          } > target/tiers/exec.hcfg)
+          printf 'tiers() { %q run tools/ci/tiers --grant Stdout --grant Stderr --grant "Exec=target/tiers/exec.hcfg gh,git" --dir . -- "$@"; }\n' "$hirsel" > "$RUNNER_TEMP/tiers.bash"
       - name: Compare the failing labels with the known reds
         if: ${{ !cancelled() }}
         env:
           NEEDS: ${{ toJSON(needs) }}
           WINDOW: ${{ format('{0}..{1}', needs.plan.outputs.tested, github.sha) }}
-        run: python3 tools/ci/tiers.py status ci/main "$RUNNER_TEMP/verdicts" "$RUNNER_TEMP/status.json" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          source "$RUNNER_TEMP/tiers.bash"
+          mkdir -p target/tiers/verdicts
+          if [[ -d "$RUNNER_TEMP/verdicts" ]]; then cp -R "$RUNNER_TEMP/verdicts/." target/tiers/verdicts/; fi
+          tiers status ci/main target/tiers/verdicts target/tiers/status.json --needs "$NEEDS" --window "$WINDOW" >> "$GITHUB_STEP_SUMMARY"
+          cp target/tiers/status.json "$RUNNER_TEMP/status.json"
       - name: Post ci/main on the tested commit
         if: ${{ always() }}
         env:
@@ -714,4 +771,5 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           git fetch --quiet origin main
-          python3 tools/ci/tiers.py watchdog "$GITHUB_REPOSITORY" "$(git rev-parse FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          source "$RUNNER_TEMP/tiers.bash"
+          tiers watchdog "$GITHUB_REPOSITORY" "$(git rev-parse FETCH_HEAD)" --now "$(date +%s)" --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"

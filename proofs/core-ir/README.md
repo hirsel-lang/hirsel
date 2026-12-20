@@ -24,7 +24,7 @@ proofs_check lean core-ir   # proofs/gate/check/README.md defines proofs_check
 Every run is an uncached Lake build (`--no-cache --wfail`)<!-- doc-ref: external -->.
 
 The `proofs` job of `.github/workflows/linux-ci.yml` runs this build in every tier M run: on
-pull requests to `main`, on `main` when the `tools/ci/cadence.py` host timer dispatches it,
+pull requests to `main`, on `main` when the `tools/ci/cadence` host timer dispatches it,
 and on manual dispatch. A push to `main` does not start a run.
 
 Lean `v4.35.0` (`lean-toolchain`), core library only. The build fails on any error or

@@ -1,0 +1,343 @@
+// When the host timer dispatches each workflow on main. Pure: the caller fetches the runs, the
+// commit statuses and the changed paths, and these rules decide.
+//
+// - tier M (linux-ci.yml) when HEAD carries no completed `ci/main`;
+// - tier N (linux-full.yml) and the VOPR (vopr.yml) when no run on main was created since the
+//   workflow's newest daily slot (00:10Z and 01:15Z, the VOPR's cron), not counting a cancelled run;
+// - darwin-antirot.yml when `git diff` from the head of its newest non-cancelled run on main to HEAD
+//   touches a Darwin path, or when it has no such run.
+//
+// No workflow is dispatched while any run of it on main is in flight, so at most one runs.
+
+pub const REPO: String = "hirsel-lang/hirsel"
+
+pub const TIER_M: String = "linux-ci.yml"
+
+pub const TIER_N: String = "linux-full.yml"
+
+pub const DARWIN: String = "darwin-antirot.yml"
+
+pub const VOPR: String = "vopr.yml"
+
+pub const WORKFLOWS: Inline[String, 4] = [TIER_M, TIER_N, VOPR, DARWIN]
+
+// Paths darwin-antirot.yml's jobs depend on more than Linux CI does, as fnmatch patterns (`*`
+// crosses `/`, case-sensitive). The rest of its closure (the whole workspace) rides its nightly cron.
+pub const DARWIN_PATHS: Inline[String, 4] = [
+    // Darwin host modules, the Darwin laws, this workflow
+    "*darwin*",
+    // Mach-O split, link, stubs and debug paths the corpus cross-links
+    "*macho*",
+    // the link kit, its pins and locks
+    "tools/native-toolchain/*",
+    // the corpus job's harness and DARWIN_HARVEST
+    "core/tools/m1.py",
+]
+
+const DAY: i64 = 86400
+
+// The statuses that make HEAD tested for tier M: a `ci/main` in a completed state.
+const CONTEXT: String = "ci/main"
+
+const COMPLETED: Inline[String, 3] = ["success", "failure", "error"]
+
+const IN_FLIGHT: Inline[String, 5] = ["queued", "in_progress", "waiting", "requested", "pending"]
+
+/// One run from `gh run list --json status,conclusion,headSha,url,createdAt`, newest first.
+pub type Run {
+    status: String,
+    conclusion: Option[String],
+    head_sha: String,
+    url: String,
+    created_at: String,
+}
+
+/// A daily workflow's slot, in seconds after 00:00Z. The VOPR follows tier N so the two do not
+/// start together on the organisation's shared concurrent-job cap.
+pub fn slot(workflow: String) -> Option[i64] {
+    if workflow == TIER_N {
+        return Some(10 * 60)
+    }
+    if workflow == VOPR {
+        return Some(75 * 60)
+    }
+    None
+}
+
+/// The newest instant at DAILY seconds after midnight UTC at or before NOW (Unix seconds).
+pub fn last_slot(now: i64, daily: i64) -> i64 {
+    let mut day = now / DAY * DAY
+    if now < 0 && now % DAY != 0 {
+        day = day - DAY
+    }
+    let at = day + daily
+    if at <= now {
+        at
+    } else {
+        at - DAY
+    }
+}
+
+/// fnmatchcase for the `*` and `?` the Darwin patterns use: `*` matches any run, `/` included.
+pub fn glob(pattern: String, name: String) -> bool {
+    let p = string.as_bytes(pattern)
+    let n = string.as_bytes(name)
+    let mut pi = 0u64
+    let mut ni = 0u64
+    let mut star: Option[(u64, u64)] = None
+    while ni < list.len(n) {
+        if pi < list.len(p) && (p[pi] == b'?' || p[pi] == n[ni]) {
+            pi = pi + 1
+            ni = ni + 1
+        } else if pi < list.len(p) && p[pi] == b'*' {
+            star = Some((pi, ni))
+            pi = pi + 1
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1
+            ni = sn + 1
+            star = Some((sp, sn + 1))
+        } else {
+            return false
+        }
+    }
+    while pi < list.len(p) && p[pi] == b'*' {
+        pi = pi + 1
+    }
+    pi == list.len(p)
+}
+
+/// Whether any changed path matches a Darwin pattern.
+pub fn darwin_touched(changed: List[String]) -> bool {
+    for name in changed {
+        for pattern in DARWIN_PATHS {
+            if glob(pattern, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn short(sha: String) -> String {
+    if string.byte_len(sha) <= 12 {
+        return clone(sha)
+    }
+    string.from(string.slice(sha, 0, 12))
+}
+
+fn cancelled(r: Run) -> bool {
+    match r.conclusion {
+        Some(c) => c == "cancelled",
+        None => false,
+    }
+}
+
+/// Why no run may start now: a run of the workflow on main is in flight.
+pub fn hold(recent: List[Run]) -> Option[String] {
+    for r in recent {
+        let mut busy = false
+        for s in IN_FLIGHT {
+            if r.status == s {
+                busy = true
+            }
+        }
+        if busy {
+            return Some("run \(r.url) at \(short(r.head_sha)) is \(r.status); next tick")
+        }
+    }
+    None
+}
+
+/// The workflow's newest run that was not cancelled; RECENT is newest first.
+pub fn tested(recent: List[Run]) -> Option[Run] {
+    for r in recent {
+        if !cancelled(r) {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+/// Why darwin-antirot is not due at HEAD, given BASE, its newest non-cancelled run, and the paths
+/// changed from BASE's commit to HEAD (None when that commit is not in the checkout: test HEAD).
+pub fn darwin_reason(head: String, base: Run, changed: Option[List[String]]) -> Option[String] {
+    if base.head_sha == head {
+        return Some("run \(base.url) is at \(short(head))")
+    }
+    let Some(paths) = changed else {
+        return None
+    }
+    if darwin_touched(paths) {
+        return None
+    }
+    Some("no Darwin path changed in \(short(base.head_sha))..\(short(head))")
+}
+
+/// `YYYY-MM-DD HH:MMZ`.
+pub fn stamp(secs: i64) -> String {
+    let Some(t) = std.time.from_unix(secs, 0) else {
+        return "\(secs)"
+    }
+    let Some(c) = std.time.civil(t, 0) else {
+        return "\(secs)"
+    }
+    let mut s = string.new()
+    std.time.push_date(mut s, std.time.date_of(c))
+    let h: u64 = int.widen(std.time.hour(c))
+    let m: u64 = int.widen(std.time.minute(c))
+    let hh = if h < 10 {
+        "0\(h)"
+    } else {
+        "\(h)"
+    }
+    let mm = if m < 10 {
+        "0\(m)"
+    } else {
+        "\(m)"
+    }
+    string.push(mut s, " \(hh):\(mm)Z")
+    s
+}
+
+pub fn unix(rfc3339: String) -> Result[i64, String] {
+    let (t, _) = std.time.parse_rfc3339(rfc3339) ?=> |_| "bad run time \(rfc3339)"
+    Ok(std.time.unix_secs(t))
+}
+
+/// Why a daily WORKFLOW is not due at NOW: a run that was not cancelled started at or after its
+/// newest slot.
+pub fn daily_reason(
+    workflow: String,
+    recent: List[Run],
+    now: i64,
+) -> Result[Option[String], String] {
+    let Some(daily) = slot(workflow) else {
+        return Error("\(workflow) has no daily slot")
+    }
+    let at = last_slot(now, daily)
+    for r in recent {
+        if !cancelled(r) && unix(r.created_at)? >= at {
+            return Ok(Some("run \(r.url) started after the \(stamp(at)) slot"))
+        }
+    }
+    Ok(None)
+}
+
+// Owned JSON values for `gh` output.
+pub type J = Null | False | True | Num(String) | Str(String) | Arr(List[J]) | Obj(List[(String, J)])
+
+fn node(take v: std.json.TreeValue[J]) -> J {
+    match take v {
+        Null => Null,
+        False => False,
+        True => True,
+        Num(take s) => Num(take s),
+        Str(take s) => Str(take s),
+        Arr(take xs) => Arr(take xs),
+        Obj(take m) => {
+            let mut fields: List[(String, J)] = list.new()
+            for (k, v) in m {
+                list.push(mut fields, (clone(k), clone(v)))
+            }
+            Obj(take fields)
+        },
+    }
+}
+
+fn no_check() -> Result[(), String] {
+    Ok(())
+}
+
+fn syntax(take _e: std.json.Error) -> String {
+    "invalid JSON"
+}
+
+pub fn parse_json(s: String) -> Result[J, String] {
+    std.json.parse_tree(s, no_check, node, syntax)
+}
+
+pub fn get(j: J, key: String) -> Option[J] {
+    if let Obj(fields) = j {
+        for (k, v) in fields {
+            if k == key {
+                return Some(clone(v))
+            }
+        }
+    }
+    None
+}
+
+fn text(j: J, key: String) -> Option[String] {
+    match get(j, key) {
+        Some(Str(s)) => Some(clone(s)),
+        _ => None,
+    }
+}
+
+fn field(j: J, key: String) -> Result[String, String] {
+    let Some(s) = text(j, key) else {
+        return Error("a run has no string \(key)")
+    }
+    Ok(s)
+}
+
+/// The runs `gh run list --json status,conclusion,headSha,url,createdAt` prints.
+pub fn parse_runs(s: String) -> Result[List[Run], String] {
+    let Arr(items) = parse_json(s)? else {
+        return Error("gh run list did not print a list")
+    }
+    let mut out: List[Run] = list.new()
+    for r in items {
+        list.push(
+            mut out,
+            Run(
+                status: field(r, "status")?,
+                conclusion: text(r, "conclusion"),
+                head_sha: field(r, "headSha")?,
+                url: field(r, "url")?,
+                created_at: field(r, "createdAt")?,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+/// The GraphQL query for HEAD's `ci/main` state.
+pub fn status_query(head: String) -> String {
+    let (owner, name) = match string.split_once(REPO, "/") {
+        Some((o, n)) => (string.from(o), string.from(n)),
+        None => (clone(REPO), string.new()),
+    }
+    "query { repository(owner: \"\(owner)\", name: \"\(name)\") { c0: object(oid: \"\(head)\") { ... on Commit { oid status { s0: context(name: \"\(CONTEXT)\") { state } } } } } }"
+}
+
+/// Whether the query's answer shows a completed `ci/main` on the commit.
+pub fn completed(answer: String) -> Result[bool, String] {
+    let j = parse_json(answer)?
+    let Some(data) = get(j, "data") else {
+        return Error("the status query has no data")
+    }
+    let Some(repo) = get(data, "repository") else {
+        return Error("the status query has no repository")
+    }
+    let Some(commit) = get(repo, "c0") else {
+        return Ok(false)
+    }
+    let Some(status) = get(commit, "status") else {
+        return Ok(false)
+    }
+    let Some(context) = get(status, "s0") else {
+        return Ok(false)
+    }
+    let Some(state) = text(context, "state") else {
+        return Ok(false)
+    }
+    let mut lower = string.new()
+    string.push_lower(mut lower, state)
+    for c in COMPLETED {
+        if lower == c {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
