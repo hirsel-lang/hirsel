@@ -1,0 +1,298 @@
+fn fixture_part(text: String, signature: String) -> Result[String, String] {
+    let Some(start) = string.find(text, 0, signature) else {
+        return Error("missing \(signature)")
+    }
+    let Some(end) = string.find(text, start, "\n}") else {
+        return Error("incomplete \(signature)")
+    }
+    Ok("\(string.slice(text, start, end + 2))\n")
+}
+
+fn serving_fixtures(b: Build, tmp: Dir, path: String) -> Result[(String, String), String] waits {
+    let _ = stage_mod(b, tmp)?
+    let _ = run(b, "install", ["-m", "700", ".build/packed-place", "\(path)/packed-place"])?
+    let _ = run(
+        b,
+        "cc",
+        ["-Wall", "-Wextra", "-Werror", "-O2", "integration/process.c", "-o", "\(path)/process"],
+    )?
+    std.dir.create_dir(tmp, "fixture") ?=> |_| "cannot create fixture"
+    write(tmp, "hirsel.hcfg", "pkg_v1.Workspace(members:[\"mod\",\"fixture\"])\n")?
+    write(
+        tmp,
+        "fixture/hirsel.hcfg",
+        replace(read(b.root, "integration/pin.hcfg.in")?, "local/pin", "local/fixture"),
+    )?
+    let leaf = read(b.root, "host/tests/leaf.hirsel")?
+    let Some((head, _)) = string.split_once(leaf, "fn leaf_binding") else {
+        return Error("missing leaf fixture")
+    }
+    let mut source = clone(head)
+    let files: List[
+        (String, List[String]),
+    ] = [
+        ("core_direct_laws", ["pub fn twice_body(", "pub fn quad_body("]),
+        ("describe_admit_laws", ["pkg fn serving_frame("]),
+    ]
+    for (name, signatures) in files {
+        let text = string.lossy_utf8(
+            run(b, "git", ["show", "23b6f28e:compiler/hirsel-packed-place/tests/\(name).hirsel"])?,
+        )
+        for signature in signatures {
+            string.push(mut source, fixture_part(text, signature)?)
+        }
+    }
+    string.push(mut source, read(b.root, "integration/fixtures.hirsel")?)
+    write(tmp, "fixture/main.hirsel", source)?
+    let _ = capture(
+        b,
+        command(
+            "host-cli",
+            path,
+            [
+                "build",
+                "fixture",
+                "--runtime", "\(b.base)/.build/ordinary.a",
+                "--backend",
+                "cranelift",
+                "--cc",
+                "cc",
+                "-o",
+                "fixtures",
+            ],
+        ),
+    )?
+    let pins = string.lossy_utf8(capture(b, command("fixtures", path, ["--", "./fixtures"]))?)
+    let Some((one, offset)) = string.next_line(pins, 0) else {
+        return Error("missing first digest")
+    }
+    let Some((two, _)) = string.next_line(pins, offset) else {
+        return Error("missing second digest")
+    }
+    Ok((clone(one), clone(two)))
+}
+
+fn socket_command(path: String, name: String) -> tool.command.Command {
+    command("nc", path, ["-N", "-U", clone(name)])
+}
+
+fn refused_command(b: Build, cmd: tool.command.Command) -> Result[(), String] waits {
+    let result = tool.command.run(
+        b.tasks,
+        b.tools,
+        cmd,
+        tool.command.Limits(stdout: 65536, stderr: 65536),
+        Never,
+    )?
+    tool.verdict.expect(
+        result.code > 0
+            && result.code
+                < 256, "expected refusal for \(cmd.args[0]): \(result.out) \(result.err)",
+    )
+}
+
+fn executable_images(maps: String) -> u64 {
+    let mut count = 0u64
+    let mut at = 0u64
+    while let Some((row, next)) = string.next_line(maps, at) {
+        at = next
+        if string.contains(row, " r-xs ") && string.contains(row, "memfd:hmod") {
+            count += 1
+        }
+    }
+    count
+}
+
+fn terminate_peer(take server: Peer) -> Result[String, String] waits {
+    let mut peer = take server
+    exec.signal(mut peer.proc, SigTerm) ?=> |_| "cannot signal host"
+    let (_, take err) = finish_peer(take peer, 143)?
+    Ok(take err)
+}
+
+fn module_server(
+    b: Build,
+    tmp: Dir,
+    path: String,
+    first: String,
+    second: String,
+    member: String,
+) -> Result[(), String] waits {
+    let mut signature: Bytes = [0; 32]
+    signature[0] = 5
+    let mut cmd = command(
+        "host",
+        path,
+        [
+            "serve-module",
+            "leaf-41.hmod",
+            clone(first),
+            "leaf-42.hmod",
+            clone(first),
+            clone(member),
+            std.hex.encode(signature),
+        ],
+    )
+    refused_command(b, cmd)?
+    absent(tmp, "module.sock")?
+    cmd.args[4] = clone(second)
+    let peer = ready_peer(b, cmd)?
+    let socket = socket_command(path, "module.sock")
+    for (
+        request,
+        expected,
+    ) in [
+        ("health", "ready 1 41"),
+        ("call", "ready 1 41"),
+        ("replace", "ready 2 42"),
+        ("replace", "refused"),
+        ("call", "ready 2 42"),
+    ] {
+        tool.verdict.equal(request, exchange(b, socket, "\(request)\n")?, "\(expected)\n")?
+    }
+    let pid = server_pid(b, path)?
+    let maps = string.lossy_utf8(run(b, "cat", ["/proc/\(pid)/maps"])?)
+    tool.verdict.expect(executable_images(maps) == 2, "wrong executable mapping count")?
+    let _ = terminate_peer(take peer)?
+    absent(tmp, "module.sock")?
+    let launcher = ready_peer(b, command("host", path, ["launcher", "run", "./process"]))?
+    let log = terminate_peer(take launcher)?
+    tool.verdict.expect(
+        string.contains(log, "terminated by signal: 15"), "missing TERM forwarding: \(log)",
+    )
+}
+
+fn resident(b: Build, tmp: Dir, path: String, socket: String) -> Result[(), String] waits {
+    let _ = capture(b, command("fixtures", path, ["--", "./process", clone(socket)]))?
+    let stat = std.dir.stat(tmp, socket) ?=> |_| "missing stale socket"
+    let Other = stat.kind else {
+        return Error("wrong stale socket kind")
+    }
+    let mut cmd = command("host", path, ["serve"])
+    cmd.env = [("PACK_HOST_SOCKET", "1")]
+    let server = ready_peer(b, cmd)?
+    let client = socket_command(path, socket)
+    tool.verdict.equal("resident health", exchange(b, client, "health\n")?, "ready\n")?
+    refused_command(b, cmd)?
+    let mut clients: List[Peer] = []
+    for _ in 0u64 .. 4 {
+        list.push(mut clients, start_peer(b, client, string.as_bytes(SESSION))?)
+    }
+    while let Some(take connection) = list.pop(mut clients) {
+        let (take data, _) = finish_peer(take connection, 0)?
+        tool.verdict.expect(
+            string.contains(string.lossy_utf8(data), "\"request\":2,\"checked\":0,\"reused\":1"),
+            "missing resident reuse",
+        )?
+    }
+    let _ = capture(b, command("host", path, ["serve", "--stop"]))?
+    let _ = finish_peer(take server, 0)?
+    absent(tmp, socket)?
+    add_flags(mut cmd.args, ["--set", "host.compiler.resident.idle_exit=1"])
+    let idle = ready_peer(b, cmd)?
+    let _ = finish_peer(take idle, 0)?
+    absent(tmp, socket)
+}
+
+fn fixture_bytes(tmp: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(tmp, mut raw, name) ?=> |_| "missing \(name)"
+    Ok(take raw)
+}
+
+fn packed(b: Build, path: String, words: List[String], data: Bytes) -> Result[Bytes, String] waits {
+    let mut args: List[String] = ["packed-place"]
+    add_flags(mut args, words)
+    let peer = start_peer(b, command("host", path, args), data)?
+    let (take out, _) = finish_peer(take peer, 0)?
+    Ok(take out)
+}
+
+fn packed_checks(b: Build, tmp: Dir, path: String, member: String) -> Result[(), String] waits {
+    let toolchain = std.hex.encode([11u8; 32])
+    let good = fixture_bytes(tmp, "good")?
+    let bad = fixture_bytes(tmp, "bad")?
+    for (
+        pin,
+        data,
+        status,
+    ) in [
+        (clone(toolchain), clone(good), 0u64),
+        (clone(member), clone(good), 2),
+        (clone(toolchain), clone(bad), 2),
+    ] {
+        let peer = start_peer(b, command("host", path, ["offline-preflight", clone(pin)]), data)?
+        let _ = finish_peer(take peer, status)?
+    }
+    let assemble: List[String] = ["assemble-packed", "--offline-pack7"]
+    tool.verdict.equal(
+        "proved",
+        std.hex.encode(packed(b, path, assemble, good)?), "02000000\(toolchain)",
+    )?
+    let refusal = packed(b, path, assemble, bad)?
+    tool.verdict.expect(
+        list.len(refusal) >= 4 && list.word_le::[u32](refusal, 0) == 1,
+        "wrong offline refusal",
+    )?
+    let admit = fixture_bytes(tmp, "admit")?
+    let mut startup = clone(admit)
+    list.put_word_le(mut startup, 0u32)
+    tool.verdict.diff("startup", packed(b, path, ["startup-projection"], startup)?, [0u8; 8])?
+    let plan = packed(b, path, ["admit-serving", "--recipes"], admit)?
+    tool.verdict.expect(
+        list.len(plan) > 64 && list.word_le::[u32](plan, 0) == 0,
+        "missing launch plan",
+    )?
+    let selected = packed(b, path, ["late-load"], fixture_bytes(tmp, "qualified")?)?
+    tool.verdict.equal(
+        "late load",
+        std.hex.encode(selected),
+        "0000000001000000ec5823989814d3ab5a0554b291f00720d91e3bcd9a4c952b01a02d9208cea7db",
+    )?
+    let refused = packed(b, path, ["late-load"], fixture_bytes(tmp, "unqualified")?)?
+    tool.verdict.expect(
+        string.contains(string.lossy_utf8(refused), "the selected link closure is unqualified"),
+        "missing unqualified closure refusal",
+    )?
+    let mut closure: Bytes = [1; 32]
+    list.append(mut closure, [2u8; 32])
+    tool.verdict.equal(
+        "closure",
+        std.hex.encode(packed(b, path, ["link-closure"], closure)?),
+        "fe778cdae7066bae03f236f035fd4fea9570c03f1ac9a6ece901d7154b1e0830",
+    )?
+    let mut compiler = host.open(tmp, "packed-place", Append) ?=> |_| "cannot open staged compiler"
+    host.write(mut compiler, b"x") ?=> |_| "cannot append byte"
+    host.close(take compiler) ?=> |_| "cannot close compiler"
+    let peer = start_peer(
+        b,
+        command("host", path, ["packed-place", "admit-serving", "--recipes"]),
+        admit,
+    )?
+    let (_, take why) = finish_peer(take peer, 2)?
+    tool.verdict.expect(string.contains(why, "digest mismatch"), "wrong compiler refusal: \(why)")
+}
+
+fn serving(b: Build, tmp: Dir, path: String, socket: String) -> Result[(), String] waits {
+    let (one, two) = serving_fixtures(b, tmp, path)?
+    let mut tag: Bytes = [0; 32]
+    tag[0] = 4
+    let member = std.hex.encode(tag)
+    module_server(b, tmp, path, one, two, member)?
+    resident(b, tmp, path, socket)?
+    packed_checks(b, tmp, path, member)
+}
+
+fn perform(b: Build, step: String, extra: String, _argv: Args) -> Result[(), String] waits {
+    tool.verdict.expect(step == "serving", "expected serving")?
+    let parent = std.dir.narrow(b.root, b.out) ?=> |_| "missing staged host"
+    tool.scratch.with_dir(
+        parent,
+        "serving-",
+        scoped fn(tmp: Dir, name: String) -> Result[(), String] waits {
+            serving(b, tmp, "\(b.out)/\(name)", extra)
+        },
+    )?
+    stdout.write_line(b.log, "serving passed") ?=> |_| "cannot report serving result"
+    Ok(())
+}

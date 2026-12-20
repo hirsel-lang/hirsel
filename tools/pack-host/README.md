@@ -35,7 +35,7 @@ tools/pack-host/native/runtime.sh kernel
 tools/pack-host/native/runtime.sh loaded
 tools/pack-host/native/runtime.sh live
 tools/pack-host/native/runtime.sh retire
-tools/pack-host/integration/serving.sh
+tools/pack-host/native/runtime.sh serving
 tools/pack-host/integration/places.sh
 ```
 

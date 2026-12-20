@@ -1,0 +1,106 @@
+const SESSION: String =
+    "session v1\nrequest check 25\npub fn a() -> u64 { 42 }\nrequest check 25\npub fn a() -> u64 { 42 }\n"
+
+fn absent(root: Dir, name: String) -> Result[(), String] waits {
+    let Error(NotFound) = std.dir.stat(root, name) else {
+        return Error("expected \(name) to be absent")
+    }
+    Ok(())
+}
+
+fn server_pid(b: Build, path: String) -> Result[u64, String] waits {
+    let owners = string.lossy_utf8(capture(b, command("fuser", path, ["."]))?)
+    let mut at = 0u64
+    let mut server = 0u64
+    while let Some((word, next)) = string.next_split(owners, at, " ") {
+        at = next
+        if word == "" {
+            continue
+        }
+        let pid: u64 = int.parse(word) ?=> |_| "invalid process list: \(owners)"
+        let cwd = string.lossy_utf8(run(b, "readlink", ["/proc/\(pid)/cwd"])?)
+        if string.ends_with(cwd, "/\(path)\n") {
+            tool.verdict.expect(server == 0, "multiple servers in \(path)")?
+            server = pid
+        }
+    }
+    tool.verdict.expect(server != 0, "missing server in \(path)")?
+    Ok(server)
+}
+
+type Peer {
+    proc: Proc,
+    reader: ReadHalf,
+    errors: Task[Result[Bytes, String]],
+}
+
+fn reply_bytes(take reader: ReadHalf) -> Result[Bytes, String] waits {
+    let mut pipe = take reader
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        let room = 65536u64 - list.len(data)
+        tool.verdict.expect(room > 0, "oversize fixture reply")?
+        let n = host.recv_bounded(mut pipe, mut data, room, Never) ?=> |_| "cannot receive reply"
+        if n == 0 {
+            break
+        }
+    }
+    Ok(take data)
+}
+
+// All fixture requests fit in a pipe. Close stdin before reading the reply.
+fn start_peer(b: Build, cmd: tool.command.Command, input: Bytes) -> Result[Peer, String] waits {
+    let mut launch = tool.command.launch(cmd)
+    launch.io = Streams(stdin: Piped, stdout: Piped, stderr: Piped)
+    let spawned = exec.spawn(b.tools, launch) ?=> |_| "cannot start \(cmd.program)"
+    let Spawned(
+        take child,
+        Some(take writer),
+        Some(take reader),
+        Some(take err),
+    ) = take spawned else {
+        return Error("missing fixture pipes")
+    }
+    let errors = task.spawn(b.tasks, bytes 262144, take err, reply_bytes)
+    let mut tx = take writer
+    std.net.send_all(mut tx, input, b"", Never) ?=> |_| "cannot send to \(cmd.program)"
+    drop(take tx)
+    Ok(Peer(proc: take child, reader: take reader, errors: take errors))
+}
+
+fn diagnostics(take errors: Task[Result[Bytes, String]]) -> Result[String, String] waits {
+    let log = task.join(take errors) ?=> |_| "cannot read fixture stderr"
+    Ok(string.lossy_utf8(log?))
+}
+
+fn ready_peer(b: Build, cmd: tool.command.Command) -> Result[Peer, String] waits {
+    let mut peer = start_peer(b, cmd, b"")?
+    let mut line: Bytes = []
+    let ready = std.net.read_exact(mut peer.reader, mut line, 6, Never)
+        ?=> |_| "cannot read readiness"
+    if !ready {
+        let Peer(errors: take errors, ..) = take peer
+        let why = diagnostics(take errors)?
+        return Error("\(cmd.program) failed before readiness: \(why)")
+    }
+    tool.verdict.diff("readiness", line, b"ready\n")?
+    Ok(take peer)
+}
+
+fn finish_peer(take peer: Peer, expected: u64) -> Result[(Bytes, String), String] waits {
+    let Peer(proc: take child, reader: take reader, errors: take errors) = take peer
+    let out = reply_bytes(take reader)?
+    let err = diagnostics(take errors)?
+    let mut proc = take child
+    let status = exec.wait(mut proc, Never) ?=> |_| "cannot wait for fixture"
+    let code = tool.command.status(status)
+    tool.verdict.expect(code == expected, "expected exit \(expected), got \(code): \(err)")?
+    Ok((take out, take err))
+}
+
+fn exchange(b: Build, cmd: tool.command.Command, input: String) -> Result[String, String] waits {
+    let peer = start_peer(b, cmd, string.as_bytes(input))?
+    let (take data, _) = finish_peer(take peer, 0)?
+    let text = string.from_utf8(take data) ?=> |_| "invalid reply from \(cmd.program)"
+    Ok(take text)
+}

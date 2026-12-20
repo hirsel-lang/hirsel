@@ -4,7 +4,7 @@ step=system
 platform=linux-x86_64
 extra=()
 case ${1:?expected rt-build or check} in
-    kernel|static|retire|live) step=$1 ;;
+    kernel|static|retire|live|serving) step=$1 ;;
     density)
         step=$1
         density_host=$(realpath -e "${2:?pack-host binary}")
@@ -42,6 +42,9 @@ case $step in
         work=$workdir
         names=(nc fuser readlink ls cat getconf)
         if [[ $platform == linux-arm64 ]]; then names+=(qemu); else names+=(density-host); fi ;;
+    serving)
+        names=(host-cli cc install git host fixtures nc fuser readlink cat)
+        extra=("compiler-$(sha256sum "$H" | cut -d' ' -f1).sock") ;;
     live) names=(host-cli live-host chmod) ;;
     loaded) names=(host-cli cc archive); caller=',("PLACE_FIXTURE",Caller)' ;;
     embedded) names=(host-cli install); caller=',("EMB_FIXTURE",Caller),("EMB_PARENT",Caller),("EMB_DIGEST",Caller)' ;;
@@ -101,7 +104,9 @@ case $step in
 esac
 mkdir -p "$out/driver" "$out/distribution/programs"
 cp native/driver/*.hirsel mod/rows.hirsel host/tests/tape_fixture.hirsel "$out/driver/"
-cp native/driver/hirsel.hcfg.in "$out/driver/hirsel.hcfg"
+manifest=hirsel
+if [[ $step == serving ]]; then manifest=serving; fi
+cp "native/driver/$manifest.hcfg.in" "$out/driver/hirsel.hcfg"
 cp -R ../ci/{tooling,projection} "$out/"
 cp ../distribution/{hirsel.hcfg,*.hirsel} "$out/distribution/"
 cp ../distribution/programs/generation.hirsel "$out/distribution/programs/"
@@ -125,9 +130,12 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
             qemu) binary=${QEMU_AARCH64:-qemu-aarch64-static} ;;
             density-host) binary=$density_host ;;
             live-host) binary="env"; args='[[Lit("--"),Lit("./pack-host"),Rest],[Lit("--"),Lit("../pack-host"),Rest]]'; env=',("XDG_CACHE_HOME",Caller),("XDG_STATE_HOME",Caller)' ;;
-            nc) args='[[Lit("-N"),Lit("-U"),Lit("places.sock")]]'; binary=nc ;;
+            nc) args='[[Lit("-N"),Lit("-U"),Lit("places.sock")]]'; binary=nc
+                if [[ $step == serving ]]; then args='[[Lit("-N"),Lit("-U"),Lit("module.sock")],[Lit("-N"),Lit("-U"),Lit("'"${extra[0]}"'")]]'; fi ;;
             fuser) args='[[Lit(".")]]'; binary="fuser" ;;
-            host) binary=$PWD/.build/pack-host-static ;;
+            fixtures) binary="env"; args='[[Lit("--"),Lit("./fixtures")],[Lit("--"),Lit("./process"),Rest]]' ;;
+            host) binary=$PWD/.build/pack-host-static
+                if [[ $step == serving ]]; then env=',("PACK_HOST_SOCKET",Caller)'; fi ;;
             fixture) binary="env"; args='[[Lit("-i"),Lit("--"),Lit("./frames")],[Lit("-i"),Lit("--"),Lit("./probe")]]' ;;
             *) binary=$name ;;
         esac
@@ -141,7 +149,7 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
 (
     cd "$out"
     "$H" lock --offline
-    if [[ $step == kernel ]]; then "$H" test driver --all -j2; fi
+    if [[ $step == kernel ]]; then "$H" test driver --all -j 2; fi
     policy="native.hcfg $(IFS=,; echo "${names[*]}")"
     printf '%s\n' "$policy" >profiles
     "$H" build driver --dir "$work" --grant Tasks --grant Stdin --grant Stdout --grant Stderr --grant "Exec=$policy" -o native-build
