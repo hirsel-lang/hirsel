@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+# GNU nm accepts the same flags; Linux runners carry binutils, not LLVM.
+nm_bin=$(command -v llvm-nm || command -v nm)
 target=$1
 image=$2
 case $target in
@@ -14,7 +16,7 @@ case $target in
         test "$(awk '$1=="cmd" {cmd=$2} $1=="name" {print cmd, $2}' <<<"$headers")" = \
             $'LC_LOAD_DYLINKER /usr/lib/dyld\nLC_LOAD_DYLIB /usr/lib/libSystem.B.dylib'
         for symbol in _posix_spawn _waitid _kevent _recvmsg _sendmsg; do
-            grep -Fx "$symbol" <<<"$(llvm-nm -uj "$image")"
+            grep -Fx "$symbol" <<<"$("$nm_bin" -uj "$image")"
         done
         ;;
     linux-x86_64|linux-arm64)
@@ -26,8 +28,8 @@ case $target in
         ;;
     *) exit 64 ;;
 esac
-llvm-nm -g --defined-only -j "$image" | grep -Ex '_?hirsel_core_exec_main'
-llvm-nm -uj "$image" | awk '/^_?hirsel_/ {print; exit 1}'
+"$nm_bin" -g --defined-only -j "$image" | grep -Ex '_?hirsel_core_exec_main'
+"$nm_bin" -uj "$image" | awk '/^_?hirsel_/ {print; exit 1}'
 strings -a "$image" | awk '/lib(crypto|ssl)\.(a|so|dylib)|__rust_|rust_eh_personality|_ZN.*17h[0-9a-f]{16}E|\.rlib|\/rustc\/|^_?((OPEN|LIBRE)?SSL_|EVP_|CRYPTO_|HMAC_)/ {print; bad=1} END {exit bad}'
 echo "$target $(stat -c%s "$image") bytes, no unresolved Hirsel, Rust or external TLS linkage markers"
 sha256sum "$image"
