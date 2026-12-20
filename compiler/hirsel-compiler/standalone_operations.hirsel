@@ -1,3 +1,117 @@
+fn shell_sections(
+    raw: Bytes, target: member.Target, sections: List[SectionHeader], section_names: List[Bytes],
+    loads: List[ProgramHeader], relro: ProgramHeader,
+) -> Result[(u64, u64), Fault] {
+    let entry_index = find_unique_section(section_names, ".hirsel_host_entry")?
+    let entry_sec = sections[entry_index]
+    let entry_align: u64 = match target {
+        member.X86_64Linux => 1,
+        member.Aarch64Linux | member.Aarch64Darwin => 4,
+    }
+    if entry_sec.kind != SHT_PROGBITS
+        || (entry_sec.flags & (SHF_ALLOC | SHF_EXECINSTR)) != (SHF_ALLOC | SHF_EXECINSTR)
+        || entry_sec.size != 16
+        || entry_sec.address % entry_align != 0
+        || !any_load_maps(loads, PF_X, entry_sec.address, entry_sec.size, entry_sec.offset) {
+        return Error(ShellSection(what: ".hirsel_host_entry"))
+    }
+    let stub = target_stub(target)
+    if !bytes_eq_at(raw, entry_sec.offset, stub, 0, 16) {
+        return Error(ShellEntryNotInitial)
+    }
+
+    let data_index = find_unique_section(section_names, ".hirsel_atom_data")?
+    let data_sec = sections[data_index]
+    if data_sec.kind != SHT_PROGBITS
+        || (data_sec.flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != (SHF_ALLOC | SHF_WRITE)
+        || data_sec.size == 0
+        || !any_load_maps(loads, PF_W, data_sec.address, data_sec.size, data_sec.offset) {
+        return Error(ShellSection(what: ".hirsel_atom_data"))
+    }
+    for i in 0u64 .. data_sec.size {
+        if raw[data_sec.offset + i] != 0 {
+            return Error(ShellDataNotZero)
+        }
+    }
+    if int.checked_add(relro.address, relro.memory_size) != Some(data_sec.address) {
+        return Error(ShellRelro)
+    }
+
+    Ok((entry_index, data_index))
+}
+
+fn shell_symbols(raw: Bytes, sections: List[SectionHeader]) -> Result[(u64, u64, Bytes), Fault] {
+    let total = list.len(raw)
+    let mut symtab_opt: Option[u64] = None
+    for i in 0u64 .. list.len(sections) {
+        if sections[i].kind == SHT_SYMTAB {
+            if symtab_opt != None {
+                return Error(ShellMissing(what: ".symtab"))
+            }
+            symtab_opt = Some(i)
+        }
+    }
+    let Some(symtab_index) = symtab_opt else {
+        return Error(ShellMissing(what: ".symtab"))
+    }
+    let sym_sec = sections[symtab_index]
+    let strtab_index: u64 = int.widen(sym_sec.link)
+    if strtab_index >= list.len(sections) {
+        return Error(ShellMissing(what: ".strtab"))
+    }
+    if sym_sec.size % SYM_SIZE != 0 {
+        return Error(ShellSection(what: ".symtab"))
+    }
+    let str_sec = sections[strtab_index]
+    let _ = check_range(total, str_sec.offset, str_sec.size, ShellTruncated)?
+    let str_bytes = ir.dup(ir.slice_list(raw, str_sec.offset, str_sec.offset + str_sec.size))
+
+    Ok((symtab_index, strtab_index, take str_bytes))
+}
+
+fn shell_export_names(
+    raw: Bytes, sections: List[SectionHeader], section_names: List[Bytes],
+) -> Result[(SectionHeader, List[String]), Fault] {
+    let total = list.len(raw)
+    let names_index = find_unique_section(section_names, ".hirsel_host_names")?
+    let names_sec = sections[names_index]
+    let _ = check_range(total, names_sec.offset, names_sec.size, ShellTruncated)?
+    if (names_sec.flags & SHF_ALLOC) != 0 {
+        return Error(ShellSection(what: ".hirsel_host_names"))
+    }
+    let mut export_names: List[String] = ir.empty_list()
+    let mut prev_name: Option[String] = None
+    let mut pos = names_sec.offset
+    let names_end = names_sec.offset + names_sec.size
+    if names_sec.size > 0 {
+        loop {
+            let mut stop = pos
+            while stop < names_end && raw[stop] != 0 {
+                stop += 1
+            }
+            let Ok(take nm) = ir.from_utf8(ir.dup(ir.slice_list(raw, pos, stop))) else {
+                return Error(ShellNames)
+            }
+            if string.byte_len(nm) == 0 {
+                return Error(ShellNames)
+            }
+            if let Some(prev) = prev_name {
+                if str_le_or_eq(nm, prev) {
+                    return Error(ShellNames)
+                }
+            }
+            prev_name = Some(ir.dup(nm))
+            ir.push(mut export_names, take nm)
+            if stop == names_end {
+                break
+            }
+            pos = stop + 1
+        }
+    }
+
+    Ok((names_sec, take export_names))
+}
+
 // Op 234 shares host_io's dispatch, so the program's use selects the check.
 pkg fn check_host_operations(shell: Shell, link: layout.Link, mlkem: bool) -> Result[(), Fault] {
     if mlkem && !shell.mlkem_io {
@@ -27,7 +141,7 @@ pkg fn check_host_operations(shell: Shell, link: layout.Link, mlkem: bool) -> Re
         (shell.tls_tickets, "task_host_tls_accept_with_tickets", "TLS server tickets"),
     ] {
         if !has && native.needs_task_op(link, op) {
-            return Error(CompileFailed(reason: "requires a Direct shell with \(what)"))
+            return Error(CompileFailed(reason: ir.cat2("requires a Direct shell with ", what)))
         }
     }
     Ok(())
