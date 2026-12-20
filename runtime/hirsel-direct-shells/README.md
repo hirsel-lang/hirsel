@@ -85,11 +85,17 @@ finishes on that thread.
 
 The JSON object has `observation_mode: true`, `metric_version: 2`,
 `peak_root_reserved_bytes`, `charged_bytes`, `peak_charged_bytes`,
-`retained_bytes`, `peak_retained_bytes` and `phases`. Each phase has a string
-`name` and the same four charged and retained fields. All byte counts are
-unsigned 64-bit integers. Retention counts live task allocation requests
-across the run, excluding unused budgets, stacks, allocator padding and
-report buffers. Phase peaks cover the interval since the last checkpoint.
+`retained_bytes`, `peak_retained_bytes`, `slack_bytes`, `peak_slack_bytes`
+and `phases`. Each phase has a string `name` and the same six current and
+peak fields. All byte counts are unsigned 64-bit integers. Retention counts
+live task allocation requests across the run, excluding unused budgets,
+stacks, allocator padding and report buffers. Slack counts unassigned
+region chunk tails, including tails left behind on refill.
+
+`run_start` precedes root task admission. A started task records `startup`
+before the entry callback and `main` when it returns. `run_end` follows
+cleanup and settlement of queued refunds. Phase peaks cover the interval
+since the previous checkpoint, including any explicit checkpoints.
 
 Leave `HIRSEL_LOGICAL_CHARGE_MARK` unset for ordinary reports. Set it at
 execution to `main` or to a decimal spawn byte bound such as `33554432`.

@@ -22,6 +22,9 @@ extern uint8_t hirsel_core_os_run_with_units(Word *, Word, Word, Entry, bool);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free(Word, Word);
+extern Word hirsel_core_region_open(Word);
+extern Allocation hirsel_core_region_alloc(Word, Word, Word, Word, Word, bool);
+extern void hirsel_core_region_close(Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
@@ -75,6 +78,21 @@ static void launch(Word ctx, Word budget, Word count) {
     hirsel_core_free(ptr, 64);
 }
 
+static uint8_t regions(Word ctx, Word config, uint8_t *out) {
+    assert(config && out);
+    Word a = hirsel_core_region_open(ctx), b = hirsel_core_region_open(ctx);
+    assert(hirsel_core_region_alloc(ctx, a, 17, 8, 24, false).ptr);
+    assert(hirsel_core_region_alloc(ctx, a, 17, 8, 24, false).ptr);
+    hirsel_core_memory_checkpoint("reuse", 5);
+    assert(hirsel_core_region_alloc(ctx, a, 16, 8, 16, false).ptr);
+    assert(hirsel_core_region_alloc(ctx, b, 4000, 8, 4000, false).ptr);
+    hirsel_core_memory_checkpoint("refill", 6);
+    hirsel_core_region_close(a);
+    hirsel_core_memory_checkpoint("one", 3);
+    hirsel_core_region_close(b);
+    return 0;
+}
+
 static uint8_t entry(Word ctx, Word config, uint8_t *out) {
     assert(config);
     assert(hirsel_core_limit_enter(ctx, 4096).ptr);
@@ -102,12 +120,16 @@ int main(int argc, char **argv) {
     rounds = strtoul(argv[4], NULL, 10);
     Word input[64] = {1UL << 27};
     uint8_t status;
-    if (!strcmp(argv[1], "network")) status = hirsel_core_os_run(input, 0, entry);
+    bool region_test = !strcmp(argv[1], "regions");
+    if (region_test) status = hirsel_core_os_run(input, 0, regions);
+    else if (!strcmp(argv[1], "network")) status = hirsel_core_os_run(input, 0, entry);
     else if (worker) status = hirsel_core_os_run_with_units(input, 0, 0, entry, false);
     else status = hirsel_core_os_run_with_sources(input, 0, 0, entry);
     Word len;
     const char *report = hirsel_core_memory_report(&len);
-    assert(hirsel_core_peak_charge() > bound && fwrite(report, 1, len, stdout) == len);
+    if (region_test) assert(hirsel_core_peak_charge() == 288 + 64 + 4000);
+    else assert(hirsel_core_peak_charge() > bound);
+    assert(fwrite(report, 1, len, stdout) == len);
     uint8_t written = hirsel_core_write_memory_report(argv[5]);
     return status ? status : written;
 }
