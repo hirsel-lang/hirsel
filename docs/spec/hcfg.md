@@ -423,6 +423,15 @@ The [`Program` and `Export` schemas][pkg-schema] declare the following fields.
 | `entry` | `Option[Entry]` | Driver entry choice (`Process`, `Hosted(key, produce)`, or `ExportsOnly`; defaults to `Process`). Only a package with an `Open` dependency declares it. |
 | `protocol` | `Option[Protocol]` | Host protocol served by a driver (`provider`, `version`, and `references` mapping keys to `<open alias>.<function>`). Only a package with an `Open` dependency declares it. |
 
+When the package omits `grants` or sets it to `None`, `hirsel check` checks the entry
+signature and its reachable code against the capability kinds in that signature.
+Build and run still require matching grants. With `Some`, even `Some([])`, the check
+also matches the parameter kinds and directory count against the declared list.
+
+A driver with an `Open` client needs the selecting application to supply its client
+types and functions. Checking that driver on its own reports the unbound slot at
+`Open`. A driver author can pack it with a closed example client.
+
 Each `Export` requires `role: Role` and `function: String`. Its
 `module: Option[String]` defaults to `main`. `Role` has four cases: `Replay`
 names a public zero-parameter function returning `runner.ReplayEntry[G, H]`;

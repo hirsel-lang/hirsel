@@ -377,7 +377,9 @@ pub fn program_capability(t: u32) -> u32 {
     cap_bit(t)
 }
 
-fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry, recipe: bool) -> Result[u32, Refusal] {
+fn entry_mask(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, recipe: bool, mut unit_source: bool,
+) -> Result[u32, Refusal] {
     let i: u64 = int.widen(entry.row)
     if i >= list.len(m.functions) { return Error(refuse(m, 0, "missing program entry")) }
     let f = view m.functions[i]
@@ -393,6 +395,13 @@ fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry, recipe: bool)
     let mut used = 0u32
     let mut dir_params = 0u32
     for j in 0u64 .. list.len(sig.params) {
+        // CAP-11: this is a check of the launcher's entry signature only.
+        // No manifest or ordinary launch can request the read side of the sink.
+        if sig.params[j] == types.TELEMETRY_SOURCE && sig.modes[j] == source.syntax.PLAIN
+            && !unit_source && entry.dir_count == NONE && def_path(m, i) == "telemetry@1/exporter/main" {
+            unit_source = true
+            continue
+        }
         if foreign_capability(m, c, sig.params[j]) && sig.modes[j] == source.syntax.PLAIN { continue }
         let bit = program_capability(types.program_grant_kind(c.tys, sig.params[j]))
         if sig.modes[j] != source.syntax.PLAIN || bit == 0 || (bit != 16 && used & bit != 0) {
@@ -403,7 +412,9 @@ fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry, recipe: bool)
         if bit == 16 { dir_params += 1 }
         used = used | bit
     }
-    if dir_params != entry.dir_count || used != (entry.streams | (used & stream_bit(types.ARGS))) {
+    // A check without configured grants still validates each parameter above,
+    // and only the signature's actual kinds enter the reachability check.
+    if entry.dir_count != NONE && (dir_params != entry.dir_count || used != (entry.streams | (used & stream_bit(types.ARGS)))) {
         return Error(refuse(m, f.name, "entry parameters do not match declared stream grants"))
     }
     Ok(used)
@@ -470,6 +481,34 @@ fn std_alternatives(m: source.syntax.Module, c: Ctx, t: u32, mut carried: u32, m
         carried = carried | bits
     }
     required = required | common
+}
+
+// A sink carried by an optional scope, span or diagnostics record is
+// supplied by the caller that constructs Some. Reading it in a helper
+// cannot create a launch requirement on the None path.
+fn optional_sink(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    let types.OptionOf(inner) = c.tys[int.widen(t)] else { return false }
+    if inner == types.TELEMETRY { return true }
+    let types.RecordOf(r) = c.tys[int.widen(inner)] else { return false }
+    let fs = m.records[int.widen(r)].fields
+    for i in low(fs) .. high(fs) { if c.field_ty[i] == types.TELEMETRY { return true } }
+    false
+}
+
+fn carries_optional_sink(m: source.syntax.Module, c: Ctx, callee: u64) -> bool {
+    let mut carried = false
+    for t in c.signatures[callee].params {
+        if t == types.TELEMETRY { return false }
+        if optional_sink(m, c, t) { carried = true }
+        if let types.RecordOf(r) = c.tys[int.widen(t)] {
+            let fs = m.records[int.widen(r)].fields
+            for i in low(fs) .. high(fs) {
+                if c.field_ty[i] == types.TELEMETRY { return false }
+                if optional_sink(m, c, c.field_ty[i]) { carried = true }
+            }
+        }
+    }
+    carried
 }
 
 fn std_launch_mask(m: source.syntax.Module, c: Ctx, callee: u64) -> u32 {
@@ -539,6 +578,7 @@ fn selected_authority(
     }
     let mut fixture_dir: List[bool] = list.new()
     list.fill(mut fixture_dir, n_fn, false)
+    let mut unit_source = false
     let mask = if entry.library {
         if entry.row != NONE || entry.streams != 0 || entry.dir_count != 0 || !list.is_empty(entry.fixtures) {
             return Error(refuse(m, 0, "unexpected library entry"))
@@ -579,7 +619,7 @@ fn selected_authority(
         15u32 | entry.streams
     } else {
         if !list.is_empty(entry.fixtures) { return Error(refuse(m, 0, "unexpected test fixtures")) }
-        entry_mask(m, c, entry, recipe)?
+        entry_mask(m, c, entry, recipe, mut unit_source)?
     }
     let mut bits: List[u32] = list.new()
     // Keep the original site through the call graph. A caller can be many
@@ -596,7 +636,9 @@ fn selected_authority(
         while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
         if next == 0 { return Error(refuse(m, 0, "member capability unsupported")) }
         let fi = next - 1
-        let b = held_capability(t, m.units[int.widen(m.functions[fi].unit)].package)
+        let pkg = m.units[int.widen(m.functions[fi].unit)].package
+        if unit_source && pkg == owner && t == types.TELEMETRY_SOURCE { continue }
+        let b = held_capability(t, pkg)
         if b == 0 && !held_key(t) { unsup[fi] = (m.functions[fi].name, t) } else { bits[fi] = bits[fi] | b }
     }
     let mut edges: List[(u32, u32, u32)] = list.new()
@@ -631,9 +673,17 @@ fn selected_authority(
                     if keep {
                         // Keep the full operation closure for dependency ceilings.
                         // The owner's own arguments, results and locals still count.
-                        let inherited = if fpkg == owner && cpkg == STD_PACKAGE {
+                        let mut inherited = if fpkg == owner && cpkg == STD_PACKAGE {
                             std_launch_mask(m, c, ci)
                         } else { ~0u32 }
+                        if !is_test && fpkg == owner {
+                            // std consumes the Cred passed by its caller (possibly
+                            // obtained from a dependency), never a second grant.
+                            if cpkg == STD_PACKAGE && list.contains(c.signatures[ci].params, types.CRED) {
+                                inherited = inherited & ~CRED_USE
+                            }
+                            if carries_optional_sink(m, c, ci) { inherited = inherited & ~TELEMETRY_USE }
+                        }
                         ir.push(mut edges, (int.narrow(fi), c.target[i], inherited))
                     }
                 }
@@ -672,6 +722,7 @@ fn selected_authority(
                 bits[fi] = bits[fi] | SERVED_STREAM
             }
             if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
+                if unit_source && fpkg == owner && t == types.TELEMETRY_SOURCE { continue }
                 let b = held_capability(t, fpkg)
                 if b == 0 && !held_key(t) {
                     let at = token_of(m, source.syntax.ExprId(index: ei))
@@ -758,7 +809,9 @@ fn selected_authority(
             served.net = true
         }
         if allowed & NET_USE != 0 { allowed = allowed | NET_PROVIDER }
-        if is_test && fpkg == owner && bits[fi] & DIR_PROVIDER != 0 { allowed = allowed | 16u32 }
+        // CAP-2: a virtual filesystem can serve a program as well as a test.
+        // The entry signature and every dependency ceiling remain exact.
+        if fpkg == owner && bits[fi] & DIR_PROVIDER != 0 { allowed = allowed | 16u32 }
         if allowed & 16u32 != 0 { allowed = allowed | DIR_PROVIDER }
         // A served output needs the scheduler, but grants no host stream.
         // Entry parameters were checked separately against the declared grants.

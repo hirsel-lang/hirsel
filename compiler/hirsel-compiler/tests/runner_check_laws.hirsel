@@ -358,3 +358,121 @@ fn an_explicitly_viewed_field_lends_its_matched_payload() {
         "cannot move out of a view",
     ))
 }
+
+fn entry_policy_manifest(settings: String) -> String {
+    "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: []\(settings))\n"
+}
+
+@test
+fn entry_policy_checks_omitted_grants_but_matches_declared_grants_exactly() {
+    let source = "pub fn main(a: Args, out: Stdout, d: Dir, e: Dir, t: Tasks) -> Result[(), Exit] { Ok(()) }\n"
+    for settings in [
+        "", ", program: Some(Program(module: Some(\"main\")))", ", program: Some(Program(grants: None))",
+        ", program: Some(Program(grants: Some([Stdout, Dir(\"a\"), Dir(\"b\"), Tasks])))",
+    ] {
+        if let Error(why) = cbp_check_single(entry_policy_manifest(settings), source) { fail(why) }
+    }
+    for grants in ["", "Stdout, Dir(\"a\"), Tasks", "Stderr, Dir(\"a\"), Dir(\"b\"), Tasks"] {
+        let cfg = entry_policy_manifest(", program: Some(Program(grants: Some([\(grants)])))")
+        assert(cbp_check_single(cfg, source) == Error("entry parameters do not match declared stream grants"))
+    }
+    for params in ["x: Stdout, y: Stdout", "x: u64", "x: TelemetrySource"] {
+        let bad = "pub fn main(\(params)) -> Result[(), Exit] { Ok(()) }\n"
+        assert(cbp_check_single(entry_policy_manifest(""), bad) == Error("unsupported or repeated entry capability"))
+    }
+}
+
+@test
+fn entry_policy_checks_the_telemetry_unit_without_granting_a_source() {
+    for (name, module, params, checking, accepted) in [
+        ("telemetry", "exporter", "s: TelemetrySource", true, true),
+        ("telemetry", "exporter", "s: TelemetrySource", false, false),
+        ("telemetry", "other", "s: TelemetrySource", true, false),
+        ("local/telemetry", "exporter", "s: TelemetrySource", true, false),
+        ("telemetry", "exporter", "s: TelemetrySource, t: TelemetrySource", true, false),
+    ] {
+        let mut cap: Bytes = []
+        let minimum = if name == "telemetry" { "" } else { "min_hirsel: \"0.6.0\", " }
+        capture_record(mut cap, "hirsel.hcfg",
+            "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", \(minimum)charge: ChargeV1, sources: [(\"unit.hirsel\", \"\(module)\")], dependencies: [], program: Some(Program(module: Some(\"\(module)\"), grants: None)))\n")
+        capture_record(mut cap, "unit.hirsel", "pub fn main(\(params)) -> Result[(), Exit] { let _ = s; Ok(()) }\n")
+        let input = match check.member_check_input(cap, ".", b"") {
+            Ok(take input) => take input,
+            Error(why) => fail(why),
+        }
+        let mut next = check.source_reads(false)
+        let Ok(mut m) = check.read_member(input, 1048576, check.source_reads(false), mut next) else { fail("read") }
+        let Ok(entry) = check.member_entry(input, m, checking) else { fail("entry") }
+        assert(entry.streams == 0)
+        match check.check_entry(mut m, Some(take entry)) {
+            Ok(_) => assert(accepted),
+            Error(r) => {
+                if accepted { fail(r.message) }
+                assert(r.message == "unsupported or repeated entry capability")
+            },
+        }
+    }
+}
+
+@test
+fn entry_policy_locates_sizing_and_unbound_driver_fields() {
+    let config = entry_policy_manifest(", program: Some(Program(sizing: Some(\"main.sizing\")))")
+    let src = "pub fn sizing(b: Bytes) -> Bytes { clone(b) }\npub fn main() -> Result[(), Exit] { Ok(()) }\n"
+    if let Error(why) = cbp_check_single(config, src) { fail(why) }
+    for bad in ["Some(\"only\")", "Some(\"main..sizing\")", "Some(7)", "\"main.sizing\""] {
+        let doc = string.into_bytes(entry_policy_manifest(",\n    program: Some(Program(sizing: \(bad)))"))
+        let Some(f) = check.manifest_issue(doc, "hirsel.hcfg") else { fail(bad) }
+        assert(f.scope == "Program" && f.label == "sizing")
+        assert(list.slice(doc, int.widen(f.at.start), source.lex.end(f.at)) == b"sizing")
+    }
+    let driver = swap(entry_policy_manifest(""), "dependencies: []", "dependencies: [\n    (\"client\", Open)]")
+    let mut cap: Bytes = []
+    capture_record(mut cap, "hirsel.hcfg", driver)
+    for tests in [true, false] {
+        let mut issue: Option[check.ManifestIssue] = None
+        let Error(_) = check.capture_located(cap, ".", tests, true, true, false, false, mut issue) else { fail("open driver") }
+        let Some(f) = view issue else { fail("missing location") }
+        assert(f.scope == "dependencies" && f.label == "client" && string.contains(check.manifest_message(f), "Program.driver"))
+        assert(list.slice(string.as_bytes(driver), int.widen(f.at.start), source.lex.end(f.at)) == b"Open")
+    }
+}
+
+@test
+fn entry_policy_virtual_directories_and_optional_sinks_do_not_request_host_handles() {
+    let cfg = entry_policy_manifest(", program: Some(Program(grants: Some([])))")
+    let source =
+        #|type Scope { sink: Telemetry }
+        #|type Plan { trace: Option[Scope] }
+        #|fn note(p: Plan) { if let Some(s) = p.trace { let _ = s.sink } }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let (d, port) = provide.dir(bytes 4096)
+        #|    note(Plan(trace: None))
+        #|    Ok(())
+        #|}
+        #|
+    if let Error(why) = cbp_check_single(cfg, source) { fail(why) }
+    for p in ["d2: Dir", "sink: Telemetry", "key: Cred"] {
+        assert(cbp_check_single(cfg, swap(source, "main()", "main(\(p))")) == Error("entry parameters do not match declared stream grants"))
+    }
+}
+
+@test
+fn entry_policy_std_uses_the_credential_passed_to_it() {
+    let mut standard: Bytes = []
+    capture_record(mut standard, "demo.hirsel", "pub fn consume(grant: Cred) { let _ = grant }\n")
+    capture_record(mut standard, "hirsel.hcfg",
+        "pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [(\"demo.hirsel\", \"demo\")], dependencies: [])\n")
+    let source =
+        #|fn right() -> Option[Cred] { None }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    if let Some(g) = right() { std.demo.consume(g) }
+        #|    Ok(())
+        #|}
+        #|
+    let cap = std_member_capture([("main", source)])
+    let Ok(input) = check.member_input(cap, "app", standard) else { fail("capture") }
+    let mut next = check.source_reads(false)
+    let Ok(mut m) = check.read_member(input, 1048576, check.source_reads(false), mut next) else { fail("read") }
+    let Ok(entry) = check.member_entry(input, m, false) else { fail("entry") }
+    if let Error(r) = check.check_entry(mut m, Some(take entry)) { fail(r.message) }
+}
