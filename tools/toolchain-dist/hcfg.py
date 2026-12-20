@@ -22,7 +22,7 @@ def compiler():
 def workspace():
     scratch = tempfile.TemporaryDirectory(prefix='release-product-')
     work = Path(scratch.name)
-    packages = ['toolchain-dist/product', 'toolchain-dist/images', 'distribution', 'ci/projection', 'ci/tooling']
+    packages = ['toolchain-dist/verification', 'toolchain-dist/product', 'toolchain-dist/images', 'distribution', 'ci/projection', 'ci/tooling']
     for src in packages:
         shutil.copytree(ROOT / 'tools' / src, work / src)
     (work / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ' + json.dumps(packages) + ')\n')
@@ -40,8 +40,23 @@ def policy(destination=None):
     return work / 'policy'
 
 
+@lru_cache(maxsize=1)
+def verifier():
+    work = Path(workspace().name)
+    subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '-o', 'verify'], cwd=work, check=True)
+    return work / 'verify'
+
+
+def verify(command, **data):
+    return ask(verifier(), command, None, data)
+
+
 def query(command, *, directory=None, destination=None, **data):
-    result = subprocess.run([policy(destination), command], cwd=directory or workspace().name,
+    return ask(policy(destination), command, directory, data)
+
+
+def ask(binary, command, directory, data):
+    result = subprocess.run([binary, command], cwd=directory or binary.parent,
                             input=json.dumps(data, ensure_ascii=False).encode(), capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.decode().strip() or f'{command} exited {result.returncode}')
@@ -222,8 +237,10 @@ def main():
     if op == 'notices':
         return notice_command(args)
     if op == 'test':
-        return subprocess.run([compiler(), 'test', 'toolchain-dist/product', '--all', '--frozen', '--rerun',
-                               '--filter', 'local/release_product@1/main/'], cwd=workspace().name).returncode
+        for package in ('verification', 'product'):
+            subprocess.run([compiler(), 'test', f'toolchain-dist/{package}', '--all', '--frozen', '-j', '2',
+                            '--rerun', '--filter', f'local/release_{package}@1/main/'], cwd=workspace().name, check=True)
+        return
     data = release_product()
     hosts = data['hosts']
     if op.endswith('-runtimes'):

@@ -1,6 +1,7 @@
 """Build and qualify exact release candidates in retained Linux worktrees."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,8 +12,8 @@ import time
 
 import linux_cut
 import release_decision
-from release_failure import build_failure, remember
-from release_queue import read_json, sync_directory, sync_files, write_bytes, write_json
+from hcfg import verify
+from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, decode, sha
 
 DIST = Path("tools/toolchain-dist")
@@ -66,6 +67,19 @@ def gates(directory, request, checkout):
     return result
 
 
+def diagnose(checkout, report, invoke):
+    if not report:
+        return
+    actions = verify("failed-actions", report=report)
+    if not actions:
+        return
+    sources = invoke(".buck2/bin/buck2", "uquery", actions["query"], "--json", stdout=subprocess.PIPE, text=True)
+    tracked = subprocess.check_output(["git", "-C", checkout, "ls-tree", "-rtz", "--name-only", "HEAD"], text=True)
+    inputs = verify("failure-inputs", sources=list(json.loads(sources.stdout)), tracked=tracked.split("\0")[:-1])
+    if inputs:
+        return actions["owners"], actions["error"], inputs
+
+
 def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None):
     finished = directory / target
     if finished.is_dir():
@@ -88,8 +102,11 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
         except subprocess.CalledProcessError:
             if request["kind"] == "canary":
                 try:
-                    if failure := build_failure(checkout, work, run):
-                        remember(directory / f"failure-{target}.json", checkout, request["commit"], **failure)
+                    for name in ("bundle-buck.json", "helpers-buck.json"):
+                        if failure := diagnose(checkout, read_json(work / name), run):
+                            _, message, inputs = failure
+                            remember(directory / f"failure-{target}.json", checkout, request["commit"], name, message, inputs)
+                            break
                 except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
                     print(f"cut: cannot fingerprint {target} build failure: {error}", file=sys.stderr)
             raise

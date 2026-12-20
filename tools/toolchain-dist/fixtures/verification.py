@@ -4,7 +4,6 @@ import time
 
 
 def run_driver():
-    import os
     import shutil
     import tempfile
 
@@ -17,7 +16,7 @@ def run_driver():
         shutil.copytree(DIST / 'ready', scratch / 'ready')
         profiles = []
         env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
-        env['HIRSEL_BIN'] = str(Path(compiler).resolve())
+        os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN'] = str(Path(compiler).resolve())
         if cache := os.environ.get('HIRSEL_CACHE_DIR'):
             env['HIRSEL_CACHE_DIR'] = cache
         if git := os.environ.get('HIRSEL_TEST_GIT'):
@@ -34,11 +33,10 @@ def run_driver():
             for name in ('corpus.json', 'oracle.json'):
                 shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
             if selection == ['catalog'] or 'catalog_assets' in selection[0]:
-                import hcfg
-                os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN']
                 env['FIXTURE_POLICY'] = str(hcfg.policy())
+        if not selection or {'inputs', 'requests', 'cooldown'}.intersection(selection[0].split(',')):
+            env['FIXTURE_VERIFY'] = str(hcfg.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
-            os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN']
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
         bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
         commands = {
@@ -74,14 +72,12 @@ def run_driver():
 
 def controller(op, args):
     """Expose the release controller with all external services confined to the fixture."""
-    import os
     import io
     import shutil
     from concurrent.futures import ThreadPoolExecutor
     import release_prepare as preparation
     import release_publish as publisher
     import release_queue as queue
-    from release_failure import remember
     from release_record import sha
 
     root = Path.cwd()
@@ -105,10 +101,6 @@ def controller(op, args):
         fault = settings.get('build')
         if fault == 'interrupt':
             raise KeyboardInterrupt
-        if fault == 'failure':
-            remember(directory / 'failure-gates.json', repo, request['commit'], 'build',
-                     'stale call', ['compiler/front.hirsel'])
-            raise ValueError('stale call')
         checkout = preparation.checkout_at(q, 'checkout-x86-64', request['commit'])
         gates = preparation.gates(directory, request, checkout)
         release = directory / 'release'
@@ -204,7 +196,6 @@ def controller(op, args):
 
 
 def canary(op, args):
-    import os
     import shutil
     from threading import Barrier
     import linux_cut
@@ -304,16 +295,12 @@ def canary(op, args):
 
 def catalog(op, args):
     import io
-    import os
     from types import SimpleNamespace
-    import hcfg
 
     root = Path.cwd()
     tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])
     os.environ.update(HIRSEL_RELEASE_STATE=str(root / 'state'), XDG_STATE_HOME=str(root / 'state'),
                       XDG_CACHE_HOME=str(root / 'cache'))
-    if policy := os.environ.get('FIXTURE_POLICY'):
-        hcfg.policy = lambda _: Path(policy)
     settings = json.loads(Path('services.json').read_text()) if Path('services.json').exists() else {}
     time.time = lambda: settings.get('now', 300)
     sign = runpy.run_path(str(DIST / 'sign-release'))['canary_mode']
@@ -493,7 +480,6 @@ def kit(op, args):
 
 
 def build_api():
-    import hcfg
     from unittest.mock import patch
     hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
              'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'}}
@@ -503,8 +489,6 @@ def build_api():
 
 
 def build(op, args):
-    import hcfg
-    import os
     import shutil
     from types import SimpleNamespace
     api = build_api()
@@ -600,6 +584,7 @@ def archive(op, args):
 
 if __name__ == '__main__':
     import json
+    import os
     from pathlib import Path
     import runpy
     import subprocess
@@ -608,6 +593,11 @@ if __name__ == '__main__':
     SCRIPT = Path(__file__).resolve()
     DIST = SCRIPT.parents[1]
     sys.path.insert(0, str(DIST))
+    import hcfg
+    if policy := os.environ.get('FIXTURE_POLICY'):
+        hcfg.policy = lambda _: Path(policy)
+    if verifier := os.environ.get("FIXTURE_VERIFY"):
+        hcfg.verifier = lambda: Path(verifier)
     if sys.argv[1:] == ['--catalog']:
         sys.exit(run_driver())
     if len(sys.argv) == 1 or sys.argv[1] == '--case':

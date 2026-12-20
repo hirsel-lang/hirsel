@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 from tempfile import NamedTemporaryFile
 import time
 
+from hcfg import verify
 from release_record import check, rolling_instant, tag_class
 from release_version import RELEASE_TAG, distribution_floor
 
@@ -61,6 +63,18 @@ def read_json(path):
         return json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
+
+
+def failure_record(repository, commit, directory, gate, error, inputs, failed_at):
+    entries = subprocess.check_output(
+        ["git", "-C", repository, "diff", "--raw", "-z", "--no-renames", "--abbrev=40",
+         "4b825dc642cb6eb9a060e54bf8d69288fbee4904", commit, "--", *inputs])
+    return verify("failure-record", checkout=str(repository), directory_path=str(directory), gate=gate,
+                 error=error, inputs=inputs, input_sha256=hashlib.sha256(entries).hexdigest(), failed_at=failed_at)
+
+
+def remember(path, checkout, commit, gate, error, inputs):
+    write_json(path, failure_record(checkout, commit, path.parent, gate, error, inputs, time.time()))
 
 
 def version_core(tag):
@@ -167,6 +181,16 @@ class Queue:
         entry = dict(identity, requested_at=time.time())
         write_json(directory / "request.json", entry)
         return directory, entry
+
+    def matching_failure(self, commit, now):
+        for path in self.candidates.glob("*/failure-*.json"):
+            failed = read_json(path)
+            if not failed or now >= failed["failed_at"] + 6 * 3600:
+                continue
+            current = failure_record(self.repository, commit, path.parent, failed["gate"], failed["error"],
+                                     failed["inputs"], failed["failed_at"])
+            if current["fingerprint"] == failed["fingerprint"]:
+                return failed
 
     def ready_canary(self, main, now, commit=None, *, floor=(0, 0, 0)):
         by_commit = {}
