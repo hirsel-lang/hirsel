@@ -18,15 +18,15 @@ tools.
 
 ### Installed compute checks
 
-The Hirsel package in [compute](compute) checks a complete installation, including
+The Hirsel package in [programs](programs) checks a complete installation, including
 its Wasm32 kit and toolchain packages. Set `HIRSEL_BIN` to the host compiler used
 to build the check. The launcher pins the compiler under test and Node by digest
 and runs each check in a fresh directory with an empty child PATH.
 
 ```sh
-python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" witness
-python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" sizes
-python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" all \
+python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" witness
+python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" sizes
+python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" all \
   --node "$(command -v node)" --tsc "$typescript/lib/tsc.js"
 ```
 
@@ -413,7 +413,7 @@ installs the six standalone runtime archives and the embedded archive from
 `--runtime-archives`. The bundle ships `hirsel`, the linker and archive tools, and `lib/libLLVM.23.1.dylib` from the pinned
 tree, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
-come from `toolchain_programs.py`, which Buck2's bundle runs too. The native kit supplies the signed Exec,
+come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec,
 precompile and Store images. The kit inspection checks the architecture,
 entry points and system imports before packaging. Every Mach-O is
 built with `MACOSX_DEPLOYMENT_TARGET` from `link_kit.DARWIN_FLOOR` and carries an

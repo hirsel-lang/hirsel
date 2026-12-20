@@ -1,0 +1,129 @@
+fn tree(s: Suite, path: String, dest: String) -> Result[(), String] waits {
+    let from = std.dir.narrow(s.repo, path) ?=> |_| "cannot open \(path)"
+    let to = std.dir.create_dir_all(s.work, dest) ?=> |_| "cannot create \(dest)"
+    let mut walker = std.dir.walk(from, None)
+    loop {
+        let Some(entry) = std.dir.next(mut walker) ?=> |_| "cannot walk \(path)" else {
+            break
+        }
+        let name = view entry.name
+        match entry.kind {
+            Directory => create(to, name)?,
+            File => {
+                let data = read(from, name)?
+                std.file.write(to, name, data) ?=> |_| "cannot write \(dest)/\(name)"
+            },
+            _ => return Error("unexpected file \(path)/\(name)"),
+        }
+    }
+    Ok(())
+}
+
+fn within(s: Suite, path: String) -> Result[Suite, String] waits {
+    let work = std.dir.narrow(s.work, path) ?=> |_| "cannot open \(path)"
+    Ok(Suite(tasks: s.tasks, cli: s.cli, repo: s.repo, work: work, out: s.out, cwd: clone(path)))
+}
+
+// Config exports and generated catalogues can exceed the launch pipe capacity.
+// Drain the data stream before waiting for the producer.
+fn generated(s: Suite, words: List[String]) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = []
+    for arg in words {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: clone(s.cwd),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let child = exec.spawn(s.cli, launch) ?=> |_| "cannot start hirsel \(words[0])"
+    let Spawned(take child_proc, _, take out, _) = take child
+    let Some(take stream) = take out else {
+        return Error("missing generated output pipe")
+    }
+    let mut pipe = take stream
+    let mut data: Bytes = []
+    loop {
+        list.reserve(mut data, 65536)
+        let n = host.recv_bounded(mut pipe, mut data, 65536, Never)
+            ?=> |_| "cannot read \(words[0]) output"
+        if n == 0 {
+            break
+        }
+    }
+    let mut process = take child_proc
+    let Exited(0) = exec.wait(mut process, Never) ?=> |_| "cannot wait for \(words[0])" else {
+        return Error("hirsel \(words[0]) failed for \(words[1])")
+    }
+    Ok(string.from_utf8(take data) ?=> |_| "invalid \(words[0]) output")
+}
+
+fn projection(s: Suite, path: String) -> Result[String, String] waits {
+    generated(s, ["config", "export", clone(path), "--json"])
+}
+
+fn pack_one(s: Suite, name: String, prior: List[String]) -> Result[(), String] waits {
+    if !std.path.is_name(name) {
+        return Error("invalid package name \(name)")
+    }
+    create(s.work, name)?
+    let build_dir = within(s, name)?
+    let src = "core/programs/\(name)"
+    stage(build_dir, "\(src)/hirsel.hcfg", "hirsel.hcfg")?
+    let base = match name {
+        "source" => "compiler/hirsel-source",
+        "unicode_text" => "compiler/hirsel-unicode-text",
+        "hcompiler" => "compiler/hirsel-compiler",
+        "workspace_analysis" => "compiler/hirsel-workspace-analysis",
+        _ => clone(src),
+    }
+    let raw = projection(build_dir, "./hirsel.hcfg")?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid package \(name)"
+        let rows = at(doc, "/result/value/sources")?
+        for i in 0u64 .. count(rows)? {
+            let file = label(rows, "/\(i)/0")?
+            if let Some(parent) = std.path.parent(file) {
+                let _ = std.dir.create_dir_all(build_dir.work, parent)
+                    ?=> |_| "cannot create \(parent)"
+            }
+            stage(build_dir, "\(base)/\(file)", file)?
+        }
+        let deps = at(doc, "/result/value/dependencies")?
+        for i in 0u64 .. count(deps)? {
+            if label(deps, "/\(i)/1/case")? == "Open" {
+                tree(build_dir, "\(src)/fixtures/example_client", "closed-example")?
+                break
+            }
+        }
+    }
+    tree(build_dir, "core/vendor", "vendor")?
+    for path in prior {
+        let data = read(s.work, "archives/\(path)")?
+        std.file.write(build_dir.work, path, data) ?=> |_| "cannot stage \(path)"
+    }
+    run(build_dir, ["self-host", "pack-toolchain", clone(name)])?
+    let file = "\(name)-1.hpkg"
+    host.rename(s.work, "\(name)/\(file)", "archives/\(file)") ?=> |_| "missing \(file)"
+    Ok(())
+}
+
+fn pack_all(s: Suite) -> Result[(), String] waits {
+    create(s.work, "archives")?
+    stage(s, "core/programs/toolchain-packages.hcfg", "toolchain-packages.hcfg")?
+    let raw = projection(s, "./toolchain-packages.hcfg")?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid toolchain config"
+        let names = at(doc, "/result/value/packages")?
+        let mut archives: List[String] = []
+        for i in 0u64 .. count(names)? {
+            let name = label(names, "/\(i)")?
+            pack_one(s, name, archives)?
+            list.push(mut archives, "\(name)-1.hpkg")
+        }
+    }
+    Ok(())
+}

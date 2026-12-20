@@ -1,0 +1,318 @@
+fn at(row: std.json.Json, path: String) -> Result[View[std.json.Json], String] in row {
+    let Some(value) = std.json.pointer(row, path) else {
+        return Error("missing config value \(path)")
+    }
+    Ok(value)
+}
+
+fn label(row: std.json.Json, path: String) -> Result[String, String] {
+    let Some(value) = std.json.as_text(at(row, path)?) else {
+        return Error("expected text at \(path)")
+    }
+    Ok(clone(value))
+}
+
+fn count(items: std.json.Json) -> Result[u64, String] {
+    let Some(n) = std.json.array_len(items) else {
+        return Error("expected config list")
+    }
+    Ok(n)
+}
+
+fn configured(row: std.json.Json, key: String, default_value: String) -> Result[String, String] {
+    let choice = at(row, "/\(key)")?
+    match label(choice, "/case")? {
+        "None" => Ok(clone(default_value)),
+        "Some" => label(choice, "/fields/0"),
+        _ => Error("invalid option \(key)"),
+    }
+}
+
+fn expand(value: String, sockets: std.json.Json, darwin: bool) -> Result[String, String] {
+    let Some((before, after)) = std.string.split_once(value, "{") else {
+        return Ok(clone(value))
+    }
+    let Some((key, rest)) = std.string.split_once(after, "}") else {
+        return Error("unclosed placeholder in \(value)")
+    }
+    let part = match key {
+        "cwd" => if darwin {
+            "."
+        } else {
+            "/proc/self/cwd"
+        },
+        "fd" => if darwin {
+            "/dev/fd"
+        } else {
+            "/proc/self/fd"
+        },
+        "operator" | "launcher" => label(sockets, "/\(key)")?,
+        _ => return Error("unknown placeholder \(key)"),
+    }
+    Ok("\(before)\(part)\(rest)")
+}
+
+fn network(rule: std.json.Json, sockets: std.json.Json, darwin: bool) -> Result[String, String] {
+    let kind = label(rule, "/case")?
+    let body = at(rule, "/fields")?
+    match kind {
+        "UnixRoot" | "UnixListen" | "UnixConnect" => {
+            let name = label(body, "/label")?
+            let path = expand(label(body, "/path")?, sockets, darwin)?
+            Ok("\(kind) \(name) \(path)")
+        },
+        "Resolve" | "Tls" => {
+            let pattern = label(body, "/0")?
+            Ok("\(kind) \(pattern)")
+        },
+        "Listen" | "Connect" | "UdpBind" | "UdpSend" => {
+            let cidr = label(body, "/cidr")?
+            let first = std.json.u64_field(body, "first_port") ?=> |_| "invalid first port"
+            let last = std.json.u64_field(body, "last_port") ?=> |_| "invalid last port"
+            let mut value = "\(kind) \(cidr) \(first)-\(last)"
+            if kind == "Connect"
+                && label(body, "/public_only/case")? == "Some"
+                && std.json.as_bool(at(body, "/public_only/fields/0")?) == Some(true) {
+                string.push(mut value, " public")
+            }
+            Ok(take value)
+        },
+        _ => Error("unsupported network rule \(kind)"),
+    }
+}
+
+fn grants(
+    rows: std.json.Json,
+    sockets: std.json.Json,
+    darwin: bool,
+) -> Result[List[String], String] {
+    let mut flags: List[String] = []
+    let mut net: List[String] = []
+    for i in 0u64 .. count(rows)? {
+        let row = at(rows, "/\(i)")?
+        let kind = label(row, "/case")?
+        let body = at(row, "/fields")?
+        let flag = match kind {
+            "Net" => {
+                list.push(mut net, network(at(body, "/0")?, sockets, darwin)?)
+                continue
+            },
+            "Dir" | "ReadOnlyDir" => {
+                let path = expand(label(body, "/0")?, sockets, darwin)?
+                if kind == "Dir" {
+                    add(mut flags, ["--dir", take path])
+                    continue
+                }
+                "ReadOnlyDir=\(path)"
+            },
+            "Env" => {
+                let names = at(body, "/0")?
+                let mut value = "Env="
+                for j in 0u64 .. count(names)? {
+                    if j > 0 {
+                        string.push(mut value, ",")
+                    }
+                    string.push(mut value, label(names, "/\(j)")?)
+                }
+                take value
+            },
+            "Secret" | "Cred" => {
+                let param = label(body, "/parameter")?
+                let policy = label(body, "/policy")?
+                let binding = if kind == "Cred" {
+                    label(body, "/source")?
+                } else {
+                    let source = match label(body, "/source/case")? {
+                        "Sealed" => "sealed",
+                        "File" => "file",
+                        "Environment" => "env",
+                        _ => return Error("invalid secret binding"),
+                    }
+                    let name = label(body, "/source/fields/0")?
+                    "\(source):\(name)"
+                }
+                "\(kind):\(param)=\(binding) \(policy)"
+            },
+            _ => {
+                if count(body)? != 0 {
+                    return Error("unsupported grant \(kind)")
+                }
+                clone(kind)
+            },
+        }
+        add(mut flags, ["--grant", take flag])
+    }
+    if !list.is_empty(net) {
+        let mut rules = "Net="
+        std.string.join(mut rules, net, ";")
+        add(mut flags, ["--grant", take rules])
+    }
+    Ok(take flags)
+}
+
+fn build_flags(
+    name: String,
+    helper: std.json.Json,
+    product: std.json.Json,
+    manifest_data: std.json.Json,
+    darwin: bool,
+) -> Result[List[String], String] {
+    let store = label(product, "/build/store_tool/root_bytes")?
+    let startup: u64 = int.parse(store) ?=> |_| "invalid store root limit"
+    if startup < 288 {
+        return Error("store root startup needs 288 bytes")
+    }
+    let default_limit = match name {
+        "store_tool"
+            | "store_seal"
+            | "store_open"
+            | "store_desk"
+            | "bucket_tool"
+            | "bucket_open" => clone(store),
+        _ => "1073741824",
+    }
+    let mut flags = grants(at(helper, "/grants")?, at(product, "/sockets")?, darwin)?
+    if let Some(_) = std.json.pointer(manifest_data, "/program/fields/0/grants/fields/0/0") {
+        if !list.is_empty(flags) {
+            return Error("\(name) restates package grants")
+        }
+    } else {
+        let pkg = label(manifest_data, "/name")?
+        let version = label(manifest_data, "/version")?
+        let Some((major, _)) = std.string.split_once(version, ".") else {
+            return Error("invalid version")
+        }
+        let entry = label(helper, "/entry")?
+        add(mut flags, ["--entry", "\(pkg)@\(major)/\(entry)"])
+    }
+    if let Some(_) = std.json.pointer(manifest_data, "/build/fields/0/root_limit/fields/0") {
+        if label(helper, "/root_limit/case")? != "None" {
+            return Error("\(name) restates package root limit")
+        }
+    } else {
+        let limit = configured(helper, "root_limit", default_limit)?
+        add(mut flags, ["--set", "build.root_limit=\(limit)"])
+    }
+    Ok(take flags)
+}
+
+fn explain(s: Suite, repo_path: String) -> Result[(), String] waits {
+    tree(s, "compiler/hirsel-core-diag", "catalog/core_diag")?
+    create(s.work, "catalog/gen")?
+    stage(s, "compiler/hirsel-core-diag/generator.hirsel", "catalog/gen/main.hirsel")?
+    put(s.work, "catalog/hirsel.hcfg", "pkg_v1.Workspace(members: [\"core_diag\", \"gen\"])\n")?
+    put(
+        s.work,
+        "catalog/gen/hirsel.hcfg", "pkg_v1.Package(name: \"local/diag_generator\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [\(STD), (\"diag\", Path(package: \"hirsel.ai/core_diag\", major: 1, path: \"../core_diag\", authority: []))], build: Some(Build(root_limit: Some(67108864))), program: Some(Program(module: Some(\"main\"))))\n",
+    )?
+    let gen = within(s, "catalog")?
+    run(gen, ["lock", ".", "--offline"])?
+    let data = generated(
+        gen,
+        [
+            "run",
+            "gen",
+            "--frozen",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Stderr",
+            "--grant", "ReadOnlyDir=\(repo_path)",
+        ],
+    )?
+    if !string.starts_with(
+        data,
+        "// Generated by compiler/hirsel-core-diag from docs/spec, core/front/cases, docs, core.\n",
+    ) {
+        return Error("unexpected diagnostic catalogue")
+    }
+    for key in ["rules", "examples", "guides", "modules"] {
+        if !string.contains(data, "pub fn \(key)_text()") {
+            return Error("missing diagnostic \(key)")
+        }
+    }
+    tree(s, "compiler/hirsel-core-diag", "diagnostics/core_diag")?
+    create(s.work, "diagnostics/explain")?
+    put(
+        s.work,
+        "diagnostics/hirsel.hcfg",
+        "pkg_v1.Workspace(members: [\"core_diag\", \"explain\"])\n",
+    )?
+    stage(s, "core/hosts/explain/hirsel.lock", "diagnostics/hirsel.lock")?
+    for path in ["main.hirsel", "hirsel.hcfg"] {
+        stage(s, "core/hosts/explain/\(path)", "diagnostics/explain/\(path)")?
+    }
+    put(s.work, "diagnostics/explain/diag_data.hirsel", data)
+}
+
+fn helpers(
+    s: Suite,
+    selected: String,
+    darwin: bool,
+    repo_path: String,
+) -> Result[(), String] waits {
+    stage(s, "tools/toolchain-dist/product.hcfg", "product.hcfg")?
+    let raw = projection(s, "./product.hcfg")?
+    tree(s, "core/programs", "programs")?
+    tree(s, "core/vendor", "vendor")?
+    create(s.work, "images")?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid product config"
+        let product = at(doc, "/result/value")?
+        let rows = at(product, "/helpers")?
+        let mut found = false
+        for i in 0u64 .. count(rows)? {
+            let name = label(rows, "/\(i)/0")?
+            if name == "store_retain" || (selected != "" && selected != name) {
+                continue
+            }
+            if !std.path.is_name(name) {
+                return Error("invalid helper \(name)")
+            }
+            found = true
+            let helper = at(rows, "/\(i)/1")?
+            let source = configured(helper, "source_package", "")?
+            let path = if source == "hosts/explain" {
+                explain(s, repo_path)?
+                "diagnostics/explain"
+            } else if source != "" {
+                tree(s, "core/\(source)", source)?
+                clone(source)
+            } else {
+                let package_name = configured(helper, "package", "platform")?
+                "programs/\(package_name)"
+            }
+            let data = projection(s, "\(path)/hirsel.hcfg")?
+            let mut cmd: List[
+                String,
+            ] = [
+                "build",
+                clone(path),
+                "--backend",
+                "direct",
+                "--frozen",
+                "--package-store",
+                "vendor",
+            ]
+            region m {
+                let config = std.json.parse(m, take data) ?=> |_| "invalid manifest \(path)"
+                add(
+                    mut cmd,
+                    build_flags(name, helper, product, at(config, "/result/value")?, darwin)?,
+                )
+            }
+            let embedded = std.json.bool_field(helper, "embedded") ?=> |_| "missing embedded flag"
+            let dest = if embedded {
+                "platform_main"
+            } else {
+                "images/\(name)"
+            }
+            add(mut cmd, ["-o", take dest])
+            run(s, cmd)?
+        }
+        if !found {
+            return Error("unknown helper \(selected)")
+        }
+    }
+    Ok(())
+}

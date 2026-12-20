@@ -4,7 +4,7 @@ export HIRSEL=${HIRSEL:-hirsel}
 sdk=$(realpath -m "${1:?expected a fresh build directory}")
 tools/sdk-dist/build.sh "$sdk"
 # Simulated filesystem laws use the compiler test runtime.
-(cd "$sdk/source" && "$HIRSEL" test cli --frozen --rerun --no-cache-write -j 2 --test-timeout 300) 2>&1 |
+(cd "$sdk/source" && "$HIRSEL" test cli --all --grant Tasks --frozen --rerun --no-cache-write -j 2 --test-timeout 300) 2>&1 |
     tee "$sdk/laws.log"
 # Check that the staged tests and their simulated filesystem cases actually ran.
 for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \

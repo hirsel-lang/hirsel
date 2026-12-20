@@ -236,14 +236,26 @@ def classify(path, sources):
 def declared_files(product, digest='0' * 64):
     """The libexec/hirsel paths of a Linux installation, from the declarations that put
     them there, without building it: the helpers product.hcfg names
-    (toolchain_programs.installed) and the Darwin foreign kit (darwin_foreign.installed).
+    and the Darwin foreign kit.
     `digest` stands for each helper's build ID in its detached debug file's name."""
     import darwin_foreign
-    import toolchain_programs
+    from product import direct_installed_paths
+    import hcfg
+    helpers = set()
+    for name, helper in product['helpers'].items():
+        if helper.get('embedded'):
+            continue
+        helpers.add(f'libexec/hirsel/{name}')
+        if name != 'store_retain':
+            helpers.add(f'libexec/hirsel/.hirsel-debug/{digest}.debug')
+            if source := helper.get('source_package'):
+                program = hcfg.package(ROOT / 'core' / source)['program']
+                helpers.update(direct_installed_paths(grant['fields'][0] for grant in program.get('grants') or []
+                                                       if grant['case'] == 'InstalledDir'))
     registry = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
     libraries = [f'{library}.tbd' for library in registry['apple_runtime']]
     return [*product['host_payload']['serving-pack'],
-            *('libexec/hirsel/' + path for path in toolchain_programs.installed(product, digest)),
+            *sorted(helpers),
             *('libexec/hirsel/darwin-foreign/' + path for path in darwin_foreign.installed(libraries))]
 
 

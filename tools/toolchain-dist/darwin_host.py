@@ -11,7 +11,7 @@ The Mac uses the native HIRSEL_BIN installation and builds the Exec helper with 
 - the Darwin link kit, the text stubs link_kit.py makes from Hirsel's allowlists
   and the pinned Zig libSystem.tbd;
 - the core and std images, the toolchain packages and the helpers, installed by
-  the bundle's own compiler (toolchain_programs.py).
+  the bundle's own compiler.
 
 Every Mach-O is built for the floor in the macOS target record and carries an
 ad-hoc signature. The check reads every
@@ -30,7 +30,7 @@ import sys
 import tempfile
 import darwin_foreign
 import hcfg
-import toolchain_programs
+from product import compute_smoke, programs
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -173,17 +173,12 @@ def build(output, work, archives, images):
     pack_host = output / 'libexec/hirsel/pack_host'
     shutil.copy2(pack, pack_host)
     run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])
-    programs = ROOT / 'tools/toolchain-dist/toolchain_programs.py'
-    packages = hcfg.read(ROOT / 'core/programs/toolchain-packages.hcfg', 'toolchain_v1.Packages')['packages']
-    examples = [arg for name, example in toolchain_programs.closed_examples(ROOT / 'core/programs', packages).items()
-                for arg in ('--closed-example', f'{name}={example}')]
-    run([sys.executable, programs, 'pack', compiler, ROOT / 'core/programs', output / 'core-packages', scratch / 'packs',
-         *packages, *examples], env=install)
+    programs(compiler, scratch, 'pack', output=output / 'core-packages')
     run([compiler, 'toolchain-images', output], env=install)
     host = scratch / 'platform_main'
     shutil.copy2(validator, output / 'libexec/hirsel/hirsel-precompile')
-    run([sys.executable, programs, 'helpers', Path(__file__).with_name('product.hcfg'),
-         output, ROOT / 'core/programs/platform', scratch, host, retain], env=install)
+    programs(output / 'hirsel', scratch, 'darwin', ROOT, output=output / 'libexec/hirsel')
+    shutil.copy2(retain, output / 'libexec/hirsel/store_retain')
     run(['/usr/bin/codesign', '-v', '--strict', host])
     if subprocess.check_output([images, 'embedded'], cwd=output) != host.read_bytes():
         raise ValueError('the installed compiler does not embed the platform host built from this checkout')
@@ -218,7 +213,7 @@ def check(prefix, images, sequence=None, accept=None, relocation=None):
             accept(passed, fresh)
             # Each relocation build also runs with exactly `env`, no inherited variable.
             built = relocation(fresh / 'hirsel', work, env)
-            toolchain_programs.compute_smoke(fresh / 'hirsel', work)
+            compute_smoke(fresh / 'hirsel', work)
             outputs = work / 'witness'
             outputs.mkdir()
             for path in [work / 'demo/program', *built]:
