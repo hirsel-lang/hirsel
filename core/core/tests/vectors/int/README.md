@@ -5,11 +5,10 @@ operation, two input words, the exact result words and their reviewed parity
 words. Words are u64 encodings, with sign extension for negative results.
 Options carry a presence tag and a value. The words come from arbitrary-width
 integer arithmetic, independent of Hirsel. The contract checks every word as
-it visits the rows. Before the rows, each type's check
-runs one deliberately wrong control per operation family (`generate.py`
-derives it from the family's first row, flipping one expected bit) and fails
-unless the comparator refuses it, so a comparator that always agrees turns
-the contract red.
+it visits the rows. For every row, the native test flips a bit in the first
+expected word and checks that the comparator identifies the mismatch.
+For an Option it repeats the control on the second word independently.
+Each width must include present values for checked operations and narrowing.
 
 The 3,314 to 3,394 signed and 1,558 to 1,606 unsigned rows per width cover
 extrema, division signs, shift counts, powers, the operators `-` and `*`,

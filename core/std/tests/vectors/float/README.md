@@ -12,8 +12,8 @@
 
 ## Exact scalar math
 
-`scalar.txt` contains binary32 and binary64 rows for `float:ieee32` and
-`float:ieee64`. Each row gives width, operation, case family and 1-based row
+`scalar.txt` contains binary32 and binary64 rows for the native
+`ieee_scalars` law. Each row gives width, operation, case family and 1-based row
 number, raw input words, expected kind, oracle output words and parity
 words. A '-' marks an empty input list. The tuple fields follow public
 return order. `ilogb` stores a presence tag followed by the exponent.
@@ -41,10 +41,10 @@ Their expected words include the input sign for zero results where required.
 
 ## Exponentials, logarithms and hyperbolic functions
 
-The six contracts are `float:exp_log32/64`, `float:power32/64` and
-`float:hyperbolic32/64`. Each checks every result against its inclusive
-word interval and its reviewed evaluator word. An error identifies
-the selector's one-based row, which comparison failed and both words.
+The native transcendental law checks both widths of the exp/log, power
+and hyperbolic families against their inclusive word intervals and reviewed
+evaluator words. A parity mismatch reports the operation, input words and
+both result words.
 The 3663 ln/pow fixture, its 49 special cases and the separate f64 exp
 selectors also run with their original assertions.
 
