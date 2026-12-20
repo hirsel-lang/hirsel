@@ -913,9 +913,57 @@ def _direct_helper_cli(args):
         print(json.dumps(record, sort_keys=True))
 
 
+def compute_smoke(compiler, work, case='witness', *, node=None, tsc=None):
+    """Pin the installed compiler and, for JavaScript consumers, Node in the harness's Exec grant."""
+    root = Path(__file__).resolve().parents[2]
+    host = os.environ.get('HIRSEL_BIN') or os.environ.get('HIRSEL') or 'hirsel'
+    host = shutil.which(host) if host == 'hirsel' else host
+    with tempfile.TemporaryDirectory(prefix='compute-', dir=work) as raw:
+        scratch = Path(raw).resolve()
+        run = scratch / 'work'
+        run.mkdir()
+        images = {'hirsel': compiler}
+        if node:
+            images['node'] = node
+        profiles = []
+        cwd = json.dumps(str(run), ensure_ascii=False)
+        for name, image in images.items():
+            path = Path(image).resolve(strict=True)
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            profiles.append(
+                f'("{name}", Profile(image: {json.dumps(str(path), ensure_ascii=False)}, sha256: "{digest}", '
+                f'argv0: "{name}", args: [[Rest]], dirs: [("work", {cwd})], env: [("PATH", Fixed("")), '
+                f'("HOME", Fixed({cwd})), ("TMPDIR", Fixed({cwd})), ("HIRSEL_JOBS", Fixed("1"))]))')
+        (scratch / 'exec.hcfg').write_text('exec_v1.Policy(profiles: [' + ','.join(profiles) + '])\n')
+        grant = 'exec.hcfg ' + ','.join(images)
+        shutil.copytree(root / 'tools/toolchain-dist/compute', scratch / 'compute')
+        subprocess.run([Path(host or compiler).resolve(), 'build', 'compute', '--frozen',
+                        '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'Tasks',
+                        '--grant', f'ReadOnlyDir={root}', '--dir', run, '--grant', 'Exec=' + grant,
+                        '-o', 'smoke'], cwd=scratch, check=True)
+        subprocess.run([scratch / 'smoke', '--hirsel-exec=' + grant, case, *([tsc.resolve()] if tsc else [])],
+                       cwd=scratch, check=True)
+
+
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
-    if command == 'pack':
+    if command == 'compute':
+        parser = argparse.ArgumentParser(prog='toolchain_programs.py compute')
+        parser.add_argument('compiler', type=Path)
+        parser.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'exports', 'all'])
+        parser.add_argument('--node', type=Path)
+        parser.add_argument('--tsc', type=Path)
+        options = parser.parse_args(args)
+        if options.case not in ('sizes', 'witness') and not options.node:
+            parser.error('SDK checks require --node')
+        if options.case in ('exports', 'all') and not options.tsc:
+            parser.error('export checks require --tsc')
+        try:
+            compute_smoke(options.compiler, None, options.case, node=options.node, tsc=options.tsc)
+        except subprocess.CalledProcessError as error:
+            sys.exit(error.returncode)
+    elif command == 'pack':
         # pack COMPILER SOURCES OUTPUT WORK NAME... [--closed-example NAME=DIR]... [-- INSTALLED.hpkg...]
         rest = args[4:] + ['--'] * ('--' not in args)
         split = rest.index('--')

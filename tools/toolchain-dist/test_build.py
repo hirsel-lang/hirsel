@@ -159,7 +159,7 @@ class BuildRecordTest(unittest.TestCase):
             output.mkdir()
             (output / 'hirsel').write_bytes(b'aarch64 elf')
             with (patch.object(build, 'relocation_witness', side_effect=AssertionError('must not run')),
-                  patch.object(build.compute_smoke, 'check', side_effect=AssertionError('must not run')),
+                  patch.object(build, 'compute_smoke', side_effect=AssertionError('must not run')),
                   patch.object(build.subprocess, 'run', side_effect=AssertionError('must not run')),
                   patch.object(build.subprocess, 'check_output', side_effect=AssertionError('must not run'))):
                 build.witness(output, 'aarch64-unknown-linux-gnu')
@@ -184,7 +184,7 @@ class BuildRecordTest(unittest.TestCase):
 
             with (patch.object(build, 'relocation_witness', side_effect=fake_relocation),
                   patch.object(build, 'baseline_cpu', return_value=None),
-                  patch.object(build.compute_smoke, 'check', side_effect=fake_compute)):
+                  patch.object(build, 'compute_smoke', side_effect=fake_compute)):
                 build.witness(output, build.HOST_TARGET)
 
             self.assertEqual(seen, [('relocation', True, True), ('compute', True, True)])
@@ -222,7 +222,7 @@ class BuildRecordTest(unittest.TestCase):
                   patch.object(build, 'builder_compiler', return_value=builder_bin) as mock_builder,
                   patch.object(build, 'manifest', side_effect=fake_manifest),
                   patch.object(build, 'relocation_witness', side_effect=AssertionError('must not run')),
-                  patch.object(build.compute_smoke, 'check', side_effect=AssertionError('must not run'))):
+                  patch.object(build, 'compute_smoke', side_effect=AssertionError('must not run'))):
                 build.main()
 
             mock_run.assert_called_once()

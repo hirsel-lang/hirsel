@@ -16,6 +16,25 @@ build, set `HIRSEL_CONFIG_EXPORTER` to the path printed by
 `python3 tools/buck2/bootstrap_config_exporter.py` before running the release
 tools.
 
+### Installed compute checks
+
+The Hirsel package in [compute](compute) checks a complete installation, including
+its Wasm32 kit and toolchain packages. Set `HIRSEL_BIN` to the host compiler used
+to build the check. The launcher pins the compiler under test and Node by digest
+and runs each check in a fresh directory with an empty child PATH.
+
+```sh
+python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" witness
+python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" sizes
+python3 tools/toolchain-dist/toolchain_programs.py compute "$prefix/hirsel" all \
+  --node "$(command -v node)" --tsc "$typescript/lib/tsc.js"
+```
+
+`witness` runs native and Wasm32 parity after relocation. `sizes` checks the
+four module ceilings and the scalar SDK loader budget. `all` runs the SDK and
+parity cases. Select `packet_sdk`, `exports` or `parity` to run a subset.
+The export cases require the reservation toolchain package and TypeScript.
+
 ### Verified kits for Figments
 
 Run on the Linux x86_64 producer with the usual Buck2 pool configuration, a

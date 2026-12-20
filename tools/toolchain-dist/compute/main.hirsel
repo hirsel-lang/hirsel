@@ -1,0 +1,197 @@
+type Suite {
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir,
+    out: Stdout,
+    cwd: String
+}
+
+const FIXTURES: String = "tools/toolchain-dist/fixtures"
+
+const STD: String = "(\"std\", Toolchain(package: \"std\", major: 1, authority: []))"
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = ""
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn put(d: Dir, path: String, data: String) -> Result[(), String] waits {
+    std.file.write(d, path, string.as_bytes(data)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn stage(s: Suite, src: String, dest: String) -> Result[(), String] waits {
+    put(s.work, dest, text(s.repo, src)?)
+}
+
+fn package(
+    d: Dir,
+    name: String,
+    sources: String,
+    deps: String,
+    options: String,
+) -> Result[(), String] waits {
+    let minimum = match name {
+        "scalar" | "rules" | "numbers" | "docs" => "0.6.0",
+        _ => "0.5.0",
+    }
+    let path = if name == "compute_dx" {
+        "app"
+    } else {
+        clone(name)
+    }
+    put(
+        d, "\(path)/hirsel.hcfg", "pkg_v1.Package(name: \"app.example/\(name)\", version: \"1.0.0\", min_hirsel: \"\(minimum)\", charge: ChargeV1, sources: [\(sources)], dependencies: [\(deps)]\(options))\n",
+    )
+}
+
+fn create(d: Dir, path: String) -> Result[(), String] waits {
+    host.mkdir(d, path) ?=> |_| "need a fresh \(path)"
+    Ok(())
+}
+
+fn invoke(s: Suite, tool: String, words: List[String], code: u8) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = []
+    for arg in words {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: clone(tool),
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: clone(s.cwd),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(s.tasks, s.cli, launch, bytes 16777216, bytes 4194304, Never)
+        ?=> |_| "cannot run \(tool) \(words[0])"
+    checked_output(res, tool, words[0], code)
+}
+
+fn checked_output(
+    res: std.exec.Output,
+    tool: String,
+    verb: String,
+    code: u8,
+) -> Result[String, String] {
+    if res.stdout.truncated || res.stderr.truncated {
+        return Error("\(tool) \(verb) output truncated")
+    }
+    let stdout_text = string.lossy_utf8(res.stdout.data)
+    let stderr_text = string.lossy_utf8(res.stderr.data)
+    let ok = match res.termination {
+        Exited(n) => n == code,
+        _ => false
+    }
+    if !ok {
+        return Error("expected \(tool) \(verb) exit \(code): \(stdout_text)\(stderr_text)")
+    }
+    if code == 0 {
+        Ok(take stdout_text)
+    } else {
+        Ok(take stderr_text)
+    }
+}
+
+fn run(s: Suite, args: List[String]) -> Result[(), String] waits {
+    let _ = invoke(s, "hirsel", args, 0)?
+    Ok(())
+}
+
+fn consumer(s: Suite, file: String) -> Result[(), String] waits {
+    stage(s, "\(FIXTURES)/compute/\(file)", file)?
+    let log = invoke(s, "node", [clone(file)], 0)?
+    stdout.write(s.out, log) ?=> |_| "cannot print \(file) output"
+    Ok(())
+}
+
+fn build(
+    s: Suite,
+    sdk: bool,
+    pkg: String,
+    dest: String,
+    flags: List[String],
+) -> Result[Bytes, String] waits {
+    let mut cmd: List[String] = if sdk {
+        ["sdk", "ts"]
+    } else {
+        ["build"]
+    }
+    add(mut cmd, [clone(pkg), "--target", "wasm32", "-o", clone(dest)])
+    add(mut cmd, flags)
+    run(s, cmd)?
+    read(
+        s.work,
+        if sdk {
+            "\(dest)/compute.wasm"
+        } else {
+            clone(dest)
+        },
+    )
+}
+
+fn check(s: Suite, mode: String, a: Args) -> Result[(), String] waits {
+    match mode {
+        "sizes" => sizes(s),
+        "witness" => parity(s),
+        "parity" => {
+            parity(s)?
+            machine(s)
+        },
+        "packet_sdk" => packet_sdk(s),
+        "exports" | "all" => {
+            let Some(tsc) = args.get(a, 1) else {
+                return Error("expected path to tsc.js")
+            }
+            packet_sdk(s)?
+            reservation(s)?
+            exports(s, tsc)?
+            if mode == "all" {
+                parity(s)?
+                machine(s)?
+            }
+            Ok(())
+        },
+        _ => Error("expected sizes, witness, parity, packet_sdk, exports or all"),
+    }
+}
+
+pub fn main(
+    a: Args,
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let s = Suite(tasks: tasks, cli: cli, repo: repo, work: work, out: out, cwd: "")
+    if let Error(why) = check(s, mode, a) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(
+            status: if string.starts_with(why, "size limit:") {
+                2
+            } else {
+                1
+            },
+        ))
+    }
+    Ok(())
+}
+
+fn add(mut words: List[String], extra: List[String]) {
+    for arg in extra {
+        list.push(mut words, clone(arg))
+    }
+}

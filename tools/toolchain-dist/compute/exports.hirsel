@@ -1,0 +1,365 @@
+const ID: String = "app.example/compute_dx@1"
+
+fn packet_sdk(s: Suite) -> Result[(), String] waits {
+    create(s.work, "packet")?
+    stage(s, "\(FIXTURES)/compute-packet.hirsel", "packet/packet.hirsel")?
+    package(
+        s.work,
+        "packet",
+        "(\"packet.hirsel\", \"packet_game\")",
+        STD,
+        ", compute_state: Some(\"packet_game.Keys\"), compute_exports: Some([\"packet_game.open\", \"packet_game.idle\", \"packet_game.seal\", \"packet_game.receive\"])",
+    )?
+    let wasm = build(s, false, "packet", "packet.wasm", [])?
+    if wasm != build(s, true, "packet", "packet-sdk", [])? {
+        return Error("packet SDK differs")
+    }
+    consumer(s, "packet.mjs")
+}
+
+fn reservation(s: Suite) -> Result[(), String] waits {
+    let name = "reservation_consumer"
+    create(s.work, name)?
+    stage(s, "\(FIXTURES)/compute/client.hirsel", "\(name)/client.hirsel")?
+    package(
+        s.work,
+        name,
+        "(\"client.hirsel\", \"client\")", "\(STD), (\"reservation\", Toolchain(package: \"reservation\", major: 1, authority: []))",
+        ", compute_exports: Some([\"client.amount\"])",
+    )?
+    let wasm = build(s, false, name, "reservation.wasm", [])?
+    if wasm != build(s, true, name, "reservation-sdk", [])? {
+        return Error("reservation SDK differs")
+    }
+    let root = "app.example/\(name)@1/client"
+    let _ = build(
+        s,
+        true,
+        name,
+        "reservation-oracle",
+        ["--entry", "\(root)/expected", "--entry", "\(root)/echo"],
+    )?
+    consumer(s, "reservation.mjs")?
+    agreement(s, name, 2, ["--inputs", "reservation-parity.json"])
+}
+
+fn manifest(d: Dir, entries: List[String], profile: String) -> Result[(), String] waits {
+    let mut names: List[String] = []
+    for name in entries {
+        list.push(mut names, "\"\(name)\"")
+    }
+    package(
+        d,
+        "compute_dx",
+        "(\"ledger.hirsel\", \"ledger\"), (\"labels.hirsel\", \"labels\"), (\"overlap.hirsel\", \"labels.apply\"), (\"targets.hirsel\", \"targets\")",
+        STD, ", compute_exports: Some(\(array(names)))\(profile)",
+    )
+}
+
+fn definition(name: String) -> String {
+    let mut path = string.into_bytes("\(ID)/")
+    for b in string.as_bytes(name) {
+        list.push(
+            mut path,
+            if b == b'.' {
+                b'/'
+            } else {
+                b
+            },
+        )
+    }
+    result.unwrap(string.from_utf8(take path))
+}
+
+fn dx(
+    s: Suite,
+    sdk: bool,
+    dest: String,
+    entries: List[String],
+    full: bool,
+    extra: List[String],
+    code: u8,
+) -> Result[String, String] waits {
+    let mut cmd: List[String] = if sdk {
+        ["sdk", "ts"]
+    } else {
+        ["build"]
+    }
+    let target = if full {
+        "wasm32-unknown-unknown"
+    } else {
+        "wasm32"
+    }
+    add(mut cmd, ["app", "--locked", "--target", clone(target), "-o", clone(dest)])
+    for name in entries {
+        add(mut cmd, ["--entry", definition(name)])
+    }
+    add(mut cmd, extra)
+    invoke(s, "hirsel", cmd, code)
+}
+
+fn report(raw: String, wasm: Bytes, selected: List[String]) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid build report"
+        let row = std.json.object_field(doc, "result") ?=> |_| "missing build result"
+        if std.json.u64_field(row, "raw_bytes") != Ok(list.len(wasm))
+            || std.json.text_field(row, "sha256") != Ok(std.sha256.hex(wasm)) {
+            return Error("wrong Wasm identity")
+        }
+        let Arr(exports) = std.json.array_field(row, "exports") ?=> |_| "missing exports" else {
+            return Error("invalid exports")
+        }
+        let mut paths: List[String] = []
+        for name in selected {
+            list.push(mut paths, definition(name))
+        }
+        list.sort_ordered(mut paths)
+        if seq.len(exports) != list.len(paths) {
+            return Error("wrong export count")
+        }
+        let mut i = 0u64
+        for item in exports {
+            let Some(name) = std.json.as_text(item) else {
+                return Error("invalid export")
+            }
+            if name != paths[i] {
+                return Error("unexpected export \(name)")
+            }
+            i += 1
+        }
+        let packed = std.json.object_field(row, "compressed") ?=> |_| "missing compressed size"
+        let size = std.json.u64_field(packed, "bytes") ?=> |_| "invalid compressed bytes"
+        if std.json.text_field(packed, "format") != Ok("zstd")
+            || std.json.u64_field(packed, "level") != Ok(9)
+            || size == 0
+            || size >= list.len(wasm) {
+            return Error("invalid compressed result")
+        }
+        let Arr(
+            symbols,
+        ) = std.json.array_field(row, "retained_symbols") ?=> |_| "missing symbols" else {
+            return Error("invalid symbols")
+        }
+        let mut code = false
+        let mut data = false
+        let mut batch = false
+        for sym in symbols {
+            let name = std.json.text_field(sym, "name") ?=> |_| "missing symbol name"
+            let section = std.json.text_field(sym, "section") ?=> |_| "missing symbol section"
+            if string.starts_with(name, "hirsel_core_packet_") {
+                return Error("retained packet symbol \(name)")
+            }
+            if name == "hc_run" && section == "code" {
+                code = true
+            }
+            if section == "data"
+                && (std.json.u64_field(sym, "bytes") ?=> |_| "missing data size") > 0 {
+                data = true
+            }
+            if let Ok(path) = std.json.text_field(sym, "definition") {
+                if path == "\(ID)/ledger/native_limit" {
+                    return Error("retained host-only definition")
+                }
+                if path == "\(ID)/ledger/batch" || string.starts_with(path, "\(ID)/ledger/batch$") {
+                    batch = true
+                }
+            }
+        }
+        if !code || !data || !batch {
+            return Error("missing code, data or batch entry")
+        }
+    }
+    Ok(())
+}
+
+fn file_set(d: Dir, path: String, expected: List[String]) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, Some(clone(path))) ?=> |_| "cannot list \(path)"
+    if list.len(entries) != list.len(expected) {
+        return Error("wrong file count in \(path)")
+    }
+    for entry in entries {
+        if !list.contains(expected, entry.name) {
+            return Error("unexpected \(path)/\(entry.name)")
+        }
+    }
+    Ok(())
+}
+
+fn refusals(s: Suite, selected: List[String]) -> Result[(), String] waits {
+    for (
+        name,
+        reason,
+    ) in [
+        ("ledger.missing", "not found"),
+        (
+            "ledger.refused_host", "\(ID)/ledger/refused_host -> \(ID)/ledger/native_relay -> \(ID)/ledger/native_limit",
+        ),
+        ("ledger.refused_wait", "compute requires a closed synchronous function"),
+        ("ledger.traffic_input", "boundary carries a capability"),
+        ("ledger.sealer_input", "resource or borrowed boundary type"),
+        ("ledger.opener_input", "resource or borrowed boundary type"),
+        ("ledger.mask_input", "resource or borrowed boundary type"),
+        ("ledger.initial_schedule", "unavailable runtime operation schedule.quic_initial"),
+        ("ledger.hidden", "compute requires a public function"),
+        ("ledger.generic", "compute requires a closed synchronous function"),
+        ("ledger.echo", "DuplicateStubName"),
+        ("targets.needs_host", "\(ID)/targets/needs_host"),
+    ] {
+        let mut entries: List[String] = [clone(name)]
+        if name == "ledger.echo" {
+            list.push(mut entries, clone(name))
+        }
+        manifest(s.work, entries, "")?
+        for sdk in [false, true] {
+            let declared = dx(s, sdk, "refused", [], false, [], 2)?
+            let flags = dx(s, sdk, "refused", entries, false, [], 2)?
+            if declared != flags
+                || !string.contains(declared, reason)
+                || (
+                    name == "ledger.refused_host"
+                        && !string.contains(declared, "runtime.root_limit")
+                )
+                || (
+                    name == "targets.needs_host"
+                        && (
+                            !string.contains(declared, "target.unsupported")
+                                || !string.contains(declared, "needs host")
+                                || string.contains(declared, "needs freestanding")
+                        )
+                ) {
+                return Error("unexpected \(name) refusal: \(declared) / \(flags)")
+            }
+        }
+    }
+    manifest(s.work, ["targets.needs_freestanding"], "")?
+    let _ = dx(s, true, "targets-sdk", [], false, [], 0)?
+    consumer(s, "targets-consumer.mjs")?
+    for (
+        profile,
+        expected,
+    ) in [
+        ("memory_pages: 16, stack_bytes: 1048576", "compute.memory_pages: 16 pages"),
+        ("memory_pages: 256, wire_bytes: 0", "compute.wire_bytes"),
+        ("memory_pages: 256, wire_bytes: 1073741825", "compute.wire_bytes"),
+        ("memory_pages: 64, wire_bytes: 4194304", "compute.memory_pages: 64 pages"),
+    ] {
+        manifest(s.work, selected, ", compute: Some(Compute(\(profile)))")?
+        for sdk in [false, true] {
+            let why = dx(s, sdk, "refused", [], false, [], 2)?
+            if !string.contains(why, expected) {
+                return Error("expected \(expected), got \(why)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn labels(d: Dir, label: String) -> Result[(), String] waits {
+    put(
+        d,
+        "app/labels.hirsel", "pub fn apply(\(label): u32, debit: u32, credit: u32, limits: u32, class: u32) -> u32 {\n    \(label) + debit * 2u32 + credit * 3u32 + limits * 5u32 + class * 7u32\n}\n",
+    )
+}
+
+fn exports(parent: Suite, tsc: String) -> Result[(), String] waits {
+    create(parent.work, "dx")?
+    let work = host.open_dir(parent.work, "dx") ?=> |_| "cannot open dx"
+    let s = Suite(
+        tasks: parent.tasks,
+        cli: parent.cli,
+        repo: parent.repo,
+        work: work,
+        out: parent.out,
+        cwd: "dx",
+    )
+    create(work, "app")?
+    create(work, "native")?
+    put(work, "hirsel.hcfg", "pkg_v1.Workspace(members: [\"app\", \"native\"])\n")?
+    package(
+        work,
+        "native",
+        "(\"native.hirsel\", \"native\")",
+        "",
+        ", program: Some(Program(grants: Some([Clock])))",
+    )?
+    put(work, "native/native.hirsel", "pub fn read_clock(clock: Clock) -> u64 { 7 }\n")?
+    let ledger = text(s.repo, "\(FIXTURES)/compute/ledger.hirsel")?
+    let aborts = text(s.repo, "core/front/fixtures/unwrap-abort.hirsel")?
+    put(work, "app/ledger.hirsel", "\(ledger)\n\(aborts)")?
+    put(work, "app/overlap.hirsel", "pub fn leaf() -> u32 { 41 }\n")?
+    stage(s, "tools/tests/native_compute/fixtures/digest/targets.hirsel", "app/targets.hirsel")?
+    labels(work, "shard")?
+    let selected: List[
+        String,
+    ] = [
+        "ledger.echo",
+        "ledger.expected",
+        "ledger.batch",
+        "ledger.selected",
+        "labels.apply",
+        "labels.apply.leaf",
+        "ledger.abort_missing",
+        "ledger.abort_depth",
+        "ledger.abort_long",
+        "ledger.abort_private",
+    ]
+    manifest(work, selected, "")?
+    run(s, ["lock", "."])?
+    let lock = read(work, "hirsel.lock")?
+    let mut reversed = clone(selected)
+    std.list.reverse(mut reversed)
+    let _ = dx(s, false, "declared.wasm", [], false, [], 0)?
+    let _ = dx(s, false, "explicit.wasm", reversed, true, [], 0)?
+    let _ = dx(s, true, "sdk", [], false, [], 0)?
+    let _ = dx(s, true, "explicit", reversed, true, [], 0)?
+    let wasm = read(work, "declared.wasm")?
+    report(dx(s, false, "measured.wasm", [], false, ["--json"], 0)?, wasm, selected)?
+    for file in ["explicit.wasm", "measured.wasm", "sdk/compute.wasm"] {
+        if read(work, file)? != wasm {
+            return Error("\(file) differs from declared module")
+        }
+    }
+    let mut files: List[
+        String,
+    ] = ["compute.wasm", "index.js", "index.d.ts", "codec.js", "codec.d.ts", "modules.json"]
+    file_set(work, "sdk", files)?
+    file_set(work, "explicit", files)?
+    for name in files {
+        if read(work, "sdk/\(name)")? != read(work, "explicit/\(name)")? {
+            return Error("explicit SDK differs in \(name)")
+        }
+    }
+    let _ = dx(s, true, "map-free", ["ledger.map_revision"], false, ["--package", "my-pkg"], 0)?
+    list.push(mut files, "package.json")
+    file_set(work, "map-free", files)?
+    let pkg = text(work, "map-free/package.json")?
+    region r {
+        let info = std.json.parse(r, take pkg) ?=> |_| "invalid package.json"
+        if std.json.text_field(info, "name") != Ok("my-pkg")
+            || std.json.text_field(info, "type") != Ok("module") {
+            return Error("expected my-pkg ES module")
+        }
+    }
+    let _ = invoke(
+        s,
+        "node",
+        [clone(tsc), "--strict", "--noEmit", "--target", "es2022", "sdk/index.d.ts"],
+        0,
+    )?
+    labels(work, "lane_")?
+    manifest(work, reversed, "")?
+    let _ = dx(s, true, "renamed", [], false, [], 0)?
+    consumer(s, "consumer.mjs")?
+    agreement(s, "app", 2, ["--inputs", "ledger-parity.json"])?
+    refusals(s, selected)?
+    manifest(work, selected, ", compute: Some(Compute(memory_pages: 256, wire_bytes: 4194304))")?
+    let _ = dx(s, false, "wide.wasm", [], false, [], 0)?
+    let _ = dx(s, true, "wide-sdk", [], false, [], 0)?
+    consumer(s, "wide-consumer.mjs")?
+    agreement(s, "app", 1, ["--inputs", "wide-parity.json"])?
+    if read(work, "hirsel.lock")? != lock {
+        return Error("workspace lock changed")
+    }
+    Ok(())
+}

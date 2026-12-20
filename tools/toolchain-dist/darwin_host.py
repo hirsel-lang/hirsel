@@ -28,7 +28,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import compute_smoke
 import darwin_foreign
 import hcfg
 import toolchain_programs
@@ -219,7 +218,7 @@ def check(prefix, images, sequence=None, accept=None, relocation=None):
             accept(passed, fresh)
             # Each relocation build also runs with exactly `env`, no inherited variable.
             built = relocation(fresh / 'hirsel', work, env)
-            compute_smoke.check(fresh / 'hirsel', work)
+            toolchain_programs.compute_smoke(fresh / 'hirsel', work)
             outputs = work / 'witness'
             outputs.mkdir()
             for path in [work / 'demo/program', *built]:
