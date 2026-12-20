@@ -54,7 +54,7 @@ case $step in
     live) names=(host-cli live-host chmod) ;;
     loaded) names=(host-cli cc archive); caller=',("PLACE_FIXTURE",Caller)' ;;
     embedded) names=(host-cli install); caller=',("EMB_FIXTURE",Caller),("EMB_PARENT",Caller),("EMB_DIGEST",Caller)' ;;
-    places) names=(host-cli cc install live-host pins nc fuser readlink cat find ps readelf listener); caller=',("PLACE_FIXTURE",Caller)' ;;
+    places) names=(host-cli cc install live-host pins nc fuser readlink cat find ps readelf listener ln); caller=',("PLACE_FIXTURE",Caller)' ;;
     cohort)
         work=${extra[0]}
         names=(host-cli pins ln)
@@ -146,6 +146,17 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
             *) binary=$name ;;
         esac
         image=$(realpath -e "$(command -v "$binary")")
+        if [[ $name == host-cli || $name == host || $name == density-host || $name == rt-build || $name == qemu ]]; then
+            dir=$out/images/$name
+            mkdir -p "$dir"
+            if [[ $name == host-cli ]]; then
+                for path in "${image%/*}"/*; do
+                    if [[ $path != "$image" ]]; then ln -sfn "$path" "$dir/"; fi
+                done
+            fi
+            install -m 500 "$image" "$dir/${image##*/}"
+            image=$dir/${image##*/}
+        fi
         [[ $image != *[\"\\]* && $work != *[\"\\]* && $HOME != *[\"\\]* ]] || exit 1
         printf '("%s", Profile(image: "%s", sha256: "%s", argv0: "%s", args: %s, env: [("PATH",Fixed("/usr/bin:/bin")),("HOME",Fixed("%s"))%s], dirs: [("pack", "%s")])),\n' \
             "$name" "$image" "$(sha256sum "$image" | cut -d' ' -f1)" "$image" "$args" "$HOME" "$env" "$work"

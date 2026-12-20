@@ -1,0 +1,159 @@
+fn crash(take server: Peer) -> Result[(), String] waits {
+    let mut peer = take server
+    exec.signal(mut peer.proc, SigKill) ?=> |_| "cannot crash host"
+    let _ = finish_peer(take peer, 265)?
+    Ok(())
+}
+
+fn damage(
+    b: Build,
+    tmp: Dir,
+    cmd: tool.command.Command,
+    file: String,
+    kind: String,
+) -> Result[(), String] waits {
+    let frame = read(tmp, file)?
+    tool.verdict.expect(string.byte_len(frame) > 86, "short fixture frame")?
+    host.rename(tmp, file, "saved") ?=> |_| "cannot save \(file)"
+    for fault in ["short", "checksum", "mount"] {
+        if fault == "short" {
+            write(tmp, file, string.slice(frame, 0, 86))?
+        } else if fault == "checksum" {
+            write(tmp, file, "x\(string.slice(frame, 1, string.byte_len(frame)))")?
+        } else if kind == "Store" {
+            let _ = capture(b, command("ln", cmd.path, ["-s", "saved", clone(file)]))?
+        } else {
+            std.dir.create_dir(tmp, file) ?=> |_| "cannot create journal directory"
+            write(tmp, "\(file)/keep", "preserve")?
+        }
+        let (out, why) = finish_peer(start_peer(b, cmd, b"")?, 2)?
+        tool.verdict.expect(
+            string.starts_with(
+                string.lossy_utf8(out),
+                "serve-places Invalid (effect none, exit 2)\n",
+            )
+                && string.contains(why, kind), "\(file) \(fault): \(why)",
+        )?
+        if fault == "mount" && kind == "journal" {
+            tool.verdict.equal("nonempty directory", read(tmp, "\(file)/keep")?, "preserve")?
+            std.dir.remove_all(tmp, file) ?=> |_| "cannot remove journal directory"
+        } else {
+            std.file.remove(tmp, file) ?=> |_| "cannot unlink \(file)"
+        }
+    }
+    host.rename(tmp, "saved", file) ?=> |_| "cannot restore \(file)"
+    Ok(())
+}
+
+fn committed_rows(b: Build, path: String) -> Result[(), String] waits {
+    requests(
+        b,
+        path,
+        [
+            ("call api read", "api 42"),
+            ("call web get 00ff", "value 42"),
+            ("call api get 01", "value 000000"),
+        ],
+    )
+}
+
+fn stop_places(b: Build, path: String, take server: Peer) -> Result[(), String] waits {
+    requests(b, path, [("stop", "stopped")])?
+    let _ = finish_peer(take server, 0)?
+    Ok(())
+}
+
+fn recover_places(
+    b: Build,
+    tmp: Dir,
+    path: String,
+    cmd: tool.command.Command,
+) -> Result[(), String] waits {
+    let store = "places.store.7.15"
+    std.dir.create_dir(tmp, "places.state") ?=> |_| "cannot create empty journal directory"
+    let first = ready_peer(b, cmd)?
+    let _ = read(tmp, "places.state")?
+    absent(tmp, ".places.next")?
+    requests(
+        b,
+        path,
+        [
+            ("health", "web 41\napi 41"),
+            ("call api read", "api 43"),
+            ("call web transaction 40", "web 41"),
+            ("call web put 00ff 61000aff 00 - - ff", "committed"),
+            ("call api get 00ff", "value 61000aff"),
+            ("call web put 00ff bad0 01 xx", "refused"),
+        ],
+    )?
+    let _ = read(tmp, store)?
+    absent(tmp, ".store.next")?
+    requests(b, path, [("canary", "canary 2")])?
+    crash(take first)?
+    write(tmp, ".store.next", "torn")?
+    let second = ready_peer(b, cmd)?
+    requests(
+        b,
+        path,
+        [
+            ("call api read", "api 41"),
+            ("call api get 00ff", "value 61000aff"),
+            ("call api get -", "value ff"),
+            ("call api get 00", "value -"),
+            ("status", "revision 1 active 2"),
+            ("canary", "canary 2"),
+            ("replace", "active 2"),
+            ("health", "web 42\napi 42"),
+            ("call web transaction 40", "web 42"),
+            ("call api put 00ff 42 01 000000", "committed"),
+        ],
+    )?
+    crash(take second)?
+    write(tmp, ".places.next", "torn")?
+    let queued = ready_peer(b, command("listener", path, ["--", "./listener"]))?
+    let promoted = ready_peer(b, cmd)?
+    let _ = finish_peer(take queued, 0)?
+    committed_rows(b, path)?
+    requests(
+        b,
+        path,
+        [
+            ("revision", "2"),
+            ("tail", "active 1\ncanary 2\nactive 2"),
+            ("health", "web 42\napi 42"),
+            ("rollback", "rolled back"),
+            ("health", "web 41\napi 41"),
+        ],
+    )?
+    committed_rows(b, path)?
+    stop_places(b, path, take promoted)?
+    let restored = ready_peer(b, cmd)?
+    requests(
+        b,
+        path,
+        [("revision", "1"), ("tail", "active 1\ncanary 2\nactive 2\nrollback 2\nactive 1")],
+    )?
+    stop_places(b, path, take restored)?
+    let blocked = ready_peer(b, cmd)?
+    committed_rows(b, path)?
+    std.dir.create_dir(tmp, ".store.next") ?=> |_| "cannot block publication"
+    write(tmp, ".store.next/keep", "keep")?
+    tool.verdict.equal(
+        "failed publish",
+        exchange(b, socket_command(path, "places.sock"), "call web transaction 99\n")?,
+        "",
+    )?
+    let (_, why) = finish_peer(take blocked, 2)?
+    tool.verdict.expect(
+        string.contains(why, "Store publish failed"), "wrong publish refusal: \(why)",
+    )?
+    tool.verdict.equal("blocked stage", read(tmp, ".store.next/keep")?, "keep")?
+    std.dir.remove_all(tmp, ".store.next") ?=> |_| "cannot unblock publication"
+    let recovered = ready_peer(b, cmd)?
+    committed_rows(b, path)?
+    stop_places(b, path, take recovered)?
+    damage(b, tmp, cmd, store, "Store")?
+    damage(b, tmp, cmd, "places.state", "journal")?
+    host.rename(tmp, "places.state", "valid") ?=> |_| "cannot archive valid journal"
+    Ok(())
+}
