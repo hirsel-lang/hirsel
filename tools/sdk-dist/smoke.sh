@@ -9,7 +9,7 @@ if [[ ${1:-} == --kit ]]; then
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     mkdir "$work/ci" "$work/distribution"
-    cp -R tools/ci/{projection,tooling,kit_inspect} "$work/ci"
+    cp -R tools/ci/{projection,tooling,check} "$work/ci"
     cp -R tools/distribution/kit "$work/distribution"
     install -m500 "$(command -v "${QEMU_AARCH64:-qemu-aarch64-static}")" "$work/qemu"
     for host in linux-x86_64 linux-arm64 darwin-arm64; do
@@ -21,7 +21,7 @@ if [[ ${1:-} == --kit ]]; then
         tar -C "$work/$host" -czf "$work/$host.tar.gz" hirsel-sdk-dist hirsel-release
     done
     cd "$work"
-    echo 'pkg_v1.Workspace(members: ["ci/projection","ci/tooling","ci/kit_inspect","distribution/kit"])' >hirsel.hdata
+    echo 'pkg_v1.Workspace(members: ["ci/projection","ci/tooling","ci/check","distribution/kit"])' >hirsel.hdata
     "$hirsel" lock . --offline
     "$hirsel" build distribution/kit --frozen --entry local/sdk_kit@1/main/profiles --dir . --grant Stderr -o profiles
     ./profiles "$PWD"
