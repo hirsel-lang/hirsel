@@ -4,6 +4,7 @@ mod carried;
 mod input_regions;
 mod joins;
 mod places;
+#[cfg(test)]
 mod plain;
 mod projection;
 mod region_tokens;

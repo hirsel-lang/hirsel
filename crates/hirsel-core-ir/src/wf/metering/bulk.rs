@@ -1,6 +1,5 @@
 use super::*;
 use hirsel_core_ids::work_steps::{Work, table};
-use hirsel_core_layout::FieldTy;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Bytes {
@@ -106,10 +105,6 @@ impl<'a> Facts<'a> {
         })
     }
 
-    pub(super) fn predecessor(&self, block: usize) -> Option<usize> {
-        self.incoming[block].predecessor
-    }
-
     pub(super) fn incoming(&self, block: usize) -> usize {
         self.incoming[block].count
     }
@@ -122,29 +117,6 @@ impl<'a> Facts<'a> {
         match self.definitions[v.index()] {
             Some(Inst::Const { bits, .. }) => Some(*bits),
             _ => None,
-        }
-    }
-
-    fn storage(
-        &self,
-        m: &Module,
-        layouts: &mut repeat::Layouts<'_, '_>,
-        form: Option<&FieldTy>,
-        capacity: ValueId,
-    ) -> Result<Bytes, Error> {
-        let rule = match form {
-            Some(form) => layouts.storage(m, form)?,
-            None => None,
-        };
-        match (rule, self.constant(capacity)) {
-            (Some(rule), Some(n)) => Ok(Bytes::Fixed(rule.bytes(n))),
-            (Some(hirsel_core_layout::storage::StorageBytes::Seq { stride }), None) => {
-                Ok(Bytes::Sat(capacity, stride))
-            }
-            _ => Err(Error::Invalid(format!(
-                "v{}: storage for this capacity has no metering proof",
-                capacity.0
-            ))),
         }
     }
 
@@ -183,11 +155,6 @@ impl<'a> Facts<'a> {
             };
         }
         Bytes::Wrap(v, 1)
-    }
-
-    pub(super) fn positive_work(&self, b: &Body, call: &CallSite) -> bool {
-        call.callee == Callee::Runtime(RtOp::WorkSteps)
-            && matches!(call.args.get(&b.pools.args), Some([Arg::Value(n), _, Arg::Value(weight)]) if self.constant(*n).is_some_and(|n| n>0) || self.constant(*weight).is_some_and(|w| w>0))
     }
 
     pub(super) fn prepaid(
@@ -279,44 +246,7 @@ impl<'a> Facts<'a> {
         Ok(false)
     }
 
-    fn copy_bytes(
-        &self,
-        m: &Module,
-        layouts: &mut repeat::Layouts<'_, '_>,
-        place: PlaceTy,
-        len: CopyLen,
-    ) -> Result<Bytes, Error> {
-        let place_size =
-            |layouts: &mut repeat::Layouts<'_, '_>, place: PlaceTy| -> Result<u64, Error> {
-                Ok(match place {
-                    PlaceTy::Value(Ty::Scalar(s)) => s.size(),
-                    PlaceTy::Value(Ty::Ptr(_)) => 8,
-                    PlaceTy::Value(Ty::Vector(v)) => v.size(),
-                    PlaceTy::Declared(t) => layouts.logical(m, t)?.unwrap_or(0),
-                })
-            };
-        match len {
-            CopyLen::Whole => Ok(Bytes::Fixed(place_size(layouts, place)?)),
-            CopyLen::Elements(n) => {
-                let stride = place_size(layouts, place)?;
-                Ok(match self.constant(n) {
-                    Some(k) => Bytes::Fixed(k.saturating_mul(stride)),
-                    None => Bytes::Wrap(n, stride),
-                })
-            }
-            CopyLen::Bytes(bytes) => Ok(self.bytes(bytes)),
-        }
-    }
-
-    pub(super) fn check_operations(
-        &self,
-        m: &Module,
-        layouts: &mut repeat::Layouts<'_, '_>,
-        b: &Body,
-        checks: Checks,
-        paid: &[bool],
-        budget: &Debit<'_>,
-    ) -> Result<(), Error> {
+    pub(super) fn check_operations(&self, b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
         for (bi, block) in b.blocks.iter().enumerate() {
             budget.check()?;
             for (k, row) in block
@@ -327,66 +257,20 @@ impl<'a> Facts<'a> {
                 .enumerate()
             {
                 budget.check()?;
-                let (needed, work) = match *row {
-                    Inst::Call { call } => {
-                        let Some(requirement) =
-                            self.runtime_charge(b, &b.calls[call.index()], checks)?
-                        else {
-                            continue;
-                        };
-                        requirement
-                    }
-                    Inst::Copy { .. } if paid[bi] => continue,
-                    Inst::Copy { to, len, .. } | Inst::Move { to, len, .. } if checks.copies => {
-                        let place = b.addresses[to.index()].ty;
-                        (self.copy_bytes(m, layouts, place, len)?, table::COPY)
-                    }
-                    Inst::SeqPush { from: to, .. }
-                    | Inst::SeqPop { to, .. }
-                    | Inst::Exchange { a: to, .. }
-                        if checks.copies =>
-                    {
-                        let place = b.addresses[to.index()].ty;
-                        (
-                            self.copy_bytes(m, layouts, place, CopyLen::Whole)?,
-                            table::COPY,
-                        )
-                    }
-                    Inst::Alloc {
-                        size: AllocSize::Bytes(size),
-                        ..
-                    } if checks.allocations => (self.bytes(size), table::COPY),
-                    Inst::Alloc {
-                        size: AllocSize::Capacity(capacity),
-                        ref kind,
-                        ..
-                    } if checks.allocations => {
-                        let form = match kind {
-                            AllocKind::Own { edge } => Some(edge.as_ref()),
-                            _ => None,
-                        };
-                        (self.storage(m, layouts, form, capacity)?, table::COPY)
-                    }
-                    Inst::Grow {
-                        carrier, capacity, ..
-                    } if checks.allocations => {
-                        let place = b.addresses.get(carrier.index()).map(|a| a.ty);
-                        let form = place.and_then(|p| sequence_edge(&m.types, p));
-                        (self.storage(m, layouts, form, capacity)?, table::COPY)
-                    }
-                    _ => continue,
-                };
-                if let Inst::Grow { moved, .. } = row
-                    && self.constant(*moved) != Some(0)
-                {
-                    return Err(Error::Invalid(format!(
-                        "b{bi}: growth copy has no separate metering proof"
-                    )));
+                let Inst::Call { call } = *row else { continue };
+                let call = &b.calls[call.index()];
+                if call.callee != Callee::Runtime(RtOp::ZeroBytes) {
+                    continue;
                 }
+                let args = call.args.get(&b.pools.args).unwrap_or_default();
+                let Some(Arg::Value(n)) = args.last() else {
+                    return Err(Error::Invalid("missing bulk operation length".into()));
+                };
+                let needed = self.bytes(*n);
                 if needed == Bytes::Fixed(0) {
                     continue;
                 }
-                if !self.prepaid(b, bi, k, needed, None, work, budget)? {
+                if !self.prepaid(b, bi, k, needed, None, table::COPY, budget)? {
                     return Err(Error::Invalid(format!(
                         "b{bi}: bulk operation lacks matching MEM-30 precharge"
                     )));
@@ -394,72 +278,5 @@ impl<'a> Facts<'a> {
             }
         }
         Ok(())
-    }
-
-    fn runtime_charge(
-        &self,
-        body: &Body,
-        call: &CallSite,
-        checks: Checks,
-    ) -> Result<Option<(Bytes, Work)>, Error> {
-        let Callee::Runtime(op) = call.callee else {
-            return Ok(None);
-        };
-        let enabled = match op {
-            RtOp::ZeroBytes => checks.zero_bytes,
-            RtOp::CompareBytes => checks.comparisons,
-            RtOp::Xxh3Short => checks.short_hashes,
-            _ => checks.kernels,
-        };
-        if !enabled {
-            return Ok(None);
-        }
-        let args = call.args.get(&body.pools.args).unwrap_or_default();
-        if op == RtOp::CompareBytes {
-            let [_, Arg::Value(left), _, Arg::Value(right)] = args else {
-                return Err(Error::Invalid("invalid compare_bytes lengths".into()));
-            };
-            let needed = match (self.constant(*left), self.constant(*right)) {
-                (Some(0), _) => Some(self.bytes(*right)),
-                (_, Some(0)) => Some(self.bytes(*left)),
-                (Some(a), Some(b)) => a.checked_add(b).map(Bytes::Fixed),
-                _ => None,
-            }
-            .ok_or_else(|| Error::Invalid("unproved MEM-30 comparison length".into()))?;
-            return Ok(Some((needed, table::COPY)));
-        }
-        let (work, stride) = match op {
-            RtOp::ZeroBytes => (table::COPY, 1),
-            RtOp::Crc32 => (table::CRC32, 1),
-            RtOp::Crc32c => (table::CRC32C, 1),
-            RtOp::Crc64Nvme => (table::CRC64, 1),
-            RtOp::Sha1Blocks => (table::SHA1, 1),
-            RtOp::Sha1Compress => (table::SHA1, 64),
-            RtOp::Sha256Blocks => (table::SHA256, 64),
-            RtOp::Sha512Blocks => (table::SHA512, 128),
-            RtOp::Xxh3Stripes => (table::XXH3, 64),
-            RtOp::Xxh3Blocks => (table::XXH3, 1024),
-            RtOp::Xxh3Short => {
-                if matches!(args.last(), Some(Arg::Value(len)) if self.constant(*len).is_some_and(|n| n <= 240))
-                {
-                    return Ok(None);
-                }
-                return Err(Error::Invalid("unproved short hash length".into()));
-            }
-            _ => return Ok(None),
-        };
-        let Some(Arg::Value(n)) = args.last() else {
-            return Err(Error::Invalid("missing bulk operation length".into()));
-        };
-        let needed = if stride == 1 {
-            self.bytes(*n)
-        } else {
-            let bytes = self
-                .constant(*n)
-                .and_then(|n| n.checked_mul(stride))
-                .ok_or_else(|| Error::Invalid("unproved block kernel byte count".into()))?;
-            Bytes::Fixed(bytes)
-        };
-        Ok(Some((needed, work)))
     }
 }

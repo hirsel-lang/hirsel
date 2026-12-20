@@ -50,6 +50,8 @@ impl Cost {
     }
 }
 
+const GENERATION_ROWS: usize = 1 << 16;
+
 pub(crate) type Verdict = (ContentHash, Cost);
 
 /// Owned by one verifier for one compiler. A shared listener retains only
@@ -72,14 +74,14 @@ impl BodyVerdicts {
     /// entire exchange, including its projection and final deadline check.
     pub fn admit<T>(
         &self,
-        check: impl FnOnce(VerifyCore<'_>) -> Result<T, AdmissionError>,
+        check: impl FnOnce(&VerifyCore<'_>) -> Result<T, AdmissionError>,
     ) -> Result<T, AdmissionError> {
-        let request = Runtime {
+        let request = VerifyCore {
             prior: self,
             wf: Default::default(),
             packs: Default::default(),
         };
-        let result = check(VerifyCore::Runtime(&request))?;
+        let result = check(&request)?;
         let checked = request.wf.into_inner().unwrap();
         if !checked.is_empty() {
             let mut rows = self.wf.lock().unwrap();
@@ -97,33 +99,19 @@ impl BodyVerdicts {
     }
 }
 
-pub struct Runtime<'a> {
+pub struct VerifyCore<'a> {
     pub(super) prior: &'a BodyVerdicts,
     wf: std::sync::Mutex<Vec<Verdict>>,
     pub(super) packs: std::sync::Mutex<packed::runtime::Cache>,
 }
 
-impl Runtime<'_> {
+impl VerifyCore<'_> {
     pub(super) fn record(&self, checked: impl IntoIterator<Item = Verdict>) {
         let mut pending = self.wf.lock().unwrap();
         let room = GENERATION_ROWS - pending.len();
         pending.extend(checked.into_iter().take(room));
     }
-}
 
-pub enum VerifyCore<'a> {
-    Dev {
-        frames: &'a mut DevFrames,
-        reread: bool,
-        /// Hold each pack the request reads until the Place reply (host-local I/O policy).
-        hold: bool,
-    },
-    Admission,
-    Runtime(&'a Runtime<'a>),
-    Strict,
-}
-
-impl VerifyCore<'_> {
     pub(super) fn check(
         &self,
         code: &hirsel_core_ir::release_recipe::BodyRef,
@@ -132,28 +120,21 @@ impl VerifyCore<'_> {
         budget: &Debit<'_>,
         deferred: Option<&mut Vec<Verdict>>,
     ) -> Result<(), AdmissionError> {
-        if matches!(self, Self::Strict) {
-            return Ok(hirsel_core_ir::wf::metering_strict_with_budget(
-                &body.module,
-                budget,
-            )?);
-        }
-        let verdict = match self {
-            Self::Runtime(rows) if body.constant_slots.is_empty() => Some((rows, code.body.hash)),
-            Self::Runtime(rows) => bound
+        let verdict = if body.constant_slots.is_empty() {
+            Some(code.body.hash)
+        } else {
+            bound
                 .filter(|values| values.len() == body.constant_slots.len())
                 .map(|values| {
-                    let key = ContentHash::of_parts(
+                    ContentHash::of_parts(
                         "hirsel.admission.bound-wf.v1",
                         std::iter::once(code.body.hash.0.as_slice())
                             .chain(values.iter().map(|(_, object)| object.0.as_slice())),
-                    );
-                    (rows, key)
-                }),
-            _ => None,
+                    )
+                })
         };
-        if let Some((rows, key)) = verdict
-            && let Some(cost) = rows.prior.wf.lock().unwrap().get(&key).copied()
+        if let Some(key) = verdict
+            && let Some(cost) = self.prior.wf.lock().unwrap().get(&key).copied()
             && cost.replay(budget)?
         {
             return Ok(());
@@ -161,12 +142,12 @@ impl VerifyCore<'_> {
         let before = Cost::remaining(budget);
         crate::trace::count("admission body WF checks", 1);
         hirsel_core_ir::wf::metering_with_budget(&body.module, budget)?;
-        if let Some((rows, key)) = verdict {
+        if let Some(key) = verdict {
             let checked = (key, Cost::measured(before, budget));
             if let Some(pending) = deferred {
                 pending.push(checked);
             } else {
-                rows.record([checked]);
+                self.record([checked]);
             }
         }
         Ok(())

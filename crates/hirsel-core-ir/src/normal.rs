@@ -114,6 +114,7 @@ pub enum Slot {
     Builtin(DefPath),
 }
 
+#[cfg(test)]
 impl Slot {
     pub fn identity(&self, module: &Module) -> Identity {
         match self {
@@ -125,6 +126,7 @@ impl Slot {
     }
 }
 
+#[cfg(test)]
 impl EncodedBody {
     pub fn hash(&self) -> ContentHash {
         ContentHash::of_parts(BODY_HASH_DOMAIN, [self.bytes.as_slice()])
@@ -138,10 +140,6 @@ struct Numbers {
 }
 
 impl Numbers {
-    fn number(&mut self, row: usize) -> (u32, bool) {
-        self.number_metered(row, None)
-    }
-
     fn number_metered(&mut self, row: usize, meter: Option<&PlanMeter<'_>>) -> (u32, bool) {
         if row >= self.by_row.len() {
             let additional = row + 1 - self.by_row.len();
@@ -466,7 +464,8 @@ pub struct FunctionAnnex {
     pub callable_parameters: Vec<u32>,
 }
 
-pub fn encode(module: &Module, root: FuncId) -> EncodedBody {
+#[cfg(test)]
+fn encode(module: &Module, root: FuncId) -> EncodedBody {
     encode_with_orders(module, root, |_| {})
 }
 
@@ -807,9 +806,9 @@ fn cached_closure_hash(
 
 mod packed;
 mod payload;
+pub use packed::PackedClosure;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use packed::PackedClosureBuilder;
-pub use packed::{PACK_MAGIC, PackedClosure};
 
 pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> DecodeResult<DecodedBody> {
     let (module, closures) = payload::decode_payload(bytes, budget)?;

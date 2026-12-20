@@ -59,7 +59,6 @@ pub fn runner_member(path: &hirsel_core_ids::DefPath, name: &str, toolchain: boo
 }
 
 pub struct Descriptor<'a> {
-    pub function: FuncId,
     pub source: FuncId,
     pub name: &'a [u8],
 }
@@ -205,7 +204,6 @@ pub fn descriptor<'a>(
                 .literal_bytes()
                 .ok_or(DecodeError::Malformed("invalid Serve descriptor name"))?;
             return Ok(Descriptor {
-                function,
                 source: source_member(module, function, budget)?,
                 name,
             });

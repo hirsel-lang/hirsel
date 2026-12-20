@@ -52,7 +52,8 @@ pub fn object_error(hash: ContentHash, error: io::Error) -> AdmissionError {
     }
 }
 
-pub fn read_stored_object(
+#[cfg(test)]
+pub(crate) fn read_stored_object(
     store: &CodeStore,
     kind: ObjectKind,
     object: &ObjectRef,

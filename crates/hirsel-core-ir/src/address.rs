@@ -129,7 +129,7 @@ pub fn builtin_semantics_number(definition: &hirsel_core_ids::DefPath) -> Option
     builtin_semantics::number(definition)
 }
 
-pub fn is_versioned_builtin(definition: &hirsel_core_ids::DefPath) -> bool {
+pub(crate) fn is_versioned_builtin(definition: &hirsel_core_ids::DefPath) -> bool {
     builtin_semantics::number(definition).is_some()
 }
 

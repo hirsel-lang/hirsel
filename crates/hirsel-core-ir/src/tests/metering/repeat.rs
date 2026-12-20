@@ -52,21 +52,19 @@ b3:
         source.replace(" = add ", " = wrapping_add "),
     ] {
         let valid = load("paid scalar repeat", &paid);
-        for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
-            verify(&valid, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-            let short = load(
-                "underpaid scalar repeat",
-                &paid.replace("const 4104", "const 4096"),
-            );
-            assert!(
-                matches!(verify(&short, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref why)) if why.contains("precharge"))
-            );
-        }
+        wf::metering_with_budget(&valid, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
+        let short = load(
+            "underpaid scalar repeat",
+            &paid.replace("const 4104", "const 4096"),
+        );
+        assert!(
+            matches!(wf::metering_with_budget(&short, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref why)) if why.contains("precharge"))
+        );
     }
 }
 
 #[test]
-pub(in crate::tests) fn strict_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count() {
+pub(in crate::tests) fn metering_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
 sig g0 = (&mut t0, u64, u8) -> ()
@@ -99,7 +97,7 @@ b4:
 }
 "#;
     let verify = |s: &str| {
-        wf::metering_strict_with_budget(
+        wf::metering_with_budget(
             &load("byte fill", s),
             &crate::decode::DecodeBudget::fixture().debit(),
         )
@@ -125,8 +123,7 @@ b4:
         .replace("lt v6, v1", "lt v6, v12");
     let fixture = load("locally read count", &loaded);
     wf::structural(&fixture, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-    wf::metering_strict_with_budget(&fixture, &crate::decode::DecodeBudget::fixture().debit())
-        .unwrap();
+    wf::metering_with_budget(&fixture, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
     for (forged, why) in [
         (
             loaded
@@ -141,12 +138,10 @@ b4:
     ] {
         let fixture = load(why, &forged);
         wf::structural(&fixture, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
             assert!(
-                matches!(verify(&fixture, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref e)) if e.contains("precharge")),
+                matches!(wf::metering_with_budget(&fixture, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref e)) if e.contains("precharge")),
                 "{why}"
             );
-        }
     }
 }
 
@@ -185,14 +180,14 @@ b3:
   return
 }
 "#;
-    let strict = |s: &str| {
+    let verify = |s: &str| {
         let module = load("aggregate repeat", s);
         wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        wf::metering_strict_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
+        wf::metering_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
     };
-    strict(source).unwrap();
+    verify(source).unwrap();
     assert!(matches!(
-        strict(&source.replace("8208", "8192")),
+        verify(&source.replace("8208", "8192")),
         Err(wf::Error::Invalid(_))
     ));
 }
@@ -236,17 +231,17 @@ b4:
   jump b1(v6)
 }
 "#;
-    let strict = |s: &str| {
+    let verify = |s: &str| {
         let module = load("dynamic fill", s);
         wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        wf::metering_strict_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
+        wf::metering_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
     };
-    strict(source).unwrap();
+    verify(source).unwrap();
     for forged in [
         source.replace("saturating_mul v2, v3", "wrapping_mul v2, v3"),
         source.replace("{ x: u64, y: u64 }", "{ x: u64, y: u64, z: u64, w: u64 }"),
     ] {
-        assert!(matches!(strict(&forged), Err(wf::Error::Invalid(_))));
+        assert!(matches!(verify(&forged), Err(wf::Error::Invalid(_))));
     }
 }
 
@@ -295,9 +290,7 @@ b4:
     for (why, paid) in [("variable start", source.to_owned()), ("zero start", zero)] {
         let module = load(why, &paid);
         wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
-            verify(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        }
+        wf::metering_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         for (forged, how) in [
             (
                 paid.replace("saturating_mul v2, v9", "saturating_mul v1, v9"),
@@ -310,12 +303,10 @@ b4:
             (paid.replace("const 8", "const 4"), "short"),
         ] {
             let module = load(how, &forged);
-            for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
-                assert!(
-                    matches!(verify(&module, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref e)) if e.contains("precharge")),
-                    "{why}: {how}"
-                );
-            }
+            assert!(
+                matches!(wf::metering_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref e)) if e.contains("precharge")),
+                "{why}: {how}"
+            );
         }
     }
 }
@@ -345,25 +336,23 @@ b3:
   return
 }
 "#;
-    for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
-        let result = verify(
-            &load("zero-sized repeat", source),
-            &crate::decode::DecodeBudget::fixture().debit(),
-        );
-        assert!(
-            matches!(result, Err(wf::Error::Invalid(ref why)) if why.contains("cycle")),
-            "{result:?}"
-        );
-        let dropped = source
-            .replace("  jump b1(v1)\n", "  jump b3\n")
-            .replace("  branch v6, b2, b3\n", "  unreachable\n")
-            .replace("  jump b1(v8)\n", "  unreachable\n");
-        verify(
-            &load("dropped repeat", &dropped),
-            &crate::decode::DecodeBudget::fixture().debit(),
-        )
-        .unwrap();
-    }
+    let result = wf::metering_with_budget(
+        &load("zero-sized repeat", source),
+        &crate::decode::DecodeBudget::fixture().debit(),
+    );
+    assert!(
+        matches!(result, Err(wf::Error::Invalid(ref why)) if why.contains("cycle")),
+        "{result:?}"
+    );
+    let dropped = source
+        .replace("  jump b1(v1)\n", "  jump b3\n")
+        .replace("  branch v6, b2, b3\n", "  unreachable\n")
+        .replace("  jump b1(v8)\n", "  unreachable\n");
+    wf::metering_with_budget(
+        &load("dropped repeat", &dropped),
+        &crate::decode::DecodeBudget::fixture().debit(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -406,20 +395,18 @@ b4:
 "#;
     let valid = load("columns fill", source);
     wf::module(&valid).unwrap();
-    for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
-        verify(&valid, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
-        for (old, new) in [
-            ("saturating_mul v1", "saturating_mul v3"),
-            ("saturating_mul", "wrapping_mul"),
-            ("v1, v4", "v1, v2"),
-            ("const 6", "const 12"),
-            ("(v5, v6, v7)", "(v5, v6, v3)"),
-        ] {
-            let forged = load("wrong column charge", &source.replace(old, new));
-            assert!(
-                matches!(verify(&forged, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref why)) if why.contains("precharge")),
-                "{new}"
-            );
-        }
+    wf::metering_with_budget(&valid, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
+    for (old, new) in [
+        ("saturating_mul v1", "saturating_mul v3"),
+        ("saturating_mul", "wrapping_mul"),
+        ("v1, v4", "v1, v2"),
+        ("const 6", "const 12"),
+        ("(v5, v6, v7)", "(v5, v6, v3)"),
+    ] {
+        let forged = load("wrong column charge", &source.replace(old, new));
+        assert!(
+            matches!(wf::metering_with_budget(&forged, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref why)) if why.contains("precharge")),
+            "{new}"
+        );
     }
 }

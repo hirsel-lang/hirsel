@@ -742,10 +742,6 @@ impl Rel {
         self.pairs.is_empty()
     }
 
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, (Term, Term)> {
-        self.pairs.iter()
-    }
-
     #[inline(always)]
     pub(super) fn as_slice(&self) -> &[(Term, Term)] {
         self.pairs.as_slice()

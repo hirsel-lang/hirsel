@@ -7,7 +7,7 @@ use hirsel_core_layout::{FuncRef, PtRef, RefVisit, Shape, SigRef, TypeRef};
 #[cfg(any(test, feature = "test-fixtures"))]
 use std::collections::{HashMap, HashSet};
 
-pub const PACK_MAGIC: &[u8] = b"HIRPACK\0\x03\x00";
+const PACK_MAGIC: &[u8] = b"HIRPACK\0\x03\x00";
 
 type TypeHooks = [Option<FuncRef>; 4];
 

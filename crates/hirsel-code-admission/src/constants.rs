@@ -1,6 +1,6 @@
 use super::VerifyCore;
 use super::types::{BodySummary, bind_module_constants};
-use super::{AdmissionError, ObjectKind, dev_frames, require_object};
+use super::{AdmissionError, ObjectKind, require_object};
 use crate::fast_map::Closure;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::Group;
@@ -20,7 +20,6 @@ pub(super) fn bind_constant_slots(
     verify_core: &VerifyCore<'_>,
     first_wf_err: &mut Option<AdmissionError>,
     entry_candidate: &mut Option<(usize, DecodedBody, std::sync::Arc<Annex>)>,
-    frames: &mut dev_frames::Frames<'_>,
     load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<DecodedBody, AdmissionError>,
 ) -> Result<(), AdmissionError> {
     use hirsel_core_ir::StaticValue;
@@ -85,9 +84,6 @@ pub(super) fn bind_constant_slots(
             bind_entry_constants(entry_candidate, at, body);
             continue;
         }
-        // A pair that bound these exact value objects and passed WF before
-        // binds again without its decode: the checks below read only those
-        // bytes. A changed or missing row takes the full path and its refusal.
         let fact = body
             .constant_slots
             .iter()
@@ -99,28 +95,7 @@ pub(super) fn bind_constant_slots(
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
-            .filter(|rows| rows.len() == body.constant_slots.len())
-            .map(|rows| dev_frames::Frames::bound_fact(pair, rows));
-        if let Some(fact) = &fact
-            && frames.bound_before(fact)
-        {
-            crate::trace::count("admission constant pairs replayed", 1);
-            for (_, object) in &fact.1 {
-                require_object(closure, ObjectKind::Value, *object)?;
-            }
-            for (hash, object) in &fact.1 {
-                budget.reserve(&mut body.values, 1).map_err(|e| {
-                    AdmissionError::from(e).with_limit_context(
-                        Some(root),
-                        Some(ObjectKind::Value),
-                        Some(*object),
-                    )
-                })?;
-                body.values.push(by_hash[hash].1.clone());
-            }
-            bind_entry_constants(entry_candidate, at, body);
-            continue;
-        }
+            .filter(|rows| rows.len() == body.constant_slots.len());
         let body_scratch = budget.scratch();
         let mut loaded;
         let decoded = match entry_candidate.as_mut() {
@@ -155,18 +130,8 @@ pub(super) fn bind_constant_slots(
             body.values.push(value.clone());
             bind_value(module, &recipes, path, hash, value)?;
         }
-        match verify_core.check(
-            pair,
-            decoded,
-            fact.as_ref().map(|f| f.1.as_slice()),
-            &budget.scratch(),
-            None,
-        ) {
-            Ok(()) => {
-                if let Some(fact) = fact {
-                    frames.record_bound(fact);
-                }
-            }
+        match verify_core.check(pair, decoded, fact.as_deref(), &budget.scratch(), None) {
+            Ok(()) => {}
             Err(err @ AdmissionError::Limit(..)) => {
                 return Err(err.with_limit_context(
                     Some(root),

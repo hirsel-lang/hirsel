@@ -199,8 +199,8 @@ impl RefFacts {
         Self {
             contradiction: v.contradiction,
             consts: v.consts.iter().map(|(&k, &val)| (k, val)).collect(),
-            lt: v.lt.iter().copied().collect(),
-            le: v.le.iter().copied().collect(),
+            lt: v.lt.as_slice().iter().copied().collect(),
+            le: v.le.as_slice().iter().copied().collect(),
             eq: v.eq.iter().copied().collect(),
             ne: v.ne.iter().copied().collect(),
             no_wrap_add: v.no_wrap_add.iter().copied().collect(),

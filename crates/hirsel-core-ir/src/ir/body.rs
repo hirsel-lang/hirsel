@@ -2,6 +2,7 @@ use super::{
     AddressInfo, Anchor, Arg, Block, CallSite, CompactRoot, Edge, Inst, PlaceTy, Step, SwitchArm,
     Terminator, Ty, ValueId,
 };
+#[cfg(test)]
 use super::{Identity, InstanceId, Module};
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Pools {
@@ -26,6 +27,7 @@ pub struct Body {
     pub pools: Pools,
     pub compact_roots: Vec<CompactRoot>,
 }
+#[cfg(test)]
 impl Module {
     pub fn identity(&self, instance: InstanceId) -> Identity {
         let key = &self.instances[instance.index()];

@@ -154,7 +154,8 @@ impl<'a> Abi<'a> {
         self.format_line(symbol, mode)
     }
 
-    pub fn contained_line(&self, symbol: &str) -> String {
+    #[cfg(test)]
+    pub(crate) fn contained_line(&self, symbol: &str) -> String {
         self.format_line(symbol, "contained")
     }
 

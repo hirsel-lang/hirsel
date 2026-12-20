@@ -75,14 +75,11 @@ pub(crate) struct Request<'a> {
 
 impl<'a> Request<'a> {
     pub(crate) fn new(
-        verifier: &VerifyCore<'a>,
+        verifier: &'a VerifyCore<'_>,
         recipe: &Recipe,
         prepared: Option<PreparedEvidence<'_>>,
     ) -> Result<Option<Self>, AdmissionError> {
-        let VerifyCore::Runtime(rows) = verifier else {
-            return Ok(None);
-        };
-        let Some(cache) = &rows.prior.packs else {
+        let Some(cache) = &verifier.prior.packs else {
             return Ok(None);
         };
         // The installed digest authenticates the library's supplier table.
@@ -101,7 +98,7 @@ impl<'a> Request<'a> {
         Ok(Some(Self {
             cache,
             scope,
-            pending: &rows.packs,
+            pending: &verifier.packs,
         }))
     }
 
@@ -147,7 +144,7 @@ impl<'a> Request<'a> {
         for (&idx, row) in members.iter().zip(&pack.rows) {
             budget.check()?;
             engine::visit_installed(&row.requirements, |req| {
-                dev_frames::check_requirement(
+                frames::check_requirement(
                     req,
                     &row.summary.identity,
                     recipe,

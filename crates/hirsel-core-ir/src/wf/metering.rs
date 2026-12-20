@@ -1,67 +1,9 @@
 use super::*;
 
 mod bulk;
-mod cursor;
 mod repeat;
 
 mod scopes;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub enum Cycles {
-    Off,
-    Scalar,
-    Local,
-    Reentrant,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Checks {
-    pub cycles: Cycles,
-    pub repeats: bool,
-    pub zero_bytes: bool,
-    pub copies: bool,
-    pub allocations: bool,
-    pub comparisons: bool,
-    pub kernels: bool,
-    pub short_hashes: bool,
-    pub scopes: bool,
-}
-
-impl Checks {
-    pub const ADMISSION: Self = Self {
-        cycles: Cycles::Scalar,
-        repeats: true,
-        zero_bytes: true,
-        copies: false,
-        allocations: false,
-        comparisons: false,
-        kernels: false,
-        short_hashes: false,
-        scopes: true,
-    };
-    pub const STRICT: Self = Self {
-        cycles: Cycles::Reentrant,
-        repeats: true,
-        zero_bytes: true,
-        copies: true,
-        allocations: true,
-        comparisons: true,
-        kernels: true,
-        short_hashes: true,
-        scopes: true,
-    };
-    pub const NONE: Self = Self {
-        cycles: Cycles::Off,
-        repeats: false,
-        zero_bytes: false,
-        copies: false,
-        allocations: false,
-        comparisons: false,
-        kernels: false,
-        short_hashes: false,
-        scopes: false,
-    };
-}
 
 #[cfg(test)]
 pub fn module(m: &Module) -> R {
@@ -69,20 +11,8 @@ pub fn module(m: &Module) -> R {
 }
 
 pub fn metering_with_budget(m: &Module, budget: &Debit<'_>) -> Result<(), Error> {
-    metering_checks_with_budget(m, budget, Checks::ADMISSION)
-}
-
-pub fn metering_strict_with_budget(m: &Module, budget: &Debit<'_>) -> Result<(), Error> {
-    metering_checks_with_budget(m, budget, Checks::STRICT)
-}
-
-pub fn metering_checks_with_budget(
-    m: &Module,
-    budget: &Debit<'_>,
-    checks: Checks,
-) -> Result<(), Error> {
     #[cfg(test)]
-    super::guard_kill::record(m, checks);
+    super::guard_kill::record(m);
     structural(m, budget)?;
     for f in &m.functions {
         if let Some(b) = &f.body {
@@ -99,10 +29,10 @@ pub fn metering_checks_with_budget(
             }
         }
     }
-    check(m, budget, checks)
+    check(m, budget)
 }
 
-fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Error> {
+fn check(module: &Module, budget: &Debit<'_>) -> Result<(), Error> {
     let scratch = budget.scratch();
     let mut entries = Vec::new();
     scratch.reserve(&mut entries, module.functions.len())?;
@@ -132,24 +62,14 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
         incoming[to] += 1;
         Ok(())
     };
-    let reentrant = checks.cycles == Cycles::Reentrant;
     let mut layouts = repeat::Layouts::new(&scratch);
     for (fi, function) in module.functions.iter().enumerate() {
         let Some(body) = &function.body else { continue };
         let local = scratch.scratch();
-        if checks.scopes {
-            scopes::check(module, body, &local)?;
-        }
+        scopes::check(module, body, &local)?;
         let facts = bulk::Facts::new(body, &local)?;
-        let mut paid =
-            repeat::paid_repeats(module, body, &facts, &mut layouts, checks.repeats, &local)?;
-        facts.check_operations(module, &mut layouts, body, checks, &paid, &local)?;
-        if checks.cycles == Cycles::Off {
-            continue;
-        }
-        if checks.cycles >= Cycles::Local {
-            cursor::paid_latches(module, &mut layouts, body, &facts, &mut paid, &local)?;
-        }
+        let paid = repeat::paid_repeats(module, body, &facts, &mut layouts, &local)?;
+        facts.check_operations(body, &local)?;
         let entry = entries[fi];
         connect(external, entry)?;
         'blocks: for (bi, block) in body.blocks.iter().enumerate() {
@@ -161,77 +81,23 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
                     connect(node, entry + fail.index())?;
                 }
                 if let Inst::Call { call } = *inst
-                    && facts.positive_work(body, &body.calls[call.index()])
+                    && let Callee::Direct(f) = body.calls[call.index()].callee
+                    && module.functions[f.index()].body.is_some()
                 {
-                    continue 'blocks;
+                    connect(node, entries[f.index()])?;
                 }
-                match *inst {
-                    Inst::Step { .. } => continue 'blocks,
-                    Inst::Call { call } => match body.calls[call.index()].callee {
-                        Callee::Direct(f) if module.functions[f.index()].body.is_some() => {
-                            connect(node, entries[f.index()])?;
-                        }
-                        Callee::Direct(_)
-                        | Callee::Indirect(_)
-                        | Callee::PackExport(_)
-                        | Callee::Closure(_) => {
-                            if reentrant {
-                                connect(node, external)?;
-                            }
-                        }
-                        Callee::Runtime(
-                            RtOp::WorkSteps
-                            | RtOp::StepEnter
-                            | RtOp::StepEnterClamped
-                            | RtOp::StepLeave
-                            | RtOp::StepCatch
-                            | RtOp::ByteCapacity { .. }
-                            | RtOp::ReleaseStaticBytes
-                            | RtOp::ZeroBytes
-                            | RtOp::CompareBytes
-                            | RtOp::Crc32
-                            | RtOp::Crc32c
-                            | RtOp::Crc64Nvme
-                            | RtOp::TelemetryEmit
-                            | RtOp::TelemetryOpen
-                            | RtOp::TelemetryClose
-                            | RtOp::TelemetryAdd
-                            | RtOp::TelemetryDrain
-                            | RtOp::TelemetryCell
-                            | RtOp::ProfMark
-                            | RtOp::ProfLink
-                            | RtOp::ProfUnitState
-                            | RtOp::ProfCount
-                            | RtOp::Sha1Blocks
-                            | RtOp::Sha1Compress
-                            | RtOp::Sha256Blocks
-                            | RtOp::Sha512Blocks
-                            | RtOp::Xxh3Stripes
-                            | RtOp::Xxh3Blocks
-                            | RtOp::Xxh3Short,
-                        ) => {}
-                        Callee::Runtime(_) if reentrant => connect(node, external)?,
-                        Callee::Runtime(_) => {}
-                    },
-                    Inst::Drop { .. } | Inst::Release { .. } if reentrant => {
-                        connect(node, external)?
-                    }
-                    _ => {}
-                }
-                if checks.cycles == Cycles::Scalar
-                    && !matches!(
-                        inst,
-                        Inst::Const { .. }
-                            | Inst::Unary { .. }
-                            | Inst::Binary { .. }
-                            | Inst::IntArith { .. }
-                            | Inst::Compare { .. }
-                            | Inst::Convert { .. }
-                            | Inst::LoopIteration
-                            | Inst::StackCheck { .. }
-                            | Inst::BuiltinUse { .. }
-                    )
-                {
+                if !matches!(
+                    inst,
+                    Inst::Const { .. }
+                        | Inst::Unary { .. }
+                        | Inst::Binary { .. }
+                        | Inst::IntArith { .. }
+                        | Inst::Compare { .. }
+                        | Inst::Convert { .. }
+                        | Inst::LoopIteration
+                        | Inst::StackCheck { .. }
+                        | Inst::BuiltinUse { .. }
+                ) {
                     continue 'blocks;
                 }
             }
@@ -261,9 +127,6 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
                 _ => {}
             }
         }
-    }
-    if checks.cycles == Cycles::Off {
-        return Ok(());
     }
     let mut pending = Vec::new();
     scratch.reserve(&mut pending, size)?;
@@ -313,12 +176,10 @@ mod tests {
             depth: usize::MAX,
             deadline: None,
         });
-        for checks in [Checks::ADMISSION, Checks::STRICT] {
-            assert!(matches!(
-                check(&module, &budget.debit(), checks),
-                Err(Error::Limit(DecodeLimit::Bytes { limit: 1, .. }))
-            ));
-            check(&module, &DecodeBudget::fixture().debit(), checks).unwrap();
-        }
+        assert!(matches!(
+            check(&module, &budget.debit()),
+            Err(Error::Limit(DecodeLimit::Bytes { limit: 1, .. }))
+        ));
+        check(&module, &DecodeBudget::fixture().debit()).unwrap();
     }
 }

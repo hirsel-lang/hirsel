@@ -5,7 +5,6 @@ use super::{
 use crate::PreparedEvidence;
 use crate::fast_map::Closure;
 use crate::fast_map::FxHashMap;
-use crate::identity_ids::{IdentityId, IdentityIds};
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::address::{Binding, Group};
@@ -57,9 +56,7 @@ pub(super) fn check_bindings(
     groups: &[Arc<Group>],
     group_hashes: &[ContentHash],
     group_is_loose: &[bool],
-    group_addresses: &[Option<Arc<[ContentHash]>>],
     bodies: &[BodySummary],
-    ids: &[IdentityIds],
     semantics: &impl BackendSemantics,
     retained: &Debit<'_>,
     closure: &mut Closure,
@@ -70,7 +67,7 @@ pub(super) fn check_bindings(
 ) -> Result<(), AdmissionError> {
     let scratch = retained.scratch();
     let budget = &scratch;
-    let index = index(recipe, groups, group_hashes, group_addresses, budget)?;
+    let index = index(recipe, groups, group_hashes, budget)?;
     let group_by_hash: FxHashMap<ContentHash, usize> = group_hashes
         .iter()
         .enumerate()
@@ -188,23 +185,20 @@ pub(super) fn check_bindings(
                     budget.check()?;
                     let ordinal = indexed.body.ok_or(AdmissionError::Missing(row.body))?;
                     let body = &bodies[ordinal];
-                    let body_ids = &ids[ordinal];
                     reach_body(recipe, ordinal, &mut body_reached, closure)?;
                     record_identity(
                         &mut identities,
-                        (body_ids.body, body.identity.as_ref()),
+                        body.identity.as_ref(),
                         BoundIdentity::Member(indexed.address),
                         &mut conflict,
                         budget,
                     )?;
-                    for ((slot, &slot_id), target) in
-                        body.slots.iter().zip(&body_ids.slots[..]).zip(&row.slots)
-                    {
+                    for (slot, target) in body.slots.iter().zip(&row.slots) {
                         budget.check()?;
                         if let Binding::Builtin(version) = target {
                             let distinct = record_identity(
                                 &mut identities,
-                                (slot_id, &slot.identity),
+                                &slot.identity,
                                 BoundIdentity::Builtin(*version),
                                 &mut conflict,
                                 budget,
@@ -232,7 +226,6 @@ pub(super) fn check_bindings(
             let indexed = &members[group][member];
             let body = indexed.body.ok_or(AdmissionError::Missing(row.body))?;
             let decoded = &bodies[body];
-            let body_ids = &ids[body];
             reach_body(recipe, body, &mut body_reached, closure)?;
             let identity = decoded.identity.as_ref();
             if previous.is_some_and(|prev| prev >= identity) {
@@ -241,7 +234,7 @@ pub(super) fn check_bindings(
             previous = Some(identity);
             record_identity(
                 &mut identities,
-                (body_ids.body, identity),
+                identity,
                 BoundIdentity::Member(indexed.address),
                 &mut conflict,
                 budget,
@@ -254,10 +247,7 @@ pub(super) fn check_bindings(
             let mut foreign_module: Option<(std::sync::Arc<DecodedBody>, Debit<'_>)> = None;
             for (slot_index, target) in row.slots.iter().enumerate() {
                 budget.check()?;
-                let slot = decoded
-                    .slots
-                    .get(slot_index)
-                    .map(|slot| (slot, body_ids.slots[slot_index]));
+                let slot = decoded.slots.get(slot_index);
                 if (slot_index >= decoded.slots.len()) != matches!(target, Binding::Value(_)) {
                     binding.get_or_insert("a value binds exactly the constant slots");
                     continue;
@@ -345,7 +335,7 @@ pub(super) fn check_bindings(
                                     pending.push(target.group);
                                 }
                             }
-                            if let Some((slot, slot_id)) = slot {
+                            if let Some(slot) = slot {
                                 if slot.identity != function.function.identity
                                     || slot.signature.is_none()
                                 {
@@ -372,7 +362,7 @@ pub(super) fn check_bindings(
                                 }
                                 record_identity(
                                     &mut identities,
-                                    (slot_id, &slot.identity),
+                                    &slot.identity,
                                     BoundIdentity::Foreign(address),
                                     &mut conflict,
                                     budget,
@@ -400,10 +390,10 @@ pub(super) fn check_bindings(
                         target
                     }
                     Binding::Builtin(version) => {
-                        if let Some((slot, slot_id)) = slot {
+                        if let Some(slot) = slot {
                             let distinct = record_identity(
                                 &mut identities,
-                                (slot_id, &slot.identity),
+                                &slot.identity,
                                 BoundIdentity::Builtin(version),
                                 &mut conflict,
                                 budget,
@@ -425,12 +415,7 @@ pub(super) fn check_bindings(
                 };
                 if let (Some(slot), Some(body)) = (slot, members[target.group][target.member].body)
                 {
-                    check_member(
-                        slot,
-                        (&bodies[body], ids[body].body),
-                        &mut binding,
-                        &mut conflict,
-                    );
+                    check_member(slot, &bodies[body], &mut binding, &mut conflict);
                 }
             }
         }
@@ -548,8 +533,8 @@ pub(super) fn check_bindings(
         .expect("walked entry body");
     check_launch(recipe, entry_body, bodies, entry_candidate, budget)?;
     let accepts_place_links = identities
-        .values()
-        .any(|(_, identity)| identity.definition.is_core("places.accept"));
+        .keys()
+        .any(|identity| identity.definition.is_core("places.accept"));
     if recipe.launch.accepts_place_links != accepts_place_links {
         return Err(AdmissionError::Binding(
             "place link acceptance differs from the closure",
@@ -683,7 +668,6 @@ fn index(
     recipe: &Recipe,
     groups: &[Arc<Group>],
     group_hashes: &[ContentHash],
-    group_addresses: &[Option<Arc<[ContentHash]>>],
     budget: &Debit<'_>,
 ) -> Result<GroupIndex, AdmissionError> {
     charge_rows::<Vec<Member>>(budget, groups.len())?;
@@ -710,7 +694,6 @@ fn index(
     let mut members = Vec::with_capacity(groups.len());
     for (group, rows) in groups.iter().enumerate() {
         let group_hash = group_hashes[group];
-        let cached_addrs = group_addresses.get(group).and_then(|a| a.as_deref());
         let mut indexed = Vec::with_capacity(rows.members.len());
         for (member, row) in rows.members.iter().enumerate() {
             budget.check()?;
@@ -726,9 +709,7 @@ fn index(
                     },
                 )
             })?;
-            let address = cached_addrs
-                .and_then(|addrs| addrs.get(member).copied())
-                .unwrap_or_else(|| Group::member_address(group_hash, ordinal));
+            let address = Group::member_address(group_hash, ordinal);
             if addresses
                 .insert(address, MemberIndex { group, member })
                 .is_some()
@@ -743,11 +724,9 @@ fn index(
     Ok(GroupIndex { members, addresses })
 }
 
-/// Identities are keyed by their exact ids (`identity_ids`): equal ids are
-/// equal identities. Return whether this admission has a new target to check.
 fn record_identity<'a>(
-    identities: &mut FxHashMap<IdentityId, (BoundIdentity, &'a Identity)>,
-    (id, identity): (IdentityId, &'a Identity),
+    identities: &mut FxHashMap<&'a Identity, BoundIdentity>,
+    identity: &'a Identity,
     target: BoundIdentity,
     conflict: &mut Option<&'a Identity>,
     budget: &Debit<'_>,
@@ -755,7 +734,7 @@ fn record_identity<'a>(
     if !matches!(target, BoundIdentity::Member(_)) {
         charge_map::<&Identity, BoundIdentity>(budget, 1)?;
     }
-    if let Some((previous, _)) = identities.insert(id, (target, identity)) {
+    if let Some(previous) = identities.insert(identity, target) {
         if previous == target {
             return Ok(false);
         }
@@ -765,12 +744,12 @@ fn record_identity<'a>(
 }
 
 fn check_member<'a>(
-    (slot, slot_id): (&'a SlotContract, IdentityId),
-    (target, target_id): (&BodySummary, IdentityId),
+    slot: &'a SlotContract,
+    target: &BodySummary,
     binding: &mut Option<&'static str>,
     conflict: &mut Option<&'a Identity>,
 ) {
-    if slot_id != target_id || slot.signature.is_none() {
+    if slot.identity != *target.identity || slot.signature.is_none() {
         binding.get_or_insert("slot identity differs from its bound member");
     } else if slot.signature != Some(target.signature) {
         conflict.get_or_insert(&slot.identity);
@@ -941,7 +920,7 @@ pub fn send_order(
 ) -> Result<Vec<usize>, AdmissionError> {
     let work = budget.scratch();
     let loose_hashes: Vec<ContentHash> = recipe.groups.iter().map(|g| g.hash).collect();
-    let GroupIndex { addresses, .. } = index(recipe, groups, &loose_hashes, &[], &work)?;
+    let GroupIndex { addresses, .. } = index(recipe, groups, &loose_hashes, &work)?;
     let count = groups.len();
     charge_rows::<Vec<usize>>(&work, count)?;
     charge_rows::<usize>(&work, count.saturating_mul(2))?;

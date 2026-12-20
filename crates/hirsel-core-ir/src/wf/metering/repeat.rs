@@ -1,7 +1,6 @@
 use super::*;
 use bulk::Bytes;
 use hirsel_core_ids::work_steps::{Work, table};
-use hirsel_core_layout::storage::StorageBytes;
 use hirsel_core_layout::{FieldTy, RecipeRow};
 
 pub(super) struct Layouts<'s, 'b> {
@@ -25,20 +24,6 @@ impl<'s, 'b> Layouts<'s, 'b> {
         ))
     }
 
-    pub(super) fn storage(
-        &mut self,
-        m: &Module,
-        form: &FieldTy,
-    ) -> Result<Option<StorageBytes>, Error> {
-        let rows = self.rows(m)?;
-        Ok(StorageBytes::of(
-            hirsel_core_layout::PhysicalLayout::Native64,
-            &m.types,
-            rows,
-            form,
-        ))
-    }
-
     fn rows(&mut self, m: &Module) -> Result<&[RecipeRow], Error> {
         if self.rows.is_none() {
             self.rows = Some(crate::wf::own_names::layouts(m, self.scratch)?);
@@ -52,7 +37,6 @@ pub(super) fn paid_repeats(
     body: &Body,
     facts: &bulk::Facts<'_>,
     layouts: &mut Layouts<'_, '_>,
-    refuse: bool,
     budget: &Debit<'_>,
 ) -> Result<Vec<bool>, Error> {
     let mut paid = Vec::new();
@@ -68,7 +52,6 @@ pub(super) fn paid_repeats(
                 layouts,
                 bi,
                 &body.edges[edge.index()],
-                refuse,
                 budget,
             )?
         {
@@ -196,7 +179,6 @@ fn repeat(
     layouts: &mut Layouts<'_, '_>,
     pre: usize,
     entry: &Edge,
-    refuse: bool,
     budget: &Debit<'_>,
 ) -> Result<Option<usize>, Error> {
     let Some(Repeat {
@@ -217,9 +199,6 @@ fn repeat(
         work,
         budget,
     )? {
-        if !refuse {
-            return Ok(None);
-        }
         return Err(Error::Invalid(format!(
             "b{}: element repeat lacks matching MEM-30 precharge",
             entry.target.index()

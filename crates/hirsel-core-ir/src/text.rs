@@ -40,7 +40,7 @@ names!(ScalarUnaryOp {
 });
 
 impl ConvertMode {
-    pub const fn has_flag(self) -> bool {
+    const fn has_flag(self) -> bool {
         matches!(self, Self::TryNarrow | Self::FloatToInt)
     }
 }
@@ -269,7 +269,7 @@ impl<'a> Line<'a> {
     }
 }
 
-pub fn parse_constant(t: Ty, s: &str) -> Result<u64, String> {
+fn parse_constant(t: Ty, s: &str) -> Result<u64, String> {
     let bad = || format!("constant `{s}` does not fit {t:?}");
     if let Some(hex) = s.strip_prefix("0x") {
         if !(t.is_float() || matches!(t, Ty::Ptr(_))) {

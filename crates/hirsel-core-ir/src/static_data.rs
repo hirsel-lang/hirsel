@@ -20,7 +20,7 @@ impl Static {
         }
     }
 
-    pub fn compact_window(&self) -> Option<(&[u8], hirsel_core_layout::Width)> {
+    pub(crate) fn compact_window(&self) -> Option<(&[u8], hirsel_core_layout::Width)> {
         let bytes = self.literal_bytes()?;
         let (header, data) = bytes.split_at_checked(16)?;
         let used = u64::from_le_bytes(header[..8].try_into().ok()?);
@@ -70,14 +70,14 @@ pub fn bound_static(ty: &FieldTy, value: StaticValue) -> Static {
     }
 }
 
-pub fn static_bytes(bytes: &[u8]) -> Vec<u8> {
+fn static_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + bytes.len());
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
     out
 }
 
-pub fn value_bytes(
+fn value_bytes(
     ty: &FieldTy,
     value: &StaticValue,
     shapes: &[Row],
@@ -118,8 +118,8 @@ pub fn value_bytes(
     }
 }
 
-pub const VALUE_HASH_DOMAIN: &str = "hirsel.code-value.v1";
-pub const SCALAR_CLOSURE_DOMAIN: &str = "hirsel.core-closure.v4";
+const VALUE_HASH_DOMAIN: &str = "hirsel.code-value.v1";
+pub(crate) const SCALAR_CLOSURE_DOMAIN: &str = "hirsel.core-closure.v4";
 pub const VALUE_OBJECT_DOMAIN: &str = "hirsel.code-value-object.v1";
 const VALUE_MAGIC: &[u8] = b"HIRVALUE\0\x01\x00";
 

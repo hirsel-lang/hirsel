@@ -1,6 +1,6 @@
 use crate::{
-    AdmissionError, BodyVerdicts, DevFrames, NativeSemantics, ObjectKey, ObjectKind, VerifyCore,
-    limits, verify_release,
+    AdmissionError, BodyVerdicts, NativeSemantics, ObjectKey, ObjectKind, VerifyCore, limits,
+    verify_release,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::{Group, Member};
@@ -138,7 +138,7 @@ b0:
     fn verify(
         &self,
         objects: &BTreeMap<ObjectKey, Vec<u8>>,
-        verify_core: VerifyCore<'_>,
+        verify_core: &VerifyCore<'_>,
     ) -> Result<(), AdmissionError> {
         self.verify_under(objects, verify_core, &limits::control_limits())
     }
@@ -146,7 +146,7 @@ b0:
     fn verify_under(
         &self,
         objects: &BTreeMap<ObjectKey, Vec<u8>>,
-        verify_core: VerifyCore<'_>,
+        verify_core: &VerifyCore<'_>,
         limits: &crate::AdmissionLimits,
     ) -> Result<(), AdmissionError> {
         let budget = limits::budget(limits, None);
@@ -184,8 +184,8 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
 
     // Normal-hit positive control: fresh admission and repeated runtime admission
     // with matching body bytes succeed and reuse the recorded verdict.
-    release
-        .verify(&release.objects, VerifyCore::Admission)
+    BodyVerdicts::default()
+        .admit(|verify| release.verify(&release.objects, verify))
         .expect("fresh admission with matching digest must pass");
     let verdicts = BodyVerdicts::default();
     verdicts
@@ -195,29 +195,6 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
         .admit(|verify| release.verify(&release.objects, verify))
         .expect("second runtime admission with matching bytes must hit");
 
-    // DevFrames positive normal-hit control (reread enabled).
-    let mut frames = DevFrames::default();
-    release
-        .verify(
-            &release.objects,
-            VerifyCore::Dev {
-                frames: &mut frames,
-                reread: true,
-                hold: false,
-            },
-        )
-        .expect("first dev admission must pass");
-    release
-        .verify(
-            &release.objects,
-            VerifyCore::Dev {
-                frames: &mut frames,
-                reread: true,
-                hold: false,
-            },
-        )
-        .expect("second dev admission with matching bytes must hit");
-
     // Negative control 1: same-length mutated body bytes under the old claimed digest.
     let mut mutated_same_len = release.objects.clone();
     let bytes = mutated_same_len.get_mut(&body_key).unwrap();
@@ -225,30 +202,18 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
     bytes[last] ^= 0x01;
 
     assert!(matches!(
-        release.verify(&mutated_same_len, VerifyCore::Admission),
+        BodyVerdicts::default().admit(|verify| release.verify(&mutated_same_len, verify)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
     assert!(matches!(
         verdicts.admit(|verify| release.verify(&mutated_same_len, verify)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
-    assert!(matches!(
-        release.verify(
-            &mutated_same_len,
-            VerifyCore::Dev {
-                frames: &mut frames,
-                reread: true,
-                hold: false,
-            }
-        ),
-        Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
-    ));
-
     // Negative control 2: length-altered mutated body bytes under the old claimed digest.
     let mut mutated_longer = release.objects.clone();
     mutated_longer.get_mut(&body_key).unwrap().push(0);
     assert!(matches!(
-        release.verify(&mutated_longer, VerifyCore::Admission),
+        BodyVerdicts::default().admit(|verify| release.verify(&mutated_longer, verify)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
     assert!(matches!(
@@ -258,20 +223,13 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
 }
 
 #[test]
-fn dev_admission_under_local_limits_refuses_each_changed_remembered_object() {
+fn runtime_admission_under_local_limits_refuses_each_changed_object() {
     let release = MinimalRelease::build();
     let local = limits::local_admission_limits();
-    let mut frames = DevFrames::default();
-    fn dev(frames: &mut DevFrames) -> VerifyCore<'_> {
-        VerifyCore::Dev {
-            frames,
-            reread: true,
-            hold: false,
-        }
-    }
-    release
-        .verify_under(&release.objects, dev(&mut frames), &local)
-        .expect("first dev admission must pass");
+    let verdicts = BodyVerdicts::private_session();
+    verdicts
+        .admit(|verify| release.verify_under(&release.objects, verify, &local))
+        .expect("first runtime admission must pass");
     for key in release.objects.keys() {
         let mut changed = release.objects.clone();
         let bytes = changed.get_mut(key).unwrap();
@@ -279,14 +237,14 @@ fn dev_admission_under_local_limits_refuses_each_changed_remembered_object() {
         bytes[last] ^= 0x01;
         assert!(
             matches!(
-                release.verify_under(&changed, dev(&mut frames), &local),
+                verdicts.admit(|verify| release.verify_under(&changed, verify, &local)),
                 Err(AdmissionError::Hash(hash)) if hash == key.hash
             ),
             "a changed remembered {:?} must refuse the request",
             key.kind
         );
-        release
-            .verify_under(&release.objects, dev(&mut frames), &local)
+        verdicts
+            .admit(|verify| release.verify_under(&release.objects, verify, &local))
             .expect("the unchanged store must pass after a refusal");
     }
 }

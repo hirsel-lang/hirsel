@@ -22,7 +22,7 @@ mod frozen_locator;
 #[cfg(test)]
 pub(crate) mod guard_kill;
 mod ledger;
-pub mod metering;
+mod metering;
 mod own;
 pub(crate) mod own_flow;
 mod own_names;
@@ -47,9 +47,9 @@ fn need(ok: bool, msg: impl FnOnce() -> String) -> R {
 
 #[cfg(test)]
 pub use metering::metering_with_budget as module_with_budget;
+pub use metering::metering_with_budget;
 #[cfg(test)]
 pub use metering::module;
-pub use metering::{metering_strict_with_budget, metering_with_budget};
 
 pub(crate) fn structural(m: &Module, budget: &Debit<'_>) -> Result<(), Error> {
     let scratch = budget.scratch();

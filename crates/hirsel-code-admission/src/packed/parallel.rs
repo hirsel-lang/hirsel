@@ -1,11 +1,7 @@
 use super::*;
 use hirsel_core_ir::{decode::DecodeBudget, normal::EngineTag};
 
-pub(super) type PendingPack<'a> = (
-    &'a ObjectRef,
-    Vec<usize>,
-    Option<Arc<[((ContentHash, u64), (ContentHash, u64))]>>,
-);
+pub(super) type PendingPack<'a> = (&'a ObjectRef, Vec<usize>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_packs<'a>(
@@ -14,7 +10,6 @@ pub(super) fn verify_packs<'a>(
     pending: Vec<PendingPack<'a>>,
     session: Option<&runtime::Request<'_>>,
     budget: &Debit<'_>,
-    frames: &mut dev_frames::Frames<'_>,
     verifier: &VerifyCore<'_>,
     prepared: Option<PreparedEvidence<'_>>,
     supports_tag: &mut impl FnMut(EngineTag) -> bool,
@@ -25,12 +20,11 @@ pub(super) fn verify_packs<'a>(
     slots: &mut [Option<BodySummary>],
     load: &mut impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
 ) -> Result<Vec<PendingPack<'a>>, AdmissionError> {
-    if matches!(verifier, VerifyCore::Strict) || pending.len() < 2 {
+    if pending.len() < 2 {
         return Ok(pending);
     }
     let jobs = hirsel_guard::jobs();
-    let runtime = matches!(verifier, VerifyCore::Runtime(_));
-    if jobs == 1 || (!runtime && budget.local_worker_limits(1).is_none()) {
+    if jobs == 1 {
         return Ok(pending);
     }
     let mut pending = pending.into_iter().peekable();
@@ -47,7 +41,7 @@ pub(super) fn verify_packs<'a>(
         // Leave room for expanded IR and WF scratch alongside each worker's
         // active chunk. Each worker drops its pack immediately after verifying
         // it, so live decoded memory scales with `threads`, not `wave_cap`.
-        let per_pack = if runtime { 4 } else { 2 } * PACK_CHUNK_RAW_CAP;
+        let per_pack = 4 * PACK_CHUNK_RAW_CAP;
         let threads = jobs.min(available / (hirsel_guard::JOB_STACK + per_pack));
         if threads < 2 {
             fallback.extend(pending);
@@ -56,10 +50,10 @@ pub(super) fn verify_packs<'a>(
         let wave_cap = threads * 32;
         let compressed_cap = (available / 4).max(PACK_CHUNK_RAW_CAP);
         let wave_scratch = budget.scratch();
-        let mut wave: Vec<(PendingPack<'a>, Result<Vec<u8>, AdmissionError>)> = Vec::new();
+        let mut wave: Vec<(PendingPack<'a>, Vec<u8>)> = Vec::new();
         let mut compressed_bytes = 0usize;
         while wave.len() < wave_cap {
-            let Some((pack_ref, members, table)) = pending.next() else {
+            let Some((pack_ref, members)) = pending.next() else {
                 break;
             };
             budget.check().map_err(|e| {
@@ -69,15 +63,16 @@ pub(super) fn verify_packs<'a>(
                     Some(pack_ref.hash),
                 )
             })?;
-            let loaded = load(ObjectKind::Body, pack_ref, &wave_scratch).map_err(|e| {
-                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
-            });
-            let failed = loaded.is_err();
-            if let Ok(bytes) = &loaded {
-                compressed_bytes = compressed_bytes.saturating_add(bytes.len());
-            }
-            wave.push(((pack_ref, members, table), loaded));
-            if failed || compressed_bytes >= compressed_cap {
+            let Ok(loaded) = load(ObjectKind::Body, pack_ref, &wave_scratch) else {
+                // Preserve recipe order when the serial path reports the first refusal.
+                fallback.extend(wave.into_iter().map(|(item, _)| item));
+                fallback.push((pack_ref, members));
+                fallback.extend(pending);
+                return Ok(fallback);
+            };
+            compressed_bytes = compressed_bytes.saturating_add(loaded.len());
+            wave.push(((pack_ref, members), loaded));
+            if compressed_bytes >= compressed_cap {
                 break;
             }
         }
@@ -87,16 +82,9 @@ pub(super) fn verify_packs<'a>(
         let threads = jobs
             .min(wave.len())
             .min(work_available / (hirsel_guard::JOB_STACK + 2 * PACK_CHUNK_RAW_CAP));
-        let limits = if runtime {
-            (threads >= 2 && wave.iter().all(|(_, row)| row.is_ok())).then(|| {
-                budget
-                    .pack_worker_limits(work_available / threads - hirsel_guard::JOB_STACK, threads)
-            })
-        } else {
-            (threads >= 2)
-                .then(|| work_available / threads - hirsel_guard::JOB_STACK)
-                .and_then(|per_worker| budget.local_worker_limits(per_worker))
-        };
+        let limits = (threads >= 2).then(|| {
+            budget.pack_worker_limits(work_available / threads - hirsel_guard::JOB_STACK, threads)
+        });
         let Some(limits) = limits else {
             drop(wave_scratch);
             for (item, _) in wave {
@@ -107,13 +95,6 @@ pub(super) fn verify_packs<'a>(
         };
         let reservation = budget.scratch();
         reservation.charge_bytes(work_available)?;
-        let previous = frames.previous();
-        let tasks: Vec<_> = wave
-            .iter_mut()
-            .map(|((pack_ref, members, _), loaded)| {
-                (*pack_ref, members.as_slice(), loaded.as_deref().ok())
-            })
-            .collect();
         let next_task = std::sync::atomic::AtomicUsize::new(0);
         let worker_work = hirsel_guard::in_order_on(
             hirsel_guard::Pool {
@@ -124,22 +105,17 @@ pub(super) fn verify_packs<'a>(
             |_| {
                 let local = DecodeBudget::new(limits);
                 let held = local.debit();
-                let mut done: Vec<(usize, Option<VerifiedRange>)> = Vec::new();
+                let mut done = Vec::new();
                 loop {
                     let task_idx = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(pack_ref, members, compressed)) = tasks.get(task_idx) else {
+                    let Some(((pack_ref, members), compressed)) = wave.get(task_idx) else {
                         break;
                     };
-                    let Some(compressed) = compressed else {
-                        done.push((task_idx, None));
-                        continue;
-                    };
-                    let mut frames = dev_frames::Frames::new(previous, dev_frames::Reread::Never);
+                    let members = members.as_slice();
+                    let mut frames = frames::Frames::default();
                     let mut tags = Vec::new();
                     let scratch = held.scratch();
-                    if runtime {
-                        scratch.reserve(frames.deferred.insert(Vec::new()), members.len())?;
-                    }
+                    scratch.reserve(frames.deferred.insert(Vec::new()), members.len())?;
                     scratch.reserve(&mut tags, engine::ROW * 8)?;
                     let mut local_seen = [0; engine::ROW];
                     let mut engine_error = None;
@@ -239,7 +215,7 @@ pub(super) fn verify_packs<'a>(
 
                     done.push((
                         task_idx,
-                        Some(VerifiedRange {
+                        VerifiedRange {
                             reused,
                             verdicts: frames.deferred.unwrap_or_default(),
                             summaries,
@@ -247,24 +223,22 @@ pub(super) fn verify_packs<'a>(
                             engine_error,
                             wf_error,
                             entry,
-                            frames: frames.next,
-                            replayed_packed_pairs: frames.replayed_packed_pairs,
                             installed_pairs: frames.installed_pairs,
                             unpacked_bodies: frames.unpacked_bodies,
                             bytes: held.held_bytes().saturating_sub(before_bytes),
                             members: local.used_members().saturating_sub(before_members),
                             edges: local.used_slots().saturating_sub(before_edges),
-                        }),
+                        },
                     ));
                 }
                 Ok(done)
             },
         );
         let work = worker_work.map(|worker_batches| {
-            let mut ordered: Vec<Option<VerifiedRange>> = (0..tasks.len()).map(|_| None).collect();
+            let mut ordered: Vec<Option<VerifiedRange>> = (0..wave.len()).map(|_| None).collect();
             for batch in worker_batches {
                 for (task_idx, range) in batch {
-                    ordered[task_idx] = range;
+                    ordered[task_idx] = Some(range);
                 }
             }
             ordered
@@ -273,21 +247,12 @@ pub(super) fn verify_packs<'a>(
             // No speculative verdict or debit has escaped. Use the original
             // budget for this wave and every following pack, so a scheduling
             // limit never changes the first error or its cumulative usage.
-            Err(AdmissionError::Limit(Limit::DecodeBytes | Limit::Members | Limit::Edges, _))
-                if runtime =>
-            {
+            Err(AdmissionError::Limit(Limit::DecodeBytes | Limit::Members | Limit::Edges, _)) => {
                 fallback.extend(wave.into_iter().map(|(item, _)| item));
                 fallback.extend(pending);
                 return Ok(fallback);
             }
             Ok(results) => results,
-            Err(AdmissionError::Limit(Limit::DecodeBytes, _)) => {
-                drop((reservation, wave_scratch));
-                for (item, _) in wave {
-                    fallback.push(item);
-                }
-                continue;
-            }
             Err(error) => return Err(error),
         };
         let total_retained = results
@@ -302,11 +267,8 @@ pub(super) fn verify_packs<'a>(
             continue;
         }
         let mut retained = 0usize;
-        for (((pack_ref, members, table), loaded), verified) in wave.into_iter().zip(results) {
-            let Some(range) = verified else {
-                loaded?;
-                unreachable!("None result only produced for failed load");
-            };
+        for (((_, members), _), verified) in wave.into_iter().zip(results) {
+            let range = verified.expect("every loaded pack has one worker result");
             if range.reused {
                 crate::trace::count("admission packs reused", 1);
                 crate::trace::count("admission pairs reused", members.len() as u64);
@@ -319,10 +281,8 @@ pub(super) fn verify_packs<'a>(
             retained += range.bytes;
             budget.charge_members(range.members)?;
             budget.charge_slots(range.edges)?;
-            if let VerifyCore::Runtime(rows) = verifier {
-                crate::trace::count("admission body WF checks", range.verdicts.len() as u64);
-                rows.record(range.verdicts);
-            }
+            crate::trace::count("admission body WF checks", range.verdicts.len() as u64);
+            verifier.record(range.verdicts);
             for tag in range.tags {
                 if engine_error.is_none()
                     && engine::insert_tag(seen, engine::Requirement::Tag(tag))
@@ -340,13 +300,8 @@ pub(super) fn verify_packs<'a>(
             if entry.is_none() {
                 *entry = range.entry;
             }
-            frames.merge_bodies(range.frames);
-            frames.replayed_packed_pairs += range.replayed_packed_pairs;
             for (idx, summary) in range.summaries {
                 slots[idx] = Some(summary);
-            }
-            if let Some(table) = table {
-                frames.record_pack(pack_ref, table);
             }
         }
         drop(wave_scratch);
@@ -364,8 +319,6 @@ struct VerifiedRange {
     engine_error: Option<AdmissionError>,
     wf_error: Option<AdmissionError>,
     entry: Option<(usize, DecodedBody, Arc<Annex>)>,
-    frames: dev_frames::DevFrames,
-    replayed_packed_pairs: u64,
     installed_pairs: u64,
     unpacked_bodies: u64,
     bytes: usize,
@@ -380,7 +333,6 @@ pub(super) fn verify_chunk(
     pack: &PackedClosure,
     members: &[usize],
     budget: &Debit<'_>,
-    frames: &mut dev_frames::Frames<'_>,
     verifier: &VerifyCore<'_>,
     prepared: Option<PreparedEvidence<'_>>,
     supports_tag: &mut impl FnMut(EngineTag) -> bool,
@@ -390,7 +342,7 @@ pub(super) fn verify_chunk(
     entry: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
     slots: &mut [Option<BodySummary>],
 ) -> Result<bool, AdmissionError> {
-    if matches!(verifier, VerifyCore::Strict) || members.len() < 2 {
+    if members.len() < 2 {
         return Ok(false);
     }
     let jobs = hirsel_guard::jobs();
@@ -419,7 +371,6 @@ pub(super) fn verify_chunk(
     };
     let reservation = budget.scratch();
     reservation.charge_bytes(available)?;
-    let previous = frames.previous();
     let ranges = members.chunks(members.len().div_ceil(threads)).collect();
     let work = hirsel_guard::in_order_on(
         hirsel_guard::Pool {
@@ -430,7 +381,7 @@ pub(super) fn verify_chunk(
         |range: &[usize]| {
             let local = DecodeBudget::new(limits);
             let held = local.debit();
-            let mut frames = dev_frames::Frames::new(previous, dev_frames::Reread::Never);
+            let mut frames = frames::Frames::default();
             let mut tags = Vec::new();
             // stream_packed_body asks about each distinct tag at most once.
             let scratch = held.scratch();
@@ -475,8 +426,6 @@ pub(super) fn verify_chunk(
                 engine_error,
                 wf_error,
                 entry,
-                frames: frames.next,
-                replayed_packed_pairs: frames.replayed_packed_pairs,
                 installed_pairs: frames.installed_pairs,
                 unpacked_bodies: frames.unpacked_bodies,
                 bytes: held.held_bytes(),
@@ -516,8 +465,6 @@ pub(super) fn verify_chunk(
         if entry.is_none() {
             *entry = range.entry;
         }
-        frames.merge_bodies(range.frames);
-        frames.replayed_packed_pairs += range.replayed_packed_pairs;
         for (idx, summary) in range.summaries {
             slots[idx] = Some(summary);
         }

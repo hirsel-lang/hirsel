@@ -24,18 +24,6 @@ impl ObjectKind {
         }
     }
 
-    pub fn from_code(code: u8) -> Option<Self> {
-        Some(match code {
-            0 => Self::Body,
-            1 => Self::Annex,
-            2 => Self::Group,
-            3 => Self::Recipe,
-            4 => Self::ForeignArchive,
-            5 => Self::Value,
-            _ => return None,
-        })
-    }
-
     fn domain(self) -> Option<&'static str> {
         Some(match self {
             Self::Body => hirsel_core_ir::normal::BODY_HASH_DOMAIN,

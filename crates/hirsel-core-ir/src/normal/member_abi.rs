@@ -49,7 +49,6 @@ pub struct MemberAbi {
 }
 
 impl MemberAbi {
-    /// Summarize the decoded root and its annex for both installation and live admission.
     pub fn from_decoded(
         decoded: &DecodedBody,
         annex: &Annex,
@@ -68,26 +67,6 @@ impl MemberAbi {
             has_error_desc: annex.2.is_some(),
             export_decl: annex.3.clone(),
         }
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let empty = Module::default();
-        let mut order = ModuleOrder::new(&empty);
-        let mut out = Write::module(&mut order);
-        self.identity.write(&mut out);
-        self.signature.write(&mut out);
-        self.pack_export.write(&mut out);
-        self.has_pack_exports.write(&mut out);
-        self.has_error_desc.write(&mut out);
-        self.export_decl.write(&mut out);
-        out.count(self.function_count);
-        out.count(self.slots.len());
-        for slot in &self.slots {
-            slot.identity.write(&mut out);
-            slot.signature.write(&mut out);
-            slot.func.map(|id| id.0).write(&mut out);
-        }
-        out.bytes
     }
 
     pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> DecodeResult<Self> {

@@ -1,16 +1,16 @@
 use super::{
     AdmissionError, BackendSemantics, BodySummary, Limit, LimitContext, ObjectKind,
-    PreparedEvidence, VerifyCore, charge_rows, check_hash, dev_frames, engine,
+    PreparedEvidence, VerifyCore, charge_rows, check_hash, engine, frames,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::Group;
 use hirsel_core_ir::decode::Debit;
 use hirsel_core_ir::normal::{self, Annex, DecodedBody, PackedClosure};
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe};
-pub const PACK_CHUNK_RAW_CAP: usize = 8 << 20;
+const PACK_CHUNK_RAW_CAP: usize = 8 << 20;
 use std::sync::Arc;
 
-pub fn decompress_pack(
+fn decompress_pack(
     frame: &[u8],
     pack_hash: ContentHash,
     max_bytes: usize,
@@ -58,17 +58,9 @@ pub fn decode_pack(
 pub(super) fn merge_groups(
     root: ContentHash,
     recipe: &Recipe,
-    loose_groups: Vec<(Arc<Group>, Option<Arc<[ContentHash]>>)>,
+    loose_groups: Vec<Arc<Group>>,
     budget: &Debit<'_>,
-) -> Result<
-    (
-        Vec<Arc<Group>>,
-        Vec<ContentHash>,
-        Vec<bool>,
-        Vec<Option<Arc<[ContentHash]>>>,
-    ),
-    AdmissionError,
-> {
+) -> Result<(Vec<Arc<Group>>, Vec<ContentHash>, Vec<bool>), AdmissionError> {
     let total = recipe.total_groups();
     charge_rows::<Group>(budget, recipe.inline_groups.len())
         .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Group), None))?;
@@ -79,51 +71,45 @@ pub(super) fn merge_groups(
     let mut groups = Vec::with_capacity(total);
     let mut hashes = Vec::with_capacity(total);
     let mut is_loose = Vec::with_capacity(total);
-    let mut addresses = Vec::with_capacity(total);
     let mut loose_iter = recipe.groups.iter().zip(loose_groups).peekable();
     let mut inline_iter = recipe.inline_groups.iter().peekable();
     loop {
         match (loose_iter.peek(), inline_iter.peek()) {
             (Some((loose_ref, _)), Some(inline)) => {
                 if loose_ref.hash < inline.hash {
-                    let (obj, (group, addrs)) = loose_iter.next().unwrap();
+                    let (obj, group) = loose_iter.next().unwrap();
                     hashes.push(obj.hash);
                     groups.push(group);
                     is_loose.push(true);
-                    addresses.push(addrs);
                 } else {
                     let inline = inline_iter.next().unwrap();
                     hashes.push(inline.hash);
                     groups.push(Arc::new(inline.to_group()));
                     is_loose.push(false);
-                    addresses.push(None);
                 }
             }
             (Some(_), None) => {
-                let (obj, (group, addrs)) = loose_iter.next().unwrap();
+                let (obj, group) = loose_iter.next().unwrap();
                 hashes.push(obj.hash);
                 groups.push(group);
                 is_loose.push(true);
-                addresses.push(addrs);
             }
             (None, Some(_)) => {
                 let inline = inline_iter.next().unwrap();
                 hashes.push(inline.hash);
                 groups.push(Arc::new(inline.to_group()));
                 is_loose.push(false);
-                addresses.push(None);
             }
             (None, None) => break,
         }
     }
-    Ok((groups, hashes, is_loose, addresses))
+    Ok((groups, hashes, is_loose))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_verify_bodies(
     root: ContentHash,
     recipe: &Recipe,
-    frames: &mut dev_frames::Frames<'_>,
     runtime: Option<&runtime::Request<'_>>,
     budget: &Debit<'_>,
     semantics: &impl BackendSemantics,
@@ -134,6 +120,7 @@ pub(super) fn stream_verify_bodies(
     entry_candidate: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
     load: &mut impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
 ) -> Result<Vec<BodySummary>, AdmissionError> {
+    let mut frames = frames::Frames::default();
     let mut supports_tag = |tag| semantics.supports_tag(recipe.launch.backend, tag);
     let mut seen_tags = [0u8; engine::ROW];
     charge_rows::<BodySummary>(budget, recipe.bodies.len())
@@ -196,27 +183,7 @@ pub(super) fn stream_verify_bodies(
                 Some(pack_ref.hash),
             )
         })?;
-        let table = frames.pack_table(recipe, &members);
-        if let Some(table) = &table
-            && frames.replay_pack(
-                root,
-                pack_ref,
-                table,
-                &members,
-                recipe,
-                budget,
-                prepared,
-                &mut supports_tag,
-                &mut seen_tags,
-                first_engine_err,
-                entry_candidate,
-                &mut slots,
-                &mut *load,
-            )?
-        {
-            continue;
-        }
-        pending_packs.push((pack_ref, members, table));
+        pending_packs.push((pack_ref, members));
     }
 
     let remaining = parallel::verify_packs(
@@ -225,7 +192,6 @@ pub(super) fn stream_verify_bodies(
         pending_packs,
         runtime,
         budget,
-        frames,
         verify_core,
         prepared,
         &mut supports_tag,
@@ -237,7 +203,7 @@ pub(super) fn stream_verify_bodies(
         &mut *load,
     )?;
 
-    for (pack_ref, members, table) in remaining {
+    for (pack_ref, members) in remaining {
         budget.check().map_err(|e| {
             AdmissionError::from(e).with_limit_context(
                 Some(root),
@@ -280,7 +246,6 @@ pub(super) fn stream_verify_bodies(
             &pack,
             &members,
             budget,
-            frames,
             verify_core,
             prepared,
             &mut supports_tag,
@@ -352,15 +317,7 @@ pub(super) fn stream_verify_bodies(
                 entry_candidate.as_ref(),
             );
         }
-        if let Some(table) = table {
-            frames.record_pack(pack_ref, table);
-        }
     }
-
-    crate::trace::count(
-        "admission packed pairs replayed",
-        frames.replayed_packed_pairs,
-    );
     drop(index_scratch);
     Ok(slots
         .into_iter()

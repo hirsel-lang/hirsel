@@ -422,33 +422,6 @@ impl CheckedPlan {
         self.operator_decision_digest = None;
         Ok(())
     }
-
-    /// Keep a supplied hash unresolved until the operator verifies its object and target.
-    pub fn bind_recipes(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
-        let mut slots = self.release.recipes.clone();
-        for (key, hash) in bindings {
-            let slot = slots
-                .get_mut(key)
-                .ok_or_else(|| format!("unknown recipe key {key}"))?;
-            if slot.is_some() {
-                return Err(format!("duplicate recipe {key}"));
-            }
-            let hex = hash.strip_prefix("sha256:").unwrap_or(hash);
-            hirsel_core_ids::hex::decode_lower_32(hex)
-                .ok_or_else(|| format!("invalid recipe {key}"))?;
-            *slot = Some(hex.to_string());
-        }
-        for (key, _) in bindings {
-            self.unresolved
-                .retain(|e| e != &format!("missing required recipe {key}"));
-            self.unresolved.push(format!("unverified recipe {key}"));
-        }
-        self.unresolved.sort();
-        self.release.recipes = slots;
-        self.desired_state_digest = self.desired_digest();
-        self.operator_decision_digest = None;
-        Ok(())
-    }
 }
 
 #[test]

@@ -28,11 +28,11 @@ impl PreparedIndex {
     }
 
     /// The installed record of exactly this body and annex pair.
-    pub fn member(&self, pair: &BodyRef) -> Option<&Member> {
+    fn member(&self, pair: &BodyRef) -> Option<&Member> {
         self.at(pair).map(|at| &self.layout.members[at])
     }
 
-    pub fn projected(&self, group: ContentHash) -> Option<impl Iterator<Item = ContentHash> + '_> {
+    fn projected(&self, group: ContentHash) -> Option<impl Iterator<Item = ContentHash> + '_> {
         let at = self.layout.groups.binary_search(&group).ok()?;
         Some(
             self.layout.projections[at]
@@ -41,7 +41,7 @@ impl PreparedIndex {
         )
     }
 
-    pub fn covers_pair(&self, pair: &BodyRef) -> bool {
+    fn covers_pair(&self, pair: &BodyRef) -> bool {
         self.at(pair).is_some()
     }
 
@@ -57,7 +57,7 @@ impl PreparedIndex {
 
     /// Whether the library was prepared with `package` supplied by the
     /// toolchain, or `None` when its image did not hold the package.
-    pub fn supplied(&self, package: &PackageId) -> Option<bool> {
+    fn supplied(&self, package: &PackageId) -> Option<bool> {
         let suppliers = &self.layout.suppliers;
         let at = suppliers
             .binary_search_by(|row| row.package.cmp(package))
@@ -67,7 +67,7 @@ impl PreparedIndex {
 
     /// Refuse a recipe that claims toolchain authority for a package this
     /// library was prepared without.
-    pub fn refuse_elevation(&self, toolchain: &[PackageId]) -> Result<(), AdmissionError> {
+    fn refuse_elevation(&self, toolchain: &[PackageId]) -> Result<(), AdmissionError> {
         if toolchain
             .iter()
             .any(|package| self.supplied(package) == Some(false))
@@ -79,7 +79,7 @@ impl PreparedIndex {
 }
 
 /// An installed member as one admission replays it.
-pub struct InstalledMember<'a> {
+pub(crate) struct InstalledMember<'a> {
     pub abi: MemberAbi,
     pub member: &'a Member,
 }
@@ -88,11 +88,7 @@ pub struct InstalledMember<'a> {
 pub struct PreparedEvidence<'a>(pub &'a [PreparedIndex]);
 
 impl<'a> PreparedEvidence<'a> {
-    pub(crate) fn contains(self, kind: ObjectKind, hash: ContentHash) -> bool {
-        self.0.iter().any(|library| library.contains(kind, hash))
-    }
-
-    pub fn member(self, pair: &BodyRef) -> Option<&'a Member> {
+    fn member(self, pair: &BodyRef) -> Option<&'a Member> {
         self.0
             .iter()
             .find_map(|library| library.member(pair))
@@ -108,7 +104,7 @@ impl<'a> PreparedEvidence<'a> {
 
     /// Charge the member's recorded decode debits and decode its ABI. A
     /// budget too shallow for the recorded depth leaves the pair uncovered.
-    pub fn installed(
+    pub(crate) fn installed(
         self,
         pair: &BodyRef,
         budget: &Debit<'_>,
@@ -140,7 +136,7 @@ impl<'a> PreparedEvidence<'a> {
 }
 
 impl PreparedIndex {
-    pub fn read(
+    fn read(
         path: &Path,
         compiler: ContentHash,
         target: &str,
@@ -209,7 +205,7 @@ pub fn path(root: &Path, digest: ContentHash) -> PathBuf {
     hirsel_pkg::installed::prepared_directory(root).join(digest.to_string())
 }
 
-pub fn load_index(
+fn load_index(
     root: &Path,
     registration: &Registration,
     compiler: CompilerIdentity,
@@ -258,17 +254,4 @@ pub fn resolve_in(
         libraries.push(library);
     }
     Ok(libraries)
-}
-
-pub fn resolve_publication(
-    compiler: CompilerIdentity,
-    recipe: &Recipe,
-    budget: &Debit<'_>,
-) -> Result<Vec<PreparedIndex>, AdmissionError> {
-    if recipe.prepared.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (root, registration) = Registration::discover(&hirsel_host_tools::compiler_executable()?)?
-        .ok_or(AdmissionError::Binding("prepared library digest"))?;
-    resolve_in(&root, &registration, compiler, recipe, budget)
 }

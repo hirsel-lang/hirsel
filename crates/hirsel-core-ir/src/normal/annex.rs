@@ -105,7 +105,7 @@ impl Wire for EntryParameter {
 }
 
 impl Annex {
-    pub fn sites(&self) -> impl Iterator<Item = &Site> {
+    fn sites(&self) -> impl Iterator<Item = &Site> {
         self.0.iter().flatten().flat_map(|function| {
             function
                 .instructions
@@ -219,9 +219,7 @@ impl Annex {
         Ok(annex)
     }
 
-    /// Decode a frame whose shape was already verified against the exact body
-    /// at installation. Both content digests must match the installation record.
-    pub fn read_frame(bytes: &[u8], functions: usize, budget: &Debit<'_>) -> DecodeResult<Self> {
+    fn read_frame(bytes: &[u8], functions: usize, budget: &Debit<'_>) -> DecodeResult<Self> {
         let mut input = Read::new(bytes, ANNEX_MAGIC, budget)?;
         let files = input.count()?;
         input.site_files = input.read_vec(files, Wire::read)?;
@@ -263,7 +261,8 @@ impl Annex {
         Ok(Self(functions, parameters, error, export))
     }
 
-    pub fn hash(&self) -> ContentHash {
+    #[cfg(test)]
+    pub(super) fn hash(&self) -> ContentHash {
         ContentHash::of_parts(ANNEX_HASH_DOMAIN, [&self.encode()[..]])
     }
 }
