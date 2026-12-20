@@ -78,6 +78,17 @@ class ToolsLibTests(unittest.TestCase):
             self.assertEqual((directory / "hirsel.hcfg").read_text(),
                              'pkg_v1.Workspace(members: ["a", "b"])\n')
 
+    @patch.dict("os.environ", HIRSEL_CONFIG_EXPORTER="")
+    def test_hcfg_native_export_runs_beside_manifest(self):
+        manifest = ROOT / "core/std/hirsel.hcfg"
+        result = {"version": 1, "root": "pkg_v1.Package", "value": {"name": "std"}}
+        reply = json.dumps({"v": 2, "result": result}).encode()
+        for compiler, expected in (("hirsel", "hirsel"), ("./bin/hirsel", Path.cwd() / "bin/hirsel")):
+            with self.subTest(compiler=compiler), patch("subprocess.check_output", return_value=reply) as export:
+                self.assertEqual(hcfg.read(manifest, "pkg_v1.Package", compiler), {"name": "std"})
+                export.assert_called_once_with([expected, "config", "export", "./hirsel.hcfg", "--json"],
+                                               input=None, cwd=manifest.parent)
+
     def test_harness_free_port_wait_tcp_and_extract_header_v4(self):
         port = harness.free_port()
         self.assertIsInstance(port, int)

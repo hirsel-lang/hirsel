@@ -102,7 +102,11 @@ def project(path, root='--auto', compiler=None, *, input_bytes=None):
             cwd, source = source.parent, source.name
         command = [Path(exporter).resolve(), root, source]
     elif compiler:
-        command = [compiler, 'config', 'export', path, '--json']
+        source = Path(path)
+        cwd = source.parent
+        if os.path.dirname(compiler):
+            compiler = Path(compiler).absolute()
+        command = [compiler, 'config', 'export', f'./{source.name}', '--json']
     else:
         return projected(path, root, input_bytes=input_bytes)
     data = json.loads(subprocess.check_output(command, input=input_bytes, cwd=cwd))
