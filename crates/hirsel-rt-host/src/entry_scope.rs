@@ -253,21 +253,6 @@ impl OsProcess {
                 Metadata::source(target, n_place, describe_mode)
                     .with_launch_identity(revision, n_place_explicit)
             } else {
-                #[cfg(all(
-                    hirsel_fault_laws,
-                    feature = "sim-world",
-                    feature = "sim-without-identity"
-                ))]
-                let (digest, revision, launch_metadata) =
-                    if hirsel_rt_kernel::sim_hooks::is_active() {
-                        (
-                            None,
-                            None,
-                            Metadata::source as fn(&str, u64, bool) -> Metadata,
-                        )
-                    } else {
-                        (digest, revision, launch_metadata)
-                    };
                 let mut launch = match digest {
                     Some(digest) => {
                         Metadata::embedded(Some(digest), target, n_place, describe_mode)
@@ -590,23 +575,6 @@ pub(super) unsafe fn run_with_sources_and_probe<'a, const OUTPUT_ONLY: bool>(
             unsafe { report_startup(error, input.stderr_fd, names) };
             hirsel_rt_kernel::process::NOT_STARTED
         }
-    }
-}
-
-/// Run one sourced OS process setup inside an already-entered `launch_sim_with` worker.
-#[cfg(feature = "sim-world")]
-pub(crate) unsafe fn run_sourced_for_sim<'a>(
-    input: &'a OsConfig,
-    parameter_names: *const View,
-    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
-    entry: hirsel_rt_kernel::process::Entry,
-    launch_metadata: fn(&str, u64, bool) -> Metadata,
-    run: impl FnOnce(&Config, hirsel_rt_kernel::process::Entry) -> u8,
-) -> u8 {
-    // SAFETY: the caller pins all OS configuration, parameter names, and source tables.
-    unsafe {
-        input.init_wake_phases();
-        super::run_sourced(input, parameter_names, sources, entry, launch_metadata, run)
     }
 }
 

@@ -640,18 +640,6 @@ impl Unit {
     }
 }
 
-#[cfg(feature = "sim-world")]
-pub(super) fn publish_initial_job(
-    p: &Pool,
-    unit: UnitPin,
-    key: UnitKey,
-    view: Arc<RunView>,
-    execution: &crate::run_stop::Execution,
-    dispatch: Dispatch,
-) {
-    publish_unit(p, unit, key, view, execution, dispatch);
-}
-
 fn publish_unit(
     p: &Pool,
     unit: UnitPin,

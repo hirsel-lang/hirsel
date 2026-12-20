@@ -52,8 +52,9 @@ fn operator_listener_is_private() {
         let mut f = Fixture::new();
         // SAFETY: both allocations are pinned until the fixture is dropped.
         unsafe { (*f.context).host_files = files.handle().into() };
-        let dir = f.root.path().join("granted");
-        let other = f.root.path().join("other");
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = sockets.path().join("granted");
+        let other = sockets.path().join("other");
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(&other).unwrap();
         let bound = dir.join("operator.sock");

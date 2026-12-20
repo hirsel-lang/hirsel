@@ -728,15 +728,6 @@ impl Drop for HostPool {
     }
 }
 
-#[cfg(feature = "sim-world")]
-pub(super) fn new_pool(
-    plan: UntiedPlan,
-    pollers: Arc<hirsel_rt_reactor::SlotPollers>,
-    spin_ns: u64,
-) -> Result<Pool, String> {
-    new_pool_with_dedicated(plan, pollers, None, spin_ns, false)
-}
-
 pub(super) fn new_pool_with_dedicated(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,

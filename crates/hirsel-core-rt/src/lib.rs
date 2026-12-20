@@ -164,6 +164,3 @@ mod prof;
 #[cfg(feature = "prof")]
 #[unsafe(no_mangle)]
 pub static hirsel_core_prof_runtime: u8 = 1;
-
-#[cfg(feature = "sim-world")]
-mod sim_world_entry;

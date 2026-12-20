@@ -602,7 +602,7 @@ fn posted_cross_register_seqcst_never_both_none() {
 }
 
 // Host-bridge stubs so `hirsel-rt-kernel-unittest` can link `units_lang` helpers
-// without pulling in `hirsel-rt-host` (exact mirror of `hirsel-rt-sim/src/sim_tests.rs`).
+// without pulling in `hirsel-rt-host`.
 mod test_host_stubs {
     use crate::{
         Context,

@@ -81,8 +81,6 @@ enum Cell {
 #[derive(Default)]
 struct ProcessCell {
     stopped: bool,
-    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-    delivered: bool,
     waiters: Vec<u64>,
 }
 
@@ -538,16 +536,9 @@ unsafe extern "C" fn issue(state: *mut u8, request: *mut Request, token: u64) ->
             }
         }
         (Cell::Process(process), STOPPED) => {
-            #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-            let mut process = lock(process);
-            #[cfg(not(all(hirsel_fault_laws, feature = "sim-world")))]
             let _held = lock(process);
             if !live(state, handle) {
                 return done(WITHDRAWN);
-            }
-            #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-            {
-                process.delivered = true;
             }
         }
         (Cell::Port(port), PORT_NEXT) => return next_step(state, port, request.handle, token),
@@ -837,8 +828,6 @@ pub unsafe extern "C" fn hirsel_core_process_trigger(
         // SAFETY: forwarded; a forgotten trigger's cell was withdrawn.
         return unsafe { withdrawn(context, site) };
     };
-    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-    let second_after_delivery;
     let waiters = {
         let mut process = lock(process);
         if !live(state, handle) {
@@ -846,21 +835,9 @@ pub unsafe extern "C" fn hirsel_core_process_trigger(
             // SAFETY: forwarded.
             return unsafe { withdrawn(context, site) };
         }
-        #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-        {
-            second_after_delivery = process.stopped && process.delivered;
-        }
         process.stopped = true;
         std::mem::take(&mut process.waiters)
     };
-    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
-    if second_after_delivery && hirsel_rt_kernel::sim_hooks::is_active() {
-        // SAFETY: `context` is the running task context.
-        unsafe {
-            causes::record(&mut *context, cause::Cause::new(cause::CANCELLED, site));
-        }
-        return Outcome::CANCELLED;
-    }
     for token in waiters {
         readiness::hirsel_core_ready(token);
     }

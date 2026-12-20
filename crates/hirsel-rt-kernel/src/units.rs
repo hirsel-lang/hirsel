@@ -65,8 +65,6 @@ pub mod plan;
 pub use crate::unit::untied;
 use hooks::{POOL, installed_pool, with_installed_pool, with_pool};
 pub use hooks::{PoolHooks, Stock, install_pool, memory, pool, pool_hooks};
-#[cfg(feature = "sim-world")]
-pub use hooks::{SimPoolHooks, SimPoolHooksGuard, install_sim_pool_hooks};
 pub use plan::{
     CorePlan, DEFAULT_DEDICATED_SPIN_US, DedicatedConfig, UntiedPlan, WorkerLayout,
     select_core_plan, select_core_plan_with,
@@ -76,9 +74,6 @@ pub mod reply;
 pub use reply::{Reply, file_poller, file_request, uses_file_ring};
 #[path = "units_report.rs"]
 pub mod report;
-#[cfg(feature = "sim-world")]
-#[path = "units_sim.rs"]
-pub mod sim;
 #[cfg(feature = "unit-check")]
 use report::USTATS;
 use report::{

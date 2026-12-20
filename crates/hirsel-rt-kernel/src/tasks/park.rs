@@ -118,27 +118,6 @@ pub(super) unsafe fn enter_task_tls(task: *mut Task) {
     unsafe { crate::tasks::running::bind_here(task.cast()) };
 }
 
-#[cfg(feature = "sim-world")]
-pub(crate) fn callback_task_is_null() -> bool {
-    CALLBACK_TASK.get().is_null()
-}
-
-#[cfg(feature = "sim-world")]
-pub(crate) fn leave_task_tls_for_sim() {
-    leave_task_tls();
-}
-
-/// # Safety
-/// `task` is the active task suspended by `leave_task_tls_for_sim` on this stack.
-#[cfg(feature = "sim-world")]
-pub(crate) unsafe fn resume_task_tls_for_sim(task: *mut Task) {
-    // SAFETY: mirrors `stop::resume_parked_guest` after returning from a Unit yield.
-    unsafe {
-        enter_task_tls(task);
-        crate::abi_tasks::task_resume((*task).running.context);
-    }
-}
-
 /// units_lang: when the running task is the only thing its run could run
 /// next (no ready task, timer, socket, sync, cancellation or tape), park its
 /// unit right here instead of switching to the scheduler, whose next turn

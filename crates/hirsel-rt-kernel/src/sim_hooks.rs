@@ -194,7 +194,6 @@ mod active {
         }
     }
 
-    /// Callbacks installed by `hirsel-rt-sim` on the single simulated worker thread.
     #[derive(Clone, Copy)]
     pub struct SimHooks {
         pub handover: fn(SimHandoverOp) -> Result<SimHandoverReply, u8>,
@@ -905,20 +904,4 @@ pub enum SimHandoverReply {
 #[cfg(feature = "sim-world")]
 pub fn handover(op: SimHandoverOp) -> Result<SimHandoverReply, u8> {
     (active::current_hooks().ok_or(2u8)?.handover)(op)
-}
-
-/// Park a synchronous guest broker call on its Unit stack, just as a crossing
-/// yield does. The next Unit must never inherit the suspended task's funding.
-#[cfg(feature = "sim-world")]
-pub fn park_handover(deadline: Option<u64>) {
-    let task = crate::tasks::current_task();
-    if !task.is_null() {
-        crate::tasks::leave_task_tls_for_sim();
-        crate::funding::Funding::unbind();
-    }
-    crate::units::sim::park_current_turn(deadline);
-    if !task.is_null() {
-        // SAFETY: this turn resumes on the same stack with the task still pinned.
-        unsafe { crate::tasks::resume_task_tls_for_sim(task) };
-    }
 }
