@@ -142,6 +142,28 @@ def controller(op, args):
     raise ValueError(op)
 
 
+def fixture_command(service, argv, **data):
+    import shutil
+
+    effects = hdata.verify('fixture-command', service=service, argv=list(map(str, argv)), root=str(Path.cwd()), **data)
+    if 'trace' in effects:
+        trace(*effects['trace'], *([Path(effects['work']).is_dir()] if 'work' in effects else []))
+    if path := effects.get('mkdir'):
+        Path(path).mkdir()
+    for src, dst in effects.get('copies', []):
+        shutil.copyfile(src, dst)
+    if 'write' in effects:
+        path, report = effects['write']
+        Path(path).write_text(json.dumps(report))
+    if 'produce' in effects:
+        path, content = effects['produce']
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(content)
+    if status := effects.get('status'):
+        raise subprocess.CalledProcessError(status, argv)
+    return subprocess.CompletedProcess(argv, 0, json.dumps(effects.get('stdout')))
+
+
 def canary(op, args):
     import shutil
     from threading import Barrier
@@ -157,34 +179,9 @@ def canary(op, args):
     barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
     def invoke(*command, **kwargs):
-        tool = str(command[0])
         compiler = kwargs.get('env', {}).get('HIRSEL')
         trace(*command, *([compiler] if compiler else []), path='commands')
-        if tool == 'python3' and command[1] == 'tools/toolchain-dist/release-gates':
-            trace('gate', command[command.index('--tag') + 1], command[command.index('--work') + 1].is_dir())
-            if 'failure' in settings:
-                api['write_json'](command[command.index('--failure') + 1], settings['failure'])
-            if 'exit' in settings:
-                raise subprocess.CalledProcessError(settings['exit'], command)
-        elif tool == 'tools/toolchain-dist/build' and '--output' in command:
-            trace('bundle', command[command.index('--linux-target') + 1])
-            if 'report' in settings:
-                api['write_json'](Path(command[command.index('--buck-report') + 1]), settings['report'])
-                raise subprocess.CalledProcessError(1, command)
-            Path(command[command.index('--output') + 1]).mkdir()
-        elif command[1] == 'uquery':
-            return subprocess.CompletedProcess(command, 0, json.dumps(settings['inputs']))
-        elif tool == release_prepare.BUCK:
-            outputs = {'sysroot': 'sysroot'} if '--target-platforms' not in command else {
-                'root' + label: str(root / 'helper') for label in command if str(label).startswith('//:')}
-            return subprocess.CompletedProcess(command, 0, json.dumps(outputs))
-        elif tool == 'tools/toolchain-dist/candidate':
-            directory = command[6]
-            directory.mkdir()
-            shutil.copyfile('sealed.json', directory / 'candidate.json')
-        elif not (tool.endswith('llvm-strip') or '--check-glibc' in command or
-                  tool in ('tools/toolchain-dist/pack-release', 'tools/sdk-dist/build.sh')):
-            raise RuntimeError(command)
+        return fixture_command('canary', command, settings=settings)
 
     def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
         trace(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
@@ -427,16 +424,7 @@ def build(op, args):
     def run(argv, **kwargs):
         if argv[0] == images:
             return subprocess.run(argv, **kwargs)
-        if argv[0] == 'python3':
-            return trace(*argv)
-        producer, command, prefix, *rest = argv
-        trace(producer, command, prefix, *rest[1:3] if command == 'platform-pack' else [])
-        for name in ('hirsel', 'hirsel-build.json'):
-            shutil.copyfile(prefix / name, command + '-' + name)
-        dest = prefix / {'platform-pack': 'core-packages/platform/release.hpack',
-                         'toolchain-docs': 'share/hirsel/docs/manifest.v1'}[command]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(command)
+        return fixture_command('build', argv)
 
     def collect(action, prefix, target, _):
         files = hdata.file_inventory(prefix)
