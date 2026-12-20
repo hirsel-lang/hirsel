@@ -320,6 +320,7 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `version` | `String` | The [version](packages.md#1-canonical-library-content) supplies the major. |
 | `min_hirsel` | `String` | The [minimum Hirsel](packages.md#minimum-hirsel) the package needs, as `MAJOR.MINOR.PATCH` with no suffix. Required for a scoped or local name and refused on a toolchain package. It enters canonical library content. |
 | `description` | `Option[String]` | The registry release's one-line summary. The loader refuses blank strings and control characters. Omission publishes an empty description. This field is outside canonical library content. |
+| `license` | `Option[String]` | The package's [declared license](packages.md#declared-license) as an SPDX license expression. Omission or `None` means unknown. This field is outside canonical library content. |
 | `topics` | `Option[List[String]]` | Up to five discovery topics, each a lowercase ASCII slug matching `[a-z][a-z0-9-]{1,23}`. This field is outside canonical library content. |
 | `stated_loops` | `Option[bool]` | With `Some(true)`, refuses a `loop` or `while` without `limit` or `forever` in this package's sources and `tests.sources` ([LANG-16](language.md#lang-16-loops)). It never applies to a dependency. This field is outside canonical library content. |
 | `comptime` | `Option[Comptime]` | Bounds on evaluating this package's computed constants and assertions (`steps`, `bytes`, `activations`, `package_steps`). |

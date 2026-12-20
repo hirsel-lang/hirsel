@@ -314,9 +314,7 @@ that list or an `AdditionRef-` reference, `AND`, `OR` and parentheses, with `NON
 regard to ASCII case, and each operator has whitespace on both sides. An omitted or `None`
 license is unknown, never a default. Package checking refuses any other text at the value,
 naming the field `license` and the reason, so `check`, `build`, `test` and `publish` all
-refuse it. The `pkg_v1` schema field, and with it the readers that decode manifests
-through the schema, is unimplemented until a staged compiler seed checks `license`. The
-license stays outside C: a license-only edit changes neither P nor any
+refuse it. The license stays outside C: a license-only edit changes neither P nor any
 build, image or cache key. Registry publication carries it from `publish-v5`
 ([registry intents](registry.md#intents)).
 
