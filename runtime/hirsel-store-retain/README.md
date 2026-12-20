@@ -15,37 +15,33 @@ Staging binds its registrations and the absolute path to the read-only records.
 Omitting the root gives the installation an empty prepared inventory. Changing
 registrations or relocating the records requires restaging.
 
-Use a standalone bootstrap compiler, its matching core declarations and std,
-the runtime compiler and the Hirsel precompiler sources. The build driver uses
-LLVM 21, Linux native and AArch64 GNU drivers and the Darwin libSystem.tbd
-stub. Keep each output directory fresh. For a single build, run
-`tests/linkage.sh BUILD_DIR` to check the image and link map.
+Build with the prepared Linux x86-64 host kit. The host build uses the
+kit's pinned `toolchain/tasks-shell`. For a cross build pass the staged
+target shell as the fifth argument to `build.sh`. The CLI must support
+that target and authenticate its shell. Each output directory must be new.
 
 ```bash
 set -euo pipefail
 p=$PWD/runtime/hirsel-store-retain
 work=$(mktemp -d)
-"$p/stage.sh" "$work/project" "$COMPILER_ID" "$CHECKER_ID" "$PRECOMPILER"
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
-    for run in 1 2; do
-        "$p/build.sh" "$RT_BUILD" "$HIRSEL" "$work/project" "$LIBRARIES" \
-            "$target" "$work/$target.$run" "$LIBSYSTEM_TBD"
-    done
-    "$p/tests/inspect.sh" "$work/$target.1" "$work/$target.2"
-done
-"$p/stage.sh" "$work/client" "$COMPILER_ID" "$CHECKER_ID" "$PRECOMPILER"
+identity=$("$HOST_KIT/hirsel" --version | awk '$1 == "compiler" {print $2}')
+"$p/stage.sh" "$work/project" "$identity" "$identity" tools/hirsel-precompile
+"$p/build.sh" "$HOST_KIT" "$work/project" linux-x86_64 "$work/image"
+"$p/tests/linkage.sh" "$work/image"
+"$p/tests/request.sh" "$HOST_KIT/hirsel" "$work/project" "$PWD/core"
+"$p/tests/grants.sh" "$HOST_KIT" "$work/grants"
+
+"$p/stage.sh" "$work/client" "$identity" "$identity" tools/hirsel-precompile
 "$p/tests/consumer.sh" "$work/client"
-for target in linux-x86_64 linux-arm64; do
-    "$p/build.sh" "$RT_BUILD" "$HIRSEL" "$work/client" "$LIBRARIES" "$target" "$work/$target.client"
-    runner=()
-    if [[ $target == linux-arm64 ]]; then runner=("$QEMU_AARCH64_STATIC" -cpu max); fi
-    "$p/tests/live.sh" "$work/$target.1/hirsel-store-retain" \
-        "$work/$target.client/hirsel-store-retain" "$COMPILER_ID" "$CHECKER_ID" \
-        "$work/$target.live" "${runner[@]}"
-done
+"$p/build.sh" "$HOST_KIT" "$work/client" linux-x86_64 "$work/consumer"
+"$p/tests/live.sh" "$work/image/hirsel-store-retain" \
+    "$work/consumer/hirsel-store-retain" "$identity" "$identity" "$work/live"
 ```
 
-The consumer uses the Store API to check committed rows after reopening,
-including the absence of the publication table after the last release.
-Use static QEMU with openat2 support. Run the checked request laws with
-`"$p/tests/request.sh" "$TEST_DRIVER" "$work/project" "$LIBRARIES"`.
+Direct checks descriptor 8 before entering the program. A missing descriptor
+or a non-directory exits 103. With a valid directory, malformed arguments
+exit 64 and admission refusals exit 65. Staged prepared records are opened
+through a separate read-only grant. The consumer reopens the Store and
+checks the committed rows, including collection after the last release.
+For Linux ARM64, pass a QEMU runner with openat2 support and an ARM64
+sysroot after the work directory in `tests/live.sh`.

@@ -1,40 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export LC_ALL=C HIRSEL_TRACE_LINK_FULL=1
-here=$(cd "$(dirname "$0")" && pwd -P)
-tool=$(realpath "${1:?pass rt-build}")
-compiler=$(realpath "${2:?pass a standalone Hirsel compiler}")
-project=$(realpath "${3:?pass a staged workspace}")
-libraries=$(realpath "${4:?pass the matching core and std root}")
-target=${5:?pass a desktop target}
-d=$(realpath -m "${6:?pass a fresh output directory}")
-mkdir "$d"
-echo "$target" >"$d/target"
+export LC_ALL=C
+here=$(dirname "$(realpath "$0")")
+kit=$(realpath -e "${1:?pass the prepared host kit}")
+project=$(realpath -e "${2:?pass a staged workspace}")
+target=${3:?pass a desktop target}
+out=$(realpath -m "${4:?pass a fresh output directory}")
+shell=$(realpath -e "${5:-$kit/toolchain/tasks-shell}")
 case $target in
-    linux-x86_64) triple=x86_64-unknown-linux-gnu;;
-    linux-arm64) triple=aarch64-unknown-linux-gnu;;
-    darwin-arm64) triple=aarch64-apple-darwin;;
-    *) exit 2;;
+    linux-x86_64) triple=x86_64-unknown-linux-gnu; store=/proc/self/fd/8/. ;;
+    linux-arm64) triple=aarch64-unknown-linux-gnu; store=/proc/self/fd/8/. ;;
+    darwin-arm64) triple=aarch64-apple-darwin; store=/dev/fd/8 ;;
+    *) exit 64 ;;
 esac
-driver=static-gcc
-editor=ld.lld
-if [[ $target == darwin-* ]]; then
-    driver=clang
-    editor=ld64.lld
-    cp "${7:?pass libSystem.tbd}" "$d/libSystem.tbd"
-    # The bootstrap inserts these names after driver capture. Resolve both
-    # to the same sole provider as the final link, with no framework exports.
-    for name in CoreFoundation Security; do
-        mkdir "$d/$name.framework"
-        ln -s ../libSystem.tbd "$d/$name.framework/$name.tbd"
-    done
-fi
-install "$here/driver.sh" "$d/$driver"
-install "$here/link.sh" "$d/$editor"
-"$here/runtime.sh" "$tool" "$target" >"$d/runtime.a"
-ar rcsD "$d/launch.a"
-dirs=(--dir .)
-if [[ -f $project/prepared-root ]]; then dirs+=(--dir "$(cat "$project/prepared-root")"); fi
-"$compiler" build "$project/retain" --libraries "$libraries" --source-std --target "$triple" \
-    "${dirs[@]}" --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stderr --grant Stdout \
-    --debug-lines on --runtime "$d/launch.a" --cc "$d/$driver" -o "$d/hirsel-store-retain"
+mkdir "$out"
+cd "$project"
+dirs=(--dir "$store")
+if [[ -f prepared-root ]]; then dirs+=(--grant "ReadOnlyDir=$(<prepared-root)"); fi
+"$kit/hirsel" lock . --offline
+"$kit/hirsel" build retain --frozen --target "$triple" --runtime "$shell" \
+    --package-store "$here/../../core/vendor" "${dirs[@]}" --grant Clock --grant Random \
+    --grant Tasks --grant Stdin --grant Stderr --grant Stdout --grant Args -o hirsel-store-retain
+mv hirsel-store-retain "$out/"
+printf '%s\n' "$target" >"$out/target"

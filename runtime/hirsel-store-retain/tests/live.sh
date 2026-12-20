@@ -12,12 +12,12 @@ retain=("$@" "$helper")
 client=("$@" "$consumer")
 mkdir "$work"
 cd "$work"
-mkdir db other empty small
+mkdir db other empty small cwd
 
 expect() {
     local expected=$1 case_name=$2 status=0
     shift 2
-    "$@" >answer 2>diagnostic || status=$?
+    (cd cwd && "$@") >answer 2>diagnostic || status=$?
     printf '%s exit=%d bytes=%d ' "$case_name" "$status" "$(stat -c%s answer)"
     cat diagnostic
     echo
@@ -48,10 +48,12 @@ cp recipe extra
 printf x >>extra
 cp recipe corrupt
 printf '\xff' | dd of=corrupt bs=1 seek=90 conv=notrunc status=none
-expect 64 usage "${retain[@]}" --help 8<&- </dev/null
+expect 103 absent-dir-before-usage "${retain[@]}" --help 8<&- </dev/null
+expect 103 absent-dir-before-frame "${retain[@]}" "${args[@]}" 8<&- <truncated
+expect 103 regular-file-before-frame "${retain[@]}" "${args[@]}" 8<recipe <truncated
+expect 64 usage "${retain[@]}" --help 8<empty </dev/null
 grep -qx 'invalid Store retain launch arguments' diagnostic
-expect 64 invalid-utf8 "${retain[@]}" $'\xff' 8<&- </dev/null
-expect 65 bad-frame-before-grant "${retain[@]}" "${args[@]}" 8<&- <truncated
+expect 64 invalid-utf8 "${retain[@]}" $'\xff' 8<empty </dev/null
 for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
     bad=("${args[@]}")
     bad[i]=18446744073709551616
@@ -89,6 +91,7 @@ expect 1 confined-lock "${retain[@]}" "${args[@]}" 8<sealed <recipe
 [[ $(cat outside) == 'external file' && -L sealed/LOCK ]]
 expect 103 absent-dir "${retain[@]}" "${args[@]}" 8<&- <recipe
 expect 103 regular-file "${retain[@]}" "${args[@]}" 8<recipe <recipe
+[[ -z $(ls -A empty) && -z $(ls -A cwd) ]]
 bad=("${args[@]}")
 bad[4]=1
 expect 1 room "${retain[@]}" "${bad[@]}" 8<small <recipe

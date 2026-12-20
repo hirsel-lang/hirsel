@@ -4,7 +4,8 @@ set -euo pipefail
 driver=$(realpath "${1:?pass the test driver}")
 project=$(realpath "${2:?pass a staged receiver workspace}")
 libraries=$(realpath "${3:?pass its libraries}")
-"$driver" test "$project/hirsel-code-admission" --libraries "$libraries" \
+cd "$project"
+"$driver" test hirsel-code-admission --all --package-store "$libraries/vendor" \
     --exact local/hirsel_code_admission@0/publication/retain_launch_preserves_every_limit \
     --exact local/hirsel_code_admission@0/publication/retain_launch_refuses_malformed_operands \
     --exact local/hirsel_code_admission@0/publication/retain_launch_target_plans \
