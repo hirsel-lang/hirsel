@@ -8,6 +8,7 @@ pub type Fault: plain + key =
     | Exhausted
     | InvalidFd
     | Stale
+    | BadCompletion
     | BadInterest
     | WrongPeer
 
@@ -72,7 +73,9 @@ type Slot: plain {
     handle: Handle,
     kind: Kind,
     token: u64,
-    interest: u32
+    interest: u32,
+    pins: u64,
+    closing: bool
 }
 
 pub opaque type Table {
@@ -111,7 +114,11 @@ pub fn adopt(mut t: Table, fd: u32, kind: Kind) -> Result[Handle, Fault] {
     }
     t.serial += 1
     let h = Handle(owner: t.owner, raw: fd, generation: t.serial)
-    map.insert(mut t.slots, fd, Slot(handle: h, kind: kind, token: 0, interest: 0))
+    map.insert(
+        mut t.slots,
+        fd,
+        Slot(handle: h, kind: kind, token: 0, interest: 0, pins: 0, closing: false),
+    )
     Ok(h)
 }
 
@@ -155,7 +162,7 @@ fn lookup(t: Table, h: Handle) -> Result[Slot, Fault] {
     let Some(s) = map.get(t.slots, h.raw) else {
         return Error(Stale)
     }
-    if s.handle != h {
+    if s.handle != h || s.closing {
         return Error(Stale)
     }
     Ok(clone(s))
@@ -197,6 +204,10 @@ pub fn watch(mut t: Table, h: Handle, interest: u32) -> Result[Watch, Fault] {
 }
 
 pub fn release(mut t: Table, h: Handle) -> Result[Watch, Fault] {
+    let s = lookup(t, h)?
+    if s.pins != 0 {
+        return Error(Occupied)
+    }
     let cancel = watch(mut t, h, 0)?
     let _ = map.remove(mut t.slots, h.raw)
     Ok(cancel)
@@ -272,7 +283,7 @@ pub fn adopt_batch(mut t: Table, fds: List[u32], kinds: List[Kind]) -> Result[Li
 pub opaque type Ring {
     owner: u64,
     limit: u64,
-    live: Map[u64, u64],
+    live: Map[u64, Pending],
 }
 
 pub fn ring(t: Table, limit: u64) -> Ring {
@@ -281,14 +292,21 @@ pub fn ring(t: Table, limit: u64) -> Ring {
 
 pub fn submit(mut t: Table, mut r: Ring, h: Handle) -> Result[u64, Fault] {
     let slot = lookup(t, h)?
-    if r.owner != t.owner || slot.token == 0 {
+    if slot.token == 0 {
+        return Error(Stale)
+    }
+    reserve(mut t, mut r, Watching(slot.token))
+}
+
+fn reserve(mut t: Table, mut r: Ring, pending: Pending) -> Result[u64, Fault] {
+    if r.owner != t.owner {
         return Error(Stale)
     }
     if map.len(r.live) >= r.limit || t.serial == 0xffffffffffffffffu64 {
         return Error(Exhausted)
     }
     t.serial += 1
-    map.insert(mut r.live, t.serial, slot.token)
+    map.insert(mut r.live, t.serial, pending)
     Ok(t.serial)
 }
 
@@ -309,7 +327,7 @@ pub fn complete(
     if r.owner != t.owner {
         return Error(Stale)
     }
-    let Some(token) = option.copied(map.get(r.live, id)) else {
+    let Some(Watching(token)) = option.copied(map.get(r.live, id)) else {
         return Error(Stale)
     }
     let current = option.is_some(map.get(t.watches, token))
@@ -324,4 +342,131 @@ pub fn complete(
         },
         release_pin: !more,
     ))
+}
+
+pub type Operation: plain + key = Nop | Read(u32) | Write(u32) | Fsync | OpenAt2 | Close
+
+type Pending: plain = Watching(u64) | Once(Operation, Option[Handle])
+
+pub type Submission: plain + key {
+    token: u64,
+    opcode: u32,
+    fd: u32,
+    length: u32
+}
+
+pub fn prepare(
+    mut t: Table,
+    mut r: Ring,
+    target: Option[Handle],
+    op: Operation,
+) -> Result[Submission, Fault] {
+    let fd = if let Some(h) = target {
+        let slot = lookup(t, h)?
+        if op == Close && (slot.pins != 0 || slot.token != 0) {
+            return Error(Occupied)
+        }
+        if op == Nop
+            || (op == OpenAt2 && slot.kind != Directory)
+            || (op != OpenAt2 && op != Close && slot.kind != File) {
+            return Error(InvalidFd)
+        }
+        h.raw
+    } else {
+        if op != Nop {
+            return Error(InvalidFd)
+        }
+        0xffffffffu32
+    }
+    let (opcode, length) = match op {
+        Nop => (0u32, 0u32),
+        Read(n) => (22, n),
+        Write(n) => (23, n),
+        Fsync => (3, 0),
+        OpenAt2 => (28, 24),
+        Close => (19, 0),
+    }
+    let token = reserve(mut t, mut r, Once(op, target))?
+    if let Some(h) = target {
+        let mut slot = lookup(t, h)?
+        slot.pins += 1
+        slot.closing = op == Close
+        map.insert(mut t.slots, fd, slot)
+    }
+    Ok(Submission(token: token, opcode: opcode, fd: fd, length: length))
+}
+
+pub type Outcome: plain + key = Done | Opened(u32) | Transferred(u32) | Errno(u32)
+
+// Only a rejected ring_queue may roll back a reservation. An interrupted enter
+// leaves published SQEs live, even when it reports no progress.
+pub fn rejected(mut t: Table, mut r: Ring, id: u64) -> Result[(), Fault] {
+    retire(mut t, mut r, id, false)
+}
+
+fn retire(mut t: Table, mut r: Ring, id: u64, completed: bool) -> Result[(), Fault] {
+    if r.owner != t.owner {
+        return Error(Stale)
+    }
+    let Some(Once(op, target)) = option.copied(map.get(r.live, id)) else {
+        return Error(Stale)
+    }
+    if let Some(h) = target {
+        let Some(mut slot) = option.copied(map.get(t.slots, h.raw)) else {
+            return Error(Stale)
+        }
+        if slot.handle != h || slot.pins == 0 {
+            return Error(Stale)
+        }
+        if completed && op == Close {
+            let _ = map.remove(mut t.slots, h.raw)
+        } else {
+            slot.pins -= 1
+            slot.closing = false
+            map.insert(mut t.slots, h.raw, slot)
+        }
+    }
+    let _ = map.remove(mut r.live, id)
+    Ok(())
+}
+
+pub fn finish(
+    mut t: Table,
+    mut r: Ring,
+    id: u64,
+    result: u32,
+    flags: u32,
+) -> Result[Outcome, Fault] {
+    if r.owner != t.owner {
+        return Error(Stale)
+    }
+    let Some(Once(op, _)) = option.copied(map.get(r.live, id)) else {
+        return Error(Stale)
+    }
+    if flags != 0 {
+        return Error(BadCompletion)
+    }
+    let outcome = if result >= 0xfffff001 {
+        Errno(0xffffffff - result + 1)
+    } else if result > MAX_FD {
+        return Error(BadCompletion)
+    } else {
+        match op {
+            Read(n) | Write(n) => {
+                if result > n {
+                    return Error(BadCompletion)
+                }
+                Transferred(result)
+            },
+            OpenAt2 => Opened(result),
+            _ => {
+                if result != 0 {
+                    return Error(BadCompletion)
+                }
+                Done
+            },
+        }
+    }
+    retire(mut t, mut r, id, true)?
+    Ok(outcome)
 }

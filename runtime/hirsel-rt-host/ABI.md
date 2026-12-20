@@ -16,13 +16,18 @@ Run from this directory with the compiler's `hirsel-runtime-build` executable.
 bash tests/native.sh "$RT_BUILD"
 ```
 
-The test links two static executables with ld. It requires cgroup v2 with
+The test links three static executables with ld and checks each for unresolved
+symbols. It requires IPv4 loopback, sparse file support, cgroup v2 with
 memory accounting, permission to clone into the current group, memfd exec,
 openat2 and epoll_pwait2. It creates files only under a private temporary
-directory. It exercises both pidfd-only and same-cgroup child placement.
+directory. It exercises both pidfd-only and same-cgroup child placement,
+TCP, UDP batches, events, signals, random, directory and positioned I/O.
+Only ENOSYS or EPERM from io_uring_setup skips the ring test. Mapping,
+registration, submission and completion errors fail the test.
 
 The compiler primitives used in the archive are `@private_kernel`,
-`rt.syscall`, `rt.load16/32/64`, `rt.store32/64`, `rt.zero` and `rt.copy`.
+`rt.syscall`, sized loads and stores, `rt.atomic_load32`, `rt.atomic_store32`,
+`rt.zero` and `rt.copy`.
 Each entry is a SysV AMD64 `hirsel_core_host_` symbol. Call it from a bare
 unit via `c.hirsel_core_host_NAME` or `c_void.hirsel_core_host_NAME` for void.
 Arguments and results are u64 words. Addresses must designate live, disjoint
@@ -39,6 +44,50 @@ words. Negative errno must be handled before narrowing any result.
 | ids(out), clock(which,out) | IDs writes two u32 words, effective uid and gid, void. Clock writes a 16-byte kernel timespec. |
 | spawn(image,cwd,report,sources,limits,group,parent,argv,envp,pidfd,buf) | Parent receives PID and a 4-byte pidfd. Supply 128 scratch bytes, private pinned image and report duplicates >=8, five u64 sources for targets 0,1,2,3,5 also duplicated >=8, three soft/hard u64 pairs for CPU, DATA, NOFILE, and NUL-terminated pointer vectors. All-ones means absent telemetry or no cgroup. Read the report pipe to EOF for exec, or a 4-byte positive errno for failure. Reap in either case. |
 | signal(pidfd,signal), reap(pidfd,info,options) | pidfd_send_signal and waitid with WEXITED and 128-byte siginfo. WNOHANG with zero si_pid leaves the child live. |
+| socket(domain,kind,protocol), bind(fd,addr,size), connect(fd,addr,size), listen(fd,backlog), accept4(fd,addr,size,flags), shutdown(fd,how) | New descriptors always have CLOEXEC. Request NONBLOCK in kind or flags as appropriate. Bind and connect take a byte count. Accept returns an owned descriptor and uses a u32 in/out length pointer. |
+| getsockname(fd,addr,size), getpeername(fd,addr,size), setsockopt(fd,level,option,value,size), getsockopt(fd,level,option,value,size) | Getters take a pointer to a u32 capacity and return the actual length there. Check for truncation. The setter takes a byte count. |
+| socket_send(fd,data,n,flags), recv(fd,data,n,flags), sendto(fd,data,n,flags,addr,size), recvfrom(fd,data,n,flags,addr,size) | Ordinary send and recv use null addressing. The separate send above carries rights. All sends force MSG_NOSIGNAL. recvfrom uses a u32 length pointer. A zero-byte datagram is a packet. |
+| sendmmsg(fd,messages,count,flags), recvmmsg(fd,messages,count,flags,timeout) | Mutable 64-byte mmsghdr array. Read msg_len at 56 only for returned messages. Receive forces MSG_CMSG_CLOEXEC. Supply a nullable mutable timespec. |
+| read(fd,data,n), write(fd,data,n), eventfd2(initial,flags), timerfd_create(which,flags), timerfd_settime(fd,flags,value,old), poll(fds,count,millis) | Event and timer counters are 8 bytes. Timer settings are 32-byte interval then expiry pairs, old may be null. pollfd stride 8. New descriptors have CLOEXEC. |
+| signalfd4(fd,mask,flags), rt_sigprocmask(how,mask,old), kill(pid,signal), gettid(), getrusage(who,usage), getrandom(data,n,flags) | Kernel masks are 8 bytes. Block before creating the CLOEXEC signalfd, drain 128-byte records, restore the previous mask. rusage occupies 144 bytes. Charge only the returned random byte count. |
+| leaf(dir,name), statx(dir,name,flags,mask,result), fstatfs(fd,result), readlinkat(dir,name,data,n), symlinkat(target,dir,name), mkdirat(dir,name,mode), unlinkat(dir,name,flags) | Pin the parent and keep names immutable. Leaf returns zero or -EXDEV for an invalid parent number, slash, empty name, dot or dot-dot. These name operations and both publication names enforce that check. statx forces NOFOLLOW for a leaf and also accepts an empty string with AT_EMPTY_PATH. Supply 256 bytes for statx and 120 for statfs. readlinkat omits a terminator. |
+| getdents64(fd,entries,size), flock(fd,operation), lseek(fd,offset,whence), preadv2(fd,vectors,count,offset,flags), pwritev2(fd,vectors,count,offset,flags), fdatasync(fd), getcwd(data,size) | Parse only the returned directory bytes. Each iovec is 16 bytes. The entire signed 64-bit offset goes in argument four on x86-64, with a zero fifth word before flags. getcwd counts the trailing NUL. |
+| io_uring_setup(entries,params), io_uring_register(fd,opcode,arg,count), io_uring_enter(fd,submit,minimum,flags,arg,size), mmap(addr,size,prot,flags,fd,offset), munmap(addr,size), madvise(addr,size,advice) | Raw Linux UAPI. Supply 120 bytes for params. The caller owns successful mappings. Keep registration arguments live as required by their specific opcode. |
+
+### Single-owner ring
+
+* `ring_init(r,entries)` takes 176 fresh, eight-byte aligned bytes. It returns
+  zero after mapping both queues and the SQEs. It honors SINGLE_MMAP and
+  unwinds partial mappings on failure. The first 120 bytes are the returned
+  parameters, followed by the fd at 120. Keep this storage exclusive.
+* `reactor.prepare` reserves a unique token and pins the target handle.
+  Remove watches and drain outstanding requests before preparing Close.
+  Its reservation prevents further resolution until rejection or retirement.
+  Supply the resulting fields to `ring_queue(r,op,fd,addr,len,offset,token)`.
+  Nop (0), Fsync (3) and Close (19) require zero addr, len and offset.
+  Read (22) and Write (23) take a buffer, u32 length and file offset.
+  OpenAt2 (28) takes a pinned directory, a path in addr, length 24 and a
+  pointer to an immutable open_how in offset. Require CLOEXEC and the same
+  resolution values as beneath. Pin all operands until the matching CQE.
+  On queue failure call `reactor.rejected` to return the unused reservation.
+  A full ring returns -EAGAIN without publishing the SQE.
+* `ring_submit(r,minimum)` derives the submission count from the shared head
+  and tail. A positive minimum requests GETEVENTS. The return value counts
+  submissions. After interruption or a short submission, submit again
+  without requeuing. Never roll back a published operation.
+* `ring_reap(r,out)` copies one 16-byte CQE and returns one, or returns zero
+  for an empty queue. Pass token, raw u32 result and flags to `reactor.finish`.
+  Treat dropped entries, overflow, unknown tokens and malformed completions
+  as fatal. Close consumes the descriptor even on error. Adopt successful
+  OpenAt2 results or close them. `ring_destroy(r)` refuses outstanding work
+  with -EBUSY, otherwise closes and unmaps once.
+
+The policy library has no ambient grants. Feed `net.authorize` an exact
+endpoint grant from the launcher and check SO_ERROR before completing a
+pending connect. Use `confine.leaf` with the observed parent identity and
+`confine.entries` for text directory views. Serialize wake reservation with
+the eventfd write. Clear it on a failed write or after draining the event.
+Observe actual byte counts when settling `events.drawn`.
 
 ## Calling convention
 
@@ -139,7 +188,23 @@ to the runtime. No application-callable generic syscall operation.
    time on the same clock. Refuse unavailable or inconsistent samples.
    Readiness, timer and wake operations use the selector imports below.
 
-## Remaining source-to-boundary mapping
+## Remaining gaps
+
+* The bare ring covers six single-completion opcodes. PollAdd, PollRemove,
+  AsyncCancel, MsgRingData, Send, SendZc, RecvMulti, Writev, WriteFixed,
+  Statx, MkDirAt, RenameAt and UnlinkAt still need encoders and driver
+  lifecycle support. Shared waiter fairness and cancellation remain driver work.
+* The network policy covers exact endpoints. Broader grant matching, resolver
+  integration, ancillary timestamps, GRO/GSO, ECN and socket handoff remain.
+  Directory mount classification, terminal/PTY control, environment snapshots
+  and launcher-side process setup still need their complete consumers.
+* The provider tables require audited implementations, trust enumeration
+  and interoperability tests. Darwin and other targets need native backends.
+* The package and archive have independent tests. The compiler
+  still needs to lower the policy types and provider calls into the same
+  executable before the launcher, scheduler and replay paths can switch.
+
+## Source-to-boundary mapping
 
 The left column names source families in hirsel-rt-reactor and hirsel-rt-host.
 The middle column assigns work to Hirsel, including work outside this library.
@@ -160,6 +225,9 @@ may lower libc-equivalent Linux operations to syscall6.
 
 ## Provider and link requirements
 
+The [provider header](native/tls_provider.h) defines two immutable version-one
+tables, `hirsel_core_tls_provider_v1` and `hirsel_core_crypto_provider_v1`.
+Check version, size and every function pointer before accepting either.
 An audited non-Rust TLS provider needs a memory-only client/server interface.
 Use opaque handles, explicit bounded input and output spans, consumed and
 produced counts and a tagged status (need input, need output, ready, closed,
