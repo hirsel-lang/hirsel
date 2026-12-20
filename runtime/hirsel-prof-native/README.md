@@ -3,15 +3,16 @@
 The [Darwin implementation](../README.md#darwin-arm64) writes HPROF v1
 snapshots directly. The following capture and stage APIs cover Linux.
 
-From this directory, with absolute paths to the bare compiler and the
-checked program built from `core/hosts/prof_image`, run
+From this directory, with an absolute path to the bare compiler, run
 
 ```sh
 set -eo pipefail
 cat ./*.hirsel | "$RT_BUILD" --runtime-build --emit=obj >prof.o
 cat ./*.hirsel | "$RT_BUILD" --runtime-build --emit=archive >prof.a
-bash tests/native.sh "$RT_BUILD" "$PROF_IMAGE"
 ```
+
+Run the [native test driver](../hirsel-native-tests/README.md) in `profile`
+mode from the repository root with the program built from `core/hosts/prof_image`.
 
 The test requires permission to sample a child with perf and a prof-image
 builder with the export-folded command. If the enclosing workspace does

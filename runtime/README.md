@@ -247,7 +247,8 @@ The 190 laws cover core (60), kernel (15), contained (44), host (24),
 reactor (12), simulation (26) and TLS (9). The compiler's separate `hirsel-runtime-build` package has 25 laws.
 Exec, profiler and Darwin host are bare sources.
 The profiler's `tests/laws.hirsel` is a static test entry exercised by
-`hirsel-prof-native/tests/native.sh`, outside the checked law count.
+the [native test driver](hirsel-native-tests/README.md) in `profile` mode,
+outside the checked law count.
 
 ## Direct linker cutover
 

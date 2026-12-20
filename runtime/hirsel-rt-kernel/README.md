@@ -8,16 +8,16 @@ ABI with the sibling core, host and TLS packages. The [inventory](symbols.tsv)
 records the Linux x86-64 definitions and their owners. Names in the external
 category can have different signatures from capability calls.
 
-Run these additional checks from the repository root after the unified
-build. The [archive tests](tests/archives.sh) check the inventory, slots,
-observation callbacks, cross-thread readiness, charge reports and worker
-timing. The [program tests](tests/native.sh) exercise bare probes, a Direct
-object and ordinary programs on both LLVM and Cranelift.
+Build the [native test driver](../hirsel-native-tests/README.md) and
+`kernel-direct`, then run these checks from the repository root.
+The [archive tests](../hirsel-native-tests/inventory.hirsel) check the inventory,
+slots, observation callbacks, cross-thread readiness, charge reports and worker
+timing. The [program tests](../hirsel-native-tests/programs.hirsel) exercise
+bare probes, a Direct object and ordinary programs on both LLVM and Cranelift.
 
 ```sh
-(cd compiler && "$H" build hirsel-compiler -o kernel-direct && mv kernel-direct "$out/")
-bash runtime/hirsel-rt-kernel/tests/archives.sh "$out"
-bash runtime/hirsel-rt-kernel/tests/native.sh "$out/rt-build" "$out/kernel-direct" "$out" "$CLI"
+"$d/launch" "$d/driver" "$d" archives "$H"
+"$d/launch" "$d/driver" "$d" programs "$CLI"
 ```
 
 The [step probe](tests/programs/steps.hirsel) checks both sides of MEM-30.

@@ -1,0 +1,166 @@
+fn cgroup_write(h: Host, path: String, value: String) waits {
+    put(h, "\(h.work)/setting", string.as_bytes("\(value)\n"))
+    expect(h, "", [(0, "<\(h.work)/setting"), (1, ">\(h.work)/echo")], ["tee", clone(path)], 0)
+}
+
+fn delegated(h: Host) waits {
+    let root = current_group(h)
+    let w = view h.cli
+    assert(std.path.is_valid(w))
+    assert(string.ends_with(root, "/\(std.path.name(w)).service"))
+    let group = "\(root)/worker"
+    run(h, ["mkdir", "\(root)/control", clone(group)])
+    for pid in [h.launcher, h.driver] {
+        cgroup_write(h, "\(root)/control/cgroup.procs", "\(pid)")
+    }
+    cgroup_write(h, "\(root)/cgroup.subtree_control", "+memory +pids")
+    cgroup_write(h, "\(group)/memory.max", "16777216")
+    cgroup_write(h, "\(group)/memory.swap.max", "0")
+    cgroup_write(h, "\(group)/pids.max", "1")
+    let inode = capture(h, ["stat", "-c", "%i", clone(group)])
+    let status = invoke(
+        h,
+        w,
+        [(7, "<\(group)"), (8, "<\(w)"), (9, "<\(w)/guest"), (10, "+/dev/null")], "\(w)/driver",
+        string.trim(inode),
+        ["./supervisor"],
+    )
+    assert(status == 0)
+    assert(string.trim(capture(h, ["cat", "\(group)/pids.current"])) == "0")
+    assert(capture(h, ["cat", "\(group)/cgroup.procs"]) == "")
+    run(h, ["rmdir", clone(group)])
+    note(h, "all five calls reaped, no remaining children or cgroup tasks")
+}
+
+fn contained(h: Host) waits {
+    let w = view h.work
+    linux_host(h)
+    emit(h, "contained.a", "archive", [CONTAINED])
+    for name in ["guest", "supervisor"] {
+        emit(
+            h, "\(name).o",
+            "obj",
+            ["--entry=hirsel_core_\(name)", "\(CONTAINED)/tests/\(name).hirsel"],
+        )
+    }
+    static_link(h, "guest", "guest", ["guest.o"])
+    static_link(h, "supervisor", "supervisor", ["supervisor.o", "contained.a", "host.a"])
+    run(h, [clone(h.cli), "build", "\(CONTAINED)/tests/driver", "--frozen", "-o", "\(w)/driver"])
+    let path = capture(h, ["pwd", "-P"])
+    let base = string.trim(path)
+    run(
+        h,
+        [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "-p",
+            "Delegate=yes",
+            "-p",
+            "RuntimeMaxSec=30s", "--unit=\(std.path.name(w))", "--working-directory=\(base)", "\(base)/\(h.tools)/launch", "\(base)/\(h.tools)/driver",
+            clone(h.tools),
+            "delegated",
+            clone(w),
+        ],
+    )
+}
+
+fn metrics(line: String, snapshot: bool) {
+    region r {
+        let parsed = result.unwrap(std.json.parse(r, line))
+        let doc = option.unwrap(std.json.field(parsed, "quality"))
+        assert(result.unwrap(std.json.u64_field(doc, "hprof_version")) == 1)
+        let total = result.unwrap(std.json.u64_field(doc, "samples_total"))
+        let lost = result.unwrap(std.json.u64_field(doc, "samples_lost"))
+        if snapshot {
+            assert(total == 2 && lost == 1)
+        } else {
+            assert(total > 0 && lost == 0)
+            for name in [
+                "unwind_failed",
+                "stacks_truncated",
+                "unresolved_samples",
+                "unknown_mapping",
+            ] {
+                assert(result.unwrap(std.json.u64_field(doc, name)) == 0)
+            }
+            assert(string.contains(line, "\"function\":\"hirsel_core_sample_target\""))
+        }
+    }
+}
+
+fn profile(h: Host) waits {
+    let w = view h.work
+    let image = "\(h.tools)/prof-image"
+    for kind in ["obj", "archive"] {
+        emit(h, "prof.\(kind)", kind, [PROF])
+    }
+    for (name, entry) in [("run", "test_run"), ("target", "sample_target"), ("laws", "prof_laws")] {
+        emit(
+            h, "\(name).o",
+            "obj",
+            ["--entry=hirsel_core_\(entry)", "\(PROF)/tests/\(name).hirsel"],
+        )
+    }
+    emit(
+        h,
+        "snapshot.o",
+        "obj",
+        [
+            "--entry=hirsel_core_snapshot", "\(PROF)/darwin/hprof.hirsel", "\(PROF)/tests/snapshot.hirsel", "\(TLS)/bare/bytes.hirsel",
+        ],
+    )
+    static_link(h, "snapshot", "snapshot", ["snapshot.o"])
+    expect(h, "", [(1, ">\(w)/snapshot.hprof")], ["\(w)/snapshot"], 0)
+    metrics(capture(h, [clone(image), "query", "top", "\(w)/snapshot.hprof"]), true)
+    let stacks = lines(capture(h, [clone(image), "export-folded", "\(w)/snapshot.hprof"]))
+    assert(list.contains(stacks, "0x0000000000403000;0x0000000000402000 1000000"))
+    assert(list.contains(stacks, "0x0000000000401000 1000000"))
+    static_link(h, "laws", "prof_laws", ["laws.o", "prof.obj"])
+    static_link(h, "run", "test_run", ["run.o", "prof.archive"])
+    static_link(h, "main.exe", "sample_target", ["target.o"])
+    let frames = capture(h, ["readelf", "--debug-dump=frames", "\(w)/main.exe"])
+    let mut count = 0u64
+    for row in lines(frames) {
+        if string.contains(row, " FDE ") {
+            count += 1
+        }
+    }
+    assert(count == 3 && string.contains(frames, "DW_CFA_undefined: r16"))
+    expect(h, w, [], ["./laws"], 0)
+    note(h, "snapshot, CFI and ring laws passed")
+    expect(
+        h,
+        w,
+        [
+            (4, "<\(image)"),
+            (5, "+\(w)/built"),
+            (6, ">\(w)/capture.hprof"),
+            (7, "<\(w)/main.exe"),
+            (8, ">\(w)/perf.bin"),
+            (9, ">\(w)/bundle"),
+        ],
+        ["./run"],
+        0,
+    )
+    run(h, [clone(image), "report-capture", "\(w)/capture.hprof"])
+    let top = capture(h, [clone(image), "query", "top", "\(w)/capture.hprof"])
+    metrics(top, false)
+    let folded = capture(h, [clone(image), "export-folded", "\(w)/capture.hprof"])
+    let mut matched = false
+    for row in lines(folded) {
+        if let Some(
+            n,
+        ) = string.strip_prefix(
+            row,
+            "hirsel_core_sample_target;hirsel_core_sample_middle;hirsel_core_sample_leaf ",
+        ) {
+            assert(result.unwrap(int.parse_uint(n, 10)) > 0 && !string.starts_with(n, "0"))
+            matched = true
+        }
+    }
+    assert(matched)
+    note(h, top)
+}

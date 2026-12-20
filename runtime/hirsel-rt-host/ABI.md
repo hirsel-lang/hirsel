@@ -13,8 +13,10 @@ Run from this directory with the compiler's `hirsel-runtime-build` executable.
 
 ```sh
 "$RT_BUILD" --runtime-build --emit=archive <native/linux_amd64.hirsel >host.a
-bash tests/native.sh "$RT_BUILD"
 ```
+
+From the repository root, run the [native test driver](../hirsel-native-tests/README.md)
+in `host` mode.
 
 The test links three static executables with ld and checks each for unresolved
 symbols. It requires IPv4 loopback, sparse file support, cgroup v2 with

@@ -11,15 +11,11 @@ The Rust runtime still has its original callers.
 
 ## Checks
 
-From this directory, with the installed Hirsel CLI and a path to the
-standalone `hirsel-runtime-build` tool, run
+Run `hirsel test . --rerun -j2 --test-timeout 300` from this directory.
+Then run the [native test driver](../hirsel-native-tests/README.md) in
+`reactor` mode from the repository root.
 
-```sh
-hirsel test . --rerun -j2 --test-timeout 300
-bash tests/native.sh "$RT_BUILD"
-```
-
-The second command builds host and reactor archives and links two static
+The driver builds host and reactor archives and links two static
 ELFs with no interpreter or unresolved imports. Both exercise nonblocking
 TCP and abstract Unix streams, refused connections, UDP batches including
 an empty packet, GSO/GRO, ECN, RX and TX timestamps, partial and stalled

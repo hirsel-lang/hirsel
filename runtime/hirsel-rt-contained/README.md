@@ -41,10 +41,10 @@ observations. They establish no OS sandbox or machine-code execution.
 
 ## Linux child execution
 
-From this directory run `bash tests/linux.sh "$RT_BUILD" "$HIRSEL"` on
-Linux x86-64 with a user systemd manager and delegated memory and pids
-controllers. The script builds a checked engine client in a temporary
-two-package workspace. It links a static supervisor and guest using only
+Run the [native test driver](../hirsel-native-tests/README.md) in `contained`
+mode on Linux x86-64 with a user systemd manager and delegated memory and
+pids controllers. The driver builds a checked engine client in the runtime
+workspace. It links a static supervisor and guest using only
 bare Hirsel objects, the contained archive and the Linux host archive.
 The worker group has memory.max 16 MiB, memory.swap.max 0 and pids.max 1.
 The test checks refused identity and seal mismatches, a successful scalar,
