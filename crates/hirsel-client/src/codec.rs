@@ -1,17 +1,12 @@
 //! The std.codec value and key encodings the generated types read and write.
 
-use std::convert::Infallible;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
     Truncated,
     TrailingBytes,
     InvalidTag,
-    InvalidScalar,
     InvalidUtf8,
     InvalidEscape,
-    NoncanonicalNan,
-    DuplicateMapKey,
     CountOverflow,
 }
 
@@ -27,17 +22,11 @@ pub struct Reader<'a> {
     data: &'a [u8],
     at: usize,
     key: bool,
-    inverted: bool,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8], key: bool) -> Self {
-        Self {
-            data,
-            at: 0,
-            key,
-            inverted: false,
-        }
+        Self { data, at: 0, key }
     }
 
     pub fn position(&self) -> usize {
@@ -54,17 +43,12 @@ impl<'a> Reader<'a> {
     }
 
     fn byte(&mut self) -> Result<u8, CodecError> {
-        let mask = if self.inverted { 255 } else { 0 };
-        Ok(self.take(1)?[0] ^ mask)
+        Ok(self.take(1)?[0])
     }
 
     /// `N` bytes as a little-endian integer, or big-endian when `ordered`.
     fn word<const N: usize>(&mut self, ordered: bool) -> Result<[u8; N], CodecError> {
-        let mask = if self.inverted { 255 } else { 0 };
         let mut bytes: [u8; N] = self.take(N)?.try_into().unwrap();
-        for byte in &mut bytes {
-            *byte ^= mask;
-        }
         if ordered {
             bytes.reverse();
         }
@@ -80,7 +64,6 @@ impl<'a> Reader<'a> {
 pub struct Writer {
     data: Vec<u8>,
     key: bool,
-    inverted: bool,
 }
 
 impl Writer {
@@ -90,11 +73,7 @@ impl Writer {
 
     /// Appends to `data`, so a caller can reuse one allocation across frames.
     pub fn into(data: Vec<u8>, key: bool) -> Self {
-        Self {
-            data,
-            key,
-            inverted: false,
-        }
+        Self { data, key }
     }
 
     pub fn finish(self) -> Vec<u8> {
@@ -102,16 +81,14 @@ impl Writer {
     }
 
     fn byte(&mut self, byte: u8) {
-        self.data.push(byte ^ if self.inverted { 255 } else { 0 });
+        self.data.push(byte);
     }
 
     fn word<const N: usize>(&mut self, mut little: [u8; N], ordered: bool) {
         if ordered {
             little.reverse();
         }
-        for byte in little {
-            self.byte(byte);
-        }
+        self.data.extend_from_slice(&little);
     }
 
     pub fn tag(&mut self, tag: u32) {
@@ -146,15 +123,7 @@ pub trait Wire: Sized {
 }
 
 pub fn decode<T: Wire>(bytes: &[u8]) -> Result<T, CodecError> {
-    decode_with(bytes, false)
-}
-
-pub fn decode_key<T: Wire>(bytes: &[u8]) -> Result<T, CodecError> {
-    decode_with(bytes, true)
-}
-
-fn decode_with<T: Wire>(bytes: &[u8], key: bool) -> Result<T, CodecError> {
-    let mut reader = Reader::new(bytes, key);
+    let mut reader = Reader::new(bytes, false);
     let value = T::read(&mut reader)?;
     if reader.at != bytes.len() {
         return Err(CodecError::TrailingBytes);
@@ -184,41 +153,18 @@ macro_rules! integer {
     ($($ty:ty),*) => {$(
         impl Wire for $ty {
             fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-                let value = <$ty>::from_le_bytes(reader.word(reader.key)?);
-                // An ordered signed integer flips its sign bit so bytes compare like values.
-                Ok(if reader.key { value ^ signed_bias::<$ty>() } else { value })
+                Ok(<$ty>::from_le_bytes(reader.word(reader.key)?))
             }
 
             fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-                let value = if writer.key { *self ^ signed_bias::<$ty>() } else { *self };
-                writer.word(value.to_le_bytes(), writer.key);
+                writer.word(self.to_le_bytes(), writer.key);
                 Ok(())
             }
         }
     )*};
 }
 
-trait Bias {
-    const BIAS: Self;
-}
-macro_rules! bias {
-    ($($ty:ty = $bias:expr),*) => {$(impl Bias for $ty { const BIAS: Self = $bias; })*};
-}
-bias!(
-    u16 = 0,
-    u32 = 0,
-    u64 = 0,
-    i8 = i8::MIN,
-    i16 = i16::MIN,
-    i32 = i32::MIN,
-    i64 = i64::MIN
-);
-
-fn signed_bias<T: Bias>() -> T {
-    T::BIAS
-}
-
-integer!(u16, u32, u64, i8, i16, i32, i64);
+integer!(u16, u32, u64);
 
 impl Wire for u8 {
     fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
@@ -279,16 +225,6 @@ impl Wire for () {
     }
 }
 
-impl Wire for Infallible {
-    fn read(_: &mut Reader<'_>) -> Result<Self, CodecError> {
-        Err(CodecError::InvalidTag)
-    }
-
-    fn write(&self, _: &mut Writer) -> Result<(), CodecError> {
-        match *self {}
-    }
-}
-
 impl Wire for bool {
     fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
         match reader.byte()? {
@@ -300,62 +236,6 @@ impl Wire for bool {
 
     fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
         writer.byte(u8::from(*self));
-        Ok(())
-    }
-}
-
-impl Wire for char {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        char::from_u32(u32::from_le_bytes(reader.word(false)?)).ok_or(CodecError::InvalidScalar)
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        writer.word(u32::from(*self).to_le_bytes(), false);
-        Ok(())
-    }
-}
-
-const F32_NAN: u32 = 0x7fc0_0000;
-const F64_NAN: u64 = 0x7ff8_0000_0000_0000;
-
-impl Wire for f32 {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        let bits = u32::from_le_bytes(reader.word(false)?);
-        let value = Self::from_bits(bits);
-        if value.is_nan() && bits != F32_NAN {
-            return Err(CodecError::NoncanonicalNan);
-        }
-        Ok(value)
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        let bits = if self.is_nan() {
-            F32_NAN
-        } else {
-            self.to_bits()
-        };
-        writer.word(bits.to_le_bytes(), false);
-        Ok(())
-    }
-}
-
-impl Wire for f64 {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        let bits = u64::from_le_bytes(reader.word(false)?);
-        let value = Self::from_bits(bits);
-        if value.is_nan() && bits != F64_NAN {
-            return Err(CodecError::NoncanonicalNan);
-        }
-        Ok(value)
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        let bits = if self.is_nan() {
-            F64_NAN
-        } else {
-            self.to_bits()
-        };
-        writer.word(bits.to_le_bytes(), false);
         Ok(())
     }
 }
@@ -377,17 +257,6 @@ impl<T: Wire> Wire for Vec<T> {
 
     fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
         T::write_list(self, writer)
-    }
-}
-
-/// A recursive nominal type holds itself through a box.
-impl<T: Wire> Wire for Box<T> {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        T::read(reader).map(Self::new)
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        T::write(self, writer)
     }
 }
 
@@ -435,61 +304,6 @@ impl<T: Wire, E: Wire> Wire for Result<T, E> {
     }
 }
 
-/// A std Map in its encoded order. Two entries never share a key encoding.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Map<K, V>(pub Vec<(K, V)>);
-
-impl<K: Wire, V: Wire> Wire for Map<K, V> {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        let count = reader.count()?;
-        let mut entries = Vec::with_capacity(count.min(reader.data.len() - reader.at));
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..count {
-            let start = reader.at;
-            let key = K::read(reader)?;
-            if !seen.insert(&reader.data[start..reader.at]) {
-                return Err(CodecError::DuplicateMapKey);
-            }
-            entries.push((key, V::read(reader)?));
-        }
-        Ok(Self(entries))
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        writer.count(self.0.len())?;
-        let mut seen = std::collections::BTreeSet::new();
-        for (key, value) in &self.0 {
-            let start = writer.data.len();
-            key.write(writer)?;
-            if !seen.insert(writer.data[start..].to_vec()) {
-                return Err(CodecError::DuplicateMapKey);
-            }
-            value.write(writer)?;
-        }
-        Ok(())
-    }
-}
-
-/// A key component that sorts in reverse: every byte of its encoding is inverted.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Descending<T>(pub T);
-
-impl<T: Wire> Wire for Descending<T> {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-        reader.inverted = !reader.inverted;
-        let value = T::read(reader);
-        reader.inverted = !reader.inverted;
-        value.map(Self)
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-        writer.inverted = !writer.inverted;
-        let written = self.0.write(writer);
-        writer.inverted = !writer.inverted;
-        written
-    }
-}
-
 macro_rules! tuple {
     ($($name:ident $index:tt),+) => {
         impl<$($name: Wire),+> Wire for ($($name,)+) {
@@ -504,7 +318,6 @@ macro_rules! tuple {
         }
     };
 }
-tuple!(A 0);
 tuple!(A 0, B 1);
 tuple!(A 0, B 1, C 2);
 tuple!(A 0, B 1, C 2, D 3);
@@ -512,56 +325,6 @@ tuple!(A 0, B 1, C 2, D 3, E 4);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
-tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8);
-tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
-tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10);
-tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
-
-/// A generated type's encoding: a value, or a key whose bytes sort like its values.
-pub struct Codec<T> {
-    key: bool,
-    marker: std::marker::PhantomData<fn(T) -> T>,
-}
-
-impl<T> Clone for Codec<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Codec<T> {}
-
-impl<T: Wire> Codec<T> {
-    pub const fn value() -> Self {
-        Self {
-            key: false,
-            marker: std::marker::PhantomData,
-        }
-    }
-
-    pub const fn key() -> Self {
-        Self {
-            key: true,
-            marker: std::marker::PhantomData,
-        }
-    }
-
-    pub fn decode(&self, bytes: &[u8]) -> Result<T, CodecError> {
-        decode_with(bytes, self.key)
-    }
-
-    pub fn encode(&self, value: &T) -> Result<Vec<u8>, CodecError> {
-        let mut writer = Writer::new(self.key);
-        value.write(&mut writer)?;
-        Ok(writer.data)
-    }
-
-    /// Fails unless `bytes` is exactly one encoding of `T`.
-    pub fn check(&self, bytes: &[u8]) -> Result<(), CodecError> {
-        self.decode(bytes).map(drop)
-    }
-}
-
 /// Declares one nominal type of a reflected schema with its encoding. The generators write its
 /// input: a record's fields in wire order, or a sum's variants each with its wire tag.
 #[macro_export]

@@ -1,6 +1,9 @@
 //! The WebSocket transport's socket laws, against real loopback TCP peers.
-use hirsel_client::live::{Address, Read as WsRead, Transport, WebSocket, sha1};
+#[path = "support/live.rs"]
+mod live;
+
 use hirsel_client::protocol::SUBPROTOCOL;
+use live::{Address, Read as WsRead, Transport, WebSocket, sha1};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;

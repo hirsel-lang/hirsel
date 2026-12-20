@@ -1,22 +1,25 @@
 //! Scoped reads over a query image against the shared local-read corpus, which the TS client's
 //! local laws read too.
-use hirsel_client::bindings::{
-    Bound, Demand, Disclosure, Read, Scope, Slot, SlotDescriptor, SlotKind, access,
-};
+#[path = "support/bindings.rs"]
+mod bindings;
+#[path = "support/image.rs"]
+mod image;
+
+use bindings::{Bound, Demand, Disclosure, Read, Scope, Slot, SlotDescriptor, SlotKind, access};
 use hirsel_client::codec::CodecError;
-use hirsel_client::image::{Image, ImageError};
 use hirsel_client::protocol::{Coverage, Group, KeySpan, Row, SlotCover};
+use image::{Image, ImageError};
 use serde_json::Value;
 
 hirsel_guard::install!();
 
 const CORPUS: &str = include_str!("../../hirsel-sdk/client/tests/local-reads.json");
 
-const CARDS: Slot<u64, u64, access::Keyed> = Slot::new(0, "cards");
-const COMMENTS: Slot<u64, u64, access::Opaque> = Slot::new(1, "comments");
-const FEED: Slot<u64, u64, access::Log> = Slot::new(2, "feed");
-const TITLE: Slot<(), u64, access::Cell> = Slot::new(3, "title");
-const NOTES: Slot<u64, u64, access::Log> = Slot::new(4, "notes");
+const CARDS: Slot<u64, u64, access::Keyed> = Slot::new(0);
+const COMMENTS: Slot<u64, u64, access::Opaque> = Slot::new(1);
+const FEED: Slot<u64, u64, access::Log> = Slot::new(2);
+const TITLE: Slot<(), u64, access::Cell> = Slot::new(3);
+const NOTES: Slot<u64, u64, access::Log> = Slot::new(4);
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -149,7 +152,7 @@ fn image_scope_answers_the_shared_local_read_corpus() {
     let mut image: Option<Image> = None;
     for (version, step) in (1..).zip(corpus["steps"].as_array().unwrap()) {
         let next = Image::apply(image.as_ref(), version, &group(&step["group"])).unwrap();
-        let scope = next.scope(&slots, &()).unwrap();
+        let scope = next.scope(&slots).unwrap();
         for case in step["reads"].as_array().unwrap() {
             assert_eq!(
                 read(&scope, case),
@@ -167,7 +170,7 @@ fn image_scope_refuses_coverage_the_declared_slots_cannot_carry() {
     let slots = slots(&corpus);
     for case in corpus["refused"].as_array().unwrap() {
         let image = Image::apply(None, 1, &group(&case["group"])).unwrap();
-        let refused = match image.scope(&slots, &()) {
+        let refused = match image.scope(&slots) {
             Err(ImageError::CoverOnOpaqueSlot(_)) => "CoverOnOpaqueSlot",
             Err(ImageError::TailOnNonLog(_)) => "TailOnNonLog",
             Err(ImageError::UnknownSlot(_)) => "UnknownSlot",

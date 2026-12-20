@@ -1,5 +1,5 @@
 //! RFC 6455 framing over TCP.
-use crate::protocol::SUBPROTOCOL;
+use hirsel_client::protocol::SUBPROTOCOL;
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};

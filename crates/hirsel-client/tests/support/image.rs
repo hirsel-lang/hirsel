@@ -3,8 +3,8 @@
 use crate::bindings::{
     Bound, Demand, Disclosure, Read, Scope, Slot, SlotDescriptor, SlotKind, access,
 };
-use crate::codec::{CodecError, Wire, decode, decode_key_prefix, encode_key};
-use crate::protocol::{Coverage, Group, Row, RowKeyTable, SlotCover};
+use hirsel_client::codec::{CodecError, Wire, decode, decode_key_prefix, encode_key};
+use hirsel_client::protocol::{Coverage, Group, Row, RowKeyTable, SlotCover};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -59,7 +59,7 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn complete(
+    fn complete(
         version: u64,
         value: Vec<u8>,
         rows: &[Row],
@@ -83,7 +83,7 @@ impl Image {
 
     /// The image after a Delta: its rows replace or delete, and each cover it lists replaces
     /// that slot's boundary.
-    pub fn delta(
+    fn delta(
         &self,
         version: u64,
         value: Option<Vec<u8>>,
@@ -131,29 +131,13 @@ impl Image {
         Ok(())
     }
 
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    pub fn value(&self) -> &[u8] {
-        &self.value
-    }
-
-    pub fn cover(&self, slot: u16) -> &Cover {
-        &self.slot(slot).cover
-    }
-
     fn slot(&self, slot: u16) -> &SlotImage {
         self.slots.get(&slot).map_or(&EMPTY, |slot| slot)
     }
 
     /// Reads of this image under the query's declared slots. A slot the query does not declare,
     /// a cover on an opaque slot and a tail on a slot that is not a log are refused.
-    pub fn scope<'a, Arguments>(
-        &'a self,
-        slots: &[SlotDescriptor],
-        arguments: &'a Arguments,
-    ) -> Result<ImageScope<'a, Arguments>, ImageError> {
+    pub fn scope(&self, slots: &[SlotDescriptor]) -> Result<ImageScope<'_>, ImageError> {
         for (&index, slot) in &self.slots {
             let declared = slots
                 .get(usize::from(index))
@@ -167,10 +151,7 @@ impl Image {
                 }
             }
         }
-        Ok(ImageScope {
-            image: self,
-            arguments,
-        })
+        Ok(ImageScope { image: self })
     }
 }
 
@@ -194,7 +175,7 @@ fn codec_key(key: &[u8]) -> Result<Vec<u8>, ImageError> {
 /// is where a collection starts, such as the next id closing a whole-table span). A bound below
 /// the collection leaves the span open on that side and one above it leaves it unbounded; a span
 /// that ends at or before the collection's first key, or starts after its last, certifies none.
-pub fn codec_cover(cover: &Coverage) -> Cover {
+fn codec_cover(cover: &Coverage) -> Cover {
     let Coverage::Covered(spans, tail) = cover else {
         return Cover::Opaque;
     };
@@ -325,24 +306,17 @@ fn high_cut<Key: Wire>(bound: &Bound<Key>) -> Result<Option<Vec<u8>>, CodecError
 
 /// The scoped reads of one image. A row present is known; a missing row is a known absence only
 /// inside a covered span, and a log's last rows are known when its tail or an upper span holds them.
-pub struct ImageScope<'a, Arguments> {
+pub struct ImageScope<'a> {
     image: &'a Image,
-    arguments: &'a Arguments,
 }
 
-impl<Arguments> ImageScope<'_, Arguments> {
+impl ImageScope<'_> {
     fn needs<T, K, V, A>(slot: Slot<K, V, A>) -> Result<Read<T>, CodecError> {
         Ok(Read::NeedsData(Demand { slot: slot.index }))
     }
 }
 
-impl<Arguments> Scope for ImageScope<'_, Arguments> {
-    type Arguments = Arguments;
-
-    fn arguments(&self) -> &Arguments {
-        self.arguments
-    }
-
+impl Scope for ImageScope<'_> {
     fn rows<Key: Wire, Value: Wire, Access>(
         &self,
         slot: Slot<Key, Value, Access>,
