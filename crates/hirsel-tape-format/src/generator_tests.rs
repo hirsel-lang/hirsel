@@ -1,5 +1,5 @@
 use super::*;
-use std::convert::Infallible;
+use crate::fixtures::{encode_frames, read_slice};
 
 struct SplitMix64(u64);
 
@@ -26,21 +26,8 @@ fn bytes(random: &mut SplitMix64, len: usize) -> Vec<u8> {
     out
 }
 
-fn encode(frames: &[Frame]) -> Vec<u8> {
-    let mut encoder = Encoder::default();
-    let mut payload = Vec::new();
-    for frame in frames {
-        let (frame_bytes, data) = encoder.frame(frame).unwrap();
-        payload.extend_from_slice(&frame_bytes);
-        for chunk in data {
-            payload.extend_from_slice(&chunk);
-        }
-    }
-    payload
-}
-
 fn roundtrip(frames: &[Frame], end: bool, physical: bool) -> Result<Vec<Frame>, Corrupt> {
-    let payload = encode(frames);
+    let payload = encode_frames(frames);
     let mut decoder = Decoder::default();
     decoder.physical = physical;
     decoder.block(&payload, end)
@@ -521,8 +508,8 @@ fn read_only_dir_grant_keeps_its_kind_and_a_bare_places_is_refused() {
         gap: 0,
         body: GrantBody::Dir { read_only },
     };
-    assert_eq!(encode(&[dir(false)]), [F_GRANT, 0, 0, 0]);
-    assert_eq!(encode(&[dir(true)]), [F_GRANT, 0, 0, 1]);
+    assert_eq!(encode_frames(&[dir(false)]), [F_GRANT, 0, 0, 0]);
+    assert_eq!(encode_frames(&[dir(true)]), [F_GRANT, 0, 0, 1]);
     roundtrip_exact(&[dir(true), dir(false)]);
     for refused in [
         vec![F_GRANT, 0, GrantKind::Places as u8],
@@ -678,10 +665,10 @@ fn three_stream_tape() -> Vec<u8> {
     let root0 = stream_block(&ID, 0, 0, 0, &header);
     let helper1 = stream_block(&ID, 0, 1, 0, &helper_header(0, 0));
     let helper2 = stream_block(&ID, 0, 2, 0, &helper_header(0, 1));
-    let helper1_end = stream_block(&ID, END, 1, 1, &encode(&[helper_end_frame()]));
-    let root_take = stream_block(&ID, 0, 0, 1, &encode(&[refund_take()]));
-    let helper2_end = stream_block(&ID, END, 2, 1, &encode(&[helper_end_frame()]));
-    let root_end = stream_block(&ID, END, 0, 2, &encode(&[root_end_frame()]));
+    let helper1_end = stream_block(&ID, END, 1, 1, &encode_frames(&[helper_end_frame()]));
+    let root_take = stream_block(&ID, 0, 0, 1, &encode_frames(&[refund_take()]));
+    let helper2_end = stream_block(&ID, END, 2, 1, &encode_frames(&[helper_end_frame()]));
+    let root_end = stream_block(&ID, END, 0, 2, &encode_frames(&[root_end_frame()]));
     [
         root0,
         helper1,
@@ -692,15 +679,6 @@ fn three_stream_tape() -> Vec<u8> {
         root_end,
     ]
     .concat()
-}
-
-fn positional(tape: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Result<usize, Infallible> + '_ {
-    |offset, output| {
-        let start = usize::try_from(offset).unwrap();
-        let n = output.len().min(tape.len().saturating_sub(start));
-        output[..n].copy_from_slice(&tape[start..start + n]);
-        Ok(n)
-    }
 }
 
 #[derive(Debug)]
@@ -718,7 +696,7 @@ fn stream_block_numbers() -> std::collections::BTreeMap<(u32, u64), u64> {
 }
 
 fn read_tape(tape: &[u8]) -> TapeReading {
-    let (mut index, _) = match Index::open(positional(tape)) {
+    let (mut index, _) = match Index::open(read_slice(tape)) {
         Ok(opened) => opened,
         Err(ReadError::Format(Stop::Damaged(block))) => return TapeReading::Damaged(block),
         Err(ReadError::Format(Stop::Corrupt)) => return TapeReading::Corrupt(0),
@@ -732,7 +710,7 @@ fn read_tape(tape: &[u8]) -> TapeReading {
         let Some(mut stream) = index.take(id) else {
             continue;
         };
-        let mut decoder = match stream.decoder(positional(tape)) {
+        let mut decoder = match stream.decoder(read_slice(tape)) {
             Ok(decoder) => decoder,
             Err(ReadError::Format(Stop::Corrupt)) => return TapeReading::Corrupt(0),
             Err(ReadError::Format(Stop::Damaged(block))) => return TapeReading::Damaged(block),
@@ -742,7 +720,7 @@ fn read_tape(tape: &[u8]) -> TapeReading {
         let mut frames = Vec::new();
         let mut sequence = 0u64;
         loop {
-            match stream.next(positional(tape)) {
+            match stream.next(read_slice(tape)) {
                 Ok(Some((flags, payload))) => {
                     sequence += 1;
                     match decoder.block(payload, flags & END != 0) {
@@ -879,7 +857,7 @@ fn out_fields_follow_the_status_and_written_table() {
             written: (opcode == op::WRITE).then_some(0),
             ..Out::default()
         };
-        let bare = encode(&[frame_of(opcode, out)]);
+        let bare = encode_frames(&[frame_of(opcode, out)]);
         bare[..bare.len() - if opcode == op::WRITE { 3 } else { 2 }].to_vec()
     };
     let failed = |written| Out {
@@ -898,7 +876,7 @@ fn out_fields_follow_the_status_and_written_table() {
         (op::SEND_SECRET, Out::default(), vec![0, 0]),
     ] {
         let frame = frame_of(opcode, out);
-        let wire = encode(std::slice::from_ref(&frame));
+        let wire = encode_frames(std::slice::from_ref(&frame));
         assert_eq!(wire, [head(opcode), tail].concat(), "{frame:?}");
         assert_eq!(Decoder::default().block(&wire, false), Ok(vec![frame]));
     }

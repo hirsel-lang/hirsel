@@ -2,37 +2,12 @@ use super::*;
 use crate::blobs::{blob_digest, encode_shared_payload};
 use crate::verify::{Verdict, verify};
 use crate::{
-    Args, CanonicalValue, Chooser, Encoder, Ending, Entry, Grants, Header, HelperEnding, OPAQUE,
-    Out, PostPublishMeta, PostedRead, PostedReadKind, Status, TakeBody, TakePoint, TapeKind, Value,
-    block, put_varint,
+    Args, CanonicalValue, Encoder, Ending, Entry, HelperEnding, OPAQUE, Out, PostPublishMeta,
+    PostedRead, PostedReadKind, Status, TakeBody, TakePoint, Value, block, put_varint,
 };
 use std::convert::Infallible;
 
-fn reader(tape: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Result<usize, Infallible> + '_ {
-    move |offset, out| {
-        let start = offset as usize;
-        let n = out.len().min(tape.len().saturating_sub(start));
-        if n != 0 {
-            out[..n].copy_from_slice(&tape[start..start + n]);
-        }
-        Ok(n)
-    }
-}
-
-fn test_header(tape_id: [u8; 16]) -> Vec<u8> {
-    let h = Header {
-        kind: TapeKind::Run(Grants::default()),
-        tape_id,
-        identity: b"app@1/main/main".to_vec(),
-        revision: [9u8; 32],
-        charge_policy: 0,
-        limit: 65_536,
-        bound: 0,
-        chooser: Chooser::Fifo,
-        arg: Vec::new(),
-    };
-    block(&tape_id, 0, 0, &h.encode([9u8; 32]).unwrap())
-}
+use crate::fixtures::{read_slice, test_header};
 
 fn make_shared_blob(raw: &[u8], nested: Option<(u32, u64, [u8; 32])>) -> ([u8; 32], Vec<u8>) {
     let mut canon = Vec::new();
@@ -158,7 +133,7 @@ fn prune_refuses_root_unknown_opaque_and_unfinished_streams() {
 
     let mut sink = Vec::new();
     let err = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |b| -> Result<(), Infallible> {
             sink.extend_from_slice(b);
             Ok(())
@@ -172,7 +147,7 @@ fn prune_refuses_root_unknown_opaque_and_unfinished_streams() {
     assert!(matches!(err, PruneError::CannotDropRoot));
 
     let err = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |_| -> Result<(), Infallible> { Ok(()) },
         &PruneOptions {
             drop_units: vec!["root.99".into()],
@@ -183,7 +158,7 @@ fn prune_refuses_root_unknown_opaque_and_unfinished_streams() {
     assert!(matches!(err, PruneError::UnknownUnit(u) if u == "root.99"));
 
     let err = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |_| -> Result<(), Infallible> { Ok(()) },
         &PruneOptions {
             drop_units: vec!["root.0".into()],
@@ -194,7 +169,7 @@ fn prune_refuses_root_unknown_opaque_and_unfinished_streams() {
     assert!(matches!(err, PruneError::CannotDropOpaque { unit } if unit == "root.0"));
 
     let err = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |_| -> Result<(), Infallible> { Ok(()) },
         &PruneOptions {
             drop_units: vec!["root.1".into()],
@@ -205,7 +180,7 @@ fn prune_refuses_root_unknown_opaque_and_unfinished_streams() {
     assert!(matches!(err, PruneError::UnfinishedStream { unit, stream: 2 } if unit == "root.1"));
 
     let err = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |_| -> Result<(), Infallible> { Ok(()) },
         &PruneOptions {
             drop_units: vec![],
@@ -410,14 +385,14 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     r_payload.extend(end0);
     tape.extend(block(&tape_id, END, 1, &r_payload));
 
-    let before = verify(reader(&tape)).unwrap();
+    let before = verify(read_slice(&tape)).unwrap();
     assert_eq!(before.verdict(), Verdict::Consistent, "{before:?}");
     assert_eq!(before.sealed, 5);
     assert_eq!(before.blobs, 4);
 
     let mut pruned = Vec::new();
     let report = prune_tape(
-        reader(&tape),
+        read_slice(&tape),
         |b| -> Result<(), Infallible> {
             pruned.extend_from_slice(b);
             Ok(())
@@ -437,7 +412,7 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     assert_eq!(report.blobs_dropped, 1);
     assert_eq!(report.dropped_units, vec!["root.0", "root.1"]);
 
-    let (idx, _) = Index::open(reader(&pruned)).unwrap();
+    let (idx, _) = Index::open(read_slice(&pruned)).unwrap();
     assert!(idx.is_complete());
     assert_eq!(
         idx.paths().collect::<Vec<_>>(),
@@ -454,7 +429,7 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     assert!(idx.blobs().contains_key(&inner_d));
     assert!(idx.blobs().contains_key(&posted_d));
 
-    let after = verify(reader(&pruned)).unwrap();
+    let after = verify(read_slice(&pruned)).unwrap();
     // The dropped epochs' histories are gone, so the pruned tape is incomplete with no
     // violation in what remains.
     assert_eq!(after.verdict(), Verdict::Incomplete, "{after:?}");

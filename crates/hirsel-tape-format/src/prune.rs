@@ -87,7 +87,7 @@ pub fn pruned_tombstone_block(
     stream_block(tape_id, PRUNED, stream_id, 0, &payload)
 }
 
-pub fn collect_frame_blob_digests(frame: &Frame, out: &mut BTreeSet<[u8; 32]>) {
+fn collect_frame_blob_digests(frame: &Frame, out: &mut BTreeSet<[u8; 32]>) {
     match frame {
         Frame::Op {
             op: op::POST_PUBLISH,
@@ -99,13 +99,9 @@ pub fn collect_frame_blob_digests(frame: &Frame, out: &mut BTreeSet<[u8; 32]>) {
             }
         }
         Frame::Take { body, .. } => match body.arrival() {
-            Arrival::Item(_, _, _, val) => {
-                out.extend(val.shared_digests());
-            }
-            Arrival::Settlement(_, Settlement::Closed(val)) => {
-                out.extend(val.shared_digests());
-            }
-            Arrival::HelperEnd(_, HelperOutcome::Returned(val), ..) => {
+            Arrival::Item(_, _, _, val)
+            | Arrival::Settlement(_, Settlement::Closed(val))
+            | Arrival::HelperEnd(_, HelperOutcome::Returned(val), ..) => {
                 out.extend(val.shared_digests());
             }
             Arrival::PostedRead(pr) => {
@@ -137,16 +133,15 @@ pub fn collect_spool_blob_digests<E>(
     mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
 ) -> Result<BTreeSet<[u8; 32]>, ReadError<E>> {
     let mut offset = 0u64;
-    let mut next = |current: &mut u64, buf: &mut [u8]| {
-        let n = read(*current, buf)?;
-        *current += n as u64;
-        Ok(n)
-    };
     let mut bytes = Vec::new();
     let mut digests = BTreeSet::new();
-    let mut decoder: Option<Decoder> = None;
+    let mut decoder = Decoder::default();
     for seq in 0u64.. {
-        match read_block(&mut bytes, seq, &mut |buf| next(&mut offset, buf)) {
+        match read_block(&mut bytes, seq, &mut |buf| {
+            let n = read(offset, buf)?;
+            offset += n as u64;
+            Ok(n)
+        }) {
             Ok(()) => {}
             Err(ReadError::Format(Stop::Missing | Stop::Truncated)) => break,
             Err(other) => return Err(other),
@@ -159,12 +154,10 @@ pub fn collect_spool_blob_digests<E>(
         let flags = bytes[0];
         let payload = header_payload(&bytes);
         if seq == 0 {
-            decoder = Some(if stream_id == 0 {
-                Decoder::default()
-            } else {
-                Decoder::helper(payload).map_err(Stop::from)?
-            });
-            if let Some(entry) = decoder.as_mut().and_then(Decoder::take_entry) {
+            if stream_id != 0 {
+                decoder = Decoder::helper(payload).map_err(Stop::from)?;
+            }
+            if let Some(entry) = decoder.take_entry() {
                 digests.extend(entry.body().value.shared_digests());
             }
             continue;
@@ -172,11 +165,10 @@ pub fn collect_spool_blob_digests<E>(
         if flags == TRUNCATED {
             break;
         }
-        let Some(dec) = decoder.as_mut() else {
-            return Err(Stop::Corrupt.into());
-        };
-        let frames = dec.block(payload, flags & END != 0).map_err(Stop::from)?;
-        if let Some(entry) = dec.take_entry() {
+        let frames = decoder
+            .block(payload, flags & END != 0)
+            .map_err(Stop::from)?;
+        if let Some(entry) = decoder.take_entry() {
             digests.extend(entry.body().value.shared_digests());
         }
         for frame in &frames {
@@ -199,7 +191,7 @@ pub fn collect_reachable_blobs<E>(
         let (kind, body) = match blobs.read_blob(&digest, &mut read) {
             Ok(blob) => blob,
             Err(ReadError::Format(Stop::Corrupt | Stop::Truncated))
-                if !blobs.entries().contains_key(&digest) =>
+                if blobs.get(&digest).is_none() =>
             {
                 if allow_missing {
                     continue;
@@ -247,14 +239,12 @@ pub fn prune_tape<E, W>(
     let tape_id = index.tape_id();
     let paths: Vec<(u32, String)> = index.paths().collect();
     let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
-    let mut id_to_name: BTreeMap<u32, String> = BTreeMap::new();
     let mut stream_states: BTreeMap<u32, StreamState> = BTreeMap::new();
     let mut stream_parents: BTreeMap<u32, (u32, u64)> = BTreeMap::new();
     let mut raw_locations: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
 
     for (id, name) in &paths {
         name_to_id.insert(name.clone(), *id);
-        id_to_name.insert(*id, name.clone());
         if let Some(state) = index.stream_state(*id) {
             stream_states.insert(*id, state);
         }
@@ -296,33 +286,29 @@ pub fn prune_tape<E, W>(
     }
 
     if let Some(keep_n) = options.keep_last_epochs {
-        let mut root_epochs: Vec<(u64, u32, bool)> = Vec::new();
-        for (&id, &(parent, spawn_index)) in &stream_parents {
-            if parent == 0
-                && let Some(StreamState::Recorded { ended, .. }) = stream_states.get(&id)
+        let mut root_epochs = Vec::new();
+        for (id, name) in &paths {
+            if let Some(&(0, spawn)) = stream_parents.get(id)
+                && let Some(StreamState::Recorded { ended, .. }) = stream_states.get(id)
             {
-                root_epochs.push((spawn_index, id, *ended));
+                root_epochs.push((spawn, *id, name, *ended));
             }
         }
-        root_epochs.sort_by_key(|&(spawn_index, _, _)| spawn_index);
-        if root_epochs.len() > keep_n {
-            let drop_count = root_epochs.len() - keep_n;
-            for &(_, id, ended) in &root_epochs[..drop_count] {
-                if !ended {
-                    let unit = id_to_name
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| format!("stream.{id}"));
-                    return Err(PruneError::UnfinishedStream { unit, stream: id });
-                }
-                drop_set.insert(id);
+        root_epochs.sort_by_key(|&(spawn, ..)| spawn);
+        for &(_, id, unit, ended) in &root_epochs[..root_epochs.len().saturating_sub(keep_n)] {
+            if !ended {
+                return Err(PruneError::UnfinishedStream {
+                    unit: unit.clone(),
+                    stream: id,
+                });
             }
+            drop_set.insert(id);
         }
     }
 
     let mut root_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
     let blob_index = index.blob_index();
-    let blobs_before = blob_index.len();
+    let blobs_before = index.blobs().len();
 
     for (id, name) in &paths {
         if drop_set.contains(id) {
@@ -412,43 +398,25 @@ pub fn prune_tape<E, W>(
     for (id, _) in &paths {
         if matches!(stream_states.get(id), Some(StreamState::Opaque { .. })) {
             opaque += 1;
-            let locs = &raw_locations[id];
-            for &(num, off) in locs {
-                let block = Index::read_raw_block(&tape_id, num, off, &mut read)
-                    .map_err(PruneError::Read)?;
-                write(&block).map_err(PruneError::Write)?;
-            }
-        }
-    }
-
-    for (id, _) in &paths {
-        if *id == 0 || drop_set.contains(id) {
-            continue;
-        }
-        if matches!(stream_states.get(id), Some(StreamState::Recorded { .. })) {
-            kept_recorded += 1;
-            let locs = &raw_locations[id];
-            for &(num, off) in locs {
-                let block = Index::read_raw_block(&tape_id, num, off, &mut read)
-                    .map_err(PruneError::Read)?;
-                write(&block).map_err(PruneError::Write)?;
-            }
-        }
-    }
-
-    kept_recorded += 1;
-    let mut root_end_block: Option<Vec<u8>> = None;
-    for &(num, off) in &root_locs[1..] {
-        let block =
-            Index::read_raw_block(&tape_id, num, off, &mut read).map_err(PruneError::Read)?;
-        if block[0] == END {
-            root_end_block = Some(block);
-        } else {
+            let (num, off) = raw_locations[id][0];
+            let block =
+                Index::read_raw_block(&tape_id, num, off, &mut read).map_err(PruneError::Read)?;
             write(&block).map_err(PruneError::Write)?;
         }
     }
-    if let Some(end_block) = root_end_block {
-        write(&end_block).map_err(PruneError::Write)?;
+
+    for (id, _) in paths.iter().skip(1).chain(paths.first()) {
+        if drop_set.contains(id)
+            || !matches!(stream_states.get(id), Some(StreamState::Recorded { .. }))
+        {
+            continue;
+        }
+        kept_recorded += 1;
+        for &(num, off) in &raw_locations[id][usize::from(*id == 0)..] {
+            let block =
+                Index::read_raw_block(&tape_id, num, off, &mut read).map_err(PruneError::Read)?;
+            write(&block).map_err(PruneError::Write)?;
+        }
     }
 
     let blobs_kept = reachable_blobs.len();

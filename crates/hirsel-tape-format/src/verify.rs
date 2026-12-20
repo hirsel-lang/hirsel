@@ -4,17 +4,15 @@ mod register;
 mod tests;
 mod types;
 
-pub use register::{PostedRegisterVerifier, RegisterFindings, RegisterVerifier};
+use register::PostedRegisterVerifier;
 pub use types::{Gap, GapKind, RegisterWitness, Verdict, VerifyReport, Violation};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use self::helpers::{
-    canonical_helper_ending_outcome_bytes, canonical_helper_outcome_bytes, check_release,
-    extract_shortest_cycle, find_blob_cycle, literal_spawn_descriptor, read_blob_raw,
-    unit_spawn_args,
+    extract_shortest_cycle, find_blob_cycle, literal_spawn_descriptor, unit_spawn_args,
 };
-use crate::blobs::{BlobEntry, BlobKind, SharedPayload, blob_digest};
+use crate::blobs::{BlobKind, SharedPayload, blob_digest};
 use crate::{
     Args, Arrival, BLOB_STREAM, END, Entry, Frame, HelperEnding, HelperOutcome, Index, ReadError,
     Settlement, Stop, StreamState, SurvivorKind, SurvivorName, op,
@@ -40,16 +38,9 @@ pub enum VerifyError<E> {
 }
 
 pub fn verify<E>(
-    read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-) -> Result<VerifyReport, VerifyError<E>> {
-    let mut reg = PostedRegisterVerifier::default();
-    verify_with(read, &mut reg)
-}
-
-pub fn verify_with<E>(
     mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-    register_verifier: &mut dyn RegisterVerifier,
 ) -> Result<VerifyReport, VerifyError<E>> {
+    let mut register_verifier = PostedRegisterVerifier::default();
     let (mut index, _header) = match Index::open(&mut read) {
         Ok(opened) => opened,
         Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
@@ -136,14 +127,13 @@ pub fn verify_with<E>(
             frame: 0,
         });
     }
-    let blob_entries: BTreeMap<[u8; 32], BlobEntry> = index.blobs().clone();
-    let blobs_count = blob_entries.len();
+    let blobs_count = index.blobs().len();
 
     let mut blob_deps: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
     let mut referenced_blobs: Vec<(String, u32, u64, [u8; 32])> = Vec::new();
 
-    for (&digest, entry) in &blob_entries {
-        match read_blob_raw(tape_id, entry, &mut read) {
+    for (&digest, entry) in index.blobs() {
+        match entry.read_body(&tape_id, &mut read) {
             Ok(body) => {
                 let actual = blob_digest(entry.kind, &body);
                 if actual != digest {
@@ -226,7 +216,7 @@ pub fn verify_with<E>(
     let mut item_takes: Vec<ItemTakeRec> = Vec::new();
     let mut adopted_survivors: BTreeMap<u32, BTreeSet<SurvivorName>> = BTreeMap::new();
     let mut seen_releases: BTreeMap<(&'static str, u32, u64), (String, u64)> = BTreeMap::new();
-    let mut stream_max_frame: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut stream_points: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
 
     for (id, unit_name) in &paths {
         let Some(mut blocks) = index.take(*id) else {
@@ -268,7 +258,6 @@ pub fn verify_with<E>(
 
         let mut at = 0u64;
         let mut saw_end = false;
-        let mut spawn_counter = 0u64;
         let mut waiting_sends: BTreeMap<u64, (u32, u64, Args)> = BTreeMap::new();
 
         loop {
@@ -321,6 +310,41 @@ pub fn verify_with<E>(
             for frame in frames {
                 at += 1;
                 register_verifier.observe_frame(*id, at, &frame);
+                let mut release = |kind_name: &'static str, kind, home_stream, home_ordinal| {
+                    let key = (kind_name, home_stream, home_ordinal);
+                    if let Some((first_unit, first_frame)) = seen_releases.get(&key) {
+                        violations.push(Violation::DuplicateRelease {
+                            kind: kind_name,
+                            home_stream,
+                            home_ordinal,
+                            first_unit: first_unit.clone(),
+                            first_frame: *first_frame,
+                            second_unit: unit_name.clone(),
+                            second_frame: at,
+                        });
+                    } else {
+                        seen_releases.insert(key, (unit_name.clone(), at));
+                    }
+                    if home_stream != *id {
+                        let surv = SurvivorName {
+                            kind,
+                            stream: home_stream,
+                            ordinal: home_ordinal,
+                        };
+                        let is_adopted = adopted_survivors
+                            .get(id)
+                            .is_some_and(|set| set.contains(&surv));
+                        if !is_adopted {
+                            violations.push(Violation::UnadoptedSurvivorRelease {
+                                kind: kind_name,
+                                home_stream,
+                                home_ordinal,
+                                unit: unit_name.clone(),
+                                frame: at,
+                            });
+                        }
+                    }
+                };
                 match &frame {
                     Frame::Op {
                         op: op::UNIT_SPAWN,
@@ -328,10 +352,9 @@ pub fn verify_with<E>(
                         out,
                         ..
                     } => {
-                        let idx = spawn_counter;
-                        spawn_counter += 1;
-                        spawns_by_parent.entry(*id).or_default().push(SpawnRec {
-                            spawn_index: idx,
+                        let spawns = spawns_by_parent.entry(*id).or_default();
+                        spawns.push(SpawnRec {
+                            spawn_index: spawns.len() as u64,
                             child_stream: out.value as u32,
                             frame: at,
                             args: args.clone(),
@@ -420,59 +443,35 @@ pub fn verify_with<E>(
                             for s in &survivors {
                                 adopted_survivors.entry(*id).or_default().insert(s.name);
                             }
-                            let canonical_body = canonical_helper_outcome_bytes(&outcome);
+                            let kind = outcome.kind();
+                            let mut canonical_body = Vec::new();
+                            outcome
+                                .map(|v| v.canonical())
+                                .put(&mut canonical_body, Vec::as_slice);
                             helper_end_takes
                                 .entry(*id)
                                 .or_default()
                                 .push(HelperEndTakeRec {
                                     helper_ord,
                                     frame: at,
-                                    kind: outcome.kind(),
+                                    kind,
                                     canonical_body,
                                     residual,
                                 });
                         }
                         Arrival::LastRelease(home_stream, home_ordinal, _, _) => {
-                            check_release(
+                            release(
                                 "Connection",
                                 SurvivorKind::Connection,
-                                *id,
-                                unit_name,
-                                at,
                                 home_stream,
                                 home_ordinal,
-                                &adopted_survivors,
-                                &mut seen_releases,
-                                &mut violations,
                             );
                         }
                         Arrival::SharedRelease(home_stream, home_ordinal) => {
-                            check_release(
-                                "Shared",
-                                SurvivorKind::Shared,
-                                *id,
-                                unit_name,
-                                at,
-                                home_stream,
-                                home_ordinal,
-                                &adopted_survivors,
-                                &mut seen_releases,
-                                &mut violations,
-                            );
+                            release("Shared", SurvivorKind::Shared, home_stream, home_ordinal);
                         }
                         Arrival::PostedRelease(home_stream, home_ordinal) => {
-                            check_release(
-                                "Posted",
-                                SurvivorKind::Posted,
-                                *id,
-                                unit_name,
-                                at,
-                                home_stream,
-                                home_ordinal,
-                                &adopted_survivors,
-                                &mut seen_releases,
-                                &mut violations,
-                            );
+                            release("Posted", SurvivorKind::Posted, home_stream, home_ordinal);
                         }
                         Arrival::PostedRead(pr) => {
                             if let Some(d) = pr.blob_digest {
@@ -503,11 +502,11 @@ pub fn verify_with<E>(
         if !saw_end {
             cut(GapKind::Truncated, at, &mut cut_streams, &mut gaps);
         }
-        stream_max_frame.insert(*id, at);
+        stream_points.entry(*id).or_default().insert(0);
     }
 
     for (unit, stream_id, frame, digest) in referenced_blobs {
-        if !blob_entries.contains_key(&digest) {
+        if !index.blobs().contains_key(&digest) {
             let missing = Violation::MissingBlob {
                 unit,
                 stream: stream_id,
@@ -697,29 +696,22 @@ pub fn verify_with<E>(
                     }
                     continue;
                 };
-                if take.kind != ending.kind() {
-                    violations.push(Violation::HelperEndMismatch {
-                        parent: parent_name.clone(),
-                        take_frame: take.frame,
-                        child: name_of(sp.child_stream),
-                        child_end_frame: *end_frame,
-                        field: "kind",
-                    });
+                let mismatch = if take.kind != ending.kind() {
+                    Some("kind")
                 } else if take.residual != ending.residual() {
+                    Some("residual")
+                } else {
+                    let mut body = Vec::new();
+                    ending.outcome().put(&mut body, |v| v.bytes());
+                    (take.canonical_body != body).then_some("outcome")
+                };
+                if let Some(field) = mismatch {
                     violations.push(Violation::HelperEndMismatch {
                         parent: parent_name.clone(),
                         take_frame: take.frame,
                         child: name_of(sp.child_stream),
                         child_end_frame: *end_frame,
-                        field: "residual",
-                    });
-                } else if take.canonical_body != canonical_helper_ending_outcome_bytes(ending) {
-                    violations.push(Violation::HelperEndMismatch {
-                        parent: parent_name.clone(),
-                        take_frame: take.frame,
-                        child: name_of(sp.child_stream),
-                        child_end_frame: *end_frame,
-                        field: "outcome",
+                        field,
                     });
                 }
                 causal_edges.push(CausalEdge {
@@ -821,10 +813,6 @@ pub fn verify_with<E>(
     violations.extend(reg.violations.into_iter().map(Violation::RegisterViolation));
     unproven.extend(reg.unproven.into_iter().map(Violation::RegisterViolation));
 
-    let mut stream_points: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
-    for &stream_id in stream_max_frame.keys() {
-        stream_points.entry(stream_id).or_default().insert(0);
-    }
     for edge in &causal_edges {
         stream_points
             .entry(edge.from.stream)

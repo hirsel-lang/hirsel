@@ -23,12 +23,6 @@ pub enum RegisterWitness {
         prev_version: u64,
         observed_version: u64,
     },
-    InvalidRepeatCount {
-        reader_unit: String,
-        reader_stream: u32,
-        frame: u64,
-        repeat_count: u64,
-    },
     DuplicatePublishVersion {
         home_stream: u32,
         home_reg_ord: u64,
@@ -76,15 +70,6 @@ impl fmt::Display for RegisterWitness {
             } => write!(
                 f,
                 "NonMonotonicRead in {reader_unit} at frame {frame}: reader {reader_ordinal} on register ({home_stream}, {home_reg_ord}) went from v{prev_version} to v{observed_version}"
-            ),
-            Self::InvalidRepeatCount {
-                reader_unit,
-                frame,
-                repeat_count,
-                ..
-            } => write!(
-                f,
-                "InvalidRepeatCount in {reader_unit} at frame {frame}: repeat_count={repeat_count}"
             ),
             Self::DuplicatePublishVersion {
                 home_stream,

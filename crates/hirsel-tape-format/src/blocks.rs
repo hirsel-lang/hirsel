@@ -594,7 +594,7 @@ impl Blocks {
     pub fn open<E>(
         mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
     ) -> Result<(Self, Header), ReadError<E>> {
-        let bytes = header_block(&mut read, Some(FORMAT))?;
+        let bytes = header_block(&mut read)?;
         let payload = header_payload(&bytes);
         let header = Header::decode(payload).map_err(Stop::from)?;
         let tape_id = header.tape_id;
@@ -607,14 +607,6 @@ impl Blocks {
             },
             header,
         ))
-    }
-
-    pub fn buffer_capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
-
-    pub fn discard_buffer(&mut self) {
-        self.bytes = Vec::new();
     }
 
     pub fn next<E>(
@@ -643,10 +635,7 @@ impl Blocks {
             return Err(Stop::Truncated.into());
         }
         self.ended = flags & END != 0;
-        Ok(Some((
-            flags,
-            &self.bytes[BLOCK_HEAD..self.bytes.len() - BLOCK_CHECK],
-        )))
+        Ok(Some((flags, header_payload(&self.bytes))))
     }
 }
 
@@ -671,7 +660,6 @@ pub(super) fn header_payload(bytes: &[u8]) -> &[u8] {
 
 pub(super) fn header_block<E>(
     read: &mut impl FnMut(&mut [u8]) -> Result<usize, E>,
-    format: Option<u16>,
 ) -> Result<Vec<u8>, ReadError<E>> {
     let mut bytes = Vec::new();
     read_block(&mut bytes, 0, read)?;
@@ -684,11 +672,9 @@ pub(super) fn header_block<E>(
         .get(TAPE_ID_AT..TAPE_ID_AT + 16)
         .ok_or(Stop::Damaged(0))?;
     check_digest(&bytes, tape_id.try_into().unwrap(), 0)?;
-    if let Some(format) = format {
-        let version = u16::from_le_bytes(payload[..2].try_into().unwrap());
-        if version != format {
-            return Err(Stop::UnsupportedFormat(version).into());
-        }
+    let version = u16::from_le_bytes(payload[..2].try_into().unwrap());
+    if version != FORMAT {
+        return Err(Stop::UnsupportedFormat(version).into());
     }
     Ok(bytes)
 }
@@ -710,7 +696,7 @@ pub fn run_route<E>(
         Ok((tape_id, launch.digest().try_into().ok().map(ContentHash)))
     }
 
-    let bytes = header_block(&mut read, Some(FORMAT))?;
+    let bytes = header_block(&mut read)?;
     route(header_payload(&bytes)).map_err(|e| Stop::from(e).into())
 }
 

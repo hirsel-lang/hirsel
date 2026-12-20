@@ -4,7 +4,7 @@ use super::{Corrupt, Cursor, EndKind, put_varint};
 mod entry;
 #[path = "units_take.rs"]
 mod take;
-pub use entry::{Entry, EntryBody, HelperEnding};
+pub use entry::{Entry, HelperEnding};
 pub(super) use entry::{carrier, put_carrier};
 pub use take::TakeBody;
 use take::decode;
@@ -308,7 +308,7 @@ impl<'a, V> HelperOutcome<'a, V> {
         }
     }
 
-    fn put(&self, out: &mut Vec<u8>, value: impl FnOnce(&V) -> &[u8]) {
+    pub(super) fn put(&self, out: &mut Vec<u8>, value: impl FnOnce(&V) -> &[u8]) {
         match self {
             Self::Returned(v) => out.extend_from_slice(value(v)),
             Self::Failed(causes) | Self::Cancelled(causes) => {

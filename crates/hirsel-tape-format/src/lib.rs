@@ -9,7 +9,7 @@ mod observations;
 pub use observations::{Deadline, Observation, Phase, WakeReason};
 mod frames;
 mod grant;
-pub use grant::{BareGrant, GrantBody, SlotGrant, StreamGrant};
+pub use grant::{BareGrant, GrantBody, StreamGrant};
 pub use hirsel_core_ids::launch::GrantKind;
 #[cfg(test)]
 mod generator_tests;
@@ -21,8 +21,7 @@ mod port;
 mod served_call;
 mod served_dir;
 pub use blobs::{
-    BLOB_CHUNK, BLOB_START, BlobEntry, BlobIndex, BlobKind, BlobSlice, SharedPayload, blob_digest,
-    encode_blob_payloads, encode_shared_payload,
+    BlobIndex, BlobKind, SharedPayload, blob_digest, encode_blob_payloads, encode_shared_payload,
 };
 pub use port::PortCall;
 pub use served_call::{CallAction, CallObservation, CallResult};
@@ -45,17 +44,17 @@ pub use frames::{Decoder, Encoder};
 pub use index::{Index, StreamBlocks, StreamState};
 pub use payload::{carries_payload, tls_accept_payload, tls_connect_payload, tls_hello_payload};
 pub use units::{
-    Arrival, CanonicalValue, Cause, CauseDetail, ClockHome, Credit, Entry, EntryBody,
-    HOMED_CAPABILITY, HelperEnding, HelperOutcome, MARKER_CAPABILITY, POSTED_PUBLISHER,
-    POSTED_READER, PostedRead, PostedReadKind, Sent, Settlement, Survivor, SurvivorKind,
-    SurvivorName, TakeBody, TakePoint, Taken, Value,
+    Arrival, CanonicalValue, Cause, CauseDetail, ClockHome, Credit, Entry, HOMED_CAPABILITY,
+    HelperEnding, HelperOutcome, MARKER_CAPABILITY, POSTED_PUBLISHER, POSTED_READER, PostedRead,
+    PostedReadKind, Sent, Settlement, Survivor, SurvivorKind, SurvivorName, TakeBody, TakePoint,
+    Taken, Value,
 };
 
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
 pub const FORMAT: u16 = 36;
-pub const MAGIC: [u8; 3] = *b"HTB";
+const MAGIC: [u8; 3] = *b"HTB";
 pub const BLOB_STREAM: u32 = u32::MAX;
 pub const END: u8 = 2;
 pub const TRUNCATED: u8 = 4;
@@ -69,28 +68,28 @@ pub const MAX_FRAMES: usize = MAX_LEN;
 pub const BLOCK_HEAD: usize = 1 + 3 + 4 + 8 + 4;
 pub const BLOCK_CHECK: usize = 8;
 pub const PAYLOAD_CHUNK: usize = 64 * 1024;
-pub const ARGS_LITERAL: usize = 16;
+const ARGS_LITERAL: usize = 16;
 
-pub const F_ISSUE: u8 = 1;
-pub const F_DONE: u8 = 2;
-pub const F_OP: u8 = 3;
-pub const F_WAKE: u8 = 4;
-pub const F_CANCEL: u8 = 5;
-pub const F_CHOOSE: u8 = 6;
+const F_ISSUE: u8 = 1;
+const F_DONE: u8 = 2;
+const F_OP: u8 = 3;
+const F_WAKE: u8 = 4;
+const F_CANCEL: u8 = 5;
+const F_CHOOSE: u8 = 6;
 pub const F_GRANT: u8 = 7;
-pub const F_OBSERVE: u8 = 8;
-pub const F_DATA: u8 = 9;
-pub const F_END: u8 = 10;
-pub const F_WAIT: u8 = 11;
-pub const F_REPEAT: u8 = 12;
-pub const F_RETIRED: u8 = 13;
-pub const F_TAKE: u8 = 14;
-pub const F_TURN: u8 = 15;
-pub const T: u8 = 0x10;
-pub const SLICE: u8 = 0x20;
+const F_OBSERVE: u8 = 8;
+const F_DATA: u8 = 9;
+const F_END: u8 = 10;
+const F_WAIT: u8 = 11;
+const F_REPEAT: u8 = 12;
+const F_RETIRED: u8 = 13;
+const F_TAKE: u8 = 14;
+const F_TURN: u8 = 15;
+const T: u8 = 0x10;
+const SLICE: u8 = 0x20;
 const PUMP: u8 = 0x40;
 
-pub const END_COMPLETE: u8 = 0;
+const END_COMPLETE: u8 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndKind {
@@ -774,3 +773,49 @@ fn put_payload<'a>(out: &mut Vec<u8>, payload: &'a [u8], rest: &mut Vec<&'a [u8]
 }
 
 pub use hirsel_core_ids::host_op as op;
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+    use std::convert::Infallible;
+    pub(super) fn read_slice(
+        tape: &[u8],
+    ) -> impl FnMut(u64, &mut [u8]) -> Result<usize, Infallible> + '_ {
+        move |offset, out| {
+            let start = offset as usize;
+            let n = out.len().min(tape.len().saturating_sub(start));
+            if n != 0 {
+                out[..n].copy_from_slice(&tape[start..start + n]);
+            }
+            Ok(n)
+        }
+    }
+
+    pub(super) fn test_header(tape_id: [u8; 16]) -> Vec<u8> {
+        let h = Header {
+            kind: TapeKind::Run(Grants::default()),
+            tape_id,
+            identity: b"app@1/main/main".to_vec(),
+            revision: [7u8; 32],
+            charge_policy: 0,
+            limit: 65_536,
+            bound: 0,
+            chooser: Chooser::Fifo,
+            arg: Vec::new(),
+        };
+        block(&tape_id, 0, 0, &h.encode([7u8; 32]).unwrap())
+    }
+
+    pub(super) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        let mut out = Vec::new();
+        for f in frames {
+            let (head, data) = enc.frame(f).unwrap();
+            out.extend(head);
+            for d in data {
+                out.extend(d);
+            }
+        }
+        out
+    }
+}

@@ -1,5 +1,7 @@
 use super::launch::{read_launch, write_launch};
 use super::*;
+use crate::fixtures::encode_frames;
+use crate::grant::SlotGrant;
 use hirsel_core_ids::launch::Metadata;
 
 fn hex(text: &str) -> Vec<u8> {
@@ -21,17 +23,6 @@ fn decode(bytes: &[u8]) -> Result<Vec<Frame>, Corrupt> {
     Decoder::default().block(bytes, false)
 }
 
-fn encode(frames: &[Frame]) -> Vec<u8> {
-    let mut encoder = Encoder::default();
-    let mut out = Vec::new();
-    for frame in frames {
-        let (bytes, data) = encoder.frame(frame).unwrap();
-        out.extend_from_slice(&bytes);
-        data.iter().for_each(|chunk| out.extend_from_slice(chunk));
-    }
-    out
-}
-
 #[test]
 fn slot_grant_keeps_the_exact_binding_of_its_own_kind() {
     let binding = hub_binding();
@@ -45,7 +36,7 @@ fn slot_grant_keeps_the_exact_binding_of_its_own_kind() {
         },
     };
     let fixture = [&[F_GRANT, 0, GrantKind::Hub as u8, n, n][..], &binding].concat();
-    assert_eq!(encode(std::slice::from_ref(&frame)), fixture);
+    assert_eq!(encode_frames(std::slice::from_ref(&frame)), fixture);
     assert_eq!(decode(&fixture), Ok(vec![frame.clone()]));
     let split = [
         &[F_GRANT, 0, GrantKind::Hub as u8, n, 1, binding[0]][..],
@@ -89,7 +80,7 @@ fn seed_grant_keeps_nothing() {
         body: GrantBody::Bare(BareGrant::Seed),
     };
     let fixture = [F_GRANT, 0, GrantKind::Seed as u8];
-    assert_eq!(encode(std::slice::from_ref(&seed)), fixture);
+    assert_eq!(encode_frames(std::slice::from_ref(&seed)), fixture);
     assert_eq!(decode(&fixture), Ok(vec![seed]));
     assert_eq!(
         decode(&[F_GRANT, 0, GrantKind::Seed as u8, 0]),
@@ -303,7 +294,10 @@ fn slot_done_payloads_keep_exactly_the_answer() {
     ];
     for (opcode, out) in admitted {
         let frames = issue_done(opcode, out);
-        assert_eq!(decode(&encode(&frames)), core::result::Result::Ok(frames));
+        assert_eq!(
+            decode(&encode_frames(&frames)),
+            core::result::Result::Ok(frames)
+        );
     }
     let refused = [
         (op::HUB_CALL, answer(Ok, reply(max + 1))),
@@ -327,6 +321,10 @@ fn slot_done_payloads_keep_exactly_the_answer() {
     ];
     for (opcode, out) in refused {
         let frames = issue_done(opcode, out.clone());
-        assert_eq!(decode(&encode(&frames)), Err(Corrupt), "{opcode} {out:?}");
+        assert_eq!(
+            decode(&encode_frames(&frames)),
+            Err(Corrupt),
+            "{opcode} {out:?}"
+        );
     }
 }

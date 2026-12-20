@@ -68,14 +68,18 @@ fn tape_reader(path: &Path) -> io::Result<impl FnMut(u64, &mut [u8]) -> io::Resu
         let (opened, _) = portable::open(path, dir.path())?;
         file = File::open(opened)?;
     }
-    Ok(move |offset, buf: &mut [u8]| {
+    Ok(positional_reader(file))
+}
+
+fn positional_reader(file: File) -> impl Fn(u64, &mut [u8]) -> io::Result<usize> {
+    move |offset, buf: &mut [u8]| {
         loop {
             match file.read_at(buf, offset) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 result => break result,
             }
         }
-    })
+    }
 }
 
 pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
@@ -92,17 +96,6 @@ pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
     }
     Ok((opaque, pruned))
 }
-enum Record<'a> {
-    Header(&'a Header),
-    Blob([u8; 32], format::BlobKind, u64),
-    Stream(u32, &'a str),
-    Opaque(Vec<u8>),
-    Pruned,
-    Entry(format::Entry),
-    Frame(u64, Frame),
-    Truncated,
-}
-
 pub mod verdict {
     pub use crate::operator_cli::desk::execute;
 }
@@ -206,7 +199,6 @@ pub fn verification_json(report: &format::verify::VerifyReport) -> io::Result<se
                     variants!(witness, RegisterWitness,
                         UnmatchedRead { reader_unit, reader_stream, frame, home_stream, home_reg_ord, version, digest },
                         NonMonotonicRead { reader_unit, reader_stream, frame, reader_ordinal, home_stream, home_reg_ord, prev_version, observed_version },
-                        InvalidRepeatCount { reader_unit, reader_stream, frame, repeat_count },
                         DuplicatePublishVersion { home_stream, home_reg_ord, version, first_unit, first_frame, second_unit, second_frame },
                         StaleReadAfterPublish { publish_unit, publish_frame, publish_version, reader_unit, read_frame, read_version, home_stream, home_reg_ord };
                     );
@@ -231,9 +223,9 @@ pub fn verification_json(report: &format::verify::VerifyReport) -> io::Result<se
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[cfg(feature = "host-test-fixtures")]
+#[cfg(any(test, feature = "host-test-fixtures"))]
 pub fn minimal_valid_tape_for_test() -> Vec<u8> {
-    let tape_id = [0x12u8; 16];
+    let tape_id = [0x11u8; 16];
     let revision = [0x34u8; 32];
     let header = format::Header {
         kind: format::TapeKind::Call,
@@ -258,70 +250,110 @@ pub fn minimal_valid_tape_for_test() -> Vec<u8> {
     bytes
 }
 
-pub(super) fn write_staged_noclobber(
+fn write_staged_noclobber<T, E: From<io::Error>>(
     destination: &Path,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
+    write: impl FnOnce(&mut File) -> Result<T, E>,
+) -> Result<T, E> {
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    write(staged.as_file_mut())?;
+    let result = write(staged.as_file_mut())?;
     let (_, staged) = staged.into_parts();
     hirsel_durable_publish::durable_publish_new(&staged, destination)?;
-    staged.keep()?;
-    Ok(())
+    staged.keep().map_err(io::Error::from)?;
+    Ok(result)
 }
 
 pub fn inspect_to(path: &Path, destination: &Path) -> io::Result<()> {
     write_staged_noclobber(destination, |file| {
         let mut writer = io::BufWriter::new(file);
-        inspect(path, |record| write_text(&mut writer, record))?;
+        inspect(path, &mut writer)?;
         writer.flush()
     })
 }
 
-fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()> {
-    let file = File::open(path)?;
-    let read_at = |offset, buf: &mut [u8]| loop {
-        match file.read_at(buf, offset) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => break result,
-        }
-    };
-    let (mut index, h) = Index::open(read_at).map_err(block_error)?;
-    emit(Record::Header(&h))?;
+fn inspect(path: &Path, writer: &mut impl Write) -> io::Result<()> {
+    let read_at = positional_reader(File::open(path)?);
+    let (mut index, h) = Index::open(&read_at).map_err(block_error)?;
+    writeln!(writer, "format {}  kind {}", format::FORMAT, h.kind.tag())?;
+    writeln!(writer, "identity {}", String::from_utf8_lossy(&h.identity))?;
+    writeln!(
+        writer,
+        "revision {}",
+        hirsel_core_ids::hex::encode(&h.revision)
+    )?;
+    writeln!(
+        writer,
+        "tape_id {}",
+        hirsel_core_ids::hex::encode(&h.tape_id)
+    )?;
+    writeln!(
+        writer,
+        "limit {}  charge_policy {}  bound {}  chooser {}  arg_bytes {}",
+        h.limit,
+        h.charge_policy,
+        h.bound,
+        h.chooser.tag(),
+        h.arg.len()
+    )?;
+    let empty = format::Grants::default();
+    let grants = h.kind.grants().unwrap_or(&empty);
+    writeln!(writer, "arg {:?}  grants {:?}", h.arg, grants.net_rules)?;
+    for grant in &grants.secret_grants {
+        writeln!(
+            writer,
+            "grant `{}` [secret] for {}",
+            grant.parameter(),
+            grant.policy()
+        )?;
+    }
+
     for (digest, entry) in index.blobs() {
-        emit(Record::Blob(*digest, entry.kind, entry.total_len))?;
+        writeln!(
+            writer,
+            "BLOB sha256:{} kind={:?} bytes={}",
+            hirsel_core_ids::hex::encode(digest),
+            entry.kind,
+            entry.total_len
+        )?;
     }
     let paths: Vec<_> = index.paths().collect();
     for (id, path) in paths {
-        emit(Record::Stream(id, &path))?;
+        writeln!(writer, "{path}")?;
         match index.stream_state(id) {
             Some(format::StreamState::Opaque { descriptor, .. }) => {
-                emit(Record::Opaque(descriptor))?;
+                let text = descriptor
+                    .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
+                    .unwrap_or(&descriptor);
+                writeln!(
+                    writer,
+                    "OPAQUE descriptor={}",
+                    String::from_utf8_lossy(text)
+                )?;
+
                 continue;
             }
             Some(format::StreamState::Pruned { .. }) => {
-                emit(Record::Pruned)?;
+                writeln!(writer, "PRUNED")?;
                 continue;
             }
             Some(format::StreamState::Recorded { .. }) | None => {}
         }
         let mut blocks = index.take(id).expect("indexed stream");
-        let mut decoder = blocks.decoder(read_at).map_err(block_error)?;
+        let mut decoder = blocks.decoder(&read_at).map_err(block_error)?;
         if let Some(entry) = decoder.take_entry() {
-            emit(Record::Entry(entry))?;
+            writeln!(writer, "ENTRY {:?}", entry.body())?;
         }
         decoder.physical = true;
         let mut at = 0u64;
         loop {
-            let (flags, payload) = match blocks.next(read_at) {
+            let (flags, payload) = match blocks.next(&read_at) {
                 Ok(Some(block)) => block,
                 Ok(None) => break,
                 Err(ReadError::Format(Stop::Missing | Stop::Truncated)) => {
-                    emit(Record::Truncated)?;
+                    writeln!(writer, "TRUNCATED")?;
                     break;
                 }
                 Err(error) => return Err(block_error(error)),
@@ -330,7 +362,7 @@ fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> i
                 .block(payload, flags & format::END != 0)
                 .map_err(damaged)?;
             if let Some(entry) = decoder.take_entry() {
-                emit(Record::Entry(entry))?;
+                writeln!(writer, "ENTRY {:?}", entry.body())?;
             }
             for frame in frames {
                 at = at
@@ -340,7 +372,7 @@ fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> i
                     Frame::Repeat { count } => *count,
                     _ => 1,
                 };
-                emit(Record::Frame(at, frame))?;
+                write_frame(writer, at, frame)?;
                 at = at
                     .checked_add(count - 1)
                     .ok_or_else(|| damaged("frame position overflow"))?;
@@ -350,190 +382,134 @@ fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> i
     Ok(())
 }
 
-fn write_text(writer: &mut impl Write, record: Record) -> io::Result<()> {
-    match record {
-        Record::Header(h) => {
-            writeln!(writer, "format {}  kind {}", format::FORMAT, h.kind.tag())?;
-            writeln!(writer, "identity {}", String::from_utf8_lossy(&h.identity))?;
+fn write_frame(writer: &mut impl Write, at: u64, frame: Frame) -> io::Result<()> {
+    write!(writer, "{at} ")?;
+    match frame {
+        Frame::Wait { gap, task } => writeln!(writer, "WAIT gap={gap} task={task}")?,
+        Frame::Retired {
+            gap,
+            task,
+            stream,
+            pool,
+            point,
+            count,
+        } => {
             writeln!(
                 writer,
-                "revision {}",
-                hirsel_core_ids::hex::encode(&h.revision)
+                "RETIRED gap={gap} task={task} stream={stream} ordinal={} intake={} point={point:?} count={count}",
+                pool >> 1,
+                pool & 1 != 0
             )?;
-            writeln!(
-                writer,
-                "tape_id {}",
-                hirsel_core_ids::hex::encode(&h.tape_id)
-            )?;
-            writeln!(
-                writer,
-                "limit {}  charge_policy {}  bound {}  chooser {}  arg_bytes {}",
-                h.limit,
-                h.charge_policy,
-                h.bound,
-                h.chooser.tag(),
-                h.arg.len()
-            )?;
-            let grants = h.kind.grants().cloned().unwrap_or_default();
-            writeln!(writer, "arg {:?}  grants {:?}", h.arg, grants.net_rules)?;
-            for grant in &grants.secret_grants {
+        }
+        Frame::Wake { gap, task, reason } => {
+            writeln!(writer, "WAKE gap={gap} task={task} reason={reason:?}")?
+        }
+        Frame::Observe {
+            gap,
+            task,
+            phase,
+            point,
+            ..
+        } => writeln!(
+            writer,
+            "OBSERVE gap={gap} task={task} point={point:?} phase={phase:?}"
+        )?,
+        Frame::Turn { gap, task, slice } => {
+            let slice = if slice { " slice" } else { "" };
+            writeln!(writer, "TURN gap={gap} task={task}{slice}")?
+        }
+        Frame::Cancel { gap, task } => writeln!(writer, "CANCEL gap={gap} task={task}")?,
+        Frame::Choose { gap, index } => writeln!(writer, "CHOOSE gap={gap} index={index}")?,
+        Frame::Grant { gap, body } => writeln!(writer, "GRANT gap={gap} body={body:?}")?,
+        Frame::Issue {
+            task,
+            op,
+            object,
+            args,
+            send_target,
+        } => {
+            if let Some(target) = send_target {
                 writeln!(
                     writer,
-                    "grant `{}` [secret] for {}",
-                    grant.parameter(),
-                    grant.policy()
+                    "ISSUE task={task} op={op} object={object} args={args:?} target=({}, {})",
+                    target.inbox_stream, target.conn_ordinal
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "ISSUE task={task} op={op} object={object} args={args:?}"
                 )?;
             }
         }
-        Record::Blob(digest, kind, bytes) => writeln!(
+        Frame::Done { gap, task, out } => writeln!(
             writer,
-            "BLOB sha256:{} kind={kind:?} bytes={bytes}",
-            hirsel_core_ids::hex::encode(&digest)
+            "DONE gap={gap} task={task} status={:?} value={} written={:?} payload={:?}",
+            out.status, out.value, out.written, out.payload
         )?,
-        Record::Stream(_, path) => writeln!(writer, "{path}")?,
-        Record::Opaque(descriptor) => {
-            let text = descriptor
-                .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
-                .unwrap_or(&descriptor);
-            writeln!(
-                writer,
-                "OPAQUE descriptor={}",
-                String::from_utf8_lossy(text)
-            )?;
-        }
-        Record::Pruned => writeln!(writer, "PRUNED")?,
-        Record::Entry(entry) => writeln!(writer, "ENTRY {:?}", entry.body())?,
-        Record::Truncated => writeln!(writer, "TRUNCATED")?,
-        Record::Frame(at, frame) => {
-            write!(writer, "{at} ")?;
-            match frame {
-                Frame::Wait { gap, task } => writeln!(writer, "WAIT gap={gap} task={task}")?,
-                Frame::Retired {
-                    gap,
-                    task,
-                    stream,
-                    pool,
-                    point,
-                    count,
-                } => {
-                    writeln!(
-                        writer,
-                        "RETIRED gap={gap} task={task} stream={stream} ordinal={} intake={} point={point:?} count={count}",
-                        pool >> 1,
-                        pool & 1 != 0
-                    )?;
-                }
-                Frame::Wake { gap, task, reason } => {
-                    writeln!(writer, "WAKE gap={gap} task={task} reason={reason:?}")?
-                }
-                Frame::Observe {
-                    gap,
-                    task,
-                    phase,
-                    point,
-                    ..
-                } => writeln!(
+        Frame::Op {
+            task,
+            op,
+            object,
+            args,
+            out,
+        } => {
+            if let Some(send) = out.send {
+                writeln!(
                     writer,
-                    "OBSERVE gap={gap} task={task} point={point:?} phase={phase:?}"
-                )?,
-                Frame::Turn { gap, task, slice } => {
-                    let slice = if slice { " slice" } else { "" };
-                    writeln!(writer, "TURN gap={gap} task={task}{slice}")?
-                }
-                Frame::Cancel { gap, task } => writeln!(writer, "CANCEL gap={gap} task={task}")?,
-                Frame::Choose { gap, index } => writeln!(writer, "CHOOSE gap={gap} index={index}")?,
-                Frame::Grant { gap, body } => writeln!(writer, "GRANT gap={gap} body={body:?}")?,
-                Frame::Issue {
-                    task,
-                    op,
-                    object,
-                    args,
-                    send_target,
-                } => {
-                    if let Some(target) = send_target {
-                        writeln!(
-                            writer,
-                            "ISSUE task={task} op={op} object={object} args={args:?} target=({}, {})",
-                            target.inbox_stream, target.conn_ordinal
-                        )?;
-                    } else {
-                        writeln!(
-                            writer,
-                            "ISSUE task={task} op={op} object={object} args={args:?}"
-                        )?;
-                    }
-                }
-                Frame::Done { gap, task, out } => writeln!(
+                    "OP task={task} op={op} object={object} args={args:?} status={:?} value={} send=({}, {}, {}) written={:?} payload={:?}",
+                    out.status,
+                    out.value,
+                    send.inbox_stream,
+                    send.conn_ordinal,
+                    send.send_seq,
+                    out.written,
+                    out.payload
+                )?;
+            } else if let Some(post) = out.post_publish {
+                writeln!(
                     writer,
-                    "DONE gap={gap} task={task} status={:?} value={} written={:?} payload={:?}",
+                    "OP task={task} op={op} object={object} status={:?} version={} reg=({}, {}) blob=sha256:{}",
+                    out.status,
+                    out.value,
+                    post.home_stream,
+                    post.home_reg_ord,
+                    hirsel_core_ids::hex::encode(&post.blob_digest)
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "OP task={task} op={op} object={object} args={args:?} status={:?} value={} written={:?} payload={:?}",
                     out.status, out.value, out.written, out.payload
-                )?,
-                Frame::Op {
-                    task,
-                    op,
-                    object,
-                    args,
-                    out,
-                } => {
-                    if let Some(send) = out.send {
-                        writeln!(
-                            writer,
-                            "OP task={task} op={op} object={object} args={args:?} status={:?} value={} send=({}, {}, {}) written={:?} payload={:?}",
-                            out.status,
-                            out.value,
-                            send.inbox_stream,
-                            send.conn_ordinal,
-                            send.send_seq,
-                            out.written,
-                            out.payload
-                        )?;
-                    } else if let Some(post) = out.post_publish {
-                        writeln!(
-                            writer,
-                            "OP task={task} op={op} object={object} status={:?} version={} reg=({}, {}) blob=sha256:{}",
-                            out.status,
-                            out.value,
-                            post.home_stream,
-                            post.home_reg_ord,
-                            hirsel_core_ids::hex::encode(&post.blob_digest)
-                        )?;
-                    } else {
-                        writeln!(
-                            writer,
-                            "OP task={task} op={op} object={object} args={args:?} status={:?} value={} written={:?} payload={:?}",
-                            out.status, out.value, out.written, out.payload
-                        )?;
-                    }
-                }
-                Frame::Repeat { count } => {
-                    writeln!(writer, "REPEAT count={count}")?;
-                }
-                Frame::Take {
-                    gap,
-                    point,
-                    count,
-                    body,
-                } => writeln!(
-                    writer,
-                    "TAKE gap={gap} point={point:?} count={count} arrival={:?}",
-                    body.arrival()
-                )?,
-                Frame::HelperEnd { gap, ending } => writeln!(
-                    writer,
-                    "END gap={gap} kind={} outcome={:?} residual={}",
-                    ending.kind().tag(),
-                    ending.outcome(),
-                    ending.residual()
-                )?,
-                Frame::End { gap, ending } => writeln!(
-                    writer,
-                    "END gap={gap} kind={} outcome={:?} charge={}",
-                    ending.kind().tag(),
-                    ending.outcome(),
-                    ending.charge()
-                )?,
+                )?;
             }
         }
+        Frame::Repeat { count } => {
+            writeln!(writer, "REPEAT count={count}")?;
+        }
+        Frame::Take {
+            gap,
+            point,
+            count,
+            body,
+        } => writeln!(
+            writer,
+            "TAKE gap={gap} point={point:?} count={count} arrival={:?}",
+            body.arrival()
+        )?,
+        Frame::HelperEnd { gap, ending } => writeln!(
+            writer,
+            "END gap={gap} kind={} outcome={:?} residual={}",
+            ending.kind().tag(),
+            ending.outcome(),
+            ending.residual()
+        )?,
+        Frame::End { gap, ending } => writeln!(
+            writer,
+            "END gap={gap} kind={} outcome={:?} charge={}",
+            ending.kind().tag(),
+            ending.outcome(),
+            ending.charge()
+        )?,
     }
     Ok(())
 }
@@ -582,38 +558,11 @@ mod tests {
         names
     }
 
-    fn minimal_tape_bytes() -> Vec<u8> {
-        let tape_id = [0x11u8; 16];
-        let revision = [0x22u8; 32];
-        let header = Header {
-            kind: format::TapeKind::Call,
-            tape_id,
-            identity: b"app@1/main/entry".to_vec(),
-            revision,
-            charge_policy: 1,
-            limit: 4096,
-            bound: 1024,
-            chooser: format::Chooser::Fifo,
-            arg: Vec::new(),
-        };
-        let encoded = header.encode(revision).unwrap();
-        let mut bytes = format::block(&tape_id, 0, 0, &encoded);
-        let mut enc = format::Encoder::default();
-        let (frame, _) = enc
-            .frame(&Frame::End {
-                gap: 0,
-                ending: format::Ending::returned(&[]),
-            })
-            .unwrap();
-        bytes.extend(format::block(&tape_id, format::END, 1, &frame));
-        bytes
-    }
-
     #[test]
     fn tape_inspect_to_stages_refuses_clobber_and_cleans_up_on_error() {
         let root = tempfile::tempdir().unwrap();
         let tape = root.path().join("valid.tape");
-        std::fs::write(&tape, minimal_tape_bytes()).unwrap();
+        std::fs::write(&tape, minimal_valid_tape_for_test()).unwrap();
 
         let out_dir = root.path().join("ok");
         std::fs::create_dir(&out_dir).unwrap();
@@ -796,7 +745,7 @@ mod tests {
     fn tape_verify_file_checks_consistent_and_tampered_tapes() {
         let root = tempfile::tempdir().unwrap();
         let tape = root.path().join("valid.tape");
-        let valid_bytes = minimal_tape_bytes();
+        let valid_bytes = minimal_valid_tape_for_test();
         std::fs::write(&tape, &valid_bytes).unwrap();
         let report = verify_file(&tape).unwrap();
         assert_eq!(
@@ -824,7 +773,7 @@ mod tests {
         let _env = KeyEnvGuard::set(&key_path);
 
         let sealed_ok = root.path().join("valid.htseal");
-        portable::seal(minimal_tape_bytes().as_slice(), &sealed_ok, None).unwrap();
+        portable::seal(minimal_valid_tape_for_test().as_slice(), &sealed_ok, None).unwrap();
         let sealed_report = verify_file(&sealed_ok).unwrap();
         assert_eq!(
             sealed_report.verdict(),
@@ -833,7 +782,11 @@ mod tests {
         );
         assert_eq!(sealed_report.sealed, 1);
 
-        let mut old_fmt = minimal_tape_bytes();
+        let pruned = root.path().join("pruned.tape");
+        prune_file(&sealed_ok, &pruned, &PruneOptions::default()).unwrap();
+        assert_eq!(verify_file(&pruned).unwrap(), sealed_report);
+
+        let mut old_fmt = minimal_valid_tape_for_test();
         let old_ver = format::FORMAT - 1;
         old_fmt[format::BLOCK_HEAD..format::BLOCK_HEAD + 2].copy_from_slice(&old_ver.to_le_bytes());
         let len0 = u32::from_le_bytes(old_fmt[16..20].try_into().unwrap()) as usize;

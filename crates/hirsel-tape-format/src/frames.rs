@@ -710,7 +710,7 @@ impl Decoder {
             std::cmp::Ordering::Greater => Err(Corrupt),
         }
     }
-    pub fn unfinished(&self) -> bool {
+    pub(super) fn unfinished(&self) -> bool {
         self.open.is_some() || self.carrier.is_some()
     }
 }

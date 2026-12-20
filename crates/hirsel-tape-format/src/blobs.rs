@@ -3,8 +3,8 @@ use std::io::Write;
 
 use super::blocks::{check_digest, check_head, header_payload, read_block, sequence, stream};
 use super::{
-    BLOB_STREAM, CLOSE_AT, CanonicalValue, Corrupt, Cursor, MAX_LEN, PAYLOAD_CHUNK, ReadError,
-    Stop, put_bytes, put_varint,
+    BLOB_STREAM, CanonicalValue, Corrupt, Cursor, PAYLOAD_CHUNK, ReadError, Stop, put_bytes,
+    put_varint,
 };
 
 pub const BLOB_START: u8 = 0x01;
@@ -62,32 +62,12 @@ pub struct BlobIndex {
 }
 
 impl BlobIndex {
-    pub fn empty(tape_id: [u8; 16]) -> Self {
-        Self {
-            tape_id,
-            partial: false,
-            blobs: BTreeMap::new(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.blobs.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.blobs.len()
-    }
-
     pub fn is_partial(&self) -> bool {
         self.partial
     }
 
     pub fn get(&self, digest: &[u8; 32]) -> Option<&BlobEntry> {
         self.blobs.get(digest)
-    }
-
-    pub fn entries(&self) -> &BTreeMap<[u8; 32], BlobEntry> {
-        &self.blobs
     }
 
     /// Stream and verify one blob by SHA-256 digest.
@@ -108,11 +88,25 @@ impl BlobIndex {
             }
             .into());
         };
-        let total = usize::try_from(entry.total_len).map_err(|_| Stop::Corrupt)?;
+        let body = entry.read_body(&self.tape_id, &mut read)?;
+        if blob_digest(entry.kind, &body) != *digest {
+            return Err(Stop::Corrupt.into());
+        }
+        Ok((entry.kind, body))
+    }
+}
+
+impl BlobEntry {
+    pub(super) fn read_body<E>(
+        &self,
+        tape_id: &[u8; 16],
+        read: &mut impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+    ) -> Result<Vec<u8>, ReadError<E>> {
+        let total = usize::try_from(self.total_len).map_err(|_| Stop::Corrupt)?;
         let mut body = Vec::with_capacity(total);
         let mut block_buf = Vec::new();
         let mut loaded: Option<u64> = None;
-        for slice in &entry.chunks {
+        for slice in &self.chunks {
             if loaded != Some(slice.block_offset) {
                 let mut off = slice.block_offset;
                 read_block(&mut block_buf, slice.block_number, &mut |buf| {
@@ -121,7 +115,7 @@ impl BlobIndex {
                     Ok(n)
                 })?;
                 check_head(&block_buf, slice.block_number)?;
-                check_digest(&block_buf, &self.tape_id, slice.block_number)?;
+                check_digest(&block_buf, tape_id, slice.block_number)?;
                 if stream(&block_buf) != BLOB_STREAM || sequence(&block_buf) != slice.block_seq {
                     return Err(Stop::Damaged(slice.block_number).into());
                 }
@@ -133,10 +127,10 @@ impl BlobIndex {
             let chunk = payload.get(start..end).ok_or(Stop::Corrupt)?;
             body.extend_from_slice(chunk);
         }
-        if body.len() != total || blob_digest(entry.kind, &body) != *digest {
+        if body.len() != total {
             return Err(Stop::Corrupt.into());
         }
-        Ok((entry.kind, body))
+        Ok(body)
     }
 }
 
@@ -183,7 +177,6 @@ pub fn encode_shared_payload(
 }
 
 pub fn encode_blob_payloads(digest: [u8; 32], kind: BlobKind, body: &[u8]) -> Vec<Vec<u8>> {
-    let mut payloads = Vec::new();
     let first = body.len().min(PAYLOAD_CHUNK);
     let mut buf = Vec::with_capacity(48 + first);
     buf.push(BLOB_START);
@@ -191,19 +184,11 @@ pub fn encode_blob_payloads(digest: [u8; 32], kind: BlobKind, body: &[u8]) -> Ve
     buf.push(kind.tag());
     put_varint(&mut buf, body.len() as u64);
     put_bytes(&mut buf, &body[..first]);
-    if first == body.len() {
-        payloads.push(buf);
-        return payloads;
-    }
+    let mut payloads = vec![buf];
     for chunk in body[first..].chunks(PAYLOAD_CHUNK) {
-        let record_len = 1 + 4 + chunk.len();
-        if buf.len() >= CLOSE_AT || buf.len() + record_len > MAX_LEN {
-            payloads.push(std::mem::take(&mut buf));
-        }
+        let mut buf = Vec::with_capacity(4 + chunk.len());
         buf.push(BLOB_CHUNK);
         put_bytes(&mut buf, chunk);
-    }
-    if !buf.is_empty() {
         payloads.push(buf);
     }
     payloads
@@ -212,34 +197,8 @@ pub fn encode_blob_payloads(digest: [u8; 32], kind: BlobKind, body: &[u8]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{END, Ending, Frame, Grants, Header, Index, StreamState, TapeKind, block};
-    use std::convert::Infallible;
-
-    fn read(tape: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Result<usize, Infallible> + '_ {
-        move |offset, out| {
-            let start = offset as usize;
-            let n = out.len().min(tape.len().saturating_sub(start));
-            if n != 0 {
-                out[..n].copy_from_slice(&tape[start..start + n]);
-            }
-            Ok(n)
-        }
-    }
-
-    fn header(tape_id: [u8; 16]) -> Vec<u8> {
-        let h = Header {
-            kind: TapeKind::Run(Grants::default()),
-            tape_id,
-            identity: b"app@1/main/main".to_vec(),
-            revision: [7u8; 32],
-            charge_policy: 0,
-            limit: 65_536,
-            bound: 0,
-            chooser: crate::Chooser::Fifo,
-            arg: Vec::new(),
-        };
-        block(&tape_id, 0, 0, &h.encode([7u8; 32]).unwrap())
-    }
+    use crate::fixtures::{read_slice, test_header};
+    use crate::{END, Ending, Frame, Index, StreamState, block};
 
     fn root_end(tape_id: [u8; 16]) -> Vec<u8> {
         let mut enc = crate::Encoder::default();
@@ -266,7 +225,8 @@ mod tests {
 
         let payloads = encode_blob_payloads(digest, BlobKind::SharedPayload, &body);
         assert!(payloads.len() >= 3);
-        let mut tape = header(tape_id);
+        let mut tape = test_header(tape_id);
+        let spool_start = tape.len();
         for (seq, payload) in payloads.iter().enumerate() {
             tape.extend(crate::stream_block(
                 &tape_id,
@@ -276,12 +236,22 @@ mod tests {
                 payload,
             ));
         }
+        let spool = &tape[spool_start..];
+        let blobs = crate::prune::index_blob_blocks(tape_id, read_slice(spool)).unwrap();
+        assert_eq!(blobs.read_blob(&digest, read_slice(spool)).unwrap().1, body);
+        assert!(matches!(
+            crate::prune::index_blob_blocks(tape_id, read_slice(&tape)),
+            Err(ReadError::Format(Stop::Damaged(0)))
+        ));
         tape.extend(root_end(tape_id));
 
-        let (index, _) = Index::open(read(&tape)).unwrap();
+        let (index, _) = Index::open(read_slice(&tape)).unwrap();
         assert!(index.is_complete());
         assert_eq!(index.blobs().len(), 1);
-        let (kind, got) = index.read_blob(&digest, read(&tape)).unwrap();
+        let (kind, got) = index
+            .blob_index()
+            .read_blob(&digest, read_slice(&tape))
+            .unwrap();
         assert_eq!(kind, BlobKind::SharedPayload);
         assert_eq!(got, body);
         let decoded = SharedPayload::decode(&got).unwrap();
@@ -291,12 +261,12 @@ mod tests {
 
         let missing = [0x99u8; 32];
         assert!(matches!(
-            index.read_blob(&missing, read(&tape)),
+            index.blob_index().read_blob(&missing, read_slice(&tape)),
             Err(ReadError::Format(Stop::Corrupt))
         ));
 
         let bad_digest = [0x11u8; 32];
-        let mut bad_tape = header(tape_id);
+        let mut bad_tape = test_header(tape_id);
         for (seq, payload) in encode_blob_payloads(bad_digest, BlobKind::SharedPayload, &body)
             .iter()
             .enumerate()
@@ -310,13 +280,15 @@ mod tests {
             ));
         }
         bad_tape.extend(root_end(tape_id));
-        let (bad_index, _) = Index::open(read(&bad_tape)).unwrap();
+        let (bad_index, _) = Index::open(read_slice(&bad_tape)).unwrap();
         assert!(matches!(
-            bad_index.read_blob(&bad_digest, read(&bad_tape)),
+            bad_index
+                .blob_index()
+                .read_blob(&bad_digest, read_slice(&bad_tape)),
             Err(ReadError::Format(Stop::Corrupt))
         ));
 
-        let mut dup_tape = header(tape_id);
+        let mut dup_tape = test_header(tape_id);
         let small = encode_blob_payloads(
             blob_digest(BlobKind::RawBytes, b"abc"),
             BlobKind::RawBytes,
@@ -326,11 +298,11 @@ mod tests {
         dup_tape.extend(crate::stream_block(&tape_id, 0, BLOB_STREAM, 1, &small[0]));
         dup_tape.extend(root_end(tape_id));
         assert!(matches!(
-            Index::open(read(&dup_tape)),
+            Index::open(read_slice(&dup_tape)),
             Err(ReadError::Format(Stop::Damaged(2)))
         ));
 
-        let mut unfinished = header(tape_id);
+        let mut unfinished = test_header(tape_id);
         unfinished.extend(crate::stream_block(
             &tape_id,
             0,
@@ -340,11 +312,11 @@ mod tests {
         ));
         unfinished.extend(root_end(tape_id));
         assert!(matches!(
-            Index::open(read(&unfinished)),
+            Index::open(read_slice(&unfinished)),
             Err(ReadError::Format(Stop::Damaged(1)))
         ));
 
-        let mut partial = header(tape_id);
+        let mut partial = test_header(tape_id);
         partial.extend(crate::stream_block(
             &tape_id,
             0,
@@ -352,10 +324,12 @@ mod tests {
             0,
             &payloads[0],
         ));
-        let (partial_index, _) = Index::open(read(&partial)).unwrap();
+        let (partial_index, _) = Index::open(read_slice(&partial)).unwrap();
         assert!(!partial_index.is_complete());
         assert!(matches!(
-            partial_index.read_blob(&digest, read(&partial)),
+            partial_index
+                .blob_index()
+                .read_blob(&digest, read_slice(&partial)),
             Err(ReadError::Format(Stop::Truncated))
         ));
     }
@@ -388,7 +362,7 @@ mod tests {
             })
             .unwrap();
 
-        let mut tape = header(tape_id);
+        let mut tape = test_header(tape_id);
         tape.extend(crate::stream_block(
             &tape_id,
             crate::OPAQUE,
@@ -407,7 +381,7 @@ mod tests {
         tape.extend(crate::stream_block(&tape_id, END, 3, 1, &gc_end));
         tape.extend(root_end(tape_id));
 
-        let (mut index, _) = Index::open(read(&tape)).unwrap();
+        let (mut index, _) = Index::open(read_slice(&tape)).unwrap();
         assert!(index.is_complete());
         assert_eq!(
             index.paths().collect::<Vec<_>>(),
@@ -433,7 +407,7 @@ mod tests {
         assert!(index.take(2).is_none());
         assert!(index.take(3).is_some());
 
-        let mut bad = header(tape_id);
+        let mut bad = test_header(tape_id);
         bad.extend(crate::stream_block(
             &tape_id,
             crate::PRUNED,
@@ -443,7 +417,7 @@ mod tests {
         ));
         bad.extend(crate::stream_block(&tape_id, 0, 2, 1, &[]));
         assert!(matches!(
-            Index::open(read(&bad)),
+            Index::open(read_slice(&bad)),
             Err(ReadError::Format(Stop::Damaged(2)))
         ));
     }

@@ -3,41 +3,23 @@ use std::collections::BTreeMap;
 use super::{CausalEdge, FramePos, RegisterWitness};
 use crate::{Arrival, Frame, PostedRead, op};
 
-pub trait RegisterVerifier {
-    fn observe_frame(&mut self, stream: u32, frame_pos: u64, frame: &Frame);
-
-    /// Returns causal edges, witnesses proven by intact evidence, and witnesses that
-    /// `history_gap` (some unit's history is missing) could explain.
-    fn collect_edges(
-        &mut self,
-        stream_names: &BTreeMap<u32, String>,
-        history_gap: bool,
-    ) -> RegisterFindings;
-
-    fn check_linearizability(
-        &self,
-        stream_names: &BTreeMap<u32, String>,
-        happens_before: &dyn Fn(FramePos, FramePos) -> bool,
-    ) -> Vec<RegisterWitness>;
-}
-
 #[derive(Default)]
-pub struct RegisterFindings {
+pub(super) struct RegisterFindings {
     pub edges: Vec<CausalEdge>,
     pub violations: Vec<RegisterWitness>,
     pub unproven: Vec<RegisterWitness>,
 }
 
 #[derive(Default)]
-pub struct PostedRegisterVerifier {
+pub(super) struct PostedRegisterVerifier {
     publishes: BTreeMap<(u32, u64, u64), (u32, u64, [u8; 32])>,
     publishes_by_reg: BTreeMap<(u32, u64), Vec<(u32, u64, u64)>>,
     reads: Vec<(u32, u64, PostedRead)>,
     early_duplicates: Vec<(u32, u64, u64, u32, u64, u32, u64)>,
 }
 
-impl RegisterVerifier for PostedRegisterVerifier {
-    fn observe_frame(&mut self, stream: u32, frame_pos: u64, frame: &Frame) {
+impl PostedRegisterVerifier {
+    pub(super) fn observe_frame(&mut self, stream: u32, frame_pos: u64, frame: &Frame) {
         match frame {
             Frame::Op {
                 op: op::POST_PUBLISH,
@@ -75,8 +57,8 @@ impl RegisterVerifier for PostedRegisterVerifier {
         }
     }
 
-    fn collect_edges(
-        &mut self,
+    pub(super) fn collect_edges(
+        &self,
         stream_names: &BTreeMap<u32, String>,
         history_gap: bool,
     ) -> RegisterFindings {
@@ -107,14 +89,6 @@ impl RegisterVerifier for PostedRegisterVerifier {
 
         for (reader_stream, frame_pos, pr) in &self.reads {
             let reader_unit = name_of(*reader_stream);
-            if pr.repeat_count == 0 {
-                witnesses.push(RegisterWitness::InvalidRepeatCount {
-                    reader_unit: reader_unit.clone(),
-                    reader_stream: *reader_stream,
-                    frame: *frame_pos,
-                    repeat_count: pr.repeat_count,
-                });
-            }
             let mono_key = (
                 *reader_stream,
                 pr.reader_ordinal,
@@ -209,7 +183,7 @@ impl RegisterVerifier for PostedRegisterVerifier {
         }
     }
 
-    fn check_linearizability(
+    pub(super) fn check_linearizability(
         &self,
         stream_names: &BTreeMap<u32, String>,
         happens_before: &dyn Fn(FramePos, FramePos) -> bool,

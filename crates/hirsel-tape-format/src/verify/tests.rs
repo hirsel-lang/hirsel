@@ -1,36 +1,9 @@
 use super::*;
+use crate::fixtures::{encode_frames, read_slice, test_header};
 use crate::{
-    Chooser, Encoder, Ending, Grants, Header, Out, PostPublishMeta, PostedRead, PostedReadKind,
-    SendMeta, Status, TakeBody, TakePoint, TapeKind, Value, block, encode_blob_payloads,
-    encode_shared_payload, put_varint, stream_block,
+    Ending, Out, PostPublishMeta, PostedRead, PostedReadKind, SendMeta, Status, TakeBody,
+    TakePoint, Value, block, encode_blob_payloads, encode_shared_payload, put_varint, stream_block,
 };
-use std::convert::Infallible;
-
-fn read_slice(tape: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Result<usize, Infallible> + '_ {
-    move |offset, out| {
-        let start = offset as usize;
-        let n = out.len().min(tape.len().saturating_sub(start));
-        if n != 0 {
-            out[..n].copy_from_slice(&tape[start..start + n]);
-        }
-        Ok(n)
-    }
-}
-
-fn test_header(tape_id: [u8; 16]) -> Vec<u8> {
-    let h = Header {
-        kind: TapeKind::Run(Grants::default()),
-        tape_id,
-        identity: b"app@1/main/main".to_vec(),
-        revision: [7u8; 32],
-        charge_policy: 0,
-        limit: 65_536,
-        bound: 0,
-        chooser: Chooser::Fifo,
-        arg: Vec::new(),
-    };
-    block(&tape_id, 0, 0, &h.encode([7u8; 32]).unwrap())
-}
 
 fn u64_shared_blob(v: u64) -> ([u8; 32], Vec<u8>) {
     let mut canon = Vec::new();
@@ -67,19 +40,6 @@ fn spawn_args_for_empty() -> Args {
     a.push(0);
     a.push(0);
     Args::of(&a)
-}
-
-fn encode_frames(frames: &[Frame]) -> Vec<u8> {
-    let mut enc = Encoder::default();
-    let mut out = Vec::new();
-    for f in frames {
-        let (head, data) = enc.frame(f).unwrap();
-        out.extend(head);
-        for d in data {
-            out.extend(d);
-        }
-    }
-    out
 }
 
 fn build_two_stream_posted_tape(
@@ -161,6 +121,27 @@ fn post_publish_frame(
             ..Out::default()
         },
     }
+}
+
+#[test]
+fn zero_posted_repeat_is_corrupt_before_history_checks() {
+    let id = [1; 16];
+    let mut tape = test_header(id);
+    let read = posted_read_frame(1, 0, 1, PostedReadKind::ReadIfNewerNone, 1, None, 0);
+    let end = Frame::End {
+        gap: 0,
+        ending: Ending::returned(&[]),
+    };
+    tape.extend(block(&id, END, 1, &encode_frames(&[read, end])));
+    let report = verify(read_slice(&tape)).unwrap();
+    assert!(matches!(
+        report.violations.as_slice(),
+        [Violation::CorruptStream {
+            stream: 0,
+            frame: 1,
+            ..
+        }]
+    ));
 }
 
 #[test]

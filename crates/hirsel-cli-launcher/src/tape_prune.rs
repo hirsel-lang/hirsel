@@ -1,6 +1,4 @@
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{self, Write};
 use std::path::Path;
 
 use hirsel_tape_format as format;
@@ -21,55 +19,25 @@ impl std::fmt::Display for PruneCliError {
     }
 }
 
+impl From<io::Error> for PruneCliError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 pub fn prune_file(
     source: &Path,
     destination: &Path,
     options: &format::prune::PruneOptions,
 ) -> Result<format::prune::PruneReport, PruneCliError> {
-    let mut magic = [0u8; 8];
-    let is_sealed = {
-        let mut f = File::open(source).map_err(PruneCliError::Io)?;
-        f.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0"
-    };
-    let _scratch;
-    let plain_path = if is_sealed {
-        let dir = tempfile::tempdir().map_err(PruneCliError::Io)?;
-        let (opened, _) = super::portable::open(source, dir.path()).map_err(PruneCliError::Io)?;
-        _scratch = Some(dir);
-        opened
-    } else {
-        _scratch = None;
-        source.to_path_buf()
-    };
-    let in_file = File::open(&plain_path).map_err(PruneCliError::Io)?;
-    let read_at = |offset, buf: &mut [u8]| loop {
-        match in_file.read_at(buf, offset) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => break result,
-        }
-    };
-
-    let mut report: Option<format::prune::PruneReport> = None;
-    let mut prune_err: Option<format::prune::PruneError<io::Error, io::Error>> = None;
-    let staged = super::write_staged_noclobber(destination, |out_file| {
+    let read_at = super::tape_reader(source)?;
+    super::write_staged_noclobber(destination, |out_file| {
         let mut writer = io::BufWriter::new(out_file);
-        match format::prune::prune_tape(read_at, |bytes| writer.write_all(bytes), options) {
-            Ok(rep) => {
-                writer.flush()?;
-                report = Some(rep);
-                Ok(())
-            }
-            Err(err) => {
-                prune_err = Some(err);
-                Err(io::Error::other("tape prune refused"))
-            }
-        }
-    });
-    if let Some(err) = prune_err {
-        return Err(PruneCliError::Prune(err));
-    }
-    staged.map_err(PruneCliError::Io)?;
-    Ok(report.expect("prune_tape succeeded when write_staged_noclobber returned Ok"))
+        let report = format::prune::prune_tape(read_at, |bytes| writer.write_all(bytes), options)
+            .map_err(PruneCliError::Prune)?;
+        writer.flush()?;
+        Ok(report)
+    })
 }
 
 #[cfg(test)]
@@ -80,6 +48,8 @@ mod tests {
         Header, HelperEnding, HelperOutcome, Out, Status, TapeKind, Value, block,
         encode_blob_payloads, encode_shared_payload, op, put_varint, stream_block,
     };
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
 
     fn multi_epoch_tape_bytes() -> (Vec<u8>, [u8; 32], [u8; 32]) {
         let tape_id = [0x61u8; 16];
