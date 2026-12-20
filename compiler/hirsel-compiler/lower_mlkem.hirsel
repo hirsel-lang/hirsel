@@ -1,0 +1,280 @@
+// Direct ML-KEM-768 (FIPS 203) through host I/O op 234. The program draws the
+// KeyGen seed and Encaps message from its Random. The shell computes into
+// exact-length buffers, writing secrets straight into Secret handles. The
+// decapsulation key is always a local handle; a scoped root's shared secret
+// becomes a shell designation like every other Secret there.
+
+fn mlkem_call(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, name: u32, args: source.syntax.Range,
+) -> Result[Values, String] {
+    let generate = check.spelled(m, name, "generate")
+    let set_first = generate || check.spelled(m, name, "public_from_bytes")
+    let mut v: List[ir.ValueId] = []
+    for i in check.low(args) .. check.high(args) {
+        let words = sub(m, c, mut l, m.args[i].value)?
+        if l.cur == None { return Ok(None) }
+        // Set has the one parameter set, so it selects no mode.
+        if !set_first || i > check.low(args) { list.append(mut v, words) }
+    }
+    if !l.program.tasks { return Error("mlkem requires the Direct host I/O shell") }
+    let n = list.len(v)
+    if check.spelled(m, name, "public_from_bytes") { return Ok(Some(public_from_bytes(mut l, v[n - 1]))) }
+    if check.spelled(m, name, "decapsulate") { return Ok(Some(decapsulate(mut l, v[0], v[n - 1]))) }
+    Ok(Some(seeded(mut l, generate, v[0], v[n - 2], v[n - 1])))
+}
+
+// A Bytes header over `len` bytes at `data`, valid for one host_io call.
+fn view_header(mut l: Lower, data: ir.ValueId, len: u64) -> ir.ValueId {
+    let h = scratch_words(mut l, 3)
+    let n = constant(mut l, len)
+    let zero = constant(mut l, 0)
+    store_words(mut l, h, 0, [data, n, zero])
+    h
+}
+
+// A one-holder Secret handle of `len` bytes, as `secret.seal` builds it.
+fn secret_handle(mut l: Lower, len: u64, mask: u64) -> ir.ValueId {
+    let n = constant(mut l, len)
+    let physical = constant(mut l, 24 + len)
+    let handle = one(runtime(mut l, "map_alloc", [physical, n], 1, true))
+    let one_v = constant(mut l, 1)
+    let bits = constant(mut l, mask)
+    store_words(mut l, handle, 0, [one_v, bits, n])
+    handle
+}
+
+fn secret_data(mut l: Lower, handle: ir.ValueId) -> ir.ValueId {
+    let header = constant(mut l, 24)
+    wrap(mut l, ir.Add, handle, header)
+}
+
+fn kem_io(mut l: Lower, mode: u64, operand: ir.ValueId) -> ir.ValueId {
+    let op = constant(mut l, 234)
+    let zero = constant(mut l, 0)
+    let which = constant(mut l, mode)
+    let out = if l.program.network_run {
+        live_outcome(mut l, "live_io", [op, zero, operand, which])
+    } else {
+        let site = task_site(mut l)
+        task_tick(mut l)
+        provider_outcome(mut l, "host_io", [op, zero, operand, which], site)
+    }
+    let done = read_word(mut l, out, 0)
+    let one_v = constant(mut l, 1)
+    compare(mut l, ir.Eq, types.U64, done, one_v)
+}
+
+// Result[_, KeyError] words: failed, value or error tag, then Capacity's two words.
+fn kem_invalid(mut l: Lower) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    [one_v, one_v, zero, zero]
+}
+
+// The handle reaches the caller only on success. A refused call wipes it.
+fn kem_result(mut l: Lower, ok: ir.ValueId, handle: ir.ValueId, len: u64, out: ir.ValueId, added: u64) -> List[ir.ValueId] {
+    let good = block(mut l, 0)
+    let bad = block(mut l, 0)
+    let join = block(mut l, 4)
+    branch(mut l, ok, good, bad)
+    l.cur = Some(good)
+    let zero = constant(mut l, 0)
+    if added != 0 {
+        let n = read_word(mut l, out, 1)
+        let more = constant(mut l, added)
+        let grown = wrap(mut l, ir.Add, n, more)
+        store_word(mut l, out, 1, grown)
+    }
+    let kept = if len == 32 { shared(mut l, handle) } else { [zero, handle, zero, zero] }
+    jump(mut l, join, kept)
+    l.cur = Some(bad)
+    let total = constant(mut l, 24 + len)
+    zeroize_bytes(mut l, handle, total)
+    let _ = runtime(mut l, "free", [handle], 0, false)
+    let refused = kem_invalid(mut l)
+    jump(mut l, join, refused)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+// The shell copies the bytes into its registry; the local handle is wiped.
+fn shared(mut l: Lower, handle: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    if !l.program.network_run { return [zero, handle, zero, zero] }
+    let data = secret_data(mut l, handle)
+    let plain = view_header(mut l, data, 32)
+    let uses = tls_literal(mut l, b"kdf")
+    let out = live_outcome(mut l, "live_secret_seal", [plain, uses])
+    let total = constant(mut l, 56)
+    zeroize_bytes(mut l, handle, total)
+    let _ = runtime(mut l, "free", [handle], 0, false)
+    let tag = live_error(mut l, out)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let designation = read_word(mut l, out, 0)
+    let available = read_word(mut l, out, 2)
+    let capacity = constant(mut l, 3)
+    let need = constant(mut l, 32)
+    let kind = select(mut l, failed, capacity, designation)
+    let requested = select(mut l, failed, need, zero)
+    let room = select(mut l, failed, available, zero)
+    [failed, kind, requested, room]
+}
+
+// KeyGen appends the 1184-byte encapsulation key to `out` and Encaps the
+// 1088-byte ciphertext. Both need that much spare capacity before drawing.
+fn seeded(mut l: Lower, generate: bool, ek: ir.ValueId, r: ir.ValueId, out: ir.ValueId) -> List[ir.ValueId] {
+    let added: u64 = if generate { 1184 } else { 1088 }
+    let drawn: u64 = if generate { 64 } else { 32 }
+    let kept: u64 = if generate { 2400 } else { 32 }
+    let len = read_word(mut l, out, 1)
+    let cap = read_word(mut l, out, 2)
+    let spare = wrap(mut l, ir.Sub, cap, len)
+    let need = constant(mut l, added)
+    let fits = compare(mut l, ir.Le, types.U64, need, spare)
+    let go = block(mut l, 0)
+    let short = block(mut l, 0)
+    let join = block(mut l, 4)
+    branch(mut l, fits, go, short)
+    l.cur = Some(short)
+    let one_v = constant(mut l, 1)
+    let capacity = constant(mut l, 3)
+    jump(mut l, join, [one_v, capacity, need, spare])
+    l.cur = Some(go)
+    let handle = secret_handle(mut l, kept, if generate { 0 } else { 128 })
+    let draw = scratch_words(mut l, drawn / 8)
+    let draw_view = scratch_words(mut l, 3)
+    let zero = constant(mut l, 0)
+    let draw_len = constant(mut l, drawn)
+    store_words(mut l, draw_view, 0, [draw, zero, draw_len])
+    fill_random(mut l, r, draw_view)
+    let data = read_word(mut l, out, 0)
+    let end = wrap(mut l, ir.Add, data, len)
+    let tail = view_header(mut l, end, added)
+    let kept_data = secret_data(mut l, handle)
+    let kept_view = view_header(mut l, kept_data, kept)
+    let operand = if generate {
+        let words = scratch_words(mut l, 3)
+        store_words(mut l, words, 0, [draw_view, tail, kept_view])
+        words
+    } else {
+        let words = scratch_words(mut l, 4)
+        store_words(mut l, words, 0, [ek, draw_view, tail, kept_view])
+        words
+    }
+    let ok = kem_io(mut l, if generate { 0 } else { 1 }, operand)
+    zeroize_bytes(mut l, draw, draw_len)
+    let result = kem_result(mut l, ok, handle, kept, out, added)
+    jump(mut l, join, result)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn decapsulate(mut l: Lower, dk: ir.ValueId, wire: ir.ValueId) -> List[ir.ValueId] {
+    let len = read_word(mut l, wire, 1)
+    let expected = constant(mut l, 1088)
+    let sized = compare(mut l, ir.Eq, types.U64, len, expected)
+    let go = block(mut l, 0)
+    let bad = block(mut l, 0)
+    let join = block(mut l, 4)
+    branch(mut l, sized, go, bad)
+    l.cur = Some(bad)
+    let refused = kem_invalid(mut l)
+    jump(mut l, join, refused)
+    l.cur = Some(go)
+    let handle = secret_handle(mut l, 32, 128)
+    let dk_data = secret_data(mut l, dk)
+    let private = view_header(mut l, dk_data, 2400)
+    let key_data = secret_data(mut l, handle)
+    let key = view_header(mut l, key_data, 32)
+    let operand = scratch_words(mut l, 3)
+    store_words(mut l, operand, 0, [private, wire, key])
+    let ok = kem_io(mut l, 2, operand)
+    let result = kem_result(mut l, ok, handle, 32, wire, 0)
+    jump(mut l, join, result)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+// FIPS 203 section 7.2: every 12-bit coefficient of the first 1152 bytes is below q.
+fn public_from_bytes(mut l: Lower, wire: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let len = read_word(mut l, wire, 1)
+    let expected = constant(mut l, 1184)
+    let sized = compare(mut l, ir.Eq, types.U64, len, expected)
+    let start = block(mut l, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let next = block(mut l, 0)
+    let accepted = block(mut l, 0)
+    let bad = block(mut l, 0)
+    let join = block(mut l, 4)
+    branch(mut l, sized, start, bad)
+    l.cur = Some(start)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let at = params_of(l, head)[0]
+    let limit = constant(mut l, 1152)
+    let more = compare(mut l, ir.Lt, types.U64, at, limit)
+    branch(mut l, more, body, accepted)
+    l.cur = Some(body)
+    let data = read_word(mut l, wire, 0)
+    let mut b: List[ir.ValueId] = []
+    for k in 0u64 .. 3 {
+        let step = constant(mut l, k)
+        let offset = wrap(mut l, ir.Add, at, step)
+        let byte = address(mut l, ir.ValueBase(data), [ir.Byte(offset)])
+        ir.push(mut b, load(mut l, byte))
+    }
+    let q = constant(mut l, 3329)
+    let fifteen = constant(mut l, 15)
+    let four = constant(mut l, 4)
+    let eight = constant(mut l, 8)
+    let low_nibble = binary_op(mut l, ir.BitAnd, types.U64, b[1], fifteen)
+    let shifted = binary_op(mut l, ir.Shl, types.U64, low_nibble, eight)
+    let first = binary_op(mut l, ir.BitOr, types.U64, b[0], shifted)
+    let high = binary_op(mut l, ir.Shr, types.U64, b[1], four)
+    let top = binary_op(mut l, ir.Shl, types.U64, b[2], four)
+    let second = binary_op(mut l, ir.BitOr, types.U64, high, top)
+    let first_ok = compare(mut l, ir.Lt, types.U64, first, q)
+    let second_ok = compare(mut l, ir.Lt, types.U64, second, q)
+    let reduced = binary_op(mut l, ir.BitAnd, types.U64, first_ok, second_ok)
+    branch(mut l, reduced, next, bad)
+    l.cur = Some(next)
+    let three = constant(mut l, 3)
+    let following = wrap(mut l, ir.Add, at, three)
+    jump(mut l, head, [following])
+    l.cur = Some(accepted)
+    let key = one(runtime(mut l, "list_new", [], 1, true))
+    let _ = extend_list(mut l, key, packed_list(1), expected, 0)
+    store_word(mut l, key, 1, zero)
+    append(mut l, key, wire, packed_list(1))
+    jump(mut l, join, [zero, key, zero, zero])
+    l.cur = Some(bad)
+    jump(mut l, join, [one_v, one_v, zero, zero])
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+// The ML-KEM decapsulation key's Secret is never a shell designation.
+fn mlkem_private(m: source.syntax.Module, c: check.Checked, inner: u32) -> bool {
+    let types.RecordOf(r) = c.tys[int.widen(inner)] else { return false }
+    let d = m.records[int.widen(r)]
+    m.units[int.widen(d.unit)].name == "core.mlkem" && check.spelled(m, d.name, "Private")
+}
+
+// Fill list `buf` from Random `r` up to its capacity and set its length to match.
+fn fill_random(mut l: Lower, r: ir.ValueId, buf: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    if l.program.task_random {
+        let random = constant(mut l, 18)
+        let site = task_site(mut l)
+        task_tick(mut l)
+        let _ = provider_outcome(mut l, "host_io", [random, r, buf, zero], site)
+    } else if l.program.network_run {
+        let random = constant(mut l, 18)
+        let _ = live_outcome(mut l, "live_io", [random, r, buf, zero])
+    } else {
+        let _ = runtime(mut l, "host_random", [buf], 0, true)
+    }
+}
