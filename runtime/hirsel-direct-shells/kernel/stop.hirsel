@@ -1,0 +1,73 @@
+extern fn sigaction(sig: i32, action: u64, previous: u64) -> i32 noalloc
+extern fn raise(sig: i32) -> i32 noalloc
+extern fn hirsel_core_host_poll(fds: u64, count: u64, millis: u64) -> u64 noalloc
+
+// The handler can interrupt a thread holding any runtime lock. Only touch
+// the already-published process word and lock-free stop state.
+@private_kernel
+fn receive_stop(sig: i32) noalloc {
+    let state = rt.atomic_load64(rt.process_word(), Acquire) + rt.offset_of(KernelState, stop_state)
+    let prior = rt.atomic_cas64(state, 1, 2, AcqRel)
+    if prior != 1 {
+        if prior == 2 {
+            let action = rt.stack_alloc(152, 8)
+            rt.zero(action, 152)
+            if c.sigaction(sig, action, 0) != 0i32 { stop(128 + rt.u64(sig)) }
+        }
+        let rc = c.raise(sig)
+        if rc != 0i32 { stop(128 + rt.u64(sig)) }
+    }
+}
+
+@private_kernel
+fn acquire_stop() -> bool noalloc {
+    let p = kernel_state()
+    lock(p + rt.offset_of(KernelState, stop_lock))
+    let state = rt.borrow_mut(KernelState, p)
+    let mut ok = true
+    if state.stop_users == 0 {
+        let action = rt.stack_alloc(152, 8)
+        rt.zero(action, 152)
+        rt.store64(action, rt.ptr(receive_stop))
+        restart_syscalls(action)
+        rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 1, Release)
+        let previous = p + rt.offset_of(KernelState, prior_int)
+        ok = c.sigaction(2i32, action, previous) == 0i32
+        if ok && c.sigaction(15i32, action, p + rt.offset_of(KernelState, prior_term)) != 0i32 {
+            if c.sigaction(2i32, previous, 0) != 0i32 { stop(102) }
+            ok = false
+        }
+        if !ok { rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 0, Release) }
+    }
+    if ok { state.stop_users = state.stop_users + 1 }
+    unlock(p + rt.offset_of(KernelState, stop_lock))
+    ok
+}
+
+@private_kernel
+fn release_stop() noalloc {
+    let p = kernel_state()
+    lock(p + rt.offset_of(KernelState, stop_lock))
+    let state = rt.borrow_mut(KernelState, p)
+    state.stop_users = state.stop_users - 1
+    if state.stop_users == 0 {
+        if c.sigaction(2i32, p + rt.offset_of(KernelState, prior_int), 0) != 0i32 { stop(102) }
+        if c.sigaction(15i32, p + rt.offset_of(KernelState, prior_term), 0) != 0i32 { stop(102) }
+        rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 0, Release)
+    }
+    unlock(p + rt.offset_of(KernelState, stop_lock))
+}
+
+@private_kernel
+fn await_stop(ctx: u64, site: u64) -> Outcome noalloc {
+    let state = kernel_state() + rt.offset_of(KernelState, stop_state)
+    let mut status = 0u8
+    while status == 0u8 && rt.atomic_load64(state, Acquire) == 1 {
+        if !hirsel_core_direct_yield(ctx) {
+            let rc = c.hirsel_core_host_poll(0, 0, 50)
+            if rc != 0 && rt.sys_errno(rc) != 4 { stop(102) }
+        }
+        status = hirsel_core_poll_cancel(ctx, site)
+    }
+    outcome(0, 0, status)
+}
