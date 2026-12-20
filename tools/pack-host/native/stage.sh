@@ -30,7 +30,7 @@ cat native/api.hirsel >>pack-runtime/native.hirsel
 cat native/worker.hirsel >>pack-runtime/exec.hirsel
 "$H" inspect pack-runtime --foreign-header local/pack_runtime@0/native >.build/native.h
 ar="$(dirname "$(realpath "$H")")/bin/llvm-ar"
-(cd .build && ./native-build "--hirsel-exec=native.hcfg rt-build,nm,objcopy,as,ld,ar" pack linux-x86_64)
+(cd .build && ./native-build "--hirsel-exec=$(<profiles)" pack linux-x86_64 "$OLDPWD" "$HOME")
 for part in pack_spawn pack_cgroup pack_exec; do
     cc -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I.build -I.build/pack-runtime \
         -c ".build/pack-runtime/$part.c" -o ".build/$part.o"

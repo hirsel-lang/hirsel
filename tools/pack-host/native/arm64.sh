@@ -13,10 +13,9 @@ llvm-objcopy --redefine-syms=.build/host.names "$out/core.o"
 "$cc" -fPIC -c "$out/registry.s" -o "$out/registry.o"
 "$cc" -c native/init.S -o "$out/init.o"
 aarch64-linux-gnu-ld -r "$out"/{core,system,init,pools,registry}.o -o "$out/packed-core.o"
-native/decode.sh "$triple" "$out" aarch64-linux-gnu-
 llvm-ar rcsD "$out/ordinary.a" "$out"/{packed-core,kernel,entry.c.pic}.o
 cp -r host mod pack-ops pack-runtime evaluator source unicode hirsel.hcfg hirsel.lock "$out/workspace/"
-(cd "$out" && ./native-build "--hirsel-exec=native.hcfg rt-build,nm,objcopy,as,ld,ar" pack linux-arm64)
+(cd "$out" && ./native-build "--hirsel-exec=$(<profiles)" pack linux-arm64 "$OLDPWD" "$HOME")
 for part in pack_spawn pack_cgroup pack_exec; do
     clang --target=aarch64-linux-gnu -mno-outline-atomics -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I.build -I.build/pack-runtime \
         -c ".build/pack-runtime/$part.c" -o "$out/$part.o"

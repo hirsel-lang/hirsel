@@ -13,7 +13,6 @@ lib=$(realpath "${LIBSYSTEM_TBD:?supply arm64 libSystem.tbd}")
 cc=(clang-21 --target=arm64-apple-macos11 -isystem "$headers" -fno-autolink -fno-ident -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -Wno-unterminated-string-initialization -I.build -I.build/include -I.build/pack-runtime)
 sed -E 's/^/_/;s/ / _/' .build/host.names >"$out/host.names"
 llvm-objcopy-21 --redefine-syms="$out/host.names" "$out/core.o"
-native/decode.sh "$target" "$out"
 # Keep the platform calls outside the compiler's portable FFI inventory in the runtime.
 : >"$out/system.names"
 for op in fchmodat fsync getegid getpagesize mkstemp ntp_gettime recvfrom setitimer sigprocmask; do
@@ -23,7 +22,7 @@ done >"$out/libSystem.s"
 printf '.section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n.quad _hirsel_core_pack_loader\n' >>"$out/libSystem.s"
 "${cc[@]}" -c "$out/libSystem.s" -o "$out/libSystem.o"
 llvm-ar-21 rcsD "$out/ordinary.a" "$out"/{core,system,libSystem,pools,kernel,entry.c.pic}.o
-(cd "$out" && ./native-build "--hirsel-exec=native.hcfg rt-build,nm,objcopy,as,ld,ar" pack darwin-arm64)
+(cd "$out" && ./native-build "--hirsel-exec=$(<profiles)" pack darwin-arm64 "$OLDPWD" "$HOME")
 for part in pack_spawn pack_cgroup pack_exec; do
     "${cc[@]}" -c ".build/pack-runtime/$part.c" -o "$out/$part.o"
 done

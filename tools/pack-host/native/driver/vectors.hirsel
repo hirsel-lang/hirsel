@@ -1,0 +1,129 @@
+fn field_bytes(row: doc.json.Value, key: String) -> Result[Bytes, String] {
+    let Some(value) = doc.json.str_at(row, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(std.hex.decode_string(value) ?=> |_| "invalid hex in \(key)")
+}
+
+fn vector(
+    op: String,
+    external: bool,
+    test: doc.json.Value,
+    answer: doc.json.Value,
+) -> Result[Bytes, String] {
+    let mut body: Bytes = []
+    if op == "keyGen" {
+        list.append(mut body, field_bytes(test, "seed")?)
+        list.append(mut body, field_bytes(answer, "pk")?)
+        list.append(mut body, field_bytes(answer, "sk")?)
+        return Ok(take body)
+    }
+    if op == "sigGen" {
+        list.append(mut body, field_bytes(test, "sk")?)
+        if doc.json.has(test, "rnd") {
+            list.append(mut body, field_bytes(test, "rnd")?)
+        } else {
+            list.fill(mut body, 32, 0)
+        }
+        list.append(mut body, field_bytes(answer, "signature")?)
+    } else {
+        list.append(mut body, field_bytes(test, "pk")?)
+        list.append(mut body, field_bytes(test, "signature")?)
+        match doc.json.get(answer, "testPassed") {
+            Some(True) => list.push(mut body, 1),
+            Some(False) => list.push(mut body, 0),
+            _ => return Error("missing verification decision"),
+        }
+    }
+    if external {
+        let context = field_bytes(test, "context")?
+        tool.verdict.expect(list.len(context) <= 255, "oversize context")?
+        list.push(mut body, 0)
+        list.push(mut body, int.narrow(list.len(context)))
+        list.append(mut body, context)
+    }
+    list.append(mut body, field_bytes(test, "message")?)
+    Ok(take body)
+}
+
+fn groups(root: Dir, path: String) -> Result[List[doc.json.Value], String] waits {
+    let data = doc.json.parse(read(root, path)?)?
+    let Some(items) = doc.json.items(data, "testGroups") else {
+        return Error("missing groups in \(path)")
+    }
+    Ok(take items)
+}
+
+fn cases(root: Dir, op: String, expected: u64, mut data: Bytes) -> Result[(), String] waits {
+    let path = ".build/vectors/ML-DSA-\(op)-FIPS204"
+    let mut answers: List[(u64, doc.json.Value)] = []
+    for group in groups(root, "\(path)/expectedResults.json")? {
+        let Some(tests) = doc.json.items(group, "tests") else {
+            return Error("missing answers")
+        }
+        for row in tests {
+            let Some(id) = doc.json.int_at(row, "tcId") else {
+                return Error("missing answer id")
+            }
+            list.push(mut answers, (id, clone(row)))
+        }
+    }
+    let mut seen: List[u64] = []
+    for group in groups(root, "\(path)/prompt.json")? {
+        if doc.json.str_at(group, "parameterSet") != Some("ML-DSA-65") {
+            continue
+        }
+        let external = doc.json.str_at(group, "signatureInterface") == Some("external")
+        let Some(tests) = doc.json.items(group, "tests") else {
+            return Error("missing tests")
+        }
+        for test in tests {
+            let Some(id) = doc.json.int_at(test, "tcId") else {
+                return Error("missing test id")
+            }
+            tool.verdict.expect(!list.contains(seen, id), "duplicate test \(id)")?
+            let mut found = false
+            for (key, answer) in answers {
+                if key == id {
+                    tool.verdict.expect(!found, "duplicate answer \(id)")?
+                    let raw = vector(op, external, test, answer)?
+                    tool.verdict.expect(list.len(raw) <= 17000, "oversize ACVP case \(id)")?
+                    list.put_word_le(mut data, (int.narrow(list.len(raw)) : u16))
+                    list.append(mut data, raw)
+                    found = true
+                }
+            }
+            tool.verdict.expect(found, "missing answer \(id)")?
+            list.push(mut seen, id)
+        }
+    }
+    tool.verdict.expect(list.len(seen) == expected, "wrong \(op) count")
+}
+
+fn conformance(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    cases(b.root, "keyGen", 25, mut data)?
+    cases(b.root, "sigGen", 60, mut data)?
+    cases(b.root, "sigVer", 30, mut data)?
+    let mut source = read(b.root, ".build/vectors/keccak.hirsel")?
+    string.push(mut source, read(b.root, ".build/vectors/keccak_api.hirsel")?)
+    string.push(mut source, read(b.root, "native/mldsa.hirsel")?)
+    string.push(mut source, read(b.root, "integration/fips204.hirsel")?)
+    write(tmp, "vectors.hirsel", source)?
+    for (arch, cc) in [("x86_64", "cc"), ("arm64", "cross")] {
+        let obj = run(
+            b,
+            "rt-build",
+            ["--runtime-build", "--target=linux-\(arch)", "--emit=obj", "\(path)/vectors.hirsel"],
+        )?
+        std.file.write(tmp, "test.o", obj) ?=> |_| "cannot write ACVP object"
+        let _ = run(b, "objcopy", ["--redefine-sym", "hirsel_core_vectors=main", "\(path)/test.o"])?
+        let _ = run(b, cc, ["-static", "\(path)/test.o", "-o", "\(path)/probe"])?
+        feed(b, probe(path, arch == "arm64"), data)?
+        stdout.write_line(
+            b.log, "linux-\(arch) ML-DSA-65 ACVP passed 25 keyGen, 60 sigGen, 30 sigVer",
+        )
+            ?=> |_| "cannot report ACVP"
+    }
+    Ok(())
+}

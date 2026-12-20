@@ -15,7 +15,7 @@ for run in first second; do
         test "$(wc -l <"$out/$base.exports")" = "$count"
         cat tools/pack-host/native/kernel.{abi,hirsel} |
             "$tool" --runtime-build --target="$target" --emit=obj >"$out/$target.kernel.o"
-        cat runtime/hirsel-rt-tls/pq/keccak.hirsel tools/pack-host/native/mldsa.hirsel |
+        cat runtime/hirsel-rt-tls/pq/keccak{,_api}.hirsel tools/pack-host/native/mldsa.hirsel |
             "$tool" --runtime-build --target="$target" --emit=obj >"$out/$target.verify.o"
         llvm-nm -g --defined-only "$out/$target.kernel.o" |
             awk '$2=="T" {print $3}' | sed 's/^_//' | sort |

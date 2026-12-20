@@ -1,0 +1,263 @@
+fn probe(path: String, arm: bool) -> tool.command.Command {
+    if arm {
+        command("qemu", path, ["./probe"])
+    } else {
+        command("fixture", path, ["-i", "--", "./probe"])
+    }
+}
+
+fn ownership(b: Build, path: String, arm: bool) -> Result[(), String] waits {
+    let dir = if arm {
+        ".build/arm64"
+    } else {
+        ".build"
+    }
+    let arch = if arm {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+    let cc = if arm {
+        "cross"
+    } else {
+        "cc"
+    }
+    for name in ["retire", "ownership"] {
+        if arm && name == "retire" {
+            continue
+        }
+        let _ = run(
+            b,
+            cc,
+            [
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I.build",
+                "-I.build/pack-runtime", "integration/\(name).c", "\(dir)/runtime-\(arch)-unknown-linux-gnu.a", "\(dir)/ordinary.a",
+                "-pthread",
+                "-lm",
+                "-ldl",
+                "-static",
+                "-o", "\(path)/probe",
+            ],
+        )?
+        let output = capture(b, probe(path, arm))?
+        stdout.write_bytes(b.log, output) ?=> |_| "cannot report \(name)"
+    }
+    Ok(())
+}
+
+fn loader_probe(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let from = std.dir.narrow(b.root, "mod") ?=> |_| "missing module package"
+    let dest = std.dir.create_dir_all(tmp, "mod") ?=> |_| "cannot stage module package"
+    let mut buf: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 65536, bytes: 536870912)
+    let _ = std.dir.copy_tree(from, dest, limits, mut buf) ?=> |_| "cannot copy module package"
+    std.dir.create_dir(tmp, "emit") ?=> |_| "cannot create frame emitter"
+    write(tmp, "emit/fixture.hirsel", read(from, "live/fixture.hirsel")?)?
+    write(tmp, "emit/main.hirsel", read(from, "tests/emit/main.hirsel")?)?
+    write(tmp, "emit/hirsel.hcfg", read(from, "tests/emit/hirsel.hcfg.in")?)?
+    write(tmp, "hirsel.hcfg", "pkg_v1.Workspace(members:[\"emit\",\"mod\"])\n")?
+    let _ = capture(b, command("hirsel", path, ["lock", "--offline"]))?
+    let _ = capture(b, command("hirsel", path, ["build", "emit", "--frozen", "-o", "frames"]))?
+    let frames = capture(b, command("fixture", path, ["-i", "--", "./frames"]))?
+    let _ = run(
+        b,
+        "cc",
+        [
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            "-static",
+            "mod/tests/platform.c",
+            ".build/ordinary.a",
+            "-o", "\(path)/probe",
+        ],
+    )?
+    feed(b, probe(path, false), frames)
+}
+
+fn forbidden_symbol(name: String) -> bool {
+    for prefix in [
+        "PQCLEAN_",
+        "hpr_ml_",
+        "EVP_",
+        "OPENSSL_",
+        "SSL_",
+        "CRYPTO_",
+        "_RN",
+        "_RI",
+        "_RC",
+        "__rust_",
+    ] {
+        if string.starts_with(name, prefix) {
+            return true
+        }
+    }
+    if let Some(tail) = string.strip_prefix(name, "_ZN") {
+        let raw = string.as_bytes(tail)
+        let mut i = 0u64
+        while i < list.len(raw) && int.is_ascii_digit(raw[i]) {
+            i += 1
+        }
+        if i > 0 {
+            for crate in ["core", "std", "alloc", "rustc", "hirsel_"] {
+                if string.starts_with(string.slice(tail, i, list.len(raw)), crate) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn audit(b: Build, dir: String, arch: String, kernel: bool) -> Result[(), String] waits {
+    let exe = "\(dir)/pack-host-static"
+    let elf = string.lossy_utf8(run(b, "readelf", ["-ld", clone(exe)])?)
+    tool.verdict.expect(
+        !string.contains(elf, "INTERP") && !string.contains(elf, "NEEDED"), "dynamic ELF \(exe)",
+    )?
+    let runtime = if kernel {
+        "pack-runtime"
+    } else {
+        clone(dir)
+    }
+    let all = string.lossy_utf8(
+        run(
+            b,
+            "nm",
+            [
+                "--just-symbol-name",
+                clone(
+                    exe,
+                ), "\(dir)/ordinary.a", "\(dir)/libhirsel_data_decode_component.a", "\(runtime)/runtime-\(arch)-unknown-linux-gnu.a", "pack-ops/pack-\(arch)-unknown-linux-gnu.a",
+            ],
+        )?,
+    )
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(all, at) {
+        at = next
+        if forbidden_symbol(line) {
+            return Error("unexpected symbol \(line)")
+        }
+    }
+    if kernel {
+        let raw = string.lossy_utf8(run(b, "nm", ["-g", clone(exe)])?)
+        for op in [
+            "pack_open",
+            "pack_admit",
+            "pack_stop",
+            "pack_close",
+            "widen_unit_root",
+            "give_back_unit_root",
+            "code_load",
+            "code_install",
+            "pool_admit",
+            "pool_register",
+            "pool_pin_pc",
+            "pool_pin_data",
+            "pool_unpin",
+        ] {
+            at = 0
+            let mut n = 0u64
+            while let Some((line, next)) = string.next_line(raw, at) {
+                at = next
+                if string.ends_with(line, " T hirsel_core_\(op)") {
+                    n += 1
+                }
+            }
+            tool.verdict.expect(n == 1, "expected one definition of hirsel_core_\(op)")?
+        }
+        tool.verdict.expect(
+            !string.contains(raw, " U hirsel_") && !string.contains(raw, " U hpr_"),
+            "undefined host symbol",
+        )?
+    }
+    Ok(())
+}
+
+fn host_run(b: Build, path: String, arm: bool, args: List[String]) -> Result[Bytes, String] waits {
+    if !arm {
+        return capture(b, command("host", path, args))
+    }
+    let mut words: List[String] = ["\(b.base)/.build/arm64/pack-host-static"]
+    for arg in args {
+        list.push(mut words, clone(arg))
+    }
+    capture(b, command("qemu", path, words))
+}
+
+fn success_json(raw: Bytes) -> Result[doc.json.Value, String] {
+    let value = doc.json.parse(string.lossy_utf8(raw))?
+    tool.verdict.expect(
+        doc.json.int_at(value, "exit") == Some(0),
+        "expected successful host reply",
+    )?
+    Ok(take value)
+}
+
+fn static_parity(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    std.dir.create_dir(tmp, "lib") ?=> |_| "cannot stage leaf"
+    write(
+        tmp,
+        "lib/hirsel.hcfg",
+        "pkg_v1.Package(name:\"local/leaf\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,sources:[(\"lib.hirsel\",\"leaf\")],dependencies:[])\n",
+    )?
+    write(tmp, "lib/lib.hirsel", "pub fn value() -> u64 { 7 }\n")?
+    let mut help: Bytes = []
+    for (arch, dir) in [("x86_64", ".build"), ("aarch64", ".build/arm64")] {
+        let arm = arch == "aarch64"
+        audit(b, dir, arch, false)?
+        let version = success_json(host_run(b, path, arm, ["version", "--json"])?)?
+        let Some(result) = doc.json.get(version, "result") else {
+            return Error("missing version result")
+        }
+        tool.verdict.expect(
+            doc.json.str_at(version, "command") == Some("version")
+                && doc.json.str_at(result, "target")
+                    == Some("\(arch)-unknown-linux-gnu"), "wrong \(arch) version",
+        )?
+        let text = host_run(b, path, arm, ["--help"])?
+        tool.verdict.expect(!list.is_empty(text), "empty help")?
+        if arm {
+            tool.verdict.diff("help", text, help)?
+        } else {
+            help = take text
+        }
+        let _ = success_json(
+            host_run(b, path, arm, ["pack", "lib", "-o", "\(arch).hpkg", "--json"])?,
+        )?
+    }
+    let mut x: Bytes = []
+    let mut a: Bytes = []
+    std.file.read(tmp, mut x, "x86_64.hpkg") ?=> |_| "cannot read native package"
+    std.file.read(tmp, mut a, "aarch64.hpkg") ?=> |_| "cannot read ARM package"
+    tool.verdict.diff("package", x, a)
+}
+
+fn check_host(b: Build, step: String) -> Result[(), String] waits {
+    let parent = std.dir.narrow(b.root, ".build") ?=> |_| "missing build root"
+    tool.scratch.with_dir(
+        parent,
+        "probe-",
+        scoped fn(tmp: Dir, name: String) -> Result[(), String] waits {
+            let path = ".build/\(name)"
+            match step {
+                "kernel" => {
+                    audit(b, ".build", "x86_64", true)?
+                    loader_probe(b, tmp, path)
+                },
+                "static" => static_parity(b, tmp, path),
+                "fips204" => conformance(b, tmp, path),
+                "retire" => ownership(b, path, false),
+                "ownership" => ownership(b, path, true),
+                _ => return Error("unknown pack-host check"),
+            }
+        },
+    )?
+    stdout.write_line(b.log, "\(step) passed") ?=> |_| "cannot report \(step)"
+    Ok(())
+}

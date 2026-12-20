@@ -4,6 +4,9 @@ type Build {
     tools: Exec,
     target: String,
     out: String,
+    base: String,
+    home: String,
+    log: Stdout,
     darwin: bool
 }
 
@@ -18,49 +21,48 @@ fn write(d: Dir, path: String, data: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn collect(take stream: ReadHalf) -> Result[Bytes, String] waits {
-    let mut pipe = take stream
-    let mut data: Bytes = []
-    let mut block: Bytes = list.with_capacity(65536)
-    loop {
-        list.clear(mut block)
-        let n = host.recv_bounded(mut pipe, mut block, 65536, Never)
-            ?=> |_| "cannot read tool output"
-        if n == 0 {
-            break
-        }
-        list.append(mut data, block)
+fn command(program: String, path: String, args: List[String]) -> tool.command.Command {
+    let mut cmd = tool.command.new(program, "pack", args)
+    cmd.path = clone(path)
+    cmd
+}
+
+fn capture(b: Build, cmd: tool.command.Command) -> Result[Bytes, String] waits {
+    let limits = tool.command.Limits(stdout: 16777216, stderr: 4194304)
+    let reply = tool.command.capture(b.tasks, b.tools, cmd, limits, Never)
+        ?=> |_| "cannot run \(cmd.program)"
+    tool.command.complete(cmd.program, reply)?
+    let std.exec.Output(termination: status, stdout: take output, stderr: take noise) = take reply
+    if tool.command.status(status) != 0 {
+        return Error(
+            "\(cmd.program) exited \(tool.command.status(status)): \(string.lossy_utf8(noise.data))",
+        )
     }
+    let std.exec.Capture(data: take data, ..) = take output
     Ok(take data)
 }
 
-fn run(b: Build, tool: String, args: List[String]) -> Result[Bytes, String] waits {
-    let mut argv: List[Bytes] = []
-    for arg in args {
-        list.push(mut argv, clone(string.as_bytes(arg)))
-    }
-    let launch = Launch(
-        program: clone(tool),
-        args: take argv,
-        env: [],
-        dir: "pack",
-        path: "",
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
-    )
-    let spawned = exec.spawn(b.tools, launch) ?=> |_| "cannot start \(tool)"
-    let Spawned(take child, _, Some(take output), Some(take errors)) = take spawned else {
-        return Error("missing pipes for \(tool)")
+fn run(b: Build, program: String, args: List[String]) -> Result[Bytes, String] waits {
+    capture(b, command(program, "", args))
+}
+
+fn feed(b: Build, cmd: tool.command.Command, data: Bytes) -> Result[(), String] waits {
+    let mut launch = tool.command.launch(cmd)
+    launch.io = Streams(stdin: Piped, stdout: Discard, stderr: Discard)
+    let spawned = exec.spawn(b.tools, launch) ?=> |_| "cannot start \(cmd.program)"
+    let Spawned(take child, Some(take writer), _, _) = take spawned else {
+        return Error("missing probe stdin")
     }
     let mut proc = take child
-    let reader = task.spawn(b.tasks, bytes 8388608, take errors, collect)
-    let data = collect(take output)?
-    let diagnostic = task.join(take reader) ?=> |_| "cannot collect \(tool) diagnostics"
-    let raw = diagnostic?
-    let status = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(tool)"
-    let Exited(0) = status else {
-        return Error("\(tool) failed: \(string.lossy_utf8(raw))")
-    }
-    Ok(take data)
+    let mut pipe = take writer
+    let sent = std.net.send_all(mut pipe, data, b"", Never)
+    drop(take pipe)
+    let status = exec.wait(mut proc, Never) ?=> |_| "cannot wait for probe"
+    tool.verdict.expect(
+        tool.command.status(status) == 0, "\(cmd.program) failed at \(tool.command.status(status))",
+    )?
+    sent ?=> |_| "probe did not consume input"
+    Ok(())
 }
 
 fn compile(b: Build, name: String, sources: List[String]) -> Result[(), String] waits {
@@ -142,10 +144,12 @@ fn build(b: Build, step: String) -> Result[(), String] waits {
             }
             object(b, false)?
             compile(b, "kernel", ["native/kernel.abi", "native/kernel.hirsel"])?
-            loader(b)
+            loader(b)?
+            decoder(b)
         },
         "pack" => object(b, true),
-        _ => Error("expected system or pack"),
+        "fips204" | "kernel" | "static" | "retire" | "ownership" => check_host(b, step),
+        _ => Error("unknown pack-host step"),
     }
 }
 
@@ -154,6 +158,8 @@ pub fn main(
     root: Dir,
     tasks: Tasks,
     tools: Exec,
+    input: Stdin,
+    log: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
     let Some(step) = args.get(argv, 0) else {
@@ -168,12 +174,21 @@ pub fn main(
         "darwin-arm64" => ".build/darwin",
         _ => return Error(Exit(status: 2)),
     }
+    let Some(base) = args.get(argv, 2) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(home) = args.get(argv, 3) else {
+        return Error(Exit(status: 2))
+    }
     let b = Build(
         root: root,
         tasks: tasks,
         tools: tools,
         target: clone(target),
         out: take out,
+        base: clone(base),
+        home: clone(home),
+        log: log,
         darwin: target == "darwin-arm64",
     )
     if let Error(why) = build(b, step) {

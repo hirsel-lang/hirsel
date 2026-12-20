@@ -4,15 +4,15 @@ The local serving host uses the unified Hirsel runtime, a packed kernel and a co
 
 ## Build and run
 
-Run from the repository root with the installed Hirsel CLI, the installed self-host compiler, a prebuilt v3 `rt-build` (tested SHA-256 `6f3f172f0073395e6756735cb851afb72d627dc421ac84cd114e8e60dfe4dbec`), GCC, binutils, LLVM utilities, `patch`, `xxd` and `jq`. Use a private build tree. [Staging](native/stage.sh) reads pack-ops, pack-runtime and headers from `fa1f739c`. [The runtime build](native/runtime.sh) stages the [native driver](native/driver/) with the [module ABI](mod/rows.hirsel) and pins its build tools in an Exec policy. The driver compiles the kernel, system and loader objects and binds pack imports against the target runtime archive. The loader registry and pack imports use the same slot order. The [module package](mod/hirsel.hcfg), [packed grant providers](native/adapters/) and [loader](native/loader/) are tracked here. The loader uses the checkout’s Linux host primitives. Staging applies the installed CLI dialect to settings sources from `5d6f88bc`. [The decoder build](native/decode.sh) compiles the closed Hirsel guest evaluator from `393fe697` with the native CLI and seals its C entry against the operation table, object and companion archive. Staging regenerates the Foreign header and pins the local archive. [Compiler preparation](native/compiler.sh) builds the packed-place worker at `23b6f28e` with its eight workspace members if it is absent. This run reused the prebuilt worker with SHA-256 `a1533ab6782df5d2d738b708999a14c38b2cf905ab4aa7ab8ee8c7aecb09dc4d`. Rerun staging after changing a native input, compiler or source dependency. Grant both Foreign interfaces only to a trusted worker.
+Run from the repository root with the installed Hirsel CLI, the installed self-host compiler, a prebuilt v3 `rt-build` (tested SHA-256 `6f3f172f0073395e6756735cb851afb72d627dc421ac84cd114e8e60dfe4dbec`), GCC, binutils, LLVM utilities and `patch`. Use a private build tree. [Staging](native/stage.sh) reads pack-ops, pack-runtime and headers from `fa1f739c`. [The runtime build](native/runtime.sh) stages the [native driver](native/driver/) with the [module ABI](mod/rows.hirsel) and pins its build tools in an Exec policy. The driver compiles the kernel, system and loader objects and binds pack imports against the target runtime archive. The loader registry and pack imports use the same slot order. The [module package](mod/hirsel.hcfg), [packed grant providers](native/adapters/) and [loader](native/loader/) are tracked here. The loader uses the checkout’s Linux host primitives. Staging applies the installed CLI dialect to settings sources from `5d6f88bc`. [The decoder build](native/driver/decode.hirsel) compiles the closed Hirsel guest evaluator from `393fe697` with the native CLI and seals its C entry against the operation table, object and companion archive. Staging regenerates the Foreign header and pins the local archive. [Compiler preparation](native/compiler.sh) builds the packed-place worker at `23b6f28e` with its eight workspace members if it is absent. This run reused the prebuilt worker with SHA-256 `a1533ab6782df5d2d738b708999a14c38b2cf905ab4aa7ab8ee8c7aecb09dc4d`. Rerun staging after changing a native input, compiler or source dependency. Grant both Foreign interfaces only to a trusted worker.
 
-[Operator enrollment](native/driver/operator.hirsel) stages the Hirsel Ed25519 and HMAC primitives at `42318ff0`. The [key adapter](native/operator.hirsel) checks the Random grant and single signing policy, meters work and stores the key pair in a wipe-on-drop secret. [ML-DSA-65](native/mldsa.hirsel) uses the runtime Keccak sponge for key generation, hedged signing and verification. Signing draws fresh randomness, uses an empty context and wipes temporary secrets. [The conformance harness](integration/fips204.sh) consumes the checked-in FIPS 204 vectors with jq and xxd. It compares all 25 key pairs and 60 signatures byte for byte and checks 30 verification decisions on both Linux architectures. It uses no downloaded crypto source. Vector agreement does not establish side-channel resistance or certification.
+[Operator enrollment](native/driver/operator.hirsel) stages the Hirsel Ed25519 and HMAC primitives at `42318ff0`. The [key adapter](native/operator.hirsel) checks the Random grant and single signing policy, meters work and stores the key pair in a wipe-on-drop secret. [ML-DSA-65](native/mldsa.hirsel) uses the runtime Keccak sponge for key generation, hedged signing and verification. Signing draws fresh randomness, uses an empty context and wipes temporary secrets. [The conformance harness](native/driver/vectors.hirsel) reads the checked-in FIPS 204 vectors with the shared JSON projection package. It compares all 25 key pairs and 60 signatures byte for byte and checks 30 verification decisions on both Linux architectures. It uses no downloaded crypto source. Vector agreement does not establish side-channel resistance or certification.
 
 ```sh
 set -eo pipefail
 H="$HOME/.hirsel/bin/hirsel"
 tools/pack-host/integration/targets.sh "$RT_BUILD"
-tools/pack-host/integration/fips204.sh "$RT_BUILD"
+tools/pack-host/native/runtime.sh "$RT_BUILD" fips204
 tools/pack-host/native/stage.sh "$RT_BUILD"
 tools/pack-host/native/arm64.sh "$RT_BUILD"
 git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hcfg' \
@@ -22,7 +22,7 @@ git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hcfg' \
 "$H" check tools/pack-host-sources --frozen
 "$H" check tools/pack-host/host --frozen
 tools/pack-host/native/static.sh
-tools/pack-host/integration/static.sh
+tools/pack-host/native/runtime.sh static
 R="$PWD/tools/pack-host/.build/ordinary.a"
 "$H" test tools/pack-host/host --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host
@@ -32,14 +32,14 @@ R="$PWD/tools/pack-host/.build/ordinary.a"
   --grant Foreign=local/pack_runtime@0/runtime/Host --filter /runtime/
 "$H" test tools/pack-host/host --frozen --backend llvm --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host --filter export_abi
-tools/pack-host/integration/kernel.sh
+tools/pack-host/native/runtime.sh kernel
 tools/pack-host/integration/live.sh
-tools/pack-host/integration/retire.sh
+tools/pack-host/native/runtime.sh retire
 tools/pack-host/integration/serving.sh
 tools/pack-host/integration/places.sh
 ```
 
-[The ABI test](integration/retire.sh), [loader test](integration/kernel.sh), laws and linked fixtures all use the same staged `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
+[The ABI test](native/driver/checks.hirsel), [loader test](native/driver/checks.hirsel), laws and linked fixtures all use the same staged `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
 
 [The optional helper test](integration/embedded.sh) requires a private delegated Linux cgroup v2 parent and a prebuilt x86-64 sibling helper from `56280604` with the host archive from the same commit. Pass an independently verified digest. The test creates a fresh leaf, sends a cwd via SCM_RIGHTS, observes a real child exit and releases it, disconnects, reaps the helper and removes the leaf. The test runs in a temporary copy with three additional environment grants. The default parent is the caller's own scope. Set `DELEGATED_PARENT` to select another private delegation.
 
@@ -49,7 +49,7 @@ tools/pack-host/integration/embedded.sh "$HELPER" "$HELPER_SHA256"
 
 ## Serving interfaces and evidence
 
-[The target check](integration/targets.sh) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 577 symbols on each Linux target and 575 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools, Clang and LLVM utilities. [The static check](integration/static.sh) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
+[The target check](integration/targets.sh) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 577 symbols on each Linux target and 575 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools, Clang and LLVM utilities. [The static check](native/driver/checks.hirsel) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
 
 [Packed export laws](host/tests/export_abi.hirsel) exercise bound and shared code, CodeSlot dispatch, aggregate values, scalar and SIMD results, overlapping views, recursive data, returned callbacks, mutation and cleanup under failure. The [leaf law](host/tests/leaf.hirsel) rejects signature and waits mismatches before replacement. All nine cases ran on Cranelift and LLVM. The callback case also ran in the evaluator. The platform and Place integration tests exercise separate loader and retirement paths.
 
@@ -57,7 +57,7 @@ The original fixture was removed in `22e2d40d`. Its harness also observed native
 
 [The packed kernel](native/kernel.hirsel) owns open, admit, stop, close, widen and give-back decisions. The worker installs all six through `HIRSEL_PACK_KERNEL_OPS`. A live leaf widens its funded root by 1,024 bytes and returns them. Requests past its ceiling and available credit are refused. [The host adapter](native/system.hirsel) supplies the host launch and file operations used here. The persistent [spawn thread](native/spawn.hirsel) keeps the kernel's parent-death signal tied to a live creator after a Foreign wait helper returns. [The resource fix](native/resource.patch) tags destructured resource allocations so their prepaid grant is settled on free. [Slab loading](native/slab.hirsel) sorts compiler-emitted relocation runs in private memory before the existing bounds and overlap checks. HIRMOD still requires canonical fixup order.
 
-The kernel's `code.load` dispatch uses the [installed code provider](native/provider.hirsel) and the code-mod pool registry. [The loader test](integration/kernel.sh) checks a single definition of every packed operation, the loader and band symbols, and a static ELF without an interpreter or shared-library dependencies. It scans the final image and the four local archives for Rust and OpenSSL symbols. It runs the pinned platform harness on generated HIRMOD and HIRSLAB images. This covers authenticated admission, signature and pool refusals, 41 → 42 dispatch across eviction, filtered imports, relocated descriptors, revision and PC pins, slab relocation and malformed images.
+The kernel's `code.load` dispatch uses the [installed code provider](native/provider.hirsel) and the code-mod pool registry. [The loader test](native/driver/checks.hirsel) checks a single definition of every packed operation, the loader and band symbols, and a static ELF without an interpreter or shared-library dependencies. It scans the final image and the four local archives for Rust and OpenSSL symbols. It runs the pinned platform harness on generated HIRMOD and HIRSLAB images. This covers authenticated admission, signature and pool refusals, 41 → 42 dispatch across eviction, filtered imports, relocated descriptors, revision and PC pins, slab relocation and malformed images.
 
 Use `.build/pack-host-static` in a private directory owned by the caller with mode 0700. The socket services print `ready` after binding. They verify the peer UID and hold a lock across the listener lifetime. A restart can remove an abandoned socket. A regular file, symlink or live listener at the same path prevents startup. Lock files remain for reuse. The server acknowledges `stop` after cleanup.
 
