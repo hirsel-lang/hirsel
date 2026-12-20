@@ -4,12 +4,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import time
 
-from bench_cpus import cpu_list
 
 RUNTIME = Path("/run/user") / str(os.getuid())
 REGIMES = RUNTIME / "hirsel-mc-regimes.lock"
@@ -20,6 +20,19 @@ RESERVED = set(range(4)) | set(range(16, 20))
 STATE = RUNTIME / "hirsel-timing-shield.json"
 CGROUP = Path("/sys/fs/cgroup")
 SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
+
+
+def cpu_list(value):
+    cpus = {}
+    for part in value.split(","):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
+        if match is None:
+            raise argparse.ArgumentTypeError("expected CPU IDs or ascending ranges separated by commas")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if start > end:
+            raise argparse.ArgumentTypeError("CPU ranges must be ascending")
+        cpus.update(dict.fromkeys(range(start, end + 1)))
+    return tuple(cpus)
 
 
 def local_host():

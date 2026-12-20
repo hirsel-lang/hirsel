@@ -71,14 +71,14 @@ these rustc numbers and must not be included on only the Hirsel side of a ratio.
 
 ## Source-line denominator
 
-`tools/measure.py:source_lines` counts physical Rust lines containing a nonwhitespace,
+The source-line count takes physical Rust lines containing a nonwhitespace,
 noncomment token. It lexes line comments, nested block comments, quoted/character/raw
 strings and lifetimes. A line containing code and a trailing comment counts once.
 Braces and attribute-only lines count. Blank and comment-only lines do not. Count the binary root and its first-party modules once each. Idiomatic roots include
 the workload's `program.rs` and shared `support.rs`. Matched roots include
 `matched_support.rs` and `matched_storage.rs`, plus LRU/request's
 `matched_map.rs`, JSON's `matched_json.rs`, `matched_float.rs` and `matched_sort.rs`,
-or pipeline's `matched_sort.rs`. `tools/measure.py:sources` names these source sets. No Cargo manifests,
+or pipeline's `matched_sort.rs`. No Cargo manifests,
 fixtures, Python, generated code, prebuilt std or other twin's implementation enters
 the denominator. Shared driver/trace code is included, so these small compile totals
 include a substantial harness/startup floor. Keep source sets and formatting fixed in
@@ -142,21 +142,16 @@ and RSS measurements.
 
 ## Reproduction and reporting
 
-[Stage the frozen workspace](twins/README.md) to set `TWIN_INPUT`.
-
-```sh
-python3 core/tools/measure.py --rust-src "$TWIN_INPUT" --out ../measurement-new
-```
-
-The evidence directory must be new and outside the repo. The script writes the table
-incrementally to `baseline.tsv` in that directory (all 216 configurations) and records
-the environment beside it. Every normal run is compared against committed EXPECTED
+The twins and their frozen workspace live in the hirsel-benchmarks repository, and so does
+any sampler run against them. The evidence directory must be new and outside both
+checkouts. The table is written incrementally to `baseline.tsv` in that directory (all
+216 configurations) with the environment recorded beside it. Every normal run is compared against committed EXPECTED
 stdout. Nothing from a run enters Git.
 
 A failed command, missing counter, wrong output, memory kill, absent build or externally
 interrupted run is a row with its status and unavailable fields empty. An externally
 timed-out run is recorded as `timeout` by the operator, with its observed bound and
-without a ratio. The script adds no timeout. Resume only the missing configurations,
+without a ratio. The sampler adds no timeout. Resume only the missing configurations,
 using a new evidence directory and preserving earlier rows. Never rerun a green sample
 for confidence. A ratio requires both rows to be complete, correct and equivalent;
 a censored result supplies a bound where one exists, never a complete ratio. Cost misses

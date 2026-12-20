@@ -25,7 +25,7 @@ from std_contracts import (Contract, NativeOnly, discover, evaluator_meter, host
                            native_meter, reached_sites, test_module, contract_dir_fixture, native_compiler_contract)
 from case_progress import Case
 # library_sources and wait_load are re-exported for the bench scripts.
-from contract_exec import (Evaluator, build_result, command_envelope, first_stop, fixture_source, library_sources,
+from contract_exec import (Evaluator, build_result, command_envelope, first_stop, library_sources,
                            native_build, source_manifest, wait_load)  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -610,7 +610,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                 contract_dir_fixture(case, host, scratch)
                 adapted = scratch / case.file.name
                 original = (root / 'core' / case.package / (case.test_of + '.hirsel')).read_text() + '\n' if case.test_of else ''
-                source = original + fixture_source(case.file) + case.reviewed_source
+                source = original + case.file.read_text() + case.reviewed_source
                 if case.call.startswith(('ts_codec_vectors(', 'ts_hirsel_differential(', 'ts_frame_vectors(', 'ts_frame_differential(')):
                     frame = case.package == 'runner'
                     if frame and protocol_codec is None and typescript_override is None:

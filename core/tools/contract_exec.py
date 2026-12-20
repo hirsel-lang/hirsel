@@ -18,14 +18,6 @@ except ModuleNotFoundError:
     from tools.lib.hcfg import library_sources
 
 
-def fixture_source(file):
-    source = file.read_text()
-    if source.startswith('// test-vectors\n'):
-        generator = file.parent / 'vectors' / file.stem / 'generate.py'
-        source += '\n' + subprocess.check_output([sys.executable, generator], text=True)
-    return source
-
-
 class Evaluator:
     def __init__(self, binary, env=None):
         self.binary = binary

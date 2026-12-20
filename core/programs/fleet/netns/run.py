@@ -26,7 +26,7 @@ ROOT = HERE.parents[3]
 
 sys.path[:0] = [str(ROOT / 'tools/toolchain-dist'), str(ROOT / 'core/tools')]
 import hcfg
-from bench_cpus import cpu_list
+from timing_shield import cpu_list
 
 
 def build(args):

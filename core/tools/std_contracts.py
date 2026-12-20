@@ -130,15 +130,13 @@ def direct_grants(case):
 
 def direct_suites(root, compiler, work, contracts, wrappers):
     """The native driver requires identical grants and root limits for a test batch."""
-    from contract_exec import fixture_source
-
     groups, sources = {}, {}
     for case in contracts:
         grants = direct_grants(case)
         key = case.root_limit, grants, case.name if DIRECT_DIR in grants else None
         groups.setdefault(key, {}).setdefault(case.file, []).append(case)
         if case.file not in sources:
-            sources[case.file] = fixture_source(case.file)
+            sources[case.file] = case.file.read_text()
     direct_std_names(root, compiler, sources)
     for index, ((limit, grants, directory_case), files) in enumerate(groups.items()):
         package = work / f'direct-{index}'
