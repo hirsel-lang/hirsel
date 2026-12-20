@@ -561,3 +561,169 @@ fn make_ascii_case(
     start(mut w, done, 0)
     Ok(check.NONE)
 }
+
+// Hoehrmann's UTF-8 automaton: a class for each byte, then the next state
+// at 256 + state + class. States are multiples of 12, 0 accepts and 12
+// rejects for good.
+pub fn utf8_automaton() -> Bytes {
+    let mut table: Bytes = ir.empty_list()
+    for b in 0u64 .. 256 {
+        let class: u8 = if b < 0x80 {
+            0
+        } else if b < 0x90 {
+            1
+        } else if b < 0xA0 {
+            9
+        } else if b < 0xC0 {
+            7
+        } else if b < 0xC2 {
+            8
+        } else if b < 0xE0 {
+            2
+        } else if b == 0xE0 {
+            10
+        } else if b == 0xED {
+            4
+        } else if b < 0xF0 {
+            3
+        } else if b == 0xF0 {
+            11
+        } else if b < 0xF4 {
+            6
+        } else if b == 0xF4 {
+            5
+        } else {
+            8
+        }
+        ir.push(mut table, class)
+    }
+    // Row 0 starts a sequence by its lead class. Every later state rejects
+    // except on the continuation classes it accepts.
+    let mut next: Bytes = [0u8, 12, 24, 36, 60, 96, 84, 12, 12, 12, 48, 72]
+    for _ in 12u64 .. 108 {
+        ir.push(mut next, 12u8)
+    }
+    utf8_accept(mut next, 24, [1u8, 7, 9], 0)
+    utf8_accept(mut next, 36, [1u8, 7, 9], 24)
+    utf8_accept(mut next, 48, [7u8], 24)
+    utf8_accept(mut next, 60, [1u8, 9], 24)
+    utf8_accept(mut next, 72, [7u8, 9], 36)
+    utf8_accept(mut next, 84, [1u8, 7, 9], 36)
+    utf8_accept(mut next, 96, [1u8], 36)
+    ir.extend(mut table, next)
+    table
+}
+
+fn utf8_accept(mut next: Bytes, state: u64, classes: Bytes, to: u8) {
+    for class in classes {
+        next[state + int.widen(class)] = to
+    }
+}
+
+// string.from_utf8 runs the automaton over the taken bytes, then moves the
+// carrier into Ok as text or back into Error.
+fn utf8_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let arg = check.arg(m, args, 0).value
+    let raw_ty = c.types[int.widen(arg.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let Some(carrier) = declared(c, ids, raw_ty) else {
+        return Error(Layout(raw_ty))
+    }
+    let Some(number) = ir.map_get(ids.literals, (x.index, 0u64)) else {
+        return Error(Expression(x.index))
+    }
+    let table = ir.dup(number)
+    let v = expression(m, c, ids, mut w, arg)?
+    step(mut w)
+    let base = declared_place(mut w, 1, v, carrier.row)
+    let len = header_word(mut w, base, 1)?
+    let data = pointer(mut w, ids.raw_text[int.widen(table)])
+    op(mut w, 1)
+    id(mut w, data)
+    id(mut w, table)
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let state = slot(mut w, types.U64)?
+    write(mut w, state, zero)
+    let head = block(mut w)
+    let body = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, len)?
+    split(mut w, more, body, done)
+    start(mut w, body, 0)
+    step(mut w)
+    let at = word_at(mut w, base, idx, types.U8)?
+    let octet_byte = read(mut w, at, types.U8)?
+    let octet = widen_unsigned(mut w, octet_byte, types.U8, types.U64)?
+    let class_at = raw_byte(mut w, data, octet, types.U8)?
+    let class_byte = read(mut w, class_at, types.U8)?
+    let class = widen_unsigned(mut w, class_byte, types.U8, types.U64)?
+    let current = read(mut w, state, types.U64)?
+    let shift = literal(mut w, types.U64, 256)?
+    let row = binary(mut w, source.syntax.ADD, types.U64, current, shift)?
+    let cell = binary(mut w, source.syntax.ADD, types.U64, row, class)?
+    let next_at = raw_byte(mut w, data, cell, types.U8)?
+    let next_byte = read(mut w, next_at, types.U8)?
+    let next = widen_unsigned(mut w, next_byte, types.U8, types.U64)?
+    write(mut w, state, next)
+    let one = literal(mut w, types.U64, 1)?
+    let after = binary(mut w, source.syntax.ADD, types.U64, idx, one)?
+    write(mut w, cursor, after)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, done, 0)
+    let last = read(mut w, state, types.U64)?
+    let accept = literal(mut w, types.U64, 0)?
+    let valid = binary(mut w, source.syntax.EQ, types.U64, last, accept)?
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let text = block(mut w)
+    let raw = block(mut w)
+    let joined = block(mut w)
+    split(mut w, valid, text, raw)
+    move_case(c, ids, mut w, dst, (0, text, joined), types.STRING, ids.text, v)?
+    move_case(c, ids, mut w, dst, (1, raw, joined), raw_ty, carrier.row, v)?
+    start(mut w, joined, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// Sets the case of dst and moves the carrier v into its payload as row.
+fn move_case(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    arm: (u32, u32, u32),
+    payload: u32,
+    row: u32,
+    v: u32,
+) -> Result[(), Issue] {
+    let (case, target, joined) = arm
+    start(mut w, target, 0)
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, case)
+    let field = field_place(c, ids, mut w, dst, case, 0, payload)?
+    let from = declared_place(mut w, 1, v, row)
+    transfer(mut w, field, from)
+    end(mut w, 64)
+    edge(mut w, joined)
+    Ok(())
+}
