@@ -194,29 +194,6 @@ impl LaunchParameter {
     }
 }
 
-/// Derive the runtime `OsConfig.grant_mask` word from a slice of bound parameters.
-pub fn derived_grant_mask(parameters: &[LaunchParameter]) -> u64 {
-    parameters
-        .iter()
-        .fold(0u64, |mask, param| match param.binding {
-            LaunchBinding::Masked {
-                kind,
-                granted: true,
-            } => mask | kind.kind().bit(),
-            LaunchBinding::Foreign => mask | GrantKind::Foreign.bit(),
-            LaunchBinding::Cores(Some(_)) => mask | GrantKind::Cores.bit(),
-            _ => mask,
-        })
-}
-
-/// Bound directory slots across `parameters`, in parameter order.
-pub fn bound_directories(parameters: &[LaunchParameter]) -> impl Iterator<Item = &str> {
-    parameters.iter().filter_map(|param| match &param.binding {
-        LaunchBinding::Dir(Some(slot)) => Some(slot.as_str()),
-        _ => None,
-    })
-}
-
 /// Secret grant rows across `parameters`, in Secret parameter order (`None` = unbound).
 pub fn bound_secret_grants(
     parameters: &[LaunchParameter],
@@ -299,7 +276,17 @@ impl LaunchPlan {
 
     /// Derive the runtime `OsConfig.grant_mask` bitmask from the bound parameters.
     pub fn grant_mask(&self) -> u64 {
-        derived_grant_mask(&self.parameters)
+        self.parameters
+            .iter()
+            .fold(0u64, |mask, param| match param.binding {
+                LaunchBinding::Masked {
+                    kind,
+                    granted: true,
+                } => mask | kind.kind().bit(),
+                LaunchBinding::Foreign => mask | GrantKind::Foreign.bit(),
+                LaunchBinding::Cores(Some(_)) => mask | GrantKind::Cores.bit(),
+                _ => mask,
+            })
     }
 
     pub fn has_kind(&self, kind: GrantKind) -> bool {
@@ -308,7 +295,12 @@ impl LaunchPlan {
 
     /// Bound directory slots in Dir parameter order.
     pub fn directories(&self) -> impl Iterator<Item = &str> {
-        bound_directories(&self.parameters)
+        self.parameters
+            .iter()
+            .filter_map(|param| match &param.binding {
+                LaunchBinding::Dir(Some(slot)) => Some(slot.as_str()),
+                _ => None,
+            })
     }
 
     /// Secret grant rows in Secret parameter order (`None` = unbound).

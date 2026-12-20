@@ -111,14 +111,6 @@ impl TcpEffectiveOptionsAbi {
         })
     }
 
-    pub fn to_wire(&self) -> [u8; TCP_EFFECTIVE_OPTIONS_WIRE_BYTES] {
-        let mut out = [0u8; TCP_EFFECTIVE_OPTIONS_WIRE_BYTES];
-        for (i, word) in self.words.iter().enumerate() {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
-
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != TCP_EFFECTIVE_OPTIONS_WIRE_BYTES {
             return None;
@@ -132,18 +124,6 @@ impl TcpEffectiveOptionsAbi {
         abi.decode()?;
         Some(abi)
     }
-}
-
-/// Encodes `TcpEffectiveOptions` into its fixed 48-byte little-endian wire form for `provide.fill`.
-pub fn encode_tcp_effective_options(
-    opts: &TcpEffectiveOptions,
-) -> [u8; TCP_EFFECTIVE_OPTIONS_WIRE_BYTES] {
-    TcpEffectiveOptionsAbi::encode(opts).to_wire()
-}
-
-/// Decodes and validates a 48-byte `TcpEffectiveOptions` wire payload.
-pub fn decode_tcp_effective_options(bytes: &[u8]) -> Option<TcpEffectiveOptions> {
-    TcpEffectiveOptionsAbi::from_wire(bytes)?.decode()
 }
 
 /// Flat 13-word (`104`-byte) `#[repr(C)]` ABI block and fixed-size wire codec for `TcpInfo`.
@@ -400,14 +380,6 @@ impl TcpInfoAbi {
         })
     }
 
-    pub fn to_wire(&self) -> [u8; TCP_INFO_WIRE_BYTES] {
-        let mut out = [0u8; TCP_INFO_WIRE_BYTES];
-        for (i, word) in self.words.iter().enumerate() {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
-
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != TCP_INFO_WIRE_BYTES {
             return None;
@@ -421,16 +393,6 @@ impl TcpInfoAbi {
         abi.decode()?;
         Some(abi)
     }
-}
-
-/// Encodes `TcpInfo` into its fixed 104-byte little-endian wire form for `provide.fill`.
-pub fn encode_tcp_info(info: &TcpInfo) -> [u8; TCP_INFO_WIRE_BYTES] {
-    TcpInfoAbi::encode(info).to_wire()
-}
-
-/// Decodes and validates a 104-byte `TcpInfo` wire payload.
-pub fn decode_tcp_info(bytes: &[u8]) -> Option<TcpInfo> {
-    TcpInfoAbi::from_wire(bytes)?.decode()
 }
 
 /// Flat 2-word (`16`-byte) `#[repr(C)]` ABI block for `Option<RxStamp>`.

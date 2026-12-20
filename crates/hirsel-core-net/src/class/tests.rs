@@ -1,4 +1,5 @@
 use super::*;
+use std::net::IpAddr;
 
 include!("cases.rs");
 
@@ -9,7 +10,14 @@ include!("cases.rs");
 #[test]
 fn public_class_table() {
     for &(text, expected, _cpython_global) in CASES {
-        let ip: IpAddr = text.parse().unwrap();
-        assert_eq!(class(ip), expected, "{text}");
+        let (family, bits) = match text.parse().unwrap() {
+            IpAddr::V4(ip) => (0, u128::from(u32::from(ip))),
+            IpAddr::V6(ip) => (1, u128::from(ip)),
+        };
+        assert_eq!(
+            class_of(family, (bits >> 64) as u64, bits as u64),
+            expected,
+            "{text}"
+        );
     }
 }

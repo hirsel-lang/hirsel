@@ -273,13 +273,21 @@ fn abi_and_wire_codecs_roundtrip_and_reject_malformed_bytes() {
         busy_poll_us: 50,
         stamps: opts.stamps,
     };
-    let eff_wire = encode_tcp_effective_options(&eff);
+    fn wire<const N: usize>(words: [u64; N]) -> Vec<u8> {
+        words.into_iter().flat_map(u64::to_le_bytes).collect()
+    }
+    let eff_wire = wire(TcpEffectiveOptionsAbi::encode(&eff).words);
     assert_eq!(eff_wire.len(), TCP_EFFECTIVE_OPTIONS_WIRE_BYTES);
-    assert_eq!(decode_tcp_effective_options(&eff_wire), Some(eff));
-    assert_eq!(decode_tcp_effective_options(&eff_wire[..47]), None);
+    assert_eq!(
+        TcpEffectiveOptionsAbi::from_wire(&eff_wire)
+            .unwrap()
+            .decode(),
+        Some(eff)
+    );
+    assert_eq!(TcpEffectiveOptionsAbi::from_wire(&eff_wire[..47]), None);
     let mut bad_eff = eff_wire;
     bad_eff[7] = 0x80; // reserved high bit in flags
-    assert_eq!(decode_tcp_effective_options(&bad_eff), None);
+    assert_eq!(TcpEffectiveOptionsAbi::from_wire(&bad_eff), None);
 
     let info = TcpInfo {
         state: TcpState::Established,
@@ -302,14 +310,17 @@ fn abi_and_wire_codecs_roundtrip_and_reject_malformed_bytes() {
         unsent_bytes: Some(0),
         peer_window_bytes: Some(0xfedc_ba98),
     };
-    let info_wire = encode_tcp_info(&info);
+    let info_wire = wire(TcpInfoAbi::encode(&info).words);
     assert_eq!(info_wire.len(), TCP_INFO_WIRE_BYTES);
-    assert_eq!(decode_tcp_info(&info_wire), Some(info));
-    assert_eq!(decode_tcp_info(&info_wire[..96]), None);
-    assert_eq!(decode_tcp_info(&info_wire[..103]), None);
+    assert_eq!(
+        TcpInfoAbi::from_wire(&info_wire).unwrap().decode(),
+        Some(info)
+    );
+    assert_eq!(TcpInfoAbi::from_wire(&info_wire[..96]), None);
+    assert_eq!(TcpInfoAbi::from_wire(&info_wire[..103]), None);
     let mut bad_info = info_wire;
     bad_info[0] = 99; // invalid TcpState
-    assert_eq!(decode_tcp_info(&bad_info), None);
+    assert_eq!(TcpInfoAbi::from_wire(&bad_info), None);
 
     // Darwin-shaped TcpInfo (None for Linux-only Option fields).
     let darwin_info = TcpInfo {
@@ -333,14 +344,17 @@ fn abi_and_wire_codecs_roundtrip_and_reject_malformed_bytes() {
         unsent_bytes: None,
         peer_window_bytes: None,
     };
-    let darwin_wire = encode_tcp_info(&darwin_info);
-    assert_eq!(decode_tcp_info(&darwin_wire), Some(darwin_info));
-    let mut stray_unsent = darwin_wire;
+    let darwin_wire = wire(TcpInfoAbi::encode(&darwin_info).words);
+    assert_eq!(
+        TcpInfoAbi::from_wire(&darwin_wire).unwrap().decode(),
+        Some(darwin_info)
+    );
+    let mut stray_unsent = darwin_wire.clone();
     stray_unsent[96] = 1;
-    assert_eq!(decode_tcp_info(&stray_unsent), None);
+    assert_eq!(TcpInfoAbi::from_wire(&stray_unsent), None);
     let mut stray_window = darwin_wire;
     stray_window[100] = 1;
-    assert_eq!(decode_tcp_info(&stray_window), None);
+    assert_eq!(TcpInfoAbi::from_wire(&stray_window), None);
 
     let rx = RxStamp {
         domain: TimestampDomain::Software,

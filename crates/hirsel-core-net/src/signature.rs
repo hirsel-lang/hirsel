@@ -1,8 +1,9 @@
 use ring::signature;
 
+#[cfg(test)]
 /// Verify an Ed25519 signature over the original message bytes. A key or `R` that is a weak
 /// point is refused before ring's cofactorless check (docs/spec/core-crypto.md).
-pub fn verify_ed25519(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verify_ed25519(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     key.len() == 32
         && sig.len() == 64
         && !ed25519_weak_point(key)
@@ -13,6 +14,7 @@ pub fn verify_ed25519(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 }
 
 /// The `y` coordinates below `p - 1` of the eight small-order points, little-endian.
+#[cfg(test)]
 const SMALL_ORDER_Y: [[u8; 32]; 4] = [
     [0; 32],
     [
@@ -33,6 +35,7 @@ const SMALL_ORDER_Y: [[u8; 32]; 4] = [
 
 /// Whether a 32-byte encoding has `y >= p - 1` or the `y` of a small-order point. `p - 1` has
 /// order 2, and `y >= p` is noncanonical. Bit 255 holds the parity of `x`.
+#[cfg(test)]
 fn ed25519_weak_point(point: &[u8]) -> bool {
     let mut y = [0u8; 32];
     y.copy_from_slice(point);

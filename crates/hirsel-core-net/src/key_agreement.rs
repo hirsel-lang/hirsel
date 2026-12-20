@@ -134,11 +134,6 @@ impl KeyShare {
         }
     }
 
-    /// Whether the OS drew this share, so no program can know its scalar.
-    pub fn is_host(&self) -> bool {
-        matches!(self.0, Key::Host(_))
-    }
-
     /// Consumes the ephemeral share. For P-256, TLS uses the X coordinate
     /// of the agreed point, with no prefix. The schedule takes the result.
     pub fn agree(self, peer: &[u8]) -> Option<Zeroizing<[u8; 32]>> {

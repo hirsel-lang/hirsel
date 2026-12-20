@@ -803,10 +803,7 @@ impl TcpOptionsAbi {
 }
 
 mod wire;
-pub use wire::{
-    RxStampAbi, TcpEffectiveOptionsAbi, TcpInfoAbi, TxStampAbi, decode_tcp_effective_options,
-    decode_tcp_info, encode_tcp_effective_options, encode_tcp_info,
-};
+pub use wire::{RxStampAbi, TcpEffectiveOptionsAbi, TcpInfoAbi, TxStampAbi};
 
 #[cfg(test)]
 mod tests;

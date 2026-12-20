@@ -16,8 +16,7 @@ pub mod pq_exchange;
 pub mod tcp_options;
 pub mod udp;
 pub use env::{
-    DEV_GENERATION, DEV_INPUT, DEV_READY, DEV_SESSION, EnvPatterns, EnvSnapshot, ReservedEnv,
-    ReservedEnvRefusal, TEST_PROPERTY_CORPUS, TEST_SIM_SEED, toolchain_name,
+    EnvPatterns, EnvSnapshot, ReservedEnv, ReservedEnvRefusal, TEST_SIM_SEED, toolchain_name,
 };
 pub use hirsel_resolver as resolver;
 pub use hirsel_resolver::{Name, Pattern, ResolveRule, StsSource, pool};
@@ -420,8 +419,8 @@ pub fn listen_ports(rules: impl Iterator<Item = Rule>, family: u8, hi: u64, lo: 
 mod bind_ports;
 pub use bind_ports::BindPorts;
 
-pub mod class;
-pub use class::AddressClass;
+mod class;
+use class::AddressClass;
 mod ip;
 pub mod marks;
 pub use ip::{IP_RECORD_LEN, Ip, ip_record, ip_records};
@@ -429,13 +428,13 @@ mod grant;
 mod launch_plan;
 pub use grant::{GrantRule, NetGrant, RuleView, UnixDirection, UnixRule, valid_relative_path};
 pub use launch_plan::{
-    LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, bound_cred_grants, bound_directories,
-    bound_secret_grants, derived_grant_mask, launch_rule_rows,
+    LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, bound_cred_grants,
+    bound_secret_grants, launch_rule_rows,
 };
 pub mod mldsa65;
 pub use mldsa65::verify_mldsa65;
 mod signature;
-pub use signature::{verify_ed25519, verify_p256_fixed};
+pub use signature::verify_p256_fixed;
 mod split_mix;
 pub use split_mix::SplitMix64;
 pub mod argon2id;

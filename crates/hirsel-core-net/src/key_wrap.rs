@@ -87,7 +87,7 @@ impl SignAlg {
 }
 
 /// The length of the blob that wraps `len` bytes bound to `policy`.
-pub fn wrapped_len(policy: &str, len: usize) -> usize {
+fn wrapped_len(policy: &str, len: usize) -> usize {
     1 + 4 + policy.len() + SALT + len + TAG
 }
 
@@ -324,7 +324,7 @@ impl TlsVerifyRole {
 
 /// Build RFC 8446 §4.4.3 server CertificateVerify signed content for a TLS 1.3
 /// transcript hash (32 bytes for SHA-256 suites, 48 bytes for SHA-384 suites).
-pub fn tls_server_verify_content(hash: &[u8]) -> Option<([u8; 146], usize)> {
+fn tls_server_verify_content(hash: &[u8]) -> Option<([u8; 146], usize)> {
     if !matches!(hash.len(), 32 | 48) {
         return None;
     }
@@ -345,27 +345,6 @@ pub fn p256_fixed_to_der(raw: &[u8; 64]) -> Vec<u8> {
         .to_vec()
 }
 
-/// Sign RFC 8446 §4.4.3 server CertificateVerify content for `hash` with a
-/// loaded Ed25519 keypair. Shared by TCP TLS (`tls.accept`) and QUIC (`secret.sign_tls_server_verify`).
-pub fn sign_tls_server_verify_with_ed25519(
-    pair: &signature::Ed25519KeyPair,
-    hash: &[u8],
-) -> Result<Vec<u8>, KeyFailure> {
-    let (content, len) = tls_server_verify_content(hash).ok_or(KeyFailure::Invalid)?;
-    Ok(pair.sign(&content[..len]).as_ref().to_vec())
-}
-
-/// Sign RFC 8446 §4.4.3 server CertificateVerify content for `hash` with a
-/// loaded host P-256 keypair, returning raw 64-byte `r ‖ s`. Shared by TCP TLS
-/// (`tls.accept`) and QUIC (`secret.sign_tls_server_verify`).
-pub fn sign_tls_server_verify_with_p256_host(
-    signer: &crate::p256_key::HostSigner,
-    hash: &[u8],
-) -> Result<[u8; 64], KeyFailure> {
-    let (content, len) = tls_server_verify_content(hash).ok_or(KeyFailure::Invalid)?;
-    signer.sign(&content[..len])
-}
-
 /// Sign RFC 8446 §4.4.3 server CertificateVerify content for a 32- or 48-byte
 /// TLS 1.3 transcript `hash` under a `tls_serve` key. Accepts `Ed25519` (64 raw
 /// bytes) and `P256` (64 raw `r ‖ s` bytes; the caller DER-encodes it for TLS 1.3).
@@ -381,14 +360,14 @@ pub fn sign_tls_server_verify(
         SignAlg::Ed25519 => {
             let pair = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
                 .map_err(|_| KeyFailure::Invalid)?;
-            sign_tls_server_verify_with_ed25519(&pair, hash)
+            Ok(pair.sign(&content[..len]).as_ref().to_vec())
         }
         SignAlg::P256 if random == SigningRandom::Virtual => {
             crate::p256_key::sign_virtual(pkcs8, &content[..len]).map(|sig| sig.to_vec())
         }
         SignAlg::P256 => {
             let signer = crate::p256_key::HostSigner::load(pkcs8)?;
-            sign_tls_server_verify_with_p256_host(&signer, hash).map(|sig| sig.to_vec())
+            signer.sign(&content[..len]).map(|sig| sig.to_vec())
         }
         SignAlg::Rs256 | SignAlg::MlDsa65 => Err(KeyFailure::Invalid),
     }
@@ -625,8 +604,10 @@ mod tests {
                 sign_tls_server_verify(SignAlg::Ed25519, &ed_pkcs8, hash, SigningRandom::Host)
                     .unwrap();
             assert_eq!(ed_sig.len(), 64);
-            assert!(crate::verify_ed25519(&ed_pub, &expected, &ed_sig));
-            assert!(!crate::verify_ed25519(&ed_pub, hash, &ed_sig));
+            assert!(crate::signature::verify_ed25519(
+                &ed_pub, &expected, &ed_sig
+            ));
+            assert!(!crate::signature::verify_ed25519(&ed_pub, hash, &ed_sig));
 
             let p256_sig =
                 sign_tls_server_verify(SignAlg::P256, &p256_pkcs8, hash, SigningRandom::Virtual)

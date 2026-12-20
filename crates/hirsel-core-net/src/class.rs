@@ -1,5 +1,4 @@
 //! NET-18's address-class table for `Public` reach preflight.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[cfg(test)]
 mod tests;
@@ -132,20 +131,12 @@ pub fn embedded_v4(ip: u128) -> impl Iterator<Item = u32> {
     first.into_iter().chain(second)
 }
 
-/// The class of `ip` under NET-18's table.
-pub fn class(ip: IpAddr) -> AddressClass {
-    match ip {
-        IpAddr::V4(ip) => v4_class(u32::from(ip)),
-        IpAddr::V6(ip) => v6_class(u128::from(ip)),
-    }
-}
-
 /// The class of a rule-shaped address: family 0 is V4 in `lo`, 1 is V6.
 pub fn class_of(family: u8, hi: u64, lo: u64) -> AddressClass {
     if family == 0 {
-        class(Ipv4Addr::from(lo as u32).into())
+        v4_class(lo as u32)
     } else {
-        class(Ipv6Addr::from((u128::from(hi) << 64) | u128::from(lo)).into())
+        v6_class((u128::from(hi) << 64) | u128::from(lo))
     }
 }
 

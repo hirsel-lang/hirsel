@@ -90,16 +90,16 @@ const LOADER_PREFIXES: [&str; 2] = ["LD_", "DYLD_"];
 /// The seed `hirsel test --sim` hands a program through `Env`.
 pub const TEST_SIM_SEED: &str = "HIRSEL_TEST_SIM_SEED";
 /// The replay record `hirsel test --property-corpus` hands a property through `Env`.
-pub const TEST_PROPERTY_CORPUS: &str = "HIRSEL_TEST_PROPERTY_CORPUS";
+const TEST_PROPERTY_CORPUS: &str = "HIRSEL_TEST_PROPERTY_CORPUS";
 
 /// The loopback address of the private channel `hirsel dev` hands a development tool.
-pub const DEV_READY: &str = "HIRSEL_DEV_READY";
+const DEV_READY: &str = "HIRSEL_DEV_READY";
 /// The dev session a development tool announces readiness to.
-pub const DEV_SESSION: &str = "HIRSEL_DEV_SESSION";
+const DEV_SESSION: &str = "HIRSEL_DEV_SESSION";
 /// The tool generation a development tool announces readiness for.
-pub const DEV_GENERATION: &str = "HIRSEL_DEV_GENERATION";
+const DEV_GENERATION: &str = "HIRSEL_DEV_GENERATION";
 /// The declared input or route a development tool serves.
-pub const DEV_INPUT: &str = "HIRSEL_DEV_INPUT";
+const DEV_INPUT: &str = "HIRSEL_DEV_INPUT";
 
 /// Whether `name` is one of the toolchain's own (a `HIRSEL_` or `LISTEN_` name), which a
 /// launcher sets for the one child it starts and never passes on from its own environment.
