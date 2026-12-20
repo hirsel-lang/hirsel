@@ -188,6 +188,7 @@ _NETWORK_FUNCTIONS = {
 _SIM_LAYOUT = [
     "hirsel-direct-sim-v1 linux-lp64 live",
     "ReceiveUntil=(u8,u8)",
+    "SharedNew=(ptr,u64) Cross=(u64,ptr,u64,u64,u64)",
 ] + _NETWORK_LAYOUT[1:]
 
 _SIM_FUNCTIONS = {
@@ -200,6 +201,8 @@ _SIM_FUNCTIONS = {
     "clock_idle": "Outcome(ctx,u64,u64)",
     "clock_idle_armed": "Outcome(ctx,u64,u64)",
     "clock_set_wall": "Outcome(ctx,u64,u64,u64)",
+    "finalizer_begin": "void(ctx,ptr)",
+    "finalizer_end": "void(ctx,ptr)",
     "host_accept_unix": "Outcome(ctx,u64,u8,u64,u64,u64)",
     "host_connect_unix": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
     "host_send_secret": "Outcome(ctx,u64,ptr,ptr,ptr,u8,u64,u64,u64)",
@@ -213,7 +216,11 @@ _SIM_FUNCTIONS = {
     "provide_stderr": "Outcome(ctx,u64,u64,u64)",
     "provide_stdout": "Outcome(ctx,u64,u64,u64)",
     "receive_until": "ReceiveUntil(ctx,ptr,ptr,u8,u64,u64,u64)",
+    "resource_alloc": "Allocation(ctx,u64,u64,u64,u64)",
+    "resource_free": "void(ptr,u64)",
+    "shared_new": "SharedNew(ctx,ptr,ptr,u64)",
     "shared_release": "void(ctx,ptr)",
+    "shared_share": "ptr(ptr)",
 }
 
 _ARC_FUNCTIONS = {
