@@ -72,9 +72,10 @@ require a shared libLLVM; binary archives are not a fallback.
 `build-libllvm` builds a libLLVM 23.1.5 for the compiler alone from the locked source
 archive with profile guidance, ThinLTO, X86, AArch64, WebAssembly and zlib. It starts
 with an IR-instrumented library,
-`engine_llvm.py train`, which builds the training programs through it (the LangArena
-suite, every M1 program and the documents layout family, all generated from the
-repository's own input helpers), and the profile-guided link.
+`engine_llvm.py train`, which builds the training programs through it (every M1 program
+from this repository, and the LangArena suite and documents layout family from the
+hirsel-benchmarks checkout named by `HIRSEL_BENCHMARKS_DIR`, else the sibling
+`../hirsel-benchmarks`), and the profile-guided link.
 On x86-64, `bolt.py` instruments that link, merges profiles from the release std and cold
 LangArena builds, then rewrites the original library using rustc's
 x86-64 opt-dist layout options. Both instrumentation and rewriting use the

@@ -29,8 +29,6 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
   `h3spec` step runs h3spec 0.1.15 (`//:core-h3spec`) on the same paths; each
   real red is its own `//:core-h3spec-<slug>` leaf with a known-reds entry.
 
-`perf-budget.yml` runs on pull requests and pushes to `main` that touch `core/`, `crates/`, the core-std or AWFY Hirsel benchmarks or `bench/perf-canary/`, and on dispatch with a `base`. It builds the core-std kit and the AWFY original-14 harness at the base and at HEAD on one runner, then fails when `core/programs/elf_census` finds `.text` grew more than 2% or the stripped harness exceeds 514,720 bytes, or when `core/programs/core_std_bench compare` finds Callgrind `Ir` grew more than 1.5% on the utf8, zstd, flate or http1 cases.
-
 `store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA.
 
 Secret scanning runs on pull requests and pushes to `main`. On Linux x86-64,

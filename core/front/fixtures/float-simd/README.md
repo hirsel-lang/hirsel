@@ -37,4 +37,4 @@ visible prefix. The memory oracle fixes logical effects; absolute reserve
 charges follow the build's List growth policy.
 
 The native protected-page, ISA and host-state probes live in
-[bench/float-simd](../../../../bench/float-simd/README.md).
+`bench/float-simd` of the hirsel-benchmarks repository.

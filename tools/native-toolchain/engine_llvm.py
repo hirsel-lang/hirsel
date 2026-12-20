@@ -13,7 +13,8 @@
 
 JSON is a core/tools/measurement_artifacts.py identity: the compiler and runtime archive
 every build uses. Training programs: the LangArena suite, every M1 program and the
-documents layout family. Held-out programs, which the profile never sees: the graph and
+documents layout family, read from the hirsel-benchmarks checkout's langarena/ (HIRSEL_BENCHMARKS_DIR,
+else the sibling ../hirsel-benchmarks). Held-out programs, which the profile never sees: the graph and
 json layout families and the M2b table and dispatch_cross_package workloads.
 
 Each guard program has its own XDG cache and four builds 3 s apart, each with a fresh
@@ -44,15 +45,17 @@ import time
 import engine_guard
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / 'core/tools'), str(ROOT / 'core/langarena/layout'), str(ROOT / 'tools/toolchain-dist')]
+ARENA = Path(os.environ.get('HIRSEL_BENCHMARKS_DIR', ROOT.parent / 'hirsel-benchmarks')).resolve() / 'langarena'
+os.environ.setdefault('HIRSEL_ROOT', str(ROOT))
+sys.path[:0] = [str(ROOT / 'core/tools'), str(ARENA / 'layout'), str(ARENA), str(ROOT / 'tools/toolchain-dist')]
 import langarena  # noqa: E402
 import m1  # noqa: E402
 import m2b  # noqa: E402
 import hcfg  # noqa: E402
 import service_build  # noqa: E402
 
-# core/langarena/run.py by path: service_build imports the layout directory's own run module.
-_spec = importlib.util.spec_from_file_location('arena_run', ROOT / 'core/langarena/run.py')
+# langarena/run.py by path: service_build imports the layout directory's own run module.
+_spec = importlib.util.spec_from_file_location('arena_run', ARENA / 'run.py')
 arena_run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(arena_run)
 
@@ -68,7 +71,7 @@ def arena(out):
     """Write LangArena's suite inputs and return its build arguments."""
     host = out / 'arena-host'
     host.mkdir()
-    shutil.copyfile(ROOT / 'core/langarena/rust/run.js', host / 'config.json')
+    shutil.copyfile(ARENA / 'rust/run.js', host / 'config.json')
     spec = langarena.inputs(ROOT, 'suite')
     suite = out / 'suite.hirsel'
     suite.write_text(arena_run.suite_source())
@@ -103,7 +106,7 @@ def layout(out, group):
     folder = out / f'layout-{group}'
     folder.mkdir()
     _, _, file, _, _, _ = service_build.source_sets(argparse.Namespace(out=folder), group)
-    extra = ['--dir', str(ROOT / 'core/langarena/layout/inputs')] if group == 'json' else []
+    extra = ['--dir', str(ARENA / 'layout/inputs')] if group == 'json' else []
     # The same 64 MiB root limit as service_build.py.
     return (f'layout-{group}', ['--inputs', str(file), '--entry', f'layout@1/{group}/build_family',
                                '--set', f'build.root_limit={64 << 20}', '--grant', 'Stdout', *extra])

@@ -1,7 +1,7 @@
 # core/tools/store_bench
 
 Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for the
-`store/` rows ([bench/perf-sr.md](../../../bench/perf-sr.md)):
+`store/` rows (`bench/perf-sr.md` in the hirsel-benchmarks repository):
 
 ```text
 store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]

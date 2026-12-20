@@ -161,7 +161,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word result) {
     password = (Bytes){p, 80, 80};
     args[4] = 1548; args[5] = 1; args[6] = 3; args[7] = 32;
     vector(ctx, args, 1549, "eb5e0fba16b00175cb2bb004c39be9a30c3bf6248027198556b947d5439533c9");
-    // First iteration of bench/core-std/hirsel/hash_crypto.hirsel.
+    // First iteration of the core-std benchmark hash_crypto.hirsel (hirsel-benchmarks bench/core-std).
     password = (Bytes){(uint8_t *)"correct horse battery", 21, 0};
     for (unsigned i = 0; i < 16; i++) s[i] = 100 + i;
     salt = (Bytes){s, 16, 16};

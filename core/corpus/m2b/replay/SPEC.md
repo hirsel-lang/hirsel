@@ -71,4 +71,4 @@ Catches: an encoder that writes the default `view` mode or spaces around `->` an
 ## bench (measurement only, not a case)
 `bench(100000)` records 100000 calls of `double` on k's 8 little-endian bytes and replays
 them. Value `entries + Σ (k mod 256)` = 100000 + 390 × 32640 + Σ 0..159 = 12842320; the
-Rust twin `core/twins/m2b/replay.rs` prints the same.
+Rust twin `twins/m2b/replay.rs` in the hirsel-benchmarks repository prints the same.

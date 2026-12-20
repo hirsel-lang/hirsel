@@ -301,9 +301,9 @@ Start with `hirsel help`. If it lists `hirsel explain index`, run it for the [ta
 
 ## Benchmarks
 
-Across 30 matched [Structures](bench/structures/README.md) cases on Zen 5 at revision `0716aa78`, the median Hirsel/Rust ratio was 0.95× for retired user instructions and 0.94× for operation time. The instruction counts cover the gated operation loops at 100,000 inputs. The timings cover the operation loops at full workload size.
+The benchmark suites live in the separate hirsel-benchmarks repository. Across 30 matched Structures cases on Zen 5 at revision `0716aa78`, the median Hirsel/Rust ratio was 0.95× for retired user instructions and 0.94× for operation time. The instruction counts cover the gated operation loops at 100,000 inputs. The timings cover the operation loops at full workload size.
 
-[AWFY](bench/awfy/README.md) compares compute workloads, compile and check times, and peak memory with Rust and Goose. [HTTP B1](bench/micro/http/README.md) measures serial keep-alive, and the [HTTP service suite](bench/http/README.md) measures throughput and latency under concurrent load.
+AWFY compares compute workloads, compile and check times, and peak memory with Rust and Goose. HTTP B1 measures serial keep-alive, and the HTTP service suite measures throughput and latency under concurrent load.
 
 ## License
 
