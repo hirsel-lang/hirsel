@@ -77,7 +77,7 @@ build() {
   built=$(realpath -m -- "$1")
   mkdir -p "$built"
   (
-    local compiler kit exporter faults
+    local compiler kit exporter faults grant
     compiler=$(realpath -- "${HIRSEL_BIN:-$(tools/compiler-cycle native)}")
     kit=$(dirname "$compiler")
     [[ -x $compiler && -s $kit/toolchain/shell ]] || {
@@ -93,8 +93,13 @@ build() {
     if [[ -z ${HIRSEL_STORE_CRASH_RUNTIME:-} ]]; then
       faults=$(mktemp -d)
       trap 'rm -rf -- "$faults"' EXIT
-      source tools/store-chaos/private_faults.sh
-      private_fault_runtimes "$compiler" "$faults" linux-x86_64
+      mkdir -p target
+      "$compiler" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$compiler")" --dir . --grant Stderr -o target/store-policy
+      target/store-policy "$PWD" "$HOME" "$compiler"
+      grant=$(<target/store-host.grant)
+      "$compiler" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant "Exec=$grant" --dir . -o target/store-host
+      target/store-host "--hirsel-exec=$grant" "$PWD" "$compiler" w2 "$faults"
+      HIRSEL_STORE_CRASH_RUNTIME="$faults/private-faults/linux-x86_64/w2.shell"
     fi
     install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
   ) 2>&1 | tee "$built/build.log"

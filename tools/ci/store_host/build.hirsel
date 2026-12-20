@@ -1,0 +1,246 @@
+fn triple(platform: String) -> Result[String, String] {
+    match platform {
+        "linux-x86_64" | "w2" => Ok("x86_64-unknown-linux-gnu"),
+        "linux-arm64" => Ok("aarch64-unknown-linux-gnu"),
+        "darwin-arm64" => Ok("aarch64-apple-darwin"),
+        _ => Error("expected linux-x86_64, linux-arm64, darwin-arm64 or w2"),
+    }
+}
+
+fn lld(raw: String) -> Result[(String, String), String] {
+    let pools = tool.text.matching_lines(raw, ["asset_pool", "https://*"])
+    let pins = tool.text.matching_lines(raw, ["static_lld", "*", "*", "*"])
+    if list.len(pools) != 1 || list.len(pins) != 1 || !std.path.is_name(pins[0][3]) {
+        return Error("missing or ambiguous static_lld pin")
+    }
+    let _ = std.hex.decode_fixed32(pins[0][1]) ?=> |_| "invalid static_lld digest"
+    Ok((clone(pins[0][1]), "\(pools[0][1])/\(pins[0][3])"))
+}
+
+fn download(h: Host, dest: String, sha: String, url: String) -> Result[(), String] waits {
+    command(h, "curl", ["-fsSL", "--retry", "3", "-o", clone(dest), "--", clone(url)])?
+    let actual = run(h, "", "sha256sum", ["--", clone(dest)])?
+    tool.verdict.expect(string.starts_with(actual, "\(sha)  "), "digest mismatch for \(dest)")
+}
+
+fn stage(h: Host, words: List[String]) -> Result[String, String] waits {
+    let mut args1: List[String] = ["run", "tools/store-chaos/stage", "--frozen", "--"]
+    for word in words {
+        list.push(mut args1, clone(word))
+    }
+    run(h, "", "hirsel", args1)
+}
+
+fn darwin(h: Host, work: String, kit: String, runtime: String) -> Result[(), String] waits {
+    let mut raw = ""
+    std.file.read_string(h.repo, mut raw, "tools/native-toolchain/llvm-23.lock")
+        ?=> |_| "cannot read LLVM pins"
+    let (sha, url) = lld(raw)?
+    let pin = tool.text.words(stage(h, ["darwin-pin"])?)
+    if list.len(pin) != 2 {
+        return Error("invalid libSystem pin")
+    }
+    download(h, "\(work)/ld.lld", sha, url)?
+    command(h, "chmod", ["755", "\(work)/ld.lld"])?
+    download(h, "\(work)/libSystem.tbd", pin[0], pin[1])?
+    command(h, "cp", ["-RL", "--", clone(kit), "\(work)/kit"])?
+    if std.path.name(h.compiler) != "hirsel" {
+        command(h, "cp", ["-L", "--", clone(h.compiler), "\(work)/kit/hirsel"])?
+    }
+    let _ = run(h, work, "rm", ["-rf", "--", "kit/toolchain/targets/aarch64-apple-darwin"])?
+    command(
+        h,
+        "bash",
+        [
+            "runtime/hirsel-direct-shells/stage-darwin.sh", "\(work)/kit",
+            clone(runtime), "\(work)/libSystem.tbd", "\(work)/ld.lld",
+        ],
+    )?
+    command(h, "cp", ["-R", "core/vendor", "tools/store-chaos", clone(work)])
+}
+
+fn runtimes(h: Host, work: String, out: String, platform: String) -> Result[(), String] waits {
+    command(
+        h,
+        "hirsel",
+        ["build", "compiler/hirsel-runtime-build", "--frozen", "-o", "\(work)/rt-build"],
+    )?
+    let mut args1: List[
+        String,
+    ] = [
+        "runtime/build.sh",
+        "--private-faults", "\(h.base)/\(work)/rt-build",
+        clone(out),
+        clone(platform),
+    ]
+    if platform == "darwin-arm64" {
+        command(
+            h,
+            "hirsel",
+            ["build", "compiler/hirsel-compiler", "--frozen", "-o", "\(work)/shell-compiler"],
+        )?
+        list.push(mut args1, "\(h.base)/\(work)/shell-compiler")
+    }
+    command(h, "bash", args1)
+}
+
+fn compile(
+    h: Host,
+    work: String,
+    private_kit: bool,
+    platform: String,
+    runtime: String,
+    extra: String,
+    fixture: bool,
+) -> Result[(), String] waits {
+    let mut args1: List[String] = []
+    let prefix = if private_kit {
+        ""
+    } else {
+        "\(work)/"
+    }
+    if private_kit {
+        list.push(mut args1, "--")
+        list.push(mut args1, "./kit/hirsel")
+    }
+    list.push(mut args1, "build")
+    if fixture {
+        list.push(mut args1, "\(prefix)src/store")
+        list.push(mut args1, "--package-store")
+        list.push(
+            mut args1,
+            if private_kit {
+                "vendor"
+            } else {
+                "core/vendor"
+            },
+        )
+        list.push(mut args1, "--runtime")
+        list.push(mut args1, clone(runtime))
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(extra, at) {
+            at = next
+            list.push(mut args1, clone(line))
+        }
+    } else {
+        list.push(
+            mut args1,
+            if private_kit {
+                "store-chaos"
+            } else {
+                "tools/store-chaos"
+            },
+        )
+    }
+    for word in [
+        "--frozen",
+        "--backend",
+        "direct",
+        "--no-debug-bundle",
+        "--target",
+        triple(platform)?,
+        "-o",
+    ] {
+        list.push(mut args1, clone(word))
+    }
+    let dest = if fixture {
+        "fixture"
+    } else {
+        "store-chaos"
+    }
+    list.push(mut args1, "\(prefix)\(dest).bin")
+    if private_kit {
+        let _ = run(h, work, "env", args1)?
+    } else {
+        command(h, "hirsel", args1)?
+    }
+    Ok(())
+}
+
+fn build(
+    h: Host,
+    dir: Dir,
+    work: String,
+    out: String,
+    a: List[String],
+) -> Result[(), String] waits {
+    let platform = view a[2]
+    if platform == "w2" {
+        runtimes(h, work, out, "linux-x86_64")?
+        return command(h, "test", ["-s", "\(out)/private-faults/linux-x86_64/w2.shell"])
+    }
+    let Some(kit) = std.path.parent(h.compiler) else {
+        return Error("expected absolute compiler path")
+    }
+    let apfs = platform == "darwin-arm64"
+    let private_kit = apfs && list.len(a) == 4
+    let dest = "\(out)/private/private-faults/\(platform)"
+    let mut runtime = "\(dest)/disk.shell"
+    let mut archive = "\(dest)/disk.a"
+    if list.len(a) > 4 {
+        runtime = string.from(string.trim_ascii(run(h, "", "realpath", ["-e", "--", clone(a[4])])?))
+        if apfs && list.len(a) != 6 {
+            return Error("Darwin requires the matching fault archive")
+        }
+        if list.len(a) == 6 {
+            archive = clone(a[5])
+        }
+    } else {
+        runtimes(h, work, "\(out)/private", platform)?
+        if apfs {
+            runtime = "\(dest)/sim.shell"
+            archive = "\(dest)/libhirsel_direct_sim_v1.a"
+            darwin(h, work, kit, dest)?
+        }
+    }
+    command(h, "test", ["-s", clone(runtime)])?
+    if apfs {
+        command(h, "test", ["-s", clone(archive)])?
+        let nm = call(
+            h,
+            "",
+            "env",
+            ["--", "llvm-nm", "--undefined-only", "--print-file-name", "--no-sort", take archive],
+        )?
+        if nm.code != 0 {
+            return Error("llvm-nm: \(nm.err)")
+        }
+        std.file.write(dir, "symbols", string.as_bytes(nm.out)) ?=> |_| "cannot save symbols"
+        std.file.write(dir, "symbols.err", string.as_bytes(nm.err))
+            ?=> |_| "cannot save diagnostics"
+    }
+    let mode = if apfs {
+        "apfs"
+    } else {
+        "disk"
+    }
+    let extra = stage(h, [take mode, clone(work)])?
+    command(h, "hirsel", ["lock", "\(work)/src", "--offline", "--package-store", "core/vendor"])?
+    for is_fixture in [true, false] {
+        compile(h, work, private_kit, platform, runtime, extra, is_fixture)?
+    }
+    command(h, "mv", ["--", "\(work)/fixture.bin", "\(out)/fixture"])?
+    command(h, "mv", ["--", "\(work)/store-chaos.bin", "\(out)/store-chaos"])?
+    if apfs {
+        return command(h, "file", ["\(out)/fixture"])
+    }
+    let dest1 = "\(out)/verifier"
+    command(h, "mkdir", ["--", clone(dest1)])?
+    command(h, "cp", ["-L", "--", clone(h.compiler), "\(dest1)/hirsel"])?
+    for item in ["toolchain", "lib", "libexec", "runtime"] {
+        let source = "\(kit)/\(item)"
+        if item == "toolchain" || call(h, "", "test", ["-d", clone(source)])?.code == 0 {
+            command(h, "cp", ["-RL", "--", take source, clone(dest1)])?
+        }
+    }
+    command(
+        h,
+        "cp",
+        [
+            "tools/store-chaos/linux_guest.py",
+            "tools/store-chaos/linux_devices.py",
+            "tools/store-chaos/recover.py",
+            clone(out),
+        ],
+    )
+}

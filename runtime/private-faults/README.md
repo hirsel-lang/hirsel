@@ -22,7 +22,7 @@ All paths below are relative to `$out/private-faults`.
 | `HIRSEL_DISK_FAULT_ARCHIVE` | `linux-x86_64/disk.a` | `linux-arm64/disk.a` | `darwin-arm64/libhirsel_direct_sim_v1.a` |
 
 Use the W2 shell with `tools/nightly-vopr.sh build` and the disk shell
-with `bash tools/store-chaos/private_faults.sh TARGET OUTPUT`.
+with the [Store fixture builder](../../tools/store-chaos/README.md#disk-fixtures).
 On Darwin, stage the matching archive with the shell in a **private** kit
 using `runtime/hirsel-direct-shells/stage-darwin.sh` with
 `$out/private-faults/darwin-arm64` as its second argument. The Sim veneer

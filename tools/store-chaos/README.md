@@ -43,7 +43,20 @@ Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FIL
 
 ## Disk fixtures
 
-Build from the checkout root with `HIRSEL_BIN="$HIRSEL" bash tools/store-chaos/private_faults.sh linux-x86_64 "$OUTPUT"`. Use a fresh output directory. The other targets are `linux-arm64` and `darwin-arm64`. The host builds the private runtime and the native staging tool creates an isolated Store workspace. Darwin staging checks undefined references in every archive member before linking.
+Build from the checkout root. Use a fresh output directory and regenerate the policy when the compiler or host utilities change.
+
+```bash
+set -e
+HIRSEL_BIN=$(realpath "$HIRSEL")
+mkdir -p target
+"$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL_BIN")" --dir . --grant Stderr -o target/store-policy
+target/store-policy "$PWD" "$HOME" "$HIRSEL_BIN"
+grant=$(<target/store-host.grant)
+"$HIRSEL_BIN" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant "Exec=$grant" --dir . -o target/store-host
+target/store-host "--hirsel-exec=$grant" "$PWD" "$HIRSEL_BIN" linux-x86_64 "$OUTPUT"
+```
+
+Append the path to a prebuilt private runtime to skip building it. With a prebuilt Darwin runtime use the matching private compiler kit and append the archive path as well. The other targets are `linux-arm64` and `darwin-arm64`. The host builds the private runtime and the native staging tool creates an isolated Store workspace. Darwin staging checks undefined references in every archive member before linking.
 
 For a regular Directory fixture without fault injection, use `mode=disk` in the following Bash commands. Select `retention` for the native retention trace. Run that executable in a fresh directory to record the workload on standard output.
 
