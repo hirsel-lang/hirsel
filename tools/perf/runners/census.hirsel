@@ -1,0 +1,1022 @@
+// Census evidence: turns what readelf, objdump, perf stat and perf record leave behind for one
+// pinned image into the cells of model.census. Code is classified by instruction shape alone,
+// so what shape cannot tell apart (a spill from a stack-resident value, a closure environment
+// from any other allocation) is reported as a gap, never guessed.
+
+type Census = model.census.Census
+
+// ---- functions ----------------------------------------------------------------------------
+
+/// One function the image's debug information names: [low, end).
+pub type Func: key {
+    name: String,
+    low: u64,
+    end: u64
+}
+
+/// Function ranges from `readelf --debug-dump=info`: each DW_TAG_subprogram's DW_AT_name,
+/// DW_AT_low_pc and DW_AT_high_pc, which the Direct producer emits as a length. The ranges come
+/// back sorted; two ranges that overlap are refused, since a sample in both has no owner.
+pub fn functions(text: String) -> Result[List[Func], String] {
+    let mut out: List[Func] = list.new()
+    let mut inside = false
+    let mut name: Option[String] = None
+    let mut low: Option[u64] = None
+    let mut size: Option[u64] = None
+    let mut at = 0u64
+    loop {
+        let next_line = string.next_line(text, at)
+        let line = match next_line {
+            Some((l, n)) => {
+                at = n
+                string.from(l)
+            },
+            None => string.new(),
+        }
+        let ended = option.is_none(next_line)
+        if ended || string.contains(line, "(DW_TAG_") {
+            if inside {
+                let (Some(n), Some(l), Some(s)) = (name, low, size) else {
+                    return Error(string.from("a subprogram lacks a name, low_pc or high_pc"))
+                }
+                let Some(e) = int.checked_add(l, s) else {
+                    return Error("\(n) extends past the address space")
+                }
+                list.push(mut out, Func(name: clone(n), low: l, end: e))
+            }
+            inside = string.contains(line, "(DW_TAG_subprogram)")
+            name = None
+            low = None
+            size = None
+            if ended {
+                break
+            }
+            continue
+        }
+        if !inside {
+            continue
+        }
+        if string.contains(line, "DW_AT_name") {
+            let Some((_, v)) = string.split_once(line, ": ") else {
+                return Error("unreadable name line: \(line)")
+            }
+            // `(indirect string, offset: 0x8): {entry}` names the string after the offset.
+            let value = match string.strip_prefix(v, "(indirect") {
+                Some(rest) => match string.split_once(rest, "): ") {
+                    Some((_, n)) => string.from(n),
+                    None => return Error("unreadable name line: \(line)"),
+                },
+                None => string.from(v),
+            }
+            name = Some(string.from(string.trim(value)))
+        } else if string.contains(line, "DW_AT_low_pc") {
+            low = Some(hex_value(line)?)
+        } else if string.contains(line, "DW_AT_high_pc") {
+            size = Some(hex_value(line)?)
+        }
+    }
+    list.sort(mut out, by_low)
+    let mut i = 1u64
+    while i < list.len(out) {
+        if out[i - 1u64].end > out[i].low {
+            return Error("\(out[i - 1u64].name) overlaps \(out[i].name)")
+        }
+        i += 1u64
+    }
+    Ok(take out)
+}
+
+fn by_low(a: Func, b: Func) -> Order {
+    if a.low < b.low {
+        Less
+    } else if a.low > b.low {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn hex_value(line: String) -> Result[u64, String] {
+    let Some((_, v)) = string.rsplit_once(line, ": 0x") else {
+        return Error("no hexadecimal value in: \(line)")
+    }
+    match int.parse_uint(string.trim(v), 16) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("no hexadecimal value in: \(line)"),
+    }
+}
+
+/// The function whose range holds `v`.
+pub fn owner(fs: List[Func], v: u64) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(fs)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if fs[mid].end <= v {
+            lo = mid + 1u64
+        } else if fs[mid].low > v {
+            hi = mid
+        } else {
+            return Some(mid)
+        }
+    }
+    None
+}
+
+pub fn closure_body(f: Func) -> bool {
+    string.starts_with(f.name, "{closure#")
+}
+
+// ---- instructions -------------------------------------------------------------------------
+
+pub type Insn: key {
+    at: u64,
+    op: String,
+    operands: List[String]
+}
+
+fn prefixes() -> List[String] {
+    ["rep", "repz", "repnz", "repe", "repne", "lock", "notrack", "bnd", "data16"]
+}
+
+/// One instruction line of `objdump -d --no-show-raw-insn` in AT&T syntax:
+/// `  17b29:\tcmp    $0x0,%rax`. Labels, headers and blank lines are not instructions.
+pub fn insn(line: String) -> Option[Insn] {
+    let (head, rest) = string.split_once(line, ":\t")?
+    let at = match int.parse_uint(string.trim(head), 16) {
+        Ok(n) => n,
+        Error(_) => return None,
+    }
+    // A trailing `# 3d2000 <...>` is objdump's note on a rip-relative operand.
+    let body = match string.split_once(rest, "#") {
+        Some((b, _)) => string.from(string.trim(b)),
+        None => string.from(string.trim(rest)),
+    }
+    let mut words: List[String] = list.new()
+    let mut w = 0u64
+    while let Some((part, n)) = string.next_split(body, w, " ") {
+        w = n
+        if string.byte_len(part) > 0u64 {
+            list.push(mut words, string.from(part))
+        }
+    }
+    if list.is_empty(words) {
+        return None
+    }
+    let mut first = 0u64
+    while first + 1u64 < list.len(words) && list.contains(prefixes(), words[first]) {
+        first += 1u64
+    }
+    let mut args = string.new()
+    let mut i = first + 1u64
+    while i < list.len(words) {
+        string.push(mut args, words[i])
+        i += 1u64
+    }
+    Some(Insn(at: at, op: clone(words[first]), operands: operands(args)))
+}
+
+/// AT&T operands split at the commas outside parentheses: `0x8(%rax,%rbx,8),%rcx` is two.
+pub fn operands(s: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    if string.byte_len(s) == 0u64 {
+        return out
+    }
+    let b = string.as_bytes(s)
+    let mut depth = 0u64
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        if c == 0x28u8 {
+            depth += 1u64
+        } else if c == 0x29u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if c == 0x2cu8 && depth == 0u64 {
+            list.push(mut out, string.from(string.slice(s, start, i)))
+            start = i + 1u64
+        }
+    }
+    list.push(mut out, string.from(string.slice(s, start, string.byte_len(s))))
+    out
+}
+
+fn register(o: String) -> bool {
+    string.starts_with(o, "%")
+}
+
+fn frame_slot(o: String) -> bool {
+    string.contains(o, "(%rbp") || string.contains(o, "(%rsp")
+}
+
+fn conditional(op: String) -> bool {
+    string.starts_with(op, "j") && op != "jmp" && op != "jmpq"
+}
+
+/// The register a `cmp $imm,%reg` tests, if this is one.
+fn compare_register(i: Insn) -> Option[String] {
+    if !string.starts_with(i.op, "cmp") || list.len(i.operands) != 2u64 {
+        return None
+    }
+    if !string.starts_with(i.operands[0u64], "$") || !register(i.operands[1u64]) {
+        return None
+    }
+    Some(clone(i.operands[1u64]))
+}
+
+pub type Class: key = ChainCompare | ChainBranch | StackStore | StackLoad | Copy
+
+/// The data-movement shape of an instruction outside a compare chain. A store of an immediate
+/// to a frame slot (slot initialisation) and the frame setup `mov %rsp,%rbp` are neither.
+pub fn movement(i: Insn) -> Option[Class] {
+    if !string.starts_with(i.op, "mov") || list.len(i.operands) != 2u64 {
+        return None
+    }
+    let src = i.operands[0u64]
+    let dst = i.operands[1u64]
+    if register(src) && frame_slot(dst) {
+        return Some(StackStore)
+    }
+    if frame_slot(src) && register(dst) {
+        return Some(StackLoad)
+    }
+    if register(src) && register(dst) && !(src == "%rsp" && dst == "%rbp") {
+        return Some(Copy)
+    }
+    None
+}
+
+fn indirect(i: Insn) -> bool {
+    (string.starts_with(i.op, "jmp") || string.starts_with(i.op, "call"))
+        && list.len(i.operands) == 1u64
+        && string.starts_with(i.operands[0u64], "*")
+}
+
+// ---- static census ------------------------------------------------------------------------
+
+/// What one function's code shows. A chain is a run of at least two adjacent
+/// `cmp $imm,%reg; jcc` pairs testing one register: a dispatch with no table, whose k-th arm
+/// costs k compares.
+pub type Code: key {
+    instructions: u64,
+    chains: u64,
+    chain_compares: u64,
+    longest: u64,
+    stack_stores: u64,
+    stack_loads: u64,
+    copies: u64,
+    indirect: u64
+}
+
+pub fn no_code() -> Code {
+    Code(
+        instructions: 0u64,
+        chains: 0u64,
+        chain_compares: 0u64,
+        longest: 0u64,
+        stack_stores: 0u64,
+        stack_loads: 0u64,
+        copies: 0u64,
+        indirect: 0u64,
+    )
+}
+
+pub type Mark: key {
+    at: u64,
+    class: Class
+}
+
+/// The static census of an image: one Code per function (parallel to `funcs`), the classified
+/// instruction addresses in order, and the instructions objdump decoded outside every function
+/// (padding and data, never counted).
+pub type Image: key {
+    funcs: List[Func],
+    code: List[Code],
+    marks: List[Mark],
+    outside: u64
+}
+
+type Walk {
+    cur: Code,
+    run: List[u64],
+    reg: String,
+    pending: Option[(u64, String)],
+    adjacent: bool
+}
+
+fn flush(mut w: Walk, mut marks: List[Mark]) {
+    let pairs = list.len(w.run) / 2u64
+    if pairs >= 2u64 {
+        w.cur.chains += 1u64
+        w.cur.chain_compares += pairs
+        if pairs > w.cur.longest {
+            w.cur.longest = pairs
+        }
+        let mut i = 0u64
+        while i < list.len(w.run) {
+            list.push(mut marks, Mark(at: w.run[i], class: ChainCompare))
+            list.push(mut marks, Mark(at: w.run[i + 1u64], class: ChainBranch))
+            i += 2u64
+        }
+    }
+    list.clear(mut w.run)
+    w.adjacent = false
+}
+
+fn close(mut w: Walk, mut marks: List[Mark]) -> Code {
+    w.pending = None
+    flush(mut w, mut marks)
+    let c = clone(w.cur)
+    w.cur = no_code()
+    c
+}
+
+/// Classifies every instruction of `asm` (objdump output in address order) that lies inside one
+/// of `funcs`.
+pub fn scan(asm: String, funcs: List[Func]) -> Result[Image, String] {
+    let mut code: List[Code] = list.new()
+    let mut marks: List[Mark] = list.new()
+    let mut outside = 0u64
+    let mut w = Walk(
+        cur: no_code(),
+        run: list.new(),
+        reg: string.new(),
+        pending: None,
+        adjacent: false,
+    )
+    let mut fi = 0u64
+    let mut last: Option[u64] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(asm, at) {
+        at = next
+        let Some(i) = insn(string.from(line)) else {
+            continue
+        }
+        if let Some(l) = last {
+            if i.at <= l {
+                return Error("instruction at \(i.at) is not after \(l)")
+            }
+        }
+        last = Some(i.at)
+        while fi < list.len(funcs) && funcs[fi].end <= i.at {
+            list.push(mut code, close(mut w, mut marks))
+            fi += 1u64
+        }
+        if fi >= list.len(funcs) || funcs[fi].low > i.at {
+            outside += 1u64
+            continue
+        }
+        w.cur.instructions += 1u64
+        if indirect(i) {
+            w.cur.indirect += 1u64
+        }
+        let pending = clone(w.pending)
+        w.pending = None
+        if let Some((c, reg)) = pending {
+            if conditional(i.op) {
+                if !(w.adjacent && reg == w.reg) {
+                    flush(mut w, mut marks)
+                    w.reg = clone(reg)
+                }
+                list.push(mut w.run, c)
+                list.push(mut w.run, i.at)
+                w.adjacent = true
+                continue
+            }
+        }
+        if let Some(reg) = compare_register(i) {
+            // A compare directly after a pair may extend the chain; anything else ends it.
+            w.pending = Some((i.at, reg))
+            continue
+        }
+        flush(mut w, mut marks)
+        match movement(i) {
+            Some(StackStore) => {
+                w.cur.stack_stores += 1u64
+                list.push(mut marks, Mark(at: i.at, class: StackStore))
+            },
+            Some(StackLoad) => {
+                w.cur.stack_loads += 1u64
+                list.push(mut marks, Mark(at: i.at, class: StackLoad))
+            },
+            Some(Copy) => {
+                w.cur.copies += 1u64
+                list.push(mut marks, Mark(at: i.at, class: Copy))
+            },
+            _ => (),
+        }
+    }
+    while fi < list.len(funcs) {
+        list.push(mut code, close(mut w, mut marks))
+        fi += 1u64
+    }
+    Ok(Image(funcs: clone(funcs), code: take code, marks: take marks, outside: outside))
+}
+
+pub fn class_at(marks: List[Mark], v: u64) -> Option[Class] {
+    let mut lo = 0u64
+    let mut hi = list.len(marks)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if marks[mid].at < v {
+            lo = mid + 1u64
+        } else if marks[mid].at > v {
+            hi = mid
+        } else {
+            return Some(marks[mid].class)
+        }
+    }
+    None
+}
+
+pub fn total(img: Image) -> Code {
+    let mut t = no_code()
+    for c in img.code {
+        t.instructions += c.instructions
+        t.chains += c.chains
+        t.chain_compares += c.chain_compares
+        if c.longest > t.longest {
+            t.longest = c.longest
+        }
+        t.stack_stores += c.stack_stores
+        t.stack_loads += c.stack_loads
+        t.copies += c.copies
+        t.indirect += c.indirect
+    }
+    t
+}
+
+pub fn closure_bodies(img: Image) -> u64 {
+    let mut n = 0u64
+    for f in img.funcs {
+        if closure_body(f) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// ---- image segments -----------------------------------------------------------------------
+
+/// One executable PT_LOAD: file bytes [offset, offset + size) map to vaddr.
+pub type Segment: key {
+    offset: u64,
+    vaddr: u64,
+    size: u64
+}
+
+fn word(raw: Bytes, at: u64, width: u64) -> Option[u64] {
+    let end = int.checked_add(at, width)?
+    if end > list.len(raw) {
+        return None
+    }
+    let mut value = 0u64
+    let mut i = width
+    while i > 0u64 {
+        i -= 1u64
+        value = (value << 8u64) | int.widen(raw[at + i])
+    }
+    Some(value)
+}
+
+/// The executable PT_LOAD segments of a little-endian ELF64 image.
+pub fn segments(raw: Bytes) -> Result[List[Segment], String] {
+    if list.len(raw) < 64u64
+        || raw[0u64] != 0x7fu8
+        || raw[1u64] != 0x45u8
+        || raw[2u64] != 0x4cu8
+        || raw[3u64] != 0x46u8 {
+        return Error(string.from("not an ELF image"))
+    }
+    if raw[4u64] != 2u8 || raw[5u64] != 1u8 {
+        return Error(string.from("not a little-endian ELF64 image"))
+    }
+    let (
+        Some(phoff),
+        Some(size),
+        Some(n),
+    ) = (word(raw, 0x20u64, 8u64), word(raw, 0x36u64, 2u64), word(raw, 0x38u64, 2u64)) else {
+        return Error(string.from("truncated ELF header"))
+    }
+    let mut out: List[Segment] = list.new()
+    for i in 0u64 .. n {
+        let at = phoff + i * size
+        let (
+            Some(kind),
+            Some(flags),
+            Some(offset),
+            Some(vaddr),
+            Some(filesz),
+        ) = (
+            word(raw, at, 4u64),
+            word(raw, at + 4u64, 4u64),
+            word(raw, at + 8u64, 8u64),
+            word(raw, at + 0x10u64, 8u64),
+            word(raw, at + 0x20u64, 8u64),
+        ) else {
+            return Error(string.from("truncated ELF program header"))
+        }
+        if kind == 1u64 && (flags & 1u64) == 1u64 {
+            list.push(mut out, Segment(offset: offset, vaddr: vaddr, size: filesz))
+        }
+    }
+    if list.is_empty(out) {
+        return Error(string.from("ELF image has no executable segment"))
+    }
+    Ok(take out)
+}
+
+/// The virtual address of an image file offset perf reported, if an executable segment maps it.
+pub fn vaddr_of(segs: List[Segment], offset: u64) -> Option[u64] {
+    for s in segs {
+        if offset >= s.offset && offset - s.offset < s.size {
+            return Some(s.vaddr + (offset - s.offset))
+        }
+    }
+    None
+}
+
+// ---- sampled evidence ---------------------------------------------------------------------
+
+/// One event's samples over the image: the weight, how many attributed samples landed on each
+/// class of instruction and in closure bodies, and every function's sample count.
+pub type Tally: key {
+    weight: model.census.Weight,
+    chain: u64,
+    stack: u64,
+    copies: u64,
+    closures: u64,
+    by_func: List[u64]
+}
+
+/// What `perf report --stats` and the `perf report --stdio` header say about a recording:
+/// the samples written, the samples lost and the throttle episodes.
+pub type Recording: key {
+    samples: u64,
+    lost: u64,
+    throttles: u64
+}
+
+fn number_after(line: String, label: String) -> Result[u64, String] {
+    let Some((_, v)) = string.split_once(line, label) else {
+        return Error("no \(label) in: \(line)")
+    }
+    let mut digits = string.new()
+    let mut w = 0u64
+    if let Some((first, _)) = string.next_split(string.trim(v), w, " ") {
+        string.push(mut digits, first)
+    }
+    match int.parse_uint(digits, 10) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("no count after \(label) in: \(line)"),
+    }
+}
+
+/// The recording's totals. Each total is read from its first, aggregate line; a missing
+/// throttle line means none, a missing sample or lost line refuses the evidence.
+pub fn recording(meta: String) -> Result[Recording, String] {
+    let mut samples: Option[u64] = None
+    let mut lost: Option[u64] = None
+    let mut throttles = 0u64
+    let mut seen_throttle = false
+    let mut at = 0u64
+    while let Some((l, n)) = string.next_line(meta, at) {
+        at = n
+        let line = string.from(l)
+        if option.is_none(samples) && string.contains(line, "SAMPLE events:") {
+            samples = Some(number_after(line, "SAMPLE events:")?)
+        } else if option.is_none(lost) && string.contains(line, "Total Lost Samples:") {
+            lost = Some(number_after(line, "Total Lost Samples:")?)
+        } else if !seen_throttle
+            && string.contains(line, "THROTTLE events:")
+            && !string.contains(line, "UNTHROTTLE") {
+            throttles = number_after(line, "THROTTLE events:")?
+            seen_throttle = true
+        }
+    }
+    let Some(s) = samples else {
+        return Error(string.from("the recording stats name no SAMPLE events"))
+    }
+    let Some(lo) = lost else {
+        return Error(string.from("the recording header names no lost-sample total"))
+    }
+    Ok(Recording(samples: s, lost: lo, throttles: throttles))
+}
+
+/// One `perf script -F event,period,ip,dsoff` line: period, event, ip and `(dso+0xoffset)`.
+pub type Sample: key {
+    event: String,
+    period: u64,
+    dso: String,
+    offset: Option[u64]
+}
+
+pub fn sample(line: String) -> Result[Sample, String] {
+    let mut words: List[String] = list.new()
+    let mut w = 0u64
+    let t = string.from(string.trim(line))
+    while let Some((part, n)) = string.next_split(t, w, " ") {
+        w = n
+        if string.byte_len(part) > 0u64 {
+            list.push(mut words, string.from(part))
+        }
+    }
+    if list.len(words) < 4u64 {
+        return Error("not a perf script sample: \(line)")
+    }
+    let period = match int.parse_uint(words[0u64], 10) {
+        Ok(p) => p,
+        Error(_) => return Error("not a perf script sample: \(line)"),
+    }
+    let event = match string.strip_suffix(words[1u64], ":") {
+        Some(e) => string.from(e),
+        None => return Error("not a perf script sample: \(line)"),
+    }
+    let mut place = string.new()
+    let mut i = 3u64
+    while i < list.len(words) {
+        if i > 3u64 {
+            string.push(mut place, " ")
+        }
+        string.push(mut place, words[i])
+        i += 1u64
+    }
+    let Some(inner) = string.strip_prefix(place, "(") else {
+        return Error("not a perf script sample: \(line)")
+    }
+    let Some(inner) = string.strip_suffix(inner, ")") else {
+        return Error("not a perf script sample: \(line)")
+    }
+    match string.rsplit_once(inner, "+0x") {
+        Some((dso, off)) => match int.parse_uint(off, 16) {
+            Ok(
+                o,
+            ) => Ok(Sample(event: event, period: period, dso: string.from(dso), offset: Some(o))),
+            Error(_) => Error("not a perf script sample: \(line)"),
+        },
+        None => Ok(Sample(event: event, period: period, dso: string.from(inner), offset: None)),
+    }
+}
+
+/// Tallies one recording of one event against the image. A sample is attributed when it lies
+/// in the image named `image` (by path suffix) at an address one function owns; every other
+/// sample is unresolved. The period must be fixed and the script must hold every sample the
+/// recording wrote.
+pub fn tally(
+    script: String,
+    meta: String,
+    image: String,
+    segs: List[Segment],
+    img: Image,
+) -> Result[Tally, String] {
+    let rec = recording(meta)?
+    let mut by_func: List[u64] = list.new()
+    for _ in img.funcs {
+        list.push(mut by_func, 0u64)
+    }
+    let mut event: Option[String] = None
+    let mut period = 0u64
+    let mut samples = 0u64
+    let mut attributed = 0u64
+    let mut chain = 0u64
+    let mut stack = 0u64
+    let mut copies = 0u64
+    let mut closures = 0u64
+    let suffix = "/\(image)"
+    let mut at = 0u64
+    while let Some((l, n)) = string.next_line(script, at) {
+        at = n
+        let line = string.from(l)
+        if string.byte_len(string.trim(line)) == 0u64 {
+            continue
+        }
+        let s = sample(line)?
+        match event {
+            None => {
+                event = Some(clone(s.event))
+                period = s.period
+            },
+            Some(e) => {
+                if e != s.event {
+                    return Error(
+                        "one recording holds both \(e) and \(s.event); record one event per run",
+                    )
+                }
+                if s.period != period {
+                    return Error(
+                        "the sample period moved from \(period) to \(s.period); record with a fixed -c period",
+                    )
+                }
+            },
+        }
+        samples += 1u64
+        if !(s.dso == image || string.ends_with(s.dso, suffix)) {
+            continue
+        }
+        let Some(off) = s.offset else {
+            continue
+        }
+        let Some(v) = vaddr_of(segs, off) else {
+            continue
+        }
+        let Some(f) = owner(img.funcs, v) else {
+            continue
+        }
+        attributed += 1u64
+        by_func[f] += 1u64
+        if closure_body(img.funcs[f]) {
+            closures += 1u64
+        }
+        match class_at(img.marks, v) {
+            Some(ChainCompare) => {
+                chain += 1u64
+            },
+            Some(ChainBranch) => {
+                chain += 1u64
+            },
+            Some(StackStore) => {
+                stack += 1u64
+            },
+            Some(StackLoad) => {
+                stack += 1u64
+            },
+            Some(Copy) => {
+                copies += 1u64
+            },
+            None => (),
+        }
+    }
+    let Some(e) = event else {
+        return Error(string.from("the recording holds no samples"))
+    }
+    if samples != rec.samples {
+        return Error("the script holds \(samples) samples but the recording wrote \(rec.samples)")
+    }
+    Ok(Tally(
+        weight: model.census.Weight(
+            event: e,
+            period: period,
+            samples: samples,
+            attributed: attributed,
+            unresolved: samples - attributed,
+            lost: rec.lost,
+            throttles: rec.throttles,
+        ),
+        chain: chain,
+        stack: stack,
+        copies: copies,
+        closures: closures,
+        by_func: take by_func,
+    ))
+}
+
+// ---- census -------------------------------------------------------------------------------
+
+/// The operator's pins: producer, source and target. The binary is refused here: it is the
+/// digest of the image the census reads.
+pub fn pins(text: String, binary: String) -> Result[model.census.Pins, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error(string.from("pins are not JSON"))
+        }
+        if let Some(_) = std.json.field(doc, "binary") {
+            return Error(string.from("pins may not claim binary; it is the image's digest"))
+        }
+        let mut got: List[String] = list.new()
+        for k in ["producer", "source", "target"] {
+            match std.json.text_field(doc, k) {
+                Ok(v) => list.push(mut got, take v),
+                Error(_) => return Error("pins field \(k) is missing or not text"),
+            }
+        }
+        let p = model.census.Pins(
+            producer: clone(got[0u64]),
+            source: clone(got[1u64]),
+            binary: clone(binary),
+            target: clone(got[2u64]),
+        )
+        match model.census.check_pins(p) {
+            Ok(()) => Ok(p),
+            Error(e) => Error(pin_text(e)),
+        }
+    }
+}
+
+/// The exact process-wide counts a `perf stat -x ';'` run took of the workload.
+pub fn counted() -> List[String] {
+    ["instructions:u", "branches:u", "branch-misses:u"]
+}
+
+pub const NO_SITE_COUNTS: String =
+    "no instrument here counts executions per instruction: valgrind cannot load the image (its runtime needs a fixed low mapping that valgrind's PIE placement covers), the CPU traces no branches (no PT or LBR) and uprobes need tracefs"
+
+pub const NO_SPILL_RECORD: String =
+    "the Direct backend records no register allocation: a frame-relative load or store reads the same whether it is a spill, a reload or a stack-resident value"
+
+pub const NO_ENV_KIND: String =
+    "no allocation names a closure environment: the profiler records allocations as blocks, the env allocation is an ordinary allocator call and the Direct backend emits no remarks"
+
+/// The census of one workload: static cells from the image, exact cells from the counts and
+/// sampled cells from each recording, plus a gap for every metric no instrument here observes.
+pub fn census(
+    pins: model.census.Pins,
+    workload: String,
+    img: Image,
+    counts: List[host.counters.Count],
+    tallies: List[Tally],
+) -> Result[Census, String] {
+    let t = total(img)
+    let mut cells: List[
+        model.census.Cell,
+    ] = [
+        cell(Dispatch, Counted("chains", t.chains)),
+        cell(Dispatch, Counted("chain_compares", t.chain_compares)),
+        cell(Dispatch, Counted("longest_chain", t.longest)),
+        cell(Dispatch, Counted("indirect_branches", t.indirect)),
+        cell(Dispatch, Gap("chain_executions", NO_SITE_COUNTS)),
+        cell(Spills, Counted("stack_stores", t.stack_stores)),
+        cell(Spills, Counted("stack_loads", t.stack_loads)),
+        cell(Spills, Counted("register_copies", t.copies)),
+        cell(Spills, Gap("stack_executions", NO_SITE_COUNTS)),
+        cell(Spills, Gap("spill_slots", NO_SPILL_RECORD)),
+        cell(Captures, Counted("closure_bodies", closure_bodies(img))),
+        cell(Captures, Gap("env_allocations", NO_ENV_KIND)),
+    ]
+    for c in counts {
+        let name = match string.strip_suffix(c.event, ":u") {
+            Some(n) => string.from(n),
+            None => clone(c.event),
+        }
+        list.push(mut cells, cell(Dispatch, Exact(take name, c.value)))
+    }
+    for tl in tallies {
+        list.push(mut cells, cell(Dispatch, Sampled(clone(tl.weight), "chain", tl.chain)))
+        list.push(mut cells, cell(Spills, Sampled(clone(tl.weight), "stack_accesses", tl.stack)))
+        list.push(mut cells, cell(Spills, Sampled(clone(tl.weight), "register_copies", tl.copies)))
+        list.push(
+            mut cells,
+            cell(Captures, Sampled(clone(tl.weight), "closure_bodies", tl.closures)),
+        )
+    }
+    let c = model.census.Census(pins: clone(pins), workload: clone(workload), cells: take cells)
+    match model.census.check(c) {
+        Ok(()) => Ok(c),
+        Error(e) => Error("census refused: \(error_text(e))"),
+    }
+}
+
+pub fn error_text(e: model.census.CensusError) -> String {
+    match e {
+        Pins(p) => "pins: \(pin_text(p))",
+        NoWorkload => string.from("no workload"),
+        Unnamed(k) => "an unnamed \(kind_name(k)) metric",
+        NoPeriod(ev) => "\(ev) has no fixed period",
+        Unpartitioned(
+            ev,
+            s,
+            a,
+            u,
+        ) => "\(ev): \(s) samples are not \(a) attributed plus \(u) unresolved",
+        OverAttributed(ev, m, n, a) => "\(ev)/\(m): \(n) samples exceed the \(a) attributed",
+        NoReason(m) => "gap \(m) gives no reason",
+        Uncovered(k) => "\(kind_name(k)) has no cell",
+        Duplicate(k, m) => "\(kind_name(k)) reports \(m) twice",
+    }
+}
+
+fn pin_text(p: model.census.PinError) -> String {
+    match p {
+        BadProducer => string.from("producer is not a sha256: digest"),
+        BadSource => string.from("source is not a 40-hex revision"),
+        BadBinary => string.from("binary is not a sha256: digest"),
+        SelfProduced => string.from("the binary is named as its own producer"),
+        WrongTarget(t) => "target \(t) is not \(model.census.TARGET)",
+    }
+}
+
+fn cell(k: model.census.Kind, o: model.census.Observed) -> model.census.Cell {
+    model.census.Cell(kind: k, observed: clone(o))
+}
+
+pub fn kind_name(k: model.census.Kind) -> String {
+    match k {
+        Dispatch => string.from("dispatch"),
+        Spills => string.from("spills"),
+        Captures => string.from("captures"),
+    }
+}
+
+pub fn basis_name(b: model.census.Basis) -> String {
+    match b {
+        Static => string.from("static"),
+        Dynamic => string.from("dynamic"),
+        Unavailable => string.from("unavailable"),
+    }
+}
+
+/// The census as one JSON line, with the functions that carry the most chain compares and, per
+/// recording, the most samples.
+pub fn line(c: Census, img: Image, tallies: List[Tally], top: u64) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "workload", c.workload)
+    std.json.builder_field_object(mut b, "pins")
+    std.json.builder_field_str(mut b, "producer", c.pins.producer)
+    std.json.builder_field_str(mut b, "source", c.pins.source)
+    std.json.builder_field_str(mut b, "binary", c.pins.binary)
+    std.json.builder_field_str(mut b, "target", c.pins.target)
+    std.json.end_object(mut b)
+    std.json.builder_field_array(mut b, "cells")
+    for cl in c.cells {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", kind_name(cl.kind))
+        std.json.builder_field_str(mut b, "basis", basis_name(model.census.basis(cl.observed)))
+        match cl.observed {
+            Counted(m, n) => {
+                std.json.builder_field_str(mut b, "metric", m)
+                std.json.builder_field_u64(mut b, "count", n)
+            },
+            Exact(m, n) => {
+                std.json.builder_field_str(mut b, "metric", m)
+                std.json.builder_field_u64(mut b, "events", n)
+            },
+            Sampled(w, m, n) => {
+                std.json.builder_field_str(mut b, "metric", m)
+                std.json.builder_field_str(mut b, "event", w.event)
+                std.json.builder_field_u64(mut b, "period", w.period)
+                std.json.builder_field_u64(mut b, "samples", w.samples)
+                std.json.builder_field_u64(mut b, "attributed", w.attributed)
+                std.json.builder_field_u64(mut b, "unresolved", w.unresolved)
+                std.json.builder_field_u64(mut b, "lost", w.lost)
+                std.json.builder_field_u64(mut b, "throttles", w.throttles)
+                std.json.builder_field_u64(mut b, "on_metric", n)
+            },
+            Gap(m, why) => {
+                std.json.builder_field_str(mut b, "metric", m)
+                std.json.builder_field_str(mut b, "reason", why)
+            },
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_u64(mut b, "outside_functions", img.outside)
+    std.json.builder_field_array(mut b, "chains")
+    for i in ranked(by_chain(img), top) {
+        let cd = img.code[i]
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "function", img.funcs[i].name)
+        std.json.builder_field_u64(mut b, "chains", cd.chains)
+        std.json.builder_field_u64(mut b, "chain_compares", cd.chain_compares)
+        std.json.builder_field_u64(mut b, "longest", cd.longest)
+        std.json.builder_field_u64(mut b, "stack_stores", cd.stack_stores)
+        std.json.builder_field_u64(mut b, "stack_loads", cd.stack_loads)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "hot")
+    for tl in tallies {
+        for i in ranked(tl.by_func, top) {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "event", tl.weight.event)
+            std.json.builder_field_str(mut b, "function", img.funcs[i].name)
+            std.json.builder_field_u64(mut b, "samples", tl.by_func[i])
+            std.json.end_object(mut b)
+        }
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn by_chain(img: Image) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for c in img.code {
+        list.push(mut out, c.chain_compares)
+    }
+    out
+}
+
+/// The indices of the `top` largest nonzero values, largest first, earlier index first on ties.
+pub fn ranked(xs: List[u64], top: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    while list.len(out) < top {
+        let mut best: Option[u64] = None
+        for i in 0u64 .. list.len(xs) {
+            if xs[i] == 0u64 || list.contains(out, i) {
+                continue
+            }
+            match best {
+                Some(j) => if xs[i] > xs[j] {
+                    best = Some(i)
+                },
+                None => {
+                    best = Some(i)
+                },
+            }
+        }
+        match best {
+            Some(j) => list.push(mut out, j),
+            None => break,
+        }
+    }
+    out
+}

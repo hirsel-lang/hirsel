@@ -1,0 +1,206 @@
+// Dispatch, stack-traffic and capture census of one pinned binary running one workload. Every
+// cell says how it was observed: counted in the code (static), counted by a counting
+// instrument while the workload ran (dynamic), sampled while it ran (dynamic weight) or not
+// observable at all (unavailable, with the reason). A sampled weight is never a count: no
+// constructor turns samples into executions, so a branch count can come only from a counter.
+
+pub const TARGET: String = "x86_64-unknown-linux-gnu"
+
+/// What a census is pinned to: the producer that built the binary (its own image digest), the
+/// source revision the binary was built from, the binary's digest and its target.
+pub type Pins: key {
+    producer: String,
+    source: String,
+    binary: String,
+    target: String
+}
+
+pub type PinError: key = BadProducer | BadSource | BadBinary | SelfProduced | WrongTarget(String)
+
+pub fn check_pins(p: Pins) -> Result[(), PinError] {
+    if !digest(p.producer) {
+        return Error(BadProducer)
+    }
+    if !wire.is_hex(p.source, 40u64) {
+        return Error(BadSource)
+    }
+    if !digest(p.binary) {
+        return Error(BadBinary)
+    }
+    if p.producer == p.binary {
+        return Error(SelfProduced)
+    }
+    if p.target != TARGET {
+        return Error(WrongTarget(clone(p.target)))
+    }
+    Ok(())
+}
+
+fn digest(s: String) -> bool {
+    string.byte_len(s) == 71u64
+        && string.slice(s, 0u64, 7u64) == "sha256:"
+        && wire.is_hex(string.slice(s, 7u64, 71u64), 64u64)
+}
+
+pub type Kind: key = Dispatch | Spills | Captures
+
+pub fn kinds() -> List[Kind] {
+    [Dispatch, Spills, Captures]
+}
+
+pub type Basis: key = Static | Dynamic | Unavailable
+
+/// One sampled event of a run. Every recorded sample landed either in a function the image's
+/// debug information names (`attributed`) or anywhere else (`unresolved`: outside every
+/// function range, outside the image, or where ranges disagree). `lost` samples were dropped
+/// by the kernel buffer and `throttles` counts the episodes in which the kernel stopped
+/// sampling; neither is part of `samples`, and the samples a throttle cost are not known.
+pub type Weight: key {
+    event: String,
+    period: u64,
+    samples: u64,
+    attributed: u64,
+    unresolved: u64,
+    lost: u64,
+    throttles: u64
+}
+
+/// How one census metric was observed.
+///
+/// - `Counted(metric, n)`: n sites or instructions in the binary's code.
+/// - `Exact(metric, n)`: n events over the whole process, from a counting instrument.
+/// - `Sampled(w, metric, n)`: n of `w`'s attributed samples landed on the metric's
+///   instructions. It is a share of samples, not a number of executions.
+/// - `Gap(metric, reason)`: the metric cannot be observed with the tooling at hand.
+pub type Observed: key =
+    Counted(String, u64)
+    | Exact(String, u64)
+    | Sampled(Weight, String, u64)
+    | Gap(String, String)
+
+pub fn basis(o: Observed) -> Basis {
+    match o {
+        Counted(_, _) => Static,
+        Exact(_, _) => Dynamic,
+        Sampled(_, _, _) => Dynamic,
+        Gap(_, _) => Unavailable,
+    }
+}
+
+pub fn metric(o: Observed) -> String {
+    match o {
+        Counted(m, _) => clone(m),
+        Exact(m, _) => clone(m),
+        Sampled(w, m, _) => "\(w.event)/\(m)",
+        Gap(m, _) => clone(m),
+    }
+}
+
+pub type Cell: key {
+    kind: Kind,
+    observed: Observed
+}
+
+pub type Census: key {
+    pins: Pins,
+    workload: String,
+    cells: List[Cell]
+}
+
+pub type CensusError: key =
+    Pins(PinError)
+    | NoWorkload
+    | Unnamed(Kind)
+    | NoPeriod(String)
+    | Unpartitioned(String, u64, u64, u64)
+    | OverAttributed(String, String, u64, u64)
+    | NoReason(String)
+    | Uncovered(Kind)
+    | Duplicate(Kind, String)
+
+pub fn check_weight(w: Weight) -> Result[(), CensusError] {
+    if w.period == 0u64 {
+        return Error(NoPeriod(clone(w.event)))
+    }
+    match int.checked_add(w.attributed, w.unresolved) {
+        Some(n) => if n != w.samples {
+            return Error(Unpartitioned(clone(w.event), w.samples, w.attributed, w.unresolved))
+        },
+        None => return Error(Unpartitioned(clone(w.event), w.samples, w.attributed, w.unresolved)),
+    }
+    Ok(())
+}
+
+pub fn check_cell(c: Cell) -> Result[(), CensusError] {
+    let name = metric(c.observed)
+    if string.byte_len(name) == 0u64 {
+        return Error(Unnamed(c.kind))
+    }
+    match c.observed {
+        Sampled(w, m, n) => {
+            check_weight(w)?
+            if string.byte_len(m) == 0u64 {
+                return Error(Unnamed(c.kind))
+            }
+            if n > w.attributed {
+                return Error(OverAttributed(clone(w.event), clone(m), n, w.attributed))
+            }
+        },
+        Gap(_, why) => if string.byte_len(string.trim(why)) == 0u64 {
+            return Error(NoReason(clone(name)))
+        },
+        _ => (),
+    }
+    Ok(())
+}
+
+/// A census is accepted when its pins hold, every cell holds, no metric is reported twice for
+/// one kind, and every kind has at least one cell: a kind with nothing measurable must say so
+/// with a gap rather than be left out.
+pub fn check(c: Census) -> Result[(), CensusError] {
+    match check_pins(c.pins) {
+        Error(e) => return Error(Pins(e)),
+        Ok(()) => (),
+    }
+    if string.byte_len(c.workload) == 0u64 {
+        return Error(NoWorkload)
+    }
+    let mut seen: List[(Kind, String)] = list.new()
+    for cell in c.cells {
+        check_cell(cell)?
+        let key = (cell.kind, metric(cell.observed))
+        for s in seen {
+            if s == key {
+                return Error(Duplicate(cell.kind, metric(cell.observed)))
+            }
+        }
+        list.push(mut seen, take key)
+    }
+    for k in kinds() {
+        let mut covered = false
+        for cell in c.cells {
+            if cell.kind == k {
+                covered = true
+            }
+        }
+        if !covered {
+            return Error(Uncovered(k))
+        }
+    }
+    Ok(())
+}
+
+/// The bases a kind was observed on, each once, in Static, Dynamic, Unavailable order.
+pub fn bases(c: Census, k: Kind) -> List[Basis] {
+    let mut out: List[Basis] = list.new()
+    let all: List[Basis] = [Static, Dynamic, Unavailable]
+    for b in all {
+        for cell in c.cells {
+            if cell.kind == k && basis(cell.observed) == b {
+                list.push(mut out, b)
+                break
+            }
+        }
+    }
+    out
+}
