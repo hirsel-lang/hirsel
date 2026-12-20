@@ -1,0 +1,421 @@
+// What Direct emits for small scoped kernels on both targets: divides, failure checks,
+// frame accesses, register copies and allocation calls, each counted from the selected
+// plan and bounded by today's cost, and each kernel run on inputs that need the counted
+// operation. AArch64 runs on the model executor of the AArch64 laws; the same kernels
+// compiled into this package run on the host through `cost_kernels_run_on_the_host`.
+// Expected values are worked by hand.
+
+const COST_KERNELS: String =
+    #|fn words_for(names: u64) -> u64 {
+    #|    let whole = names / 64
+    #|    let w = if names % 64 == 0 {
+    #|        whole
+    #|    } else {
+    #|        whole + 1
+    #|    }
+    #|    if w == 0 {
+    #|        1
+    #|    } else {
+    #|        w
+    #|    }
+    #|}
+    #|
+    #|fn per(names: u64, by: u64) -> u64 {
+    #|    names / by + names % by
+    #|}
+    #|
+    #|fn signed_words(n: i64) -> i64 {
+    #|    n / 64 + n % 64
+    #|}
+    #|
+    #|fn doubled(a: u64, b: u64) -> u64 {
+    #|    (a + b) + (a + b)
+    #|}
+    #|
+    #|fn mix(a: u64, b: u64) -> u64 {
+    #|    a * 31 + b
+    #|}
+    #|
+    #|fn kept(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    #|    let s = mix(a, b)
+    #|    let t = mix(c, d)
+    #|    s + t + a + b + c + d
+    #|}
+    #|
+    #|fn fib(n: u64) -> u64 {
+    #|    let mut a = 0u64
+    #|    let mut b = 1u64
+    #|    for _ in 0u64 .. n {
+    #|        let c = a + b
+    #|        a = b
+    #|        b = c
+    #|    }
+    #|    a
+    #|}
+    #|
+    #|fn built(n: u64) -> u64 {
+    #|    let mut xs: List[u64] = list.with_capacity(n)
+    #|    for i in 0u64 .. n {
+    #|        list.push(mut xs, i)
+    #|    }
+    #|    list.len(xs)
+    #|}
+
+fn cost_name(i: u64) -> String {
+    let names = ["words_for", "per", "signed_words", "doubled", "mix", "kept", "fib", "built"]
+    clone(names[i])
+}
+
+type Cost: key {
+    divides: u64,
+    checks: u64,
+    spills: u64,
+    copies: u64,
+    allocations: u64
+}
+
+fn no_cost() -> Cost {
+    Cost(divides: 0, checks: 0, spills: 0, copies: 0, allocations: 0)
+}
+
+fn cost_bodies(text: String) -> List[ir.Body] {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let mut m = match check.read(take raw, 1048576) {
+        Ok(take m) => m,
+        Error(_) => fail("unread kernels"),
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("refused kernels: \(r.message)"),
+    }
+    let mut shared = lower.program(m, c)
+    let mut bodies: List[ir.Body] = list.new()
+    for i in 0u64 .. list.len(c.signatures) {
+        match lower.function(m, c, i, mut shared) {
+            Ok(take b) => list.push(mut bodies, take b),
+            Error(e) => fail("unlowered kernel \(i): \(e)"),
+        }
+    }
+    bodies
+}
+
+fn allocating(k: u32) -> bool {
+    if k < direct.FIRST_RUNTIME {
+        return false
+    }
+    let names = direct.runtime_names()
+    let i: u64 = int.widen(k - direct.FIRST_RUNTIME)
+    i < list.len(names)
+        && (names[i] == "list_new" || names[i] == "list_reserve" || names[i] == "map_alloc")
+}
+
+fn x86_cost(p: machine.Plan) -> Cost {
+    let mut n = no_cost()
+    for b in p.blocks {
+        for op in b.ops {
+            match op {
+                machine.Wide(op: machine.UDiv) | machine.Wide(op: machine.SDiv) => {
+                    n.divides += 1
+                }
+                machine.Branch(cond: _, to: to) => {
+                    if let machine.Fail(inst: _) = p.blocks[to].kind {
+                        n.checks += 1
+                    }
+                }
+                machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) => {
+                    n.copies += 1
+                }
+                machine.Move(dst: _, src: _) => {
+                    n.spills += 1
+                }
+                machine.Call(member.Runtime(k)) => {
+                    if allocating(k) {
+                        n.allocations += 1
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    n
+}
+
+fn framed_access(rn: u8) -> bool {
+    rn == aarch64.SP || rn == aarch64.FAR
+}
+
+fn arm_cost(p: direct_aarch64.Plan) -> Cost {
+    let mut n = no_cost()
+    for b in p.blocks {
+        for op in b.ops {
+            match op {
+                direct_aarch64.Do(aarch64.Divide(signed: _, width: _, rd: _, rn: _, rm: _)) => {
+                    n.divides += 1
+                }
+                direct_aarch64.Do(aarch64.Scaled(access: _, size: _, rt: _, rn: rn, offset: _)) => {
+                    if framed_access(rn) {
+                        n.spills += 1
+                    }
+                }
+                direct_aarch64.Do(
+                    aarch64.Unscaled(access: _, size: _, rt: _, rn: rn, offset: _),
+                ) => {
+                    if framed_access(rn) {
+                        n.spills += 1
+                    }
+                }
+                direct_aarch64.Quad(load: _, rt: _, rn: _, offset: _) => {
+                    n.spills += 2
+                }
+                direct_aarch64.Do(
+                    aarch64.LogicReg(
+                        op: aarch64.Orr,
+                        invert: false,
+                        width: _,
+                        rd: _,
+                        rn: rn,
+                        rm: _,
+                        shift: _,
+                        amount: 0,
+                    ),
+                ) => {
+                    if rn == aarch64.ZR {
+                        n.copies += 1
+                    }
+                }
+                direct_aarch64.Goto(toward: toward, to: to) => {
+                    if toward != aarch64.Jump && toward != aarch64.Link {
+                        if let machine.Fail(inst: _) = p.blocks[to].kind {
+                            n.checks += 1
+                        }
+                    }
+                }
+                direct_aarch64.Call(member.Runtime(k)) => {
+                    if allocating(k) {
+                        n.allocations += 1
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    n
+}
+
+fn shown(c: Cost) -> String {
+    "(\(c.divides), \(c.checks), \(c.spills), \(c.copies), \(c.allocations))"
+}
+
+fn cost(divides: u64, checks: u64, spills: u64, copies: u64, allocations: u64) -> Cost {
+    Cost(divides: divides, checks: checks, spills: spills, copies: copies, allocations: allocations)
+}
+
+// Within `ceiling`, the cost Direct emits today, and at least `floor`, the operations the
+// kernel needs on its inputs: a variable divisor's divide and zero check, each distinct
+// overflow, an allocation for a list that grows.
+fn bounded(target: String, i: u64, got: Cost, ceiling: Cost, floor: Cost) {
+    let over = got.divides > ceiling.divides
+        || got.checks > ceiling.checks
+        || got.spills > ceiling.spills
+        || got.copies > ceiling.copies
+        || got.allocations > ceiling.allocations
+    let under = got.divides < floor.divides
+        || got.checks < floor.checks
+        || got.spills < floor.spills
+        || got.copies < floor.copies
+        || got.allocations < floor.allocations
+    if over || under {
+        fail(
+            "\(target) \(cost_name(i)) emits \(shown(got)), outside \(shown(floor))..\(shown(ceiling))",
+        )
+    }
+}
+
+fn floors() -> List[Cost] {
+    [
+        no_cost(),
+        cost(1, 1, 0, 0, 0),
+        no_cost(),
+        cost(0, 2, 0, 0, 0),
+        cost(0, 1, 0, 0, 0),
+        cost(0, 1, 0, 0, 0),
+        cost(0, 1, 0, 0, 0),
+        cost(0, 0, 0, 0, 1),
+    ]
+}
+
+fn x86_ceilings() -> List[Cost] {
+    [
+        cost(2, 3, 1, 27, 0),
+        cost(2, 3, 1, 13, 0),
+        cost(2, 4, 1, 15, 0),
+        cost(0, 3, 1, 12, 0),
+        cost(0, 2, 1, 10, 0),
+        cost(0, 7, 17, 12, 0),
+        cost(0, 2, 1, 16, 0),
+        cost(0, 5, 17, 28, 3),
+    ]
+}
+
+fn arm_ceilings() -> List[Cost] {
+    [
+        cost(2, 3, 5, 15, 0),
+        cost(2, 3, 5, 15, 0),
+        cost(2, 4, 7, 14, 0),
+        cost(0, 3, 5, 14, 0),
+        cost(0, 2, 4, 11, 0),
+        cost(0, 7, 23, 14, 0),
+        cost(0, 2, 4, 10, 0),
+        cost(0, 5, 19, 18, 3),
+    ]
+}
+
+// Each kernel's runs: function index, arguments, value and failure status, worked by hand.
+// 2^64 - 1 is 64 * (2^58 - 1) + 63, so it needs 2^58 words; fib(93) overflows computing
+// fib(94) on its last pass, while fib(92) is 7540113804746346429.
+fn cost_runs() -> List[(u64, List[u64], u64, u64)] {
+    [
+        (0u64, [0u64], 1u64, 0u64),
+        (0, [1], 1, 0),
+        (0, [63], 1, 0),
+        (0, [64], 1, 0),
+        (0, [65], 2, 0),
+        (0, [128], 2, 0),
+        (0, [ALL], 1 << 58, 0),
+        (1, [100, 7], 16, 0),
+        (1, [64, 64], 1, 0),
+        (1, [ALL, 64], (1 << 58) - 1 + 63, 0),
+        (1, [5, 0], 0, ZERO_DIV),
+        (2, [63], 63, 0),
+        (2, [64], 1, 0),
+        (2, [minus(64)], minus(1), 0),
+        (2, [minus(65)], minus(2), 0),
+        (2, [MIN], minus(1 << 57), 0),
+        (2, [MAX], (1 << 57) + 62, 0),
+        (3, [1, 2], 6, 0),
+        (3, [1 << 62, 0], 1 << 63, 0),
+        (3, [1 << 63, 0], 0, OVER),
+        (3, [ALL, 1], 0, OVER),
+        (5, [1, 2, 3, 4], 140, 0),
+        (5, [1 << 60, 0, 0, 0], 0, OVER),
+        (6, [0], 0, 0),
+        (6, [10], 55, 0),
+        (6, [92], 7540113804746346429, 0),
+        (6, [93], 0, OVER),
+    ]
+}
+
+@test
+fn direct_x86_emitted_costs_stay_within_todays_ceilings() -> Result[(), ()] {
+    let bodies = cost_bodies(COST_KERNELS)
+    let ceilings = x86_ceilings()
+    let low = floors()
+    for i in 0u64 .. list.len(bodies) {
+        let p = match direct.select(bodies[i]) {
+            Ok(take p) => p,
+            Error(_) => fail("x86 selection refused \(cost_name(i))"),
+        }
+        assert(direct_check.plan(bodies[i], p) == Ok(()))
+        bounded("x86-64", i, x86_cost(p), ceilings[i], low[i])
+    }
+    Ok(())
+}
+
+@test
+fn direct_aarch64_emitted_costs_stay_within_todays_ceilings_and_run() -> Result[(), ()] {
+    let bodies = cost_bodies(COST_KERNELS)
+    let ceilings = arm_ceilings()
+    let low = floors()
+    for i in 0u64 .. list.len(bodies) {
+        bounded("aarch64", i, arm_cost(arm_plan_of(bodies[i])), ceilings[i], low[i])
+    }
+    // `built` calls the list runtime, which the model executor does not provide.
+    let l = source_link(COST_KERNELS)
+    for (i, args, value, status) in cost_runs() {
+        let x = returned(execute(l.image, l.starts[1 + i], args, 1000))
+        if x[0] != value || x[1] != status {
+            fail("aarch64 \(cost_name(i)) gave (\(x[0]), \(x[1])), not (\(value), \(status))")
+        }
+    }
+    Ok(())
+}
+
+fn cost_words_for(names: u64) -> u64 {
+    let whole = names / 64
+    let w = if names % 64 == 0 {
+        whole
+    } else {
+        whole + 1
+    }
+    if w == 0 {
+        1
+    } else {
+        w
+    }
+}
+
+fn cost_per(names: u64, by: u64) -> u64 {
+    names / by + names % by
+}
+
+fn cost_signed_words(n: i64) -> i64 {
+    n / 64 + n % 64
+}
+
+fn cost_doubled(a: u64, b: u64) -> u64 {
+    (a + b) + (a + b)
+}
+
+fn cost_mix(a: u64, b: u64) -> u64 {
+    a * 31 + b
+}
+
+fn cost_kept(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let s = cost_mix(a, b)
+    let t = cost_mix(c, d)
+    s + t + a + b + c + d
+}
+
+fn cost_fib(n: u64) -> u64 {
+    let mut a = 0u64
+    let mut b = 1u64
+    for _ in 0u64 .. n {
+        let c = a + b
+        a = b
+        b = c
+    }
+    a
+}
+
+fn cost_built(n: u64) -> u64 {
+    let mut xs: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut xs, i)
+    }
+    list.len(xs)
+}
+
+// The kernels above as this package compiles them, so `hirsel test --backend direct` runs
+// them on the host. A test cannot outlive a failure, so only the passing runs are here.
+@test
+fn cost_kernels_run_on_the_host() -> Result[(), ()] {
+    for (i, args, value, status) in cost_runs() {
+        if status != 0 {
+            continue
+        }
+        let got = match i {
+            0 => cost_words_for(args[0]),
+            1 => cost_per(args[0], args[1]),
+            2 => bits_of(cost_signed_words(signed_of(args[0]))),
+            3 => cost_doubled(args[0], args[1]),
+            5 => cost_kept(args[0], args[1], args[2], args[3]),
+            _ => cost_fib(args[0]),
+        }
+        if got != value {
+            fail("host \(cost_name(i)) gave \(got), not \(value)")
+        }
+    }
+    assert(cost_built(0) == 0 && cost_built(5) == 5 && cost_built(1000) == 1000)
+    Ok(())
+}
