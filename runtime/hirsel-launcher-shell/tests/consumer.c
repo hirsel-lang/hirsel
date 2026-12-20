@@ -170,9 +170,87 @@ static void processes(W dir, Result fixture) {
     close((int)file);
 }
 
+static W startup_report(W status) {
+    W pages[12288 / sizeof(W)] = {0};
+    List buf = {pages,sizeof pages,sizeof pages}, *b = &buf;
+    CALL(26,ARG(b));
+    W n = ok();
+    assert(n > 0 && n < 4096 && *(char *)pages == '/');
+    List path = {pages,n,n};
+    CALL(27,ARG(path));
+    assert(ok() == 1);
+    char *cache = (char *)pages + 4096;
+    assert(cache[0] == 1 && !strcmp(cache+1,"/test-cache"));
+    W *report = pages + 8192 / sizeof(W);
+    assert(report[0] == (W)getpid() && report[1] == status);
+    assert((report[2] != 0) == (status == 1));
+    return report[2];
+}
+
+static void report_cases(char *stamp, char *digest) {
+    char *env[] = {"HIRSEL_CACHE_DIR=/test-cache",NULL,NULL};
+    char request[] = "HIRSEL_LAW_REPORT_WRITE\0{\"phase\":\"test\"}\n";
+    List line = TEXT(request), *b = &line;
+    hirsel_core_boot(env,stamp,digest);
+    startup_report(0);
+    CALL(26,ARG(b));
+    assert(r.tag == 1 && r.a == 3);
+
+    assert(!symlink("missing","report-link") && !mkfifo("report-pipe",0600));
+    int shared = open("shared",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(shared >= 0 && !close(shared) && !link("shared","other"));
+    char *bad[] = {"HIRSEL_LAW_REPORT=missing/child","HIRSEL_LAW_REPORT=.",
+                   "HIRSEL_LAW_REPORT=shared","HIRSEL_LAW_REPORT=/dev/null",
+                   "HIRSEL_LAW_REPORT=report-link","HIRSEL_LAW_REPORT=report-pipe"};
+    for (size_t i=0; i<sizeof bad/sizeof *bad; i++) {
+        env[1] = bad[i];
+        hirsel_core_boot(env,stamp,digest);
+        startup_report(2);
+        CALL(26,ARG(b));
+        assert(r.tag == 1 && r.a == 3);
+    }
+    assert(access("missing",F_OK) && errno == ENOENT);
+    env[1] = "HIRSEL_LAW_REPORT=report";
+    hirsel_core_boot(env,stamp,digest);
+    char legacy[8192] = {0};
+    List buf = {legacy,sizeof legacy,sizeof legacy}, *old = &buf;
+    CALL(26,ARG(old));
+    assert(ok() && legacy[4096] == 1 && !strcmp(legacy+4097,"/test-cache"));
+    assert(access("report",F_OK) && errno == ENOENT);
+    W token = startup_report(1);
+    struct stat s, held;
+    assert(!stat("report",&s) && (s.st_mode & 0777) == 0600);
+    int fd = 3;
+    while (fd < 64 && (fstat(fd,&held) || held.st_dev != s.st_dev || held.st_ino != s.st_ino)) fd++;
+    assert(fd < 64 && fcntl(fd,F_GETFD) == FD_CLOEXEC);
+    assert((fcntl(fd,F_GETFL) & (O_APPEND|O_ACCMODE)) == (O_APPEND|O_WRONLY));
+    assert(!rename("report","held"));
+    assert(startup_report(1) == token && access("report",F_OK));
+    CALL(26,ARG(b));
+    assert(ok() == line.n - 24);
+    line.n--;
+    CALL(26,ARG(b));
+    assert(r.tag == 1 && r.a == 4 && r.b == EINVAL);
+    line = TEXT("HIRSEL_LAW_REPORT_WRITE\0{}\n{}\n");
+    CALL(26,ARG(b));
+    assert(r.tag == 1 && r.a == 4 && r.b == EINVAL);
+    env[1] = "HIRSEL_LAW_REPORT=held";
+    hirsel_core_boot(env,stamp,digest);
+    assert(fcntl(fd,F_GETFD) == -1 && errno == EBADF);
+    startup_report(1);
+    line = TEXT("HIRSEL_LAW_REPORT_WRITE\0{}\n");
+    CALL(26,ARG(b));
+    assert(ok() == 3);
+    char contents[64] = {0};
+    int readback = open("held",O_RDONLY);
+    const char expected[] = "{\"phase\":\"test\"}\n{}\n";
+    assert(readback >= 0 && read(readback,contents,sizeof contents) == sizeof expected - 1);
+    assert(!strcmp(contents,expected));
+    close(readback);
+    puts("startup report pages, refusal, retained append and cleanup passed");
+}
+
 int main(int argc, char **argv, char **envp) {
-    (void)argc;
-    (void)argv;
     assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI03",16));
     assert(hirsel_launcher_abi.count == 35 && hirsel_launcher_abi.version == 1);
     for (int i=0;i<35;i++) assert(hirsel_launcher_abi.slot[i]);
@@ -181,7 +259,9 @@ int main(int argc, char **argv, char **envp) {
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
     assert(!failures);
     puts("31/31 bare Hirsel slot checks passed");
+    report_cases(stamp,digest);
     hirsel_core_boot(envp,stamp,digest);
+    if (argc == 2 && !strcmp(argv[1],"--report-only")) return 0;
     W first = CALL(3);
     assert(first && CALL(3) >= first);
     W cpus = CALL(11);
