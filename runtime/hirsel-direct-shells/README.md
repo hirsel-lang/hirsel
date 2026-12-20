@@ -154,7 +154,7 @@ query (cell 1 in region `UINT64_MAX`).
 ## Direct host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 mode 4 and ops 232, 234 and 236 require handle zero.
+takes a Net handle. Op 224 mode 4 and ops 232, 234, 236 and 239 require handle zero.
 Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
@@ -184,6 +184,23 @@ pointers. TLS keys are borrowed Secret designations.
 | 238 | 1 | scram_final_len | key, client_first*, server_first* | client-final byte length | 0 |
 | 238 | 2 | scram_verify | server_final* | 1 valid, 0 invalid | 0 |
 | 238 | 3 | scram_close | 0 | 0 | 0 |
+| 239 | 0 | resource_alloc | n, alignment, storage, grant | pointer or requested bytes | available bytes on Capacity |
+| 239 | 1 | resource_free | p, storage | 0 | 0 |
+| 239 | 2 | finalizer_begin | p | 0 | 0 |
+| 239 | 3 | finalizer_end | p | 0 | 0 |
+| 239 | 4 | channel_sender | p | retained sender | 0 |
+
+The global ELF function `hirsel_core_resource_io` marks support for op 239.
+The compiler lends the operand words for the call. A nonzero handle, null
+operand, unknown mode, zero or non-power-of-two alignment, or null object
+pointer returns `(value, error, written) = (0, 1, 0)`. Status and kind are
+always zero. Success sets error and written to zero.
+
+Mode 0 allocates `n` bytes and charges `storage + 32 + grant`. Capacity
+returns `(requested, 2, available)` from the allocator. Modes 2 and 3 enter
+and leave the resource's finalizer grant. Mode 1 consumes the allocation
+and requires its original storage charge. Mode 4 borrows a live channel
+pointer and returns a sender reference that the caller must drop.
 
 The global function `hirsel_core_scram_io` marks support for op 238 (TLS-6).
 Modes 0 and 1 require a zero handle and a verified TLS write half as
