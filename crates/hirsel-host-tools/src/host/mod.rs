@@ -2,10 +2,12 @@
 mod darwin;
 #[cfg(target_os = "linux")]
 mod linux;
+mod publish;
 #[cfg(target_os = "macos")]
 pub use darwin::*;
 #[cfg(target_os = "linux")]
 pub use linux::*;
+pub use publish::{durable_publish, durable_publish_new, sync_dir};
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};

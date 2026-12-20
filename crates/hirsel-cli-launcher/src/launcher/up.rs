@@ -295,9 +295,9 @@ fn publish_install_file(
         .set_permissions(fs::Permissions::from_mode(mode))?;
     let (_, staged) = tmp.into_parts();
     if replace {
-        hirsel_durable_publish::durable_publish(&staged, &path)?;
+        hirsel_host_tools::durable_publish(&staged, &path)?;
     } else {
-        hirsel_durable_publish::durable_publish_new(&staged, &path)?;
+        hirsel_host_tools::durable_publish_new(&staged, &path)?;
     }
     staged.keep()?;
     Ok(())

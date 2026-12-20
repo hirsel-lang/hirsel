@@ -1,7 +1,7 @@
 use super::session::{Attempt, ClassAssetReuse, Event, ManifestFile, PackageRoot};
 use super::{Images, Launcher};
 use hirsel_core_ids::hex;
-use hirsel_durable_publish::durable_publish;
+use hirsel_host_tools::durable_publish;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};

@@ -407,7 +407,7 @@ class Cycle(unittest.TestCase):
         return self.state()
 
     def test_unchanged_head_is_due_when_a_reviewed_leaf_needs_its_next_uncached_check(self):
-        label = "//:hirsel-zstd-unittest"
+        label = "//:hirsel-data-unittest"
         today = entry.sentinel_depot.utc_day()
         rotation = entry.sentinel_depot.rot_day(label, today)
         claim = {"rotation": rotation}

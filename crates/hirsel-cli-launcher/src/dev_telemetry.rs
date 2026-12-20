@@ -188,7 +188,7 @@ impl Session {
             ));
         }
         let (_, staged) = file.into_parts();
-        hirsel_durable_publish::durable_publish(&staged, &self.0.file)?;
+        hirsel_host_tools::durable_publish(&staged, &self.0.file)?;
         staged.keep()?;
         Ok(())
     }

@@ -612,7 +612,7 @@ pub use admission::{
 };
 
 /// One assembly's compilation work, as `launcher.Work` carries it.
-pub use hirsel_meter::trace::AssemblyWork as Work;
+pub use hirsel_code_admission::trace::AssemblyWork as Work;
 
 #[path = "wanted.rs"]
 mod wanted;

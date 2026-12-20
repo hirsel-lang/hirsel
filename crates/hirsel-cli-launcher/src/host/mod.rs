@@ -341,7 +341,8 @@ pub(crate) fn set_software_timestamping_flags(socket: &std::net::TcpStream, flag
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> = Some(hirsel_bundled::DARWIN_LLVM_LIBRARY);
+pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> =
+    Some(hirsel_pkg::bundled::DARWIN_LLVM_LIBRARY);
 #[cfg(not(target_os = "macos"))]
 pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> = None;
 

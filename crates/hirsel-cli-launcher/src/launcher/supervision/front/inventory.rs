@@ -1,7 +1,7 @@
 use crate::launcher::pack_host::front::{EndStatus, Owner, Publication, Receipt, Side};
 use crate::launcher::session::{Wire, malformed};
 use hirsel_core_ids::hex;
-use hirsel_durable_publish::{durable_publish, durable_publish_new};
+use hirsel_host_tools::{durable_publish, durable_publish_new};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

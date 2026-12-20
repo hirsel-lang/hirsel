@@ -78,8 +78,8 @@ pub fn host(
     let path = |name: &str| state.join(name).to_string_lossy().into_owned();
     options.extend([
         LauncherOption::HostState(state.to_string_lossy().into_owned()),
-        LauncherOption::Control(path(hirsel_bundled::LAUNCHER_SOCKET)),
-        LauncherOption::OperatorListen(path(hirsel_bundled::OPERATOR_SOCKET)),
+        LauncherOption::Control(path(hirsel_pkg::bundled::LAUNCHER_SOCKET)),
+        LauncherOption::OperatorListen(path(hirsel_pkg::bundled::OPERATOR_SOCKET)),
     ]);
     crate::launcher::run(
         compiler,

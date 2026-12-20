@@ -308,7 +308,7 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        hirsel_zstd::encode(&builder.encode(), 3).unwrap()
+        hirsel_pkg::zstd::encode(&builder.encode(), 3).unwrap()
     }
 
     pub fn pack(&mut self) {

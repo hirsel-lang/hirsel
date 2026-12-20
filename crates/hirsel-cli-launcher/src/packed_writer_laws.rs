@@ -63,7 +63,7 @@ fn invalid_compiler_replies_do_not_become_products() {
             digest: hirsel_mod::digest(bytes),
             len,
             built: false,
-            work: hirsel_meter::trace::AssemblyWork::default(),
+            work: hirsel_code_admission::trace::AssemblyWork::default(),
         });
         let (client, mut compiler) = UnixStream::pair().unwrap();
         let response = build(
@@ -103,7 +103,7 @@ fn metadata_round_trips_nonzero_assembly_work_into_tally() {
         .write_all(bytes)
         .unwrap();
     sealed.seal().unwrap();
-    let expected_work = hirsel_meter::trace::AssemblyWork {
+    let expected_work = hirsel_code_admission::trace::AssemblyWork {
         app_partitions_lowered: 4,
         installed_object_reads: 12,
         std_lowered: 1,
@@ -118,7 +118,7 @@ fn metadata_round_trips_nonzero_assembly_work_into_tally() {
         work: expected_work,
     });
     let (client, mut compiler) = UnixStream::pair().unwrap();
-    let tally = hirsel_meter::trace::tally();
+    let tally = hirsel_code_admission::trace::tally();
     let product = build(
         client,
         root,
@@ -140,7 +140,7 @@ fn metadata_round_trips_nonzero_assembly_work_into_tally() {
     .unwrap()
     .unwrap();
     assert_eq!(product.meta.work, expected_work);
-    hirsel_meter::trace::record_work(product.meta.work);
+    hirsel_code_admission::trace::record_work(product.meta.work);
     assert_eq!(tally.work(), expected_work);
 }
 

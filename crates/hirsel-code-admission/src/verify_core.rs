@@ -159,7 +159,7 @@ impl VerifyCore<'_> {
             return Ok(());
         }
         let before = Cost::remaining(budget);
-        hirsel_meter::trace::count("admission body WF checks", 1);
+        crate::trace::count("admission body WF checks", 1);
         hirsel_core_ir::wf::metering_with_budget(&body.module, budget)?;
         if let Some((rows, key)) = verdict {
             let checked = (key, Cost::measured(before, budget));

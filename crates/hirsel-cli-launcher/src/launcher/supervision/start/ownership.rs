@@ -41,7 +41,7 @@ impl Term {
         file.write_all(&Sha256::digest(&bytes))?;
         file.write_all(&bytes)?;
         let staged = file.into_temp_path();
-        hirsel_durable_publish::durable_publish(&staged, path)?;
+        hirsel_host_tools::durable_publish(&staged, path)?;
         staged.keep()?;
         Ok(())
     }

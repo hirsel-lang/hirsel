@@ -16,28 +16,29 @@ pub fn decompress_pack(
     max_bytes: usize,
     scratch: &Debit<'_>,
 ) -> Result<Vec<u8>, AdmissionError> {
-    use hirsel_zstd::Refused;
-    let size = hirsel_zstd::recorded_size(frame, max_bytes).map_err(|refused| match refused {
-        Refused::OverCap { recorded, max } => AdmissionError::limit_with(
-            Limit::DecodeBytes,
-            LimitContext {
-                object_kind: Some(ObjectKind::Body),
-                hash: Some(pack_hash),
-                used: Some(recorded),
-                limit: Some(max as u64),
-                ..LimitContext::default()
-            },
-        ),
-        Refused::NoSize => {
-            AdmissionError::Malformed("packed closure frame records no content size")
-        }
-        Refused::Invalid(_) => AdmissionError::Malformed("invalid zstd packed closure frame"),
-    })?;
+    use hirsel_pkg::zstd::Refused;
+    let size =
+        hirsel_pkg::zstd::recorded_size(frame, max_bytes).map_err(|refused| match refused {
+            Refused::OverCap { recorded, max } => AdmissionError::limit_with(
+                Limit::DecodeBytes,
+                LimitContext {
+                    object_kind: Some(ObjectKind::Body),
+                    hash: Some(pack_hash),
+                    used: Some(recorded),
+                    limit: Some(max as u64),
+                    ..LimitContext::default()
+                },
+            ),
+            Refused::NoSize => {
+                AdmissionError::Malformed("packed closure frame records no content size")
+            }
+            Refused::Invalid(_) => AdmissionError::Malformed("invalid zstd packed closure frame"),
+        })?;
     let mut out = Vec::new();
     scratch.reserve(&mut out, size).map_err(|e| {
         AdmissionError::from(e).with_limit_context(None, Some(ObjectKind::Body), Some(pack_hash))
     })?;
-    hirsel_zstd::decode_into(&mut out, frame, size)
+    hirsel_pkg::zstd::decode_into(&mut out, frame, size)
         .map_err(|_| AdmissionError::Malformed("invalid zstd packed closure frame"))?;
     Ok(out)
 }
@@ -261,13 +262,13 @@ pub(super) fn stream_verify_bodies(
                 |idx, summary| slots[idx] = Some(summary),
             )?
         {
-            hirsel_meter::trace::count("admission packs reused", 1);
-            hirsel_meter::trace::count("admission pairs reused", members.len() as u64);
+            crate::trace::count("admission packs reused", 1);
+            crate::trace::count("admission pairs reused", members.len() as u64);
             continue;
         }
         let before = crate::verify_core::Cost::remaining(budget);
-        hirsel_meter::trace::count("admission packs decoded", 1);
-        hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
+        crate::trace::count("admission packs decoded", 1);
+        crate::trace::count("admission pairs decoded", members.len() as u64);
         let chunk_scratch = budget.scratch();
         let pack = decode_pack(&compressed, pack_ref.hash, &chunk_scratch).map_err(|e| {
             e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
@@ -356,7 +357,7 @@ pub(super) fn stream_verify_bodies(
         }
     }
 
-    hirsel_meter::trace::count(
+    crate::trace::count(
         "admission packed pairs replayed",
         frames.replayed_packed_pairs,
     );
@@ -376,7 +377,7 @@ pub(super) fn unpack_verified_body(
     body: &ObjectRef,
     wire: &Debit<'_>,
 ) -> Result<Vec<u8>, AdmissionError> {
-    hirsel_meter::trace::count("admission pack bodies unpacked", 1);
+    crate::trace::count("admission pack bodies unpacked", 1);
     let bytes = pack
         .unpack_body(entry, body.len, wire)
         .map_err(|e| {

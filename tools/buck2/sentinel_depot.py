@@ -14,7 +14,7 @@ DOMAIN = BUCK_LEAF
 SENTINEL_JOBS = 16
 # These libtest bodies consume fixed inputs. Host service, I/O,
 # simulation and other unreviewed suites continue to run on every cycle.
-ELIGIBLE = {"//:hirsel-zstd-unittest", "//:hirsel-data-unittest"}
+ELIGIBLE = {"//:hirsel-data-unittest"}
 HEX = re.compile(r"[0-9a-f]{64}")
 
 

@@ -327,9 +327,15 @@ pub(super) fn assemble<'a>(
                         "packed compiler product identity mismatch".into(),
                     ));
                 }
-                hirsel_meter::trace::count("packed compiler builds", u64::from(product.meta.built));
-                hirsel_meter::trace::count("packed compiler hits", u64::from(!product.meta.built));
-                hirsel_meter::trace::record_work(product.meta.work);
+                hirsel_code_admission::trace::count(
+                    "packed compiler builds",
+                    u64::from(product.meta.built),
+                );
+                hirsel_code_admission::trace::count(
+                    "packed compiler hits",
+                    u64::from(!product.meta.built),
+                );
+                hirsel_code_admission::trace::record_work(product.meta.work);
                 let module = crate::checked_file::ReadBytes::open(&product.file, product.meta.len)
                     .map_err(|e| unassembled(&e))?;
                 let record = AssemblyRecord::new_packed(
@@ -556,7 +562,7 @@ fn describe_template(
     let decoded_bytes = ad.limits.decoded_bytes as u64;
     let root = record.recipe;
     let digest = record.digest;
-    let _phase = hirsel_meter::trace::span("admitted Describe");
+    let _phase = hirsel_code_admission::trace::span("admitted Describe");
     let deadline = hub.map_or(deadline, |hub| deadline.min(hub.deadline));
     let checkpoint = || {
         if cancel.load(Ordering::Relaxed)

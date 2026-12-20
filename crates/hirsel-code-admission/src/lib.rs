@@ -1,6 +1,7 @@
 pub mod app;
 mod archives;
 mod assembly_record;
+pub mod trace;
 pub use assembly_record::AssemblyRecord;
 mod closure;
 pub mod code_store;
@@ -375,7 +376,7 @@ fn verify_frames<A>(
         VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
         VerifyCore::Strict => None,
     };
-    let groups_phase = hirsel_meter::trace::span("admission groups");
+    let groups_phase = crate::trace::span("admission groups");
     let loose_groups = decode_rows(&recipe.groups, budget, |object, budget| {
         frames
             .group(object, trusted, budget, || {
@@ -390,7 +391,7 @@ fn verify_frames<A>(
     let (groups, group_hashes, group_is_loose, group_addresses) =
         packed::merge_groups(root, recipe, loose_groups, budget)?;
     drop(groups_phase);
-    let decode = hirsel_meter::trace::span("admission stream-verify bodies and contracts");
+    let decode = crate::trace::span("admission stream-verify bodies and contracts");
     let mut first_engine_err: Option<AdmissionError> = None;
     let mut first_wf_err: Option<AdmissionError> = None;
     let mut entry_candidate: Option<(usize, DecodedBody, std::sync::Arc<Annex>)> = None;
@@ -410,7 +411,7 @@ fn verify_frames<A>(
     )?;
     drop(decode);
     let identity_ids = frames.identity_ids(recipe, &bodies);
-    let bindings = hirsel_meter::trace::span("admission check bindings");
+    let bindings = crate::trace::span("admission check bindings");
     archives::check_foreign_archive_bindings(recipe, &budget.scratch(), &mut closure)
         .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::ForeignArchive), None))?;
     let entry_ref = entry_candidate

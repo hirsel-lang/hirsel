@@ -2,8 +2,6 @@
 //! them back: never past a byte cap the caller names. A frame's header is
 //! input, so its recorded size bounds nothing until it is checked against
 //! that cap, before anything is allocated for it.
-#[cfg(test)]
-hirsel_guard::install!();
 
 use std::fmt;
 use std::io;
@@ -105,7 +103,8 @@ pub fn decode_into(out: &mut Vec<u8>, frame: &[u8], size: usize) -> Result<(), R
 
 /// The content of `frame`, when it records a size of at most `max` and holds
 /// exactly that.
-pub fn decode_bounded(frame: &[u8], max: usize) -> Result<Vec<u8>, Refused> {
+#[cfg(test)]
+fn decode_bounded(frame: &[u8], max: usize) -> Result<Vec<u8>, Refused> {
     let size = recorded_size(frame, max)?;
     let mut out = Vec::with_capacity(size);
     decode_into(&mut out, frame, size)?;
@@ -114,8 +113,8 @@ pub fn decode_bounded(frame: &[u8], max: usize) -> Result<Vec<u8>, Refused> {
 
 /// A frame header (RFC 8878 §3.1.1) that records `size` bytes of content,
 /// followed by one empty last raw block: a frame whose header lies.
-#[doc(hidden)]
-pub fn forged_frame(size: u64) -> Vec<u8> {
+#[cfg(test)]
+fn forged_frame(size: u64) -> Vec<u8> {
     // Magic, then a descriptor with an 8-byte content size field (bits 7-6 =
     // 3) and the single-segment flag (bit 5), so no window descriptor.
     let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];

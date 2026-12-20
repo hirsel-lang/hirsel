@@ -305,7 +305,7 @@ impl Bootstrap {
         let own_operator = self
             .operator
             .is_none()
-            .then_some(hirsel_bundled::OPERATOR_SOCKET);
+            .then_some(hirsel_pkg::bundled::OPERATOR_SOCKET);
         for name in [
             Some(LINK_SOCKET),
             Some(super::journal::SOCKET),

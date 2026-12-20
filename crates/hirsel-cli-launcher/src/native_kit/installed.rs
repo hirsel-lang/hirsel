@@ -135,7 +135,7 @@ pub fn compose(
     Registration::default().write(stage.path())?;
     write(stage.path(), request, producer, target)?;
     read(stage.path(), request)?;
-    hirsel_durable_publish::durable_publish_new(stage.path(), root)
+    hirsel_host_tools::durable_publish_new(stage.path(), root)
 }
 
 fn write(

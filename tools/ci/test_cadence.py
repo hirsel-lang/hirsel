@@ -57,7 +57,7 @@ class DarwinGate(unittest.TestCase):
 
     def test_a_cancelled_run_does_not_count_as_tested(self):
         base = self.land("README.md")
-        middle = self.land("crates/hirsel-macho-input/src/lib.rs")
+        middle = self.land("crates/hirsel-code-admission/src/foreign/macho/input.rs")
         head = self.land("crates/hirsel-code-admission/src/lib.rs")
         self.assertTrue(self.due(head, [run(middle, conclusion="cancelled"), run(base)]))
 

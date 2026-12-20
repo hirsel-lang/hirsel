@@ -199,7 +199,7 @@ impl Admission {
         Ok(Self {
             protected: hirsel_rt_host::os::launcher_paths::LauncherPaths {
                 state: state.into(),
-                operator: state.join(hirsel_bundled::OPERATOR_SOCKET),
+                operator: state.join(hirsel_pkg::bundled::OPERATOR_SOCKET),
             },
             identity,
             tree_limits: TreeLimits::from(policy),
@@ -429,9 +429,9 @@ impl Worker {
                         }
                     }
                 };
-                let trace = hirsel_meter::trace::enabled();
+                let trace = hirsel_code_admission::trace::enabled();
                 if trace {
-                    hirsel_meter::trace::begin();
+                    hirsel_code_admission::trace::begin();
                 }
                 let note = work(
                     &admission,
@@ -452,7 +452,7 @@ impl Worker {
                     &tell,
                 );
                 if trace {
-                    hirsel_meter::trace::finish();
+                    hirsel_code_admission::trace::finish();
                 }
                 if let Some(note) = note {
                     tell(note);

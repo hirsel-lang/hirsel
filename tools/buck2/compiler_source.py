@@ -26,21 +26,19 @@ def toolchain_packages(reads, root: pathlib.Path) -> list[str]:
 
 
 def bundle_inputs(reads, root: pathlib.Path):
-    """The source inventories the bundled crate reads."""
+    """Installed package bindings, pinned archives and launcher settings."""
     reads.bytes(root / PRODUCT)
     directories = set(toolchain_packages(reads, root))
     helpers = hcfg.product(root / PRODUCT)["helpers"]
     directories.update(helper["package"] for helper in helpers.values() if "package" in helper)
+    paths = [TOOLCHAIN_MANIFEST, "core/vendor/**"]
+    paths.extend(f"core/programs/{name}/hirsel.hcfg" for name in sorted(directories))
+    return paths, [], {PRODUCT: "//tools/toolchain-dist:product.hcfg"}
+
+
+def prof_inputs(reads, root: pathlib.Path):
     std_manifest = "core/std/hirsel.hcfg"
     reads.bytes(root / std_manifest)
     sources = hcfg.read(root / std_manifest, "pkg_v1.Package")["sources"]
-    paths = [
-        "core/core/**/*.hirsel",
-        std_manifest,
-        TOOLCHAIN_MANIFEST,
-        "core/programs/runner/frame-schema.bin",
-        "core/vendor/**",
-    ]
-    paths.extend(f"core/programs/{name}/hirsel.hcfg" for name in sorted(directories))
-    paths.extend(f"core/std/{file}" for file, _ in sources)
-    return paths, ["core/core/tests/**", "core/std/tests/**"], {PRODUCT: "//tools/toolchain-dist:product.hcfg"}
+    paths = [std_manifest, *(f"core/std/{file}" for file, _ in sources)]
+    return paths, ["core/std/tests/**"], None

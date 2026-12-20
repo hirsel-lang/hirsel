@@ -738,7 +738,7 @@ impl<'a> Stage<'a> {
         };
         let stage = dir.join("publish.hprof");
         fs::write(&stage, &profile)?;
-        hirsel_durable_publish::durable_publish_new(&stage, &self.out)?;
+        hirsel_host_tools::durable_publish_new(&stage, &self.out)?;
         Ok(missing)
     }
 }

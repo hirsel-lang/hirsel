@@ -27,8 +27,8 @@ pub fn frame_reader_bytes() -> u64 {
 
 const FRAME_READ_BUFFER: usize = 8192;
 
-pub fn frame_encoder() -> Result<hirsel_zstd::Encoder, String> {
-    hirsel_zstd::Encoder::new(COMPRESSION_LEVEL, Some(WINDOW_LOG))
+pub fn frame_encoder() -> Result<crate::zstd::Encoder, String> {
+    crate::zstd::Encoder::new(COMPRESSION_LEVEL, Some(WINDOW_LOG))
 }
 
 impl PackageArchive {

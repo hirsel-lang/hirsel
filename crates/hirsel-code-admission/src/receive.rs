@@ -542,7 +542,7 @@ impl AdmissionStore {
             &Debit<'_>,
         ) -> Result<R, AdmissionError>,
     ) -> Result<AdmittedRelease<'_, R>, AdmissionError> {
-        let offer = hirsel_meter::trace::span("admission offer and reservation");
+        let offer = crate::trace::span("admission offer and reservation");
         let mut exchange = Exchange::new(connection, deadline);
         let (root, recipe_bytes) = exchange.recipe(limits.recipe_bytes)?;
         check_recipe_hash(&recipe_bytes, root)?;
@@ -585,7 +585,7 @@ impl AdmissionStore {
         let objects = listed_objects(root, &recipe, limits, &held)?;
         let mut reservation = self.reserve(root, objects, prepared, limits.outstanding, &held)?;
         drop(offer);
-        let transfer_span = hirsel_meter::trace::span("admission object transfer");
+        let transfer_span = crate::trace::span("admission object transfer");
         transfer(
             root,
             &mut exchange,
@@ -595,7 +595,7 @@ impl AdmissionStore {
         )?;
 
         drop(transfer_span);
-        let _verification = hirsel_meter::trace::span("admission verification");
+        let _verification = crate::trace::span("admission verification");
         let release = verify(root, recipe_bytes, recipe, &reservation, &held)
             .map_err(|e| e.with_limit_context(Some(root), None, None))?;
         exchange

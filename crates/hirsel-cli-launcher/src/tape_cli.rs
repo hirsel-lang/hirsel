@@ -261,7 +261,7 @@ fn write_staged_noclobber<T, E: From<io::Error>>(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let result = write(staged.as_file_mut())?;
     let (_, staged) = staged.into_parts();
-    hirsel_durable_publish::durable_publish_new(&staged, destination)?;
+    hirsel_host_tools::durable_publish_new(&staged, destination)?;
     staged.keep().map_err(io::Error::from)?;
     Ok(result)
 }

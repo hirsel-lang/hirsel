@@ -148,7 +148,6 @@ fn source_roots(sources: prof_job::Sources) -> SourceRoots {
             .into_iter()
             .map(|(package, root)| (package, PathBuf::from(root)))
             .collect(),
-        std: hirsel_bundled::STD_SOURCES,
         foreign: sources.foreign.map(PathBuf::from),
     }
 }

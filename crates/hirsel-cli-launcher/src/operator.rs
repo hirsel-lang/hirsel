@@ -538,7 +538,7 @@ pub(crate) fn check_state_for_uid(state: &Path, uid: u32) -> io::Result<()> {
 
 pub fn connect(state: &Path) -> io::Result<Connection> {
     check_state(state)?;
-    let stream = crate::host::connect_socket(state, hirsel_bundled::OPERATOR_SOCKET)?;
+    let stream = crate::host::connect_socket(state, hirsel_pkg::bundled::OPERATOR_SOCKET)?;
     let peer = peer_uid(&stream)?;
     let uid = operator_uid();
     if peer != uid {

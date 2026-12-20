@@ -1,7 +1,7 @@
+use crate::bundled::TOOLCHAIN;
 use crate::package_dir::module_path;
 use crate::package_manifest::name::{self as names, Version};
 use bytes::Bytes;
-use hirsel_bundled::TOOLCHAIN;
 use hirsel_core_ids::hirsel_version::{Core, HirselVersion};
 use hirsel_core_ids::{ContentHash, PackageId, Sha256Digest};
 use sha2::{Digest, Sha256};
@@ -85,13 +85,13 @@ pub fn toolchain_pins(closure: &BTreeSet<Id>) -> BTreeSet<(Id, Root)> {
 }
 
 pub fn is_vendored(root: Root) -> bool {
-    hirsel_bundled::PINNED
+    crate::bundled::PINNED
         .iter()
         .any(|(pinned, _)| *pinned == root.0)
 }
 
 pub fn vendored(root: Root) -> Option<Result<Library, String>> {
-    let (_, encoded) = hirsel_bundled::PINNED
+    let (_, encoded) = crate::bundled::PINNED
         .iter()
         .find(|(pinned, _)| *pinned == root.0)?;
     let encoded = Bytes::from_static(encoded);
@@ -103,7 +103,7 @@ pub fn vendored(root: Root) -> Option<Result<Library, String>> {
 }
 
 pub fn vendored_record(digest: [u8; 32]) -> Option<Root> {
-    hirsel_bundled::PINNED_RECORDS
+    crate::bundled::PINNED_RECORDS
         .iter()
         .find(|(source, _)| *source == digest)
         .map(|(_, root)| Root(*root))

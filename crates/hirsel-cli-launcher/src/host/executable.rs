@@ -27,7 +27,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
                 file.as_file()
                     .set_permissions(std::fs::Permissions::from_mode(mode))?;
                 let (_, staged) = file.into_parts();
-                hirsel_durable_publish::durable_publish(&staged, path)?;
+                hirsel_host_tools::durable_publish(&staged, path)?;
                 staged.keep()?;
                 Ok(())
             })

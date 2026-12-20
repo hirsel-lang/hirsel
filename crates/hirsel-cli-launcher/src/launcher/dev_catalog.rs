@@ -394,7 +394,7 @@ impl Launcher<DevImages> {
         // The launcher binds the operator listener owner-only, as it binds its own.
         let operator = crate::host::with_socket_path(
             &directory,
-            Path::new(hirsel_bundled::OPERATOR_SOCKET),
+            Path::new(hirsel_pkg::bundled::OPERATOR_SOCKET),
             |path| bootstrap::Operator::new(cli::bind_control(path)?),
         )?;
         let journal = crate::operator_cli::installed("fleet_janitor")?;
@@ -408,7 +408,7 @@ impl Launcher<DevImages> {
             program,
             state.to_owned(),
             control_name.into(),
-            (hirsel_bundled::OPERATOR_SOCKET.into(), Some(operator)),
+            (hirsel_pkg::bundled::OPERATOR_SOCKET.into(), Some(operator)),
             policy,
             bootstrap::CatalogSettings {
                 compiler,

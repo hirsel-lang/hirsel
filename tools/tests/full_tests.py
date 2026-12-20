@@ -68,7 +68,7 @@ class SignedQualificationTest(unittest.TestCase):
     def setUp(self):
         import sentinel_depot
         self.signed = sentinel_depot
-        self.label = "//:hirsel-zstd-unittest"
+        self.label = "//:hirsel-data-unittest"
         self.claim = dict(domain=sentinel_depot.DOMAIN, key="1" * 64, config="2" * 64, outcome="Passed")
         self.claim.update(label=self.label, platform=CONFIG, rotation=entry.qualification.rot_day(
             self.label, entry.qualification.utc_day()))

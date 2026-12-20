@@ -154,7 +154,7 @@ impl Publisher<'_> {
         let stage = self.scratch.join("publish.tmp");
         let _ = fs::remove_file(&stage);
         fs::write(&stage, &bytes)?;
-        let result = hirsel_durable_publish::durable_publish_new(&stage, out);
+        let result = hirsel_host_tools::durable_publish_new(&stage, out);
         if result.is_err() {
             let _ = fs::remove_file(&stage);
         }
@@ -166,9 +166,9 @@ impl Publisher<'_> {
         let _ = fs::remove_file(stage);
         fs::write(stage, &bytes)?;
         let result = if replace {
-            hirsel_durable_publish::durable_publish(stage, out)
+            hirsel_host_tools::durable_publish(stage, out)
         } else {
-            hirsel_durable_publish::durable_publish_new(stage, out)
+            hirsel_host_tools::durable_publish_new(stage, out)
         };
         if result.is_err() {
             let _ = fs::remove_file(stage);

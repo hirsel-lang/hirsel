@@ -86,7 +86,7 @@ pub(crate) struct Metadata {
     pub(crate) digest: ContentHash,
     pub(crate) len: u64,
     pub(crate) built: bool,
-    pub(crate) work: hirsel_meter::trace::AssemblyWork,
+    pub(crate) work: hirsel_code_admission::trace::AssemblyWork,
 }
 
 impl Metadata {
@@ -270,7 +270,7 @@ struct CachedEntry {
     toolchain: ContentHash,
     digest: ContentHash,
     len: u64,
-    work: hirsel_meter::trace::AssemblyWork,
+    work: hirsel_code_admission::trace::AssemblyWork,
     used: AtomicU64,
 }
 
@@ -550,7 +550,7 @@ impl Compiler {
                     toolchain,
                     digest: record.digest,
                     len: hmod.len() as u64,
-                    work: hirsel_meter::trace::AssemblyWork {
+                    work: hirsel_code_admission::trace::AssemblyWork {
                         app_partitions_lowered: body_count,
                         installed_object_reads: 0,
                         std_lowered: 0,
@@ -565,8 +565,11 @@ impl Compiler {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         let reply = match obtained {
             Ok(product) => {
-                hirsel_meter::trace::count("packed products built", u64::from(product.meta.built));
-                hirsel_meter::trace::count(
+                hirsel_code_admission::trace::count(
+                    "packed products built",
+                    u64::from(product.meta.built),
+                );
+                hirsel_code_admission::trace::count(
                     "packed products opened",
                     u64::from(!product.meta.built),
                 );

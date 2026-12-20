@@ -293,7 +293,7 @@ impl<I: Images> Launcher<I> {
         delegate: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
         let lock = lock(state)?;
-        let default_endpoint = state.join(hirsel_bundled::OPERATOR_SOCKET);
+        let default_endpoint = state.join(hirsel_pkg::bundled::OPERATOR_SOCKET);
         let cgroup_root = match lifecycle {
             Lifecycle::Leader => None,
             Lifecycle::Managed if !hirsel_host_tools::CGROUPS => {

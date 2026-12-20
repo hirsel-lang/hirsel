@@ -187,7 +187,7 @@ pub(super) fn work(
                 break (prefix, fetch, executor, summary_allowance, describe);
             }
             Ok(Order::Resume(next, at, until)) => {
-                let _reuse = hirsel_meter::trace::span("admission approval reuse");
+                let _reuse = hirsel_code_admission::trace::span("admission approval reuse");
                 attempt = next;
                 deadline = until;
                 directory = at;
@@ -221,7 +221,7 @@ pub(super) fn work(
     };
     let fail = |why| Some(Note::Failed(id, attempt, why));
     let build = Instant::now();
-    let tally = hirsel_meter::trace::tally();
+    let tally = hirsel_code_admission::trace::tally();
     let publish = |record: &_| {
         code_publication::publication(&ad.records, &ad.code, prefix.as_ref(), record, deadline)
     };

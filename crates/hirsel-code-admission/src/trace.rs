@@ -1,36 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::io::{self, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn enabled() -> bool {
     hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases
         .get()
         .is_some_and(|value| value == "1")
-}
-
-pub fn parse_work(parsed_bytes: usize, parse_misses: usize, parse_hits: usize) {
-    eprintln!(
-        "hirsel-build-work {}",
-        serde_json::json!({
-            "parsed_bytes": parsed_bytes,
-            "parse_misses": parse_misses,
-            "parse_hits": parse_hits,
-        })
-    );
-}
-
-pub fn body_work(enabled: bool, body_hits: usize, body_checks: usize, retained_bodies: usize) {
-    if enabled {
-        eprintln!(
-            "hirsel-build-work {}",
-            serde_json::json!({
-                "body_hits": body_hits,
-                "retained_bodies": retained_bodies,
-                "body_checks": body_checks,
-            })
-        );
-    }
 }
 
 thread_local! {
@@ -41,9 +17,9 @@ thread_local! {
 /// Program objects this thread's builds compiled rather than reused.
 pub const APP_OBJECTS_COMPILED: &str = "app objects compiled";
 /// Installed release std objects this thread read for a link.
-pub const INSTALLED_STD_OBJECT_READS: &str = "installed std object reads";
+const INSTALLED_STD_OBJECT_READS: &str = "installed std object reads";
 /// Release std units this thread lowered itself rather than took installed.
-pub const STD_UNITS_LOWERED: &str = "std units lowered";
+const STD_UNITS_LOWERED: &str = "std units lowered";
 
 /// The compilation work one assembly did, whether or not a request trace is on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -93,46 +69,6 @@ impl Drop for Tally {
             outer.std_lowered += inner.std_lowered;
             outer
         }));
-    }
-}
-
-thread_local! {
-    static CODE_READS: RefCell<Option<Vec<(u8, hirsel_core_ids::ContentHash)>>> = const { RefCell::new(None) };
-}
-
-pub struct CodeReads;
-
-pub fn code_reads() -> Option<CodeReads> {
-    enabled().then(|| {
-        CODE_READS.with_borrow_mut(|reads| *reads = Some(Vec::new()));
-        CodeReads
-    })
-}
-
-pub fn code_object(kind: u8, hash: hirsel_core_ids::ContentHash) {
-    CODE_READS.with_borrow_mut(|trace| {
-        if let Some(reads) = trace {
-            reads.push((kind, hash));
-        }
-    });
-}
-
-impl Drop for CodeReads {
-    fn drop(&mut self) {
-        finish_code_reads();
-    }
-}
-
-pub fn finish_code_reads() {
-    if let Some(reads) = CODE_READS.with_borrow_mut(Option::take) {
-        let reads = reads
-            .into_iter()
-            .map(|(kind, hash)| format!("{kind}/{hash}"))
-            .collect::<Vec<_>>();
-        eprintln!(
-            "hirsel-build-work {}",
-            serde_json::json!({"code_objects_read": reads})
-        );
     }
 }
 
@@ -243,7 +179,7 @@ pub fn work(name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-pub fn mark(phase: &'static str) {
+fn mark(phase: &'static str) {
     record(phase, Boundary::Mark);
 }
 

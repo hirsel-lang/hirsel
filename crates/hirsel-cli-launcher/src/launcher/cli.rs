@@ -66,7 +66,7 @@ pub fn run(
         operator: mut activated_operator,
     } = super::activation::open(expected_ports, service)?;
     if operator.is_none() && activated_operator.is_none() && edge.is_some() {
-        operator = Some(state_arg.join(hirsel_bundled::OPERATOR_SOCKET));
+        operator = Some(state_arg.join(hirsel_pkg::bundled::OPERATOR_SOCKET));
     }
     let production = operator.is_some() || activated_operator.is_some();
     let envelope = launcher_envelope(
@@ -283,7 +283,7 @@ pub fn run(
         && local_profile.is_some()
         && operator_endpoint
             .as_ref()
-            .is_none_or(|path| *path != state.join(hirsel_bundled::OPERATOR_SOCKET))
+            .is_none_or(|path| *path != state.join(hirsel_pkg::bundled::OPERATOR_SOCKET))
     {
         return Err("a dev Fleet founder requires --operator-listen STATE/operator.sock".into());
     }
@@ -390,7 +390,10 @@ pub fn run(
                     .to_owned();
                 (name, listener)
             }
-            (None, Some(listener)) => (OsString::from(hirsel_bundled::OPERATOR_SOCKET), listener),
+            (None, Some(listener)) => (
+                OsString::from(hirsel_pkg::bundled::OPERATOR_SOCKET),
+                listener,
+            ),
             (Some(path), None) => {
                 let abs = std::path::absolute(path)?;
                 let name = abs
@@ -807,7 +810,7 @@ mod tests {
             .arg("--control")
             .arg(state.join("launcher.sock"))
             .arg("--operator-listen")
-            .arg(state.join(hirsel_bundled::OPERATOR_SOCKET))
+            .arg(state.join(hirsel_pkg::bundled::OPERATOR_SOCKET))
             .arg("--platform-host")
             .arg(platform)
             .args(["--set", &format!("host.control_listen={listen}")])

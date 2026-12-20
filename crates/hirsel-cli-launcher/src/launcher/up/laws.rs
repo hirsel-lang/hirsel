@@ -476,7 +476,7 @@ fn host_ready_fast_fails_when_mainpid_exits_and_succeeds_when_catalog_and_fleet_
         crate::launch_settings::HostPolicy::resolve(&mut Default::default(), None).unwrap();
     crate::launcher::admit::write_envelope(state.path(), &envelope, policy).unwrap();
 
-    let op_sock = state.path().join(hirsel_bundled::OPERATOR_SOCKET);
+    let op_sock = state.path().join(hirsel_pkg::bundled::OPERATOR_SOCKET);
     let listener = UnixListener::bind(&op_sock).unwrap();
     fs::set_permissions(&op_sock, fs::Permissions::from_mode(0o600)).unwrap();
     let fleet_sock = state.path().join("fleet.sock");
@@ -820,7 +820,7 @@ fn joined_host_retries_enroll_after_a_read_timeout() {
         .unwrap(),
     )
     .unwrap();
-    let path = state.path().join(hirsel_bundled::OPERATOR_SOCKET);
+    let path = state.path().join(hirsel_pkg::bundled::OPERATOR_SOCKET);
     let listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 

@@ -3,7 +3,7 @@
 
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
-use hirsel_durable_publish::{durable_publish_new, sync_dir};
+use hirsel_host_tools::{durable_publish_new, sync_dir};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
@@ -86,7 +86,6 @@ fn directory(kind: ObjectKind) -> &'static str {
 pub struct Object {
     len: u64,
     file: File,
-    key: Option<(u8, ContentHash)>,
 }
 
 impl Object {
@@ -101,7 +100,6 @@ impl Object {
         Ok(Self {
             len: metadata.len(),
             file,
-            key: None,
         })
     }
 
@@ -112,11 +110,6 @@ impl Object {
 
 impl Read for Object {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !buf.is_empty()
-            && let Some((kind, hash)) = self.key.take()
-        {
-            hirsel_meter::trace::code_object(kind, hash);
-        }
         self.file.read(buf)
     }
 }
@@ -136,22 +129,11 @@ impl CodeStore {
     }
 
     pub fn open(&self, kind: ObjectKind, hash: ContentHash) -> io::Result<Object> {
-        hirsel_meter::law_report::lookup(
-            || -> io::Result<Object> {
-                let mut object = Object::file(
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(self.path(kind, hash))?,
-                )?;
-                object.key = Some((kind.code(), hash));
-                Ok(object)
-            },
-            |result| match result {
-                Ok(_) => Some(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
-                Err(_) => None,
-            },
+        Object::file(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(self.path(kind, hash))?,
         )
     }
 

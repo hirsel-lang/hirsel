@@ -268,7 +268,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     use hirsel_code_admission::code_store::CodeStore;
     use hirsel_code_admission::limits::control_limits;
     use hirsel_code_admission::read_stored_recipe;
-    use hirsel_meter::trace;
+    use hirsel_code_admission::trace;
     let test = concat!(
         module_path!(),
         "::offline_bound_is_positive_only_and_never_a_submission_verdict"

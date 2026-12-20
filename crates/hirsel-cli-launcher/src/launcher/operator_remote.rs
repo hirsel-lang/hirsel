@@ -415,7 +415,7 @@ async fn read_answer(socket: &mut UnixStream) -> io::Result<Answer> {
 }
 
 async fn catalog(state: &Path) -> io::Result<u128> {
-    let mut socket = UnixStream::connect(state.join(hirsel_bundled::OPERATOR_SOCKET)).await?;
+    let mut socket = UnixStream::connect(state.join(hirsel_pkg::bundled::OPERATOR_SOCKET)).await?;
     let ask = Ask::Identify.encode();
     socket.write_u32_le(ask.len() as u32).await?;
     socket.write_all(&ask).await?;
@@ -635,7 +635,7 @@ mod tests {
         };
         let (addr, remote) = start();
         let local =
-            tokio::net::UnixListener::bind(state.path().join(hirsel_bundled::OPERATOR_SOCKET))
+            tokio::net::UnixListener::bind(state.path().join(hirsel_pkg::bundled::OPERATOR_SOCKET))
                 .unwrap();
         let identify = async |lo| {
             let (mut socket, _) = local.accept().await.unwrap();

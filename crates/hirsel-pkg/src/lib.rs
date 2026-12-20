@@ -13,11 +13,16 @@ macro_rules! eprintln {
     };
 }
 
+pub mod bundled {
+    include!(concat!(env!("OUT_DIR"), "/bundled.rs"));
+}
 pub mod exec_binding;
 pub mod fs;
 pub mod grant;
 pub mod grant_lists;
 pub mod installed;
+#[cfg(test)]
+mod installed_bindings;
 pub mod origin;
 pub mod package_content;
 pub mod package_dir;
@@ -30,6 +35,7 @@ pub mod package_workspace;
 pub mod publication_closure;
 pub mod root_evidence;
 mod system_libraries;
+pub mod zstd;
 
 #[cfg(test)]
 hirsel_guard::install!();

@@ -1,5 +1,4 @@
 use hirsel_config_schema::{pkg_v1, product_v1, toolchain_v1};
-use sha2::{Digest, Sha256};
 use std::{
     env,
     fmt::Write as _,
@@ -7,49 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[path = "src/installed.rs"]
+#[path = "src/installed_bindings.rs"]
 mod installed;
 #[path = "build/vendor.rs"]
 mod vendor;
-
-fn core_sources(root: &Path, dir: &Path, paths: &mut Vec<(String, String)>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            if dir != root || entry.file_name() != "tests" {
-                core_sources(root, &path, paths);
-            }
-        } else if path.extension().is_some_and(|e| e == "hirsel") {
-            let file = path.strip_prefix(root).unwrap().to_str().unwrap();
-            let module = file.strip_suffix(".hirsel").unwrap();
-            paths.push((file.replace('\\', "/"), module.replace('\\', "/")));
-        }
-    }
-}
-
-fn package(
-    root: &Path,
-    symbol: &str,
-    files: &[(String, String)],
-    generated: &mut String,
-) -> [u8; 32] {
-    println!("cargo:rerun-if-changed={}", root.display());
-    let mut hash = Sha256::new();
-    hash.update(b"hirsel.bundled-library.v2");
-    hash.update(symbol.as_bytes());
-    generated.push_str(&format!("pub const {symbol}: &[LibrarySource] = &[\n"));
-    for (file, module) in files {
-        let source = fs::read_to_string(root.join(file)).unwrap();
-        for part in [file, module, &source] {
-            hash.update((part.len() as u64).to_le_bytes());
-            hash.update(part.as_bytes());
-        }
-        writeln!(generated, "({file:?}, {module:?}, {source:?}),").unwrap();
-    }
-    generated.push_str("];\n");
-    hash.finalize().into()
-}
 
 /// The toolchain is not built yet, so this is a discovery read: the structure
 /// alone ([`hirsel_config_schema::Config::structure`]).
@@ -172,9 +132,7 @@ fn toolchain_packages(
         writeln!(generated, "    (({name:?}, {major}), &{bindings:?}),").unwrap();
         rows.push((bound, bindings));
     }
-    generated.push_str(
-        "];\npub const HELPER_PACKAGES: &[(&str, ToolchainId, &[ToolchainBinding])] = &[\n",
-    );
+    generated.push_str("];\n");
     let directories: std::collections::BTreeSet<_> = product
         .helpers
         .iter()
@@ -187,16 +145,10 @@ fn toolchain_packages(
             Some(dir.as_str()),
             "invalid helper package directory"
         );
-        let (name, major, bindings) =
+        let (name, _, bindings) =
             installed_row(&programs.join(dir).join("hirsel.hcfg"), &inventory.packages);
-        writeln!(
-            generated,
-            "    ({dir:?}, ({name:?}, {major}), &{bindings:?}),"
-        )
-        .unwrap();
         rows.push((name, bindings));
     }
-    generated.push_str("];\n");
     pinned(core, &rows, out, generated);
 }
 
@@ -204,46 +156,6 @@ fn main() {
     let root = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../core");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut generated = String::new();
-    let core_root = root.join("core");
-    let mut core_sources_list = Vec::new();
-    core_sources(&core_root, &core_root, &mut core_sources_list);
-    core_sources_list.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-    let core = package(&core_root, "SOURCES", &core_sources_list, &mut generated);
-    // Keep the callable interface identical in both library products. Only
-    // the private representation of the last declaration differs.
-    let ordinary = fs::read_to_string(core_root.join("prof.hirsel")).unwrap();
-    let common = ordinary
-        .strip_suffix("pub opaque type Word: send {}\n")
-        .expect("core.prof ends with the empty ordinary Word declaration");
-    let profiled = format!("{common}pub opaque type Word: send {{ bits: u64 }}\n");
-    writeln!(
-        generated,
-        "pub const PROFILE_INTERFACE: &str = {profiled:?};"
-    )
-    .unwrap();
-    let std_root = root.join("std");
-    let std_manifest = hirsel_config_schema::std_package(&std_root)
-        .unwrap_or_else(|error| panic!("{}: {error}", std_root.display()));
-    let policy = std_manifest.comptime_envelope();
-    writeln!(generated, "pub const STD_COMPTIME_STEPS: u64 = {};\npub const STD_COMPTIME_BYTES: u64 = {};\npub const STD_COMPTIME_ACTIVATIONS: u32 = {};\npub const STD_COMPTIME_PACKAGE_STEPS: u64 = {};", policy.steps, policy.bytes, policy.activations, policy.package_steps).unwrap();
-    let mut std_sources = std_manifest.sources;
-    for (_, module) in &mut std_sources {
-        *module = module.replace('.', "/");
-    }
-    let std = package(&std_root, "STD_SOURCES", &std_sources, &mut generated);
-    let frame_schema = root.join("programs/runner/frame-schema.bin");
-    println!("cargo:rerun-if-changed={}", frame_schema.display());
-    let schema = fs::read(frame_schema).unwrap();
-    generated.push_str(&format!("pub const FRAME_SCHEMA: &[u8] = &{schema:?};\n"));
-    let mut combined = Sha256::new();
-    combined.update(b"hirsel.bundled-core-std.v2");
-    combined.update(policy.policy().0);
-    combined.update(core);
-    combined.update(std);
-    generated.push_str(&format!(
-        "pub const DIGEST: [u8;32] = {core:?};\npub const STD_DIGEST: [u8;32] = {:?};\n",
-        <[u8; 32]>::from(combined.finalize())
-    ));
     let repository = root.parent().unwrap();
     let product: product_v1::Product =
         manifest(&repository.join("tools/toolchain-dist/product.hcfg"));
@@ -254,40 +166,19 @@ fn main() {
     ] {
         writeln!(generated, "pub const {symbol}: &str = {name:?};").unwrap();
     }
-    let common = Sha256::new_with_prefix(generated.as_bytes());
-    let target = env::var("TARGET").expect("Cargo target triple");
-    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
-    let mut darwin_library = None;
-    writeln!(
-        generated,
-        "const COMMON_DIGEST: [u8; 32] = {:?};",
-        <[u8; 32]>::from(common.clone().finalize())
-    )
-    .unwrap();
-    generated.push_str("const DARWIN_DIGESTS: &[(&str, [u8; 32])] = &[\n");
-    for (triple, host) in product.hosts {
-        if !triple.ends_with("-apple-darwin") {
-            continue;
-        }
-        let declaration = format!(
-            "pub const DARWIN_LLVM_LIBRARY: &str = {:?};\n",
-            host.llvm_library
-        );
-        let mut digest = common.clone();
-        digest.update(declaration.as_bytes());
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+        let target = env::var("TARGET").unwrap();
+        let (_, host) = product
+            .hosts
+            .into_iter()
+            .find(|(triple, _)| *triple == target)
+            .expect("registered macOS compiler host");
         writeln!(
             generated,
-            "    ({triple:?}, {:?}),",
-            <[u8; 32]>::from(digest.finalize())
+            "pub const DARWIN_LLVM_LIBRARY: &str = {:?};",
+            host.llvm_library
         )
         .unwrap();
-        if target_os == "macos" && triple == target {
-            darwin_library = Some(declaration);
-        }
     }
-    generated.push_str("];\n");
-    if target_os == "macos" {
-        generated.push_str(&darwin_library.expect("registered macOS compiler host"));
-    }
-    fs::write(out.join("core_sources.rs"), generated).unwrap();
+    fs::write(out.join("bundled.rs"), generated).unwrap();
 }

@@ -120,7 +120,7 @@ class SignedLeafAdmission(unittest.TestCase):
                                      XDG_STATE_HOME=str(temp / "state"), XDG_CACHE_HOME=str(temp / "cache"),
                                      HIRSEL_CACHE_DIR=str(temp / "store"),
                                      HIRSEL_DEPOT_CONFIG=str(trust)))
-        label = "//:hirsel-zstd-unittest"
+        label = "//:hirsel-data-unittest"
         today = signed.utc_day()
         claim = dict(domain=signed.DOMAIN, key="1" * 64, config="2" * 64, outcome="Passed", label=label,
                      platform="checked#1234", rotation=signed.rot_day(label, today))

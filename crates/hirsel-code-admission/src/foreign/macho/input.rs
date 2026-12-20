@@ -168,19 +168,3 @@ impl<'a> MachSection<'a> {
         bytes.get(start..start.checked_add(usize::try_from(self.size).ok()?)?)
     }
 }
-
-pub fn definitions<E>(
-    bytes: &[u8],
-    defined: &mut dyn FnMut(&[u8]) -> Result<(), E>,
-) -> Option<Result<(), E>> {
-    let file = MachO::parse(bytes)?;
-    for symbol in file.symbols()? {
-        let symbol = symbol?;
-        if symbol.defines() {
-            if let Err(error) = defined(symbol.name) {
-                return Some(Err(error));
-            }
-        }
-    }
-    Some(Ok(()))
-}

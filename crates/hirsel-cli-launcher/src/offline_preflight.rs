@@ -4,6 +4,7 @@ use super::{Flavour, NativeStop, packed_place, require_target_installation, temp
 use crate::packed_writer;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::code_store::CodeStore;
+use hirsel_code_admission::trace;
 use hirsel_code_admission::{
     BodyVerdicts as Verdicts,
     receive::{AdmissionStore, HostPolicy},
@@ -11,7 +12,6 @@ use hirsel_code_admission::{
 use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::{Backend, Launch};
-use hirsel_meter::trace;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 

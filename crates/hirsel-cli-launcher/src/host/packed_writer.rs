@@ -156,7 +156,6 @@ pub(crate) fn apply_memory_limit(command: &mut std::process::Command) {
 }
 
 pub(crate) fn release_process_memory() {
-    hirsel_working_sets::release_unused_pages();
     #[cfg(target_env = "gnu")]
     // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
     unsafe {
@@ -233,7 +232,7 @@ impl Writer {
                             command.env(key, value);
                         }
                     }
-                    if hirsel_meter::trace::enabled()
+                    if hirsel_code_admission::trace::enabled()
                         && let Some(key) =
                             hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases.key()
                     {
@@ -383,16 +382,16 @@ pub fn run_packed_writer(
         std::thread::Builder::new()
             .name("hirsel-packed".into())
             .spawn(move || {
-                let trace = hirsel_meter::trace::enabled();
+                let trace = hirsel_code_admission::trace::enabled();
                 if trace {
-                    hirsel_meter::trace::begin();
+                    hirsel_code_admission::trace::begin();
                 }
                 let requested = compiler.request(stream, private, source_store);
                 if trace {
                     if let Err(why) = requested {
                         eprintln!("packed compiler request: {why}");
                     }
-                    hirsel_meter::trace::finish();
+                    hirsel_code_admission::trace::finish();
                 }
                 release_process_memory();
             })?;

@@ -308,19 +308,19 @@ pub(super) fn verify_packs<'a>(
                 unreachable!("None result only produced for failed load");
             };
             if range.reused {
-                hirsel_meter::trace::count("admission packs reused", 1);
-                hirsel_meter::trace::count("admission pairs reused", members.len() as u64);
+                crate::trace::count("admission packs reused", 1);
+                crate::trace::count("admission pairs reused", members.len() as u64);
             } else {
-                hirsel_meter::trace::count("admission packs decoded", 1);
-                hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
+                crate::trace::count("admission packs decoded", 1);
+                crate::trace::count("admission pairs decoded", members.len() as u64);
             }
-            hirsel_meter::trace::count("admission installed pairs", range.installed_pairs);
-            hirsel_meter::trace::count("admission pack bodies unpacked", range.unpacked_bodies);
+            crate::trace::count("admission installed pairs", range.installed_pairs);
+            crate::trace::count("admission pack bodies unpacked", range.unpacked_bodies);
             retained += range.bytes;
             budget.charge_members(range.members)?;
             budget.charge_slots(range.edges)?;
             if let VerifyCore::Runtime(rows) = verifier {
-                hirsel_meter::trace::count("admission body WF checks", range.verdicts.len() as u64);
+                crate::trace::count("admission body WF checks", range.verdicts.len() as u64);
                 rows.record(range.verdicts);
             }
             for tag in range.tags {
@@ -495,8 +495,8 @@ pub(super) fn verify_chunk(
     let mut retained = 0;
     for range in results {
         retained += range.bytes;
-        hirsel_meter::trace::count("admission installed pairs", range.installed_pairs);
-        hirsel_meter::trace::count("admission pack bodies unpacked", range.unpacked_bodies);
+        crate::trace::count("admission installed pairs", range.installed_pairs);
+        crate::trace::count("admission pack bodies unpacked", range.unpacked_bodies);
         budget.charge_members(range.members)?;
         budget.charge_slots(range.edges)?;
         for tag in range.tags {

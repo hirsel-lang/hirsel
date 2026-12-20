@@ -272,7 +272,7 @@ impl TemplatePreflight {
         if let Some(verdict) = self.verdicts.get(&recipe) {
             return verdict.clone();
         }
-        hirsel_meter::trace::count("exact template preflights", 1);
+        hirsel_code_admission::trace::count("exact template preflights", 1);
         let verdict = template_pack7(
             self.identity,
             &mut self.session,

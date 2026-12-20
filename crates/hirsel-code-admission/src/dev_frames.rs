@@ -322,7 +322,7 @@ impl<'a> Frames<'a> {
                 self.recheck(kind, object, || load(kind, object, &budget.scratch()))
                     .map_err(|e| e.with_limit_context(Some(root), Some(kind), Some(object.hash)))?;
             }
-            hirsel_meter::trace::count("admission pairs reused", 1);
+            crate::trace::count("admission pairs reused", 1);
             return self.replay(
                 idx,
                 pair,
@@ -335,7 +335,7 @@ impl<'a> Frames<'a> {
                 entry_candidate,
             );
         }
-        hirsel_meter::trace::count("admission pairs decoded", 1);
+        crate::trace::count("admission pairs decoded", 1);
 
         let wire_scratch = budget.scratch();
         let bytes = load(ObjectKind::Body, &pair.body, &wire_scratch).map_err(|e| {
@@ -797,9 +797,9 @@ impl<'a> Frames<'a> {
             );
         }
         self.record_pack(pack, table.clone());
-        hirsel_meter::trace::count("admission packs reused", 1);
+        crate::trace::count("admission packs reused", 1);
         if replayed_bodies > 0 {
-            hirsel_meter::trace::count("admission pairs reused", replayed_bodies);
+            crate::trace::count("admission pairs reused", replayed_bodies);
         }
         Ok(true)
     }

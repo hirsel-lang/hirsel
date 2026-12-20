@@ -5,10 +5,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-mod host;
+mod rename;
 
-#[cfg(test)]
-hirsel_guard::install!();
 #[cfg(test)]
 mod tests;
 
@@ -35,7 +33,7 @@ pub fn durable_publish(staged: &Path, target: &Path) -> io::Result<()> {
 /// would be a second publication path with its own crash states.
 pub fn durable_publish_new(staged: &Path, target: &Path) -> io::Result<()> {
     sync_tree(staged)?;
-    match crate::host::rename_noreplace(staged, target) {
+    match rename::rename_noreplace(staged, target) {
         Ok(()) => sync_parents(staged, target),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             sync_dir(parent(target))?;

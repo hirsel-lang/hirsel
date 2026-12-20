@@ -12,6 +12,8 @@ def workspace_inputs(reads, root, name, member, nodes, packages, members):
     if name == "hirsel-config-schema":
         generator = ".buck2/hirsel-config-export/schema-generator"
         return BUILD_SCRIPT_INPUTS[name], [], {generator: generator}
-    if name == "hirsel-bundled":
+    if name == "hirsel-prof":
+        return compiler_source.prof_inputs(reads, root)
+    if name == "hirsel-pkg":
         return compiler_source.bundle_inputs(reads, root)
     return BUILD_SCRIPT_INPUTS[name], [], None

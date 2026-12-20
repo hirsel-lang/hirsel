@@ -3,7 +3,7 @@ use super::*;
 use hirsel_core_net::external_wire::{
     self as wire, Assignment, Client, Digest, Facts, Identity, Peer, Plan, Profile, Transfer,
 };
-use hirsel_durable_publish::durable_publish_new;
+use hirsel_host_tools::durable_publish_new;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};

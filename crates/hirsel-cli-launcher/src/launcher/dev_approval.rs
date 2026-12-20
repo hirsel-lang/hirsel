@@ -80,7 +80,7 @@ impl ClassApproval {
         let mut file = tempfile::NamedTempFile::new_in(state)?;
         io::Write::write_all(&mut file, &next.encode())?;
         let (_, staged) = file.into_parts();
-        hirsel_durable_publish::durable_publish(&staged, &state.join(APPROVAL_FILE))?;
+        hirsel_host_tools::durable_publish(&staged, &state.join(APPROVAL_FILE))?;
         staged.keep()?;
         *self = next;
         Ok(headroom)

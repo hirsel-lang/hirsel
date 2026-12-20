@@ -3,7 +3,7 @@ use super::{
     provision_users, read_system_tool, run,
 };
 use crate::launcher::up::{is_hirsel_managed_unit, publish_install_file};
-use hirsel_durable_publish::sync_dir;
+use hirsel_host_tools::sync_dir;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::io;

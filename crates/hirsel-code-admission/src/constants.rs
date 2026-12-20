@@ -70,7 +70,7 @@ pub(super) fn bind_constant_slots(
                     && by_hash.get(&value).is_some_and(|row| row.0 == object)
             })
         {
-            hirsel_meter::trace::count("admission prepared constant pairs", 1);
+            crate::trace::count("admission prepared constant pairs", 1);
             for &(value, object) in rows.iter() {
                 require_object(closure, ObjectKind::Value, object)?;
                 budget.reserve(&mut body.values, 1).map_err(|e| {
@@ -104,7 +104,7 @@ pub(super) fn bind_constant_slots(
         if let Some(fact) = &fact
             && frames.bound_before(fact)
         {
-            hirsel_meter::trace::count("admission constant pairs replayed", 1);
+            crate::trace::count("admission constant pairs replayed", 1);
             for (_, object) in &fact.1 {
                 require_object(closure, ObjectKind::Value, *object)?;
             }

@@ -404,7 +404,7 @@ fn receipt_body_is_the_public_publish_body() {
 
 #[test]
 fn sealed_view_admits_approved_toolchain_vendored_pins_without_host_store() {
-    let Some((raw_root, _)) = hirsel_bundled::PINNED.first() else {
+    let Some((raw_root, _)) = hirsel_pkg::bundled::PINNED.first() else {
         return;
     };
     let root = Root(*raw_root);
