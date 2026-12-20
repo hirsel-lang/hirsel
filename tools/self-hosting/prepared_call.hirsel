@@ -576,6 +576,7 @@ pub fn serve_resident(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit
 pub type WatchCheckCache {
     native: Option[compiler_flags_core.NativePlan],
     store: Option[self_host.BuildCache],
+    code_store: Option[self_host.BuildCache],
     implicit: bool,
     persist: bool,
     reads: check.SourceReads,
@@ -588,6 +589,7 @@ pub fn watch_check_cache() -> WatchCheckCache {
     WatchCheckCache(
         native: None,
         store: None,
+        code_store: None,
         implicit: false,
         persist: true,
         reads: check.source_reads(true),
@@ -601,6 +603,7 @@ pub fn one_shot_check_cache() -> WatchCheckCache {
     WatchCheckCache(
         native: None,
         store: None,
+        code_store: None,
         implicit: false,
         persist: false,
         reads: check.source_reads(false),
@@ -788,6 +791,16 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
 // this locator, decide which checker rows and native members can be used.
 type Revision = (List[check.CachedBody], native.Members)
 
+fn member_store(cache: WatchCheckCache) -> Option[View[self_host.BuildCache]] in cache {
+    if let Some(db) = view cache.code_store {
+        return Some(view db)
+    }
+    if let Some(db) = view cache.store {
+        return Some(view db)
+    }
+    None
+}
+
 fn revision_key(
     plan: compiler_flags_core.NativePlan,
     store: self_host.BuildCache,
@@ -810,7 +823,13 @@ fn revision_key(
     let Ok((dev, ino)) = stat_dir(store.workspace, ".") else {
         return None
     }
-    let scope = standalone.sha256_bytes(b"hirsel.build.revision.v2")
+    let scope = standalone.sha256_bytes(
+        if plan.release {
+            b"hirsel.build.release-members.v1"
+        } else {
+            b"hirsel.build.revision.v2"
+        },
+    )
     let mut key = clone(scope)
     list.append(mut key, compiler_pin())
     list.append(mut key, standard_pin())
@@ -938,7 +957,11 @@ fn compile_input(
     } else {
         clone(member)
     }
-    let revision = if let Some(store) = view cache.store {
+    let release = match view cache.native {
+        Some(plan) => plan.release,
+        None => false,
+    }
+    let revision = if let Some(store) = member_store(cache) {
         if let Some(image) = view shell {
             if let Some(plan) = view cache.native {
                 revision_key(plan, store, key, input, image)
@@ -951,11 +974,29 @@ fn compile_input(
     } else {
         None
     }
+    if option.is_some(view cache.code_store) && revision == None {
+        return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
+    }
+    // A replayed checker body can discover generic instances earlier than a
+    // fresh check, moving literals and numeric symbols. Release builds always
+    // discover in source order and reuse only the resulting Direct members.
     let mut previous: native.Members = map.new()
+    if release {
+        if let Some((scope, identity)) = view revision {
+            if let Some(store) = member_store(cache) {
+                if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, identity) {
+                    let codec: std.codec.Codec[native.Members] = std.codec.of()
+                    if let Ok(take members) = std.codec.decode(codec, data) {
+                        previous = take members
+                    }
+                }
+            }
+        }
+    }
     let outcome: Result[
         check.Checked,
         List[check.Refusal],
-    ] = if !list.is_empty(m.faults) || !cache.persist && revision == None {
+    ] = if release || !list.is_empty(m.faults) || !cache.persist && revision == None {
         check.check_refusals_counted(mut m, Some(entry), checking, mut counts.rechecked)
     } else {
         let mut found = list.len(cache.members)
@@ -981,7 +1022,7 @@ fn compile_input(
             check.session()
         }
         if let Some((scope, identity)) = view revision {
-            if let Some(store) = view cache.store {
+            if let Some(store) = member_store(cache) {
                 if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, identity) {
                     let codec: std.codec.Codec[Revision] = std.codec.of()
                     if let Ok((take rows, take members)) = std.codec.decode(codec, data) {
@@ -1215,19 +1256,29 @@ fn compile_input(
             counts.reused = code.inputs.reused
             counts.compiled = list.len(code.inputs.rows) - counts.reused
             if let Some((scope, identity)) = view revision {
-                if let Some(store) = view cache.store {
+                let mut data: Bytes = []
+                let encoded = if release {
+                    let codec: std.codec.Codec[native.Members] = std.codec.of()
+                    std.codec.encode(codec, mut data, native.checkpoint(code))
+                } else {
                     let latest = list.len(cache.sessions) - 1
                     let codec: std.codec.Codec[Revision] = std.codec.of()
-                    let mut data: Bytes = []
                     let record = (
                         replace(mut cache.sessions[latest].entries, []),
                         native.checkpoint(code),
                     )
-                    let encoded = std.codec.encode(codec, mut data, record)
+                    let result = std.codec.encode(codec, mut data, record)
                     let (take rows, _) = take record
                     cache.sessions[latest].entries = take rows
-                    if let Ok(()) = encoded {
-                        let _ = self_host.cache_store(store, scope, identity, data)
+                    result
+                }
+                if let Some(store) = member_store(cache) {
+                    let saved = match encoded {
+                        Ok(()) => self_host.cache_store(store, scope, identity, data),
+                        Error(_) => Error("cannot encode native checkpoint"),
+                    }
+                    if let Error(why) = saved && option.is_some(view cache.code_store) {
+                        return Failed(65, "hirsel: --code-store: \(why)")
                     }
                 }
             }
