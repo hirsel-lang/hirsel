@@ -1,0 +1,378 @@
+type Child = platform.launcher.Child
+
+type Group = platform.launcher.Group
+
+pub type Refusal: key =
+    WrongRoom
+    | Dedicated
+    | NotServing
+    | JournalMismatch
+    | Duplicate
+    | CeilingChanged
+    | Room(u64)
+    | Retired
+    | NoSeat
+    | Exhausted
+    | BadRights
+    | StartFailed(String)
+
+fn matches(room: platform.launcher.ServingRoom, pool: runner.PoolId) -> bool {
+    match view room {
+        OwnerPool(name) => match view pool {
+            Static(locked) => name == locked,
+            _ => false
+        },
+        RequiredRoom(Pool(id)) => id == pool,
+        RequiredRoom(Process) => false,
+    }
+}
+
+fn serving_child(
+    pool: runner.PoolId,
+    launch: platform.launcher.Launch,
+    journal: bool,
+) -> Result[Child, Refusal] {
+    let ServingMode(id, serve) = view launch.mode else {
+        return Error(NotServing)
+    }
+    if !matches(serve.room, pool) {
+        return Error(WrongRoom)
+    }
+    if platform.operator.dedicated(launch.core_allowances) > 0 {
+        return Error(Dedicated)
+    }
+    if let Some(net) = view launch.net_allowances {
+        if platform.operator.net_allowances_forces_process(net) {
+            return Error(Dedicated)
+        }
+    }
+    if journal != option.is_some(launch.seat) {
+        return Error(JournalMismatch)
+    }
+    Ok(platform.launcher.Child(group: clone(launch.group), role: Serving(id)))
+}
+
+type Budget {
+    ceiling: Option[u64],
+    available: u64,
+    roots: u64,
+}
+
+type Debit {
+    serial: u64,
+    root: u64,
+    journal: bool,
+    loan: u64,
+    since: Option[u64],
+    stopping: Option[u64],
+    killed: bool,
+}
+
+pub opaque type Reservation {
+    worker: u64,
+    pool: runner.PoolId,
+    child: Child,
+    serial: u64,
+}
+
+pub opaque type Host {
+    worker: u64,
+    pool: runner.PoolId,
+    total: u64,
+    usable: u64,
+    hold_ms: u64,
+    lent: u64,
+    serial: u64,
+    groups: Map[Group, Budget],
+    places: Map[Child, Debit],
+}
+
+pub fn open(
+    worker: u64,
+    take pool: runner.PoolId,
+    amount: u64,
+    reserve: u64,
+    hold_ms: u64,
+) -> Result[Host, String] {
+    if reserve >= amount || hold_ms == 0 {
+        return Error("invalid pack host workspace")
+    }
+    Ok(Host(
+        worker,
+        pool: take pool,
+        total: amount,
+        usable: amount - reserve,
+        hold_ms,
+        lent: 0,
+        serial: 0,
+        groups: map.new(),
+        places: map.new(),
+    ))
+}
+
+fn limit(memory: Option[u64]) -> u64 {
+    match memory {
+        Some(n) => n,
+        None => 0xffffffffffffffffu64
+    }
+}
+
+/// Reserve the admitted recipe root before opening any grants. Retire on failed startup or final execution retirement.
+fn reserve(
+    mut h: Host,
+    launch: platform.launcher.Launch,
+    journal: bool,
+    root: u64,
+) -> Result[Reservation, Refusal] {
+    let child = serving_child(h.pool, launch, journal)?
+    if option.is_some(map.get(h.places, child)) {
+        return Error(Duplicate)
+    }
+    let ceiling = launch.memory
+    let available = match map.get(h.groups, child.group) {
+        Some(g) => {
+            if g.ceiling != ceiling {
+                return Error(CeilingChanged)
+            }
+            g.available
+        },
+        None => limit(ceiling),
+    }
+    if root > available {
+        return Error(Room(available))
+    }
+    if h.serial == 0xffffffffffffffffu64 {
+        return Error(Exhausted)
+    }
+    h.serial += 1
+    map.update_or_insert(
+        mut h.groups,
+        clone(child.group),
+        Budget(ceiling, available, roots: 0),
+        scoped fn(mut g: Budget) {
+            g.available -= root
+            g.roots += 1
+        },
+    )
+    map.insert(
+        mut h.places,
+        clone(child),
+        Debit(serial: h.serial, root, journal, loan: 0, since: None, stopping: None, killed: false),
+    )
+    Ok(Reservation(worker: h.worker, pool: clone(h.pool), child: take child, serial: h.serial))
+}
+
+pub fn child(r: Reservation) -> View[Child] in r {
+    view r.child
+}
+
+fn current(h: Host, r: Reservation) -> Result[Debit, Refusal] {
+    let Some(d) = map.get(h.places, r.child) else {
+        return Error(Retired)
+    }
+    if r.worker != h.worker || d.serial != r.serial || h.pool != r.pool {
+        return Error(Retired)
+    }
+    Ok(clone(d))
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The caller owns the running Unit. Commit the debit only if its root grew.
+pub fn widen(
+    mut h: Host,
+    r: Reservation,
+    amount: u64,
+    now_ms: u64,
+    grow: scoped fn(u64, u64) -> Result[(), u64],
+) -> Result[(), Refusal] {
+    let ceiling = {
+        let d = current(h, r)?
+        if !d.journal || d.killed {
+            return Error(NoSeat)
+        }
+        let bound = if option.is_some(d.stopping) {
+            h.total
+        } else {
+            h.usable
+        }
+        let remaining = smaller(h.usable, int.saturating_sub(bound, h.lent))
+        let g = option.unwrap(map.get(h.groups, r.child.group))
+        let available = smaller(remaining, g.available)
+        if amount > available {
+            return Error(Room(available))
+        }
+        limit(g.ceiling)
+    }
+    grow(amount, ceiling) ?=> |n| Room(n)
+    if amount != 0 {
+        h.lent += amount
+        let _ = map.update(
+            mut h.groups,
+            r.child.group,
+            scoped fn(mut g: Budget) {
+                g.available -= amount
+            },
+        )
+        let _ = map.update(
+            mut h.places,
+            r.child,
+            scoped fn(mut d: Debit) {
+                if d.loan == 0 {
+                    d.since = Some(now_ms)
+                }
+                d.loan += amount
+            },
+        )
+    }
+    Ok(())
+}
+
+fn refund(mut h: Host, r: Reservation, amount: u64) {
+    h.lent -= amount
+    let _ = map.update(
+        mut h.groups,
+        r.child.group,
+        scoped fn(mut g: Budget) {
+            g.available += amount
+        },
+    )
+    let _ = map.update(
+        mut h.places,
+        r.child,
+        scoped fn(mut d: Debit) {
+            d.loan -= amount
+            if d.loan == 0 {
+                d.since = None
+            }
+        },
+    )
+}
+
+pub fn release(
+    mut h: Host,
+    r: Reservation,
+    amount: u64,
+    shrink: scoped fn(u64) -> Result[(), u64],
+) -> Result[(), Refusal] {
+    let d = current(h, r)?
+    if !d.journal {
+        return Error(NoSeat)
+    }
+    if amount > d.loan {
+        return Error(Room(d.loan))
+    }
+    shrink(amount) ?=> |n| Room(n)
+    refund(mut h, r, amount)
+    Ok(())
+}
+
+pub fn end_seat(mut h: Host, r: Reservation) -> Result[(), Refusal] {
+    let d = current(h, r)?
+    if !d.journal {
+        return Error(NoSeat)
+    }
+    let amount = d.loan
+    refund(mut h, r, amount)
+    let _ = map.update(
+        mut h.places,
+        r.child,
+        scoped fn(mut held: Debit) {
+            held.journal = false
+        },
+    )
+    Ok(())
+}
+
+pub fn retire(mut h: Host, take r: Reservation) -> Result[(), Refusal] {
+    {
+        let _ = current(h, r)?
+    }
+    let d = option.unwrap(map.remove(mut h.places, r.child))
+    h.lent -= d.loan
+    let empty = map.update(
+        mut h.groups,
+        r.child.group,
+        scoped fn(mut g: Budget) -> bool {
+            g.available += d.loan + d.root
+            g.roots -= 1
+            g.roots == 0
+        },
+    )
+    if empty == Some(true) {
+        let _ = map.remove(mut h.groups, r.child.group)
+    }
+    Ok(())
+}
+
+pub fn stop(mut h: Host, r: Reservation, now_ms: u64) -> Result[(), Refusal] {
+    {
+        let _ = current(h, r)?
+    }
+    let _ = map.update(
+        mut h.places,
+        r.child,
+        scoped fn(mut d: Debit) {
+            if option.is_none(d.stopping) {
+                d.stopping = Some(now_ms)
+            }
+        },
+    )
+    Ok(())
+}
+
+pub type Action: key = Drain(Child) | Kill(Child)
+
+pub fn watching(h: Host) -> bool {
+    h.lent != 0
+}
+
+pub fn overdue(mut h: Host, now_ms: u64) -> List[Action] {
+    let mut due: List[Action] = []
+    if !watching(h) {
+        return take due
+    }
+    for (c, d) in h.places {
+        let Some(since) = d.since else {
+            continue
+        }
+        if d.killed || int.saturating_sub(now_ms, since) <= h.hold_ms {
+            continue
+        }
+        match d.stopping {
+            None => list.push(mut due, Drain(clone(c))),
+            Some(at) => if int.saturating_sub(now_ms, at) > h.hold_ms {
+                list.push(mut due, Kill(clone(c)))
+            },
+        }
+    }
+    for action in due {
+        match view action {
+            Drain(c) => {
+                let _ = map.update(
+                    mut h.places,
+                    c,
+                    scoped fn(mut d: Debit) {
+                        d.stopping = Some(now_ms)
+                    },
+                )
+            },
+            Kill(c) => {
+                let _ = map.update(
+                    mut h.places,
+                    c,
+                    scoped fn(mut d: Debit) {
+                        d.killed = true
+                    },
+                )
+            },
+        }
+    }
+    take due
+}
