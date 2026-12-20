@@ -85,6 +85,11 @@ pub struct LinkRecipe {
 }
 
 impl LinkRecipe {
+    /// The identity digest of this link recipe.
+    pub fn identity(&self) -> ContentHash {
+        self.identity
+    }
+
     /// The generated start is the only entry to Hirsel when the surrounding
     /// link contains just the platform's startup objects and support libraries.
     pub(crate) fn uses_hirsel_launcher(&self, link: &Link) -> bool {
@@ -341,6 +346,14 @@ pub struct Toolchain {
 }
 
 impl Toolchain {
+    pub fn runtime_digest(&self) -> ContentHash {
+        self.runtime
+    }
+
+    pub fn environment_digest(&self) -> ContentHash {
+        self.environment
+    }
+
     pub(crate) fn linked_runtime(&self, engine: Engine) -> io::Result<ContentHash> {
         match (engine, self.contained) {
             (Engine::Base, _) | (_, RuntimeSlots::Supplied) => Ok(self.runtime),

@@ -31,6 +31,15 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
+#[cfg(test)]
+pub(crate) fn install_settings_validator() {
+    unsafe extern "C" {
+        fn __hirsel_settings_bind();
+    }
+    // SAFETY: the test harness links hirsel-core-rt and hirsel-data-decode-component.
+    unsafe { __hirsel_settings_bind() };
+}
+
 #[cfg(any(test, feature = "host-test-fixtures"))]
 fn dev_test_driver() -> Option<std::path::PathBuf> {
     let driver = std::env::var_os("HIRSEL_DEV_TEST_DRIVER")?;
@@ -71,6 +80,15 @@ pub fn packed_place_with(
     extra: &[&str],
     input: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    packed_place_stream(verb, extra, move |out| out.write_all(&input))
+}
+
+/// Streaming variant of [`packed_place_with`] that writes directly to the child stdin pipe.
+pub fn packed_place_stream(
+    verb: &'static str,
+    extra: &[&str],
+    write: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send,
+) -> Result<Vec<u8>, String> {
     #[cfg(any(test, feature = "host-test-fixtures"))]
     {
         static FIXTURE: std::sync::Once = std::sync::Once::new();
@@ -83,7 +101,7 @@ pub fn packed_place_with(
             }
         });
     }
-    hirsel_compiler::plans::packed_place_with(verb, extra, input)
+    hirsel_compiler::plans::packed_place_stream(verb, extra, write)
 }
 
 pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {

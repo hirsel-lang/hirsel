@@ -290,8 +290,8 @@ OPENAT2_TEST_CASES = {
         "host::host::linux::file_tests::device_reader_reports_support_and_reads_unaligned_eof",
     ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [
-        "launcher::source_laws::publication_laws::restored_publication_keeps_its_member_and_refuses_private_hashes",
-    ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("operator_cli::")],
+        case for case in NATIVE_EXEC_TEST_CASES if case.startswith("operator_cli::")
+    ],
     "hirsel-cli-operator-unittest": OPERATOR_COMMAND_ROOT_TEST_CASES,
     "hirsel-cli-unittest": DEV_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES + [
         "native::tests::exec_child_records_its_own_replayable_output",

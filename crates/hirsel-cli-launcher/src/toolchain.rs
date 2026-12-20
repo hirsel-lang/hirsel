@@ -207,41 +207,36 @@ pub(crate) fn require_target_installation(
     Ok(installed)
 }
 
-pub(crate) fn assembly_options(
+pub(crate) fn dedicated_toolchain(
     identity: hirsel_core_ids::CompilerIdentity,
-    request: &str,
+    installed: &Installed,
     target: &str,
-    backend: hirsel_core_ir::release_recipe::Backend,
-    recording: bool,
-    output: PathBuf,
-) -> Result<(Installed, hirsel_core_driver::native::NativeOptions), String> {
+    flavour: Flavour,
+) -> Result<
+    (
+        PathBuf,
+        hirsel_core_driver::native::LinkRecipe,
+        packed_place::ToolchainInputs,
+    ),
+    String,
+> {
     let text = |e: io::Error| e.to_string();
-    let executable = hirsel_host_tools::compiler_executable().map_err(text)?;
-    native_target(target)?;
-    let installed = require_installation(&executable, request, "").map_err(text)?;
-    let flavour = Flavour {
-        record: recording,
-        ..Flavour::PLAIN
+    let runtime = installed_runtime(installed, target, flavour).map_err(text)?;
+    let link = installed_link(installed, target).map_err(text)?;
+    let (tools, recipe) =
+        hirsel_core_driver::native::toolchain(&link, target, &runtime).map_err(text)?;
+    let inputs = packed_place::ToolchainInputs {
+        compiler_identity: identity.0.into(),
+        runtime_digest: tools.runtime_digest().into(),
+        linked_runtime_digest: tools.runtime_digest().into(),
+        link_identity: recipe.identity().into(),
+        toolchain_image: tools.image.into(),
+        environment_digest: tools.environment_digest().into(),
+        engine_library_digest: [0u8; 32].into(),
+        target_cpu: String::new(),
+        llvm_features: String::new(),
     };
-    let runtime = installed_runtime(&installed, target, flavour).map_err(text)?;
-    let link = installed_link(&installed, target).map_err(text)?;
-    let mut native = hirsel_core_driver::native::NativeOptions::development(
-        identity,
-        target.to_owned(),
-        runtime,
-        link,
-        output,
-        hirsel_store::collect::user().map_err(text)?,
-    );
-    installed
-        .bind_runtime(&mut native, target, flavour)
-        .map_err(text)?;
-    native.platform = installed.platform_pack(identity, target).map_err(text)?;
-    native.codegen = hirsel_core_ids::CodegenProfile::native_default(
-        backend == hirsel_core_ir::release_recipe::Backend::Llvm,
-    );
-    native.recording = recording;
-    Ok((installed, native))
+    Ok((runtime, recipe, inputs))
 }
 
 #[path = "offline_preflight.rs"]

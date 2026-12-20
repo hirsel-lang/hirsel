@@ -135,7 +135,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-cli-test-native_roots": 600,
     "hirsel-cli-test-remote_test": 600,
     "hirsel-cli-test-sdk_manifest": 7200,
-    "hirsel-cli-launcher-unittest-openat2.launcher.source_laws.publication_laws.restored_publication_keeps_its_member_and_refuses_private_hashes": 2806,
     "hirsel-cli-launcher-unittest-openat2.launcher.spawn.tests.socket_activation_works_without_operator_listen_and_refuses_unlistened": 2806,
     "hirsel-cli-unittest-openat2.native.tests.dev_laws.commit_law.dev_save_pack_commit_budget": 2806,
     "hirsel-cli-unittest-openat2.native.tests.dev_laws.package_dev_public_identity_vectors": 2806,

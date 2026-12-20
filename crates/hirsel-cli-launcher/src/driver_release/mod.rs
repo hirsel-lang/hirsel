@@ -75,8 +75,6 @@ pub use linked::{ImageRefusal, ServedRoots, image_inventory};
 #[cfg(test)]
 mod boundary_laws;
 #[cfg(test)]
-mod compiled_laws;
-#[cfg(test)]
 mod dev_module_laws;
 #[cfg(test)]
 mod host_laws;

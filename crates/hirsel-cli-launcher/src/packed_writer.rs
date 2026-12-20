@@ -527,18 +527,18 @@ impl Compiler {
                 }
             });
             let result = PackedCache::global().obtain(key, deadline, &cancel, || {
-                let (wire_req, frame) = packed_place::request_from_admitted(
+                let body_count = u64::try_from(release.recipe().bodies.len())
+                    .unwrap_or(1)
+                    .max(1);
+                let wire_reply = packed_place::assemble_packed_from_admitted(
                     self.identity,
                     toolchain,
                     &release,
                     &lease,
                     &limits,
+                    false,
                 )
-                .map_err(|e| CachedOutcome::Refused(e.to_string()))?;
-                let body_count = u64::try_from(wire_req.bodies.len()).unwrap_or(1).max(1);
-                let wire_reply =
-                    packed_place::assemble_packed_with_frame(&wire_req, Some(&frame), false)
-                        .map_err(CachedOutcome::Refused)?;
+                .map_err(CachedOutcome::Refused)?;
                 let (record, hmod) = packed_place::verify_packed_reply(
                     release.root(),
                     release.recipe_bytes().len() as u64,

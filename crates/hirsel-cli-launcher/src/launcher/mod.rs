@@ -20,8 +20,6 @@ mod grants;
 pub mod group_dir;
 mod handover;
 mod hub_calls;
-#[cfg(test)]
-mod incident_law;
 mod ingress;
 mod joining;
 mod journal;

@@ -127,14 +127,14 @@ impl OfflinePreflight {
         }
         let toolchain = packed_place::packed_toolchain(self.identity, &launch.target, &installed)
             .map_err(NativeStop::Entry)?;
-        let (request, frame) = packed_place::request_from_admitted(
+        match packed_place::assemble_packed_from_admitted(
             self.identity,
             toolchain,
             &release,
             &lease,
             &control,
-        )?;
-        match packed_place::assemble_packed_with_frame(&request, Some(&frame), true) {
+            true,
+        ) {
             Ok(packed_place::PackedReply::Proved(reply_tc))
                 if ContentHash::from(reply_tc) == toolchain =>
             {

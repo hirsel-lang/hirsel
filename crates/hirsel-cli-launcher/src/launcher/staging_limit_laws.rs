@@ -99,7 +99,7 @@ fn admit_request(id: u64, body_len: u64) -> Request {
 
 #[test]
 fn staging_limit_defaults_to_2gib_and_honors_host_hcfg() {
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     const TWO_GIB: u64 = 2 << 30;
     assert_eq!(ADMISSION_OBJECT.default, Some(TWO_GIB));
     assert_eq!(control_limits().object_bytes, TWO_GIB);

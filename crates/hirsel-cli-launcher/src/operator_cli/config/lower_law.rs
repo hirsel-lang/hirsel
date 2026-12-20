@@ -244,7 +244,7 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
 
 fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
     use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     let store = tempfile::tempdir().unwrap();
     let Discovery::Composition(capture) = discover(root, Path::new(".")).unwrap() else {
         panic!("no composition");

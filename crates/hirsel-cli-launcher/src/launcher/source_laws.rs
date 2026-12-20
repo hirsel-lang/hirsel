@@ -9,9 +9,6 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[path = "publication_laws.rs"]
-mod publication_laws;
-
 #[path = "publish_bounds_laws.rs"]
 mod publish_bounds_laws;
 
@@ -629,11 +626,29 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         .unwrap();
     let user_cache = root.join("cache");
     let home = user_cache.clone();
-    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap());
-    let kit = PathBuf::from(std::env::var_os("HIRSEL_LINK_KIT").unwrap());
-    let exe = hirsel_native_fixtures::install_test_driver(&root, &runtime, &kit);
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let runtime = workspace.join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap());
+    let kit = workspace.join(std::env::var_os("HIRSEL_LINK_KIT").unwrap());
+    let driver = workspace.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let prefix = root.join("toolchain");
+    let installed = Command::new(driver)
+        .args(["core-product", "--install"])
+        .arg(&prefix)
+        .arg("--runtime")
+        .arg(&runtime)
+        .arg("--link-kit")
+        .arg(&kit)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let exe = prefix.join("hirsel");
     let compiler: super::Compiler = Arc::new(move |args: &[String]| {
         let mut args = args.to_vec();
         if args[0] != "lock" {

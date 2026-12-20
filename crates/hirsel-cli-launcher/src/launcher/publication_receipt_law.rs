@@ -19,7 +19,7 @@ fn cold_hosted_place_publishes_within_one_gib() {
     if !test_installation::in_installed_harness(test.split_once("::").unwrap().1) {
         return;
     }
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let app = dir.join("app");
@@ -115,7 +115,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     }
     let scratch = tempfile::tempdir().unwrap();
     let install = super::test_installation::path();
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     let dir = scratch.path();
     let source = dir.join("src");
     fs::create_dir(&source).unwrap();

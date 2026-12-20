@@ -815,7 +815,7 @@ fn default_route() -> h::EdgePolicy {
 
 #[test]
 fn a_document_refusal_names_the_line_and_column_not_the_report() {
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     let failure = hirsel_cli_output::input::decode::<hirsel_config_schema::pkg_v1::Package>(
         "pkg_v1.Package(\n  nmae: \"x\",\n)\n".as_bytes(),
     )

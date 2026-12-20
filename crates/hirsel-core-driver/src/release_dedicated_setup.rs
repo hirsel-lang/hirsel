@@ -168,34 +168,3 @@ pub(super) fn dedicated_setup(
         link_closure,
     })
 }
-
-impl crate::code_admission::RuntimeRelease {
-    /// For dedicated builds without release std, compute `(toolchain, link_closure)`
-    /// directly from the admitted closure without reading any bodies. Returns `Ok(None)`
-    /// for optimised LLVM builds, which resolve `std_side` in `assemble_image_or_cached`.
-    pub fn dedicated_assembly_key(
-        &self,
-        options: &NativeOptions,
-    ) -> Result<Option<(ContentHash, ContentHash)>, NativeStop> {
-        let main = self.recipe().serve().expect("admitted Serve");
-        let annex = &self.closure.export.units[&main.identity].annex;
-        let parameters = annex
-            .1
-            .as_deref()
-            .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?;
-        let (launched, _) = launch_options(self.recipe(), parameters, None, options)?;
-        if launched.llvm_release() {
-            return Ok(None);
-        }
-        let is_place = crate::native_entry::reaches_place(
-            self.closure
-                .export
-                .addresses
-                .keys()
-                .map(|identity| &identity.definition),
-            |package| self.recipe().toolchain.contains(package),
-        );
-        let setup = dedicated_setup(self.recipe(), &self.link_archives, is_place, launched, None)?;
-        Ok(Some((setup.fingerprint, setup.link_closure)))
-    }
-}

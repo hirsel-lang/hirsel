@@ -278,7 +278,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     ) {
         return;
     }
-    hirsel_core_eval::validate::install();
+    crate::install_settings_validator();
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     let code = work.join("code");

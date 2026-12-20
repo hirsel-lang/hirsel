@@ -3,7 +3,7 @@
 use crate::{Caps, PinnedWorker, Service, pinned::Pinned, worker};
 use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
 use hirsel_core_ids::ContentHash;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -99,6 +99,17 @@ impl Plans {
         extra: &[&str],
         input: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
+        self.run_streaming(plan, extra, move |out| out.write_all(&input))
+    }
+
+    /// The reply of `plan`, given the arguments `extra` after it, streaming its
+    /// standard input directly into the worker pipe without double-buffering.
+    pub fn run_streaming(
+        &self,
+        plan: &'static str,
+        extra: &[&str],
+        write: impl FnOnce(&mut dyn std::io::Write) -> io::Result<()> + Send,
+    ) -> Result<Vec<u8>, String> {
         let reply = worker::run_module_with(
             &self.service,
             0,
@@ -107,7 +118,7 @@ impl Plans {
             extra,
             CAPS,
             CAPS.diagnostics_bytes,
-            move |out| std::io::Write::write_all(out, &input),
+            move |out| write(out),
         )
         .map_err(|refusal| format!("{} {plan}: {refusal:?}", self.name))?;
         if !reply.status.success() {
@@ -172,6 +183,15 @@ pub fn packed_place_with(
     extra: &[&str],
     input: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    packed_place_stream(verb, extra, move |out| out.write_all(&input))
+}
+
+/// Streaming variant of [`packed_place_with`] that writes directly to the child stdin pipe.
+pub fn packed_place_stream(
+    verb: &'static str,
+    extra: &[&str],
+    write: impl FnOnce(&mut dyn std::io::Write) -> io::Result<()> + Send,
+) -> Result<Vec<u8>, String> {
     PACKED_PLACE
         .get_or_init(|| {
             let compiler = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -179,5 +199,5 @@ pub fn packed_place_with(
         })
         .as_ref()
         .map_err(Clone::clone)?
-        .run_with(verb, extra, input)
+        .run_streaming(verb, extra, write)
 }

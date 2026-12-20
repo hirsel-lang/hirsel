@@ -31,7 +31,7 @@ pub mod protected;
 #[path = "release_publication.rs"]
 pub mod recipe_build;
 pub use crate::prebuild::Prebuilt;
-pub use crate::tool_inputs::link_driver;
+pub use crate::tool_inputs::{LinkRecipe, Toolchain, link_driver, toolchain};
 pub use recipe_build::Publication;
 #[path = "recipe_groups.rs"]
 pub(crate) mod recipe_groups;
@@ -45,8 +45,8 @@ use cleanup::result_cleanup;
 pub(crate) mod glue;
 mod table;
 pub(crate) use link::command;
-pub use link::install_elf_helper;
-pub(crate) use link::{direct_link, direct_link_collecting};
+pub(crate) use link::direct_link_collecting;
+pub use link::{direct_link, install_elf_helper};
 pub use object_product::ObjectProduct;
 use table::Table;
 pub(crate) mod instance_emit;

@@ -14,6 +14,7 @@ const IMAGE_BYTES: u64 = 64 << 20;
 // Exercise the same source admission, law gate, Describe and retained image
 // as an open class with room: Process. Each case starts with empty stores.
 fn publish(place: Place, limit: u64, memory_bytes: u64) {
+    crate::install_settings_validator();
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     let exe = super::super::super::admit::test_installation::path().join("hirsel");

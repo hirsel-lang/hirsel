@@ -410,37 +410,6 @@ impl Publication {
         self.assemble_over(options, counters, std, library)
     }
 
-    /// Check `cached(toolchain, link_closure)` after computing the exact Dedicated
-    /// assembly identity (including `std_side` for optimised LLVM builds). On a
-    /// hit, returns `Ok(Ok(hit))` without compiling or linking; on a miss, assembles
-    /// over that already-prepared `std_side` and returns `Ok(Err(product))`.
-    pub fn assemble_image_or_cached<T>(
-        self,
-        options: &NativeOptions,
-        counters: crate::reach::ReachCounters,
-        library: Option<&Path>,
-        cached: impl FnOnce(ContentHash, ContentHash) -> Result<Option<T>, NativeStop>,
-    ) -> Result<Result<T, BuildProduct>, NativeStop> {
-        let memory = crate::assembly_memory::Probe::enabled();
-        crate::working_sets::finish_materialisation();
-        if let Some(probe) = &memory {
-            probe.sample("std-side", 0, 0);
-        }
-        let std = self.std_side(options, library)?;
-        let (launched, _) = self.launch(options)?;
-        let setup = dedicated_setup(
-            &self.recipe,
-            &self.link_archives,
-            self.reaches_place(),
-            launched,
-            std.as_ref(),
-        )?;
-        if let Some(hit) = cached(setup.fingerprint, setup.link_closure)? {
-            return Ok(Ok(hit));
-        }
-        self.assemble_over(options, counters, std, library).map(Err)
-    }
-
     /// The separately lowered release std an optimised LLVM build of this
     /// publication under `options` takes ([`std_side`]), prebuilt in
     /// `library` (a library image's store) or not; None for any other.

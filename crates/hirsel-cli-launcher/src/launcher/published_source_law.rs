@@ -38,6 +38,7 @@ fn library(source: &'static str) -> (Root, Vec<u8>) {
 }
 
 fn tree(root: Root) -> Tree {
+    crate::install_settings_validator();
     let lock = format!(
         concat!(
             "// hirsel.lock: written by hirsel; do not edit.\n",

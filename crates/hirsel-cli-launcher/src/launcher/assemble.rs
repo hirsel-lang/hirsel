@@ -238,7 +238,6 @@ pub(super) fn assemble<'a>(
     let root = verified.root();
     let recipe_bytes = verified.recipe_bytes().len() as u64;
     let launch_target = verified.recipe().launch.target.clone();
-    let launch_backend = verified.recipe().launch.backend;
     let launch_allowance = verified.recipe().launch.n_place;
     let flavour = hirsel_pkg::installed::registration::Flavour {
         record: recording,
@@ -398,18 +397,19 @@ pub(super) fn assemble<'a>(
         return Ok((result, guard));
     }
 
-    let (_installed, mut native) = crate::toolchain::assembly_options(
-        ad.identity,
-        "launcher assembly",
-        &launch_target,
-        launch_backend,
+    let (runtime_path, link_recipe, toolchain_inputs) =
+        crate::toolchain::dedicated_toolchain(ad.identity, &installed, &launch_target, flavour)
+            .map_err(Failure::Unassembled)?;
+    let mut dedicated_options = crate::toolchain::packed_place::DedicatedOptions::development(
+        launch_target.clone(),
+        crate::toolchain::packed_place::Backend::Direct,
         recording,
-        staging.path().join("image"),
-    )
-    .map_err(Failure::Unassembled)?;
-    if let Some(store) = source_store {
-        native.cas = store;
-    }
+        crate::toolchain::packed_place::OutputKind::Executable,
+        toolchain_inputs,
+    );
+    dedicated_options.place_allowance = verified.serves_place().then_some(launch_allowance);
+    let (toolchain, link_closure) =
+        crate::toolchain::packed_place::dedicated_cache_key(&dedicated_options);
     let executable = (hub.is_some() || describe)
         .then(|| verified.describe_executable(&lease))
         .transpose()
@@ -441,14 +441,11 @@ pub(super) fn assemble<'a>(
     within_deadline()?;
     let audit = hirsel_core_driver::foreign_archive::late_load::selected(verified.recipe())
         .map_err(|e| unassembled(&e))?;
-    if let Some((toolchain, link_closure)) = verified
-        .dedicated_assembly_key(&native)
-        .map_err(native_assembly_failure)?
-        && let Some((record, guard)) = cached_assembly(&ad.publish, || {
-            ad.records
-                .find_cached(root, toolchain, link_closure, recording, false)
-        })
-        .map_err(|e| unassembled(&e))?
+    if let Some((record, guard)) = cached_assembly(&ad.publish, || {
+        ad.records
+            .find_cached(root, toolchain, link_closure, recording, false)
+    })
+    .map_err(|e| unassembled(&e))?
     {
         check(&record)?;
         if let Some(audit) = audit {
@@ -460,64 +457,72 @@ pub(super) fn assemble<'a>(
         let inspected = inspect(&ad.records.image_path(record.digest), &record)?;
         return Ok((inspected.commit(ad, &record, note)?, guard));
     }
-    let library = if native.codegen.optimized() {
-        installed
-            .product(ad.identity, "std")
-            .map_err(|e| unassembled(&e))?
-            .map(|image| image.store_root())
-    } else {
-        None
-    };
-    let publication = Publication::from_runtime(verified, &lease, ad.limits.decoded_bytes as u64)
-        .map_err(|e| unassembled(&e))?;
+    let reply = crate::toolchain::packed_place::assemble_dedicated_from_admitted(
+        &verified,
+        &lease,
+        &ad.limits,
+        dedicated_options,
+    )
+    .map_err(Failure::Unassembled)?;
     within_deadline()?;
-    let outcome = publication.assemble_image_or_cached(
-        &native,
-        Default::default(),
-        library.as_deref(),
-        |toolchain, link_closure| {
-            cached_assembly(&ad.publish, || {
-                ad.records
-                    .find_cached(root, toolchain, link_closure, recording, false)
-            })
-            .map_err(NativeStop::from)
-        },
-    );
-    within_deadline()?;
-    match outcome.map_err(native_assembly_failure)? {
-        Ok((record, guard)) => {
-            check(&record)?;
-            if let Some(audit) = audit {
-                audit
-                    .require_p3(ad.identity, record.link_closure)
-                    .map_err(|e| unassembled(&e))?;
-            }
-            within_deadline()?;
-            let inspected = inspect(&ad.records.image_path(record.digest), &record)?;
-            Ok((inspected.commit(ad, &record, note)?, guard))
+    let (staged_path, record) = match reply {
+        crate::toolchain::packed_place::DedicatedReply::Unexecutable(why) => {
+            return Err(Failure::Unassembled(why));
         }
-        Err(product) => {
-            let record = product
-                .assembly
-                .ok_or_else(|| Failure::Unassembled("assembly returned no record".into()))?;
-            check(&record)?;
-            if let Some(audit) = audit {
-                audit
-                    .require_p3(ad.identity, record.link_closure)
-                    .map_err(|e| unassembled(&e))?;
+        crate::toolchain::packed_place::DedicatedReply::Executable(assembled) => {
+            if ContentHash::from(assembled.key.recipe_root) != root
+                || ContentHash::from(assembled.key.toolchain_fingerprint) != toolchain
+                || ContentHash::from(assembled.key.link_closure) != link_closure
+            {
+                return Err(Failure::Unassembled(
+                    "dedicated compiler product identity mismatch".into(),
+                ));
             }
-            commit_assembled_executable(
-                ad,
-                &record,
-                &product.executable,
-                deadline,
-                &sample,
-                || inspect(&product.executable, &record),
-                || drop(lease),
-                note,
+            crate::toolchain::packed_place::stage_assembled_executable(
+                staging.path(),
+                recipe_bytes,
+                ad.limits.decoded_bytes as u64,
+                &assembled,
             )
+            .map_err(|e| unassembled(&e))?
         }
+        crate::toolchain::packed_place::DedicatedReply::LinkObject(assembled) => {
+            if ContentHash::from(assembled.key.recipe_root) != root
+                || ContentHash::from(assembled.key.toolchain_fingerprint) != toolchain
+                || ContentHash::from(assembled.key.link_closure) != link_closure
+            {
+                return Err(Failure::Unassembled(
+                    "dedicated compiler product identity mismatch".into(),
+                ));
+            }
+            crate::toolchain::packed_place::link_assembled_object(
+                staging.path(),
+                recipe_bytes,
+                ad.limits.decoded_bytes as u64,
+                &assembled,
+                &link_recipe,
+                &runtime_path,
+            )
+            .map_err(native_assembly_failure)?
+        }
+    };
+    within_deadline()?;
+    check(&record)?;
+    if let Some(audit) = audit {
+        audit
+            .require_p3(ad.identity, record.link_closure)
+            .map_err(|e| unassembled(&e))?;
     }
+    commit_assembled_executable(
+        ad,
+        &record,
+        &staged_path,
+        deadline,
+        &sample,
+        || inspect(&staged_path, &record),
+        || drop(lease),
+        note,
+    )
 }
 
 #[expect(
