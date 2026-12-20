@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run library corpus cases on the evaluator, Cranelift, and LLVM."""
+"""Run library corpus cases on the evaluator and Direct package CLI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import re
 import shutil
 from pathlib import Path
@@ -12,20 +11,23 @@ import sys
 import tempfile
 
 from case_progress import Case, run_case
+from m1 import first_stop, package_build, stage_packages
 from std_native import library_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINES = ('direct', 'direct-release')
 
 
-def inputs(root, manifest, workload):
+def inputs(root, manifest, workload, *, bundled=False, compiler=None):
     core = {'name': 'core', 'version': '1'}
+    entry = next(e for e in manifest['entries'] if e['workload'] == workload)
     packages = []
-    for name in ('core', 'std'):
+    # A fixture that extends core must retain the actual core source units.
+    libraries = ('core', 'std') if not bundled or 'core' in entry.get('use', {}) else ()
+    for name in libraries:
         packages.append({'package': core if name == 'core' else {'name': 'std', 'version': '1'},
                          'dependencies': [] if name == 'core' else [core],
-                         'sources': library_sources(root / 'core' / name, True)})
-    entry = next(e for e in manifest['entries'] if e['workload'] == workload)
+                         'sources': library_sources(root / 'core' / name, True, compiler=compiler)})
     by_name = {p.get('id', p['package']['name']): p for p in manifest['packages']}
     use = entry.get('use', {})
     pending, reached = [entry['package']['name']], []
@@ -104,31 +106,36 @@ def evaluate(evaluator, manifest_file, entry, case):
     return None
 
 
-def build(compiler, runtime, cc, manifest_file, entry, engine, scratch, spool=None):
-    binary = scratch / f'program-{engine}'
-    path = f"{PROBE}@1/main/main"
-    command = [str(compiler), 'build', '--inputs', str(manifest_file), '--entry', path, '--backend', 'direct',
-               '--runtime', str(runtime), '--grant', 'Stdout', '--store', str(scratch / f'store-{engine}'),
-               '--json', '-o', str(binary)]
-    for grant in entry.get('grants', []):
+def build(compiler, manifest_file, entry, engine, scratch):
+    workspace = scratch / engine
+    workspace.mkdir(exist_ok=True)
+    grants = entry.get('grants', [])
+    authority = ['Stdout', 'Args', *grants]
+    if entry.get('dir'):
+        authority.append('Dir')
+    stage_packages(workspace, json.loads(manifest_file.read_text()),
+                   {entry['package']['name']: authority, 'm2b': ['Dir', 'Clock']})
+    binary = workspace / 'program'
+    # MEM-17 allows clone hooks only in core. A local package cannot replace
+    # those units, so request the explicit source manifest for this fixture.
+    if 'core' in entry.get('use', {}):
+        target = ['--inputs', str(manifest_file), '--entry', f'{PROBE}@1/main/main']
+    else:
+        target = [PROBE, '--entry', f'local/{PROBE}@1/main/main']
+    command = [str(compiler), 'build', *target, '--backend', 'direct',
+               '--grant', 'Stdout', '--json', '-o', binary.name]
+    for grant in grants:
         command.extend(['--grant', grant])
     if entry.get('dir'):
-        command.extend(['--dir', str(spool)])
+        command.extend(['--dir', '.'])
     if engine == 'direct-release':
         command.extend(['--release', '--set', 'build.root_limit=67108864'])
-    if cc:
-        command.extend(['--cc', str(cc)])
-    result = run_case(f'{entry["workload"]}:build', engine, command, cwd=ROOT, capture_output=True)
+    result, product, stop = package_build(entry['workload'], engine, workspace, command)
+    if stop:
+        return None, stop
     (scratch / f'build-{engine}.json').write_bytes(result.stdout)
-    if result.returncode:
-        try:
-            envelope = json.loads(result.stdout)
-            stops = [d for d in envelope.get('diagnostics', []) if d.get('primary')]
-            reason = '; '.join(f"{d.get('rule', 'gap')} {d['primary']['module']} {d['primary']['span']}: {d['message']}"
-                               for d in stops[:3]) or (envelope.get('error') or {}).get('message') or 'no diagnostic'
-        except (ValueError, KeyError):
-            reason = result.stderr.decode(errors='replace')[-400:]
-        return None, f'build failed: {reason}'
+    if result.returncode or not product.get('native') or not binary.is_file():
+        return None, first_stop(product, entry)
     return binary, None
 
 
@@ -149,27 +156,27 @@ def mixed_store(args, entry, selected, scratch, cases, with_probe):
                     edited = copy
                 source['file'] = str(copy)
     if edited is None:
-        return [f"mixed: {spec['file']} is not a source of {spec['copy']}"]
+        return [f"mixed: {spec['file']} is not a source of {spec['copy']}"], None
     manifest_file = with_probe(selected, work)
     failures = []
-    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', shared)
+    binary, stop = build(args.compiler, manifest_file, entry, 'direct', shared)
     if stop:
-        return [f'mixed first build: {stop}']
+        return [], f'mixed first build: {stop}'
     text = edited.read_text()
     if spec['from'] not in text:
-        return [f"mixed: the edit's text is not in {spec['file']}"]
+        return [f"mixed: the edit's text is not in {spec['file']}"], None
     edited.write_text(text.replace(spec['from'], spec['to'], 1))
-    binary, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', shared)
+    binary, stop = build(args.compiler, manifest_file, entry, 'direct', shared)
     if stop:
-        return [f'mixed second build: {stop}']
+        return [], f'mixed second build: {stop}'
     second = json.loads((shared / 'build-direct.json').read_text())['result']
-    counts = (second['rechecked'], second['native']['compiled'])
+    counts = (second.get('rechecked'), second['native'].get('compiled'))
     if counts != (spec['rechecked'], spec['compiled']):
         failures.append(f"mixed second build rechecked {counts[0]} and compiled {counts[1]}, "
                         f"expected {spec['rechecked']} and {spec['compiled']}")
-    oracle, stop = build(args.compiler, args.runtime, args.cc, manifest_file, entry, 'direct', fresh)
+    oracle, stop = build(args.compiler, manifest_file, entry, 'direct', fresh)
     if stop:
-        return failures + [f'mixed fresh build: {stop}']
+        return failures, f'mixed fresh build: {stop}'
     if binary.read_bytes() != oracle.read_bytes():
         failures.append("mixed: the same-store executable is not the fresh store's")
     for case in cases:
@@ -177,7 +184,7 @@ def mixed_store(args, entry, selected, scratch, cases, with_probe):
             failure = native(binary, case)
             if failure:
                 failures.append(f"mixed {case['name']}: {failure}")
-    return failures
+    return failures, None
 
 
 def empty(spool):
@@ -188,7 +195,11 @@ def empty(spool):
 
 def native(binary, case, spool=None, engine='direct'):
     empty(spool)
-    run = run_case(case['name'], engine, [str(binary), case['name']], capture_output=True)
+    try:
+        run = run_case(case['name'], engine, [str(binary), case['name']], cwd=spool,
+                       capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired as error:
+        return str(error)
     words = run.stdout.decode(errors='replace').split()
     if run.returncode or run.stderr or len(words) != 3 or not all(w.isdigit() for w in words):
         return f"exit {run.returncode}, stdout {run.stdout!r}, stderr {run.stderr[-300:]!r}; expected {case['value']} and used"
@@ -204,12 +215,18 @@ def pair(server, client, case, spool, engine):
     empty(spool)
     with Case(case['name'], engine) as progress, ThreadPoolExecutor(max_workers=2) as readers:
         serving = subprocess.Popen([str(server), *case.get('server_args', ['serve'])],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                   cwd=spool, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = bytearray(), bytearray()
         out_done = readers.submit(progress.collect, serving.stdout, stdout.extend)
         err_done = readers.submit(progress.collect, serving.stderr, stderr.extend)
-        run = progress.run([str(client), *case.get('client_args', [case['name']])], capture_output=True)
-        serving.wait()
+        try:
+            run = progress.run([str(client), *case.get('client_args', [case['name']])],
+                               cwd=spool, capture_output=True, timeout=60)
+            serving.wait(timeout=60)
+        except subprocess.TimeoutExpired as error:
+            serving.kill()
+            serving.wait()
+            return str(error)
         out_done.result()
         err_done.result()
         out, err = bytes(stdout), bytes(stderr)
@@ -225,9 +242,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--compiler', type=Path)
     parser.add_argument('--evaluator', type=Path)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--cc', type=Path, default=(Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang')
-                        if 'LLVM_SYS_231_PREFIX' in os.environ else None)
     parser.add_argument('--engine', choices=('evaluator', *ENGINES), action='append')
     parser.add_argument('--only', nargs='+')
     parser.add_argument('--host', action='store_true', help='run the workloads that need a real directory')
@@ -237,13 +251,17 @@ def main():
     engines = args.engine or list(ENGINES)
     if 'evaluator' in engines and not args.evaluator:
         parser.error('--evaluator is required for the evaluator engine')
-    if set(engines) - {'evaluator'} and not (args.compiler and args.runtime):
-        parser.error('--compiler and --runtime are required for native engines')
+    if set(engines) - {'evaluator'} and not args.compiler:
+        parser.error('--compiler is required for native engines')
+    if args.compiler:
+        args.compiler = args.compiler.resolve()
     manifest = json.loads((args.root / 'core/programs/m2b/manifest.json').read_text())
     workloads = [e['workload'] for e in manifest['entries']
                  if (not args.only or e['workload'] in args.only) and not e.get('role')
                  and bool(e.get('dir') or e.get('pair')) == args.host]
-    unexpected, passed, reds = [], 0, 0
+    if not workloads:
+        parser.error('manifest selection contains no runnable workloads')
+    unexpected, passed, reds, blocked = [], 0, 0, 0
     with tempfile.TemporaryDirectory(prefix='hirsel-m2b-') as temp:
         spools = {engine: Path(temp) / f'spool-{engine}' for engine in engines}
         for spool in spools.values():
@@ -254,7 +272,8 @@ def main():
             if workload not in prepared:
                 scratch = Path(temp) / workload
                 scratch.mkdir()
-                entry, selected = inputs(args.root, manifest, workload)
+                entry, selected = inputs(args.root, manifest, workload, bundled='evaluator' not in engines,
+                                         compiler=args.compiler)
                 main_file = next(Path(s['file']) for p in selected['packages']
                                  if p['package'] == entry['package'] for s in p['sources']
                                  if entry['module'] in s['modules'])
@@ -278,18 +297,25 @@ def main():
         def binary_for(workload, engine):
             if (workload, engine) not in built:
                 scratch, entry, manifest_file = prepare(workload)
-                built[workload, engine] = build(args.compiler, args.runtime, args.cc, manifest_file, entry,
-                                                engine, scratch, spools[engine])
+                built[workload, engine] = build(args.compiler, manifest_file, entry, engine, scratch)
+                _, stop = built[workload, engine]
+                if stop:
+                    print(f'BLOCKED {workload} {engine}: {stop}', flush=True)
             return built[workload, engine]
 
         for workload in workloads:
             scratch, entry, manifest_file = prepare(workload)
             cases = json.loads((args.root / 'core/corpus/m2b' / workload / 'cases.json').read_text())
+            if not cases:
+                raise ValueError(f'no cases for {workload}')
             if entry.get('mixed') and 'direct' in engines:
                 _, _, _, selected, with_probe = prepared[workload]
-                failures = mixed_store(args, entry, json.loads(json.dumps(selected)), scratch, cases, with_probe)
+                failures, stop = mixed_store(args, entry, json.loads(json.dumps(selected)), scratch, cases, with_probe)
                 unexpected.extend(f'{workload} direct {f}' for f in failures)
-                if not failures:
+                if stop:
+                    blocked += 1
+                    print(f'BLOCKED {workload}/mixed-store direct: {stop}')
+                elif not failures:
                     passed += 1
                     print(f'pass {workload}/mixed-store direct')
             for engine in engines:
@@ -301,7 +327,7 @@ def main():
                     if entry.get('pair'):
                         (server, stop), (client, stop_client) = (binary_for(case['server'], engine),
                                                                  binary_for(case['client'], engine))
-                        stop = stop or stop_client
+                        stop = '; '.join(reason for reason in (stop, stop_client) if reason)
                     if stop:
                         failure = stop
                     elif engine == 'evaluator':
@@ -312,6 +338,10 @@ def main():
                         failure = native(binary, case, spool, engine)
                     red = case.get('red', {}).get(engine)
                     label = f'{workload}/{case["name"]} {engine}'
+                    if stop and not red:
+                        blocked += 1
+                        print(f'BLOCKED {label}: {stop}')
+                        continue
                     if isinstance(red, dict) and stop:
                         unexpected.append(f"{label}: red row expects {red['gives']}: {stop}")
                         continue
@@ -337,8 +367,8 @@ def main():
                         print(f'pass {label}')
     for line in unexpected:
         print(f'FAIL {line}')
-    print(f'm2b: {passed} passed, {reds} expected red, {len(unexpected)} failed')
-    return 1 if unexpected or not passed else 0
+    print(f'm2b: {passed} passed, {reds} expected red, {len(unexpected)} failed, {blocked} blocked')
+    return 1 if unexpected or blocked or not passed else 0
 
 
 if __name__ == '__main__':

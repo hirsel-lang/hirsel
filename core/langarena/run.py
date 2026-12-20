@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure one LangArena configuration against Rust twins."""
+"""Check Hirsel ports with Direct or measure one configuration against Rust twins."""
 import argparse
 import fcntl
 import hashlib
@@ -17,7 +17,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'core/tools'))
-from langarena import RUST_REVISION, RUST_SHA256, grant_args, inputs, rust_control
+from m1 import first_stop, package_build, stage_packages
+from langarena import MOVED, RUST_REVISION, RUST_SHA256, grant_args, inputs, rust_control
 from std_native import wait_load
 import measurement_artifacts
 
@@ -150,19 +151,105 @@ def input_identity(spec):
     return hashlib.sha256(normalized.encode()).hexdigest()
 
 
+GROUPS = [
+    ('Binarytrees::', 'binarytrees'), ('Brainfuck::', 'brainfuck'), ('Base64::', 'base64'),
+    ('Hash::', 'hash'), ('Sort::', 'sort'), ('CLBG::', 'clbg'), ('Template::', 'template'),
+    ('Json::', 'json'), ('Distance::', 'distance'), ('Calculator::', 'calculator'),
+    ('Graph::', 'graph'), ('Maze::', 'maze'), ('Compress::', 'compress')]
+EXACT = {
+    'Etc::CacheSimulation': 'cache_simulation', 'Etc::Words': 'words', 'Etc::GameOfLife': 'game_of_life',
+    'Etc::Sieve': 'sieve', 'Etc::TextRaytracer': 'text_raytracer', 'Etc::NeuralNet': 'neural_net'}
+
+
+def task_module(task):
+    if task in MOVED:
+        return None
+    if task.startswith('Matmul::'):
+        return 'matmul'
+    if task.startswith('Layout::Numeric::'):
+        return 'layout/numeric/pack'
+    if task == 'Task::Join':
+        return 'tests/waiting'
+    for prefix, module in GROUPS:
+        if task.startswith(prefix):
+            return module
+    return EXACT.get(task)
+
+
+def direct_build(compiler, workspace, module, limit):
+    sources = [dict(file=str(ROOT / 'core/langarena' / (name + '.hirsel')), modules=name.split('/'))
+               for name in ('helper', 'harness', module)]
+    app = dict(package=dict(name='langarena', version='1'), sources=sources, dependencies=[dict(name='std')])
+    stage_packages(workspace, {'packages': [app]})
+    binary = workspace / 'program'
+    entry = f'local/langarena@1/{module}/main'
+    command = [str(compiler), 'build', 'langarena', '--entry', entry, '--backend', 'direct',
+               *grant_args(module, '.'), '--set', f'build.root_limit={limit}', '--json', '-o', binary.name]
+    build, product, stop = package_build(module, 'direct', workspace, command)
+    if stop:
+        return None, stop
+    if build.returncode or not product.get('native') or not binary.is_file():
+        return None, first_stop(product, app)
+    return binary, None
+
+
+def direct_case(binary, config, task, expected):
+    with tempfile.TemporaryDirectory(prefix='langarena-host-') as tmp:
+        (Path(tmp) / 'config.json').write_bytes(config)
+        try:
+            run = subprocess.run([str(binary), 'config.json', task], cwd=tmp, capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired as error:
+            return str(error)
+    want = expected_line(task, expected).encode()
+    if run.returncode or run.stderr or run.stdout != want:
+        return f'exit {run.returncode}, stdout {run.stdout!r}, stderr {run.stderr!r}, expected {want!r}'
+    return None
+
+
+def correctness(argv):
+    parser = argparse.ArgumentParser(description='Build each port once with Direct and check every selected task.')
+    parser.add_argument('--compiler', type=Path, required=True)
+    parser.add_argument('--config', type=Path, default=ROOT / 'core/langarena/rust/test.js')
+    parser.add_argument('--module', help='select one port, including tests/bootstrap for its dedicated config')
+    parser.add_argument('--task')
+    parser.add_argument('--limit', type=int, default=67108864)
+    args = parser.parse_args(argv)
+    config = args.config.read_bytes()
+    rows = json.loads(config)
+    if isinstance(rows, dict):
+        rows = [dict(row, name=name) for name, row in rows.items()]
+    grouped = {}
+    for row in rows:
+        task = row['name']
+        module = task_module(task)
+        if args.module == 'tests/bootstrap' and task == 'Base64::Encode':
+            module = args.module
+        if (args.task and task != args.task) or (args.module and module != args.module):
+            continue
+        grouped.setdefault(module, []).append(row)
+    if not grouped:
+        parser.error('no matching task')
+    failed = False
+    for module, tasks in grouped.items():
+        with tempfile.TemporaryDirectory(prefix='langarena-build-') as tmp:
+            if module:
+                binary, stop = direct_build(args.compiler.resolve(), Path(tmp), module, args.limit)
+            else:
+                binary, stop = None, 'no local Hirsel port'
+            for row in tasks:
+                task = row['name']
+                failure = stop or direct_case(binary, config, task, row['checksum'])
+                status = 'blocked' if stop else 'failed' if failure else 'passed'
+                print(json.dumps(dict(module=module, task=task, status=status, reason=failure)), flush=True)
+                failed |= failure is not None
+    return int(failed)
+
+
 def suite_source():
-    groups = [
-        ('Binarytrees::', 'binarytrees'), ('Brainfuck::', 'brainfuck'), ('Base64::', 'base64'),
-        ('Hash::', 'hash'), ('Sort::', 'sort'), ('CLBG::', 'clbg'), ('Template::', 'template'),
-        ('Json::', 'json'), ('Distance::', 'distance'), ('Calculator::', 'calculator'),
-        ('Graph::', 'graph'), ('Maze::', 'maze'), ('Compress::', 'compress')]
-    exact = [('Etc::CacheSimulation', 'cache_simulation'), ('Etc::Words', 'words'),
-             ('Etc::GameOfLife', 'game_of_life'),
-             ('Etc::Sieve', 'sieve'), ('Etc::TextRaytracer', 'text_raytracer'), ('Etc::NeuralNet', 'neural_net')]
     lines = ['pub fn dispatch(tasks:Tasks,c:helper.Settings,n:String,w:u64,i:u64)->Result[u32,helper.Error] waits {']
-    for prefix, module in groups:
+    for prefix, module in GROUPS:
         lines.append(f'if string.starts_with(n,"{prefix}") {{return {module}.dispatch(c,n,w,i)}}')
-    for name, module in exact:
+    for name, module in EXACT.items():
         lines.append(f'if n=="{name}" {{return {module}.dispatch(c,n,w,i)}}')
     lines += ['if string.starts_with(n,"Matmul::") {return matmul.dispatch_wait(tasks,c,n,w,i)}',
               'Error(UnknownTask)', '}',
@@ -344,7 +431,9 @@ def build_samples(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ['correctness']:
+        return correctness(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog='For Direct checks use run.py correctness --help.')
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, required=True)
     parser.add_argument('--compiler-profile', choices=['release', 'checked', 'unknown'], default='unknown')

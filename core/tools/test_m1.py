@@ -194,6 +194,27 @@ print(json.dumps({'v': 2, 'command': 'test', 'exit': 0, 'result': {'linked': Tru
                    self.root, self.root / 'store', debug_lines='on')
         self.assertTrue(all(row['built'] for row in rows), rows)
 
+    def test_native_build_uses_the_bundled_libraries(self):
+        (self.root / 'core/std/hirsel.hcfg').unlink()
+        self.manifest['packages'][0]['dependencies'] = [{'name': 'std', 'version': '1'}]
+        self.path.write_text(json.dumps(self.manifest))
+        self.assertEqual(self.rows()[0]['passed'], 2)
+
+    def test_restaging_a_body_edit_updates_the_dependency_and_keeps_its_authority(self):
+        from m1 import stage_packages
+        workspace = self.root / 'workspace'
+        workspace.mkdir()
+        self.manifest['packages'][1]['dependencies'] = [{'name': 'example', 'version': '1'}]
+        for package in self.manifest['packages']:
+            for source in package['sources']:
+                source['file'] = str(self.root / source['file'])
+        for value in (1, 2):
+            body = f'pub fn value() -> u64 {{ {value} }}'
+            (self.root / 'main.hirsel').write_text(body)
+            stage_packages(workspace, self.manifest, {'example': ['Clock', 'Dir']})
+            self.assertEqual((workspace / 'example/main.hirsel').read_text(), body)
+            self.assertIn('authority: [Clock, Dir]', (workspace / 'unrelated/hirsel.hcfg').read_text())
+
     def test_build_once_runs_all_cases_and_compares_every_observation(self):
         rows = self.rows()
         self.assertEqual(rows[0]['passed'], 2)

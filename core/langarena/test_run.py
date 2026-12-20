@@ -26,6 +26,30 @@ def fixture_version(command, **kwargs):
     return 'fixture'
 
 
+class DirectTests(unittest.TestCase):
+    def test_correctness_keeps_every_row_and_builds_each_local_port_once(self):
+        config = run.ROOT / 'core/langarena/rust/test.js'
+        tasks = [row['name'] for row in json.loads(config.read_bytes())]
+        with patch.object(run, 'direct_build', return_value=(Path('program'), None)) as build, patch.object(
+                run, 'direct_case', return_value=None) as execute, patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(run.correctness(['--compiler', 'hirsel']), 1)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertCountEqual([row['task'] for row in rows], tasks)
+        self.assertEqual({row['task'] for row in rows if row['status'] == 'blocked'}, run.MOVED)
+        ports = {p.stem for p in (run.ROOT / 'core/langarena').glob('*.hirsel')} - {'helper', 'harness'}
+        self.assertCountEqual([call.args[2] for call in build.call_args_list], ports)
+        self.assertEqual(execute.call_count, len(tasks) - len(run.MOVED))
+
+    def test_direct_requires_exact_stdout_silent_stderr_and_success(self):
+        task = 'Fixture::Run'
+        good = b'Fixture::Run checksum=7 expected=7 status=OK\n'
+        for code, out, err in [(0, good, b''), (1, good, b''), (0, good, b'error'), (0, good[:-1], b'')]:
+            with self.subTest(code=code, out=out, err=err), patch.object(
+                    run.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, out, err)):
+                failure = run.direct_case(Path('program'), b'[]', task, 7)
+                self.assertEqual(failure is None, (code, out, err) == (0, good, b''))
+
+
 class BuildDenominatorTests(unittest.TestCase):
     def test_imported_fresh_row_cannot_prime_the_live_build_store(self):
         with tempfile.TemporaryDirectory() as tmp:

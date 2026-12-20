@@ -54,17 +54,19 @@ def inputs_for(manifest, entry, root):
 
 
 
-def stage_packages(workspace, inputs):
-    """Expose the selected M1 modules as local packages using the staged core and std."""
+def stage_packages(workspace, inputs, authorities=None):
+    """Expose the selected modules as local packages using the staged core and std."""
+    if authorities is None:
+        authorities = {'m1': ('Stdout', 'Dir', 'Args')}
     members = []
     for package in inputs['packages']:
         name = package['package']['name']
         if name in ('core', 'std'):
             continue
         if not re.fullmatch('[a-z][a-z0-9_]*', name):
-            raise ValueError(f'invalid M1 package name: {name}')
+            raise ValueError(f'invalid local package name: {name}')
         directory = workspace / name
-        directory.mkdir()
+        directory.mkdir(exist_ok=True)
         members.append(name)
         sources = []
         for source in package['sources']:
@@ -77,12 +79,28 @@ def stage_packages(workspace, inputs):
             if dep == 'std':
                 deps.append('("std", Toolchain(package: "std", major: 1, authority: []))')
             elif dep != 'core':
-                authority = 'Stdout, Dir, Args' if dep == 'm1' else ''
+                authority = ', '.join(authorities.get(dep, ()))
                 deps.append(f'("{dep}", Path(package: "local/{dep}", major: 1, path: "../{dep}", authority: [{authority}]))')
         (directory / 'hirsel.hcfg').write_text(
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
             f'sources: [{", ".join(sources)}], dependencies: [{", ".join(deps)}])\n')
     (workspace / 'hirsel.hcfg').write_text(f'pkg_v1.Workspace(members: {json.dumps(members)})\n')
+
+
+def package_build(name, engine, workspace, command):
+    """Lock and build a staged package, retaining diagnostics from the CLI envelope."""
+    try:
+        locked = run_case(f'{name}:lock', engine, [command[0], 'lock'], cwd=workspace,
+                          capture_output=True, timeout=60)
+        if locked.returncode:
+            return None, None, f'lock tool: exit {locked.returncode}: {locked.stderr.decode(errors="replace").strip()}'
+        build = run_case(f'{name}:build', engine, command, cwd=workspace, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired as error:
+        return None, None, str(error)
+    try:
+        return build, build_result(build.stdout), None
+    except (ValueError, UnicodeDecodeError):
+        return build, None, f'build tool: exit {build.returncode}: {build.stderr.decode(errors="replace").strip()}'
 
 
 def installed(root, core, name):
@@ -95,13 +113,19 @@ def library_inputs(root, core):
     return {'core': core, 'packages': [installed(root, core, name) for name in ['core', 'std']]}
 
 
-def load_manifest(path, root=ROOT):
+def load_manifest(path, root=ROOT, *, bundled=False):
     data = path.read_bytes()
     try:
         manifest = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError(f'{path}: {error} (first bytes: {data[:160]!r})') from error
-    manifest['packages'][:0] = library_inputs(root, manifest['core'])['packages']
+    if bundled:
+        # The package CLI supplies these modules. Only explicit-input consumers need their files.
+        manifest['packages'][:0] = [
+            dict(package=package, sources=[], dependencies=[])
+            for package in (manifest['core'], dict(name='std', version='1'))]
+    else:
+        manifest['packages'][:0] = library_inputs(root, manifest['core'])['packages']
     return manifest
 
 
@@ -249,7 +273,7 @@ def compare_case(binary, directory, case, scratch, timeout=None, runner=(), engi
 
 def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=None, case_timeouts=None, include_libraries=True, target=None, emulator=None, sysroot=None, debug_lines=None, release=True):
     runner = [str(emulator), "-L", str(sysroot)] if emulator else []
-    manifest = load_manifest(manifest_path, root)
+    manifest = load_manifest(manifest_path, root, bundled=True)
     entries = [e for e in manifest['entries'] if not only or e['workload'] in only]
     if not entries:
         raise ValueError('manifest selection contains no entries')
@@ -298,15 +322,9 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                            checked=False, artifact_linked=False, built=False, passed=0, cases=len(cases), first_failure=None,
                            stopped=None, case_outcomes=[])
                 rows.append(row)
-                locked = run_case(f'{name}:lock', engine, [str(compiler), 'lock'], cwd=scratch, capture_output=True)
-                if locked.returncode:
-                    row['stopped'] = f'lock tool: exit {locked.returncode}: {locked.stderr.decode(errors="replace").strip()}'
-                    continue
-                build = run_case(f'{name}:build', engine, command, cwd=scratch, capture_output=True)
-                try:
-                    product = build_result(build.stdout)
-                except (ValueError, UnicodeDecodeError):
-                    row['stopped'] = f'build tool: exit {build.returncode}: {build.stderr.decode(errors="replace").strip()}'
+                build, product, stop = package_build(name, engine, scratch, command)
+                if stop:
+                    row['stopped'] = stop
                     continue
                 row['diagnostics'] = product.get('diagnostics', [])
                 row['incomplete'] = product.get('incomplete', [])
@@ -331,7 +349,7 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                 for case in cases:
                     try:
                         failure = compare_case(binary, corpus, case, scratch,
-                                               (case_timeouts or {}).get(entry['workload'] + '/' + case['name']), runner, engine)
+                                               (case_timeouts or {}).get(entry['workload'] + '/' + case['name'], 60), runner, engine)
                     except IncompleteWorkload as error:
                         row['built'] = False
                         row['passed'] = 0
