@@ -9,8 +9,7 @@ use crate::native_kit::{Digest, batch::target_tag, digest};
 use hirsel_core_layout::{Arch, Target};
 use std::collections::BTreeSet;
 
-/// The application entry a standalone layout supplies: the target of the
-/// jump it patches into the shell's entry field.
+/// Application entry targeted by the standalone layout's patched jump.
 pub const DIRECT_ENTRY: &str = "hirsel_direct_entry";
 
 /// The x86-64 entry field before a layout patches it:
@@ -28,9 +27,7 @@ const PHENT: u64 = 56;
 /// Linux load_elf_phdrs limits the entire table to 64 KiB.
 const MAX_PHDR_BYTES: u64 = 65536;
 
-/// Load segments a standalone layout appends: its code and its read-only
-/// relocation and unwind metadata. The program header table is rewritten
-/// with exactly these two entries added.
+/// A standalone layout appends code and read-only relocation/unwind metadata.
 const APPENDED_LOADS: u16 = 2;
 
 const ENTRY: &str = ".hirsel_host_entry";
@@ -56,6 +53,11 @@ const LIVE_TASKS_V2: Digest = [
 const NETWORK_V1: Digest = [
     0xd1, 0x71, 0x3c, 0xc4, 0x41, 0xc7, 0xbc, 0x9e, 0xc7, 0x83, 0x10, 0xca, 0x9e, 0x6e, 0xec, 0xf8,
     0xe3, 0xf7, 0xe0, 0xba, 0xc8, 0xd2, 0x6a, 0xaa, 0xc2, 0x8d, 0x16, 0x59, 0xda, 0x60, 0x91, 0x78,
+];
+
+const SIM_V1: Digest = [
+    0xa9, 0x1e, 0xde, 0x3d, 0xf8, 0xf0, 0xca, 0xe6, 0xc0, 0x51, 0xe1, 0xb2, 0x79, 0xae, 0x8f, 0x8e,
+    0xb8, 0xfc, 0xba, 0xa9, 0x16, 0xa0, 0x9e, 0x21, 0xca, 0xc3, 0xe9, 0x17, 0x31, 0xe2, 0xb8, 0x08,
 ];
 
 const PT_LOAD: u32 = 1;
@@ -884,9 +886,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
     if let Some(slot) = relocated.iter().position(|done| !done) {
         return Err(ShellImageRefusal::Relocation { slot });
     }
-    // A standalone base shell cannot satisfy task imports. Every other
-    // surface needs the complete live inventory, even on first admission
-    // before a kit digest exists. Do not infer a grant from its presence.
+    // Require a pinned live inventory beyond Base. Exports never confer grants.
     let surface = r.bytes(names.offset, names.size, NAMES)?;
     if has_exec || surface != BASE_NAMES || sections.iter().any(|s| s.name == TASK_ABI.as_bytes()) {
         let abi = named(TASK_ABI)?;
@@ -897,7 +897,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
         inventory.push(0);
         inventory.extend(r.bytes(abi.offset, abi.size, TASK_ABI)?);
         let hash = digest(&inventory);
-        if hash != LIVE_TASKS_V2 && (has_exec || hash != NETWORK_V1) {
+        if hash != LIVE_TASKS_V2 && (has_exec || !matches!(hash, NETWORK_V1 | SIM_V1)) {
             return Err(ShellImageRefusal::Section(TASK_ABI));
         }
     }

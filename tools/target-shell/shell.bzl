@@ -178,6 +178,26 @@ _NETWORK_FUNCTIONS = {
     "tls_resumption_master": "Outcome(ctx,u64,ptr,u64)",
 }
 
+_SIM_LAYOUT = ["hirsel-direct-sim-v1 linux-lp64 live"] + _NETWORK_LAYOUT[1:]
+
+_SIM_FUNCTIONS = {
+    "call_payload": "Outcome(ctx,u64,u64,ptr,u64)",
+    "call_payload_prefix": "Outcome(ctx,u64,u64,u64,ptr,u64)",
+    "call_word": "Outcome(ctx,u64,u64,u64)",
+    "clock_advance_to": "Outcome(ctx,u64,u64,u64)",
+    "clock_advance_to_with_boot": "Outcome(ctx,u64,u64,u64,u64)",
+    "clock_idle": "Outcome(ctx,u64,u64)",
+    "clock_idle_armed": "Outcome(ctx,u64,u64)",
+    "clock_set_wall": "Outcome(ctx,u64,u64,u64)",
+    "host_sleep_until_wall": "Outcome(ctx,u64,u64,u64)",
+    "port_fill": "Outcome(ctx,u64,u64,ptr,u64)",
+    "port_next": "Outcome(ctx,u64,u64)",
+    "port_reply": "Outcome(ctx,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64)",
+    "provide_clock": "Outcome(ctx,u64,u64,u64)",
+    "provide_dir": "Outcome(ctx,u64,u64)",
+    "provide_net": "Outcome(ctx,u64,u64)",
+}
+
 _ARC_FUNCTIONS = {
     "arc_decrement_for_replay": "bool(ptr)",
     "counted_init": "void(ptr,bool)",
@@ -188,9 +208,12 @@ def _import_startup(ctx, triple, source):
     arc = ctx.attrs.variant == "arc"
     signatures = _ARC_FUNCTIONS if arc else _TASK_FUNCTIONS
     layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
-    if ctx.attrs.variant == "network":
+    if ctx.attrs.variant in ("network", "sim"):
         signatures = dict(_TASK_FUNCTIONS, **_NETWORK_FUNCTIONS)
         layout = _NETWORK_LAYOUT
+        if ctx.attrs.variant == "sim":
+            signatures = dict(signatures, **_SIM_FUNCTIONS)
+            layout = _SIM_LAYOUT
     functions = sorted(signatures)
     names = ["hirsel_core_" + name for name in functions]
     abi = layout + [name + " " + signatures[name] for name in functions]
@@ -244,7 +267,7 @@ def _target_shells_impl(ctx):
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
-        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "network") else []
+        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "network", "sim") else []
         ctx.actions.run(
             cmd_args("python3", ctx.attrs._link, link_flags, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
             category = "target_shell_link",
@@ -257,7 +280,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "variant": attrs.enum(["base", "live", "exec", "network", "arc"]),
+        "variant": attrs.enum(["base", "live", "exec", "network", "sim", "arc"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),
