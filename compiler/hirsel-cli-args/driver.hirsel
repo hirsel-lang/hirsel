@@ -10,7 +10,8 @@ type Fixture {
 
 type Goal =
     Check(bool, Option[String])
-    | Build(String, bool, Dir, List[String], Option[String])
+    | Build(Dir, bool, compiler_flags_core.PackageBuild)
+    | InvalidBuild(render.Output)
     | Workspace(bool, Option[String])
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
     | InvalidTest(String, bool, bool)
@@ -420,41 +421,11 @@ fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Opti
     }
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
-    let mut output = "program"
-    let mut grants: List[String] = []
-    let mut entry: Option[String] = None
-    let mut json = false
-    for option in request.options {
-        let flag = view commands[request.command].options[option.option].names[0]
-        if flag == "--json" {
-            json = true
-        } else if flag == "--entry" {
-            if entry != None { return None }
-            let Some(value) = option.value else { return None }
-            entry = Some(clone(value))
-        } else if flag == "--dir" || flag == "--grant" {
-            let Some(value) = option.value else { return None }
-            list.push(mut grants, if flag == "--dir" { "Dir=\(value)" } else { clone(value) })
-        } else if flag == "-o" {
-            let Some(path) = option.value else { return None }
-            output = clone(path)
-        } else if flag == "--release"
-            || flag == "--target"
-            || flag == "--backend"
-            || flag == "--runtime"
-            || flag == "--emit"
-            || flag == "--product"
-            || flag == "--code-store"
-            || flag == "--package-store"
-            || flag == "--frozen"
-            || flag == "--locked"
-            || flag == "--offline" {
-            continue
-        } else {
-            return None
-        }
+    let json = parse.has_option(commands, request, "--json")
+    match compiler_flags_core.package_build(commands, request, check.ENTRY_CHARGE) {
+        Ok(take opts) => Some(Build(cwd, json, take opts)),
+        Error(msg) => Some(InvalidBuild(compiler_flags_core.invalid_output("build", "execute", json, Some("request"), msg))),
     }
-    Some(Build(take output, json, cwd, take grants, take entry))
 }
 
 fn valid_fixture_name(name: String) -> bool {
@@ -939,13 +910,10 @@ fn compile(
         Check(json, _) | Build(_, json, ..) => json,
         _ => false,
     }
-    let check_mode = match goal {
-        Check(_, _) => true,
-        _ => false,
-    }
-    let pkg_store = match view goal {
-        Check(_, store) => clone(store),
-        _ => None,
+    let (purpose, take pkg_store) = match view goal {
+        Check(_, store) => (driver_call.Analysis, clone(store)),
+        Build(_, _, opts) => (driver_call.Production, clone(opts.package_store)),
+        _ => (driver_call.Program, None),
     }
     let pkg_cmd = match goal {
         Build(..) => "build",
@@ -956,7 +924,7 @@ fn compile(
         _ => "read",
     }
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
-    let planned = match plan(d, e, name, if check_mode { driver_call.Analysis } else { driver_call.Program }, pkg_store, mut diagnostic) {
+    let planned = match plan(d, e, name, purpose, pkg_store, mut diagnostic) {
         Ok(take p) => take p,
         Error(take o) => {
             if pkg_json { return Shown(json_plan_error(pkg_cmd, pkg_contract, take diagnostic, take o)) }
@@ -974,7 +942,7 @@ fn compile(
             take o
         }),
     }
-    let target = if let Build(_, _, cwd, specs, entry) = view goal {
+    let target = if let Build(cwd, _, opts) = view goal {
         let shell = match toolchain(t, "shell") {
             Ok(take b) => take b,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
@@ -983,23 +951,23 @@ fn compile(
             Ok(take s) => take s,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
         }
-        match driver_call.build_target(cwd, t, specs, entry, take shell, take descriptor) {
+        match driver_call.build_target(cwd, t, opts.grants, opts.entry, opts.root_limit, take shell, take descriptor) {
             Ok(take target) => take target,
-            Error(why) => return Shown(format_goal_output(goal, failed(why))),
+            Error(why) => return Shown(format_goal_output(goal, render.Output(status: 1, out: "", err: "hirsel: \(why)\n"))),
         }
     } else { driver_call.CheckMember }
     let mut cache = driver_call.watch_check_cache()
     let outcome = driver_call.compile_package(
         mut cache, name, planned.capture, library, take target,
     )
-    if let Build(path, _, ..) = goal {
+    if let Build(_, _, opts) = view goal {
         return match take outcome {
             Accepted(take counts, take image) => {
                 if list.is_empty(image) {
                     let err = failed("the development driver built no executable")
                     return Shown(if pkg_json { json_from_output("build", "execute", take err) } else { take err })
                 }
-                Emitted(Emission(path: clone(path), image: take image, notes: "", json: pkg_json,
+                Emitted(Emission(path: clone(opts.output), image: take image, notes: "", json: pkg_json,
                     counts: if pkg_json { Some(take counts) } else { None }))
             },
             Refused(take counts, take diags) => Shown(if pkg_json {
@@ -1156,7 +1124,7 @@ pub fn capture_package(
     let base = if is_root(path) { "" } else { clone(path) }
     let enclosing = find_enclosing_workspace(dir, base) ?=> |o| clone(string.trim(o.err))
     let (root, member) = option.unwrap_or(take enclosing, (dir, "."))
-    let Planned(capture: take raw, ..) = plan(root, e, member, driver_call.Expression, None, mut diagnostic)
+    let Planned(capture: take raw, ..) = plan(root, e, member, driver_call.Production, None, mut diagnostic)
         ?=> |o| clone(string.trim(o.err))
     Ok((take raw, take member))
 }
@@ -1208,6 +1176,7 @@ pub fn serve(
 ) -> Served waits {
     let name = clone(commands[request.command].name)
     let Some(chosen) = goal(d, commands, request) else { return Shown(render.unserved(name)) }
+    if let InvalidBuild(out) = view chosen { return Shown(clone(out)) }
     if let InvalidTest(msg, listed, json) = view chosen {
         if json {
             let contract = if listed { "read" } else { "execute" }
