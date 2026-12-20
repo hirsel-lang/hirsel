@@ -108,6 +108,7 @@ type AppPackage {
     entries: Map[String, PkgEntry],
     grants: List[String],
     grant_site: app_review_core.AppReviewSite,
+    raw_manifest: Bytes,
     package_manifest: Bytes,
     dir_grants: List[DirGrantKind],
     env_all: bool,
@@ -121,6 +122,8 @@ type AppPackage {
 // Captures and archive codec rows stay outside the pure plan.
 type AppPlan {
     checked: app_review_core.CheckedPlan,
+    root_manifest: Bytes,
+    lock: Option[Bytes],
     rows: List[driver_call.AppProjectionRow],
     packages: Map[String, AppPackage],
     assets: Map[String, List[CapturedFile]],
@@ -842,6 +845,7 @@ fn parse_one_package(
         entries: take entries,
         grants: take grants,
         grant_site: grant_site(doc, grant_node, manifest_rel),
+        raw_manifest: clone(manifest_bytes),
         package_manifest: plan_manifest(doc, pkg_node, inherited)?,
         dir_grants: take dir_grants,
         env_all: env_all,
@@ -1135,6 +1139,16 @@ fn compute_capture_digest(
     app_content_hash_parts("hirsel.app.capture.v2", payload)
 }
 
+fn capture_lock(d: Dir, workspace: String) -> Result[Option[Bytes], String] waits {
+    let path = app_join_rel(workspace, "hirsel.lock")
+    let mut raw: Bytes = []
+    match std.file.read_bounded(d, mut raw, path, MAX_APP_FILE_BYTES) {
+        Ok(()) => Ok(Some(take raw)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
 fn build_checked_plan(
     d: Dir,
     t: Dir,
@@ -1167,13 +1181,7 @@ fn build_checked_plan(
         }
     }
 
-    let lock_rel = app_join_rel(ws_rel, "hirsel.lock")
-    let lock_bytes: Option[
-        Bytes,
-    ] = match app_read_file_rel(d, clone(lock_rel), MAX_APP_FILE_BYTES) {
-        Ok(take b) => Some(take b),
-        Error(_) => None,
-    }
+    let lock_bytes = capture_lock(d, ws_rel) ?=> |why| app_diag("APP-LOCK", why, "", "", None)
     if locked && option.is_none(lock_bytes) {
         return Error(app_diag(
             "APP-LOCK",
@@ -1442,6 +1450,8 @@ fn build_checked_plan(
             sites,
             selected,
             capture_digest,
+            root_manifest_bytes,
+            lock_bytes,
             source_path,
             ws_rel,
             explicit,
@@ -1510,6 +1520,8 @@ fn assemble_app(
     sites: List[driver_call.AppSite],
     selected: List[String],
     capture_digest: String,
+    root_manifest: Bytes,
+    lock: Option[Bytes],
     source_path: String,
     workspace: String,
     explicit: bool,
@@ -1603,6 +1615,8 @@ fn assemble_app(
         ?=> |diag| app_plan_diag(diag)
     Ok(AppPlan(
         checked: take checked,
+        root_manifest: clone(root_manifest),
+        lock: clone(lock),
         rows: clone(rows),
         packages: clone(packages),
         assets: clone(assets),
@@ -1640,11 +1654,8 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
     for (sel, _) in packages {
         list.push(mut pkg_selectors, clone(sel))
     }
-    let lock_rel = app_join_rel(plan.checked.workspace, "hirsel.lock")
-    let lock_bytes: Option[Bytes] = match app_read_file_rel(d, lock_rel, MAX_APP_FILE_BYTES) {
-        Ok(take b) => Some(take b),
-        Error(_) => None,
-    }
+    let lock_bytes = capture_lock(d, plan.checked.workspace)
+        ?=> |why| app_diag("APP-STALE", why, plan.checked.key, "", None)
     let mut assets: Map[String, List[CapturedFile]] = map.new()
     let mut asset_dirs: List[String] = list.new()
     for (ad, _) in plan.assets {
@@ -1687,264 +1698,57 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
 
 fn op_revalidate(
     d: Dir,
+    t: Dir,
     req: app_review_core.RevalidateRequest,
 ) -> app_review_core.WireReply waits {
     let op = app_review_core.OP_REVALIDATE
     let summary = match app_review_core.parse_checked_plan_summary(req.plan) {
         Ok(take s) => take s,
-        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+        Error(why) => return app_review_core.err_simple(op, "APP-CHECK", why),
     }
-    let mut asset_dirs: List[String] = list.new()
-    let mut ceiling_sels: List[String] = list.new()
-    for f in summary.provenance {
-        if (f.kind == "Assets" || f.kind == "PlaceAssets") && !list.contains(asset_dirs, f.value) {
-            list.push(mut asset_dirs, clone(f.value))
-        }
-        if f.kind == "Class"
-            && !string.is_empty(f.selector)
-            && !list.contains(ceiling_sels, f.selector) {
-            list.push(mut ceiling_sels, clone(f.selector))
-        }
+    let fresh = match reviewed_capture(d, t, summary, req.archive) {
+        Ok(take plan) => take plan,
+        Error(why) => return app_review_core.err_key(op, "APP-STALE", why, summary.key, ""),
     }
-    if let Some(archive_bytes) = req.archive {
-        let unpacked = match app_review_unpack_archive(archive_bytes, None, false) {
-            Ok(take u) => take u,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(
-                op,
-                "APP-STALE", "reviewed inputs changed: \(why)",
-                clone(summary.key),
-                "",
-            ),
-        }
-        let fresh = match app_review_mem_capture_digest(
-            unpacked.files_map,
-            asset_dirs,
-            clone(ceiling_sels),
-        ) {
-            Ok(take cd) => take cd,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(
-                op,
-                "APP-STALE", "reviewed inputs changed: \(why)",
-                clone(summary.key),
-                "",
-            ),
-        }
-        if fresh != summary.capture_digest {
-            return app_review_core.err_key(
-                op,
-                "APP-STALE",
-                "reviewed inputs changed: capture fingerprint mismatch",
-                clone(summary.key),
-                "",
-            )
-        }
-        let (_, mem_pkgs) = match app_review_load_packages_from_mem(unpacked.files_map) {
-            Ok(take pair) => take pair,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(
-                op,
-                "APP-STALE", "reviewed inputs changed: \(why)",
-                clone(summary.key),
-                "",
-            ),
-        }
-        let mut msels: List[String] = list.new()
-        for (sel, _) in mem_pkgs {
-            list.push(mut msels, clone(sel))
-        }
-        for csel in ceiling_sels {
-            if !list.contains(msels, csel) {
-                list.push(mut msels, clone(csel))
-            }
-        }
-        app_review_core.sort_strings(mut msels)
-        let mut manifests: List[(String, Bytes)] = list.new()
-        for sel in msels {
-            let mpath = if sel == "." {
-                "hirsel.hcfg"
-            } else {
-                "\(sel)/hirsel.hcfg"
-            }
-            let Some(mb) = map.get(unpacked.files_map, mpath) else {
-                return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: missing manifest \(mpath)",
-                    clone(summary.key),
-                    "",
-                )
-            }
-            list.push(mut manifests, (clone(sel), clone(mb)))
-        }
-        return app_review_core.ReplyRevalidateOk(
-            capture_digest: take fresh,
-            manifests: take manifests,
-        )
-    }
-    let (ws_dir, ws_rel) = if string.starts_with(summary.workspace, "/") {
-        match driver_call.open_readonly_dir(clone(summary.workspace)) {
-            Ok((dir, _, _)) => (dir, "."),
-            Error(
-                _,
-            ) => return app_review_core.err_key(
-                op,
-                "APP-STALE",
-                "reviewed inputs changed: cannot open workspace",
-                clone(summary.key),
-                "",
-            ),
-        }
-    } else {
-        (d, clone(summary.workspace))
-    }
-    let src_rel = if string.starts_with(summary.source, "/")
-        && string.starts_with(summary.source, summary.workspace) {
-        let st = string.slice(
-            summary.source,
-            string.byte_len(summary.workspace),
-            string.byte_len(summary.source),
-        )
-        if string.starts_with(st, "/") {
-            clone(string.slice(st, 1u64, string.byte_len(st)))
-        } else {
-            clone(st)
-        }
-    } else {
-        clone(summary.source)
-    }
-    let app_bytes = match app_read_file_rel(ws_dir, clone(src_rel), MAX_APP_FILE_BYTES) {
-        Ok(take b) => take b,
-        Error(
-            take why,
-        ) => return app_review_core.err_key(
-            op,
-            "APP-STALE", "reviewed inputs changed: \(why)",
-            clone(summary.key),
-            "",
-        ),
-    }
-    let (root_manifest_bytes, mut packages) = match load_workspace_packages(ws_dir, clone(ws_rel)) {
-        Ok(take pair) => take pair,
-        Error(
-            take why,
-        ) => return app_review_core.err_key(
-            op,
-            "APP-STALE", "reviewed inputs changed: \(why)",
-            clone(summary.key),
-            "",
-        ),
-    }
-    for csel in ceiling_sels {
-        if option.is_none(map.get(packages, csel)) {
-            let path = app_join_rel(ws_rel, csel)
-            let ws = match dep_edit_cli.ops_discover_at(ws_dir, map.new(), path, false) {
-                Ok(take w) => take w,
-                Error(
-                    why,
-                ) => return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: \(why)",
-                    clone(summary.key),
-                    "",
-                ),
-            }
-            let Some(index) = ws.selected_idx else {
-                return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: missing ceiling \(csel)",
-                    clone(summary.key),
-                    "",
-                )
-            }
-            let pkg = match parse_one_package(ws_dir, ws_rel, csel, ws.members[index], map.new()) {
-                Ok(take p) => take p,
-                Error(
-                    take why,
-                ) => return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: \(why)",
-                    clone(summary.key),
-                    "",
-                ),
-            }
-            map.insert(mut packages, clone(csel), take pkg)
-        }
-    }
-    let mut pkg_selectors: List[String] = list.new()
-    for (sel, _) in packages {
-        list.push(mut pkg_selectors, clone(sel))
-    }
-    let lock_bytes: Option[
-        Bytes,
-    ] = match app_read_file_rel(ws_dir, app_join_rel(ws_rel, "hirsel.lock"), MAX_APP_FILE_BYTES) {
-        Ok(take b) => Some(take b),
-        Error(_) => None,
-    }
-    let mut assets: Map[String, List[CapturedFile]] = map.new()
-    for ad in asset_dirs {
-        let walked = match walk_assets_tree(ws_dir, clone(ws_rel), clone(ad)) {
-            Ok(take fs) => take fs,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(
-                op,
-                "APP-STALE", "reviewed inputs changed: \(why)",
-                clone(summary.key),
-                "",
-            ),
-        }
-        map.insert(mut assets, clone(ad), take walked)
-    }
-    let fresh = compute_capture_digest(
-        clone(summary.source),
-        summary.explicit,
-        app_bytes,
-        clone(root_manifest_bytes),
-        lock_bytes,
-        packages,
-        assets,
-        clone(pkg_selectors),
-        asset_dirs,
-    )
-    if fresh != summary.capture_digest {
+    if fresh.checked.capture_digest != summary.capture_digest || fresh.checked.key != summary.key {
         return app_review_core.err_key(
             op,
             "APP-STALE",
             "reviewed inputs changed: capture fingerprint mismatch",
-            clone(summary.key),
+            summary.key,
             "",
         )
     }
-    app_review_core.sort_strings(mut pkg_selectors)
-    let mut manifests: List[(String, Bytes)] = list.new()
-    for sel in pkg_selectors {
-        if sel == "." {
-            list.push(mut manifests, (".", clone(root_manifest_bytes)))
-        } else {
-            let mm_rel = app_join_rel(app_join_rel(ws_rel, sel), "hirsel.hcfg")
-            let mbytes = match app_read_file_rel(
-                ws_dir,
-                clone(mm_rel),
-                source.hcfg.limits().bytes,
-            ) {
-                Ok(take b) => take b,
-                Error(
-                    take why,
-                ) => return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: \(why)",
-                    clone(summary.key),
-                    "",
-                ),
-            }
-            list.push(mut manifests, (clone(sel), take mbytes))
+    let mut manifests: List[(String, Bytes)] = []
+    for (selector, _) in fresh.checked.packages {
+        let Some(pkg) = map.get(fresh.packages, selector) else {
+            return app_review_core.err_key(
+                op,
+                "APP-STALE",
+                "missing captured member",
+                summary.key,
+                selector,
+            )
+        }
+        list.push(mut manifests, (clone(selector), clone(pkg.raw_manifest)))
+    }
+    for (fact, _) in fresh.checked.provenance {
+        if fact.kind == KIND_CLASS
+            && fact.selector != ""
+            && !map.contains(fresh.packages, fact.selector) {
+            return app_review_core.err_key(
+                op,
+                "APP-STALE",
+                "missing class ceiling",
+                summary.key,
+                fact.selector,
+            )
         }
     }
-    app_review_core.ReplyRevalidateOk(capture_digest: take fresh, manifests: take manifests)
+    app_review_core.ReplyRevalidateOk(
+        capture_digest: clone(fresh.checked.capture_digest),
+        manifests: take manifests,
+    )
 }
 
 type UnpackedArchive {

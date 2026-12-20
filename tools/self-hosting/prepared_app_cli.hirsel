@@ -465,10 +465,8 @@ fn serve_app_build(
     // A package executable includes its manifest launch policy. Validate the
     // complete selection before writing any file from an earlier member.
     for key in plan.checked.selected {
-        if map.contains(plan.checked.app_ceilings, key) {
-            if let Error(why) = app_review_core.check_package_launch(plan.checked, key) {
-                return render_app_diag("build", json, app_diag("APP-BUNDLE", why, key, "", None))
-            }
+        if let Error(why) = app_review_core.check_package_launch(plan.checked, key) {
+            return render_app_diag("build", json, app_diag("APP-BUNDLE", why, key, "", None))
         }
     }
     let out_raw = match out_opt {
@@ -1447,23 +1445,62 @@ fn op_review(
     ))
 }
 
+fn reviewed_source(
+    d: Dir,
+    t: Dir,
+    summary: app_review_core.CheckedPlanSummary,
+) -> Result[AppPlan, String] waits {
+    let (ws_dir, ws_rel) = app_review_open_ws(d, summary.workspace)?
+    let source_path = if string.starts_with(summary.workspace, "/") {
+        app_strip_rel_prefix(summary.source, summary.workspace)
+    } else {
+        clone(summary.source)
+    }
+    let fresh = build_checked_plan(
+        ws_dir,
+        t,
+        ws_rel,
+        source_path,
+        summary.explicit,
+        app_selection(app_review_core.CMD_INSPECT, []),
+        false,
+    )
+        ?=> |diag| render_app_diag_text(diag)
+    let Some(take plan) = take fresh else {
+        return Error("missing reviewed App")
+    }
+    Ok(take plan)
+}
+
+fn reviewed_capture(
+    d: Dir,
+    t: Dir,
+    summary: app_review_core.CheckedPlanSummary,
+    archive: Option[Bytes],
+) -> Result[AppPlan, String] waits {
+    let Some(raw) = archive else {
+        return reviewed_source(d, t, summary)
+    }
+    let unpacked = app_review_unpack_archive(raw, None, false)?
+    let portable = review_portable(
+        d,
+        t,
+        unpacked,
+        app_selection(app_review_core.CMD_INSPECT, []),
+        [],
+    )?
+    Ok(clone(portable.plan))
+}
+
 fn op_check_recipe(
     d: Dir,
+    t: Dir,
     req: app_review_core.CheckRecipeRequest,
 ) -> app_review_core.WireReply waits {
     let op = app_review_core.OP_CHECK_RECIPE
     let summary = match app_review_core.parse_checked_plan_summary(req.plan) {
         Ok(take s) => take s,
         Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
-    }
-    if let app_review_core.ReplyErr(
-        op: _,
-        diag: diag,
-    ) = op_revalidate(
-        d,
-        app_review_core.RevalidateRequest(plan: clone(req.plan), archive: clone(req.archive)),
-    ) {
-        return app_review_core.ReplyErr(op: op, diag: clone(diag))
     }
     let recipe = match app_review_core.decode_recipe_summary(req.recipe) {
         Ok(take r) => take r,
@@ -1479,68 +1516,36 @@ fn op_check_recipe(
     } else {
         clone(root_fact.package)
     }
-    let (
-        packages,
-        expected_sources,
-    ): (
-        Map[String, AppPackage],
-        Map[String, (String, Inline[u8, 32])],
-    ) = if let Some(archive_bytes) = req.archive {
-        let unpacked = match app_review_unpack_archive(archive_bytes, None, false) {
-            Ok(take u) => take u,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
-        }
-        let (_, pkgs) = match app_review_load_packages_from_mem(unpacked.files_map) {
-            Ok(take pair) => take pair,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
-        }
-        let mut src_map: Map[String, (String, Inline[u8, 32])] = map.new()
-        for (sel, p) in pkgs {
-            for sp in p.source_paths {
-                let rel = app_review_core.app_review_member_rel(sel, sp)
-                if let Some(raw_src) = map.get(unpacked.files_map, sp) {
-                    map.insert(
-                        mut src_map, "\(p.id)/\(rel)",
-                        (clone(p.id), std.sha256.hash(raw_src)),
-                    )
-                }
-            }
-        }
-        (take pkgs, take src_map)
-    } else {
-        let (ws_dir, ws_rel) = match app_review_open_ws(d, summary.workspace) {
-            Ok(take pair) => take pair,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
-        }
-        let (_, pkgs) = match load_workspace_packages(ws_dir, clone(ws_rel)) {
-            Ok(take pair) => take pair,
-            Error(
-                take why,
-            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
-        }
-        let mut src_map: Map[String, (String, Inline[u8, 32])] = map.new()
-        for (sel, p) in pkgs {
-            for sp in p.source_paths {
-                let rel = app_review_core.app_review_member_rel(sel, sp)
-                if let Ok(
-                    raw_src,
-                ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, sp), MAX_APP_FILE_BYTES) {
-                    map.insert(
-                        mut src_map, "\(p.id)/\(rel)",
-                        (clone(p.id), std.sha256.hash(raw_src)),
-                    )
-                }
-            }
-        }
-        (take pkgs, take src_map)
+    let captured = match reviewed_capture(d, t, summary, req.archive) {
+        Ok(take p) => take p,
+        Error(why) => return app_review_core.err_key(op, "APP-STALE", why, req.key, ""),
     }
-    let Some(owner_pkg) = map.get(packages, selector) else {
+    if let Error(
+        why,
+    ) = app_review_core.verify_activation_member(summary, captured.checked, req.key) {
+        return app_review_core.err_key(op, "APP-STALE", why, req.key, "")
+    }
+    let mut expected_sources: Map[String, (String, Inline[u8, 32])] = map.new()
+    for (sel, p) in captured.packages {
+        for file in p.files {
+            if !list.contains(p.source_paths, file.path) {
+                continue
+            }
+            let rel = app_review_core.app_review_member_rel(sel, file.path)
+            let Some(hex) = string.strip_prefix(file.digest, "sha256:") else {
+                return app_review_core.err_simple(op, "APP-CHECK", "missing source digest")
+            }
+            let Ok(digest) = std.hex.decode_fixed32(hex) else {
+                return app_review_core.err_simple(op, "APP-CHECK", "invalid source digest")
+            }
+            let path = "\(p.id)/\(rel)"
+            if map.contains(expected_sources, path) {
+                return app_review_core.err_simple(op, "APP-CHECK", "ambiguous source identity")
+            }
+            map.insert(mut expected_sources, take path, (clone(p.id), digest))
+        }
+    }
+    let Some(owner_pkg) = map.get(captured.packages, selector) else {
         return app_review_core.err_key(
             op,
             "APP-CHECK",
@@ -1561,6 +1566,26 @@ fn op_check_recipe(
         Ok(()) => app_review_core.ReplyCheckRecipeOk,
         Error(take why) => app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
     }
+}
+
+fn publication_file(
+    d: Dir,
+    root: String,
+    file: CapturedFile,
+    asset: bool,
+    mut files: Map[String, Bytes],
+) -> Result[(), String] waits {
+    let raw = app_read_file_rel(d, app_join_rel(root, file.path), file.len)?
+    let digest = if asset {
+        app_content_hash_bytes(raw)
+    } else {
+        app_review_core.sha256_prefixed(raw)
+    }
+    if digest != file.digest || list.len(raw) != file.len {
+        return Error("reviewed inputs changed: \(file.path)")
+    }
+    map.insert(mut files, clone(file.path), take raw)
+    Ok(())
 }
 
 fn op_publication_input(
@@ -1588,24 +1613,6 @@ fn op_publication_input(
             clone(req.param),
         ),
     }
-    let reviewed = if list.is_empty(req.capture) {
-        None
-    } else {
-        Some(clone(req.capture))
-    }
-    if let app_review_core.ReplyErr(
-        op: _,
-        diag: diag,
-    ) = op_revalidate(
-        d,
-        app_review_core.RevalidateRequest(plan: clone(req.plan), archive: take reviewed),
-    ) {
-        return app_review_core.ReplyErr(op: op, diag: clone(diag))
-    }
-    let rights = match app_review_core.publication_rights(summary, child, cls) {
-        Ok(take gs) => take gs,
-        Error(why) => return app_review_core.err_simple(op, "APP-CHECK", why),
-    }
     if !list.is_empty(req.capture) {
         let archive = match app_review_unpack_archive(req.capture, None, false) {
             Ok(take u) => take u,
@@ -1621,12 +1628,10 @@ fn op_publication_input(
             Ok(take p) => take p,
             Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
         }
-        if app_review_core.resolved_grants(portable.plan.checked, child.peer) != Ok(clone(rights)) {
-            return app_review_core.err_simple(
-                op,
-                "APP-CHECK",
-                "publication rights differ from archive",
-            )
+        if let Error(
+            why,
+        ) = app_review_core.verify_activation_member(summary, portable.plan.checked, child.peer) {
+            return app_review_core.err_simple(op, "APP-STALE", why)
         }
         for row in portable.metadata.publications {
             if row.hub == req.hub
@@ -1646,59 +1651,40 @@ fn op_publication_input(
             "publication differs from the checked declaration",
         )
     }
+    let captured = match reviewed_source(d, t, summary) {
+        Ok(take p) => take p,
+        Error(why) => return app_review_core.err_simple(op, "APP-STALE", why),
+    }
+    if let Error(
+        why,
+    ) = app_review_core.verify_activation_member(summary, captured.checked, child.peer) {
+        return app_review_core.err_simple(op, "APP-STALE", why)
+    }
     let (ws_dir, ws_rel) = match app_review_open_ws(d, summary.workspace) {
         Ok(take pair) => take pair,
         Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
     }
     let mut fm: Map[String, Bytes] = map.new()
-    let root_m = match app_read_file_rel(
-        ws_dir,
-        app_join_rel(ws_rel, "hirsel.hcfg"),
-        MAX_APP_FILE_BYTES,
-    ) {
-        Ok(take b) => take b,
-        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    map.insert(mut fm, "hirsel.hcfg", clone(captured.root_manifest))
+    if let Some(lock) = captured.lock {
+        map.insert(mut fm, "hirsel.lock", clone(lock))
     }
-    map.insert(mut fm, "hirsel.hcfg", take root_m)
-    if let Ok(
-        take lb,
-    ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, "hirsel.lock"), MAX_APP_FILE_BYTES) {
-        map.insert(mut fm, "hirsel.lock", take lb)
+    let Some(owner) = map.get(captured.packages, child.selector) else {
+        return app_review_core.err_simple(op, "APP-CHECK", "missing publication member")
     }
-    if let Ok((_, pkgs)) = load_workspace_packages(ws_dir, clone(ws_rel)) {
-        if let Some(p) = map.get(pkgs, child.selector) {
-            let mrel = if child.selector == "." {
-                "hirsel.hcfg"
-            } else {
-                "\(child.selector)/hirsel.hcfg"
-            }
-            if let Ok(
-                take mb,
-            ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, mrel), MAX_APP_FILE_BYTES) {
-                map.insert(mut fm, clone(mrel), take mb)
-            }
-            for sp in p.source_paths {
-                if let Ok(
-                    take sb,
-                ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, sp), MAX_APP_FILE_BYTES) {
-                    map.insert(mut fm, clone(sp), take sb)
-                }
-            }
+    for file in owner.files {
+        if let Error(why) = publication_file(ws_dir, ws_rel, file, false, mut fm) {
+            return app_review_core.err_simple(op, "APP-STALE", why)
         }
     }
     for f in summary.provenance {
         if f.kind == "PlaceAssets" && f.key == child.peer {
-            if let Ok(afiles) = walk_assets_tree(ws_dir, clone(ws_rel), clone(f.value)) {
-                for cf in afiles {
-                    if let Ok(
-                        take ab,
-                    ) = app_read_file_rel(
-                        ws_dir,
-                        app_join_rel(ws_rel, cf.path),
-                        MAX_APP_FILE_BYTES,
-                    ) {
-                        map.insert(mut fm, clone(cf.path), take ab)
-                    }
+            let Some(files) = map.get(captured.assets, f.value) else {
+                return app_review_core.err_simple(op, "APP-STALE", "missing publication asset tree")
+            }
+            for file in files {
+                if let Error(why) = publication_file(ws_dir, ws_rel, file, true, mut fm) {
+                    return app_review_core.err_simple(op, "APP-STALE", why)
                 }
             }
         }
@@ -1748,8 +1734,8 @@ pub fn serve_app_review(
     }
     let reply = match req {
         app_review_core.ReqReview(r) => op_review(d, t, r),
-        app_review_core.ReqRevalidate(r) => op_revalidate(d, r),
-        app_review_core.ReqCheckRecipe(r) => op_check_recipe(d, r),
+        app_review_core.ReqRevalidate(r) => op_revalidate(d, t, r),
+        app_review_core.ReqCheckRecipe(r) => op_check_recipe(d, t, r),
         app_review_core.ReqPublicationInput(r) => op_publication_input(d, t, r),
         app_review_core.ReqPackDir(r) => op_pack_dir(d, t, r),
     }
@@ -1915,8 +1901,6 @@ pub fn offline_deploy(
         return render_app_diag("deploy", json, take diag)
     }
     app_review_core.apply_release_settings(mut plan.checked, deploy.settings)
-    let decision = service_commands.decision_digest(deploy, plan.checked.desired_state_digest)
-    plan.checked.operator_decision_digest = Some(take decision)
     let app = render_plan_json(plan)
     service_commands.offline_output(
         d,

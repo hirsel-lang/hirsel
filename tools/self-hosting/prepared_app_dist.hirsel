@@ -8,7 +8,6 @@ fn dist_collect_portable(
     mem_libs: Option[Map[String, Bytes]],
     store_opt: Option[String],
 ) -> Result[DistPortable, String] waits {
-    let sites = dist_collect_sites(plan.rows)?
     let app_bytes = dist_read_ws_file(
         ws_dir,
         ws_rel,
@@ -23,6 +22,9 @@ fn dist_collect_portable(
         "hirsel.hcfg",
         APP_MAX_MANIFEST_BYTES,
     )?
+    if root_raw != plan.root_manifest {
+        return Error("APP-STALE: workspace manifest changed")
+    }
     let inherited_str = dist_extract_workspace_inherited(root_raw)?
 
     // Parse workspace inherited DistDepSpec map
@@ -60,9 +62,10 @@ fn dist_collect_portable(
 
     // Load lockfile published selections if present
     let mut published_sel: Map[String, Inline[u8, 32]] = map.new()
-    if let Ok(
-        lock_raw,
-    ) = dist_read_ws_file(ws_dir, ws_rel, mem_files, "hirsel.lock", APP_MAX_MANIFEST_BYTES) {
+    if let Some(lock_raw) = plan.lock {
+        if list.len(lock_raw) > APP_MAX_MANIFEST_BYTES {
+            return Error("App file hirsel.lock exceeds limit")
+        }
         if let Ok(lrows) = pkg_archive.parse_lock_file(lock_raw) {
             for lr in lrows {
                 if lr.kind == pkg_archive.BRIDGE_LOCK_PUBLISHED {
@@ -77,13 +80,16 @@ fn dist_collect_portable(
     // Parse DistPkgMeta for all workspace packages known to plan
     let mut meta_by_sel: Map[String, DistPkgMeta] = map.new()
     let mut sel_by_id: Map[String, String] = map.new()
-    for (sel, _) in plan.packages {
+    for (sel, member) in plan.packages {
         let mpath = if sel == "." {
             "hirsel.hcfg"
         } else {
             "\(sel)/hirsel.hcfg"
         }
         let mbytes = dist_read_ws_file(ws_dir, ws_rel, mem_files, mpath, APP_MAX_MANIFEST_BYTES)?
+        if mbytes != member.raw_manifest {
+            return Error("APP-STALE: member manifest changed")
+        }
         let pm = dist_parse_pkg_meta(clone(sel), take mbytes, sel == ".", ws_deps)?
         map.insert(mut sel_by_id, clone(pm.id), clone(sel))
         map.insert(mut meta_by_sel, clone(sel), take pm)
@@ -376,6 +382,22 @@ fn dist_collect_portable(
                 Some(take raw),
             )?
         }
+        let Some(member) = map.get(plan.packages, sel) else {
+            return Error("missing captured member \(sel)")
+        }
+        for file in member.files {
+            if file.path == "hirsel.hcfg" || file.path == "\(sel)/hirsel.hcfg" {
+                continue
+            }
+            let Some(entry) = map.get(files_map, file.path) else {
+                return Error("APP-STALE: missing member source \(file.path)")
+            }
+            if !entry.is_file
+                || entry.len != file.len
+                || "sha256:\(app_review_core.hex_digest(entry.digest))" != file.digest {
+                return Error("APP-STALE: member source changed \(file.path)")
+            }
+        }
         for ap in pm.assets {
             let fp = if sel == "." {
                 clone(ap)
@@ -493,7 +515,7 @@ fn dist_collect_portable(
 
     let req_encoded = dist_encode_requirements(minimum)
     let metadata = dist_metadata(ws_dir, plan, meta_by_sel, files_map, blobs_map, libs_map)?
-    let decl_digest = dist_encode_declarations(plan, sites, manifests_list, metadata)
+    let decl_digest = dist_encode_declarations(plan, manifests_list, metadata)
 
     // Encode canonical Portable::record
     let mut record: Bytes = list.new()
@@ -578,7 +600,6 @@ fn dist_collect_portable(
         }
     }
 
-    let unresolved = clone(plan.checked.unresolved)
     Ok(DistPortable(
         metadata: take metadata,
         root: root,
@@ -589,8 +610,6 @@ fn dist_collect_portable(
         blobs: take blobs_out,
         libraries: take libs_out,
         members: take members_out,
-        sites: take sites,
-        unresolved: take unresolved,
         plan: clone(plan),
     ))
 }
@@ -745,6 +764,7 @@ fn dist_parse_one_package_mem(
         entries: take entries,
         grants: take grants,
         grant_site: grant_site(doc, grant_node, manifest_rel),
+        raw_manifest: clone(manifest_bytes),
         package_manifest: plan_manifest(doc, pkg_node, map.new())?,
         dir_grants: take dir_grants,
         env_all: env_all,
@@ -909,6 +929,8 @@ fn dist_build_plan_from_mem(
             sites,
             selected,
             capture,
+            root_bytes,
+            lock,
             "app.hirsel",
             ".",
             true,
@@ -929,143 +951,8 @@ fn dist_reopen_archive(
     expected_root: Option[Inline[u8, 32]],
     command: u8,
 ) -> Result[DistPortable, String] waits {
-    if list.len(raw) > APP_ARCHIVE_LIMIT || !dist_is_app_prefix(raw) {
-        return Error("unsupported or oversized App archive")
-    }
-    let mut at = 10u64
-    let root = dist_read_digest(raw, mut at)?
-    if let Some(pin) = expected_root {
-        if !pkg_archive.digests_equal(pin, root) {
-            return Error("App root mismatch")
-        }
-    }
-    let header = dist_read_bytes(raw, mut at, APP_HEADER_LIMIT)?
-    if at > APP_HEADER_LIMIT {
-        return Error("App header exceeds 8 MiB")
-    }
-    let mut hat = 0u64
-    let signed_flag = dist_read_count(header, mut hat, 1u64)?
-    if signed_flag == 1u64 {
-        let _ = dist_read_bytes(header, mut hat, APP_HEADER_LIMIT)?
-        let _ = dist_read_bytes(header, mut hat, APP_HEADER_LIMIT)?
-        return Error("signed App archive verification requires registry trust state")
-    }
-
-    let pcount = dist_read_count(header, mut hat, APP_PAYLOAD_LIMIT)?
-    let mut has_prev = false
-    let mut prev_kind = 0u8
-    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
-    let mut left = APP_ARCHIVE_LIMIT
-    let mut lib_count = 0u64
-    let mut record_opt: Option[Bytes] = None
-    let mut blobs_by_hex: Map[String, Bytes] = map.new()
-    let mut total_blobs = 0u64
-    let mut libs_by_hex: Map[String, Bytes] = map.new()
-    let mut lib_roots: List[Inline[u8, 32]] = list.new()
-
-    for _ in 0u64 .. pcount {
-        if hat >= list.len(header) {
-            return Error("truncated App record")
-        }
-        let kind = header[hat]
-        hat += 1u64
-        let kdigest = dist_read_digest(header, mut hat)?
-        if kind != APP_KIND_APP && kind != APP_KIND_BLOB && kind != APP_KIND_LIBRARY {
-            return Error("unsupported App payload")
-        }
-        let compressed = dist_read_uleb(header, mut hat)?
-        let want_comp = if kind == APP_KIND_LIBRARY {
-            1u64
-        } else {
-            0u64
-        }
-        if compressed != want_comp {
-            return Error("unsupported App payload")
-        }
-        let stored = dist_read_count(header, mut hat, APP_ARCHIVE_LIMIT)?
-        let wire_digest = dist_read_digest(header, mut hat)?
-        let exp_limit = if kind == APP_KIND_LIBRARY {
-            APP_CONTENT_LIMIT
-        } else {
-            APP_ARCHIVE_LIMIT
-        }
-        let expanded = dist_read_count(header, mut hat, exp_limit)?
-        if kind != APP_KIND_LIBRARY && stored != expanded {
-            return Error("wrong raw App length")
-        }
-        if has_prev && !dist_key_lt(prev_kind, prev_digest, kind, kdigest) {
-            return Error("duplicate or unordered App payload")
-        }
-        has_prev = true
-        prev_kind = kind
-        prev_digest = kdigest
-        if expanded > left {
-            return Error("App exceeds 512 MiB")
-        }
-        left -= expanded
-
-        let payload = dist_read_take(raw, mut at, stored)?
-        if !pkg_archive.digests_equal(std.sha256.hash(payload), wire_digest) {
-            return Error("App wire digest mismatch")
-        }
-
-        if kind == APP_KIND_APP {
-            if !pkg_archive.digests_equal(kdigest, root)
-                || !pkg_archive.digests_equal(
-                    app_review_core.domain_hash(b"hirsel.app-root.v1", payload),
-                    root,
-                ) {
-                return Error("invalid App payload digest")
-            }
-            record_opt = Some(take payload)
-        } else if kind == APP_KIND_BLOB {
-            if !pkg_archive.digests_equal(kdigest, wire_digest) {
-                return Error("invalid App payload digest")
-            }
-            map.insert(mut blobs_by_hex, pkg_archive.hex_digest(wire_digest), take payload)
-            total_blobs += 1u64
-        } else {
-            lib_count += 1u64
-            if lib_count > APP_PACKAGE_LIMIT {
-                return Error("too many App libraries")
-            }
-            let inflated = pkg_archive.zstd_decode_frame(take payload, APP_CONTENT_LIMIT)?
-            if list.len(inflated) != expanded {
-                return Error("App library size mismatch")
-            }
-            let _ = pkg_archive.decode_store_entry_bytes(clone(inflated), kdigest)?
-            map.insert(mut libs_by_hex, pkg_archive.hex_digest(kdigest), take inflated)
-            list.push(mut lib_roots, kdigest)
-        }
-    }
-
-    if hat != list.len(header) || at != list.len(raw) {
-        return Error("trailing App archive bytes")
-    }
-    let Some(take record) = take record_opt else {
-        return Error("missing App root record")
-    }
-
-    let (files_map, dirs_map) = dist_unpack_record(record, blobs_by_hex, total_blobs)?
-    let plan = dist_build_plan_from_mem(d, t, files_map, dirs_map, app_selection(command, []), [])?
-    let recomputed = dist_collect_portable(
-        d,
-        ".",
-        take plan,
-        Some(take files_map),
-        Some(take libs_by_hex),
-        None,
-    )?
-    if !app_review_core.bytes_eq(recomputed.record, record)
-        || list.len(recomputed.libraries) != list.len(lib_roots) {
-        return Error("App closure or declaration mismatch")
-    }
-    for i in 0u64 .. list.len(lib_roots) {
-        if !pkg_archive.digests_equal(recomputed.libraries[i].0, lib_roots[i]) {
-            return Error("App closure or declaration mismatch")
-        }
-    }
-    Ok(take recomputed)
+    let archive = app_review_unpack_archive(raw, expected_root, true)?
+    review_portable(d, t, archive, app_selection(command, []), [])
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,47 +1255,10 @@ fn dist_render_inspect_report(
     string.push(mut out, "\(ind)\"requirements\":\(sp)\(app_quote_json(req_hex)),\(nl)")
     string.push(mut out, "\(ind)\"root\":\(sp)\(app_quote_json(root_s)),\(nl)")
 
-    string.push(mut out, "\(ind)\"sites\":\(sp){")
-    for i in 0u64 .. list.len(p.sites) {
-        if i == 0u64 && pretty {
-            string.push(mut out, "\n")
-        }
-        if i > 0u64 {
-            string.push(mut out, ",\(nl)")
-        }
-        let s = view p.sites[i]
-        let mut cstr = "["
-        for k in 0u64 .. list.len(s.consumers) {
-            if k > 0u64 {
-                string.push(mut cstr, ",\(sp)")
-            }
-            string.push(mut cstr, app_quote_json(s.consumers[k]))
-        }
-        string.push(mut cstr, "]")
-        string.push(
-            mut out, "\(ind2)\(app_quote_json(s.key)):\(sp){\"kind\":\(sp)\(app_quote_json(dist_site_kind_json(s.kind))),\(sp)\"consumers\":\(sp)\(cstr)}",
-        )
-    }
-    if !list.is_empty(p.sites) && pretty {
-        string.push(mut out, "\n\(ind)")
-    }
-    string.push(mut out, "},\(nl)")
-
-    string.push(mut out, "\(ind)\"unresolved\":\(sp)[")
-    for i in 0u64 .. list.len(p.unresolved) {
-        if i == 0u64 && pretty {
-            string.push(mut out, "\n")
-        }
-        if i > 0u64 {
-            string.push(mut out, ",\(nl)")
-        }
-        string.push(mut out, "\(ind2)\(app_quote_json(p.unresolved[i]))")
-    }
-    if !list.is_empty(p.unresolved) && pretty {
-        string.push(mut out, "\n\(ind)")
-    }
-    string.push(mut out, "],\(nl)")
-
+    let sites = app_review_core.checked_sites_json(p.plan.checked)
+    let unresolved = app_review_core.json_string_array(p.plan.checked.unresolved)
+    string.push(mut out, "\(ind)\"sites\":\(sp)\(sites),\(nl)")
+    string.push(mut out, "\(ind)\"unresolved\":\(sp)\(unresolved),\(nl)")
     string.push(mut out, "\(ind)\"verified_file_prefix\":\(sp)null\(nl)")
     string.push(mut out, "}")
     take out
@@ -1774,10 +1624,6 @@ pub fn serve_pack(
             "expected an App composition",
         ))
     }
-    if let Error(take diag) = revalidate_plan(ws_dir, plan) {
-        return Some(render_app_diag("pack", json, take diag))
-    }
-
     let portable = match dist_collect_portable(ws_dir, ws_rel, take plan, None, None, store_opt) {
         Ok(take p) => take p,
         Error(
@@ -1818,6 +1664,9 @@ pub fn serve_pack(
         )),
     }
 
+    if let Error(take diag) = revalidate_plan(ws_dir, portable.plan) {
+        return Some(render_app_diag("pack", json, take diag))
+    }
     if let Error(take why) = dist_write_noclobber(d, clone(output_path), take archive_bytes) {
         return Some(dist_render_error("pack", json, 1u8, "check_refused", "refusal", take why))
     }
@@ -1861,7 +1710,11 @@ fn op_pack_dir(
     let Some(take plan) = take plan_opt else {
         return app_review_core.err_simple(op, "APP-DISCOVERY", "expected an App composition")
     }
-    if let Error(take diag) = revalidate_plan(ws_dir, plan) {
+    let portable = match dist_collect_portable(ws_dir, ws_rel, take plan, None, None, req.store) {
+        Ok(take p) => take p,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    if let Error(take diag) = revalidate_plan(ws_dir, portable.plan) {
         return app_review_core.err_key(
             op,
             clone(diag.category),
@@ -1869,10 +1722,6 @@ fn op_pack_dir(
             clone(diag.key),
             clone(diag.slot),
         )
-    }
-    let portable = match dist_collect_portable(ws_dir, ws_rel, take plan, None, None, req.store) {
-        Ok(take p) => take p,
-        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
     }
     let archive_bytes = match dist_encode_archive(portable) {
         Ok(take b) => take b,
@@ -1903,41 +1752,4 @@ fn app_review_load_mem_ceiling(
         Error(_) => return Error("invalid archived ceiling manifest \(mpath)"),
     }
     dist_parse_one_package_mem(clone(selector), mdoc, source.hcfg.root(), clone(mbytes), files_map)
-}
-
-fn app_review_mem_capture_digest(
-    files_map: Map[String, Bytes],
-    asset_dirs: List[String],
-    ceiling_sels: List[String],
-) -> Result[String, String] {
-    let Some(app_bytes) = map.get(files_map, "app.hirsel") else {
-        return Error("missing app.hirsel in archive")
-    }
-    let (root_manifest_bytes, mut packages) = app_review_load_packages_from_mem(files_map)?
-    for csel in ceiling_sels {
-        if option.is_none(map.get(packages, csel)) {
-            let pkg = app_review_load_mem_ceiling(files_map, clone(csel))?
-            map.insert(mut packages, clone(csel), take pkg)
-        }
-    }
-    let mut pkg_selectors: List[String] = list.new()
-    for (sel, _) in packages {
-        list.push(mut pkg_selectors, clone(sel))
-    }
-    let lock_bytes: Option[Bytes] = match map.get(files_map, "hirsel.lock") {
-        Some(lb) => Some(clone(lb)),
-        None => None,
-    }
-    let assets = app_review_mem_assets(files_map, asset_dirs)
-    Ok(compute_capture_digest(
-        "app.hirsel",
-        true,
-        clone(app_bytes),
-        root_manifest_bytes,
-        lock_bytes,
-        packages,
-        assets,
-        pkg_selectors,
-        asset_dirs,
-    ))
 }
