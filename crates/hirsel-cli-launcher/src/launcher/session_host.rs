@@ -7,6 +7,8 @@ use super::{
 };
 use std::io;
 
+const MAX_HISTORY_RESPONSE: usize = 65536 + 53;
+
 fn put_count_wants(w: &mut Writer, wants: &[CountWant]) {
     w.len(wants.len());
     for want in wants {
@@ -981,11 +983,7 @@ impl Wire for HostReply {
             ),
             39 => Self::History(
                 r.u64()?,
-                super::bounded_bytes(
-                    r,
-                    super::super::dev::history::MAX_RESPONSE,
-                    "history reply too large",
-                )?,
+                super::bounded_bytes(r, MAX_HISTORY_RESPONSE, "history reply too large")?,
             ),
             40 => Self::StageDeclined(super::StageDecline::get(r)?),
             0x8000_0001 => Self::StageRestart(r.string()?),

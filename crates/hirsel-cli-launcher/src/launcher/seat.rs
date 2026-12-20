@@ -44,14 +44,6 @@ impl Credentials {
         vault.resolve(&name)?;
         Ok(Some(Self::Sealed(name)))
     }
-
-    pub(super) fn preview(&self) -> String {
-        let name = match self {
-            Self::Sealed(name) => name,
-            Self::Local { .. } => LOCAL_WORKER_CREDENTIAL,
-        };
-        format!("Fleet seat Cred sealed:{name} kdf")
-    }
 }
 
 fn text(set: u32, field: u32, policy: &str, value: &str) -> SecretRight {

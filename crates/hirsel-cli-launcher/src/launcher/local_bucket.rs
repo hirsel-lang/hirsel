@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 type Error = Box<dyn std::error::Error>;
@@ -181,27 +181,6 @@ fn write_json_durable<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     hirsel_host_tools::durable_publish(&staged_path, path)?;
     staged_path.keep()?;
     Ok(())
-}
-
-pub(crate) fn find_binary() -> Result<PathBuf, Error> {
-    if let Ok(raw) = std::env::var(LOCAL_BUCKET_BIN_ENV)
-        && !raw.is_empty()
-    {
-        let p = PathBuf::from(&raw);
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("{LOCAL_BUCKET_BIN_ENV} points to missing file {raw}").into());
-    }
-    if let Ok(path) = crate::operator_cli::installed("local_bucket")
-        && path.is_file()
-    {
-        return Ok(path);
-    }
-    Err(format!(
-        "local_bucket helper binary not found in installation libexec/hirsel/local_bucket (or set {LOCAL_BUCKET_BIN_ENV})"
-    )
-    .into())
 }
 
 pub(crate) fn command(bin: &Path) -> std::process::Command {

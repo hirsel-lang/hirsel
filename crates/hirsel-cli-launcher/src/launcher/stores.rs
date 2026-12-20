@@ -18,7 +18,6 @@ pub(crate) struct Stores {
     records: Arc<Records>,
     code_root: std::path::PathBuf,
     code: CodeStore,
-    edge: Option<Arc<super::EdgeHost>>,
     resolved: Mutex<BTreeMap<[u8; 32], Image>>,
     remembered_descriptions: Mutex<BTreeMap<[u8; 32], ContentHash>>,
     #[cfg(test)]
@@ -39,7 +38,6 @@ impl Stores {
             records: Arc::new(Records::open(&objects)?),
             code_root: state.join("code"),
             code: CodeStore::new(state.join("code")),
-            edge: None,
             resolved: Mutex::new(BTreeMap::new()),
             remembered_descriptions: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -47,44 +45,10 @@ impl Stores {
         })
     }
 
-    pub(crate) fn host_edge(&mut self, edge: super::EdgeHost) {
-        self.edge = Some(Arc::new(edge));
-    }
-
-    fn certs_host(&self, edge: &Arc<super::EdgeHost>) -> Result<Image, String> {
-        let failed = |e: io::Error| format!("certs_host {}: {e}", edge.program.display());
-        let mut file = std::fs::File::open(&edge.program).map_err(failed)?;
-        let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
-        io::copy(&mut file, &mut hash).map_err(failed)?;
-        let n_place = hirsel_host_tools::launch::allowance(&edge.program)
-            .ok_or_else(|| failed(io::Error::other("the helper states no Place allowance")))?;
-        Ok(Image {
-            sealed: Vec::new(),
-            services: hirsel_host_tools::launch::read_services(&file).map_err(failed)?,
-            artifact: Artifact::Executable {
-                path: edge.program.clone(),
-                file: ImageFile::Verified(file),
-            },
-            digest: hash.finish(),
-            assembly: super::CERTS_ASSEMBLY,
-            recipe: None,
-            n_place,
-            place: true,
-            recording: false,
-            prefix: Vec::new(),
-            edge: Some(edge.clone()),
-            env: None,
-        })
-    }
-}
-
-impl Stores {
     pub fn records(&self) -> Arc<Records> {
         self.records.clone()
     }
-}
 
-impl Stores {
     fn image(&self, record: hirsel_code_admission::AssemblyRecord) -> Result<Image, String> {
         #[cfg(test)]
         self.resolve_loads
@@ -215,13 +179,6 @@ impl Images for Stores {
     }
 
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String> {
-        if let Some(edge) = self
-            .edge
-            .as_ref()
-            .filter(|_| assembly == super::CERTS_ASSEMBLY)
-        {
-            return self.certs_host(edge);
-        }
         if let Some(cached) = self.cached_image(assembly) {
             return Ok(cached);
         }

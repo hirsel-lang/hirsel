@@ -9,8 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::embedded_host::PlatformHost;
-use super::ready::{Readiness, WRITE, Watch};
-use super::session::Wire;
+use super::ready::{Readiness, Watch};
 use super::telemetry::{self, Kind, Lease, Sinks};
 use super::{above_launch_slots, spawn, wait_pid};
 use hirsel_rt_reactor::ready::Event;
@@ -95,88 +94,6 @@ pub(super) enum CatalogMode {
     Service,
     Development,
     PackageDev,
-}
-
-pub(super) struct CatalogSettings<'a> {
-    pub(super) compiler: hirsel_core_ids::CompilerIdentity,
-    pub(super) bounds: crate::operator::Bounds,
-    pub(super) max_places: u64,
-    pub(super) idle_ms: u64,
-    pub(super) fleet_listen: Option<&'a str>,
-    pub(super) fleet_region: Option<&'a str>,
-    pub(super) streamed: bool,
-    pub(super) mode: CatalogMode,
-}
-
-impl<I: super::Images> super::Launcher<I> {
-    pub(super) fn supervise_catalog(
-        &mut self,
-        program: PlatformHost,
-        state: PathBuf,
-        control_name: OsString,
-        (operator_name, operator): (OsString, Option<Operator>),
-        policy: HostPolicy,
-        settings: CatalogSettings<'_>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut args = vec![
-            OsString::from("ctl"),
-            control_name,
-            OsString::from(settings.max_places.to_string()),
-            OsString::from(settings.idle_ms.to_string()),
-            operator_name,
-        ];
-        configure_host(
-            &mut args,
-            policy,
-            settings.compiler,
-            settings.bounds,
-            settings.fleet_listen,
-            self.supervisor
-                .bucket
-                .as_ref()
-                .map(|bucket| bucket.preview()),
-        );
-        args.push(OsString::from(if settings.streamed {
-            "streamed"
-        } else {
-            "-"
-        }));
-        args.push(OsString::from(policy.fleet_background.to_string()));
-        let score_window_s = crate::fleet_settings::count(8, "HIRSEL_FLEET_SCORE_WINDOW_S")?;
-        args.push(OsString::from(score_window_s.to_string()));
-        args.push(OsString::from(
-            crate::host::host_memory_capacity_bytes().to_string(),
-        ));
-        match settings.mode {
-            CatalogMode::Service => args.push(OsString::from("-")),
-            CatalogMode::Development => args.push(OsString::from("development")),
-            CatalogMode::PackageDev => args.push(OsString::from("package-dev")),
-        }
-        args.extend([
-            OsString::from(policy.dedicated_total.to_string()),
-            OsString::from(hirsel_rt_reactor::tcp_settings()?.kernel_bytes.to_string()),
-            OsString::from(hirsel_rt_reactor::udp_settings()?.kernel_bytes.to_string()),
-            OsString::from(hirsel_rt_reactor::busy_poll_us()?.to_string()),
-            OsString::from(if hirsel_rt_reactor::timestamp_settings()?.hw_timestamps {
-                "1"
-            } else {
-                "0"
-            }),
-            OsString::from(settings.fleet_region.unwrap_or("-")),
-        ]);
-        crate::host::wsl_storage::create_store_dir_all(&state.join("catalog"))?;
-        self.supervisor.broker.limits = policy.handover;
-        self.bootstrap = Some(Bootstrap::new(
-            program,
-            args,
-            state,
-            operator,
-            policy,
-            self.sinks(),
-            settings.mode,
-        ));
-        Ok(())
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

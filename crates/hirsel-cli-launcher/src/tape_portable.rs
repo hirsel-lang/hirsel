@@ -2,19 +2,11 @@ use hirsel_core_ids::ContentHash;
 use ring::{aead, hkdf, rand};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"HTSEAL1\0";
 const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
-
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "sealed tape authentication failed",
-    )
-}
 
 fn key(salt: &[u8], binding: &[u8]) -> io::Result<aead::LessSafeKey> {
     let path = std::env::var_os("HIRSEL_TAPE_KEY_FILE").ok_or_else(|| {
@@ -81,58 +73,4 @@ pub fn seal(mut source: impl Read, destination: &Path, pin: Option<ContentHash>)
         }
         Err(io::Error::other("sealed tape nonce space exhausted"))
     })
-}
-
-pub fn open(
-    source: &Path,
-    directory: &Path,
-) -> io::Result<(std::path::PathBuf, Option<ContentHash>)> {
-    let mut source_file = File::open(source)?;
-    let path = directory.join("recording");
-    let mut plain = File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    let mut magic = Vec::new();
-    (&mut source_file)
-        .take(MAGIC.len() as u64)
-        .read_to_end(&mut magic)?;
-    if magic != MAGIC {
-        plain.write_all(&magic)?;
-        io::copy(&mut source_file, &mut plain)?;
-        return Ok((path, None));
-    }
-    let mut salt = [0; 32];
-    source_file.read_exact(&mut salt)?;
-    let mut tag = [0];
-    source_file.read_exact(&mut tag)?;
-    let mut binding = tag.to_vec();
-    let pin = match tag {
-        [0] => None,
-        [1] => {
-            let mut id = [0; 32];
-            source_file.read_exact(&mut id)?;
-            binding.extend(id);
-            Some(ContentHash(id))
-        }
-        _ => return Err(invalid()),
-    };
-    let key = key(&salt, &binding)?;
-    let mut chunk = Vec::with_capacity(CHUNK + TAG);
-    for index in 0..=u64::MAX {
-        chunk.clear();
-        (&mut source_file)
-            .take((CHUNK + TAG) as u64)
-            .read_to_end(&mut chunk)?;
-        let end = chunk.len() < CHUNK + TAG;
-        let bytes = key
-            .open_in_place(nonce(index), aead::Aad::from([u8::from(end)]), &mut chunk)
-            .map_err(|_| invalid())?;
-        plain.write_all(bytes)?;
-        if end {
-            return Ok((path, pin));
-        }
-    }
-    Err(invalid())
 }

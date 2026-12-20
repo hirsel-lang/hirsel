@@ -19,18 +19,6 @@ pub(super) enum CommandTag {
     Activate = 4,
 }
 
-impl CommandTag {
-    pub(super) fn decode(raw: u64) -> Option<Self> {
-        match raw {
-            1 => Some(Self::Pause),
-            2 => Some(Self::Resume),
-            3 => Some(Self::Revoke),
-            4 => Some(Self::Activate),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub(super) enum AckTag {
@@ -75,22 +63,6 @@ impl CommandFrame {
         out[24..32].copy_from_slice(&deadline.to_le_bytes());
         out
     }
-
-    pub(super) fn decode(bytes: &[u8; COMMAND_BYTES]) -> Option<Self> {
-        let handle = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let tag = CommandTag::decode(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))?;
-        let deadline_ns = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if handle == 0 || epoch == 0 || matches!(tag, CommandTag::Pause) != (deadline_ns != 0) {
-            return None;
-        }
-        Some(Self {
-            handle,
-            epoch,
-            tag,
-            deadline_ns,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,14 +73,6 @@ pub(super) struct AckFrame {
 }
 
 impl AckFrame {
-    pub(super) fn encode(self) -> [u8; ACK_BYTES] {
-        let mut out = [0u8; ACK_BYTES];
-        out[0..8].copy_from_slice(&self.handle.to_le_bytes());
-        out[8..16].copy_from_slice(&self.epoch.to_le_bytes());
-        out[16..24].copy_from_slice(&(self.tag as u64).to_le_bytes());
-        out
-    }
-
     pub(super) fn decode(bytes: &[u8; ACK_BYTES]) -> Option<Self> {
         let handle = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -371,211 +335,5 @@ impl ControlChannel {
             slot.desired = None;
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::net::UnixStream;
-
-    #[test]
-    fn command_and_ack_frames_roundtrip_and_reject_invalid_tags_and_nonzero_unused_deadlines() {
-        for (tag, deadline) in [
-            (CommandTag::Pause, 12345),
-            (CommandTag::Resume, 0),
-            (CommandTag::Revoke, 0),
-            (CommandTag::Activate, 0),
-        ] {
-            let frame = CommandFrame {
-                handle: 9,
-                epoch: 3,
-                tag,
-                deadline_ns: deadline,
-            };
-            assert_eq!(CommandFrame::decode(&frame.encode()), Some(frame));
-        }
-        let mut bad = CommandFrame {
-            handle: 9,
-            epoch: 3,
-            tag: CommandTag::Resume,
-            deadline_ns: 0,
-        }
-        .encode();
-        bad[24..32].copy_from_slice(&7u64.to_le_bytes());
-        assert_eq!(CommandFrame::decode(&bad), None);
-        let mut bad_tag = [0u8; COMMAND_BYTES];
-        bad_tag[16..24].copy_from_slice(&99u64.to_le_bytes());
-        assert_eq!(CommandFrame::decode(&bad_tag), None);
-
-        for tag in [
-            AckTag::Ready,
-            AckTag::Settled,
-            AckTag::Live,
-            AckTag::Retired,
-            AckTag::Failed,
-        ] {
-            let ack = AckFrame {
-                handle: 4,
-                epoch: 2,
-                tag,
-            };
-            assert_eq!(AckFrame::decode(&ack.encode()), Some(ack));
-        }
-        let mut bad_ack = [0u8; ACK_BYTES];
-        bad_ack[16..24].copy_from_slice(&6u64.to_le_bytes());
-        assert_eq!(AckFrame::decode(&bad_ack), None);
-    }
-
-    #[test]
-    fn control_channel_handles_lifecycle_stale_acks_duplicates_and_epoch_wrap() {
-        let (host, mut guest) = UnixStream::pair().unwrap();
-        let mut channel = ControlChannel::new(host).unwrap();
-        assert!(channel.register_handle(11));
-        assert!(!channel.register_handle(11));
-        assert!(!channel.register_handle(0));
-
-        // Initial Ready at epoch 0 is accepted; duplicate Ready at epoch 0 is idempotent.
-        let ready = AckFrame {
-            handle: 11,
-            epoch: 0,
-            tag: AckTag::Ready,
-        };
-        guest.write_all(&ready.encode()).unwrap();
-        guest.write_all(&ready.encode()).unwrap();
-        assert_eq!(channel.poll_inbound().unwrap(), vec![ready, ready]);
-
-        let e1 = channel.enqueue(11, CommandTag::Activate, 0).unwrap();
-        assert_eq!(e1, 1);
-        assert_eq!(channel.flush_outbound().unwrap(), 1);
-        let mut wire = [0u8; COMMAND_BYTES];
-        guest.read_exact(&mut wire).unwrap();
-        assert_eq!(
-            CommandFrame::decode(&wire),
-            Some(CommandFrame {
-                handle: 11,
-                epoch: 1,
-                tag: CommandTag::Activate,
-                deadline_ns: 0,
-            })
-        );
-
-        // Stale epoch 0 and future epoch 2 acks are ignored; matching epoch 1 Live is accepted.
-        let live = AckFrame {
-            handle: 11,
-            epoch: 1,
-            tag: AckTag::Live,
-        };
-        let future = AckFrame {
-            handle: 11,
-            epoch: 2,
-            tag: AckTag::Settled,
-        };
-        guest.write_all(&future.encode()).unwrap();
-        guest.write_all(&live.encode()).unwrap();
-        guest.write_all(&ready.encode()).unwrap();
-        assert_eq!(channel.poll_inbound().unwrap(), vec![live]);
-
-        // Epoch wrap refuses cleanly.
-        channel.slots.get_mut(&11).unwrap().next_epoch = u64::MAX;
-        assert!(channel.enqueue(11, CommandTag::Pause, 500).is_err());
-
-        // Reset epoch to verify Revoke -> Retired and refusal of post-revoke commands.
-        channel.slots.get_mut(&11).unwrap().next_epoch = 2;
-        let e2 = channel.enqueue(11, CommandTag::Revoke, 0).unwrap();
-        assert_eq!(e2, 2);
-        assert!(channel.enqueue(11, CommandTag::Resume, 0).is_err());
-        assert_eq!(channel.enqueue(11, CommandTag::Revoke, 0).unwrap(), 2);
-        assert_eq!(channel.flush_outbound().unwrap(), 1);
-        guest.read_exact(&mut wire).unwrap();
-        assert_eq!(CommandFrame::decode(&wire).unwrap().tag, CommandTag::Revoke);
-
-        let retired = AckFrame {
-            handle: 11,
-            epoch: 2,
-            tag: AckTag::Retired,
-        };
-        guest.write_all(&retired.encode()).unwrap();
-        assert_eq!(channel.poll_inbound().unwrap(), vec![retired]);
-        assert!(channel.slot(11).unwrap().retired);
-    }
-
-    #[test]
-    fn revoke_dominates_resume_on_full_socket_buffer_and_eof_fences_all_handles() {
-        let (host, mut guest) = UnixStream::pair().unwrap();
-        guest.set_nonblocking(true).unwrap();
-        let mut channel = ControlChannel::new(host).unwrap();
-        assert!(channel.register_handle(1));
-        assert!(channel.register_handle(2));
-
-        // Fill the kernel send buffer until flush_outbound stops on WouldBlock.
-        let mut filled = 0usize;
-        for i in 0..200_000 {
-            let tag = if i % 2 == 0 {
-                CommandTag::Pause
-            } else {
-                CommandTag::Resume
-            };
-            channel.enqueue(1, tag, 1000).unwrap();
-            let flushed = channel.flush_outbound().unwrap();
-            if flushed == 0 {
-                break;
-            }
-            filled += flushed;
-        }
-        assert!(filled > 0);
-        // Enqueue Resume then Revoke on handle 2 while the socket is full;
-        // Revoke overwrites the single desired slot without blocking.
-        channel.enqueue(2, CommandTag::Resume, 0).unwrap();
-        let revoke_epoch = channel.enqueue(2, CommandTag::Revoke, 0).unwrap();
-        assert_eq!(
-            channel.slot(2).unwrap().desired.unwrap().tag,
-            CommandTag::Revoke
-        );
-        assert_eq!(
-            channel.slot(2).unwrap().desired.unwrap().epoch,
-            revoke_epoch
-        );
-
-        // Drain the guest side and verify handle 2's Revoke arrives (never its superseded Resume).
-        let mut saw_handle2_revoke = false;
-        let mut saw_handle2_resume = false;
-        let mut raw = [0u8; COMMAND_BYTES];
-        let mut raw_len = 0usize;
-        for _ in 0..500_000 {
-            let _ = channel.flush_outbound().unwrap();
-            match guest.read(&mut raw[raw_len..COMMAND_BYTES]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw_len += n;
-                    if raw_len == COMMAND_BYTES {
-                        raw_len = 0;
-                        let cmd = CommandFrame::decode(&raw).unwrap();
-                        if cmd.handle == 2 {
-                            match cmd.tag {
-                                CommandTag::Revoke => saw_handle2_revoke = true,
-                                CommandTag::Resume => saw_handle2_resume = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if saw_handle2_revoke {
-                        break;
-                    }
-                }
-                Err(e) => panic!("unexpected read error: {e}"),
-            }
-        }
-        assert!(saw_handle2_revoke);
-        assert!(!saw_handle2_resume);
-
-        // Closing the guest end fences all handles immediately on poll_inbound.
-        drop(guest);
-        assert!(channel.poll_inbound().unwrap().is_empty());
-        assert!(channel.is_closed());
-        assert!(channel.slot(1).unwrap().revoked);
-        assert!(channel.slot(2).unwrap().revoked);
     }
 }

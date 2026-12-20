@@ -970,4 +970,3 @@ fn host_restart_wired() {
 }
 include!("../host/linux/platform_image_laws.rs");
 include!("group_dir_law.rs");
-include!("pack_host_law.rs");

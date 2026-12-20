@@ -2,8 +2,6 @@ pub(crate) mod admitted;
 mod candidate;
 mod dev_control;
 pub mod front;
-#[cfg(test)]
-mod front_law;
 pub use admitted::dev_pack_service_refusal;
 mod notices;
 pub(crate) mod packed_place;
@@ -88,7 +86,7 @@ impl super::Image {
 }
 
 mod dev_module;
-pub use dev_module::{DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule};
+pub use dev_module::{DevAdmission, DevModule};
 
 pub(super) const ORDER_FD: RawFd = 3;
 

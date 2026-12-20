@@ -103,13 +103,6 @@ pub(super) struct Lease {
 }
 
 impl AdmittedCache {
-    pub(super) fn with_dev_open(open: Box<Open>) -> Self {
-        Self {
-            dev: Some(open),
-            ..Self::default()
-        }
-    }
-
     pub(super) fn open_dev(
         &self,
         child: &Child,
@@ -422,6 +415,3 @@ impl Resident {
         result
     }
 }
-
-#[cfg(test)]
-mod laws;

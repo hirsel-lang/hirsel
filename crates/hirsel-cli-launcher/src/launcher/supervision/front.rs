@@ -572,11 +572,3 @@ impl ChildSupervisor {
         Ok(())
     }
 }
-
-#[cfg(test)]
-impl ChildSupervisor {
-    pub(in crate::launcher) fn accept_for_law(&mut self, child: Child, transfer: u64) {
-        self.fronts
-            .set_accepting(child.group.clone(), transfer, child, false);
-    }
-}

@@ -23,8 +23,6 @@ pub mod describe;
 #[cfg(test)]
 pub mod dev_telemetry;
 #[cfg(test)]
-pub mod driver_release;
-#[cfg(test)]
 pub mod fd_message;
 #[cfg(test)]
 pub mod host;
@@ -45,8 +43,6 @@ pub mod operator;
 pub mod operator_cli;
 #[cfg(test)]
 pub mod sealed_store;
-#[cfg(test)]
-mod secret_cli;
 #[cfg(test)]
 pub mod tape_cli;
 #[cfg(test)]
@@ -257,10 +253,6 @@ pub(crate) mod fleet_settings {
             id,
             text.as_deref(),
         ))?)?)?)
-    }
-
-    pub(crate) fn controller_env_names() -> Result<String, Error> {
-        Ok(encoding::read_fixed(&run(vec![4u8])?)?)
     }
 
     pub(crate) fn controller_bucket() -> Result<Option<[String; 4]>, Error> {

@@ -1,29 +1,18 @@
 use super::*;
 use crate::launcher::spawn::layout::Dev;
 use ingress::{Ingress, Notice, WAKE_WAITERS};
-use session::{HostCommand, PlaceReady, write_frame};
+use session::{PlaceReady, write_frame};
 use std::time::Instant;
 
 use crate::launch_settings::DevTiming;
 
 use super::store_open::StoreId;
 
-#[cfg(test)]
-#[path = "dev_approval.rs"]
-mod approval;
 #[path = "dev_catalog.rs"]
 mod catalog;
+pub use super::assets::DevAssets;
 pub(super) use catalog::CatalogLink;
 pub use catalog::{ClassChild, StartupCause};
-#[path = "dev_history.rs"]
-pub mod history;
-#[cfg(test)]
-#[path = "dev_images.rs"]
-mod images;
-#[cfg(test)]
-use images::DevImages;
-
-pub use super::assets::DevAssets;
 
 pub enum Open {
     Ready(DevChild),
@@ -42,7 +31,6 @@ struct DevEndpoint {
     stream: UnixStream,
     input: Vec<u8>,
     closed: bool,
-    history: Option<Box<history::Route>>,
 }
 
 impl DevEndpoint {
@@ -52,23 +40,7 @@ impl DevEndpoint {
             stream,
             input: Vec::new(),
             closed: false,
-            history: None,
         })
-    }
-
-    fn history_turn(&mut self) {
-        while let Some(frame) = self.frame() {
-            if let Some(route) = &mut self.history
-                && let Ok(HostReply::History(ask, body)) = HostReply::decode(&frame)
-            {
-                route.answer(ask, &body);
-            }
-        }
-        if !self.closed
-            && let Some(command) = self.history.as_mut().and_then(|route| route.issue())
-        {
-            self.closed = write_frame(&mut self.stream, &command).is_err();
-        }
     }
 
     fn fill(&mut self) {
@@ -113,7 +85,6 @@ pub struct DevIngress {
     ingress: Ingress,
     held: Option<u64>,
     key: Option<String>,
-    history: Option<history::History>,
 }
 
 impl DevIngress {
@@ -131,12 +102,7 @@ impl DevIngress {
             ingress: Ingress::new(program, cwd, None, Vec::new(), None, WAKE_WAITERS, true),
             held: None,
             key: key.map(str::to_owned),
-            history: None,
         })
-    }
-
-    pub fn set_history(&mut self, history: history::History) {
-        self.history.get_or_insert(history);
     }
 
     fn turn(&mut self, wait: Duration) -> io::Result<(bool, Vec<Notice>)> {
@@ -227,49 +193,18 @@ impl DevChild {
     pub fn exited(&mut self) -> io::Result<Option<Status>> {
         if let Some(endpoint) = &mut self.endpoint {
             endpoint.fill();
-            endpoint.history_turn();
+            while endpoint.frame().is_some() {}
         }
         if self.child.status.is_none() && self.child.process.exited() {
             self.child.reap_leader()?;
-            self.end_history();
         }
         Ok(self.child.status)
-    }
-
-    fn end_history(&mut self) {
-        if let Some(endpoint) = &mut self.endpoint
-            && let Some(mut route) = endpoint.history.take()
-        {
-            route.teardown();
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(endpoint) = &mut self.endpoint
-            && let Some(route) = &mut endpoint.history
-        {
-            route.drain();
-            let deadline = Instant::now() + self.timing.stop_grace;
-            while !endpoint.closed && Instant::now() < deadline {
-                endpoint.fill();
-                endpoint.history_turn();
-                if endpoint.history.as_ref().is_none_or(|r| r.released()) {
-                    break;
-                }
-                std::thread::sleep(
-                    self.timing
-                        .poll
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-        }
-        let _ = self.child.signal(libc::SIGTERM);
     }
 }
 
 impl Drop for DevChild {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.child.signal(libc::SIGTERM);
         let deadline = Instant::now() + self.timing.stop_grace;
         while matches!(self.exited(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(
@@ -279,9 +214,7 @@ impl Drop for DevChild {
             );
         }
         let _ = self.child.signal(libc::SIGKILL);
-        if self.child.reap_leader().is_ok() {
-            self.end_history();
-        }
+        let _ = self.child.reap_leader();
     }
 }
 
@@ -423,17 +356,18 @@ pub fn open(
     validate: impl FnOnce(&PlaceReady) -> Result<(), Box<dyn std::error::Error>>,
     timing: DevTiming,
 ) -> io::Result<Open> {
-    if timing.desk_timeline_bytes != 0 {
-        history::allowed(
-            timing,
-            command.get_envs().any(|(key, value)| {
-                value.is_some()
-                    && matches!(
-                        key.to_str(),
-                        Some("HIRSEL_RECORD" | "HIRSEL_RECORD_ID" | "HIRSEL_REPLAY")
-                    )
-            }),
-        )?;
+    if timing.desk_timeline_bytes != 0
+        && (command.get_envs().any(|(key, value)| {
+            value.is_some()
+                && matches!(
+                    key.to_str(),
+                    Some("HIRSEL_RECORD" | "HIRSEL_RECORD_ID" | "HIRSEL_REPLAY")
+                )
+        }) || crate::operator_cli::store_process::is_recording_or_replaying())
+    {
+        return Err(io::Error::other(
+            "dev history cannot record or replay a tape",
+        ));
     }
     let mut child = spawn_child(
         command,
@@ -467,20 +401,6 @@ pub fn open(
                             )),
                         )?;
                         write_frame(&mut endpoint.stream, &accepted)?;
-                        if timing.desk_timeline_bytes != 0
-                            && let Some(history) = &ingress.history
-                        {
-                            endpoint.history = history.open(
-                                ingress.key.as_deref().unwrap_or_default(),
-                                &ready,
-                                timing,
-                            );
-                            if let Some(command) =
-                                endpoint.history.as_mut().and_then(|route| route.issue())
-                            {
-                                write_frame(&mut endpoint.stream, &command)?;
-                            }
-                        }
                         endpoint.stream.set_nonblocking(true)?;
                     }
                     let front = child.front.take().expect("serving Front");
@@ -518,7 +438,3 @@ pub fn open(
     }
     Ok(Open::Unproved("place did not send an open reply".into()))
 }
-
-#[cfg(test)]
-#[path = "dev_packed.rs"]
-mod packed;

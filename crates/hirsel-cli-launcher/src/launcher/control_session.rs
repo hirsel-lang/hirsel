@@ -496,9 +496,6 @@ impl<I: super::Images> super::Launcher<I> {
         if self.session.flush() {
             self.disconnect_custody();
             self.detach_hubs(false);
-            if let Some(remote) = &mut self.remote_operator {
-                remote.session(None);
-            }
             self.collection(super::supervision::Collection::End);
         }
     }

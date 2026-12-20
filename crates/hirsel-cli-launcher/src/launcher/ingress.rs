@@ -234,16 +234,6 @@ pub(super) fn validate_edge_keks(keks: &[u32], state: &Path) -> io::Result<()> {
 
 pub(crate) const WAKE_WAITERS: u64 = 64;
 
-pub(crate) fn wake_waiters(
-    settings: Option<&hirsel_config_schema::host_v1::WakeSettings>,
-) -> Result<u64, String> {
-    match settings.and_then(|wake| wake.waiters) {
-        None => Ok(WAKE_WAITERS),
-        Some(n @ 1..=4096) => Ok(n),
-        Some(_) => Err("host.wake.waiters accepts 1 through 4096".into()),
-    }
-}
-
 pub(super) fn command(program: &Path, https: Option<bool>, waiters: u64, dev: bool) -> Command {
     let mut command = crate::child_env::platform_command(program, dev);
     command.arg("ingress").arg(waiters.to_string());

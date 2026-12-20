@@ -1,4 +1,3 @@
-mod activation;
 pub mod admit;
 mod admitting;
 pub mod assets;
@@ -31,7 +30,6 @@ mod local_bucket;
 mod local_opener;
 pub(crate) mod loopback;
 pub mod objects;
-mod operator_remote;
 pub mod pack_host;
 mod package_staging;
 pub(crate) mod place_description;
@@ -85,13 +83,10 @@ use cutovers::Cut;
 #[cfg(test)]
 use hirsel_core_ids::hex;
 use lifecycle::ObjectLifecycle;
-use ready::{READ, Readiness, ReadyEvent, Watch, pipe};
-use session::{
-    Attempt, Child, Event, Failure, Group, HostCommand, HostReply, Launch, Refusal, Request, Role,
-    Status, Wire,
-};
+use ready::{Readiness, ReadyEvent, pipe};
+use session::{Attempt, Child, Event, Group, HostCommand, HostReply, Request, Role, Status, Wire};
 use spawn::RunningChild;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::TcpListener;
@@ -99,10 +94,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 use supervision::Collection;
-use supervision::{ChildNotice, ChildSupervisor, GroupAdmitState};
+use supervision::{ChildNotice, ChildSupervisor};
 
 pub use admit::{Admission, Compiler};
 #[cfg(test)]
@@ -227,7 +222,6 @@ pub struct Launcher<I> {
     controller: Option<found::Controller>,
     pub(super) bootstrap: Option<bootstrap::Bootstrap>,
     telemetry: Option<telemetry::Unit>,
-    remote_operator: Option<operator_remote::Remote>,
     local_bucket: Option<loopback::Bucket>,
     dev: Option<dev::CatalogLink>,
     _lock: File,
@@ -346,7 +340,6 @@ impl<I: Images> Launcher<I> {
             journal: journal::Journal::new(None, state.to_path_buf()),
             bootstrap: None,
             telemetry: None,
-            remote_operator: None,
             local_bucket: None,
             dev: None,
             _lock: lock,
@@ -873,10 +866,6 @@ impl<I: Images> Launcher<I> {
         Ok(())
     }
 
-    pub(super) fn supervise_link(&mut self, link: link::Link) {
-        self.link = link;
-    }
-
     pub(crate) fn supervise_pack_host(
         &mut self,
         program: PathBuf,
@@ -948,12 +937,6 @@ impl<I: Images> Launcher<I> {
             self.collection(Collection::End);
             self.restoring.new_session();
             self.forks.clear();
-            if let Some(remote) = &mut self.remote_operator {
-                remote.session(self.bootstrap.as_ref().and_then(bootstrap::Bootstrap::pid));
-            }
-        }
-        if let Some(remote) = &self.remote_operator {
-            self.session.extend(remote.offers(events));
         }
         self.pump();
         self.notes();

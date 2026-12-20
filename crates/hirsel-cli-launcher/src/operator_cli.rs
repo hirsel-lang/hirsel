@@ -1,7 +1,6 @@
 use crate::finite;
 use crate::operator::Class;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub mod bounds;
 pub mod bucket;
@@ -9,20 +8,13 @@ pub mod bucket;
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
-pub mod operators;
-pub(crate) mod pairing;
 pub mod pitr;
 pub mod pitr_decision;
 pub mod receipt;
-#[cfg(test)]
-mod store_desk;
 pub mod store_process;
 pub mod test_root;
-pub mod transport;
 
 type Error = Box<dyn std::error::Error>;
-
-const PIN_WAIT: Duration = Duration::from_secs(5);
 
 pub fn installed(name: &str) -> Result<PathBuf, Error> {
     let executable = hirsel_host_tools::compiler_executable()?;

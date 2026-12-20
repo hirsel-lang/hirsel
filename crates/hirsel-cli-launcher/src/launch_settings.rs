@@ -4,27 +4,6 @@ pub use hirsel_config_schema::launch::*;
 
 const REGISTRY_HOST_SETTINGS: &str = "--hirsel-registry-host-settings=";
 
-pub fn require_loopback_cache_off(
-    settings: &mut Assignments,
-) -> Result<(), Box<dyn std::error::Error>> {
-    fn size(settings: &mut Assignments, key: &str) -> Result<u64, Box<dyn std::error::Error>> {
-        settings.take(key).map_or(Ok(0), |value| {
-            value
-                .parse()
-                .map_err(|_| format!("{key}: expects bytes").into())
-        })
-    }
-    if size(settings, "host.objects_cache_bytes")? != 0
-        || size(settings, "host.warmup_budget_bytes")? != 0
-    {
-        return Err(
-            "objects-cache=0 invariant violated: objects_cache_bytes and warmup_budget_bytes must be 0 against loopback local_bucket"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 pub fn registry_readiness_arguments(
     mut arguments: Vec<String>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {

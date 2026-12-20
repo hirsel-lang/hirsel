@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hirsel_core_net::host_envelope::{self as envelope, Key, PrivateBytes};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 #[path = "host/sealing.rs"]
@@ -35,12 +35,6 @@ pub(crate) fn is_store_backup_reserved(name: &str) -> bool {
 
 pub(crate) fn is_host_reserved(name: &str) -> bool {
     matches!(name, FLEET_WORKER | FLEET_CONTROL) || is_store_backup_reserved(name)
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SecretMeta {
-    pub generation: u64,
 }
 
 const RECOVERY: &str = "hirsel host recovery v1";

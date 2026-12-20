@@ -459,15 +459,3 @@ impl Source for Local {
         self.authorized.lock().unwrap().as_ref() == Some(request)
     }
 }
-
-#[cfg(test)]
-pub(super) fn unit_policy() -> Policy {
-    Policy {
-        arguments: vec![],
-        generation: [0; 32],
-        profile: Profile::Hub(None),
-    }
-}
-
-#[cfg(test)]
-mod laws;

@@ -4,11 +4,9 @@ use hirsel_core_net::host_envelope::PrivateBytes;
 use hirsel_core_net::secret_rights::{self, ENTRY_CRED, SecretRight};
 use hirsel_host_tools::launch::resolver::Ceiling;
 
-use crate::launch_settings::Assignments;
-
 use super::local_bucket::{self as local, LocalBucketProcess, Profile, RoleCredential};
 use super::ready::{READ, Readiness, ReadyEvent, Watch};
-use super::{Images, Launcher, found::Controller, seat, session::Seat};
+use super::{seat, session::Seat};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -20,14 +18,6 @@ pub(super) struct Bucket {
 }
 
 impl Bucket {
-    fn start(
-        poll: &Readiness,
-        state: &Path,
-        profile: &Profile,
-    ) -> Result<(Self, seat::Credentials), Error> {
-        Self::start_with(poll, state, profile, &local::find_binary()?)
-    }
-
     pub(super) fn start_with(
         poll: &Readiness,
         state: &Path,
@@ -92,40 +82,6 @@ impl Bucket {
         }
         Ok(())
     }
-}
-
-impl<I: Images> Launcher<I> {
-    pub(super) fn start_local_bucket(
-        &mut self,
-        state: &Path,
-        profile: &Profile,
-    ) -> Result<(), Error> {
-        let (bucket, worker) = Bucket::start(&self.poll, state, profile)?;
-        self.supervisor.bucket = Some(worker);
-        self.local_bucket = Some(bucket);
-        Ok(())
-    }
-
-    pub(super) fn start_founder(&mut self, state: &Path, listen: &str) -> Result<(), Error> {
-        self.controller = Some(Controller::start(
-            &self.poll,
-            state,
-            listen,
-            true,
-            self.local_bucket.as_ref(),
-            self.supervisor.has_ingress(),
-        )?);
-        Ok(())
-    }
-}
-
-pub(crate) fn profile(settings: &mut Assignments) -> Result<Profile, Error> {
-    crate::launch_settings::require_loopback_cache_off(settings)?;
-    let recover_days = crate::fleet_settings::count(0, "HIRSEL_FLEET_BUCKET_RECOVER_DAYS")?;
-    if !(1..=3650).contains(&recover_days) {
-        return Err("fleet.bucket.recover_days must be 1..=3650 (no waiver)".into());
-    }
-    Ok(Profile { recover_days })
 }
 
 fn material(role: &RoleCredential) -> Result<PrivateBytes, serde_json::Error> {

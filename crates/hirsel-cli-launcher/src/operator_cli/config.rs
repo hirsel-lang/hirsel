@@ -318,14 +318,6 @@ pub struct Declaration {
     package_store: Option<PackageStore>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SealedBinding {
-    pub name: String,
-    pub members: Vec<String>,
-    pub policies: Vec<String>,
-}
-
 impl Declaration {
     /// Apply operator settings to the lowered roots. A member-scoped setting must name a root.
     fn new(

@@ -86,20 +86,6 @@ impl Supply {
         }
         Some(words)
     }
-
-    #[cfg(test)]
-    pub fn fixture(kinds: Vec<SupplyInput>) -> Self {
-        let n = kinds.len() as u64;
-        let mut words = [0; 8];
-        words[if n == 0 { 4 } else { 0 }] = 1;
-        let i = if n == 0 { 0 } else { n + 1 };
-        Self {
-            words,
-            fields: [i, i + 1, i + 2, i + 3],
-            kinds,
-            slots: (1..=n).collect(),
-        }
-    }
 }
 
 impl Serving<'_> {

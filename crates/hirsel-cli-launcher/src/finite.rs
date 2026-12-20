@@ -8,8 +8,6 @@ use std::ops::{Deref, DerefMut};
 
 pub struct Failure {
     pub refusal: Refusal,
-    #[cfg(test)]
-    exit_override: Option<i32>,
 }
 
 impl std::fmt::Debug for Failure {
@@ -35,23 +33,7 @@ impl Failure {
         field: Option<String>,
     ) -> Self {
         let refusal = Refusal::new(code, exit_class, detail.to_string(), retry, field);
-        Self {
-            refusal,
-            #[cfg(test)]
-            exit_override: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_exit(mut self, exit: i32) -> Self {
-        self.exit_override = Some(exit);
-        self
-    }
-
-    #[cfg(test)]
-    pub fn exit_code(&self) -> i32 {
-        self.exit_override
-            .unwrap_or_else(|| self.refusal.exit_class.code())
+        Self { refusal }
     }
 
     pub fn input(field: &'static str, detail: impl Display) -> Self {
@@ -157,7 +139,7 @@ impl Envelope {
 
     #[cfg(test)]
     pub fn fail(&mut self, failure: Failure) {
-        let exit = failure.exit_code();
+        let exit = failure.refusal.exit_class.code();
         let diagnostic = hirsel_host_tools::envelope::Diagnostic::from_refusal(&failure.refusal);
         self.inner
             .fail_with_exit(exit, failure.refusal, vec![diagnostic]);
@@ -173,13 +155,6 @@ impl Envelope {
 
     pub fn set_result(&mut self, value: Value) {
         self.inner.result = if value.is_null() { None } else { Some(value) };
-    }
-
-    #[cfg(test)]
-    pub fn result_mut(&mut self) -> &mut Value {
-        self.inner
-            .result
-            .get_or_insert_with(|| serde_json::json!({}))
     }
 
     pub fn result_ref(&self) -> &Value {

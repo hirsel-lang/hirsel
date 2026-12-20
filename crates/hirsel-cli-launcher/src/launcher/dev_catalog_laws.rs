@@ -106,7 +106,25 @@ fn dev_requests_match_the_catalog_codec() {
 /// A Published class line with `children`, every other field empty, as the Catalog's
 /// codec writes it.
 fn published(param: &str, children: u64) -> crate::operator::ClassLine {
-    super::super::approval::laws::line(param, children, None)
+    use crate::operator::{ClassCeiling, ClassLine, Code, Disposal};
+    ClassLine {
+        delegation: None,
+        param: param.into(),
+        code: Code::Published(Vec::new(), 2),
+        ceiling: ClassCeiling {
+            front: None,
+            other: Vec::new(),
+            cores: None,
+        },
+        children,
+        memory: None,
+        retire: Disposal::Keep,
+        room: None,
+        fork: None,
+        origin: None,
+        asset_bytes: 0,
+        net_allowances: None,
+    }
 }
 
 fn link() -> CatalogLink {
@@ -163,13 +181,8 @@ fn a_member_keeps_the_place_its_catalog_reports() {
 fn dev_observes_started_and_ended_children_in_order_across_incarnations() {
     use session::{End, Phase};
 
-    let dir = tempfile::tempdir().unwrap();
-    let mut launcher = Launcher::package_dev(
-        crate::fixtures::identity_for_test(),
-        dir.path(),
-        Default::default(),
-    )
-    .unwrap();
+    let mut rig = crate::launcher::laws::rig(&[]);
+    let launcher = &mut rig.launcher;
     launcher.dev = Some(link());
     let first = web_child();
     let mut member = first.clone();

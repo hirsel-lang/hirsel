@@ -1,28 +1,12 @@
 use super::{CodeStore, ContentHash, File, ObjectRef, PathBuf, dev_pack_service_refusal};
-use crate::driver_release::{
-    AdmittedDriver, Approval, DriverAuthority, DriverRefusal, Installation, ServedRoots,
-};
 use crate::launcher::{Artifact, Image, PackedRelease, sealed};
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::limits;
 
 use hirsel_core_layout::driver_abi::release::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use std::io::Read;
-use std::path::Path;
 
-/// Why a well-formed driver release is not served as a Place: release
-/// admission takes the installed provider's evidence and the operator's
-/// approval, never the release's own word, through [`DevDriverAdmission`]
-/// (DRV-4).
 const DRIVER_RELEASE_HOLD: &str = "a driver release is admitted only with its installed provider's evidence and the operator's approval";
-
-/// The driver release recipe stored at `root`, if the recipe there is one.
-fn driver_release(
-    code: &Path,
-    root: ContentHash,
-) -> Option<Result<Box<DriverReleaseRecipe>, String>> {
-    read_driver_release(CodeStore::new(code).open(ObjectKind::Recipe, root).ok()?)
-}
 
 fn read_driver_release(mut object: impl Read) -> Option<Result<Box<DriverReleaseRecipe>, String>> {
     let magic = DRIVER_RELEASE_RECIPE_MAGIC.as_bytes();
@@ -89,44 +73,6 @@ impl DevAdmission {
     }
 }
 
-/// Why a dev driver release was not admitted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DevDriverRefusal {
-    /// The root names no driver release recipe, or a malformed one.
-    Recipe(String),
-    /// The module cannot be read or names another release.
-    Module(String),
-    Driver(DriverRefusal),
-}
-
-/// A driver release recipe the installed provider and the operator's approval
-/// vouch for, before its module exists.
-pub struct DevDriverAdmission {
-    root: ContentHash,
-    recipe: Box<DriverReleaseRecipe>,
-    vouched: (Installation, Approval),
-}
-
-impl DevDriverAdmission {
-    /// Check the driver release recipe at `hash` in the supervisor's store
-    /// against `authority`, which never comes from the recipe.
-    pub fn check(
-        code: &Path,
-        hash: ContentHash,
-        authority: &DriverAuthority,
-    ) -> Result<Self, DevDriverRefusal> {
-        let recipe = driver_release(code, hash)
-            .ok_or_else(|| DevDriverRefusal::Recipe("the root is no driver release".into()))?
-            .map_err(DevDriverRefusal::Recipe)?;
-        let vouched = (authority.vouch(&recipe.inventory)).map_err(DevDriverRefusal::Driver)?;
-        Ok(Self {
-            root: hash,
-            recipe,
-            vouched,
-        })
-    }
-}
-
 /// The launcher names the module by its head and block table. The pack host
 /// verifies the blocks against this digest on open.
 pub struct DevModule {
@@ -150,40 +96,6 @@ impl DevModule {
 
     pub fn root(&self) -> ContentHash {
         self.root
-    }
-
-    /// Admit the module of a vouched driver release serving `roots` in the
-    /// loader's `pool`.
-    pub fn bind_driver(
-        self,
-        admission: DevDriverAdmission,
-        roots: &[String],
-        pool: u64,
-    ) -> Result<AdmittedDriver, DevDriverRefusal> {
-        if self.root != admission.root {
-            return Err(DevDriverRefusal::Module(
-                "the module names another release".into(),
-            ));
-        }
-        let module = std::fs::read(&self.path)
-            .map_err(|error| DevDriverRefusal::Module(error.to_string()))?;
-        let inventory = &admission.recipe.inventory;
-        let served = ServedRoots {
-            roots: roots.to_vec(),
-            projections: (inventory.projections.iter())
-                .filter(|p| roots.contains(&p.root))
-                .cloned()
-                .collect(),
-            imports: inventory.imports.clone(),
-        };
-        AdmittedDriver::admit(
-            inventory,
-            admission.vouched,
-            (module, ContentHash(self.digest)),
-            served,
-            pool,
-        )
-        .map_err(DevDriverRefusal::Driver)
     }
 
     pub fn bind(

@@ -305,7 +305,6 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | wasmtime-internal-unwinder-48.0.10 | Apache-2.0 WITH LLVM-exception | `runtime/*/*/libhirsel_core_rt.a` | `9ef8cc822d036e5366d9e458cc918f75e08d2faa24115c75ac5f791b45f1c36d` |
 | wasmtime-internal-versioned-export-macros-48.0.10 | Apache-2.0 WITH LLVM-exception | none | `fb0a732411dc5a84d071df6f8d773cb84338e4c4cb2dbd21bcc4ccd70754df30` |
 | wasmtime-internal-wit-bindgen-48.0.10 | Apache-2.0 WITH LLVM-exception | none | `5bc8a4ec2e822054d35c7e5ec800c4a33a3d4199a682a5114ce71e6f63e0de45` |
-| web-time-1.1.0 | MIT OR Apache-2.0 | none | `5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb` |
 | winapi-util-0.1.11 | Unlicense OR MIT | none | `c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22` |
 | windows-link-0.2.1 | MIT OR Apache-2.0 | none | `f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5` |
 | windows-sys-0.52.0 | MIT OR Apache-2.0 | none | `282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d` |
@@ -2047,12 +2046,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "checksum": "5bc8a4ec2e822054d35c7e5ec800c4a33a3d4199a682a5114ce71e6f63e0de45",
    "crate": "wasmtime-internal-wit-bindgen-48.0.10",
    "license": "Apache-2.0 WITH LLVM-exception",
-   "linked": []
-  },
-  {
-   "checksum": "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb",
-   "crate": "web-time-1.1.0",
-   "license": "MIT OR Apache-2.0",
    "linked": []
   },
   {
