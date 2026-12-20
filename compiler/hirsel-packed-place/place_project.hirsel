@@ -166,7 +166,7 @@ fn generated_name(family: String, id: Hash) -> String {
 
 // The functions `roots` name and every function they reach, sorted by definition path,
 // then member identity.
-fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash)]) -> Result[List[Reached], String] {
+fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash)], refused: Map[Hash, Bytes]) -> Result[List[Reached], String] {
     let mut seen: Map[Hash, bool] = map.new()
     let mut work = clone(roots)
     let mut out: List[Reached] = list.new()
@@ -176,6 +176,13 @@ fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash
         map.insert(mut seen, id, true)
         let d = defined(defs, name, id)?
         let a = view bodies[d.body]
+        if let Some(msg) = map.get(refused, id) {
+            let Some(b) = view a.module.functions[d.function].body else { return Error("missing factory body") }
+            let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
+            list.push(mut out, Reached(name: take name, identity: id, def: d, graph: take g, drops: [],
+                                       recipes: [], descriptor: clone(msg), callback: false))
+            continue
+        }
         let core_direct.Unit(graph: g, drops: generated, recipes: callbacks) = core_direct.unit(a.raw, a.module, a.placements, d.function)?
         // The entire ordered group binds local references, including cycles.
         let mut stencils: List[Bytes] = []
@@ -218,9 +225,16 @@ fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash
         }
         let mut next = callees(a, g, drops)?
         let Some(lb) = view a.module.functions[d.function].body else { return Error("missing definition") }
-        for inst in lb.instructions {
-            if inst.opcode == 2 || inst.opcode == 3 {
-                list.push(mut work, instance(a.module, int.widen(inst.operands.refs[1].id))?)
+        for addr in g.addresses {
+            match addr.base {
+                hcompiler.ir.FunctionBase(f) if int.widen(f) < list.len(a.module.functions) => {
+                    list.push(mut work, instance(a.module, int.widen(f))?)
+                },
+                hcompiler.ir.DataBase(k) if int.widen(k) < list.len(lb.instructions) => {
+                    let inst = view lb.instructions[int.widen(k)]
+                    if inst.opcode == 3 { list.push(mut work, instance(a.module, int.widen(inst.operands.refs[1].id))?) }
+                },
+                _ => {},
             }
         }
         while let Some(c) = list.pop(mut next) {
@@ -246,6 +260,8 @@ fn index_of(reached: List[Reached], name: String, id: Hash) -> Result[u32, Strin
 }
 
 type Constants {
+    pins: Map[Hash, Pinned],
+    native: Map[Hash, u32],
     data: Bytes,
     literals: Map[(u32, Bytes), u32],
     descriptors: Map[u32, (u32, Bytes)],
@@ -265,12 +281,10 @@ fn constant_at(a: Admitted, reached: List[Reached], inst: admission.publication.
     let refs = view inst.operands.refs
     let descriptor = inst.opcode == 3
     let index = if descriptor { refs[2].id } else { refs[1].id }
-    let row = view a.module.statics[int.widen(index)].row
-    if a.raw[row.start] != 0 { return Error("static \(index) requires a materialized value") }
-    let align: u32 = list.word_le(a.raw, row.start + 1)
-    let mut at = row.start + 5
-    let len = core_direct.leb(a.raw, mut at)
-    let payload = clone(list.slice(a.raw, at, at + len))
+    let item = view a.module.statics[int.widen(index)]
+    if descriptor && a.raw[item.row.start] != 0 { return Error("nonliteral descriptor identity") }
+    let (align, payload) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
+    let len = list.len(payload)
     if !descriptor {
         let key = (align, clone(payload))
         if let Some(offset) = map.get(pool.literals, key) { return Ok(offset) }
@@ -281,19 +295,31 @@ fn constant_at(a: Admitted, reached: List[Reached], inst: admission.publication.
         return Ok(offset)
     }
     let (name, id) = instance(a.module, int.widen(refs[1].id))?
-    let target = index_of(reached, name, id)?
+    let target = external_index(reached, pool.native, name, id)?
+    let revision = if let Some(pin) = map.get(pool.pins, id) {
+        if pin.identity != payload { return Error("wrong descriptor pin") }
+        Some(pin.revision)
+    } else { None }
+    descriptor_offset(mut pool, target, payload, revision)
+}
+
+fn descriptor_offset(mut pool: Constants, target: u32, payload: Bytes, pin: Option[Hash]) -> Result[u32, String] {
+    let len = list.len(payload)
     if let Some(old) = map.get(pool.descriptors, target) {
-        if old.1 != payload { return Error("inconsistent descriptor identity for \(name)") }
+        if old.1 != payload { return Error("inconsistent descriptor identity for member \(target)") }
         return Ok(old.0)
     }
     let offset = aligned(mut pool.data, 8)?
     let revision = (24 + len + 7) & ~7u64
     for word in [0u64, len, revision] { list.put_word_le(mut pool.data, word) }
     list.append(mut pool.data, payload)
-    // An unbound item revision has the weak, empty carrier.
-    list.fill(mut pool.data, revision - 24 - len + 40, 0u8)
+    list.fill(mut pool.data, revision - 24 - len, 0u8)
+    if let Some(digest) = pin {
+        list.put_word_le(mut pool.data, 32u64)
+        list.append(mut pool.data, wide(digest))
+    } else { list.fill(mut pool.data, 40, 0u8) }
     list.push(mut pool.code, (offset, target, 7u8))
-    map.insert(mut pool.descriptors, target, (offset, take payload))
+    map.insert(mut pool.descriptors, target, (offset, clone(payload)))
     Ok(offset)
 }
 
@@ -335,12 +361,16 @@ fn relinked(a: Admitted, reached: List[Reached], r: Reached, mut pool: Constants
             hcompiler.ir.FunctionBase(f) => {
                 let target = if int.widen(f) < list.len(a.module.functions) {
                     let (name, id) = instance(a.module, int.widen(f))?
-                    index_of(reached, name, id)?
+                    external_index(reached, pool.native, name, id)?
                 } else { callback_index(reached, r, f)? }
                 out.addresses[i].base = hcompiler.ir.FunctionBase(target)
             },
             hcompiler.ir.DataBase(k) => {
-                let offset = if int.widen(k) < list.len(lb.instructions) {
+                let offset = if !r.callback && !list.is_empty(r.descriptor) {
+                    let offset = aligned(mut pool.data, 1)?
+                    list.append(mut pool.data, r.descriptor)
+                    offset
+                } else if int.widen(k) < list.len(lb.instructions) {
                     constant_at(a, reached, lb.instructions[int.widen(k)], mut pool)?
                 } else { fixed_descriptor(reached, callback_index(reached, r, k)?, mut pool)? }
                 out.addresses[i].base = hcompiler.ir.DataBase(offset)
@@ -467,17 +497,30 @@ fn entry(r: Root, id: Hash, reached: List[Reached], spans: List[hirsel_mod.Span]
 
 // The Edit-density Direct image of `roots` and every function they reach in `bodies`.
 pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Result[hirsel_mod.Image, String] {
+    project_with(bodies, roots, t, projection())
+}
+
+fn project_with(bodies: List[Admitted], roots: List[Root], t: Toolchain, take options: Projection) -> Result[hirsel_mod.Image, String] {
     if list.is_empty(roots) { return Error("no root") }
     let (defs, named) = definitions(bodies)?
     let mut rooted_ids: List[(String, Hash)] = list.new()
     for r in roots { list.push(mut rooted_ids, (clone(r.definition), rooted(named, r.definition)?)) }
-    let reached = reach(bodies, defs, rooted_ids)?
+    let mut starts = clone(rooted_ids)
+    for row in options.extra { list.push(mut starts, clone(row)) }
+    let mut reached = reach(bodies, defs, starts, options.refused)?
+    let ordinary = list.len(reached)
+    let native = wrappers(bodies, mut reached, roots, rooted_ids, options)?
+    let Projection(pins: take pins, server: server, native: bound, ..) = take options
     let mut members: List[hcompiler.member.Member] = list.new()
-    let mut pool = Constants(data: list.filled(hirsel_mod.slot_bytes(), 0u8), literals: map.new(), descriptors: map.new(), code: [], fixed: map.new())
+    let mut pool = Constants(pins: take pins, native: take native, data: list.filled(hirsel_mod.slot_bytes(), 0u8), literals: map.new(), descriptors: map.new(), code: [], fixed: map.new())
     for i in 0u64 .. list.len(reached) {
         let r = view reached[i]
-        let g = relinked(bodies[r.def.body], reached, r, mut pool)?
-        list.push(mut members, compiled(r.name, g, int.narrow(i), r.callback)?)
+        if i < ordinary {
+            let g = relinked(bodies[r.def.body], reached, r, mut pool)?
+            list.push(mut members, compiled(r.name, g, int.narrow(i), r.callback)?)
+        } else {
+            list.push(mut members, compiled(r.name, r.graph, int.narrow(i), true)?)
+        }
     }
     let plan = hcompiler.layout.Plan(cell: 64, fill: 0xCC)
     let link = match hcompiler.layout.link(plan, take members) {
@@ -495,16 +538,27 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         list.push(mut spans, hirsel_mod.Span(start: int.narrow(link.starts[i] + s.start), length: int.narrow(s.len + s.zero)))
         list.push(mut names, clone(string.as_bytes(reached[i].name)))
     }
+    let mut entries: List[(hirsel_mod.Entry, Option[Pinned])] = list.new()
+    for i in 0u64 .. list.len(roots) {
+        let root = view roots[i]
+        let key = rooted_ids[i].1
+        let mut e = entry(root, key, reached, spans)?
+        if bound {
+            if let Some(index) = map.get(pool.native, key) { e.text = spans[int.widen(index)].start }
+            if let Some(pin) = view root.descriptor {
+                let id = if root.role == SERVING_FACTORY { server } else { key }
+                let index = external_index(reached, pool.native, root.definition, id)?
+                e.descriptor = descriptor_offset(mut pool, index, pin.identity, Some(pin.revision))?
+            }
+            list.push(mut entries, (e, None))
+        } else { list.push(mut entries, (e, clone(root.descriptor))) }
+    }
     let mut data_fixups: List[hirsel_mod.Fixup] = list.new()
     for (offset, target, kind) in pool.code {
         let start = spans[int.widen(target)].start
         list.push(mut data_fixups, hirsel_mod.Fixup(site: offset, kind: kind, bias: 0, addend: int.widen(start)))
     }
     let Constants(data, ..) = take pool
-    let mut entries: List[(hirsel_mod.Entry, Option[Pinned])] = list.new()
-    for i in 0u64 .. list.len(roots) {
-        list.push(mut entries, (entry(roots[i], rooted_ids[i].1, reached, spans)?, clone(roots[i].descriptor)))
-    }
     list.sort(mut entries, fn(a: (hirsel_mod.Entry, Option[Pinned]), b: (hirsel_mod.Entry, Option[Pinned])) -> Order {
         hirsel_mod.entry_order(a.0, b.0)
     })
@@ -512,6 +566,7 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         if entries[i - 1].0.identity == entries[i].0.identity { return Error("two roots share an identity") }
     }
     for (e, _) in entries {
+        if bound && e.role == ACTIVATION { continue }
         let Some(symbol) = private_symbol(e.role) else { continue }
         for (other, _) in entries {
             if e.role != ACTIVATION && other.role != e.role && other.text == e.text {

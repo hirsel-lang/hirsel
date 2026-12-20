@@ -1,0 +1,163 @@
+type Bundle = admission.publication.Candidate
+type Debit = admission.publication.Debit
+type Fault = admission.publication.AdmissionError
+
+type Bound {
+    address: Hash,
+    slots: List[admission.publication.Binding],
+}
+
+pkg type Closure {
+    bodies: List[Admitted],
+    addresses: Map[Hash, Hash],
+    builtins: Map[String, u32],
+}
+
+fn insert_binding(mut bindings: Map[Hash, Bound], group: Hash, ordinal: u32,
+                  row: admission.publication.GroupMember) -> Result[(), Fault] {
+    if option.is_some(map.get(bindings, row.body)) { return Error(admission.publication.Binding("ambiguous body binding")) }
+    let pin = assemble_dedicated.member_address(group, ordinal)
+    map.insert(mut bindings, row.body, Bound(address: pin, slots: clone(row.slots)))
+    Ok(())
+}
+
+// The launcher sends admitted bodies in recipe order. The frame supplies the
+// checked group addresses and computed values missing from a bare body.
+pkg fn bind_closure(c: Bundle, raw: List[Bytes], len: u64, mut d: Debit) -> Result[Closure, Fault] {
+    let _ = admission.publication.exact_listing(c, mut d)?
+    let r = view c.recipe
+    if list.len(raw) != list.len(r.bodies) { return Error(admission.publication.Binding("recipe body count")) }
+    for row in c.rows {
+        if row.key.kind == 3 && row.end-row.start != len { return Error(admission.publication.Binding("recipe length")) }
+    }
+    for pack in r.packs { let _ = admission.publication.member(c, 0, pack)? }
+    let mut bindings: Map[Hash, Bound] = map.new()
+    for group in r.groups {
+        let data = admission.publication.member(c, 2, group)?
+        let rows = admission.publication.decode_group(data, mut d)?
+        for k in 0u64 .. list.len(rows) { insert_binding(mut bindings, group.hash, int.narrow(k), rows[k])? }
+    }
+    for (pin, row) in r.inline_groups { insert_binding(mut bindings, pin, 0, row)? }
+    let mut values: Map[Hash, admission.publication.ValueObject] = map.new()
+    for obj in r.values {
+        let data = admission.publication.member(c, 5, obj)?
+        let v = admission.publication.decode_value(data, mut d)?
+        let claim = v.claim
+        map.insert(mut values, claim, take v)
+    }
+    let mut result = Closure(bodies: [], addresses: map.new(), builtins: map.new())
+    for i in 0u64 .. list.len(raw) {
+        let pair = view r.bodies[i]
+        let hash = pair.body.hash
+        let data = view raw[i]
+        if list.len(data) != pair.body.len || assemble_dedicated.body_object_hash(data) != hash {
+            return Error(admission.publication.Hash(hash))
+        }
+        if pair.pack == 0 {
+            let _ = admission.publication.member(c, 0, pair.body)?
+            let _ = admission.publication.member(c, 1, pair.annex)?
+        }
+        let Some(binding) = map.get(bindings, hash) else { return Error(admission.publication.Missing(hash)) }
+        let mut body = admission.publication.decode_body(data, mut d)?
+        describe_packed.bind_constants(mut body, binding.slots, values)?
+        let id = admission.publication.function_identity(data, body.module, 0)?
+        let key = member(id)
+        if option.is_some(map.get(result.addresses, key)) { return Error(admission.publication.Conflict(take id)) }
+        map.insert(mut result.addresses, key, binding.address)
+        for j in 0u64 .. list.len(body.builtins) {
+            let admission.publication.Builtin(n) = binding.slots[list.len(body.external)+j] else {
+                return Error(admission.publication.Binding("builtin semantics"))
+            }
+            map.insert(mut result.builtins, clone(body.builtins[j]), n)
+        }
+        let placements = admission.publication.type_placements(data, body.module, mut d)?
+        let admission.publication.DecodedBody(module: take m, ..) = take body
+        list.push(mut result.bodies, Admitted(raw: clone(data), module: take m, placements: take placements))
+    }
+    Ok(take result)
+}
+
+fn revision_source(a: Admitted, f: u64) -> Result[admission.publication.Identity, String] {
+    let m = view a.module
+    let mut id = admission.publication.function_identity(a.raw, m, f) ?=> |_| "invalid revision source"
+    let path = clone(id.definition)
+    if let Some(base) = std.string.strip_suffix(path, "%24revision") {
+        id.definition = string.from(base)
+        return Ok(take id)
+    }
+    let marker = "%24callable%5B"
+    let split = std.string.find(path, 0, marker)
+    let cut = if option.is_some(split) { split } else { std.string.find(path, 0, PACK_EXPORT) }
+    let Some(at) = cut else { return Ok(take id) }
+    let base = string.slice(path, 0, at)
+    if option.is_some(split) {
+        let suffix = string.slice(path, at+string.byte_len(marker), string.byte_len(path))
+        if suffix == "instance%5D" || std.string.starts_with(suffix, "instance%3A") {
+            id.definition = string.from(base)
+            return Ok(take id)
+        }
+    }
+    if let Some(b) = view m.functions[f].body {
+        for c in b.calls {
+            if a.raw[c.row.start] != 0 { continue }
+            let target = admission.publication.function_identity(a.raw, m, int.widen(c.row.refs[0].id)) ?=> |_| "invalid revision target"
+            if target.definition == base { return Ok(take target) }
+        }
+    }
+    Ok(admission.publication.Identity(definition: string.from(base), dictionaries: [], closures: []))
+}
+
+fn put_length(mut data: Bytes, length: u64) {
+    let mut n = length
+    while n >= 128 {
+        list.push(mut data, int.truncate::[u64, u8](n) | 128)
+        n = n >> 7
+    }
+    list.push(mut data, int.narrow(n))
+}
+
+fn builtin_revision(id: admission.publication.Identity, version: u32) -> Hash {
+    let mut data: Bytes = []
+    put_length(mut data, string.byte_len(id.definition))
+    list.append(mut data, string.as_bytes(id.definition))
+    put_length(mut data, list.len(id.dictionaries))
+    for dict in id.dictionaries {
+        put_length(mut data, string.byte_len(dict))
+        list.append(mut data, string.as_bytes(dict))
+    }
+    put_length(mut data, list.len(id.closures))
+    for hash in id.closures { list.append(mut data, wide(hash)) }
+    list.put_word_le(mut data, version)
+    code_revision(parts("hirsel.code-builtin.v1", [take data]))
+}
+
+pkg fn descriptor_pins(c: Closure) -> Result[Map[Hash, Pinned], String] {
+    let (defs, _) = definitions(c.bodies)?
+    let mut pins: Map[Hash, Pinned] = map.new()
+    for a in c.bodies {
+        for function in a.module.functions {
+            let Some(b) = view function.body else { continue }
+            for inst in b.instructions {
+                if inst.opcode != 3 { continue }
+                let refs = view inst.operands.refs
+                let (name, key) = instance(a.module, int.widen(refs[1].id))?
+                let item = view a.module.statics[int.widen(refs[2].id)]
+                if a.raw[item.row.start] != 0 { return Error("nonliteral descriptor identity") }
+                let (_, identity) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
+                if let Some(old) = map.get(pins, key) {
+                    if old.identity != identity { return Error("conflicting descriptor for \(name)") }
+                    continue
+                }
+                let def = defined(defs, name, key)?
+                let source = revision_source(c.bodies[def.body], def.function)?
+                let revision = if let Some(address) = map.get(c.addresses, member(source)) {
+                    code_revision(address)
+                } else if let Some(version) = map.get(c.builtins, source.definition) {
+                    builtin_revision(source, version)
+                } else { return Error("unbound revision \(source.definition) for \(name)") }
+                map.insert(mut pins, key, Pinned(identity: take identity, revision: revision))
+            }
+        }
+    }
+    Ok(take pins)
+}

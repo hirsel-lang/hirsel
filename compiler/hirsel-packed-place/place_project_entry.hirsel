@@ -1,0 +1,203 @@
+type Projection {
+    native: bool,
+    grants: u64,
+    pins: Map[Hash, Pinned],
+    refused: Map[Hash, Bytes],
+    binder: Hash,
+    server: Hash,
+    check: Option[Hash],
+    extra: List[(String, Hash)],
+}
+
+fn projection() -> Projection {
+    Projection(native: false, grants: 0, pins: map.new(), refused: map.new(), binder: [0; 32],
+               server: [0; 32], check: None, extra: [])
+}
+
+fn external_index(reached: List[Reached], native: Map[Hash, u32], name: String, key: Hash) -> Result[u32, String] {
+    if let Some(i) = map.get(native, key) { return Ok(i) }
+    index_of(reached, name, key)
+}
+
+fn wrapper_name(role: u32) -> String {
+    if role == CLASS_INSTALL { return hirsel_mod.CLASS_INSTALL_SYMBOL }
+    if role == PREPARE { return hirsel_mod.PREPARE_SYMBOL }
+    if role == SERVING_FACTORY { return "hirsel_pack_serve" }
+    "hirsel_pack_main"
+}
+
+fn wrappers(bodies: List[Admitted], mut reached: List[Reached], roots: List[Root], ids: List[(String, Hash)],
+            p: Projection) -> Result[Map[Hash, u32], String] {
+    let mut native: Map[Hash, u32] = map.new()
+    if !p.native { return Ok(take native) }
+    let mut roles: Map[Hash, u32] = map.new()
+    for i in 0u64 .. list.len(roots) { map.insert(mut roles, ids[i].1, roots[i].role) }
+    let n = list.len(reached)
+    for i in 0u64 .. n {
+        let d = clone(reached[i].def)
+        let a = view bodies[d.body]
+        let (path, key) = instance(a.module, d.function)?
+        if reached[i].identity != key { continue }
+        let f = view a.module.functions[d.function]
+        let sig = view a.module.tables.signatures[int.widen(f.signature)]
+        let role = if let Some(r) = map.get(roles, key) { r } else { NO_DESCRIPTOR }
+        let (name, graph) = if f.flags & PACK_EXPORT_FLAG != 0 {
+            let name = if key == p.binder { hirsel_mod.ACTIVATOR } else { "\(path)%24native" }
+            (take name, core_direct.pack_entry(sig, int.narrow(i))?)
+        } else if role == CLASS_INSTALL || role == PREPARE || role == SERVING_FACTORY || role == PROGRAM {
+            let factory = role == SERVING_FACTORY
+            let count = if factory { p.grants+1 } else { p.grants }
+            if list.len(sig.params) != count || !list.is_empty(sig.returns) { return Error("unexpected process ABI for \(path)") }
+            let check = if role == PREPARE {
+                let Some(k) = p.check else { return Error("missing preflight") }
+                Some(index_of(reached, "preflight", k)?)
+            } else { None }
+            let layout = if let Some(t) = sig.dest {
+                let Some(placed) = view a.placements[int.widen(t)] else { return Error("unplaced process result") }
+                Some(clone(placed))
+            } else { None }
+            (wrapper_name(role), core_direct.process_entry(int.narrow(i), p.grants, factory, check, layout)?)
+        } else { continue }
+        map.insert(mut native, key, int.narrow::[u64, u32](list.len(reached)))
+        let id = parts("hirsel.direct.entry.v1", [wide(key)])
+        list.push(mut reached, Reached(name: take name, identity: id, def: d, graph: take graph, drops: [],
+                                       recipes: [], descriptor: [], callback: true))
+    }
+    Ok(take native)
+}
+
+fn operand(a: Admitted, b: admission.publication.LocalBody, arg: u32) -> Result[(String, Hash), String] {
+    let mut value = arg
+    for block in b.blocks {
+        let span = block.insts
+        if span.end-span.start < 4 { continue }
+        for i in span.start .. span.end-3 {
+            let store = view b.instructions[i]
+            let pointer = view b.instructions[i+1]
+            let addr = view b.instructions[i+2]
+            let read = view b.instructions[i+3]
+            if store.opcode != 13 || pointer.opcode != 18 || addr.opcode != 11 || read.opcode != 12 ||
+               list.len(addr.operands.refs) != 1 || a.raw[read.operands.end-1] != 0 ||
+               read.operands.refs[0].id != value { continue }
+            let slot = store.operands.refs[0].id
+            let from = read.operands.refs[1].id
+            if pointer.operands.refs[1].id != slot || addr.operands.refs[0].id != from ||
+               b.addresses[int.widen(slot)].refs[0].kind != admission.publication.SlotRef { continue }
+            let src = view b.addresses[int.widen(from)].refs[0]
+            if src.kind == admission.publication.ValueRef && src.id == pointer.operands.refs[0].id && a.raw[src.end] == 0 {
+                value = store.operands.refs[1].id
+                break
+            }
+        }
+    }
+    for inst in b.instructions {
+        if inst.opcode == 3 && inst.operands.refs[0].id == value {
+            return instance(a.module, int.widen(inst.operands.refs[1].id))
+        }
+    }
+    Error("missing checked descriptor operand")
+}
+
+fn place_operands(a: Admitted) -> Result[List[(String, Hash)], String] {
+    let Some(b) = view a.module.functions[0].body else { return Error("missing Serve root") }
+    for c in b.calls {
+        if a.raw[c.row.start] != 0 { continue }
+        let (path, _) = instance(a.module, int.widen(c.row.refs[0].id))?
+        if path != "runner@1/runner/launch_factory" { continue }
+        if c.results.start < c.args+4 { return Error("missing placement arguments") }
+        let mut items: List[(String, Hash)] = []
+        for j in c.results.start-4 .. c.results.start { list.push(mut items, operand(a, b, c.row.refs[j].id)?) }
+        return Ok(take items)
+    }
+    Error("missing placement call")
+}
+
+fn root_annex(bundle: Bundle, bodies: List[Admitted], d: Def, mut debit: Debit) -> Result[admission.publication.Annex, String] {
+    if d.function != 0 || d.body >= list.len(bodies) { return Error("entry is not a recipe member") }
+    Ok(admit_serving.entry_annex(bundle, bundle.recipe.bodies[d.body].body.hash, mut debit) ?=> |f| cli.fault_text(f))
+}
+
+fn add_locals(all: List[(Hash, String)], pins: Map[Hash, Pinned], skip: Hash, mut roots: List[Root]) -> Result[(), String] {
+    for (id, name) in all {
+        if id == skip { continue }
+        let Some(pin) = map.get(pins, id) else { return Error("missing descriptor for \(name)") }
+        list.push(mut roots, Root(definition: clone(name), identity: id, signature: [0; 32], role: LOCAL_CALLABLE,
+                                  waits: false, descriptor: Some(clone(pin))))
+    }
+    Ok(())
+}
+
+pkg fn from_closure(bundle: Bundle, take closure: Closure, t: Toolchain, mut d: Debit) -> Result[hirsel_mod.Image, String] {
+    let mut p = projection()
+    p.native = true
+    p.grants = list.len(bundle.recipe.launch.grants)
+    p.pins = descriptor_pins(closure)?
+    let Closure(bodies: take all, addresses: take addresses, ..) = take closure
+    let mut bodies = take all
+    let (defs, named) = definitions(bodies)?
+    let mut roots: List[Root] = []
+    let mut binding: Option[hirsel_mod.Binding] = None
+    let mut serve = false
+    for main in bundle.recipe.exports {
+        let id = member(main.target.identity)
+        let path = view main.target.identity.definition
+        if option.copied(map.get(addresses, id)) != Some(main.target.address) { return Error("export address mismatch") }
+        let def = defined(defs, path, id)?
+        if let admission.publication.Place(links) = view main.role {
+            if serve { return Error("multiple Serve roots") }
+            serve = true
+            for link in links {
+                if option.copied(map.get(addresses, member(link.identity))) != Some(link.address) { return Error("placement address mismatch") }
+            }
+            let main_annex = root_annex(bundle, bodies, def, mut d)?
+            let Some(parameters) = view main_annex.parameters else { return Error("missing launch parameters") }
+            let ops = place_operands(bodies[def.body])?
+            let mut names: List[Bytes] = []
+            for (name, key) in ops {
+                let Some(pin) = map.get(p.pins, key) else { return Error("missing descriptor for \(name)") }
+                list.push(mut names, clone(pin.identity))
+            }
+            let s = serving_recipe(d.root, main, names, parameters)?
+            let registration = defined(defs, ops[0].0, ops[0].1)?
+            let signature = admission.publication.function_signature(bodies[registration.body].raw, bodies[registration.body].module, registration.function, mut d) ?=> |f| cli.fault_text(f)
+            let factory = member(links[2].identity)
+            let source = view links[2].identity.definition
+            let factory_def = defined(defs, source, factory)?
+            let factory_annex = root_annex(bundle, bodies, factory_def, mut d)?
+            let Some(decl) = view factory_annex.export else { return Error("missing serving declaration") }
+            p.binder = member(links[3].identity)
+            let adapter = "\(source)%24pack_export"
+            p.server = rooted(named, adapter)?
+            list.push(mut p.extra, (clone(links[3].identity.definition), p.binder))
+            list.push(mut p.extra, (take adapter, p.server))
+            list.push(mut roots, Root(definition: clone(ops[0].0), identity: member(links[0].identity), signature: signature,
+                                      role: ACTIVATION, waits: false, descriptor: Some(clone(s.registration))))
+            list.push(mut roots, Root(definition: clone(source), identity: factory, signature: decl.adapter,
+                                      role: SERVING_FACTORY, waits: decl.waiting, descriptor: Some(clone(s.factory))))
+            let found = collect_bindings(bodies, mut d)?
+            binding = Some(place_binding(take found, s))
+            add_locals(local_callables(bodies), p.pins, p.server, mut roots)?
+            let private = private_callers(bodies, id, factory)?
+            let check = preflight(bodies, defs, private.prepare)?
+            p.check = Some(check)
+            list.push(mut p.extra, ("prepare preflight", check))
+            for role in [CLASS_INSTALL, PREPARE] {
+                private_bodies(mut bodies, private, role, mut p.pins, mut p.refused)?
+                let entry = if role == CLASS_INSTALL { view s.install } else { view s.prepare }
+                list.push(mut roots, Root(definition: private_name(path, role), identity: entry.member, signature: entry.signature,
+                                          role: role, waits: entry.waits, descriptor: None))
+            }
+        } else {
+            let program = if let admission.publication.Program = view main.role { true } else { false }
+            if program && serve { return Error("multiple Serve roots") }
+            serve = serve || program
+            let annex = root_annex(bundle, bodies, def, mut d)?
+            let waits = if let Some(decl) = view annex.export { decl.waiting } else { false }
+            list.push(mut roots, Root(definition: clone(path), identity: id, signature: main.signature,
+                                      role: if program { PROGRAM } else { CALLABLE }, waits: waits, descriptor: None))
+        }
+    }
+    let mut image = project_with(bodies, roots, t, take p)?
+    hirsel_mod.finish_bindings(mut image, option.is_some(binding), take binding)?
+    Ok(take image)
+}

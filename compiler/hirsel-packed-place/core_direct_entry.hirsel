@@ -1,0 +1,145 @@
+fn entry_out(n: u64) -> Out {
+    Out(raw_blocks: 1, propagate: None, late: [], fresh: count(n), slot_address: 0, rows: memory_rows(),
+        preludes: [], null_stop: None, frames: map.new(), drops: [], drain: drain())
+}
+
+fn entry_params(mut b: hcompiler.ir.Body, n: u64) -> Cursor {
+    for i in 0u64 .. n { list.push(mut b.pool, hcompiler.ir.ValueId(id: count(i))) }
+    Cursor(id: 0, start: 0, params: pool_range(b, 0))
+}
+
+fn invoke_entry(mut b: hcompiler.ir.Body, mut out: Out, target: u32, args: List[hcompiler.ir.ValueId],
+                failed: u32) -> Result[(), String] {
+    let at = list.len(b.args)
+    for arg in args { list.push(mut b.args, hcompiler.ir.ByValue(arg)) }
+    let (keep, _, words) = call_shape(list.len(args), 0)
+    let _ = arguments(mut b, mut out, at, keep, words, 0)?
+    let call = hcompiler.ir.CallId(id: count(list.len(b.calls)))
+    let range = hcompiler.ir.Range(start: count(at), len: count(list.len(b.args)-at))
+    list.push(mut b.calls, hcompiler.ir.CallRow(callee: hcompiler.ir.Direct(target), args: range,
+              results: empty_range(), fail: Some(hcompiler.ir.BlockId(id: failed))))
+    list.push(mut b.insts, hcompiler.ir.Call(call: call))
+    Ok(())
+}
+
+fn finish_entry(mut b: hcompiler.ir.Body, mut out: Out, success: Cursor, failed: u32) -> Result[(), String] {
+    recipe_return(mut b, mut out, success, 0)
+    let failure = begin(b, failed)
+    recipe_return(mut b, mut out, failure, 1)
+    for pending in out.late {
+        let Some(block) = pending else { return Error("missing entry block") }
+        list.push(mut b.blocks, block)
+    }
+    b.values = out.fresh
+    Ok(())
+}
+
+// PACK-15 always carries a result pointer, including the zero-sized result.
+pkg fn pack_entry(sig: admission.publication.TableRow, target: u32) -> Result[hcompiler.ir.Body, String] {
+    let n = 2+list.len(sig.params)
+    if n > hcompiler.machine.ARGS || !list.is_empty(sig.returns) { return Error("unsupported pack entry signature") }
+    let mut b = hcompiler.ir.empty()
+    let mut out = entry_out(n)
+    let c = entry_params(mut b, n)
+    let mut args: List[hcompiler.ir.ValueId] = []
+    let first = if option.is_some(sig.dest) { 1u64 } else { 2u64 }
+    for i in first .. n { list.push(mut args, hcompiler.ir.ValueId(id: count(i))) }
+    let failed = new_block(mut out)
+    invoke_entry(mut b, mut out, target, args, failed)?
+    finish_entry(mut b, mut out, c, failed)?
+    Ok(take b)
+}
+
+fn entry_error(mut b: hcompiler.ir.Body, mut out: Out, result: hcompiler.ir.ValueId,
+               tag: admission.publication.Tag) -> hcompiler.ir.ValueId {
+    let a = memory_at(mut b, result, count(tag.offset), int.narrow(tag.width))
+    let word = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Read(result: word, address: a))
+    let mut arm = word
+    if tag.niche {
+        arm = fresh(mut out)
+        let (ops, next) = decode_niche(tag, word, arm, out.fresh)
+        list.append(mut b.insts, ops)
+        out.fresh = next
+    }
+    let one = constant(mut b, mut out, 1)
+    compare_words(mut b, mut out, hcompiler.ir.Eq, arm, one)
+}
+
+pkg fn process_entry(target: u32, grants: u64, factory: bool, preflight: Option[u32],
+                     layout: Option[admission.publication.Placement]) -> Result[hcompiler.ir.Body, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut out = entry_out(3)
+    let mut c = entry_params(mut b, 3)
+    let config = hcompiler.ir.ValueId(id: 1)
+    let main = hcompiler.ir.ValueId(id: 2)
+    let failed = new_block(mut out)
+    let mut args: List[hcompiler.ir.ValueId] = []
+    let mut error: Option[u32] = None
+    if let Some(p) = view layout {
+        let Some(tag) = p.tag else { return Error("entry result lacks a tag") }
+        if list.len(p.cases) != 2 || list.len(p.cases[1]) != 1 || p.align > 8 { return Error("invalid entry result") }
+        let slot = temporary(mut b, 0, p.size)?
+        let result = slot_ptr(mut b, mut out, slot)
+        list.push(mut args, result)
+        let report = new_block(mut out)
+        error = Some(report)
+        if let Some(check) = preflight {
+            invoke_entry(mut b, mut out, check, args, failed)?
+            let bad = entry_error(mut b, mut out, result, tag)
+            let setup = branch_on(mut b, mut out, c.id, c.params, c.start, bad, report)
+            c = begin(b, setup)
+        }
+    } else if factory || option.is_some(preflight) { return Error("missing Place result") }
+    if grants != 0 {
+        let base = load_word(mut b, mut out, config, 24)
+        for i in 0u64 .. grants { list.push(mut args, load_word(mut b, mut out, base, count(i*8))) }
+    }
+    if factory {
+        let role = constant(mut b, mut out, 4)
+        let serving = fresh(mut out)
+        import_call(mut b, row_of(rows.table(), "hirsel_core_serving_entry"), true, false, [role], [serving])
+        let start = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, serving, failed)
+        c = begin(b, start)
+        list.push(mut args, serving)
+    }
+    invoke_entry(mut b, mut out, target, args, failed)?
+    if let Some(p) = view layout {
+        let Some(tag) = p.tag else { return Error("entry result lacks a tag") }
+        let Some(report) = error else { return Error("entry error block") }
+        let bad = entry_error(mut b, mut out, args[0], tag)
+        let success = branch_on(mut b, mut out, c.id, c.params, c.start, bad, report)
+        let handler = begin(b, report)
+        let kind = constant(mut b, mut out, 2)
+        let at = memory_at(mut b, main, 0, 1)
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: kind))
+        let status = fresh(mut out)
+        let source = memory_at(mut b, args[0], count(p.cases[1][0]), 1)
+        list.push(mut b.insts, hcompiler.ir.Read(result: status, address: source))
+        let exit = memory_at(mut b, main, 1, 1)
+        list.push(mut b.insts, hcompiler.ir.Store(address: exit, value: status))
+        jump(mut b, mut out, handler, success)
+        c = begin(b, success)
+    }
+    finish_entry(mut b, mut out, c, failed)?
+    Ok(take b)
+}
+
+pkg fn refuse_factory(n: u64, length: u64) -> hcompiler.ir.Body {
+    let mut b = hcompiler.ir.empty()
+    let (keep, _, words) = call_shape(n, 0)
+    let args = if words > 0 { keep+1 } else { keep }
+    let mut out = entry_out(args)
+    let c = entry_params(mut b, args)
+    let literal = fresh(mut out)
+    symbol(mut b, hcompiler.ir.DataBase(0), literal)
+    let len = constant(mut b, mut out, length)
+    let data = fresh(mut out)
+    let cap = fresh(mut out)
+    let site = constant(mut b, mut out, 0)
+    import_call(mut b, row_of(rows.table(), "hirsel_core_static_string"), false, false, [literal, len], [data, cap])
+    import_call(mut b, row_of(rows.table(), "hirsel_core_raise_string"), true, false, [site, data, len, cap], [])
+    complete(mut b, mut out, c, hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None))
+    b.values = out.fresh
+    take b
+}
