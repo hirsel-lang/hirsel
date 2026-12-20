@@ -31,10 +31,13 @@ X25519 and X25519MLKEM768. It then tests both roles against the external
 The dispatch test also runs a [client-certificate oracle](tests/tls_request.c).
 Only these test peers link OpenSSL 3.
 
-From a scratch copy of the checkout, run `tests/stage.sh "$out" "$cli"`
-with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`
-with `HIRSEL_CONFIG_PROJECTIONS` set to the configuration export. The latter
-selects 20 simulated and two live TCP laws and requires uncached execution.
+Run the HTTP/1 laws with a CLI built with the Sim shell under test.
+Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
+
+```sh
+"$cli" test core/std/tests --all --filter local/http_direct@1/ --backend direct \
+    --grant Tasks --grant Clock --grant Net --rerun -j 2 --test-timeout 300
+```
 
 ## Cross-building executables on Linux x86-64
 
