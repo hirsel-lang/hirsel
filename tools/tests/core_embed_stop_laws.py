@@ -55,6 +55,7 @@ class EmbedStopWrapLaws(unittest.TestCase):
                     '-std=c11',
                     str(source),
                     str(archive),
+                    str(archive.with_name('libhirsel_data_decode_component.a')),
                     '-Wl,--wrap=exit,--wrap=_exit,--wrap=mprotect,--wrap=munmap,--wrap=malloc',
                     '-lgcc_s',
                     '-lpthread',

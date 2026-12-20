@@ -630,14 +630,10 @@ unsafe fn report(
     v4::RECORDED_CAUSE
 }
 
-/// The instance a call enters: the task's binding of a static module, a fresh
-/// instance of its image for this call alone, an owned instance, or a fresh
-/// instance of a replaceable image.
-enum Target<'a> {
+enum Target {
     Task,
     PerCall,
     Owned(InstanceKey),
-    Fresh(&'a Image),
 }
 
 const MODE_MISMATCH: &[u8] = b"contained instance mode mismatch";
@@ -655,7 +651,7 @@ unsafe fn call(
     result: *mut u64,
     site: u64,
     quiet: bool,
-    target: Target<'_>,
+    target: Target,
 ) -> u8 {
     // SAFETY: the generated slot pins the run, descriptor and operands.
     unsafe {
@@ -676,7 +672,7 @@ unsafe fn call(
             Err(stop) => return report(context, result, stop, site, quiet),
         };
         let pinned = std::ptr::from_ref(module);
-        let per_call = matches!(target, Target::PerCall | Target::Fresh(_));
+        let per_call = matches!(target, Target::PerCall);
         let image = move || {
             unwrap_host(host(
                 #[cfg(feature = "prof")]
@@ -686,7 +682,6 @@ unsafe fn call(
         };
         let (key, fresh) = match target {
             Target::Owned(key) => (key, None),
-            Target::Fresh(image) => (image.instance(), Some(image)),
             Target::PerCall => {
                 let image = image();
                 (image.instance(), Some(image))

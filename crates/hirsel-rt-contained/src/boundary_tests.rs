@@ -92,7 +92,7 @@ unsafe fn take(ctx: *mut Context, out: [u64; 3]) -> Vec<u8> {
 fn same_scalar_word_distinct_owned_results_survive_per_call_disposal() {
     let word = (3 << 32) | 128;
     let modules = [returned(b"yes", word, &[]), returned(b"no!", word, &[])];
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         let buffers = modules.map(|module| {
             let mut scalar = descriptor(module, b"get");
@@ -131,7 +131,7 @@ fn final_memory_bounds_cap_and_unsigned_packed_layout() {
             length: 0,
             ..byte_call(module, cap)
         };
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             let (status, out) = get(ctx, &call, ptr::null_mut());
             if ok {
@@ -158,7 +158,7 @@ fn final_memory_bounds_cap_and_unsigned_packed_layout() {
 #[test]
 fn cancellation_after_staging_refunds_and_publishes_nothing() {
     let call = byte_call(returned(b"yes", (3 << 32) | 128, &[]), 3);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         CANCEL_STAGED.set(true);
         assert_eq!(get(ctx, &call, ptr::null_mut()), (1, [u64::MAX; 3]));
@@ -370,7 +370,7 @@ fn isolated(bad_data: bool, trap_init: bool) -> Vec<u8> {
 #[test]
 fn private_instances_have_independent_growth_and_reset_after_trap() {
     let module = published(&isolated(false, false), v4::MODE_OWNED);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         let (sa, a) = make(ctx, module);
         let (sb, b) = make(ctx, module);
@@ -419,7 +419,7 @@ fn private_instances_have_independent_growth_and_reset_after_trap() {
 fn exact_initial_and_result_charges_and_failed_initialization_refund() {
     for (data, init, expected) in [(true, false, 1), (false, true, 0)] {
         let module = published(&isolated(data, init), v4::MODE_OWNED);
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             let (status, key) = make(ctx, module);
             assert_eq!((status, key.id), (2, expected));
@@ -429,7 +429,7 @@ fn exact_initial_and_result_charges_and_failed_initialization_refund() {
     }
     let module = published(&isolated(false, false), v4::MODE_PER_CALL);
     for available in [65535, 65536, 65543, 65544] {
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let payer = (*ctx).current.payer();
             let held = (*ctx).available() - available;
             assert!(payer.admit(Some(held)).is_ok());
@@ -461,7 +461,7 @@ fn owned_result_charges_exact_copy_steps_and_refuses_a_short_window() {
         result: abi::CONTAINED_RESULT_I64,
         ..descriptor(module, b"get")
     };
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         let mut bound = steps::Slot::new();
         assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 128));

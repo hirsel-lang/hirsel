@@ -33,7 +33,7 @@ fn nine_instruction_traps_return_in_order_and_refund_every_entry() {
         let module = published(&compile(&instruction(body)), v4::MODE_TASK);
         let mut go = descriptor(module, b"go");
         go.result = abi::CONTAINED_RESULT_UNIT;
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             let primary = (*ctx).primary.as_ref().unwrap().as_ptr();
             for _ in 0..2 {
@@ -57,7 +57,7 @@ fn active_segment_and_initialize_stops_never_publish_an_owned_key() {
     init.splice(at..at + 3, *b"\x0b_initialize");
     for (guest, tag) in [(segment, 1), (init, 0)] {
         let module = published(&compile(&guest), v4::MODE_OWNED);
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             let mut key = InstanceKey {
                 id: 99,
@@ -81,23 +81,10 @@ unsafe fn push(
     state: Option<&mut HostTally>,
 ) -> (u8, u64) {
     let mut loan = [1u8, 2, 3, 4];
-    let mut args = [[arg, 0], [loan.as_mut_ptr() as u64, 4]];
-    let mut word = u64::MAX;
     let state = state.map_or(ptr::null_mut(), |s| ptr::from_mut(s).cast());
-    // SAFETY: the two argument rows and exclusive destinations span this call.
-    let status = unsafe {
-        hirsel_core_contained_call_v4(
-            ctx,
-            export,
-            state,
-            ptr::null(),
-            args.as_mut_ptr(),
-            &mut word,
-            73,
-        )
-    };
+    let result = unsafe { enter_with_loan(ctx, export, state, arg, &mut loan) };
     assert_eq!(loan, [1, 2, 3, 4]);
-    (status, word)
+    result
 }
 
 #[test]
@@ -107,7 +94,7 @@ fn completed_requests_and_post_callback_instruction_trap_are_distinct() {
     let at = guest.windows(2).position(|w| w == [0x24, 0]).unwrap();
     guest[at..at + 2].copy_from_slice(&[0, 1]);
     let (_, export) = stateful_guest(&guest);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         for (arg, word) in [(9, 0), (STEP_TRAP_FLAG | 9, 10)].into_iter().chain(
             [0, 7, 256, 1 << 31, u32::MAX].map(|code| {
@@ -136,7 +123,7 @@ fn invalid_area_discards_only_stateful_instances_but_a_trap_discards_both() {
         let at = guest.windows(3).position(|w| w == [0x41, 0x80, 8]).unwrap();
         guest[at..at + 3].copy_from_slice(if trap { &[0, 1, 1] } else { &[0x41, 0x80, 0] });
         let (module, export) = stateful_guest(&guest);
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             for stateful in [false, true] {
                 let mut tally = HostTally::default();
@@ -186,7 +173,7 @@ fn explicit_release_reports_a_trap_and_mechanical_cleanup_consumes_once() {
     let mut maker = descriptor(module, b"make");
     maker.new_kind = kind;
     maker.result = abi::CONTAINED_RESULT_NEW;
-    with_run(|ctx, run, _| unsafe {
+    with_run(|ctx, run| unsafe {
         let before = (*ctx).available();
         let cleanup = |ordinal: u64| {
             foreign::hirsel_core_foreign_cleanup(

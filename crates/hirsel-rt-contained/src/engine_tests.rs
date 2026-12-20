@@ -89,7 +89,7 @@ fn memory_grow_failed_stops_on_host_memory_only() {
 #[test]
 #[ignore = "isolated Wasmtime fault-handler chaining check, invoked by the named parent"]
 fn wasmtime_engine_chains_over_armed_fault_handler_child() {
-    use hirsel_rt_kernel::{code::CodePin, fiber};
+    use hirsel_rt_kernel::fiber;
 
     unsafe extern "C" fn unexpected_replacement(_: libc::c_int) {}
 
@@ -101,7 +101,7 @@ fn wasmtime_engine_chains_over_armed_fault_handler_child() {
             slots,
             hirsel_core_ids::foreign_settings::FIBER_BYTES as usize,
             64 << 10,
-            CodePin::empty(),
+            (),
         )
     })
     .unwrap()

@@ -26,19 +26,8 @@ unsafe extern "C" fn step(
 
 unsafe fn push(ctx: *mut Context, call: &Call, mut probe: Probe<'_>) -> (u8, u64) {
     let mut loan = [3u8; 4];
-    let mut args = [[0, 0], [loan.as_mut_ptr() as u64, 4]];
-    let mut out = u64::MAX;
-    let status = unsafe {
-        hirsel_core_contained_call_v4(
-            ctx,
-            call,
-            (&raw mut probe).cast(),
-            ptr::null(),
-            args.as_mut_ptr(),
-            &mut out,
-            73,
-        )
-    };
+    let (status, out) =
+        unsafe { enter_with_loan(ctx, call, (&raw mut probe).cast(), 0, &mut loan) };
     assert_eq!(loan, if status == 0 { [0xaa, 3, 3, 3] } else { [3; 4] });
     assert!(!unsafe { (*ctx).contained_active });
     (status, out)
@@ -55,7 +44,7 @@ fn buffer(bytes: &mut [u8]) -> Buffer {
 #[test]
 fn copies_and_unaligned_words_pay_exact_work_and_only_owned_reads_allocate() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut bound = steps::Slot::new();
         assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 128));
         let result = push(ctx, &call, &mut |token| {
@@ -144,7 +133,7 @@ fn copies_and_unaligned_words_pay_exact_work_and_only_owned_reads_allocate() {
 #[test]
 fn invalid_ranges_stop_before_copy_or_allocation_and_the_next_instance_is_fresh() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut bound = steps::Slot::new();
         assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 512));
         let available = (*ctx).available();
@@ -202,7 +191,7 @@ fn invalid_ranges_stop_before_copy_or_allocation_and_the_next_instance_is_fresh(
 #[test]
 fn short_work_budget_never_writes_and_capacity_refusal_preserves_the_result() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let available = (*ctx).available();
         let mut bound = steps::Slot::new();
         assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 32));
@@ -242,7 +231,7 @@ fn short_work_budget_never_writes_and_capacity_refusal_preserves_the_result() {
 #[test]
 fn revoked_prior_invocation_and_wrong_owner_tokens_are_refused_at_the_intrinsic() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut old = ptr::null_mut();
         let mut size = 0;
         assert_eq!(
@@ -279,7 +268,7 @@ fn revoked_prior_invocation_and_wrong_owner_tokens_are_refused_at_the_intrinsic(
 #[test]
 fn token_from_discarded_instance_cannot_write_into_its_replacement() {
     let (module, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut old = ptr::null_mut();
         assert_eq!(
             push(ctx, &call, &mut |token| {
@@ -308,7 +297,7 @@ fn token_from_another_task_and_instance_cannot_read_the_parked_guest() {
     let (_, first) = guest_with_step(HOST_STATE_GUEST, step);
     let (_, second) = guest_with_step(HOST_STATE_GUEST, step);
     let mut old = ptr::null_mut();
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         assert_eq!(
             push(ctx, &first, &mut |token| {
                 old = token;
@@ -317,7 +306,7 @@ fn token_from_another_task_and_instance_cannot_read_the_parked_guest() {
             (0, 17)
         );
     });
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut word = 41;
         assert_eq!(
             push(ctx, &second, &mut |token| {
@@ -334,7 +323,7 @@ fn token_from_another_task_and_instance_cannot_read_the_parked_guest() {
 #[test]
 fn overlapping_reborrow_cannot_reenter_the_parked_memory() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut value = 41;
         let result = push(ctx, &call, &mut |token| {
             access(ctx, token, 0, 0, SITE, |_, _, _| {
@@ -351,7 +340,7 @@ fn overlapping_reborrow_cannot_reenter_the_parked_memory() {
 #[test]
 fn read_into_charges_two_steps_beyond_call_before_the_first_byte() {
     let (_, call) = guest_with_step(HOST_STATE_GUEST, step);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let mut bound = steps::Slot::new();
         assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 128));
         let mut dst = vec![0x57; 16385];

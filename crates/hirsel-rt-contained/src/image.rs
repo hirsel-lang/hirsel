@@ -1,5 +1,4 @@
 use super::*;
-use hirsel_rt_kernel::code::CodePin;
 use std::sync::RwLock;
 
 fn identity() -> u64 {
@@ -79,13 +78,11 @@ impl RunEngine {
     }
 
     /// # Safety
-    /// The image owns the immutable, executable precompiler output until
-    /// Wasmtime releases its last reference to the code-memory handler.
-    pub unsafe fn prepare(
+    /// The executable pins the precompiled artifact and descriptor for the whole run.
+    unsafe fn prepare(
         &self,
-        artifact: &[u8],
-        module: &ModuleV4,
-        pin: CodePin,
+        artifact: &'static [u8],
+        module: &'static ModuleV4,
         allocator: Option<allocator::Policy>,
     ) -> Result<Image, Error> {
         let engine = hirsel_rt_kernel::fiber::with_chained_fault_installer(|| {
@@ -94,11 +91,11 @@ impl RunEngine {
                 self.slots.clone(),
                 hirsel_core_ids::foreign_settings::FIBER_BYTES as usize,
                 self.stack,
-                pin,
+                (),
             )
         })
         .unwrap_or_else(|err| hirsel_rt_kernel::run_stop::raise(err.into()))?;
-        // SAFETY: the pin is now owned by the engine's code-memory handler.
+        // SAFETY: the executable keeps this artifact mapped read-execute.
         let loaded = unsafe { engine.load(artifact) }?;
         let mut linker = Linker::new(engine.engine());
         imports::bind(&mut linker, module.rows(), allocator.map(|a| a.slot))?;
@@ -147,8 +144,7 @@ impl RunEngine {
         {
             cache.semantic_lookups += 1;
         }
-        // SAFETY: only static descriptors reach this cache. Replaceable
-        // images own their InstancePre directly, outside the run cache.
+        // SAFETY: only static descriptors reach this cache.
         let artifact = unsafe { std::slice::from_raw_parts(module.base.artifact, module.base.len) };
         let key = (
             artifact,
@@ -160,7 +156,7 @@ impl RunEngine {
             Entry::Occupied(entry) => Arc::clone(entry.get()),
             // SAFETY: the executable pins its own code for the entire run.
             Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(unsafe {
-                self.prepare(artifact, module, CodePin::empty(), allocator)
+                self.prepare(artifact, module, allocator)
             }?))),
         };
         let slot = cache.by_descriptor.entry(descriptor).or_insert(image);

@@ -192,24 +192,10 @@ fn configured(policy: Allocator<'static>, maximum: u32, base: i32) -> &'static M
         reserved: [0; 6],
         invoke: allocate,
     }]));
-    let artifact = unsafe { publish(Slab::new().leak(), &code) };
     let desc = Box::leak(Box::new(Descriptor {
         module: ModuleV4 {
-            base: Module {
-                artifact,
-                len: code.len(),
-                loan_area: ptr::null(),
-                loan_area_len: 0,
-                operations: &hirsel_core_contained_ops_named_v4,
-            },
-            imports: rows.as_ptr(),
-            import_count: 1,
-            mode: v4::MODE_TASK,
             reserved: [1, 0, 0, 0, 0, 0, 0],
-            memory: b"memory".as_ptr(),
-            memory_len: 6,
-            initialize: b"_initialize".as_ptr(),
-            initialize_len: 11,
+            ..module_v4(&code, v4::MODE_TASK, rows, &[])
         },
         name: policy.heap_base.as_ptr(),
         len: policy.heap_base.len(),
@@ -242,7 +228,7 @@ unsafe fn exchange(ctx: *mut Context, module: &ModuleV4) -> (u8, [u64; 3]) {
 #[test]
 fn init_input_and_callback_share_one_allocator_until_trap() {
     let module = configured(POLICY, 2, 128);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         ACTION.set(Action::Normal);
         LOG.with_borrow_mut(Vec::clear);
         let before = (*ctx).available();
@@ -303,7 +289,7 @@ fn heap_metadata_cannot_grant_a_region_or_overwrite_live_input() {
         Action::Offset(65536),
         Action::OverlapInput,
     ] {
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             let before = (*ctx).available();
             ACTION.set(action);
             let (status, out) = exchange(ctx, module);
@@ -321,7 +307,7 @@ fn heap_metadata_cannot_grant_a_region_or_overwrite_live_input() {
         });
     }
     let bad = configured(POLICY, 2, 65537);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         LOG.with_borrow_mut(Vec::clear);
         assert_eq!(exchange(ctx, bad), (1, [u64::MAX; 3]));
         assert!(LOG.take().is_empty());
@@ -330,7 +316,7 @@ fn heap_metadata_cannot_grant_a_region_or_overwrite_live_input() {
 
 fn run_growth(action: Action, grow: bool) -> Vec<tasks::Event> {
     let module = configured(Allocator { grow, ..POLICY }, 4096, 128);
-    traced(|ctx, _, _| unsafe {
+    traced(|ctx, _| unsafe {
         ACTION.set(Action::Normal);
         LOG.with_borrow_mut(Vec::clear);
         let before = (*ctx).available();
@@ -452,7 +438,7 @@ fn allocator_post_admission_failure_stops_run() {
 #[test]
 fn placement_can_grow_before_copy_and_reuse_only_retired_input() {
     let module = configured(POLICY, 2, 128);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         ACTION.set(Action::Normal);
         let before = (*ctx).available();
         assert_eq!(enter(ctx, &descriptor(module, b"size"), None, 0), (0, 1));
@@ -467,7 +453,7 @@ fn placement_can_grow_before_copy_and_reuse_only_retired_input() {
         assert_eq!(before, (*ctx).available());
     });
     let partial = configured(Allocator { end: 140, ..POLICY }, 2, 128);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         ACTION.set(Action::PartialInput);
         LOG.with_borrow_mut(Vec::clear);
         assert_eq!(exchange(ctx, partial), (1, [u64::MAX; 3]));
@@ -480,7 +466,7 @@ fn placement_can_grow_before_copy_and_reuse_only_retired_input() {
 fn owned_result_and_mutable_loan_publish_together() {
     let module = configured(POLICY, 2, 128);
     for (cap, cancel, expected) in [(3, false, 0), (3, true, 1), (2, false, 2)] {
-        with_run(|ctx, _, _| unsafe {
+        with_run(|ctx, _| unsafe {
             ACTION.set(Action::Normal);
             let before = (*ctx).available();
             let parameter = Parameter {

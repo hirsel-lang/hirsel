@@ -2,12 +2,9 @@ use super::{Module, ModuleV4};
 use crate::owned::{hirsel_core_contained_drop_v4, hirsel_core_contained_instantiate_v4};
 use crate::{proof::root, *};
 use hirsel_core_layout::abi_layout::contained_v4 as v4;
+use hirsel_rt_kernel::foreign::{Kind, Parameter};
 use hirsel_rt_kernel::provider::{Outcome, Provider, Request, Step, Wait};
-use hirsel_rt_kernel::{
-    code::CodePin,
-    foreign::{Kind, Parameter},
-};
-use std::{ptr, sync::atomic::AtomicBool};
+use std::ptr;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hirsel_rt_provider_os_wait(_: *mut u8, _: *mut Request, _: u64) -> Wait {
@@ -61,112 +58,46 @@ fn compiler() -> hirsel_core_contained::wasmtime::Engine {
     unsafe { hirsel_core_contained::compile::engine(triple, []) }.unwrap()
 }
 
-const LEN: usize = 1 << 20;
-struct Slab {
-    base: *mut u8,
-    held: Arc<AtomicBool>,
-}
-
-impl Slab {
-    fn new() -> Self {
-        // SAFETY: reserve enough space to align the artifact to 64 KiB.
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                LEN * 2,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(base, libc::MAP_FAILED);
-        Self {
-            base: base.cast(),
-            held: Arc::default(),
-        }
-    }
-
-    unsafe fn install(&self, runtime: &RunEngine, module: &ModuleV4, bytes: &[u8]) -> Image {
-        unsafe fn unpin(data: *const ()) {
-            // SAFETY: this pin owns one Arc count.
-            let held = unsafe { Arc::from_raw(data.cast::<AtomicBool>()) };
-            assert!(held.swap(false, Ordering::SeqCst));
-        }
-        assert!(!self.held.swap(true, Ordering::SeqCst));
-        // SAFETY: no image has a live code pin. Publish only trusted precompiler output.
-        unsafe {
-            let at = publish(self.base, bytes);
-            let pin = CodePin::from_raw(Arc::into_raw(self.held.clone()).cast(), unpin);
-            runtime
-                .prepare(
-                    std::slice::from_raw_parts(at, bytes.len()),
-                    module,
-                    pin,
-                    None,
-                )
-                .unwrap()
-        }
-    }
-}
-
-/// # Safety
-/// `base` reserves `2 * LEN` bytes that no live code pin covers.
-unsafe fn publish(base: *mut u8, bytes: &[u8]) -> *mut u8 {
-    assert!(bytes.len() <= LEN);
-    let at = base.map_addr(|n| n.next_multiple_of(65536));
-    // SAFETY: as above.
+fn publish(bytes: &[u8]) -> *const u8 {
+    const ALIGN: usize = 65536;
+    // SAFETY: reserve enough space to align the artifact, then keep the RX
+    // mapping for the process lifetime like a linked executable segment.
     unsafe {
+        let base = libc::mmap(
+            ptr::null_mut(),
+            bytes.len() + ALIGN,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(base, libc::MAP_FAILED);
+        let at = base.cast::<u8>().map_addr(|n| n.next_multiple_of(ALIGN));
         assert_eq!(
-            libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_WRITE),
+            libc::mprotect(at.cast(), bytes.len(), libc::PROT_READ | libc::PROT_WRITE),
             0
         );
         ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
         assert_eq!(
-            libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_EXEC),
+            libc::mprotect(at.cast(), bytes.len(), libc::PROT_READ | libc::PROT_EXEC),
             0
         );
-    }
-    at
-}
-
-impl Drop for Slab {
-    fn drop(&mut self) {
-        assert!(!self.held.load(Ordering::SeqCst));
-        // SAFETY: all pins have been released.
-        unsafe { libc::munmap(self.base.cast(), LEN * 2) };
+        at
     }
 }
 
-fn with_run(f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) {
+fn with_run(f: impl FnMut(*mut Context, &Run)) {
     traced(f);
 }
 
-fn traced(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) -> Vec<tasks::Event> {
-    let module = &*Box::leak(Box::new(ModuleV4 {
-        base: Module {
-            artifact: ptr::null(),
-            len: 0,
-            loan_area: ptr::null(),
-            loan_area_len: 0,
-            operations: &hirsel_core_contained_ops_named_v4,
-        },
-        imports: ptr::null(),
-        import_count: 0,
-        mode: v4::MODE_TASK,
-        reserved: [0; 7],
-        memory: b"memory".as_ptr(),
-        memory_len: 6,
-        initialize: b"_initialize".as_ptr(),
-        initialize_len: 11,
-    }));
+fn traced(mut f: impl FnMut(*mut Context, &Run)) -> Vec<tasks::Event> {
     let run = foreign::Plan::new(false, &[], Default::default())
         .unwrap()
         .start()
         .unwrap();
     root(|ctx| unsafe {
         (*ctx).foreign = (&raw const run).cast();
-        f(ctx, &run, module);
+        f(ctx, &run);
         foreign::contained::end_task(ctx);
         (*ctx).foreign = ptr::null();
     })
@@ -186,143 +117,75 @@ fn descriptor(module: &ModuleV4, name: &'static [u8]) -> Call {
     }
 }
 
-unsafe fn open(ctx: *mut Context, module: &ModuleV4, image: &Image) -> InstanceKey {
-    let key = image.instance();
-    unsafe {
-        let _guard = driver::Guard::enter(ctx, false, 73).unwrap();
-        assert!(instantiate(ctx, module, image, key, ptr::null_mut(), 73).is_ok());
-    }
-    key
-}
-
-unsafe fn invoke(ctx: *mut Context, export: &Call, target: Target<'_>, arg: u64) -> (u8, u64) {
-    let mut result = u64::MAX;
-    let mut args = [arg, 0];
-    let status = unsafe {
-        call(
-            ctx,
-            export,
-            ptr::null_mut(),
-            &raw mut args,
-            &raw mut result,
-            73,
-            false,
-            target,
-        )
-    };
-    (status, result)
-}
-
-#[test]
-fn interleaved_streams_pin_code_until_last_drop_and_reload_at_the_same_address() {
-    let (a, b, c) = (counter(1), counter(7), counter(13));
-    let (first, second) = (Slab::new(), Slab::new());
-    with_run(|ctx, run, module| unsafe {
-        let runtime = RunEngine::of(ctx);
-        let before = (*ctx).available();
-        let image = first.install(runtime, module, &a);
-        let x = open(ctx, module, &image);
-        let y = open(ctx, module, &image);
-        assert_eq!(x.generation, y.generation);
-        assert_ne!(x.id, y.id);
-        let next = &descriptor(module, b"next");
-        let step = move |key| invoke(ctx, next, Target::Owned(key), 0);
-        assert_eq!([step(x), step(x), step(y)], [(0, 1), (0, 2), (0, 1)]);
-        let replacement = second.install(runtime, module, &b);
-        drop(image);
-        let z = open(ctx, module, &replacement);
-        assert_ne!(z.generation, x.generation);
-        assert_eq!(before - (*ctx).available(), 3 * 65536);
-        assert_eq!([step(z), step(y), step(x)], [(0, 7), (0, 2), (0, 3)]);
-        Instances::of(&mut *ctx, module).close(x, run);
-        assert_eq!(before - (*ctx).available(), 2 * 65536);
-        assert!(first.held.load(Ordering::SeqCst));
-        assert_eq!(step(y), (0, 3));
-        Instances::of(&mut *ctx, module).close(y, run);
-        assert_eq!(before - (*ctx).available(), 65536);
-        let third = first.install(runtime, module, &c);
-        for _ in 0..2 {
-            assert_eq!(invoke(ctx, next, Target::Fresh(&third), 0), (0, 13));
-            assert_eq!(before - (*ctx).available(), 65536);
-        }
-        assert_eq!(step(z), (0, 14));
-        Instances::of(&mut *ctx, module).close(z, run);
-        assert_eq!((*ctx).available(), before);
-    });
-}
-
 #[test]
 fn same_kind_same_address_wrong_instance_refuses_before_guest_entry() {
-    let a = counter(1);
-    let first = Slab::new();
-    with_run(|ctx, run, module| unsafe {
-        let image = first.install(RunEngine::of(ctx), module, &a);
-        let x = open(ctx, module, &image);
-        let y = open(ctx, module, &image);
-        let kind = &*Box::leak(Box::new(Kind {
-            release: hirsel_core_contained_thunk,
-            waits: false,
-            interface: 0,
-            contained: ptr::null(),
-        }));
-        let param = Parameter { kind, dir: false };
-        let mut make = descriptor(module, b"make");
-        make.new_kind = kind;
-        make.result = abi::CONTAINED_RESULT_NEW;
+    let module = published(&counter(1), v4::MODE_OWNED);
+    with_run(|ctx, run| unsafe {
+        let ((sx, x), (sy, y)) = (make(ctx, module), make(ctx, module));
+        assert_eq!((sx, sy), (0, 0));
+        let make = producer(module);
+        let param = Parameter {
+            kind: make.new_kind,
+            dir: false,
+        };
         let mut take = descriptor(module, b"take");
         take.parameters = &param;
         take.types = [abi::CONTAINED_ARG_HANDLE, 0].as_ptr();
         take.count = 1;
-        let (sx, hx) = invoke(ctx, &make, Target::Owned(x), 0);
-        let (sy, hy) = invoke(ctx, &make, Target::Owned(y), 0);
+        let (sx, hx) = enter(ctx, &make, Some(&x), 0);
+        let (sy, hy) = enter(ctx, &make, Some(&y), 0);
         assert_eq!((sx, sy), (0, 0));
         assert_ne!(hx, hy);
-        assert_eq!(invoke(ctx, &take, Target::Owned(y), hx), (1, u64::MAX));
-        let message = (*ctx).causes.iter().next().unwrap().message().unwrap();
-        assert_eq!(
-            std::slice::from_raw_parts(message.data, message.len as usize),
-            b"foreign handle of another instance"
-        );
-        assert_eq!(invoke(ctx, &take, Target::Owned(y), hy), (0, 1));
-        assert_eq!(invoke(ctx, &take, Target::Owned(x), hx), (0, 1));
+        assert_eq!(enter(ctx, &take, Some(&y), hx), (1, u64::MAX));
+        assert_eq!(cause(ctx), b"foreign handle of another instance");
+        assert_eq!(enter(ctx, &take, Some(&y), hy), (0, 1));
+        assert_eq!(enter(ctx, &take, Some(&x), hx), (0, 1));
         take.release = true;
         release(ctx, &take, hx, x);
         assert!(run.handles.owner(hx).is_none());
         assert_eq!(run.handles.owner(hy).unwrap().1, y);
         assert_eq!(
-            invoke(ctx, &descriptor(module, b"next"), Target::Owned(x), 0),
+            enter(ctx, &descriptor(module, b"next"), Some(&x), 0),
             (0, 3)
         );
     });
 }
 
-/// A static module whose artifact the executable keeps mapped for the run.
-fn published(guest: &[u8], mode: u8) -> &'static ModuleV4 {
-    // SAFETY: the leaked reservation is never unmapped.
-    let artifact = unsafe { publish(Slab::new().leak(), guest) };
-    Box::leak(Box::new(ModuleV4 {
+fn module_v4(code: &[u8], mode: u8, rows: &'static [super::Row], area: &'static [u8]) -> ModuleV4 {
+    ModuleV4 {
         base: Module {
-            artifact,
-            len: guest.len(),
-            loan_area: ptr::null(),
-            loan_area_len: 0,
+            artifact: publish(code),
+            len: code.len(),
+            loan_area: if area.is_empty() {
+                ptr::null()
+            } else {
+                area.as_ptr()
+            },
+            loan_area_len: area.len(),
             operations: &hirsel_core_contained_ops_named_v4,
         },
-        imports: ptr::null(),
-        import_count: 0,
+        imports: if rows.is_empty() {
+            ptr::null()
+        } else {
+            rows.as_ptr()
+        },
+        import_count: rows.len(),
         mode,
         reserved: [0; 7],
         memory: b"memory".as_ptr(),
         memory_len: 6,
         initialize: b"_initialize".as_ptr(),
         initialize_len: 11,
-    }))
+    }
 }
 
-impl Slab {
-    fn leak(self) -> *mut u8 {
-        std::mem::ManuallyDrop::new(self).base
-    }
+fn published(code: &[u8], mode: u8) -> &'static ModuleV4 {
+    Box::leak(Box::new(module_v4(code, mode, &[], &[])))
+}
+
+fn callback_module(code: &[u8], mode: u8, row: super::Row) -> &'static ModuleV4 {
+    let rows = Box::leak(Box::new([row]));
+    Box::leak(Box::new(module_v4(code, mode, rows, b"area")))
 }
 
 unsafe fn enter(
@@ -385,7 +248,7 @@ fn producer(module: &ModuleV4) -> Call {
 #[test]
 fn owned_instances_keep_their_state_until_explicitly_dropped() {
     let module = published(&counter(1), v4::MODE_OWNED);
-    with_run(|ctx, run, _| unsafe {
+    with_run(|ctx, run| unsafe {
         let before = (*ctx).available();
         let ((sx, x), (sy, y)) = (make(ctx, module), make(ctx, module));
         assert_eq!((sx, sy), (0, 0));
@@ -420,7 +283,7 @@ fn owned_instances_keep_their_state_until_explicitly_dropped() {
 fn task_and_per_call_modes_enter_without_a_key() {
     let task = published(&counter(1), v4::MODE_TASK);
     let fresh = published(&counter(1), v4::MODE_PER_CALL);
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let before = (*ctx).available();
         let (t, f) = (&descriptor(task, b"next"), &descriptor(fresh, b"next"));
         assert_eq!(
@@ -448,7 +311,7 @@ fn a_selection_outside_its_module_mode_refuses_and_changes_nothing() {
     let fresh = published(&counter(1), v4::MODE_PER_CALL);
     let unknown = published(&counter(1), 3);
     const MISMATCH: &[u8] = b"contained instance mode mismatch";
-    with_run(|ctx, _, _| unsafe {
+    with_run(|ctx, _| unsafe {
         let (_, x) = make(ctx, owned);
         let before = (*ctx).available();
         for (module, key) in [
@@ -549,69 +412,78 @@ unsafe extern "C" fn tick(
     v4::OK
 }
 
+fn ticks(code: &[u8], mode: u8, requesting: u8) -> &'static ModuleV4 {
+    callback_module(
+        code,
+        mode,
+        super::Row {
+            namespace: b"env".as_ptr(),
+            namespace_len: 3,
+            field: b"tick".as_ptr(),
+            field_len: 4,
+            lanes: [v4::LANE_I32].as_ptr(),
+            param_count: 1,
+            result: v4::LANE_I32,
+            requesting,
+            reserved: [0; 6],
+            invoke: tick,
+        },
+    )
+}
+
+fn loan_call(module: &ModuleV4, name: &'static [u8], types: &'static [u8; 4], result: u8) -> Call {
+    let parameters = Box::leak(Box::new(
+        [const {
+            Parameter {
+                kind: ptr::null(),
+                dir: false,
+            }
+        }; 2],
+    ));
+    Call {
+        parameters: parameters.as_ptr(),
+        types: types.as_ptr(),
+        count: 2,
+        result,
+        ..descriptor(module, name)
+    }
+}
+
+unsafe fn enter_with_loan(
+    ctx: *mut Context,
+    call: &Call,
+    state: *mut std::ffi::c_void,
+    arg: u64,
+    loan: &mut [u8; 4],
+) -> (u8, u64) {
+    let mut args = [[arg, 0], [loan.as_mut_ptr() as u64, 4]];
+    let mut result = u64::MAX;
+    // SAFETY: the two argument rows and exclusive destinations span this call.
+    let status = unsafe {
+        hirsel_core_contained_call_v4(
+            ctx,
+            call,
+            state,
+            ptr::null(),
+            args.as_mut_ptr(),
+            &mut result,
+            73,
+        )
+    };
+    (status, result)
+}
+
 #[test]
 fn cancellation_at_the_entry_ends_the_call_once_without_copy_back() {
-    use super::Row;
     use hirsel_rt_kernel::cause;
-    let rows: &'static [Row; 1] = Box::leak(Box::new([Row {
-        namespace: b"env".as_ptr(),
-        namespace_len: 3,
-        field: b"tick".as_ptr(),
-        field_len: 4,
-        lanes: [v4::LANE_I32].as_ptr(),
-        param_count: 1,
-        result: v4::LANE_I32,
-        requesting: 1,
-        reserved: [0; 6],
-        invoke: tick,
-    }]));
     static TYPES: [u8; 4] = [
         abi::CONTAINED_ARG_U32,
         0,
         abi::CONTAINED_ARG_MUT,
         abi::CONTAINED_ARG_U8,
     ];
-    let parameters: &'static [Parameter; 2] = Box::leak(Box::new([
-        Parameter {
-            kind: ptr::null(),
-            dir: false,
-        },
-        Parameter {
-            kind: ptr::null(),
-            dir: false,
-        },
-    ]));
-    let code = compile(TICKS);
-    // SAFETY: the leaked reservation is never unmapped.
-    let artifact = unsafe { publish(Slab::new().leak(), &code) };
-    let module: &'static ModuleV4 = Box::leak(Box::new(ModuleV4 {
-        base: Module {
-            artifact,
-            len: code.len(),
-            loan_area: b"area".as_ptr(),
-            loan_area_len: 4,
-            operations: &hirsel_core_contained_ops_named_v4,
-        },
-        imports: rows.as_ptr(),
-        import_count: 1,
-        mode: v4::MODE_TASK,
-        reserved: [0; 7],
-        memory: b"memory".as_ptr(),
-        memory_len: 6,
-        initialize: b"_initialize".as_ptr(),
-        initialize_len: 11,
-    }));
-    let fill = &Call {
-        module: &module.base,
-        name: b"fill".as_ptr(),
-        name_len: 4,
-        parameters: parameters.as_ptr(),
-        types: TYPES.as_ptr(),
-        count: 2,
-        new_kind: ptr::null(),
-        result: abi::CONTAINED_RESULT_I32,
-        release: false,
-    };
+    let module = ticks(&compile(TICKS), v4::MODE_TASK, 1);
+    let fill = &loan_call(module, b"fill", &TYPES, abi::CONTAINED_RESULT_I32);
     for asked in [
         Asked::BeforeEntry,
         Asked::AfterCallback,
@@ -620,21 +492,9 @@ fn cancellation_at_the_entry_ends_the_call_once_without_copy_back() {
         Asked::Shielded,
         Asked::AfterFailure,
     ] {
-        with_run(|ctx, _, _| unsafe {
-            let enter = move |n: u64, loan: &mut [u8; 4]| {
-                let mut args: [Argument; 2] = [[n, 0], [loan.as_mut_ptr() as u64, 4]];
-                let mut result = u64::MAX;
-                let status = hirsel_core_contained_call_v4(
-                    ctx,
-                    fill,
-                    ptr::null_mut(),
-                    ptr::null(),
-                    args.as_mut_ptr(),
-                    &raw mut result,
-                    73,
-                );
-                (status, result)
-            };
+        with_run(|ctx, _| unsafe {
+            let enter =
+                move |n, loan: &mut [u8; 4]| enter_with_loan(ctx, fill, ptr::null_mut(), n, loan);
             let causes = move || {
                 let found = (*ctx)
                     .causes
@@ -763,66 +623,29 @@ fn stateful_guest(bytes: &[u8]) -> (&'static ModuleV4, Call) {
 }
 
 fn guest_with_step(bytes: &[u8], invoke: super::Wrapper) -> (&'static ModuleV4, Call) {
-    use super::Row;
-    let rows: &'static [Row; 1] = Box::leak(Box::new([Row {
-        namespace: b"env".as_ptr(),
-        namespace_len: 3,
-        field: b"step".as_ptr(),
-        field_len: 4,
-        lanes: [v4::LANE_U64].as_ptr(),
-        param_count: 1,
-        result: v4::LANE_U64,
-        requesting: 1,
-        reserved: [0; 6],
-        invoke,
-    }]));
+    let module = callback_module(
+        &compile(bytes),
+        v4::MODE_TASK,
+        super::Row {
+            namespace: b"env".as_ptr(),
+            namespace_len: 3,
+            field: b"step".as_ptr(),
+            field_len: 4,
+            lanes: [v4::LANE_U64].as_ptr(),
+            param_count: 1,
+            result: v4::LANE_U64,
+            requesting: 1,
+            reserved: [0; 6],
+            invoke,
+        },
+    );
     static PUSH_TYPES: [u8; 4] = [
         abi::CONTAINED_ARG_I64,
         0,
         abi::CONTAINED_ARG_MUT,
         abi::CONTAINED_ARG_U8,
     ];
-    let parameters: &'static [Parameter; 2] = Box::leak(Box::new([
-        Parameter {
-            kind: ptr::null(),
-            dir: false,
-        },
-        Parameter {
-            kind: ptr::null(),
-            dir: false,
-        },
-    ]));
-    let code = compile(bytes);
-    // SAFETY: the leaked reservation is never unmapped.
-    let artifact = unsafe { publish(Slab::new().leak(), &code) };
-    let module: &'static ModuleV4 = Box::leak(Box::new(ModuleV4 {
-        base: Module {
-            artifact,
-            len: code.len(),
-            loan_area: b"area".as_ptr(),
-            loan_area_len: 4,
-            operations: &hirsel_core_contained_ops_named_v4,
-        },
-        imports: rows.as_ptr(),
-        import_count: 1,
-        mode: v4::MODE_TASK,
-        reserved: [0; 7],
-        memory: b"memory".as_ptr(),
-        memory_len: 6,
-        initialize: b"_initialize".as_ptr(),
-        initialize_len: 11,
-    }));
-    let push = Call {
-        module: &module.base,
-        name: b"push".as_ptr(),
-        name_len: 4,
-        parameters: parameters.as_ptr(),
-        types: PUSH_TYPES.as_ptr(),
-        count: 2,
-        new_kind: ptr::null(),
-        result: abi::CONTAINED_RESULT_I64,
-        release: false,
-    };
+    let push = loan_call(module, b"push", &PUSH_TYPES, abi::CONTAINED_RESULT_I64);
     (module, push)
 }
 
@@ -830,44 +653,13 @@ fn guest_with_step(bytes: &[u8], invoke: super::Wrapper) -> (&'static ModuleV4, 
 fn host_state_lending_mutates_across_trap_resets_per_call_and_preserves_null_path() {
     let (module, push) = stateful_guest(HOST_STATE_GUEST);
     let read = &Call {
-        module: &module.base,
-        name: b"read".as_ptr(),
-        name_len: 4,
-        parameters: ptr::null(),
-        types: ptr::null(),
-        count: 0,
-        new_kind: ptr::null(),
         result: abi::CONTAINED_RESULT_I64,
-        release: false,
+        ..descriptor(module, b"read")
     };
-    with_run(|ctx, _, _| unsafe {
-        let call_push = |arg: u64, loan: &mut [u8; 4], state: *mut std::ffi::c_void| {
-            let mut args: [Argument; 2] = [[arg, 0], [loan.as_mut_ptr() as u64, 4]];
-            let mut result = u64::MAX;
-            let status = hirsel_core_contained_call_v4(
-                ctx,
-                &push,
-                state,
-                ptr::null(),
-                args.as_mut_ptr(),
-                &raw mut result,
-                73,
-            );
-            (status, result)
-        };
-        let call_read = move || {
-            let mut result = u64::MAX;
-            let status = hirsel_core_contained_call_v4(
-                ctx,
-                read,
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null_mut(),
-                &raw mut result,
-                73,
-            );
-            (status, result)
-        };
+    with_run(|ctx, _| unsafe {
+        let call_push =
+            |arg, loan: &mut [u8; 4], state| enter_with_loan(ctx, &push, state, arg, loan);
+        let call_read = move || enter(ctx, read, None, 0);
 
         // 1. Stateful calls mutate caller state directly and copy back separate mutable loans.
         let mut tally_a = Box::new(HostTally::default());
