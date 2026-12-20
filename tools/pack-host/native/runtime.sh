@@ -4,7 +4,7 @@ step=system
 platform=linux-x86_64
 extra=()
 case ${1:?expected rt-build or check} in
-    kernel|static|retire|live|serving) step=$1 ;;
+    kernel|static|retire|live|serving|places) step=$1 ;;
     density)
         step=$1
         density_host=$(realpath -e "${2:?pack-host binary}")
@@ -17,8 +17,7 @@ case ${1:?expected rt-build or check} in
         extra=("$density_host") ;;
     loaded) step=$1; extra=("${2:-cranelift}") ;;
     embedded) step=$1; extra=("$(realpath -e "${2:?helper}")" "${3:?expected digest}" "${DELEGATED_PARENT:-/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)}") ;;
-    place_laws) step=$1; extra=("$(realpath -e "${2:?fixture directory}")") ;;
-    cohort|place-images)
+    cohort)
         step=$1; extra=("$(realpath -m "${2:?fixture directory}")")
         case ${3:-x86_64-unknown-linux-gnu} in
             x86_64-unknown-linux-gnu) ;;
@@ -48,17 +47,14 @@ case $step in
     live) names=(host-cli live-host chmod) ;;
     loaded) names=(host-cli cc archive); caller=',("PLACE_FIXTURE",Caller)' ;;
     embedded) names=(host-cli install); caller=',("EMB_FIXTURE",Caller),("EMB_PARENT",Caller),("EMB_DIGEST",Caller)' ;;
-    place_laws) names=(host-cli); caller=',("PLACE_FIXTURE",Caller)' ;;
-    cohort|place-images)
+    places) names=(host-cli cc install live-host pins nc fuser readlink cat find ps readelf listener); caller=',("PLACE_FIXTURE",Caller)' ;;
+    cohort)
         work=${extra[0]}
-        names=(host-cli pins)
+        names=(host-cli pins ln)
         mkdir -p "$work"/{pin,source}
-        if [[ $step == cohort ]]; then
-            names+=(ln)
-            mkdir -p "$work/libraries/programs"
-            git -C ../.. archive 393fe697:core core std | tar -x -C "$work/libraries"
-            git -C ../.. archive 393fe697:core/programs runner store claim_rule | tar -x -C "$work"
-        fi
+        mkdir -p "$work/libraries/programs"
+        git -C ../.. archive 393fe697:core core std | tar -x -C "$work/libraries"
+        git -C ../.. archive 393fe697:core/programs runner store claim_rule | tar -x -C "$work"
         cp -R mod integration/guest.hirsel "$work/"
         cp integration/pin.hirsel "$work/pin/main.hirsel"
         cp integration/pin.hcfg.in "$work/pin/hirsel.hcfg"
@@ -105,7 +101,7 @@ esac
 mkdir -p "$out/driver" "$out/distribution/programs"
 cp native/driver/*.hirsel mod/rows.hirsel host/tests/tape_fixture.hirsel "$out/driver/"
 manifest=hirsel
-if [[ $step == serving ]]; then manifest=serving; fi
+if [[ $step == serving || $step == places ]]; then manifest=serving; fi
 cp "native/driver/$manifest.hcfg.in" "$out/driver/hirsel.hcfg"
 cp -R ../ci/{tooling,projection} "$out/"
 cp ../distribution/{hirsel.hcfg,*.hirsel} "$out/distribution/"
@@ -133,6 +129,7 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
             nc) args='[[Lit("-N"),Lit("-U"),Lit("places.sock")]]'; binary=nc
                 if [[ $step == serving ]]; then args='[[Lit("-N"),Lit("-U"),Lit("module.sock")],[Lit("-N"),Lit("-U"),Lit("'"${extra[0]}"'")]]'; fi ;;
             fuser) args='[[Lit(".")]]'; binary="fuser" ;;
+            listener) binary="env"; args='[[Lit("--"),Lit("./listener"),Rest]]' ;;
             fixtures) binary="env"; args='[[Lit("--"),Lit("./fixtures")],[Lit("--"),Lit("./process"),Rest]]' ;;
             host) binary=$PWD/.build/pack-host-static
                 if [[ $step == serving ]]; then env=',("PACK_HOST_SOCKET",Caller)'; fi ;;

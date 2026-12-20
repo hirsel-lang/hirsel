@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Called by places.sh inside its private fixture with an inherited listener.
+# The Place driver supplies a private fixture and an inherited listener.
 set -euo pipefail
+mkfifo ready
 deploy=(./pack-host serve-places r1 "$1" r2 "$2")
 request() { printf '%s\n' "$1" | nc -N -U places.sock; }
 cleanup() {

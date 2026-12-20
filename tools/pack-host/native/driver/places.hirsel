@@ -1,0 +1,205 @@
+fn deploy(
+    tmp: Dir,
+    path: String,
+    revisions: List[String],
+) -> Result[tool.command.Command, String] waits {
+    let mut args: List[String] = ["--", "./pack-host", "serve-places"]
+    for file in revisions {
+        add_flags(mut args, [clone(file), text_digest(tmp, file)?])
+    }
+    Ok(command("live-host", path, args))
+}
+
+fn requests(b: Build, path: String, rows: List[(String, String)]) -> Result[(), String] waits {
+    let socket = socket_command(path, "places.sock")
+    for (request, want) in rows {
+        tool.verdict.equal(request, exchange(b, socket, "\(request)\n")?, "\(want)\n")?
+    }
+    Ok(())
+}
+
+fn mapped_images(b: Build, pid: u64, expected: u64) -> Result[(), String] waits {
+    let maps = string.lossy_utf8(run(b, "cat", ["/proc/\(pid)/maps"])?)
+    let fds = run(b, "find", ["/proc/\(pid)/fd", "-lname", "*memfd:hmod*", "-printf", "x"])?
+    let mut data = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(maps, at) {
+        at = next
+        if string.contains(line, " r--s ") && string.contains(line, "memfd:hmod") {
+            data += 1
+        }
+    }
+    tool.verdict.expect(
+        data == expected
+            && executable_images(maps) == expected
+            && list.len(fds) == expected, "expected \(expected) code and data mappings and fds",
+    )
+}
+
+fn static_places(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let cmd = deploy(tmp, path, ["r1", "r2", "r3", "r4"])?
+    let mut wrong = deploy(tmp, path, ["r1"])?
+    wrong.args[4] = text_digest(tmp, "r2")?
+    let (_, take err) = finish_peer(start_peer(b, wrong, b"")?, 2)?
+    tool.verdict.expect(
+        string.contains(err, "manifest digest mismatch"), "wrong manifest refusal: \(err)",
+    )?
+    absent(tmp, "places.sock")?
+    let server = ready_peer(b, cmd)?
+    let pid = server_pid(b, path)?
+    mapped_images(b, pid, 2)?
+    requests(
+        b,
+        path,
+        [
+            ("health", "web 41\napi 41"),
+            ("call web 6", "web 7"),
+            ("call web granted 6", "web 15"),
+            ("call web read", "empty"),
+            ("call web transaction 40", "web 41"),
+            ("call api read", "api 41"),
+            ("call web schedule 0 42", "scheduled"),
+            ("call api read", "api 43"),
+            ("call web 987654321", "refused"),
+            ("call api 6", "api 7"),
+            ("call ghost 6", "refused"),
+            ("call web 18446744073709551615", "refused"),
+            ("canary", "canary 2"),
+        ],
+    )?
+    mapped_images(b, pid, 3)?
+    requests(
+        b,
+        path,
+        [
+            ("call", "web 42\napi 41"),
+            ("call api 7", "api 8"),
+            ("call web 7", "web 9"),
+            ("replace", "active 2"),
+        ],
+    )?
+    mapped_images(b, pid, 2)?
+    requests(b, path, [("health", "web 42\napi 42")])?
+    for _ in 0u64 .. 2 {
+        requests(b, path, [("canary", "rolled back")])?
+        mapped_images(b, pid, 2)?
+    }
+    requests(
+        b,
+        path,
+        [
+            ("revision", "2"),
+            ("status", "revision 2 active 2"),
+            ("tail", "active 1\ncanary 2\nactive 2\nrollback 3\nrollback 4"),
+            ("call api 7", "api 9"),
+        ],
+    )?
+    host.rename(tmp, "one.seed", "unavailable.seed") ?=> |_| "cannot hide seed"
+    requests(b, path, [("rollback", "refused"), ("health", "web 42\napi 42")])?
+    mapped_images(b, pid, 2)?
+    host.rename(tmp, "unavailable.seed", "one.seed") ?=> |_| "cannot restore seed"
+    requests(
+        b,
+        path,
+        [("rollback", "rolled back"), ("health", "web 41\napi 41"), ("revision", "1")],
+    )?
+    mapped_images(b, pid, 2)?
+    let caller = start_peer(b, socket_command(path, "places.sock"), b"call web 987654321\n")?
+    let Peer(proc: take proc, reader: take reader, errors: take errors) = take caller
+    let response = task.spawn(b.tasks, bytes 262144, take reader, reply_bytes)
+    let workers = run(b, "ps", ["--ppid", "\(pid)", "-o", "pid="])?
+    tool.verdict.expect(!list.is_empty(workers), "no stalled worker at TERM")?
+    let Error(take pending) = task.try_join(take response) else {
+        return Error("stalled call completed before TERM")
+    }
+    let _ = terminate_peer(take server)?
+    let result = task.join(take pending) ?=> |_| "cannot collect stalled call"
+    let reply = result?
+    tool.verdict.expect(
+        list.is_empty(reply) || reply == b"refused\n",
+        "unexpected reply after TERM",
+    )?
+    let log = diagnostics(take errors)?
+    let mut client = take proc
+    let status = exec.wait(mut client, Never) ?=> |_| "cannot reap stalled caller"
+    tool.verdict.expect(tool.command.status(status) == 0, "stalled client failed: \(log)")?
+    absent(tmp, "places.sock")
+}
+
+fn restarts(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    host.rename(tmp, "places.state", "completed.state") ?=> |_| "cannot save journal"
+    let _ = run(
+        b,
+        "cc",
+        ["-Wall", "-Wextra", "-Werror", "integration/listener.c", "-o", "\(path)/listener"],
+    )?
+    let log = capture(
+        b,
+        command(
+            "listener",
+            path,
+            [
+                "--",
+                "./listener", "\(b.base)/integration/restart.sh",
+                text_digest(tmp, "r1")?,
+                text_digest(tmp, "r2")?,
+            ],
+        ),
+    )?
+    stdout.write_bytes(b.log, log) ?=> |_| "cannot report restarts"
+    std.file.remove(tmp, "places.sock") ?=> |_| "cannot remove inherited listener"
+    Ok(())
+}
+
+fn linked_places(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    build_live_host(b, tmp, path, "\(b.base)/.build/ordinary.a")?
+    let server = ready_peer(b, deploy(tmp, path, ["r1", "r5", "r6"])?)?
+    let pid = server_pid(b, path)?
+    requests(b, path, [("canary", "canary 5")])?
+    mapped_images(b, pid, 3)?
+    requests(b, path, [("replace", "rolled back")])?
+    mapped_images(b, pid, 2)?
+    requests(b, path, [("health", "web 41\napi 41"), ("canary", "canary 6")])?
+    mapped_images(b, pid, 3)?
+    requests(b, path, [("stop", "stopped")])?
+    let _ = finish_peer(take server, 0)?
+    absent(tmp, "places.sock")?
+    let manifest = "build/host/hirsel.hcfg"
+    write(tmp, manifest, proof_manifest(read(tmp, manifest)?, "place_laws")?)?
+    write(
+        tmp,
+        "build/host/tests/place_laws.hirsel",
+        read(b.root, "integration/place_laws.hirsel")?,
+    )?
+    run_suite(
+        b, "\(path)/build",
+        "place_laws",
+        [("PLACE_FIXTURE", "\(b.base)/\(path)")],
+        "cranelift",
+    )
+}
+
+fn places(b: Build, tmp: Dir, path: String) -> Result[(), String] waits {
+    let _ = run(b, "install", ["-m", "700", ".build/pack-host-static", "\(path)/pack-host"])?
+    let elf = string.lossy_utf8(run(b, "readelf", ["-l", "\(path)/pack-host"])?)
+    tool.verdict.expect(!string.contains(elf, "INTERP"), "expected static host")?
+    let _ = stage_mod(b, tmp)?
+    for name in ["source", "pin"] {
+        std.dir.create_dir(tmp, name) ?=> |_| "cannot create \(name)"
+    }
+    for (
+        name,
+        dest,
+    ) in [
+        ("pin.hcfg.in", "pin/hirsel.hcfg"),
+        ("pin.hirsel", "pin/main.hirsel"),
+        ("guest.hirsel", "guest.hirsel"),
+        ("place-images.hcfg.in", "source/hirsel.hcfg"),
+    ] {
+        write(tmp, dest, read(b.root, "integration/\(name)")?)?
+    }
+    images(b, tmp, path, false, "\(b.base)/\(path)")?
+    static_places(b, tmp, path)?
+    restarts(b, tmp, path)?
+    linked_places(b, tmp, path)
+}
