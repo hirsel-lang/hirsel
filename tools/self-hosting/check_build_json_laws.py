@@ -145,6 +145,68 @@ def verify_compiler_workspace(member: str = "hirsel-source") -> None:
     assert doc["error"]["message"] == "--workspace accepts --json only with test", doc["error"]
 
 
+def verify_request_store_and_workspace() -> None:
+    with tempfile.TemporaryDirectory(prefix="workspace-build-") as tmp:
+        root = Path(tmp)
+        ws = root / "ws"
+        files = dict(cli_dev_loop.FILES)
+        lib = files["lib/hirsel.hcfg"]
+        files["lib/hirsel.hcfg"] = lib.replace(
+            b"dependencies: [],", b'dependencies: [], program: Some(Program(module: Some("math"), grants: Some([]))),'
+        )
+        files[cli_dev_loop.LIB] += b"pub fn main() -> Result[(), Exit] { Ok(()) }\n"
+        cli_dev_loop.write(ws, files)
+
+        def packs(store):
+            return {p: p.stat().st_mtime_ns for p in (root / store).glob("packs/g0/*.hpack")}
+
+        solo = root / "solo"
+        _write_pkg(solo, "pub fn main() -> Result[(), Exit] { Ok(()) }\n")
+        for command in ("check", "build"):
+            rc, out, err = _run([command, "--store", "shared", "--json"], solo)
+            assert rc == 0 and not err and json.loads(out)["exit"] == 0, (rc, out, err)
+            assert packs("solo/shared")
+        single = (solo / "program").read_bytes()
+        (solo / "hirsel.hcfg").write_text(
+            "pkg_v1.Workspace(members: [], root_package: Some(" + PACKAGE_MANIFEST.removeprefix("pkg_v1.") + "))\n"
+        )
+        rc, out, err = _run(["build", "--workspace"], solo)
+        assert (rc, out, err) == (0, "== .\n", "") and (solo / "program").read_bytes() == single, (rc, out, err)
+
+        check = ["check", "--workspace", "ws", "--store", "checks"]
+        rc, out, err = _run(check, root)
+        assert rc == 0 and not err and out.startswith("== lib\n") and "\n== app\n" in out, (rc, out, err)
+        cold = packs("checks")
+        assert cold and _run(check, root) == (rc, out, err) and packs("checks") == cold
+        damaged = next(iter(cold))
+        original = damaged.read_bytes()
+        damaged.write_bytes(b"damaged")
+        assert _run(check, root) == (rc, out, err) and damaged.read_bytes() == original
+
+        rc, out, err = _run(["build", "--workspace", "ws", "--store", "objects"], root)
+        assert (rc, out, err) == (0, "== lib\n== app\n", ""), (rc, out, err)
+        assert len(packs("objects")) > len(cold)
+        for member, code in (("lib", 0), ("app", 41)):
+            exe = ws / member / "program"
+            assert subprocess.run([exe], cwd=ws, env={}).returncode == code
+            rc, out, err = _run(["build", member, "-o", "single"], ws)
+            assert rc == 0 and exe.read_bytes() == (ws / "single").read_bytes(), (rc, out, err)
+            exe.unlink()
+
+        (ws / "lib/hirsel.hcfg").write_bytes(lib)
+        rc, out, err = _run(["build", "--workspace"], ws)
+        assert (rc, out) == (1, "== lib\n== app\n") and err.endswith(
+            "hirsel: members that failed: lib (exit 1)\n"
+        ), (rc, out, err)
+        assert not (ws / "lib/program").exists() and (ws / "app/program").is_file()
+        rc, out, err = _run(["build", "--workspace", "-o", "single", "ws"], root)
+        assert rc == 2 and "--workspace" in err and not (root / "single").exists(), (rc, out, err)
+        rc, out, err = _run(["build", "--workspace"], ws / "app")
+        assert rc == 1 and "--workspace requires a workspace manifest" in err, (rc, out, err)
+        rc, out, err = _run(["check", "app", "--store", "../escape"], ws)
+        assert rc == 2 and "--store" in err and not (root / "escape").exists(), (rc, out, err)
+
+
 def verify_live_build_and_recipe() -> None:
     shell_path = _hirsel_path().parent / "toolchain" / "shell"
     with tempfile.TemporaryDirectory(prefix="check-build-live-") as tmp:
@@ -737,6 +799,7 @@ def verify_all(
     _ACTIVE_HIRSEL = resolved
     try:
         verify_compiler_workspace(workspace_member)
+        verify_request_store_and_workspace()
         verify_live_build_and_recipe()
         verify_library_root()
         verify_live_test_fixtures_and_parallel(require_repo_wasm_laws=require_repo_wasm_laws)

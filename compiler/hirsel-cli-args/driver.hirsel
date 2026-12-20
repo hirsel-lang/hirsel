@@ -12,7 +12,6 @@ type Goal =
     Check(bool, Option[String])
     | Build(Dir, bool, compiler_flags_core.PackageBuild)
     | InvalidBuild(render.Output)
-    | Workspace(bool, Option[String])
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
     | InvalidTest(String, bool, bool)
     | Main(List[String], Option[String])
@@ -434,14 +433,13 @@ fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Opti
     if !list.is_empty(request.arguments) { return None }
     if name == "check" {
         let mut json = false
-        let mut ws = false
         let mut pkg_store: Option[String] = None
         for option in request.options {
             let flag = view commands[request.command].options[option.option].names[0]
             if flag == "--json" {
                 json = true
-            } else if flag == "--workspace" {
-                ws = true
+            } else if flag == "--workspace" || flag == "--store" {
+                continue
             } else if flag == "--package-store" {
                 let Some(path) = option.value else { return None }
                 pkg_store = Some(clone(path))
@@ -451,7 +449,6 @@ fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Opti
                 return None
             }
         }
-        if ws { return Some(Workspace(json, take pkg_store)) }
         return Some(Check(json, take pkg_store))
     }
     if name == "test" { return listing(commands, request) }
@@ -1072,6 +1069,7 @@ fn compile(
     e: driver_call.Backend,
     name: String,
     goal: Goal,
+    mut cache: driver_call.WatchCheckCache,
 ) -> Served waits {
     let pkg_json = match goal {
         Check(json, _) | Build(_, json, ..) => json,
@@ -1139,7 +1137,6 @@ fn compile(
             Error(why) => return Shown(format_goal_output(goal, render.Output(status: 1, out: "", err: "hirsel: \(why)\n"))),
         }
     } else { driver_call.CheckMember }
-    let mut cache = driver_call.watch_check_cache()
     let outcome = driver_call.compile_package(
         t,
         mut cache,
@@ -1227,37 +1224,55 @@ pub fn members(d: Dir, mut diagnostic: Option[diagnostic.Diagnostic]) -> Result[
     Ok(take out)
 }
 
-fn workspace(d: Dir, t: Dir, e: driver_call.Backend, pkg_store: Option[String]) -> render.Output waits {
-    let mut diagnostic: Option[diagnostic.Diagnostic] = None
-    let names = match members(d, mut diagnostic) {
-        Ok(take n) => take n,
-        Error(take o) => return take o,
-    }
-    if list.is_empty(names) {
-        return match compile(d, t, e, ".", Check(false, clone(pkg_store))) {
-            Shown(take o) => take o,
-            _ => failed("checking . handed off a launch"),
+fn workspace(
+    d: Dir, t: Dir, e: driver_call.Backend, path: String, goal: Goal,
+    mut cache: driver_call.WatchCheckCache,
+) -> render.Output waits {
+    let dir = if path == "." { d } else {
+        let Ok(sub) = host.open_dir(d, clone(path)) else {
+            return render.Output(status: 1, out: "", err: "hirsel: cannot open workspace \(path)\n")
         }
+        sub
+    }
+    let mut raw: Bytes = []
+    if let Error(_) = std.file.read_bounded(dir, mut raw, "hirsel.hcfg", source.hcfg.limits().bytes) {
+        return render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)/hirsel.hcfg\n")
+    }
+    let names = match driver_call.test_workspace_members(raw) {
+        Ok(Some(take dirs)) => take dirs,
+        Ok(None) => return render.Output(status: 1, out: "", err: "hirsel: --workspace requires a workspace manifest\n"),
+        Error(why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
     let mut status = 0u8
     let mut out = string.new()
     let mut err = string.new()
+    let mut failures = string.new()
     for name in names {
         string.push(mut out, "== \(name)\n")
-        let one = match compile(d, t, e, clone(name), Check(false, clone(pkg_store))) {
+        let one = match compile(dir, t, e, name, goal, mut cache) {
             Shown(take o) => take o,
-            _ => failed("checking \(name) handed off a launch"),
+            Emitted(take emission) => {
+                let mut output = take emission
+                let base = if path == "." { "" } else { "\(path)/" }
+                output.path = if name == "." { "\(base)program" } else { "\(base)\(name)/program" }
+                pinned.save(take output)
+            },
+            Handed(_) => failed("unexpected workspace handoff for \(name)"),
         }
         string.push(mut out, one.out)
         string.push(mut err, one.err)
-        if one.status > status { status = one.status }
+        if one.status != 0 {
+            if status == 0 { status = one.status } else { string.push(mut failures, ", ") }
+            string.push(mut failures, "\(name) (exit \(one.status))")
+        }
     }
+    if status != 0 { string.push(mut err, "hirsel: members that failed: \(failures)\n") }
     render.Output(status: status, out: take out, err: take err)
 }
 
 fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
     match chosen {
-        Check(true, _) | Workspace(true, _) => json_from_output("check", "read", take o),
+        Check(true, _) => json_from_output("check", "read", take o),
         Build(_, true, ..) => json_from_output("build", "execute", take o),
         Tested(_, _, _, _, true, _, _, _) => json_test_from_output(take o, "execute"),
         _ => take o,
@@ -1329,7 +1344,8 @@ pub fn check_member_for_publish(
     member_dir: String,
     pkg_store: Option[String],
 ) -> Result[(), String] waits {
-    match compile(d, t, e, member_dir, Check(false, clone(pkg_store))) {
+    let mut cache = driver_call.watch_check_cache()
+    match compile(d, t, e, member_dir, Check(false, clone(pkg_store)), mut cache) {
         Shown(out) => {
             if out.status == 0 {
                 return Ok(())
@@ -1342,15 +1358,6 @@ pub fn check_member_for_publish(
         },
         _ => Error("checking package handed off a launch"),
     }
-}
-
-pub fn save(d: Dir, take emission: Emission) -> render.Output waits {
-    let Emission(path: take path, image: take image, notes: take notes, json: json, report: report, counts: take counts) = take emission
-    if let Error(_) = std.file.write(d, clone(path), image) {
-        if json { return json_build_write_refused(take path) }
-        return render.Output(status: 1, out: "", err: "hirsel: cannot write \(path)\n")
-    }
-    build_saved(path, image, take notes, json, report, take counts)
 }
 
 pub fn serve(
@@ -1375,7 +1382,7 @@ pub fn serve(
         if escapes(given) && !(name == "test" && compiler_flags_core.absolute_test_package(given)) {
             let message = "package path \(given) escapes the workspace"
             match chosen {
-                Check(true, _) | Workspace(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
+                Check(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Build(_, true, ..) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Tested(_, _, _, _, true, _, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
@@ -1440,9 +1447,29 @@ pub fn serve(
         None => true,
         Some(given) => is_root(given),
     }
-    if let Workspace(true, _) = chosen {
-        if !root_given { return Shown(render.unserved(name)) }
-        return Shown(json_simple_refusal("check", "read", 2, "invalid", "Invalid", "invalid_input", "input", "null", Some("arguments"), "--workspace accepts --json only with test"))
+    let mut cache = driver_call.watch_check_cache()
+    if name == "check" || name == "build" {
+        let whole = parse.has_option(commands, request, "--workspace")
+        if whole && parse.has_option(commands, request, "--json") {
+            return Shown(compiler_flags_core.invalid_output(name, if name == "check" { "read" } else { "execute" },
+                true, Some("arguments"), "--workspace accepts --json only with test"))
+        }
+        let store = match compiler_flags_core.request_store(commands, request) {
+            Ok(take path) => take path,
+            Error(why) => return Shown(compiler_flags_core.invalid_output(name, if name == "check" { "read" } else { "execute" },
+                parse.has_option(commands, request, "--json"), Some("request"), why)),
+        }
+        if let Some(path) = store {
+            match self_host.cache_open(d, e, clone(path), None, true) {
+                Ok(take db) => { cache.store = Some(take db) },
+                Error(why) => return Shown(format_goal_output(chosen,
+                    render.Output(status: 1, out: "", err: "hirsel: --store \(path): \(why)\n"))),
+            }
+        }
+        if whole {
+            let Some(path) = member(request) else { return Shown(render.unserved(name)) }
+            return Shown(workspace(d, t, e, path, chosen, mut cache))
+        }
     }
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
     if root_given {
@@ -1452,14 +1479,10 @@ pub fn serve(
                 match find_enclosing_workspace(d, "") {
                     Error(take o) => return Shown(format_goal_output(chosen, take o)),
                     Ok(Some((ws_dir, ws_member))) => {
-                        if let Workspace(false, pkg_store) = view chosen {
-                            return Shown(workspace(ws_dir, t, e, clone(pkg_store)))
-                        }
-                        return compile(ws_dir, t, e, ws_member, chosen)
+                        return compile(ws_dir, t, e, ws_member, chosen, mut cache)
                     },
                     Ok(None) => {
-                        if let Workspace(_, store) = view chosen { return Shown(workspace(d, t, e, clone(store))) }
-                        return compile(d, t, e, ".", chosen)
+                        return compile(d, t, e, ".", chosen, mut cache)
                     },
                 }
             }
@@ -1470,7 +1493,7 @@ pub fn serve(
                     Ok(take n) => take n,
                     Error(take o) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
                 }
-                if list.is_empty(names) { return compile(d, t, e, ".", chosen) }
+                if list.is_empty(names) { return compile(d, t, e, ".", chosen, mut cache) }
                 return Shown(json_workspace_root_refusal("check", "read", names))
             },
             Build(_, true, ..) => {
@@ -1478,24 +1501,14 @@ pub fn serve(
                     Ok(take n) => take n,
                     Error(take o) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),
                 }
-                if list.is_empty(names) { return compile(d, t, e, ".", chosen) }
+                if list.is_empty(names) { return compile(d, t, e, ".", chosen, mut cache) }
                 return Shown(json_workspace_root_refusal("build", "execute", names))
             },
             _ => (),
         }
     }
-    let whole = match chosen {
-        Workspace(false, _) => true,
-        Check(false, _) => root_given,
-        _ => false,
-    }
-    if whole {
-        if !root_given { return Shown(render.unserved(name)) }
-        let ws_store = match view chosen {
-            Workspace(_, store) | Check(_, store) => clone(store),
-            _ => None,
-        }
-        return Shown(workspace(d, t, e, take ws_store))
+    if root_given {
+        if let Check(false, _) = chosen { return Shown(workspace(d, t, e, ".", chosen, mut cache)) }
     }
     let Some(selected) = member(request) else { return Shown(render.unserved(name)) }
     let mut cwd_manifest: Bytes = list.new()
@@ -1505,7 +1518,7 @@ pub fn serve(
             if let Ok(()) = std.file.read(sub_dir, mut sub_raw, "hirsel.hcfg") {
                 match driver_call.root_workspace_members(sub_raw) {
                     Ok(Some(_)) => match view chosen {
-                        Check(false, store) => return Shown(workspace(sub_dir, t, e, clone(store))),
+                        Check(false, _) => return Shown(workspace(sub_dir, t, e, ".", chosen, mut cache)),
                         Check(true, _) => {
                             let names = match members(sub_dir, mut diagnostic) {
                                 Ok(take n) => take n,
@@ -1524,15 +1537,15 @@ pub fn serve(
                     },
                     Ok(None) => match find_enclosing_workspace(sub_dir, selected) {
                         Error(take o) => return Shown(format_goal_output(chosen, take o)),
-                        Ok(Some((ws_dir, ws_member))) => return compile(ws_dir, t, e, ws_member, chosen),
-                        Ok(None) => return compile(sub_dir, t, e, ".", chosen),
+                        Ok(Some((ws_dir, ws_member))) => return compile(ws_dir, t, e, ws_member, chosen, mut cache),
+                        Ok(None) => return compile(sub_dir, t, e, ".", chosen, mut cache),
                     },
                     Error(_) => (),
                 }
             }
         }
     }
-    compile(d, t, e, selected, chosen)
+    compile(d, t, e, selected, chosen, mut cache)
 }
 
 
