@@ -324,19 +324,15 @@ cc -static -pthread -Wl,-z,noexecstack program.o \
 ```
 
 Use `linux_arm64` for `aarch64-unknown-linux-gnu` and `darwin_arm64` for
-`aarch64-apple-darwin`. In the installed recipe replace the producer of
-`runtime/<triple>/<digest>/libhirsel_core_rt.a` for each supported flavour,
-recompute its digest and link identity, and retain the registered filename
-validated by [runtime_identity](../compiler/hirsel-cli-args/startup_version_core.hirsel).
-Remove the old Rust archive input entirely. Preserve the recording marker
-`hirsel_core_os_run_recording` only for recording builds.
+`aarch64-apple-darwin`. The installed archive path
+`runtime/<triple>/<digest>/libhirsel_core_rt.a` binds the target and
+digest. The [startup checks](../compiler/hirsel-cli-args/startup_version_core.hirsel)
+validate the path with `runtime_identity` and inspect the archive index
+with `runtime_flavour`. Only recording builds export
+`hirsel_core_os_run_recording`.
 
-The [Direct link](../crates/hirsel-core-driver/src/native_link.rs) appends
-the selected runtime through the [component binding](../crates/hirsel-core-driver/src/native_entry/component/binding.rs).
-Installed and embedded builds require the verified data-decode component.
-The current binding reads `HDWseal1` from `entry.c.pic.o` and verifies the
-operation table, object and archive digests. Move the seal producer and reader
-together to the new member or retain that verified entry in the packaging
-step. The desktop build leaves the seal unbound for packaging.
-Retire the Rust producer only after installed build, execution, recording,
-embedding and native target tests exercise the replacements.
+The desktop build leaves the data-decode component unbound for packaging.
+For a packaged archive, `runtime_component` reads the companion archive
+digest from the unique `HDWseal1` record in `entry.c.pic.o`. The
+[startup laws](../compiler/hirsel-cli-args/startup_version_laws.hirsel)
+cover malformed and duplicate seals.

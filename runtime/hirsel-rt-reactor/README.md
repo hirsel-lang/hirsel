@@ -7,7 +7,6 @@ because the host's simple queue assumes one completion per submission.
 The ordinary `hirsel.ai/rt_reactor@1` package exposes scheduling, transmission,
 UDP and TCP telemetry policy. Both are written in Hirsel. The bare compiler
 only lowers private word functions, so the two are tested independently.
-The Rust runtime still has its original callers.
 
 ## Checks
 
@@ -114,55 +113,16 @@ ring fd at 120, under the driver's exclusive control.
 
 ## Source coverage and remaining integration
 
-Paths on the left are relative to `crates/hirsel-rt-reactor/src/`. The 39
-production files total 13,348 physical lines including inline tests, excluding
-`reactor/tests.rs` and `*_tests.rs`. The table names the implemented boundary
-and identifies remaining work. A mapping does not imply Rust API parity.
-
-| Rust source | Hirsel owner and scope |
+| Area | Source and scope |
 | --- | --- |
-| lib.rs | native/driver.hirsel exports. Runtime diagnostics counters remain. |
-| host.rs | native/socket.hirsel and native/control.hirsel use the host archive. |
-| host/linux.rs | native/control.hirsel and native/socket.hirsel handle socket options, control messages and batches. Busy-poll and buffer tuning remain. |
-| host/darwin.rs | darwin/control.hirsel reads TCP_CONNECTION_INFO and ECN. See the [Darwin ABI](../README.md#darwin-arm64). |
-| host/tcp_info.rs | tcp_info.hirsel and native/socket.hirsel cover normalization and Linux acquisition. |
-| ready.rs | shared.hirsel and native/selector.hirsel cover masks, registration and dispatch. |
-| reactor.rs | native/driver.hirsel and native/shared.hirsel own turns and request lifetimes. Scheduler slot publication and descriptor handoff remain. |
-| reactor/dispatch.rs | native/driver.hirsel and native/selector.hirsel dispatch bounded batches. |
-| reactor/epoll.rs | native/selector.hirsel and native/timers.hirsel use the host epoll API. |
-| reactor/kqueue.rs | darwin/kqueue.hirsel handles kevent64 registration, fanout, wake, timer, signal and child events. |
-| reactor/library_pipe.rs | native/socket.hirsel can watch a pipe. Library receiver transfer remains. |
-| reactor/plan.rs | native/selector.hirsel selects and sizes backends. Config document binding remains. |
-| reactor/shared.rs | shared.hirsel and native/shared.hirsel handle waiter queues and credit. Cross-place group routing remains. |
-| reactor/shared/detach.rs | shared.hirsel defers removal during a borrow. Scheduler socket migration remains. |
-| reactor/shared/ready.rs | shared.hirsel coalesces marks. native/socket.hirsel provides wakeups. |
-| reactor/shared/ready_list.rs | shared.hirsel and native/shared.hirsel use doubly linked queues. |
-| reactor/shared/stamps.rs | native/control.hirsel decodes TX metadata. Per-group timestamp queues and drop reporting remain. |
-| reactor/socket_addr.rs | native/socket.hirsel accepts pinned sockaddrs. Address queries use the host archive. |
-| reactor/socket_send.rs | native/socket.hirsel handles readiness sends and cancellation progress. |
-| reactor/tcp.rs | native/socket.hirsel and native/control.hirsel handle connection and option operations. Socket handover policy remains. |
-| reactor/tcp/stamps.rs | native/control.hirsel and native/socket.hirsel cover timestamp controls and error queue reads. Per-send TCP stamp selection remains. |
-| reactor/tcp_info.rs | native/socket.hirsel exposes TCP_INFO. |
-| reactor/terminal.rs | native/selector.hirsel can watch a terminal. PTY ownership remains. |
-| reactor/tls_settings.rs | TLS configuration binding remains with the launcher and provider. |
-| reactor/transmit.rs | transmit.hirsel and native/driver.hirsel cover suffixes, credit and notification lifetime. Sparse buffer caching remains. |
-| reactor/udp_group.rs | udp.hirsel and shared.hirsel cover batching and scheduling. Runtime member demultiplexing remains. |
-| reactor/uring.rs | native/driver.hirsel and native/ring.hirsel use one ring per owner. Separate issuer mailboxes remain. |
-| reactor/uring/completion.rs | native/driver.hirsel accounts for terminal, multishot and notification CQEs. |
-| reactor/uring/file.rs | native/file.hirsel queues file operations and registered writes. |
-| reactor/uring/recv.rs | native/receive.hirsel owns the provided-buffer ring, loans and starvation FIFO. |
-| reactor/uring/ring.rs | native/ring.hirsel uses host mappings, probes opcodes and detects dropped work. |
-| reactor/uring/watch.rs | native/selector.hirsel and native/driver.hirsel use monotonic IDs and explicit removal. |
-| tcp_allowance.rs | transmit.hirsel charges held payloads. OS socket memory accounting remains. |
-| udp.rs | udp.hirsel bounds windows and validates segment counts. |
-| udp/measure.rs | native/timers.hirsel samples monotonic time. Runtime delivery statistics remain. |
-| udp/members.rs | shared.hirsel handles waiter order. Per-member packet storage remains. |
-| udp/receive.rs | native/socket.hirsel, native/control.hirsel and udp.hirsel handle batches and GRO. |
-| udp/send.rs | udp.hirsel and native/control.hirsel cover GSO planning, ECN and committed prefixes. |
-| udp/socket.rs | native/socket.hirsel and native/control.hirsel use host sockets and pinned addresses. |
+| Driver | [Turns and completion accounting](native/driver.hirsel) cover terminal, multishot and notification CQEs. The driver scans a bounded slot array for IDs and epoll fanout. Scheduler slot publication, descriptor handoff and runtime diagnostics remain. |
+| Readiness | The [selector](native/selector.hirsel) sizes the backend and dispatches bounded batches. [Timers](native/timers.hirsel) use the host epoll API. Configuration binding and PTY ownership remain with callers. |
+| Shared sockets | [Waiter policy](shared.hirsel) and [native queues](native/shared.hirsel) coalesce readiness, defer removal during borrows and track credit. Cross-place group routing and scheduler migration remain. |
+| TCP | [Socket operations](native/socket.hirsel), [control messages](native/control.hirsel) and [TCP info](tcp_info.hirsel) cover connection setup, readiness sends, cancellation, metadata and normalization. Buffer tuning, socket handover and per-send timestamp selection remain. |
+| UDP | [Window and segment policy](udp.hirsel) bounds batches. The socket and control modules handle GRO, GSO, ECN and committed prefixes. Per-member storage, group demultiplexing, timestamp queues and delivery statistics remain. |
+| Transmission | [Transmit policy](transmit.hirsel) accounts for suffixes, credit, notification lifetime and held payloads. OS socket memory accounting and sparse buffer caching remain. |
+| Ring | [Ring setup](native/ring.hirsel) uses host mappings and probes opcodes. [File operations](native/file.hirsel) queue registered writes. [Receive](native/receive.hirsel) owns buffer loans and the starvation queue. The driver detects dropped work. Separate issuer mailboxes and recovery after dropped CQEs remain. |
+| Darwin | [Control](darwin/control.hirsel) reads TCP connection information and ECN. [Kqueue](darwin/kqueue.hirsel) handles registration, fanout, wake, timer, signal and child events. See the [Darwin ABI](../README.md#darwin-arm64). |
 
-Before removing the Rust crate, connect the compiler's ordinary policy types to
-the private kernel ABI, integrate the scheduler, grant and replay consumers,
-and finish the runtime-specific items above. The bare driver scans its bounded
-slot array for IDs and epoll fanout. It does not claim the Rust registry's
-lookup cost or recovery after dropped CQEs.
+The launcher and provider bind TLS settings. Library receiver transfer
+and integration with scheduler, grant and replay consumers remain.

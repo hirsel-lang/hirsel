@@ -17,10 +17,16 @@ fn has(names: Map[String, bool], name: String) -> bool {
     option.is_some(map.get(names, name))
 }
 
-fn task_names(h: Host) -> Map[String, bool] waits {
-    let src = text(h, "compiler/hirsel-compiler/native_tasks.hirsel")
+fn adapter_names(
+    h: Host,
+    file: String,
+    functions: List[String],
+    prefix: String,
+    mut names: Map[String, bool],
+) waits {
+    let src = text(h, "compiler/hirsel-compiler/\(file).hirsel")
     let mut body = string.new()
-    for name in ["task_adapters", "task_alloc_imports", "task_imports"] {
+    for name in functions {
         let (_, rest) = option.unwrap(string.split_once(src, "fn \(name)("))
         let (part, _) = option.unwrap(string.split_once(rest, "\n}"))
         string.push(mut body, part)
@@ -28,79 +34,72 @@ fn task_names(h: Host) -> Map[String, bool] waits {
     }
     let path = "\(h.work)/tasks"
     put(h, path, string.as_bytes(body))
+    // Prefixes passed to ir.cat2 are not symbols. Include numbered operations.
+    for (name, _) in scan(h, "\"([a-z][a-z0-9_]*[a-z0-9])\"", [clone(path)]) {
+        map.insert(mut names, "hirsel_core_\(prefix)\(name)", true)
+    }
+}
+
+fn task_names(h: Host) -> Map[String, bool] waits {
     let mut names: Map[String, bool] = map.new()
-    for (name, _) in scan(h, "\"([a-z_]+)\"", [clone(path)]) {
-        map.insert(mut names, "hirsel_core_\(name)", true)
+    adapter_names(
+        h,
+        "native_tasks",
+        ["task_adapters", "task_alloc_imports", "task_imports"],
+        "",
+        mut names,
+    )
+    adapter_names(
+        h,
+        "direct",
+        ["provider_ops", "counted_ops", "live_key_ops", "media_ops"],
+        "",
+        mut names,
+    )
+    adapter_names(h, "direct", ["live_secret_ops"], "secret_", mut names)
+    let slots = scan(h, "^    \"([a-z0-9_]+)\": \"", ["\(DIRECT)/shell-abi.txt"])
+    for (symbol, _) in names {
+        let name = option.unwrap(string.strip_prefix(symbol, "hirsel_core_"))
+        if !has(slots, name) {
+            fail("missing Direct slot \(symbol)")
+        }
     }
     take names
 }
 
+// The desktop build consumes the same 306-name contract. Only the membership
+// column is input. Check each name against its source and the actual archive.
 fn definitions(
     h: Host,
     kernel: Map[String, bool],
     core: Map[String, bool],
 ) -> Map[String, bool] waits {
-    let rust = scan(
+    let required = scan(
         h,
-        "(?:fn |static (?:mut )?|export_name = \")(hirsel_core_\\w+)",
-        ["crates/hirsel-rt-kernel/src", "crates/hirsel-core-rt/src"],
+        "^(hirsel_core_\\w+)\\t\\w+\\tkernel\\+core-rt\\t",
+        ["\(KERNEL)/symbols.tsv"],
     )
-    let mut required: Map[String, bool] = map.new()
-    for (symbol, _) in rust {
-        let name = option.unwrap(string.strip_prefix(symbol, "hirsel_core_"))
-        if list.contains(
-            [
-                "capability_handle",
-                "capability_provider",
-                "data_decode",
-                "host_clock",
-                "media_drop",
-                "socket_drop",
-            ],
-            name,
-        ) {
-            continue
+    let shared = scan(
+        h,
+        "^pub fn (hirsel_core_\\w+)\\(",
+        ["\(KERNEL)/observed/charge.hirsel", "\(TLS)/bare/bytes.hirsel"],
+    )
+    for (symbol, _) in required {
+        if !has(kernel, symbol) && !has(core, symbol) && !has(shared, symbol) {
+            fail("missing runtime declaration \(symbol)")
         }
-        if name == "direct_yield"
-            || name == "foreign_resolve"
-            || name == "give_back_unit_root"
-            || name == "widen_unit_root" {
-            let path = if name == "direct_yield" || name == "foreign_resolve" {
-                "runtime/hirsel-direct-shells/kernel"
-            } else {
-                "tools/pack-host/native/kernel.hirsel"
-            }
-            assert(has(scan(h, "^pub fn (hirsel_core_\\w+)\\(", [clone(path)]), symbol))
-            continue
-        }
-        map.insert(mut required, clone(symbol), true)
     }
-    // These ABI entries now have only Hirsel declarations.
-    for name in [
-        "entry_sim_fs",
-        "entry_sim_net",
-        "entry_sim_random",
-        "foreign_deliver_float",
-        "foreign_empty",
-        "law_timing_init",
-        "os_run_recording_with_units",
-        "os_run_sim_world",
-        "sim_world_runtime",
-        "test_cores_root_drop",
-        "test_cores_root_new",
-        "test_flow_run",
-        "test_flow_run_pool",
-        "test_hold",
-        "test_ready_wait_backing",
-        "test_step_observe",
-        "test_step_report",
-        "test_sweep_begin",
-        "test_sweep_end",
-        "test_sweep_room",
+    for (
+        path,
+        names,
+    ) in [
+        ("\(DIRECT)/kernel", ["direct_yield", "foreign_resolve"]),
+        ("tools/pack-host/native/kernel.hirsel", ["give_back_unit_root", "widen_unit_root"]),
     ] {
-        let symbol = "hirsel_core_\(name)"
-        assert(has(kernel, symbol) || has(core, symbol))
-        map.insert(mut required, clone(symbol), true)
+        let exports = scan(h, "^pub fn (hirsel_core_\\w+)\\(", [clone(path)])
+        for name in names {
+            assert(has(exports, "hirsel_core_\(name)"))
+        }
     }
     take required
 }
@@ -234,18 +233,19 @@ fn symbols(h: Host) waits {
     )
     let core = scan(h, decl, ["runtime/hirsel-core-rt/bare"])
     let required = definitions(h, kernel, core)
-    let registry = scan(h, "\\b(hirsel_core_\\w+)", ["crates/hirsel-core-ids/src/native_import.rs"])
+    let registry = scan(
+        h,
+        "Row\\(symbol: \"(hirsel_core_\\w+)\"",
+        ["compiler/hirsel-packed-place/rows.hirsel"],
+    )
     let direct = task_names(h)
     let quoted = scan(
         h,
         "\"(hirsel_core_\\w+)\"",
-        [
-            "compiler/hirsel-compiler",
-            "compiler/hirsel-packed-place",
-            "crates/hirsel-core-layout/src/abi_layout.rs",
-            "crates/hirsel-core-layout/src/source_positions.rs",
-        ],
+        ["compiler/hirsel-compiler", "compiler/hirsel-packed-place"],
     )
+    assert(has(kernel, "hirsel_core_linked_source_table_v2"))
+    assert(has(kernel, "hirsel_core_logical_source_table_v1"))
     let found = archive_names(h)
     let mut all: Map[String, bool] = map.new()
     let mut refs: Map[String, bool] = map.new()

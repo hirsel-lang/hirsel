@@ -58,47 +58,15 @@ Discard the stage after any error.
   the byte length in a 64 KiB output buffer or zero on a size error.
   The caller supplies a valid observation kind and matching payload.
 
-## Atomic deletion checklist
+## Integration coverage
 
-1. Switch the installed `libexec/hirsel/prof` producer and both test inputs
-   in `tools/buck2/{distribution_gates.py,test_inputs.py,native_tests.bzl}`.
-   Preserve the sole UTF-8 JSON `prof_job::Job` argument, status 2 on
-   invocation failure, Capture outcome file (raw Exited or Failed), Attach
-   reporting, and Run, Replay and Rolling modes. Complete the multi-ring
-   timestamp merge, thread discovery, PMU selection and precision policy,
-   memory and flight observations, debug and auxiliary image staging, source
-   resolution, exclusive durable publication and native Darwin qualification. Exercise
-   installed run, attach, replay, rolling, report and query on each target.
-   The single-thread CPU-clock archive covers only the Linux capture path.
-2. Install the matching helper at `runtime/<target>/<hash>/hirsel-exec-helper`
-   through the distribution inventory and core-driver lookup. Provide
-   native arm64 Linux verification and native tests of the Darwin launch path.
-   Switch the embedder and READY identity together. Exercise real embedded
-   Exec grants, refusal and abandoned launches. Remove the displaced server,
-   export and source hash coupling in `hirsel-rt-host/src/host/exec_helper`.
-   Remove the special rules in `sync.py`, `rust_rules.bzl` and
-   `runtime_archives.bzl`. Keep standalone supervision while it has users.
-3. Replace the native-host archive members including the separately linked
-   pool opener. Preserve `hirsel_pack_open_pool`, hidden
-   `__hirsel_pool_address` and `__hirsel_open_bound`, Pure/Metered/Task
-   import filtering, the decode address, pool limits and per-name reuse.
-   Replace the shared Pack pools/runtime join against the image's own kernel.
-   Preserve `hirsel_core_slab_main` file identity, slab validation, symbol
-   resolution, installation, process name, shifted argv and status 103
-   refusal. Run archive link laws with and without Loader and run a slab.
-4. Delete all three crate directories with those switches. Remove their
-   layering registry entries and exceptions, runtime kit inputs, obsolete
-   test fixtures and generated targets. Regenerate the workspace lock,
-   distribution inventories and notices. Check for remaining reverse users
-   before pruning any dependency. The workspace uses the `crates/*` glob.
+The Linux archive test exercises single-thread CPU-clock capture. Installed
+profiler qualification also requires run, attach, replay, rolling, report
+and query on each target. Check multi-ring timestamp ordering, thread
+discovery, PMU selection and precision, memory and flight observations,
+debug and auxiliary images, source resolution and durable publication.
 
-| Removed crate | Direct internal edges removed (hirsel- prefix omitted) |
-| --- | --- |
-| prof | bundled, core-ids, guard, durable-publish, mod |
-| exec-helper | core-rt, rt-host |
-| native-host | code, compiler, core-ids, core-rt, mod, rt-kernel |
-
-The profiler also drops crc32fast, libc, object, sha2, serde_json and
-tempfile edges. Observation-format still has core-ir, native-link,
-rt-kernel, test-runner and optional core-rt users. Core-rt also links
-rt-host. Shared dependencies cannot be deleted from this cut alone.
+The [Exec helper](../hirsel-exec-helper/README.md) has its own startup
+identity and supervision tests. The [native archive tests](../hirsel-native-tests/archive.hirsel)
+exercise the pool opener and slab entry, including symbol visibility,
+loader selection and import filtering.

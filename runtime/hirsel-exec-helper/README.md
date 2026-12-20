@@ -65,9 +65,12 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
 rows and returns one master in bit zero. Pin bytes are seven u64 stamp
 fields (device, inode, size, mtime and ctime in seconds and nanoseconds)
-followed by 32 digest bytes. The READY test calculates the client fingerprint
-over wire, serve and client sources in order from the JOIN-capable embedder.
-The READY identity is `0.1.0-e901aa7e88edb9d3`. Change both endpoints together.
+followed by 32 digest bytes.
+
+The READY identity is `0.1.0-e901aa7e88edb9d3`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+passes these 22 bytes to the [client](tests/client.hirsel) for comparison
+with the helper's first frame. Change the protocol identity, helper and
+[supervisor](../tests/fullstack/supervise.hirsel) together.
 
 The session reserves 8 MiB per incoming frame including its prefix and
 16 MiB for pointer vectors. Malformed or oversized frames end the session.
