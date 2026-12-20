@@ -16,6 +16,7 @@ pub type Action =
 pub type Effect: key =
     Installed
     | Activated
+    | RolledBack
     | AlreadyActive
     | Retained(String)
     | Eligible
@@ -105,11 +106,139 @@ fn heads(state: Dir) -> Result[Heads, String] waits {
     }
 }
 
+pub type Step: key =
+    Initialize
+    | Validate
+    | Extract
+    | RememberSelection
+    | PublishGeneration
+    | SelectDefault
+    | UpdateCurrent
+    | Withdraw
+
+pub type Visibility: key = Unchanged | Visible | Unsynced | Unknown
+
+pub type Problem {
+    step: Step,
+    message: String,
+    generation: Visibility,
+    selection: Visibility,
+    current: Visibility,
+    retained: List[String],
+    unsynced_file: Option[String],
+    replacement: Option[std.file.ReplaceError],
+}
+
+pub fn problem(step: Step) -> std.failure.Failure[Problem] {
+    std.failure.new(
+        Problem(
+            step: step,
+            message: "",
+            generation: Unchanged,
+            selection: Unchanged,
+            current: Unchanged,
+            retained: [],
+            unsynced_file: None,
+            replacement: None,
+        ),
+        std.failure.Unchanged,
+    )
+}
+
+fn step_name(step: Step) -> String {
+    match step {
+        Initialize => "initialize",
+        Validate => "validate",
+        Extract => "extract",
+        RememberSelection => "retain_selection",
+        PublishGeneration => "publish_generation",
+        SelectDefault => "select_default",
+        UpdateCurrent => "update_current",
+        Withdraw => "withdraw",
+    }
+}
+
+fn visibility(v: Visibility) -> String {
+    match v {
+        Unchanged => "unchanged",
+        Visible => "visible",
+        Unsynced => "unsynced",
+        Unknown => "unknown",
+    }
+}
+
+pub fn describe(f: std.failure.Failure[Problem]) -> String {
+    let p = view f.primary
+    let mut msg = "\(p.message) (\(step_name(p.step)), effect \(std.failure.effect_name(f.effect)), generation \(visibility(p.generation)), default \(visibility(p.selection)), current \(visibility(p.current)))"
+    for path in p.retained {
+        string.push(mut msg, "\nretained \(path)")
+    }
+    if let Some(path) = p.unsynced_file {
+        string.push(mut msg, "\nnot synced: \(path)")
+    }
+    string.push(mut msg, std.failure.context(f))
+    take msg
+}
+
+pub fn details(f: std.failure.Failure[Problem]) -> String {
+    let p = view f.primary
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "step", step_name(p.step))
+    std.json.builder_field_str(mut b, "generation", visibility(p.generation))
+    std.json.builder_field_str(mut b, "default", visibility(p.selection))
+    std.json.builder_field_str(mut b, "current", visibility(p.current))
+    std.json.builder_field_opt_str(mut b, "unsynced_file", p.unsynced_file)
+    std.json.builder_field_bool(mut b, "truncated", f.truncated)
+    std.json.builder_key(mut b, "retained")
+    std.json.begin_array(mut b)
+    for path in p.retained {
+        std.json.builder_string(mut b, path)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_key(mut b, "cleanup")
+    std.json.begin_array(mut b)
+    for item in f.cleanup {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "step", item.step)
+        std.json.builder_field_str(mut b, "resource", item.resource)
+        std.json.builder_field_str(mut b, "reason", item.reason)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn replace_record(
+    d: Dir,
+    name: String,
+    data: Bytes,
+    mut f: std.failure.Failure[Problem],
+) -> Result[(), std.file.ReplaceError] waits {
+    match std.file.replace(d, name, data) {
+        Ok(()) => Ok(()),
+        Error(inner) => {
+            for item in inner.cleanup {
+                std.failure.add(mut f, item.step, item.resource, item.reason)
+            }
+            f.truncated = f.truncated || inner.truncated
+            if let Unsynced(_) = inner.primary {
+                f.primary.unsynced_file = Some(clone(name))
+            }
+            f.primary.replacement = Some(clone(inner.primary))
+            Error(clone(inner.primary))
+        },
+    }
+}
+
 fn commit(
     state: Dir,
     next: String,
     expected: Option[String],
     rollback: bool,
+    mut f: std.failure.Failure[Problem],
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
 ) -> Result[Effect, String] waits {
     let before = heads(state)?
     if before.current == Some(clone(next)) {
@@ -127,12 +256,21 @@ fn commit(
     std.json.builder_field_opt_str(mut out, "previous", before.current)
     std.json.end_object(mut out)
     let raw = std.json.finish_builder(take out)
-    match std.file.replace(state, "default.json", string.as_bytes(raw)) {
-        Ok(()) => Ok(Activated),
-        Error(f) => match f.primary {
-            NotReplaced(_) => Error("default not replaced\(std.failure.context(f))"),
-            Unsynced(_) => Error("default replaced but not synced"),
-        },
+    let result = replace_record(state, "default.json", string.as_bytes(raw), mut f)
+    if let Error(NotReplaced(_)) = result {
+        return Error("default not replaced")
+    }
+    f.effect = std.failure.Committed
+    f.primary.selection = Unsynced
+    if let Error(Unsynced(_)) = result {
+        return Error("default replaced but not synced")
+    }
+    checkpoint(DefaultSync)?
+    f.primary.selection = Visible
+    if rollback {
+        Ok(RolledBack)
+    } else {
+        Ok(Activated)
     }
 }
 
@@ -143,7 +281,9 @@ pub type Barrier: key =
     | PublishBefore
     | PublishAfter
     | CommitBefore
+    | DefaultSync
     | CommitAfter
+    | CleanupStage
 
 pub fn proceed(_point: Barrier) -> Result[(), String] waits {
     Ok(())
@@ -155,29 +295,204 @@ pub fn record_only(_change: Current) -> Result[(), String] waits {
     Ok(())
 }
 
-fn select_generation(
+fn manager_link(
+    home: Dir,
+    name: String,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[Option[String], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(home, mut entries, None) ?=> |_| "cannot inspect manager links"
+    for entry in entries {
+        if entry.name == name {
+            let Alias(
+                take path,
+            ) = (
+                access(home, "", name, LinkTarget, b"")
+                    ?=> |_| "occupied manager path or unreadable link"
+            ) else {
+                return Error("invalid manager link")
+            }
+            return Ok(Some(take path))
+        }
+    }
+    Ok(None)
+}
+
+fn owns_link(
+    home: Dir,
     state: Dir,
+    prefix: String,
+    owner: String,
+    path: String,
+    record: Option[String],
+) -> Result[bool, String] waits {
+    let Some(id) = record else {
+        return Ok(false)
+    }
+    let Some(rest) = string.strip_prefix(path, "toolchains/") else {
+        return Ok(false)
+    }
+    let Some((tag, tail)) = string.split_once(rest, "/") else {
+        return Ok(false)
+    }
+    let Some((platform, hash)) = string.split_once(tail, "/") else {
+        return Ok(false)
+    }
+    let Some(version) = string.strip_prefix(tag, "v") else {
+        return Ok(false)
+    }
+    if !std.path.is_name(tag) || !std.path.is_name(platform) || !hex_text(hash, 64) {
+        return Ok(false)
+    }
+    let receipt = installation_receipt(owner, prefix, version, platform, hash)
+    if read(home, "\(path)/install-receipt.json", 1048576)? != receipt {
+        return Ok(false)
+    }
+    let key = "generation-\(std.sha256.hex(string.as_bytes(tag))).json"
+    let raw = read(state, key, 1048576)?
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid generation history"
+        Ok(
+            unique(doc)
+                && text(doc, "tag") == Some(clone(tag))
+                && text(doc, "archive") == Some(clone(hash))
+                && text(doc, "record") == Some(clone(id)),
+        )
+    }
+}
+
+fn check_pending(
+    home: Dir,
+    id: String,
     target: String,
+    receipt: String,
+    expected: Heads,
+    prior: Option[String],
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[(), String] waits {
+    let reopened = host.open_dir(home, ".install") ?=> |_| "cannot reopen manager"
+    let selected = heads(reopened)?
+    if owner_id(reopened)? != id
+        || selected.current != expected.current
+        || selected.previous != expected.previous
+        || read(home, "\(target)/install-receipt.json", 1048576)? != receipt
+        || manager_link(home, "current", access)? != prior
+        || manager_link(home, ".current-next", access)? != Some(clone(target)) {
+        return Error("activation changed before launcher publication")
+    }
+    Ok(())
+}
+
+fn select_generation(
+    home: Dir,
+    state: Dir,
+    prefix: String,
+    id: String,
+    target: String,
+    receipt: String,
     record: String,
     expected: Option[String],
     rollback: bool,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
     current: scoped fn(Current) -> Result[(), String] waits,
     checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
+    mut f: std.failure.Failure[Problem],
 ) -> Result[Effect, String] waits {
-    current(Stage(clone(target)))?
-    if let Error(take why) = checkpoint(CommitBefore) {
-        let _ = current(Discard)
-        return Error(take why)
+    f.primary.step = SelectDefault
+    f.effect = std.failure.Possible
+    f.primary.selection = Unknown
+    let before = heads(state)?
+    f.primary.selection = Unchanged
+    f.primary.current = Unknown
+    let active = before.current == Some(clone(record))
+    let pending = manager_link(home, ".current-next", access)?
+    let prior = manager_link(home, "current", access)?
+    if option.is_some(pending) && (!active || pending != Some(clone(target))) {
+        return Error("conflicting pending activation")
     }
-    let effect = match commit(state, record, expected, rollback) {
-        Ok(take ok) => take ok,
-        Error(take why) => {
-            let _ = current(Discard)
-            return Error(take why)
+    if active && prior == Some(clone(target)) && pending == None {
+        return Ok(AlreadyActive)
+    }
+    if let Some(old) = prior {
+        let owner = if active {
+            clone(before.previous)
+        } else {
+            clone(before.current)
+        }
+        if !owns_link(home, state, prefix, id, old, owner)? {
+            return Error("conflicting current launcher")
+        }
+    }
+    f.effect = std.failure.Unchanged
+    f.primary.current = Unchanged
+    if !active && before.current != expected {
+        return Error("default changed during resolution")
+    }
+    if !active && rollback && before.previous != Some(clone(record)) {
+        return Error("not the previous generation")
+    }
+    if pending == None {
+        current(Stage(clone(target)))?
+    }
+    let mut effect: Effect = AlreadyActive
+    if !active {
+        let select = scoped fn(
+            mut report: std.failure.Failure[Problem],
+        ) -> Result[Effect, String] waits {
+            checkpoint(CommitBefore)?
+            check_pending(home, id, target, receipt, before, prior, access)?
+            commit(state, record, expected, rollback, mut report, checkpoint)
+        }
+        match select(mut f) {
+            Ok(take changed) => {
+                effect = take changed
+            },
+            Error(take why) => {
+                if f.effect == std.failure.Unchanged {
+                    match check_pending(home, id, target, receipt, before, prior, access) {
+                        Error(reason) => {
+                            f.effect = std.failure.Possible
+                            f.primary.current = Unknown
+                            std.failure.add(mut f, "verify before discard", ".current-next", reason)
+                        },
+                        Ok(()) => {
+                            if let Error(reason) = current(Discard) {
+                                std.failure.add(mut f, "discard", ".current-next", reason)
+                            }
+                        },
+                    }
+                }
+                return Error(take why)
+            },
+        }
+        checkpoint(CommitAfter)?
+    }
+    f.primary.step = UpdateCurrent
+    f.primary.current = Unknown
+    if active {
+        f.effect = std.failure.Possible
+    }
+    let selected = Heads(
+        current: Some(clone(record)),
+        previous: if active {
+            clone(before.previous)
+        } else {
+            clone(before.current)
         },
+    )
+    check_pending(home, id, target, receipt, selected, prior, access)?
+    if active {
+        host.sync_dir(state) ?=> |_| "cannot sync selected default"
+    }
+    f.primary.current = Unchanged
+    if active {
+        f.effect = std.failure.Unchanged
     }
     current(Publish)?
-    checkpoint(CommitAfter)?
+    f.effect = std.failure.Committed
+    f.primary.current = Unsynced
+    host.sync_dir(home) ?=> |_| "current replaced but not synced"
+    f.primary.current = Visible
     Ok(take effect)
 }
 
@@ -399,10 +714,7 @@ fn ensure_dir(d: Dir, name: String) -> Result[Dir, String] waits {
     Ok(child)
 }
 
-fn lock_file(d: Dir, name: String, create: bool) -> Result[HostFile, String] waits {
-    if create && absent(d, name)? {
-        std.file.replace(d, name, b"") ?=> |_| "cannot create private lock"
-    }
+fn lock_file(d: Dir, name: String) -> Result[HostFile, String] waits {
     let c = host.component(clone(string.as_bytes(name))) ?=> |_| "invalid lock name"
     Ok(open_release_regular(d, c) ?=> |_| "cannot open lock")
 }
@@ -415,9 +727,14 @@ fn clean(d: Dir, name: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn retain(d: Dir, name: String, content: String) -> Result[(), String] waits {
+fn retain(
+    d: Dir,
+    name: String,
+    content: String,
+    mut f: std.failure.Failure[Problem],
+) -> Result[(), String] waits {
     if absent(d, name)? {
-        std.file.replace(d, name, string.as_bytes(content)) ?=> |_| "cannot publish \(name)"
+        replace_record(d, name, string.as_bytes(content), mut f) ?=> |_| "cannot publish \(name)"
     } else if read(d, name, string.byte_len(content))? != content {
         return Error("changed \(name)")
     }
@@ -444,13 +761,17 @@ fn valid_prefix(prefix: String) -> bool {
     true
 }
 
-fn initialize_state(home: Dir, id: String) -> Result[String, String] waits {
+fn initialize_state(
+    home: Dir,
+    id: String,
+    mut f: std.failure.Failure[Problem],
+) -> Result[String, String] waits {
     if !hex_text(id, 32) {
         return Error("invalid manager identity")
     }
     if !absent(home, ".install")? {
         let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
-        let mut lock = lock_file(state, "lock", false)?
+        let mut lock = lock_file(state, "lock")?
         if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
             return Error("manager busy")
         }
@@ -465,11 +786,12 @@ fn initialize_state(home: Dir, id: String) -> Result[String, String] waits {
     string.push(mut name, ".hirsel-manager-")
     let state = host.mkdtemp(home, mut name) ?=> |_| "cannot stage manager state"
     let publish = scoped fn() -> Result[(), String] waits {
-        let mut lock = lock_file(state, "lock", true)?
+        replace_record(state, "lock", b"", mut f) ?=> |_| "cannot create private lock"
+        let mut lock = lock_file(state, "lock")?
         if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
             return Error("manager busy")
         }
-        retain(state, "owner.json", "{\"v\":2,\"install_id\":\"\(id)\"}\n")?
+        retain(state, "owner.json", "{\"v\":2,\"install_id\":\"\(id)\"}\n", mut f)?
         let mut current: List[std.dir.Entry] = []
         std.dir.list(home, mut current, None) ?=> |_| "cannot inspect prefix"
         if list.len(current) != 1 || current[0].name != name {
@@ -479,7 +801,9 @@ fn initialize_state(home: Dir, id: String) -> Result[String, String] waits {
         Ok(())
     }
     if let Error(why) = publish() {
-        clean(home, name)?
+        if let Error(reason) = clean(home, name) {
+            std.failure.add(mut f, "remove manager stage", name, reason)
+        }
         return Error(clone(why))
     }
     host.sync_dir(home) ?=> |_| "manager published but not synced"
@@ -492,14 +816,22 @@ pub fn initialize(
     prefix: String,
     user_home: String,
     random: Random,
-) -> Result[String, String] waits {
+) -> Result[String, std.failure.Failure[Problem]] waits {
+    let mut f = problem(Initialize)
     if !valid_prefix(prefix) || prefix == user_home {
-        return Error("invalid install prefix")
+        f.primary.message = "invalid install prefix"
+        return Error(take f)
     }
     let mut raw: Bytes = []
     list.fill(mut raw, 16, 0)
     host.random(random, mut raw)
-    initialize_state(home, std.hex.encode(raw))
+    match initialize_state(home, std.hex.encode(raw), mut f) {
+        Ok(take owner) => Ok(take owner),
+        Error(take why) => {
+            f.primary.message = take why
+            Error(take f)
+        },
+    }
 }
 
 pub type CatalogPhase = Recheck | Remember
@@ -526,50 +858,60 @@ fn protection(
     Ok(None)
 }
 
-/// The caller supplies an owned manager home and a signed catalog selection.
-/// The smoke check runs before publication with the generation lease held.
-pub fn transaction(
+pub fn transaction_with(
     home: Dir,
     prefix: String,
     release: Release,
     action: Action,
-    catalog: scoped fn(Dir, CatalogPhase) -> Result[(), String] waits,
+    catalog: scoped fn(
+        Dir,
+        CatalogPhase,
+        mut std.failure.Failure[Problem],
+    ) -> Result[(), String] waits,
     equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
-    smoke: scoped fn(Dir, String, String) -> Result[(), String] waits,
-) -> Result[Effect, String] waits {
-    transaction_with(
+    smoke: scoped fn(Dir, String, String, String, Bytes) -> Result[(), String] waits,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+    current: scoped fn(Current) -> Result[(), String] waits,
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
+) -> Result[Effect, std.failure.Failure[Problem]] waits {
+    let mut f = problem(Validate)
+    match apply(
         home,
         prefix,
         release,
         action,
         catalog,
         equivalent,
-        scoped fn(
-            root: Dir,
-            _base: String,
-            version: String,
-            target_name: String,
-            _image: Bytes,
-        ) -> Result[(), String] waits {
-            smoke(root, version, target_name)
+        smoke,
+        access,
+        current,
+        checkpoint,
+        mut f,
+    ) {
+        Ok(take effect) => Ok(take effect),
+        Error(take why) => {
+            f.primary.message = take why
+            Error(take f)
         },
-        dir_access,
-        record_only,
-        proceed,
-    )
+    }
 }
 
-pub fn transaction_with(
+fn apply(
     home: Dir,
     prefix: String,
     release: Release,
     action: Action,
-    catalog: scoped fn(Dir, CatalogPhase) -> Result[(), String] waits,
+    catalog: scoped fn(
+        Dir,
+        CatalogPhase,
+        mut std.failure.Failure[Problem],
+    ) -> Result[(), String] waits,
     equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
     smoke: scoped fn(Dir, String, String, String, Bytes) -> Result[(), String] waits,
     access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
     current: scoped fn(Current) -> Result[(), String] waits,
     checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
+    mut f: std.failure.Failure[Problem],
 ) -> Result[Effect, String] waits {
     if !valid_prefix(prefix)
         || !std.path.is_name(release.tag)
@@ -591,15 +933,19 @@ pub fn transaction_with(
     }
     let install = option.is_some(incoming)
     let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
-    let mut lock = lock_file(state, "lock", false)?
+    let mut lock = lock_file(state, "lock")?
     if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
         return Error("manager busy")
     }
     let id = owner_id(state)?
-    catalog(state, Recheck)?
+    catalog(state, Recheck, mut f)?
     let hash = std.sha256.hex_of(release.archive)
     let record = std.sha256.hex_of(release.record)
-    let mut lease = lock_file(state, "lease-\(hash)", install)?
+    let lease_name = "lease-\(hash)"
+    if install && absent(state, lease_name)? {
+        replace_record(state, lease_name, b"", mut f) ?=> |_| "cannot create private lock"
+    }
+    let mut lease = lock_file(state, lease_name)?
     if !(host.try_lock(mut lease) ?=> |_| "cannot lock generation") {
         return Ok(Retained("leased"))
     }
@@ -640,27 +986,38 @@ pub fn transaction_with(
             let staging = "staging-generation"
             clean(parent_dir, staging)?
             let stage_path = "\(path)/\(staging)"
+            f.primary.step = Extract
             checkpoint(ExtractBefore)?
-            let root = extract_at(parent_dir, staging, tree, stage_path, access)?
+            let root = extract_at(parent_dir, staging, tree, stage_path, access, mut f)?
+            f.primary.step = PublishGeneration
             let published = scoped fn() -> Result[(), String] waits {
                 checkpoint(ExtractAfter)?
                 let image = release_file(tree, "hirsel", true)?
                 smoke(root, stage_path, version, release.host, image)?
-                retain(root, "install-receipt.json", receipt)?
+                retain(root, "install-receipt.json", receipt, mut f)?
                 verify_tree(root, tree, receipt, stage_path, access)?
-                catalog(state, Remember)?
-                retain(inventories, "\(hash).json", members)?
-                retain(state, key, history)?
+                retain(inventories, "\(hash).json", members, mut f)?
+                retain(state, key, history, mut f)?
                 checkpoint(PublishBefore)?
                 host.rename_dir(parent_dir, staging, hash) ?=> |_| "cannot publish generation"
-                host.sync_dir(parent_dir) ?=> |_| "generation published but not synced"
-                checkpoint(PublishAfter)?
                 Ok(())
             }
-            if let Error(why) = published() {
-                clean(parent_dir, staging)?
-                return Error(clone(why))
+            if let Error(take why) = published() {
+                let cleanup = scoped fn() -> Result[(), String] waits {
+                    checkpoint(CleanupStage)?
+                    clean(parent_dir, staging)
+                }
+                if let Error(reason) = cleanup() {
+                    std.failure.add(mut f, "remove generation stage", stage_path, reason)
+                }
+                return Error(take why)
             }
+            f.primary.generation = Unsynced
+            host.sync_dir(parent_dir) ?=> |_| "generation published but not synced"
+            f.primary.generation = Visible
+            checkpoint(PublishAfter)?
+            f.primary.step = RememberSelection
+            catalog(state, Remember, mut f)?
             return Ok(Installed)
         }
     }
@@ -671,30 +1028,44 @@ pub fn transaction_with(
         return Error("generation history or inventory changed")
     }
     verify_tree(root, tree, receipt, "\(path)/\(hash)", access)?
+    f.primary.generation = Visible
     match action {
         Install(_) => {
-            catalog(state, Remember)?
+            f.primary.step = RememberSelection
+            catalog(state, Remember, mut f)?
             Ok(Installed)
         },
         Activate(
             expected,
         ) => select_generation(
-            state, "\(path)/\(hash)",
+            home,
+            state,
+            prefix,
+            id, "\(path)/\(hash)",
+            receipt,
             record,
             expected,
             false,
+            access,
             current,
             checkpoint,
+            mut f,
         ),
         Rollback(
             expected,
         ) => select_generation(
-            state, "\(path)/\(hash)",
+            home,
+            state,
+            prefix,
+            id, "\(path)/\(hash)",
+            receipt,
             record,
             Some(clone(expected)),
             true,
+            access,
             current,
             checkpoint,
+            mut f,
         ),
         Collect(dry: dry, quiescent: quiet) => {
             if !quiet && !leases {
@@ -703,10 +1074,14 @@ pub fn transaction_with(
             if dry {
                 return Ok(Eligible)
             }
+            f.primary.step = Withdraw
             let trash = "collecting-generation"
             clean(parent_dir, trash)?
             host.rename_dir(parent_dir, hash, trash) ?=> |_| "cannot withdraw generation"
+            f.effect = std.failure.Committed
+            f.primary.generation = Unsynced
             host.sync_dir(parent_dir) ?=> |_| "cannot sync withdrawal"
+            f.primary.generation = Unchanged
             clean(parent_dir, trash)?
             Ok(Collected)
         },

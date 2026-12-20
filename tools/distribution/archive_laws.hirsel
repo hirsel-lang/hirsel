@@ -204,39 +204,20 @@ fn exercise_manager(d: Dir) waits {
     let a = std.sha256.hex_of([10u8; 32])
     let b = std.sha256.hex_of([11u8; 32])
     let c = std.sha256.hex_of([12u8; 32])
-    let observe = scoped fn(change: Current) -> Result[(), String] waits {
-        match change {
-            Stage(_) => {
-                std.file.write(d, "pending", b"staged") ?=> |_| "cannot stage"
-            },
-            Discard => {
-                host.remove(d, "pending") ?=> |_| "cannot discard"
-            },
-            Publish => {
-                host.rename(d, "pending", "current") ?=> |_| "cannot publish"
-            },
-        }
-        Ok(())
-    }
-    let full = scoped fn(point: Barrier) -> Result[(), String] waits {
-        assert(point == CommitBefore)
-        Error("no space")
-    }
-    assert(select_generation(d, "a", a, None, false, observe, full) == Error("no space"))
-    assert(result.unwrap(absent(d, "pending")) && result.unwrap(absent(d, "default.json")))
-    assert(select_generation(d, "a", a, None, false, observe, proceed) == Ok(Activated))
-    assert(result.unwrap(read(d, "current", 6)) == "staged")
-    assert(commit(d, b, Some(clone(c)), false) == Error("default changed during resolution"))
-    assert(commit(d, b, Some(clone(a)), false) == Ok(Activated))
-    assert(commit(d, b, Some(clone(a)), false) == Ok(AlreadyActive))
-    assert(commit(d, c, Some(clone(b)), true) == Error("not the previous generation"))
+    assert(commit_default(d, a, None, false) == Ok(Activated))
+    assert(
+        commit_default(d, b, Some(clone(c)), false) == Error("default changed during resolution"),
+    )
+    assert(commit_default(d, b, Some(clone(a)), false) == Ok(Activated))
+    assert(commit_default(d, b, Some(clone(a)), false) == Ok(AlreadyActive))
+    assert(commit_default(d, c, Some(clone(b)), true) == Error("not the previous generation"))
     let before = result.unwrap(heads(d))
     assert(before.current == Some(clone(b)) && before.previous == Some(clone(a)))
-    assert(commit(d, a, Some(clone(b)), true) == Ok(Activated))
+    assert(commit_default(d, a, Some(clone(b)), true) == Ok(RolledBack))
     let after = result.unwrap(heads(d))
     assert(after.current == Some(clone(a)) && after.previous == Some(clone(b)))
     result.unwrap(std.file.write(d, "default.json", b"{}"))
-    let Error(_) = commit(d, c, None, false) else {
+    let Error(_) = commit_default(d, c, None, false) else {
         fail("overwrote unreadable state")
     }
     assert(result.unwrap(read(d, "default.json", 20)) == "{}")
@@ -323,8 +304,7 @@ fn exercise_manager(d: Dir) waits {
         transaction(d, "/tools", release, Activate(None), admit, different, refuse)
             == Error("missing generation"),
     )
-    let mut shared = result
-        .unwrap(lock_file(state, "lease-\(std.sha256.hex_of(release.archive))", false))
+    let mut shared = result.unwrap(lock_file(state, "lease-\(std.sha256.hex_of(release.archive))"))
     assert(result.unwrap(host.try_lock_shared(mut shared)))
     let collect = Collect(dry: false, quiescent: true)
     assert(
@@ -332,7 +312,7 @@ fn exercise_manager(d: Dir) waits {
             == Ok(Retained("leased")),
     )
     drop(take shared)
-    assert(commit(state, a, None, false) == Ok(Activated))
+    assert(commit_default(state, a, None, false) == Ok(Activated))
     let aliases = scoped fn(_d: Dir, id: String) -> Result[bool, String] waits {
         Ok(id == a)
     }
@@ -340,7 +320,7 @@ fn exercise_manager(d: Dir) waits {
         transaction(d, "/tools", release, collect, admit, aliases, refuse)
             == Ok(Retained("default")),
     )
-    assert(commit(state, b, Some(clone(a)), false) == Ok(Activated))
+    assert(commit_default(state, b, Some(clone(a)), false) == Ok(Activated))
     assert(
         transaction(d, "/tools", release, collect, admit, aliases, refuse)
             == Ok(Retained("previous")),
@@ -467,19 +447,19 @@ fn manager_start(home: Dir) waits {
     let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     result.unwrap(std.file.write(home, "personal", b"data"))
-    assert(initialize_state(home, a) == Error("unowned nonempty prefix"))
+    assert(start_manager(home, a) == Error("unowned nonempty prefix"))
     assert(result.unwrap(absent(home, ".install")))
     assert(result.unwrap(read(home, "personal", 4)) == "data")
     result.unwrap(host.remove(home, "personal"))
-    assert(initialize_state(home, a) == Ok(clone(a)))
-    assert(initialize_state(home, b) == Ok(clone(a)))
+    assert(start_manager(home, a) == Ok(clone(a)))
+    assert(start_manager(home, b) == Ok(clone(a)))
     let state = result.unwrap(host.open_dir(home, ".install"))
-    let mut lock = result.unwrap(lock_file(state, "lock", false))
+    let mut lock = result.unwrap(lock_file(state, "lock"))
     assert(result.unwrap(host.try_lock(mut lock)))
-    assert(initialize_state(home, b) == Error("manager busy"))
+    assert(start_manager(home, b) == Error("manager busy"))
     drop(take lock)
     result.unwrap(std.file.write(state, "owner.json", b"{}"))
-    assert(initialize_state(home, b) == Error("invalid owner"))
+    assert(start_manager(home, b) == Error("invalid owner"))
     assert(result.unwrap(read(state, "owner.json", 2)) == "{}")
 }
 
@@ -516,7 +496,7 @@ fn check_publication(d: Dir) waits {
         result.unwrap(std.file.write(d, "source", data))
         let mut src = result.unwrap(host.open(d, "source", Read))
         let Error(
-            NotPublished(why),
+            std.failure.Failure(primary: NotPublished(why), ..),
         ) = publish_verified(d, "asset", abc(), mut src, read_file_chunk) else {
             fail("published invalid artifact")
         }
@@ -533,11 +513,15 @@ fn check_publication(d: Dir) waits {
         offset = 3
         Ok(())
     }
-    let Error(NotPublished(path)) = publish_verified(d, "bad/path", abc(), mut at, broken) else {
+    let Error(
+        std.failure.Failure(primary: NotPublished(path), ..),
+    ) = publish_verified(d, "bad/path", abc(), mut at, broken) else {
         fail("accepted nested destination")
     }
     assert(path == "invalid artifact name" && at == 0)
-    let Error(NotPublished(reason)) = publish_verified(d, "asset", abc(), mut at, broken) else {
+    let Error(
+        std.failure.Failure(primary: NotPublished(reason), ..),
+    ) = publish_verified(d, "asset", abc(), mut at, broken) else {
         fail("published before EOF")
     }
     assert(reason == "connection lost" && at == 3)
@@ -547,12 +531,32 @@ fn check_publication(d: Dir) waits {
     result.unwrap(host.mkdir(d, "directory"))
     let mut src = result.unwrap(host.open(d, "source", Read))
     let Error(
-        NotPublished(rename),
+        std.failure.Failure(primary: NotPublished(rename), ..),
     ) = publish_verified(d, "directory", abc(), mut src, read_file_chunk) else {
         fail("replaced a directory")
     }
     assert(rename == "cannot publish artifact")
     assert(list.len(result.unwrap(manager_entries(d))) == 3)
+    let removed = scoped fn(mut _offset: u64, mut _buf: Bytes) -> Result[(), String] waits {
+        for entry in result.unwrap(manager_entries(d)) {
+            if string.starts_with(entry.name, ".artifact-") {
+                result.unwrap(host.remove(d, entry.name))
+                return Error("cancelled transfer")
+            }
+        }
+        fail("missing temporary file")
+    }
+    let Error(f) = publish_verified(d, "asset", abc(), mut at, removed) else {
+        fail("published cancelled transfer")
+    }
+    let NotPublished(cause) = f.primary else {
+        fail("unexpected sync loss")
+    }
+    assert(cause == "cancelled transfer" && f.effect == std.failure.Unchanged)
+    assert(list.len(f.cleanup) == 1 && f.cleanup[0].step == "remove")
+    assert(string.starts_with(f.cleanup[0].resource, ".artifact-"))
+    assert(string.contains(publication_error(f, "asset"), "cannot remove staged artifact"))
+    assert(result.unwrap(read(d, "asset", 3)) == "old")
     let mut good = result.unwrap(host.open(d, "source", Read))
     result.unwrap(publish_verified(d, "asset", abc(), mut good, read_file_chunk))
     assert(result.unwrap(read(d, "asset", 3)) == "abc")
@@ -570,7 +574,7 @@ fn verified_publication(tasks: Tasks) -> Result[(), ()] waits {
 }
 
 fn check_cached_archive(home: Dir) waits {
-    let _ = result.unwrap(initialize_state(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
     let expected = Artifact(
         size: 65537,
         sha256: result
@@ -673,4 +677,528 @@ fn kit_pins_bind_contents_and_metadata() {
     let mut limits = DEFAULT
     limits.member = 2
     assert(result.is_err(build_kit([file("bin", b"abc")], limits)))
+}
+
+@test
+fn ordered_cleanup_diagnostics() {
+    let mut f = std.failure.new(CommitBefore, std.failure.Unchanged)
+    let mut name = string.new()
+    for _ in 0u64 .. 171 {
+        string.push(mut name, "界")
+    }
+    std.failure.add(mut f, "discard", name, "permission denied")
+    assert(f.truncated && string.byte_len(f.cleanup[0].resource) == 510)
+    for i in 1u64 .. 20 {
+        std.failure.add(mut f, "restore", "file-\(i)", "no space")
+    }
+    assert(f.primary == CommitBefore && std.failure.effect_name(f.effect) == "none")
+    assert(list.len(f.cleanup) == 16 && f.cleanup[15].resource == "file-15")
+    assert(string.ends_with(std.failure.context(f), "cleanup diagnostics truncated"))
+}
+
+/// The caller supplies an owned manager home and a signed catalog selection.
+/// The smoke check runs before publication with the generation lease held.
+fn transaction(
+    home: Dir,
+    prefix: String,
+    release: Release,
+    action: Action,
+    catalog: scoped fn(Dir, CatalogPhase) -> Result[(), String] waits,
+    equivalent: scoped fn(Dir, String) -> Result[bool, String] waits,
+    smoke: scoped fn(Dir, String, String) -> Result[(), String] waits,
+) -> Result[Effect, String] waits {
+    Ok(
+        transaction_with(
+            home,
+            prefix,
+            release,
+            action,
+            scoped fn(
+                d: Dir,
+                phase: CatalogPhase,
+                mut _f: std.failure.Failure[Problem],
+            ) -> Result[(), String] waits {
+                catalog(d, phase)
+            },
+            equivalent,
+            scoped fn(
+                root: Dir,
+                _base: String,
+                version: String,
+                target_name: String,
+                _image: Bytes,
+            ) -> Result[(), String] waits {
+                smoke(root, version, target_name)
+            },
+            dir_access,
+            record_only,
+            proceed,
+        )
+            ?=> |f| clone(f.primary.message),
+    )
+}
+
+fn commit_default(
+    state: Dir,
+    record: String,
+    expected: Option[String],
+    rollback: bool,
+) -> Result[Effect, String] waits {
+    let mut f = problem(SelectDefault)
+    commit(state, record, expected, rollback, mut f, proceed)
+}
+
+fn start_manager(home: Dir, id: String) -> Result[String, String] waits {
+    let mut f = problem(Initialize)
+    initialize_state(home, id, mut f)
+}
+
+type Fault: key =
+    Control
+    | Cancel
+    | Refuse
+    | Full
+    | Published
+    | Partial
+    | LostSync
+    | Interrupted
+    | LinkFailure
+    | Conflict
+
+type Model {
+    published: bool,
+    selected: bool,
+    current: bool,
+    staged: bool,
+}
+
+fn predict(fault: Fault) -> Model {
+    let published = fault != Cancel && fault != Full
+    let selected = published && fault != Published && fault != Partial && fault != Refuse
+    Model(
+        published: published,
+        selected: selected,
+        current: fault == Control,
+        staged: fault == Refuse || (selected && fault != Control),
+    )
+}
+
+fn fixture_access(
+    root: Dir,
+    _base: String,
+    path: String,
+    op: FileOp,
+    data: Bytes,
+) -> Result[FileInfo, String] waits {
+    match op {
+        WriteProgram => {
+            std.file.write(root, path, data) ?=> |_| "cannot write fixture"
+            Ok(Written)
+        },
+        FileMode(
+            _,
+        ) => Ok(Mode(
+            path == "hirsel"
+                || path == "runtime/helper"
+                || string.starts_with(path, "bin/")
+                || string.starts_with(path, "libexec/"),
+        )),
+        LinkTarget => Ok(Alias(read(root, path, 4096)?)),
+        WriteAlias => fail("unexpected archive link"),
+    }
+}
+
+fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
+    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let _ = result.unwrap(start_manager(home, owner))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    result.unwrap(std.file.write(home, "personal", b"mine"))
+    let path = "toolchains/\(release.tag)/\(release.host)/\(std.sha256.hex_of(release.archive))"
+    let id = std.sha256.hex_of(release.record)
+    let model = predict(fault)
+    let mut probes = 0u64
+    let mut publishes = 0u64
+    let mut discards = 0u64
+    let run = scoped fn(
+        action: Action,
+        inject: Fault,
+    ) -> Result[Effect, std.failure.Failure[Problem]] waits {
+        transaction_with(
+            home,
+            "/tools",
+            release,
+            action,
+            scoped fn(
+                _dir: Dir,
+                phase: CatalogPhase,
+                mut f: std.failure.Failure[Problem],
+            ) -> Result[(), String] waits {
+                if let Remember = phase {
+                    if inject == Partial {
+                        result.unwrap(std.file.write(state, "selection", b"saved"))
+                        list.push(mut f.primary.retained, "selection")
+                        return Error("cannot retain tag")
+                    }
+                }
+                Ok(())
+            },
+            scoped fn(_dir: Dir, _id: String) -> Result[bool, String] waits {
+                Ok(false)
+            },
+            scoped fn(
+                _root: Dir,
+                _base: String,
+                _version: String,
+                _host: String,
+                image: Bytes,
+            ) -> Result[(), String] waits {
+                assert(image == b"compiler")
+                probes += 1
+                Ok(())
+            },
+            fixture_access,
+            scoped fn(change: Current) -> Result[(), String] waits {
+                match change {
+                    Stage(target) => {
+                        assert(result.unwrap(absent(home, ".current-next")))
+                        result
+                            .unwrap(std.file.write(home, ".current-next", string.as_bytes(target)))
+                    },
+                    Discard => {
+                        discards += 1
+                        if inject == Refuse {
+                            return Error("cannot discard")
+                        }
+                        result.unwrap(host.remove(home, ".current-next"))
+                    },
+                    Publish => {
+                        if inject == LinkFailure {
+                            return Error("cannot link")
+                        }
+                        publishes += 1
+                        result.unwrap(host.rename(home, ".current-next", "current"))
+                    },
+                }
+                Ok(())
+            },
+            scoped fn(point: Barrier) -> Result[(), String] waits {
+                if inject == Cancel && point == ExtractAfter {
+                    return Error("cancelled")
+                }
+                if inject == Full && point == PublishBefore {
+                    return Error("no space")
+                }
+                if inject == Full && point == CleanupStage {
+                    return Error("cleanup refused")
+                }
+                if inject == Published && point == PublishAfter {
+                    return Error("lost reply")
+                }
+                if inject == Refuse && point == CommitBefore {
+                    return Error("commit refused")
+                }
+                if inject == LostSync && point == DefaultSync {
+                    return Error("sync lost")
+                }
+                if inject == Interrupted && point == CommitAfter {
+                    return Error("interrupted")
+                }
+                if inject == Conflict && point == CommitAfter {
+                    result.unwrap(std.file.write(home, ".current-next", b"other"))
+                }
+                Ok(())
+            },
+        )
+    }
+    let installed = run(Install(clone(raw)), fault)
+    match fault {
+        Cancel | Full | Published | Partial => {
+            let Error(f) = installed else {
+                fail("unexpected publication")
+            }
+            assert(f.effect == std.failure.Unchanged)
+            if fault == Full {
+                assert(f.primary.message == "no space" && list.len(f.cleanup) == 1)
+                assert(
+                    f.cleanup[0].reason == "cleanup refused"
+                        && f.cleanup[0].step == "remove generation stage",
+                )
+                assert(
+                    f.cleanup[0].resource
+                        == "toolchains/\(release.tag)/\(release.host)/staging-generation",
+                )
+            } else if fault == Cancel {
+                assert(f.primary.message == "cancelled" && list.is_empty(f.cleanup))
+            } else {
+                assert(f.primary.generation == Visible)
+                if fault == Partial {
+                    assert(
+                        f.primary.message == "cannot retain tag"
+                            && f.primary.retained == ["selection"],
+                    )
+                    assert(result.unwrap(read(state, "selection", 5)) == "saved")
+                } else {
+                    assert(f.primary.message == "lost reply")
+                }
+                assert(result.unwrap(run(Install(clone(raw)), Control)) == Installed)
+            }
+        },
+        _ => {
+            assert(result.unwrap(take installed) == Installed)
+            let activation = run(Activate(None), fault)
+            if fault == Control {
+                assert(result.unwrap(take activation) == Activated)
+            } else {
+                let Error(f) = activation else {
+                    fail("unexpected activation")
+                }
+                if fault == Refuse {
+                    assert(
+                        f.primary.message == "commit refused" && f.effect == std.failure.Unchanged,
+                    )
+                    assert(list.len(f.cleanup) == 1 && f.cleanup[0].step == "discard")
+                    assert(
+                        f.cleanup[0].resource == ".current-next"
+                            && f.cleanup[0].reason == "cannot discard",
+                    )
+                    assert(string.contains(details(f), "\"reason\":\"cannot discard\""))
+                } else {
+                    assert(f.effect == std.failure.Committed)
+                    if fault == LostSync {
+                        assert(f.primary.message == "sync lost" && f.primary.selection == Unsynced)
+                    } else if fault == Interrupted {
+                        assert(f.primary.message == "interrupted" && f.primary.selection == Visible)
+                    } else if fault == LinkFailure {
+                        assert(f.primary.message == "cannot link" && f.primary.current == Unchanged)
+                    } else {
+                        assert(
+                            f.primary.message == "activation changed before launcher publication",
+                        )
+                    }
+                }
+            }
+        },
+    }
+    assert(result.unwrap(absent(home, path)) != model.published)
+    assert(
+        result.unwrap(absent(home, "toolchains/\(release.tag)/\(release.host)/staging-generation"))
+            == (fault != Full),
+    )
+    assert(result.unwrap(absent(home, ".current-next")) != model.staged)
+    assert(result.unwrap(absent(home, "current")) != model.current)
+    let selected = result.unwrap(heads(state))
+    assert((selected.current == Some(clone(id))) == model.selected && selected.previous == None)
+    if fault == Conflict {
+        let Error(f) = run(Activate(Some(clone(id))), Control) else {
+            fail("replaced foreign link")
+        }
+        assert(
+            f.effect == std.failure.Possible
+                && f.primary.message == "conflicting pending activation",
+        )
+        assert(result.unwrap(read(home, ".current-next", 32)) == "other")
+    } else if model.selected {
+        for _ in 0u64 .. 2 {
+            assert(result.unwrap(run(Activate(Some(clone(id))), Control)) == AlreadyActive)
+            assert(result.unwrap(read(home, "current", 4096)) == path)
+            assert(result.unwrap(absent(home, ".current-next")))
+        }
+    }
+    assert(result.unwrap(read(home, "personal", 4)) == "mine")
+    assert(
+        probes
+            == if fault == Cancel {
+                0u64
+            } else {
+                1u64
+            },
+    )
+    assert(
+        discards
+            == if fault == Refuse {
+                1u64
+            } else {
+                0u64
+            },
+    )
+    assert(
+        publishes
+            == if model.selected && fault != Conflict {
+                1u64
+            } else {
+                0u64
+            },
+    )
+}
+
+@test
+fn manager_fault_sequences(tasks: Tasks) -> Result[(), ()] waits {
+    let commit_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hash = std.sha256.hex(b"compiler")
+    let raw = release_archive(
+        "{\"commit\":\"\(commit_id)\",\"hirsel_sha256\":\"\(hash)\",\"generation_lease\":1}",
+        "",
+        "",
+    )
+    let release = Release(
+        tag: "v1.2.3",
+        host: TEST_HOST,
+        commit: clone(commit_id),
+        record: [1u8; 32],
+        archive: std.sha256.hash(raw),
+        size: list.len(raw),
+    )
+    for fault in [
+        Control,
+        Cancel,
+        Refuse,
+        Full,
+        Published,
+        Partial,
+        LostSync,
+        Interrupted,
+        LinkFailure,
+        Conflict,
+    ] {
+        let (clock, _hand) = provide.clock(0, 0)
+        let (
+            home,
+            server,
+        ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 16777216)
+        simulate(home, release, raw, fault)
+        drop(take home)
+        let _ = result.unwrap(task.join(take server))
+    }
+    Ok(())
+}
+
+fn interrupted_switch(
+    home: Dir,
+    record: String,
+    previous: String,
+    gate: Option[(Sender[()], Receiver[()])],
+) -> Result[Effect, String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "no state"
+    let mut lock = lock_file(state, "lock")?
+    assert(result.unwrap(host.try_lock(mut lock)))
+    let mut f = problem(SelectDefault)
+    select_generation(
+        home,
+        state,
+        "/tools",
+        owner_id(state)?,
+        "next",
+        "receipt",
+        record,
+        Some(clone(previous)),
+        false,
+        fixture_access,
+        scoped fn(change: Current) -> Result[(), String] waits {
+            match change {
+                Stage(target) => {
+                    assert(option.is_some(gate))
+                    result.unwrap(std.file.write(home, ".current-next", string.as_bytes(target)))
+                },
+                Publish => {
+                    assert(option.is_none(gate))
+                    result.unwrap(host.rename(home, ".current-next", "current"))
+                },
+                Discard => fail("discard after commit"),
+            }
+            Ok(())
+        },
+        scoped fn(point: Barrier) -> Result[(), String] waits {
+            if point == CommitAfter {
+                let Some((sent, wait)) = gate else {
+                    fail("second default replacement")
+                }
+                result.unwrap(channel.send(sent, ()))
+                result.unwrap(channel.receive(wait))
+            }
+            Ok(())
+        },
+        mut f,
+    )
+}
+
+@test
+fn cancel_after_default_replacement(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (home, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let prior = std.sha256.hex_of([2u8; 32])
+    let record = std.sha256.hex_of([3u8; 32])
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    assert(result.unwrap(commit_default(state, prior, None, false)) == Activated)
+    result.unwrap(host.mkdir(home, "next"))
+    result.unwrap(std.file.write(home, "next/install-receipt.json", b"receipt"))
+    let (sent, ready) = channel.new::[()](1)
+    let (hold, wait) = channel.new::[()](1)
+    let mut child = task.spawn(
+        tasks,
+        bytes 4194304,
+        (home, clone(record), clone(prior), take sent, take wait),
+        fn(take job: (Dir, String, String, Sender[()], Receiver[()])) waits {
+            let (dir, next, old, take notify, take stop) = take job
+            let _ = result
+                .unwrap(interrupted_switch(dir, next, old, Some((take notify, take stop))))
+        },
+    )
+    result.unwrap(channel.receive(ready))
+    task.cancel(mut child)
+    let Error(Cancelled(_)) = task.join(take child) else {
+        fail("activation escaped cancellation")
+    }
+    drop(take hold)
+    assert(result.unwrap(read(home, ".current-next", 8)) == "next")
+    assert(result.unwrap(absent(home, "current")))
+    let saved = result.unwrap(read(state, "default.json", 1048576))
+    result.unwrap(std.file.write(state, "default.json", b"{}"))
+    let Error(why) = interrupted_switch(home, record, prior, None) else {
+        fail("recovered an unreadable default")
+    }
+    assert(why == "invalid default" && result.unwrap(read(home, ".current-next", 8)) == "next")
+    assert(result.unwrap(absent(home, "current")))
+    result.unwrap(std.file.write(state, "default.json", string.as_bytes(saved)))
+    let hash = std.sha256.hex_of([4u8; 32])
+    let old = "toolchains/v1.0.0/\(TEST_HOST)/\(hash)"
+    let root = result.unwrap(std.dir.create_dir_all(home, old))
+    let key = "generation-\(std.sha256.hex(b"v1.0.0")).json"
+    let history = "{\"tag\":\"v1.0.0\",\"archive\":\"\(hash)\",\"record\":\"\(prior)\"}"
+    result.unwrap(std.file.write(state, key, string.as_bytes(history)))
+    result.unwrap(std.file.write(home, "current", string.as_bytes(old)))
+    let foreign = installation_receipt(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "/tools",
+        "1.0.0",
+        TEST_HOST,
+        hash,
+    )
+    result.unwrap(std.file.write(root, "install-receipt.json", string.as_bytes(foreign)))
+    let Error(conflict) = interrupted_switch(home, record, prior, None) else {
+        fail("replaced a launcher owned by another installation")
+    }
+    assert(conflict == "conflicting current launcher")
+    assert(result.unwrap(read(home, "current", 4096)) == old)
+    assert(result.unwrap(read(home, ".current-next", 8)) == "next")
+    let owned = installation_receipt(
+        result.unwrap(owner_id(state)),
+        "/tools",
+        "1.0.0",
+        TEST_HOST,
+        hash,
+    )
+    result.unwrap(std.file.write(root, "install-receipt.json", string.as_bytes(owned)))
+    drop(take root)
+    for _ in 0u64 .. 2 {
+        assert(result.unwrap(interrupted_switch(home, record, prior, None)) == AlreadyActive)
+        let h = result.unwrap(heads(state))
+        assert(h.current == Some(clone(record)) && h.previous == Some(clone(prior)))
+        assert(result.unwrap(read(home, "current", 8)) == "next")
+        assert(result.unwrap(absent(home, ".current-next")))
+    }
+    drop(take state)
+    drop(take home)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
 }

@@ -164,6 +164,8 @@ fn fetch_archive(
     }
 }
 
+type DistResult = Finished(String, bool) | Interrupted(std.failure.Failure[dist.archive.Problem])
+
 fn manager(
     d: Dir,
     clock: Clock,
@@ -172,7 +174,7 @@ fn manager(
     take roots: Option[Bytes],
     take bearer: Bytes,
     ml_key: Option[Bytes],
-) -> Result[String, String] waits {
+) -> Result[DistResult, String] waits {
     let verb = view words[1]
     let n = list.len(words)
     let needed = match verb {
@@ -203,7 +205,7 @@ fn manager(
     let (authority, release) = selection(clock, random, words[2], mirror, words[4], words[5])?
     let id = dist.catalog.hex32(release.record)
     if verb == "verify-catalog" {
-        return Ok("verified \(id)")
+        return Ok(Finished("verified \(id)", false))
     }
     let name = view words[6]
     if !std.path.is_name(name) {
@@ -224,7 +226,9 @@ fn manager(
                     return Error("invalid ML-DSA-65 archive signature")
                 }
             }
-            let _ = dist.archive.initialize(home, prefix, "", random)?
+            if let Error(take f) = dist.archive.initialize(home, prefix, "", random) {
+                return Ok(Interrupted(take f))
+            }
             dist.archive.Install(take raw)
         },
         "gc" => dist.archive.Collect(dry: false, quiescent: false),
@@ -240,7 +244,16 @@ fn manager(
             }
         },
     }
-    apply_selection(home, prefix, authority, release, action, dist.archive.proceed)
+    match apply_selection(home, prefix, authority, release, action, dist.archive.proceed) {
+        Ok(effect) => {
+            let changed = match effect {
+                AlreadyActive | Retained(_) | Eligible => false,
+                _ => true,
+            }
+            Ok(Finished(selection_message(effect, id), changed))
+        },
+        Error(take f) => Ok(Interrupted(take f)),
+    }
 }
 
 fn apply_selection(
@@ -250,9 +263,8 @@ fn apply_selection(
     release: dist.catalog.Release,
     action: dist.archive.Action,
     checkpoint: scoped fn(dist.archive.Barrier) -> Result[(), String] waits,
-) -> Result[String, String] waits {
-    let id = dist.catalog.hex32(release.record)
-    let effect = dist.catalog.install_transaction(
+) -> Result[dist.archive.Effect, std.failure.Failure[dist.archive.Problem]] waits {
+    dist.catalog.install_transaction(
         home,
         prefix,
         authority,
@@ -280,22 +292,21 @@ fn apply_selection(
             match change {
                 Stage(target) => prepared_run.stage_current(home, target),
                 Discard => prepared_run.finish_current(home, false),
-                Publish => {
-                    prepared_run.finish_current(home, true)?
-                    host.sync_dir(home) ?=> |_| "current replaced but not synced"
-                    Ok(())
-                },
+                Publish => prepared_run.finish_current(home, true),
             }
         },
         checkpoint,
-    )?
+    )
+}
+
+fn selection_message(effect: dist.archive.Effect, id: String) -> String {
     match effect {
-        Installed => Ok("installed \(id)"),
-        Activated => Ok("activated \(id)"),
-        AlreadyActive => Ok("already active \(id)"),
-        Retained(reason) => Ok("retained \(reason)"),
-        Eligible => Ok("eligible \(id)"),
-        Collected => Ok("collected \(id)"),
+        Installed => "installed \(id)",
+        Activated | RolledBack => "activated \(id)",
+        AlreadyActive => "already active \(id)",
+        Retained(reason) => "retained \(reason)",
+        Eligible => "eligible \(id)",
+        Collected => "collected \(id)",
     }
 }
 
@@ -325,14 +336,14 @@ fn assemble_host(d: Dir, words: List[String]) -> Result[String, String] waits {
     Ok("published")
 }
 
-pub fn lifecycle(
+fn lifecycle(
     d: Dir,
     clock: Clock,
     random: Random,
     verb: String,
     request: parse.Request,
     cmd: table.Command,
-) -> Result[String, String] waits {
+) -> Result[DistResult, String] waits {
     let Some(first) = request.positional else {
         return Error("missing release operand")
     }
@@ -341,7 +352,7 @@ pub fn lifecycle(
         list.push(mut words, clone(arg))
     }
     if verb == "assemble" {
-        return assemble_host(d, words)
+        return Ok(Finished(assemble_host(d, words)?, true))
     }
     let mut roots: Option[Bytes] = None
     let mut ml_key: Option[Bytes] = None
@@ -393,10 +404,25 @@ pub fn distribute(
     let json = parse.has_option(commands, request, "--json")
     let verb = option.unwrap(string.strip_prefix(cmd.name, "dist "))
     let effect = match lifecycle(d, clock, random, verb, request, cmd) {
-        Ok(take msg) => {
-            let changed = !string.starts_with(msg, "retained ")
-                && !string.starts_with(msg, "already active ")
-            Ok(("\(msg)\n", changed))
+        Ok(Finished(msg, changed)) => Ok(("\(msg)\n", changed)),
+        Ok(Interrupted(f)) => {
+            if json {
+                let message = std.json.quote(f.primary.message)
+                let contract = render.mode(cmd)
+                let observed = std.failure.effect_name(f.effect)
+                let kind = if f.effect == std.failure.Unchanged {
+                    "Refused"
+                } else {
+                    "Failed"
+                }
+                let details = dist.archive.details(f)
+                return render.Output(
+                    status: 1,
+                    out: "{\"v\":2,\"command\":\(std.json.quote(cmd.name)),\"contract\":\"\(contract)\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(observed)\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"data_invalid\",\"message\":\(message)}],\"error\":{\"code\":\"data_invalid\",\"exit_class\":\"negative\",\"message\":\(message),\"retry\":{\"kind\":\"none\"},\"installation\":\(details)},\"next\":[]}\n",
+                    err: "",
+                )
+            }
+            Error(dist.archive.describe(f))
         },
         Error(take why) => Error(take why),
     }
