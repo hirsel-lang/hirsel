@@ -23,6 +23,7 @@ typedef struct { void *data; Word len, cap; } Buffer;
 typedef struct { uint8_t tag; union { uint8_t v4[4]; uint16_t v6[8]; }; } Ip;
 _Static_assert(sizeof(Ip) == 18, "Ip layout");
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_resolve(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_narrow_begin(Word, Word, Word);
 extern Outcome hirsel_core_net_narrow_resolve(Word, Word, Buffer *, Word);
@@ -64,7 +65,35 @@ static Outcome narrow(Word ctx, Word net, char *s) {
     return r;
 }
 
+static Word layer(Word ctx, Word net, char *first, char *second) {
+    Buffer a = text(first), b = text(second);
+    Word rows[2][15] = {{2, (Word)&a}, {2, (Word)&b}};
+    Buffer rules = {rows, 2, 2};
+    return ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
+}
+
+static void layered_resolve(Word ctx, Word net) {
+    Ip ips[2] = {0};
+    Buffer out = {ips, 0, 2};
+    Word parent = layer(ctx, net, "beta.test", "ALPHA.TEST.,outside.example");
+    Word child = layer(ctx, parent, "gamma.test", "alpha.test,outside.example");
+    Word leaf = layer(ctx, child, "*", "other.test");
+    Buffer empty = {0};
+    Word none = ok(hirsel_core_host_io(ctx, 24, leaf, &empty, 0, 0));
+    assert(lookup(ctx, none, "Alpha.Test", &out).error == 1);
+    assert(lookup(ctx, leaf, "gamma.test", &out).error == 1);
+    assert(lookup(ctx, leaf, "beta.test", &out).error == 1);
+    if (net == 2) assert(lookup(ctx, leaf, "outside.example", &out).error == 1);
+    char any[] = "*";
+    Word mixed = ok(narrow(ctx, leaf, any));
+    assert(lookup(ctx, mixed, "gamma.test", &out).error == 1);
+    assert(!out.len);
+    assert(ok(lookup(ctx, leaf, "Alpha.Test", &out)) == 2 && out.len == 2);
+    assert(!ips[0].tag && ips[0].v4[3] == 7 && ips[1].tag == 1 && ips[1].v6[0] == 0x2001);
+}
+
 static void addresses(Word ctx, Word net) {
+    layered_resolve(ctx, net);
     Ip ips[3] = {{.v4 = {127,0,0,1}}};
     Buffer out = {ips, 1, 3};
     char rules[] = "*.Test,example.org", exact[] = "ALPHA.TEST.", any[] = "*", bad[] = "foo,,bar";
@@ -116,6 +145,7 @@ static void answer(int channel, char *name, Word capacity, const uint8_t *bytes,
 
 static void launcher(int channel) {
     const uint8_t ips[] = {0,4,192,0,2,7,6,0x20,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1,0};
+    answer(channel, "Alpha.Test", 2, ips, sizeof ips);
     answer(channel, "Alpha.Test", 2, ips, sizeof ips);
     answer(channel, "blocked.test", 1, (uint8_t[]){2}, 1);
     answer(channel, "again.test", 1, (uint8_t[]){1,253,255,255,255}, 5);
@@ -172,7 +202,7 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
 
 static uint8_t server(Word ctx, Word *result, Word *input) {
     Word port = *input;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         Word call = ok(hirsel_core_port_next(ctx, port, 0));
         assert(call && ok(hirsel_core_call_word(ctx, call, 0, 0)) == 1);
         assert(ok(hirsel_core_call_word(ctx, call, 1, 0)) == 10);
@@ -181,14 +211,14 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
         Buffer name = {bytes, 0, sizeof bytes};
         assert(!ok(hirsel_core_call_payload(ctx, call, 0, &name, 0)));
         assert(name.len == 10 && !memcmp(bytes, "Alpha.Test", 10));
-        if (i != 1) {
+        if (i != 2) {
             uint8_t ips[51] = {[13]=192,0,2,7,1,0x20,1,13,184,[33]=1};
-            if (i == 2) memcpy(ips + 17, ips, 17);
+            if (i == 3) memcpy(ips + 17, ips, 17);
             Buffer records = {ips, sizeof ips, 0};
             assert(ok(hirsel_core_port_fill(ctx, port, call, &records, 0)) == 34);
         }
-        Outcome r = hirsel_core_port_reply(ctx, port, call, i == 1 ? 1 : 3, i == 1 ? 3 : 2, 0,0,0,0,0,0);
-        if (i == 2) { assert(r.status == 1); return r.status; }
+        Outcome r = hirsel_core_port_reply(ctx, port, call, i == 2 ? 1 : 3, i == 2 ? 3 : 2, 0,0,0,0,0,0);
+        if (i == 3) { assert(r.status == 1); return r.status; }
         assert(!ok(r));
     }
     *result = 1;
