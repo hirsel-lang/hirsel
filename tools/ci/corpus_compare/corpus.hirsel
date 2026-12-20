@@ -1,0 +1,300 @@
+// Mach-O corpus parity: which arm64 objects and executables a Linux cross-build and a native
+// Mac build share, and which file regions own the bytes of a single differing executable.
+
+const MAGIC: u64 = 0xfeedfacf
+
+const ARM64: u64 = 0x0100000c
+
+pub type Region {
+    start: u64,
+    end: u64,
+    owner: String
+}
+
+/// Digest counts of one build's Mach-O files, and the first path holding each executable digest.
+pub type Side {
+    objects: Map[String, u64],
+    executables: Map[String, u64],
+    first: Map[String, String]
+}
+
+fn word(raw: Bytes, at: u64, width: u64) -> Result[u64, String] {
+    let Some(end) = int.checked_add(at, width) else {
+        return Error("truncated Mach-O")
+    }
+    if end > list.len(raw) {
+        return Error("truncated Mach-O")
+    }
+    let mut value = 0u64
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | int.widen(raw[at + i])
+    }
+    Ok(value)
+}
+
+fn span(start: u64, size: u64) -> Result[u64, String] {
+    match int.checked_add(start, size) {
+        Some(end) => Ok(end),
+        None => Error("Mach-O region overflows"),
+    }
+}
+
+/// A 16-byte segment or section name without its trailing NULs.
+fn name16(raw: Bytes, at: u64) -> Result[String, String] {
+    let end = span(at, 16)?
+    if end > list.len(raw) {
+        return Error("truncated Mach-O")
+    }
+    let mut stop = end
+    while stop > at && raw[stop - 1] == 0 {
+        stop -= 1
+    }
+    Ok(std.utf8.lossy(list.slice(raw, at, stop)))
+}
+
+fn hex(value: u64) -> String {
+    let mut be: Bytes = list.new()
+    for i in 0u64 .. 8u64 {
+        list.push(mut be, int.truncate(value >> ((7 - i) * 8)))
+    }
+    let digits = std.hex.encode(be)
+    let raw = string.as_bytes(digits)
+    let mut start = 0u64
+    while start + 1 < list.len(raw) && raw[start] == 48u8 {
+        start += 1
+    }
+    "0x\(string.slice(digits, start, list.len(raw)))"
+}
+
+fn command_name(cmd: u64) -> String {
+    if cmd == 0x19 {
+        string.from("LC_SEGMENT_64")
+    } else if cmd == 0x1b {
+        string.from("LC_UUID")
+    } else if cmd == 0x1d {
+        string.from("LC_CODE_SIGNATURE")
+    } else if cmd == 0x2 {
+        string.from("LC_SYMTAB")
+    } else if cmd == 0xb {
+        string.from("LC_DYSYMTAB")
+    } else if cmd == 0xe {
+        string.from("LC_LOAD_DYLINKER")
+    } else if cmd == 0xc {
+        string.from("LC_LOAD_DYLIB")
+    } else if cmd == 0x80000028 {
+        string.from("LC_MAIN")
+    } else if cmd == 0x32 {
+        string.from("LC_BUILD_VERSION")
+    } else if cmd == 0x2a {
+        string.from("LC_SOURCE_VERSION")
+    } else if cmd == 0x26 {
+        string.from("LC_FUNCTION_STARTS")
+    } else if cmd == 0x29 {
+        string.from("LC_DATA_IN_CODE")
+    } else if cmd == 0x80000033 {
+        string.from("LC_DYLD_EXPORTS_TRIE")
+    } else if cmd == 0x80000034 {
+        string.from("LC_DYLD_CHAINED_FIXUPS")
+    } else {
+        hex(cmd)
+    }
+}
+
+fn linkedit(cmd: u64) -> bool {
+    cmd == 0x1d || cmd == 0x26 || cmd == 0x29 || cmd == 0x80000033 || cmd == 0x80000034
+}
+
+/// A 64-bit little-endian Mach-O image of at least header size.
+pub fn is_macho(raw: Bytes) -> bool {
+    list.len(raw) >= 32 && word(raw, 0, 4) == Ok(MAGIC)
+}
+
+/// Header, load commands, sections and linkedit blobs, as file byte ranges.
+pub fn regions(raw: Bytes) -> Result[List[Region], String] {
+    let mut out: List[Region] = list.new()
+    list.push(mut out, Region(start: 0, end: 32, owner: string.from("header")))
+    let ncmds = word(raw, 16, 4)?
+    let mut at = 32u64
+    for _ in 0u64 .. ncmds {
+        let cmd = word(raw, at, 4)?
+        let size = word(raw, at + 4, 4)?
+        let name = command_name(cmd)
+        list.push(mut out, Region(start: at, end: span(at, size)?, owner: "load command \(name)"))
+        if cmd == 0x19 {
+            let seg = name16(raw, at + 8)?
+            let nsects = word(raw, at + 64, 4)?
+            for i in 0u64 .. nsects {
+                let s = at + 72 + i * 80
+                let sect = name16(raw, s)?
+                let size = word(raw, s + 40, 8)?
+                let off = word(raw, s + 48, 4)?
+                if off != 0 {
+                    list.push(
+                        mut out,
+                        Region(start: off, end: span(off, size)?, owner: "section \(seg),\(sect)"),
+                    )
+                }
+            }
+        } else if linkedit(cmd) {
+            let off = word(raw, at + 8, 4)?
+            let size = word(raw, at + 12, 4)?
+            list.push(mut out, Region(start: off, end: span(off, size)?, owner: "\(name) data"))
+        } else if cmd == 0x2 {
+            let symoff = word(raw, at + 8, 4)?
+            let nsyms = word(raw, at + 12, 4)?
+            let stroff = word(raw, at + 16, 4)?
+            let strsize = word(raw, at + 20, 4)?
+            list.push(
+                mut out,
+                Region(
+                    start: symoff,
+                    end: span(symoff, nsyms * 16)?,
+                    owner: string.from("symbol table"),
+                ),
+            )
+            list.push(
+                mut out,
+                Region(
+                    start: stroff,
+                    end: span(stroff, strsize)?,
+                    owner: string.from("string table"),
+                ),
+            )
+        }
+        at = span(at, size)?
+    }
+    Ok(take out)
+}
+
+fn clamped(raw: Bytes, start: u64, end: u64) -> View[Bytes] in raw {
+    let n = list.len(raw)
+    let s = if start < n {
+        start
+    } else {
+        n
+    }
+    let e = if end < n {
+        end
+    } else {
+        n
+    }
+    if e < s {
+        return list.slice(raw, s, s)
+    }
+    list.slice(raw, s, e)
+}
+
+fn region_order(a: Region, b: Region) -> Order {
+    let by_start = order.compare(a.start, b.start)
+    if by_start != Equal {
+        return by_start
+    }
+    let by_end = order.compare(a.end, b.end)
+    if by_end != Equal {
+        return by_end
+    }
+    order.compare(a.owner, b.owner)
+}
+
+/// Why two executables differ: their sizes, and in file order each region of `a` whose bytes differ.
+pub fn attribute(a: Bytes, b: Bytes) -> Result[String, String] {
+    let mut why = if list.len(a) != list.len(b) {
+        "size \(list.len(a)) vs \(list.len(b))"
+    } else {
+        string.from("same size")
+    }
+    let mut found = regions(a)?
+    list.sort(mut found, region_order)
+    let mut owners: List[String] = list.new()
+    for r in found {
+        if clamped(a, r.start, r.end) != clamped(b, r.start, r.end)
+            && !list.contains(owners, r.owner) {
+            list.push(mut owners, clone(r.owner))
+        }
+    }
+    string.push(mut why, ", ")
+    string.push(mut why, quoted(owners))
+    Ok(take why)
+}
+
+/// Names as a bracketed, single-quoted list.
+pub fn quoted(names: List[String]) -> String {
+    let mut out = string.from("[")
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "'\(names[i])'")
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+pub fn empty() -> Side {
+    Side(objects: map.new(), executables: map.new(), first: map.new())
+}
+
+/// Counts one file. Non-Mach-O files are skipped; any other CPU is refused.
+pub fn add(mut side: Side, path: String, raw: Bytes) -> Result[(), String] {
+    if !is_macho(raw) {
+        return Ok(())
+    }
+    if word(raw, 4, 4)? != ARM64 {
+        return Error("\(path): expected arm64 Mach-O")
+    }
+    let digest = std.digest.sha256_hex(raw)
+    if word(raw, 12, 4)? == 2 {
+        let n = map.get_or(side.executables, digest, 0u64)
+        if n == 0 {
+            map.put(mut side.first, clone(digest), clone(path))
+        }
+        map.put(mut side.executables, take digest, n + 1)
+    } else {
+        let n = map.get_or(side.objects, digest, 0u64)
+        map.put(mut side.objects, take digest, n + 1)
+    }
+    Ok(())
+}
+
+fn total(counts: Map[String, u64]) -> u64 {
+    let mut sum = 0u64
+    for (_, n) in counts {
+        sum += n
+    }
+    sum
+}
+
+fn shared(a: Map[String, u64], b: Map[String, u64]) -> u64 {
+    let mut sum = 0u64
+    for (k, n) in a {
+        let m = map.get_or(b, k, 0u64)
+        sum += if n < m {
+            n
+        } else {
+            m
+        }
+    }
+    sum
+}
+
+/// Digests `a` holds more often than `b`, in `a`'s first-seen order.
+pub fn surplus(a: Map[String, u64], b: Map[String, u64]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (k, n) in a {
+        if n > map.get_or(b, k, 0u64) {
+            list.push(mut out, clone(k))
+        }
+    }
+    take out
+}
+
+pub fn same(a: Map[String, u64], b: Map[String, u64]) -> bool {
+    surplus(a, b) == list.new() && surplus(b, a) == list.new()
+}
+
+/// The parity line for one corpus member.
+pub fn summary(name: String, linux: Side, mac: Side) -> String {
+    "\(name): objects \(shared(linux.objects, mac.objects))/\(total(linux.objects)) Linux and \(total(mac.objects)) Mac identical; executables \(shared(linux.executables, mac.executables))/\(total(linux.executables)) Linux and \(total(mac.executables)) Mac identical"
+}
