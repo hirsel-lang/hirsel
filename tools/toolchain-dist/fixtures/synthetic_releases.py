@@ -14,7 +14,7 @@ import sys
 import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from product import host_inventory, load, runtime_flavour, runtime_slots
+from hcfg import host_inventory, release_product
 
 VERSIONS = ("1.0.0", "1.1.0-rc.10")
 RESOURCE = "core-packages/synthetic.txt"
@@ -99,10 +99,8 @@ def fixture_host(product, target):
     kit = f"link/kit/{target}/fixture"
     recipe = dict(target=target, args=[kit], system={}, native_foreign=None)
     rows = []
-    for slot, config in runtime_slots(product, target).items():
-        observation, record, embedded = runtime_flavour(config)
-        rows.append(dict(target=target, path=f"runtime/{target}/fixture/{slot}.a",
-                         observation=observation, record=record, embedded=embedded))
+    for slot, flavour in product["slots"][target].items():
+        rows.append(dict(target=target, path=f"runtime/{target}/fixture/{slot}.a", **flavour))
     registration = dict(runtimes=rows, exec_helpers={target: helper}, links={target: link})
     files = {path: 0o755 if kind == "Executable" else 0o644
              for role in product["host_payload"].values() for path, kind in role.items()}
@@ -121,7 +119,7 @@ def write_release(directory, version, targets=None, *, reported_version=None,
     """
     directory.mkdir(parents=True, exist_ok=True)
     rows = []
-    product = load()
+    product = release_product()
     for target in (product["hosts"] if targets is None else targets):
         compiler = COMPILER.format(version=reported_version or version,
                                    target=reported_target or target,

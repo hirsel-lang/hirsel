@@ -11,8 +11,11 @@ import json
 import os
 import re
 import tarfile
-from product import (DOCS_MAX_ENTRY_BYTES, DOCS_PREFIX, HOST_INVENTORY, host_inventory, load,
-                     verify_docs_sidecar)
+from hcfg import host_inventory, release_product, query
+
+DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+DOCS_PREFIX = 'share/hirsel/docs'
+HOST_INVENTORY = 'hirsel-host.json'
 
 # Keep the release producer within the signed catalog's admission bounds.
 MAX_HOST_ARCHIVE_BYTES = 2 << 30
@@ -135,8 +138,9 @@ def targets(archive, tag, commit, host):
     files = {}
     docs = {}
     docs_sidecar = {}
+    manifest = None
     link = f"link/{host}.json"
-    product = load()
+    product = release_product()
     pack, = product["host_payload"]["serving-pack"]
     identities = {}
     for bundle, entry in host_members(archive):
@@ -147,7 +151,14 @@ def targets(archive, tag, commit, host):
             files[name] = entry.mode
             if in_docs:
                 check(entry.size <= DOCS_MAX_ENTRY_BYTES, f"oversized {name}")
-                docs_sidecar[name] = bundle.extractfile(entry).read()
+                with bundle.extractfile(entry) as stream:
+                    if name == f"{DOCS_PREFIX}/manifest.v1":
+                        raw = stream.read()
+                        manifest = raw.decode()
+                        digest = hashlib.sha256(raw).hexdigest()
+                    else:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    docs_sidecar[name] = dict(size=entry.size, sha256=digest)
             elif name in ("hirsel-core-toolchain.json", "hirsel-build.json", HOST_INVENTORY, link):
                 check(entry.size <= 4 << 20, f"oversized {name}")
                 body = bundle.extractfile(entry).read()
@@ -172,7 +183,7 @@ def targets(archive, tag, commit, host):
     check(identities["hirsel"] != identities["bin/ld.lld"]
           and all(identities[pack] != identities[path] for path in assembly if path in identities),
           "invalid or overlapping host assembly payload")
-    verify_docs_sidecar(docs_sidecar, build, tag, identities["hirsel"].hex())
+    query("docs", files=docs_sidecar, build=build, tag=tag, compiler=identities["hirsel"].hex(), manifest=manifest)
     return sorted({row["target"] for row in runtimes})
 
 

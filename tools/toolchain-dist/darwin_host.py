@@ -30,7 +30,7 @@ import sys
 import tempfile
 import darwin_foreign
 import hcfg
-from product import compute_smoke, programs
+from fixture_dist import compute_smoke, programs
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,7 +42,7 @@ import link_kit  # noqa: E402
 APPLE = AppleRecords((ROOT / SOURCE).read_text()).rows['macos']
 TARGET = APPLE['triple']
 FLOOR = APPLE['floor']
-PRODUCT = hcfg.product(Path(__file__).with_name('product.hcfg'))
+PRODUCT = hcfg.product(Path(__file__).with_name('product.hcfg'), hcfg.compiler())
 REGISTRY = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
 DARWIN = link_kit.darwin_libraries(REGISTRY)
 SYSTEM = {name: DARWIN[name] for name in REGISTRY['apple_runtime']}

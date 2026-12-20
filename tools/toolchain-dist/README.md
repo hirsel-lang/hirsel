@@ -3,18 +3,16 @@
 `product.hcfg` declares the published hosts and their LLVM library paths, the
 supported runtime targets and feature variants, and the installed helper
 entries and socket names. Stage each host's `hirsel-install-<target>` worker and
-`hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/product.py installer
+`hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/hcfg.py installer
 "$RELEASE_TAG" "$RELEASE_DIR" > "$RELEASE_DIR/install.sh"`. The generated script
 pins the bootstrap tag and each selected host's worker digest. The worker installs the launcher
 the signed record names at `bin/hirsel`. `candidate build` runs the host's
 Hirsel candidate signer against the sealed inventory. It creates a disposable
 root and signing key in memory and writes the public catalog beside
 `candidate.json`. `candidate stage` takes the target host's fault worker to
-exercise the same install and launch paths under that root. Both commands
-read the checkout's config projections. For an explicitly local release
-build, set `HIRSEL_CONFIG_EXPORTER` to the path printed by
-`python3 tools/buck2/bootstrap_config_exporter.py` before running the release
-tools.
+exercise the same install and launch paths under that root. The [release product](product) uses the native compiler to project
+the checkout's config, resolve roles and check inventory. Set `HIRSEL_BIN` to
+the host compiler and run `python3 tools/toolchain-dist/hcfg.py test` for its laws.
 
 ### Installed compute checks
 
@@ -24,9 +22,9 @@ to build the check. The launcher pins the compiler under test and Node by digest
 and runs each check in a fresh directory with an empty child PATH.
 
 ```sh
-python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" witness
-python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" sizes
-python3 tools/toolchain-dist/product.py compute "$prefix/hirsel" all \
+python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" witness
+python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" sizes
+python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" all \
   --node "$(command -v node)" --tsc "$typescript/lib/tsc.js"
 ```
 
@@ -163,8 +161,7 @@ refused, and `hirsel-build.json` records no `fdata_sha256`.
 
 The ARM64 link gates run first. `build-linux` starts with `build --check-link
 generate` (Nightly: `off`), which links the compiler as the job's first build does,
-then runs the glibc gate on it and, on a host whose compiler is BOLTed
-(`product.py compiler_bolted`), `llvm-bolt -instrument`. Before any of that,
+then runs the glibc gate on it and, on a host whose compiler is BOLTed, `llvm-bolt -instrument`. Before any of that,
 `tools/ci-dispatch` runs `link-probe/check` on the dispatching machine: Buck2
 cross-links a small `std::process` program for `//tools/buck2:dist-aarch64`
 with the compiler's dist link flags and the floor sysroot, runs the same glibc
@@ -405,7 +402,7 @@ Buck2 produces the Darwin runtime archives as part of the Linux bundle. On Linux
 export them from an unpacked bundle built at the same commit:
 
 ```sh
-python3 tools/toolchain-dist/product.py export-runtimes aarch64-apple-darwin \
+python3 tools/toolchain-dist/hcfg.py export-runtimes aarch64-apple-darwin \
   /tmp/hirsel-linux /tmp/darwin-runtime-archives
 ```
 

@@ -23,12 +23,12 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 try:
-    from tools.lib import hcfg
     from tools.lib.hashutil import sha256_file as sha256
 except ModuleNotFoundError:
     sys.path.insert(0, str(ROOT))
-    from tools.lib import hcfg
     from tools.lib.hashutil import sha256_file as sha256
+import hcfg
+
 SOURCES = Path(__file__).with_name('notice-sources.json')
 LICENSE_NAME = re.compile(r'^(licen[cs]e|copying|copyright|notice)([._-].*)?$', re.I)
 NOTICES = 'NOTICES.md'
@@ -43,7 +43,7 @@ class NoticeRefusal(ValueError):
 
 def notice_sources(target=None):
     sources = json.loads(SOURCES.read_text())
-    product = hcfg.product(SOURCES.with_name('product.hcfg'))
+    product = hcfg.product(SOURCES.with_name('product.hcfg'), hcfg.compiler())
     if target is None:
         target = host_target()
     llvm = product['hosts'][target]['llvm_library']
@@ -63,13 +63,12 @@ def notice_sources(target=None):
 
 def record_hosts():
     """The Linux hosts, each with a committed record: NOTICES.md or its `host_overrides` notice_record."""
-    hosts = hcfg.product(SOURCES.with_name('product.hcfg'))['hosts']
+    hosts = hcfg.product(SOURCES.with_name('product.hcfg'), hcfg.compiler())['hosts']
     return [target for target, host in hosts.items() if host['platform'].startswith('Linux-')]
 
 
 def host_target():
-    from product import host_target
-    return host_target(hcfg.product(SOURCES.with_name('product.hcfg'))['hosts'])
+    return hcfg.host_target(hcfg.product(SOURCES.with_name('product.hcfg'), hcfg.compiler())['hosts'])
 
 
 def file_inventory(bundle):
@@ -239,8 +238,6 @@ def declared_files(product, digest='0' * 64):
     and the Darwin foreign kit.
     `digest` stands for each helper's build ID in its detached debug file's name."""
     import darwin_foreign
-    from product import direct_installed_paths
-    import hcfg
     helpers = set()
     for name, helper in product['helpers'].items():
         if helper.get('embedded'):
@@ -249,9 +246,11 @@ def declared_files(product, digest='0' * 64):
         if name != 'store_retain':
             helpers.add(f'libexec/hirsel/.hirsel-debug/{digest}.debug')
             if source := helper.get('source_package'):
-                program = hcfg.package(ROOT / 'core' / source)['program']
-                helpers.update(direct_installed_paths(grant['fields'][0] for grant in program.get('grants') or []
-                                                       if grant['case'] == 'InstalledDir'))
+                program = hcfg.package(ROOT / 'core' / source, hcfg.compiler())['program']
+                dirs = [grant['fields'][0] for grant in program.get('grants') or []
+                        if grant['case'] == 'InstalledDir']
+                if dirs:
+                    helpers.update(hcfg.query('installed', libraries=hcfg.libraries(dirs)))
     registry = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
     libraries = [f'{library}.tbd' for library in registry['apple_runtime']]
     return [*product['host_payload']['serving-pack'],
@@ -261,8 +260,7 @@ def declared_files(product, digest='0' * 64):
 
 def check_declared(product=None, hosts=None):
     """Each declared shipped file of every Linux host is in exactly one `files` class (check_bundle's rule)."""
-    from product import load
-    product = product or load()
+    product = product or hcfg.release_product()
     files = declared_files(product)
     for target in hosts or record_hosts():
         sources, _ = notice_sources(target)
@@ -289,8 +287,7 @@ def check_records():
 def check_shipped(files, product=None):
     """Each declared file of a Linux installation is among the shipped `files`: a bundle
     rule that leaves one out (v0.4.4-pre shipped no Darwin foreign kit) refuses here."""
-    from product import load
-    declared = declared_files(product or load(), '[0-9a-f]' * 64)
+    declared = declared_files(product or hcfg.release_product(), '[0-9a-f]' * 64)
     missing = sorted({path for path in declared if not any(fnmatch.fnmatchcase(file, path) for file in files)})
     if missing:
         raise ValueError(f'declared files the bundle does not ship: {missing}')

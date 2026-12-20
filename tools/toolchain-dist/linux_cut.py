@@ -106,7 +106,7 @@ def qualify(checkout, targets, tag, commit, work, release, *, rolling, invoke=No
     if not rolling:
         script = release / 'install.sh'
         with script.open('wb') as stream:
-            invoke(sys.executable, TOOLS / 'product.py', 'installer', tag, release, '--linux', stdout=stream)
+            invoke(sys.executable, TOOLS / 'hcfg.py', 'installer', tag, release, '--linux', stdout=stream)
         asset_digests[script.name] = sha(script)
     (release / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
                                              for name, digest in sorted(asset_digests.items())))

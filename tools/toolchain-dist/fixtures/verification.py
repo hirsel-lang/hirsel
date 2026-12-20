@@ -27,6 +27,9 @@ def run_driver():
         shutil.copytree(DIST / 'ready', scratch / 'ready')
         profiles = []
         env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
+        env['HIRSEL_BIN'] = str(Path(compiler).resolve())
+        if cache := os.environ.get('HIRSEL_CACHE_DIR'):
+            env['HIRSEL_CACHE_DIR'] = cache
         for role in ('AUTHOR', 'COMMITTER'):
             env[f'GIT_{role}_NAME'] = 'Fixture'
             env[f'GIT_{role}_EMAIL'] = 'fixture@example.invalid'

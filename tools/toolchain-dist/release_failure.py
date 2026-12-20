@@ -10,7 +10,9 @@ COOLDOWN = 6 * 3600
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GRAPH = (".buckconfig", ".buckroot", ".cargo", "Cargo.lock", "rust-toolchain.toml",
          "tools/buck2", "tools/native-toolchain", "tools/toolchain-dist/build",
-         "tools/toolchain-dist/product.hcfg", "tools/toolchain-dist/product.py",
+         "tools/toolchain-dist/product.hcfg", "tools/toolchain-dist/product", "tools/toolchain-dist/hcfg.py",
+         "tools/toolchain-dist/images", "tools/sdk-dist/host-inventory-v1.hcfg",
+         "tools/toolchain-dist/programs", "tools/toolchain-dist/fixture_dist.py", "tools/ci/tooling", "tools/ci/projection", "tools/distribution",
          ":(glob)**/BUCK", ":(glob)**/Cargo.toml", ":(glob)**/*.bzl")
 
 

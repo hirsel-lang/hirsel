@@ -48,7 +48,7 @@ sys.path[:0] = [str(ROOT / 'core/tools'), str(ROOT / 'core/langarena/layout'), s
 import langarena  # noqa: E402
 import m1  # noqa: E402
 import m2b  # noqa: E402
-import product  # noqa: E402
+import hcfg  # noqa: E402
 import service_build  # noqa: E402
 
 # core/langarena/run.py by path: service_build imports the layout directory's own run module.
@@ -56,9 +56,9 @@ _spec = importlib.util.spec_from_file_location('arena_run', ROOT / 'core/langare
 arena_run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(arena_run)
 
-HOSTS = product.load()['hosts']
-TARGET = product.host_target(HOSTS)
-ENGINE = product.llvm_engine(HOSTS[TARGET])
+HOSTS = hcfg.release_product()['hosts']
+TARGET = hcfg.host_target(HOSTS)
+ENGINE = Path(hcfg.query('llvm-engine', hosts=HOSTS, target=TARGET, tag=''))
 TREE = Path('tools/buck2/toolchains/llvm-files')
 PIN = ROOT / 'tools/buck2/toolchains/llvm-files/lib'
 CC = ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang'

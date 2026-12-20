@@ -1,0 +1,134 @@
+const DOCS: String = "share/hirsel/docs"
+
+const MANIFEST: String = "share/hirsel/docs/manifest.v1"
+
+const DOC_LIMIT: u64 = 16777216
+
+fn read_docs(root: Dir) -> Result[J, String] waits {
+    match host.stat(root, DOCS) {
+        Error(NotFound) => return Ok(Obj([])),
+        Error(_) => return Error("cannot inspect \(DOCS)"),
+        Ok(stat) => if let Directory = stat.kind {} else {
+            return Error("\(DOCS) must be a directory, not a symlink")
+        },
+    }
+    let mut walk = std.dir.walk(root, Some(clone(DOCS)))
+    let mut rows: List[(String, J)] = []
+    while let Some(entry) = (std.dir.next(mut walk) ?=> |e| "cannot inspect \(e.path)") {
+        let path = view entry.name
+        match entry.kind {
+            Directory => continue,
+            File => {},
+            _ => return Error("\(path) must be a regular file"),
+        }
+        let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open \(path)"
+        let pin = dist.archive.fingerprint(mut f, DOC_LIMIT)
+            ?=> |_| "cannot read \(path) within docs blob size"
+        list.push(
+            mut rows,
+            (
+                clone(path),
+                Obj([
+                    ("size", doc.json.num(pin.size)),
+                    ("sha256", Str(std.sha256.hex_of(pin.sha256))),
+                ]),
+            ),
+        )
+    }
+    Ok(Obj(take rows))
+}
+
+fn docs(root: Dir, req: J) -> Result[J, String] waits {
+    let build = need(req, "build")?
+    let files = match doc.json.get(req, "files") {
+        Some(take rows) => take rows,
+        None => read_docs(root)?,
+    }
+    let digest = doc.json.get(build, "docs_manifest_sha256")
+    let Some(Str(expected)) = digest else {
+        if let Some(value) = digest {
+            let Null = value else {
+                return Error("invalid docs_manifest_sha256")
+            }
+        }
+        if !list.is_empty(fields(files)?) {
+            return Error("\(DOCS) present without docs_manifest_sha256 in hirsel-build.json")
+        }
+        return Ok(Null)
+    }
+    let raw = if doc.json.has(req, "files") {
+        text(req, "manifest")?
+    } else {
+        let mut s = ""
+        std.file.read_string_bounded(root, mut s, MANIFEST, DOC_LIMIT) ?=> |_| "missing \(MANIFEST)"
+        take s
+    }
+    if std.sha256.hex(string.as_bytes(raw)) != expected {
+        return Error("\(MANIFEST) digest differs from hirsel-build.json")
+    }
+    let envelope = doc.json.parse(raw)?
+    let payload = std.base64.decode_to_bytes(text(envelope, "payload")?)
+        ?=> |_| "invalid docs payload"
+    let manifest = doc.json.parse(string.from_utf8(take payload) ?=> |_| "invalid docs JSON")?
+    if doc.json.int_at(manifest, "schema") != Some(1) {
+        return Error("unsupported docs manifest schema")
+    }
+    if text(manifest, "tag")? != text(req, "tag")? {
+        return Error("docs manifest tag differs from release")
+    }
+    if text(manifest, "commit")? != text(build, "commit")? {
+        return Error("docs manifest commit differs from build commit")
+    }
+    if text(manifest, "compiler_sha256")? != text(req, "compiler")? {
+        return Error("compiler_sha256 differs from packaged compiler")
+    }
+    let index = need(manifest, "index")?
+    if text(index, "path")? != "index.zst" {
+        return Error("docs index must be at index.zst")
+    }
+    let sections = items(manifest, "sections")?
+    if list.is_empty(sections) {
+        return Error("sections must be non-empty")
+    }
+    let mut blobs: List[J] = [take index]
+    for section in sections {
+        let id = text(section, "id")?
+        let blob = need(section, "blob")?
+        if !std.path.is_name(id) || text(blob, "path")? != "sections/\(id).zst" {
+            return Error("invalid section blob path")
+        }
+        list.push(mut blobs, take blob)
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut by_path: Map[String, J] = map.new()
+    for (name, row) in fields(files)? {
+        map.insert(mut by_path, clone(name), clone(row))
+    }
+    if !map.contains(by_path, MANIFEST) {
+        return Error("missing \(MANIFEST)")
+    }
+    for blob in blobs {
+        let path = text(blob, "path")?
+        let full = "\(DOCS)/\(path)"
+        if map.contains(seen, full) {
+            return Error("duplicate docs blob \(full)")
+        }
+        map.insert(mut seen, clone(full), true)
+        let Some(row) = map.get(by_path, full) else {
+            return Error("missing docs sidecar blob \(full)")
+        }
+        let Some(size) = doc.json.int_at(row, "size") else {
+            return Error("missing size")
+        }
+        if size > DOC_LIMIT || Some(size) != doc.json.int_at(blob, "compressed_bytes") {
+            return Error("\(full): size differs from manifest")
+        }
+        if text(row, "sha256")? != text(blob, "sha256")? {
+            return Error("\(full): digest differs from manifest")
+        }
+    }
+    if map.len(by_path) != list.len(blobs) + 1 {
+        return Error("\(DOCS): unlisted sidecar files")
+    }
+    Ok(Null)
+}

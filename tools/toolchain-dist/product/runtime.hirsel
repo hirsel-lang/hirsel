@@ -1,0 +1,194 @@
+fn single(v: J) -> Result[J, String] {
+    let xs = items(v, "fields")?
+    if list.len(xs) != 1 {
+        return Error("expected a single field")
+    }
+    Ok(clone(xs[0]))
+}
+
+fn declaration(entry: J) -> Result[(String, J), String] {
+    let Str(path) = single(entry)? else {
+        return Error("invalid host payload entry")
+    }
+    Ok((clone(path), need(entry, "case")?))
+}
+
+fn model(req: J) -> Result[J, String] {
+    let product = need(req, "product")?
+    let inventory = need(product, "host_inventory")?
+    if doc.json.int_at(inventory, "version") != Some(1) {
+        return Error("unsupported host inventory")
+    }
+    let contract = need(req, "contract")?
+    let mut floors: List[(String, J)] = []
+    for row in items(contract, "hosts")? {
+        let Arr(pair) = row else {
+            return Error("invalid host")
+        }
+        if list.len(pair) != 2 {
+            return Error("invalid host pair")
+        }
+        let Str(target) = pair[0] else {
+            return Error("invalid host target")
+        }
+        let os = view pair[1]
+        let floor: J = match text(os, "case")? {
+            "Linux" => single(os)?,
+            "Darwin" => Null,
+            _ => return Error("unsupported host"),
+        }
+        list.push(mut floors, (clone(target), take floor))
+    }
+    let mut roles: List[(String, J)] = []
+    let additions = items(inventory, "additions")?
+    let mut count = 0u64
+    for (name, entries) in fields(need(contract, "payload")?)? {
+        if name == "serving_pack" {
+            if text(entries, "case")? != "Executable" {
+                return Error("serving-pack requires an executable")
+            }
+            list.push(mut roles, ("serving-pack", Obj([declaration(entries)?])))
+            continue
+        }
+        let Arr(rows) = entries else {
+            return Error("invalid role \(name)")
+        }
+        let mut paths: List[(String, J)] = []
+        for entry in rows {
+            list.push(mut paths, declaration(entry)?)
+        }
+        for addition in additions {
+            let mut role = ""
+            std.string.push_lower(mut role, text(addition, "case")?)
+            if role != name {
+                continue
+            }
+            let pair = declaration(single(addition)?)?
+            for (p, _) in paths {
+                if p == pair.0 {
+                    return Error("\(role): duplicate host payload entry \(p)")
+                }
+            }
+            list.push(mut paths, take pair)
+            count += 1
+        }
+        list.push(mut roles, (clone(name), Obj(take paths)))
+    }
+    if count != list.len(additions) {
+        return Error("unknown host payload role")
+    }
+    let mut flavours: List[(String, J)] = []
+    for (name, slot) in fields(need(product, "runtime_slots")?)? {
+        if !doc.json.has(slot, "buck_suffix") {
+            continue
+        }
+        let fs = strings(items(slot, "features")?)?
+        let row: J = Obj([
+            ("observation", need(slot, "observation")?),
+            ("record", flag(list.contains(fs, "record"))),
+            ("embedded", flag(!list.contains(fs, "standalone"))),
+        ])
+        for (prior, other) in flavours {
+            if doc.json.compact(row) == doc.json.compact(other) {
+                return Error("\(prior) and \(name) declare the same runtime flavour")
+            }
+        }
+        list.push(mut flavours, (clone(name), take row))
+    }
+    let mut targets: List[(String, J)] = []
+    for (target, spec) in fields(need(product, "runtime_targets")?)? {
+        let mut slots: List[(String, J)] = []
+        for (key, row) in flavours {
+            if let Some(selected) = doc.json.items(spec, "slots") {
+                if !list.contains(strings(selected)?, key) {
+                    continue
+                }
+            }
+            list.push(mut slots, (clone(key), clone(row)))
+        }
+        if list.is_empty(slots) {
+            return Error("missing runtime slots for \(target)")
+        }
+        list.push(mut targets, (clone(target), Obj(take slots)))
+    }
+    Ok(Obj([
+        ("floors", Obj(take floors)),
+        ("host_payload", Obj(take roles)),
+        ("certificate_packages", need(contract, "certificate_packages")?),
+        ("slots", Obj(take targets)),
+        ("flavours", Obj(take flavours)),
+    ]))
+}
+
+fn flag(b: bool) -> J {
+    if b {
+        True
+    } else {
+        False
+    }
+}
+
+fn registered(req: J, target: String, reg: J) -> Result[List[(String, String)], String] {
+    let slots = fields(need(req, "slots")?)?
+    let mut result: List[(String, String)] = []
+    let bad = "\(target): incomplete host runtime archive inventory"
+    for row in items(reg, "runtimes")? {
+        if text(row, "target")? != target {
+            continue
+        }
+        let path = text(row, "path")?
+        if !std.path.is_valid(path) {
+            return Error("invalid runtime archive path \(path)")
+        }
+        let mut name = ""
+        for (slot, features) in slots {
+            let mut same = true
+            for key in ["observation", "record", "embedded"] {
+                if doc.json.compact(need(row, key)?) != doc.json.compact(need(features, key)?) {
+                    same = false
+                }
+            }
+            if same {
+                name = clone(slot)
+            }
+        }
+        if name == "" || !std.path.is_name(name) {
+            return Error(clone(bad))
+        }
+        for (key, other) in result {
+            if path == other || key == name {
+                return Error(clone(bad))
+            }
+        }
+        list.push(mut result, (take name, take path))
+    }
+    if list.len(result) != list.len(slots) {
+        return Error(clone(bad))
+    }
+    Ok(take result)
+}
+
+fn runtimes(root: Dir, out: Dir, req: J, export: bool) -> Result[J, String] waits {
+    let target = text(req, "target")?
+    let files = registered(req, target, need(req, "registration")?)?
+    for (name, path) in files {
+        let expected = artifact(root, path)?
+        let dest = "\(name).a"
+        if export {
+            let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open \(path)"
+            dist.archive.publish_verified(out, dest, expected, mut f, dist.archive.read_file_chunk)
+                ?=> |e| match e {
+                    NotPublished(why) => clone(why),
+                    PublishedUnsynced(_) => "published \(dest) but sync failed",
+                }
+        } else {
+            let other = artifact(out, dest)?
+            tool.verdict.expect(
+                other.size == expected.size
+                    && other.sha256
+                        == expected.sha256, "\(target) \(name): runtime archive bytes differ",
+            )?
+        }
+    }
+    Ok(doc.json.num(list.len(files)))
+}

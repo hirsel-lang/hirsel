@@ -1,0 +1,241 @@
+type J = doc.json.Value
+
+fn need(obj: J, key: String) -> Result[J, String] {
+    let Some(take v) = doc.json.get(obj, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(take v)
+}
+
+fn text(obj: J, key: String) -> Result[String, String] {
+    let Some(take s) = doc.json.str_at(obj, key) else {
+        return Error("missing string \(key)")
+    }
+    Ok(take s)
+}
+
+fn items(obj: J, key: String) -> Result[List[J], String] {
+    let Some(take xs) = doc.json.items(obj, key) else {
+        return Error("missing array \(key)")
+    }
+    Ok(take xs)
+}
+
+fn fields(obj: J) -> Result[List[(String, J)], String] {
+    let Obj(fs) = obj else {
+        return Error("expected object")
+    }
+    Ok(clone(fs))
+}
+
+fn strings(xs: List[J]) -> Result[List[String], String] {
+    let mut out: List[String] = []
+    for x in xs {
+        let Str(s) = x else {
+            return Error("expected string")
+        }
+        list.push(mut out, clone(s))
+    }
+    Ok(take out)
+}
+
+fn image(target: String) -> Result[String, String] {
+    match target {
+        "x86_64-unknown-linux-gnu" => Ok(
+            "quay.io/pypa/manylinux_2_28_x86_64@sha256:55a36963bc0504cdf004011001c1072306402f0b8b83be5a5eba7068f93eec53",
+        ),
+        "aarch64-unknown-linux-gnu" => Ok(
+            "quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82",
+        ),
+        _ => Error("unknown Linux image \(target)"),
+    }
+}
+
+fn matrix(hosts: J, linux: bool) -> Result[J, String] {
+    let mut include: List[J] = []
+    for (target, host) in fields(hosts)? {
+        let mut row: List[
+            (String, J),
+        ] = [("target", Str(clone(target))), ("runner", need(host, "runner")?)]
+        if linux {
+            if !string.starts_with(text(host, "platform")?, "Linux-") {
+                continue
+            }
+            list.push(mut row, ("image", Str(image(target)?)))
+        }
+        list.push(mut include, Obj(take row))
+    }
+    Ok(Obj([("include", Arr(take include))]))
+}
+
+fn replace(s: String, from: String, to: String) -> String {
+    let mut out = ""
+    std.string.push_replaced(mut out, s, from, to)
+    take out
+}
+
+fn token(s: String) -> Result[String, String] {
+    if string.is_empty(s) {
+        return Error("empty bootstrap field")
+    }
+    for b in string.as_bytes(s) {
+        if !(
+            int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'-' || b == b'_' || b == b'.'
+        ) {
+            return Error("invalid bootstrap field")
+        }
+    }
+    Ok(clone(s))
+}
+
+fn artifact(d: Dir, path: String) -> Result[dist.archive.Artifact, String] waits {
+    let st = host.stat(d, path) ?=> |_| "cannot inspect \(path)"
+    let File = st.kind else {
+        return Error("expected regular file \(path)")
+    }
+    let mut f = std.file.open(d, path, Read) ?=> |_| "cannot open \(path)"
+    dist.archive.fingerprint(mut f, 18446744073709551615u64)
+}
+
+fn installer(root: Dir, req: J) -> Result[String, String] waits {
+    let tag = text(req, "tag")?
+    if !images.main.valid_tag(tag) {
+        return Error("invalid bootstrap release tag: \(tag)")
+    }
+    let mut cases: List[String] = []
+    for (target, host) in fields(need(req, "hosts")?)? {
+        let t = token(target)?
+        let platform = token(text(host, "platform")?)?
+        let worker = "hirsel-install-\(t)"
+        let file = artifact(root, worker)
+            ?=> |_| "missing, empty or non-regular bootstrap worker: \(worker)"
+        if file.size == 0 {
+            return Error("missing, empty or non-regular bootstrap worker: \(worker)")
+        }
+        let mut row = "        \(platform))\n            target=\(t)\n            worker_sha256=\(std.sha256.hex_of(file.sha256))\n"
+        if let Some(floor) = doc.json.get(host, "linux_floor") {
+            let glibc = token(text(floor, "glibc")?)?
+            string.push(mut row, "            glibc_floor=\(glibc)\n")
+        }
+        string.push(mut row, "            ;;")
+        list.push(mut cases, take row)
+    }
+    if list.is_empty(cases) {
+        return Error("no selected workers")
+    }
+    let mut body = ""
+    std.string.join(mut body, cases, "\n")
+    let s = replace(text(req, "template")?, "@HOSTS@", body)
+    let mac = replace(s, "@MACOS_FLOOR@", token(text(req, "floor")?)?)
+    Ok(replace(
+        replace(mac, "@BOOTSTRAP_TAG@", tag),
+        "@BOOTSTRAP_SEGMENT@",
+        replace(tag, "+", "%2B"),
+    ))
+}
+
+fn profiles(req: J) -> Result[J, String] {
+    let mut names: List[String] = []
+    for build in items(req, "records")? {
+        for suffix in ["profdata", "fdata"] {
+            if let Some(v) = doc.json.get(build, "\(suffix)_sha256") {
+                if let Null = v {
+                    continue
+                }
+                let Str(hash) = v else {
+                    return Error("invalid \(suffix) digest")
+                }
+                if string.byte_len(hash) != 64 {
+                    return Error("invalid \(suffix) digest")
+                }
+                for c in string.as_bytes(hash) {
+                    if !(int.is_ascii_digit(c) || (c >= b'a' && c <= b'f')) {
+                        return Error("invalid \(suffix) digest")
+                    }
+                }
+                list.push(mut names, "\(hash).\(suffix)")
+            }
+        }
+    }
+    Ok(doc.json.strs(names))
+}
+
+fn dispatch(root: Dir, out: Dir, op: String, req: J) -> Result[J, String] waits {
+    match op {
+        "model" => model(req),
+        "matrix" | "linux-matrix" => matrix(need(req, "hosts")?, op == "linux-matrix"),
+        "installer" => Ok(Str(installer(root, req)?)),
+        "profiles" => profiles(req),
+        "asset" | "fixture-asset" | "assets" | "llvm-path" | "llvm-engine" => names(op, req),
+        "inventory" => inventory(req),
+        "installed" => Ok(doc.json.strs(installed(need(req, "libraries")?, BIN)?)),
+        "docs" => docs(root, req),
+        "export-runtimes" | "compare-runtimes" => runtimes(root, out, req, op == "export-runtimes"),
+        _ => Error("unknown product query: \(op)"),
+    }
+}
+
+fn run(root: Dir, out: Dir, op: String, input: Stdin) -> Result[String, String] waits {
+    let mut raw: Bytes = []
+    let mut buf: Bytes = list.with_capacity(65536)
+    while (stdin.read(input, mut buf, Never) ?=> |_| "cannot read product input") != 0 {
+        list.append(mut raw, buf)
+        list.clear(mut buf)
+    }
+    let body = string.from_utf8(take raw) ?=> |_| "invalid product input"
+    let req = doc.json.parse(body)?
+    Ok(doc.json.compact(dispatch(root, out, op, req)?))
+}
+
+pub fn main(
+    a: Args,
+    input: Stdin,
+    stdout_: Stdout,
+    err: Stderr,
+    root: Dir,
+    out: Dir,
+) -> Result[(), Exit] waits {
+    let Some(op) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    match run(root, out, op, input) {
+        Ok(s) => {
+            stdout.write(stdout_, s) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            Error(Exit(status: 1))
+        },
+    }
+}
+
+fn names(op: String, req: J) -> Result[J, String] {
+    let hosts = need(req, "hosts")?
+    if op == "assets" {
+        let tag = text(req, "tag")?
+        let mut files: List[String] = []
+        for (t, _) in fields(hosts)? {
+            for name in [
+                "hirsel-\(tag)-\(t).tar.gz", "hirsel-fixtures-\(tag)-\(t).tar.gz", "hirsel-install-\(t)", "hirsel-launcher-\(t)",
+            ] {
+                list.push(mut files, clone(name))
+            }
+        }
+        return Ok(doc.json.strs(files))
+    }
+    let target = text(req, "target")?
+    let host = need(hosts, target)?
+    let library = text(host, "llvm_library")?
+    let tag = text(req, "tag")?
+    match op {
+        "asset" => Ok(Str("hirsel-\(tag)-\(target).tar.gz")),
+        "fixture-asset" => Ok(Str("hirsel-fixtures-\(tag)-\(target).tar.gz")),
+        "llvm-path" => Ok(Str(take library)),
+        "llvm-engine" => match doc.json.str_at(host, "llvm_engine_dir") {
+            Some(dir) => Ok(Str("\(dir)/\(std.path.name(library))")),
+            None => Ok(Str(take library)),
+        },
+        _ => Error("unknown asset query"),
+    }
+}

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import product
+import hcfg
 
 MAGIC = b"HIRSEL-REL-TAG\0\x01"
 EMPTY = MAGIC + bytes(128)
@@ -22,8 +22,8 @@ EMPTY = MAGIC + bytes(128)
 
 spec = spec_from_loader('dist_build', SourceFileLoader('dist_build', str(Path(__file__).with_name('build'))))
 build = module_from_spec(spec)
-with (patch.object(product, 'load', return_value={'hosts': {}}),
-      patch.object(product, 'host_target', return_value='x86_64-unknown-linux-gnu')):
+with (patch.object(hcfg, 'release_product', return_value={'hosts': {}}),
+      patch.object(hcfg, 'host_target', return_value='x86_64-unknown-linux-gnu')):
     spec.loader.exec_module(build)
 
 
