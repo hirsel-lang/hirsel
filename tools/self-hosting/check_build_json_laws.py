@@ -191,7 +191,44 @@ def verify_live_build_and_recipe() -> None:
             assert rc == 2 and err == "" and needle in json.loads(out)["error"]["message"], (args, rc, out, err)
 
 
+def verify_test_run_groups() -> None:
+    with tempfile.TemporaryDirectory(prefix="test-run-groups-") as tmp:
+        ws = Path(tmp)
+        files = cli_dev_loop.workspace()
+        files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+            b'grants: [], runs: []',
+            b'grants: [Stdout], runs: ['
+            b'("local/app@1/laws/b_fail", TestRun(root_limit: Some(1048576), grant_change: Some(ReplaceAll([])))),'
+            b'("local/app@1/laws/d_pass", TestRun(root_limit: Some(2097152)))]')
+        laws = b'''@test
+fn a_out(out: Stdout) waits { let _ = stdout.write(out, "first") }
+@test
+fn b_fail() -> Result[(), ()] { Error(()) }
+@test
+fn c_out(out: Stdout) waits { let _ = stdout.write(out, "third") }
+@test
+fn d_pass() {}
+'''
+        files["app/tests/laws.hirsel"] = laws
+        cli_dev_loop.write(ws, files)
+        args = ["test", "app", "--all", "--grant", "Stdout", "--grant", "Telemetry", "--rerun", "-j", "2", "--json"]
+        rc, out, err = _run(args, ws)
+        doc = json.loads(out)
+        assert rc == 1 and not err and doc["result"], (rc, out, err)
+        assert doc["result"]["summary"] == dict(passed=3, failed=1, timed_out=0, cached=0, not_run=0), doc
+        rows = doc["result"]["tests"]
+        assert [(r["definition"].split("/")[-1], r["passed"], r["stdout"]) for r in rows] == [
+            ("a_out", True, "first"), ("b_fail", False, ""), ("c_out", True, "third"), ("d_pass", True, "")], rows
+        # The CLI approval and the sibling's declaration cannot restore a removed stream.
+        (ws / "app/tests/laws.hirsel").write_bytes(laws.replace(b"b_fail()", b"b_fail(out: Stdout)"))
+        rc, out, err = _run(args, ws)
+        doc = json.loads(out)
+        assert rc == 1 and not err and doc["result"] is None, (rc, out, err)
+        assert "test parameters exceed declared test stream grants" in doc["error"]["message"], doc
+
+
 def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = False) -> None:
+    verify_test_run_groups()
     compiler = ROOT / "compiler"
     repo_wasm_laws = (ROOT / "core/programs/wasm_laws").resolve()
     has_repo_wasm = (repo_wasm_laws / "box.wasm").is_file()
