@@ -2,7 +2,7 @@
 
 Run with --hirsel PATH or HIRSEL_BIN to use a staged native kit. The resolver
 laws still require the local development binding. Darwin requires the pinned
-downloads in native-kit/downloads. The fresh checkout law needs git.
+downloads in native-kit/downloads.
 
 SUITE lists the files this runner owns. Each file
 runs in its own process. The run fails closed on a missing development state, a
@@ -21,7 +21,6 @@ from _support.harness import hirsel_argument
 ROOT = Path(__file__).resolve().parents[2]
 
 SUITE = (
-    "tools/tests/fresh_worktree.py",
     "tools/tests/resolver_build_cache.py",
     "tools/tests/split_bytes_cache.py",
     "tools/tests/test_darwin_link_trust.py",

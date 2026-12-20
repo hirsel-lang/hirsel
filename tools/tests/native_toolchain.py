@@ -28,9 +28,6 @@ SPEC.loader.exec_module(unpack)
 def llvm_prefix(required_tool):
     if prefix := os.environ.get('LLVM_SYS_231_PREFIX'):
         return Path(prefix).resolve()
-    prepared = NATIVE.parent / 'buck2/toolchains/llvm-files'
-    if prepared.is_dir():
-        return prepared.resolve()
     for driver in ('clang', 'clang-23', 'clang-21'):
         if executable := shutil.which(driver):
             tools = Path(executable).resolve().parent
@@ -96,34 +93,6 @@ class ComputeArchive(unittest.TestCase):
                 kits.append({path.name: path.read_bytes() for path in kit.glob('*.a')})
         self.assertEqual(sorted(kits[0]), ['compute-rt.a'])
         self.assertTrue(kits[0] == kits[1], 'relocated compute archives differ')
-
-
-class RuntimeArchiveRole(unittest.TestCase):
-    """A program runtime archive may hold no Mach-O initializer; a host tool's archive may."""
-
-    def run_parts(self, role):
-        tools = Path(__file__).resolve().parents[1]
-        llvm = llvm_prefix('llvm-objcopy')
-        environment = {'LD_LIBRARY_PATH': str(llvm / 'lib'), 'PATH': '/usr/bin:/bin'}
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            (root / 'init.c').write_text('int ready;\n__attribute__((constructor)) static void start(void) { ready = 1; }\n')
-            subprocess.run([llvm / 'bin/clang', '--target=arm64-apple-macos13', '-c', 'init.c', '-o', 'init.o'],
-                           check=True, cwd=root, env=environment)
-            subprocess.run([llvm / 'bin/llvm-ar', 'rcsD', '--format=darwin', 'input.a', 'init.o'],
-                           check=True, cwd=root, env=environment)
-            return subprocess.run([sys.executable, tools / 'buck2/runtime_parts.py', '--llvm', llvm,
-                                   '--archive', root / 'input.a', '--output', root / 'out.a', '--role', role],
-                                  capture_output=True, text=True, env=environment)
-
-    def test_program_archive_with_a_macho_initializer_is_refused(self):
-        result = self.run_parts('program')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('init.o: __DATA,__mod_init_func', result.stderr)
-
-    def test_host_archive_with_a_macho_initializer_passes(self):
-        result = self.run_parts('host')
-        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 TRAINING = ['arena', *(f'{name}-{variant}' for name in

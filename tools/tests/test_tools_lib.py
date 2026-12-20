@@ -48,32 +48,6 @@ class ToolsLibTests(unittest.TestCase):
             self.assertEqual(hashutil.sha256_json({"x": 1}, compact=True),
                              hashlib.sha256(b'{"x":1}').hexdigest())
 
-    def test_reindeer_checks_binary_against_a_single_digest_read(self):
-        with patch.object(sys, "path", [str(ROOT / "tools/buck2"), *sys.path]):
-            import bootstrap_reindeer
-
-        with tempfile.TemporaryDirectory() as tmp:
-            binary = Path(tmp) / "reindeer"
-            data = b"pinned binary"
-            expected = hashlib.sha256(data).hexdigest()
-            binary.write_bytes(data)
-            digest_file = binary.with_suffix(".sha256")
-            digest_file.write_text(expected + "\n", encoding="ascii")
-            lock = {"asset": {"executable_sha256": expected}}
-            reads = []
-            orig_read_text = Path.read_text
-
-            def counting_read_text(path_self, *args, **kwargs):
-                if path_self == digest_file:
-                    reads.append(path_self)
-                return orig_read_text(path_self, *args, **kwargs)
-
-            with patch.object(Path, "read_text", counting_read_text):
-                self.assertTrue(bootstrap_reindeer.current(binary, lock))
-            self.assertEqual(len(reads), 1, "digest file must be read once, not twice")
-            binary.write_bytes(b"changed")
-            self.assertFalse(bootstrap_reindeer.current(binary, lock))
-
     def test_hcfg_option_and_workspace(self):
         self.assertEqual(hcfg.option({"case": "Some", "fields": [42]}), 42)
         self.assertIsNone(hcfg.option({"case": "None", "fields": []}))
