@@ -5,6 +5,9 @@ platform=linux-x86_64
 extra=()
 case ${1:?expected rt-build or check} in
     kernel|static|retire|live|serving|places) step=$1 ;;
+    targets)
+        step=$1; tool=$(realpath -e "${2:?rt-build}"); extra=("$tool")
+        workdir=$(realpath -m "${3:-tools/pack-host/.build/targets}") ;;
     density)
         step=$1
         density_host=$(realpath -e "${2:?pack-host binary}")
@@ -37,6 +40,10 @@ section=objcopy
 work=$PWD
 caller=
 case $step in
+    targets)
+        work=$workdir
+        mkdir -p "$work"
+        names=(build-runtime rt-build nm objdump cmp cat) ;;
     density)
         work=$workdir
         names=(nc fuser readlink ls cat getconf)
@@ -101,7 +108,7 @@ esac
 mkdir -p "$out/driver" "$out/distribution/programs"
 cp native/driver/*.hirsel mod/rows.hirsel host/tests/tape_fixture.hirsel "$out/driver/"
 manifest=hirsel
-if [[ $step == serving || $step == places ]]; then manifest=serving; fi
+if [[ $step == serving || $step == places || $step == targets ]]; then manifest=serving; fi
 cp "native/driver/$manifest.hcfg.in" "$out/driver/hirsel.hcfg"
 cp -R ../ci/{tooling,projection} "$out/"
 cp ../distribution/{hirsel.hcfg,*.hirsel} "$out/distribution/"
@@ -113,6 +120,8 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
         args='[[Rest]]'
         env=
         case $name in
+            build-runtime) binary=bash; args='[[Lit("'"$PWD"'/../../runtime/build.sh"),Rest]]'; env=',("HIRSEL",Fixed("'"$H"'")),("LC_ALL",Fixed("C"))' ;;
+            objdump) binary=llvm-objdump ;;
             rt-build) binary=$tool ;;
             nm|objcopy) binary=llvm-$name$suffix ;;
             archive) binary=llvm-ar$suffix ;;
