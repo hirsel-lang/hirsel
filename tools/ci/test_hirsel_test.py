@@ -188,37 +188,43 @@ class SuiteResolutionTest(unittest.TestCase):
 
     def test_runner_front_suites_partition_every_front_law_once_per_engine(self):
         all_names = hirsel_test.resolve_suite_group("runner-front-all")
-        self.assertEqual(len(all_names), 20)
+        self.assertEqual(len(all_names), 9)
         pr_names = hirsel_test.resolve_suite_group("runner-front-pr")
-        self.assertEqual(len(pr_names), 14)
+        self.assertEqual(len(pr_names), 8)
         self.assertTrue(set(pr_names) < set(all_names))
 
         covered = []
-        for name in all_names:
+        direct_names = hirsel_test.resolve_suite_group("runner-front-all", front_backend="direct")
+        for name, direct in zip(all_names, direct_names, strict=True):
             spec = hirsel_test.resolve_suite(ROOT, name)
             self.assertEqual(spec.package, "core/programs/runner")
             self.assertTrue(spec.exact, name)
             if name == "runner-front-route-cranelift":
                 self.assertTrue(spec.require_places_harness)
-            engine = "evaluator" if spec.backend == "eval" else spec.backend
+            self.assertEqual(spec.backend, "cranelift")
+            native = hirsel_test.resolve_suite(ROOT, direct)
+            self.assertEqual(native.backend, "direct")
+            self.assertEqual(native.exact, spec.exact)
+            self.assertEqual(native.require_places_harness, spec.require_places_harness)
             for definition in spec.exact:
                 self.assertTrue(definition.startswith("runner@1/runner/"), definition)
-                covered.append((engine, definition.removeprefix("runner@1/runner/")))
+                covered.append(definition.removeprefix("runner@1/runner/"))
 
         self.assertEqual(len(covered), len(set(covered)), "duplicate Front law across direct suites")
         expected = {
-            (eng, law)
-            for eng in runner_rest.FRONT_ENGINES
+            law
             for file_name in runner_rest.FRONT_FILES
-            for law, grants in runner_rest.front_laws(ROOT, file_name).items()
-            if eng != "evaluator" or grants <= runner_rest.EVALUATOR_GRANTS
+            for law in runner_rest.front_laws(ROOT, file_name)
         }
         self.assertEqual(set(covered), expected)
+        with self.assertRaisesRegex(hirsel_test.Refused, "unknown CI suite"):
+            hirsel_test.resolve_suite(ROOT, "runner-front-edge-eval")
 
-    def test_nightly_group_partitions_all_75_store_and_runner_suites(self):
+    def test_nightly_group_partitions_all_store_and_runner_suites(self):
         nightly = hirsel_test.resolve_suite_group("store-runner-nightly")
-        self.assertEqual(len(nightly), 75)
-        self.assertEqual(len(set(nightly)), 75)
+        self.assertEqual(len(nightly), 64)
+        self.assertEqual(len(set(nightly)), 64)
+        self.assertTrue(set(hirsel_test.resolve_suite_group("runner-front-all")) <= set(nightly))
         for required in (
             "store-crash-cranelift",
             "store-crash-sim",
@@ -235,10 +241,36 @@ class SuiteResolutionTest(unittest.TestCase):
         ]
         self.assertCountEqual(partitioned, nightly)
         with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
-            hirsel_test.slice_part(nightly, (76, 76))
+            hirsel_test.slice_part(nightly, (65, 65))
 
 
 class SelectionAndVerdictTest(unittest.TestCase):
+    def test_direct_reads_native_stdout_and_uses_the_package_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, producer = self._setup_pkg(root)
+            (root / "core/vendor").mkdir()
+            (root / "core/programs/hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["store"])\n')
+            law = "store@1/store/selected"
+
+            def native(cmd, *, cwd, stdout, **kwargs):
+                self.assertEqual(cwd, root / "core/programs")
+                self.assertEqual(cmd, [str(hirsel), "test", "store", "--all", "--backend", "direct",
+                                       "--frozen", "--package-store", "../vendor", "--json",
+                                       "--test-timeout", "300", "--rerun", "--exact", law])
+                stdout.write(_report_envelope([
+                    {"definition": law, "passed": True, "source": "executed", "wall_ms": 1.2},
+                ]))
+                return unittest.mock.Mock(returncode=0)
+
+            with patch.object(hirsel_test.subprocess, "run", side_effect=native):
+                rc, receipt = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer, package="core/programs/store",
+                    backend="direct", exact=(law,), rerun=True,
+                )
+            self.assertEqual(rc, 0, receipt)
+            self.assertEqual(receipt["executed_definitions"], [law])
+
     def _setup_pkg(self, root: Path) -> tuple[Path, dict]:
         pkg = root / "core/programs/store"
         pkg.mkdir(parents=True)
