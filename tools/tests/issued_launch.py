@@ -153,19 +153,26 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--direct"]:
         run_direct()
         sys.exit(0)
+    depot = sys.argv[1:2] == ["--depot"]
+    binary, *flags = sys.argv[2:] if depot else sys.argv[1:]
+    if "/" in binary:
+        binary = str(Path(binary).resolve())
+    tests = (
+        "paid_depot_uses_installed_grant",
+        "depot_install_never_recovers_a_denied_peer",
+        "depot_slot_rejects_a_different_run",
+    ) if depot else (
+        "issue_only_selected_launch",
+        "issued_ids_survive_exit_and_exhaustion",
+        "issued_producer_joins_admission_and_issuer",
+        "producer_refuses_substituted_identity_and_broader_scope_without_effect",
+        "producer_binds_exact_unit_and_rejects_reused_scheduler_slots",
+        "producer_keeps_scoped_client_distinct_and_monotonic",
+    )
     with tempfile.TemporaryDirectory() as tmp:
-        if sys.argv[1] == "--depot":
-            stage(Path(tmp), depot=True)
-            subprocess.run([sys.argv[2], "test", "--all", tmp, *sys.argv[3:], "--rerun",
-                            "--exact", "local/net_host@1/net_host/paid_depot_uses_installed_grant",
-                            "--exact", "local/net_host@1/net_host/depot_install_never_recovers_a_denied_peer",
-                            "--exact", "local/net_host@1/net_host/depot_slot_rejects_a_different_run"], check=True)
-            sys.exit(0)
-        stage(Path(tmp))
-        subprocess.run([sys.argv[1], "test", "--all", tmp, *sys.argv[2:], "--rerun",
-                        "--exact", "local/net_host@1/net_host/issue_only_selected_launch",
-                        "--exact", "local/net_host@1/net_host/issued_ids_survive_exit_and_exhaustion",
-                        "--exact", "local/net_host@1/net_host/issued_producer_joins_admission_and_issuer",
-                        "--exact", "local/net_host@1/net_host/producer_refuses_substituted_identity_and_broader_scope_without_effect",
-                        "--exact", "local/net_host@1/net_host/producer_binds_exact_unit_and_rejects_reused_scheduler_slots",
-                        "--exact", "local/net_host@1/net_host/producer_keeps_scoped_client_distinct_and_monotonic"], check=True)
+        stage(Path(tmp), depot=depot)
+        subprocess.run([binary, "lock", "."], cwd=tmp, check=True)
+        command = [binary, "test", "--all", ".", "--frozen", *flags, "--rerun"]
+        for name in tests:
+            command.extend(("--exact", f"local/net_host@1/net_host/{name}"))
+        subprocess.run(command, cwd=tmp, check=True)

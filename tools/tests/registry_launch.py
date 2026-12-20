@@ -7,9 +7,10 @@ from contextlib import closing
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
-from tools.compiler_cycle.cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache, _native_tasks_shell, find_hirsel_seed
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.session import ProducerSession, cached_driver
@@ -103,6 +104,21 @@ def client_sources():
     yield "std.http_client", (OWNER / "registry_policy_laws.hirsel").read_bytes()
 
 
+def client_kit(work):
+    cli = find_hirsel_seed()
+    shell = _native_tasks_shell(ROOT, cli.parent)
+    if shell is None:
+        raise Refused("registry client laws require a staged Network or Sim shell")
+    subprocess.run([sys.executable, "-B", OWNER / "guest_install.py", "driver", work / "compiler"], check=True)
+    member = "compiler/hirsel-compiler"
+    subprocess.run([cli, "lock", member, "--offline"], cwd=work, check=True)
+    subprocess.run([cli, "build", member, "--frozen", "-o", "reader"], cwd=work, check=True)
+    descriptor = subprocess.check_output([work / "reader"], input=shell)
+    if len(descriptor) != 32:
+        raise Refused("invalid target shell descriptor")
+    return shell, descriptor.hex()
+
+
 def verify(cache, work):
     driver = work / "driver"
     auth = open_development(work)
@@ -149,12 +165,20 @@ def verify(cache, work):
         execute("changed_depot", owner.replace(b"fn activate_depot(", b"fn changed_depot("), None)
         execute("changed_release", owner.replace(b"fn activate_release(", b"fn changed_release("), None)
         execute("changed_place", owner.replace(b"fn activate_place(", b"fn changed_place("), None)
-        # Check the real worker signatures, separately from the executable
-        # admission laws. The isolated development shell cannot supply a run.
+
+    # A network-capable shell reaches the client binding check without granting a run.
+    with closing(ProducerSession(driver, client_kit(work), pin.digest)) as session:
         typed = b"\n".join((bundle, owner, laws, paid, paid_laws))
         dispatch = (OWNER / "client_dispatch.hirsel").read_bytes()
         checks = (OWNER / "client_dispatch_laws.hirsel").read_bytes()
         sources = [*client_sources(), ("net_host", typed)]
+        signature = "pub fn main(t: Tasks, n: Net, c: Clock, r: Random) -> Result[(), Exit] waits"
+        refusal = ("Direct client requires authenticated net_rules and scheduler attach_net, "
+                   "STEP_PENDING and wake_operation\n")
+        control = work / "unbound"
+        result = session.lay_out([("main", (signature + " { Ok(()) }\n").encode())], control)
+        assert not control.exists() and result["rc"] == 70 and result["stderr"] == refusal, result
+        failures = {}
         for label, probe_name, binding in (
             ("absent", "paid_registry_probe", b""),
             ("registry", "paid_registry_probe", dispatch),
@@ -162,7 +186,7 @@ def verify(cache, work):
             ("catalog", "paid_catalog_probe", dispatch),
         ):
             entry = (
-                "pub fn main(t: Tasks, n: Net, c: Clock, r: Random) -> Result[(), Exit] waits {\n"
+                f"{signature} {{\n"
                 "    net_host.depot_check()?\n"
                 f"    net_host.{probe_name}(t, n, c, r)\n"
                 "}\n"
@@ -172,10 +196,9 @@ def verify(cache, work):
             assert not dest.exists(), result
             if label == "absent":
                 assert result["rc"] == 65 and "unknown function" in result["stderr"], result
-            else:
-                assert result["rc"] == 70 and result["stderr"] == (
-                    "Direct client requires authenticated net_rules and scheduler attach_net, "
-                    "STEP_PENDING and wake_operation\n"), result
+            elif result["rc"] != 70 or result["stderr"] != refusal:
+                failures[label] = (result["rc"], result["stderr"])
+        assert not failures, (refusal, failures)
         print(f"client preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
               f"warm={warm['work']['compile']} edit={edit['work']['compile']}")
 
