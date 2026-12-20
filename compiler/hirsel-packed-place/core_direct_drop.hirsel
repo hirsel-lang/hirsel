@@ -87,7 +87,12 @@ fn clean_buffer(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: 
         owned = owned || native_kind(raw, shapes, val) != 0
     } else if element_size(raw, shapes, placements, elem)? == 0 { return Ok(()) }
     let cap = load_word(mut b, mut out, p, 16)
-    let done = new_block(mut out)
+    let recursive = kind == 3 && owned && recursive_list(raw, shapes, elem, ft)
+    let staged = if let Some(Buffer(field: field, ..)) = out.drain.active { recursive && field == ft } else { false }
+    let done = if staged {
+        let Some(after) = out.drain.continuation else { return Error("missing recursive cursor") }
+        after
+    } else { new_block(mut out) }
     let heap = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, cap, done)
     c = begin(b, heap)
     if kind == 3 && raw[elem] == 0 && raw[elem + 1] == 6 {
@@ -108,7 +113,27 @@ fn clean_buffer(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: 
     let rounded = cleanup_pointer(mut b, mut out, size, 7)
     let mask = constant(mut b, mut out, 0xfffffffffffffff8)
     let charge = wrapping(mut b, mut out, hcompiler.ir.BitAnd, rounded, mask)
-    if !owned {
+    if recursive {
+        let recipe = recipe_ref(mut b, mut out, Buffer(field: ft, owner: None))
+        let zero = constant(mut b, mut out, 0)
+        if staged {
+            let cursor = hcompiler.ir.ValueId(id: 2)
+            let next = load_word(mut b, mut out, cursor, 0)
+            // The caller already advanced the cursor. Mark the current
+            // element so its continuation runs before the next element.
+            let marked = cleanup_pointer(mut b, mut out, next, 0x7fffffffffffffff)
+            store_word(mut b, cursor, 0, marked)
+            import_call(mut b, row_of(rows.table(), "hirsel_core_release_buffer_enqueue"), false, false,
+                        [hcompiler.ir.ValueId(id: 3), data, charge, p, recipe, zero], [])
+            recipe_return(mut b, mut out, c, 0)
+            c = begin(b, done)
+            return Ok(())
+        }
+        let failed = fresh(mut out)
+        import_call(mut b, row_of(rows.table(), "hirsel_core_release_buffer"), true, false,
+                    [data, charge, p, recipe, zero], [failed])
+        if out.drain.failure != None || out.drain.active != None { merge_failure(mut b, mut out, failed)? }
+    } else if !owned {
         import_call(mut b, out.rows.free, true, false, [data, charge], [])
     } else {
         if let Some(Fixed(ty: owner, ..)) = out.drain.active {
@@ -188,7 +213,7 @@ fn clean_counted(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, ato
     c = begin(b, release)
     let (points, _) = suspension_points(raw, shapes, placements, t)?
     if !list.is_empty(points) {
-        release_fixed(raw, shapes, t, node, mut b, mut out, c, done)?
+        release_fixed(raw, shapes, t, false, node, mut b, mut out, c, done)?
         c = begin(b, done)
         return Ok(())
     }
@@ -218,6 +243,13 @@ fn clean_field(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: h
         2 => {
             let t = count(leb(raw, mut at))
             let block = load_word(mut b, mut out, p, 0)
+            let (points, _) = suspension_points(raw, shapes, placements, t)?
+            if !list.is_empty(points) {
+                let done = new_block(mut out)
+                release_fixed(raw, shapes, t, true, block, mut b, mut out, c, done)?
+                c = begin(b, done)
+                return Ok(())
+            }
             let logical = logical_shape(raw, shapes, placements, int.widen(t))?
             let charge = constant(mut b, mut out, checked_sum(logical, 7)? & ~7u64)
             if plain(raw, shapes, t) {
@@ -293,11 +325,51 @@ fn clean_row(raw: Bytes, shapes: Shapes, placements: Placements, t: u64, case_id
     Ok(())
 }
 
+// Emit a nested cleanup once per type instead of expanding a shared
+// subtree into every occurrence. Keep resumable paths in the cursor's own
+// graph so all its suspension labels remain local.
+fn field_call(t: u32, p: hcompiler.ir.ValueId, mut b: hcompiler.ir.Body, mut out: Out,
+              mut c: Cursor) -> Result[(), String] {
+    let code = recipe_ref(mut b, mut out, FieldDrop(t))
+    let id = hcompiler.ir.CallId(id: count(list.len(b.calls)))
+    let args = hcompiler.ir.Range(start: count(list.len(b.args)), len: 1)
+    list.push(mut b.args, hcompiler.ir.ByValue(p))
+    let fail = if out.drain.failure != None || out.drain.active != None {
+        Some(hcompiler.ir.BlockId(id: new_block(mut out)))
+    } else { None }
+    list.push(mut b.calls, hcompiler.ir.CallRow(callee: hcompiler.ir.Indirect(code), args: args,
+              results: empty_range(), fail: fail))
+    list.push(mut b.insts, hcompiler.ir.Call(call: id))
+    if let Some(bad) = fail {
+        let done = new_block(mut out)
+        jump(mut b, mut out, c, done)
+        let side = begin(b, bad.id)
+        let failed = constant(mut b, mut out, 1)
+        merge_failure(mut b, mut out, failed)?
+        jump(mut b, mut out, side, done)
+        c = begin(b, done)
+    }
+    Ok(())
+}
+
 fn clean_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, p: hcompiler.ir.ValueId,
                mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
     let id: u64 = int.widen(t)
     let row = view shapes[id]
     if list.contains(open, t) { return Error("recursive cleanup \(row.name)") }
+    if list.len(open) >= 2 {
+        let mut shared = match out.drain.active {
+            None | Some(Clean(_)) | Some(Resource(_)) => true,
+            _ => false,
+        }
+        if shared {
+            for owner in open {
+                let mut seen: List[u32] = []
+                if reaches(raw, shapes, t, Some(owner), mut seen) { shared = false; break }
+            }
+        }
+        if shared { return field_call(t, p, mut b, mut out, mut c) }
+    }
     if repr(raw, row) == 1 {
         let object = load_word(mut b, mut out, p, 0)
         let recipe = recipe_ref(mut b, mut out, Resource(t))
