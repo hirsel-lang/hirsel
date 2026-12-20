@@ -1,0 +1,300 @@
+// "/proc/self/mountinfo"
+const mount_file: Inline[u64, 3] = [0x65732f636f72702f, 0x746e756f6d2f666c, 0x006f666e69]
+
+// "/proc/self/cgroup"
+const group_file: Inline[u64, 3] = [0x65732f636f72702f, 0x756f7267632f666c, 0x0070]
+
+// "- cgroup2 "
+const cgroup_tag: Inline[u64, 2] = [0x70756f726763202d, 0x002032]
+
+// "hirsel-"
+const state_prefix: Inline[u64, 1] = [0x002d6c6573726968]
+
+// "0123456789abcdef"
+const digits: Inline[u64, 3] = [0x3736353433323130, 0x6665646362613938, 0x00]
+
+// "/hirsel-launcher"
+const launcher_group: Inline[u64, 3] = [0x2d6c65737269682f, 0x726568636e75616c, 0x00]
+
+// "user.delegate"
+const delegated: Inline[u64, 2] = [0x6c65642e72657375, 0x006574616765]
+
+// "cgroup.subtree_control"
+const subtree: Inline[u64, 3] = [0x732e70756f726763, 0x635f656572746275, 0x006c6f72746e6f]
+
+// "+memory"
+const memory: Inline[u64, 1] = [0x0079726f6d656d2b]
+
+@private_kernel
+fn opened(dir: u64, path: u64, flags: u64) -> u64 noalloc {
+    let how = rt.stack_alloc(24, 8)
+    rt.store64(how, flags | 0x80000)
+    rt.store64(how + 8, 0)
+    rt.store64(
+        how + 16,
+        if dir == 0 - 100 {
+            6
+        } else {
+            14
+        },
+    )
+    rt.syscall(437, dir, path, how, 24)
+}
+
+@private_kernel
+fn directory(dir: u64, path: u64) -> u64 noalloc {
+    opened(
+        dir,
+        path,
+        if rt.linux_arm64() == 1 {
+            0x4000
+        } else {
+            0x10000
+        },
+    )
+}
+
+@private_kernel
+fn contents(path: u64, buf: u64, cap: u64) -> bool noalloc {
+    let fd = rt.syscall(257, 0 - 100, path, 0x80000, 0)
+    let mut at = 0
+    let mut more = !bad(fd)
+    while more && at < cap {
+        let n = rt.syscall(0, fd, buf + at, cap - at)
+        if n == 0 {
+            more = false
+        } else if n > cap - at {
+            at = cap
+        } else {
+            at = at + n
+        }
+    }
+    if !bad(fd) {
+        close_fd(fd)
+    }
+    if at < cap {
+        rt.store8(buf + at, 0)
+    }
+    at != 0 && at < cap
+}
+
+@private_kernel
+fn next_field(start: u64, end: u64) -> u64 noalloc {
+    let mut p = start
+    while p < end && rt.load8(p) != 32 {
+        p = p + 1
+    }
+    if p == end {
+        end
+    } else {
+        p + 1
+    }
+}
+
+@private_kernel
+fn unescape(start: u64, end: u64, out: u64) -> u64 noalloc {
+    let mut p = start
+    let mut i = 0
+    while p < end && i < 4095 {
+        let mut ch = rt.load8(p)
+        if ch == 92 && end - p >= 4 {
+            ch = ((rt.load8(p + 1) - 48) << 6)
+                | ((rt.load8(p + 2) - 48) << 3)
+                | (rt.load8(p + 3) - 48)
+            p = p + 3
+        }
+        rt.store8(out + i, ch)
+        i = i + 1
+        p = p + 1
+    }
+    rt.store8(out + i, 0)
+    if p != end {
+        0
+    } else {
+        i
+    }
+}
+
+// Select the most specific cgroup2 mount on a component boundary, including
+// namespaced mounts whose root is not /. Return the mount boundary for parent lookup.
+@private_kernel
+fn mount_path(mounts: u64, groups: u64, out: u64) -> u64 noalloc {
+    let root = rt.stack_alloc(4096, 8)
+    let point = rt.stack_alloc(4096, 8)
+    let mut path = groups
+    while rt.load8(path) != 0
+        && !(rt.load8(path) == 48 && rt.load8(path + 1) == 58 && rt.load8(path + 2) == 58) {
+        path = find(path, 10)
+        if rt.load8(path) == 10 {
+            path = path + 1
+        }
+    }
+    let mut best = 0
+    let mut boundary = 0
+    if rt.load8(path) != 0 && rt.load8(path + 3) == 47 {
+        path = path + 3
+        let n = find(path, 10) - path
+        let mut row = mounts
+        while rt.load8(row) != 0 {
+            let end = find(row, 10)
+            let a = next_field(next_field(next_field(row, end), end), end)
+            let b = next_field(a, end)
+            let after = next_field(b, end)
+            let mut field = after
+            while field < end && rt.load8(field) != 45 {
+                field = next_field(field, end)
+            }
+            if after < end && end - field >= 10 && equal(field, rt.global(cgroup_tag), 10) {
+                let r = unescape(a, b - 1, root)
+                if r > best
+                    && n >= r
+                    && equal(root, path, r)
+                    && (n == r || r == 1 || rt.load8(path + r) == 47) {
+                    let m = unescape(b, after - 1, point)
+                    let mut skip = r
+                    if r < n && rt.load8(path + r) == 47 {
+                        skip = r + 1
+                    }
+                    best = r
+                    boundary = 0
+                    if m != 0 && rt.load8(point) == 47 && m + 1 + n - skip < 4096 {
+                        boundary = m
+                        rt.copy(out, point, m)
+                        let mut used = m
+                        if n > skip {
+                            rt.store8(out + m, 47)
+                            rt.copy(out + m + 1, path + skip, n - skip)
+                            used = m + 1 + n - skip
+                        }
+                        rt.store8(out + used, 0)
+                    }
+                }
+            }
+            row = end
+            if rt.load8(row) == 10 {
+                row = row + 1
+            }
+        }
+    }
+    boundary
+}
+
+@private_kernel
+fn hash_start(h: u64) noalloc {
+    rt.store64(h, 0xbb67ae856a09e667)
+    rt.store64(h + 8, 0xa54ff53a3c6ef372)
+    rt.store64(h + 16, 0x9b05688c510e527f)
+    rt.store64(h + 24, 0x5be0cd191f83d9ab)
+}
+
+@private_kernel
+fn hash_end(h: u64, tail: u64, n: u64, name: u64) noalloc {
+    let block = rt.stack_alloc(128, 8)
+    let rest = n & 63
+    let size = if rest < 56 {
+        64
+    } else {
+        128
+    }
+    rt.zero(block, size)
+    if rest != 0 {
+        rt.copy(block, tail, rest)
+    }
+    rt.store8(block + rest, 128)
+    let mut j = 0
+    while j < 8 {
+        rt.store8(block + size - 1 - j, (n << 3) >> (j * 8))
+        j = j + 1
+    }
+    hirsel_core_sha256_blocks(h, block, size >> 6)
+    let mut i = 0
+    while i < 32 {
+        let v = rt.load8(h + (i ^ 3))
+        rt.store8(name + i * 2, rt.load8(rt.global(digits) + (v >> 4)))
+        rt.store8(name + 1 + i * 2, rt.load8(rt.global(digits) + (v & 15)))
+        i = i + 1
+    }
+    rt.store8(name + 64, 0)
+}
+
+@private_kernel
+fn state_key(state: u64, name: u64) noalloc {
+    let h = rt.stack_alloc(32, 8)
+    let n = length(state)
+    hash_start(h)
+    hirsel_core_sha256_blocks(h, state, n >> 6)
+    rt.copy(name, rt.global(state_prefix), 7)
+    hash_end(h, state + n - (n & 63), n, name + 7)
+}
+
+@private_kernel
+fn write_control(group: u64, key: u64, value: u64, n: u64) -> bool noalloc {
+    let fd = opened(group, key, 1)
+    if bad(fd) {
+        false
+    } else {
+        let ok = rt.syscall(1, fd, value, n) == n
+        close_fd(fd)
+        ok
+    }
+}
+
+@private_kernel
+fn delegation(state: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let membership = rt.stack_alloc(8192, 8)
+    let mounts = rt.syscall(9, 0, 1048576, 3, 34, 0 - 1, 0)
+    let mut boundary = 0
+    if !bad(mounts) {
+        if contents(rt.global(mount_file), mounts, 1048576)
+            && contents(rt.global(group_file), membership, 8192) {
+            boundary = mount_path(mounts, membership, path)
+        }
+        let freed = rt.syscall(11, mounts, 1048576)
+    }
+    let mut root = 0 - 1
+    if boundary != 0 {
+        let n = length(path)
+        let mut parent = directory(0 - 100, path)
+        if n >= boundary + 16 && equal(path + n - 16, rt.global(launcher_group), 16) {
+            rt.store8(path + n - 16, 0)
+            let unit = directory(0 - 100, path)
+            if !bad(unit) {
+                if c.fgetxattr(rt.i32(unit), rt.global(delegated), membership, 2) == 1i64
+                    && rt.load8(membership) == 49 {
+                    if !bad(parent) {
+                        close_fd(parent)
+                    }
+                    parent = unit
+                } else {
+                    close_fd(unit)
+                }
+            }
+        }
+        if !bad(parent) {
+            if rt.syscall(138, parent, membership) == 0 && rt.load64(membership) == 0x63677270 {
+                state_key(state, path)
+                let made = rt.syscall(258, parent, path, 448)
+                if made == 0 || made == 0 - 17 {
+                    root = directory(parent, path)
+                    if !bad(root) {
+                        let enabled = write_control(
+                            parent,
+                            rt.global(subtree),
+                            rt.global(memory),
+                            7,
+                        )
+                        let available = write_control(
+                            root,
+                            rt.global(subtree),
+                            rt.global(memory),
+                            7,
+                        )
+                    }
+                }
+            }
+            close_fd(parent)
+        }
+    }
+    root
+}

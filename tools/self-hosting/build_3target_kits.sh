@@ -7,6 +7,7 @@ work=$(realpath "${1:?pass stage work directory}")
 install=$(realpath "${2:?pass stage installation}")
 inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs with downloads}")
 cd "$(dirname "$0")/../.."
+source runtime/inputs.sh
 src=runtime/kit
 launcher=runtime/hirsel-launcher-shell
 out=$install/kits
@@ -60,6 +61,21 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
     mkdir -p "$dest/libexec/hirsel"
     install -m500 "$work/helpers/$target/libexec/hirsel/"{hirsel-precompile,store_retain,prof} "$dest/libexec/hirsel/"
+    if [[ $target == linux-* ]]; then
+        # The prepared CLI opens helpers relative to its private toolchain.
+        # Release inventory uses prefix/libexec. Never overwrite staged pins
+        # with different bytes, or use hardlinks (the launcher checks nlink).
+        mkdir -p "$t/libexec/hirsel"
+        for name in "${serving_helpers[@]}"; do
+            image=$work/helpers/$target/libexec/hirsel/$name
+            if [[ -e $t/libexec/hirsel/$name ]]; then
+                cmp "$image" "$t/libexec/hirsel/$name"
+            else
+                install -m500 "$image" "$t/libexec/hirsel/$name"
+            fi
+            install -m500 "$image" "$dest/libexec/hirsel/$name"
+        done
+    fi
     (cd "$dest" && "$inspect" kit "$target" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.
     for x in "$dest"/runtime/*/*/hirsel-exec-helper "$dest"/libexec/hirsel/*; do test -x "$x"; done

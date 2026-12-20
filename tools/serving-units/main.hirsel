@@ -1,0 +1,164 @@
+// The caller supplies only the units directory. Account creation, activation
+// and readiness belong to the operator, outside this file authority.
+const MARK: String = "# Managed by hirsel up\n"
+
+const PROFILE: String =
+    "[Service]\nUser=hirsel\nGroup=hirsel\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nUMask=0077\nRestart=always\nRestartSec=2s\nKillMode=mixed\n"
+
+const CONTROLLER: String = "hirsel-fleet-control.service"
+
+type UnitFile {
+    name: String,
+    body: String,
+}
+
+fn path_ok(path: String) -> bool {
+    if !string.starts_with(path, "/")
+        || string.ends_with(path, "/")
+        || string.contains(path, "//")
+        || string.contains("\(path)/", "/../")
+        || string.contains("\(path)/", "/./") {
+        return false
+    }
+    for ch in string.as_bytes(path) {
+        if !(
+            ch >= b'a' && ch <= b'z'
+                || ch >= b'A' && ch <= b'Z'
+                || ch >= b'0' && ch <= b'9'
+                || ch == b'/'
+                || ch == b'.'
+                || ch == b'_'
+                || ch == b'-'
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+fn ports(raw: String) -> Result[List[u64], String] {
+    let mut values: List[u64] = []
+    let mut start = 0u64
+    let octets = string.as_bytes(raw)
+    for i in 0u64 .. list.len(octets) + 1 {
+        if i == list.len(octets) || octets[i] == b',' {
+            let part = string.slice(raw, start, i)
+            let n: u64 = int.parse(part) ?=> |_| "invalid port"
+            if n == 0 || n > 65535 || "\(n)" != part || list.len(values) == 3 {
+                return Error("expected HTTP[,HTTPS[,QUIC]]")
+            }
+            list.push(mut values, n)
+            start = i + 1
+        } else if octets[i] < b'0' || octets[i] > b'9' {
+            return Error("expected decimal ports")
+        }
+    }
+    if list.len(values) > 1 && values[0] == values[1] {
+        return Error("duplicate TCP port")
+    }
+    if list.len(values) == 2 {
+        let quic = values[1]
+        list.push(mut values, quic)
+    }
+    Ok(take values)
+}
+
+fn plan(cli: String, state: String, raw: String, fleet: String) -> Result[List[UnitFile], String] {
+    if !path_ok(cli) || !path_ok(state) {
+        return Error("expected absolute paths without systemd substitutions")
+    }
+    let listeners = ports(raw)?
+    let mut files: List[UnitFile] = []
+    let mut dependencies = ""
+    let mut sockets = ""
+    let mut external = ""
+    let mut controller = ""
+    if fleet != "" {
+        let addr = std.net.parse_addr(fleet) ?=> |_| "expected Fleet IP:PORT"
+        if addr.port == 0 {
+            return Error("zero Fleet port")
+        }
+        controller = "\(MARK)[Unit]\nDescription=Hirsel Fleet controller\nAfter=network.target\n\(PROFILE)PassEnvironment=HIRSEL_FLEET_BUCKET_ENDPOINT HIRSEL_FLEET_BUCKET_REGION HIRSEL_FLEET_BUCKET_NAME HIRSEL_FLEET_BUCKET_PREFIX\nExecStart=\(cli) fleet control --state \(state) --listen \(fleet) --founder\nExecStartPost=\(cli) host ready --state \(state) --fleet-only\n[Install]\nWantedBy=multi-user.target\n"
+        external = " --external-controller"
+        dependencies = "Wants=\(CONTROLLER)\nAfter=\(CONTROLLER)\n"
+    }
+    list.push(mut files, UnitFile(name: CONTROLLER, body: take controller))
+    let kinds = ["http", "https", "quic"]
+    for i in 0u64 .. 3 {
+        let name = "hirsel-\(kinds[i]).socket"
+        let mut body = ""
+        if i < list.len(listeners) {
+            let listen = if i == 2 {
+                "ListenDatagram"
+            } else {
+                "ListenStream"
+            }
+            let part = if i == 0 {
+                ""
+            } else {
+                "PartOf=hirsel-http.socket\n"
+            }
+            body = "\(MARK)[Unit]\nDescription=Hirsel \(kinds[i])\n\(part)[Socket]\n\(listen)=[::]:\(listeners[i])\nBindIPv6Only=both\nFileDescriptorName=\(kinds[i])\nService=hirsel.service\n[Install]\nWantedBy=sockets.target\n"
+            string.push(mut sockets, " \(name)")
+        }
+        list.push(mut files, UnitFile(name: take name, body: take body))
+    }
+    let body = "\(MARK)[Unit]\nDescription=Hirsel serving host\nRequires=\(sockets)\nAfter=\(sockets) network.target\nPartOf=hirsel-http.socket\n\(dependencies)\(PROFILE)Delegate=yes\nDelegateSubgroup=hirsel-launcher\nExecStart=\(cli) host run --state \(state) --ports \(raw)\(external)\nExecStartPost=\(cli) host ready --state \(state)\n[Install]\nWantedBy=multi-user.target\n"
+    list.push(mut files, UnitFile(name: "hirsel.service", body: take body))
+    Ok(take files)
+}
+
+fn install(d: Dir, files: List[UnitFile]) -> Result[(), String] waits {
+    let mut changes: List[u64] = []
+    for i in 0u64 .. list.len(files) {
+        let row = view files[i]
+        let mut old = ""
+        match std.file.read_string_bounded(d, mut old, row.name, 65536) {
+            Error(ReadError(Io(NotFound))) => {},
+            Error(_) => return Error("cannot check \(row.name)"),
+            Ok(()) => if !string.starts_with(old, MARK) {
+                return Error("unmanaged \(row.name)")
+            },
+        }
+        if old != row.body {
+            list.push(mut changes, i)
+        }
+    }
+    for i in changes {
+        let row = view files[i]
+        if row.body == "" {
+            host.remove(d, row.name) ?=> |_| "cannot retire \(row.name)"
+        } else {
+            std.file.replace(d, row.name, string.as_bytes(row.body))
+                ?=> |_| "cannot install \(row.name)"
+        }
+    }
+    host.sync_dir(d) ?=> |_| "cannot sync units"
+    Ok(())
+}
+
+pub fn main(d: Dir, argv: Args, err: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) < 3 || args.len(argv) > 4 {
+        let _ = stderr.write_line(err, "host-units CLI STATE PORTS [FLEET_LISTEN]")
+        return Error(Exit(status: 64))
+    }
+    let result = plan(
+        option.unwrap(args.get(argv, 0)),
+        option.unwrap(args.get(argv, 1)),
+        option.unwrap(args.get(argv, 2)),
+        if let Some(value) = args.get(argv, 3) {
+            clone(value)
+        } else {
+            ""
+        },
+    )
+    let outcome = match result {
+        Ok(files) => install(d, files),
+        Error(why) => Error(clone(why)),
+    }
+    if let Error(why) = outcome {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 74))
+    }
+    Ok(())
+}

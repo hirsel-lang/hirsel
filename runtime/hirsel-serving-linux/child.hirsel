@@ -1,0 +1,239 @@
+// "cgroup.events"
+const events_file: Inline[u64, 2] = [0x652e70756f726763, 0x0073746e6576]
+
+// "cgroup.kill"
+const kill_file: Inline[u64, 2] = [0x6b2e70756f726763, 0x006c6c69]
+
+// "1"
+const one: Inline[u64, 1] = [0x0031]
+
+// "populated "
+const populated: Inline[u64, 2] = [0x6574616c75706f70, 0x002064]
+
+// Each child owns its pidfd, leaf and cgroup directory until drain completes.
+// Production always supplies a delegated root. Direct mode is for lifecycle laws.
+@private_kernel
+fn wait_event(fd: u64, events: u64, ms: u64) -> bool noalloc {
+    let entry = rt.stack_alloc(8, 8)
+    rt.store32(entry, fd)
+    rt.store32(entry + 4, events)
+    hirsel_core_host_poll(entry, 1, ms) == 1 && (rt.load16(entry + 6) & events) != 0
+}
+
+@private_kernel
+fn population(p: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut status = 2
+    while i + 12 <= n {
+        if (i == 0 || rt.load8(p + i - 1) == 10)
+            && equal(p + i, rt.global(populated), 10)
+            && rt.load8(p + i + 11) == 10 {
+            status = rt.load8(p + i + 10) - 48
+            i = n
+        }
+        i = i + 1
+    }
+    status
+}
+
+@private_kernel
+fn empty_group(group: u64) -> bool noalloc {
+    let data = rt.stack_alloc(1024, 8)
+    let fd = opened(group, rt.global(events_file), 0)
+    let mut status = 2
+    if !bad(fd) {
+        let clock = rt.stack_alloc(16, 8)
+        let mut more = rt.syscall(228, 1, clock) == 0
+        let deadline = rt.load64(clock) * 1000000000 + rt.load64(clock + 8) + 1000000000
+        while more {
+            let n = rt.syscall(17, fd, data, 1024, 0)
+            status = if n <= 1024 {
+                population(data, n)
+            } else {
+                2
+            }
+            more = status == 1 && rt.syscall(228, 1, clock) == 0
+            let now = rt.load64(clock) * 1000000000 + rt.load64(clock + 8)
+            if more && now < deadline {
+                rt.store64(clock, 0)
+                rt.store64(clock + 8, deadline - now)
+                rt.store32(data, fd)
+                rt.store32(data + 4, 2)
+                more = rt.syscall(271, data, 1, clock, 0, 8) == 1
+            } else {
+                more = false
+            }
+        }
+        close_fd(fd)
+    }
+    status == 0
+}
+
+@private_kernel
+fn stop_group(group: u64) -> bool noalloc {
+    write_control(group, rt.global(kill_file), rt.global(one), 1) && empty_group(group)
+}
+
+// Recover only a known leaf, under the locked state-specific root. Never
+// traverse another delegation or delete an unknown child.
+@private_kernel
+fn recover(root: u64, leaf: u64) -> bool noalloc {
+    let old = directory(root, leaf)
+    if bad(old) {
+        old == 0 - 2
+    } else {
+        let drained = stop_group(old)
+        close_fd(old)
+        drained && rt.syscall(263, root, leaf, 512) == 0
+    }
+}
+
+@private_kernel
+fn leaf_fd(root: u64, leaf: u64) -> u64 noalloc {
+    if rt.syscall(258, root, leaf, 448) != 0 {
+        0 - 1
+    } else {
+        let fd = directory(root, leaf)
+        if bad(fd) {
+            let removed = rt.syscall(263, root, leaf, 512)
+        }
+        fd
+    }
+}
+
+// Pin all sources above the reserved slots before installing any of them.
+// Child signals and fds are reset before the exec of the opened host image.
+@private_kernel
+fn exec_child(parent: u64, image: u64, argv: u64, env: u64, table: u64) noalloc {
+    let buf = rt.stack_alloc(64, 8)
+    rt.zero(buf, 64)
+    let mut ok = rt.syscall(157, 1, 9, 0, 0, 0) == 0
+        && rt.syscall(110) == parent
+        && rt.syscall(157, 38, 1, 0, 0, 0) == 0
+        && rt.syscall(14, 2, buf, 0, 8) == 0
+    if ok && image == 0 {
+        let done = rt.syscall(231, 0)
+    }
+    let exe = rt.syscall(72, image, 1030, 8)
+    ok = ok && !bad(exe) && rt.syscall(436, 3, 0xffffffff, 4) == 0
+    let mut i = 3
+    while ok && i < 8 {
+        let src = rt.load32(table + i * 4)
+        if src != 0 {
+            let dup = rt.syscall(72, src, 1030, 8)
+            ok = !bad(dup)
+            rt.store64(buf + i * 8, dup)
+        }
+        i = i + 1
+    }
+    i = 3
+    while ok && i < 8 {
+        let src = rt.load64(buf + i * 8)
+        if src != 0 {
+            ok = rt.syscall(292, src, i, 0) == i
+        }
+        i = i + 1
+    }
+    if ok {
+        let rc = rt.syscall(322, exe, buf, argv, env, 4096)
+    }
+    let failed = rt.syscall(231, 127)
+}
+
+@private_kernel
+fn launch(
+    child: u64,
+    root: u64,
+    leaf: u64,
+    image: u64,
+    argv: u64,
+    env: u64,
+    table: u64,
+) -> bool noalloc {
+    let group = if root == 0 {
+        0
+    } else {
+        leaf_fd(root, leaf)
+    }
+    rt.zero(child, 32)
+    let mut started = false
+    if !bad(group) {
+        let args = rt.stack_alloc(88, 8)
+        rt.zero(args, 88)
+        rt.store64(
+            args,
+            if root == 0 {
+                0x1000
+            } else {
+                0x200001000
+            },
+        )
+        rt.store64(args + 8, child)
+        rt.store64(args + 32, 17)
+        rt.store64(args + 80, group)
+        let parent = rt.syscall(39)
+        let mut pid = rt.syscall(435, args, 88)
+        if pid == 0 - 38 && root == 0 {
+            pid = rt.syscall(56, 0x1011, 0, child)
+        }
+        if pid == 0 {
+            exec_child(parent, image, argv, env, table)
+        }
+        started = !bad(pid)
+        if started {
+            rt.store64(child + 8, pid)
+            rt.store64(child + 16, group)
+            rt.store64(child + 24, leaf)
+        } else if root != 0 {
+            close_fd(group)
+            let removed = rt.syscall(263, root, leaf, 512)
+        }
+    }
+    started
+}
+
+@private_kernel
+fn retire(child: u64, root: u64, probe: bool) -> bool noalloc {
+    let pidfd = rt.load32(child)
+    let group = rt.load64(child + 16)
+    let status = rt.stack_alloc(128, 8)
+    let mut ok = true
+    if !probe {
+        let term = rt.syscall(424, pidfd, 15, 0, 0)
+    }
+    if !wait_event(
+        pidfd,
+        1,
+        if probe {
+            3000
+        } else {
+            5000
+        },
+    ) {
+        let killed = rt.syscall(424, pidfd, 9, 0, 0)
+        ok = !probe && wait_event(pidfd, 1, 1000)
+    }
+    if root != 0 {
+        ok = stop_group(group) && ok
+    }
+    let rc = hirsel_core_host_reap(pidfd, status, 1)
+    ok = ok
+        && rc == 0
+        && rt.load32(status + 16) == rt.load64(child + 8)
+        && (!probe || (rt.load32(status + 8) == 1 && rt.load32(status + 24) == 0))
+    close_fd(pidfd)
+    if root != 0 {
+        close_fd(group)
+        ok = ok && rt.syscall(263, root, rt.load64(child + 24), 512) == 0
+    }
+    ok
+}
+
+@private_kernel
+fn reap_adopted() -> bool noalloc {
+    let mut rc = rt.syscall(61, 0 - 1, 0, 1, 0)
+    while rc > 0 && !bad(rc) {
+        rc = rt.syscall(61, 0 - 1, 0, 1, 0)
+    }
+    rc == 0 - 10
+}

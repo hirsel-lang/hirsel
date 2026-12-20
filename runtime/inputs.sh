@@ -52,3 +52,9 @@ runtime_inputs() {
         inputs+=("$file")
     done
 }
+
+# Linux host roles. Keep the order identical to prepared_run.serving_helpers:
+# that order also indexes the digests embedded in a staged serving CLI.
+serving_programs=(platform_main supervisor fleet_control fleet_ask fleet_link fleet_redeem
+                  fleet_dev fleet_sim fleet_janitor local_bucket)
+serving_helpers=(host-run host-units "${serving_programs[@]}")
