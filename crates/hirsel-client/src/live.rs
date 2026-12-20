@@ -1,6 +1,6 @@
-//! RFC 6455 framing over a TCP connection, with optional TLS supplied by the caller.
+//! RFC 6455 framing over TCP.
 use crate::protocol::SUBPROTOCOL;
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -99,14 +99,14 @@ impl Address {
 }
 
 /// A TCP stream that shares one absolute deadline across all blocking I/O.
-pub struct TcpSocket {
-    stream: TcpStream,
+struct TcpSocket {
+    tcp: TcpStream,
     deadline: Option<Instant>,
 }
 
 impl TcpSocket {
     fn set_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
-        self.stream.set_nonblocking(deadline.is_none())?;
+        self.tcp.set_nonblocking(deadline.is_none())?;
         self.deadline = deadline;
         Ok(())
     }
@@ -128,44 +128,27 @@ impl TcpSocket {
 impl io::Read for TcpSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(timeout) = self.remaining()? {
-            self.stream.set_read_timeout(Some(timeout))?;
+            self.tcp.set_read_timeout(Some(timeout))?;
         }
-        self.stream.read(buf)
+        self.tcp.read(buf)
     }
 }
 
 impl io::Write for TcpSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(timeout) = self.remaining()? {
-            self.stream.set_write_timeout(Some(timeout))?;
+            self.tcp.set_write_timeout(Some(timeout))?;
         }
-        self.stream.write(buf)
+        self.tcp.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.tcp.flush()
     }
 }
 
-/// The byte stream WebSocket framing runs over. TLS implementations expose
-/// the TCP socket they use for readiness, deadlines and cancellation.
-pub trait Socket: io::Read + io::Write + Send {
-    fn tcp(&self) -> &TcpSocket;
-    fn tcp_mut(&mut self) -> &mut TcpSocket;
-}
-
-impl Socket for TcpSocket {
-    fn tcp(&self) -> &TcpSocket {
-        self
-    }
-
-    fn tcp_mut(&mut self) -> &mut TcpSocket {
-        self
-    }
-}
-
-pub struct WebSocket<S = TcpSocket> {
-    stream: S,
+pub struct WebSocket {
+    stream: TcpSocket,
     input: Vec<u8>,
     at: usize,
     message: Vec<u8>,
@@ -178,30 +161,12 @@ pub struct WebSocket<S = TcpSocket> {
 
 impl WebSocket {
     /// Dials and upgrades a plaintext WebSocket by the deadline.
+    /// An optional credential must be a nonempty HTTP field value.
     pub fn connect(
         address: &Address,
         credential: Option<&[u8]>,
         deadline: Instant,
         capacity: usize,
-    ) -> Result<Self, DialError> {
-        Self::connect_with(address, credential, deadline, capacity, Ok)
-    }
-}
-
-impl<S: Socket> WebSocket<S> {
-    /// The connection, for a host that shuts it down from another thread.
-    pub fn stream(&self) -> &TcpStream {
-        &self.stream.tcp().stream
-    }
-
-    /// Dials, wraps the TCP stream, then upgrades by the deadline.
-    /// An optional credential must be a nonempty HTTP field value.
-    pub fn connect_with(
-        address: &Address,
-        credential: Option<&[u8]>,
-        deadline: Instant,
-        capacity: usize,
-        wrap: impl FnOnce(TcpSocket) -> Result<S, DialError>,
     ) -> Result<Self, DialError> {
         let Address { host, port, path } = address;
         let mut bearer = Vec::new();
@@ -242,10 +207,10 @@ impl<S: Socket> WebSocket<S> {
             None => DialError::new("host has no address"),
         })?;
         tcp.set_nodelay(true)?;
-        let mut stream = wrap(TcpSocket {
-            stream: tcp,
+        let mut stream = TcpSocket {
+            tcp,
             deadline: Some(deadline),
-        })?;
+        };
         let nonce = random::<24>()?;
         let key = base64(&nonce[..16]);
         let request = format!(
@@ -255,7 +220,6 @@ impl<S: Socket> WebSocket<S> {
         request.extend_from_slice(&bearer);
         request.extend_from_slice(b"\r\n");
         stream.write_all(&request)?;
-        stream.flush()?;
         let mut input = Vec::with_capacity(capacity.max(CHUNK) + CHUNK + HEADER);
         let end = loop {
             if let Some(end) = upgrade_head_end(&input) {
@@ -314,7 +278,7 @@ impl<S: Socket> WebSocket<S> {
                 reason: format!("server did not select the {SUBPROTOCOL} subprotocol"),
             });
         }
-        stream.tcp_mut().set_deadline(None)?;
+        stream.set_deadline(None)?;
         Ok(Self {
             stream,
             input,
@@ -365,24 +329,7 @@ impl<S: Socket> WebSocket<S> {
         }
         self.output.clear();
         self.written = 0;
-        if self.closed.is_some() {
-            return false;
-        }
-        match self.stream.flush() {
-            Ok(()) => true,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                false
-            }
-            Err(_) => {
-                self.closed = Some((1006, true));
-                false
-            }
-        }
+        self.closed.is_none()
     }
 
     /// Reads what the socket has. False when it has no more for now.
@@ -409,7 +356,7 @@ impl<S: Socket> WebSocket<S> {
     }
 }
 
-impl<S: Socket> Transport for WebSocket<S> {
+impl Transport for WebSocket {
     fn read(&mut self, limit: usize) -> Read {
         self.flush();
         if !self.fragmented {
@@ -503,16 +450,14 @@ impl<S: Socket> Transport for WebSocket<S> {
         if frame_bounds(unread).is_some_and(|(header, length)| unread.len() - header >= length) {
             return;
         }
-        // Flush the remaining frame and any buffered TLS ciphertext, then
-        // read more bytes under the same deadline. A partial write keeps its
-        // accepted byte count for the next round.
+        // A partial write keeps its accepted byte count for the next round.
         let blocking = (|| {
             let deadline = Instant::now() + limit;
-            self.stream.tcp_mut().set_deadline(Some(deadline))?;
+            self.stream.set_deadline(Some(deadline))?;
             if self.flush() {
                 self.fill();
             }
-            self.stream.tcp_mut().set_deadline(None)
+            self.stream.set_deadline(None)
         })();
         if blocking.is_err() {
             self.closed = Some((1006, true));
@@ -524,7 +469,7 @@ impl<S: Socket> Transport for WebSocket<S> {
             self.frame(0x8, &1000u16.to_be_bytes());
             self.flush();
         }
-        let _ = self.stream().shutdown(Shutdown::Both);
+        let _ = self.stream.tcp.shutdown(Shutdown::Both);
         self.closed.get_or_insert((1000, false));
     }
 }
