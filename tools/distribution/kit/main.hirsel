@@ -1,0 +1,211 @@
+const TAG: String = "v2.3.4"
+
+fn targets() -> List[(String, String)] {
+    [
+        ("darwin-arm64", "aarch64-apple-darwin"),
+        ("linux-arm64", "aarch64-unknown-linux-gnu"),
+        ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+    ]
+}
+
+fn read(work: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(work, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn put(work: Dir, path: String, data: String) -> Result[(), String] waits {
+    std.file.write(work, path, string.as_bytes(data)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+type Kit {
+    tasks: Tasks,
+    cli: Exec,
+    work: Dir,
+    root: String,
+}
+
+fn invoke(
+    k: Kit,
+    arm: bool,
+    sdk: bool,
+    words: List[String],
+    code: u64,
+) -> Result[String, String] waits {
+    let program = if sdk {
+        "sdk"
+    } else {
+        "release"
+    }
+    let mut cmd = tool.command.new(program, "work", words)
+    if arm {
+        cmd.program = "qemu"
+        list.insert(
+            mut cmd.args,
+            0,
+            if sdk {
+                "linux-arm64/hirsel-sdk-dist"
+            } else {
+                "linux-arm64/hirsel-release"
+            },
+        )
+    }
+    let limits = tool.command.Limits(stdout: 1048576, stderr: 65536)
+    let reply = tool.command.run(k.tasks, k.cli, cmd, limits, Never)?
+    if reply.code != code {
+        return Error("\(cmd.program) \(words[0]) expected \(code), got \(reply.code): \(reply.err)")
+    }
+    if code != 0 {
+        tool.verdict.expect(reply.out == "", "refused record emitted output")?
+        return Ok(clone(reply.err))
+    }
+    Ok(clone(std.string.trim_ascii(reply.out)))
+}
+
+fn tampered(raw: String) -> Result[String, String] {
+    let Obj(take fields) = doc.json.parse(raw)? else {
+        return Error("expected signed record")
+    }
+    let mut rows = take fields
+    let mut zeros: Bytes = []
+    list.fill(mut zeros, 64, 0)
+    for i in 0u64 .. list.len(rows) {
+        if rows[i].0 == "signature" {
+            rows[i].1 = Str(std.base64.encode_string(zeros))
+            return Ok(doc.json.compact(Obj(take rows)))
+        }
+    }
+    Error("missing signature")
+}
+
+fn verify(k: Kit, commit: String) -> Result[(), String] waits {
+    let mut hosts: List[doc.json.Value] = []
+    let mut archives: List[(String, String, String)] = []
+    let mut sums = ""
+    for (dir, host) in targets() {
+        let name = "hirsel-\(TAG)-\(host).tar.gz"
+        let bytes_in = read(k.work, "\(dir).tar.gz")?
+        let hash = std.sha256.hex(bytes_in)
+        string.push(mut sums, "\(hash)  \(name)\n")
+        list.push(
+            mut hosts,
+            Obj([
+                ("host", Str(clone(host))),
+                ("name", Str(take name)),
+                ("size", doc.json.num(list.len(bytes_in))),
+                ("sha256", Str(clone(hash))),
+                ("targets", doc.json.strs([clone(host)])),
+                ("assets", Arr([])),
+            ]),
+        )
+        list.push(mut archives, (clone(host), "\(k.root)/\(dir).tar.gz", take hash))
+    }
+    let payload = doc
+        .json
+        .compact(Obj([
+        ("schema", Num("3")),
+        ("tag", Str(TAG)),
+        ("class", Str("stable")),
+        ("commit", Str(clone(commit))),
+        ("published_at", Num("1766000000")),
+        ("sums_sha256", Str(std.sha256.hex(string.as_bytes(sums)))),
+        ("hosts", Arr(take hosts)),
+    ]))
+    let pin = std.sha256.hex(string.as_bytes(payload))
+    put(k.work, "payload", payload)?
+    let root = "\(k.root)/root.bin"
+    for arm in [false, true] {
+        let dir = if arm {
+            "keys-arm"
+        } else {
+            "keys-x86"
+        }
+        let anchor = invoke(k, arm, true, ["dist", "test-keys", clone(dir), "stable"], 0)?
+        let key = std.hex.decode_string(anchor) ?=> |_| "invalid root"
+        tool.verdict.expect(list.len(key) == 32 && std.hex.encode(key) == anchor, "invalid root")?
+        std.file.write(k.work, "root.bin", key) ?=> |_| "cannot write trust root"
+        let grants = "\(k.root)/\(dir)/keys.json"
+        let wire = invoke(
+            k,
+            arm,
+            false,
+            [
+                "sign-record",
+                clone(root),
+                clone(grants), "\(k.root)/\(dir)/record.der",
+                TAG, "\(k.root)/payload",
+            ],
+            0,
+        )?
+        put(k.work, "signed", wire)?
+        let signed = "\(k.root)/signed"
+        let mut inspect_record: List[
+            String,
+        ] = ["inspect-record", clone(root), clone(grants), TAG, clone(signed)]
+        let result = invoke(k, !arm, false, inspect_record, 0)?
+        tool.verdict.expect(
+            doc.json.str_at(doc.json.parse(result)?, "record_sha256") == Some(clone(pin)),
+            "peer verified the wrong release",
+        )?
+        put(k.work, "tampered", tampered(wire)?)?
+        inspect_record[4] = "\(k.root)/tampered"
+        let refusal = invoke(k, !arm, false, inspect_record, 1)?
+        tool.verdict.expect(
+            string.contains(refusal, "invalid release record"),
+            "wrong signature refusal",
+        )?
+        if arm {
+            for (host, file, hash) in archives {
+                let report = invoke(
+                    k,
+                    false,
+                    false,
+                    [
+                        "verify-archive",
+                        clone(root),
+                        clone(grants),
+                        TAG,
+                        clone(pin),
+                        clone(signed),
+                        clone(host),
+                        clone(file),
+                    ],
+                    0,
+                )?
+                tool.verdict.expect(
+                    doc.json.str_at(doc.json.parse(report)?, "sha256")
+                        == Some(clone(hash)), "wrong \(host) archive digest",
+                )?
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    t: Tasks,
+    cli: Exec,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(root) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(commit) = args.get(a, 1) else {
+        return Error(Exit(status: 2))
+    }
+    let kit = Kit(tasks: t, cli: cli, work: work, root: clone(root))
+    if let Error(why) = verify(kit, commit) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    stdout.write(
+        out,
+        "pass six images, both Linux signing peers, tamper refusals and three signed archives\n",
+    )
+        ?=> |_| Exit(status: 1)
+    Ok(())
+}

@@ -3,6 +3,33 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$PWD
 hirsel=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
+if [[ ${1:-} == --kit ]]; then
+    umask 077
+    commit=$(git rev-parse HEAD)
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir "$work/ci" "$work/distribution"
+    cp -R tools/ci/{projection,tooling,kit_inspect} "$work/ci"
+    cp -R tools/distribution/kit "$work/distribution"
+    install -m500 "$(command -v "${QEMU_AARCH64:-qemu-aarch64-static}")" "$work/qemu"
+    for host in linux-x86_64 linux-arm64 darwin-arm64; do
+        shift
+        for program in hirsel-sdk-dist hirsel-release; do
+            test -x "${1:?expected kit for $host}/$program"
+            install -Dm500 "$1/$program" "$work/$host/$program"
+        done
+        tar -C "$work/$host" -czf "$work/$host.tar.gz" hirsel-sdk-dist hirsel-release
+    done
+    cd "$work"
+    echo 'pkg_v1.Workspace(members: ["ci/projection","ci/tooling","ci/kit_inspect","distribution/kit"])' >hirsel.hdata
+    "$hirsel" lock . --offline
+    "$hirsel" build distribution/kit --frozen --entry local/sdk_kit@1/main/profiles --dir . --grant Stderr -o profiles
+    ./profiles "$PWD"
+    grant='kit.hdata sdk,release,qemu'
+    "$hirsel" build distribution/kit --frozen --dir . --grant Tasks --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
+    ./check "--hirsel-exec=$grant" "$PWD" "$commit"
+    exit
+fi
 install_test() (
     umask 077
     kit=$(dirname "$cli")

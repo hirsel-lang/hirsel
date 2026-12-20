@@ -32,7 +32,7 @@ rt=$work/linux/source/rt-build
 bounded RT_BUILD="$rt" SDK_ARCH=arm64 tools/sdk-dist/build.sh "$work/arm"
 bounded RT_BUILD="$rt" SDK_ARCH=darwin-arm64 tools/sdk-dist/build.sh "$work/mac"
 bounded QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
-    tools/sdk-dist/kit.test.sh "$work/linux" "$work/arm" "$work/mac"
+    tools/sdk-dist/smoke.sh --kit "$work/linux" "$work/arm" "$work/mac"
 ```
 
 Qualification inspects both executables for each architecture, requires static
