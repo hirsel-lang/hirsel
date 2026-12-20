@@ -6,17 +6,15 @@ pub fn publication_dependency(
     hirsel_core_resolve::PackageManifest,
     impl FnOnce(&Path) + use<>,
 ) {
-    let (id, root, encoded) = content(TARGET, BTreeMap::new());
+    let (id, root, encoded) = content();
     let server = Server::start();
     let transport = server.transport();
-    let routes = parse_routes(&route("*", ALPHA, true, 3)).unwrap();
-    serve_target_release(&server, root);
+    let routes = routes();
     let path = frame_path(root);
-    server.serve(ALPHA, &path, compress(&encoded, 1, false));
+    server.serve(&path, compress(&encoded, 1, false));
     server.serve(
-        ALPHA,
         "/status/checkpoint",
-        note(ALPHA, Log::Status, 0, merkle(&[]), None),
+        checkpoint(0, Sha256::digest([]).into()),
     );
     let client = Client::new(&routes, routes.for_name(TARGET).unwrap(), &transport, cache);
     let status = client.status_replay(NOW, None).unwrap();
@@ -41,19 +39,17 @@ pub fn publication_dependency(
             "removed",
             3,
         );
-        let rows = [serde_json::to_vec(&row).unwrap()];
-        server.serve(
-            ALPHA,
-            &format!("/e/{}", hex(&Sha256::digest(&intent))),
-            intent,
-        );
-        server.serve(
-            ALPHA,
-            "/status/checkpoint",
-            note(ALPHA, Log::Status, 1, merkle(&rows), None),
-        );
-        server.serve(ALPHA, "/status/tile/entries/000.p/1", bundle(&rows));
-        server.take();
+        let row = serde_json::to_vec(&row).unwrap();
+        let hash = Sha256::new()
+            .chain_update([0])
+            .chain_update(&row)
+            .finalize();
+        let mut tile = u16::try_from(row.len()).unwrap().to_be_bytes().to_vec();
+        tile.extend(row);
+        server.serve(&format!("/e/{}", hex(&Sha256::digest(&intent))), intent);
+        server.serve("/status/checkpoint", checkpoint(1, hash.into()));
+        server.serve("/status/tile/entries/000.p/1", tile);
+        assert!(server.take().contains(&path));
         let fresh = Client::new(
             &routes,
             routes.for_name(TARGET).unwrap(),
@@ -66,7 +62,7 @@ pub fn publication_dependency(
             .err()
             .expect("takedown refuses");
         assert!(refusal.to_string().contains("taken down"), "{refusal}");
-        assert!(!server.take().0.contains(&format!("{ALPHA}{path}")));
+        assert!(!server.take().contains(&path));
     };
     (dependency, deny_fresh)
 }

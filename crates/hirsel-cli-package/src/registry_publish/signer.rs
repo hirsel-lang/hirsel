@@ -91,14 +91,8 @@ pub(super) mod ci {
             let failed = || "the GitHub Actions token request failed";
             let url =
                 String::from_utf8(eval(encoding::encode_fixed(&(3u8, &self.url, audience))?)?)?;
-            let response = agent
-                .get(&url)
+            let response = hirsel_pkg::package_store::Transport::pinned(agent.get(&url))
                 .header("authorization", format!("bearer {}", self.bearer))
-                .config()
-                .https_only(true)
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .build()
                 .call()
                 .map_err(|_| failed())?;
             if response.status() != 200 {

@@ -47,21 +47,14 @@ impl RegistryOrigin {
                 .build()
                 .new_agent()
         };
-        let request = agent
+        let mut reply = agent
             .post(format!("{}/v1/discovery/{tool}", self.0))
             .header("Accept", "application/json")
-            .header("Content-Type", "application/json");
-        let request = if https {
-            hirsel_http::pinned_package_request(request, None)
-        } else {
-            request
-                .config()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .build()
-        };
-        let mut reply = request
+            .header("Content-Type", "application/json")
             .config()
+            .https_only(https)
+            .max_redirects(0)
+            .http_status_as_error(false)
             .timeout_global(Some(REQUEST_TIMEOUT))
             .build()
             .send(arguments.to_string().as_bytes())

@@ -67,23 +67,18 @@ fn send(
         .map_err(Refusal::trust)?
         .ok_or_else(|| Refusal::usage("registry publication needs network access"))?;
     let origin = client.route().origin();
-    let response = agent
-        .post(format!("{origin}/v1/submit"))
-        .header("content-type", "application/octet-stream")
-        .header("content-length", size.to_string())
-        .config()
-        .https_only(true)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .send(ureq::SendBody::from_reader(&mut body))
-        .map_err(|_| {
-            Refusal::retry(
-                RefusalCode::RegistryBusy,
-                format!("{origin}: submit transport failed; the commit may be uncertain"),
-                1,
-            )
-        })?;
+    let response =
+        hirsel_pkg::package_store::Transport::pinned(agent.post(format!("{origin}/v1/submit")))
+            .header("content-type", "application/octet-stream")
+            .header("content-length", size.to_string())
+            .send(ureq::SendBody::from_reader(&mut body))
+            .map_err(|_| {
+                Refusal::retry(
+                    RefusalCode::RegistryBusy,
+                    format!("{origin}: submit transport failed; the commit may be uncertain"),
+                    1,
+                )
+            })?;
     let status = response.status().as_u16();
     let retry_after = contract::retry_after(
         response

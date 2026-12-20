@@ -366,35 +366,22 @@ fn dns_worker<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> R
 }
 
 fn send_dns_http(agent: &ureq::Agent, req: &DnsHttpReq) -> Result<(u16, Vec<u8>), Error> {
-    let mut reply = match req.method {
-        0 => {
-            let mut r = agent.get(&req.url);
-            for (k, v) in &req.headers {
-                r = r.header(k.as_str(), v.as_str());
-            }
-            r.call()
-        }
-        1 => {
-            let mut r = agent.post(&req.url);
-            for (k, v) in &req.headers {
-                r = r.header(k.as_str(), v.as_str());
-            }
-            r.send(req.body.as_slice())
-        }
-        2 => {
-            let mut r = agent.put(&req.url);
-            for (k, v) in &req.headers {
-                r = r.header(k.as_str(), v.as_str());
-            }
-            r.send(req.body.as_slice())
-        }
-        _ => {
-            let mut r = agent.delete(&req.url);
-            for (k, v) in &req.headers {
-                r = r.header(k.as_str(), v.as_str());
-            }
-            r.call()
-        }
+    use ureq::http::{Method, Request};
+    let method = match req.method {
+        0 => Method::GET,
+        1 => Method::POST,
+        2 => Method::PUT,
+        3 => Method::DELETE,
+        _ => return Err("malformed dns-providers method".into()),
+    };
+    let mut request = Request::builder().method(method).uri(req.url.as_str());
+    for (name, value) in &req.headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let mut reply = if matches!(req.method, 1 | 2) {
+        agent.run(request.body(req.body.as_slice())?)
+    } else {
+        agent.run(request.body(())?)
     }
     .map_err(|e| format!("{} failed: {e}", req.label))?;
     let status = reply.status().as_u16();

@@ -467,7 +467,6 @@ struct TlsSocket(rustls::StreamOwned<rustls::ClientConnection, TcpSocket>);
 
 impl TlsSocket {
     fn new(address: &Address, tcp: TcpSocket) -> Result<Self, DialError> {
-        use rustls::pki_types::ServerName;
         use std::sync::OnceLock;
         static ROOTS: OnceLock<Result<Arc<rustls::RootCertStore>, hirsel_http::NoTrustRoots>> =
             OnceLock::new();
@@ -475,31 +474,15 @@ impl TlsSocket {
             code: 1006,
             reason: format!("TLS for {}: {error}", address.host),
         };
-        let name = address.host.trim_start_matches('[').trim_end_matches(']');
-        let name = ServerName::try_from(name)
-            .map_err(|error| tls_error(&error))?
-            .to_owned();
         let profile = hirsel_tls::OwnedKex::provisioned().map_err(|error| tls_error(&error))?;
         let roots = ROOTS
             .get_or_init(|| hirsel_http::native_roots().map(Arc::new))
             .clone()
             .map_err(|error| tls_error(&error))?;
-        let config = hirsel_tls::owned_client(profile, roots).map_err(|error| tls_error(&error))?;
-        let mut connection = rustls::ClientConnection::new(config.into(), name)
-            .map_err(|error| tls_error(&error))?;
-        let mut tcp = tcp;
-        connection
-            .complete_io(&mut tcp)
-            .map_err(|error| tls_error(&error))?;
-        let evidence = hirsel_tls::PeerEvidence::from_tls(
-            &connection,
-            profile,
-            hirsel_tls::PeerAuth::PublicPkix,
-            Some(address.host.clone()),
-        )
-        .map_err(|error| tls_error(&error))?;
-        evidence.trace();
-        Ok(Self(rustls::StreamOwned::new(connection, tcp)))
+        hirsel_http::owned::Client::new(profile, roots)
+            .and_then(|client| client.handshake(&address.host, tcp))
+            .map(Self)
+            .map_err(|error| tls_error(&error))
     }
 }
 

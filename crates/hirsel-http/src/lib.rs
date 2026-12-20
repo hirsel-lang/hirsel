@@ -58,42 +58,6 @@ pub fn package_agent(per_host: usize, total: Option<usize>) -> Result<Agent, NoT
         .new_agent())
 }
 
-/// A package archive may follow HTTPS redirects without forwarding credentials.
-pub fn package_archive_request<B>(request: RequestBuilder<B>) -> RequestBuilder<B> {
-    request
-        .config()
-        .https_only(true)
-        .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .build()
-}
-
-/// A pinned registry or Git request leaves redirect handling to its caller.
-pub fn pinned_package_request<B>(
-    request: RequestBuilder<B>,
-    silence: Option<Duration>,
-) -> RequestBuilder<B> {
-    let mut config = request
-        .config()
-        .https_only(true)
-        .max_redirects(0)
-        .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .http_status_as_error(false);
-    if let Some(silence) = silence {
-        config = config.timeout_per_read(Some(silence));
-    }
-    config.build()
-}
-
-/// A secret is attached only to a pinned HTTPS request, with no automatic redirect.
-pub fn authenticated_package_request<B>(
-    request: RequestBuilder<B>,
-    authorization: &ureq::http::HeaderValue,
-) -> RequestBuilder<B> {
-    let mut authorization = authorization.clone();
-    authorization.set_sensitive(true);
-    pinned_package_request(request, None).header(ureq::http::header::AUTHORIZATION, authorization)
-}
-
 /// The release fetch pool uses host roots and the environment proxy.
 pub fn release_agent() -> Result<Agent, NoTrustRoots> {
     Ok(Agent::config_builder()
@@ -146,10 +110,6 @@ struct Roots {
     store: rustls::RootCertStore,
 }
 
-fn load() -> Result<Roots, NoTrustRoots> {
-    trust(rustls_native_certs::load_native_certs())
-}
-
 /// Admits the loaded certificates; partial failures are counted in the `HIRSEL_TRACE_TLS` trace.
 fn trust(loaded: rustls_native_certs::CertificateResult) -> Result<Roots, NoTrustRoots> {
     let mut store = rustls::RootCertStore::empty();
@@ -172,9 +132,9 @@ fn trust(loaded: rustls_native_certs::CertificateResult) -> Result<Roots, NoTrus
     })
 }
 
-pub fn native_tls() -> Result<TlsConfig, NoTrustRoots> {
+fn native_tls() -> Result<TlsConfig, NoTrustRoots> {
     let roots = RootCerts::from(
-        load()?
+        trust(rustls_native_certs::load_native_certs())?
             .certs
             .iter()
             .map(|der| Certificate::from_der(der.as_ref()).to_owned()),
@@ -186,7 +146,7 @@ pub fn native_tls() -> Result<TlsConfig, NoTrustRoots> {
 }
 
 pub fn native_roots() -> Result<rustls::RootCertStore, NoTrustRoots> {
-    Ok(load()?.store)
+    Ok(trust(rustls_native_certs::load_native_certs())?.store)
 }
 
 /// True when an `io::Error` from `ureq` / `rustls::ConnectionCommon::complete_io`

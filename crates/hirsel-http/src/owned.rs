@@ -11,26 +11,56 @@ use ureq::unversioned::transport::{
 };
 
 #[derive(Debug)]
-struct OwnedConnector {
+pub struct Client {
     profile: OwnedKex,
     tls: Arc<rustls::ClientConfig>,
 }
 
-struct OwnedTransport {
+pub struct OwnedTransport {
     buffers: LazyBuffers,
     stream: StreamOwned<ClientConnection, TransportAdapter>,
-    evidence: PeerEvidence,
 }
 
 impl std::fmt::Debug for OwnedTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnedTransport")
-            .field("peer", &self.evidence)
-            .finish()
+        f.debug_struct("OwnedTransport").finish_non_exhaustive()
     }
 }
 
-impl<In: Transport> Connector<In> for OwnedConnector {
+impl Client {
+    pub fn new(profile: OwnedKex, roots: Arc<rustls::RootCertStore>) -> io::Result<Self> {
+        let tls = hirsel_tls::owned_client(profile, roots).map_err(io::Error::other)?;
+        Ok(Self {
+            profile,
+            tls: tls.into(),
+        })
+    }
+
+    pub fn handshake<S: Read + Write>(
+        &self,
+        host: &str,
+        mut sock: S,
+    ) -> io::Result<StreamOwned<ClientConnection, S>> {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(host);
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| io::Error::other("invalid HTTPS host"))?;
+        let mut conn = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
+        conn.complete_io(&mut sock)?;
+        PeerEvidence::from_tls(
+            &conn,
+            self.profile,
+            PeerAuth::PublicPkix,
+            Some(host.to_owned()),
+        )?
+        .trace();
+        Ok(StreamOwned::new(conn, sock))
+    }
+}
+
+impl<In: Transport> Connector<In> for Client {
     type Out = OwnedTransport;
 
     fn connect(
@@ -43,13 +73,6 @@ impl<In: Transport> Connector<In> for OwnedConnector {
         }
         let transport = transport.ok_or(Error::Tls("owned endpoint has no transport"))?;
         let host = details.uri.host().ok_or(Error::Tls("missing HTTPS host"))?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|v| v.strip_suffix(']'))
-            .unwrap_or(host);
-        let name =
-            ServerName::try_from(host.to_owned()).map_err(|_| Error::Tls("invalid HTTPS host"))?;
-        let mut conn = ClientConnection::new(self.tls.clone(), name)?;
         let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
         let mut timeout = details.timeout;
         use ureq::unversioned::transport::time::{Duration, Instant};
@@ -60,21 +83,12 @@ impl<In: Transport> Connector<In> for OwnedConnector {
                 Duration::Exact(left.saturating_sub(now.saturating_duration_since(start)));
         }
         sock.set_timeout(timeout);
-        conn.complete_io(&mut sock)?;
-        let evidence = PeerEvidence::from_tls(
-            &conn,
-            self.profile,
-            PeerAuth::PublicPkix,
-            Some(host.to_owned()),
-        )?;
-        evidence.trace();
         Ok(Some(OwnedTransport {
-            stream: StreamOwned::new(conn, sock),
+            stream: self.handshake(host, sock)?,
             buffers: LazyBuffers::new(
                 details.config.input_buffer_size(),
                 details.config.output_buffer_size(),
             ),
-            evidence,
         }))
     }
 }
@@ -106,13 +120,9 @@ impl Transport for OwnedTransport {
     }
 }
 
-pub fn agent(config: ureq::config::Config, profile: OwnedKex) -> io::Result<ureq::Agent> {
+pub(super) fn agent(config: ureq::config::Config, profile: OwnedKex) -> io::Result<ureq::Agent> {
     let roots = super::native_roots().map_err(io::Error::other)?;
-    let tls = hirsel_tls::owned_client(profile, roots.into()).map_err(io::Error::other)?;
-    let connector = TcpConnector::default().chain(OwnedConnector {
-        profile,
-        tls: tls.into(),
-    });
+    let connector = TcpConnector::default().chain(Client::new(profile, roots.into())?);
     Ok(ureq::Agent::with_parts(
         config,
         connector,

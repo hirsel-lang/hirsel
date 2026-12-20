@@ -101,7 +101,7 @@ fn trust_only(ca_pem: &[u8]) -> ureq::tls::TlsConfig {
     assert!(!certs.is_empty());
     ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::from(certs))
-        .unversioned_rustls_crypto_provider(hirsel_tls::public_provider())
+        .unversioned_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .build()
 }
 
@@ -111,12 +111,14 @@ fn server_tls(chain: &[u8], key: &[u8]) -> Arc<rustls::ServerConfig> {
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(key).unwrap();
     Arc::new(
-        rustls::ServerConfig::builder_with_provider(hirsel_tls::public_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap(),
+        rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap(),
     )
 }
 

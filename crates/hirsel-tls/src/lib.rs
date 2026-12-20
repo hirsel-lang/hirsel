@@ -40,10 +40,7 @@ impl OwnedKex {
     }
 
     pub fn named_group(self) -> NamedGroup {
-        match self {
-            Self::Hybrid => NamedGroup::X25519MLKEM768,
-            Self::Level5 => NamedGroup::MLKEM1024,
-        }
+        self.provider_group().name()
     }
 }
 
@@ -132,57 +129,24 @@ pub struct PeerEvidence {
     pub early_data: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Validation {
-    VerifiedCertificate,
-    VerifiedPin,
-    VerifiedKeyPossession,
-    TransportOnly,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CredentialAlgorithms {
-    // A raw Ed25519 key has no issuer.
-    RawEd25519,
-    // rustls returns the verified DER chain but does not publish the
-    // verifier's selected issuer or CertificateVerify scheme here.
-    VerifiedChainAlgorithmsUnobserved,
-    NoPeerCertificate,
-}
-
 impl PeerEvidence {
-    /// Emit the verified receipt when transport diagnostics are requested.
     pub fn trace(&self) {
-        if std::env::var_os("HIRSEL_TRACE_TLS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            use io::Write;
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{self:?} validation={:?} credentials={:?}",
-                self.validation(),
-                self.credential_algorithms()
-            );
+        use io::Write;
+        if std::env::var_os("HIRSEL_TRACE_TLS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
         }
-    }
-
-    pub fn validation(&self) -> Validation {
-        match self.auth {
-            PeerAuth::PublicPkix | PeerAuth::PrivatePkix => Validation::VerifiedCertificate,
-            PeerAuth::PinnedEd25519(_) => Validation::VerifiedPin,
-            PeerAuth::PresentedEd25519(_) => Validation::VerifiedKeyPossession,
-            PeerAuth::NoClientCertificate => Validation::TransportOnly,
-        }
-    }
-
-    pub fn credential_algorithms(&self) -> CredentialAlgorithms {
-        match self.auth {
+        let (validation, credentials) = match self.auth {
             PeerAuth::PublicPkix | PeerAuth::PrivatePkix => {
-                CredentialAlgorithms::VerifiedChainAlgorithmsUnobserved
+                ("VerifiedCertificate", "VerifiedChainAlgorithmsUnobserved")
             }
-            PeerAuth::PinnedEd25519(_) | PeerAuth::PresentedEd25519(_) => {
-                CredentialAlgorithms::RawEd25519
-            }
-            PeerAuth::NoClientCertificate => CredentialAlgorithms::NoPeerCertificate,
-        }
+            PeerAuth::PinnedEd25519(_) => ("VerifiedPin", "RawEd25519"),
+            PeerAuth::PresentedEd25519(_) => ("VerifiedKeyPossession", "RawEd25519"),
+            PeerAuth::NoClientCertificate => ("TransportOnly", "NoPeerCertificate"),
+        };
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{self:?} validation={validation} credentials={credentials}"
+        );
     }
 
     pub fn from_tls(

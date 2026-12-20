@@ -12,5 +12,4 @@ pub mod registry_publish;
 pub mod revision;
 
 #[cfg(feature = "publication-fixtures")]
-#[allow(dead_code, unused_imports)]
 pub mod registry_laws;

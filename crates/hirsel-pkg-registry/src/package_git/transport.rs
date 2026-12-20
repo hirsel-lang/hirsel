@@ -65,9 +65,10 @@ fn request<B>(
     builder: ureq::RequestBuilder<B>,
     auth: Option<&Authorization>,
 ) -> ureq::RequestBuilder<B> {
+    let request = hirsel_pkg::package_store::Transport::pinned(builder);
     match auth {
-        Some(auth) => hirsel_http::authenticated_package_request(builder, auth.header()),
-        None => hirsel_http::pinned_package_request(builder, None),
+        Some(auth) => request.header(ureq::http::header::AUTHORIZATION, auth.header().clone()),
+        None => request,
     }
 }
 

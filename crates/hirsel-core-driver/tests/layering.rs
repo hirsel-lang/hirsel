@@ -138,7 +138,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-net"
                         | "hirsel-guard"
                         | "hirsel-host-tools"
-                        | "hirsel-http"
                 )
         }
         _ if to == "hirsel-pkg-registry" => {
@@ -890,6 +889,7 @@ fn layering_controls() {
     for (from, to) in [
         ("hirsel-core-driver", "hirsel-resolver"),
         ("hirsel-core-driver", "hirsel-tls"),
+        ("hirsel-pkg-registry", "hirsel-http"),
         ("hirsel-resolver", "hirsel-core-net"),
         ("hirsel-tls", "hirsel-core-ids"),
         ("hirsel-prof", "hirsel-launch"),

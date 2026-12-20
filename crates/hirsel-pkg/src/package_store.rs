@@ -497,39 +497,57 @@ impl Transport {
     }
 
     pub fn agent(&self) -> Result<Option<&ureq::Agent>, hirsel_http::NoTrustRoots> {
-        let Some(pools) = &self.0 else {
-            return Ok(None);
-        };
-        match pools.url.get_or_init(|| http_agent(None)) {
-            Ok(agent) => {
-                pools.notice();
-                Ok(Some(agent))
-            }
-            Err(error) => Err(error.clone()),
-        }
+        self.pool(None)
     }
 
     pub fn registry_agent(
         &self,
         workers: usize,
     ) -> Result<Option<&ureq::Agent>, hirsel_http::NoTrustRoots> {
+        self.pool(Some(workers))
+    }
+
+    fn pool(
+        &self,
+        workers: Option<usize>,
+    ) -> Result<Option<&ureq::Agent>, hirsel_http::NoTrustRoots> {
         let Some(pools) = &self.0 else {
             return Ok(None);
         };
-        match pools.registry.get_or_init(|| http_agent(Some(workers))) {
-            Ok(agent) => {
-                pools.notice();
-                Ok(Some(agent))
-            }
-            Err(error) => Err(error.clone()),
-        }
+        let pool = if workers.is_some() {
+            &pools.registry
+        } else {
+            &pools.url
+        };
+        let agent = pool
+            .get_or_init(|| {
+                let per_host = workers.unwrap_or(
+                    hirsel_config_schema::launch::FETCH_WORKERS.default.unwrap() as usize,
+                );
+                hirsel_http::package_agent(per_host, workers)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        pools.notice();
+        Ok(Some(agent))
+    }
+
+    /// Registry and Git callers decide redirects before sending any credentials.
+    pub fn pinned<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        https(request)
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
     }
 }
 
-fn http_agent(workers: Option<usize>) -> Pool {
-    let per_host =
-        workers.unwrap_or(hirsel_config_schema::launch::FETCH_WORKERS.default.unwrap() as usize);
-    hirsel_http::package_agent(per_host, workers)
+fn https<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+    request
+        .config()
+        .https_only(true)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
 }
 
 pub fn fetch_https(
@@ -542,16 +560,14 @@ pub fn fetch_https(
         .agent()
         .map_err(|error| format!("{who}fetching {url} failed: {error}"))?
         .ok_or("--offline does not fetch")?;
-    let mut response = hirsel_http::package_archive_request(agent.get(url))
-        .call()
-        .map_err(|error| {
-            let reason = if matches!(error, ureq::Error::Timeout(_)) {
-                "the server sent nothing for 60 s".to_owned()
-            } else {
-                error.to_string()
-            };
-            format!("{who}fetching {url} failed: {reason}")
-        })?;
+    let mut response = https(agent.get(url)).call().map_err(|error| {
+        let reason = if matches!(error, ureq::Error::Timeout(_)) {
+            "the server sent nothing for 60 s".to_owned()
+        } else {
+            error.to_string()
+        };
+        format!("{who}fetching {url} failed: {reason}")
+    })?;
     if response
         .body()
         .content_length()
