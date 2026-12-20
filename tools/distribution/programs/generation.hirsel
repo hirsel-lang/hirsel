@@ -1,0 +1,269 @@
+pub fn manager_head(home: Dir, previous: bool) -> Result[Option[String], String] waits {
+    if absent(home, ".install")? {
+        return Ok(None)
+    }
+    let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
+    let _ = owner_id(state)?
+    let h = heads(state)?
+    if previous {
+        Ok(clone(h.previous))
+    } else {
+        Ok(clone(h.current))
+    }
+}
+
+pub fn cache_release(
+    home: Dir,
+    raw: Bytes,
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
+    let mut lock = lock_file(state, "lock", false)?
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let _ = owner_id(state)?
+    let cache = ensure_dir(state, "archives")?
+    let hash = digest(std.sha256.hash(raw))
+    if absent(cache, hash)? {
+        std.file.replace(cache, hash, raw) ?=> |_| "cannot cache verified archive"
+        checkpoint(ArchiveRenamed)?
+    }
+    Ok(())
+}
+
+pub fn run_generation(
+    home: Dir,
+    prefix: String,
+    release: Release,
+    active: bool,
+    recheck: scoped fn() -> Result[(), String] waits,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+    run: scoped fn(Dir, Bytes, mut HostFile) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "cannot open manager state"
+    let mut lock = lock_file(state, "lock", false)?
+    if !(host.try_lock_shared(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let id = owner_id(state)?
+    recheck()?
+    if active && heads(state)?.current != Some(digest(release.record)) {
+        return Error("default changed during resolution")
+    }
+    let hash = digest(release.archive)
+    let mut lease = lock_file(state, "lease-\(hash)", false)?
+    if !(host.try_lock_shared(mut lease) ?=> |_| "cannot lock generation") {
+        return Error("generation busy")
+    }
+    let (root, tree) = installed_tree(home, prefix, id, release, access)?
+    host.unlock(mut lock) ?=> |_| "cannot unlock manager"
+    run(root, release_file(tree, "hirsel", true)?, mut lease)
+}
+
+fn installed_tree(
+    home: Dir,
+    prefix: String,
+    id: String,
+    release: Release,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[(Dir, Tree), String] waits {
+    let hash = digest(release.archive)
+    let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+    let root = host.open_dir(home, path) ?=> |_| "missing generation"
+    let version = string.slice(release.tag, 1, string.byte_len(release.tag))
+    let receipt = installation_receipt(id, prefix, version, release.host, hash)
+    if read(root, "install-receipt.json", 1048576)? != receipt {
+        return Error("wrong installation receipt")
+    }
+    let tree = directory_image(root, true, DEFAULT, path, access)?
+    let _ = check_release(tree, release.host, release.commit)?
+    let compressed = compress(tree, DEFAULT)?
+    if list.len(compressed) != release.size || std.sha256.hash(compressed) != release.archive {
+        return Error("installed tree differs from signed release")
+    }
+    Ok((root, take tree))
+}
+
+fn manager_entries(dir: Dir) -> Result[List[std.dir.Entry], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(dir, mut entries, None) ?=> |_| "cannot list installation"
+    Ok(take entries)
+}
+
+fn digest_name(name: String, prefix: String, suffix: String) -> bool {
+    let Some(rest) = string.strip_prefix(name, prefix) else {
+        return false
+    }
+    let Some(hash) = string.strip_suffix(rest, suffix) else {
+        return false
+    }
+    hex_text(hash, 64)
+}
+
+fn managed_file(name: String) -> bool {
+    name == "lock"
+        || name == "owner.json"
+        || name == "default.json"
+        || name == "release-keys.json"
+        || digest_name(name, "record-", ".json")
+        || digest_name(name, "record-", ".tag")
+        || digest_name(name, "tag-", ".json")
+        || digest_name(name, "generation-", ".json")
+        || digest_name(name, "lease-", "")
+}
+
+fn launcher_digest(bin: Dir) -> Result[Inline[u8, 32], String] waits {
+    let mut file = lock_file(bin, "hirsel", false)?
+    let stat = host.stat_file(mut file) ?=> |_| "cannot inspect launcher"
+    if stat.size > 67108864 {
+        return Error("invalid launcher")
+    }
+    let mut data: Bytes = list.with_capacity(stat.size + 1)
+    while (host.read(mut file, mut data) ?=> |_| "cannot read launcher") != 0 {
+        if list.len(data) > stat.size {
+            return Error("changed launcher")
+        }
+    }
+    Ok(std.sha256.hash(data))
+}
+
+pub fn publish_launcher(
+    home: Dir,
+    image: Bytes,
+    select: scoped fn(String) -> Result[Option[Inline[u8, 32]], String] waits,
+    write: scoped fn(Dir, Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let bin = ensure_dir(home, "bin")?
+    if !absent(bin, "hirsel")? {
+        let hash = launcher_digest(bin)?
+        let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+        let mut owned = false
+        for item in manager_entries(state)? {
+            if digest_name(item.name, "record-", ".tag")
+                && select(string.slice(item.name, 7, 71))? == Some(hash) {
+                owned = true
+                break
+            }
+        }
+        if !owned {
+            return Error("unmanaged launcher")
+        }
+    }
+    write(bin, image)?
+    host.sync_dir(bin) ?=> |_| "cannot sync launcher"
+    host.sync_dir(home) ?=> |_| "cannot sync prefix"
+    Ok(())
+}
+
+fn remove_empty(home: Dir, path: String) -> Result[(), String] waits {
+    if !absent(home, path)? {
+        let dir = host.open_dir(home, path) ?=> |_| "cannot open installation directory"
+        if list.is_empty(manager_entries(dir)?) {
+            host.remove(home, path) ?=> |_| "cannot remove empty installation directory"
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall(
+    home: Dir,
+    prefix: String,
+    select: scoped fn(String) -> Result[(Release, Option[Inline[u8, 32]]), String] waits,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+) -> Result[(), String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let mut lock = lock_file(state, "lock", false)?
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let id = owner_id(state)?
+    let mut leases: List[HostFile] = []
+    let mut paths: List[String] = []
+    let mut parents: List[String] = []
+    let mut helpers: List[Inline[u8, 32]] = []
+    for item in manager_entries(state)? {
+        let name = view item.name
+        if name == "archives" || name == "inventories" {
+            let cache = host.open_dir(state, name) ?=> |_| "invalid manager cache"
+            for child in manager_entries(cache)? {
+                let File = child.kind else {
+                    return Error("unexpected cache member")
+                }
+                if !(
+                    if name == "archives" {
+                        hex_text(child.name, 64)
+                    } else {
+                        digest_name(child.name, "", ".json")
+                    }
+                ) {
+                    return Error("unexpected cache member")
+                }
+            }
+            continue
+        }
+        let File = item.kind else {
+            return Error("unexpected manager object")
+        }
+        if !managed_file(name) {
+            return Error("unmanaged file in manager state")
+        }
+        if string.starts_with(name, "lease-") {
+            let mut lease = lock_file(state, name, false)?
+            if !(host.try_lock(mut lease) ?=> |_| "cannot lock generation") {
+                return Error("generation busy")
+            }
+            list.push(mut leases, take lease)
+        }
+        if digest_name(name, "record-", ".tag") {
+            let record = string.slice(name, 7, 71)
+            let (release, launcher) = select(record)?
+            if let Some(hash) = launcher {
+                list.push(mut helpers, hash)
+            }
+            let hash = digest(release.archive)
+            let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+            list.push(mut parents, "toolchains/\(release.tag)/\(release.host)")
+            list.push(mut parents, "toolchains/\(release.tag)")
+            if !list.contains(paths, path) && !absent(home, path)? {
+                if absent(state, "lease-\(hash)")? {
+                    return Error("missing generation lease")
+                }
+                let _ = installed_tree(home, prefix, id, release, access)?
+                list.push(mut paths, take path)
+            }
+        }
+    }
+    let current = !absent(home, "current")?
+    if current {
+        let Alias(selected) = access(home, "", "current", LinkTarget, b"")? else {
+            return Error("invalid current")
+        }
+        if !list.contains(paths, selected) {
+            return Error("unmanaged current link")
+        }
+    }
+    if !absent(home, "bin/hirsel")? {
+        let bin = host.open_dir(home, "bin") ?=> |_| "invalid launcher directory"
+        if !list.contains(helpers, launcher_digest(bin)?) {
+            return Error("unmanaged launcher")
+        }
+        host.remove(bin, "hirsel") ?=> |_| "cannot withdraw launcher"
+        host.sync_dir(bin) ?=> |_| "cannot sync launcher directory"
+    }
+    if current {
+        host.remove(home, "current") ?=> |_| "cannot withdraw current"
+    }
+    host.sync_dir(home) ?=> |_| "cannot sync prefix"
+    for path in paths {
+        clean(home, path)?
+    }
+    for dir in parents {
+        remove_empty(home, dir)?
+    }
+    remove_empty(home, "bin")?
+    remove_empty(home, "toolchains")?
+    clean(home, ".install")?
+    drop(take leases)
+    Ok(())
+}

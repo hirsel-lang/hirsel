@@ -142,6 +142,19 @@ fn commit(
     }
 }
 
+pub type Barrier: key =
+    ArchiveRenamed
+    | ExtractBefore
+    | ExtractAfter
+    | PublishBefore
+    | PublishAfter
+    | CommitBefore
+    | CommitAfter
+
+pub fn proceed(_point: Barrier) -> Result[(), String] waits {
+    Ok(())
+}
+
 pub type Current = Stage(String) | Publish | Discard
 
 pub fn record_only(_change: Current) -> Result[(), String] waits {
@@ -155,8 +168,13 @@ fn select_generation(
     expected: Option[String],
     rollback: bool,
     current: scoped fn(Current) -> Result[(), String] waits,
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
 ) -> Result[Effect, String] waits {
     current(Stage(clone(target)))?
+    if let Error(take why) = checkpoint(CommitBefore) {
+        let _ = current(Discard)
+        return Error(take why)
+    }
     let effect = match commit(state, record, expected, rollback) {
         Ok(take ok) => take ok,
         Error(take why) => {
@@ -165,6 +183,7 @@ fn select_generation(
         },
     }
     current(Publish)?
+    checkpoint(CommitAfter)?
     Ok(take effect)
 }
 
@@ -243,13 +262,24 @@ fn check_release(tree: Tree, target: String, commit_id: String) -> Result[bool, 
         for i in 0u64 .. list.len(tree.rows) {
             map.insert(mut paths, clone(tree.rows[i].path), i)
         }
-        check_roles(payload, registration, target, scoped fn(name: String) -> HostResource {
-            let Some(i) = map.get(paths, name) else { return Absent }
-            match tree.rows[i].payload {
-                Regular(executable: x, data: data) => if x { Program(std.sha256.hash(data)) } else { Data },
-                _ => Special,
-            }
-        })?
+        check_roles(
+            payload,
+            registration,
+            target,
+            scoped fn(name: String) -> HostResource {
+                let Some(i) = map.get(paths, name) else {
+                    return Absent
+                }
+                match tree.rows[i].payload {
+                    Regular(executable: x, data: data) => if x {
+                        Program(std.sha256.hash(data))
+                    } else {
+                        Data
+                    },
+                    _ => Special,
+                }
+            },
+        )?
         for field in ["products", "exec_helpers", "links"] {
             let Obj(ms) = registration else {
                 return Error("invalid toolchain registration")
@@ -290,6 +320,16 @@ fn quote(s: String) -> String {
     let mut out = string.new()
     std.json.push_quoted(mut out, s)
     take out
+}
+
+fn installation_receipt(
+    id: String,
+    prefix: String,
+    version: String,
+    target: String,
+    hash: String,
+) -> String {
+    "{\"v\":1,\"product\":\"hirsel\",\"install_id\":\"\(id)\",\"method\":\"standalone\",\"installed_by\":\"hirsel toolchain\",\"version\":\(quote(version)),\"target\":\(quote(target)),\"archive_sha256\":\"\(hash)\",\"prefix\":\(quote(prefix)),\"path\":{\"policy\":\"no-modify\",\"status\":\"skipped\"}}\n"
 }
 
 fn verify_tree(
@@ -366,10 +406,7 @@ fn ensure_dir(d: Dir, name: String) -> Result[Dir, String] waits {
 
 fn lock_file(d: Dir, name: String, create: bool) -> Result[HostFile, String] waits {
     if create && absent(d, name)? {
-        let mut f = host.open(d, name, CreateNew) ?=> |_| "cannot create lock"
-        host.sync(mut f) ?=> |_| "cannot sync lock"
-        host.sync_dir(d) ?=> |_| "cannot sync lock directory"
-        return Ok(take f)
+        std.file.replace(d, name, b"") ?=> |_| "cannot create private lock"
     }
     let c = host.component(clone(string.as_bytes(name))) ?=> |_| "invalid lock name"
     Ok(open_release_regular(d, c) ?=> |_| "cannot open lock")
@@ -523,6 +560,7 @@ pub fn transaction(
         },
         dir_access,
         record_only,
+        proceed,
     )
 }
 
@@ -536,6 +574,7 @@ pub fn transaction_with(
     smoke: scoped fn(Dir, String, String, String, Bytes) -> Result[(), String] waits,
     access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
     current: scoped fn(Current) -> Result[(), String] waits,
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
 ) -> Result[Effect, String] waits {
     if !valid_prefix(prefix)
         || !std.path.is_name(release.tag)
@@ -571,7 +610,7 @@ pub fn transaction_with(
     }
     let version = string.slice(release.tag, 1, string.byte_len(release.tag))
     let tag = quote(release.tag)
-    let receipt = "{\"v\":1,\"product\":\"hirsel\",\"install_id\":\"\(id)\",\"method\":\"standalone\",\"installed_by\":\"hirsel toolchain\",\"version\":\(quote(version)),\"target\":\(quote(release.host)),\"archive_sha256\":\"\(hash)\",\"prefix\":\(quote(prefix)),\"path\":{\"policy\":\"no-modify\",\"status\":\"skipped\"}}\n"
+    let receipt = installation_receipt(id, prefix, version, release.host, hash)
     let path = "toolchains/\(release.tag)/\(release.host)"
     if let Collect(..) = action {
         if let Some(reason) = protection(state, record, equivalent)? {
@@ -606,8 +645,10 @@ pub fn transaction_with(
             let staging = "staging-generation"
             clean(parent_dir, staging)?
             let stage_path = "\(path)/\(staging)"
+            checkpoint(ExtractBefore)?
             let root = extract_at(parent_dir, staging, tree, stage_path, access)?
             let published = scoped fn() -> Result[(), String] waits {
+                checkpoint(ExtractAfter)?
                 let image = release_file(tree, "hirsel", true)?
                 smoke(root, stage_path, version, release.host, image)?
                 retain(root, "install-receipt.json", receipt)?
@@ -615,8 +656,10 @@ pub fn transaction_with(
                 catalog(state, Remember)?
                 retain(inventories, "\(hash).json", members)?
                 retain(state, key, history)?
+                checkpoint(PublishBefore)?
                 host.rename_dir(parent_dir, staging, hash) ?=> |_| "cannot publish generation"
                 host.sync_dir(parent_dir) ?=> |_| "generation published but not synced"
+                checkpoint(PublishAfter)?
                 Ok(())
             }
             if let Error(why) = published() {
@@ -640,7 +683,14 @@ pub fn transaction_with(
         },
         Activate(
             expected,
-        ) => select_generation(state, "\(path)/\(hash)", record, expected, false, current),
+        ) => select_generation(
+            state, "\(path)/\(hash)",
+            record,
+            expected,
+            false,
+            current,
+            checkpoint,
+        ),
         Rollback(
             expected,
         ) => select_generation(
@@ -649,6 +699,7 @@ pub fn transaction_with(
             Some(clone(expected)),
             true,
             current,
+            checkpoint,
         ),
         Collect(dry: dry, quiescent: quiet) => {
             if !quiet && !leases {

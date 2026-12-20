@@ -60,6 +60,37 @@ It validates the schema and tag, signs the exact payload, prints its digest
 and creates `root.pub`, `grants.json` and `catalog/`. The private keys stay
 in memory. The x86-64 SDK build includes this signer for the installer smoke test.
 
+## Standalone installer and launcher
+
+From the repository root, use a self-hosted compiler and launcher shell built
+from the same checkout. Each stage writes the named program into the output
+directory. Publish only the installer and launcher as release assets.
+
+```bash
+for program in hirsel-install hirsel-launcher fault-worker
+do
+    "$HIRSEL" self-host stage --distribution "$program" --out target/programs
+done
+node tools/self-hosting/dist-install.test.mjs "$HIRSEL" --programs target/programs
+```
+
+`hirsel-install install --prefix PATH --version TAG` verifies the signed
+archive and launcher before creating a prefix. It installs the launcher at
+`PATH/bin/hirsel`. Add that directory to PATH to use the selected compiler.
+Use `--dry-run` to print the proposed installation or `--check` to check the
+active record. Stop users of the prefix before running `prune --quiesced`
+or `uninstall --quiesced`.
+
+The launcher accepts `+VERSION` before compiler arguments. Use
+`toolchain show`, `toolchain activate VERSION`, `toolchain rollback` and
+`toolchain gc VERSION` to manage installed generations.
+
+Only `fault-worker` accepts a qualification root and mirror directories.
+Invoke `qualify ROOT GRANTS CATALOG ASSETS --` followed by launcher arguments,
+or by `--as-worker` and installer arguments. The optional leading
+`--hirsel-fault-controller` reads a binary plan from standard input and
+reserves standard output for controller frames.
+
 ## Commands
 
 Use paths relative to the working directory. Supply the public root separately

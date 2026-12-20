@@ -1,0 +1,538 @@
+pub fn report_program(name: String, result: Result[(u8, String), String]) -> render.Output {
+    match result {
+        Ok((status, msg)) => render.Output(status: status, out: "\(msg)\n", err: ""),
+        Error(why) => render.Output(status: 1, out: "", err: "\(name): \(why)\n"),
+    }
+}
+
+pub fn launch_result(take result: Result[String, String]) -> Result[(u8, String), String] {
+    Ok((0, (take result)?))
+}
+
+pub type Qualification {
+    anchor: Bytes,
+    keys: Bytes,
+    catalog: Dir,
+    assets: Dir,
+}
+
+fn authority_for(
+    target_name: String,
+    fixture: Option[Qualification],
+) -> Result[dist.catalog.Authority, String] {
+    let (anchor, keys) = match fixture {
+        Some(q) => (clone(q.anchor), clone(q.keys)),
+        None => (dist.program.root_key(), dist.program.release_keys()),
+    }
+    let Some(key) = dist.catalog.parse_hex32(std.hex.encode(anchor)) else {
+        return Error("invalid root")
+    }
+    Ok(dist.catalog.Authority(
+        root: key,
+        keys: take keys,
+        host: clone(target_name),
+        targets: [clone(target_name)],
+    ))
+}
+
+fn path_under(d: Dir, root: Dir, path: String) -> Result[(Dir, String), String] {
+    let (base, rel) = match string.strip_prefix(path, "/") {
+        Some(tail) => (root, clone(tail)),
+        None => (d, clone(path)),
+    }
+    if !std.path.is_valid(rel) {
+        return Error("invalid path")
+    }
+    Ok((base, take rel))
+}
+
+fn open_prefix(
+    d: Dir,
+    root: Dir,
+    path: String,
+    create: bool,
+) -> Result[(Dir, String), String] waits {
+    let (base, rel) = path_under(d, root, path)?
+    let home = match host.open_dir(base, rel) {
+        Ok(dir) => dir,
+        Error(NotFound) if create => {
+            host.mkdir(base, rel) ?=> |_| "cannot create prefix"
+            host.open_dir(base, rel) ?=> |_| "cannot open new prefix"
+        },
+        Error(_) => return Error("cannot open prefix"),
+    }
+    let prefix = prepared_run.prefix(home)?
+    Ok((home, take prefix))
+}
+
+fn retained(
+    home: Dir,
+    a: dist.catalog.Authority,
+    id: String,
+) -> Result[dist.catalog.Release, String] waits {
+    let Some(hash) = dist.catalog.parse_hex32(id) else {
+        return Error("invalid selected record")
+    }
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let raw = pkg_resolve.dep_read_regular(state, map.new(), "record-\(id).tag", 1048576)?
+    let doc = string.from_utf8(take raw) ?=> |_| "invalid retained tag"
+    let fmt: std.json.Format[String] = result.unwrap(std.json.interop(RejectUnknown))
+    let tag = std.json.from_string_in_scope(fmt, doc) ?=> |_| "invalid retained tag"
+    let Some(version) = dist.catalog.parse_canonical_tag(tag) else {
+        return Error("invalid retained tag")
+    }
+    let trust = dist.catalog.current_trust(state, a)?
+    let Some(
+        envelope,
+    ) = (
+        dist.catalog.state_statement(state, RecordKey(hash)) ?=> |_| "cannot read retained record"
+    ) else {
+        return Error("missing retained record")
+    }
+    let (
+        rec,
+        digest,
+    ) = dist.catalog.open_record(trust, envelope, version, Some(hash))
+        ?=> |_| "unauthorized retained record"
+    Ok(
+        dist.catalog.host_release(rec, digest, a.host, a.targets, envelope)
+            ?=> |_| "unsupported host",
+    )
+}
+
+fn selection_id(home: Dir, tag: Option[String]) -> Result[String, String] waits {
+    if let Some(name) = tag {
+        let Some(version) = dist.catalog.parse_tag(name) else {
+            return Error("invalid version")
+        }
+        let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+        let Some(
+            raw,
+        ) = (
+            dist.catalog.state_statement(state, TagKey(clone(version.canonical)))
+                ?=> |_| "invalid tag selection"
+        ) else {
+            return Error("version is not installed")
+        }
+        let digest = dist.catalog.record_payload_digest(raw) ?=> |_| "invalid record"
+        return Ok(dist.catalog.hex32(digest))
+    }
+    let Some(id) = dist.archive.manager_head(home, false)? else {
+        return Error("no active generation")
+    }
+    Ok(take id)
+}
+
+fn archive_release(release: dist.catalog.Release) -> dist.archive.Release {
+    dist.archive.Release(
+        tag: clone(release.tag.canonical),
+        host: clone(release.host),
+        commit: clone(release.commit),
+        record: release.record,
+        archive: release.archive,
+        size: release.size,
+    )
+}
+
+fn installed_access(
+    dir: Dir,
+    _base: String,
+    file: String,
+    op: dist.archive.FileOp,
+    data: Bytes,
+) -> Result[dist.archive.FileInfo, String] waits {
+    prepared_run.access_file(dir, file, op, data, true)
+}
+
+pub fn launch_program(
+    d: Dir,
+    root: Dir,
+    target_name: String,
+    words: List[String],
+    fixture: Option[Qualification],
+) -> Result[String, String] waits {
+    let mut at = 0u64
+    let path = if list.len(words) >= 2 && words[0] == "--prefix" {
+        at = 2
+        clone(words[1])
+    } else {
+        let raw = generation_platform.image() ?=> |_| "cannot locate launcher"
+        let path = string.from_utf8(take raw) ?=> |_| "invalid launcher path"
+        match string.strip_suffix(path, "/bin/hirsel") {
+            Some(base) => clone(base),
+            None => prepared_run.default_prefix(d)?,
+        }
+    }
+    let (home, prefix) = open_prefix(d, root, path, false)?
+    let a = authority_for(target_name, fixture)?
+    let mut tag: Option[String] = None
+    if at < list.len(words) {
+        if let Some(name) = string.strip_prefix(words[at], "+") {
+            tag = Some(clone(name))
+            at += 1
+        }
+    }
+    let args = list.slice(words, at, list.len(words))
+    if list.len(args) >= 2 && args[0] == "toolchain" {
+        let verb = view args[1]
+        if verb == "rollback" && list.len(args) == 2 {
+            let Some(id) = dist.archive.manager_head(home, true)? else {
+                return Error("no previous generation")
+            }
+            let release = retained(home, a, id)?
+            let current = selection_id(home, None)?
+            return apply_selection(
+                home,
+                prefix,
+                a,
+                release,
+                Rollback(take current),
+                dist.archive.proceed,
+            )
+        }
+        if (verb == "activate" || verb == "gc") && list.len(args) == 3 {
+            let release = retained(home, a, selection_id(home, Some(clone(args[2])))?)?
+            let action = if verb == "gc" {
+                dist.archive.Collect(dry: false, quiescent: false)
+            } else {
+                dist.archive.Activate(dist.archive.manager_head(home, false)?)
+            }
+            return apply_selection(home, prefix, a, release, action, dist.archive.proceed)
+        }
+    }
+    let release = retained(home, a, selection_id(home, tag)?)?
+    if list.len(args) == 2 && args[0] == "toolchain" && args[1] == "show" {
+        return Ok("\(release.tag.canonical) \(dist.catalog.hex32(release.record))")
+    }
+    let selected = archive_release(release)
+    dist.archive.run_generation(
+        home,
+        prefix,
+        selected,
+        tag == None,
+        scoped fn() -> Result[(), String] waits {
+            let _ = retained(home, a, dist.catalog.hex32(release.record))?
+            Ok(())
+        },
+        installed_access,
+        scoped fn(dir: Dir, image: Bytes, mut lease: HostFile) -> Result[(), String] waits {
+            let _ = generation_platform.file(mut lease) ?=> |_| "cannot inspect lease"
+            generation_platform.inherit(mut lease) ?=> |_| "cannot inherit lease"
+            prepared_run.launch_release(dir, image, args)
+        },
+    )?
+    Error("compiler returned from launch")
+}
+
+fn option_map(words: List[String]) -> Result[Map[String, String], String] {
+    let mut flags: Map[String, String] = map.new()
+    let mut at = 1u64
+    while at < list.len(words) {
+        let name = view words[at]
+        if map.contains(flags, name) {
+            return Error("duplicate option \(name)")
+        }
+        at += 1
+        let value = match name {
+            "--no-modify-path" | "--check" | "--dry-run" | "--quiesced" => "",
+            "--prefix" | "--asset-base" | "--version" | "--channel" => {
+                if at == list.len(words) || string.is_empty(words[at]) {
+                    return Error("missing value for \(name)")
+                }
+                at += 1
+                clone(words[at - 1])
+            },
+            _ => return Error("invalid option \(name)"),
+        }
+        map.insert(mut flags, clone(name), take value)
+    }
+    Ok(take flags)
+}
+
+fn flag_value(flags: Map[String, String], name: String) -> Option[String] {
+    match map.get(flags, name) {
+        Some(text) => Some(clone(text)),
+        None => None,
+    }
+}
+
+fn lookup_release(
+    clock: Clock,
+    random: Random,
+    a: dist.catalog.Authority,
+    ch: dist.catalog.Channel,
+    fixture: Option[Qualification],
+) -> Result[dist.catalog.Release, String] waits {
+    let trust = dist.catalog.trust_update(a.root, a.keys, 0) ?=> |_| "invalid release authorization"
+    let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+    let selected = dist.catalog.resolve_bootstrap(
+        trust,
+        a.host,
+        a.targets,
+        ch,
+        host.wall_ms(clock) / 1000,
+        false,
+        scoped fn(
+            _name: String,
+        ) -> Result[Option[dist.catalog.Checkpoint], client.release_download.Refusal] waits {
+            Ok(None)
+        },
+        scoped fn(
+            _key: dist.catalog.Lookup,
+        ) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+            Ok(None)
+        },
+        scoped fn(
+            key: dist.catalog.Lookup,
+        ) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+            if let Some(q) = fixture {
+                return dist.catalog.mirror_statement(q.catalog, key)
+            }
+            let (path, slot) = dist.catalog.published_path(key)
+            let raw = prepared_run.https_request(
+                clock,
+                random,
+                None, "https://hirsel.ai/releases/v2/\(path).json",
+                "GET",
+                b"",
+                b"",
+                dist.catalog.statement_limit(clone(slot)),
+                deadline,
+            )
+                ?=> |why| Unavailable(clone(why))
+            match slot {
+                None => Ok(Some(take raw)),
+                Some(name) => dist.catalog.channel_envelope(raw, name),
+            }
+        },
+        scoped fn(
+            _name: String,
+            _cp: dist.catalog.Checkpoint,
+            _bytes: Bytes,
+            _release: dist.catalog.Release,
+        ) -> Result[(), client.release_download.Refusal] waits {
+            Ok(())
+        },
+    )
+    match selected {
+        Ok(take release) => Ok(take release),
+        Error(Integrity(take why)) | Error(Unavailable(take why)) => Error(take why),
+        Error(ReleaseMissing) => Error("release missing"),
+        Error(_) => Error("cannot resolve signed release"),
+    }
+}
+
+fn asset_bytes(
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    fixture: Option[Qualification],
+    base: Option[String],
+    release: dist.catalog.Release,
+    name: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    if !std.path.is_name(name) {
+        return Error("invalid asset name")
+    }
+    if let Some(q) = fixture {
+        return pkg_resolve.dep_read_regular(q.assets, map.new(), name, limit)
+    }
+    let origin = match base {
+        Some(url) if string.starts_with(url, "file:///") => {
+            let path = string.slice(url, 7, string.byte_len(url))
+            let (parent, rel) = path_under(d, root, path)?
+            let assets = host.open_dir(parent, rel) ?=> |_| "cannot open asset directory"
+            return pkg_resolve.dep_read_regular(assets, map.new(), name, limit)
+        },
+        Some(url) if string.starts_with(url, "https://") => clone(url),
+        Some(_) => return Error("expected an HTTPS or absolute file URL"),
+        None => if dist.catalog.is_rolling(dist.catalog.class_of_tag(release.tag)) {
+            "https://dl.hirsel.ai/assets"
+        } else {
+            "https://github.com/hirsel-lang/hirsel/releases/download"
+        },
+    }
+    let mut url = string.new()
+    string.push_replaced(mut url, "\(origin)/\(release.tag.canonical)/\(name)", "+", "%2B")
+    prepared_run.https_request(
+        clock,
+        random,
+        None,
+        url,
+        "GET",
+        b"",
+        b"",
+        limit,
+        int.saturating_add(host.mono_ns(clock), 60000000000u64),
+    )
+}
+
+pub fn install_program(
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    target_name: String,
+    words: List[String],
+    fixture: Option[Qualification],
+    checkpoint: scoped fn(dist.archive.Barrier) -> Result[(), String] waits,
+) -> Result[(u8, String), String] waits {
+    let usage =
+        "usage: hirsel-install install [--prefix PATH] [--version TAG | --channel latest|canary|nightly] [--check | --dry-run] [--asset-base URL] [--no-modify-path]\n       hirsel-install prune|uninstall --quiesced [--prefix PATH]"
+    if list.len(words) == 1 && (words[0] == "--help" || words[0] == "-h") {
+        return Ok((0, take usage))
+    }
+    if list.is_empty(words) {
+        return Error(take usage)
+    }
+    let flags = option_map(words)?
+    let name = match map.get(flags, "--prefix") {
+        Some(s) => clone(s),
+        None => prepared_run.default_prefix(d)?,
+    }
+    if words[0] == "prune" || words[0] == "uninstall" {
+        for (key, _) in flags {
+            if key != "--prefix"
+                && key != "--quiesced"
+                && !(key == "--no-modify-path" && words[0] == "uninstall") {
+                return Error(take usage)
+            }
+        }
+        if !map.contains(flags, "--quiesced") {
+            return Error("\(words[0]) requires --quiesced")
+        }
+        let (home, prefix) = open_prefix(d, root, name, false)?
+        if words[0] == "uninstall" {
+            let a = authority_for(target_name, fixture)?
+            dist.archive.uninstall(
+                home,
+                prefix,
+                scoped fn(
+                    id: String,
+                ) -> Result[(dist.archive.Release, Option[Inline[u8, 32]]), String] waits {
+                    let release = retained(home, a, id)?
+                    let launcher = match release.launcher_asset {
+                        Some((_, hash)) => Some(hash),
+                        None => None,
+                    }
+                    Ok((archive_release(release), launcher))
+                },
+                installed_access,
+            )?
+            return Ok((0, "Removed Hirsel from \(prefix)."))
+        }
+        let now: i64 = int.narrow(host.wall_ms(clock))
+        let paths = dist.archive.maintain(home, now * 1000000, false, None)?
+        return Ok((0, "pruned \(list.len(paths))"))
+    }
+    let check = map.contains(flags, "--check")
+    let dry = map.contains(flags, "--dry-run")
+    if words[0] != "install" || map.contains(flags, "--quiesced") || (check && dry) {
+        return Error(take usage)
+    }
+    let channel = dist.catalog.select_channel(
+        flag_value(flags, "--version"),
+        flag_value(flags, "--channel"),
+    )
+        ?=> |_| "invalid version or channel"
+    let a = authority_for(target_name, fixture)?
+    let release = lookup_release(clock, random, a, channel, fixture)?
+    let tag = view release.tag.canonical
+    let asset = "hirsel-\(tag)-\(target_name).tar.gz"
+    let hash = dist.catalog.hex32(release.archive)
+    if dry {
+        return Ok((0, "Would install Hirsel \(tag) in \(name).\nasset \(asset)\nsha256 \(hash)"))
+    }
+    if check {
+        let (parent, rel) = path_under(d, root, name)?
+        match host.stat(parent, rel) {
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot inspect prefix"),
+            Ok(_) => {
+                let (home, _) = open_prefix(d, root, name, false)?
+                if dist.archive.manager_head(home, false)?
+                    == Some(dist.catalog.hex32(release.record)) {
+                    return Ok((0, "Hirsel \(tag) is up to date."))
+                }
+            },
+        }
+        return Ok((1, "Hirsel \(tag) is available to install."))
+    }
+    let base = match flag_value(flags, "--asset-base") {
+        Some(text) => match string.strip_suffix(text, "/") {
+            Some(path) => Some(clone(path)),
+            None => Some(clone(text)),
+        },
+        None => None,
+    }
+    let raw = asset_bytes(
+        d,
+        root,
+        clock,
+        random,
+        fixture,
+        base,
+        release,
+        asset,
+        order.min(release.size, dist.archive.DEFAULT.compressed),
+    )?
+    if list.len(raw) != release.size || std.sha256.hash(raw) != release.archive {
+        return Error("archive differs from signed release")
+    }
+    let launcher = match release.launcher_asset {
+        Some((file, digest)) => {
+            let data = asset_bytes(d, root, clock, random, fixture, base, release, file, 67108864)?
+            if std.sha256.hash(data) != digest {
+                return Error("launcher differs from signed release")
+            }
+            take data
+        },
+        None => return Error("missing signed launcher"),
+    }
+    let (home, prefix) = open_prefix(d, root, name, true)?
+    let _ = dist.archive.initialize(home, prefix, "", random)?
+    let before = dist.archive.manager_head(home, false)?
+    dist.archive.cache_release(home, raw, checkpoint)?
+    let installed = apply_selection(home, prefix, a, release, Install(take raw), checkpoint)?
+    if !string.starts_with(installed, "installed ") {
+        return Error(take installed)
+    }
+    let effect = apply_selection(
+        home,
+        prefix,
+        a,
+        release,
+        Activate(clone(before)),
+        scoped fn(point: dist.archive.Barrier) -> Result[(), String] waits {
+            checkpoint(point)?
+            if point == CommitBefore {
+                if dist.archive.manager_head(home, false)? != before {
+                    return Error("default changed during resolution")
+                }
+                dist.archive.publish_launcher(
+                    home,
+                    launcher,
+                    scoped fn(id: String) -> Result[Option[Inline[u8, 32]], String] waits {
+                        let prior = retained(home, a, id)?
+                        match prior.launcher_asset {
+                            Some((_, hash)) => Ok(Some(hash)),
+                            None => Ok(None),
+                        }
+                    },
+                    scoped fn(bin: Dir, image: Bytes) -> Result[(), String] waits {
+                        prepared_run.write_staged(bin, "hirsel", image, 320)
+                            ?=> |_| "cannot publish launcher"
+                        Ok(())
+                    },
+                )?
+            }
+            Ok(())
+        },
+    )?
+    if string.starts_with(effect, "retained ") {
+        return Error(take effect)
+    }
+    Ok((0, "Installed Hirsel \(tag) in \(prefix)."))
+}

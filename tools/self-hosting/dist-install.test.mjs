@@ -8,6 +8,8 @@ import {dirname, join, resolve} from 'node:path'
 
 const cli = resolve(process.argv[2])
 const online = process.argv.includes('--https')
+const programs = process.argv.includes('--programs') ? resolve(process.argv[process.argv.indexOf('--programs') + 1]) : null
+const launcher = programs && readFileSync(join(programs, 'hirsel-launcher'))
 const runner = process.argv.includes('--qemu') ? ['qemu-aarch64-static', cli] : [cli]
 const transport = online && process.env.HIRSEL_TEST_GROUP
 let mirror
@@ -105,7 +107,8 @@ function release(version) {
     const id = signed(`catalog/tags/${tag}.json`, signer, 'record', {
         schema: 3, tag, commit, class: 'stable', published_at: 1766000000,
         sums_sha256: digest(`${sha256}  ${name}\n`),
-        hosts: [{host, name, size: archive.length, sha256, targets: [host], assets: []}]
+        hosts: [{host, name, size: archive.length, sha256, targets: [host],
+            assets: launcher ? [{role:'launcher', name:'hirsel-launcher-' + host, host, sha256:digest(launcher)}] : []}]
     })
     const args = [anchor, origin, tag, host]
     assert.equal(run('verify-catalog', ...args), 'verified ' + id)
@@ -166,6 +169,98 @@ try {
     signed('catalog/keys.json', root, 'keys', {schema: 2, sequence: 1,
         keys: [{role: 'record', scope: 'stable', public_key: raw(signer).toString('base64')}]})
     const a = release(1), b = release(2), c = release(3)
+    if (programs) {
+        const bin = programs
+        const installer = join(bin,'hirsel-install')
+        assert.match(execFileSync(installer, ['--help'], {encoding:'utf8'}), /prune.*uninstall/)
+        assert.equal(spawnSync(installer, ['uninstall', '--prefix', 'denied'], {cwd:work}).status, 1)
+        assert(!existsSync(join(work,'denied')))
+        writeFileSync(join(work, 'root.pub'), raw(root))
+        mkdirSync(join(work, 'assets'))
+        for (const release of [a, b, c]) {
+            const file = 'hirsel-' + release.args[2] + '-' + host + '.tar.gz'
+            writeFileSync(join(work, 'assets', file), readFileSync(join(work, file)))
+        }
+        const qualify = ['qualify', 'root.pub', 'catalog/keys.json', 'catalog', 'assets', '--']
+        const worker = join(bin, 'fault-worker')
+        const call = (argv, input) => spawnSync(worker, [
+            ...(input ? ['--hirsel-fault-controller'] : []), ...qualify, ...argv,
+        ], {cwd:work, input})
+        const install = (tag, home) => ['--as-worker','install','--prefix',home,'--version',tag]
+        const helper = join(work, 'assets', 'hirsel-launcher-' + host)
+        writeFileSync(helper, 'wrong launcher')
+        const tampered = call(install('v1.0.1','denied'))
+        assert.equal(tampered.status, 1)
+        assert.match(tampered.stderr.toString(), /launcher differs from signed release/)
+        assert(!existsSync(join(work,'denied')))
+        writeFileSync(helper, launcher)
+        const plan = Buffer.from('48464c31010000000000000006040100','hex')
+        const wrong = Buffer.from(plan)
+        wrong[12] = 11
+        const denied = call(install('v1.0.1','denied'), wrong)
+        assert.equal(denied.status, 1)
+        assert.match(denied.stderr.toString(), /invalid distribution fault plan/)
+        assert(!existsSync(join(work,'denied')))
+        const failed = call(install('v1.0.1','prefix'), plan)
+        assert.equal(failed.status, 1, failed.stderr.toString())
+        assert.deepEqual(failed.stdout, Buffer.concat([Buffer.from([0,1,3]),plan]))
+        assert.match(failed.stderr.toString(), /no space/)
+        assert(!existsSync(join(work,'prefix/current')))
+        assert(!existsSync(join(work,'prefix/toolchains/v1.0.1',host,a.sha256)))
+        const ok = argv => {
+            const r = call(argv)
+            assert.equal(r.status, 0, r.stderr.toString())
+            return r.stdout.toString()
+        }
+        const available = call([...install('v1.0.1','planned'), '--check'])
+        assert.equal(available.status, 1)
+        assert.match(available.stdout.toString(), /available to install/)
+        assert.match(ok([...install('v1.0.1','planned'), '--dry-run']), /Would install/)
+        assert(!existsSync(join(work,'planned')))
+        ok(install('v1.0.1','prefix'))
+        assert.match(ok([...install('v1.0.1','prefix'), '--check']), /up to date/)
+        const launch = (...args) => ok(['--prefix','prefix',...args])
+        assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        assert.equal(statSync(join(work,'prefix/current/hirsel')).mode & 0o777, 0o500)
+        const installedLauncher = join(work, 'prefix/bin/hirsel')
+        assert.equal(statSync(installedLauncher).mode & 0o777, 0o500)
+        assert.equal(digest(readFileSync(installedLauncher)), digest(launcher))
+        const refused = spawnSync(installedLauncher, ['--version'], {cwd:work})
+        assert.equal(refused.status, 1)
+        assert.match(refused.stderr.toString(), /unauthorized retained record/)
+        assert.equal(refused.stdout.length,0)
+        unlinkSync(installedLauncher)
+        writeFileSync(installedLauncher, 'unmanaged', {mode:0o500})
+        const occupied = call(install('v1.0.2','prefix'))
+        assert.equal(occupied.status, 1)
+        assert.match(occupied.stderr.toString(), /unmanaged launcher/)
+        assert.equal(readFileSync(installedLauncher, 'utf8'), 'unmanaged')
+        assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        unlinkSync(installedLauncher)
+        ok(install('v1.0.2','prefix'))
+        assert.equal(launch('--version'), 'hirsel 1.0.2\n')
+        assert.equal(launch('+1.0.1','--version'), 'hirsel 1.0.1\n')
+        launch('toolchain','rollback')
+        assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        const remove = ['--as-worker','uninstall','--quiesced','--prefix','prefix']
+        const leasePath = join(work, 'prefix/.install/lease-' + a.sha256)
+        const busy = spawnSync('flock', ['-s', leasePath, worker, ...qualify, ...remove], {cwd:work})
+        assert.equal(busy.status, 1)
+        assert.match(busy.stderr.toString(), /generation busy/)
+        assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        writeFileSync(join(work,'prefix/my-file'), 'owned by user')
+        ok(remove)
+        assert(!existsSync(join(work, 'prefix/current')))
+        assert(!existsSync(join(work, 'prefix/.install')))
+        assert(!existsSync(installedLauncher))
+        assert(!existsSync(join(work, 'prefix/bin')))
+        assert(!existsSync(join(work, 'prefix/toolchains')))
+        assert.equal(readFileSync(join(work,'prefix/my-file'),'utf8'), 'owned by user')
+        unlinkSync(join(work, 'prefix/my-file'))
+        ok(install('v1.0.1','prefix'))
+        assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        console.log('PASS signed launcher install, fault recovery, trust isolation, rollback, leased uninstall and reinstall')
+    }
     const heads = () => JSON.parse(readFileSync(join(work, 'home/.install/default.json')))
     const current = join(work, 'home/current')
     const selected = generation => {
