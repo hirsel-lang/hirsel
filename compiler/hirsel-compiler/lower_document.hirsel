@@ -23,8 +23,8 @@ fn compact_word(mut l: Lower, data: ir.ValueId, pos: ir.ValueId) -> ir.ValueId {
 // Published compact text has validated UTF-8. A returned view
 // copies this header into caller storage, never the bytes.
 fn compact_string(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
-    let len = compact_word(mut l, values[0], values[1])
-    let start = compact_add(mut l, values[1], 4)
+    let start = values[1]
+    let len = values[2]
     range_within(mut l, values[0], start, len)
     let data = read_word(mut l, values[0], 0)
     let ptr = wrap(mut l, ir.Add, data, start)
@@ -111,6 +111,56 @@ fn compact_scalar_bytes(t: u32) -> u64 {
     8
 }
 
+// Scalars are stored without alignment padding. Read floating-point
+// payloads as bits, preserving the sign and NaN payload of either width.
+fn compact_scalar(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, sc: u32) -> List[ir.ValueId] {
+    let read = if sc == types.BOOL { types.U8 }
+        else if sc == types.CHAR || sc == types.F32 { types.U32 }
+        else if sc == types.F64 { types.U64 } else { sc }
+    integer_call(mut l, check.WORD_LE, read, [data, pos])
+}
+
+fn compact_width(m: source.syntax.Module, token: u32) -> u64 {
+    if check.spelled(m, token, "u16") { 2 } else if check.spelled(m, token, "u64") { 8 } else { 4 }
+}
+
+// Text views carry the buffer, first byte and length. Resolving the
+// enclosing width at projection keeps the view independent of its parent.
+fn compact_field(
+    m: source.syntax.Module, mut l: Lower, unit: u32, fields: source.syntax.Range, width: u64,
+    v: List[ir.ValueId], start: ir.ValueId, k: u64,
+) -> Result[List[ir.ValueId], String] {
+    let mut pos = start
+    for j in 0u64 .. k + 1 {
+        let field = m.fields[check.low(fields) + j].ty
+        if let Some(sc) = check.compact_scalar_type(m, unit, field) {
+            if j == k { return Ok(compact_scalar(mut l, v[0], pos, sc)) }
+            pos = compact_add(mut l, pos, compact_scalar_bytes(sc))
+        } else if check.link_target(m, unit, field, unit) != None {
+            if j == k { return Ok([v[0], compact_word(mut l, v[0], pos), v[2]]) }
+            pos = compact_add(mut l, pos, 4)
+        } else if check.compact_projection(m, unit, field, unit) == Some((source.syntax.NO_TOKEN, None)) {
+            let word = if width == 2 { types.U16 } else if width == 8 { types.U64 } else { types.U32 }
+            let len = one(integer_call(mut l, check.WORD_LE, word, [v[0], pos]))
+            let body = compact_add(mut l, pos, width)
+            if j == k { return Ok([v[0], body, len]) }
+            pos = binary_op(mut l, ir.Add, types.U64, body, len)
+        } else if j == k { return Ok([v[0], pos, v[2]]) }
+        else { return Error("unsupported variable compact field offset") }
+    }
+    Error("missing compact field")
+}
+
+fn compact_record_field(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, base: u32, v: List[ir.ValueId], k: u64,
+) -> Result[List[ir.ValueId], String] {
+    let types.CompactRef(name: name, ..) = c.tys[int.widen(base)] else { return Error("expected a compact record") }
+    for r in m.records {
+        if r.name == name { return compact_field(m, mut l, r.unit, r.fields, compact_width(m, r.compact), v, v[1], k) }
+    }
+    Error("missing compact record")
+}
+
 fn stream_store_le(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.ValueId, width: u64) {
     let mask = constant(mut l, 255)
     for k in 0u64 .. width {
@@ -186,16 +236,17 @@ fn stream_is_indexed(c: check.Checked, item: u32) -> bool {
     }
 }
 
-fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32, overflow: u32) -> ir.ValueId {
+fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32, width: u64, overflow: u32) -> ir.ValueId {
     let zero = constant(mut l, 0)
     let frame = scratch_words(mut l, 4)
     store_word(mut l, frame, 0, root)
     store_word(mut l, frame, 2, zero)
     store_word(mut l, frame, 3, zero)
     if item == types.STRING {
-        let four = constant(mut l, 4)
-        let start = stream_reserve(mut l, root, four, overflow)
+        let prefix = constant(mut l, width)
+        let start = stream_reserve(mut l, root, prefix, overflow)
         store_word(mut l, frame, 1, start)
+        store_word(mut l, frame, 2, prefix)
     } else if stream_is_indexed(c, item) {
         let eight = constant(mut l, 8)
         let start = stream_reserve(mut l, root, eight, overflow)
@@ -209,19 +260,23 @@ fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32
     frame
 }
 
-fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, overflow: u32) {
+fn stream_max(width: u64) -> u64 {
+    if width == 2 { 65535 } else if width == 4 { 4294967295 } else { 18446744073709551615 }
+}
+
+fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, width: u64, overflow: u32) {
     let src = read_word(mut l, text, 0)
     let slen = read_word(mut l, text, 1)
-    let four = constant(mut l, 4)
-    let max_u32 = constant(mut l, 4294967295)
-    let small = compare(mut l, ir.Le, types.U64, slen, max_u32)
+    let prefix = constant(mut l, width)
+    let max = constant(mut l, stream_max(width) - width)
+    let small = compare(mut l, ir.Le, types.U64, slen, max)
     let ok = block(mut l, 0)
     branch(mut l, small, ok, overflow)
     l.cur = Some(ok)
-    let total = wrap(mut l, ir.Add, slen, four)
+    let total = wrap(mut l, ir.Add, slen, prefix)
     let start = stream_reserve(mut l, root, total, overflow)
-    stream_store_u32(mut l, root, start, slen)
-    let body = wrap(mut l, ir.Add, start, four)
+    stream_store_le(mut l, root, start, slen, width)
+    let body = wrap(mut l, ir.Add, start, prefix)
     stream_copy_bytes(mut l, root, body, src, slen)
 }
 
@@ -401,10 +456,11 @@ fn stream_run_child(
     mut l: Lower,
     root: ir.ValueId,
     item: u32,
+    width: u64,
     cb_expr: source.syntax.ExprId,
     overflow: u32,
 ) -> Result[(), String] {
-    let child = stream_open_frame(c, mut l, root, item, overflow)
+    let child = stream_open_frame(c, mut l, root, item, width, overflow)
     let cleanup = block(mut l, 0)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: cleanup))
@@ -427,6 +483,14 @@ fn stream_run_child(
     jump(mut l, overflow, [])
     l.cur = Some(ok_blk)
     Ok(())
+}
+
+fn stream_width(m: source.syntax.Module, c: check.Checked, item: u32) -> u64 {
+    if item == types.STRING { return 8 }
+    let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else { return 8 }
+    for r in m.records { if r.name == name { return compact_width(m, r.compact) } }
+    for s in m.sums { if s.name == name { return compact_width(m, s.compact) } }
+    4
 }
 
 fn stream_is_sum(m: source.syntax.Module, name: u32) -> bool {
@@ -452,6 +516,7 @@ fn stream_emit_literal(
     let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else {
         return Error("unsupported stream operand")
     }
+    let width = stream_width(m, c, item)
     if stream_is_sum(m, name) {
         let one = constant(mut l, 1)
         let pos = stream_reserve(mut l, root, one, overflow)
@@ -469,7 +534,7 @@ fn stream_emit_literal(
                         let Some(fi) = stream_cb_item(c, cb) else {
                             return Error("expected a writer callback")
                         }
-                        stream_run_child(m, c, mut l, root, fi, cb, overflow)?
+                        stream_run_child(m, c, mut l, root, fi, width, cb, overflow)?
                         if l.cur == None { return Ok(()) }
                         continue
                     }
@@ -487,14 +552,14 @@ fn stream_emit_literal(
         let val = one(val_res)
         if fty == types.STRING {
             let ov_local = block(mut l, 0)
-            stream_write_text(mut l, root, val, ov_local)
+            stream_write_text(mut l, root, val, width, ov_local)
             let ok_cur = l.cur
             l.cur = Some(ov_local)
             drop_leaving(m, c, mut l, mark, types.UNIT, [])
             jump(mut l, overflow, [])
             l.cur = ok_cur
             close_to(m, c, mut l, mark)
-        } else if types.is_integer(fty) || fty == types.BOOL || fty == types.CHAR {
+        } else if types.is_integer(fty) || types.is_float(fty) || fty == types.BOOL || fty == types.CHAR {
             let w = compact_scalar_bytes(fty)
             let ov_local = block(mut l, 0)
             let w_val = constant(mut l, w)
@@ -526,11 +591,12 @@ fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: s
     }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
-    let max_u32 = constant(mut l, 4294967295)
+    let width = stream_width(m, c, item)
+    let maximum = constant(mut l, stream_max(width))
     let alloc_blk = block(mut l, 0)
     let overflow = block(mut l, 0)
     let join = block(mut l, 4)
-    let ok_cap = compare(mut l, ir.Le, types.U64, cap, max_u32)
+    let ok_cap = compare(mut l, ir.Le, types.U64, cap, maximum)
     branch(mut l, ok_cap, alloc_blk, overflow)
     l.cur = Some(overflow)
     jump(mut l, join, [one_v, zero, zero, zero])
@@ -550,7 +616,7 @@ fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: s
     let cleanup = block(mut l, 0)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: cleanup))
-    stream_run_child(m, c, mut l, root, item, cb, err_free)?
+    stream_run_child(m, c, mut l, root, item, width, cb, err_free)?
     l.fail = outer
     let live = l.cur
     l.cur = Some(cleanup)
@@ -713,7 +779,72 @@ fn dest_put_lower(
     Ok(Some(params_of(l, join)))
 }
 
-fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range) -> Result[Values, String] {
+// Match heap release. For each newer open bound, the saved parent
+// balance is the next candidate to receive the refund.
+fn stream_payer(mut l: Lower, header: ir.ValueId) -> ir.ValueId {
+    let epoch_class = read_word(mut l, header, 0)
+    let top = state_address(mut l, native.BOUND)
+    let first = read_word(mut l, top, 0)
+    let balance = state_address(mut l, native.LIMIT)
+    let walk = block(mut l, 2)
+    let check_frame = block(mut l, 0)
+    let parent = block(mut l, 0)
+    let found = block(mut l, 0)
+    jump(mut l, walk, [first, balance])
+    l.cur = Some(walk)
+    let args = params_of(l, walk)
+    let zero = constant(mut l, 0)
+    let root = compare(mut l, ir.Eq, types.U64, args[0], zero)
+    branch(mut l, root, found, check_frame)
+    l.cur = Some(check_frame)
+    let epoch = read_word(mut l, args[0], 2)
+    // Epochs are multiples of 256. The low class byte cannot cross one.
+    let newer = compare(mut l, ir.Gt, types.U64, epoch, epoch_class)
+    branch(mut l, newer, parent, found)
+    l.cur = Some(parent)
+    let next = read_word(mut l, args[0], 1)
+    jump(mut l, walk, [next, args[0]])
+    l.cur = Some(found)
+    args[1]
+}
+
+fn trim_stream(mut l: Lower, buf: ir.ValueId) {
+    let data = read_word(mut l, buf, 0)
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, data, zero)
+    let trim = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, empty, done, trim)
+    l.cur = Some(trim)
+    let used = read_word(mut l, buf, 1)
+    let seven = constant(mut l, 7)
+    let padded = wrap(mut l, ir.Add, used, seven)
+    let mask = constant(mut l, 0xfffffffffffffff8)
+    let keep = wrap(mut l, ir.BitAnd, padded, mask)
+    if l.program.tasks {
+        let eight = constant(mut l, 8)
+        let at = wrap(mut l, ir.Sub, data, eight)
+        let payer = read_word(mut l, at, 0)
+        let prior = read_word(mut l, buf, 3)
+        let refund = wrap(mut l, ir.Sub, prior, keep)
+        store_word(mut l, buf, 3, keep)
+        let _ = runtime(mut l, "task_refund", [payer, refund], 0, false)
+    } else {
+        let prefix = constant(mut l, 16)
+        let header = wrap(mut l, ir.Sub, data, prefix)
+        let prior = read_word(mut l, header, 1)
+        let refund = wrap(mut l, ir.Sub, prior, keep)
+        let payer = stream_payer(mut l, header)
+        let balance = read_word(mut l, payer, 0)
+        let remaining = wrap(mut l, ir.Sub, balance, refund)
+        store_word(mut l, payer, 0, remaining)
+        store_word(mut l, header, 1, keep)
+    }
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
+
+fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, trim: bool) -> Result[Values, String] {
     let b = owned_value(m, c, mut l, m.args[check.low(args)].value)?
     if l.cur == None { return Ok(None) }
     let buf = b[0]
@@ -732,8 +863,45 @@ fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: 
     jump(mut l, next.id, [])
     l.cur = live
     store_word(mut l, slot, 0, buf)
+    if trim { trim_stream(mut l, buf) }
     l.owned = true
+    let bt = type_at(c, m.args[check.low(args)].value)
+    if let types.Stream(item: item, ..) = c.tys[int.widen(bt)] && item == types.STRING {
+        let start = constant(mut l, 8)
+        let used = read_word(mut l, buf, 1)
+        let size = wrap(mut l, ir.Sub, used, start)
+        return Ok(Some([buf, start, size]))
+    }
     Ok(Some([buf, root_off, arena]))
+}
+
+fn stream_close_text(mut l: Lower, frame: ir.ValueId, root: ir.ValueId, overflow: u32) {
+    let pos = read_word(mut l, frame, 1)
+    let width = read_word(mut l, frame, 2)
+    let used = read_word(mut l, root, 2)
+    let start = wrap(mut l, ir.Add, pos, width)
+    let len = wrap(mut l, ir.Sub, used, start)
+    let done = block(mut l, 0)
+    for n in [2u64, 4u64, 8u64] {
+        let w = constant(mut l, n)
+        let same = compare(mut l, ir.Eq, types.U64, w, width)
+        let write = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, same, write, next)
+        l.cur = Some(write)
+        if n < 8 {
+            let max = constant(mut l, stream_max(n))
+            let fits = compare(mut l, ir.Le, types.U64, len, max)
+            let ok = block(mut l, 0)
+            branch(mut l, fits, ok, overflow)
+            l.cur = Some(ok)
+        }
+        stream_store_le(mut l, root, pos, len, n)
+        jump(mut l, done, [])
+        l.cur = Some(next)
+    }
+    jump(mut l, overflow, [])
+    l.cur = Some(done)
 }
 
 fn doc_stream_write(
@@ -766,7 +934,8 @@ fn doc_stream_write(
     let err_args: List[ir.ValueId] = if nw == 3 { [one_v, zero, zero] } else { [one_v, zero] }
     let overflow = block(mut l, 0)
     let join = block(mut l, nw)
-    if check.spelled(m, name, "push") {
+    let emit_text = item == types.STRING && check.spelled(m, name, "emit")
+    if emit_text || check.spelled(m, name, "push") {
         let mark = list.len(l.scope)
         let s_res = sub(m, c, mut l, m.args[start + 1].value)?
         if l.cur != None {
@@ -782,7 +951,10 @@ fn doc_stream_write(
             jump(mut l, overflow, [])
             l.cur = ok_cur
             close_to(m, c, mut l, mark)
-            if l.cur != None { jump(mut l, join, ir.dup(ok_args)) }
+            if l.cur != None {
+                if emit_text { stream_close_text(mut l, frame, root, overflow) }
+                jump(mut l, join, ir.dup(ok_args))
+            }
         } else {
             close_to(m, c, mut l, mark)
         }
@@ -793,14 +965,11 @@ fn doc_stream_write(
             jump(mut l, join, ir.dup(ok_args))
         }
     } else if check.spelled(m, name, "close") {
-        let fstart = read_word(mut l, frame, 1)
-        let used = read_word(mut l, root, 2)
         if item == types.STRING {
-            let four = constant(mut l, 4)
-            let head_end = wrap(mut l, ir.Add, fstart, four)
-            let slen = wrap(mut l, ir.Sub, used, head_end)
-            stream_store_u32(mut l, root, fstart, slen)
+            stream_close_text(mut l, frame, root, overflow)
         } else {
+            let fstart = read_word(mut l, frame, 1)
+            let used = read_word(mut l, root, 2)
             let count = read_word(mut l, frame, 2)
             let offsets = read_word(mut l, frame, 3)
             let four = constant(mut l, 4)
@@ -850,7 +1019,7 @@ fn doc_stream_write(
         let old_count = read_word(mut l, frame, 2)
         let next_count = wrap(mut l, ir.Add, old_count, one_v)
         store_word(mut l, frame, 2, next_count)
-        stream_run_child(m, c, mut l, root, el_item, cb, overflow)?
+        stream_run_child(m, c, mut l, root, el_item, 4, cb, overflow)?
         if l.cur != None { jump(mut l, join, ir.dup(ok_args)) }
     } else if check.spelled(m, name, "emit") {
         stream_emit_literal(m, c, mut l, root, item, m.args[start + 1].value, overflow)?
@@ -950,32 +1119,19 @@ fn stream_call(
     if kind == check.BUILD_STREAM { return stream_build(m, c, mut l, args) }
     if kind == check.BUILD_DEST { return dest_build_lower(m, c, mut l, args) }
     if kind == check.DEST_PUT { return dest_put_lower(m, c, mut l, args) }
-    if kind == check.STREAM_FINISH { return stream_finish(m, c, mut l, args) }
+    if kind == check.STREAM_FINISH { return stream_finish(m, c, mut l, args, c.target[int.widen(e.index)] == 1) }
     doc_stream_write(m, c, mut l, e, args)
 }
 
 fn copy_text_in_region(mut l: Lower, arena: ir.ValueId, s: ir.ValueId) -> List[ir.ValueId] {
     let src = read_word(mut l, s, 0)
     let slen = read_word(mut l, s, 1)
-    let zero = constant(mut l, 0)
-    let four = constant(mut l, 4)
     let eight = constant(mut l, 8)
-    let phys = binary_op(mut l, ir.Add, types.U64, slen, four)
-    // The logical text prefix is eight bytes. list_reserve rounds the charge.
     let size = binary_op(mut l, ir.Add, types.U64, slen, eight)
     let hdr = arena_list(mut l, arena)
     let data = extend_list(mut l, hdr, packed_list(1), size, 0)
-    store_word(mut l, hdr, 1, phys)
-    let mask255 = constant(mut l, 255)
-    for k in 0u64 .. 4 {
-        let shift = constant(mut l, k * 8)
-        let part = binary_op(mut l, ir.Shr, types.U64, slen, shift)
-        let octet = wrap(mut l, ir.BitAnd, part, mask255)
-        let off = constant(mut l, k)
-        let a = address(mut l, ir.ValueBase(data), [ir.Byte(off)])
-        emit(mut l, ir.Store(address: a, value: octet))
-    }
-    let body = wrap(mut l, ir.Add, data, four)
+    store_word(mut l, data, 0, slen)
+    let body = wrap(mut l, ir.Add, data, eight)
     let _ = runtime(mut l, "move_bytes", [body, src, slen], 0, false)
-    [hdr, zero, arena]
+    [hdr, eight, slen]
 }
