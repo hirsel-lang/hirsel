@@ -161,6 +161,18 @@ Within the [v2 CLI envelope](cli.md#machine-output):
 - `hirsel inspect [app.hirsel] [--member KEY] --json` runs read-only without project setup, package fetches, worker launches, secret resolution, or deployment mutation. It reports the App key, selected source and member keys, inclusion reasons per originating declaration, file owners and destinations, bindings and their source or absence, owned versus attached members, readiness predicates, hosted roles, requested and effective grants where known, unresolved checks, and diagnostics carrying stable categories, keys, slots, and source locations (showing both declarations on conflict). Secret bytes and private launch channel contents are always redacted.
 - `hirsel deploy [app.hirsel] --plan --json` emits the checked hosted release plan (with `--offline` performing no network access and reporting locally unavailable recipe digests as unresolved rather than verified).
 
+Source inspection returns the checked plan in `result`. Local offline deployment planning returns it in `result.app`. An App archive report includes the same projection in `plan` alongside independently checked permission and publication metadata. Archive review evaluates the captured composition for the requested selection. A dev session uses the selected providers, foreground, tools, bindings, exports and waits. The standalone dev command emits a `plan` event before reporting an unavailable live supervisor when the required host services are absent.
+
+`own.readiness` lists each waiting `subject`, its `peer`, the `predicate` and the declaration's `source` location. Only blocking readiness edges constrain startup. `selection_reasons` records decisions with their originating sites.
+
+Each member has separate grant evidence.
+
+- `requested_grants` comes from the package manifest. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
+- `permitted_grants` is the narrowed set. Class ceilings also constrain child permissions. A ceiling by itself grants no authority.
+- `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
+
+The `capture_digest` binds original inputs for stale review detection. The `desired_state_digest` binds canonical release facts, including readiness, normalized package inputs, configuration and grant ceilings. The `operation_digest` covers the serialized plan up to the final digest field, including source sites, selection, decisions, approval evidence and unresolved work. Review clients preserve the original plan bytes for verification. Offline recipe pins remain unverified until their contents can be checked.
+
 ## APP-4: Invocation, capability checks, and input binding
 
 **Terminal, signals, and desktop.** App execution preserves [structured execution](cli.md#structured-execution): normal exit status, process-group signal delivery (foreground `SIGINT` and `SIGQUIT` reach the entry directly; `SIGHUP` and `SIGTERM` directed at the CLI forward to the entry; parent-death cleanup terminates orphans), terminal ownership, and GUI initial-thread placement. Developer logs never corrupt guest stdout or terminal interaction. `dev` watches and rebuilds foreground code without silently rerunning a side-effecting command or closing a window with unsaved edits, while preserving warm Place swaps, last-good releases, stable endpoints, Stores, and edit receipts.

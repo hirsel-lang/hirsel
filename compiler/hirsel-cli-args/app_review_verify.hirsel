@@ -42,6 +42,10 @@ pub type CheckedPlanSummary {
     root_limits: Map[String, u64],
     effective_grants: Map[String, List[String]],
     requested_grants: Map[String, List[String]],
+    app_ceilings: Map[String, List[String]],
+    permitted_grants: Map[String, List[String]],
+    grant_resolution: Map[String, List[String]],
+    operation_digest: String,
     class_ceilings: Map[String, List[String]],
     provenance: List[PlanFactSummary],
 }
@@ -896,6 +900,119 @@ pub fn split_source_identity(name: String) -> Option[(bool, String, String)] {
     Some((toolchain, take identity, clone(rel)))
 }
 
+// Re-read the declaration and compare it with each projected stage. Missing
+// evidence never upgrades a request into an executable grant.
+pub fn verified_rights(summary: CheckedPlanSummary, key: String) -> Result[List[String], String] {
+    let Some(state) = map.get(summary.grant_resolution, key) else {
+        return Error("missing grant resolution")
+    }
+    if state != ["Resolved"] {
+        return Error("pending grant resolution")
+    }
+    let Some(request) = map.get(summary.requested_grants, key) else {
+        return Error("missing package request")
+    }
+    let Some(allowed) = map.get(summary.permitted_grants, key) else {
+        return Error("missing permitted grants")
+    }
+    let Some(effective) = map.get(summary.effective_grants, key) else {
+        return Error("missing effective grants")
+    }
+    let mut declared: Option[List[String]] = None
+    for row in summary.provenance {
+        if row.kind != "Grants" || row.key != key {
+            continue
+        }
+        let decoded = decode_ceiling(row.value, row.amount)?
+        if let Some(first) = view declared {
+            if first != decoded {
+                return Error("conflicting grant ceilings")
+            }
+        }
+        declared = Some(take decoded)
+    }
+    if let Some(ceiling) = map.get(summary.app_ceilings, key) {
+        if declared != Some(clone(ceiling)) {
+            return Error("grant ceiling differs from declaration")
+        }
+        for g in ceiling {
+            if !list.contains(request, g) {
+                return Error("grant ceiling widens package request")
+            }
+        }
+        let mut narrowed: List[String] = []
+        for g in request {
+            if list.contains(ceiling, g) {
+                list.push(mut narrowed, clone(g))
+            }
+        }
+        if narrowed != allowed {
+            return Error("permitted grants differ from ceiling")
+        }
+    } else if declared != None || allowed != request {
+        return Error("missing or inconsistent grant ceiling")
+    }
+    if let Some(class) = map.get(summary.class_ceilings, key) {
+        for g in allowed {
+            if !list.contains(class, g) {
+                return Error("permitted grants exceed class ceiling")
+            }
+        }
+    }
+    for g in effective {
+        if !list.contains(allowed, g) || needs_approval(g) {
+            return Error("effective grant is not permitted")
+        }
+    }
+    Ok(clone(effective))
+}
+
+fn recipe_right(g: RecipeGrant) -> Result[String, String] {
+    let names: List[
+        String,
+    ] = [
+        "Dir",
+        "Net",
+        "Clock",
+        "Random",
+        "Stdout",
+        "Stderr",
+        "Stdin",
+        "Env",
+        "Process",
+        "Tasks",
+        "Args",
+        "Secret",
+        "Foreign",
+        "Exec",
+        "Cred",
+        "Compiler",
+        "Loader",
+        "Places",
+        "Seed",
+        "Telemetry",
+        "TelemetrySource",
+        "Hub",
+        "ChildCall",
+        "Cores",
+        "Handover",
+    ]
+    if int.widen(g.kind) >= list.len(names) || g.has_archive || g.has_policy {
+        return Error("unsupported recipe grant")
+    }
+    let name = view names[int.widen(g.kind)]
+    if list.is_empty(g.values) {
+        return Ok(clone(name))
+    }
+    if g.kind == 0 && list.len(g.values) == 1 {
+        return Ok("Dir(\(json_quote(g.values[0])))")
+    }
+    if g.kind == 7 {
+        return Ok("Env(\(json_string_array(g.values)))")
+    }
+    Error("unverified recipe grant parameters")
+}
+
 pub fn check_recipe_core(
     key: String,
     expected_entry: String,
@@ -934,7 +1051,22 @@ pub fn check_recipe_core(
             return Error("App Exec and Foreign grants require verified policy and archive bindings")
         }
     }
+    let mut remaining = clone(expected_effective_grants)
     for rg in recipe.launch_grants {
+        let need = recipe_right(rg)?
+        let mut found = false
+        for i in 0u64 .. list.len(remaining) {
+            if remaining[i] == need {
+                let last = list.len(remaining) - 1
+                list.swap(mut remaining, i, last)
+                let _ = list.pop(mut remaining)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error("recipe requires a grant outside resolved authority")
+        }
         if rg.kind == 12u8 || rg.kind == 13u8 {
             return Error("App Exec and Foreign grants require verified policy and archive bindings")
         }
@@ -1249,6 +1381,9 @@ fn json_parse_string_list_map(
             return Error("expected ':' in grants map")
         }
         at += 1u64
+        if map.contains(out, k) {
+            return Error("duplicate grant decision")
+        }
         let vs = json_parse_string_list(raw, mut at)?
         map.insert(mut out, take k, take vs)
         json_skip_ws(raw, mut at)
@@ -1445,6 +1580,11 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
     let mut root_limits: Map[String, u64] = map.new()
     let mut effective_grants: Map[String, List[String]] = map.new()
     let mut requested_grants: Map[String, List[String]] = map.new()
+    let mut app_ceilings: Map[String, List[String]] = map.new()
+    let mut permitted_grants: Map[String, List[String]] = map.new()
+    let mut grant_resolution: Map[String, List[String]] = map.new()
+    let mut reviewed = ""
+    let mut seen: Map[String, bool] = map.new()
     let mut class_ceilings: Map[String, List[String]] = map.new()
     let mut provenance: List[PlanFactSummary] = list.new()
     let mut has_key = false
@@ -1461,7 +1601,27 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
                 return Error("expected ':' in CheckedPlan")
             }
             at += 1u64
-            if k == "key" {
+            if map.contains(seen, k) {
+                return Error("duplicate CheckedPlan field")
+            }
+            map.insert(mut seen, clone(k), true)
+            if k == "operation_digest" {
+                let prefix = b",\"operation_digest\":"
+                if at < list.len(prefix) || list.slice(raw, at - list.len(prefix), at) != prefix {
+                    return Error("invalid operation digest framing")
+                }
+                let digest = operation_digest(list.slice(raw, 0, at - list.len(prefix)))
+                reviewed = json_parse_string(raw, mut at)?
+                if digest != reviewed || at + 1 != n {
+                    return Error("reviewed operation identity mismatch")
+                }
+            } else if k == "app_ceilings" {
+                app_ceilings = json_parse_string_list_map(raw, mut at)?
+            } else if k == "permitted_grants" {
+                permitted_grants = json_parse_string_list_map(raw, mut at)?
+            } else if k == "grant_resolution" {
+                grant_resolution = json_parse_string_list_map(raw, mut at)?
+            } else if k == "key" {
                 key = json_parse_string(raw, mut at)?
                 has_key = true
             } else if k == "explicit" {
@@ -1503,7 +1663,7 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
     if at != n {
         return Error("trailing bytes after CheckedPlan JSON")
     }
-    if !has_key || !has_capture {
+    if !has_key || !has_capture || string.is_empty(reviewed) {
         return Error("incomplete CheckedPlan JSON")
     }
     Ok(CheckedPlanSummary(
@@ -1516,6 +1676,10 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
         root_limits: take root_limits,
         effective_grants: take effective_grants,
         requested_grants: take requested_grants,
+        app_ceilings: take app_ceilings,
+        permitted_grants: take permitted_grants,
+        grant_resolution: take grant_resolution,
+        operation_digest: take reviewed,
         class_ceilings: take class_ceilings,
         provenance: take provenance,
     ))
@@ -1537,79 +1701,220 @@ fn perm_owner(package: String, unit: String) -> String {
     }
     list.push(mut path, b'/')
     for b in string.as_bytes(unit) {
-        list.push(mut path, if b == b'.' { b'/' } else { b })
+        list.push(
+            mut path,
+            if b == b'.' {
+                b'/'
+            } else {
+                b
+            },
+        )
     }
     result.unwrap(string.from_utf8(take path))
 }
 
-fn perm_type(m: source.syntax.Module, t: source.syntax.TypeId, owner: String, depth: u64) -> Result[String, String] {
-    if depth > 64 { return Error("permission type nesting") }
-    let (mut text, args) = match source.syntax.type_expr_of(m, t) {
+// Resolve local, non-generic aliases before both identity and schema encoding.
+fn perm_resolve(
+    m: source.syntax.Module,
+    t: source.syntax.TypeId,
+    unit: u32,
+) -> Result[source.syntax.TypeId, String] {
+    let mut id = t
+    for _ in 0u64 .. 64 {
+        let source.syntax.Named(name: n, args: args) = source.syntax.type_expr_of(m, id) else {
+            return Ok(id)
+        }
+        let name = perm_token(m, n)
+        let mut found = false
+        for a in m.aliases {
+            if a.unit != unit || perm_token(m, a.name) != name {
+                continue
+            }
+            if found || a.generics.len != 0 || args.len != 0 {
+                return Error("unsupported permission alias")
+            }
+            found = true
+            id = a.ty
+        }
+        if !found {
+            return Ok(id)
+        }
+    }
+    Error("cyclic permission alias")
+}
+
+fn perm_type(
+    m: source.syntax.Module,
+    t: source.syntax.TypeId,
+    unit: u32,
+    depth: u64,
+) -> Result[String, String] {
+    if depth > 64 {
+        return Error("permission type nesting")
+    }
+    let (mut text, args) = match source.syntax.type_expr_of(m, perm_resolve(m, t, unit)?) {
         UnitType(..) => return Ok("()"),
         Qualified(module: q, name: n, args: a) => {
             let module = perm_token(m, q)
             let name = perm_token(m, n)
-            if module == "runner" && name == "Caller" { return Ok("store@1/store/Caller") }
-            if module != "runner" && module != "store" { return Error("unresolved permission type") }
+            if (module == "runner" || module == "store") && name == "Caller" && a.len == 0 {
+                return Ok("store@1/store/Caller")
+            }
+            let known = module == "store"
+                && (
+                    (name == "Tx" || name == "Error") && a.len == 0 || name == "Table" && a.len == 2
+                )
+                || module == "runner"
+                    && (name == "Answer" && a.len == 1 || name == "TriggerContext" && a.len == 0)
+            if !known {
+                return Error("unsupported qualified permission type")
+            }
             ("\(module)@1/\(module)/\(name)", a)
         },
         Named(name: n, args: a) => {
             let name = perm_token(m, n)
             let base = match name {
                 "Bytes" => "core@1/core/List[u8]",
-                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "bool" | "char" | "f32" | "f64" => clone(name),
-                "Result" | "Never" | "Capacity" | "List" | "String" | "Option" | "Map" => "core@1/core/\(name)",
-                _ => "\(owner)/\(name)",
+                "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "bool"
+                    | "char"
+                    | "f32"
+                    | "f64" => clone(name),
+                "Result"
+                    | "Never"
+                    | "Capacity"
+                    | "List"
+                    | "String"
+                    | "Option"
+                    | "Map" => "core@1/core/\(name)",
+                _ => return Error("unresolved permission type"),
             }
             (take base, a)
         },
         _ => return Error("unsupported operation identity"),
     }
     for i in 0u32 .. args.len {
-        string.push(mut text, if i == 0 { "[" } else { "," })
-        string.push(mut text, perm_type(m, m.type_args[int.widen(args.start + i)], owner, depth + 1)?)
+        string.push(
+            mut text,
+            if i == 0 {
+                "["
+            } else {
+                ","
+            },
+        )
+        string.push(
+            mut text,
+            perm_type(m, m.type_args[int.widen(args.start + i)], unit, depth + 1)?,
+        )
     }
-    if args.len > 0 { string.push(mut text, "]") }
+    if args.len > 0 {
+        string.push(mut text, "]")
+    }
     Ok(take text)
 }
 
-fn perm_identity(m: source.syntax.Module, f: source.syntax.Function, package: String) -> Result[Bytes, String] {
-    let Some(ret) = f.result else { return Error("expected permission result") }
-    if f.generics.len != 0 { return Error("operation has no concrete identity") }
+pub fn perm_identity(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    package: String,
+) -> Result[Bytes, String] {
+    let Some(ret) = f.result else {
+        return Error("expected permission result")
+    }
+    if f.generics.len != 0 {
+        return Error("operation has no concrete identity")
+    }
     let owner = perm_owner(package, m.units[int.widen(f.unit)].name)
     let mut text = "\(owner)/\(perm_token(m, f.name))("
     for i in 0u32 .. f.params.len {
-        if i > 0 { string.push(mut text, ",") }
+        if i > 0 {
+            string.push(mut text, ",")
+        }
         let param = m.params[int.widen(f.params.start + i)]
-        if param.mode == source.syntax.MUT { string.push(mut text, "mut ") }
-        if param.mode == source.syntax.TAKE { string.push(mut text, "take ") }
-        string.push(mut text, perm_type(m, param.ty, owner, 0)?)
+        if param.mode == source.syntax.MUT {
+            string.push(mut text, "mut ")
+        }
+        if param.mode == source.syntax.TAKE {
+            string.push(mut text, "take ")
+        }
+        string.push(mut text, perm_type(m, param.ty, f.unit, 0)?)
     }
     string.push(mut text, ")")
-    if f.waits { string.push(mut text, "waits") }
-    if f.noalloc { string.push(mut text, if f.waits { " noalloc" } else { "noalloc" }) }
-    string.push(mut text, "->\(perm_type(m, ret, owner, 0)?)")
+    if f.waits {
+        string.push(mut text, "waits")
+    }
+    if f.noalloc {
+        string.push(
+            mut text,
+            if f.waits {
+                " noalloc"
+            } else {
+                "noalloc"
+            },
+        )
+    }
+    string.push(mut text, "->\(perm_type(m, ret, f.unit, 0)?)")
     let mut identity: Bytes = [3]
     list.append(mut identity, string.as_bytes(text))
     Ok(take identity)
 }
 
-fn perm_schema(m: source.syntax.Module, t: source.syntax.TypeId, mut out: Bytes, depth: u64) -> Result[(), String] {
-    if depth > 64 { return Error("permission schema nesting") }
-    match source.syntax.type_expr_of(m, t) {
+fn perm_schema(
+    m: source.syntax.Module,
+    t: source.syntax.TypeId,
+    unit: u32,
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), String] {
+    if depth > 64 {
+        return Error("permission schema nesting")
+    }
+    match source.syntax.type_expr_of(m, perm_resolve(m, t, unit)?) {
         UnitType(..) => list.push(mut out, 0),
         Named(name: n, args: a) => {
             let name = perm_token(m, n)
             let tag: u8 = match name {
-                "bool" => 1, "char" => 2, "u8" => 3, "u16" => 4, "u32" => 5, "u64" => 6,
-                "i8" => 7, "i16" => 8, "i32" => 9, "i64" => 10, "f32" => 11, "f64" => 12,
-                "String" => 13, "List" | "Bytes" => 14, "Map" => 15, "Option" => 16,
-                "Result" => 17, "Never" => 20, _ => return Error("unsupported static operation schema"),
+                "bool" => 1,
+                "char" => 2,
+                "u8" => 3,
+                "u16" => 4,
+                "u32" => 5,
+                "u64" => 6,
+                "i8" => 7,
+                "i16" => 8,
+                "i32" => 9,
+                "i64" => 10,
+                "f32" => 11,
+                "f64" => 12,
+                "String" => 13,
+                "List" | "Bytes" => 14,
+                "Map" => 15,
+                "Option" => 16,
+                "Result" => 17,
+                "Never" => 20,
+                _ => return Error("unsupported static operation schema"),
+            }
+            let arity: u32 = match name {
+                "List" | "Option" => 1,
+                "Map" | "Result" => 2,
+                _ => 0
+            }
+            if a.len != arity {
+                return Error("invalid permission type arguments")
             }
             list.push(mut out, tag)
-            if name == "Bytes" { list.push(mut out, 3) }
+            if name == "Bytes" {
+                list.push(mut out, 3)
+            }
             for i in 0u32 .. a.len {
-                perm_schema(m, m.type_args[int.widen(a.start + i)], mut out, depth + 1)?
+                perm_schema(m, m.type_args[int.widen(a.start + i)], unit, mut out, depth + 1)?
             }
         },
         _ => return Error("unsupported static operation schema"),
@@ -1617,20 +1922,51 @@ fn perm_schema(m: source.syntax.Module, t: source.syntax.TypeId, mut out: Bytes,
     Ok(())
 }
 
-fn perm_schemas(m: source.syntax.Module, f: source.syntax.Function, kind: u8) -> Result[(u64, u64), String] {
-    if f.params.len == 0 { return Error("missing operation argument") }
-    let Some(ret) = f.result else { return Error("expected permission result") }
-    let source.syntax.Named(name: n, args: a) = source.syntax.type_expr_of(m, ret) else {
+fn perm_schemas(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    kind: u8,
+) -> Result[(u64, u64), String] {
+    if f.params.len == 0 {
+        return Error("missing operation argument")
+    }
+    let Some(ret) = f.result else {
+        return Error("expected permission result")
+    }
+    let source.syntax.Named(
+        name: n,
+        args: a,
+    ) = source.syntax.type_expr_of(m, perm_resolve(m, ret, f.unit)?) else {
         return Error("expected permission Result")
     }
-    if perm_token(m, n) != "Result" || a.len != 2 { return Error("expected permission Result") }
+    if perm_token(m, n) != "Result" || a.len != 2 {
+        return Error("expected permission Result")
+    }
+    let last = m.params[int.widen(f.params.start + f.params.len - 1)]
+    if last.mode != source.syntax.TAKE
+        || f.waits != (kind == 3)
+        || kind == 0 && f.params.len != 1
+        || kind == 1 && f.params.len != 4
+        || kind >= 2 && f.params.len != 3 && f.params.len != 4 {
+        return Error("permission parameter mode or arity differs from registration")
+    }
+    if kind != 1
+        && perm_type(m, m.type_args[int.widen(a.start + 1)], f.unit, 0)? != "core@1/core/Capacity" {
+        return Error("expected permission Capacity error")
+    }
     let mut args: Bytes = [3, 0, 0, 0, 0]
     let mut reply = clone(args)
-    perm_schema(m, m.params[int.widen(f.params.start + f.params.len - 1)].ty, mut args, 0)?
+    perm_schema(m, last.ty, f.unit, mut args, 0)?
     let mut value = m.type_args[int.widen(a.start)]
-    if kind == 1 { value = ret }
+    if kind == 1 {
+        value = ret
+    }
     if kind == 2 {
-        let source.syntax.Qualified(module: q, name: k, args: r) = source.syntax.type_expr_of(m, value) else {
+        let source.syntax.Qualified(
+            module: q,
+            name: k,
+            args: r,
+        ) = source.syntax.type_expr_of(m, perm_resolve(m, value, f.unit)?) else {
             return Error("expected runner.Answer")
         }
         if perm_token(m, q) != "runner" || perm_token(m, k) != "Answer" || r.len != 1 {
@@ -1638,7 +1974,7 @@ fn perm_schemas(m: source.syntax.Module, f: source.syntax.Function, kind: u8) ->
         }
         value = m.type_args[int.widen(r.start)]
     }
-    perm_schema(m, value, mut reply, 0)?
+    perm_schema(m, value, f.unit, mut reply, 0)?
     if kind == 2 {
         let mut frame: Bytes = []
         put_le32(mut frame, list.len(reply))
