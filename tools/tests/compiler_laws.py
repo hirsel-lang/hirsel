@@ -143,7 +143,7 @@ def run_native_checked(member, hirsel=None):
     binary = staged_hirsel() if hirsel is None else Path(hirsel)
     command = [str(binary), 'test', '--all', member, '--json']
     if member == 'hirsel-cli-args':
-        command += ['--grant', 'Fs']
+        command += ['--grant', 'Fs', '--grant', 'Tasks']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)

@@ -192,14 +192,14 @@ def verify_live_build_and_recipe() -> None:
             assert assembled["result"]["native"]["linked"] is False, assembled
             assert recipe.read_bytes()[:18] == b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01\x00"
 
-        for args, needle in (
-            (["build", ".", "--runtime", "main.hirsel", "--json"], "does not match the pinned native Direct target shell"),
-            (["build", ".", "--runtime", "missing.shell", "--json"], "cannot read --runtime"),
-            (["build", ".", "--member", "web", "--json"], "APP-SELECT: --member selects an App member"),
+        for args, code, needle in (
+            (["build", ".", "--runtime", "main.hirsel", "--json"], 1,
+             "invalid target shell for x86_64-unknown-linux-gnu: shell truncated"),
+            (["build", ".", "--runtime", "missing.shell", "--json"], 1, "cannot read --runtime missing.shell"),
+            (["build", ".", "--member", "web", "--json"], 2, "APP-SELECT: --member selects an App member"),
         ):
             rc, out, err = _run(args, clean)
-            assert rc == 2 and err == "" and needle in json.loads(out)["error"]["message"], (args, rc, out, err)
-
+            assert rc == code and err == "" and needle in json.loads(out)["error"]["message"], (args, rc, out, err)
 
 def verify_test_run_groups() -> None:
     with tempfile.TemporaryDirectory(prefix="test-run-groups-") as tmp:
