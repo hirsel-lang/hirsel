@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -221,6 +222,51 @@ class Preparation(unittest.TestCase):
         self.assertNotIn('bootstrap', sys.modules)
         self.assertIsNone(importlib.util.find_spec('bootstrap'))
         self.assertTrue(callable(prepare.bootstrap.preparation_lock))
+
+    def test_fresh_runner_checks_the_archive_and_executable_before_staging(self):
+        import prepare
+
+        root = self.directory()
+        for rel in ('tools/self-hosting/prepared_cli.hirsel', 'core/std/hirsel.hcfg'):
+            generated.write(root / rel, 'source')
+        binary = root / 'hirsel'
+        binary.write_bytes(b'compiler')
+        binary.chmod(0o500)
+        archive = root / 'seed.tar.gz'
+        with tarfile.open(archive, 'w:gz') as output:
+            output.add(binary, 'hirsel')
+            tools = root / 'toolchain'
+            tools.mkdir()
+            (tools / 'shell').write_bytes(b'shell')
+            (tools / 'shell').chmod(0o400)
+            output.add(tools, 'toolchain')
+        host = (sys.platform, os.uname().machine)
+        pin = dict(url=archive.as_uri(), archive_sha256=prepare.bootstrap.digest(archive),
+                   executable_sha256=prepare.bootstrap.digest(binary))
+        with patch.object(prepare, 'ROOT', root), patch.object(prepare, 'NATIVE_SEEDS', {host: pin}), \
+             patch.dict(os.environ, {'HOME': str(root), 'PATH': '', 'CI': 'true'}, clear=True), \
+             patch.object(prepare.subprocess, 'run') as run:
+            for field in ('archive_sha256', 'executable_sha256'):
+                with self.subTest(field=field), patch.dict(pin, {field: '0' * 64}):
+                    with self.assertRaisesRegex((SystemExit, ValueError), 'checksum mismatch'):
+                        prepare.prepare_native_cli(root)
+                with patch.dict(pin):
+                    del pin[field]
+                    with self.assertRaisesRegex(ValueError, 'no pinned'):
+                        prepare.prepare_native_cli(root)
+            run.assert_not_called()
+
+            def check_modes(command, **kwargs):
+                seed = command[0]
+                self.assertEqual(seed.stat().st_mode & 0o777, 0o500)
+                self.assertEqual((seed.parent / 'toolchain').stat().st_mode & 0o777, 0o700)
+                self.assertEqual((seed.parent / 'toolchain/shell').stat().st_mode & 0o777, 0o400)
+
+            run.side_effect = check_modes
+            prepare.prepare_native_cli(root)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][1:3], ['self-host', 'stage'])
+            self.assertIn(Path('tools/buck2/toolchains/hirsel-native'), run.call_args.args[0])
 
     def test_prepare_stages_diag_unit_before_source_tools(self):
         import prepare

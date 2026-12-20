@@ -5,7 +5,8 @@ files, and the execution configuration.
     prepare.py           the remote-execution pool, or fail saying why
     prepare.py --local   every action on this host (`hirsel.execution = local`)
 
-Verifies the predecessor and provisions the exporter before the client,
+Stages the native CLI from a local seed or a pinned download on a fresh
+Linux x86-64 runner, provisions the exporter before the client,
 then configures remote execution and generates config projections
 and stale build files on RE before installing LLVM. Each step runs only when
 its own fingerprint says it is stale: the pinned tools' receipts, the
@@ -31,6 +32,8 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 import bootstrap_client as bootstrap
 import bootstrap_config_exporter
@@ -45,6 +48,54 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tools/buck2'
 LOCAL_CONFIG = ('# Every action runs on this host (tools/buck2/prepare.py --local).\n'
                 '[hirsel]\nexecution = local\n')
+
+
+NATIVE_SEEDS = {
+    ('linux', 'x86_64'): {
+        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-d4775715/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
+        'archive_sha256': '3f9660eb85a7bcbe76abf89ebe5e4224a30e491a800e0635762f5c222749f38e',
+        'executable_sha256': '29802e036361cfa4d070f4e346118582339c4848fab451d09f60547701e0da11',
+    },
+}
+
+
+def prepare_native_cli(state):
+    from tools.compiler_cycle import cache as cc_cache
+
+    if cc_cache.stage_native_cli(ROOT) is not None:
+        return
+    host = (sys.platform, os.uname().machine)
+    pin = NATIVE_SEEDS.get(host)
+    if not pin or not pin.get('url') or not all(
+            re.fullmatch('[a-f0-9]{64}', pin.get(key, '')) for key in ('archive_sha256', 'executable_sha256')):
+        raise ValueError(f'no pinned native Hirsel seed for {host}. Set HIRSEL_BIN to a self-hosting compiler.')
+
+    def fetch(tree):
+        tree.mkdir()
+        bootstrap_store.fetch_verified(pin['url'], tree / 'seed.tar.gz', sha256=pin['archive_sha256'])
+
+    def staged_mode(member, destination):
+        # The launcher requires a private toolchain directory even under umask 0002.
+        if not (member.isdir() or member.isfile()):
+            raise ValueError(f'unexpected native seed member: {member.name}')
+        return tarfile.data_filter(member, destination).replace(mode=member.mode & 0o700)
+
+    with tempfile.TemporaryDirectory(prefix='native-', dir=state) as work:
+        tree = Path(work) / 'download'
+        if not bootstrap_store.materialize(ROOT, 'hirsel-seed', pin, fetch, tree, private=True):
+            fetch(tree)
+        archive = tree / 'seed.tar.gz'
+        if archive.is_symlink() or bootstrap.digest(archive) != pin['archive_sha256']:
+            raise ValueError('native Hirsel seed archive checksum mismatch')
+        with tarfile.open(archive) as source:
+            source.extractall(work, filter=staged_mode)
+        seed = Path(work) / 'hirsel'
+        if seed.is_symlink() or bootstrap.digest(seed) != pin['executable_sha256']:
+            raise ValueError('native Hirsel executable checksum mismatch')
+        destination = cc_cache.native_cli_dir(ROOT).relative_to(ROOT)
+        subprocess.run([seed, 'self-host', 'stage', '--cache', 'target/hirsel-cache',
+                        '--out', destination, '--no-refresh-units'], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)
 
 
 def remote_hook():
@@ -111,7 +162,7 @@ def main(arguments=None, *, projection_output=None):
 def configure(state, lock_fd, local_execution, projection_output):
     from tools.compiler_cycle import cache as cc_cache
     if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
-        cc_cache.stage_native_cli(ROOT)
+        prepare_native_cli(state)
     exporter = bootstrap_config_exporter.prepare_exporter()
     if (ROOT / 'compiler/hirsel-core-diag').is_dir():
         cc_cache.stage_diag_catalogue(ROOT)
