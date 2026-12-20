@@ -30,7 +30,7 @@ esac
 inputs+=("$t/prepared_host.hirsel" "$t/prepared_host_${target%-*}.hirsel" "$t/prepared_host_arm64.hirsel")
 "$builder" --runtime-build --target="$target" --emit=obj "$t/prepared_host_net.hirsel" \
     "$t/prepared_host_net_${target%-*}.hirsel" "$t/prepared_host_clock.hirsel" >"$out/host.o"
-"$t/prepared-hybrid.sh" "$target" "$builder" >"$out/hybrid.o"
+"$builder" --runtime-build --target="$target" --emit=obj runtime/hirsel-rt-tls/pq "$t/prepared_hybrid.hirsel" >"$out/hybrid.o"
 "$builder" --runtime-build --target="$target" --emit=obj "$shell/native" "${inputs[@]}" "$shell/archive.hirsel" "$kit/prepared_arm64/host.hirsel" >"$out/platform.o"
 "${link[@]}" -o "$out/hirsel" "$out"/{entry,hirsel,platform,host,hybrid}.o "$lib" "${extra[@]}"
 chmod 500 "$out/hirsel"

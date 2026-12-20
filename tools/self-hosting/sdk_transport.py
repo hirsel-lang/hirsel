@@ -11,7 +11,6 @@ from pathlib import Path
 import subprocess
 
 from guest_worker import GUEST_MODULES, package_inputs
-from registered_shell import WORKER_LIMIT
 from tools.compiler_cycle import development
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.errors import Refused
@@ -21,6 +20,7 @@ from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_file
 
 
+WORKER_LIMIT = 8 << 20
 SOURCE = Path(__file__).with_name('sdk-transport')
 DRIVER = 'tools/self-hosting/sdk-transport/frames.hirsel'
 SOCKET_FILES = {

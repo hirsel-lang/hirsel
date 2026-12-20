@@ -47,16 +47,17 @@ The host supplies socket I/O, system trust roots, randomness and time.
 ```sh
 set -eu
 t=tools/self-hosting
-mkdir -p target
-"$t/launcher-shell.sh" target/shell "$RT_BUILD"
-pin=$(sha256sum target/shell | cut -d' ' -f1)
-"$SEED" self-host stage --launcher-shell target/shell "$pin" --out target/kit
+mkdir -p target/launcher
+bash runtime/hirsel-launcher-shell/build.sh "$RT_BUILD" linux-x86_64 target/launcher
+shell=target/launcher/linux-x86_64
+pin=$(sha256sum "$shell" | cut -d' ' -f1)
+"$SEED" self-host stage --launcher-shell "$shell" "$pin" --out target/kit
 for os in linux darwin; do
     triple=aarch64-unknown-linux-gnu
     if test "$os" = darwin; then triple=aarch64-apple-darwin; fi
     program=target/$os-shell
     "$SEED" self-host stage --no-refresh-units --out "target/kit/$os-arm64" \
-        --launcher-shell target/shell "$pin" --emit-launcher-object "$triple" \
+        --launcher-shell "$shell" "$pin" --emit-launcher-object "$triple" \
         --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
     "$t/link-prepared-arm64.sh" "$os-arm64" "target/kit/$os-arm64" \
         "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
@@ -72,8 +73,8 @@ linking uses Clang 21, Zig and ld64.lld-21.
 The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
 AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first
 ClientHello, so a single cookie-only HelloRetryRequest is allowed. The
-launcher builds the FIPS 203 and X25519 kernels under `runtime/hirsel-rt-tls/pq` with
-`prepared-hybrid.sh`. The client checks the chain, name, time, signature
+launcher links the FIPS 203 and X25519 kernels under `runtime/hirsel-rt-tls/pq` with
+`prepared_hybrid.hirsel`. The client checks the chain, name, time, signature
 and Finished on each connection. The host supplies the clock, randomness,
 system CA bundle, DNS and socket I/O.
 
