@@ -6,7 +6,7 @@ Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for th
 ```text
 store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
 store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
-store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
+store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--benchmarks DIR]
 ```
 
 - `memory` builds R1-R3 from `core/programs/store` plus `bench.hirsel` (entry
@@ -15,7 +15,9 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
   store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
   `--runtime` with `--cc` builds the allocation-counting `hirsel-<profile>-allocations`.
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
-  that `resource_refused.hirsel` is refused under LANG-12.
+  that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
+  `--benchmarks DIR`, then `HIRSEL_BENCHMARKS_DIR`, then `../hirsel-benchmarks`. Relative
+  paths start at the repository root. The read-only filesystem grant supplies both files.
 
 `DIR` is the absolute directory grant the binaries are built with; mount the same directory on
 the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the Store arms use a
@@ -28,15 +30,18 @@ compiler image and names one directory per arm:
 ```bash
 store_bench() {
     local i
-    i=$(realpath "$(command -v hirsel)")
+    i=$HOME/.cache/hirsel/self-host/hirsel
     mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/omap
     printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("omap", "%s/target/store-bench/omap")]))])\n' \
         "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hcfg
-    hirsel run core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
-        --grant "Exec=target/store-bench.exec.hcfg hirsel" --dir . -- "$@"
+    "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
+        --grant Env=PWD,HIRSEL_BENCHMARKS_DIR --grant ReadOnlyDir=/ \
+        --grant "Exec=target/store-bench.exec.hcfg hirsel" --dir . -o target/store-bench/prepare
+    target/store-bench/prepare "--hirsel-exec=target/store-bench.exec.hcfg hirsel" "$@"
 }
 
 store_bench memory --profile release --host "$PWD/target/store-bench/host"
+store_bench omap --profile dev --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
 ```
 
-`hirsel test core/tools/store_bench --all --grant Fs` runs the laws.
+Run `hirsel test . --all --grant Fs` from `core/tools/store_bench` so the fixture grant resolves.
