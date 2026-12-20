@@ -67,10 +67,13 @@ change ties, age expiry, cold cost, saturation and upward rounding. Compute
 decays toward a measured baseline and uses a positive class cost while cold.
 The Fleet placement simulator supplies completed exchanges to the same desk.
 
-For an offline port review, record the successful JSON output and run each
-fault separately on a disposable copy with its exact selector. Save each
-negative JSON result as `fault-<selector>.log` using just the final name.
-From this directory run `python3 qualify.py TOWER_CHECKOUT POSITIVE_LOG FAULT_DIR`.
+For an offline port review, save the successful JSON output as `positive.log`
+and run each fault separately on a disposable copy with its exact selector.
+Save each negative JSON result as `fault-<selector>.log` using just the final
+name. With a Tower checkout at the pinned revision and that log directory under
+the checkout root, run
+`hirsel run core/programs/compute_lab --grant Stdout --grant Stderr --dir core/programs/compute_lab --dir TOWER --dir LOGS`
+with both paths relative.
 It checks the pinned source and fixture digests, selector coverage, actual
 execution and failure sites. Review the vectors and rerun the controls when
 the upstream version, clock, draws, eligibility or cost semantics change.

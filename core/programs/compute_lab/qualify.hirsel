@@ -1,0 +1,202 @@
+// Offline maintainer check for the Tower vectors and their execution receipts (README.md).
+// From the checkout root, with a Tower checkout at the pinned revision and a log directory
+// holding positive.log and one fault-<selector>.log per vector, both relative:
+//   hirsel run core/programs/compute_lab --grant Stdout --grant Stderr \
+//       --dir core/programs/compute_lab --dir TOWER --dir LOGS
+
+const PREFIX: String = "local/compute_lab@1/tower"
+
+/// Tower files at df06d70dbea345facbffb5881fe8647f53bf424d and their SHA-256.
+fn upstream() -> List[(String, String)] {
+    [
+        (
+            "tower/src/balance/p2c/test.rs",
+            "7aba600846e0379d2f3c8258f7742153e06fd76007bf0091b0a0db0f43a3294a",
+        ),
+        (
+            "tower/src/load/peak_ewma.rs",
+            "24a5e76918466916009a981393383835bdf51081199705529e35a3f2c773222e",
+        ),
+        ("tower-test/LICENSE", "4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482"),
+        ("tower/LICENSE", "4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482"),
+    ]
+}
+
+/// The reviewed mapping: recheck it when one of these files changes.
+fn fixtures() -> List[(String, String)] {
+    [
+        ("script.hirsel", "91df8138f5a68a5674d15ff98252f98b388b32043b399f061defb70e92f939e5"),
+        ("tower.hirsel", "f9b1ab40b87fe8b4f43ed40dc39836911bb82c0caad5d0199f459571a34b40a2"),
+        ("selection.hirsel", "91c1822923e9b3693da72af1fb3f6256a4de854208ae6a99475299619b7395d4"),
+        ("LICENSE-Tokio", "253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552"),
+        ("LICENSE-Tower", "4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482"),
+    ]
+}
+
+/// Each Tower vector and the line of the assertion its fault control must fail.
+fn fault_lines() -> List[(String, u64)] {
+    [
+        ("empty", 5u64),
+        ("single_endpoint", 22u64),
+        ("two_endpoints_with_equal_load", 44u64),
+        ("ready_index_reset_after_removal", 68u64),
+        ("default_decay", 78u64),
+        ("compound_decay", 98u64),
+    ]
+}
+
+/// One `result.tests` row of a `hirsel test --json` report. Kind and site are empty
+/// unless the row failed.
+pub type Row {
+    definition: String,
+    kind: String,
+    site: String,
+}
+
+fn text_or_empty(x: std.json.Json, key: String) -> String {
+    match std.json.text_field(x, key) {
+        Ok(s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+/// Reads the report on the log's last line. Every row must have executed in this run,
+/// without a timeout, to the expected verdict.
+pub fn receipt(log: String, passed: bool) -> Result[List[Row], String] {
+    let mut last: String = string.new()
+    string.each_line(
+        log,
+        scoped fn(line: String) {
+            last = clone(line)
+        },
+    )
+    let mut rows: List[Row] = list.new()
+    region r {
+        let doc = match std.json.parse(r, last) {
+            Ok(d) => d,
+            Error(_) => return Error("the last line is not a JSON report"),
+        }
+        let execute = text_or_empty(doc, "contract") == "execute"
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error("incomplete or unexpected verdict")
+        }
+        let verdict = match std.json.bool_field(result, "passed") {
+            Ok(p) => p == passed,
+            Error(_) => false,
+        }
+        let Ok(tests) = std.json.array_field(result, "tests") else {
+            return Error("incomplete or unexpected verdict")
+        }
+        let n = match std.json.array_len(tests) {
+            Some(n) => n,
+            None => 0u64,
+        }
+        if !execute || !verdict || n == 0 {
+            return Error("incomplete or unexpected verdict")
+        }
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(tests, i) else {
+                return Error("incomplete or unexpected verdict")
+            }
+            let definition = text_or_empty(row, "definition")
+            let ran = text_or_empty(row, "source") == "executed"
+            let in_time = match std.json.bool_field(row, "timed_out") {
+                Ok(t) => !t,
+                Error(_) => false,
+            }
+            let as_expected = match std.json.bool_field(row, "passed") {
+                Ok(p) => p == passed,
+                Error(_) => false,
+            }
+            if !ran || !in_time || !as_expected {
+                return Error("invalid execution of \(definition)")
+            }
+            let (kind, site) = match std.json.field(row, "failure") {
+                Some(f) => (text_or_empty(f, "kind"), text_or_empty(f, "site")),
+                None => (string.new(), string.new()),
+            }
+            list.push(mut rows, Row(definition: definition, kind: kind, site: site))
+        }
+    }
+    Ok(take rows)
+}
+
+/// The positive run names each Tower vector exactly once and no other Tower selector.
+pub fn coverage(rows: List[Row]) -> Result[u64, String] {
+    let mut tower = 0u64
+    for row in rows {
+        if string.starts_with(row.definition, "\(PREFIX)/") {
+            tower += 1
+        }
+    }
+    let mut found = 0u64
+    for (name, _) in fault_lines() {
+        let selector = "\(PREFIX)/\(name)"
+        let mut seen = 0u64
+        for row in rows {
+            if row.definition == selector {
+                seen += 1
+            }
+        }
+        if seen == 1 {
+            found += 1
+        }
+    }
+    if tower != list.len(fault_lines()) || found != tower {
+        return Error("missing, duplicate or unmapped Tower selector")
+    }
+    Ok(tower)
+}
+
+/// A fault control fails only its vector, at the mapped assertion.
+pub fn fault(rows: List[Row], name: String, line: u64) -> Result[(), String] {
+    let at = "compute_lab/tower.hirsel:\(line):5"
+    if list.len(rows) != 1
+        || rows[0].definition != "\(PREFIX)/\(name)"
+        || rows[0].kind != "Fail"
+        || rows[0].site != at {
+        return Error("fault missed its assertion for \(name)")
+    }
+    Ok(())
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn pinned(d: Dir, files: List[(String, String)], why: String) -> Result[(), String] waits {
+    for (path, digest) in files {
+        if std.digest.sha256_hex(read(d, path)?) != digest {
+            return Error("\(why) \(path)")
+        }
+    }
+    Ok(())
+}
+
+fn qualify(lab: Dir, tower: Dir, logs: Dir) -> Result[u64, String] waits {
+    pinned(tower, upstream(), "unverified upstream file")?
+    pinned(lab, fixtures(), "recheck the mapping for")?
+    let positive = receipt(string.lossy_utf8(read(logs, "positive.log")?), true)?
+    let n = coverage(positive)?
+    for (name, line) in fault_lines() {
+        let log = string.lossy_utf8(read(logs, "fault-\(name).log")?)
+        fault(receipt(log, false)?, name, line)?
+    }
+    Ok(n)
+}
+
+pub fn main(out: Stdout, err: Stderr, lab: Dir, tower: Dir, logs: Dir) -> Result[(), Exit] waits {
+    match qualify(lab, tower, logs) {
+        Ok(n) => {
+            stdout.write(out, "\(n) Tower vectors and \(n) rejecting controls verified\n")
+                ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(msg) => {
+            stderr.write(err, "qualify: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 1))
+        },
+    }
+}
