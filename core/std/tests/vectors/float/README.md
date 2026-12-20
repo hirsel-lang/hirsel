@@ -49,9 +49,8 @@ the selector's one-based row, which comparison failed and both words.
 The 3663 ln/pow fixture, its 49 special cases and the separate f64 exp
 selectors also run with their original assertions.
 
-Run `transcendental_oracle.py` with gmpy2 to verify the mathematical
-fixture, or pass `--write` to regenerate it. The two runs start at 256
-and 512 bits of MPFR precision and double as necessary. Input words are
+A gmpy2 oracle produced the mathematical fixture. Its two runs started at 256
+and 512 bits of MPFR precision and doubled as necessary. Input words are
 exact dyadics. The oracle certifies the destination RN, spacing and
 acceptable adjacent words using directed enclosures and rational
 comparisons. For extreme exponentials and powers it classifies the
@@ -145,8 +144,7 @@ recomputes their outputs for the Hirsel destination format.
 
 ## Circular functions, roots and angles
 
-Run `transcendental_oracle.py --circular` to verify the independent MPFR
-fixture, or add `--write` to regenerate it. It uses the same directed
+The same independent MPFR oracle produced this fixture with the same directed
 bounds, residual units and destination-word format as the exponential
 contracts. `circular_parity.txt` holds evaluator words admitted by that
 oracle. Each engine compares its output to both the accepted interval and

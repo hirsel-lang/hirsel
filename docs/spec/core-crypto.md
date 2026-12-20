@@ -247,8 +247,8 @@ files are `prompt.json` and `expectedResults.json` of `ML-DSA-keyGen-FIPS204`,
 tgIds 3 and 10; the other ML-DSA-65 groups are HashML-DSA and external-`μ` groups, which
 nothing here offers. The Wycheproof files are checked in under `core/core/tests/vectors/mldsa65/`
 byte for byte. The ACVP files, about 11 MB whole, are checked in under its `acvp/` as
-extractions: each is its source with every group but those above removed, by
-`acvp/extract.py`, and nothing else changed.
+extractions: each is its source with every group but those above removed, and
+nothing else changed.
 
 | law | bug | oracle and setup |
 |---|---|---|

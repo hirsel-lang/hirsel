@@ -10,9 +10,9 @@ calls. Feed raw inputs through `from_bits` wherever the operand is a float and
 observe float results through `to_bits`. Integer bits, including arbitrary
 selectors, pass through unchanged.
 
-Regenerate with `python3 oracle.py > words.jsonl` using gmpy2. The generator
-sets MPFR's IEEE context separately for binary32 and binary64, including the
-subnormal range. Division and square root also check exact rational midpoints.
+The words come from gmpy2 with MPFR's IEEE context set separately for
+binary32 and binary64, including the subnormal range. Division and square
+root also checked exact rational midpoints.
 The fixture covers four shapes and records each output lane separately. For
 transport, run the raw NaN words through `transported` in canonical and
 scrambled modes. After t rotations the answer is the canonical word from
@@ -20,8 +20,12 @@ input lane (7 − t) modulo 8. The declarations in `refusals.hirsel` are separat
 checker inputs. Equal byte sizes also require separate verifier cases for lane
 kind, unsigned mask shape and literal map length.
 
-Run `python3 memory.py` to expand the memory matrix. Words immediately outside
-the view are sentinels. Replay reads against a sliced List, an odd-length Inline
+For an n-lane packet the memory matrix crosses backing lengths 0, n−1, n,
+n+1 and 2n−1 with base offsets 0 and 1 and view offsets 0, 1, length−n,
+length−n+1 and 2⁶⁴−1, for both `lanes` and `set_lanes`. A `put_lanes` row
+appends 0, n or n+1 lanes to an n-element owner whose growth is admitted or
+refused; n+1 is `Bounds` and a refused nonzero append is `Capacity`.
+Words immediately outside the view are sentinels. Replay reads against a sliced List, an odd-length Inline
 backing where applicable, scalar Columns and a named record projection.
 For overwrites, apply the logical base offset to a mutable owner and enforce the
 view end. A range refusal preserves every word, including sentinels and the

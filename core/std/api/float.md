@@ -118,7 +118,6 @@ below 0.311 ulp for sine, 0.429 for cosine, 0.397 for tangent, 0.285 for
 the arcsine/arccosine kernels and 0.401 for the arctangent kernels. Each
 has room for the final half-ulp rounding. For a tiny unreduced argument,
 the odd function's first nonlinear term is already below half an ulp.
-[Error calculation](../tests/vectors/float/trig_error.py)
 
 Cube root scales the argument to [1/2,4). Its first Newton estimate is
 (2+z)/3, with relative error below 0.26. Each exact step reduces
