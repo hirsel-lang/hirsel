@@ -37,7 +37,7 @@ The entry borrows its Tasks capability in the scoped closure:
 Here `dispatch_wait(tasks:Tasks,config:String,name:String,warmup:u64,iterations:u64)`
 returns `Result[u32,helper.Error] waits`. Both harness entries call the same private
 config reader and driver. The existing non-waiting entry and ports need no change.
-The correctness runner grants Tasks for either entry.
+The laws grant Tasks for either entry.
 
 The command-line arguments are a config filename relative to the granted Dir,
 then the exact task name. The harness reads the config, obtains counts and expected
@@ -48,19 +48,16 @@ checksum, calls the dispatcher, and prints:
 A mismatch prints status=ERR with both values and returns exit status 1. Parse,
 input and unknown-task errors return nonzero. No missing task is a passing run.
 
-Build or locate the release compiler and shipping runtime with
-`python3 core/tools/measurement_artifacts.py`. Use its `compiler` and `runtime`
-paths for correctness and measurement runs. Then run the bootstrap on Cranelift
-dev and LLVM release:
+The ports' correctness laws in `laws.hirsel` run every ported row of the unchanged
+upstream `rust/test.js` through its dispatcher and require upstream's checksum. Three
+rows stay unported and are named in `moved()`. The laws also cover the bootstrap
+witness, its LCG/checksum controls and the waiting control:
 
-    python3 core/tools/langarena.py --compiler <compiler> --runtime <archive>         --config core/langarena/tests/base64-test.json         --module tests/bootstrap --task Base64::Encode --backend both         --report /tmp/base64-native.json
+    hirsel test core/langarena --all --grant Tasks --grant Fs
 
-For a new port change --module and --task; --config may be the complete unchanged
-upstream test.js or run.js, array or object form. The Python tool builds through
-product.build, uses a fresh confined host directory and checks the exact printed
-checksum and process status. --helper-laws builds the bootstrap's independent
-LCG/checksum controls. This is a correctness entry; slice F owns the performance
-runner core/langarena/run.py and the vendored Rust twin.
+`core/langarena/run.py` is the performance runner, together with the vendored Rust twin.
+Build or locate its release compiler and shipping runtime with
+`python3 core/tools/measurement_artifacts.py`.
 
 The [text and collection results](TEXT-RESULTS.md) report all 27 tasks at the fixed M2 commit, including both engines, memory peaks, and the worst-ten profiles.
 
@@ -83,14 +80,7 @@ negative and fractional values, plus Capacity under a zero-byte bound.
 
 The waiting control in `tests/waiting.hirsel` spawns one child and joins it. The
 configured one warmup plus forty iterations supplies 41; the child returns 42.
-Run it with the same compiler/runtime arguments as above:
-
-    python3 core/tools/langarena.py --compiler <compiler> --runtime <archive> --module tests/waiting --task Task::Join --config core/langarena/tests/waiting-test.json --backend both --report /tmp/wait.json
-
-Its negative control uses `waiting-mismatch.json` and `--expect-mismatch 42`.
-That option requires the exact `checksum=42 expected=41 status=ERR` line and exit
-status 1; an arbitrary failure cannot pass the control. Ordinary runs continue to
-require the configured checksum, status OK and exit 0.
+The `waiting_control_joins_one_child` law checks it.
 
 The collection ports use core `Deque` / `deque`, `Heap` / `heap`, and
 `list.sort_stable`. Their former std declarations have moved to core.
