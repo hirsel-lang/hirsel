@@ -4,15 +4,13 @@
 import argparse
 import http.client
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from std_native import ROOT, source_manifest
-from store_tests import place_fixture
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def render_dev_reload_app():
@@ -108,7 +106,6 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None, *, start
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--node', type=Path, required=True)
     parser.add_argument('--backend', choices=['direct'], default='direct')
     parser.add_argument('--exact', help='run one named client recovery law')
@@ -132,28 +129,36 @@ def main():
         dev_reload(compiler, args.node.resolve(), tests, browser, args.platform_host,
                    startup_only=args.case == 'dev_streamed')
         return
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
     with tempfile.TemporaryDirectory(prefix='hirsel-bindings-recovery-') as tmp:
         work = Path(tmp)
-        corpus = source_manifest(ROOT, 'runner', ['runner'], tests / 'client_recovery_place.hirsel')
-        corpus['packages'][-1]['sources'].append(
-            {'file': str(tests.parent / 'fixtures/ingress.hirsel'),
-             'modules': ['ingress_fixture'], 'signatures': False})
-        package = place_fixture(work / 'fixture', corpus, 'runner@1/runner/recovery_main',
-                                [('replay', 'runner', 'recovery_replay')])
+        programs = ROOT / 'core/programs'
+        for name in ('runner', 'store', 'claim_rule'):
+            shutil.copytree(programs / name, work / name, ignore=shutil.ignore_patterns('corpus'))
+        shutil.copytree(ROOT / 'core/vendor', work / 'vendor')
+        (work / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["runner", "store", "claim_rule"])\n')
+        manifest = work / 'runner/hirsel.hcfg'
+        header, sources, body = manifest.read_text().partition('    sources: [')
+        body, tests_field, _ = body.partition('    tests: Some(Tests(')
+        if not sources or not tests_field:
+            raise ValueError('missing Runner production or test source inventory')
+        manifest.write_text(header + '''    program: Some(Program(
+        module: Some("runner"), function: Some("recovery_main"),
+        exports: Some([("replay", Export(role: Replay, module: Some("runner"), function: "recovery_replay"))]),
+    )),
+    sources: [
+        ("tests/client_recovery_place.hirsel", "runner"),
+        ("fixtures/ingress.hirsel", "ingress_fixture"),''' + body + ')\n')
+        subprocess.run([compiler, 'lock', '--offline', '--package-store', 'vendor'], cwd=work, check=True)
         executable = work / 'place'
-        command = [compiler, 'build', *package, '--source-core', '--source-std',
-                   '--backend', args.backend, '--runtime', args.runtime.resolve(),
-                   '--set', 'build.root_limit=268435456', '--dir', work, '-o', executable]
-        if args.exact is None:
-            command.extend(['--store', work / 'compiler'])
+        command = [compiler, 'build', 'runner', '--frozen', '--backend', args.backend,
+                   '--package-store', 'vendor', '--set', 'build.root_limit=268435456',
+                   '--dir', work, '-o', 'place']
         for capability in ('Clock', 'Random', 'Tasks', 'Stdin', 'Stdout', 'Telemetry',
                            'Net=Listen 127.0.0.0/8 0-65535'):
             command.extend(['--grant', capability])
         subprocess.run(command, cwd=work, check=True)
         sdk = work / 'sdk'
-        subprocess.run([compiler, 'sdk', 'ts', executable, '--set', 'place.n_place=1048576', '--output', sdk],
+        subprocess.run([compiler, 'sdk', 'ts', 'place', '--set', 'place.n_place=1048576', '--output', 'sdk'],
                        cwd=work, check=True)
         partner = tests / 'client.mjs'
         program = f'import {{recoveryLaws}} from {json.dumps(partner.as_uri())}; await recoveryLaws(...process.argv.slice(1));'
