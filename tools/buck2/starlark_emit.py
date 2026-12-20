@@ -238,7 +238,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          runtime="//:runtime-fault-pic", dedicated=True)
     emit_distribution_gates()
     emit(out, "hirsel_guest_check", name="hirsel-guest-check", hirsel="//:hirsel-native",
-         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
+         visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-native",
          visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source-arm", hirsel="//:hirsel-native",

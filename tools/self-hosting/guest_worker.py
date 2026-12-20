@@ -2,11 +2,13 @@
 
 from pathlib import Path
 import argparse
+import base64
 import hashlib
 import re
 import shutil
 import subprocess
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -156,11 +158,14 @@ def stage_reference(root, compiler=PACKAGE, *, target):
         checked = module in GUEST_MODULES
         if checked:
             found.add(module)
-        literal = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\x{b:02x}" for b in data)
+        # The complete std tree exceeds Direct's static text segment. Keep
+        # exact, independently bounded source bodies, including unused units.
+        encoder = zlib.compressobj(9, zlib.DEFLATED, -15)
+        encoded = base64.b64encode(encoder.compress(data) + encoder.flush()).decode("ascii")
         digest = ", ".join(str(b) for b in hashlib.sha256(data).digest())
         inputs.append(f'    guest_worker.StandardSource(path: "{path}", module: "{module}", '
                       f'checked: {str(checked).lower()}, extends_core: {str(module in core_modules).lower()}, '
-                      f'digest: [{digest}], text: b"{literal}"),')
+                      f'digest: [{digest}], text: guest_text("{encoded}", {len(data)})),')
     if found != GUEST_MODULES:
         raise Refused(f"missing std inputs for guest laws: {sorted(GUEST_MODULES - found)}")
     # This private projection has no host calls, extra authorities or
@@ -168,11 +173,21 @@ def stage_reference(root, compiler=PACKAGE, *, target):
     # for policy, layout and charging until narrower closures are proved.
     tag = ", ".join(str(b) for b in identity)
     (package / "installation.hirsel").write_text(
+        """fn guest_text(encoded: String, size: u64) -> Bytes {
+    let mut compressed: Bytes = []
+    if !std.base64.decode(mut compressed, string.as_bytes(encoded)) { fail("guest source encoding") }
+    let mut text: Bytes = []
+    let Ok(_) = std.flate.decode(mut text, std.flate.Raw, compressed, size) else { fail("guest source compression") }
+    if list.len(text) != size { fail("guest source length") }
+    take text
+}
+
+"""
         'fn guest_library() -> List[guest_worker.StandardSource] {\n    [\n'
         + "\n".join(inputs) + '\n    ]\n}\n'
         + f"""pub fn installation() -> guest_worker.Installation {{
     if target.os != ({os_name} : target.Os) || target.arch != ({arch} : target.Arch) {{
-        target.unsupported("guest installation differs from its executable target")
+        fail("guest installation differs from its executable target")
     }}
     let common: Inline[u8, 32] = [{tag}]
     let env = closed.GuestEnvironment(
