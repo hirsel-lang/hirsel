@@ -333,9 +333,9 @@ def read_sources(compiler_root: Path) -> tuple[dict, list[tuple[str, bytes]]]:
 NATIVE_HELPERS = ("pack_host", "hirsel-fault-laws")
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-6cf9eba5/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "0167d9a46d72696096819ae6ab96e6e68882646d94abd1a70c0dc9e4ba65cac6",
-        "executable_sha256": "de1757f12bca69cfdaa496fbccd5cb1f5f3ed0888beaf28ba940f2bf8a62baa4",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-c7aa1ad0/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "395848073a900401ff04002fe6f128358c411215c0bf5b8a4012b8bae7502688",
+        "executable_sha256": "929d3b438223e8e7eac59e0b847d8e11671b172a2e63b0c665643d923f8ff978",
     },
 }
 
