@@ -1,9 +1,4 @@
-type Standard {
-    data: Bytes,
-    pin: String
-}
-
-type Planned {
+pub type Planned {
     capture: Bytes,
     standard: bool
 }
@@ -104,27 +99,6 @@ fn record(mut capture: Bytes, path: String, data: Bytes) {
     list.append(mut capture, data)
 }
 
-fn relative(path: String) -> bool {
-    let b = string.as_bytes(path)
-    if list.len(b) == 0 || b[0] == b'/' { return false }
-    let mut start = 0u64
-    for i in 0u64 .. list.len(b) + 1 {
-        if i == list.len(b) || b[i] == b'/' {
-            let part = string.slice(path, start, i)
-            if string.is_empty(part) || part == "." || part == ".." { return false }
-            start = i + 1
-        }
-    }
-    true
-}
-
-fn refused(take answer: driver_call.Answer) -> render.Output {
-    let driver_call.Answer(status, out: _, err: take err) = take answer
-    let shown = text(take err)
-    if status == 65 { return render.Output(status: 1, out: "", err: take shown) }
-    failed("the development driver exited \(status): \(string.trim(shown))")
-}
-
 fn is_store_key(path: String) -> bool {
     if string.byte_len(path) != 71 || !string.starts_with(path, "@store/") { return false }
     let b = string.as_bytes(path)
@@ -133,30 +107,6 @@ fn is_store_key(path: String) -> bool {
         if !((ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f')) { return false }
     }
     true
-}
-
-fn paths(take answer: driver_call.Answer, head: String, allow_store: bool) -> Result[(String, List[String]), render.Output] {
-    let driver_call.Answer(status: _, out: take out, err: _) = take answer
-    let raw = text(take out)
-    let b = string.as_bytes(raw)
-    let mut lines: List[String] = list.new()
-    let mut start = 0u64
-    for i in 0u64 .. list.len(b) {
-        if b[i] == b'\n' {
-            list.push(mut lines, clone(string.slice(raw, start, i)))
-            start = i + 1
-        }
-    }
-    if start != list.len(b) || list.is_empty(lines) || !string.starts_with(lines[0], head) {
-        return Error(failed("the development driver planned an unreadable capture"))
-    }
-    let mut out: List[String] = list.new()
-    for i in 1u64 .. list.len(lines) {
-        let allowed = (allow_store && is_store_key(lines[i])) || relative(lines[i])
-        if !allowed { return Error(failed("the development driver planned \(lines[i]) outside the workspace")) }
-        list.push(mut out, clone(lines[i]))
-    }
-    Ok((clone(lines[0]), take out))
 }
 
 fn open_package_store(pkg_store: Option[String]) -> Result[Dir, render.Output] waits {
@@ -183,14 +133,15 @@ fn open_package_store(pkg_store: Option[String]) -> Result[Dir, render.Output] w
 
 // Archive requests contain the pinned head and a workspace-relative locator.
 // Only verified Content bytes enter the capture, under the same keys as Store.
-fn capture_archive(d: Dir, request: String, mut contents: Map[String, Bytes]) -> Result[(), render.Output] waits {
+fn capture_archive(d: Dir, request: String, mut contents: Map[String, Bytes], mut files: List[String]) -> Result[(), render.Output] waits {
     let b = string.as_bytes(request)
     if list.len(b) <= 72 || b[71] != b'/' { return Error(failed("invalid archive request")) }
     let Some(pin) = pkg_archive_core.parse_root_str(string.slice(request, 0, 71)) else {
         return Error(failed("invalid archive root"))
     }
     let path = clone(string.slice(request, 72, list.len(b)))
-    if !relative(path) { return Error(failed("archive outside the workspace")) }
+    if !watch_cli.relative_path(path) { return Error(failed("archive outside the workspace")) }
+    list.push(mut files, clone(path))
     let mut raw: Bytes = []
     let limit = pkg_archive_core.ARCHIVE_LIMIT
     let Ok(Stat(kind: File, size, ..)) = host.stat(d, path) else {
@@ -276,29 +227,19 @@ pub fn capture_toolchain(
 }
 
 fn round(
-    d: Dir,
-    e: driver_call.Backend,
-    member: String,
-    tests: bool,
-    execute: bool,
-    check_mode: bool,
-    pkg_store: Option[String],
-    mut capture: Bytes,
-    head: String,
-    mut diagnostic: Option[driver_call.Diagnostic],
-) -> Result[String, render.Output] waits {
-    let mut words: List[String] = list.new()
-    list.push(mut words, "capture-paths")
-    list.push(mut words, "--package")
-    list.push(mut words, clone(member))
-    list.push(mut words, hex(std.sha256.hash(capture)))
-    if tests { list.push(mut words, if execute { "--test-run" } else { "--test" }) }
-    if check_mode { list.push(mut words, "--check") }
-    if head == "sources" { list.push(mut words, "--sources") }
-    let answer = driver_call.plan_paths(words, capture, mut diagnostic)
-    if answer.status != 0 { return Error(refused(take answer)) }
-    let (got, wanted) = paths(take answer, head, check_mode || tests)?
-    if got == "manifests" && list.is_empty(wanted) {
+    d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
+    pkg_store: Option[String], mut capture: Bytes, sources: bool,
+    mut diagnostic: Option[driver_call.Diagnostic], mut files: List[String],
+) -> Result[bool, render.Output] waits {
+    let plan = driver_call.plan_paths(member, purpose, sources, capture, mut diagnostic)?
+    if plan.sources != sources { return Error(failed("unexpected capture phase")) }
+    let wanted = view plan.paths
+    let stored = match purpose { Program => false, _ => true }
+    for path in wanted {
+        if !watch_cli.relative_path(path) { return Error(failed("path outside the workspace: \(path)")) }
+    }
+    if !sources && list.is_empty(wanted) {
+        list.push(mut files, "hirsel.lock")
         let mut lock: Bytes = []
         match std.file.read(d, mut lock, "hirsel.lock") {
             Ok(()) => record(mut capture, "hirsel.lock", lock),
@@ -310,10 +251,10 @@ fn round(
     let mut contents: Map[String, Bytes] = map.new()
     // Validate every explicit locator before resolving any store key, even
     // when another archive or the local store also contains its pinned head.
-    if check_mode || tests {
+    if stored {
         for path in wanted {
             if let Some(request) = string.strip_prefix(path, "@archive/") {
-                capture_archive(d, request, mut contents)?
+                capture_archive(d, request, mut contents, mut files)?
             }
         }
         let mut packages: Option[Result[Dir, String]] = None
@@ -326,9 +267,9 @@ fn round(
         }
     }
     for path in wanted {
-        if (check_mode || tests) && (string.starts_with(path, "@archive/") || string.starts_with(path, "@toolchain/")) { continue }
+        if stored && (string.starts_with(path, "@archive/") || string.starts_with(path, "@toolchain/")) { continue }
         let mut data: Bytes = list.new()
-        if (check_mode || tests) && is_store_key(path) {
+        if stored && is_store_key(path) {
             if let Some(take entry) = map.remove(mut contents, path) {
                 record(mut capture, path, entry)
                 continue
@@ -346,36 +287,39 @@ fn round(
             if let Error(_) = std.file.read(sdir, mut data, clone(entry_rel)) {
                 return Error(render.Output(status: 1, out: "", err: "hirsel: missing package store entry sha256:\(hex_part)\n"))
             }
-        } else if let Error(_) = std.file.read(d, mut data, clone(path)) {
-            return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
+        } else {
+            list.push(mut files, clone(path))
+            if let Error(_) = std.file.read(d, mut data, clone(path)) {
+                return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
+            }
         }
         record(mut capture, path, data)
     }
-    Ok(got)
+    Ok(plan.standard)
+}
+
+pub fn capture_member(
+    d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
+    pkg_store: Option[String], mut diagnostic: Option[driver_call.Diagnostic], mut files: List[String],
+) -> Result[Planned, render.Output] waits {
+    list.push(mut files, "hirsel.hcfg")
+    let mut root: Bytes = []
+    if let Error(_) = std.file.read_bounded(d, mut root, "hirsel.hcfg", source.hcfg.limits().bytes) {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
+    }
+    let mut capture: Bytes = []
+    record(mut capture, "hirsel.hcfg", root)
+    let _ = round(d, e, member, purpose, pkg_store, mut capture, false, mut diagnostic, mut files)?
+    let standard = round(d, e, member, purpose, pkg_store, mut capture, true, mut diagnostic, mut files)?
+    Ok(Planned(capture: take capture, standard: standard))
 }
 
 fn plan(
-    d: Dir,
-    e: driver_call.Backend,
-    member: String,
-    tests: bool,
-    execute: bool,
-    check_mode: bool,
-    pkg_store: Option[String],
-    mut diagnostic: Option[driver_call.Diagnostic],
+    d: Dir, e: driver_call.Backend, member: String, purpose: driver_call.CapturePurpose,
+    pkg_store: Option[String], mut diagnostic: Option[driver_call.Diagnostic],
 ) -> Result[Planned, render.Output] waits {
-    let mut root: Bytes = list.new()
-    if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
-        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
-    }
-    let mut capture: Bytes = list.new()
-    record(mut capture, "hirsel.hcfg", root)
-    let manifests = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "manifests", mut diagnostic)?
-    if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let sources = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "sources", mut diagnostic)?
-    if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
-    if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
-    Error(failed("the development driver planned an unreadable capture"))
+    let mut files: List[String] = []
+    capture_member(d, e, member, purpose, pkg_store, mut diagnostic, mut files)
 }
 
 fn toolchain(t: Dir, name: String) -> Result[Bytes, render.Output] waits {
@@ -393,9 +337,13 @@ fn digest(t: Dir, name: String) -> Result[String, render.Output] waits {
     Ok(clone(pin))
 }
 
-fn standard(t: Dir, wanted: bool) -> Result[Option[Standard], render.Output] waits {
-    if !wanted { return Ok(None) }
-    Ok(Some(Standard(data: toolchain(t, "std@1.capture")?, pin: digest(t, "std@1.sha256")?)))
+pub fn standard(t: Dir, wanted: bool) -> Result[Bytes, render.Output] waits {
+    if !wanted { return Ok(b"") }
+    let data = toolchain(t, "std@1.capture")?
+    if !driver_call.trusted_standard(data, digest(t, "std@1.sha256")?) {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: untrusted standard library\n"))
+    }
+    Ok(take data)
 }
 
 fn is_root(given: String) -> bool {
@@ -422,7 +370,7 @@ fn member(request: parse.Request) -> Option[String] {
     let mut name = clone(given)
     if string.starts_with(name, "./") { name = clone(string.slice(name, 2, string.byte_len(name))) }
     while string.ends_with(name, "/") { name = clone(string.slice(name, 0, string.byte_len(name) - 1)) }
-    if !relative(name) { return None }
+    if !watch_cli.relative_path(name) { return None }
     Some(take name)
 }
 
@@ -998,7 +946,7 @@ fn compile(
         _ => "read",
     }
     let mut diagnostic: Option[driver_call.Diagnostic] = None
-    let planned = match plan(d, e, name, false, false, check_mode, pkg_store, mut diagnostic) {
+    let planned = match plan(d, e, name, if check_mode { driver_call.Analysis } else { driver_call.Program }, pkg_store, mut diagnostic) {
         Ok(take p) => take p,
         Error(take o) => {
             if pkg_json { return Shown(json_plan_error(pkg_cmd, pkg_contract, take diagnostic, take o)) }
@@ -1016,22 +964,7 @@ fn compile(
             take o
         }),
     }
-    let mut words: List[String] = list.new()
-    let mut data: Bytes = list.new()
-    let mode = match goal {
-        Build(_, _) => "standalone",
-        _ => "check",
-    }
-    list.push(mut words, mode)
-    list.push(mut words, "--package")
-    list.push(mut words, clone(name))
-    list.push(mut words, hex(std.sha256.hash(planned.capture)))
-    if let Some(s) = library {
-        list.push(mut words, "--std")
-        list.push(mut words, "\(list.len(s.data))")
-        list.push(mut words, clone(s.pin))
-    }
-    if let Build(_, _) = goal {
+    let target = if let Build(_, _) = goal {
         let shell = match toolchain(t, "shell") {
             Ok(take b) => take b,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
@@ -1040,50 +973,49 @@ fn compile(
             Ok(take s) => take s,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
         }
-        list.push(mut words, "--shell")
-        list.push(mut words, "\(list.len(shell))")
-        list.push(mut words, "--descriptor")
-        list.push(mut words, take descriptor)
-        list.append(mut data, shell)
-    }
-    if let Some(s) = library { list.append(mut data, s.data) }
-    list.append(mut data, planned.capture)
-    if pkg_json {
-        let code = if pkg_cmd == "build" { "build_refused" } else { "check_refused" }
-        return match driver_call.inspect_package(e, words, data) {
-            driver_call.Accepted(take counts, take image) => match goal {
-                Build(path, _) => {
-                    if list.is_empty(image) {
-                        Shown(json_simple_refusal("build", "execute", 70, "forwarded", "Refused", "internal", "internal", "null", None, "the development driver built no executable"))
-                    } else {
-                        Emitted(Emission(path: clone(path), image: take image, notes: "", json: true, counts: Some(take counts)))
-                    }
-                },
-                _ => Shown(json_check_ok(take counts)),
+        driver_call.BuildMember(shell: take shell, descriptor: take descriptor)
+    } else { driver_call.CheckMember }
+    let mut cache = driver_call.watch_check_cache()
+    let (take outcome, take message) = driver_call.compile_package(
+        mut cache, name, planned.capture, library, take target,
+    )
+    if let Build(path, _) = goal {
+        return match take outcome {
+            Accepted(take counts, take image) => {
+                if list.is_empty(image) {
+                    let err = failed("the development driver built no executable")
+                    return Shown(if pkg_json { json_from_output("build", "execute", take err) } else { take err })
+                }
+                Emitted(Emission(path: clone(path), image: take image, notes: "", json: pkg_json,
+                    counts: if pkg_json { Some(take counts) } else { None }))
             },
-            driver_call.Refused(take counts, take diags) => Shown(json_compiler_refusal(pkg_cmd, pkg_contract, code, take counts, take diags)),
-            driver_call.Failed(status, take why) => {
-                let out = refused(driver_call.Answer(status: status, out: b"", err: string.into_bytes("\(why)\n")))
-                Shown(json_from_output(pkg_cmd, pkg_contract, take out))
-            },
+            Refused(take counts, take diags) => Shown(if pkg_json {
+                json_compiler_refusal("build", "execute", "build_refused", take counts, take diags)
+            } else { render.Output(status: 1, out: "", err: take message) }),
+            Failed(status, take why) => Shown(package_error("build", "execute", status, why, pkg_json)),
         }
     }
-    let answer = match driver_call.call(e, words, data) {
-        Ok(take a) => take a,
-        Error(take o) => return Shown(take o),
-    }
-    if answer.status != 0 { return Shown(refused(take answer)) }
-    let driver_call.Answer(status: _, out: take out, err: take err) = take answer
-    match view goal {
-        Build(path, _) => {
-            if list.is_empty(out) { return Shown(failed("the development driver built no executable")) }
-            Emitted(Emission(path: clone(path), image: take out, notes: text(take err), json: false, counts: None))
-        },
-        _ => Shown(render.Output(status: 0, out: text(take out), err: text(take err))),
+    Shown(check_output(take outcome, take message, pkg_json))
+}
+
+fn package_error(command: String, contract: String, status: u8, why: String, json: bool) -> render.Output {
+    let output = if status == 65 { render.Output(status: 1, out: "", err: "\(why)\n") }
+        else { failed("the development driver exited \(status): \(why)") }
+    if json { json_from_output(command, contract, take output) } else { take output }
+}
+
+pub fn check_output(take outcome: driver_call.PackageOutcome, take message: String, json: bool) -> render.Output {
+    match take outcome {
+        Accepted(take counts, _) => if json { json_check_ok(counts) }
+            else { render.Output(status: 0, out: take message, err: "") },
+        Refused(take counts, take diags) => if json {
+            json_compiler_refusal("check", "read", "check_refused", take counts, take diags)
+        } else { render.Output(status: 1, out: "", err: take message) },
+        Failed(status, take why) => package_error("check", "read", status, why, json),
     }
 }
 
-fn json_plan_error(cmd: String, contract: String, take diagnostic: Option[driver_call.Diagnostic], take o: render.Output) -> render.Output {
+pub fn json_plan_error(cmd: String, contract: String, take diagnostic: Option[driver_call.Diagnostic], take o: render.Output) -> render.Output {
     if let Some(take problem) = take diagnostic {
         let counts = driver_call.Counts(files: 0, checked_definitions: 0, rechecked: 0, source_bytes: 0, root: "")
         let code = if cmd == "build" { "build_refused" } else { "check_refused" }
@@ -1093,19 +1025,16 @@ fn json_plan_error(cmd: String, contract: String, take diagnostic: Option[driver
     json_from_output(cmd, contract, take o)
 }
 
-fn members(d: Dir, mut diagnostic: Option[driver_call.Diagnostic]) -> Result[List[String], render.Output] waits {
+pub fn members(d: Dir, mut diagnostic: Option[driver_call.Diagnostic]) -> Result[List[String], render.Output] waits {
     let mut root: Bytes = list.new()
     if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
         return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let answer = driver_call.plan_paths(["capture-paths", "--package", ".", hex(std.sha256.hash(capture))], capture, mut diagnostic)
-    if answer.status != 0 { return Error(refused(take answer)) }
-    let (head, listed) = paths(take answer, "manifests", false)?
-    if head != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let mut out: List[String] = list.new()
-    for path in listed {
+    let manifests = driver_call.plan_paths(".", driver_call.Program, false, capture, mut diagnostic)?
+    let mut out: List[String] = []
+    for path in manifests.paths {
         if path == "hirsel.lock" { continue }
         if !string.ends_with(path, "/hirsel.hcfg") {
             return Error(failed("the development driver listed \(path) as a member manifest"))
@@ -1152,7 +1081,7 @@ fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
     }
 }
 
-fn find_enclosing_workspace(target_dir: Dir, parent_base: String) -> Result[Option[(Dir, String)], render.Output] waits {
+pub fn find_enclosing_workspace(target_dir: Dir, parent_base: String) -> Result[Option[(Dir, String)], render.Output] waits {
     let Ok((target_dev, target_ino)) = driver_call.stat_dir(target_dir, ".") else { return Ok(None) }
     let mut prev_dev = target_dev
     let mut prev_ino = target_ino
@@ -1205,7 +1134,7 @@ pub fn capture_package(
     let base = if is_root(path) { "" } else { clone(path) }
     let enclosing = find_enclosing_workspace(dir, base) ?=> |o| clone(string.trim(o.err))
     let (root, member) = option.unwrap_or(take enclosing, (dir, "."))
-    let Planned(capture: take raw, ..) = plan(root, e, member, false, false, true, None, mut diagnostic)
+    let Planned(capture: take raw, ..) = plan(root, e, member, driver_call.Analysis, None, mut diagnostic)
         ?=> |o| clone(string.trim(o.err))
     Ok((take raw, take member))
 }
@@ -1454,7 +1383,7 @@ fn checked_graph(
     for key in fixtures { list.push(mut revisions, ("fixture", clone(key))) }
     for name in dirs {
         let mut diagnostic: Option[driver_call.Diagnostic] = None
-        let Planned(capture: take data, ..) = plan(root, e, name, true, true, false, opts.package_store, mut diagnostic)
+        let Planned(capture: take data, ..) = plan(root, e, name, driver_call.Tests(true), opts.package_store, mut diagnostic)
             ?=> |o| TestProblem(o.status, clone(o.err))
         let (take row, cases) = prepared_run.checked_tests(e, data, name, fixtures, opts.workspace)?
         let (dev, ino) = driver_call.stat_dir(root, clone(name)) ?=> |_| TestProblem(1u8, "cannot identify \(name)")
@@ -1466,7 +1395,7 @@ fn checked_graph(
     {
         for run in runs {
             let mut diagnostic: Option[driver_call.Diagnostic] = None
-            let current = plan(root, e, run.member, true, true, false, opts.package_store, mut diagnostic)
+            let current = plan(root, e, run.member, driver_call.Tests(true), opts.package_store, mut diagnostic)
                 ?=> |o| TestProblem(o.status, clone(o.err))
             let (dev, ino) = driver_call.stat_dir(root, clone(run.member)) ?=> |_| TestProblem(1, "member moved during planning")
             if current.capture != run.capture || run.location != "\(dev):\(ino)" { return Error(TestProblem(1, "workspace changed during test planning")) }
@@ -1505,7 +1434,7 @@ fn freeze_tests(
         if want == head.revision {
             base = Some(clone(head))
         } else {
-            if !relative(want) && !is_root(want) { return Error(TestProblem(2, "invalid comparison base")) }
+            if !watch_cli.relative_path(want) && !is_root(want) { return Error(TestProblem(2, "invalid comparison base")) }
             match host.stat(d, clone(want)) {
                 Ok(_) => {
                     let (take previous, _) = checked_graph(d, e, want, opts, fixtures, launch)?

@@ -1,11 +1,5 @@
 pub type Backend = prepared_run.Launcher
 
-pub type Answer {
-    status: u8,
-    out: Bytes,
-    err: Bytes,
-}
-
 pub type Site {
     module: String,
     start: u64,
@@ -220,111 +214,11 @@ fn refusal_diag(m: source.syntax.Module, capture: Bytes, r: check.Refusal) -> Di
     )
 }
 
-fn inspect_request(mode: String, extra: List[String], raw: Bytes) -> PackageOutcome {
-    if list.len(extra) < 3 || extra[0] != "--package" || list.len(raw) > MAX_REQUEST_BYTES {
-        return Failed(64, "expected member and capture digest within request limit")
-    }
-    let root_hex = clone(extra[2])
-    let Some(pin) = hex_digest(root_hex) else { return Failed(64, "invalid capture digest") }
-    let supplied = list.len(extra) >= 6 && extra[3] == "--std"
-    let flags_at = if supplied { 6u64 } else { 3u64 }
-    let mut start = 0u64
-    let mut shell: Option[ShellInput] = None
-    if mode == "standalone" {
-        let flags = list.slice(extra, flags_at, list.len(extra))
-        let (n, descriptor, grants, first) = match standalone_args(flags) {
-            Ok(take x) => take x,
-            Error(why) => return Failed(64, clone(why)),
-        }
-        if n > list.len(raw) || !list.is_empty(grants) || first != list.len(flags) {
-            return Failed(64, "expected only a registered shell for package build")
-        }
-        let shell_bytes = clone(list.slice(raw, 0, n))
-        if descriptor != descriptor_pin() || standalone.sha256_bytes(shell_bytes) != shell_pin() {
-            return Failed(65, "untrusted development shell")
-        }
-        start = n
-        shell = Some(ShellInput(bytes: take shell_bytes, descriptor: take descriptor))
-    } else if mode != "check" || list.len(extra) != flags_at {
-        return Failed(64, "expected check or standalone package request")
-    }
-    let after_shell = start
-    if supplied {
-        let Some(n) = parse_u64(extra[4], MAX_REQUEST_BYTES) else { return Failed(64, "invalid std size") }
-        let Some(hash) = hex_digest(extra[5]) else { return Failed(65, "invalid std digest") }
-        if hash != standard_pin() { return Failed(65, "untrusted standard library") }
-        if n == 0 || n > list.len(raw) - start { return Failed(65, "invalid std capture length") }
-        start += n
-        if standalone.sha256_bytes(list.slice(raw, after_shell, start)) != hash {
-            return Failed(65, "std capture digest mismatch")
-        }
-    }
-    let capture = list.slice(raw, start, list.len(raw))
-    if standalone.sha256_bytes(capture) != pin { return Failed(65, "capture digest mismatch") }
-    let std_bytes = list.slice(raw, after_shell, start)
-    let input = match if mode == "check" {
-        check.member_check_input(capture, extra[1], std_bytes)
-    } else {
-        check.member_input(capture, extra[1], std_bytes)
-    } {
-        Ok(take x) => take x,
-        Error(why) => {
-            let empty = Counts(files: 0, checked_definitions: 0, rechecked: 0, source_bytes: 0, root: take root_hex)
-            return Refused(take empty, [plain_diag("refusal", clone(why))])
-        },
-    }
-    let mut next = check.source_reads(false)
-    let parsed = check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next)
-    let mut m = match take parsed {
-        Ok(take parsed_m) => take parsed_m,
-        Error(fault) => {
-            let counts = unit_counts(input.units, root_hex)
-            return Refused(take counts, [fault_diag(input.text, input.units, fault)])
-        },
-    }
-    let mut counts = module_counts(m, input.units, root_hex)
-    if let Some(s) = view shell {
-        if let Error(_) = standalone.bind_target(mut m, s.bytes) {
-            return Refused(take counts, [plain_diag("refusal", "invalid core.target declarations")])
-        }
-    }
-    let entry = match check.member_entry(input, m, mode == "check") {
-        Ok(take e) => take e,
-        Error(why) => return Refused(take counts, [plain_diag("refusal", clone(why))]),
-    }
-    let checked = match check.check_entry_counted(mut m, Some(entry), mut counts.rechecked) {
-        Ok(take c) => take c,
-        Error(r) => return Refused(take counts, [refusal_diag(m, capture, r)]),
-    }
-    if mode == "check" {
-        return Accepted(take counts, b"")
-    }
-    let check.MemberInput(text: take text, units: take units, dirs: take dirs, ..) = take input
-    let mut pkg_grants: List[native.Grant] = list.new()
-    for d in dirs {
-        list.push(mut pkg_grants, native.Grant(kind: types.DIR, value: clone(d.path), read_only: d.read_only, installed: d.installed))
-    }
-    let req = SourceRequest(
-        selected: None,
-        module: take m,
-        text: take text,
-        units: take units,
-        grants: take pkg_grants,
-        shell: take shell,
-        evidence_defs: list.new(),
-        sources_digest: list.new(),
-        report: Emit,
-    )
-    let mut code = native.one_shot()
-    match emit_mode(mut code, mode, checked, req) {
-        Ok(take image) => Accepted(take counts, take image),
-        Error(take why) => Failed(70, take why),
-    }
-}
+pub type PackageTarget = CheckMember | BuildMember(shell: Bytes, descriptor: String)
 
-pub fn inspect_package(e: Backend, words: List[String], data: Bytes) -> PackageOutcome waits {
-    let extra = list.slice(words, 1, list.len(words))
-    inspect_request(words[0], extra, data)
+pub fn trusted_standard(data: Bytes, pin: String) -> bool {
+    let Some(hash) = hex_digest(pin) else { return false }
+    !list.is_empty(data) && hash == standard_pin() && standalone.sha256_bytes(data) == hash
 }
 
 pub type HeldFixture = prepared_run.HeldFixture
@@ -356,37 +250,6 @@ pub fn open_default_store() -> Result[Dir, IoError] waits {
 
 pub fn open_toolchain_packages(e: Backend) -> Result[Dir, String] waits {
     prepared_run.toolchain_packages(e)
-}
-
-fn request_package(mode: String, extra: List[String], data: Bytes) -> Result[Bytes, (u8, String)] {
-    if mode == "capture-paths" {
-        return Ok(string.into_bytes(capture_plan(data, extra)?))
-    }
-    if list.len(extra) < 3 || extra[0] != "--package" {
-        return Error((64, "expected package"))
-    }
-    if list.len(extra) >= 6 && extra[3] == "--std" {
-        let Some(pin) = hex_digest(extra[5]) else {
-            return Error((65, "invalid std digest"))
-        }
-        if pin != standard_pin() {
-            return Error((65, "untrusted standard library"))
-        }
-    }
-    let mut next = check.source_reads(false)
-    let mut req = package_request(check.source_reads(false), mut next, mode, extra, data)?
-    if let Some(shell) = view req.shell {
-        if shell.descriptor != descriptor_pin()
-            || standalone.sha256_bytes(shell.bytes) != shell_pin() {
-            return Error((65, "untrusted development shell"))
-        }
-    }
-    let checked = match check.check_entry(mut req.module, req.selected) {
-        Ok(take c) => take c,
-        Error(r) => return Error((65, source_refusal(req, r))),
-    }
-    let mut code = native.one_shot()
-    emit_source(mut code, mode, checked, req)
 }
 
 pub fn place(src: Bytes, units: List[source.syntax.Unit], why: String) -> String {
@@ -425,22 +288,23 @@ fn manifest_diagnostic(data: Bytes, issue: check.ManifestIssue) -> Option[Diagno
         declared: None, required: None, missing_patterns: []))
 }
 
-pub fn plan_paths(words: List[String], data: Bytes, mut diagnostic: Option[Diagnostic]) -> Answer {
+pub type CapturePurpose = Program | Analysis | Tests(bool)
+
+pub fn plan_paths(
+    member: String, purpose: CapturePurpose, sources: bool, data: Bytes, mut diagnostic: Option[Diagnostic],
+) -> Result[check.CapturePlan, render.Output] {
     let mut issue: Option[check.ManifestIssue] = None
-    match capture_plan_located(data, list.slice(words, 1, list.len(words)), mut issue) {
-        Ok(take paths) => Answer(status: 0, out: string.into_bytes(take paths), err: b""),
+    let (tests, store, cases) = match purpose {
+        Program => (false, false, false),
+        Analysis => (false, true, false),
+        Tests(execute) => (true, true, execute),
+    }
+    match member_capture(data, member, tests, store, cases, sources, mut issue) {
+        Ok(take plan) => Ok(take plan),
         Error((status, why)) => {
             if let Some(f) = view issue { diagnostic = manifest_diagnostic(data, f) }
-            Answer(status: status, out: b"", err: string.into_bytes("\(why)\n"))
+            Error(render.Output(status: if status == 65 { 1 } else { 70 }, out: "", err: "\(why)\n"))
         },
-    }
-}
-
-pub fn call(e: Backend, words: List[String], data: Bytes) -> Result[Answer, render.Output] waits {
-    let extra = list.slice(words, 1, list.len(words))
-    match request_package(words[0], extra, data) {
-        Ok(take result) => Ok(Answer(status: 0, out: take result, err: b"")),
-        Error((status, why)) => Ok(Answer(status, out: b"", err: string.into_bytes("\(why)\n"))),
     }
 }
 
@@ -477,14 +341,37 @@ pub fn watch_check_cache() -> WatchCheckCache {
     )
 }
 
-pub fn check_cached(
+fn package_failure(status: u8, message: String) -> (PackageOutcome, String) {
+    (Failed(status, clone(message)), "\(message)\n")
+}
+
+pub fn compile_package(
     mut cache: WatchCheckCache,
     member: String,
-    root_hex: String,
     capture: Bytes,
     std_bytes: Bytes,
+    take target: PackageTarget,
 ) -> (PackageOutcome, String) {
-    let input = match check.member_check_input(capture, member, std_bytes) {
+    let mut total = list.len(capture) + list.len(std_bytes)
+    let shell = match take target {
+        CheckMember => None,
+        BuildMember(shell: take image, descriptor: take pin) => {
+            total += list.len(image)
+            let Some(descriptor) = hex_digest(pin) else { return package_failure(65, "invalid shell descriptor") }
+            if descriptor != descriptor_pin() || standalone.sha256_bytes(image) != shell_pin() {
+                return package_failure(65, "untrusted development shell")
+            }
+            Some(ShellInput(bytes: take image, descriptor: take descriptor))
+        },
+    }
+    if total > MAX_REQUEST_BYTES { return package_failure(64, "package capture exceeds request limit") }
+    let root_hex = std.sha256.hex(capture)
+    let checking = option.is_none(view shell)
+    let input = match if checking {
+        check.member_check_input(capture, member, std_bytes)
+    } else {
+        check.member_input(capture, member, std_bytes)
+    } {
         Ok(take x) => take x,
         Error(why) => {
             let empty = Counts(files: 0, checked_definitions: 0, rechecked: 0, source_bytes: 0, root: clone(root_hex))
@@ -503,7 +390,13 @@ pub fn check_cached(
         },
     }
     let mut counts = module_counts(m, input.units, root_hex)
-    let entry = match check.member_entry(input, m, true) {
+    if let Some(s) = view shell {
+        if let Error(_) = standalone.bind_target(mut m, s.bytes) {
+            let why = "invalid core.target declarations"
+            return (Refused(take counts, [plain_diag("refusal", why)]), "\(why)\n")
+        }
+    }
+    let entry = match check.member_entry(input, m, checking) {
         Ok(take e) => take e,
         Error(why) => return (Refused(take counts, [plain_diag("refusal", clone(why))]), "\(why)\n"),
     }
@@ -531,15 +424,37 @@ pub fn check_cached(
     let outcome = check.check_session_entry_counted(mut sess, mut m, Some(entry), mut counts.rechecked)
     list.push(mut cache.members, clone(member))
     list.push(mut cache.sessions, take sess)
-    match take outcome {
-        Ok((_, _)) => {
-            let line = "accepted: \(counts.files) files, \(counts.checked_definitions) checked definitions\n"
-            (Accepted(take counts, b""), take line)
-        },
+    let checked = match take outcome {
+        Ok((take checked, _)) => take checked,
         Error(r) => {
             let msg = format_refusal(m, r)
-            (Refused(take counts, [refusal_diag(m, capture, r)]), "\(msg)\n")
+            return (Refused(take counts, [refusal_diag(m, capture, r)]), "\(msg)\n")
         },
+    }
+    if checking {
+        let line = "accepted: \(counts.files) files, \(counts.checked_definitions) checked definitions\n"
+        return (Accepted(take counts, b""), take line)
+    }
+    let check.MemberInput(text: take text, units: take units, dirs: take dirs, ..) = take input
+    let mut pkg_grants: List[native.Grant] = list.new()
+    for d in dirs {
+        list.push(mut pkg_grants, native.Grant(kind: types.DIR, value: clone(d.path), read_only: d.read_only, installed: d.installed))
+    }
+    let req = SourceRequest(
+        selected: None,
+        module: take m,
+        text: take text,
+        units: take units,
+        grants: take pkg_grants,
+        shell: take shell,
+        evidence_defs: list.new(),
+        sources_digest: list.new(),
+        report: Emit,
+    )
+    let mut code = native.one_shot()
+    match emit_mode(mut code, "standalone", checked, req) {
+        Ok(take image) => (Accepted(take counts, take image), ""),
+        Error(why) => package_failure(70, why),
     }
 }
 
