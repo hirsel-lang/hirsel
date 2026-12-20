@@ -33,32 +33,20 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
         out.append("\n" + call("configured_alias", name=target, actual=":" + target + "-bin",
                                 platform=platform))
 
-    lsp = "core/tools/edit_latency"
+    latency = "core/tools/edit_latency"
+    native = '"$(location toolchains//:hirsel-native)/hirsel-native"'
     out.append("\n" + call(
-        "hirsel_binary", name="edit-latency", bin_name="edit-latency", crate="edit_latency",
-        crate_root="core/tools/edit_latency.rs",
-        srcs=["core/tools/edit_latency.rs", "core/tools/edit_latency/dev.rs",
-              "core/tools/edit_latency/resources.rs",
-              "core/tools/edit_latency/editor.rs", f"{lsp}/file_uri.rs", f"{lsp}/stdio_client.rs",
-              "core/tools/edit_latency/fixtures/dev_place.hirsel"],
-        features=[], deps=["//:hirsel-guard", "//:hirsel-host-tools", "//:hirsel-mod",
-                           "//third-party:serde_json", "//third-party:tempfile"],
-        manifest_dir=".", package_name="edit-latency", version="0.0.0", edition="2024",
+        "genrule", name="edit-latency", out="edit-latency", executable=True, remote=True,
+        srcs=Raw('{p: p for p in glob(["core/tools/edit_latency/*.hirsel", '
+                 '"core/tools/edit_latency/hirsel.hcfg", "core/tools/edit_latency/hirsel.lock"])}'),
+        cmd=f'set -eu; cp -RL "$SRCDIR/{latency}" package; '
+            f'{native} build package --frozen -o edit-latency; cp edit-latency "$OUT"',
     ))
-
-    # Each arm starts a fresh supervisor and compiler store.
-    for arm in ("installed", "source"):
-        out.append("\n" + call(
-            "genrule", name="edit-latency-checked-" + arm, out=arm + ".jsonl", remote=True,
-            srcs=Raw("""{p: p for p in glob([
-                "core/core/**", "core/std/**", "core/programs/store/**", "core/programs/claim_rule/**", "core/programs/runner/**",
-                "core/programs/jwtbind/**", "core/tools/edit_latency/checked_arm.sh",
-            ])}"""),
-            cmd='sh "$SRCDIR/core/tools/edit_latency/checked_arm.sh" '
-                f'{arm} "$OUT" "$SRCDIR/core" '
-                '"$(location :hirsel-toolchain-base)" "$(location :place-starter-packages)" '
-                '"$(location :edit-latency)" "$(location :runtime-contained-pic)"',
-        ))
+    out.append("\n" + call(
+        "genrule", name="edit-latency-checked", out="observations.jsonl", remote=True,
+        srcs={"checked_arm.sh": f"{latency}/checked_arm.sh"},
+        cmd=f'bash "$SRCDIR/checked_arm.sh" "$(location :edit-latency)" {native} > "$OUT"',
+    ))
 
     # The driver laws consume shipped package images, without the Place host
     # or deployment helpers. Reuse the prebuilt std products in the base.

@@ -1,26 +1,19 @@
-#!/bin/sh
-set -eu
-arm=$1
-output=$(realpath -m "$2")
-sources=$3
-base=$4
-packages=$5
-tool=$(realpath "$6")
-runtime=$(realpath "$7")
-work=$(mktemp -d "$PWD/checked-arm.XXXXXX")
+#!/usr/bin/env bash
+set -euo pipefail
+tool=$(realpath "${1:?expected edit-latency executable}")
+hirsel=$(realpath "${2:?expected staged native hirsel}")
+samples=${3:-5}
+lsp=$(dirname "$hirsel")/toolchain/lsp
+work=$(mktemp -d "$PWD/edit-latency.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/tmp" "$work/toolchain"
-export TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" XDG_DATA_HOME="$work/data"
-export HIRSEL_JOBS=1 HIRSEL_MEMORY_LIMIT=2G
-tar -m -C "$work/toolchain" -xf "$base"
-cp "$packages"/*.hpkg "$work/toolchain/core-packages/"
-cp -RL "$sources" "$work/core"
 cd "$work"
-# Keep concurrent arms on different cores on an SMP worker.
-cpu=$(python3 -c 'import os, sys
-cpus = sorted(os.sched_getaffinity(0))
-print(cpus[0] if sys.argv[1] == "installed" else cpus[-1])' "$arm")
-if ! taskset -c "$cpu" "$tool" --checked-candidate "$arm" "$work/toolchain/hirsel" "$runtime" 5 "$work" > "$output"; then
-    cat "$output" >&2
+"$tool" fixture "$samples"
+"$hirsel" lock . --offline
+mkfifo requests
+# Merge the server's trace and protocol at the writer so publication order is observable.
+if ! "$lsp/hirsel-lsp" "$lsp/std@1/src" --stats <requests 2>&1 |
+    "$tool" "$work" "$samples" >requests 2>observations; then
+    cat observations >&2
     exit 1
 fi
+cat observations

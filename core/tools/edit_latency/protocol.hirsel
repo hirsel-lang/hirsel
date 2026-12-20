@@ -1,0 +1,200 @@
+type Reader {
+    buf: Bytes,
+    pos: u64,
+    generation: u64,
+}
+
+fn fill(input: Stdin, mut r: Reader) -> Result[(), String] waits {
+    let mut buf: Bytes = list.with_capacity(65536)
+    let n = stdin.read(input, mut buf, Never) ?=> |_| "cannot read language server"
+    if n == 0 {
+        return Error("unexpected EOF from language server")
+    }
+    r.buf = take buf
+    r.pos = 0
+    Ok(())
+}
+
+fn line(input: Stdin, mut r: Reader) -> Result[String, String] waits {
+    let mut data: Bytes = []
+    loop {
+        if r.pos == list.len(r.buf) {
+            fill(input, mut r)?
+        }
+        let b = r.buf[r.pos]
+        r.pos += 1
+        if b == b'\n' {
+            break
+        }
+        if list.len(data) >= 8192 {
+            return Error("oversized language server header")
+        }
+        list.push(mut data, b)
+    }
+    Ok(string.from_utf8(take data) ?=> |_| "invalid language server header")
+}
+
+fn frame(body: String) -> String {
+    "Content-Length: \(string.byte_len(body))\r\n\r\n\(body)"
+}
+
+fn send(out: Stdout, data: String) -> Result[(), String] waits {
+    stdout.write(out, data) ?=> |_| "language server closed stdin"
+    Ok(())
+}
+
+fn receive(input: Stdin, mut r: Reader) -> Result[String, String] waits {
+    let header = line(input, mut r)?
+    let Some(value) = string.strip_prefix(header, "Content-Length: ") else {
+        return Error("expected LSP frame, got \(header)")
+    }
+    let size: u64 = int.parse(string.trim(value)) ?=> |_| "bad LSP frame length"
+    if size > 67108864 || line(input, mut r)? != "\r" {
+        return Error("bad LSP frame")
+    }
+    let mut body: Bytes = list.with_capacity(size)
+    while list.len(body) < size {
+        if r.pos == list.len(r.buf) {
+            fill(input, mut r)?
+        }
+        let end = order.min(list.len(r.buf), r.pos + size - list.len(body))
+        list.append(mut body, list.slice(r.buf, r.pos, end))
+        r.pos = end
+    }
+    Ok(string.from_utf8(take body) ?=> |_| "invalid UTF-8 in LSP body")
+}
+
+fn event(input: Stdin, mut r: Reader, kind: String) -> Result[String, String] waits {
+    if kind == "checking" {
+        r.generation += 1
+    }
+    let s = line(input, mut r)?
+    let Some(json) = string.strip_prefix(s, "hirsel-lsp-work ") else {
+        return Error("expected \(kind), got \(s)")
+    }
+    region reg {
+        let Ok(msg) = std.json.parse(reg, json) else {
+            return Error("bad trace: \(s)")
+        }
+        if std.json.u64_field(msg, "generation") != Ok(r.generation)
+            || std.json.text_field(msg, "event") != Ok(clone(kind)) {
+            return Error("expected \(kind) for generation \(r.generation), got \(s)")
+        }
+        if kind == "published" {
+            let Some(stats) = std.json.field(msg, "stats") else {
+                return Error(clone(s))
+            }
+            let Ok(checks) = std.json.u64_field(stats, "body_checks") else {
+                return Error(clone(s))
+            }
+            let Ok(hits) = std.json.u64_field(stats, "body_hits") else {
+                return Error(clone(s))
+            }
+            return Ok("{\"body_checks\":\(checks),\"body_hits\":\(hits)}")
+        }
+    }
+    Ok("null")
+}
+
+fn quote(s: String) -> String {
+    let mut buf = ""
+    std.json.push_quoted(mut buf, s)
+    buf
+}
+
+fn notification(method: String, params: String) -> String {
+    frame("{\"jsonrpc\":\"2.0\",\"method\":\"\(method)\",\"params\":\(params)}")
+}
+
+fn request(out: Stdout, id: u64, method: String, params: String) -> Result[(), String] waits {
+    send(
+        out,
+        frame("{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"\(method)\",\"params\":\(params)}"),
+    )
+}
+
+fn response(input: Stdin, mut r: Reader, id: u64) -> Result[(), String] waits {
+    let body = receive(input, mut r)?
+    check_response(body, id)
+}
+
+fn check_response(body: String, id: u64) -> Result[(), String] {
+    region reg {
+        let Ok(msg) = std.json.parse(reg, body) else {
+            return Error("invalid response: \(body)")
+        }
+        if std.json.u64_field(msg, "id") == Ok(id) {
+            if id == 1 {
+                if let Some(Obj(_)) = std.json.field(msg, "result") {
+                    return Ok(())
+                }
+            } else if id == 2 {
+                if let Some(e) = std.json.field(msg, "error") {
+                    if std.json.i64_field(e, "code") == Ok(-32601) {
+                        return Ok(())
+                    }
+                }
+            } else if let Some(Null) = std.json.field(msg, "result") {
+                return Ok(())
+            }
+        }
+    }
+    Error("unexpected response: \(body)")
+}
+
+type Publication {
+    uri: String,
+    version: u64,
+    codes: List[String],
+}
+
+fn publication(body: String) -> Result[Publication, String] {
+    region reg {
+        let Ok(msg) = std.json.parse(reg, body) else {
+            return Error(clone(body))
+        }
+        if std.json.text_field(msg, "method") != Ok("textDocument/publishDiagnostics") {
+            return Error(clone(body))
+        }
+        let Some(p) = std.json.field(msg, "params") else {
+            return Error(clone(body))
+        }
+        let Ok(uri) = std.json.text_field(p, "uri") else {
+            return Error(clone(body))
+        }
+        let Some(diags) = std.json.field(p, "diagnostics") else {
+            return Error(clone(body))
+        }
+        let Some(n) = std.json.array_len(diags) else {
+            return Error(clone(body))
+        }
+        let mut codes: List[String] = []
+        for i in 0u64 .. n {
+            let Some(item) = std.json.array_get(diags, i) else {
+                return Error(clone(body))
+            }
+            let Ok(code) = std.json.text_field(item, "code") else {
+                return Error(clone(body))
+            }
+            list.push(mut codes, take code)
+        }
+        let version = match std.json.u64_field(p, "version") {
+            Ok(v) => v,
+            Error(_) => 0u64
+        }
+        return Ok(Publication(uri: take uri, version: version, codes: take codes))
+    }
+}
+
+fn verify(p: Publication, expected: Publication) -> bool {
+    if p.uri != expected.uri {
+        return list.is_empty(p.codes)
+    }
+    p.version == expected.version && p.codes == expected.codes
+}
+
+fn change(uri: String, version: u64, source: String) -> String {
+    notification(
+        "textDocument/didChange", "{\"textDocument\":{\"uri\":\(quote(uri)),\"version\":\(version)},\"contentChanges\":[{\"text\":\(quote(source))}]}",
+    )
+}

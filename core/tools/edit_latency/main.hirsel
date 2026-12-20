@@ -1,0 +1,293 @@
+type Sample {
+    path: String,
+    ns: u64,
+}
+
+fn milliseconds(ns: u64) -> String {
+    let fraction = "\(1000000u64 + ns % 1000000)"
+    "\(ns / 1000000).\(string.slice(fraction, 1, 7))"
+}
+
+fn percentile(sorted: List[u64], p: u64) -> String {
+    milliseconds(sorted[(list.len(sorted) * p - 1) / 100])
+}
+
+fn report(err: Stderr, samples: List[Sample], count: u64) -> Result[(), String] waits {
+    for path in [
+        "lsp_literal",
+        "lsp_early_name",
+        "lsp_signature_recheck",
+        "lsp_dependency_refusal",
+        "lsp_dependency_repair",
+        "save_unchanged",
+        "save_query",
+        "save_transact",
+        "save_refusal",
+        "save_repair",
+    ] {
+        let mut times: List[u64] = []
+        for sample in samples {
+            if sample.path == path {
+                list.push(mut times, sample.ns)
+            }
+        }
+        if list.len(times) != count {
+            return Error("missing observations for \(path)")
+        }
+        list.sort_ordered(mut times)
+        let summary = "{\"path\":\"\(path)\",\"n\":\(count),\"p50_ms\":\(percentile(times, 50)),\"p95_ms\":\(percentile(times, 95)),\"p99_ms\":\(percentile(times, 99))}"
+        stderr.write_line(err, summary) ?=> |_| "cannot write summary"
+    }
+    Ok(())
+}
+
+fn expected(uri: String, version: u64, broken: bool) -> Publication {
+    Publication(
+        uri: clone(uri),
+        version: version,
+        codes: if broken {
+            ["LANG-11"]
+        } else {
+            []
+        },
+    )
+}
+
+fn observe(
+    input: Stdin,
+    out: Stdout,
+    clock: Clock,
+    mut r: Reader,
+    want: Publication,
+    saved: bool,
+) -> Result[(u64, String), String] waits {
+    if saved {
+        r.generation += 1
+        request(out, 2, "hirsel/editLatencyBarrier", "null")?
+    } else {
+        let _ = event(input, mut r, "checking")?
+    }
+    let mut end = 0u64
+    loop {
+        if r.pos == list.len(r.buf) {
+            fill(input, mut r)?
+        }
+        if !saved && r.buf[r.pos] == b'h' {
+            break
+        }
+        let body = receive(input, mut r)?
+        let now = host.mono_ns(clock)
+        if saved && string.starts_with(body, "{\"jsonrpc\":\"2.0\",\"id\":") {
+            check_response(body, 2)?
+            break
+        }
+        let p = publication(body)?
+        if !verify(p, want) {
+            return Error("unexpected diagnostics: \(body)")
+        }
+        if p.uri == want.uri {
+            if end != 0 {
+                return Error("duplicate publication: \(body)")
+            }
+            end = now
+        }
+    }
+    if end == 0 {
+        return Error("no diagnostics for \(want.uri) at version \(want.version)")
+    }
+    if saved {
+        return Ok((end, "null"))
+    }
+    let work = event(input, mut r, "published")?
+    request(out, 2, "hirsel/editLatencyBarrier", "null")?
+    response(input, mut r, 2)?
+    Ok((end, take work))
+}
+
+fn record(
+    err: Stderr,
+    mut samples: List[Sample],
+    r: Reader,
+    path: String,
+    uri: String,
+    version: u64,
+    want: Publication,
+    start: u64,
+    result: (u64, String),
+) -> Result[(), String] waits {
+    let ns = result.0 - start
+    let codes = if list.is_empty(want.codes) {
+        "[]"
+    } else {
+        "[\(quote(want.codes[0]))]"
+    }
+    let details = "{\"edit_uri\":\(quote(uri)),\"edit_version\":\(version),\"uri\":\(quote(want.uri)),\"version\":\(want.version),\"generation\":\(r.generation),\"diagnostic_codes\":\(codes),\"work\":\(result.1)}"
+    stderr.write_line(err, "{\"path\":\(quote(path)),\"ns\":\(ns),\"details\":\(details)}")
+        ?=> |_| "cannot write observation"
+    list.push(mut samples, Sample(path: clone(path), ns: ns))
+    Ok(())
+}
+
+fn measure(
+    root: Dir,
+    base: String,
+    count: u64,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let mut r = Reader(buf: [], pos: 0, generation: 0)
+    let mut samples: List[Sample] = []
+    let uri = file_uri(base)
+    let edit = "\(uri)/\(EDIT)"
+    let call = "\(uri)/\(CALLERS)"
+    let dep = "\(uri)/\(DEP)"
+    let original = read(root, EDIT)?
+    request(out, 1, "initialize", "{\"rootUri\":\(quote(uri)),\"capabilities\":{}}")?
+    response(input, mut r, 1)?
+    send(out, notification("initialized", "{}"))?
+    for (
+        doc,
+        text,
+    ) in [
+        (clone(edit), clone(original)),
+        (clone(call), read(root, CALLERS)?),
+        (clone(dep), clone(GOOD)),
+    ] {
+        let params = "{\"textDocument\":{\"uri\":\(quote(doc)),\"version\":1,\"languageId\":\"hirsel\",\"text\":\(quote(text))}}"
+        send(out, notification("textDocument/didOpen", params))?
+        let _ = observe(input, out, clock, mut r, expected(doc, 1, false), false)?
+    }
+    // Send both frames in one pipe write so the superseding change is already queued.
+    let mut pair = change(edit, 2, "💥")
+    string.push(mut pair, change(edit, 3, original))
+    send(out, pair)?
+    let _ = event(input, mut r, "checking")?
+    let _ = event(input, mut r, "discarded")?
+    let _ = observe(input, out, clock, mut r, expected(edit, 3, false), false)?
+    stderr.write_line(err, "{\"control\":\"obsolete_generation_discarded\",\"uri\":\(quote(edit))}")
+        ?=> |_| "cannot write control"
+    let mut version = 3u64
+    let mut name = "marker"
+    for i in 1u64 .. count + 1 {
+        let next = "marker_\(i)"
+        for (
+            path,
+            source,
+        ) in [
+            ("lsp_literal", edit_source(name, i, i - 1, count)),
+            ("lsp_early_name", edit_source(next, i, i - 1, count)),
+            ("lsp_signature_recheck", edit_source(next, i, i, count)),
+        ] {
+            version += 1
+            let want = expected(edit, version, false)
+            let data = change(edit, version, source)
+            let start = host.mono_ns(clock)
+            send(out, data)?
+            let result = observe(input, out, clock, mut r, want, false)?
+            record(err, mut samples, r, path, edit, version, want, start, result)?
+        }
+        name = clone(next)
+    }
+    for i in 0u64 .. count {
+        for (
+            path,
+            source,
+            broken,
+        ) in [
+            ("lsp_dependency_refusal", clone(BAD), true),
+            ("lsp_dependency_repair", clone(GOOD), false),
+        ] {
+            let v = i * 2
+                + if broken {
+                    2u64
+                } else {
+                    3u64
+                }
+            let want = expected(call, 1, broken)
+            let data = change(dep, v, source)
+            let start = host.mono_ns(clock)
+            send(out, data)?
+            let result = observe(input, out, clock, mut r, want, false)?
+            record(err, mut samples, r, path, dep, v, want, start, result)?
+        }
+    }
+    if read(root, EDIT)? != original || read(root, DEP)? != GOOD {
+        return Error("overlay modified disk")
+    }
+    let app = host.open_dir(root, "app") ?=> |_| "cannot open app"
+    let saved = "\(uri)/app/\(SAVED)"
+    let watch = notification(
+        "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\(quote(saved)),\"type\":2}]}",
+    )
+    for i in 0u64 .. count + 1 {
+        for (
+            path,
+            source,
+            broken,
+        ) in [
+            ("save_unchanged", saved_source(i, i), false),
+            ("save_query", saved_source(i + 1, i), false),
+            ("save_transact", saved_source(i + 1, i + 1), false),
+            (
+                "save_refusal",
+                "fn query(id: u64) -> bool { true }\nfn transact(id: u64) -> bool { false }\n",
+                true,
+            ),
+            ("save_repair", saved_source(i + 1, i + 1), false),
+        ] {
+            let want = expected(call, 1, broken)
+            let start = host.mono_ns(clock)
+            std.file.replace(app, SAVED, string.as_bytes(source)) ?=> |_| "cannot save \(SAVED)"
+            send(out, watch)?
+            let result = observe(input, out, clock, mut r, want, true)?
+            if i > 0 {
+                record(err, mut samples, r, path, saved, 0, want, start, result)?
+            }
+        }
+    }
+    request(out, 3, "shutdown", "null")?
+    response(input, mut r, 3)?
+    send(out, notification("exit", "null"))?
+    if r.pos != list.len(r.buf) {
+        return Error("trailing server output")
+    }
+    let mut tail: Bytes = list.with_capacity(1)
+    let Ok(0) = stdin.read(input, mut tail, Never) else {
+        return Error("server did not close cleanly")
+    }
+    report(err, samples, count)
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(raw) = args.get(argv, 1) else {
+        return Error(Exit(status: 2))
+    }
+    let n: u64 = int.parse(raw) ?=> |_| Exit(status: 2)
+    if n < 2 || args.len(argv) != 2 {
+        return Error(Exit(status: 2))
+    }
+    let result = if mode == "fixture" {
+        fixture(root, n)
+    } else if string.starts_with(mode, "/") {
+        measure(root, mode, n, input, out, err, clock)
+    } else {
+        return Error(Exit(status: 2))
+    }
+    if let Error(why) = result {
+        let _ = stderr.write_line(err, "edit-latency: \(why)")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
