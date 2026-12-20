@@ -12,6 +12,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -31,10 +32,11 @@ if str(ROOT / "tools/ci") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools/ci"))
 
 import law_board
-from law_report import Source, Terminal, read_test_report, render_timing
+from law_report import Source, Terminal, TestRefusal, check_test_refusal, read_test_report, render_timing
 import runner_rest
 import store_tests
 import tiers
+from tools.lib import hcfg
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SHARD_SPEC = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
@@ -51,8 +53,10 @@ RUNNER_APP_HTTP_SSE_DEF = "runner@1/runner/app_http_refuses_sse_handoff_over_bud
 RUNNER_OPERATE_BUDGETS_DEF = "runner@1/runner/operate_derived_budgets"
 RUST_PRODUCER_MARKERS = (
     b"rustc version",
-    b"hirsel_core_rt",
-    b"__rust_alloc",
+    b"__rust_",
+    b"rust_eh_personality",
+    b"core::panicking",
+    b"/rustc/",
     b"libstd-",
     b"_Unwind_Resume",
 )
@@ -119,25 +123,15 @@ def _checked_executable(path: Path, role: str) -> Path:
 
 
 def _detect_rust_markers(path: Path) -> list[str]:
-    found = []
-    head = b""
-    tail = b""
-    max_len = max(len(m) for m in RUST_PRODUCER_MARKERS)
     with path.open("rb") as stream:
-        first = stream.read(4)
-        if first != b"\x7fELF":
+        if stream.read(4) != b"\x7fELF":
             raise Refused(f"producer is not an ELF executable: {path}")
-        head = first
-        stream.seek(0)
-        remaining = set(RUST_PRODUCER_MARKERS)
-        while remaining and (chunk := stream.read(1 << 20)):
-            buf = tail + chunk
-            for marker in list(remaining):
-                if marker in buf:
-                    found.append(marker.decode("ascii"))
-                    remaining.remove(marker)
-            tail = buf[-(max_len - 1):] if max_len > 1 else b""
-    del head
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            found = [m.decode("ascii") for m in RUST_PRODUCER_MARKERS if image.find(m) >= 0]
+            # Both producers refer to the installed /libhirsel_core_rt.a archive.
+            if any(image[m.start() - 4:m.end() + 2] != b"/libhirsel_core_rt.a"
+                   for m in re.finditer(b"hirsel_core_rt", image)):
+                found.append("hirsel_core_rt")
     return sorted(found)
 
 
@@ -172,14 +166,18 @@ def inspect_producer(
         raise Refused(f"hirsel version --json failed (exit {proc.returncode}): {proc.stderr.strip()}")
     try:
         envelope = json.loads(proc.stdout)
-        info = envelope["result"] if isinstance(envelope, dict) and envelope.get("v") == 2 else envelope
-        if not isinstance(info, dict):
-            raise ValueError("version payload is not an object")
+        if (not isinstance(envelope, dict) or envelope.get("v") != 2 or envelope.get("command") != "version"
+                or envelope.get("exit") != 0 or envelope.get("error") is not None):
+            raise ValueError("expected successful v2 version envelope")
+        info = envelope["result"]
+        if not isinstance(info, dict) or not isinstance(info.get("version"), str) or not info["version"]:
+            raise ValueError("missing version")
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"invalid hirsel version --json output: {error}") from None
 
-    declared_kind = info.get("producer_kind") or info.get("producer")
-    if declared_kind is not None:
+    for declared_kind in (info.get("producer_kind"), info.get("producer")):
+        if declared_kind is None:
+            continue
         if declared_kind not in ("rust-built", "rust-free"):
             raise Refused(f"unknown declared producer_kind {declared_kind!r}")
         if declared_kind != elf_kind:
@@ -362,16 +360,23 @@ def list_definitions(base_cmd: list[str], root: Path, env: dict[str, str], filte
     for item in filters:
         cmd += ["--filter", item]
     proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[-2000:]
-        raise Refused(f"hirsel test --all --list failed (exit {proc.returncode}): {detail}")
     try:
         envelope = json.loads(proc.stdout)
+        check_test_refusal(envelope)
+        if proc.returncode != 0 or (isinstance(envelope, dict) and envelope.get("exit", 0) != 0):
+            raise ValueError(f"exit {proc.returncode}: {(proc.stderr or proc.stdout).strip()[-2000:]}")
         body = envelope["result"] if isinstance(envelope, dict) and envelope.get("v") == 2 else envelope
         rows = body["tests"]
+        if body.get("complete") is False or body.get("uncovered"):
+            raise ValueError("incomplete test listing")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("definition"), str)
+                                                  and row["definition"].strip() for row in rows):
+            raise ValueError("expected test definitions")
         defs = sorted({row["definition"] for row in rows})
+    except TestRefusal:
+        raise
     except (ValueError, KeyError, TypeError) as error:
-        raise Refused(f"invalid hirsel test --all --list --json output: {error}") from None
+        raise Refused(f"invalid hirsel test --all --list --json output: {error} {proc.stderr[-2000:]}") from None
     if not defs:
         raise Refused("zero-selection refused: hirsel test --all --list discovered 0 tests")
     return defs
@@ -385,11 +390,15 @@ def select_definitions(
     shard: tuple[int, int] | None,
     exact: tuple[str, ...],
     filters: tuple[str, ...],
+    list_only: bool = False,
 ) -> tuple[list[str], str]:
     if exact:
         ordered = sorted(dict.fromkeys(d.strip() for d in exact if d.strip()))
         if not ordered:
             raise Refused("zero-selection refused: --exact selection is empty")
+        if filters or list_only:
+            cmd = base_cmd + [arg for name in ordered for arg in ("--exact", name)]
+            ordered = list_definitions(cmd, root, env, filters)
         if shard is not None:
             index, total = shard
             selected = ordered[index - 1 :: total]
@@ -427,6 +436,28 @@ def _load_known_reds(path: Path | None) -> set[str]:
     return set(reds)
 
 
+def _native_policy(hirsel: Path, package: Path) -> tuple[str, set[str]]:
+    proc = subprocess.run([str(hirsel), "config", "export", "./hirsel.hcfg", "--json"],
+                          cwd=package, capture_output=True, text=True, check=False)
+    if proc.returncode:
+        raise Refused(f"config export failed for {package}: {(proc.stderr or proc.stdout)[-2000:]}")
+    try:
+        manifest = json.loads(proc.stdout)["result"]["value"]
+        package_id = law_board.package_id(manifest)
+        tests = hcfg.option(manifest["tests"])
+        if tests is None:
+            return package_id, set()
+        declared = list(tests["grants"])
+        for _, run in tests["runs"]:
+            change = hcfg.option(run["grant_change"])
+            if change and change["case"] in ("ReplaceAll", "ReplaceNonDir", "Add"):
+                declared.extend(change["fields"][0])
+        automatic = {"Tasks", "Clock", "Random", "Stdin", "Stdout", "Stderr"}
+        return package_id, automatic.intersection(item["case"] for item in declared)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        raise Refused(f"invalid config export for {package}: {error}") from None
+
+
 def run_selection(
     *,
     root: Path,
@@ -450,6 +481,9 @@ def run_selection(
     allow_known_reds: bool = False,
     list_only: bool = False,
     suite_name: str | None = None,
+    grants: tuple[str, ...] = (),
+    test_cache: Path | None = None,
+    package_id: str | None = None,
 ) -> tuple[int, dict]:
     if repeat < 1:
         raise Refused(f"invalid repeat count {repeat!r}: expected >= 1")
@@ -470,6 +504,12 @@ def run_selection(
         env["HIRSEL_CACHE_DIR"] = str(cache_dir.resolve())
 
     cwd = package_dir.parent if (package_dir.parent / "hirsel.hcfg").is_file() else package_dir
+    if test_cache is not None:
+        test_cache = test_cache.resolve()
+        if not test_cache.is_relative_to(cwd) and package_dir.is_relative_to(root):
+            cwd = root
+        if not test_cache.is_relative_to(cwd) or test_cache == cwd:
+            raise Refused(f"--test-cache must be a path inside {cwd}")
     base_cmd = _base_command(
         hirsel,
         package_dir,
@@ -479,10 +519,15 @@ def run_selection(
         package_store=package_store.resolve() if package_store else None,
     )
 
-    selected, selection_mode = select_definitions(
-        base_cmd, cwd, env, shard=shard, exact=exact, filters=filters
-    )
-    if list_only:
+    refusal = None
+    try:
+        selected, selection_mode = select_definitions(
+            base_cmd, cwd, env, shard=shard, exact=exact, filters=filters, list_only=list_only
+        )
+    except TestRefusal as error:
+        refusal = error
+        selected, selection_mode = [], "discovery"
+    if list_only and refusal is None:
         receipt = {
             "schema": "hirsel-ci-test/1",
             "suite": suite_name,
@@ -497,6 +542,10 @@ def run_selection(
         return 0, receipt
 
     run_cmd = [*base_cmd, "--json"]
+    if test_cache is not None:
+        run_cmd += ["--test-cache", str(test_cache.relative_to(cwd))]
+    for grant in grants:
+        run_cmd += ["--grant", grant]
     if test_timeout > 0:
         run_cmd += ["--test-timeout", str(test_timeout)]
     if jobs is not None:
@@ -509,7 +558,7 @@ def run_selection(
         for definition in selected:
             run_cmd += ["--exact", definition]
 
-    pkg_prefix = _package_prefix(selected, package_rel)
+    pkg_prefix = package_id or _package_prefix(selected, package_rel)
     problems: list[str] = []
     failed_labels_set: set[str] = set()
     failure_details: dict[str, str] = {}
@@ -529,11 +578,17 @@ def run_selection(
     first_trace: str | None = None
     first_fault: str | None = None
 
+    if refusal is not None:
+        cli_exit = refusal.exit_code
+        problems.append(f"hirsel test --list refused (exit {cli_exit}): {refusal}")
+
     for iteration in range(1, repeat + 1):
+        if refusal is not None:
+            break
         prefix = f"run {iteration}/{repeat}: " if repeat > 1 else ""
         with law_board.package_environment(suite_name or Path(package_rel).name) as pkg_env, \
                 tempfile.TemporaryDirectory(prefix="hirsel-ci-report-") as report_dir:
-            run_env = pkg_env | env
+            run_env = env | {"TMPDIR": pkg_env["TMPDIR"]}
             report_file = Path(report_dir) / "report.jsonl"
             stderr_file = Path(report_dir) / "stderr.log"
             started = time.monotonic_ns()
@@ -552,6 +607,10 @@ def run_selection(
             evidence = None
             try:
                 evidence = read_test_report(report_file)
+            except TestRefusal as error:
+                refusal = error
+                problems.append(f"{prefix}hirsel test refused (exit {proc.returncode}): {error}")
+                break
             except ValueError as error:
                 parse_error = str(error)
 
@@ -567,6 +626,21 @@ def run_selection(
         tests = evidence.tests if evidence and evidence.report else []
         refusals = [row for row in tests if row.row.get("refusal") is True]
         bodies = [row for row in tests if row.row.get("refusal") is not True]
+
+        if evidence and evidence.report:
+            if evidence.report.get("impact_complete") is False or any(
+                row.terminal in (Terminal.NOT_RUN, Terminal.INCOMPLETE, Terminal.STOPPED) for row in tests
+            ):
+                iter_problems.append(f"{prefix}incomplete test run")
+            passed = not any(row.terminal.fails_run for row in tests)
+            if evidence.report.get("passed", passed) is not passed or (proc.returncode == 0) != passed:
+                iter_problems.append(f"{prefix}test verdicts disagree with report or process status")
+            if evidence.exit_code is not None and evidence.exit_code != proc.returncode:
+                iter_problems.append(f"{prefix}test envelope exit {evidence.exit_code} != {proc.returncode}")
+            if any((row.source is Source.CHECKED) != (row.row.get("refusal") is True) for row in tests):
+                iter_problems.append(f"{prefix}inconsistent refusal source")
+            if proc.returncode not in (0, 1):
+                iter_problems.append(f"{prefix}unexpected hirsel test exit {proc.returncode}")
 
         if not iter_problems and not bodies:
             iter_problems.append(f"{prefix}zero-selection refused: 0 test bodies reported")
@@ -657,7 +731,9 @@ def run_selection(
     known_red_labels = sorted(label for label in failed_labels if label in known_reds)
     new_red_labels = sorted(label for label in failed_labels if label not in known_reds)
 
-    if problems:
+    if refusal is not None and refusal.exit_code == 2:
+        exit_code = 2
+    elif problems:
         exit_code = 1
     elif failed_labels:
         exit_code = 0 if (allow_known_reds and not new_red_labels) else 1
@@ -690,6 +766,8 @@ def run_selection(
         },
         "selected_definitions": selected,
         "executed_definitions": sorted(executed_defs_set),
+        "cached_definitions": sorted(cached_defs_set),
+        "grants": list(grants),
         "refusal_definitions": sorted(refusal_defs_set),
         "failed_labels": failed_labels,
         "failure_details": failure_details,
@@ -697,6 +775,9 @@ def run_selection(
         "new_red_labels": new_red_labels,
         "problems": problems,
     }
+    if refusal is not None:
+        receipt["error"] = refusal.error
+        receipt["diagnostics"] = refusal.diagnostics
     if seed is not None:
         receipt["seed"] = seed
     if repeat > 1:
@@ -761,10 +842,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exact-file", type=Path)
     parser.add_argument("--filter", action="append", default=[])
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--grant", action="append", default=[], help="Approve a declared test capability (repeatable)")
     parser.add_argument("--rerun", action="store_true")
     parser.add_argument("--no-locked", action="store_true")
     parser.add_argument("--package-store", type=Path)
-    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--cache-dir", type=Path, help="Set HIRSEL_CACHE_DIR for the compiler")
+    parser.add_argument("--test-cache", type=Path, help="Native test cache path inside the checkout")
     parser.add_argument("--test-timeout", type=int, default=300)
     parser.add_argument("-j", "--jobs", type=int, default=None)
     parser.add_argument("--known-reds", type=Path, default=None)
@@ -818,13 +901,15 @@ def main(argv: list[str] | None = None) -> int:
                 names = slice_part(names, args.part)
             specs = [resolve_suite(root, name) for name in names]
 
-        need_harness = args.require_places_harness or any(spec.require_places_harness for spec in specs)
         producer = inspect_producer(
             Path(args.hirsel),
             expected_sha256=args.hirsel_sha256,
             expect_producer=args.expect_producer,
-            require_places_harness=need_harness,
+            require_places_harness=args.require_places_harness,
         )
+        if (producer["kind"] == "rust-built" and any(spec.require_places_harness for spec in specs)
+                and producer["places_harness_sha256"] is None):
+            raise Refused("places_harness missing from pinned hirsel prefix")
         print(
             f"hirsel-test: producer={producer['kind']} sha256={producer['sha256'][:12]} "
             f"compiler={str(producer.get('compiler_id') or 'none')[:12]} "
@@ -838,11 +923,17 @@ def main(argv: list[str] | None = None) -> int:
         all_labels: list[str] = []
         total_bodies = 0
         for spec in specs:
+            package_id, grants = None, set()
+            if producer["kind"] == "rust-free" and not args.list_only:
+                package_id, grants = _native_policy(Path(producer["binary"]), root / spec.package)
             rc, receipt = run_selection(
                 root=root,
                 hirsel=Path(producer["binary"]),
                 producer=producer,
                 package=spec.package,
+                grants=tuple(dict.fromkeys([*args.grant, *sorted(grants)])),
+                package_id=package_id,
+                test_cache=args.test_cache,
                 backend=spec.backend,
                 shard=spec.shard,
                 exact=spec.exact,
@@ -862,7 +953,7 @@ def main(argv: list[str] | None = None) -> int:
                 suite_name=spec.name if (args.suite or args.suite_group) else None,
             )
             _print_summary(receipt)
-            if args.list_only:
+            if args.list_only and rc == 0:
                 for definition in receipt["selected_definitions"]:
                     print(definition)
             receipts.append(receipt)

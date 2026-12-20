@@ -17,6 +17,24 @@ SLOWEST_LOOKUPS = 32
 TASK_EVENTS = ("started", "cache_hit", "cached", "executed", "checked", "stopped", "not_run")
 
 
+class TestRefusal(ValueError):
+    """The CLI refused the request before it could report any test rows."""
+
+    def __init__(self, row):
+        self.exit_code = row["exit"]
+        self.error = row["error"]
+        self.diagnostics = row.get("diagnostics", [])
+        super().__init__(f"{self.error.get('code')}: {self.error.get('message')}")
+
+
+def check_test_refusal(row):
+    if (isinstance(row, dict) and row.get("v") == 2 and row.get("command") == "test"
+            and type(row.get("exit")) is int and row["exit"] != 0
+            and isinstance(row.get("error"), dict)
+            and not (isinstance(row.get("result"), dict) and row["result"].get("tests"))):
+        raise TestRefusal(row)
+
+
 class Source(StrEnum):
     """Where a row's verdict came from: `source` on the `hirsel test --json` row."""
     EXECUTED = "executed"
@@ -129,6 +147,7 @@ class Evidence:
     phases: list = field(default_factory=list)
     open_phases: list = field(default_factory=list)
     torn: bool = False
+    exit_code: int | None = None
     report: dict = field(default_factory=dict)
     tests: list = field(default_factory=list)
 
@@ -180,7 +199,11 @@ def read_test_report(path):
                         and isinstance(row["result"].get("tests"), list))
             if evidence.report and (envelope or "phase" not in row or "begin" in row):
                 raise ValueError(f"data after final envelope at {path}:{number}")
+            check_test_refusal(row)
             if envelope:
+                if row.get("command", "test") != "test" or ("exit" in row and type(row["exit"]) is not int):
+                    raise ValueError(f"invalid test envelope at {path}:{number}")
+                evidence.exit_code = row.get("exit")
                 try:
                     if row["result"].get("mode") != "list":
                         evidence.tests = verdicts(row["result"])
@@ -275,12 +298,15 @@ def store_by_phase(phases):
 
 def render_timing(evidence, wall_ns):
     report, phases = evidence.report, evidence.phases
+    worker_elapsed = sum(row.row.get("wall_ms") or 0 for row in evidence.tests if row.source is Source.EXECUTED)
+    if report and not phases and not evidence.open_phases:
+        print(f"  elapsed {wall_ns / 1e9:.3f}s · test rows {worker_elapsed / 1000:.3f}s", flush=True)
+        return
     durations = phase_wall(phases)
     counts = Counter(row["phase"] for row in phases)
     total = sum(durations.values())
     parts = [f"{phase}={duration / 1e9:.3f}s" for phase, duration in durations.items() if counts[phase]]
     body_elapsed = sum(row["end_ns"] - row["start_ns"] for row in phases if row["phase"] == "body")
-    worker_elapsed = sum(row.get("wall_ms") or 0 for row in report.get("tests", ()))
     print(f"  phases (exclusive wall): {', '.join(parts)}", flush=True)
     store = {outcome: Counter() for outcome in STORE_OUTCOMES}
     for totals in store_by_phase(phases).values():

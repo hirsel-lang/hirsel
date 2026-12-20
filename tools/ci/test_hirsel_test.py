@@ -66,7 +66,7 @@ class ProducerIdentityTest(unittest.TestCase):
             harness_sha = _write_fake_elf(harness, b"\x00harness\x00")
 
             free_bin = root / "free/hirsel"
-            free_sha = _write_fake_elf(free_bin, b"\x00pure hirsel native image\x00")
+            free_sha = _write_fake_elf(free_bin, b"\x00/libhirsel_core_rt.a\x00")
 
             with patch.object(hirsel_test.subprocess, "run", return_value=_version_result()):
                 rust_info = hirsel_test.inspect_producer(
@@ -91,6 +91,26 @@ class ProducerIdentityTest(unittest.TestCase):
             self.assertEqual(free_info["sha256"], free_sha)
             self.assertIsNone(free_info["places_harness_sha256"])
             self.assertEqual(free_info["rust_markers_found"], [])
+
+    def test_archive_path_does_not_hide_rust_linkage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "hirsel"
+            for marker in (b"__rust_alloc", b"rust_eh_personality", b"hirsel_core_rt"):
+                with self.subTest(marker=marker):
+                    _write_fake_elf(binary, b"/libhirsel_core_rt.a\0" + marker)
+                    self.assertTrue(hirsel_test._detect_rust_markers(binary))
+
+    def test_version_must_identify_a_successful_producer_without_conflicting_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "hirsel"
+            _write_fake_elf(binary, b"native")
+            for envelope in ({"v": 2, "command": "version", "exit": 1, "result": {}},
+                             {"v": 2, "command": "version", "exit": 0, "result": {
+                                 "version": "dev", "producer_kind": "rust-free", "producer": "rust-built"}}):
+                proc = unittest.mock.Mock(returncode=0, stdout=json.dumps(envelope))
+                with patch.object(hirsel_test.subprocess, "run", return_value=proc):
+                    with self.assertRaises(hirsel_test.Refused):
+                        hirsel_test.inspect_producer(binary, expect_producer="rust-free")
 
     def test_refuses_sha_mismatch_expect_mismatch_conflict_symlink_and_missing_harness(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,6 +298,9 @@ class SelectionAndVerdictTest(unittest.TestCase):
         with patch.object(hirsel_test.subprocess, "run", return_value=empty_list):
             with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
                 hirsel_test.list_definitions(["hirsel", "test", "--all"], ROOT, {})
+            with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
+                hirsel_test.select_definitions(["hirsel", "test", "--all"], ROOT, {}, shard=None,
+                                               exact=("unknown",), filters=(), list_only=True)
 
         three_list = unittest.mock.Mock(
             returncode=0,
@@ -393,6 +416,84 @@ class SelectionAndVerdictTest(unittest.TestCase):
                 )
             self.assertEqual(rc_mis, 1)
             self.assertTrue(any("selection mismatch" in p for p in receipt_mis["problems"]))
+
+    def test_incomplete_or_contradictory_evidence_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, producer = self._setup_pkg(root)
+            name = "store@1/store/test"
+            executed = {"definition": name, "source": "executed", "passed": True, "wall_ms": 1}
+            for row, passed in [
+                (executed, False), (dict(executed, source="checked"), True),
+                (dict(executed, incomplete=True), False), (dict(executed, refusal=True), True),
+            ]:
+                def native(cmd, **kwargs):
+                    kwargs["stdout"].write(_report_envelope([row], passed=passed))
+                    return unittest.mock.Mock(returncode=0)
+
+                with self.subTest(row=row), patch.object(hirsel_test.subprocess, "run", side_effect=native):
+                    rc, receipt = hirsel_test.run_selection(
+                        root=root, hirsel=hirsel, producer=producer, package="core/programs/store",
+                        backend="direct", exact=(name,), allow_known_reds=True,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(receipt["problems"])
+
+    def test_native_refusals_survive_list_and_execution_in_a_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, producer = self._setup_pkg(root)
+            (root / "core/programs/runner").mkdir()
+            (root / "core/programs/runner/hirsel.hcfg").touch()
+            error = {"code": "check_refused", "message": "missing --grant Tasks"}
+            diagnostic = {"kind": "compiler", "severity": "error", **error}
+            refused = json.dumps({
+                "v": 2, "command": "test", "exit": 1, "result": None,
+                "diagnostics": [diagnostic], "error": error,
+            }) + "\n"
+
+            def native(cmd, **kwargs):
+                if cmd[1] == "version":
+                    return _version_result()
+                if cmd[1] == "config":
+                    self.assertEqual(cmd, [str(hirsel), "config", "export", "./hirsel.hcfg", "--json"])
+                    policy = {"case": "Some", "fields": [{
+                        "grants": [{"case": "Clock"}, {"case": "Net"}],
+                        "runs": [["other", {"grant_change": {"case": "Some", "fields": [
+                            {"case": "ReplaceNonDir", "fields": [[{"case": "Stderr"}, {"case": "Telemetry"}]]}
+                        ]}}]],
+                    }]}
+                    result = {"value": {"name": "runner", "version": "1.0.0", "tests": policy}}
+                    return unittest.mock.Mock(returncode=0, stdout=json.dumps({"v": 2, "result": result}))
+                if "--list" in cmd:
+                    return unittest.mock.Mock(returncode=1, stdout=refused, stderr="")
+                self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--grant"],
+                                 ["Stdout", "Clock", "Stderr"])
+                self.assertEqual(cmd[cmd.index("--test-cache") + 1], "target/test-cache")
+                self.assertEqual(kwargs["cwd"], root)
+                self.assertIn(hirsel_test.RUNNER_FRONT_WATCH_DEF, cmd)
+                kwargs["stdout"].write(refused)
+                return unittest.mock.Mock(returncode=1)
+
+            report = root / "report.json"
+            with patch.object(hirsel_test.subprocess, "run", side_effect=native):
+                rc = hirsel_test.main([
+                    "--root", str(root), "--hirsel", str(hirsel), "--hirsel-sha256", producer["sha256"],
+                    "--expect-producer", "rust-free", "--suite", "runner-direct", "--suite",
+                    "runner-front-watch-direct", "--grant", "Stdout", "--report", str(report), "--allow-known-reds",
+                    "--test-cache", str(root / "target/test-cache"),
+                ])
+            self.assertEqual(rc, 1)
+            first, second = json.loads(report.read_text())["runs"]
+            self.assertEqual(first["selection_mode"], "discovery")
+            self.assertEqual(second["selected_definitions"], [hirsel_test.RUNNER_FRONT_WATCH_DEF])
+            for receipt in (first, second):
+                self.assertEqual(receipt["error"], error)
+                self.assertEqual(receipt["diagnostics"], [diagnostic])
+                self.assertEqual(receipt["new_red_labels"], ["law:runner@1:infra"])
+                self.assertEqual(receipt["counts"]["executed"], 0)
+                self.assertEqual(receipt["counts"]["refusal_failed"], 0)
+                self.assertIn("missing --grant Tasks", receipt["problems"][0])
 
     def test_store_crash_sim_repeats_and_checks_native_traces(self):
         with tempfile.TemporaryDirectory() as tmp:
