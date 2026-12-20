@@ -34,6 +34,6 @@ cp tools/sdk-dist/{cli.hcfg,main.hirsel,live.hirsel,probe.hirsel,bundles.hirsel,
 mv "$app/cli.hcfg" "$app/hirsel.hcfg"
 cp tools/distribution/*.hirsel tools/sdk-bindings/*.hirsel \
     tools/sdk-compute/{loader,loader_laws,templates}.hirsel \
-    tools/self-hosting/{prepared_sdk_manifest,prepared_sdk_publish,hirsel_install_catalog,hirsel_install_statements,hirsel_install_transaction}.hirsel \
+    tools/self-hosting/{prepared_sdk_manifest,prepared_sdk_publish,prepared_sdk_web,hirsel_install_catalog,hirsel_install_statements,hirsel_install_transaction}.hirsel \
     core/programs/runner/runner-manifest.hirsel \
     compiler/hirsel-guest-eval/{mcp_schema,mcp_schema_laws,sdk_*,compute_parity_plan,compute_parity_plan_laws}.hirsel "$app/"
