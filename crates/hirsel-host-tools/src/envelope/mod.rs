@@ -98,18 +98,6 @@ pub enum ContractMode {
     Wait,
 }
 
-impl ContractMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Plan => "plan",
-            Self::Submit => "submit",
-            Self::Execute => "execute",
-            Self::Wait => "wait",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {

@@ -4,12 +4,12 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
-pub const WORKERS: usize = 8;
-pub const QUEUE: usize = 64;
+pub(super) const WORKERS: usize = 8;
+pub(super) const QUEUE: usize = 64;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-pub struct Pool {
+struct Pool {
     state: Mutex<State>,
     ready: Condvar,
 }

@@ -232,7 +232,7 @@ pub fn outcome_text(status: ExitStatus) -> String {
     }
 }
 
-pub fn guest_exit(status: ExitStatus) -> i32 {
+fn guest_exit(status: ExitStatus) -> i32 {
     status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap())

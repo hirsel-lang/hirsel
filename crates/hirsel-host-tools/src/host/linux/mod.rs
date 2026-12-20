@@ -2,7 +2,6 @@ use std::{
     ffi::{CStr, OsString},
     fs::File,
     io,
-    num::NonZeroUsize,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{ffi::OsStringExt, net::UnixStream, process::CommandExt},
@@ -11,16 +10,8 @@ use std::{
     process::Command,
 };
 
-mod install;
-
-pub use install::{installed_executable, loaded_libraries};
-
 pub(super) fn runtime_root(uid: libc::uid_t) -> Option<PathBuf> {
     Some(Path::new("/run/user").join(uid.to_string()))
-}
-
-pub fn installation_linker(kit: &Path, _library: &Path) -> io::Result<PathBuf> {
-    Ok(kit.join("ld.lld"))
 }
 
 pub const CGROUPS: bool = true;
@@ -29,15 +20,6 @@ pub fn release_command(file: &File, executable: &Path) -> Command {
     let mut command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
     command.arg0(executable);
     command
-}
-
-pub fn clone_file(from: &mut File, to: &Path) -> io::Result<()> {
-    let mut to = File::create_new(to)?;
-    // SAFETY: FICLONE borrows both descriptors for the call.
-    if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } != 0 {
-        io::copy(from, &mut to)?;
-    }
-    Ok(())
 }
 
 pub fn reflink(to: &File, from: &File) -> bool {
@@ -74,13 +56,15 @@ pub fn private_descriptors() -> io::Result<()> {
     Ok(())
 }
 
-pub fn die_with_parent(command: &mut Command, signal: i32) {
+#[cfg(any(test, feature = "launch"))]
+pub(crate) fn guard_run_entry(command: &mut Command) {
+    command.env_remove("HIRSEL_HOST_PID");
     let parent = std::process::id();
     // SAFETY: these syscalls only set this child's parent-death signal and
     // inspect its parent, and run between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::getppid() as u32 != parent {
@@ -89,11 +73,6 @@ pub fn die_with_parent(command: &mut Command, signal: i32) {
             Ok(())
         });
     }
-}
-
-pub fn guard_run_entry(command: &mut Command) {
-    command.env_remove("HIRSEL_HOST_PID");
-    die_with_parent(command, libc::SIGKILL);
 }
 
 pub fn errno_ptr() -> *mut libc::c_int {
@@ -155,31 +134,6 @@ pub unsafe fn receive(fd: RawFd, header: &mut libc::msghdr) -> isize {
     unsafe { libc::recvmsg(fd, header, libc::MSG_CMSG_CLOEXEC) }
 }
 
-pub fn available_cpus() -> io::Result<NonZeroUsize> {
-    let mut mask = vec![0usize; 16];
-    loop {
-        // SAFETY: The kernel can write up to the allocated byte length to mask.
-        let status = unsafe {
-            libc::sched_getaffinity(
-                0,
-                std::mem::size_of_val(mask.as_slice()),
-                mask.as_mut_ptr().cast(),
-            )
-        };
-        if status == 0 {
-            let count = mask.iter().map(|word| word.count_ones() as usize).sum();
-            return NonZeroUsize::new(count)
-                .ok_or_else(|| io::Error::other("empty CPU affinity mask"));
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINVAL) {
-            return Err(error);
-        }
-        // A fixed cpu_set_t can be too small for the kernel's CPU mask.
-        mask.resize(mask.len() * 2, 0);
-    }
-}
-
 pub fn own_orphans() -> io::Result<()> {
     // SAFETY: this prctl only changes who adopts this process's descendants.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
@@ -192,28 +146,12 @@ pub fn fd_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())))
 }
 
-pub fn close_inherited_descriptors() {
-    // SAFETY: close_range only changes descriptor flags; it touches no memory.
-    unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        )
-    };
-}
-
 fn shared_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!(
         "/proc/{}/fd/{}",
         std::process::id(),
         fd.as_raw_fd()
     )))
-}
-
-pub fn current_image() -> io::Result<PathBuf> {
-    Ok(PathBuf::from("/proc/self/exe"))
 }
 
 pub struct SealedFile(File);
@@ -319,68 +257,6 @@ pub fn reopen(_parent: &File, _name: &CStr, opened: &File) -> io::Result<File> {
     })
 }
 
-pub fn resident_bytes() -> u64 {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
-        // SAFETY: sysconf reads a constant.
-        .map_or(0, |pages| {
-            pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
-        })
-}
-
-pub fn resident_split() -> Option<(u64, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name))?
-            .trim()
-            .strip_suffix("kB")?
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|kib| kib << 10)
-    };
-    Some((field("RssAnon:")?, field("RssFile:")?))
-}
-
-pub fn peak_resident_bytes() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage writes one rusage into the buffer.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    // SAFETY: the call succeeded, so the whole struct is written.
-    let usage = unsafe { usage.assume_init() };
-    (usage.ru_maxrss as u64) << 10
-}
-
-pub fn umask() -> io::Result<u32> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("Umask:"))
-        .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
-        .ok_or_else(|| io::Error::other("/proc/self/status names no umask"))
-}
-
-pub fn boot_clock_identity() -> Option<String> {
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
-    let namespace = std::fs::read_link("/proc/self/ns/time")
-        .ok()
-        .and_then(|link| link.into_os_string().into_string().ok());
-    super::clock_identity(boot.as_deref(), namespace.as_deref())
-}
-
-pub fn boot_clock() -> Option<(u64, u64)> {
-    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
-    let (seconds, hundredths) = uptime.split_whitespace().next()?.split_once('.')?;
-    let at =
-        seconds.parse::<u64>().ok()? * 1_000_000_000 + hundredths.parse::<u64>().ok()? * 10_000_000;
-    Some((at, at + 10_000_000))
-}
-
 pub fn cgroup_membership(pid: Option<libc::pid_t>) -> io::Result<String> {
     match pid {
         Some(pid) => std::fs::read_to_string(format!("/proc/{pid}/cgroup")),
@@ -425,16 +301,6 @@ pub fn prefault_capture(bytes: &mut [std::mem::MaybeUninit<u8>]) {
                 libc::MADV_POPULATE_WRITE,
             )
         };
-    }
-}
-
-/// Advise the kernel to drop clean page-cache pages for `file` so write-once
-/// cache packs do not accumulate in the cgroup's file cache. Never syncs.
-pub fn drop_page_cache(file: &File) {
-    // SAFETY: `file` is a valid open descriptor; POSIX_FADV_DONTNEED is an
-    // advisory hint that only drops clean pages and never blocks on I/O.
-    unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
 }
 

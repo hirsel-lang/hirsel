@@ -45,7 +45,7 @@ pub fn find_program(program: &Path, search: &OsStr) -> io::Result<PathBuf> {
     find_program_path(program, search)?.canonicalize()
 }
 
-pub fn find_program_path(program: &Path, search: &OsStr) -> io::Result<PathBuf> {
+fn find_program_path(program: &Path, search: &OsStr) -> io::Result<PathBuf> {
     if program.components().count() > 1 || program.is_absolute() {
         return std::path::absolute(program);
     }
@@ -78,16 +78,6 @@ fn check_runtime_directory(path: &Path, uid: libc::uid_t) -> io::Result<()> {
     ))
 }
 
-pub fn has_private_runtime_directory() -> bool {
-    // SAFETY: geteuid does not borrow any memory and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .is_some()
-        || runtime_root(uid).is_some_and(|path| check_runtime_directory(&path, uid).is_ok())
-}
-
 pub fn runtime_directory(name: &str) -> io::Result<PathBuf> {
     // SAFETY: geteuid does not borrow any memory and cannot fail.
     let uid = unsafe { libc::geteuid() };
@@ -105,19 +95,4 @@ pub fn runtime_directory(name: &str) -> io::Result<PathBuf> {
         .create(&path)?;
     check_runtime_directory(&path, uid)?;
     Ok(path)
-}
-
-pub fn clock_identity(boot: Option<&str>, namespace: Option<&str>) -> Option<String> {
-    let boot = boot?.trim();
-    let uuid = boot.len() == 36
-        && boot.char_indices().all(|(at, c)| {
-            if matches!(at, 8 | 13 | 18 | 23) {
-                c == '-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        });
-    let inode = namespace?.strip_prefix("time:[")?.strip_suffix(']')?;
-    let namespace = !inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit());
-    (uuid && namespace).then(|| format!("{boot} time:[{inode}]"))
 }

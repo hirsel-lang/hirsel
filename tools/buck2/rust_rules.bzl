@@ -194,7 +194,7 @@ def _codegen_flags(name):
 _FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
 _DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
 _FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
-_FAULT_PACKAGES = ["hirsel-cli-launcher", "hirsel-core-rt", "hirsel-pkg", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform"]
+_FAULT_PACKAGES = ["hirsel-cli-launcher", "hirsel-core-rt", "hirsel-pkg", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform"]
 
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
     if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:

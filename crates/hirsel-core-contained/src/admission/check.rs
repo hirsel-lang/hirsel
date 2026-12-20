@@ -5,14 +5,12 @@ use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, ValType, Vali
 use super::imports::{Bindings, ImportRow, walk};
 
 /// A module admitted against its content pin, shape, import bindings and
-/// reached headers, with its import table in binary order and the host state
-/// its bound targets agree on (FFI-12), `None` for unit state.
+/// reached headers, with its import table in binary order.
 pub struct CheckedModule<'a, T> {
     bytes: &'a [u8],
     lowered: Option<Vec<u8>>,
     private: Option<(String, String, u32, u32)>,
     pub imports: Vec<ImportRow<T>>,
-    pub state: Option<String>,
 }
 
 impl<'a, T> CheckedModule<'a, T> {
@@ -62,27 +60,6 @@ pub struct Names<'a> {
 /// against the host state the bound targets agree on. With no reached headers
 /// (`None`), it admits the module's pin, shape and import bindings, and leaves
 /// the exports to whatever reaches it.
-pub fn admit<'a, B: Bindings>(
-    bytes: &'a [u8],
-    pin: [u8; 32],
-    file: &str,
-    package: &str,
-    names: Names<'_>,
-    reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
-    bindings: &mut B,
-) -> Result<CheckedModule<'a, B::Target>, String> {
-    admit_with(
-        bytes,
-        pin,
-        file,
-        package,
-        names,
-        reached,
-        bindings,
-        super::Boundaries::default(),
-    )
-}
-
 pub fn admit_with<'a, B: Bindings>(
     bytes: &'a [u8],
     pin: [u8; 32],
@@ -217,7 +194,7 @@ pub fn admit_with<'a, B: Bindings>(
         }
         Ok(())
     };
-    let state = imports.first().and_then(|row| row.lanes.state.clone());
+    let state = imports.first().and_then(|row| row.lanes.state.as_deref());
     if names.owned && state.is_some() && exports.contains_key(initialize) {
         return Err(format!(
             "{module} cannot initialize an owned instance with borrowed host state"
@@ -261,14 +238,13 @@ pub fn admit_with<'a, B: Bindings>(
     let Some(Reached {
         exports: reached,
         loans,
-    }) = reached(state.as_deref())?
+    }) = reached(state)?
     else {
         return Ok(CheckedModule {
             private,
             lowered,
             bytes,
             imports,
-            state,
         });
     };
     for entry in &reached {
@@ -287,7 +263,6 @@ pub fn admit_with<'a, B: Bindings>(
         lowered,
         bytes,
         imports,
-        state,
     })
 }
 

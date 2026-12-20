@@ -9,6 +9,7 @@ macro_rules! refusal_codes {
         }
 
         impl RefusalCode {
+            #[cfg(test)]
             pub const ALL: &'static [Self] = &[
                 $( Self::$variant, )*
             ];
@@ -19,6 +20,7 @@ macro_rules! refusal_codes {
                 }
             }
 
+            #[cfg(test)]
             pub fn from_wire(value: &str) -> Option<Self> {
                 match value {
                     $( $wire => Some(Self::$variant), )*

@@ -1,8 +1,7 @@
 use std::{
-    ffi::{CStr, CString, OsStr, OsString},
+    ffi::{CStr, OsStr, OsString},
     fs::File,
     io,
-    num::NonZeroUsize,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -13,10 +12,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-
-mod install;
-
-pub use install::{installation_linker, installed_executable, loaded_libraries};
 
 pub(super) fn runtime_root(_uid: libc::uid_t) -> Option<PathBuf> {
     let mut bytes = [0u8; libc::MAXPATHLEN as usize];
@@ -38,28 +33,6 @@ pub fn release_command(_file: &File, executable: &Path) -> Command {
     Command::new(executable)
 }
 
-pub fn clone_file(from: &mut File, to: &Path) -> io::Result<()> {
-    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    };
-    let directory = File::open(parent)?;
-    let name = CString::new(name.as_bytes())?;
-    // SAFETY: both descriptors and the name stay live for the call; the clone
-    // creates `name` and refuses one that exists.
-    let rc =
-        unsafe { libc::fclonefileat(from.as_raw_fd(), directory.as_raw_fd(), name.as_ptr(), 0) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EEXIST) {
-        return Err(error);
-    }
-    let mut to = File::create_new(to)?;
-    io::copy(from, &mut to)?;
-    Ok(())
-}
-
 pub fn reflink(_to: &File, _from: &File) -> bool {
     false
 }
@@ -71,11 +44,8 @@ pub fn private_descriptors() -> io::Result<()> {
     Ok(())
 }
 
-/// Darwin has no parent-death signal; a Hirsel child watches its parent itself
-/// (`HIRSEL_HOST_PID`). Setting no pre-exec hook keeps `Command` on `posix_spawn`.
-pub fn die_with_parent(_command: &mut Command, _signal: i32) {}
-
-pub fn guard_run_entry(command: &mut Command) {
+#[cfg(any(test, feature = "launch"))]
+pub(crate) fn guard_run_entry(command: &mut Command) {
     command.env("HIRSEL_HOST_PID", std::process::id().to_string());
 }
 
@@ -172,10 +142,6 @@ pub unsafe fn receive(fd: RawFd, header: &mut libc::msghdr) -> isize {
     }
 }
 
-pub fn available_cpus() -> io::Result<NonZeroUsize> {
-    std::thread::available_parallelism()
-}
-
 pub fn own_orphans() -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -188,25 +154,6 @@ pub fn fd_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
     }
     let path = CStr::from_bytes_until_nul(&buffer).map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(PathBuf::from(OsString::from_vec(path.to_bytes().to_vec())))
-}
-
-pub fn close_inherited_descriptors() {
-    let Ok(listing) = std::fs::read_dir("/dev/fd") else {
-        return;
-    };
-    let open: Vec<RawFd> = listing
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&fd| fd > 2)
-        .collect();
-    for fd in open {
-        // SAFETY: F_SETFD only changes a descriptor flag; a descriptor the
-        // listing itself held is already closed and fails harmlessly.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-}
-
-pub fn current_image() -> io::Result<PathBuf> {
-    compiler_executable()
 }
 
 /// A file that, once sealed, no one can change: Darwin has no memfd, so it
@@ -345,94 +292,6 @@ pub fn reopen(parent: &File, name: &CStr, _opened: &File) -> io::Result<File> {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     })
-}
-
-/// This process's physical footprint in bytes (`proc_pid_rusage`'s
-/// `ri_phys_footprint`), 0 when it cannot be read. The footprint, not the
-/// resident size, is the measure a memory cap needs: on macOS 26.6 the pages
-/// mimalloc returns (`MADV_FREE_REUSABLE`) leave the footprint at once but stay
-/// resident until the kernel wants them, so a resident-size cap never fits.
-pub fn resident_bytes() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
-    // SAFETY: RUSAGE_INFO_V4 writes one rusage_info_v4 into the buffer.
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            usage.as_mut_ptr().cast(),
-        )
-    };
-    if rc != 0 {
-        return 0;
-    }
-    // SAFETY: the call succeeded, so the whole struct is written.
-    unsafe { usage.assume_init() }.ri_phys_footprint
-}
-
-pub fn resident_split() -> Option<(u64, u64)> {
-    None
-}
-
-pub fn peak_resident_bytes() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage writes one rusage into the buffer.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    // SAFETY: the call succeeded, so the whole struct is written.
-    let usage = unsafe { usage.assume_init() };
-    usage.ru_maxrss as u64
-}
-
-pub fn drop_page_cache(_file: &std::fs::File) {}
-
-/// This process's umask. Darwin has no call that only reads it, so this sets
-/// the mask and restores it at once; a file another thread creates in between
-/// is created under 0o077.
-pub fn umask() -> io::Result<u32> {
-    // SAFETY: umask only swaps the process's mask; the old one is restored.
-    let mask = unsafe {
-        let mask = libc::umask(0o077);
-        libc::umask(mask);
-        mask
-    };
-    Ok(u32::from(mask))
-}
-
-pub fn boot_clock_identity() -> Option<String> {
-    let mut uuid = [0u8; 64];
-    let mut len = uuid.len();
-    // SAFETY: the name is NUL-terminated and the kernel writes at most `len` bytes.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            uuid.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let uuid = CStr::from_bytes_until_nul(&uuid[..len])
-        .ok()?
-        .to_str()
-        .ok()?;
-    let well_formed = uuid.len() == 36
-        && uuid.char_indices().all(|(at, c)| {
-            if matches!(at, 8 | 13 | 18 | 23) {
-                c == '-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        });
-    well_formed.then(|| format!("darwin-boot:{uuid}"))
-}
-
-pub fn boot_clock() -> Option<(u64, u64)> {
-    let at = super::monotonic_ns().ok()?;
-    Some((at, at + 1_000))
 }
 
 pub fn cgroup_membership(_pid: Option<libc::pid_t>) -> io::Result<String> {

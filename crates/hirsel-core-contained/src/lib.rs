@@ -12,10 +12,8 @@ hirsel_guard::install!();
 
 #[cfg(feature = "admission")]
 pub mod admission;
-#[cfg(any(test, feature = "compile"))]
+#[cfg(feature = "compile")]
 pub mod compile;
-#[cfg(feature = "compute-run")]
-pub mod compute_run;
 #[cfg(feature = "load")]
 pub mod load;
 #[cfg(any(feature = "compile", feature = "load"))]
