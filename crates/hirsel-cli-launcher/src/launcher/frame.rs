@@ -1,7 +1,7 @@
 use super::Wire;
 use std::io::{self, Write};
 
-pub use crate::launcher::admit::protocol::MAX_FRAME;
+pub const MAX_FRAME: usize = hirsel_config_schema::launch::LAUNCHER_FRAME as usize;
 
 pub fn write_frame(out: &mut impl Write, value: &impl Wire) -> io::Result<()> {
     let body = value.encode();

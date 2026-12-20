@@ -1,4 +1,5 @@
 use super::{Attempt, Reader, Role, Wire, Writer, malformed};
+use hirsel_core_ids::launch::LaunchRoom;
 use hirsel_core_ids::launch::MAX_MOVE_ENVELOPE;
 use std::io;
 
@@ -124,21 +125,16 @@ pub struct ClassBound {
     pub front_origin: String,
     pub name: String,
     pub incarnation: u64,
-    pub room: crate::operator::ClassRoom,
+    pub room: LaunchRoom,
     pub tenant: String,
     pub hub: (String, u64),
 }
 
-impl crate::operator::ClassRoom {
-    pub(crate) fn launch_room(&self) -> hirsel_core_ids::launch::LaunchRoom {
-        use hirsel_core_ids::launch::LaunchRoom;
-        match self {
-            Self::Pool(name) => LaunchRoom::Pool(name.clone()),
-            Self::Process => LaunchRoom::Process,
-            Self::ScopedPool(max_pools) => LaunchRoom::ScopedPool(*max_pools),
-        }
-    }
-}
+session_wire!(LaunchRoom,"class room",w,r;
+    0 => Pool(name) { w.bytes(name.as_bytes()); } => Self::Pool(r.string()?),
+    1 => Process => Self::Process,
+    2 => ScopedPool(n) { w.u32(*n); } => Self::ScopedPool(r.u32()?),
+);
 
 impl Wire for ClassBound {
     fn put(&self, w: &mut Writer) {
@@ -168,7 +164,7 @@ impl Wire for ClassBound {
             front_origin: r.string()?,
             name: r.string()?,
             incarnation: r.u64()?,
-            room: crate::operator::ClassRoom::get(r)?,
+            room: LaunchRoom::get(r)?,
             tenant: r.string()?,
             hub: (r.string()?, r.u64()?),
         })
@@ -251,29 +247,6 @@ impl Wire for Seat {
             bucket: r.string()?,
             prefix: r.string()?,
         })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodePrefix {
-    pub seat: Seat,
-    pub prior: Vec<Vec<u8>>,
-}
-
-impl Wire for CodePrefix {
-    fn put(&self, w: &mut Writer) {
-        self.seat.put(w);
-        w.len(self.prior.len());
-        for recipe in &self.prior {
-            w.bytes(recipe);
-        }
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        let seat = Seat::get(r)?;
-        let n = r.count(4)?;
-        let prior = (0..n).map(|_| r.bytes()).collect::<io::Result<_>>()?;
-        Ok(Self { seat, prior })
     }
 }
 
@@ -592,7 +565,7 @@ impl Wire for End {
             w.option(report, |w, &due| w.u64(due));
         });
         w.bool(self.readable);
-        self.oom_kills.put(w);
+        w.option(&self.oom_kills, |w, v| w.u64(*v));
         w.bool(self.ordered_stop);
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -600,7 +573,7 @@ impl Wire for End {
             status: Status::get(r)?,
             report: r.option(|r| r.option(Reader::u64))?,
             readable: r.bool()?,
-            oom_kills: Wire::get(r)?,
+            oom_kills: r.option(Reader::u64)?,
             ordered_stop: r.bool()?,
         })
     }

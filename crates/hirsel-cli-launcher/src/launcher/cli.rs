@@ -39,10 +39,54 @@ pub(super) fn preflight_child(state: &Path, root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launcher::session::Wire;
-    use crate::operator::{Answer, Ask};
+    use crate::launcher::session::{Reader, Writer, malformed};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    const IDENTIFY: u32 = 10;
+    const PINNED: u32 = 11;
+    const QUOTA_CLEAR: u32 = 58;
+    const CATALOG: u32 = 9;
+    const ERROR: u32 = 4;
+    const CONFLICT: u32 = 4;
+
+    fn exchange(socket: &mut UnixStream, request: &[u8]) -> io::Result<Vec<u8>> {
+        socket.write_all(&u32::try_from(request.len()).unwrap().to_le_bytes())?;
+        socket.write_all(request)?;
+        let mut size = [0; 4];
+        socket.read_exact(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        if size > 16 << 20 {
+            return Err(malformed("operator frame too large"));
+        }
+        let mut reply = vec![0; size];
+        socket.read_exact(&mut reply)?;
+        Ok(reply)
+    }
+
+    fn identify(state: &Path, timeout: Duration) -> io::Result<(UnixStream, u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(state)?;
+        if !meta.is_dir()
+            || meta.uid() != crate::operator::operator_uid()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut socket = crate::host::connect_socket(state, hirsel_pkg::bundled::OPERATOR_SOCKET)?;
+        if hirsel_host_tools::peer_uid(&socket)? != crate::operator::operator_uid() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        socket.set_read_timeout(Some(timeout))?;
+        let reply = exchange(&mut socket, &IDENTIFY.to_le_bytes())?;
+        let mut reader = Reader::new(&reply);
+        if reader.u32()? != CATALOG || reply.len() != 20 {
+            return Err(malformed("expected catalog identity"));
+        }
+        Ok((socket, reader.u64()?, reader.u64()?))
+    }
 
     struct DevLauncher(Child);
 
@@ -91,13 +135,8 @@ mod tests {
             );
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Ok(mut conn) = crate::operator::connect(&state) {
-                    conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                    if conn.send(&Ask::Identify).is_ok()
-                        && matches!(conn.recv(), Ok(Some(Answer::Catalog(..))))
-                    {
-                        return host;
-                    }
+                if identify(&state, Duration::from_secs(1)).is_ok() {
+                    return host;
                 }
                 assert!(host.0.try_wait().unwrap().is_none(), "dev launcher exited");
                 assert!(Instant::now() < deadline, "operator socket did not answer");
@@ -210,28 +249,20 @@ mod tests {
             })
         );
         {
-            let mut socket = crate::operator::connect(&state).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            socket.send(&Ask::Identify).unwrap();
-            let Some(Answer::Catalog(hi, lo)) = socket.recv().unwrap() else {
-                panic!("expected catalog identity");
-            };
-            socket
-                .send(&Ask::Pinned(
-                    hi,
-                    lo ^ 1,
-                    Ask::QuotaClear("orders".into()).encode(),
-                ))
-                .unwrap();
-            assert_eq!(
-                socket.recv().unwrap(),
-                Some(Answer::Error(
-                    crate::operator::Class::Conflict,
-                    "catalog identity changed".into(),
-                )),
-            );
+            let (mut socket, hi, lo) = identify(&state, Duration::from_secs(2)).unwrap();
+            let mut clear = Writer::default();
+            clear.u32(QUOTA_CLEAR);
+            clear.bytes(b"orders");
+            let mut request = Writer::default();
+            request.u32(PINNED);
+            request.u64(hi);
+            request.u64(lo ^ 1);
+            request.bytes(&clear.0);
+            let mut expected = Writer::default();
+            expected.u32(ERROR);
+            expected.u32(CONFLICT);
+            expected.bytes(b"catalog identity changed");
+            assert_eq!(exchange(&mut socket, &request.0).unwrap(), expected.0);
         }
         assert_eq!(get()["result"], saved["result"]);
         drop(host);

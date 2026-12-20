@@ -104,7 +104,7 @@ pub(super) fn checkpoint_rights(
     tenant: Option<&str>,
 ) -> io::Result<Vec<SecretRight>> {
     use crate::operator_cli::store_process::{
-        BackupRight, custody_scope, is_recording_or_replaying, resolve_backup_right,
+        custody_scope, is_recording_or_replaying, resolve_backup_right,
     };
     if is_recording_or_replaying() {
         return Ok(Vec::new());
@@ -112,7 +112,7 @@ pub(super) fn checkpoint_rights(
     let Some(custody) = custody_scope(state, tenant)? else {
         return Ok(Vec::new());
     };
-    let mut key = resolve_backup_right(&Vault::at(state), BackupRight::Seal)?;
+    let mut key = resolve_backup_right(&Vault::at(state))?;
     let signer = hirsel_core_ids::hex::encode(&custody.signer);
     key.label = label(FLEET_SEAT, SEAT_CHECKPOINT_KEY);
     Ok(vec![

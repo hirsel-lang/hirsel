@@ -348,27 +348,6 @@ impl Journal {
         events
     }
 
-    /// Sends fork links behind every journal transfer because the helper takes
-    /// transfers in order and drops unread older datagrams.
-    pub(super) fn offer_fork(&mut self, links: usize) -> io::Result<(Seat, u64, Vec<UnixStream>)> {
-        let running = self
-            .running
-            .as_ref()
-            .filter(|r| r.confirmed && self.waiting.is_empty() && self.in_flight.is_empty())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-        let (mut workers, mut helpers) = (Vec::new(), Vec::new());
-        for _ in 0..links {
-            let (worker, helper) = UnixStream::pair()?;
-            workers.push(worker);
-            helpers.push(helper);
-        }
-        let transfer = self.next_transfer;
-        let fds: Vec<_> = helpers.iter().map(|h| h.as_fd()).collect();
-        running.start.transfer(transfer, &fds)?;
-        self.next_transfer += 1;
-        Ok((running.home.clone(), transfer, workers))
-    }
-
     pub(super) fn decide(
         &mut self,
         transfer: u64,
@@ -536,7 +515,7 @@ impl<I: super::Images> super::Launcher<I> {
             StartCheck::Pending => return,
             StartCheck::Refused(why) => return self.emit(Event::Refused(child, why)),
             StartCheck::Ready(ChildProgram::Application(image, _)) if claim => {
-                if image.services.handover.is_none() || image.place().is_some() {
+                if image.services.handover.is_none() {
                     self.supervisor.release_claim(&child);
                     return self.emit(Event::Refused(
                         child,
@@ -615,17 +594,7 @@ impl<I: super::Images> super::Launcher<I> {
         for child in released {
             self.supervisor.release_claim(&child);
         }
-        self.journal_changed(&events);
         self.session.extend(events);
-    }
-
-    fn journal_changed(&mut self, events: &[Event]) {
-        if events
-            .iter()
-            .any(|e| matches!(e, Event::JournalEnded(..) | Event::JournalConnected(_)))
-        {
-            self.end_fork_offer();
-        }
     }
 
     pub(super) fn journal_decision(&mut self, transfer: u64, child: Child, reason: Option<String>) {
@@ -655,7 +624,6 @@ impl<I: super::Images> super::Launcher<I> {
         for child in journal_released {
             self.supervisor.release_claim(&child);
         }
-        self.journal_changed(&journal_events);
         self.session.extend(journal_events);
         Ok(())
     }

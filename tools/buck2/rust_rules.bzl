@@ -440,7 +440,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
         deps = deps + [":data-decode-entry", ":embed-defaults"]
     decode = package_name == "hirsel-pack" or name in [
         "hirsel-core-rt-unittest", "hirsel-core-rt-test-compiler_input",
-        "hirsel-cli-launcher-unittest",
     ]
     harness = name + "-harness"
     bin_exe_dir = "{}/{}".format(BIN_EXE_DIR, harness)

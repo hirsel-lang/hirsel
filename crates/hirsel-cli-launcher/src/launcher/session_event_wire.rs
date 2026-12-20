@@ -35,21 +35,6 @@ session_wire!(SiteStatus, "site status", w, r;
     } => Self::Served(r.bytes()?, r.u64()?, r.u64()?, r.bytes()?, r.string()?),
 );
 
-impl Wire for Work {
-    fn put(&self, w: &mut Writer) {
-        w.u64(self.app_partitions_lowered);
-        w.u64(self.installed_object_reads);
-        w.u64(self.std_lowered);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            app_partitions_lowered: r.u64()?,
-            installed_object_reads: r.u64()?,
-            std_lowered: r.u64()?,
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TailOutcome {
     Records {
@@ -90,218 +75,6 @@ impl Wire for TailOutcome {
             2 => Ok(Self::Stopped),
             _ => Err(malformed("tail outcome tag")),
         }
-    }
-}
-
-/// A package dev service argument (`launcher.ServiceArg`): literal text, or a typed
-/// endpoint of the checked App that the dev Catalog resolves to text before launch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServiceArg {
-    Text(String),
-    Endpoint(EndpointValue),
-}
-
-/// `launcher.EndpointProtocol`, in its variant order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndpointProtocol {
-    Http,
-    Stream,
-    Datagram,
-    Runner,
-    Turn,
-}
-
-/// `launcher.EndpointBinding`, in its variant order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndpointBinding {
-    Absent,
-    External,
-    Session,
-    Contract,
-}
-
-/// `launcher.EndpointValue`: `consumer` and `provider` are App member keys, each the name
-/// of its dev group.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EndpointValue {
-    pub consumer: String,
-    pub slot: String,
-    pub provider: String,
-    pub export: String,
-    pub address: String,
-    pub protocol: EndpointProtocol,
-    pub required: bool,
-    pub source: EndpointBinding,
-}
-
-impl Wire for ServiceArg {
-    fn put(&self, w: &mut Writer) {
-        match self {
-            Self::Text(text) => {
-                w.u32(0);
-                w.bytes(text.as_bytes());
-            }
-            Self::Endpoint(e) => {
-                w.u32(1);
-                for text in [&e.consumer, &e.slot, &e.provider, &e.export, &e.address] {
-                    w.bytes(text.as_bytes());
-                }
-                w.u32(e.protocol as u32);
-                w.bool(e.required);
-                w.u32(e.source as u32);
-            }
-        }
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        match r.u32()? {
-            0 => Ok(Self::Text(r.string()?)),
-            1 => Ok(Self::Endpoint(EndpointValue {
-                consumer: r.string()?,
-                slot: r.string()?,
-                provider: r.string()?,
-                export: r.string()?,
-                address: r.string()?,
-                protocol: match r.u32()? {
-                    0 => EndpointProtocol::Http,
-                    1 => EndpointProtocol::Stream,
-                    2 => EndpointProtocol::Datagram,
-                    3 => EndpointProtocol::Runner,
-                    4 => EndpointProtocol::Turn,
-                    _ => return Err(malformed("endpoint protocol")),
-                },
-                required: r.bool()?,
-                source: match r.u32()? {
-                    0 => EndpointBinding::Absent,
-                    1 => EndpointBinding::External,
-                    2 => EndpointBinding::Session,
-                    3 => EndpointBinding::Contract,
-                    _ => return Err(malformed("endpoint binding")),
-                },
-            })),
-            _ => Err(malformed("service argument")),
-        }
-    }
-}
-
-/// One Bucket founder dispatch. Place 0 plans on the parent with read-only keys;
-/// Place P founds the reserved child with a grant for exactly `keys`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BucketFounderRequest {
-    pub source: Child,
-    pub target: Group,
-    pub attempt: Attempt,
-    pub generation: u64,
-    pub parent: u64,
-    pub place: u64,
-    pub tenant: String,
-    pub image: Vec<u8>,
-    pub keys: Vec<String>,
-    pub job: Vec<u8>,
-    pub pool: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutFounderRequest {
-    pub target: Group,
-    pub attempt: Attempt,
-    pub generation: u64,
-    pub place: u64,
-    pub tenant: String,
-    pub image: Vec<u8>,
-    pub keys: Vec<String>,
-    pub job: Vec<u8>,
-    pub pool: String,
-    pub cut: String,
-}
-
-impl Wire for CutFounderRequest {
-    fn put(&self, w: &mut Writer) {
-        self.target.put(w);
-        self.attempt.put(w);
-        w.u64(self.generation);
-        w.u64(self.place);
-        w.bytes(self.tenant.as_bytes());
-        w.bytes(&self.image);
-        w.strings(&self.keys);
-        w.bytes(&self.job);
-        w.bytes(self.pool.as_bytes());
-        w.bytes(self.cut.as_bytes());
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            target: Group::get(r)?,
-            attempt: Attempt::get(r)?,
-            generation: r.u64()?,
-            place: r.u64()?,
-            tenant: r.string()?,
-            image: r.bytes()?,
-            keys: r.strings()?,
-            job: r.bytes()?,
-            pool: r.string()?,
-            cut: r.string()?,
-        })
-    }
-}
-
-impl Wire for ForkPointRequest {
-    fn put(&self, w: &mut Writer) {
-        self.source.put(w);
-        self.target.put(w);
-        self.attempt.put(w);
-        w.u64(self.generation);
-        w.u64(self.place);
-        w.bytes(self.tenant.as_bytes());
-        w.bytes(&self.image);
-        w.bytes(&self.selection);
-        w.bytes(self.pool.as_bytes());
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            source: Child::get(r)?,
-            target: Group::get(r)?,
-            attempt: Attempt::get(r)?,
-            generation: r.u64()?,
-            place: r.u64()?,
-            tenant: r.string()?,
-            image: r.bytes()?,
-            selection: r.bytes()?,
-            pool: r.string()?,
-        })
-    }
-}
-
-impl Wire for BucketFounderRequest {
-    fn put(&self, w: &mut Writer) {
-        self.source.put(w);
-        self.target.put(w);
-        self.attempt.put(w);
-        w.u64(self.generation);
-        w.u64(self.parent);
-        w.u64(self.place);
-        w.bytes(self.tenant.as_bytes());
-        w.bytes(&self.image);
-        w.strings(&self.keys);
-        w.bytes(&self.job);
-        w.bytes(self.pool.as_bytes());
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            source: Child::get(r)?,
-            target: Group::get(r)?,
-            attempt: Attempt::get(r)?,
-            generation: r.u64()?,
-            parent: r.u64()?,
-            place: r.u64()?,
-            tenant: r.string()?,
-            image: r.bytes()?,
-            keys: r.strings()?,
-            job: r.bytes()?,
-            pool: r.string()?,
-        })
     }
 }
 
@@ -555,102 +328,11 @@ session_wire!(Event, "event tag", w, r;
         c.put(w);
         w.bytes(answer);
     } => Self::Answered(Child::get(r)?, r.bytes()?),
-    13 => Need(a, keys, last) {
-        a.put(w);
-        put_wanted(w, keys);
-        w.bool(*last);
-    } => Self::Need(Attempt::get(r)?, get_wanted(r)?, r.bool()?),
-    14 => Admitted(a, root, summary, display) {
-        a.put(w);
-        w.bytes(root);
-        summary.put(w);
-        w.bytes(display.as_bytes());
-    } => Self::Admitted(
-        Attempt::get(r)?,
-        r.bytes()?,
-        Summary::get(r)?,
-        r.string()?,
-    ),
-    15 => Assembled(a, key, digest, fetch, assembly, work) {
-        a.put(w);
-        w.bytes(key);
-        w.bytes(digest);
-        w.u64(*fetch);
-        w.u64(*assembly);
-        work.put(w);
-    } => Self::Assembled(
-        Attempt::get(r)?,
-        r.bytes()?,
-        r.bytes()?,
-        r.u64()?,
-        r.u64()?,
-        Work::get(r)?,
-    ),
-    16 => AdmissionFailed(a, failure) {
-        a.put(w);
-        let (tag, why) = match failure {
-            Failure::ImageFull(bound) => { w.u32(8); w.u64(*bound); return; },
-            Failure::AdmissionBusy => { w.u32(9); return; },
-            Failure::MissingRecipe(root) => { w.u32(10); w.bytes(root); return; },
-            Failure::CodeMissing(root, why) => { w.u32(11); w.bytes(root); w.bytes(why.as_bytes()); return; },
-            Failure::Denied(why) => (0, why),
-            Failure::Invalid(why) => (1, why),
-            Failure::Unassembled(why) => (2, why),
-            Failure::Uncompiled(why) => (3, why),
-            Failure::Limited(child, limit, detail) => {
-                w.u32(4);
-                child.put(w);
-                limit.put(w);
-                w.bytes(detail.as_bytes());
-                return;
-            }
-            Failure::Red(rows) => {
-                w.u32(5);
-                w.strings(rows);
-                return;
-            }
-            Failure::GateLost(why) => (6, why),
-            Failure::Pack7 { row, symbol, class } => {
-                w.u32(7);
-                w.u32(*row);
-                w.bytes(symbol.as_bytes());
-                w.bytes(class.as_bytes());
-                return;
-            }
-        };
-        w.u32(tag);
-        w.bytes(why.as_bytes());
-    } => Self::AdmissionFailed(
-        Attempt::get(r)?,
-        match r.u32()? {
-            0 => Failure::Denied(r.string()?),
-            1 => Failure::Invalid(r.string()?),
-            2 => Failure::Unassembled(r.string()?),
-            3 => Failure::Uncompiled(r.string()?),
-            4 => Failure::Limited(PublishChild::get(r)?, PublishLimit::get(r)?, r.string()?),
-            5 => Failure::Red(r.strings()?),
-            6 => Failure::GateLost(r.string()?),
-            7 => Failure::Pack7 {
-                row: r.u32()?,
-                symbol: r.string()?,
-                class: r.string()?,
-            },
-            8 => Failure::ImageFull(r.u64()?),
-            9 => Failure::AdmissionBusy,
-            10 => Failure::MissingRecipe(r.bytes()?),
-            11 => Failure::CodeMissing(r.bytes()?, r.string()?),
-            _ => return Err(malformed("admission failure tag")),
-        },
-    ),
     17 => CutoverResult(c, a, reply) {
         c.put(w);
         a.put(w);
         reply.put(w);
     } => Self::CutoverResult(Child::get(r)?, Attempt::get(r)?, HostReply::get(r)?),
-    18 => RecoveredAssembly(a,k,d,f,b,work,proof) {
-        a.put(w); w.bytes(k); w.bytes(d); w.u64(*f); w.u64(*b); work.put(w); w.bytes(proof);
-    } => Self::RecoveredAssembly(Attempt::get(r)?,r.bytes()?,r.bytes()?,r.u64()?,r.u64()?,Work::get(r)?,r.bytes()?),
-    19 => StoreDeleted(name) { w.bytes(name.as_bytes()); } => Self::StoreDeleted(r.string()?),
     20 => PlacesAsked(child, n, param, frame) {
         child.put(w);
         w.u64(*n);
@@ -671,22 +353,8 @@ session_wire!(Event, "event tag", w, r;
         w.u64(*incarnation);
         end.put(w);
     } => Self::JournalEnded(r.u64()?, End::get(r)?),
-    26 => PublishAdmitted(a, root, summary, evidence) {
-        a.put(w); w.bytes(root); summary.put(w);
-        w.0.extend(evidence.encode().expect("an admitted receipt encodes"));
-    } => Self::PublishAdmitted(
-        Attempt::get(r)?,
-        r.bytes()?,
-        Summary::get(r)?,
-        hirsel_pkg::root_evidence::RootEvidence::decode(r.take(r.bytes.len() - r.at)?)
-            .map_err(malformed)?,
-    ),
-    27 => PublishAssembled(a, key, image_bytes, recipe_bytes, describe) {
-        a.put(w); w.bytes(key); w.u64(*image_bytes); w.u64(*recipe_bytes); w.bytes(describe);
-    } => Self::PublishAssembled(Attempt::get(r)?, r.bytes()?, r.u64()?, r.u64()?, r.bytes()?),
     28 => TelemetryRefusedSettings => Self::TelemetryRefusedSettings,
     29 => OperatorOffer(slot, key, pairing) { w.u64(*slot); w.bytes(key); w.bool(*pairing); } => Self::OperatorOffer(r.u64()?, r.bytes()?, r.bool()?),
-    30 => RestoreResult(conn, answer) { w.u64(*conn); w.bytes(answer); } => Self::RestoreResult(r.u64()?, r.bytes()?),
     31 => SeatStoreDeleted(place, generation, claim) { w.u64(*place); w.u64(*generation); w.bytes(claim); } => Self::SeatStoreDeleted(r.u64()?, r.u64()?, r.bytes()?),
     32 => AssetsNeed(a, digests, last) {
         a.put(w);
@@ -703,9 +371,6 @@ session_wire!(Event, "event tag", w, r;
     },
     33 => AssetsStaged(a, digest) { a.put(w); w.bytes(digest); }
         => Self::AssetsStaged(Attempt::get(r)?, r.bytes()?),
-    35 => CapturePart(a, offset, part, last) { a.put(w); w.u64(*offset); w.bytes(part); w.bool(*last); }
-        => Self::CapturePart(Attempt::get(r)?, r.u64()?, r.bytes()?, r.bool()?),
-    36 => CaptureFailed(a, why) { a.put(w); w.bytes(why.as_bytes()); } => Self::CaptureFailed(Attempt::get(r)?, r.string()?),
     37 => WorkloadsSampled(conn, samples) {
         w.u64(*conn);
         w.len(samples.len());
@@ -745,79 +410,12 @@ session_wire!(Event, "event tag", w, r;
         Self::EdgeRowsRefused(rows)
     },
     39 => CollectFailed => Self::CollectFailed,
-    46 => ForkReaped(s, t, a, g) { w.option(s, |w, v| v.put(w)); t.put(w); a.put(w); w.u64(*g); }
-        => Self::ForkReaped(r.option(Child::get)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
-    41 => ForkRan(a, g, j) { a.put(w); w.u64(*g); w.bytes(j); }
-        => Self::ForkRan(Attempt::get(r)?, r.u64()?, r.bytes()?),
-    40 => PlaceDropped(place, incarnation) { w.u64(*place); w.u64(*incarnation); }
-        => Self::PlaceDropped(r.u64()?, r.u64()?),
-    42 => DevRegister(sequence, member, listen) {
-        w.u64(*sequence); w.bytes(member.as_bytes()); w.bytes(listen.as_bytes());
-    } => Self::DevRegister(r.u64()?, r.string()?, r.string()?),
-    43 => DevLaunch(sequence, member, assembly, args, mode) {
-        w.u64(*sequence); w.bytes(member.as_bytes()); w.bytes(assembly);
-        w.len(args.len());
-        for arg in args { arg.put(w); }
-        mode.put(w);
-    } => {
-        let (sequence, member, assembly) = (r.u64()?, r.string()?, r.bytes()?);
-        let n = r.count(8)?;
-        let args = (0..n).map(|_| ServiceArg::get(r)).collect::<io::Result<_>>()?;
-        Self::DevLaunch(sequence, member, assembly, args, Mode::get(r)?)
-    },
-    44 => DevAccept(sequence, child, ready) {
-        w.u64(*sequence); child.put(w); ready.put(w);
-    } => Self::DevAccept(r.u64()?, Child::get(r)?, PlaceReady::get(r)?),
-    45 => DevEdit(sequence, child, command) {
-        w.u64(*sequence); child.put(w); command.put(w);
-    } => Self::DevEdit(r.u64()?, Child::get(r)?, HostCommand::get(r)?),
-    66 => DevPrepare(sequence, member, param, checked, approved) {
-        w.u64(*sequence); w.bytes(member.as_bytes()); w.option(param, |w, v| w.bytes(v.as_bytes()));
-        for lines in [checked, approved] {
-            w.len(lines.len());
-            for line in lines { line.put(w); }
-        }
-    } => {
-        let (sequence, member, param) = (r.u64()?, r.string()?, r.option(|r| r.string())?);
-        let mut lines = || (0..r.count(8)?)
-            .map(|_| crate::operator::ClassLine::get(r))
-            .collect::<io::Result<Vec<_>>>();
-        Self::DevPrepare(sequence, member, param, lines()?, lines()?)
-    },
-    62 => DevClasses(sequence, member, assembly, checked, approved) {
-        w.u64(*sequence); w.bytes(member.as_bytes()); w.bytes(assembly);
-        w.len(checked.len());
-        for (slot, line) in checked { w.u32(*slot); line.put(w); }
-        w.len(approved.len());
-        for line in approved { line.put(w); }
-    } => {
-        let (sequence, member, assembly) = (r.u64()?, r.string()?, r.bytes()?);
-        let n = r.count(8)?;
-        let checked = (0..n)
-            .map(|_| Ok((r.u32()?, crate::operator::ClassLine::get(r)?)))
-            .collect::<io::Result<_>>()?;
-        let n = r.count(8)?;
-        let approved = (0..n)
-            .map(|_| crate::operator::ClassLine::get(r))
-            .collect::<io::Result<_>>()?;
-        Self::DevClasses(sequence, member, assembly, checked, approved)
-    },
-    48 => ForkPointRead(a, g, raw) { a.put(w); w.u64(*g); w.bytes(raw); }
-        => Self::ForkPointRead(Attempt::get(r)?, r.u64()?, r.bytes()?),
-    49 => BucketForkFounded(a, g, p, raw) { a.put(w); w.u64(*g); w.u64(*p); w.bytes(raw); }
-        => Self::BucketForkFounded(Attempt::get(r)?, r.u64()?, r.u64()?, r.bytes()?),
     50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
     53 => AssetsAccepted(a) { a.put(w); } => Self::AssetsAccepted(Attempt::get(r)?),
-    54 => DescribedAssembly(a, key, digest, fetch, assembly, work, description) {
-        a.put(w); w.bytes(key); w.bytes(digest); w.u64(*fetch); w.u64(*assembly); work.put(w); w.bytes(description);
-    } => Self::DescribedAssembly(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?, Work::get(r)?, r.bytes()?),
     55 => PackagesStaged(a) { a.put(w); } => Self::PackagesStaged(Attempt::get(r)?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
-    52 => ForkLinkOffered(transfer, a, g, p, closure) {
-        w.u64(*transfer); a.put(w); w.u64(*g); w.u64(*p); w.strings(closure);
-    } => Self::ForkLinkOffered(r.u64()?, Attempt::get(r)?, r.u64()?, r.u64()?, r.strings()?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );

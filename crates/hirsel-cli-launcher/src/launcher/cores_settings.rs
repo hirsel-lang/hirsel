@@ -60,7 +60,7 @@ impl Leases {
         count: u32,
     ) -> io::Result<Option<&Path>> {
         let demand = if let Mode::Serving(_, serve) = &launch.mode {
-            let ceiling = launch.core_allowances.as_ref().map_or(0, |c| c.dedicated);
+            let ceiling = launch.core_allowances.unwrap_or(0);
             if count > ceiling || (ceiling != 0 && serve.room.pool().is_some()) {
                 return Err(io::Error::other(
                     "Cores requires an approved Process room allowance",

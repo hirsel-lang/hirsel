@@ -38,16 +38,7 @@ impl Images for TestImages {
         })
     }
 
-    fn for_image(&self, digest: [u8; 32]) -> Result<Image, String> {
-        self.resolve(digest)
-    }
-
-    fn collect(
-        &self,
-        _: &BTreeSet<[u8; 32]>,
-        _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
-        _: &mut dyn FnMut(),
-    ) -> std::io::Result<u64> {
+    fn collect(&self, _: &BTreeSet<[u8; 32]>, _: &mut dyn FnMut()) -> std::io::Result<u64> {
         Ok(0)
     }
 }

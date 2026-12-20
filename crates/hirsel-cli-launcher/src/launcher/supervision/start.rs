@@ -123,17 +123,12 @@ impl ChildSupervisor {
                 || self.draining.contains_key(child)
                 || self.failed_cleanup.contains_key(child)
                 || self.start_queue.contains_key(child)
-                || self.packs().any(|pack| pack.holds(child))
         };
         let gone: Vec<Child> = self.linked.keys().filter(|c| !held(c)).cloned().collect();
         for child in gone {
             self.linked.remove(&child);
         }
-        self.linked
-            .values()
-            .copied()
-            .chain(self.packs().flat_map(|pack| pack.replacement_generations()))
-            .collect()
+        self.linked.values().copied().collect()
     }
 
     pub(in crate::launcher) fn check_start(
@@ -249,8 +244,7 @@ impl ChildSupervisor {
                     if image.place
                         && !image.recording
                         && image.edge.is_none()
-                        && image.services.handover.is_none()
-                        && image.place().is_none() =>
+                        && image.services.handover.is_none() =>
                 {
                     StartCheck::Ready(ChildProgram::Application(image, false))
                 }
@@ -275,7 +269,7 @@ impl ChildSupervisor {
             }
         }
         if matches!(launch.mode, Mode::StoreControl(..)) {
-            if !self.bind_destination(launch, None) {
+            if !self.bind_destination(launch) {
                 self.release_claim(&child);
                 return StartCheck::Refused(Refusal::Held);
             }
@@ -308,7 +302,7 @@ impl ChildSupervisor {
                     self.release_claim(&child);
                     return StartCheck::Refused(Refusal::Image(why));
                 }
-                if !self.bind_destination(launch, Some(&image)) {
+                if !self.bind_destination(launch) {
                     self.release_claim(&child);
                     return StartCheck::Refused(Refusal::Held);
                 }
@@ -413,17 +407,16 @@ impl ChildSupervisor {
         program: ChildProgram,
         journal: Option<super::super::journal::SlotStreams>,
         pending_signal: Option<i32>,
-        notices: &mut Vec<ChildNotice>,
-    ) -> Option<StartResult> {
+    ) -> StartResult {
         let child = launch.child();
         if !self
             .fronts
             .dispatch_allowed(&child, launch.recording.is_some())
         {
-            return Some(Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Front wake withdrawn",
-            )));
+            ));
         }
         if launch.recording.is_some() {
             self.fronts.recorded.insert(child.clone());
@@ -434,33 +427,28 @@ impl ChildSupervisor {
         if let Mode::Reader(generation, _) = launch.mode {
             scratch.push(format!("reader-{generation}"));
         }
-        Some(match program {
+        match program {
             ChildProgram::Application(image, claimant) => {
                 let stream = if matches!(launch.mode, Mode::Serving(..)) {
                     let Some(binding) = self.listener(&launch.group).filter(|b| !b.retiring) else {
-                        return Some(Err(io::Error::other("serving binding is no longer live")));
+                        return Err(io::Error::other("serving binding is no longer live"));
                     };
                     if binding.stream.is_some()
                         && (self.group_serving_count(&launch.group) != 1
                             || !image.place
                             || image.edge.is_some()
-                            || image.place().is_some()
                             || image.recording
                             || pending_signal.is_some())
                     {
-                        return Some(Err(io::Error::other(
+                        return Err(io::Error::other(
                             "stream listener requires an exclusive live dedicated Place",
-                        )));
+                        ));
                     }
-                    match binding
+                    binding
                         .stream
                         .as_ref()
                         .map(|s| s.listener.as_fd().try_clone_to_owned())
-                        .transpose()
-                    {
-                        Ok(stream) => stream,
-                        Err(error) => return Some(Err(error)),
-                    }
+                        .transpose()?
                 } else {
                     None
                 };
@@ -471,13 +459,8 @@ impl ChildSupervisor {
                         let tree = self
                             .dev_dirs(&launch.group.name)
                             .and_then(|d| d.assets.as_ref());
-                        match tree
-                            .map(|t| t.root.as_fd().try_clone_to_owned())
-                            .transpose()
-                        {
-                            Ok(fd) => fd,
-                            Err(error) => return Some(Err(error)),
-                        }
+                        tree.map(|t| t.root.as_fd().try_clone_to_owned())
+                            .transpose()?
                     }
                     _ => {
                         let state = self.scratch.parent().expect("host state contains scratch");
@@ -486,32 +469,16 @@ impl ChildSupervisor {
                                 self.linked.insert(launch.child(), launch.generation);
                                 Some(tree)
                             }
-                            Err(why) => return Some(Err(io::Error::other(why))),
+                            Err(why) => return Err(io::Error::other(why)),
                         }
                     }
                 };
                 let state = self.scratch.parent().expect("host state contains scratch");
-                let settings =
-                    match self
-                        .cores
-                        .reserve(state, &launch, image.services.cores.unwrap_or(0))
-                    {
-                        Ok(path) => path.map(std::path::Path::to_owned),
-                        Err(error) => return Some(Err(error)),
-                    };
-                let supervision = match self.serving_evidence(&launch, &image, stream.is_some()) {
-                    Ok(value) => value,
-                    Err(error) => return Some(Err(error)),
-                };
-                let (launch, image, journal, assets) = self.start_packed(
-                    poll,
-                    launch,
-                    image,
-                    journal,
-                    assets,
-                    pending_signal,
-                    notices,
-                )?;
+                let settings = self
+                    .cores
+                    .reserve(state, &launch, image.services.cores.unwrap_or(0))?
+                    .map(std::path::Path::to_owned);
+                let supervision = self.serving_evidence(&launch, &image, stream.is_some())?;
                 let state = self.scratch.parent().expect("host state contains scratch");
                 let places = &self.places;
                 let place_live = &self.place_live;
@@ -538,7 +505,6 @@ impl ChildSupervisor {
                     stream,
                     supervision.as_ref(),
                     |dir, created| self.custody.spawning(&child, dir, created),
-                    self.pack_config.as_ref().map(|pack| pack.program()),
                     self.sinks.as_ref(),
                     self.bucket.as_ref(),
                     journal,
@@ -577,7 +543,7 @@ impl ChildSupervisor {
                     )
                 })
             }
-        })
+        }
     }
 
     fn store_control_program(&self) -> io::Result<PathBuf> {
@@ -700,10 +666,7 @@ impl ChildSupervisor {
     }
 
     pub(super) fn deliver_secrets(&mut self, child: &Child) {
-        let slot = if let Some(starting) = super::packed::starting_in(&mut self.named_packs, child)
-        {
-            &mut starting.secret_delivery
-        } else if let Some(process) = self
+        let slot = if let Some(process) = self
             .children
             .get_mut(child)
             .and_then(|kept| kept.process.as_mut())
@@ -784,9 +747,6 @@ impl ChildSupervisor {
     }
 
     fn deliver_signal(&mut self, child: &Child, signal: i32) -> bool {
-        if self.signal_packed(child, signal) {
-            return true;
-        }
         if let Some(kept) = self.children.get(child)
             && let Some(process) = &kept.process
             && let Some(running) = &process.child

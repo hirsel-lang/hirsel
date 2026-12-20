@@ -28,8 +28,14 @@ fn dns_wire_outputs_match_golden_and_refuse_invalid_inputs() {
     assert!(fleet_dns(&empty_state, &mut cmd).unwrap().is_none());
     assert_eq!(cmd.get_args().collect::<Vec<_>>(), [""]);
 
-    let bin = std::env::var_os("HIRSEL_FLEET_TEST_CONTROL")
-        .map(|d| std::path::PathBuf::from(d).join("fleet_control"));
+    let bin = std::env::var_os("HIRSEL_FLEET_TEST_CONTROL").map(|d| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(d)
+            .join("fleet_control")
+            .canonicalize()
+            .unwrap()
+    });
     let services = bin
         .as_deref()
         .map(|b| hirsel_host_tools::launch::services(b).unwrap());

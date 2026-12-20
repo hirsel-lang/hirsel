@@ -510,21 +510,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         common = {"manifest_dir": manifest_dir, "package_name": name, "version": package["version"], "edition": package["edition"]}
 
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
-            files_env = ({
-                              "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
-                              "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
-                              "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-native",
-                              "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
-                              "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:runtime-observed-pic",
-                              "HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE": "//:hirsel-core-rt-observed-record-archives[x86_64]",
-                              "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
-                              "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
-                              "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
-                          } if binary == "hirsel-cli-launcher-unittest"
-                          else None)
             return dict(data=test_data(binary, name, package_dir, src),
-                        files_env=(files_env or {}) | TEST_FILES_ENV.get(binary, {}) or None,
-                        native_tools=True if binary == "hirsel-cli-launcher-unittest" else None)
+                        files_env=TEST_FILES_ENV.get(binary))
         lib = next((t for t in package["targets"] if set(t["kind"]) & {"lib", "rlib", "staticlib"}), None)
         build = next((t for t in package["targets"] if t["kind"] == ["custom-build"]), None)
         build_script = None

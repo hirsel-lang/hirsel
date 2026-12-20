@@ -475,14 +475,9 @@ impl<I: super::Images> super::Launcher<I> {
     }
 
     pub(super) fn read_requests(&mut self) {
-        let backlogged = self.backlogged();
-        self.session.fill(backlogged);
-        while !self.backlogged() {
-            let Some(request) = self.session.next_request() else {
-                break;
-            };
+        self.session.fill(false);
+        while let Some(request) = self.session.next_request() {
             self.handle(request);
-            self.pump();
         }
     }
 

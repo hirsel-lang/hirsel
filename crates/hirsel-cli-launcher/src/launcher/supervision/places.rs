@@ -811,13 +811,9 @@ impl ChildSupervisor {
             None if hub => exchange::LinkSource::Hub,
             None => exchange::LinkSource::Host,
         };
-        let same = self
-            .named_packs
-            .values()
-            .any(|pack| pack.holds(caller) && pack.holds(&holder));
         let minted = match self.places_of(&holder) {
-            Some(stream) => stream.offer_link(registration, same, local.policy, source),
-            None if !same && local.policy == exchange::LinkPolicy::SamePack => Minted::Public,
+            Some(stream) => stream.offer_link(registration, false, local.policy, source),
+            None if local.policy == exchange::LinkPolicy::SamePack => Minted::Public,
             None => Minted::Refused(UNAVAILABLE),
         };
         match &minted {
@@ -842,13 +838,6 @@ impl ChildSupervisor {
                 kept.push((end, child.clone()));
             }
         };
-        for pack in self.named_packs.values_mut() {
-            for (child, prepared) in pack.starting.iter_mut() {
-                if let Some(stream) = prepared.places.as_mut() {
-                    abandon(child, stream);
-                }
-            }
-        }
         for (child, held) in self.children.iter_mut() {
             if let Some(stream) = held.process.as_mut().and_then(|p| p.places.as_mut()) {
                 abandon(child, stream);
@@ -885,11 +874,6 @@ impl ChildSupervisor {
     }
 
     pub(super) fn places_of(&mut self, child: &Child) -> Option<&mut PlacesStream> {
-        if let Some(stream) = super::packed::starting_in(&mut self.named_packs, child)
-            .and_then(|prepared| prepared.places.as_mut())
-        {
-            return Some(stream);
-        }
         self.children
             .get_mut(child)
             .and_then(|kept| kept.process.as_mut())

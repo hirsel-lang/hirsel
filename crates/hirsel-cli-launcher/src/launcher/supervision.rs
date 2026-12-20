@@ -17,28 +17,19 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub(super) enum GroupAdmitState {
-    Unknown,
-    Retiring,
-    Active,
-}
-
 mod control;
 mod custody;
-mod dev;
+mod destination;
 #[cfg(test)]
 mod fixtures;
 mod front;
 mod handover;
 mod listening;
-mod pack_slots;
-pub(super) mod packed;
-mod tail;
-pub(in crate::launcher) use pack_slots::PackSlots;
 mod pending;
 mod places;
 mod start;
 mod stderr;
+mod tail;
 pub(super) use places::PlacesStream;
 pub(super) use start::StartCheck;
 
@@ -157,14 +148,11 @@ pub(super) struct ChildSupervisor {
     custody: custody::Custody,
     group_live: FxHashMap<Group, usize>,
     group_serving: FxHashMap<Group, usize>,
-    destinations: FxHashMap<Group, pack_slots::Destination>,
+    destinations: FxHashMap<Group, destination::Destination>,
     tokens: FxHashMap<u64, WatchTarget>,
     places_deadlines: BTreeSet<(u64, Child)>,
     already_exited: Vec<Child>,
     fronts: front::Fronts,
-    pack_config: Option<std::sync::Arc<packed::PackConfig>>,
-    named_packs: std::collections::BTreeMap<crate::launcher::session::PoolId, packed::PackHost>,
-    pub(super) pack_slots: PackSlots,
     /// Package dev's members by group name, each with its own working directory and
     /// `<store>/app` directory; `None` outside package dev.
     pub(super) dev_members: Option<std::collections::BTreeMap<String, DevDirs>>,
@@ -236,9 +224,6 @@ impl ChildSupervisor {
             places_deadlines: BTreeSet::new(),
             already_exited: Vec::new(),
             fronts: front::Fronts::default(),
-            pack_config: None,
-            named_packs: Default::default(),
-            pack_slots: PackSlots::new(hirsel_config_schema::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
             dev_members: None,
             bucket: None,
             flight: None,
@@ -267,14 +252,6 @@ impl ChildSupervisor {
             hex::encode(group.name.as_bytes()),
             group.incarnation
         ))
-    }
-
-    pub(super) fn group_admit_state(&self, group: &Group) -> GroupAdmitState {
-        match self.listener(group) {
-            None => GroupAdmitState::Unknown,
-            Some(listener) if listener.retiring => GroupAdmitState::Retiring,
-            Some(_) => GroupAdmitState::Active,
-        }
     }
 
     pub(super) fn sample_workload(&self, child: Child) -> Option<WorkloadSample> {
@@ -459,12 +436,7 @@ impl ChildSupervisor {
             }
         }
         super::flight::Recorder::configure(self.flight.as_ref(), &mut launch);
-        let Some(started) =
-            self.start_program(poll, launch, program, journal, pending_signal, notices)
-        else {
-            return;
-        };
-        match started {
+        match self.start_program(poll, launch, program, journal, pending_signal) {
             Ok((spawn::StartOutcome::Started(spawned), prepared)) => {
                 self.finish_started_sync(poll, child, spawned, prepared, pending_signal, notices);
             }
@@ -752,7 +724,6 @@ impl ChildSupervisor {
         let mut arrivals = Vec::new();
         self.turn_ingress(poll, events, notices)?;
         self.expire_places_input()?;
-        self.turn_pack_host(events, notices)?;
 
         for event in events {
             match self.tokens.get(&event.token()) {
@@ -853,7 +824,6 @@ impl ChildSupervisor {
     }
 
     fn drain_endpoint(&mut self, child: &Child, notices: &mut Vec<ChildNotice>) {
-        let awaiting_dev_stage = self.awaiting_dev_stage(child);
         let Some(kept) = self.children.get_mut(child) else {
             return;
         };
@@ -865,21 +835,19 @@ impl ChildSupervisor {
             return;
         };
         let mut refused = false;
-        let mut staged = None;
         let flight = &mut self.flight;
         for mut reply in process.report.read(conn, &child.group.name, |reply| {
             super::flight::consume_reply(flight, end_reason, reply)
         }) {
             // An unsolicited, superseded, or guest-forged reply cannot authorize a development restart.
             if matches!(reply, HostReply::StageRestart(_))
-                || (matches!(
+                || matches!(
                     reply,
                     HostReply::StageDeclined(super::session::StageDecline::StartupKeyedRecovery)
-                ) && (!awaiting_dev_stage || staged.is_some()))
+                )
             {
                 reply = HostReply::Uncertain;
             }
-            staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Child(key, ..) = &reply {
                 front::wake_mark(key, 0, "launcher_lookup_answer");
             }
@@ -931,9 +899,6 @@ impl ChildSupervisor {
                 notices.push(ChildNotice::Reply(child.clone(), reply));
             }
         }
-        if let Some(accepted) = staged {
-            self.answer_packed(child, accepted);
-        }
         if refused {
             self.signal(child, libc::SIGKILL);
         }
@@ -973,5 +938,11 @@ impl ChildSupervisor {
         let oom_kills = running.oom_kills;
         let status = process.child.take().expect("a live child").finish()?;
         self.ended(child, status, oom_kills, notices)
+    }
+}
+
+impl ChildSupervisor {
+    pub(in crate::launcher) fn dev_dirs(&self, group: &str) -> Option<&DevDirs> {
+        self.dev_members.as_ref()?.get(group)
     }
 }

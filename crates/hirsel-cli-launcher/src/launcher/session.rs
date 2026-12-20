@@ -1,7 +1,6 @@
-use hirsel_code_admission::ObjectKey;
 use std::io;
 
-pub use super::{grants::Grants, package_staging::PackageRoot, places::InstallRefusal};
+pub use super::{package_staging::PackageRoot, places::InstallRefusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Attempt {
@@ -16,6 +15,14 @@ pub struct Group {
 }
 
 pub use child_wire::Role;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetAllowances {
+    pub tcp_kernel_bytes: u64,
+    pub udp_kernel_bytes: u64,
+    pub busy_poll_us: u32,
+    pub hw_timestamps: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Child {
@@ -34,8 +41,8 @@ pub struct Launch {
     pub place: Option<(u64, u64)>,
     pub seat: Option<(Seat, String)>,
     pub memory: Option<u64>,
-    pub core_allowances: Option<crate::operator::CoreAllowances>,
-    pub net_allowances: Option<crate::operator::NetAllowances>,
+    pub core_allowances: Option<u32>,
+    pub net_allowances: Option<NetAllowances>,
 }
 
 impl Launch {
@@ -327,19 +334,6 @@ impl Wire for ManifestFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkPointRequest {
-    pub source: Child,
-    pub target: Group,
-    pub attempt: Attempt,
-    pub generation: u64,
-    pub place: u64,
-    pub tenant: String,
-    pub image: Vec<u8>,
-    pub selection: Vec<u8>,
-    pub pool: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Hello,
     Bind(Group, String, String),
@@ -370,14 +364,9 @@ pub enum Request {
     Release(Attempt),
     CollectBegin,
     Collect(Vec<Vec<u8>>),
-    Admit(Group, Attempt, Input, Approvals, u64),
-    AdmitData(Attempt, Vec<u8>),
-    AdmitEnd(Attempt),
-    Assemble(Attempt, Option<CodePrefix>),
     CutoverAck(Child, Attempt),
     CollectAbort,
     SelectServing(Child, u64),
-    DeleteStore(String),
     PlacesAnswered(Child, u64, Vec<u8>),
     PlaceFound(String, Finding),
     StartLink(String, u64, u64, Vec<u8>),
@@ -385,7 +374,6 @@ pub enum Request {
     StartJournal(u64, String, String, String, String),
     JournalDecision(u64, Child, Option<String>),
     SuspendServing(Child),
-    RestoreOperation(u64, Vec<u8>),
     EraseSeat(u64, u64, Seat, Vec<u8>),
     StageAssets(
         Group,
@@ -397,26 +385,13 @@ pub enum Request {
     ),
     StageAssetsData(Attempt, Vec<u8>),
     StageAssetsEnd(Attempt),
-    StartCapture(Launch, Attempt, Vec<u8>),
-    ReadCapture(Attempt, u64, u64),
-    DropCapture(Attempt),
     SampleWorkloads(u64, Vec<Child>),
-    DropPlace(u64, u64),
-    RunFork(Group, Group, Attempt, u64, Vec<u8>),
-    ReapFork(Child, Group, Attempt, u64, u64, u64, bool, bool),
     /// A Dev request's answer: the child it started, the refusal ("" when accepted) and
     /// the member's persisted Place, whenever the request names a registered member.
     DevResult(u64, Option<Child>, String, Option<u64>),
     ReadHubBindings(Child),
-    ReadForkPoint(ForkPointRequest),
-    DrainForkReader(Option<Child>, Group, Attempt, u64),
-    FoundBucketFork(BucketFounderRequest),
-    FoundCutFork(CutFounderRequest),
     StagePackages(Attempt, Vec<PackageRoot>, Vec<[u8; 32]>),
     TailTelemetry(u64, Child, Vec<u8>, u64),
-    ForkLinkDecision(u64, Attempt, u64, Option<String>),
-    HoldAdmission(Attempt),
-    AssembleDescribe(Attempt, Option<CodePrefix>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,14 +474,7 @@ pub enum Event {
     Fenced,
     Collected(u64),
     Answered(Child, Vec<u8>),
-    Need(Attempt, Vec<ObjectKey>, bool),
-    Admitted(Attempt, Vec<u8>, Summary, String),
-    Assembled(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work),
-    DescribedAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work, Vec<u8>),
-    AdmissionFailed(Attempt, Failure),
     CutoverResult(Child, Attempt, HostReply),
-    RecoveredAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work, Vec<u8>),
-    StoreDeleted(String),
     PlacesAsked(Child, u64, String, Vec<u8>),
     PlaceLink(Child, String, String, u64),
     PlaceSought(String),
@@ -514,58 +482,20 @@ pub enum Event {
     JournalConnected(u64),
     JournalOffered(u64, Child),
     JournalEnded(u64, End),
-    PublishAdmitted(
-        Attempt,
-        Vec<u8>,
-        Summary,
-        hirsel_pkg::root_evidence::RootEvidence,
-    ),
-    PublishAssembled(Attempt, Vec<u8>, u64, u64, Vec<u8>),
     TelemetryRefusedSettings,
     OperatorOffer(u64, Vec<u8>, bool),
-    RestoreResult(u64, Vec<u8>),
     SeatStoreDeleted(u64, u64, Vec<u8>),
     AssetsNeed(Attempt, Vec<Vec<u8>>, bool),
     AssetsStaged(Attempt, Vec<u8>),
     AssetsFailed(Attempt, String),
-    CapturePart(Attempt, u64, Vec<u8>, bool),
-    CaptureFailed(Attempt, String),
     WorkloadsSampled(u64, Vec<WorkloadSample>),
     EdgeRowsRefused(Vec<EdgeRefused>),
     CollectFailed,
-    PlaceDropped(u64, u64),
-    ForkRan(Attempt, u64, Vec<u8>),
-    ForkReaped(Option<Child>, Group, Attempt, u64),
-    /// A dev member registers its group, named by its exact member key, with its listen
-    /// address.
-    DevRegister(u64, String, String),
-    DevLaunch(u64, String, Vec<u8>, Vec<ServiceArg>, Mode),
-    DevAccept(u64, Child, PlaceReady),
-    DevEdit(u64, Child, HostCommand),
-    /// A dev Hub member's checked class lines, each with its admitted Places
-    /// parameter slot in image `assembly`, and the lines its developer approved.
-    DevClasses(
-        u64,
-        String,
-        Vec<u8>,
-        Vec<(u32, crate::operator::ClassLine)>,
-        Vec<crate::operator::ClassLine>,
-    ),
-    DevPrepare(
-        u64,
-        String,
-        Option<String>,
-        Vec<crate::operator::ClassLine>,
-        Vec<crate::operator::ClassLine>,
-    ),
     InstalledHubBindings(Child, Vec<u8>),
-    ForkPointRead(Attempt, u64, Vec<u8>),
-    BucketForkFounded(Attempt, u64, u64, Vec<u8>),
     PlacesCancelled(Child, u64),
     TelemetryTailed(u64, TailOutcome),
     AssetsAccepted(Attempt),
     PackagesStaged(Attempt),
-    ForkLinkOffered(u64, Attempt, u64, u64, Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,19 +535,6 @@ pub use session_host::{
     SignedHorizonTime,
 };
 
-#[path = "admission.rs"]
-mod admission;
-pub use admission::{
-    Approvals, Failure, Green, Input, PublishChild, PublishLimit, PublishLimits, Summary,
-};
-
-/// One assembly's compilation work, as `launcher.Work` carries it.
-pub use hirsel_code_admission::trace::AssemblyWork as Work;
-
-#[path = "wanted.rs"]
-mod wanted;
-pub(crate) use wanted::*;
-
 macro_rules! session_wire {
     ($ty:ty, $error:literal, $w:ident, $r:ident;
         $($tag:literal => $variant:ident $(($($field:ident),+))? $($put:block)? => $get:expr),+ $(,)?
@@ -645,29 +562,6 @@ macro_rules! session_wire {
             }
         }
     };
-}
-
-impl Wire for Approvals {
-    fn put(&self, w: &mut Writer) {
-        w.bool(self.recording);
-        w.strings(&self.foreign);
-        w.strings(&self.exec);
-        w.option(&self.old, |w, old| w.bytes(old));
-        put_roots(w, &self.packages);
-        w.option(&self.publish, |w, publish| publish.put(w));
-        w.option(&self.room, |w, room| room.put(w));
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Approvals {
-            recording: r.bool()?,
-            foreign: r.strings()?,
-            exec: r.strings()?,
-            old: r.option(Reader::bytes)?,
-            packages: get_roots(r)?,
-            publish: r.option(PublishLimits::get)?,
-            room: r.option(crate::operator::ClassRoom::get)?,
-        })
-    }
 }
 
 session_wire!(Request, "request tag", w, r;
@@ -771,28 +665,6 @@ session_wire!(Request, "request tag", w, r;
         let n = r.count(4)?;
         Self::Collect((0..n).map(|_| r.bytes()).collect::<io::Result<_>>()?)
     },
-    12 => Admit(g, a, input, approvals, deadline_ms) {
-        g.put(w);
-        a.put(w);
-        input.put(w);
-        approvals.put(w);
-        w.u64(*deadline_ms);
-    } => Self::Admit(
-        Group::get(r)?,
-        Attempt::get(r)?,
-        Input::get(r)?,
-        Approvals::get(r)?,
-        r.u64()?,
-    ),
-    13 => AdmitData(a, bytes) {
-        a.put(w);
-        w.bytes(bytes);
-    } => Self::AdmitData(Attempt::get(r)?, r.bytes()?),
-    14 => AdmitEnd(a) { a.put(w); } => Self::AdmitEnd(Attempt::get(r)?),
-    15 => Assemble(a, prefix) {
-        a.put(w);
-        w.option(prefix, |w, p| p.put(w));
-    } => Self::Assemble(Attempt::get(r)?, r.option(CodePrefix::get)?),
     16 => CutoverAck(c, a) {
         c.put(w);
         a.put(w);
@@ -802,9 +674,6 @@ session_wire!(Request, "request tag", w, r;
         child.put(w);
         w.u64(*cut);
     } => Self::SelectServing(Child::get(r)?, r.u64()?),
-    19 => DeleteStore(name) {
-        w.bytes(name.as_bytes());
-    } => Self::DeleteStore(r.string()?),
     20 => PlacesAnswered(child, n, reply) {
         child.put(w);
         w.u64(*n);
@@ -847,7 +716,6 @@ session_wire!(Request, "request tag", w, r;
         w.option(reason, |w, why| w.bytes(why.as_bytes()));
     } => Self::JournalDecision(r.u64()?, Child::get(r)?, r.option(Reader::string)?),
     26 => SuspendServing(child) { child.put(w); } => Self::SuspendServing(Child::get(r)?),
-    27 => RestoreOperation(conn, ask) { w.u64(*conn); w.bytes(ask); } => Self::RestoreOperation(r.u64()?, r.bytes()?),
     28 => EraseSeat(place, generation, seat, claim) { w.u64(*place); w.u64(*generation); seat.put(w); w.bytes(claim); } => Self::EraseSeat(r.u64()?, r.u64()?, Seat::get(r)?, r.bytes()?),
     29 => StageAssets(g, a, roots, files, deadline_ms, reuse) {
         g.put(w);
@@ -883,9 +751,6 @@ session_wire!(Request, "request tag", w, r;
         w.bytes(bytes);
     } => Self::StageAssetsData(Attempt::get(r)?, r.bytes()?),
     31 => StageAssetsEnd(a) { a.put(w); } => Self::StageAssetsEnd(Attempt::get(r)?),
-    32 => StartCapture(l, a, ordinary) { l.put(w); a.put(w); w.bytes(ordinary); }
-        => Self::StartCapture(Launch::get(r)?, Attempt::get(r)?, r.bytes()?),
-    33 => ReadCapture(a, offset, room) { a.put(w); w.u64(*offset); w.u64(*room); } => Self::ReadCapture(Attempt::get(r)?, r.u64()?, r.u64()?),
     35 => SampleWorkloads(conn, children) {
         w.u64(*conn);
         w.len(children.len());
@@ -895,22 +760,12 @@ session_wire!(Request, "request tag", w, r;
         let n = r.count(16)?;
         Self::SampleWorkloads(conn, (0..n).map(|_| Child::get(r)).collect::<io::Result<_>>()?)
     },
-    34 => DropCapture(a) { a.put(w); } => Self::DropCapture(Attempt::get(r)?),
-    39 => ReapFork(s, t, a, g, hi, lo, fenced, discard) { s.put(w); t.put(w); a.put(w); w.u64(*g); w.u64(*hi); w.u64(*lo); w.bool(*fenced); w.bool(*discard); }
-        => Self::ReapFork(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?, r.u64()?, r.u64()?, r.bool()?, r.bool()?),
-    37 => RunFork(s, d, a, g, j) { s.put(w); d.put(w); a.put(w); w.u64(*g); w.bytes(j); }
-        => Self::RunFork(Group::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?, r.bytes()?),
-    36 => DropPlace(place, incarnation) { w.u64(*place); w.u64(*incarnation); }
-        => Self::DropPlace(r.u64()?, r.u64()?),
     38 => DevResult(sequence, child, error, place) {
         w.u64(*sequence);
         w.option(child, |w, child| child.put(w));
         w.bytes(error.as_bytes());
         w.option(place, |w, p| w.u64(*p));
     } => Self::DevResult(r.u64()?, r.option(Child::get)?, r.string()?, r.option(Reader::u64)?),
-    42 => DrainForkReader(s, t, a, g) { w.option(s, |w, v| v.put(w)); t.put(w); a.put(w); w.u64(*g); }
-        => Self::DrainForkReader(r.option(Child::get)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
-    41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
     49 => StagePackages(a, manifest, held) {
         a.put(w);
         w.len(manifest.len());
@@ -933,28 +788,15 @@ session_wire!(Request, "request tag", w, r;
         let held = (0..count).map(|_| r.fixed::<32>()).collect::<io::Result<_>>()?;
         Self::StagePackages(a, manifest, held)
     },
-    46 => FoundCutFork(job) { job.put(w); } => Self::FoundCutFork(CutFounderRequest::get(r)?),
-    43 => FoundBucketFork(job) { job.put(w); } => Self::FoundBucketFork(BucketFounderRequest::get(r)?),
     44 => TailTelemetry(conn, child, cursor, max_bytes) { w.u64(*conn); child.put(w); w.bytes(cursor); w.u64(*max_bytes); }
         => Self::TailTelemetry(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
-    45 => ForkLinkDecision(transfer, a, g, reason) {
-        w.u64(*transfer);
-        a.put(w);
-        w.u64(*g);
-        w.option(reason, |w, why| w.bytes(why.as_bytes()));
-    } => Self::ForkLinkDecision(r.u64()?, Attempt::get(r)?, r.u64()?, r.option(Reader::string)?),
-    47 => HoldAdmission(a) { a.put(w); } => Self::HoldAdmission(Attempt::get(r)?),
-    48 => AssembleDescribe(a, prefix) { a.put(w); w.option(prefix, |w, prefix| prefix.put(w)); }
-        => Self::AssembleDescribe(Attempt::get(r)?, r.option(CodePrefix::get)?),
 );
 
 #[path = "session_event_wire.rs"]
 mod event_wire;
 pub use event_wire::{
-    BucketFounderRequest, CleanupFailure, CutFounderRequest, EndpointBinding, EndpointProtocol,
-    EndpointValue, HandoverDecision, HandoverRefusal, ServiceArg, SiteCheck, SiteStatus,
-    TailOutcome,
+    CleanupFailure, HandoverDecision, HandoverRefusal, SiteCheck, SiteStatus, TailOutcome,
 };
 
 #[path = "session_room.rs"]
@@ -964,8 +806,8 @@ pub use room::{OwnerBirth, OwnerSpace, Partition, PoolId, ResolvedRoom};
 #[path = "session_mode.rs"]
 mod mode;
 pub use mode::{
-    ClassBound, CodePrefix, End, HorizonPolicy, InstallKind, Mode, Phase, Recording, Refusal, Seat,
-    Serve, ServingRoom, SignedHorizonPolicy, Status,
+    ClassBound, End, HorizonPolicy, InstallKind, Mode, Phase, Recording, Refusal, Seat, Serve,
+    ServingRoom, SignedHorizonPolicy, Status,
 };
 
 #[path = "frame.rs"]

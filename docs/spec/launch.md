@@ -4371,7 +4371,7 @@ evidence. Missing receipts stay pending across restart. Missing or corrupt
 durable state refuses the query.
 
 **Serving executor.** The launcher resolves the admitted recipe named by the selected
-assembly. The [launcher](../../crates/hirsel-cli-launcher/src/launcher/assemble.rs)
+assembly. The launcher
 applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
 verified Serve entry and its launch plan to select the artifact. Admission reports that decision to the deploy preview, including
 the reason for a dedicated process. A recorded execution uses a dedicated process.

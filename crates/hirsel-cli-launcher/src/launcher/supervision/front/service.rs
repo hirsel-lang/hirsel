@@ -1,28 +1,19 @@
 use super::inventory::{Inventory, denied};
 use super::{Child, ChildSupervisor, Fronts, Group, Role};
-use crate::launcher::pack_host::front::{
-    Action, EndStatus, Exchange, Origin, Owner, Publication, Receipt,
-};
+use crate::launcher::front::{EndStatus, Exchange, Origin, Owner, Publication, Receipt};
 use crate::launcher::session::Event;
 use crate::launcher::session::{FrontEvent, FrontPolicyCut};
-use crate::launcher::session::{Launch, Mode, Selection, Wire, Writer};
+use crate::launcher::session::{Launch, Mode, Selection};
 use crate::launcher::{Images, Launcher};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 
-struct Answer {
-    stream: UnixStream,
-    bytes: Vec<u8>,
-}
-
 struct Holder {
     owner: Owner,
     stream: UnixStream,
     receiver: UnixStream,
-    packed: bool,
-    answer: Option<Answer>,
 }
 
 struct Slot {
@@ -102,44 +93,7 @@ impl ChildSupervisor {
         }
     }
 
-    fn release_leg(&mut self, holder: &Holder) {
-        if holder.packed {
-            let _ = self.front_order(&holder.owner, Action::Release, vec![]);
-        }
-    }
-
-    fn stop_leg(&mut self, holder: &mut Holder, id: u64) -> io::Result<bool> {
-        if !holder.packed {
-            holder.stream.shutdown(Shutdown::Both)?;
-            return Ok(true);
-        }
-        let mut expected = Writer::default();
-        expected.u64(id);
-        holder.owner.put(&mut expected);
-        if holder.answer.is_none() {
-            let (stream, worker) = UnixStream::pair()?;
-            stream.set_nonblocking(true)?;
-            self.front_order(&holder.owner, Action::End(id), vec![worker.into()])?;
-            holder.answer = Some(Answer {
-                stream,
-                bytes: Vec::new(),
-            });
-        }
-        let answer = holder.answer.as_mut().unwrap();
-        match (&mut answer.stream)
-            .take((expected.0.len() + 1 - answer.bytes.len()) as u64)
-            .read_to_end(&mut answer.bytes)
-        {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            result => {
-                let received = holder.answer.take().unwrap();
-                result?;
-                Ok(received.bytes == expected.0)
-            }
-        }
-    }
-
-    fn stop_owner(&mut self, owner: &Owner, id: u64) -> io::Result<bool> {
+    fn stop_owner(&mut self, owner: &Owner) -> io::Result<bool> {
         let exchange = owner.exchange();
         let Some(slot) = self.fronts.service.slots.get_mut(&exchange) else {
             return Ok(false);
@@ -151,16 +105,11 @@ impl ChildSupervisor {
             slot.writer.abort()?;
             return Ok(true);
         }
-        let Some(mut holder) = slot.holder.take() else {
+        let Some(holder) = slot.holder.as_ref().filter(|h| h.owner == *owner) else {
             return Ok(false);
         };
-        let result = if holder.owner == *owner {
-            self.stop_leg(&mut holder, id)
-        } else {
-            Ok(false)
-        };
-        self.fronts.service.slots.get_mut(&exchange).unwrap().holder = Some(holder);
-        result
+        holder.stream.shutdown(Shutdown::Both)?;
+        Ok(true)
     }
 }
 
@@ -281,7 +230,6 @@ impl<I: Images> Launcher<I> {
         if generation == 0
             || slot.holder.is_some()
             || supervisor.fronts.recorded.contains(&child)
-            || !supervisor.front_release_matches(&child, expected)
             || supervisor.control.selected(&child.group) != Some(generation)
             || !supervisor.control.store_accepted(&child)
             || supervisor.control.child_selection(&child) != Some(expected)
@@ -340,7 +288,6 @@ impl<I: Images> Launcher<I> {
                 .accepting
                 .get(&target.group)
                 .is_some_and(|a| a.child == target && !a.withdrawing && a.transfer == transfer)
-            || !supervisor.front_release_matches(&target, &expected)
             || !matches!(target.role, Role::Serving(g) if supervisor.control.selected(&target.group) == Some(g))
             || !supervisor.control.store_accepted(&target)
             || supervisor.control.child_selection(&target) != Some(&expected)
@@ -387,10 +334,7 @@ impl<I: Images> Launcher<I> {
         let mut inventory = Inventory::load(state, &exchange.0)?;
         inventory.finish(&slot.origin, slot.holder.as_ref().map(|h| &h.owner))?;
         inventory.save(state)?;
-        let slot = supervisor.fronts.service.slots.remove(exchange).unwrap();
-        if let Some(holder) = slot.holder {
-            supervisor.release_leg(&holder);
-        }
+        supervisor.fronts.service.slots.remove(exchange);
         Ok(())
     }
 
@@ -417,7 +361,7 @@ impl<I: Images> Launcher<I> {
         }
         let mut changed = false;
         for owner in pending {
-            if let Ok(true) = supervisor.stop_owner(&owner, operation_id) {
+            if let Ok(true) = supervisor.stop_owner(&owner) {
                 inventory.issue(operation_id, owner);
                 changed = true;
             }
@@ -477,11 +421,8 @@ impl<I: Images> Launcher<I> {
         inventory.save(state)?;
         let status = inventory.status(receipt.operation_id())?;
         let key = owner.exchange();
-        if !status.pending.iter().any(|o| o.owner == key.1)
-            && let Some(slot) = supervisor.fronts.service.slots.remove(&key)
-            && let Some(holder) = slot.holder
-        {
-            supervisor.release_leg(&holder);
+        if !status.pending.iter().any(|o| o.owner == key.1) {
+            supervisor.fronts.service.slots.remove(&key);
         }
         Ok(status)
     }
@@ -558,23 +499,13 @@ impl ChildSupervisor {
         let (stream, receiver) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
         receiver.set_nonblocking(true)?;
-        let packed = self.serves_packed(&owner.child());
-        let right = packed.then(|| stream.try_clone()).transpose()?;
         inventory.save(state)?;
         let slot = self.fronts.service.open(exchange)?;
         slot.holder = Some(Holder {
-            owner: owner.clone(),
+            owner,
             stream,
             receiver,
-            packed,
-            answer: None,
         });
-        if let Some(right) = right
-            && let Err(error) = self.front_order(&owner, Action::Hold, vec![right.into()])
-        {
-            self.fronts.service.slots.get_mut(exchange).unwrap().stale = true;
-            return Err(error);
-        }
         Ok(())
     }
 }

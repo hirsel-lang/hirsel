@@ -27,10 +27,7 @@ pub(crate) const IMAGE_FD: RawFd = Application::Image as RawFd;
 mod journal;
 pub mod layout;
 use journal::{APPLICATION_JOURNAL, push_journal};
-use layout::{Application, Destination, FdTable, Stdio, StoreControl};
-
-#[path = "spawn/packed_prepare.rs"]
-mod packed_prepare;
+use layout::{Application, Destination, FdTable, StoreControl};
 
 pub(super) use layout::move_envelope;
 
@@ -371,7 +368,6 @@ pub(super) fn spawn_child(
     stream_listener: Option<OwnedFd>,
     supervision: Option<&hirsel_core_ids::launch::SupervisionEvidence>,
     before_spawn: impl FnOnce(BorrowedFd<'_>, bool),
-    pack_host: Option<&Path>,
     sinks: Option<&super::telemetry::Sinks>,
     bucket: Option<&super::seat::Credentials>,
     journal: Option<super::journal::SlotStreams>,
@@ -405,45 +401,7 @@ pub(super) fn spawn_child(
         }
         (None, None) => (groups.create(name)?, groups.path(name)?),
     };
-    let (path, file) = match &image.artifact {
-        Artifact::Executable { path, file } => (path, file),
-        Artifact::Packed(packed) if matches!(launch.mode, Mode::Prepare(..)) => {
-            return packed_prepare::spawn(
-                protected,
-                poll,
-                cgroup_root,
-                workdir.as_fd(),
-                &shown,
-                scratch,
-                launch,
-                image,
-                packed,
-                pack_host,
-                #[cfg(test)]
-                stderr,
-            );
-        }
-        Artifact::Packed(packed)
-            if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) =>
-        {
-            return spawn_packed_inspection(
-                poll,
-                cgroup_root,
-                workdir.as_fd(),
-                launch,
-                image.n_place,
-                packed,
-                pack_host,
-                #[cfg(test)]
-                stderr,
-            );
-        }
-        Artifact::Packed(_) => {
-            return Err(io::Error::other(
-                "the release has no executable: only a pack host serves it",
-            ));
-        }
-    };
+    let Artifact::Executable { path, file } = &image.artifact;
     let n_place = format!("--hirsel-n-place={}", image.n_place);
     let shown = std::path::absolute(&shown)?;
     let kind = if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) {
@@ -637,7 +595,7 @@ pub(super) fn spawn_child(
                         hex::encode(bound.front_origin.as_bytes()),
                         hex::encode(bound.name.as_bytes()),
                         bound.incarnation,
-                        bound.room.launch_room().argument(),
+                        bound.room.argument(),
                         hex::encode(bound.tenant.as_bytes()),
                         hex::encode(bound.hub.0.as_bytes()),
                         bound.hub.1,
@@ -728,7 +686,7 @@ pub(super) fn spawn_child(
             }
         }
         Mode::Prepare(attempt, export, fates) => {
-            let path = packed_prepare::prepare_export(scratch, export)?;
+            let path = prepare_export(scratch, export)?;
             let (ours, theirs) = UnixStream::pair()?;
             slots.push((
                 above_launch_slots(theirs.as_raw_fd())?,
@@ -899,8 +857,16 @@ pub(super) fn spawn_child(
     }
 }
 
-mod inspection;
-use inspection::spawn_packed_inspection;
+fn prepare_export(scratch: &Path, export: &str) -> io::Result<PathBuf> {
+    if export.is_empty()
+        || !export
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "export name"));
+    }
+    Ok(scratch.join(export))
+}
 
 #[cfg(test)]
 #[path = "spawn_laws.rs"]

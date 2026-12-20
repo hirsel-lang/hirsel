@@ -1,18 +1,12 @@
-pub mod admit;
-mod admitting;
 pub mod assets;
 mod bootstrap;
-mod capture;
 mod cgroup;
 mod cli;
-pub(crate) mod code_job;
-pub(crate) mod code_publication;
 mod control_session;
 mod cores_settings;
 mod cutovers;
-mod deleting;
 mod flight;
-mod grants;
+mod front;
 pub mod group_dir;
 mod handover;
 mod hub_calls;
@@ -24,34 +18,21 @@ mod lifecycle;
 mod link;
 mod local_bucket;
 mod local_opener;
-pub mod objects;
-pub mod pack_host;
 mod package_staging;
 pub(crate) mod place_description;
 pub mod place_dir;
 mod places;
 mod ready;
 mod reaping;
-mod recovery;
-pub(crate) mod runtime_release;
 pub(crate) use reaping::{wait_pid, wait_pid_until};
-mod fork_claim;
-mod fork_job;
-mod fork_target;
-mod restoring;
-#[cfg(test)]
-mod s1_assembly_laws;
 pub mod sealed;
 mod seat;
 mod seat_erasure;
 mod secret_rights;
 pub mod session;
-#[cfg(test)]
-mod source_laws;
 pub mod spawn;
 mod stderr_tail;
 pub mod store_open;
-mod stores;
 mod supervision;
 #[cfg(test)]
 mod supervision_laws;
@@ -68,13 +49,12 @@ pub fn place_key(name: &str) -> Option<&str> {
     routable.then_some(name)
 }
 
-use admitting::Admissions;
 use control_session::{Conn, ControlSession, PeerPolicy};
 use cutovers::Cut;
 #[cfg(test)]
 use hirsel_core_ids::hex;
 use lifecycle::ObjectLifecycle;
-use ready::{Readiness, ReadyEvent, pipe};
+use ready::{Readiness, ReadyEvent};
 use session::{Attempt, Child, Event, Group, HostCommand, HostReply, Request, Role, Status, Wire};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -86,10 +66,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use supervision::Collection;
 use supervision::{ChildNotice, ChildSupervisor};
-
-pub use admit::{Admission, Compiler};
-#[cfg(test)]
-use hirsel_code_admission::limits::control_limits as limits;
 
 pub fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -125,16 +101,6 @@ pub struct Image {
 
 enum Artifact {
     Executable { path: PathBuf, file: ImageFile },
-    Packed(PackedRelease),
-}
-
-impl Image {
-    fn place(&self) -> Option<&PackedRelease> {
-        match &self.artifact {
-            Artifact::Executable { .. } => None,
-            Artifact::Packed(place) => Some(place),
-        }
-    }
 }
 
 pub(crate) struct EdgeHost {
@@ -155,13 +121,6 @@ pub const CERTS_ASSEMBLY: [u8; 32] = {
     name
 };
 
-struct PackedRelease {
-    code: PathBuf,
-    root: hirsel_core_ir::release_recipe::ObjectRef,
-    decoded_bytes: u64,
-    module: PathBuf,
-}
-
 enum ImageFile {
     Verified(File),
     #[cfg(test)]
@@ -173,20 +132,7 @@ pub(crate) trait Images {
         Err(format!("no local images for dev member {member}"))
     }
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String>;
-    fn for_image(&self, digest: [u8; 32]) -> Result<Image, String>;
-    fn remember_description(
-        &self,
-        _assembly: [u8; 32],
-        _ready: &session::PlaceReady,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-    fn collect(
-        &self,
-        keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
-        checkpoint: &mut dyn FnMut(),
-    ) -> io::Result<u64>;
+    fn collect(&self, keep: &BTreeSet<[u8; 32]>, checkpoint: &mut dyn FnMut()) -> io::Result<u64>;
 }
 
 pub struct Launcher<I> {
@@ -195,14 +141,7 @@ pub struct Launcher<I> {
     pub(super) objects: ObjectLifecycle<I>,
     session: ControlSession,
     hub_calls: hub_calls::HubCalls,
-    admitting: Option<Admissions>,
-    deleting: deleting::Deletions,
-    groups: group_dir::GroupDirs,
-    restoring: restoring::Restoring,
-    forks: fork_job::DirectoryForks,
-    captures: capture::Captures,
     erasures: seat_erasure::Erasures,
-    publications: code_publication::Publications,
     assets: assets::AssetStager,
     packages: package_staging::PackageStager,
     link: link::Link,
@@ -288,12 +227,9 @@ impl<I: Images> Launcher<I> {
         let poll = Readiness::new()?;
         let images = open()?;
         let scratch = state.join("scratch");
-        fork_claim::reset_scratch(state)?;
+        private_dir(scratch.clone())?;
         let groups = group_dir::GroupDirs::open(state)?;
         let places = place_dir::PlaceDirs::open(state)?;
-        let deleting = deleting::Deletions::new(&poll, groups.clone(), places.clone())?;
-        let captures = capture::Captures::new(&poll, scratch.clone())?;
-        let restoring = restoring::Restoring::new(&poll, state)?;
         Ok(Self {
             supervisor: ChildSupervisor::new(
                 &poll,
@@ -303,23 +239,16 @@ impl<I: Images> Launcher<I> {
                     operator: std::path::absolute(endpoint.unwrap_or(&default_endpoint))?,
                 },
                 scratch,
-                groups.clone(),
+                groups,
                 places,
             )?,
-            forks: fork_job::DirectoryForks::new(state, groups.clone()),
-            groups,
             poll,
-            deleting,
-            restoring,
-            captures,
             erasures: seat_erasure::Erasures::new(state),
-            publications: code_publication::Publications::new(state),
             assets: assets::AssetStager::new(state),
             packages: package_staging::PackageStager::new(state),
             objects: ObjectLifecycle::new(images),
             session: ControlSession::default(),
             hub_calls: Default::default(),
-            admitting: None,
             link: link::Link::new(None, state.to_path_buf()),
             journal: journal::Journal::new(None, state.to_path_buf()),
             bootstrap: None,
@@ -413,18 +342,9 @@ impl<I: Images> Launcher<I> {
                 }
                 ChildNotice::Reply(_, HostReply::History(..)) => {}
                 ChildNotice::Reply(child, reply) => {
-                    let reply = self.capture_answer(&child, reply);
                     if let HostReply::MailboxDepth(at, depth) = reply {
                         self.supervisor.record_mailbox_depth(&child, at, depth);
                         continue;
-                    }
-                    if let HostReply::Opened(ready) = &reply
-                        && self.supervisor.dev_dirs(&child.group.name).is_none()
-                        && let Some(assembly) = self.supervisor.serving_assembly(&child)
-                        && let Err(error) =
-                            self.objects.images.remember_description(assembly, ready)
-                    {
-                        eprintln!("hirsel host: could not retain Packed Describe: {error}");
                     }
                     let reply = match reply {
                         HostReply::Rows(body) => {
@@ -497,7 +417,7 @@ impl<I: Images> Launcher<I> {
                 self.check_site(ticket, &authority, &check)
             }
             Request::ReserveFront(id, group, publication, owner, generation) => {
-                let route = pack_host::front::Publication {
+                let route = front::Publication {
                     birth: group.name,
                     incarnation: group.incarnation,
                     publication,
@@ -513,7 +433,7 @@ impl<I: Images> Launcher<I> {
             Request::ReleaseFront(id) => self.release_ingress(id),
             Request::OutputFront(id, expires, body) => self.output_ingress(id, expires, &body),
             Request::RegisterFront(group, publication, capacity) => {
-                let route = pack_host::front::Publication {
+                let route = front::Publication {
                     birth: group.name,
                     incarnation: group.incarnation,
                     publication,
@@ -555,8 +475,6 @@ impl<I: Images> Launcher<I> {
                 let event = self.supervisor.claim_escrow(new, id);
                 self.emit(event);
             }
-            Request::StartCapture(launch, a, ordinary) => self.start_capture(launch, a, &ordinary),
-            Request::ReadCapture(a, offset, room) => self.read_capture(a, offset, room),
             Request::SampleWorkloads(conn, children) => {
                 let s = children
                     .into_iter()
@@ -569,7 +487,6 @@ impl<I: Images> Launcher<I> {
                     self.emit(ev);
                 }
             }
-            Request::DropCapture(a) => self.captures.forget(a),
             Request::SelectServing(c, cut) => self.supervisor.select_serving(&c, cut),
             Request::SuspendServing(c) => self.supervisor.suspend_serving(&c),
             Request::Stop(c) => {
@@ -588,19 +505,8 @@ impl<I: Images> Launcher<I> {
                 self.apply_notices(notices);
             }
             Request::Release(attempt) => {
-                if let Some(admitting) = &mut self.admitting {
-                    admitting.cancel(attempt);
-                }
-                self.publications.cancel(attempt);
                 self.assets.cancel(attempt);
                 self.packages.cancel(attempt);
-                self.collection(Collection::Release(attempt));
-            }
-            Request::HoldAdmission(attempt) => {
-                if let Some(admitting) = &mut self.admitting {
-                    admitting.hold(attempt);
-                }
-                self.assets.cancel(attempt);
                 self.collection(Collection::Release(attempt));
             }
             Request::CollectBegin => {
@@ -610,47 +516,13 @@ impl<I: Images> Launcher<I> {
                 }
             }
             Request::Collect(roots) => self.collect(&roots),
-            Request::Admit(group, attempt, input, approvals, deadline_ms) => {
-                self.admit(group, attempt, input, approvals, deadline_ms)
-            }
-            Request::AdmitData(attempt, bytes) => self.admit_data(attempt, &bytes),
-            Request::AdmitEnd(attempt) => self.admit_end(attempt),
-            Request::Assemble(attempt, prefix) => self.assemble(attempt, prefix, false),
-            Request::AssembleDescribe(attempt, prefix) => self.assemble(attempt, prefix, true),
             Request::CutoverAck(child, attempt) => self.settle_cut(Cut::Ack(&child, attempt)),
             Request::CollectAbort => {
                 self.collection(Collection::End);
                 self.emit(Event::Collected(0));
             }
-            Request::ReapFork(source, target, attempt, generation, hi, lo, fenced, discard) => self
-                .reap_fork(
-                    source,
-                    target,
-                    attempt,
-                    generation,
-                    (hi, lo),
-                    fenced,
-                    discard,
-                ),
-            Request::DrainForkReader(s, t, a, g) => self.drain_fork_reader(s, t, a, g),
-            Request::ReadForkPoint(job) => self.read_fork_point(job),
-            Request::FoundBucketFork(job) => self.found_bucket_fork(job),
-            Request::FoundCutFork(job) => self.found_cut_fork(job),
-            Request::RunFork(source, target, attempt, generation, job) => {
-                self.run_fork(source, target, attempt, generation, job)
-            }
             Request::EraseSeat(place, generation, seat, claim) => {
                 self.erase_seat(place, generation, seat, claim)
-            }
-            Request::DropPlace(p, i) if !self.supervisor.is_place_live(p, i) => {
-                self.deleting.drop_place(p, i)
-            }
-            Request::DropPlace(..) => (),
-            Request::DeleteStore(name) => self.deleting.delete(name),
-            Request::RestoreOperation(conn, ask) => {
-                if let Some(reply) = self.restoring.start(conn, &ask) {
-                    self.emit(reply);
-                }
             }
             Request::ReadHubBindings(child) => self.read_hub_bindings(child),
             Request::PlacesAnswered(child, n, reply) => {
@@ -684,29 +556,12 @@ impl<I: Images> Launcher<I> {
             }
             // The package dev client has moved out of the Rust launcher.
             Request::DevResult(..) => {}
-            Request::ForkLinkDecision(t, a, g, why) => self.fork_link_decision(t, a, g, why),
         }
-    }
-
-    fn pump(&mut self) {
-        if let Some(admitting) = &mut self.admitting {
-            self.session.extend(admitting.pump());
-        }
-    }
-
-    fn backlogged(&self) -> bool {
-        self.admitting.as_ref().is_some_and(Admissions::backlogged)
     }
 
     fn hello(&mut self) {
         self.session.clear_out();
         self.collection(Collection::Reset);
-        self.forks.clear();
-        self.captures.clear();
-        if let Some(admitting) = &mut self.admitting {
-            admitting.clear();
-        }
-        self.publications.clear();
         self.assets.clear();
         self.packages.clear();
         self.hello_journal();
@@ -728,10 +583,6 @@ impl<I: Images> Launcher<I> {
             ));
             return;
         }
-        if let Some(reply) = self.capture_request(&child, command) {
-            self.emit(Event::Placed(child, reply));
-            return;
-        }
         if let Some(ask) = hub_calls::Ask::of(command) {
             return self.forward_hub(child, command, ask);
         }
@@ -740,12 +591,6 @@ impl<I: Images> Launcher<I> {
         }
         let cutover = matches!(command, HostCommand::Cutover(..));
         if cutover && !self.route_cut(&child, command) {
-            return;
-        }
-        if let Some(ordered) = self.replace_packed(&child, command) {
-            if let Err(reply) = ordered {
-                self.emit(Event::Placed(child, *reply));
-            }
             return;
         }
         if *command == HostCommand::Drain {
@@ -765,45 +610,8 @@ impl<I: Images> Launcher<I> {
         }
     }
 
-    fn replace_packed(
-        &mut self,
-        child: &Child,
-        command: &HostCommand,
-    ) -> Option<Result<(), Box<HostReply>>> {
-        let digest = match command {
-            HostCommand::Stage { digest, .. } => Some(digest),
-            HostCommand::Published => None,
-            _ => return None,
-        };
-        if !self.supervisor.serves_packed(child) {
-            return None;
-        }
-        let image = digest
-            .map(|digest| {
-                <[u8; 32]>::try_from(digest.as_slice())
-                    .map_err(|_| "the staged image digest is not 32 bytes".to_string())
-                    .and_then(|digest| {
-                        if self.supervisor.dev_dirs(&child.group.name).is_some() {
-                            self.objects.images.dev_image(&child.group.name, digest)
-                        } else {
-                            self.objects.images.for_image(digest)
-                        }
-                    })
-            })
-            .transpose();
-        Some(
-            image
-                .map_err(|why| Box::new(HostReply::Refused(why)))
-                .and_then(|image| self.supervisor.relay_packed(child, command, image.as_ref())),
-        )
-    }
-
     pub(super) fn wait_turn(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        let backlogged = self.backlogged();
-        self.session.prepare_watch(backlogged)?;
-        if let Some(admitting) = &mut self.admitting {
-            admitting.watch()?;
-        }
+        self.session.prepare_watch(false)?;
         let mut events = [ReadyEvent::EMPTY; 64];
         let timeout = [
             timeout,
@@ -812,7 +620,6 @@ impl<I: Images> Launcher<I> {
             self.supervisor.ingress_timeout(),
             self.supervisor.cleanup_timeout(),
             self.telemetry.as_ref().and_then(telemetry::Unit::timeout),
-            self.publications.timeout(),
         ]
         .into_iter()
         .flatten()
@@ -836,10 +643,6 @@ impl<I: Images> Launcher<I> {
             self.session.emit(event);
         }
         self.session.extend(self.erasures.turn(events));
-        self.turn_publications(events);
-        if let Some(reply) = self.forks.turn(events) {
-            self.emit(reply);
-        }
         self.session.extend(self.link.turn(events));
         self.turn_journal(events)?;
         let policy = self
@@ -850,15 +653,6 @@ impl<I: Images> Launcher<I> {
             self.disconnect_custody();
             self.detach_hubs(false);
             self.collection(Collection::End);
-            self.restoring.new_session();
-            self.forks.clear();
-        }
-        self.pump();
-        self.notes();
-        self.session.extend(self.captures.completed(events));
-        self.session.extend(self.deleting.ended());
-        if let Some(restored) = self.restoring.reply() {
-            self.emit(restored);
         }
         self.serve_session();
         self.supervisor.offer_route_stream(&mut self.link.route);

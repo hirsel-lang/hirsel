@@ -1,8 +1,7 @@
 use super::Images;
-use super::admit::Admission;
+use super::Launcher;
 use super::session::{Attempt, Event};
 use super::supervision::{Collection, CollectionDecision};
-use super::{Admissions, Launcher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -29,7 +28,6 @@ impl<I: Images> ObjectLifecycle<I> {
     pub(super) fn collect(
         &mut self,
         roots: &[Vec<u8>],
-        admission: Option<&Admission>,
         checkpoint: &mut dyn FnMut(),
     ) -> io::Result<u64> {
         let mut keep = BTreeSet::new();
@@ -43,13 +41,10 @@ impl<I: Images> ObjectLifecycle<I> {
         for objects in self.reservations.values() {
             keep.extend(objects);
         }
-        match (admission, whole) {
-            (_, false) => Ok(0),
-            (Some(a), true) => {
-                a.under_collection(|reserved| self.images.collect(&keep, reserved, checkpoint))
-            }
-            (None, true) => self.images.collect(&keep, &|_| false, checkpoint),
+        if !whole {
+            return Ok(0);
         }
+        self.images.collect(&keep, checkpoint)
     }
 }
 
@@ -61,11 +56,6 @@ impl<I: Images> Launcher<I> {
         let mut next = true;
         self.session
             .collection_bind(&mut next, &mut self.supervisor, &self.poll);
-        let admission = self.admitting.as_ref().map(Admissions::admission);
-        let _publishing = admission
-            .as_ref()
-            .map(|a| a.publish.lock().unwrap_or_else(|e| e.into_inner()));
-        let notes = self.apply_admission_notes();
         let assets = self.asset_keep(roots);
         let mut visited = 0usize;
         let mut checkpoint = || {
@@ -77,7 +67,7 @@ impl<I: Images> Launcher<I> {
         };
         let removed = self
             .objects
-            .collect(roots, admission.as_deref(), &mut checkpoint)
+            .collect(roots, &mut checkpoint)
             .and_then(|objects| {
                 let Some(keep) = &assets else {
                     return Ok(objects);
@@ -86,7 +76,6 @@ impl<I: Images> Launcher<I> {
             });
         self.collection(Collection::End);
         if !self.session.peer_closed() {
-            self.session.extend(notes);
             self.emit(match removed {
                 Ok(removed) => Event::Collected(removed),
                 Err(error) => {

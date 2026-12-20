@@ -79,16 +79,7 @@ impl Images for Scripts {
         })
     }
 
-    fn for_image(&self, digest: [u8; 32]) -> Result<Image, String> {
-        self.resolve(digest)
-    }
-
-    fn collect(
-        &self,
-        keep: &BTreeSet<[u8; 32]>,
-        _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
-        _: &mut dyn FnMut(),
-    ) -> std::io::Result<u64> {
+    fn collect(&self, keep: &BTreeSet<[u8; 32]>, _: &mut dyn FnMut()) -> std::io::Result<u64> {
         let kept: BTreeSet<_> = keep.iter().map(|k| hex::encode(k)).collect();
         let mut removed = 0;
         for entry in fs::read_dir(&self.objects)? {
@@ -245,7 +236,6 @@ impl<I: Images> Rig<I> {
 #[test]
 fn group_one_head() {
     let mut rig = rig(&[SLEEP, "exit 0"]);
-    let work = rig.work();
     rig.bind();
     let started = |c| vec![Event::Launched(c, Phase::Started)];
     let held = |c| vec![Event::Refused(c, Refusal::Held)];
@@ -308,7 +298,6 @@ fn end_samples_listener_before_watch() {
     drop(waiting);
 
     let mut rig = self::rig(&[clean]);
-    let work = rig.work();
     let address = rig.bind();
     rig.ask(launch(0, Mode::Serving(1, serve(1, None))));
     rig.ask(Request::Stop(serving(1)));
@@ -348,7 +337,6 @@ exit 0"#
         ),
     ] {
         let mut failed = self::rig(&[&script]);
-        let work = failed.work();
         failed.bind();
         failed.ask(launch(0, Mode::Serving(1, serve(1, None))));
         let events = failed.until(|events| ended(events, &serving(1)));

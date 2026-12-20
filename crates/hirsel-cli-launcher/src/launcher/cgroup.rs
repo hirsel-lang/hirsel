@@ -10,7 +10,7 @@ use super::session::{Child, Role};
 use super::{wait_pid, wait_pid_until};
 use hirsel_core_ids::{cgroup::resolve, hex};
 
-fn membership(pid: Option<libc::pid_t>) -> io::Result<PathBuf> {
+pub(super) fn membership(pid: Option<libc::pid_t>) -> io::Result<PathBuf> {
     let cgroup = hirsel_host_tools::cgroup_membership(pid)?;
     resolve(&hirsel_host_tools::mountinfo()?, &cgroup)
 }
@@ -436,16 +436,7 @@ mod laws {
                 Err("unused".into())
             }
 
-            fn for_image(&self, _: [u8; 32]) -> Result<Image, String> {
-                Err("unused".into())
-            }
-
-            fn collect(
-                &self,
-                _: &BTreeSet<[u8; 32]>,
-                _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
-                _: &mut dyn FnMut(),
-            ) -> io::Result<u64> {
+            fn collect(&self, _: &BTreeSet<[u8; 32]>, _: &mut dyn FnMut()) -> io::Result<u64> {
                 Ok(0)
             }
         }

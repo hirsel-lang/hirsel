@@ -2,8 +2,6 @@
 
 # These laws run the bare driver as a subprocess, whose context trust walk reaches `/` as a
 # real operator's does, so they need an operator-owned fixture root and loopback isolation.
-# In-process laws need neither: their walk stops at their own scratch root
-# (crates/hirsel-cli-launcher/src/operator_cli/test_root.rs), so they run on the pool.
 LAUNCHER_OPERATOR_ROOT_TEST_CASES = [
     "launcher::cli::tests::operator_quota_survives_catalog_restart",
     "launcher::spawn::tests::socket_activation_works_without_operator_listen_and_refuses_unlistened",
@@ -75,16 +73,6 @@ PLACE_INSTALL_CASES = {}
 
 # Give these laws their own action on the pool.
 POOL_TEST_CASES = {
-    "hirsel-cli-launcher-unittest": [
-        "launcher::pack_host::open_place_law::packed_open_place_serves_with_llvm_partitioned_module",
-        "launcher::pack_host::open_place_law::packed_open_place_serves_with_store_authority_only",
-        "launcher::pack_host::retirement_law::packed_retirement_reserves_headroom_before_runner_stage",
-        "launcher::s1_assembly_laws::s1_launcher_single_executor_and_assembly_cache_law",
-        "launcher::source_laws::publish_bounds_laws::cold_fleet_place_assembles_under_two_gib",
-        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_query_place_fits_64_mib_image",
-        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_web_place_fits_64_mib_image",
-        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_dedicated_image_over_limit_refuses_before_retention",
-    ],
     "hirsel-core-rt-unittest": ["units::check::tests::" + case for case in [
         "busy_slot_deadline",
         "conn_flat_slot_reuse",
@@ -119,16 +107,6 @@ NATIVE_EXEC_TEST_CASES = [
     "provider_tests::exec_provider_tests::exec_provider_refuses_post_launch_modification_replacement_and_symlink_swap",
     "provider_tests::exec_provider_tests::exec_provider_runs_system_shells_and_origin_tools",
     "provider_tests::exec_provider_tests::exec_install_tests::exec_installed_helper_runs_after_the_installation_moves",
-] + [
-    # `hirsel-native` runs each App composition from a sealed memfd, which bwrap's AppArmor profile refuses.
-    "operator_cli::config::lower_law::" + case
-    for case in [
-        "desired_state_excludes_the_host_environment",
-        "dev_class_lines_are_the_release_lines",
-        "manifest_only_ceiling_uses_the_revalidated_bytes",
-        "release_preserves_reviewed_files_and_empty_asset_roots",
-        "settings_name_declared_places_and_the_host_target",
-    ]
 ]
 
 def host_case_target(suite, requirement, case):
@@ -186,7 +164,5 @@ OPENAT2_TEST_CASES = {
         "tape::tests::filesystem_observations_survive_removing_the_recorded_directory",
         "host::host::linux::file_tests::device_reader_reports_support_and_reads_unaligned_eof",
     ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
-    "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [
-        case for case in NATIVE_EXEC_TEST_CASES if case.startswith("operator_cli::")
-    ],
+    "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES,
 }

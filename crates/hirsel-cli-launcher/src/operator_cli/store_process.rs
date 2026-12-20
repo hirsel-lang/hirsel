@@ -1,23 +1,19 @@
-use super::finite::{Failure, RefusalCode};
 use crate::launcher::session::{Reader, malformed};
 use crate::sealed_store::{
-    STORE_BACKUP_CHECKPOINT, STORE_BACKUP_CHECKPOINT_LEN, STORE_BACKUP_OPENER_LEN, Vault,
-    refused_detail, store_backup_opener_name,
+    STORE_BACKUP_CHECKPOINT, STORE_BACKUP_CHECKPOINT_LEN, Vault, refused_detail,
 };
 use hirsel_core_ids::launch::FIRST_INHERITED_FD;
-use hirsel_core_net::secret_rights::{self, BUCKET_TOOL_CRED, ENTRY_SECRET, SecretRight};
+use hirsel_core_net::secret_rights::{self, ENTRY_SECRET, SecretRight};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     path::Path,
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Command, Stdio},
 };
-use zeroize::Zeroizing;
-
 pub fn command(
     helper: &str,
     source: &File,
@@ -34,118 +30,19 @@ pub(crate) fn command_for(helper: &Path, source: &File, destination: &File) -> i
     with_descriptors(helper, [source, destination])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackupRight {
-    Seal,
-    Open { epoch: u64 },
-}
-
-pub(crate) struct SecretPipe {
-    write: io::PipeWriter,
-    rights: Vec<SecretRight>,
-}
-
-impl SecretPipe {
-    pub(crate) fn add(&mut self, right: SecretRight) {
-        self.rights.push(right);
-    }
-
-    fn encode(self) -> io::Result<(io::PipeWriter, secret_rights::Encoded)> {
-        Ok((self.write, secret_rights::encode(&self.rights)?))
-    }
-}
-
-pub(crate) fn spawn_with_rights(
-    mut command: Command,
-    pipe: Option<SecretPipe>,
-) -> io::Result<Child> {
-    let delivery = pipe.map(SecretPipe::encode).transpose()?;
-    let mut child = command.spawn()?;
-    // Drop the extra read end before delivery so a startup refusal closes the pipe.
-    drop(command);
-    if let Some((mut writer, bytes)) = delivery {
-        match writer.write_all(&bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(error) => {
-                drop(writer);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        }
-    }
-    Ok(child)
-}
-
-pub(crate) const BUCKET_TOOL_RIGHTS: i32 = FIRST_INHERITED_FD + 2;
-
-pub(crate) fn bucket_right(number: u32, document: Zeroizing<Vec<u8>>) -> SecretRight {
-    SecretRight {
-        label: secret_rights::label(BUCKET_TOOL_CRED, number),
-        policy: "kdf".into(),
-        material: document,
-    }
-}
-
-pub(crate) fn attach_rights(
-    command: &mut Command,
-    slot: i32,
-    rights: Vec<SecretRight>,
-) -> io::Result<SecretPipe> {
-    if rights
-        .iter()
-        .any(|right| right.label >> 32 == u64::from(BUCKET_TOOL_CRED))
-        && is_recording_or_replaying()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "bucket credentials require a live run",
-        ));
-    }
-    let (reader, write) = secret_rights::blocking_pipe()?;
-    let read = crate::launcher::duplicate_from(reader.as_raw_fd(), (slot + 1).max(16))?;
-    drop(reader);
-    command.env(
-        secret_rights::SECRET_RIGHTS_ENV,
-        secret_rights::designation(std::process::id() as i32, slot),
-    );
-    // SAFETY: Only async-signal-safe dup2 runs between fork and exec; the closure
-    // owns `read` (opened with FD_CLOEXEC above the launch slots) until the command drops.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(read.as_raw_fd(), slot) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    Ok(SecretPipe {
-        write: write.into(),
-        rights,
-    })
-}
-
 pub fn is_recording_or_replaying() -> bool {
     std::env::var_os("HIRSEL_RECORD").is_some()
         || std::env::var_os("HIRSEL_RECORD_ID").is_some()
         || std::env::var_os("HIRSEL_REPLAY").is_some()
 }
 
-pub(crate) fn resolve_backup_right(vault: &Vault, right: BackupRight) -> io::Result<SecretRight> {
-    let (name, policy, expected_len) = match right {
-        BackupRight::Seal => (
-            STORE_BACKUP_CHECKPOINT.to_owned(),
-            "sign(ed25519)",
-            STORE_BACKUP_CHECKPOINT_LEN,
-        ),
-        BackupRight::Open { epoch } => (
-            store_backup_opener_name(epoch),
-            "store_restore",
-            STORE_BACKUP_OPENER_LEN,
-        ),
-    };
-    let material = vault.resolve(&name)?;
+pub(crate) fn resolve_backup_right(vault: &Vault) -> io::Result<SecretRight> {
+    let (name, policy, expected_len) = (
+        STORE_BACKUP_CHECKPOINT,
+        "sign(ed25519)",
+        STORE_BACKUP_CHECKPOINT_LEN,
+    );
+    let material = vault.resolve(name)?;
     if material.len() != expected_len {
         return Err(refused_detail(format!(
             "{name}: expected {expected_len} bytes, found {}",
@@ -157,70 +54,6 @@ pub(crate) fn resolve_backup_right(vault: &Vault, right: BackupRight) -> io::Res
         policy: policy.into(),
         material,
     })
-}
-
-pub(crate) fn attach_backup_right(
-    command: &mut Command,
-    slot: i32,
-    vault: &Vault,
-    right: BackupRight,
-    recorded_or_replayed: bool,
-) -> io::Result<Option<SecretPipe>> {
-    command.env_remove(secret_rights::SECRET_RIGHTS_ENV);
-    if recorded_or_replayed || is_recording_or_replaying() {
-        return Ok(None);
-    }
-    let resolved = resolve_backup_right(vault, right)?;
-    attach_rights(command, slot, vec![resolved]).map(Some)
-}
-
-pub(crate) fn keyed_command_for<const N: usize>(
-    helper: &Path,
-    directories: [&File; N],
-    vault: &Vault,
-    right: BackupRight,
-    recorded_or_replayed: bool,
-) -> io::Result<(Command, Option<SecretPipe>)> {
-    let mut command = with_descriptors(helper, directories)?;
-    let slot = FIRST_INHERITED_FD + N as i32;
-    let pipe = attach_backup_right(&mut command, slot, vault, right, recorded_or_replayed)?;
-    Ok((command, pipe))
-}
-
-pub(crate) fn store_open_command(
-    source: &File,
-    destination: &File,
-    root: &File,
-    staging: &File,
-    custody: &Path,
-    epoch: u64,
-    recorded_or_replayed: bool,
-) -> Result<(Command, Option<SecretPipe>), Box<dyn std::error::Error>> {
-    Ok(keyed_command_for(
-        &super::installed("store_open")?,
-        [source, destination, root, staging],
-        &Vault::at(custody),
-        BackupRight::Open { epoch },
-        recorded_or_replayed,
-    )?)
-}
-
-pub(crate) fn bucket_open_command(
-    source: &File,
-    work: &File,
-    root: &File,
-    staging: &File,
-    custody: &Path,
-    epoch: u64,
-    recorded_or_replayed: bool,
-) -> Result<(Command, Option<SecretPipe>), Box<dyn std::error::Error>> {
-    Ok(keyed_command_for(
-        &super::installed("bucket_open")?,
-        [source, work, root, staging],
-        &Vault::at(custody),
-        BackupRight::Open { epoch },
-        recorded_or_replayed,
-    )?)
 }
 
 fn with_descriptors<const N: usize>(helper: &Path, directories: [&File; N]) -> io::Result<Command> {
@@ -256,56 +89,6 @@ fn with_descriptors<const N: usize>(helper: &Path, directories: [&File; N]) -> i
     Ok(command)
 }
 
-// Backup custody lives in the store_tool and store_seal helpers
-// (core/programs/platform/store-tool-custody.hirsel). The launcher opens the custody root,
-// hands over the vault's seal and opener keys and renders custody results.
-
-/// A helper's refusal: its exit status and what it wrote to stderr.
-#[derive(Debug)]
-pub struct ToolFailure {
-    pub exit_code: i32,
-    pub stderr: String,
-}
-
-impl ToolFailure {
-    fn io(e: impl std::fmt::Display) -> Self {
-        Self {
-            exit_code: 1,
-            stderr: format!("hirsel store: refused: Io: {e}"),
-        }
-    }
-
-    fn of(output: Output) -> Self {
-        Self {
-            exit_code: status_code(output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
-    }
-
-    pub(crate) fn into_pitr_failure(self, object_store: bool) -> Failure {
-        let detail = self.stderr.trim();
-        match self.exit_code {
-            2 => Failure::input(
-                if object_store {
-                    "object store"
-                } else {
-                    "target"
-                },
-                detail,
-            ),
-            75 | 103 if object_store => {
-                Failure::blocked(RefusalCode::ObjectStoreUnavailable, detail)
-            }
-            75 => Failure::blocked(RefusalCode::Held, detail),
-            _ => Failure::authority(crate::operator::Class::Store, detail.to_owned()),
-        }
-    }
-}
-
-fn status_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
-}
-
 fn open_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -324,29 +107,6 @@ fn custody_reader(custody: &Path) -> io::Result<(File, Option<tempfile::TempDir>
         }
         Err(e) => Err(e),
     }
-}
-
-fn shown(custody: &Path) -> String {
-    custody.display().to_string()
-}
-
-fn spawn_keyed(
-    mut cmd: Command,
-    pipe: Option<SecretPipe>,
-    stdin_payload: &[u8],
-) -> io::Result<Output> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn_with_rights(cmd, pipe)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        match stdin.write_all(stdin_payload) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(e) => return Err(e),
-        }
-    }
-    child.wait_with_output()
 }
 
 /// store_tool's typed answer: `read` decodes the whole of `bytes`, a std.codec encoding.
@@ -399,86 +159,4 @@ pub(crate) fn custody_scope(
         })
     })?;
     Ok(scope.filter(|scope| tenant.is_none_or(|tenant| scope.tenant == tenant)))
-}
-
-/// The epoch whose opener the opening helper needs, and its stdin: the OpenBackupConfig
-/// store_tool encoded.
-fn resolve_open(
-    source: &File,
-    custody: &Path,
-    explicit_pointer: Option<&str>,
-) -> Result<(u64, Vec<u8>), ToolFailure> {
-    let (root, _stand_in) = custody_reader(custody).map_err(ToolFailure::io)?;
-    let mut cmd = command("store_tool", source, &root).map_err(|e| ToolFailure {
-        exit_code: 75,
-        stderr: e.to_string(),
-    })?;
-    cmd.arg("resolve-open").arg(shown(custody));
-    cmd.args(explicit_pointer);
-    let output = cmd.output().map_err(ToolFailure::io)?;
-    if !output.status.success() {
-        return Err(ToolFailure::of(output));
-    }
-    answer(&output.stdout, |r| Ok((r.u64()?, r.bytes()?))).map_err(|_| ToolFailure {
-        exit_code: 1,
-        stderr: "hirsel store: refused: Backup(Damaged)\n".into(),
-    })
-}
-
-pub fn run_store_open(
-    source: &File,
-    destination: &File,
-    custody: &Path,
-    explicit_pointer: Option<&str>,
-    verb: &str,
-    args: &[String],
-) -> Result<Vec<u8>, ToolFailure> {
-    let (epoch, config) = resolve_open(source, custody, explicit_pointer)?;
-    let root = open_dir(custody).map_err(ToolFailure::io)?;
-    let staging_tmp = tempfile::tempdir().map_err(ToolFailure::io)?;
-    let staging = open_dir(staging_tmp.path()).map_err(ToolFailure::io)?;
-    let (mut cmd, pipe) =
-        store_open_command(source, destination, &root, &staging, custody, epoch, false).map_err(
-            |e| ToolFailure {
-                exit_code: 1,
-                stderr: format!("hirsel store: custody {}: {e}", custody.display()),
-            },
-        )?;
-    cmd.arg(verb).args(args);
-    let output = spawn_keyed(cmd, pipe, &config).map_err(ToolFailure::io)?;
-    drop((root, staging, staging_tmp));
-    if !output.status.success() {
-        return Err(ToolFailure::of(output));
-    }
-    Ok(output.stdout)
-}
-
-pub(crate) fn run_bucket_open(
-    source: &File,
-    work: &File,
-    custody: &Path,
-    explicit_pointer: Option<&str>,
-    configure: impl FnOnce(&mut Command) -> Result<SecretRight, Failure>,
-    verb: &str,
-    args: &[String],
-) -> Result<Vec<u8>, Failure> {
-    let (epoch, config) =
-        resolve_open(source, custody, explicit_pointer).map_err(|e| e.into_pitr_failure(true))?;
-    let root = open_dir(custody).map_err(Failure::io)?;
-    let staging_tmp = tempfile::tempdir().map_err(Failure::io)?;
-    let staging = open_dir(staging_tmp.path()).map_err(Failure::io)?;
-    let (mut cmd, mut pipe) =
-        bucket_open_command(source, work, &root, &staging, custody, epoch, false)
-            .map_err(|e| Failure::authority(crate::operator::Class::Store, e.to_string()))?;
-    let writer = configure(&mut cmd)?;
-    if let Some(pipe) = pipe.as_mut() {
-        pipe.add(writer);
-    }
-    cmd.arg(verb).args(args);
-    let output = spawn_keyed(cmd, pipe, &config).map_err(Failure::io)?;
-    drop((root, staging, staging_tmp));
-    if !output.status.success() {
-        return Err(ToolFailure::of(output).into_pitr_failure(true));
-    }
-    Ok(output.stdout)
 }

@@ -93,8 +93,13 @@ impl Wire for Launch {
             w.bytes(tenant.as_bytes());
         });
         w.option(&self.memory, |w, &memory| w.u64(memory));
-        w.option(&self.net_allowances, |w, net| net.put(w));
-        w.option(&self.core_allowances, |w, cores| cores.put(w));
+        w.option(&self.net_allowances, |w, net| {
+            w.u64(net.tcp_kernel_bytes);
+            w.u64(net.udp_kernel_bytes);
+            w.u32(net.busy_poll_us);
+            w.bool(net.hw_timestamps);
+        });
+        w.option(&self.core_allowances, |w, cores| w.u32(*cores));
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         let group = Group::get(r)?;
@@ -115,8 +120,15 @@ impl Wire for Launch {
             place: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
             seat: r.option(|r| Ok((Seat::get(r)?, r.string()?)))?,
             memory: r.option(|r| r.u64())?,
-            net_allowances: r.option(crate::operator::NetAllowances::get)?,
-            core_allowances: r.option(crate::operator::CoreAllowances::get)?,
+            net_allowances: r.option(|r| {
+                Ok(NetAllowances {
+                    tcp_kernel_bytes: r.u64()?,
+                    udp_kernel_bytes: r.u64()?,
+                    busy_poll_us: r.u32()?,
+                    hw_timestamps: r.bool()?,
+                })
+            })?,
+            core_allowances: r.option(Reader::u32)?,
         })
     }
 }

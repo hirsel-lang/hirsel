@@ -10,28 +10,11 @@ pub fn duration(field: Number, value: u64) -> Result<Duration, String> {
         .ok_or_else(|| format!("{}: deadline does not fit this host's clock", field.key))
 }
 
-pub fn forward_approved(
-    package: &std::path::Path,
-    approved: &hirsel_core_ir::release_recipe::Launch,
-    args: &mut Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let declared = hirsel_pkg::package_workspace::launch_settings(package)?;
-    for (key, explicit, current) in [
-        (BUILD_ROOT.key, declared.root_limit, approved.root_limit),
-        (PLACE_BYTES.key, declared.n_place, approved.n_place),
-    ] {
-        match explicit {
-            None => args.extend(["--set".into(), format!("{key}={current}")]),
-            Some(value) if value == current => {}
-            Some(value) => {
-                return Err(format!(
-                    "{key}: {value} differs from the approved allowance {current}"
-                )
-                .into());
-            }
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceSettings {
+    pub bytes: u64,
+    pub reserve: u64,
+    pub(crate) hold_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +45,7 @@ pub struct HostPolicy {
     pub place_publish_slots: u64,
     pub place_image_bytes: u64,
     pub place_pack_processes: u64,
-    pub place_workspace: crate::launcher::pack_host::WorkspaceSettings,
+    pub place_workspace: WorkspaceSettings,
     pub fleet_background: u64,
     pub dedicated_total: u32,
     pub retired_code_bytes: u64,
@@ -386,10 +369,7 @@ fn dns_provider_wire(
 fn dns_wire_call(kind: u8, payload: &impl hirsel_client::codec::Wire) -> std::io::Result<Vec<u8>> {
     let mut writer = hirsel_client::codec::Writer::into(vec![kind], false);
     payload.write(&mut writer).map_err(std::io::Error::other)?;
-    match crate::plan("dns-grant", writer.finish())
-        .map_err(std::io::Error::other)?
-        .split_first()
-    {
+    match crate::plan("dns-grant", writer.finish())?.split_first() {
         Some((0, payload)) => Ok(payload.to_vec()),
         Some((1, msg)) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -545,7 +525,7 @@ impl HostPolicy {
                 PLACE_PACK_PROCESSES,
                 places.and_then(|s| s.pack_processes),
             )?,
-            place_workspace: crate::launcher::pack_host::WorkspaceSettings {
+            place_workspace: WorkspaceSettings {
                 bytes: number(PLACE_WORKSPACE_BYTES, workspace.and_then(|s| s.bytes))?,
                 reserve: number(PLACE_WORKSPACE_RESERVE, workspace.and_then(|s| s.reserve))?,
                 hold_ms: number(PLACE_WORKSPACE_HOLD, workspace.and_then(|s| s.hold_ms))?,

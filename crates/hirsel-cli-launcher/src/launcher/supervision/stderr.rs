@@ -3,14 +3,11 @@ use crate::launcher::stderr_tail::StderrTail;
 
 impl ChildSupervisor {
     pub(super) fn drain_stderr(&mut self, child: &Child) {
-        let tail = super::packed::starting_in(&mut self.named_packs, child)
-            .and_then(|prepared| prepared.stderr.as_mut())
-            .or_else(|| {
-                self.children
-                    .get_mut(child)
-                    .and_then(|kept| kept.process.as_mut())
-                    .and_then(|process| process.stderr.as_mut())
-            });
+        let tail = self
+            .children
+            .get_mut(child)
+            .and_then(|kept| kept.process.as_mut())
+            .and_then(|p| p.stderr.as_mut());
         let Some(tail) = tail else {
             return;
         };

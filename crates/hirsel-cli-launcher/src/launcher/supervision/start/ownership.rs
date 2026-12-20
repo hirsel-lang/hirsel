@@ -167,7 +167,6 @@ impl ChildSupervisor {
         let identified = self.dev_members.is_none()
             && image.place
             && image.edge.is_none()
-            && image.place().is_none()
             && incarnation != 0
             && *generation != 0
             && domain != (0, 0)

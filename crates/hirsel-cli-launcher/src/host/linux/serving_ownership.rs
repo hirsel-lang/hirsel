@@ -35,41 +35,54 @@ const ARGS: &[&str] = &[
 ];
 
 fn observe(generation: &str) {
-    use hirsel_rt_host::entry::*;
-    use hirsel_rt_kernel::process::View;
-    let rules = [hirsel_core_net::RuleView::address(
-        hirsel_core_net::Rule::parse("Listen 127.0.0.1/32 0-65535").unwrap(),
-    )];
-    let view = |text: &str| View {
-        data: text.as_ptr(),
-        len: text.len(),
+    use hirsel_core_ids::launch::{
+        FRONT_SESSION_FD, MAX_RETENTION_DELIVERY, RETENTION_ENV, RETENTION_FD, STREAM_LISTENER_ENV,
+        STREAM_LISTENER_FD,
     };
-    let args = [view("--hirsel-wake"), view(generation)];
-    let config = OsConfig {
-        root_limit: 1 << 20,
-        place: 1,
-        args: args.as_ptr(),
-        args_len: args.len(),
-        grant_mask: GrantKind::Net.bit(),
-        net_rules: rules.as_ptr(),
-        net_rules_len: rules.len(),
-        stdout_fd: 1,
-        stderr_fd: 2,
-        target: view("test-target"),
-        ..OsConfig::default()
-    };
-    // SAFETY: this dedicated child owns its startup descriptors and pins the config.
-    unsafe {
-        let owner = hirsel_core_os_process_new(&config);
-        assert!(!owner.process.is_null(), "{:?}", owner.error);
-        let startup = (*owner.process).host_launch().unwrap();
-        let data = startup.take_serving_fields();
-        assert!(startup.take_serving_fields().is_empty());
-        fs::write("observed.tmp", data).unwrap();
-        fs::rename("observed.tmp", "observed").unwrap();
-        std::thread::sleep(Duration::from_secs(30));
-        hirsel_core_os_process_free(owner.process);
+    use hirsel_rt_host::entry::{ServingStartup, take_inherited};
+    use std::io::Read;
+
+    let generation = generation
+        .strip_prefix("--hirsel-generation=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(std::env::var("HIRSEL_CONTROL_FD").unwrap(), "4");
+    let control = UnixStream::from(take_inherited(4).unwrap());
+    let front = UnixStream::from(take_inherited(FRONT_SESSION_FD).unwrap());
+    control.peer_addr().unwrap();
+    front.peer_addr().unwrap();
+    let mut delivery = Vec::new();
+    if let Some(slot) = std::env::var_os(RETENTION_ENV) {
+        assert_eq!(slot, RETENTION_FD.to_string().as_str());
+        let file = fs::File::from(take_inherited(RETENTION_FD).unwrap());
+        let info = file.metadata().unwrap();
+        let limit = MAX_RETENTION_DELIVERY + SupervisionEvidence::MAX_DELIVERY;
+        assert!(info.is_file() && (1..=limit).contains(&info.len()));
+        file.take(limit + 1).read_to_end(&mut delivery).unwrap();
+        assert_eq!(delivery.len() as u64, info.len());
     }
+    let metadata = Metadata::source("test-target", 1, false)
+        .with_serving_generation(generation)
+        .with_serving_delivery(delivery)
+        .unwrap();
+    if let Some(evidence) = metadata.supervision() {
+        let membership = crate::launcher::cgroup::membership(None).unwrap();
+        let boot = crate::host::current_boot_id().unwrap().unwrap();
+        assert!(evidence.matches_membership(&membership, &boot));
+        if evidence.prior_retired {
+            let slot = std::env::var(STREAM_LISTENER_ENV).unwrap();
+            assert!(slot.ends_with(&format!(":{STREAM_LISTENER_FD}")));
+            let listener = std::net::TcpListener::from(take_inherited(STREAM_LISTENER_FD).unwrap());
+            assert!(listener.local_addr().unwrap().ip().is_loopback());
+        }
+    }
+    let startup = ServingStartup::replay(&metadata);
+    let data = startup.take_serving_fields();
+    assert!(startup.take_serving_fields().is_empty());
+    fs::write("observed.tmp", data).unwrap();
+    fs::rename("observed.tmp", "observed").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
 }
 
 fn open(state: &Path, lifecycle: Lifecycle) -> Launcher<Scripts> {

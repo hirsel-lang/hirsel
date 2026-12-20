@@ -282,13 +282,6 @@ impl ChildSupervisor {
                 live.push(child.clone());
             }
         }
-        for pack in self.named_packs.values() {
-            for child in pack.starting.keys().chain(pack.serving.iter()) {
-                if &child.group == group && !live.contains(child) {
-                    live.push(child.clone());
-                }
-            }
-        }
         for child in live {
             let sig = match child.role {
                 Role::Install(_) => libc::SIGKILL,
