@@ -32,6 +32,7 @@ R="$PWD/tools/pack-host/.build/ordinary.a"
 "$H" test tools/pack-host/host --frozen --backend llvm --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host --filter export_abi
 tools/pack-host/native/runtime.sh kernel
+tools/pack-host/native/runtime.sh loaded
 tools/pack-host/integration/live.sh
 tools/pack-host/native/runtime.sh retire
 tools/pack-host/integration/serving.sh
@@ -40,10 +41,12 @@ tools/pack-host/integration/places.sh
 
 [The ABI test](native/driver/checks.hirsel), [loader test](native/driver/checks.hirsel), laws and linked fixtures all use the same staged `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
 
-[The optional helper test](integration/embedded.sh) requires a private delegated Linux cgroup v2 parent and a prebuilt x86-64 sibling helper from `56280604` with the host archive from the same commit. Pass an independently verified digest. The test creates a fresh leaf, sends a cwd via SCM_RIGHTS, observes a real child exit and releases it, disconnects, reaps the helper and removes the leaf. The test runs in a temporary copy with three additional environment grants. The default parent is the caller's own scope. Set `DELEGATED_PARENT` to select another private delegation.
+The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules and checks all five loaded ABI laws in a temporary host workspace. Pass `llvm` after `loaded` for the LLVM backend. The [image driver](native/driver/images.hirsel) builds the two live replacement images and the refusal manifests for the Place tests. For density measurements, run `tools/pack-host/native/runtime.sh cohort DIR [TARGET]` with a fresh output directory and pass it to [the density check](integration/density.sh). The default target is `x86_64-unknown-linux-gnu`.
+
+[The optional helper test](native/driver/proof.hirsel) requires a private delegated Linux cgroup v2 parent and a prebuilt x86-64 sibling helper from `56280604` with the host archive from the same commit. Pass an independently verified digest. The test creates a fresh leaf, sends a cwd via SCM_RIGHTS, observes a real child exit and releases it, disconnects, reaps the helper and removes the leaf. The test runs in a temporary copy with three additional environment grants. The default parent is the caller's own scope. Set `DELEGATED_PARENT` to select another private delegation.
 
 ```sh
-tools/pack-host/integration/embedded.sh "$HELPER" "$HELPER_SHA256"
+tools/pack-host/native/runtime.sh embedded "$HELPER" "$HELPER_SHA256"
 ```
 
 ## Serving interfaces and evidence

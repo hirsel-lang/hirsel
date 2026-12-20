@@ -2,8 +2,20 @@
 set -euo pipefail
 step=system
 platform=linux-x86_64
+extra=()
 case ${1:?expected rt-build or check} in
     kernel|static|retire) step=$1 ;;
+    loaded) step=$1; extra=("${2:-cranelift}") ;;
+    embedded) step=$1; extra=("$(realpath -e "${2:?helper}")" "${3:?expected digest}" "${DELEGATED_PARENT:-/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)}") ;;
+    place_laws) step=$1; extra=("$(realpath -e "${2:?fixture directory}")") ;;
+    cohort|place-images)
+        step=$1; extra=("$(realpath -m "${2:?fixture directory}")")
+        case ${3:-x86_64-unknown-linux-gnu} in
+            x86_64-unknown-linux-gnu) ;;
+            aarch64-unknown-linux-gnu) platform=linux-arm64 ;;
+            aarch64-apple-darwin) platform=darwin-arm64 ;;
+            *) exit 2 ;;
+        esac ;;
     *) tool=$(realpath "$1")
        if [[ ${2:-} == fips204 ]]; then step=fips204; else platform=${2:-linux-x86_64}; fi ;;
 esac
@@ -13,7 +25,27 @@ suffix=
 out=$PWD/.build/check-$step
 compiler=gcc
 section=objcopy
+work=$PWD
+caller=
 case $step in
+    loaded) names=(host-cli cc archive); caller=',("PLACE_FIXTURE",Caller)' ;;
+    embedded) names=(host-cli install); caller=',("EMB_FIXTURE",Caller),("EMB_PARENT",Caller),("EMB_DIGEST",Caller)' ;;
+    place_laws) names=(host-cli); caller=',("PLACE_FIXTURE",Caller)' ;;
+    cohort|place-images)
+        work=${extra[0]}
+        names=(host-cli pins)
+        mkdir -p "$work"/{pin,source}
+        if [[ $step == cohort ]]; then
+            names+=(ln)
+            mkdir -p "$work/libraries/programs"
+            git -C ../.. archive 393fe697:core core std | tar -x -C "$work/libraries"
+            git -C ../.. archive 393fe697:core/programs runner store claim_rule | tar -x -C "$work"
+        fi
+        cp -R mod integration/guest.hirsel "$work/"
+        cp integration/pin.hirsel "$work/pin/main.hirsel"
+        cp integration/pin.hcfg.in "$work/pin/hirsel.hcfg"
+        cp "integration/$step.hcfg.in" "$work/source/hirsel.hcfg"
+        ;;
     kernel) names=(nm readelf hirsel cc fixture) ;;
     static) names=(nm readelf host qemu) ;;
     retire) names=(cc fixture)
@@ -63,12 +95,14 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
     echo 'exec_v1.Policy(profiles: ['
     for name in "${names[@]}"; do
         args='[[Rest]]'
+        env=
         case $name in
             rt-build) binary=$tool ;;
             nm|objcopy) binary=llvm-$name$suffix ;;
             archive) binary=llvm-ar$suffix ;;
             ld) if [[ $platform == linux-arm64 ]]; then binary=aarch64-linux-gnu-ld; else binary=ld; fi ;;
-            host-cli) binary=${HIRSEL:-$HOME/.hirsel/bin/hirsel} ;;
+            host-cli) binary=${HIRSEL:-$HOME/.hirsel/bin/hirsel}; env=$caller ;;
+            pins) binary="env"; args='[[Lit("-i"),Lit("--"),Lit("./pins")]]' ;;
             cc) binary=$compiler ;;
             section) binary=$section ;;
             cross) binary=aarch64-linux-gnu-gcc ;;
@@ -79,9 +113,9 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
             *) binary=$name ;;
         esac
         image=$(realpath -e "$(command -v "$binary")")
-        [[ $image != *[\"\\]* && $PWD != *[\"\\]* && $HOME != *[\"\\]* ]] || exit 1
-        printf '("%s", Profile(image: "%s", sha256: "%s", argv0: "%s", args: %s, env: [("PATH",Fixed("/usr/bin:/bin")),("HOME",Fixed("%s"))], dirs: [("pack", "%s")])),\n' \
-            "$name" "$image" "$(sha256sum "$image" | cut -d' ' -f1)" "$image" "$args" "$HOME" "$PWD"
+        [[ $image != *[\"\\]* && $work != *[\"\\]* && $HOME != *[\"\\]* ]] || exit 1
+        printf '("%s", Profile(image: "%s", sha256: "%s", argv0: "%s", args: %s, env: [("PATH",Fixed("/usr/bin:/bin")),("HOME",Fixed("%s"))%s], dirs: [("pack", "%s")])),\n' \
+            "$name" "$image" "$(sha256sum "$image" | cut -d' ' -f1)" "$image" "$args" "$HOME" "$env" "$work"
     done
     echo '])'
 } >"$out/native.hcfg"
@@ -91,8 +125,8 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
     if [[ $step == kernel ]]; then "$H" test driver --all -j2; fi
     policy="native.hcfg $(IFS=,; echo "${names[*]}")"
     printf '%s\n' "$policy" >profiles
-    "$H" build driver --dir "$OLDPWD" --grant Tasks --grant Stdin --grant Stdout --grant Stderr --grant "Exec=$policy" -o native-build
-    ./native-build "--hirsel-exec=$policy" "$step" "$platform" "$OLDPWD" "$HOME"
+    "$H" build driver --dir "$work" --grant Tasks --grant Stdin --grant Stdout --grant Stderr --grant "Exec=$policy" -o native-build
+    ./native-build "--hirsel-exec=$policy" "$step" "$platform" "$OLDPWD" "$HOME" "${extra[@]}"
     if [[ $step == retire && -n ${QEMU_AARCH64:-} ]]; then
         ./native-build "--hirsel-exec=$policy" ownership linux-arm64 "$OLDPWD" "$HOME"
     fi
