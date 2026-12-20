@@ -569,7 +569,7 @@ fn view_captures(m: source.syntax.Module, c: Ctx, caps: List[u32], writes: List[
     }
     for i in 0u64 .. list.len(caps) {
         let t = c.local_ty[int.widen(caps[i])]
-        if unknown_capture(m, c, t) {
+        if unknown_capture(m, c, t) && !map.contains(c.view_literals, caps[i]) {
             return false
         }
     }
@@ -1198,7 +1198,7 @@ fn callbacks_of(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprI
     }
     match source.syntax.expr(m, e) {
         Field(base: b, ..) if c.kind[int.widen(b.index)] == LOCAL => callbacks_of(m, c, w, b),
-        Call(args: fields, ..) if c.kind[i] == RECORD => {
+        Call(args: fields, ..) if c.kind[i] == RECORD || c.kind[i] == VARIANT && scoped_reader(m, c, c.types[i]) => {
             let mut lifts: List[u32] = []
             for j in 0u64 .. int.widen(fields.len) {
                 let x = arg(m, fields, j).value
@@ -1212,17 +1212,70 @@ fn callbacks_of(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprI
     }
 }
 
-// Track a scoped callback local, or an immutable record built with capturing callback
-// fields, so each call it reaches activates the captures.
+// Only authorize a named callback field when the destination keeps its
+// descriptor. The source must already be live outside the initializer.
 pub fn hold_callbacks(m: source.syntax.Module, c: Ctx, mut w: Flow, local: u32, v: source.syntax.ExprId) {
     if local == NONE { return }
     let k: u64 = int.widen(local)
-    let holder = !c.local_mut[k] && c.kind[int.widen(v.index)] == RECORD
+    let kind = c.kind[int.widen(v.index)]
+    let holder = !c.local_mut[k] && (kind == RECORD || kind == VARIANT && scoped_reader(m, c, c.local_ty[k]))
     if !holder && !types.scoped_callable(c.tys, c.local_ty[k]) { return }
-    let lifts = callbacks_of(m, c, w, v)
+    let mut lifts = callbacks_of(m, c, w, v)
     if list.is_empty(lifts) { return }
+    if holder {
+        if let Call(args: fields, ..) = source.syntax.expr(m, v) {
+            for j in low(fields) .. high(fields) {
+                let arg = m.args[j].value
+                if !callback_slot(c, c.types[int.widen(arg.index)]) { continue }
+                let x = match callback_payload(m, c, arg) { Some(p) => p, None => arg }
+                let i: u64 = int.widen(x.index)
+                if c.kind[i] == LOCAL && !c.local_mut[int.widen(c.target[i])] && map.contains(w.callbacks, c.target[i]) {
+                    note(mut w.callback_fields, x.index)
+                }
+            }
+        }
+        if let Some(old) = map.get(w.callbacks, local) {
+            for lift in old { note(mut lifts, lift) }
+        }
+    }
     map.insert(mut w.callbacks, local, take lifts)
     w.callback_use = v.index
+}
+
+// Destructuring lets are one-arm matches. Join each tuple slot's possible
+// constructors before entering any branch, so branch-local captures cannot escape.
+fn hold_pattern_callbacks(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, t: u32, arms: source.syntax.Range, x: source.syntax.ExprId,
+) {
+    if arms.len != 1 || map.is_empty(w.callbacks) || !spelled(m, t, "let") { return }
+    if !scoped_reader(m, c, c.types[int.widen(x.index)]) { return }
+    hold_constructor(m, c, mut w, m.arms[low(arms)].pattern, x)
+}
+
+fn hold_constructor(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId, x: source.syntax.ExprId,
+) {
+    match source.syntax.expr(m, x) {
+        Ascribe(value: v, ..) | Block(tail: Some(v), ..) => hold_constructor(m, c, mut w, p, v),
+        If(yes: a, no: Some(b), ..) => {
+            hold_constructor(m, c, mut w, p, a)
+            hold_constructor(m, c, mut w, p, b)
+        }
+        Tuple(items: r, ..) => {
+            let TuplePattern(items: ps, ..) = source.syntax.pattern_of(m, p) else { return }
+            if ps.len != r.len { return }
+            for i in 0u64 .. int.widen(r.len) {
+                hold_constructor(m, c, mut w, m.pat_fields[low(ps) + i].pattern, arg(m, r, i).value)
+            }
+        }
+        Call(..) => {
+            let i: u64 = int.widen(p.index)
+            if c.pat_kind[i] == patterns.P_BIND && scoped_reader(m, c, c.pat_ty[i]) {
+                hold_callbacks(m, c, mut w, c.pat_target[i], x)
+            }
+        }
+        _ => {}
+    }
 }
 
 // Whether a field read of a tracked record may name the record: any read but one that
