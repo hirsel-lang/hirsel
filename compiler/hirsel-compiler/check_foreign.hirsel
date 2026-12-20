@@ -4,6 +4,8 @@
 const FOREIGN_SYMBOL_PREFIX_MAX_BYTES: u64 = 32
 const FOREIGN_TARGET_MAX_BYTES: u64 = 64
 
+pub type NativeSymbols { prefix: String, thread: String }
+
 // The module paths `Package.foreign` lists, each with whether it is Contained, checked
 // against `sources`, `test_sources` and the other rows. Each row's files are added to
 // `archives`.
@@ -11,8 +13,8 @@ fn foreign_modules(
     doc: source.hcfg.Document, root: source.hcfg.NodeId,
     sources: List[(String, List[String])], test_sources: List[(String, List[String])],
     mut archives: List[(String, List[String])],
-) -> Result[List[(List[String], bool)], String] {
-    let mut modules: List[(List[String], bool)] = list.new()
+) -> Result[List[(List[String], Option[NativeSymbols])], String] {
+    let mut modules: List[(List[String], Option[NativeSymbols])] = list.new()
     let Some(table) = cfg_option(doc, root, "foreign")? else { return Ok(take modules) }
     let mut prefixes: List[(String, String)] = list.new()
     for (key, value) in cfg_pairs_of(doc, table, "foreign")? {
@@ -51,16 +53,21 @@ fn foreign_modules(
             let digest = cfg_text(doc, cfg_get(doc, value, "sha256")?)?
             if !lower_hex(digest, 64) { return Error("\(site): sha256 of \(file) is not 64 lower-case hex digits") }
             list.push(mut archives, (take file, list.new()))
-            list.push(mut modules, (take module, true))
+            list.push(mut modules, (take module, None))
             continue
         }
+        let mut mode = "any"
         if let Some(thread) = cfg_option(doc, value, "thread")? {
-            let known = cfg_is(doc, thread, source.hcfg.NAME, "Any") || cfg_is(doc, thread, source.hcfg.NAME, "Own")
-                || cfg_is(doc, thread, source.hcfg.NAME, "Initial")
-            if !known { return Error("\(site): thread is Any, Own or Initial") }
+            if cfg_is(doc, thread, source.hcfg.NAME, "Own") {
+                mode = "own"
+            } else if cfg_is(doc, thread, source.hcfg.NAME, "Initial") {
+                mode = "initial"
+            } else if !cfg_is(doc, thread, source.hcfg.NAME, "Any") {
+                return Error("\(site): thread is Any, Own or Initial")
+            }
         }
         archive_rows(doc, cfg_get(doc, value, "archives")?, site, mut archives)?
-        list.push(mut modules, (take module, false))
+        list.push(mut modules, (take module, Some(NativeSymbols(prefix: take symbols, thread: take mode))))
     }
     Ok(take modules)
 }
@@ -512,4 +519,73 @@ fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] 
         if !ok { return Error(refuse(m, token_of(m, source.syntax.ExprId(index: int.narrow(e))), HANDLE_ARGUMENT)) }
     }
     Ok(())
+}
+
+fn handle_identity(m: source.syntax.Module, c: Ctx, pointer: u32) -> Result[String, String] {
+    let Some(t) = marker_argument(m, c, pointer, "core.foreign", "Ptr") else { return Error("expected a foreign handle") }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else { return Error("expected a handle kind") }
+    let record = view m.records[int.widen(r)]
+    let mut out: Bytes = []
+    type_definition(m, record.unit, record.name, mut out)
+    let Ok(take name) = string.from_utf8(take out) else { return Error("invalid handle identity") }
+    Ok(take name)
+}
+
+fn foreign_order(a: source.foreign_header.Function, b: source.foreign_header.Function) -> Order {
+    order.compare(a.symbol, b.symbol)
+}
+
+fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String) -> Result[source.foreign_header.Function, String] {
+    let f = view m.functions[i]
+    let sig = view c.signatures[i]
+    let mut params: List[source.foreign_header.Argument] = []
+    for k in 1u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        let mode = sig.modes[k]
+        if abi_scalar(t) {
+            list.push(mut params, source.foreign_header.Scalar(types.type_text(m, c.tys, t)))
+        } else if let types.ListOf(e) = c.tys[int.widen(t)] {
+            let name = token_text(m, m.params[low(f.params) + k].name)
+            list.push(mut params, source.foreign_header.Loan(name: take name,
+                element: types.type_text(m, c.tys, e), writable: mode == source.syntax.MUT))
+        } else {
+            list.push(mut params, source.foreign_header.Handle(kind: handle_identity(m, c, t)?, release: mode == source.syntax.TAKE))
+        }
+    }
+    let r = sig.result
+    let result = if r == types.UNIT {
+        source.foreign_header.Unit
+    } else if let types.OptionOf(p) = c.tys[int.widen(r)] {
+        source.foreign_header.NewHandle(handle_identity(m, c, p)?)
+    } else {
+        source.foreign_header.Value(types.type_text(m, c.tys, r))
+    }
+    Ok(source.foreign_header.Function(symbol: "\(prefix)\(token_text(m, f.name))", waits: f.waits,
+        params: take params, result: take result))
+}
+
+pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: String, abi_only: bool) -> Result[String, String] {
+    let mut selected: Option[(u64, NativeSymbols)] = None
+    for (i, symbols) in input.foreign {
+        let unit = view input.units[i]
+        let mut name = clone(input.packages[int.widen(unit.package)].id)
+        for part in unit.module { string.push(mut name, "/\(part)") }
+        if name == path { selected = Some((i, clone(symbols))) }
+    }
+    let Some((unit, symbols)) = view selected else { return Error("\(path) is not a foreign module") }
+    let entry = member_entry(input, m, true)?
+    let mut count = 0u64
+    let (take c, _, _) = resolve_member(mut m, Some(take entry), mut count, false, true) ?=> |r| clone(r.message)
+    foreign_headers(m, c) ?=> |r| clone(r.message)
+    let mut functions: List[source.foreign_header.Function] = []
+    for i in 0u64 .. list.len(m.functions) {
+        if int.widen::[u32, u64](m.functions[i].unit) == unit {
+            list.push(mut functions, foreign_function(m, c, i, symbols.prefix)?)
+        }
+    }
+    list.sort(mut functions, foreign_order)
+    let Ok(take rendered) = string.from_utf8(source.foreign_header.render(functions, symbols.thread, false, abi_only)) else {
+        return Error("invalid foreign header text")
+    }
+    Ok(take rendered)
 }

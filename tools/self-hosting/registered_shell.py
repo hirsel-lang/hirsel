@@ -67,6 +67,7 @@ def unit_file(name, file):
 
 
 SOURCE_UNITS = [
+    ("source.foreign_header", "source/foreign_header"),
     ("source.lex", "source/lex"), ("source.number", "source/number"), ("source.hcfg", "source/hcfg"), ("source.hcfg", "source/keys"), ("source.syntax", "source/syntax"),
     ("source.syntax", "source/syntax_items"), ("source.syntax", "source/syntax_wire"), ("source.syntax", "source/syntax_copy"),
     ("source.schema", "source/schema"), ("source.plan", "source/plan"), ("source.plan", "source/carrier"), ("source.witness", "source/witness"),
