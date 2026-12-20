@@ -1462,7 +1462,7 @@ archives assembled from package sources (`guest-archives`). The self-hosted
 toolchain also keeps sealed build packs in `native-build-cache`, with
 `native-build-cache.key` and `native-build-cache.lock` beside it. `hirsel
 self-host` and the native `check`, `build` and `test` share it across every
-workspace when no `--cache` or `--store` is given. Only stores in the
+workspace when no explicit cache or `--store` is given. Only stores in the
 workspace or the user cache root are written: `check` and `build` refuse any
 other absolute `--store`, and `test` only reads one. Removing the three
 entries clears it. Nothing else under the cache is Hirsel's.
