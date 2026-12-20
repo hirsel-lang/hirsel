@@ -28,7 +28,6 @@ import tempfile
 import threading
 import time
 
-from qns_gate import _build_hq_binary
 from _support.harness import build_wire, hirsel_argument
 from wire_process import in_docker_loopback, start_listening, stop_process
 
@@ -825,16 +824,11 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
             launcher.wait()
 
 
-def build_h3_client(compiler, work, h3_src, quic_src, bitpack_src):
-    downloads = work / 'downloads'
-    downloads.mkdir()
-    grants = ['--grant', 'Clock', '--grant', 'Random', '--grant', 'Stdout',
-              '--grant', 'Net=UdpBind 127.0.0.0/8 0-65535;UdpSend 127.0.0.0/8 0-65535',
-              '--dir', str(work), '--dir', str(downloads), '--dir', str(work)]
-    return _build_hq_binary(
-        compiler, h3_src, quic_src, bitpack_src, work,
-        grants=grants, output_name='endpoint-h3-client',
-    ), downloads
+def h3_client(path):
+    """The HQ endpoint `qns-gate loopback` built at WORK/bin/endpoint-hq-local, and the
+    WORK/downloads directory granted into it."""
+    path = path.resolve()
+    return path, path.parent.parent / 'downloads'
 
 
 def activate(address, http_port, https_port, *command):
@@ -865,9 +859,8 @@ def main():
     hirsel_argument(parser)
     parser.add_argument('--runtime', type=Path)
     parser.add_argument('--toolchain', type=Path, help='installed hirsel binary for launcher assembly')
-    parser.add_argument('--h3-src', type=Path, default=os.environ.get('HIRSEL_QNS_H3_SRC'))
-    parser.add_argument('--quic-src', type=Path, default=os.environ.get('HIRSEL_QNS_QUIC_SRC'))
-    parser.add_argument('--bitpack-src', type=Path, default=os.environ.get('HIRSEL_QNS_BITPACK_SRC'))
+    parser.add_argument('--h3-client', type=Path,
+                        help='WORK/bin/endpoint-hq-local from tools/qns/gate loopback')
     parser.add_argument('--only', choices=['wildcard_default_group', 'edge_feed_follows_catalog'])
     args = parser.parse_args()
     if args.compiler is None:
@@ -879,19 +872,18 @@ def main():
             wildcard_default_group(host, work)
             wildcard_default_group(host, work, tls=True)
         return 0
-    if any(source is None for source in (args.h3_src, args.quic_src, args.bitpack_src)):
-        parser.error('pass --h3-src, --quic-src and --bitpack-src or set the HIRSEL_QNS_*_SRC variables')
+    if args.h3_client is None:
+        parser.error('pass --h3-client (built by tools/qns/gate loopback)')
     bundle = os.environ.get('HIRSEL_TOOLCHAIN_BUNDLE')
     compiler = args.compiler.resolve()
     hirsel = args.toolchain.resolve() if args.toolchain else (Path(bundle).resolve() / 'hirsel' if bundle else compiler)
     runtime = args.runtime
-    h3_sources = tuple(source.resolve() for source in (args.h3_src, args.quic_src, args.bitpack_src))
     operator_root = os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')
     if args.only == 'edge_feed_follows_catalog':
         with tempfile.TemporaryDirectory(prefix='ingress-', dir=operator_root) as scratch:
             work = Path(scratch)
             host = build(compiler, runtime, work, only='host')['host']
-            h3, downloads = build_h3_client(compiler, work, *h3_sources)
+            h3, downloads = h3_client(args.h3_client)
             port = free_loopback_port()
             edge_feed_follows_catalog(hirsel, host, work, h3, downloads, front=('127.0.0.1', port),
                                       http_port=free_loopback_port())
@@ -922,7 +914,7 @@ def main():
         wildcard_default_group(built['host'], work)
         wildcard_default_group(built['host'], work, tls=True)
         if (hirsel.parent / 'hirsel-core-toolchain.json').is_file() or (hirsel.parent / 'toolchain').is_dir():
-            h3, downloads = build_h3_client(compiler, work, *h3_sources)
+            h3, downloads = h3_client(args.h3_client)
             edge_feed_follows_catalog(hirsel, built['host'], work, h3, downloads)
         else:
             raise AssertionError(

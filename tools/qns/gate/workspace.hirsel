@@ -1,0 +1,172 @@
+// The HQ endpoint builds against pinned h3, quic and bitpack sources. Each is
+// copied into a generated workspace with Path dependencies. Quic gains the two
+// QNS status accessors (tools/qns/tls_status.hirsel and quic_status.hirsel),
+// which the published package keeps private.
+type Manifest {
+    name: String,
+    version: String,
+    minimum: String,
+    sources: List[(String, String)],
+    deps: List[(String, String)]
+}
+
+fn bad(what: String) -> String {
+    "manifest \(what) is malformed"
+}
+
+fn text_at(x: std.json.Json, i: u64) -> Option[String] {
+    let Some(v) = std.json.array_get(x, i) else {
+        return None
+    }
+    let Some(t) = std.json.as_text(v) else {
+        return None
+    }
+    Some(string.from(t))
+}
+
+fn decode(what: String, raw: String) -> Result[Manifest, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return Error(bad(what))
+        }
+        let Some(v) = std.json.pointer(doc, "/result/value") else {
+            return Error(bad(what))
+        }
+        let name = std.json.text_field(v, "name") ?=> |_| bad(what)
+        let version = std.json.text_field(v, "version") ?=> |_| bad(what)
+        let minimum = std.json.text_field(v, "min_hirsel") ?=> |_| bad(what)
+        let mut sources: List[(String, String)] = list.new()
+        let src = std.json.array_field(v, "sources") ?=> |_| bad(what)
+        let Some(n) = std.json.array_len(src) else {
+            return Error(bad(what))
+        }
+        for i in 0u64 .. n {
+            let Some(pair) = std.json.array_get(src, i) else {
+                return Error(bad(what))
+            }
+            let (Some(file), Some(module)) = (text_at(pair, 0), text_at(pair, 1)) else {
+                return Error(bad(what))
+            }
+            list.push(mut sources, (file, module))
+        }
+        let mut deps: List[(String, String)] = list.new()
+        let dep_list = std.json.array_field(v, "dependencies") ?=> |_| bad(what)
+        let Some(m) = std.json.array_len(dep_list) else {
+            return Error(bad(what))
+        }
+        for i in 0u64 .. m {
+            let Some(pair) = std.json.array_get(dep_list, i) else {
+                return Error(bad(what))
+            }
+            let Some(dep) = text_at(pair, 0) else {
+                return Error(bad(what))
+            }
+            if dep != "std" {
+                let Some(binding) = std.json.pointer(pair, "/1/fields/authority") else {
+                    return Error(bad(what))
+                }
+                let Some(k) = std.json.array_len(binding) else {
+                    return Error(bad(what))
+                }
+                let mut authority = string.new()
+                for j in 0u64 .. k {
+                    let Some(cap) = std.json.array_get(binding, j) else {
+                        return Error(bad(what))
+                    }
+                    let kind = std.json.text_field(cap, "case") ?=> |_| bad(what)
+                    if j > 0 {
+                        string.push(mut authority, ", ")
+                    }
+                    string.push(mut authority, kind)
+                }
+                list.push(mut deps, (dep, authority))
+            }
+        }
+        Ok(Manifest(name: name, version: version, minimum: minimum, sources: sources, deps: deps))
+    }
+}
+
+fn quoted(s: String) -> String {
+    "\"\(s)\""
+}
+
+fn render(m: Manifest) -> String {
+    let mut units: List[String] = list.new()
+    for (file, module) in m.sources {
+        list.push(mut units, "(\(quoted(file)), \(quoted(module)))")
+    }
+    let mut bindings: List[String] = ["(\"std\", Toolchain(package: \"std\", major: 1, authority: []))"]
+    for (dep, authority) in m.deps {
+        list.push(
+            mut bindings,
+            "(\(quoted(dep)), Path(package: \"hirsel.ai/\(dep)\", major: 1, path: \"../\(dep)\", authority: [\(authority)]))",
+        )
+    }
+    "pkg_v1.Package(name: \(quoted(m.name)), version: \(quoted(m.version)), min_hirsel: \(quoted(m.minimum)), charge: ChargeV1, sources: [\(joined(units, ", "))], dependencies: [\(joined(bindings, ", "))])\n"
+}
+
+/// Host paths are absolute; the gate reads them beneath its read-only `/` grant.
+fn relative(p: String) -> String {
+    match std.string.strip_prefix(p, "/") {
+        Some(rest) => string.from(rest),
+        None => clone(p),
+    }
+}
+
+fn parent(p: String) -> Option[String] {
+    let Some((head, _)) = std.string.rsplit_once(p, "/") else {
+        return None
+    }
+    Some(string.from(head))
+}
+
+fn copy_file(g: Gate, src: String, to: String) -> Result[(), String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(g.host, mut data, relative(src)) ?=> |_| "cannot read \(src)"
+    if let Some(dir) = parent(to) {
+        let _ = std.dir.create_dir_all(g.work, dir) ?=> |_| "cannot create \(dir)"
+    }
+    std.file.write(g.work, to, data) ?=> |_| "cannot write \(to)"
+    Ok(())
+}
+
+fn put(g: Gate, to: String, text: String) -> Result[(), String] waits {
+    if let Some(dir) = parent(to) {
+        let _ = std.dir.create_dir_all(g.work, dir) ?=> |_| "cannot create \(dir)"
+    }
+    std.file.write(g.work, to, string.into_bytes(clone(text))) ?=> |_| "cannot write \(to)"
+    Ok(())
+}
+
+/// Writes `ws/` beneath the work directory and locks it against the checkout's store.
+fn hq_workspace(g: Gate, ws: String, h3: String, quic: String, bitpack: String) -> Result[(), String] waits {
+    let qns = "\(g.repo)/tools/qns"
+    for (name, src) in [("bitpack", clone(bitpack)), ("h3", clone(h3)), ("quic", clone(quic))] {
+        // config export reads only paths beneath its cwd: export the copied manifest.
+        copy_file(g, "\(src)/hirsel.hcfg", "\(ws)/\(name)/hirsel.hcfg")?
+        let raw = must(g, "hirsel", ["config", "export", "hirsel.hcfg", "--json"], "work", "\(ws)/\(name)", 120)?
+        let mut m = decode(clone(name), raw)?
+        for (file, _) in m.sources {
+            copy_file(g, "\(src)/\(file)", "\(ws)/\(name)/\(file)")?
+        }
+        if name == "quic" {
+            for (file, module) in [("tls_status.hirsel", "handshake"), ("quic_status.hirsel", "quic")] {
+                copy_file(g, "\(qns)/\(file)", "\(ws)/quic/\(file)")?
+                list.push(mut m.sources, (string.from(file), string.from(module)))
+            }
+        }
+        put(g, "\(ws)/\(name)/hirsel.hcfg", render(m))?
+    }
+    copy_file(g, "\(qns)/endpoint.hirsel", "\(ws)/qns/endpoint.hirsel")?
+    let endpoint = Manifest(
+        name: "hirsel.ai/qns_endpoint",
+        version: "1.0.0",
+        minimum: "0.6.0",
+        sources: [("endpoint.hirsel", "main")],
+        deps: [("quic", "Net, Clock, Random, Secret"), ("h3", "")],
+    )
+    put(g, "\(ws)/qns/hirsel.hcfg", render(endpoint))?
+    put(g, "\(ws)/hirsel.hcfg", "pkg_v1.Workspace(members: [\"bitpack\", \"h3\", \"qns\", \"quic\"])\n")?
+    let _ = must(g, "hirsel", ["lock", ".", "--offline", "--package-store", "\(g.repo)/core/vendor"], "work", ws, 300)?
+    Ok(())
+}

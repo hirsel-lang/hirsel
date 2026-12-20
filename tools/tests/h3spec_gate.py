@@ -17,14 +17,14 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
-import qns_gate
-from _support.harness import hirsel_argument
+from _support.harness import hirsel_argument, identity
 from wire_process import start_listening, stop_process
 
 # h3spec 0.1.15: 44 QUIC server cases and 42 HTTP/3 server cases.
@@ -180,7 +180,12 @@ def build(compiler, out):
     """The qns_h3 endpoint with its www, hq and fleet KEK grants; returns (binary, hq dir)."""
     www, hq = out / 'www', out / 'hq'
     www.mkdir()
-    qns_gate._generate_der_cert_and_key(hq)
+    hq.mkdir()
+    # The bare Direct shells sign only Ed25519. A Secret source file may not sit inside a
+    # granted Dir, so the fleet KEK goes beside hq.
+    (out / 'kek.bin').write_bytes(os.urandom(32))
+    identity('cert-ed25519', hq / 'cert-0.der', hq / 'key.der', 'localhost', 10, '-', '-',
+             'DNS:localhost', 'DNS:server')
     grants = [
         '--grant', 'Clock', '--grant', 'Random', '--grant', 'Stdout', '--grant', 'Stderr',
         '--grant', 'Tasks',
@@ -188,8 +193,19 @@ def build(compiler, out):
         '--dir', str(www), '--dir', str(hq),
         '--grant', f'Secret:kek=file:{out / "kek.bin"} wrap',
     ]
-    binary = qns_gate._build_runner_h3_binary(compiler, out,
-                                              grants=grants, output_name='h3spec-serve')
+    # Native output paths are relative to the cwd: build inside the checkout, then move out.
+    (ROOT / 'target').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / 'target', prefix='h3spec-build-') as tmp:
+        product = Path(tmp) / 'h3spec-serve'
+        res = subprocess.run(
+            [compiler, 'build', 'core/programs/wire', '--entry', 'hirsel.ai/wire@1/qns_h3/serve',
+             '--backend', 'direct', '--set', 'build.root_limit=536870912', '--package-store', 'core/vendor',
+             *grants, '-o', product.relative_to(ROOT)],
+            cwd=ROOT, capture_output=True, text=True)
+        if res.returncode or not product.is_file():
+            raise SystemExit(f'H3SPEC GATE: build failed:\n{res.stdout[-12000:]}{res.stderr[-12000:]}')
+        binary = out / 'h3spec-serve'
+        shutil.move(product, binary)
     return binary, hq
 
 

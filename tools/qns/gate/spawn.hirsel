@@ -1,0 +1,281 @@
+// Children run through the gate's Exec profiles: `hirsel` (the pinned CLI),
+// `endpoint` (the endpoints this gate builds), `identity` (the Go test identity
+// helper) and `docker`. Each starts in a profile label, `root` for the checkout
+// or `work` for the run directory. One thread polls every live pipe in short
+// slices, so no child stalls on a full pipe the gate is not reading.
+const CAPTURE: u64 = 16777216
+
+const CHUNK: u64 = 65536
+
+const SECOND: u64 = 1000000000
+
+const SLICE: u64 = 20000000
+
+type Gate {
+    out: Stdout,
+    clock: Clock,
+    host: Dir,
+    work: Dir,
+    x: Exec,
+    repo: String,
+    dir: String,
+    rel: String
+}
+
+fn say(g: Gate, text: String) waits {
+    let _ = stdout.write(g.out, "\(text)\n")
+}
+
+fn tail(s: String, n: u64) -> String {
+    let len = string.byte_len(s)
+    let from = std.string.floor_boundary(
+        s,
+        if len > n {
+            len - n
+        } else {
+            0
+        },
+    )
+    clone(string.slice(s, from, len))
+}
+
+fn lines(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        list.push(mut out, string.from(line))
+        at = next
+    }
+    out
+}
+
+fn joined(parts: List[String], sep: String) -> String {
+    let mut out = string.new()
+    std.string.join(mut out, parts, sep)
+    out
+}
+
+fn deadline(g: Gate, seconds: u64) -> u64 {
+    host.mono_ns(g.clock) + seconds * SECOND
+}
+
+/// One output pipe and everything read from it so far.
+type Out {
+    pipe: ReadHalf,
+    data: Bytes,
+    ended: bool
+}
+
+/// A started child and its two output pipes.
+type Child {
+    proc: Proc,
+    out: Out,
+    err: Out
+}
+
+fn start(g: Gate, program: String, argv: List[String], label: String, path: String) -> Result[Child, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for w in argv {
+        list.push(mut words, string.into_bytes(clone(w)))
+    }
+    let l = Launch(
+        program: clone(program),
+        args: take words,
+        env: list.new(),
+        dir: clone(label),
+        path: clone(path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let spawned = match exec.spawn(g.x, take l) {
+        Ok(take s) => take s,
+        Error(Denied) => return Error("\(program) \(joined(argv, " ")) was denied by its Exec profile"),
+        Error(Other(n)) => return Error("\(program) did not start: errno \(n)"),
+        Error(_) => return Error("\(program) did not start"),
+    }
+    let Spawned(take child, _, take o, take e) = take spawned
+    let (Some(out_half), Some(err_half)) = (take o, take e) else {
+        return Error("\(program) has no output pipes")
+    }
+    Ok(Child(
+        proc: take child,
+        out: Out(pipe: take out_half, data: list.new(), ended: false),
+        err: Out(pipe: take err_half, data: list.new(), ended: false),
+    ))
+}
+
+/// Reads at most one chunk from `o`, waiting no longer than one slice. False
+/// once `until_ns` has passed. Polling every live pipe in turn keeps a child
+/// that fills one pipe from stalling while the gate waits on another.
+fn pump(g: Gate, mut o: Out, until_ns: u64) -> bool waits {
+    if o.ended {
+        return true
+    }
+    let now = host.mono_ns(g.clock)
+    if now >= until_ns {
+        return false
+    }
+    let slice = if until_ns - now > SLICE {
+        now + SLICE
+    } else {
+        until_ns
+    }
+    let mut chunk: Bytes = list.with_capacity(CHUNK)
+    match host.recv_bounded(mut o.pipe, mut chunk, CHUNK, At(g.clock, slice)) {
+        Ok(0) => {
+            o.ended = true
+        },
+        Ok(_) => {
+            if list.len(o.data) < CAPTURE {
+                list.append(mut o.data, chunk)
+            }
+        },
+        Error(TimedOut) => (),
+        Error(_) => {
+            o.ended = true
+        },
+    }
+    true
+}
+
+/// Reads both of `c`'s pipes to their ends, and keeps `side`'s pipes (a
+/// running server's) drained meanwhile. False when time ran out.
+fn drain(g: Gate, mut c: Child, mut side: Child, until_ns: u64) -> bool waits {
+    while !(c.out.ended && c.err.ended) {
+        if !pump(g, mut c.out, until_ns) || !pump(g, mut c.err, until_ns) {
+            return false
+        }
+        let _ = pump(g, mut side.out, until_ns)
+        let _ = pump(g, mut side.err, until_ns)
+    }
+    true
+}
+
+/// Kills the child's group and reaps it.
+fn kill(mut p: Proc) waits {
+    let _ = exec.signal(mut p, SigKill)
+    let _ = exec.wait(mut p, Never)
+}
+
+fn status(t: Termination) -> Option[u8] {
+    match t {
+        Exited(c) => Some(c),
+        Signalled(_) => None,
+    }
+}
+
+/// A finished child: its exit code (None when signalled or out of time) and both outputs.
+type Ran {
+    code: Option[u8],
+    out: String,
+    err: String
+}
+
+/// Waits for a drained child, or kills it when draining ran out of time.
+fn settle(g: Gate, take c: Child, finished: bool, program: String, seconds: u64, until_ns: u64) -> Ran waits {
+    let Child(proc: take child, out: take o, err: take e) = take c
+    let mut p = take child
+    let code = if finished {
+        match exec.wait(mut p, At(g.clock, until_ns)) {
+            Ok(t) => status(t),
+            Error(_) => {
+                kill(mut p)
+                None
+            },
+        }
+    } else {
+        kill(mut p)
+        None
+    }
+    let note = if finished {
+        ""
+    } else {
+        "\n\(program) did not finish within \(seconds) s"
+    }
+    Ran(code: code, out: string.lossy_utf8(o.data), err: "\(string.lossy_utf8(e.data))\(note)")
+}
+
+fn run(g: Gate, program: String, argv: List[String], label: String, path: String, seconds: u64) -> Ran waits {
+    let mut c = match start(g, program, argv, label, path) {
+        Ok(take c) => take c,
+        Error(m) => return Ran(code: None, out: "", err: m),
+    }
+    let until = deadline(g, seconds)
+    let finished = drain_alone(g, mut c, until)
+    settle(g, take c, finished, program, seconds, until)
+}
+
+/// Runs `program` to completion while `side` (a running server) keeps draining.
+fn run_beside(g: Gate, program: String, argv: List[String], label: String, path: String, seconds: u64, mut side: Child) -> Ran waits {
+    let mut c = match start(g, program, argv, label, path) {
+        Ok(take c) => take c,
+        Error(m) => return Ran(code: None, out: "", err: m),
+    }
+    let until = deadline(g, seconds)
+    let finished = drain(g, mut c, mut side, until)
+    settle(g, take c, finished, program, seconds, until)
+}
+
+fn drain_alone(g: Gate, mut c: Child, until_ns: u64) -> bool waits {
+    while !(c.out.ended && c.err.ended) {
+        if !pump(g, mut c.out, until_ns) || !pump(g, mut c.err, until_ns) {
+            return false
+        }
+    }
+    true
+}
+
+/// `program ARGS` must exit 0; otherwise its outputs explain the failure.
+fn must(g: Gate, program: String, argv: List[String], label: String, path: String, seconds: u64) -> Result[String, String] waits {
+    let r = run(g, program, argv, label, path, seconds)
+    match r.code {
+        Some(0) => Ok(clone(r.out)),
+        Some(c) => Error("\(program) \(joined(argv, " ")) exited \(c)\n\(tail(r.out, 12000))\(tail(r.err, 12000))"),
+        None => Error("\(program) \(joined(argv, " ")) did not exit\n\(tail(r.out, 12000))\(tail(r.err, 12000))"),
+    }
+}
+
+/// A server that printed `listening PORT`.
+type Server {
+    child: Child,
+    port: String
+}
+
+fn listening_port(seen: Bytes) -> Option[String] {
+    for line in lines(string.lossy_utf8(seen)) {
+        if let Some(port) = std.string.strip_prefix(line, "listening ") {
+            return Some(string.from(std.string.trim(port)))
+        }
+    }
+    None
+}
+
+/// Ends the server group and returns everything it wrote.
+fn finish(g: Gate, take c: Child) -> (String, String) waits {
+    let mut c = take c
+    let _ = exec.signal(mut c.proc, SigTerm)
+    let _ = drain_alone(g, mut c, deadline(g, 10))
+    kill(mut c.proc)
+    (string.lossy_utf8(c.out.data), string.lossy_utf8(c.err.data))
+}
+
+/// Starts a server and waits for its `listening PORT` line.
+fn serve(g: Gate, argv: List[String], seconds: u64) -> Result[Server, String] waits {
+    let mut c = start(g, "endpoint", argv, "work", "")?
+    let until = deadline(g, seconds)
+    loop {
+        if let Some(port) = listening_port(c.out.data) {
+            return Ok(Server(child: take c, port: port))
+        }
+        let live = pump(g, mut c.out, until) && pump(g, mut c.err, until)
+        if !live || c.out.ended {
+            let (out, err) = finish(g, take c)
+            return Error("server did not start\nserver:\n\(tail(out, 12000))\(tail(err, 12000))")
+        }
+    }
+}
+
+/// Terminates the server and returns its stdout and stderr.
+fn stop(g: Gate, take s: Server) -> (String, String) waits {
+    let Server(child: take c, port: _) = take s
+    finish(g, take c)
+}

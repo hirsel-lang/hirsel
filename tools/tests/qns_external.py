@@ -1,5 +1,9 @@
-"""Run the pinned QNS HTTP/3 case and record its independent wire and file evidence."""
+"""Run the pinned QNS HTTP/3 case and record its independent wire and file evidence.
 
+The server image comes from `tools/qns/gate h3-image` (see tools/qns/README.md).
+"""
+
+import argparse
 import hashlib
 import io
 import json
@@ -9,6 +13,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 RUNNER_REV = '6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a'
 SIMULATOR = (
@@ -22,7 +27,7 @@ PEER_IMAGES = {
 PEER_URLS = {'quiche': 'https://github.com/cloudflare/quiche', 'quinn': 'https://github.com/quinn-rs/quinn'}
 ALPN_FIELD = 'tls.handshake.extensions_alpn_str'
 # Each cell runs the runner's `http3` case; `goaway` serves one 1 MiB file from a server that
-# starts its GOAWAY drain when it accepts the request (run_endpoint.sh's SERVER_PARAMS=goaway).
+# starts its GOAWAY drain when it accepts the request (the image entrypoint's SERVER_PARAMS=goaway).
 FILE_SIZES = {'http3': [5 * 1024, 10 * 1024, 500 * 1024], 'goaway': [1024 * 1024]}
 RUNNER_CASE = 'http3'
 H3_GOAWAY = 0x07
@@ -95,7 +100,7 @@ def goaway_verdict(result, goaways, requests):
     return 'succeeded', result, None
 
 
-def qualify(args, peers, scratch, build_image):
+def qualify(args, peers, scratch):
     summary = {'mode': 'interop', 'runner': RUNNER_REV, 'simulator': SIMULATOR, 'cells': []}
     for peer in peers:
         summary['cells'].append({
@@ -119,7 +124,7 @@ def qualify(args, peers, scratch, build_image):
         subprocess.run(['editcap', '--version'], check=True, stdout=subprocess.DEVNULL)
         stage_runner(args.qns_runner.resolve(), runner)
         subprocess.run(['docker', 'pull', SIMULATOR], check=True)
-        build_image(args, scratch)
+        subprocess.run(['docker', 'image', 'inspect', args.image_tag], check=True, stdout=subprocess.DEVNULL)
     except (OSError, ValueError, subprocess.SubprocessError, SystemExit) as exc:
         for cell in summary['cells']:
             cell['reason'] = f'QNS setup: {exc}'
@@ -161,7 +166,7 @@ def run_cell(cell, tag, runner, scratch):
     }
     try:
         run = subprocess.run(
-            [sys.executable, Path(__file__).resolve(), peer, tag, cell_dir, cell['case']],
+            [sys.executable, Path(__file__).resolve(), '--pinned-case', peer, tag, cell_dir, cell['case']],
             cwd=runner, env=env, timeout=300,
         )
         cell['runner_exit'] = run.returncode
@@ -312,5 +317,22 @@ def run_pinned_case(peer, server_image, out, case):
     ).run()
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--image-tag', required=True, help='server image built by tools/qns/gate h3-image')
+    parser.add_argument('--qns-runner', type=Path, required=True)
+    parser.add_argument('--peers', default='quiche,quinn')
+    parser.add_argument('--cases', choices=['http3', 'goaway'], default='http3')
+    parser.add_argument('--json-out', type=Path, required=True)
+    args = parser.parse_args()
+    peers = args.peers.split(',')
+    if set(peers) - PEER_IMAGES.keys() or len(set(peers)) != len(peers):
+        parser.error('select quiche, quinn, or both with --peers')
+    with tempfile.TemporaryDirectory(prefix='qns-external-') as tmp:
+        return qualify(args, peers, Path(tmp))
+
+
 if __name__ == '__main__':
-    raise SystemExit(run_pinned_case(sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]))
+    if sys.argv[1:2] == ['--pinned-case']:
+        raise SystemExit(run_pinned_case(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5]))
+    raise SystemExit(main())

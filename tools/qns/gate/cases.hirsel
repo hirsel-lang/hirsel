@@ -1,0 +1,396 @@
+// Live loopback qualification. Each case depends only on the endpoints it runs:
+// its server and the HQ client. A failed endpoint build fails exactly those
+// cases, and every other case still runs. Served files are deterministic and
+// independent of the endpoints, so a download must equal its fixture's bytes.
+const ROOT_LIMIT: String = "build.root_limit=536870912"
+
+const UDP_LOCAL: String = "Net=UdpBind 127.0.0.0/8 0-65535;UdpSend 127.0.0.0/8 0-65535"
+
+const UDP_ANY: String = "Net=UdpBind 0.0.0.0/0 1-65535;UdpSend 0.0.0.0/0 1-65535"
+
+/// How to build and run one endpoint with the pinned CLI.
+type Endpoint {
+    name: String,
+    label: String,
+    path: String,
+    package: String,
+    entry: String,
+    store: String,
+    grants: List[String]
+}
+
+fn grant(mut g: List[String], kind: String) {
+    list.push(mut g, "--grant")
+    list.push(mut g, clone(kind))
+}
+
+fn dir_grant(mut g: List[String], p: String) {
+    list.push(mut g, "--dir")
+    list.push(mut g, clone(p))
+}
+
+fn hq_endpoint(g: Gate, ws: String, name: String, container: bool) -> Endpoint {
+    let mut grants: List[String] = list.new()
+    for kind in ["Clock", "Random", "Stdout"] {
+        grant(mut grants, kind)
+    }
+    if container {
+        grant(mut grants, UDP_ANY)
+        for d in ["/www", "/downloads", "/hq"] {
+            dir_grant(mut grants, d)
+        }
+    } else {
+        grant(mut grants, UDP_LOCAL)
+        for d in ["www", "downloads", "hq"] {
+            dir_grant(mut grants, "\(g.dir)/\(d)")
+        }
+    }
+    Endpoint(
+        name: clone(name),
+        label: "work",
+        path: "",
+        package: "\(ws)/qns",
+        entry: "hirsel.ai/qns_endpoint@1/main/main",
+        store: "\(g.repo)/core/vendor",
+        grants: grants,
+    )
+}
+
+fn h3_endpoint(g: Gate, name: String, container: bool) -> Endpoint {
+    let mut grants: List[String] = list.new()
+    for kind in ["Clock", "Random", "Stdout", "Stderr", "Tasks"] {
+        grant(mut grants, kind)
+    }
+    if container {
+        grant(mut grants, UDP_ANY)
+        dir_grant(mut grants, "/www")
+        dir_grant(mut grants, "/hq")
+        grant(mut grants, "Secret:kek=file:/kek/kek.bin wrap")
+    } else {
+        grant(mut grants, UDP_LOCAL)
+        dir_grant(mut grants, "\(g.dir)/www")
+        dir_grant(mut grants, "\(g.dir)/hq")
+        grant(mut grants, "Secret:kek=file:\(g.dir)/kek.bin wrap")
+    }
+    Endpoint(
+        name: clone(name),
+        label: "root",
+        path: "",
+        package: "core/programs/wire",
+        entry: "hirsel.ai/wire@1/qns_h3/serve",
+        store: "core/vendor",
+        grants: grants,
+    )
+}
+
+fn common(e: Endpoint, verb: String) -> List[String] {
+    let mut a: List[String] = [
+        clone(verb), clone(e.package), "--entry", clone(e.entry), "--backend", "direct",
+        "--set", ROOT_LIMIT, "--package-store", clone(e.store),
+    ]
+    for w in e.grants {
+        list.push(mut a, clone(w))
+    }
+    a
+}
+
+/// Builds the endpoint to `out`, relative to the work directory. The CLI writes
+/// only beneath its cwd: the work label's root, or the checkout for `root`.
+fn build(g: Gate, e: Endpoint, out: String) -> Result[(), String] waits {
+    let mut a = common(e, "build")
+    list.push(mut a, "-o")
+    if e.label == "root" {
+        list.push(mut a, "\(g.rel)/\(out)")
+    } else {
+        list.push(mut a, clone(out))
+    }
+    let _ = must(g, "hirsel", a, e.label, e.path, 600) ?=> |m| "build (\(e.name)) failed:\n\(m)"
+    Ok(())
+}
+
+/// The built endpoint binary under WORK/bin followed by its arguments; the
+/// gate's `endpoint` Exec profile admits exactly these two paths.
+fn run_args(g: Gate, e: Endpoint, args: List[String]) -> List[String] {
+    let mut a: List[String] = ["\(g.dir)/bin/\(e.name)"]
+    for w in args {
+        list.push(mut a, clone(w))
+    }
+    a
+}
+
+/// SHA-256 counter-mode bytes: sha256("SEED:0") || sha256("SEED:1") || ..., cut to size.
+fn payload(seed: String, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size + 32)
+    let mut counter = 0u64
+    while list.len(out) < size {
+        let block = std.sha256.hash(string.into_bytes("\(seed):\(counter)"))
+        for i in 0u64 .. 32 {
+            list.push(mut out, block[i])
+        }
+        counter += 1
+    }
+    clone(list.slice(out, 0, size))
+}
+
+fn mux_name(i: u64) -> String {
+    let digits = if i < 10 {
+        "00\(i)"
+    } else if i < 100 {
+        "0\(i)"
+    } else {
+        "\(i)"
+    }
+    "mux-\(digits).bin"
+}
+
+type Fixture {
+    name: String,
+    data: Bytes
+}
+
+fn fixtures() -> List[Fixture] {
+    let sized: List[(String, String, u64)] = [
+        ("hs-1k.bin", "hs", 1024),
+        ("tx-a.bin", "tx-a", 131072),
+        ("tx-b.bin", "tx-b", 262144),
+        ("tx-c.bin", "tx-c", 524288),
+        ("retry-10k.bin", "retry", 10240),
+        ("resume-4k.bin", "resume", 4096),
+        ("early-a.bin", "early-a", 8192),
+        ("early-b.bin", "early-b", 32768),
+        ("h3-5k.bin", "h3-5k", 5120),
+        ("h3-10k.bin", "h3-10k", 10240),
+        ("h3-500k.bin", "h3-500k", 512000),
+    ]
+    let mut out: List[Fixture] = list.new()
+    for (name, seed, size) in sized {
+        list.push(mut out, Fixture(name: string.from(name), data: payload(seed, size)))
+    }
+    for i in 0u64 .. 140 {
+        let name = mux_name(i)
+        list.push(mut out, Fixture(name: clone(name), data: payload(name, 64)))
+    }
+    out
+}
+
+fn fixture(all: List[Fixture], name: String) -> Option[Bytes] {
+    for f in all {
+        if f.name == name {
+            return Some(clone(f.data))
+        }
+    }
+    None
+}
+
+/// The Ed25519 leaf the bare Direct shells sign with (canonical 48-byte
+/// PKCS#8), and the fleet KEK beside hq/: a Secret source may not sit inside
+/// a granted Dir. Returns the leaf's SHA-256, the client's pin.
+fn identity(g: Gate, rnd: Random) -> Result[String, String] waits {
+    let _ = std.dir.create_dir_all(g.work, "hq") ?=> |_| "cannot create hq"
+    // identity refuses to overwrite: each run mints a fresh certificate.
+    clear(g, "hq")?
+    let mut kek: Bytes = list.new()
+    for _ in 0u64 .. 32 {
+        list.push(mut kek, 0u8)
+    }
+    host.random(rnd, mut kek)
+    std.file.write(g.work, "kek.bin", kek) ?=> |_| "cannot write kek.bin"
+    let argv: List[String] = [
+        "cert-ed25519", "hq/cert-0.der", "hq/key.der", "localhost", "10", "-", "-",
+        "DNS:localhost", "DNS:server",
+    ]
+    let _ = must(g, "identity", argv, "work", "", 60)?
+    let mut cert: Bytes = list.new()
+    std.file.read(g.work, mut cert, "hq/cert-0.der") ?=> |_| "identity wrote no hq/cert-0.der"
+    Ok(std.sha256.hex(cert))
+}
+
+type Plan {
+    case: String,
+    server: String,
+    args: List[String],
+    expected: List[String],
+    missing: List[String]
+}
+
+fn plans() -> List[Plan] {
+    let mut mux: List[String] = list.new()
+    for i in 0u64 .. 140 {
+        list.push(mut mux, mux_name(i))
+    }
+    [
+        Plan(case: "handshake", server: "hq", args: ["server-local", "handshake", "1"], expected: ["hs-1k.bin"], missing: []),
+        Plan(case: "transfer", server: "hq", args: ["server-local", "transfer", "1"], expected: ["tx-a.bin", "tx-b.bin", "tx-c.bin"], missing: []),
+        Plan(case: "multiplexing", server: "hq", args: ["server-local", "multiplexing", "1"], expected: mux, missing: []),
+        Plan(case: "retry", server: "hq", args: ["server-local", "retry", "1"], expected: ["retry-10k.bin"], missing: []),
+        Plan(case: "resumption", server: "hq", args: ["server-local", "resumption", "1"], expected: ["hs-1k.bin", "resume-4k.bin"], missing: []),
+        Plan(case: "zerortt", server: "hq", args: ["server-local", "zerortt", "1"], expected: ["hs-1k.bin", "early-a.bin", "early-b.bin"], missing: []),
+        // The runner.serve_edge_h3 Edge Front serving path: 5 KB, 10 KB, 500 KB and a 404.
+        Plan(case: "http3", server: "h3", args: ["server-local", "1"], expected: ["h3-5k.bin", "h3-10k.bin", "h3-500k.bin"], missing: ["missing-404.bin"]),
+    ]
+}
+
+/// Removes every file in the work directory's `name` subdirectory.
+fn clear(g: Gate, name: String) -> Result[(), String] waits {
+    let d = std.dir.narrow(g.work, name) ?=> |_| "cannot open \(name)"
+    let mut entries: List[std.dir.ByteEntry] = list.new()
+    std.dir.list_components(d, mut entries) ?=> |_| "cannot list \(name)"
+    for e in entries {
+        std.file.remove_component(d, clone(e.name)) ?=> |_| "cannot clear \(name)"
+    }
+    Ok(())
+}
+
+fn has_line(text: String, want: String) -> bool {
+    for line in lines(text) {
+        if line == want {
+            return true
+        }
+    }
+    false
+}
+
+fn early_gets(text: String) -> List[String] {
+    let mut got: List[String] = list.new()
+    for line in lines(text) {
+        if let Some(name) = std.string.strip_prefix(line, "early GET ") {
+            list.push(mut got, string.from(name))
+        }
+    }
+    got
+}
+
+/// Runs one case; returns its PASS line or the failure with both endpoints' output.
+fn run_case(g: Gate, p: Plan, server: Endpoint, client: Endpoint, pin: String, all: List[Fixture]) -> Result[String, String] waits {
+    clear(g, "downloads")?
+    let mut s = serve(g, run_args(g, server, p.args), 600)
+        ?=> |m| "QNS GATE \(p.case): FAILED (\(m))"
+    let mut client_args: List[String] = ["client-local", clone(p.case), clone(s.port), clone(pin)]
+    for n in p.expected {
+        list.push(mut client_args, clone(n))
+    }
+    for n in p.missing {
+        list.push(mut client_args, clone(n))
+    }
+    let r = run_beside(g, "endpoint", run_args(g, client, client_args), "work", "", 600, mut s.child)
+    let (server_out, server_err) = stop(g, take s)
+    let report = "client:\n\(tail(r.out, 12000))\(tail(r.err, 12000))\nserver:\n\(tail(server_out, 12000))\(tail(server_err, 12000))"
+    match r.code {
+        Some(0) => (),
+        Some(c) => return Error("QNS GATE \(p.case): FAILED (client exit \(c))\n\(report)"),
+        None => return Error("QNS GATE \(p.case): FAILED (client did not exit)\n\(report)"),
+    }
+    let mut total = 0u64
+    for n in p.expected {
+        let mut got: Bytes = list.new()
+        if let Error(_) = std.file.read(g.work, mut got, "downloads/\(n)") {
+            return Error("QNS GATE case \(p.case): missing downloaded file \(n)\n\(report)")
+        }
+        let Some(want) = fixture(all, n) else {
+            return Error("QNS GATE case \(p.case): no fixture \(n)")
+        }
+        if got != want {
+            return Error("QNS GATE case \(p.case): bytes differ for \(n)")
+        }
+        total += list.len(got)
+    }
+    for n in p.missing {
+        let mut got: Bytes = list.new()
+        if let Ok(_) = std.file.read(g.work, mut got, "downloads/\(n)") {
+            return Error("QNS GATE case \(p.case): unexpected file written for 404 \(n)")
+        }
+        if !has_line(r.out, "status \(n) 404") {
+            return Error("QNS GATE case \(p.case): expected 404 for \(n)\n\(report)")
+        }
+    }
+    if p.case == "resumption" {
+        let evidence = "resumption: resumed=true"
+        if !has_line(r.out, evidence) {
+            return Error("QNS GATE \(p.case): missing negotiated PSK evidence\n\(report)")
+        }
+        say(g, evidence)
+    }
+    if p.case == "zerortt" {
+        let mut early_bytes = 0u64
+        let mut want: List[String] = list.new()
+        for i in 1u64 .. list.len(p.expected) {
+            early_bytes += string.byte_len("GET /\(p.expected[i])\r\n")
+            list.push(mut want, clone(p.expected[i]))
+        }
+        let evidence = "zerortt: resumed=true early_data_accepted=true early_data_bytes=\(early_bytes)"
+        let got = early_gets(server_out)
+        let mut same = list.len(got) == list.len(want)
+        for n in want {
+            same = same && list.contains(got, n)
+        }
+        if !has_line(r.out, evidence) || !same {
+            return Error("QNS GATE \(p.case): missing early-data proof\n\(report)")
+        }
+        say(g, evidence)
+    }
+    let label = if p.case == "http3" {
+        "runner.serve_edge_h3"
+    } else {
+        "quic-hq-interop"
+    }
+    Ok("QNS GATE \(p.case) (\(label)): PASS (\(list.len(p.expected)) files, \(total) bytes)")
+}
+
+/// The seven cases. Returns the names of the failed ones.
+fn loopback(g: Gate, rnd: Random, ws_failure: Option[String], ws: String) -> List[String] waits {
+    let mut failed: List[String] = list.new()
+    let all = fixtures()
+    for d in ["www", "downloads"] {
+        let _ = std.dir.create_dir_all(g.work, d)
+    }
+    for f in all {
+        if let Error(_) = std.file.write(g.work, "www/\(f.name)", f.data) {
+            say(g, "QNS GATE: cannot write www/\(f.name)")
+            return ["setup"]
+        }
+    }
+    let pin = match identity(g, rnd) {
+        Ok(p) => p,
+        Error(m) => {
+            say(g, "QNS GATE: identity failed\n\(m)")
+            return ["setup"]
+        },
+    }
+    let _ = std.dir.create_dir_all(g.work, "bin")
+    let hq = hq_endpoint(g, ws, "endpoint-hq-local", false)
+    let h3 = h3_endpoint(g, "endpoint-h3-local", false)
+    let hq_built: Result[(), String] = match ws_failure {
+        Some(m) => Error("build (endpoint-hq-local) failed:\n\(m)"),
+        None => build(g, hq, "bin/endpoint-hq-local"),
+    }
+    let h3_built = build(g, h3, "bin/endpoint-h3-local")
+    for p in plans() {
+        let server = if p.server == "hq" {
+            clone(hq)
+        } else {
+            clone(h3)
+        }
+        let blocked = if let Error(m) = hq_built {
+            Some(clone(m))
+        } else if p.server == "h3" {
+            match h3_built {
+                Error(m) => Some(clone(m)),
+                Ok(_) => None,
+            }
+        } else {
+            None
+        }
+        let outcome = match blocked {
+            Some(m) => Error(clone(m)),
+            None => run_case(g, p, server, hq, pin, all),
+        }
+        match outcome {
+            Ok(line) => say(g, line),
+            Error(m) => {
+                say(g, "QNS GATE \(p.case): FAILED\n\(m)")
+                list.push(mut failed, clone(p.case))
+            },
+        }
+    }
+    failed
+}
