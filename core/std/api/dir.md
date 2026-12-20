@@ -311,8 +311,8 @@ file bytes it wrote. It works in two passes.
   anything is created below `to`. The limits are inclusive: a tree of exactly
   `limits.entries` entries and `limits.bytes` bytes copies.
 - **Copy.** The second pass creates each directory with `create_dir` and each file with
-  `file.open(.., CreateNew)`, and copies its bytes through `scratch` with `io.copy_n`
-  (`io.copy_all`'s scratch rules: one 8192-byte block when `scratch` has no capacity).
+  `file.open(.., CreateNew)`, and copies its bytes between the two files through `scratch`.
+  As in `io.copy_all`, an empty allocation triggers a single 8192-byte reserve.
   A file that grew since the plan cannot take the total past `limits.bytes`: the copy stops
   at the limit with `TooManyBytes`.
 - **No overwrite, no links.** An existing directory, file or link at a target path is
