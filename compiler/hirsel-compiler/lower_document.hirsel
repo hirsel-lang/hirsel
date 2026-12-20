@@ -60,7 +60,18 @@ fn compact_get(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, arena: ir.ValueI
     params_of(l, done)
 }
 
-// Each document contributes its data and header. A text view contributes only its header.
+// A region owns whole lists, including their backing storage. The task runtime
+// keeps the storage charge on the header and only map allocations have a prefix.
+fn arena_list(mut l: Lower, arena: ir.ValueId) -> ir.ValueId {
+    let pointers = ListLayout(stride: 8, logical: 0)
+    let count = constant(mut l, 1)
+    let _ = reserve_room(mut l, arena, pointers, count)
+    let header = one(runtime(mut l, "list_new", [], 1, true))
+    let slot = reserve(mut l, arena, pointers, count)
+    store_word(mut l, slot, 0, header)
+    header
+}
+
 fn release_arena(mut l: Lower, ptr: ir.ValueId) {
     let n = read_word(mut l, ptr, 1)
     let data = read_word(mut l, ptr, 0)
@@ -80,7 +91,7 @@ fn release_arena(mut l: Lower, ptr: ir.ValueId) {
     let offset = wrap(mut l, ir.Mul, next, width)
     let address = wrap(mut l, ir.Add, data, offset)
     let allocation = read_word(mut l, address, 0)
-    let _ = runtime(mut l, "free", [allocation], 0, false)
+    let _ = runtime(mut l, "free_list", [allocation], 0, false)
     jump(mut l, head, [next])
     l.cur = Some(done)
     let _ = runtime(mut l, "free_list", [ptr], 0, false)
@@ -708,7 +719,7 @@ fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: 
     let buf = b[0]
     let arena = b[1]
     let root_off = b[2]
-    let count = constant(mut l, 2)
+    let count = constant(mut l, 1)
     let cleanup = block(mut l, 0)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: cleanup))
@@ -720,9 +731,7 @@ fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: 
     let next = fail_block(mut l)
     jump(mut l, next.id, [])
     l.cur = live
-    let block_ptr = read_word(mut l, buf, 0)
-    store_word(mut l, slot, 0, block_ptr)
-    store_word(mut l, slot, 1, buf)
+    store_word(mut l, slot, 0, buf)
     l.owned = true
     Ok(Some([buf, root_off, arena]))
 }
@@ -856,20 +865,6 @@ fn doc_stream_write(
     Ok(Some(params_of(l, join)))
 }
 
-// Keep superseded backing blocks in the region. Reserve the tracking slot before
-// admitting the block so a failed growth leaves the builder unchanged.
-fn span_storage(mut l: Lower, arena: ir.ValueId, layout: ListLayout, count: ir.ValueId) -> ir.ValueId {
-    let one_slot = constant(mut l, 1)
-    let pointers = ListLayout(stride: 8, logical: 0)
-    let _ = reserve_room(mut l, arena, pointers, one_slot)
-    let zero = constant(mut l, 0)
-    let header = local_slice(mut l, zero, zero)
-    let data = extend_list(mut l, header, layout, count, 0)
-    let slot = reserve(mut l, arena, pointers, one_slot)
-    store_word(mut l, slot, 0, data)
-    data
-}
-
 fn span_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -890,27 +885,14 @@ fn span_call(
     let b = sub(m, c, mut l, x)?
     if l.cur == None { return Ok(None) }
     let zero = constant(mut l, 0)
-    let one_v = constant(mut l, 1)
     if kind == check.SPAN_NEW {
         let arena = b[0]
         let n = if args.len == 2 { one(sub(m, c, mut l, m.args[check.low(args) + 1].value)?) } else { zero }
         if l.cur == None { return Ok(None) }
-        let pointers = ListLayout(stride: 8, logical: 0)
-        let _ = reserve_room(mut l, arena, pointers, one_v)
-        let h = one(runtime(mut l, "list_new", [], 1, true))
-        let slot = reserve(mut l, arena, pointers, one_v)
-        store_word(mut l, slot, 0, h)
+        let h = arena_list(mut l, arena)
         if args.len == 2 {
-            let allocate = block(mut l, 0)
-            let done = block(mut l, 0)
-            let sized = compare(mut l, ir.Ne, types.U64, n, zero)
-            branch(mut l, sized, allocate, done)
-            l.cur = Some(allocate)
-            let data = span_storage(mut l, arena, layout, n)
-            store_word(mut l, h, 0, data)
-            store_word(mut l, h, 2, n)
-            jump(mut l, done, [])
-            l.cur = Some(done)
+            let _ = extend_list(mut l, h, layout, n, 0)
+            store_word(mut l, h, 1, zero)
         }
         return Ok(Some([h, arena]))
     }
@@ -928,13 +910,23 @@ fn span_call(
     let floor = constant(mut l, LIST_MIN)
     let small = compare(mut l, ir.Lt, types.U64, doubled, floor)
     let target = select(mut l, small, floor, doubled)
-    let data = span_storage(mut l, b[1], layout, target)
-    let old = read_word(mut l, h, 0)
+    // Keep the old storage in the region. Only swap the complete headers
+    // after admission, so failed growth leaves the builder unchanged.
+    let fresh = arena_list(mut l, b[1])
+    let data = extend_list(mut l, fresh, layout, target, 0)
+    let words = if l.program.tasks {
+        4u64
+    } else {
+        3u64
+    }
+    let old = read_words(mut l, h, 0, words)
+    let replacement = read_words(mut l, fresh, 0, words)
     let stride = constant(mut l, layout.stride)
     let byte_count = wrap(mut l, ir.Mul, n, stride)
-    let _ = runtime(mut l, "move_bytes", [data, old, byte_count], 0, false)
-    store_word(mut l, h, 0, data)
-    store_word(mut l, h, 2, target)
+    let _ = runtime(mut l, "move_bytes", [data, old[0], byte_count], 0, false)
+    store_words(mut l, fresh, 0, old)
+    store_words(mut l, h, 0, replacement)
+    store_word(mut l, h, 1, n)
     jump(mut l, ready, [])
     l.cur = Some(ready)
     let addr = reserve_one(mut l, h, layout)
@@ -967,14 +959,13 @@ fn copy_text_in_region(mut l: Lower, arena: ir.ValueId, s: ir.ValueId) -> List[i
     let slen = read_word(mut l, s, 1)
     let zero = constant(mut l, 0)
     let four = constant(mut l, 4)
-    let seven = constant(mut l, 7)
     let eight = constant(mut l, 8)
-    let mask = constant(mut l, 18446744073709551608)
     let phys = binary_op(mut l, ir.Add, types.U64, slen, four)
-    let raw_charge = binary_op(mut l, ir.Add, types.U64, slen, eight)
-    let rounded = binary_op(mut l, ir.Add, types.U64, raw_charge, seven)
-    let charge = binary_op(mut l, ir.BitAnd, types.U64, rounded, mask)
-    let data = one(runtime(mut l, "map_alloc", [phys, charge], 1, true))
+    // The logical text prefix is eight bytes. list_reserve rounds the charge.
+    let size = binary_op(mut l, ir.Add, types.U64, slen, eight)
+    let hdr = arena_list(mut l, arena)
+    let data = extend_list(mut l, hdr, packed_list(1), size, 0)
+    store_word(mut l, hdr, 1, phys)
     let mask255 = constant(mut l, 255)
     for k in 0u64 .. 4 {
         let shift = constant(mut l, k * 8)
@@ -986,13 +977,5 @@ fn copy_text_in_region(mut l: Lower, arena: ir.ValueId, s: ir.ValueId) -> List[i
     }
     let body = wrap(mut l, ir.Add, data, four)
     let _ = runtime(mut l, "move_bytes", [body, src, slen], 0, false)
-    let hdr = one(runtime(mut l, "list_new", list.new(), 1, true))
-    store_word(mut l, hdr, 0, data)
-    store_word(mut l, hdr, 1, phys)
-    store_word(mut l, hdr, 2, phys)
-    let count = constant(mut l, 2)
-    let slot = reserve(mut l, arena, ListLayout(stride: 8, logical: 0), count)
-    store_word(mut l, slot, 0, data)
-    store_word(mut l, slot, 1, hdr)
     [hdr, zero, arena]
 }

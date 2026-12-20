@@ -1,0 +1,195 @@
+// Keep the interpreter's grant budget independent of its stdout quota.
+// Each allocation must settle exactly once, including failed finalizers.
+fn rn_resource_entry(
+    mut vm: RnVm,
+    bodies: List[ir.Body],
+    entry: u64,
+    args: List[u64],
+) -> Option[List[u64]] {
+    let budget = vm.budget
+    let result = rn_body(mut vm, bodies, entry, args)
+    assert(list.is_empty(vm.finalizing) && map.len(vm.resources) == 0)
+    assert(vm.budget == budget)
+    result
+}
+
+fn rn_resource_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> bool {
+    if ir.spelled(b, r, "task_resource_alloc") {
+        let out = args[0]
+        let n = args[2] + 32 + args[3]
+        if n > vm.budget {
+            rn_store(mut vm, out, 0)
+            rn_store(mut vm, out + 8, n)
+            rn_store(mut vm, out + 16, vm.budget)
+        } else {
+            vm.budget -= n
+            let ptr = rn_alloc(mut vm, args[1])
+            map.insert(mut vm.resources, ptr, (args[2], args[3]))
+            rn_store(mut vm, out, ptr)
+        }
+        return true
+    }
+    if ir.spelled(b, r, "task_finalizer_begin") {
+        let (storage, grant) = option.unwrap(map.remove(mut vm.resources, args[0]))
+        list.push(mut vm.finalizing, (args[0], vm.budget))
+        vm.budget = grant
+        map.insert(mut vm.resources, args[0], (storage, 0))
+        return true
+    }
+    if ir.spelled(b, r, "task_finalizer_end") {
+        let (ptr, parent) = option.unwrap(list.pop(mut vm.finalizing))
+        assert(ptr == args[0] && map.get(vm.resources, ptr) != None)
+        vm.budget += parent
+        return true
+    }
+    if ir.spelled(b, r, "task_resource_free") {
+        let (storage, unused) = option.unwrap(map.remove(mut vm.resources, args[0]))
+        assert(storage == args[1])
+        vm.budget += storage + 32 + unused
+        rn_free(mut vm, args[0])
+        return true
+    }
+    false
+}
+
+@test
+fn native_granted_resources_refund_after_drop_and_whole_destructure() {
+    let source =
+        #|resource type Ticket grant bytes 0x40 { out: Stdout, label: String } drop(t) {
+        #|    let _ = stdout.write(t.out, t.label)
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let Ok(take a) = Ticket(out: out, label: "a") else { return 1 }
+        #|    drop(take a)
+        #|    let Ok(take b) = Ticket(out: out, label: "b") else { return 2 }
+        #|    let Ticket(out: o, label: s) = take b
+        #|    let _ = stdout.write(o, "!")
+        #|    let Ok(take c) = Ticket(out: out, label: take s) else { return 3 }
+        #|    42
+        #|}
+        #|
+    let mut vm = rn_vm()
+    vm.budget = 128
+    let ran = rn_run_in(source, take vm)
+    assert(ran.result == Some([42]) && ran.out == "a!b" && ran.leaked == 0)
+}
+
+@test
+fn native_grant_denial_returns_capacity_and_all_prepared_fields() {
+    let source =
+        #|resource type Ticket grant bytes 64 { out: Stdout, label: String } drop(t) {
+        #|    let _ = stdout.write(t.out, "unexpected")
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let s = string.from("returned")
+        #|    let Error((c, (o, take label))) = Ticket(label: take s, out: out) else { return 1 }
+        #|    let _ = stdout.write(o, label)
+        #|    if c.requested == 128 && c.available == 127 { 42 } else { 0 }
+        #|}
+        #|
+    let mut vm = rn_vm()
+    vm.budget = 127
+    let ran = rn_run_in(source, take vm)
+    assert(ran.result == Some([42]) && ran.out == "returned" && ran.leaked == 0)
+}
+
+@test
+fn native_failing_grant_settles_before_field_cleanup() {
+    let source =
+        #|resource type Bad grant bytes 64 { inner: Note, d: u64 } drop(b) {
+        #|    let _ = stdout.write(b.inner.out, "!")
+        #|    let _ = 1u64 / b.d
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let Ok(take b) = Bad(inner: note(out, "a"), d: 0) else { return 1 }
+        #|    42
+        #|}
+        #|
+    let ran = rn_run("\(rn_note())\(source)")
+    assert(ran.result == None && ran.out == "!a" && ran.leaked == 0)
+}
+
+@test
+fn unused_finalizer_grants_do_not_require_a_runtime() -> Result[(), ()] {
+    let plain = "resource type R { k: u64 } drop(r) {}\nfn main() -> i64 { 42 }\n"
+    assert(image_status(plain, true) == Ok(true))
+    let template = swap(plain, "R { k: u64 }", "R[T] { k: T }")
+    assert(image_status(template, true) == Ok(true))
+    assert(image_status(swap(template, "R[T] {", "R[T] grant bytes 8 {"), true) == Ok(true))
+    assert(image_status(swap(plain, "R { k", "R grant bytes 8 { k"), true) == Ok(true))
+    Ok(())
+}
+
+@test
+fn a_nested_admission_sees_only_the_finalizer_grant() {
+    let source =
+        #|resource type Child grant bytes 0 { n: u64 } drop(c) {}
+        #|resource type Parent grant bytes 39 { out: Stdout } drop(p) {
+        #|    match Child(n: 7) {
+        #|        Error((c, n)) => {
+        #|            if c.requested == 40 && c.available == 39 && n == 7 {
+        #|                let _ = stdout.write(p.out, "denied")
+        #|            }
+        #|        },
+        #|        Ok(take child) => { let _ = stdout.write(p.out, "admitted") },
+        #|    }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let Ok(take parent) = Parent(out: out) else { return 1 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(source, 42, "denied"))
+    assert(rn_gave(swap(source, "bytes 39", "bytes 40"), 42, "admitted"))
+}
+
+@test
+fn a_granted_root_releases_region_storage_as_lists() {
+    let source =
+        #|resource type Ticket grant bytes 0 { n: u64 } drop(t) {}
+        #|fn main() -> u64 {
+        #|    let Ok(take t) = Ticket(n: 1) else { return 1 }
+        #|    region scratch {
+        #|        let mut b: SpanBuilder[u64, in scratch] = span.with_capacity(scratch, 1)
+        #|        span.push(mut b, 13)
+        #|        span.push(mut b, 29)
+        #|        let values = span.finish(take b)
+        #|        let mut sum = 0u64
+        #|        for value in values { sum += value }
+        #|        sum
+        #|    }
+        #|}
+        #|
+    let Ok(bodies) = lower_and_encode_all(source) else {
+        fail("region lowering failed")
+    }
+    let mut found = false
+    for b in bodies {
+        if calls_runtime(b, "task_resource_alloc") {
+            assert(calls_runtime(b, "free_list") && !calls_runtime(b, "free"))
+            found = true
+        }
+    }
+    assert(found && rn_gave(source, 42, ""))
+}
+
+@test
+fn directory_walks_preserve_the_direct_task_context() {
+    let names = direct.host_names()
+    let mut found = 0u64
+    for i in 0u64 .. list.len(names) {
+        if names[i] != "dir_remove_tree" && names[i] != "dir_windows_backed" {
+            continue
+        }
+        let target = member.Runtime(direct.HOST_FIRST + int.narrow(i))
+        let mut plan = frame_plan(32, 0)
+        list.insert(mut plan.blocks[1].ops, 0, machine.Call(target))
+        let code = encoded(plan, 0, 0)
+        let at = code.refs[0].insn
+        assert(code.refs[0].target == target && code.bytes[at] == 0xE8)
+        assert(list.slice(code.bytes, at - 4, at) == b"\x41\x56\x41\x57")
+        assert(list.slice(code.bytes, at + 5, at + 9) == b"\x41\x5f\x41\x5e")
+        found += 1
+    }
+    assert(found == 2)
+}

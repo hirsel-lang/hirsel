@@ -1,12 +1,10 @@
-// Native resources. A resource value is one word: the header of a list whose data block
-// holds the resource's fields, their words in declaration order, or zero once it has
-// moved out. A resource literal admits the header and the block and gives `Ok` of the
-// header; a refused admission is a `Capacity` failure. Releasing a resource runs its
-// finalizer, a body of its own that borrows the resource, then releases its fields and
-// frees both blocks. A whole destructure takes the fields into the enclosing scope and
-// frees both blocks without the finalizer. Scopes hold resources like any other owner,
-// so every exit edge (block end, `return`, `?`, `break`, `continue`) and every overwrite
-// finalizes each live resource once. A failing finalizer propagates from the release.
+// A resource is one nullable header pointer. Its first word addresses
+// the fields in declaration order. Explicit grants use a single runtime
+// block with inline field words, a prepaid cause cell and a grant. Only
+// successful admission transfers the prepared fields to that block.
+// Whole destructure transfers them back without running the finalizer.
+// Other releases run the finalizer, then clean fields and free the backing
+// on both normal and failing exits.
 
 const FINALIZE: u8 = 3
 
@@ -27,9 +25,6 @@ fn resource_of(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[u64]
 pub fn resource_layout(m: source.syntax.Module, c: check.Checked, r: u64) -> Result[(), String] {
     let d = m.records[r]
     let at = source.syntax.token(m, d.name).span.start
-    if d.grant_bytes != source.syntax.NO_TOKEN {
-        return Error("@\(at): finalizer grants are outside the native subset")
-    }
     if d.generics.len == 0 && d.finalizer != None && receiver(c, r) == check.NONE {
         return Error("@\(at): resource cleanup is outside the native subset")
     }
@@ -111,14 +106,68 @@ fn payload_hazard(
     false
 }
 
-// `Ok` of a new resource of result type `ty` holding the field words `values`.
+// The kernel adds the cause cell and grant. An unrepresentable field
+// charge must overflow that addition and refuse admission.
+fn resource_storage(m: source.syntax.Module, c: check.Checked, r: u64) -> u64 {
+    let fields = m.records[r].fields
+    let mut storage = 0u64
+    for i in check.low(fields) .. check.high(fields) {
+        let Some(n) = types.logical_size(m, c.tys, c.field_ty, c.field_ty[i]) else {
+            return int.U64_MAX
+        }
+        let Some(total) = int.checked_add(storage, n) else {
+            return int.U64_MAX
+        }
+        storage = total
+    }
+    storage
+}
+
 fn resource_value(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     ty: u32,
+    record: u32,
     values: List[ir.ValueId],
-) -> List[ir.ValueId] {
+) -> Result[List[ir.ValueId], String] {
+    if let Some(grant) = option.copied(map.get(c.resource_grants, record)) {
+        if !l.program.tasks {
+            return Error("a finalizer grant requires the task runtime")
+        }
+        let allocation = scratch_words(mut l, 3)
+        let physical = constant(mut l, 8 + 8 * list.len(values))
+        let storage = constant(mut l, resource_storage(m, c, int.widen(record)))
+        let prepaid = constant(mut l, grant)
+        let _ = runtime(
+            mut l,
+            "task_resource_alloc",
+            [allocation, physical, storage, prepaid],
+            0,
+            false,
+        )
+        let h = read_word(mut l, allocation, 0)
+        let zero = constant(mut l, 0)
+        let failed = compare(mut l, ir.Eq, types.U64, h, zero)
+        let denied = block(mut l, 0)
+        let admitted = block(mut l, 0)
+        let done = block(mut l, words(m, c, ty))
+        branch(mut l, failed, denied, admitted)
+        l.cur = Some(denied)
+        let mut returned = read_words(mut l, allocation, 1, 2)
+        list.append(mut returned, values)
+        let err = variant_value(m, c, mut l, ty, 1, returned)
+        jump(mut l, done, err)
+        l.cur = Some(admitted)
+        let offset = constant(mut l, 8)
+        let data = wrap(mut l, ir.Add, h, offset)
+        store_word(mut l, h, 0, data)
+        store_words(mut l, data, 0, values)
+        let ok = variant_value(m, c, mut l, ty, 0, [h])
+        jump(mut l, done, ok)
+        l.cur = Some(done)
+        return Ok(params_of(l, done))
+    }
     let h = one(runtime(mut l, "list_new", list.new(), 1, true))
     let n = list.len(values)
     if n > 0 {
@@ -128,7 +177,7 @@ fn resource_value(
             store_word(mut l, first, int.narrow(j), values[j])
         }
     }
-    variant_value(m, c, mut l, ty, 0, [h])
+    Ok(variant_value(m, c, mut l, ty, 0, [h]))
 }
 
 // The words of all fields of the resource of type `t` whose header is `h`.
@@ -224,7 +273,7 @@ fn resource_subject(
             at += words(m, c, fs[i])
         }
     }
-    let _ = runtime(mut l, "free_list", [h], 0, false)
+    release(m, c, mut l, resource_backing(m, c, t, h))
     let own = if spilled == check.NONE {
         0u8
     } else {
@@ -242,6 +291,10 @@ fn drop_resource(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32
     branch(mut l, none, done, some)
     l.cur = Some(some)
     if m.records[r].finalizer != None {
+        let granted = m.records[r].grant_bytes != source.syntax.NO_TOKEN
+        if granted {
+            let _ = runtime(mut l, "task_finalizer_begin", [h], 0, false)
+        }
         let target = helper(mut l, FINALIZE, t)
         let cleanup = block(mut l, 0)
         l.fail = Some(ir.BlockId(id: cleanup))
@@ -249,19 +302,34 @@ fn drop_resource(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32
         l.fail = None
         let live = l.cur
         l.cur = Some(cleanup)
+        if granted {
+            let _ = runtime(mut l, "task_finalizer_end", [h], 0, false)
+        }
         release_fields(m, c, mut l, t, h)
         close(mut l, ir.Propagate)
         l.cur = live
+        if granted {
+            let _ = runtime(mut l, "task_finalizer_end", [h], 0, false)
+        }
     }
     release_fields(m, c, mut l, t, h)
     jump(mut l, done, list.new())
     l.cur = Some(done)
 }
 
+fn resource_backing(m: source.syntax.Module, c: check.Checked, t: u32, h: ir.ValueId) -> Held {
+    let r = option.unwrap(resource_of(m, c, t))
+    if m.records[r].grant_bytes != source.syntax.NO_TOKEN {
+        ResourceBacking(ptr: h, storage: resource_storage(m, c, r))
+    } else {
+        Backing(ptr: h, header: true)
+    }
+}
+
 fn release_fields(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, h: ir.ValueId) {
     let fs = types.payload(m, c.tys, c.field_ty, t, 0)
     let v = resource_fields(m, c, mut l, t, h)
-    drop_fields(m, c, mut l, fs, v, 0, Some(Backing(ptr: h, header: true)))
+    drop_fields(m, c, mut l, fs, v, 0, Some(resource_backing(m, c, t, h)))
 }
 
 // The finalizer of resource type `t` as a body taking the resource's header. Its
