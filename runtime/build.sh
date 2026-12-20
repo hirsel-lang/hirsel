@@ -8,11 +8,16 @@ cd "$(dirname "$0")"
 work=$(mktemp -d "$out/.build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 source ./inputs.sh
+if [[ ${3:-} == embed || ${3:-} == embed-gate ]]; then
+    source ./ios-embed.sh
+    apple_embed "$tool" "$out" "$work" "${@:3}"
+    exit 0
+fi
 awk '$3=="kernel+core-rt" {print $1}' hirsel-rt-kernel/symbols.tsv >"$work/kernel"
 test "$(wc -l <"$work/kernel")" = 306
 for group in "C function" Data; do
     sed -n "/^| $group owner /,/^$/p" hirsel-core-rt/README.md |
-        grep -oE '`[a-z_][a-z_0-9]*`' | tr -d '`' | sort >"$work/$group"
+        grep -oE "\`[a-z_][a-z_0-9]*\`" | tr -d '`' | sort >"$work/$group"
 done
 test "$(wc -l <"$work/C function")" = 94
 test "$(wc -l <"$work/Data")" = 6

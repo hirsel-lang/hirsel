@@ -38,6 +38,30 @@ signs the 47-byte pack message and checks refusals. The Depot record
 verifier continues to require Ed25519. The tests establish functional
 conformance on those vectors. Side-channel review and certification are separate.
 
+## Apple embed archives
+
+On a Linux host with LLVM, use separate output directories for shipping and
+gate builds. Each command builds all three slices by default. To select a
+subset, append one or more triples after the profile.
+
+```sh
+runtime/build.sh "$rt_build" "$out/embed" embed
+runtime/build.sh "$rt_build" "$out/embed-gate" embed-gate
+runtime/tests/ios-embed.sh "$out/embed" "$out/embed-gate"
+```
+
+Each profile produces `<triple>/libhirsel_core_rt.a` for
+`aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
+The builder stamps the shared arm64 object with the target platform and
+checks the 26.0 deployment floor. Both profiles use the iOS host subset.
+Only `embed-gate` exports the four Pipe controls. The test links all six
+archives against the project's libSystem stubs with `ld64.lld`
+(override with `LD64_LLD`).
+
+These are bare archives. The installation step still needs the verified
+data-decode entry and companion described below. Cross-linking does not
+exercise the Swift fixtures or provide their launch grants.
+
 ## Desktop kits
 
 Use a fresh stage directory containing a prepared Linux x86-64 `hirsel`

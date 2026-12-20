@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 desktop_targets() {
     sdk=$1
     targets=(linux-x86_64)
@@ -10,23 +11,31 @@ desktop_targets() {
 # Run from the runtime directory. The ordinary CLI excludes profiling.
 runtime_inputs() {
     local target=$1 mode=$2
-    inputs=(hirsel-rt-host/native/*.hirsel hirsel-rt-reactor/native/*.hirsel
-            hirsel-rt-contained/bare/*.hirsel
-            hirsel-exec-helper/*.hirsel)
-    if [[ $mode == ordinary || $mode == sdk ]]; then
-        inputs+=(hirsel-prof-native/pages.hirsel)
-    else
-        inputs+=(hirsel-prof-native/*.hirsel)
-    fi
-    if [[ $target == darwin-* ]]; then
+    if [[ $mode == embed || $mode == embed-gate ]]; then
+        inputs=(hirsel-rt-host-darwin/native/{descriptors,paths,socket,sockets,threads}.hirsel
+                hirsel-rt-host-darwin/embed/*.hirsel)
+    elif [[ $target == darwin-* ]]; then
         inputs=(hirsel-rt-host-darwin/native/*.hirsel
                 hirsel-rt-reactor/native/{shared,socket}.hirsel hirsel-rt-reactor/darwin/*.hirsel
                 hirsel-exec-helper/{requests,wire}.hirsel hirsel-exec-helper/darwin/*.hirsel
                 hirsel-rt-contained/darwin/*.hirsel
-                hirsel-prof-native/observation.hirsel hirsel-prof-native/darwin/*.hirsel)
+                hirsel-prof-native/observation.hirsel hirsel-prof-native/darwin/*.hirsel
+                hirsel-rt-kernel/platform/darwin_desktop.hirsel)
+    else
+        inputs=(hirsel-rt-host/native/*.hirsel hirsel-rt-reactor/native/*.hirsel
+                hirsel-rt-contained/bare/*.hirsel
+                hirsel-exec-helper/*.hirsel)
+        if [[ $mode == ordinary || $mode == sdk ]]; then
+            inputs+=(hirsel-prof-native/pages.hirsel)
+        else
+            inputs+=(hirsel-prof-native/*.hirsel)
+        fi
     fi
-    inputs+=(hirsel-rt-kernel/{bare,scheduled,host}/*.hirsel
-             hirsel-rt-tls/reactor.hirsel hirsel-rt-tls/bare/*.hirsel hirsel-rt-tls/native/*.hirsel
+    inputs+=(hirsel-rt-kernel/{bare,scheduled,host}/*.hirsel)
+    if [[ $mode != embed* ]]; then
+        inputs+=(hirsel-rt-kernel/observed/charge.hirsel hirsel-rt-tls/reactor.hirsel)
+    fi
+    inputs+=(hirsel-rt-tls/bare/*.hirsel hirsel-rt-tls/native/*.hirsel
              hirsel-rt-tls/pq/keccak.hirsel hirsel-rt-tls/mldsa/*.hirsel
              hirsel-rt-kernel/platform/"${target#*-}".hirsel
              hirsel-{rt-kernel,core-rt}/platform/"${target%-*}".hirsel)
@@ -34,8 +43,9 @@ runtime_inputs() {
     local file
     for file in hirsel-core-rt/bare/*.hirsel; do
         if [[ $mode == ordinary && ${file##*/} == profiling.hirsel ]]; then continue; fi
-        # SDK tools enter through the foreign grant provider, without tape recording.
-        if [[ $mode == sdk && ${file##*/} =~ ^(profiling|recording)\.hirsel$ ]]; then continue; fi
+        if [[ $mode == embed && ${file##*/} == embed_gate.hirsel ]]; then continue; fi
+        if [[ $mode == embed* && ${file##*/} == dir_stream.hirsel ]]; then continue; fi
+        if [[ ( $mode == sdk || $mode == embed* ) && ${file##*/} =~ ^(profiling|recording)\.hirsel$ ]]; then continue; fi
         inputs+=("$file")
     done
 }
