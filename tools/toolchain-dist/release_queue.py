@@ -1,6 +1,5 @@
 """Private signing-host storage and Git selection for exact release candidates."""
 from contextlib import contextmanager
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -11,9 +10,8 @@ import subprocess
 from tempfile import NamedTemporaryFile
 import time
 
-from hdata import distribution_floor, verify
-from release_record import check, rolling_instant, tag_class
-from release_decision import RELEASE_TAG
+from hdata import distribution_floor, query, verify
+from release_record import check, rolling_instant, tag_class, tag_fields
 
 MAIN = "refs/hirsel-release/main"
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -78,19 +76,11 @@ def remember(path, checkout, commit, gate, error, inputs):
 
 
 def version_core(tag):
-    match = RELEASE_TAG.fullmatch(tag)
-    check(match is not None, f"invalid release version {tag}")
-    parts = (match[2] or "").split(".")
-    check(not any(p.isdigit() and len(p) > 1 and p[0] == "0" for p in parts), f"invalid release version {tag}")
-    return tuple(map(int, match[1].split(".")))
+    return tuple(tag_fields(tag)["core"])
 
 
 def channel_floor(channels):
-    highest = [(0, 0, 0)]
-    for selector, tag in channels.items():
-        major, minor, patch = version_core(tag)
-        highest.append((major, minor, patch + int(selector in ("stable", "pre", "latest"))))
-    return max(highest)
+    return query("channel-floor", channels=channels)
 
 
 class Queue:
@@ -136,9 +126,7 @@ class Queue:
 
     def rolling_tag(self, commit, now, floor):
         check(COMMIT.fullmatch(commit), "expected a full source commit")
-        major, minor, patch = max(floor, self.floor(commit))
-        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d%H%M%S")
-        return f"v{major}.{minor}.{patch}-canary.{stamp}.g{commit[:7]}"
+        return query("canary-tag", commit=commit, now=int(now), floor=floor, source=self.floor(commit))
 
     def validate(self, kind, commit, tag, heads):
         check(COMMIT.fullmatch(commit), "expected a full source commit")
@@ -192,30 +180,17 @@ class Queue:
             if current["fingerprint"] == failed["fingerprint"]:
                 return failed
 
+    def _canaries(self, commit, now, floor, *, ready):
+        return query("canary-requests", directory=self.candidates, commit=commit, now=int(now),
+                     floor=floor, retention=RETENTION, ready=ready)
+
     def ready_canary(self, main, now, commit=None, *, floor=(0, 0, 0)):
-        by_commit = {}
-        for directory in self.candidates.iterdir():
-            request = read_json(directory / "request.json")
-            if not request or request["kind"] != "canary" or (commit and request["commit"] != commit):
-                continue
-            if (not (directory / "ready.json").is_file() or now >= rolling_instant(request["tag"]) + RETENTION
-                    or version_core(request["tag"]) < floor):
-                continue
-            prior = by_commit.get(request["commit"])
-            if prior is None or rolling_instant(request["tag"]) > rolling_instant(prior[1]["tag"]):
-                by_commit[request["commit"]] = directory, request
-        if by_commit:
+        selected = self._canaries(commit, now, floor, ready=True)
+        if selected:
             for ancestor in self.git("rev-list", "--topo-order", main).splitlines():
-                if ancestor in by_commit:
-                    return by_commit[ancestor]
-        return None
+                if request := selected.get(ancestor):
+                    return self.candidates / request["tag"], request
 
     def pending_canary(self, commit, now, *, floor):
-        requests = []
-        for directory in self.candidates.iterdir():
-            request = read_json(directory / "request.json")
-            if (request and request["kind"] == "canary" and request["commit"] == commit
-                    and now < rolling_instant(request["tag"]) + RETENTION
-                    and version_core(request["tag"]) >= floor):
-                requests.append((directory, request))
-        return max(requests, key=lambda match: match[1]["requested_at"], default=None)
+        if request := self._canaries(commit, now, floor, ready=False).get(commit):
+            return self.candidates / request["tag"], request

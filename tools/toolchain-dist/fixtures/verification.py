@@ -125,6 +125,8 @@ def controller(op, args):
         return cut['main']()
     if op == 'tag':
         return q.rolling_tag(args[0], time.time(), queue.channel_floor(json.loads(args[1])))
+    if op == 'select':
+        return cut['select'](q, 'canary', args[0], None, None)[1]['tag']
     if op == 'ready':
         return q.ready_canary(args[0], time.time(), *args[1:])[1]['commit']
     directory, request = q.get(args[0])
