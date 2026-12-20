@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Each mode: its executables (output stem, entry), logical root limit and Net grant.
 MODES = {
     'default': ([('main', 'echo/main'), ('client_probe', 'echo/client_probe'),
-                 ('idle_probe', 'echo/idle_probe'), ('finish', 'finish/probe')],
+                 ('idle_probe', 'echo/idle_probe')],
                 268435456, 'Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535'),
     'session': ([('session', 'session/main'), ('session-idle', 'session/idle')],
                 67108864, 'Net=Listen 127.0.0.0/8 0-65535'),
@@ -63,7 +63,7 @@ def main():
                 command.extend(['--cc', str(args.cc.resolve())])
         if name in ('main', 'idle_probe', 'session', 'session-idle', 'admission'):
             command.extend(['--grant', 'Stdout'])
-        if name not in ('client_probe', 'finish'):
+        if name != 'client_probe':
             command.extend(['--grant', 'Tasks'])
         if name in ('client_probe', 'admission'):
             command.extend(['--grant', 'Random'])

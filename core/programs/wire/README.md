@@ -1,29 +1,24 @@
 # WebSocket protocol fixtures
 
 The fixtures are the `core/programs` workspace member `wire` (`hirsel.hcfg`).
-`wire_build.py` builds its entries with `hirsel build core/programs/wire
---libraries core` from the current checkout's core/std sources and the existing
-compiler and runtime Buck targets, adding each entry's grants and a 256 MiB
-logical root within the 2 GiB process ceiling. `//:core-wire-fixtures` builds
-the echo, finish, session and migration fixtures and runs the checks below.
-Replace the three tool paths below with the outputs of the corresponding Buck
-targets and pinned linker. Use a fresh output directory for another compiler.
+--libraries core` from the current checkout, adding each entry’s grants and
+a 256 MiB logical root for the echo fixtures. The finish laws use a loopback
+peer in the test process and need no separately built fixture.
 
 ```sh
+hirsel test tools/tests/wire-finish --all --filter wire_finish_ --frozen \
+  --backend direct --grant Tasks --grant Clock --grant Net --test-timeout 10
 python3 tools/tests/wire_build.py \
-  --compiler <hirsel-cli-bin-hirsel> \
-  --runtime <desktop-runtime-archives[x86_64]> --cc <hirsel-clang> \
-  --backend llvm --output /tmp/wire-fixtures
-python3 tools/tests/wire_finish.py --probe /tmp/wire-fixtures/finish-llvm
+  --compiler <hirsel> --backend direct --output /tmp/wire-fixtures
 python3 tools/tests/wire_wsock.py \
-  --echo /tmp/wire-fixtures/main-llvm \
-  --client /tmp/wire-fixtures/client_probe-llvm \
-  --idle-echo /tmp/wire-fixtures/idle_probe-llvm
+  --echo /tmp/wire-fixtures/main-direct \
+  --client /tmp/wire-fixtures/client_probe-direct \
+  --idle-echo /tmp/wire-fixtures/idle_probe-direct
 python3 tools/tests/wire_autobahn.py \
-  --echo /tmp/wire-fixtures/main-llvm --reports /tmp/wire-autobahn
+  --echo /tmp/wire-fixtures/main-direct --reports /tmp/wire-autobahn
 ```
 
-`--backend cranelift` builds the other native engine's fixtures. Each test
+Each test
 script starts and stops only its own direct children. The loopback fixtures
 use kernel-assigned ports and report their bound port to the checks. The echo
 check runs two copies together and checks which process owns each connection.
