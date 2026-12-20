@@ -55,7 +55,7 @@ impl LocalCompiler {
             let root = product
                 .as_ref()
                 .ok_or_else(|| invalid("a bare compiler cannot attest a source commit"))?;
-            let record: BuildRecord = read_record(&root.join("hirsel-build.json"), false)
+            let record: BuildRecord = read_record(&root.join("hirsel-build.json"))
                 .map_err(|_| invalid("missing or invalid local build record"))?;
             if !valid_hex(expected, 40) || record.commit != expected {
                 return Err(invalid(

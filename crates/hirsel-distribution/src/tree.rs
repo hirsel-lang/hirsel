@@ -46,7 +46,7 @@ struct RuntimeRow {
 
 pub(crate) fn local_product(root: &Path) -> Result<()> {
     let registration: Registration =
-        crate::install::read_record(&root.join("hirsel-core-toolchain.json"), false)
+        crate::install::read_record(&root.join("hirsel-core-toolchain.json"))
             .map_err(|e| Failure::filesystem("read local product registration", e))?;
     if registration.version == 0 || registration.products.is_empty() {
         return Err(Failure::input(

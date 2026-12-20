@@ -17,7 +17,7 @@ if __name__ == "__main__":
 
 from tools.compiler_cycle.session import SessionV1Client
 from synthetic_releases import RESOURCE, write_release
-from upgrade_read import flat_mirror, mirror_upgrade, snapshot
+from upgrade_read import discovery, flat_mirror, mirror_upgrade, signed_metadata, snapshot, transfer
 from product import installer, inventory_v1, load, minimum_roles
 
 
@@ -161,6 +161,9 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
     installed = prefix / "bin/hirsel"
     def install(home, *args, code=0, base=qualification, **env):
         return command([*base,"--as-worker","install","--prefix",home,"--no-modify-path",*args],code=code,**env)
+    transfer(root, target, qualification, command, install, environment, delegate[0], authorization)
+    signed_metadata(root, target, qualification, command, authorization, delegate, signed)
+    discovery(root, target, qualification, command, install, versions, publish_pointers, digests, records)
     flat_mirror(root, qualification, command, install, target, A, B, records, digests, projects)
     mirror_upgrade(root, qualification, command, install, target, A, B, build,
                    records, digests, first_image, update_image)

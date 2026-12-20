@@ -53,7 +53,7 @@ fn brew(executable: &Path) -> Option<Failure> {
         return None;
     }
     let keg = cellar.join(formula).join(version);
-    let receipt: BrewReceipt = read_record(&keg.join("INSTALL_RECEIPT.json"), false).ok()?;
+    let receipt: BrewReceipt = read_record(&keg.join("INSTALL_RECEIPT.json")).ok()?;
     let recorded = receipt.source.path.file_stem()?.to_str()?;
     let tap = &receipt.source.tap;
     let (user, repo) = tap.split_once('/')?;
@@ -125,7 +125,7 @@ fn nix(executable: &Path) -> Option<Failure> {
         {
             continue;
         }
-        let Ok(manifest) = read_record::<NixProfile>(&root.join("manifest.json"), false) else {
+        let Ok(manifest) = read_record::<NixProfile>(&root.join("manifest.json")) else {
             continue;
         };
         if manifest.version != 3 {

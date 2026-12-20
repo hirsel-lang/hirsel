@@ -162,9 +162,11 @@ def python_gates(out, reads, root):
                            host=True, needs_llvm=False,
                            data=product + ["tools/compiler_cycle/" + f for f in ("__init__.py", "errors.py", "seed.py", "session.py")] +
                                 ["//tools/lib:__init__.py", "//tools/lib:atomic.py", "//tools/lib:hashutil.py",
+                                 "tools/distribution/fixtures/discovery.json", "tools/distribution/fixtures/corpus.json",
                                  "tools/tests/upgrade_read.py", "tools/tests/upgrade_launcher.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
                                            "//tools/toolchain-dist:install.sh.in", "//tools/toolchain-dist:validate-install"],
                            files_env={**exporter, "HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native",
+                                      "HIRSEL_RELEASE_TOOL": "//:hirsel-release",
                                       "HIRSEL_UPGRADE_TEST_SDK": "//:hirsel-sdk-dist",
                                       "HIRSEL_UPGRADE_TEST_WORKER": "//:hirsel-distribution-bin-hirsel-install",
                                       "HIRSEL_UPGRADE_TEST_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",

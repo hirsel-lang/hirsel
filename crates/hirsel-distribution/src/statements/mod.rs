@@ -1,8 +1,6 @@
 use crate::{Digest, Failure, Result, Tag, install::valid_hex};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
-#[cfg(test)]
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
@@ -114,19 +112,6 @@ impl Envelope {
             .map_err(|_| Failure::integrity("invalid release signature"))?;
         Ok(payload)
     }
-}
-
-#[cfg(test)]
-pub(crate) fn seal(domain: &[u8], key: &Ed25519KeyPair, bytes: &[u8]) -> Result<Vec<u8>> {
-    let public = key.public_key().as_ref();
-    let envelope = Envelope {
-        key_id: Digest::of(public),
-        payload: STANDARD.encode(bytes),
-        signature: STANDARD.encode(key.sign(&[domain, bytes].concat()).as_ref()),
-    };
-    let result = serde_json::to_vec(&envelope).map_err(|e| Failure::integrity(e.to_string()))?;
-    require(result.len() <= ENVELOPE_LIMIT, "oversize release envelope")?;
-    Ok(result)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]

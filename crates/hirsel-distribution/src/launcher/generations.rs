@@ -503,11 +503,8 @@ fn export(path: &Path, release: &Release, file: &mut File) -> Result<()> {
     if digest != release.archive {
         return Err(Failure::integrity("exported archive checksum mismatch"));
     }
-    fsx::sync(output.as_file()).map_err(fsx::fs("sync exported archive"))?;
-    output
-        .persist_noclobber(path)
-        .map_err(|error| Failure::filesystem("publish exported archive", error.error))?;
-    Ok(())
+    hirsel_host_tools::durable_publish_new(output.path(), path)
+        .map_err(fsx::io_failure("publish exported archive"))
 }
 
 fn publish(

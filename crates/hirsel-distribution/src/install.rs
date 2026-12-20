@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -89,17 +88,16 @@ pub(crate) fn pre_launcher(prefix: &Path) -> Failure {
     )
 }
 
-pub(crate) fn check_fresh_path(prefix: &Path, target: &str) -> Result<()> {
+pub(crate) fn check_fresh_path(prefix: &Path) -> Result<()> {
     let selected = env::var_os("PATH").and_then(|path| {
         env::split_paths(&path).find_map(|directory| {
             let candidate = directory.join("hirsel");
             accessat(CWD, &candidate, Access::EXEC_OK, AtFlags::EACCESS).ok()?;
             let executable = candidate.canonicalize().ok()?;
-            let metadata = executable.metadata().ok()?;
-            metadata.is_file().then_some((executable, metadata))
+            executable.is_file().then_some(executable)
         })
     });
-    let Some((executable, metadata)) = selected else {
+    let Some(executable) = selected else {
         return Ok(());
     };
     if executable.starts_with(prefix) {
@@ -119,46 +117,16 @@ pub(crate) fn check_fresh_path(prefix: &Path, target: &str) -> Result<()> {
     {
         return Err(pre_launcher(old));
     }
-    let label = directory
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    standalone(&executable, &metadata, label, target)
-        .map(|_| ())
-        .map_err(|reason| unknown(&executable, reason))
+    Err(unknown(
+        &executable,
+        "PATH selects a compiler outside the new prefix".into(),
+    ))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct BuildRecord {
     pub(crate) commit: String,
     pub(crate) hirsel_sha256: Digest,
-}
-
-pub(crate) fn standalone(
-    executable: &Path,
-    executable_metadata: &Metadata,
-    version: &str,
-    target: &str,
-) -> std::result::Result<Digest, String> {
-    let directory = executable
-        .parent()
-        .ok_or("executable has no toolchain directory")?;
-    let receipt = crate::startup::observed(executable, version, target)
-        .map_err(|e| e.detail)?
-        .ok_or("executable is outside a launcher generation")?;
-    let record: BuildRecord = read_record(&directory.join("hirsel-build.json"), false)
-        .map_err(|_| "missing or invalid local build record")?;
-    let found = executable.symlink_metadata().map_err(|e| e.to_string())?;
-    if !valid_hex(&record.commit, 40)
-        || !found.is_file()
-        || found.uid() != rustix::process::geteuid().as_raw()
-        || found.mode() & 0o022 != 0
-        || found.dev() != executable_metadata.dev()
-        || found.ino() != executable_metadata.ino()
-    {
-        return Err("running compiler differs from its managed generation".into());
-    }
-    Ok(receipt.archive_sha256)
 }
 
 pub(crate) fn validate_receipt(
@@ -193,7 +161,7 @@ pub(crate) fn valid_hex(s: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-pub(crate) fn read_record<T: DeserializeOwned>(path: &Path, require_owner: bool) -> io::Result<T> {
+pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -201,11 +169,7 @@ pub(crate) fn read_record<T: DeserializeOwned>(path: &Path, require_owner: bool)
     )?;
     let file = File::from(fd);
     let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.len() > RECORD_LIMIT
-        || require_owner
-            && (meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0)
-    {
+    if !meta.is_file() || meta.len() > RECORD_LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut bytes = Vec::new();

@@ -122,67 +122,6 @@ pub(crate) fn read_receipt(
     Ok(receipt)
 }
 
-fn managed(executable: &Path) -> Result<Option<(&Path, &Path, Generation, OwnedFd)>> {
-    let Some(root) = executable.parent() else {
-        return Ok(None);
-    };
-    let Some(host) = root.parent() else {
-        return Ok(None);
-    };
-    let Some(tag_dir) = host.parent() else {
-        return Ok(None);
-    };
-    let Some(generations) = tag_dir.parent() else {
-        return Ok(None);
-    };
-    if executable.file_name() != Some(OsStr::new("hirsel"))
-        || generations.file_name() != Some(OsStr::new("toolchains"))
-        || host.file_name() != Some(OsStr::new(HOST))
-    {
-        return Ok(None);
-    }
-    let Some(home) = generations.parent() else {
-        return Ok(None);
-    };
-    let Some(state) = state(home)? else {
-        return Ok(None);
-    };
-    let tag: Tag = tag_dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(|| Failure::integrity("invalid generation tag"))?
-        .parse()?;
-    let generation = fsx::read_record::<Generation>(&state, &generation_key(&tag))?
-        .ok_or_else(|| Failure::integrity("missing generation history"))?;
-    if generation.path(home) != root {
-        return Err(Failure::integrity(
-            "physical compiler differs from generation history",
-        ));
-    }
-    Ok(Some((home, root, generation, state)))
-}
-
-pub(crate) fn observed(executable: &Path, version: &str, target: &str) -> Result<Option<Receipt>> {
-    let Some((home, root, generation, state)) = managed(executable)? else {
-        return Ok(None);
-    };
-    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
-        .map_err(fsx::fs("open managed compiler"))?;
-    let r = read_receipt(
-        &dir,
-        &owned_id(&state)?,
-        home,
-        &generation.tag,
-        generation.archive,
-    )?;
-    if r.version != version || r.target != target {
-        return Err(Failure::integrity(
-            "running build differs from generation receipt",
-        ));
-    }
-    Ok(Some(r))
-}
-
 pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> Option<i32> {
     let (command, stream) = crate::arguments::detect_json_invocation(args)?;
     let mut contract = crate::arguments::default_contract(&command);

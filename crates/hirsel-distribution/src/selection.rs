@@ -9,7 +9,7 @@ use crate::{
     statements::{Class, valid_tag},
 };
 use hirsel_config_schema::pkg_v1::ToolchainPin;
-use std::{path::PathBuf, str::FromStr};
+use std::{io::Read, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Selector {
@@ -148,12 +148,31 @@ impl Request {
     }
 }
 
-mod resolve;
-pub use resolve::{Catalog, Checkpoint, Decisions, Lookup, Release, Resolution, Resolver};
-pub(crate) use resolve::{check_pin_floor, read as read_statement};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup<'a> {
+    Authorization,
+    Tag(&'a Tag),
+    Record(Digest),
+    Pointer(&'a str),
+}
 
-#[cfg(test)]
-mod tests;
+pub trait Catalog {
+    fn open(&self, key: Lookup<'_>) -> Result<Option<Box<dyn Read + '_>>>;
+}
+
+#[derive(Debug)]
+pub struct Release {
+    pub tag: Tag,
+    pub commit: String,
+    pub record: Digest,
+    pub archive: Digest,
+    pub size: u64,
+    pub host: String,
+    pub targets: Vec<String>,
+    pub root: PathBuf,
+    pub envelope: Vec<u8>,
+    pub launcher_asset: Option<(String, Digest)>,
+}
 
 impl std::fmt::Display for Selector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

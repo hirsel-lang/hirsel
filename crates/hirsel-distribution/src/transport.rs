@@ -132,23 +132,6 @@ impl ReleaseSource {
         }
     }
 
-    #[cfg(test)]
-    fn pinned_https_with_roots(base: &str, tls: ureq::tls::TlsConfig) -> Result<Self> {
-        let source = Self::pinned_https(base)?;
-        let agent = Agent::config_builder()
-            .proxy(None)
-            .tls_config(tls)
-            .build()
-            .new_agent();
-        source.set_test_agent(agent);
-        Ok(source)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_agent(&self, agent: Agent) {
-        assert!(self.agent.set(Ok(agent)).is_ok());
-    }
-
     pub(crate) fn download_to(
         &self,
         release: &Release,
@@ -539,6 +522,18 @@ fn stream_hashed(
     Ok(Digest::finish(hash))
 }
 
-#[cfg(test)]
-#[path = "transport_tests.rs"]
-pub(crate) mod tests;
+#[test]
+fn interrupted_stream_keeps_only_the_received_prefix() {
+    struct Cancel;
+    impl Read for Cancel {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    let mut scratch = Vec::new();
+    let body = b"prefix".as_slice().chain(Cancel);
+    let error = stream(body, Some(15), 15, "artifact", &mut scratch).unwrap_err();
+    assert_eq!(error.code, Code::Interrupted);
+    assert!(error.detail.contains("transfer interrupted"));
+    assert_eq!(scratch, b"prefix");
+}

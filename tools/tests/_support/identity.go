@@ -63,6 +63,9 @@ func certificate(args []string, edwards bool) {
 		NotBefore:    now.Add(-time.Minute), NotAfter: now.AddDate(0, 0, must(strconv.Atoi(args[3]))),
 		BasicConstraintsValid: true,
 	}
+	if cert.NotAfter.Before(cert.NotBefore) {
+		cert.NotBefore = cert.NotAfter.Add(-time.Hour)
+	}
 	issuer, signer := cert, key
 	if args[4] == "ca" {
 		cert.IsCA = true

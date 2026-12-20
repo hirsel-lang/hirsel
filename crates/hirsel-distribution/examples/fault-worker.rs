@@ -20,6 +20,10 @@ impl Hooks for Fault {
         })
     }
 
+    fn after_archive_rename(&self) {
+        self.0.lock().unwrap().hit(Point::ArchiveRenamed).unwrap();
+    }
+
     fn after(&self, barrier: Barrier) {
         self.0
             .lock()

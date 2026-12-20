@@ -1,7 +1,7 @@
 use super::{Authority, activate, catalog, default_release, generations, output, ownership, state};
 use crate::{
-    Channel, Code, Failure, Result, Status, UpgradeFacts,
-    selection::{Invocation, Request, Resolution, Source, Winner},
+    Channel, Code, Failure, Result, Status,
+    selection::{Invocation, Request, Source, Winner},
 };
 use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
@@ -40,19 +40,8 @@ pub(super) fn run(
         source: Source::Default,
         request: Request::Record(default),
     };
-    let resolve = |selection, offline| -> Result<_> {
-        match catalog::resolve(
-            home,
-            executable,
-            selection,
-            authority,
-            offline,
-            state.as_ref(),
-            &[],
-        )? {
-            Resolution::Release(release) => Ok(release),
-            _ => unreachable!(),
-        }
+    let resolve = |selection, offline| {
+        catalog::resolve(home, selection, authority, offline, state.as_ref(), &[])
     };
     let active = resolve(catalog::Selection::Project(&winner), true)?;
     let _active_lease = generations::lease(home, state.as_ref(), &active)?
@@ -68,16 +57,16 @@ pub(super) fn run(
     let asset = selected.asset();
     let retained = generations::lease(home, state.as_ref(), &selected)?;
     let status = selected.status(&channel, &active.tag, active.archive, dry)?;
-    let facts = UpgradeFacts {
-        status,
-        current: Some(active.tag.version()),
-        selected: selected.tag.version(),
-        channel: channel.name(),
-        prefix: Some(home.into()),
-        asset: &asset,
-        sha256: selected.archive,
-    };
-    let mut result = json!(facts);
+    let version = selected.tag.version();
+    let mut result = json!({
+        "status": status,
+        "current": active.tag.version(),
+        "selected": version,
+        "channel": channel.name(),
+        "prefix": home.to_str(),
+        "asset": asset,
+        "sha256": selected.archive,
+    });
     let (exit, outcome, effect, message) = match status {
         Status::Available if !check => {
             let _lease = if let Some(lease) = retained {
@@ -100,7 +89,7 @@ pub(super) fn run(
                 0,
                 "Installed",
                 Effect::Committed,
-                format!("Hirsel {change} to {}.", facts.selected),
+                format!("Hirsel {change} to {version}."),
             )
         }
         Status::Available => (
@@ -110,7 +99,7 @@ pub(super) fn run(
             format!(
                 "Hirsel {} → {} is available.",
                 active.tag.version(),
-                facts.selected
+                version
             ),
         ),
         Status::Planned => (
@@ -119,7 +108,7 @@ pub(super) fn run(
             Effect::None,
             format!(
                 "Would install Hirsel {} (was {}).\nasset {}\nsha256 {}\nprefix {}",
-                facts.selected,
+                version,
                 active.tag.version(),
                 asset,
                 selected.archive,
@@ -130,7 +119,7 @@ pub(super) fn run(
             0,
             "Observed",
             Effect::None,
-            format!("Hirsel {} is up to date.", facts.selected),
+            format!("Hirsel {version} is up to date."),
         ),
         Status::Ahead => (
             0,
@@ -139,7 +128,7 @@ pub(super) fn run(
             format!(
                 "Keeping Hirsel {} (selected {}).",
                 active.tag.version(),
-                facts.selected
+                version
             ),
         ),
     };

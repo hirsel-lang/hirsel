@@ -4,7 +4,7 @@ use crate::{
     Code, Digest, Failure, Result,
     host::HOST,
     install::valid_hex,
-    selection::{self, Invocation, Release, Request, Resolution, Source, Winner},
+    selection::{self, Invocation, Release, Request, Source, Winner},
 };
 use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
@@ -53,14 +53,13 @@ fn digest(field: &'static str, text: &str) -> Result<Digest> {
 
 pub(super) fn run(
     home: &Path,
-    executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
     options: &Options,
 ) -> Result<()> {
     match command(&invocation.arguments) {
-        Some((RESOLVE, _)) => resolve(home, executable, invocation, authority, options),
-        Some(_) => install(home, executable, invocation, authority, options),
+        Some((RESOLVE, _)) => resolve(home, invocation, authority, options),
+        Some(_) => install(home, invocation, authority, options),
         None => Err(Failure::input(
             "arguments",
             "use toolchain setup resolve or toolchain setup install",
@@ -70,7 +69,6 @@ pub(super) fn run(
 
 fn resolve(
     home: &Path,
-    executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
     options: &Options,
@@ -122,18 +120,14 @@ fn resolve(
         }
         None => (authority, invocation.offline),
     };
-    let Resolution::Release(release) = catalog::resolve(
+    let release = catalog::resolve(
         home,
-        executable,
         catalog::Selection::Project(&winner),
         authority,
         offline,
         state(home)?.as_ref(),
         &targets,
-    )?
-    else {
-        unreachable!()
-    };
+    )?;
     let locked = lock(home, true)?.expect("created manager home");
     catalog::recheck(&locked, authority, &release)?;
     catalog::remember(&locked, &release.tag, release.record, &release.envelope)?;
@@ -157,7 +151,6 @@ fn credential() -> Result<Option<String>> {
 
 fn install(
     home: &Path,
-    executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
     options: &Options,
@@ -194,18 +187,14 @@ fn install(
         source: Source::Argument,
         request: Request::Record(record),
     };
-    let Resolution::Release(release) = catalog::resolve(
+    let release = catalog::resolve(
         home,
-        executable,
         catalog::Selection::Project(&winner),
         authority,
         true,
         state(home)?.as_ref(),
         &targets,
-    )?
-    else {
-        unreachable!()
-    };
+    )?;
     let admission = generations::Admission {
         offline: invocation.offline,
         archive: options.get("--archive").map(String::as_str).map(Path::new),

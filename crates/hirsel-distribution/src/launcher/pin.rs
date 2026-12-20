@@ -94,7 +94,6 @@ impl Manifest {
             .set_permissions(Permissions::from_mode(self.mode & 0o777))
             .and_then(|()| stage.write_all(&bytes))
             .map_err(fsx::io_failure("write project pin"))?;
-        fsx::sync(stage.as_file()).map_err(fsx::fs("sync project pin"))?;
         let dir = File::open(parent).map_err(fsx::io_failure("open manifest directory"))?;
         rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
             |e| {
@@ -114,14 +113,8 @@ impl Manifest {
                 "project manifest changed during pin resolution",
             ));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "durable publish by hand: the pin is synced above and its directory below"
-        )]
-        stage
-            .persist(&self.path)
-            .map_err(|e| Failure::filesystem("publish project pin", e.error))?;
-        fsx::sync(&dir).map_err(fsx::fs("sync manifest directory"))?;
+        hirsel_host_tools::durable_publish(stage.path(), &self.path)
+            .map_err(fsx::io_failure("publish project pin"))?;
         if let Some(previous) = self.previous
             && previous.record != release.record
         {

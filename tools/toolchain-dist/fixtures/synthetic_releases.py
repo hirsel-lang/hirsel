@@ -21,6 +21,7 @@ RESOURCE = "core-packages/synthetic.txt"
 
 COMPILER = """#!/usr/bin/env python3
 # SYNTHETIC RELEASE FIXTURE. This program is not a Hirsel compiler.
+import os
 import json
 from pathlib import Path
 import sys
@@ -29,6 +30,10 @@ import time
 root = Path(__file__).resolve().parent
 version = {version!r}
 target = {target!r}
+if os.environ.get("SYNTHETIC_SELECTION"):
+    print(json.dumps([version, sys.argv[1:], os.getcwd(), os.environ["HIRSEL_COMPILER_SELECTED_BY"],
+                      os.environ["HIRSEL_TOOLCHAIN"], str(root)]))
+    sys.exit(0)
 if sys.argv[1:] == ["--version"]:
     if {smoke_failure!r}:
         sys.exit("synthetic smoke failure")

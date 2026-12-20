@@ -2,7 +2,7 @@ use crate::{Failure, Result};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{cmp::Ordering, fmt, path::PathBuf, str::FromStr};
+use std::{cmp::Ordering, fmt, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
@@ -133,24 +133,6 @@ impl Channel {
         )
     }
 
-    pub(crate) fn resolve<T>(
-        &self,
-        exact: impl FnOnce(&Tag) -> Result<T>,
-        mut pointer: impl FnMut(&str) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
-        match self {
-            Self::Exact(tag) => return exact(tag).map(Some),
-            Self::Default => {
-                if let Some(stable) = pointer("stable")? {
-                    return Ok(Some(stable));
-                }
-            }
-            Self::Latest => {}
-            Self::Canary | Self::Nightly => return pointer(self.name()),
-        }
-        pointer("latest")
-    }
-
     pub fn select(version: Option<&str>, channel: Option<&str>) -> Result<Self> {
         match (version, channel) {
             (Some(_), Some(_)) => Err(Failure::input(
@@ -219,25 +201,4 @@ impl crate::selection::Release {
             Status::Available
         })
     }
-}
-
-#[derive(Serialize)]
-pub struct UpgradeFacts<'a> {
-    pub status: Status,
-    pub current: Option<&'a Version>,
-    pub selected: &'a Version,
-    pub channel: &'static str,
-    #[serde(serialize_with = "utf8_path")]
-    pub prefix: Option<PathBuf>,
-    pub asset: &'a str,
-    pub sha256: Digest,
-}
-
-fn utf8_path<S: serde::Serializer>(
-    path: &Option<PathBuf>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    path.as_deref()
-        .and_then(std::path::Path::to_str)
-        .serialize(serializer)
 }

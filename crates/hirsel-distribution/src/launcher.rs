@@ -4,8 +4,6 @@ pub use catalog::Mirror;
 mod generations;
 mod maintenance;
 pub(crate) use maintenance::remove_managed;
-#[cfg(test)]
-mod mirror_laws;
 mod output;
 mod ownership;
 mod pin;
@@ -16,9 +14,8 @@ mod upgrade;
 
 use crate::{
     Code, Failure, ReleaseSource, Result, fsx,
-    host::HOST,
     install::STATE,
-    selection::{self, Invocation, LocalCompiler, Request, Resolution},
+    selection::{self, Invocation, LocalCompiler, Release, Request},
     startup::{startup_json_failure, state},
 };
 use hirsel_host_tools::{envelope as hirsel_envelope, launch as hirsel_launch};
@@ -34,6 +31,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+enum Resolution {
+    Local(LocalCompiler),
+    Release(Release),
+}
 
 fn home(launcher: &Path) -> Result<PathBuf> {
     let prefix = env::var_os("HIRSEL_HOME")
@@ -136,13 +138,12 @@ impl<'a> Authority<'a> {
 
 pub(crate) const DOWNLOAD_BASE: &str = "HIRSEL_DOWNLOAD_BASE";
 
-pub(crate) fn prune_managed(locked: &crate::Locked) -> Result<bool> {
+pub(crate) fn prune_managed(locked: &crate::Locked) -> Result<()> {
     if fsx::read_record::<crate::Owner>(locked.state(), "owner.json")?.is_some_and(|o| o.v == 2) {
         generations::owned_id(locked.state())?;
         generations::collect(locked, false, true)?;
-        return Ok(true);
     }
-    Ok(false)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,15 +181,10 @@ pub fn bootstrap(request: &Bootstrap<'_>, authority: &Authority<'_>) -> Result<B
     owns(home, state.as_ref())?;
     let prior = default_release(state.as_ref())?.map(|d| d.record);
     if request.check_path && prior.is_none() {
-        crate::install::check_fresh_path(home, HOST)?;
+        crate::install::check_fresh_path(home)?;
     }
-    let resolve = |selection: catalog::Selection<'_>,
-                   state: Option<&OwnedFd>|
-     -> Result<selection::Release> {
-        match catalog::resolve(home, home, selection, authority, offline, state, &[])? {
-            Resolution::Release(release) => Ok(release),
-            Resolution::Local(_) => unreachable!("a channel resolves to a release"),
-        }
+    let resolve = |selection: catalog::Selection<'_>, state: Option<&OwnedFd>| {
+        catalog::resolve(home, selection, authority, offline, state, &[])
     };
     let channel = request.channel;
     let mut selected = resolve(catalog::Selection::Inspect(channel), state.as_ref())?;
@@ -373,7 +369,7 @@ fn dispatch(
     };
     if sub == Some("setup") {
         let options = &request.as_ref().expect("manager request").options;
-        return setup::run(home, executable, invocation, authority, options);
+        return setup::run(home, invocation, authority, options);
     }
     let state = state(home)?;
     let default = default_release(state.as_ref())?.map(|d| d.record);
@@ -406,18 +402,14 @@ fn dispatch(
             return Err(Failure::input("arguments", "use toolchain self-update"));
         }
         ownership::check_owner(home, executable)?;
-        let Resolution::Release(release) = catalog::resolve(
+        let release = catalog::resolve(
             home,
-            executable,
             catalog::Selection::Bootstrap(&crate::Channel::Default),
             authority,
             invocation.offline,
             state.as_ref(),
             &[],
-        )?
-        else {
-            unreachable!()
-        };
+        )?;
         return ownership::update(home, executable, &release, invocation.offline, authority);
     }
     let manifest = if sub == Some("pin") {
@@ -472,13 +464,13 @@ fn dispatch(
             .map(Resolution::Local),
         _ => catalog::resolve(
             home,
-            executable,
             catalog::Selection::Project(&winner),
             authority,
             invocation.offline,
             state.as_ref(),
             &[],
-        ),
+        )
+        .map(Resolution::Release),
     };
     if sub == Some("show") {
         if args.len() != 2 && args[2..] != [OsStr::new("--json")] {

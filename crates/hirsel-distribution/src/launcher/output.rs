@@ -1,7 +1,8 @@
+use super::Resolution;
 use crate::{
     Code, Failure, Result,
     host::HOST,
-    selection::{Request, Resolution, Source, Winner},
+    selection::{Request, Source, Winner},
 };
 use hirsel_host_tools::envelope::{
     ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, ExitClass, Outcome, Refusal,

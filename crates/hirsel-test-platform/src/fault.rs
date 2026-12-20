@@ -35,6 +35,7 @@ pub enum Point {
     PublishAfter = 7,
     CommitBefore = 8,
     CommitAfter = 9,
+    ArchiveRenamed = 10,
     WireAccept = 11,
     WireOutcome = 12,
     RuntimeStartup = 14,
@@ -51,6 +52,7 @@ impl Point {
             7 => Self::PublishAfter,
             8 => Self::CommitBefore,
             9 => Self::CommitAfter,
+            10 => Self::ArchiveRenamed,
             11 => Self::WireAccept,
             12 => Self::WireOutcome,
             14 => Self::RuntimeStartup,
@@ -88,6 +90,7 @@ pub enum Action {
     CrossDevice = 5,
     Io = 6,
     Access = 7,
+    Pause = 8,
     SmallSendBuffer = 11,
     BrokenPipe = 12,
     StartFixture = 15,
@@ -101,13 +104,14 @@ impl Action {
             (InstallBeforeClaim | InstallClosedBeforeReply, 2) => Self::Exit,
             (
                 ExtractBefore | ExtractAfter | PublishBefore | PublishAfter | CommitBefore
-                | CommitAfter,
+                | CommitAfter | ArchiveRenamed,
                 3,
             ) => Self::Kill,
             (ExtractBefore | PublishBefore | CommitBefore, 4) => Self::NoSpace,
             (ExtractBefore | PublishBefore | CommitBefore, 5) => Self::CrossDevice,
             (ExtractBefore | PublishBefore | CommitBefore, 6) => Self::Io,
             (ExtractBefore | PublishBefore | CommitBefore, 7) => Self::Access,
+            (ExtractAfter, 8) => Self::Pause,
             (WireAccept, 11) => Self::SmallSendBuffer,
             (WireOutcome, 12) => Self::BrokenPipe,
             (RuntimeStartup, 15) => Self::StartFixture,
@@ -117,7 +121,7 @@ impl Action {
 
     fn apply(self) -> io::Result<()> {
         let errno = match self {
-            Self::Hold | Self::SmallSendBuffer | Self::StartFixture => {
+            Self::Hold | Self::Pause | Self::SmallSendBuffer | Self::StartFixture => {
                 return Err(invalid());
             }
             Self::Exit => std::process::exit(121),
@@ -307,6 +311,15 @@ impl Armed {
     pub fn hit(&mut self, point: Point) -> io::Result<()> {
         if !self.reached(point)? {
             return Ok(());
+        }
+        if self.plan.action == Action::Pause {
+            let mut resume = [0];
+            (&self.socket).read_exact(&mut resume)?;
+            return if resume == [1] {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
         }
         if self.plan.action == Action::Hold {
             let _ = (&self.socket).read_exact(&mut [0]);

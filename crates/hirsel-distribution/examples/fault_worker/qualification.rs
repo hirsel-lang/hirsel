@@ -83,7 +83,13 @@ impl Fixture {
             .map_err(|_| Failure::input("qualification", "root must be 32 bytes"))?;
         let grants = read(&self.grants, ENVELOPE_LIMIT)?;
         let catalog = Mirror::new(&self.catalog)?;
-        let assets = ReleaseSource::pinned_directory(&self.assets)?;
+        let published = self.argv.first().is_some_and(|flag| flag == "--published");
+        let args = &self.argv[usize::from(published)..];
+        let assets = if published {
+            ReleaseSource::published()
+        } else {
+            ReleaseSource::pinned_directory(&self.assets)?
+        };
         let provenance = Attestations(self.assets.clone());
         let authority = Authority {
             root: &root,
@@ -91,18 +97,18 @@ impl Fixture {
             catalog: &catalog,
             assets: &assets,
             hooks,
-            provenance: &provenance,
+            provenance: if published { &assets } else { &provenance },
         };
-        if let [flag, argv @ ..] = self.argv.as_slice()
+        if let [flag, argv @ ..] = args
             && flag == "--as-worker"
         {
             return hirsel_distribution::worker::run(argv.to_vec(), &authority);
         }
-        if let [flag, launcher, argv @ ..] = self.argv.as_slice()
+        if let [flag, launcher, argv @ ..] = args
             && flag == "--as-launcher"
         {
             return run_at(&authority, Path::new(launcher), argv.to_vec());
         }
-        run_with(&authority, self.argv.clone())
+        run_with(&authority, args.to_vec())
     }
 }

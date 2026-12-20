@@ -1,7 +1,7 @@
 use crate::{
-    Code, Digest, Failure, Locked, ReleaseSource, Result, Tag, fsx,
+    Channel, Code, Digest, Failure, Locked, ReleaseSource, Result, Tag, fsx,
     host::HOST,
-    selection::{Catalog, Checkpoint, Decisions, Lookup, Resolution, Resolver, Winner},
+    selection::{Catalog, Lookup, Release, Request, Selector, Winner},
     startup::Authorization,
     statements::{ENVELOPE_LIMIT, Record, Trust},
 };
@@ -14,6 +14,13 @@ use std::{
 };
 
 const FIRST_INLINE_RELEASE: &str = include_str!("../../../../docs/spec/inline-toolchain-floor");
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Checkpoint {
+    sequence: u64,
+    expires: u64,
+    envelope: Digest,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Pointer {
@@ -69,7 +76,7 @@ fn pointer_key(name: &str) -> String {
     format!("pointer-{}.json", Digest::of(name.as_bytes()))
 }
 
-impl Decisions for Store<'_> {
+impl Store<'_> {
     fn tag_for_record(&self, digest: Digest) -> Result<Option<Tag>> {
         self.read(&format!("record-{digest}.tag"))
     }
@@ -84,7 +91,7 @@ impl Decisions for Store<'_> {
         previous: Option<Checkpoint>,
         new: Checkpoint,
         bytes: &[u8],
-        release: &crate::selection::Release,
+        release: &Release,
     ) -> Result<()> {
         if self.read_only {
             return Ok(());
@@ -113,6 +120,21 @@ impl Decisions for Store<'_> {
             },
         )
     }
+}
+
+fn read_statement(catalog: &dyn Catalog, key: Lookup<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(stream) = catalog.open(key)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    stream
+        .take(ENVELOPE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Failure::filesystem("read toolchain statement", e))?;
+    if bytes.len() > ENVELOPE_LIMIT {
+        return Err(Failure::integrity("oversize release envelope"));
+    }
+    Ok(Some(bytes))
 }
 
 fn published<'a>(key: &Lookup<'a>) -> (String, Option<&'a str>) {
@@ -224,11 +246,7 @@ pub(super) fn same_cached_release(
     Ok(first.appends(&other) || other.appends(&first))
 }
 
-pub(super) fn same_release(
-    dir: &OwnedFd,
-    release: &crate::selection::Release,
-    digest: Digest,
-) -> Result<bool> {
+pub(super) fn same_release(dir: &OwnedFd, release: &Release, digest: Digest) -> Result<bool> {
     if release.record == digest {
         return Ok(true);
     }
@@ -267,13 +285,24 @@ pub(super) fn remember(locked: &Locked, tag: &Tag, digest: Digest, bytes: &[u8])
 }
 
 pub(super) fn check_pin_floor(tag: &Tag) -> Result<()> {
-    crate::selection::check_pin_floor(tag, &FIRST_INLINE_RELEASE.trim().parse()?)
+    let first: Tag = FIRST_INLINE_RELEASE.trim().parse()?;
+    if tag.cmp_precedence(&first).is_lt() {
+        return Err(Failure::new(
+            Code::UnsupportedInlineToolchain,
+            format!(
+                "{} predates inline toolchain pins; select {} or later",
+                tag.canonical(),
+                first.canonical()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) enum Selection<'a> {
     Project(&'a Winner),
-    Bootstrap(&'a crate::Channel),
-    Inspect(&'a crate::Channel),
+    Bootstrap(&'a Channel),
+    Inspect(&'a Channel),
 }
 
 fn trust(store: &Store<'_>, authority: &super::Authority<'_>, refresh: bool) -> Result<Trust> {
@@ -304,10 +333,9 @@ fn trust(store: &Store<'_>, authority: &super::Authority<'_>, refresh: bool) -> 
     if !refresh {
         return Ok(current);
     }
-    let bytes = crate::selection::read_statement(authority.catalog, Lookup::Authorization)?
-        .ok_or_else(|| {
-            Failure::new(Code::ReleaseMissing, "release key authorization is missing")
-        })?;
+    let bytes = read_statement(authority.catalog, Lookup::Authorization)?.ok_or_else(|| {
+        Failure::new(Code::ReleaseMissing, "release key authorization is missing")
+    })?;
     let incoming = Trust::update(authority.root, &bytes, 0)?;
     if incoming.sequence == current.sequence && incoming.payload_digest == current.payload_digest {
         return Ok(current);
@@ -343,19 +371,17 @@ fn trust(store: &Store<'_>, authority: &super::Authority<'_>, refresh: bool) -> 
 
 pub(super) fn resolve(
     home: &Path,
-    launcher: &Path,
     selection: Selection<'_>,
     authority: &super::Authority<'_>,
     offline: bool,
     state: Option<&OwnedFd>,
     targets: &[String],
-) -> Result<Resolution> {
+) -> Result<Release> {
     let store = Store {
         state,
         home,
         read_only: matches!(selection, Selection::Inspect(_)),
     };
-    use crate::selection::{Request, Selector};
     if let Selection::Project(Winner {
         request: Request::Pinned(pin),
         ..
@@ -373,10 +399,8 @@ pub(super) fn resolve(
                 request: Request::Published(Selector::Exact(tag)),
                 ..
             })
-            | Selection::Bootstrap(crate::Channel::Exact(tag))
-            | Selection::Inspect(crate::Channel::Exact(tag)) => {
-                store.open(Lookup::Tag(tag))?.is_none()
-            }
+            | Selection::Bootstrap(Channel::Exact(tag))
+            | Selection::Inspect(Channel::Exact(tag)) => store.open(Lookup::Tag(tag))?.is_none(),
             Selection::Project(Winner {
                 request: Request::Record(_) | Request::Local { .. },
                 ..
@@ -384,14 +408,8 @@ pub(super) fn resolve(
             _ => true,
         };
     let trust = trust(&store, authority, refresh)?;
-    let first = FIRST_INLINE_RELEASE.trim().parse()?;
     let resolver = Resolver {
-        home,
-        host: HOST,
-        launcher,
-        first_inline_release: &first,
-        cached: &store,
-        decisions: &store,
+        store: &store,
         remote: authority.catalog,
         trust: &trust,
         now: SystemTime::now()
@@ -410,7 +428,7 @@ pub(super) fn resolve(
 pub(super) fn recheck(
     locked: &Locked,
     authority: &super::Authority<'_>,
-    release: &crate::selection::Release,
+    release: &Release,
 ) -> Result<()> {
     let store = Store {
         home: locked.prefix(),
@@ -423,4 +441,210 @@ pub(super) fn recheck(
         Some(release.record),
     )?;
     Ok(())
+}
+
+struct Resolver<'a> {
+    store: &'a Store<'a>,
+    remote: &'a dyn Catalog,
+    trust: &'a Trust,
+    now: u64,
+}
+
+impl Resolver<'_> {
+    fn resolve(&self, winner: &Winner, offline: bool, targets: &[String]) -> Result<Release> {
+        self.request(&winner.request, offline, targets)
+            .map_err(|mut e| {
+                e.detail = format!("{:?}: {}", winner.source, e.detail);
+                e
+            })
+    }
+
+    fn bootstrap(&self, channel: &Channel, offline: bool, targets: &[String]) -> Result<Release> {
+        let pointer = |name| {
+            let found = self.pointer(name, offline, targets)?;
+            if found.is_none() && self.store.checkpoint(name)?.is_some() {
+                return Err(self.missing(name, offline));
+            }
+            Ok(found)
+        };
+        let found = match channel {
+            Channel::Exact(tag) => return self.exact(tag, None, offline, targets, None),
+            Channel::Default => match pointer("stable")? {
+                Some(stable) => Some(stable),
+                None => pointer("latest")?,
+            },
+            _ => pointer(channel.name())?,
+        };
+        found.ok_or_else(|| self.missing(channel.name(), offline))
+    }
+
+    fn request(&self, request: &Request, offline: bool, targets: &[String]) -> Result<Release> {
+        match request {
+            Request::Local { .. } => {
+                Err(Failure::input("toolchain", "expected a published release"))
+            }
+            Request::Pinned(pin) => self.exact(
+                &pin.release,
+                Some(pin.record),
+                offline,
+                targets,
+                Some(&pin.request),
+            ),
+            Request::Record(d) => {
+                let tag = self
+                    .store
+                    .tag_for_record(*d)?
+                    .ok_or_else(|| self.missing(&format!("record:{d}"), true))?;
+                self.exact(&tag, Some(*d), true, targets, None)
+            }
+            Request::Published(Selector::Exact(tag)) => {
+                self.exact(tag, None, offline, targets, None)
+            }
+            Request::Published(selector) => {
+                let name = selector.to_string();
+                self.pointer(&name, offline, targets)?
+                    .ok_or_else(|| self.missing(&name, offline))
+            }
+        }
+    }
+
+    fn pointer(&self, name: &str, offline: bool, targets: &[String]) -> Result<Option<Release>> {
+        let previous = self.store.checkpoint(name)?;
+        let cached = offline || previous.is_some_and(|p| self.now < p.expires);
+        let source: &dyn Catalog = if cached { self.store } else { self.remote };
+        let Some(bytes) = read_statement(source, Lookup::Pointer(name))? else {
+            return Ok(None);
+        };
+        // An exact replay of the committed envelope reopens that decision.
+        // Any new envelope must advance the persisted per-selector sequence.
+        let envelope = Digest::of(&bytes);
+        let prior = previous.map_or(0, |p| {
+            if cached && p.envelope == envelope {
+                p.sequence.saturating_sub(1)
+            } else {
+                p.sequence
+            }
+        });
+        let pointer = self.trust.pointer(&bytes, name, self.now, prior)?;
+        let new = Checkpoint {
+            sequence: pointer.sequence,
+            expires: pointer.expires,
+            envelope,
+        };
+        if cached && previous != Some(new) {
+            return Err(Failure::integrity(
+                "cached pointer differs from local checkpoint",
+            ));
+        }
+        let record = self.bytes(&pointer.tag, Some(pointer.record_sha256), offline)?;
+        let release = self.host_release(
+            pointer.record(self.trust, &record)?,
+            pointer.record_sha256,
+            targets,
+            record,
+        )?;
+        if previous != Some(new) {
+            self.store.advance(name, previous, new, &bytes, &release)?;
+        }
+        Ok(Some(release))
+    }
+
+    fn bytes(&self, tag: &Tag, digest: Option<Digest>, offline: bool) -> Result<Vec<u8>> {
+        let key = digest.map_or(Lookup::Tag(tag), Lookup::Record);
+        if let Some(bytes) = read_statement(self.store, key.clone())? {
+            return Ok(bytes);
+        }
+        if !offline && let Some(bytes) = read_statement(self.remote, key)? {
+            return Ok(bytes);
+        }
+        Err(self.missing(&tag.canonical(), offline))
+    }
+
+    fn missing(&self, name: &str, offline: bool) -> Failure {
+        let location = if offline {
+            "verified local store"
+        } else {
+            "release catalog"
+        };
+        Failure::new(
+            Code::ReleaseMissing,
+            format!(
+                "{name} is unavailable for {} in the {location}; use hirsel toolchain install {name}",
+                HOST
+            ),
+        )
+    }
+
+    fn exact(
+        &self,
+        tag: &Tag,
+        digest: Option<Digest>,
+        offline: bool,
+        targets: &[String],
+        selector: Option<&Selector>,
+    ) -> Result<Release> {
+        let bytes = self.bytes(tag, digest, offline)?;
+        let (record, digest) = self.trust.record(&bytes, tag, digest)?;
+        if selector.is_some_and(|s| !s.matches(&record.tag, &record.commit)) {
+            return Err(Failure::integrity(
+                "release record differs from the pinned request",
+            ));
+        }
+        self.host_release(record, digest, targets, bytes)
+    }
+
+    fn host_release(
+        &self,
+        record: Record,
+        digest: Digest,
+        targets: &[String],
+        envelope: Vec<u8>,
+    ) -> Result<Release> {
+        let tag = record.tag.canonical();
+        let row = record
+            .hosts
+            .into_iter()
+            .find(|h| h.host == HOST)
+            .ok_or_else(|| {
+                Failure::new(
+                    Code::UnsupportedHost,
+                    format!("host absent: {tag} has no archive for {}", HOST),
+                )
+            })?;
+        for target in targets {
+            if !row.targets.contains(target) {
+                return Err(Failure::input(
+                    "targets",
+                    format!(
+                        "{tag} on {} lacks {target}; available targets: {}",
+                        HOST,
+                        row.targets.join(", ")
+                    ),
+                ));
+            }
+        }
+        let root = self
+            .store
+            .home
+            .join("toolchains")
+            .join(tag)
+            .join(&row.host)
+            .join(row.sha256.to_string());
+        Ok(Release {
+            tag: record.tag,
+            commit: record.commit,
+            record: digest,
+            host: row.host,
+            targets: row.targets,
+            archive: row.sha256,
+            size: row.size,
+            root,
+            envelope,
+            launcher_asset: row
+                .assets
+                .into_iter()
+                .find(|a| a.role == crate::statements::AssetRole::Launcher)
+                .map(|a| (a.name, a.sha256)),
+        })
+    }
 }

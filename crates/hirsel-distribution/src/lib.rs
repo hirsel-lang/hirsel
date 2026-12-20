@@ -39,7 +39,7 @@ pub mod worker;
 use archive::{ArchiveLimits, Member, MemberKind};
 use install::{Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path};
 pub use release::Digest;
-use release::{Channel, Status, Tag, UpgradeFacts};
+use release::{Channel, Status, Tag};
 use transaction::Locked;
 pub use transaction::{Barrier, Hooks};
 pub use transport::ReleaseSource;
