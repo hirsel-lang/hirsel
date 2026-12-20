@@ -154,7 +154,7 @@ class Queue:
         check(self.git("ls-tree", commit, "--", CANARY_EVIDENCE), "commit predates schema 3 evidence")
         check(not self.git("ls-tree", commit, "--", "crates/hirsel-distribution/src/statements/evidence.rs"),
               "candidate source still embeds qualification claims in signed release records")
-        check(self.git("ls-tree", commit, "--", "tools/toolchain-dist/archive_members.py"),
+        check(self.git("ls-tree", commit, "--", "tools/toolchain-dist/cut"),
               "commit predates the ready-candidate packager")
         signer = {"tools/distribution/stage/main.hirsel", "tools/sdk-dist/build.sh",
                   "tools/sdk-dist/candidate.hdata", "tools/sdk-dist/candidate.hirsel"}

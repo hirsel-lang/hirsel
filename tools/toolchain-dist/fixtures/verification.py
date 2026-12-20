@@ -467,7 +467,6 @@ def build(op, args):
 def archive(op, args):
     import gzip
     import tarfile
-    import archive_members as members
     import release_prepare
     pack = runpy.run_path(str(DIST / 'pack-release'))
     prefix = Path('prefix')
@@ -477,7 +476,7 @@ def archive(op, args):
                                 rolling=True, asset_digests={args[2]: args[3]})
     elif op == 'chunks':
         with open(args[0], 'rb') as stream:
-            return hashlib.sha256(b''.join(members.final_chunks(stream))).hexdigest()
+            return hashlib.sha256(b''.join(pack['final_chunks'](stream))).hexdigest()
     elif op == 'compare':
         return runpy.run_path(str(DIST / 'check-repro'))['compare_release'](Path(args[0]), prefix, Path(args[1]))
     elif op == 'contents':
@@ -485,17 +484,15 @@ def archive(op, args):
             return [[m.name, hashlib.sha256(stream.extractfile(m).read()).hexdigest() if m.isfile()
                      else m.linkname, m.mode] for m in stream]
     elif op == 'pack':
-        return members.pack(prefix, Path(args[0]), Path('cache') if len(args) > 1 else None, 'x86')
+        return pack['pack'](prefix, Path(args[0]), Path('cache') if len(args) > 1 else None, 'x86')
     elif op == 'limit':
         return pack['MAX_HOST_ARCHIVE_BYTES']
     elif op == 'size':
         return pack['verify_archive_size'](Path(args[0]), args[1], limit=int(args[2]))
     elif op == 'asset':
         name, kind, target, cache, limit, *expanded = args
-        if expanded:
-            members.MAX_HOST_EXPANDED_BYTES = int(expanded[0])
         pack['pack_asset'](prefix, Path(name), pack[kind], target, archive_cache=Path('cache') if cache else None,
-                           limit=int(limit))
+                           limit=int(limit), expanded_limit=int(expanded[0]) if expanded else pack["MAX_HOST_EXPANDED_BYTES"])
         return len(gzip.decompress(Path(name).read_bytes()))
     elif op == 'docs':
         pack['verify_docs_sidecar'](prefix, json.loads(args[0]), args[1], require_signed=True,
