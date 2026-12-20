@@ -1,0 +1,704 @@
+// The contained selector has already scheduled and checked the parallel
+// moves, failure edges and outgoing words. Map its six argument registers
+// to x0..x5. x6/x7 hold the primary/secondary results inside a body, x2
+// the status. Cross Direct calls in the usual x0/x2, x1 convention.
+// x8 is reserved for sret and far slots, x16/x17 for scratch, x28 for ctx.
+fn arm_reg(r: u8) -> u8 {
+    let regs: Inline[u8, 16] = [6, 3, 2, 9, 31, 29, 1, 0, 4, 5, 10, 7, 12, 13, 14, 28]
+    regs[int.widen(r)]
+}
+
+// Private to the relocatable executable path. The pair is one patch so
+// neither half can be rebound independently at admission.
+pkg const ARM_DATA_PAIR: u8 = 4
+
+pkg const ARM_TEXT_PAIR: u8 = 8
+
+pkg fn patch_call(mut text: Bytes, site: u64, dest: u64) -> Result[(), String] {
+    let w = hcompiler.aarch64.patch(hcompiler.aarch64.Branch26, 0x94000000, site, dest)
+        ?=> |_| "ARM call outside branch range"
+    list.set_word_le(mut text, site, w)
+    Ok(())
+}
+
+type ArmFlags = Compare | Sum | Product
+
+fn arm_condition(c: hcompiler.machine.Cond, flags: ArmFlags) -> hcompiler.aarch64.Cond {
+    match c {
+        hcompiler.machine.Overflow => if let Product = flags {
+            hcompiler.aarch64.Ne
+        } else {
+            hcompiler.aarch64.Vs
+        },
+        hcompiler.machine.Below => if let Sum = flags {
+            hcompiler.aarch64.Hs
+        } else {
+            hcompiler.aarch64.Lo
+        },
+        hcompiler.machine.NonZero => hcompiler.aarch64.Ne,
+        hcompiler.machine.Equal => hcompiler.aarch64.Eq,
+        hcompiler.machine.Less => hcompiler.aarch64.Lt,
+        hcompiler.machine.LessEq => hcompiler.aarch64.Le,
+        hcompiler.machine.Greater => hcompiler.aarch64.Gt,
+        hcompiler.machine.GreaterEq => hcompiler.aarch64.Ge,
+        hcompiler.machine.BelowEq => hcompiler.aarch64.Ls,
+        hcompiler.machine.Above => hcompiler.aarch64.Hi,
+        hcompiler.machine.AboveEq => hcompiler.aarch64.Hs,
+    }
+}
+
+fn arm_words(
+    mut a: hcompiler.aarch64.Asm,
+    words: List[u32],
+) -> Result[(), hcompiler.aarch64.Placed] {
+    if list.len(a.words) + list.len(words) > hcompiler.aarch64.LIMIT / 4 {
+        return Error(hcompiler.aarch64.Placed(at: list.len(a.words), fault: hcompiler.aarch64.Full))
+    }
+    list.append(mut a.words, words)
+    Ok(())
+}
+
+fn arm_const(
+    mut a: hcompiler.aarch64.Asm,
+    r: u8,
+    bits: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let insns = hcompiler.aarch64.constant(r, bits)
+        ?=> |f| hcompiler.aarch64.Placed(at: list.len(a.words), fault: f)
+    for i in insns {
+        hcompiler.aarch64.emit(mut a, i)?
+    }
+    Ok(())
+}
+
+fn arm_frame(
+    mut a: hcompiler.aarch64.Asm,
+    ops: List[hcompiler.direct_aarch64.Op],
+) -> Result[(), hcompiler.aarch64.Placed] {
+    for op in ops {
+        let hcompiler.direct_aarch64.Do(i) = op else {
+            return Error(hcompiler.aarch64.Placed(
+                at: list.len(a.words),
+                fault: hcompiler.aarch64.Form,
+            ))
+        }
+        hcompiler.aarch64.emit(mut a, i)?
+    }
+    Ok(())
+}
+
+fn arm_offset(
+    mut a: hcompiler.aarch64.Asm,
+    rd: u8,
+    rn: u8,
+    by: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let mut ops: List[hcompiler.direct_aarch64.Op] = []
+    hcompiler.direct_aarch64.adjust(mut ops, false, rd, rn, by)
+    arm_frame(mut a, ops)
+}
+
+fn arm_slot(
+    mut a: hcompiler.aarch64.Asm,
+    access: hcompiler.aarch64.Access,
+    reg: u8,
+    off: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let mut ops: List[hcompiler.aarch64.Insn] = []
+    hcompiler.aarch64.slot_access(mut ops, access, reg, off)
+    for i in ops {
+        hcompiler.aarch64.emit(mut a, i)?
+    }
+    Ok(())
+}
+
+fn arm_mem(
+    mut a: hcompiler.aarch64.Asm,
+    reg: u8,
+    access: hcompiler.aarch64.Access,
+    width: u8,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let size = match width {
+        1 => hcompiler.aarch64.Byte,
+        2 => hcompiler.aarch64.Half,
+        4 => hcompiler.aarch64.Word,
+        8 => hcompiler.aarch64.Double,
+        _ => return Error(hcompiler.aarch64.Placed(
+            at: list.len(a.words),
+            fault: hcompiler.aarch64.Form,
+        )),
+    }
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.Scaled(access: access, size: size, rt: arm_reg(reg), rn: 10, offset: 0),
+    )
+}
+
+fn arm_address(
+    mut a: hcompiler.aarch64.Asm,
+    mut refs: List[hcompiler.member.Reference],
+    sym: hcompiler.member.Symbol,
+    rd: u8,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let mut r = hcompiler.direct_aarch64.call_ref(4 * list.len(a.words), sym)
+    r.kind = hcompiler.member.Page21
+    list.push(mut refs, r)
+    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.Adrp(rd: rd, pages: 0))?
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.ArithImm(
+            op: hcompiler.aarch64.Add,
+            width: hcompiler.aarch64.X64,
+            rd: rd,
+            rn: rd,
+            imm: 0,
+        ),
+    )
+}
+
+fn arm_import(
+    mut a: hcompiler.aarch64.Asm,
+    mut refs: List[hcompiler.member.Reference],
+    slot: u32,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    arm_address(mut a, mut refs, hcompiler.member.Slot(slot), 16)?
+    // ldr x16, [x16]; blr x16
+    arm_words(mut a, [0xf9400210, 0xd63f0200])
+}
+
+// Repack the checked outgoing words for AAPCS64. A large return goes
+// through x8 without consuming x0. Large by-value aggregates are passed
+// by pointer to their private copy in the outgoing area.
+fn arm_arguments(
+    mut a: hcompiler.aarch64.Asm,
+    g: hcompiler.ir.Body,
+    origin: u64,
+    slot: u32,
+    darwin: bool,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let bad = hcompiler.aarch64.Placed(at: list.len(a.words), fault: hcompiler.aarch64.Form)
+    let hcompiler.ir.Call(call: c) = g.insts[origin] else {
+        return Error(bad)
+    }
+    let row = g.calls[int.widen(c.id)]
+    let hcompiler.ir.Import(indirect: indirect, row: id, ..) = row.callee else {
+        return Error(bad)
+    }
+    if id != slot {
+        return Error(bad)
+    }
+    let (n, _) = hcompiler.direct.import_words(row)
+    if indirect {
+        hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(8, 0))?
+        for i in 1u64
+            .. (
+                if n < 6 {
+                    n
+                } else {
+                    6u64
+                }
+            ) {
+            hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(int.narrow(i - 1), int.narrow(i)))?
+        }
+    }
+    if n > 6 {
+        let table = rows.table()
+        if int.widen(slot) >= list.len(table) {
+            return Error(bad)
+        }
+        let symbol = view table[int.widen(slot)].symbol
+        match symbol {
+            "hirsel_core_channel_new" => {
+                if n != 10 || !indirect {
+                    return Error(bad)
+                }
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(3, 2))?
+                return arm_offset(mut a, 2, 31, 0)
+            },
+            "hirsel_core_spawn" => {
+                if n != 15 || !indirect {
+                    return Error(bad)
+                }
+                arm_offset(mut a, 5, 31, 0)?
+                return arm_slot(mut a, hcompiler.aarch64.Load, 6, 64)
+            },
+            _ => {},
+        }
+        for i in 6u64 .. n {
+            let j = if indirect {
+                i - 1
+            } else {
+                i
+            }
+            if j < 8 {
+                arm_slot(mut a, hcompiler.aarch64.Load, int.narrow(j), 8 * (i - 6))?
+            } else {
+                arm_slot(mut a, hcompiler.aarch64.Load, 16, 8 * (i - 6))?
+                // Darwin packs stack scalars at their natural alignment.
+                // grow_cold ends with (u64, bool, u8), exec_spawn with
+                // (u16, u16, u64). Linux reserves a word per argument.
+                if darwin && symbol == "hirsel_core_grow_cold" && j == 10 {
+                    hcompiler.aarch64.emit(
+                        mut a,
+                        hcompiler.aarch64.Scaled(
+                            access: hcompiler.aarch64.Store,
+                            size: hcompiler.aarch64.Byte,
+                            rt: 16,
+                            rn: 31,
+                            offset: 9,
+                        ),
+                    )?
+                } else if darwin && symbol == "hirsel_core_exec_spawn" && j == 9 {
+                    hcompiler.aarch64.emit(
+                        mut a,
+                        hcompiler.aarch64.Scaled(
+                            access: hcompiler.aarch64.Store,
+                            size: hcompiler.aarch64.Half,
+                            rt: 16,
+                            rn: 31,
+                            offset: 2,
+                        ),
+                    )?
+                } else if darwin && symbol == "hirsel_core_exec_spawn" && j == 10 {
+                    arm_slot(mut a, hcompiler.aarch64.Store, 16, 8)?
+                } else {
+                    arm_slot(mut a, hcompiler.aarch64.Store, 16, 8 * (j - 8))?
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn arm_step(
+    mut a: hcompiler.aarch64.Asm,
+    mut refs: List[hcompiler.member.Reference],
+    slot: u32,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let ready = hcompiler.aarch64.label(mut a)
+    // subs on the signed step window. Only refill may return a refusal.
+    arm_words(mut a, [0xf9400b90, 0xf1000610, 0xf9000b90, 0xaa1f03e6])?
+    hcompiler.aarch64.branch(mut a, hcompiler.aarch64.IfCond(hcompiler.aarch64.Gt), ready)?
+    let pairs: List[(u8, u8)] = [(0u8, 1u8), (3, 4), (5, 9), (12, 13), (14, 31)]
+    for restore in [false, true] {
+        if !restore {
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.ArithImm(
+                    op: hcompiler.aarch64.Sub,
+                    width: hcompiler.aarch64.X64,
+                    rd: 31,
+                    rn: 31,
+                    imm: 80,
+                ),
+            )?
+        }
+        for i in 0u64 .. list.len(pairs) {
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.Pair(
+                    load: restore,
+                    width: hcompiler.aarch64.X64,
+                    index: hcompiler.aarch64.Offset,
+                    rt: pairs[i].0,
+                    rt2: pairs[i].1,
+                    rn: 31,
+                    offset: int.narrow(i * 16),
+                ),
+            )?
+        }
+        if !restore {
+            hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(0, 28))?
+            hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(1, 31))?
+            arm_import(mut a, mut refs, slot)?
+            arm_words(mut a, [0x92401c06])?
+        }
+    }
+    arm_offset(mut a, 31, 31, 80)?
+    hcompiler.aarch64.bind(mut a, ready)
+}
+
+fn arm_cmp(left: u8, right: u8) -> hcompiler.aarch64.Insn {
+    hcompiler.aarch64.ArithReg(
+        op: hcompiler.aarch64.Subs,
+        width: hcompiler.aarch64.X64,
+        rd: 31,
+        rn: left,
+        rm: right,
+        shift: hcompiler.aarch64.Lsl,
+        amount: 0,
+    )
+}
+
+fn arm_arith(
+    mut a: hcompiler.aarch64.Asm,
+    op: hcompiler.machine.ArithOp,
+    rd: u8,
+    rm: u8,
+) -> Result[ArmFlags, hcompiler.aarch64.Placed] {
+    match op {
+        hcompiler.machine.Add | hcompiler.machine.Sub => {
+            let add = op == hcompiler.machine.Add
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.ArithReg(
+                    op: if add {
+                        hcompiler.aarch64.Adds
+                    } else {
+                        hcompiler.aarch64.Subs
+                    },
+                    width: hcompiler.aarch64.X64,
+                    rd: rd,
+                    rn: rd,
+                    rm: rm,
+                    shift: hcompiler.aarch64.Lsl,
+                    amount: 0,
+                ),
+            )?
+            if add {
+                return Ok(Sum)
+            }
+        },
+        hcompiler.machine.Mul => {
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.MulHigh(signed: true, rd: 16, rn: rd, rm: rm),
+            )?
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.MulAdd(
+                    sub: false,
+                    width: hcompiler.aarch64.X64,
+                    rd: rd,
+                    rn: rd,
+                    rm: rm,
+                    ra: 31,
+                ),
+            )?
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.ArithReg(
+                    op: hcompiler.aarch64.Subs,
+                    width: hcompiler.aarch64.X64,
+                    rd: 31,
+                    rn: 16,
+                    rm: rd,
+                    shift: hcompiler.aarch64.Asr,
+                    amount: 63,
+                ),
+            )?
+            return Ok(Product)
+        },
+        hcompiler.machine.And | hcompiler.machine.Or | hcompiler.machine.Xor => {
+            let logic = match op {
+                hcompiler.machine.And => hcompiler.aarch64.And,
+                hcompiler.machine.Or => hcompiler.aarch64.Orr,
+                _ => hcompiler.aarch64.Eor
+            }
+            hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.LogicReg(
+                    op: logic,
+                    invert: false,
+                    width: hcompiler.aarch64.X64,
+                    rd: rd,
+                    rn: rd,
+                    rm: rm,
+                    shift: hcompiler.aarch64.Lsl,
+                    amount: 0,
+                ),
+            )?
+        },
+    }
+    Ok(Compare)
+}
+
+fn arm_block(
+    mut a: hcompiler.aarch64.Asm,
+    mut refs: List[hcompiler.member.Reference],
+    g: hcompiler.ir.Body,
+    p: hcompiler.machine.Plan,
+    block: hcompiler.machine.MBlock,
+    darwin: bool,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let mut origin = 0u64
+    let mut flags = Compare
+    let status = hcompiler.direct_aarch64.sp_offset(p.frame, p.status)
+    for op in block.ops {
+        match op {
+            hcompiler.machine.Origin(inst: i) => {
+                origin = i
+            },
+            hcompiler.machine.Term
+                | hcompiler.machine.Expect(..)
+                | hcompiler.machine.Define(..) => {},
+            hcompiler.machine.Enter(bytes: frame) => {
+                let mut ops: List[hcompiler.direct_aarch64.Op] = []
+                hcompiler.direct_aarch64.prologue(mut ops, frame)
+                arm_frame(mut a, ops)?
+            },
+            hcompiler.machine.Move(
+                dst: hcompiler.machine.Reg(d),
+                src: hcompiler.machine.Reg(s),
+            ) => hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(arm_reg(d), arm_reg(s)))?,
+            hcompiler.machine.Move(
+                dst: hcompiler.machine.Reg(d),
+                src: hcompiler.machine.Slot(s),
+            ) => arm_slot(
+                mut a,
+                hcompiler.aarch64.Load,
+                arm_reg(d),
+                hcompiler.direct_aarch64.sp_offset(p.frame, s),
+            )?,
+            hcompiler.machine.Move(
+                dst: hcompiler.machine.Slot(d),
+                src: hcompiler.machine.Reg(s),
+            ) => arm_slot(
+                mut a,
+                hcompiler.aarch64.Store,
+                arm_reg(s),
+                hcompiler.direct_aarch64.sp_offset(p.frame, d),
+            )?,
+            hcompiler.machine.Imm(dst: d, bits: bits) => arm_const(mut a, arm_reg(d), bits)?,
+            hcompiler.machine.Status(code: code) => {
+                arm_const(mut a, 16, int.widen(code))?
+                arm_slot(mut a, hcompiler.aarch64.Store, 16, status)?
+            },
+            hcompiler.machine.KeepStatus => {
+                let keep = hcompiler.aarch64.label(mut a)
+                arm_slot(mut a, hcompiler.aarch64.Load, 16, status)?
+                hcompiler.aarch64.branch(
+                    mut a,
+                    hcompiler.aarch64.IfZero(nonzero: true, width: hcompiler.aarch64.X64, rt: 16),
+                    keep,
+                )?
+                arm_slot(mut a, hcompiler.aarch64.Store, 2, status)?
+                hcompiler.aarch64.bind(mut a, keep)?
+            },
+            hcompiler.machine.Lea(
+                dst: d,
+                slot: s,
+            ) => arm_offset(mut a, arm_reg(d), 31, hcompiler.direct_aarch64.sp_offset(p.frame, s))?,
+            hcompiler.machine.Field(base: b, offset: off) => {
+                arm_const(mut a, 16, int.widen(off))?
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.ArithReg(
+                        op: hcompiler.aarch64.Add,
+                        width: hcompiler.aarch64.X64,
+                        rd: 10,
+                        rn: arm_reg(b),
+                        rm: 16,
+                        shift: hcompiler.aarch64.Lsl,
+                        amount: 0,
+                    ),
+                )?
+            },
+            hcompiler.machine.Arith(op: x, dst: d, src: s) => {
+                flags = arm_arith(mut a, x, arm_reg(d), arm_reg(s))?
+            },
+            hcompiler.machine.Wide(op: hcompiler.machine.UMul) => {
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.MulHigh(signed: false, rd: 2, rn: 6, rm: 10),
+                )?
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.MulAdd(
+                        sub: false,
+                        width: hcompiler.aarch64.X64,
+                        rd: 6,
+                        rn: 6,
+                        rm: 10,
+                        ra: 31,
+                    ),
+                )?
+                hcompiler.aarch64.emit(mut a, arm_cmp(2, 31))?
+                flags = Product
+            },
+            hcompiler.machine.Wide(op: x) => {
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.Divide(
+                        signed: x == hcompiler.machine.SDiv,
+                        width: hcompiler.aarch64.X64,
+                        rd: 16,
+                        rn: 6,
+                        rm: 10,
+                    ),
+                )?
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.MulAdd(
+                        sub: true,
+                        width: hcompiler.aarch64.X64,
+                        rd: 2,
+                        rn: 16,
+                        rm: 10,
+                        ra: 6,
+                    ),
+                )?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 16))?
+            },
+            hcompiler.machine.Shift(op: x, dst: d) => {
+                let shift = match x {
+                    hcompiler.machine.ShiftLeft => hcompiler.aarch64.Lsl,
+                    hcompiler.machine.ShiftRight => hcompiler.aarch64.Lsr,
+                    hcompiler.machine.ShiftArith => hcompiler.aarch64.Asr
+                }
+                hcompiler.aarch64.emit(
+                    mut a,
+                    hcompiler.aarch64.ShiftReg(
+                        op: shift,
+                        width: hcompiler.aarch64.X64,
+                        rd: arm_reg(d),
+                        rn: arm_reg(d),
+                        rm: 3,
+                    ),
+                )?
+            },
+            hcompiler.machine.Cmp(left: l, right: r) => {
+                hcompiler.aarch64.emit(mut a, arm_cmp(arm_reg(l), arm_reg(r)))?
+                flags = Compare
+            },
+            hcompiler.machine.CmpKey(key: k) => {
+                arm_const(mut a, 16, int.widen(k))?
+                hcompiler.aarch64.emit(mut a, arm_cmp(6, 16))?
+                flags = Compare
+            },
+            hcompiler.machine.Test(r) => {
+                hcompiler.aarch64.emit(mut a, arm_cmp(arm_reg(r), 31))?
+                flags = Compare
+            },
+            hcompiler.machine.Select(
+                cond: c,
+                dst: d,
+                src: s,
+            ) => hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.Select(
+                    op: hcompiler.aarch64.Csel,
+                    width: hcompiler.aarch64.X64,
+                    cond: arm_condition(c, flags),
+                    rd: arm_reg(d),
+                    rn: arm_reg(s),
+                    rm: arm_reg(d),
+                ),
+            )?,
+            hcompiler.machine.Load(dst: d) => arm_mem(mut a, d, hcompiler.aarch64.Load, 8)?,
+            hcompiler.machine.Store(src: s) => arm_mem(mut a, s, hcompiler.aarch64.Store, 8)?,
+            hcompiler.machine.LoadNarrow(
+                dst: d,
+                width: w,
+                signed: signed,
+            ) => arm_mem(
+                mut a,
+                d,
+                if signed {
+                    hcompiler.aarch64.LoadSigned(hcompiler.aarch64.X64)
+                } else {
+                    hcompiler.aarch64.Load
+                },
+                w,
+            )?,
+            hcompiler.machine.StoreNarrow(
+                src: s,
+                width: w,
+            ) => arm_mem(mut a, s, hcompiler.aarch64.Store, w)?,
+            hcompiler.machine.StepOut(slot: slot) => arm_step(mut a, mut refs, slot)?,
+            hcompiler.machine.Call(hcompiler.member.Slot(slot)) => {
+                arm_arguments(mut a, g, origin, slot, darwin)?
+                arm_import(mut a, mut refs, slot)?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 0))?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(2, 1))?
+            },
+            hcompiler.machine.Call(hcompiler.member.Function(_)) | hcompiler.machine.Invoke => {
+                if let hcompiler.machine.Call(sym) = op {
+                    list.push(
+                        mut refs,
+                        hcompiler.direct_aarch64.call_ref(4 * list.len(a.words), sym),
+                    )
+                    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.BranchLink(offset: 0))?
+                } else {
+                    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.CallReg(rn: 6))?
+                }
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 0))?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(7, 2))?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(2, 1))?
+            },
+            hcompiler.machine.SymbolAddress(sym) => arm_address(mut a, mut refs, sym, 6)?,
+            hcompiler.machine.FrameAddress(context: ctx) => arm_offset(
+                mut a,
+                6,
+                if ctx {
+                    28u8
+                } else {
+                    31u8
+                },
+                0,
+            )?,
+            hcompiler.machine.Branch(
+                cond: c,
+                to: dest,
+            ) => hcompiler.aarch64.branch(
+                mut a,
+                hcompiler.aarch64.IfCond(arm_condition(c, flags)),
+                dest,
+            )?,
+            hcompiler.machine.Jump(
+                to: dest,
+            ) => hcompiler.aarch64.branch(mut a, hcompiler.aarch64.Jump, dest)?,
+            hcompiler.machine.Ret => {
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(0, 6))?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(1, 2))?
+                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(2, 7))?
+                let mut ops: List[hcompiler.direct_aarch64.Op] = []
+                hcompiler.direct_aarch64.epilogue(mut ops)
+                arm_frame(mut a, ops)?
+            },
+            hcompiler.machine.Trap => hcompiler.aarch64.emit(
+                mut a,
+                hcompiler.aarch64.Breakpoint(imm: 0),
+            )?,
+            _ => return Error(hcompiler.aarch64.Placed(
+                at: list.len(a.words),
+                fault: hcompiler.aarch64.Form,
+            )),
+        }
+    }
+    Ok(())
+}
+
+fn arm_body(
+    g: hcompiler.ir.Body,
+    p: hcompiler.machine.Plan,
+    callback: bool,
+    darwin: bool,
+) -> Result[PackedBody, String] {
+    if p.frame >= hcompiler.direct_aarch64.FRAME_LIMIT
+        || p.frame < 8
+        || p.status > p.frame - 8
+        || list.is_empty(p.blocks) {
+        return Error("unsupported ARM frame")
+    }
+    let mut a = hcompiler.aarch64.assembler()
+    let mut refs: List[hcompiler.member.Reference] = []
+    for _ in p.blocks {
+        let _ = hcompiler.aarch64.label(mut a)
+    }
+    if callback {
+        // Preserve the caller's context and LR. Spilling x6/x7 immediately
+        // below incoming SP gives pack entries the same contiguous argument
+        // area at frame + 64, including the 16-byte Direct frame record.
+        arm_words(mut a, [0xa9bc7bfc, 0xa9031fe6, 0xaa0003fc]) ?=> |_| "ARM callback"
+        hcompiler.aarch64.branch(mut a, hcompiler.aarch64.Link, 0) ?=> |_| "ARM callback entry"
+        arm_words(mut a, [0xa8c47bfc, 0xd65f03c0]) ?=> |_| "ARM callback return"
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        hcompiler.aarch64.bind(mut a, i) ?=> |_| "ARM block label"
+        arm_block(mut a, mut refs, g, p, p.blocks[i], darwin)
+            ?=> |f| "ARM encoding at block \(i), word \(f.at)"
+    }
+    let code = hcompiler.aarch64.finish(a) ?=> |f| "ARM branch at word \(f.at)"
+    Ok(PackedBody(bytes: take code, refs: take refs))
+}

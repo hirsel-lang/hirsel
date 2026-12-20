@@ -1,5 +1,5 @@
-// A packed member is one x86 code section with its sole definition at zero.
-// Retain code and rel32 fields in pages so that short-lived selection and
+// A packed member is one code section with its sole definition at zero.
+// Retain code and reference fields in pages so that short-lived selection and
 // validation tables do not share allocations with the finished image.
 type Destination = Local(u32) | Direct(Hash) | Address(Hash) | Slot(u32) | Pool(u32)
 
@@ -21,11 +21,28 @@ type Code {
     end: u64,
 }
 
-fn retain_code(
-    mut pages: List[Page],
-    m: hcompiler.member.Member,
-    targets: Option[List[Hash]],
-) -> Result[Code, String] {
+// One logical address reference covers both words of an ARM page pair.
+type PackedBody {
+    bytes: Bytes,
+    refs: List[hcompiler.member.Reference],
+}
+
+fn address_ref(kind: hcompiler.member.RefKind) -> bool {
+    kind == hcompiler.member.AddressRel32 || kind == hcompiler.member.Page21
+}
+
+fn packed_body(
+    target: u32,
+    name: String,
+    g: hcompiler.ir.Body,
+    id: u32,
+    callback: bool,
+) -> Result[PackedBody, String] {
+    if target != X86_64_LINUX {
+        let p = checked_plan(name, g)?
+        return Ok(arm_body(g, p, callback, target == ARM64_DARWIN) ?=> |why| "\(name): \(why)")
+    }
+    let m = compiled(name, g, id, callback)?
     let len = list.len(m.bytes)
     if m.header.target != hcompiler.member.X86_64Linux
         || list.len(m.sections) != 1
@@ -38,6 +55,16 @@ fn retain_code(
         || m.defs[0].symbol != m.header.origin {
         return Error("unsupported packed code section")
     }
+    let hcompiler.member.Member(bytes: take code, refs: take refs, ..) = take m
+    Ok(PackedBody(bytes: take code, refs: take refs))
+}
+
+fn retain_code(
+    mut pages: List[Page],
+    m: PackedBody,
+    targets: Option[List[Hash]],
+) -> Result[Code, String] {
+    let len = list.len(m.bytes)
     let n = list.len(pages)
     if n == 0 {
         list.push(mut pages, Page(text: [], patches: []))
@@ -52,14 +79,23 @@ fn retain_code(
     list.append(mut pages[page].text, m.bytes)
     let mut at = 0u64
     for r in m.refs {
-        if r.pc != hcompiler.member.FieldStart || r.addend != -4 {
+        if r.pc == hcompiler.member.InstructionStart {
+            if r.addend != 0
+                || r.field % 4 != 0
+                || r.field + 4 > len
+                || (r.kind == hcompiler.member.Page21 && r.field + 8 > len) {
+                return Error("invalid packed ARM field")
+            }
+        } else if r.addend != -4 {
             return Error("unsupported packed displacement")
         }
         let target = match r.target {
             hcompiler.member.Slot(row) => Slot(row),
             hcompiler.member.Pool(k) => Pool(k),
             hcompiler.member.Function(f) => {
-                if r.kind != hcompiler.member.CallRel32 && r.kind != hcompiler.member.AddressRel32 {
+                if r.kind != hcompiler.member.CallRel32
+                    && r.kind != hcompiler.member.Call26
+                    && !address_ref(r.kind) {
                     return Error("unsupported packed function reference")
                 }
                 if let Some(keys) = view targets {
@@ -68,7 +104,7 @@ fn retain_code(
                     }
                     let key = keys[at]
                     at += 1
-                    if r.kind == hcompiler.member.AddressRel32 {
+                    if address_ref(r.kind) {
                         Address(key)
                     } else {
                         Direct(key)
@@ -103,6 +139,7 @@ fn packed_text(
     ids: Map[Hash, u32],
     mut pool: Constants,
     packed: bool,
+    arm: bool,
 ) -> Result[Text, String] {
     let mut spans: List[hirsel_mod.Span] = list.with_capacity(list.len(reached))
     let mut size = 0u64
@@ -148,14 +185,14 @@ fn packed_text(
                         map.insert(mut seen, row, true)
                         list.push(mut sites, hcompiler.layout.SlotSite(field: site, row: row))
                     }
-                    data_field(mut text, mut fixups, site, 8 * int.widen(row))
+                    data_field(mut text, mut fixups, arm, site, 8 * int.widen(row))
                     continue
                 },
                 Pool(k) => {
                     let Some(offset) = map.get(offsets, k) else {
                         return Error("missing data reference")
                     }
-                    data_field(mut text, mut fixups, site, int.widen(offset))
+                    data_field(mut text, mut fixups, arm, site, int.widen(offset))
                     continue
                 },
             }
@@ -163,6 +200,22 @@ fn packed_text(
                 return Error("missing packed member")
             }
             let dest: i64 = int.widen(spans[int.widen(target)].start)
+            if arm {
+                if let Address(_) = p.target {
+                    list.push(
+                        mut fixups,
+                        hirsel_mod.Fixup(
+                            site: int.narrow(site),
+                            kind: ARM_TEXT_PAIR,
+                            bias: 0,
+                            addend: int.narrow(dest),
+                        ),
+                    )
+                } else {
+                    patch_call(mut text, site, int.narrow(dest))?
+                }
+                continue
+            }
             let next: i64 = int.narrow(site + 4)
             let Some(delta): Option[i32] = int.try_narrow(dest - next) else {
                 return Error("packed displacement out of range")
@@ -180,7 +233,20 @@ fn packed_text(
     Ok(Text(bytes: take text, spans: take spans, imports: take imported, fixups: take fixups))
 }
 
-fn data_field(mut text: Bytes, mut fixups: List[hirsel_mod.Fixup], site: u64, addend: u64) {
+fn data_field(
+    mut text: Bytes,
+    mut fixups: List[hirsel_mod.Fixup],
+    arm: bool,
+    site: u64,
+    addend: u64,
+) {
+    if arm {
+        list.push(
+            mut fixups,
+            hirsel_mod.Fixup(site: int.narrow(site), kind: ARM_DATA_PAIR, bias: 0, addend: addend),
+        )
+        return
+    }
     list.set_word_le(mut text, site, 0u32)
     list.push(
         mut fixups,
