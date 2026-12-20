@@ -91,15 +91,6 @@ impl HirselVersion {
         self.core
     }
 
-    pub fn rolling_channel(&self) -> Option<&'static str> {
-        let (_, suffix) = self.text.split_once('-')?;
-        ["canary", "nightly"].into_iter().find(|channel| {
-            suffix
-                .strip_prefix(channel)
-                .is_some_and(|rest| rest.starts_with('.'))
-        })
-    }
-
     pub fn is_local(&self) -> bool {
         self.core == Core::LOCAL
     }

@@ -119,7 +119,6 @@ impl GrantKind {
 }
 
 pub const TEST_SCHEDULE_ENV: &str = "HIRSEL_TEST_SCHEDULE_V1";
-pub const TEST_MANIFEST_GRANTS_ENV: &str = "HIRSEL_TEST_MANIFEST_GRANTS";
 pub const TEST_ADMISSION_REPORT_ENV: &str = "HIRSEL_TEST_ADMISSION_REPORT_V1";
 pub const TEST_ADMISSION_ORDINAL_ENV: &str = "HIRSEL_TEST_ADMISSION_ORDINAL_V1";
 pub const TEST_IO_REPORT_ENV: &str = "HIRSEL_TEST_IO_REPORT_V1";
@@ -136,13 +135,6 @@ impl TestSweep {
         match self {
             Self::Admission => "admission",
             Self::Io => "io",
-        }
-    }
-
-    pub fn environment(self) -> [&'static str; 2] {
-        match self {
-            Self::Admission => [TEST_ADMISSION_REPORT_ENV, TEST_ADMISSION_ORDINAL_ENV],
-            Self::Io => [TEST_IO_REPORT_ENV, TEST_IO_ORDINAL_ENV],
         }
     }
 }
@@ -205,26 +197,6 @@ pub fn valid_pool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub fn dir_slot(text: &str) -> Result<String, String> {
-    if text.is_empty() || text.contains('\0') {
-        return Err("--dir requires a nonempty path without NUL".into());
-    }
-    for (form, (name, ..)) in XDG_FORMS.iter().enumerate() {
-        if let Some(app) = text
-            .strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix(':'))
-        {
-            if !valid_app(app) {
-                return Err(format!(
-                    "--dir {text:?}: the application name must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}} (a directory with this name is written ./{text})"
-                ));
-            }
-            return Ok(Xdg { form, app }.slot());
-        }
-    }
-    Ok(text.to_owned())
-}
-
 pub fn xdg_slot(slot: &[u8]) -> Option<Result<Xdg<'_>, ()>> {
     let tagged = slot.strip_prefix(b"\0").filter(|rest| !rest.is_empty())?;
     let parsed = std::str::from_utf8(tagged).ok().and_then(|text| {
@@ -272,7 +244,7 @@ pub const INGRESS_TELEMETRY_SINK_FD: i32 = 9;
 pub const FIRST_INHERITED_FD: i32 = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Executable {
+enum Executable {
     Digest([u8; 32]),
     Unavailable(String),
 }
@@ -393,9 +365,7 @@ mod launch_class;
 pub use launch_class::{ClassAdmission, ClassFront, LaunchClass, LaunchRoom};
 #[path = "launch_hub.rs"]
 mod launch_hub;
-pub use launch_hub::{
-    HubBinding, HubBindings, HubClassScope, HubEndpoint, HubEntryBinding, valid_hub_entry,
-};
+pub use launch_hub::{HubBindings, HubEntryBinding, valid_hub_entry};
 
 impl Metadata {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -474,10 +444,6 @@ impl Metadata {
         }
     }
 
-    pub fn loaded(image: &[u8], target: &str, n_place: u64, describe: bool) -> Self {
-        Self::embedded(Some(hash_bytes(image)), target, n_place, describe)
-    }
-
     pub fn embedded(digest: Option<[u8; 32]>, target: &str, n_place: u64, describe: bool) -> Self {
         let executable = digest
             .map(Executable::Digest)
@@ -493,12 +459,6 @@ impl Metadata {
         match self.executable.executable() {
             Executable::Digest(bytes) => bytes,
             Executable::Unavailable(_) => &[],
-        }
-    }
-    pub fn unavailable(&self) -> Option<&str> {
-        match self.executable.executable() {
-            Executable::Digest(_) => None,
-            Executable::Unavailable(reason) => Some(reason),
         }
     }
     pub fn target(&self) -> &str {
@@ -852,12 +812,6 @@ fn hash(mut image: File) -> io::Result<[u8; 32]> {
         }
         hash.update(&scratch[..count]);
     }
-}
-
-fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    finish_hash(hash)
 }
 
 #[inline(never)]

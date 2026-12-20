@@ -1,13 +1,13 @@
 pub use hirsel_data::Report;
-pub mod deployment;
 pub mod dirs;
 pub mod install_layout;
 pub mod launch;
 mod vector;
-pub use vector::{compose as vector_package, compose_static as vector_static_package};
+pub use vector::vector_static_package;
 
-pub use hirsel_core_layout::{COMPUTE_WIRE_BYTES_DEFAULT, COMPUTE_WIRE_BYTES_MAX};
-pub use hirsel_data::{Descriptor, Document, Edit, Limits, PathPart, decode, quote};
+pub use hirsel_core_layout::COMPUTE_WIRE_BYTES_MAX;
+use hirsel_data::{Descriptor, quote};
+pub use hirsel_data::{Document, Limits, PathPart, decode};
 use serde_json::Value;
 #[cfg(test)]
 hirsel_guard::install!();

@@ -57,7 +57,6 @@ HOST_FILES = {
     'crates/hirsel-rt-kernel/src/task_heap/executing.rs': 'macos-s6-host-seam-2498',
     # The driver on a Mac host (sealed files, launcher, compiler identity).
     'crates/hirsel-core-ids/src/launch.rs': 'macos-s12-driver-2828',
-    'crates/hirsel-core-ids/src/instructions.rs': 'macos-s12-driver-2828',
 }
 
 TARGET_VARIANT = (r'(?:\bTarget::(?:X86_64Linux|Aarch64Linux|Aarch64Darwin|Aarch64Ios|Aarch64IosSim)\b'

@@ -3,23 +3,13 @@ use super::*;
 #[test]
 fn developer_diagnostics_follow_the_compiler_build_profile() {
     let enabled = cfg!(any(debug_assertions, feature = "dev-diagnostics"));
-    for setting in [
-        DevDiag::TraceRequestPhases,
-        DevDiag::DisableReturnable,
-        DevDiag::ReturnableReport,
-        DevDiag::LlvmPrintedOracle,
-        DevDiag::StdInventory,
-        DevDiag::LspStats,
-        DevDiag::ForceIce,
-        DevDiag::LlvmNoFacts,
-        DevDiag::LlvmPartitionInstructions,
-        DevDiag::PerfControl,
-        DevDiag::CanaryRusageLog,
-    ] {
-        assert_eq!(setting.key().is_some(), enabled, "{setting:?}");
-    }
+    let setting = DevDiag::TraceRequestPhases;
+    assert_eq!(
+        setting.key(),
+        enabled.then_some("HIRSEL_TRACE_REQUEST_PHASES")
+    );
     let expected = enabled
-        .then(|| std::env::var_os("HIRSEL_LSP_STATS"))
+        .then(|| std::env::var_os("HIRSEL_TRACE_REQUEST_PHASES"))
         .flatten();
-    assert_eq!(DevDiag::LspStats.get(), expected);
+    assert_eq!(setting.get(), expected);
 }

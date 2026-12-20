@@ -23,7 +23,7 @@ mod library;
 pub mod supply;
 pub use cache::WorkspaceCache;
 use cache::{Layout, MemberPlan, Trace};
-use capture::{CaptureBudget, capture_member, read_manifest_bounded, watch_unreadable};
+use capture::{CaptureBudget, capture_member, read_manifest_bounded};
 pub use capture::{WorkspaceRootRefusal, archive_path, cycles, read_manifest};
 
 pub struct Member {
@@ -263,12 +263,6 @@ impl Workspace {
             .ok_or("invalid vector path")?;
         let fragment_path = Path::new(prefix).join("test.hcfg");
         let fragment = walk(&directory, &fragment_path).and_then(|file| file.read(ARCHIVE_LIMIT));
-        let path = member.join(fragment_path);
-        match &fragment {
-            Ok(captured) => hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes)),
-            Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
-            Err(_) => watch_unreadable(&path),
-        }
         let fragment =
             fragment.map_err(|error| error.explain("package", "a vector test fragment"))?;
         let source_path = |source: &str| {

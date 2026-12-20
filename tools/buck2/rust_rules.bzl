@@ -256,9 +256,7 @@ def _rust(rule, name, **attrs):
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-source/witness.hirsel"]
     if attrs.get("crate") == "hirsel_core_ids":
-        attrs["features"] = attrs.get("features", []) + select({
-            "root//tools/buck2:front_observer_enabled": ["front-observer"], "DEFAULT": [],
-        })
+        attrs["features"] = attrs.get("features", [])
         if read_root_config("hirsel", "dev_diagnostics", "false") == "true":
             attrs["features"] = attrs["features"] + ["dev-diagnostics"]
         else:

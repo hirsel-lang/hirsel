@@ -47,10 +47,6 @@ registration_kinds! {
 }
 
 impl BindingOperation {
-    pub fn waits(self) -> bool {
-        matches!(self, Self::Granted | Self::Query)
-    }
-
     pub fn symbol(self) -> crate::native_import::Symbol {
         use crate::native_import::*;
         match self {

@@ -3,15 +3,10 @@ use super::GrantKind;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotBinding {
     pub kind: GrantKind,
-    pub slot: u32,
-    pub param: String,
-    pub values: Vec<String>,
-    pub policy: Option<Vec<u8>>,
-    pub hub: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl SlotBinding {
-    pub fn slot_kind(kind: GrantKind) -> bool {
+    fn slot_kind(kind: GrantKind) -> bool {
         matches!(
             kind,
             GrantKind::Places | GrantKind::Hub | GrantKind::ChildCall
@@ -24,54 +19,19 @@ impl SlotBinding {
         if !Self::slot_kind(kind) {
             return None;
         }
-        let slot = c.u32()?;
-        let param = c.text()?;
-        let values = (0..c.u32()?)
-            .map(|_| c.text())
-            .collect::<Option<Vec<_>>>()?;
-        let policy = c.option(|c| Some(c.field()?.to_vec()))?;
-        let hub = c.option(|c| Some((c.field()?.to_vec(), c.field()?.to_vec())))?;
-        c.0.is_empty().then_some(Self {
-            kind,
-            slot,
-            param,
-            values,
-            policy,
-            hub,
-        })
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        fn field(out: &mut Vec<u8>, data: &[u8]) {
-            out.extend_from_slice(
-                &u32::try_from(data.len())
-                    .expect("a binding field fits the value codec")
-                    .to_le_bytes(),
-            );
-            out.extend_from_slice(data);
+        c.u32()?;
+        c.text()?;
+        for _ in 0..c.u32()? {
+            c.text()?;
         }
-        let mut out = Vec::new();
-        out.extend_from_slice(&u32::from(self.kind as u8).to_le_bytes());
-        out.extend_from_slice(&self.slot.to_le_bytes());
-        field(&mut out, self.param.as_bytes());
-        out.extend_from_slice(
-            &u32::try_from(self.values.len())
-                .expect("binding values fit the value codec")
-                .to_le_bytes(),
-        );
-        for value in &self.values {
-            field(&mut out, value.as_bytes());
+        if c.present()? {
+            c.field()?;
         }
-        out.extend_from_slice(&u32::from(self.policy.is_some()).to_le_bytes());
-        if let Some(policy) = &self.policy {
-            field(&mut out, policy);
+        if c.present()? {
+            c.field()?;
+            c.field()?;
         }
-        out.extend_from_slice(&u32::from(self.hub.is_some()).to_le_bytes());
-        if let Some((a, b)) = &self.hub {
-            field(&mut out, a);
-            field(&mut out, b);
-        }
-        out
+        c.0.is_empty().then_some(Self { kind })
     }
 }
 
@@ -91,14 +51,14 @@ impl<'a> Cursor<'a> {
         Some(head)
     }
 
-    fn text(&mut self) -> Option<String> {
-        String::from_utf8(self.field()?.to_vec()).ok()
+    fn text(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.field()?).ok()
     }
 
-    fn option<T>(&mut self, some: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+    fn present(&mut self) -> Option<bool> {
         match self.u32()? {
-            0 => Some(None),
-            1 => some(self).map(Some),
+            0 => Some(false),
+            1 => Some(true),
             _ => None,
         }
     }
@@ -124,18 +84,10 @@ mod tests {
     fn decodes_the_platform_bytes_and_refuses_every_non_canonical_neighbour() {
         let hub = hex(&HUB.replace(' ', ""));
         let binding = SlotBinding::decode(&hub).expect("the platform's Hub binding");
-        assert_eq!(
-            binding,
-            SlotBinding {
-                kind: GrantKind::Hub,
-                slot: 3,
-                param: "vendor".into(),
-                values: vec!["complete".into()],
-                policy: None,
-                hub: Some((b"A".to_vec(), b"RR".to_vec())),
-            }
-        );
-        assert_eq!(binding.encode(), hub);
+        assert_eq!(binding.kind, GrantKind::Hub);
+        let mut bad_value = hub.clone();
+        bad_value[26] = 0xff;
+        assert_eq!(SlotBinding::decode(&bad_value), None);
         assert_eq!(SlotBinding::decode(&hex(&CLOCK.replace(' ', ""))), None);
         for n in 0..hub.len() {
             assert_eq!(SlotBinding::decode(&hub[..n]), None, "{n}");

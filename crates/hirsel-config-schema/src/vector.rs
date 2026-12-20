@@ -1,7 +1,7 @@
-use crate::{Config, Edit, Limits, PathPart, pkg_v1, quote, read_bounded};
-use PathPart::{Field, Index, Key};
-use hirsel_data::decode;
-use std::{error::Error, fs::File, path::Path};
+use crate::{Config, Limits, PathPart, pkg_v1, quote};
+use PathPart::{Field, Key};
+use hirsel_data::{Edit, decode};
+use std::error::Error;
 
 type Failure = Box<dyn Error>;
 
@@ -14,58 +14,17 @@ fn apply(source: &mut String, edit: Option<Edit>) {
     }
 }
 
-pub fn compose(package: &Path, vector: &Path, directory: &Path) -> Result<String, Failure> {
-    let directory = directory
-        .to_str()
-        .filter(|_| directory.is_absolute())
-        .ok_or("expected an absolute vector directory")?;
-    let base = String::from_utf8(read_bounded(File::open(package)?)?)?;
-    let spec = String::from_utf8(read_bounded(File::open(vector)?)?)?;
-    compose_fragment(base, spec, Some(directory), None)
-}
-
-pub fn compose_static(
+pub fn vector_static_package(
     package: &[u8],
     vector: &[u8],
     source_path: impl Fn(&str) -> String,
 ) -> Result<String, Failure> {
-    compose_fragment(
-        std::str::from_utf8(package)?.to_owned(),
-        std::str::from_utf8(vector)?.to_owned(),
-        None,
-        Some(&source_path),
-    )
-}
-
-fn compose_fragment(
-    mut base: String,
-    mut spec: String,
-    directory: Option<&str>,
-    source_path: Option<&dyn Fn(&str) -> String>,
-) -> Result<String, Failure> {
+    let mut base = std::str::from_utf8(package)?.to_owned();
+    let mut spec = std::str::from_utf8(vector)?.to_owned();
     let limits = Limits::default();
     let schemas = [pkg_v1::VectorTests::schema()];
     let checked = pkg_v1::VectorTests::read(spec.as_bytes(), limits)?;
-    for (i, grant) in checked.tests.grants.iter().enumerate() {
-        let Some(directory) = directory else { break };
-        if matches!(grant, pkg_v1::Grant::DirView { .. }) {
-            return Err("vector directories cannot carry DirView rights".into());
-        }
-        if let pkg_v1::Grant::Dir(path) | pkg_v1::Grant::ReadOnlyDir(path) = grant {
-            if Some(path.as_str()) != Path::new(directory).file_name().and_then(|n| n.to_str()) {
-                return Err(format!("unexpected vector directory {path:?}").into());
-            }
-            let doc = decode(spec.as_bytes(), &schemas, limits)?;
-            let at = [
-                Field("tests".into()),
-                Field("grants".into()),
-                Index(i),
-                Index(0),
-            ];
-            apply(&mut spec, doc.replace(&at, &quote(directory), limits)?);
-        }
-    }
-    if let Some(source_path) = source_path {
+    {
         let doc = decode(spec.as_bytes(), &schemas, limits)?;
         let sources = checked
             .tests

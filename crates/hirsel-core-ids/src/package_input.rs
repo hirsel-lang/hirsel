@@ -23,41 +23,11 @@ pub struct CapturedSource {
 }
 
 impl ModuleSource {
-    pub fn disk(file: PathBuf, modules: Vec<String>, signatures: bool) -> Self {
-        Self {
-            file,
-            modules,
-            signatures,
-            package_path: None,
-            foreign: None,
-            captured: None,
-        }
-    }
-
-    pub fn disk_path(&self) -> Option<&Path> {
-        self.captured
-            .as_ref()
-            .is_none_or(|source| source.on_disk)
-            .then_some(self.file.as_path())
-    }
-
     pub fn read(&self) -> std::io::Result<bytes::Bytes> {
         match &self.captured {
             Some(captured) => Ok(captured.bytes.clone()),
             None => std::fs::read(&self.file).map(bytes::Bytes::from),
         }
-    }
-    pub fn name(&self, manifest: Option<&Path>) -> std::io::Result<Option<String>> {
-        if let Some(name) = self
-            .captured
-            .as_ref()
-            .and_then(|capture| capture.name.as_ref())
-        {
-            return Ok(Some(name.clone()));
-        }
-        manifest
-            .map(|root| manifest_name(root, &self.file))
-            .transpose()
     }
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -146,42 +116,6 @@ pub enum DriverProgramEntry {
     ExportsOnly,
 }
 
-impl DriverProgram {
-    /// Whether the driver has a process entry a direct run may start.
-    pub fn runs_process(&self) -> bool {
-        self.entry == DriverProgramEntry::Process
-    }
-
-    /// Every function a linked release of this driver may name: each export
-    /// and every candidate of its producer and protocol references.
-    pub fn candidates(&self) -> std::collections::BTreeSet<&crate::DefPath> {
-        let produce = match &self.entry {
-            DriverProgramEntry::Hosted {
-                produce: Some(paths),
-                ..
-            } => &paths[..],
-            _ => &[],
-        };
-        (self.host.values())
-            .chain(self.public.values())
-            .chain(self.references.values().flatten())
-            .chain(produce)
-            .collect()
-    }
-
-    /// The candidates the driver calls only inside its host process: every
-    /// producer and protocol reference candidate that is not itself a Host or
-    /// Public export. Their results never leave the process, so they are no
-    /// PACK-14 host outputs; each Host and Public export is one.
-    pub fn in_process(&self) -> std::collections::BTreeSet<&crate::DefPath> {
-        let exported: std::collections::BTreeSet<_> =
-            self.host.values().chain(self.public.values()).collect();
-        let mut candidates = self.candidates();
-        candidates.retain(|path| !exported.contains(path));
-        candidates
-    }
-}
-
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ProgramExport {
     pub path: crate::DefPath,
@@ -222,15 +156,6 @@ pub enum Containment {
     Wasm(crate::Instances),
 }
 
-impl Containment {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Native(_) => "Native",
-            Self::Wasm(_) => "Wasm",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ForeignModuleCapture {
     pub symbols: String,
@@ -245,187 +170,37 @@ impl ForeignModuleCapture {
         }
     }
 
-    pub fn thread(&self) -> crate::ForeignThread {
-        match self.code {
-            ForeignCode::Native { thread, .. } => thread,
-            ForeignCode::Wasm { .. } => crate::ForeignThread::Any,
-        }
-    }
-
     pub fn archives(&self) -> Option<&std::collections::BTreeMap<String, ForeignArchiveCapture>> {
         match &self.code {
             ForeignCode::Native { archives, .. } => Some(archives),
             ForeignCode::Wasm { .. } => None,
         }
     }
-
-    pub fn binding(&self) -> Option<&crate::WasmBinding> {
-        match &self.code {
-            ForeignCode::Wasm { binding, .. } => Some(binding),
-            _ => None,
-        }
-    }
-
-    pub fn wasm(&self) -> Option<&ForeignArchiveCapture> {
-        match &self.code {
-            ForeignCode::Native { .. } => None,
-            ForeignCode::Wasm { module, .. } => Some(module),
-        }
-    }
-
-    pub fn imports(&self) -> Option<&std::collections::BTreeMap<String, Vec<String>>> {
-        match &self.code {
-            ForeignCode::Native { .. } => None,
-            ForeignCode::Wasm { imports, .. } => Some(imports),
-        }
-    }
-}
-
-#[cfg(unix)]
-pub fn source_directory_stamp(dir: &Path, exclude_tests: bool) -> crate::input_watch::Stamp {
-    source_entries(dir, exclude_tests, false).map_or_else(
-        |error| watch_read_error(&error),
-        |entries| source_entries_stamp(&entries),
-    )
-}
-
-#[cfg(unix)]
-fn watch_read_error(error: &std::io::Error) -> crate::input_watch::Stamp {
-    use crate::input_watch::Stamp;
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    ) {
-        Stamp::Missing
-    } else {
-        Stamp::Unreadable
-    }
-}
-
-#[cfg(unix)]
-fn source_entries_stamp(entries: &[(std::fs::DirEntry, bool)]) -> crate::input_watch::Stamp {
-    use std::os::unix::ffi::OsStrExt;
-    let names = entries.iter().map(|(entry, directory)| {
-        let mut bytes = vec![u8::from(*directory)];
-        bytes.extend(entry.file_name().as_bytes());
-        bytes
-    });
-    let names: Vec<_> = names.collect();
-    crate::input_watch::Stamp::Content(crate::ContentHash::of_parts(
-        "hirsel.watch-directory.v1",
-        names.iter().map(Vec::as_slice),
-    ))
 }
 
 fn source_entries(
     dir: &Path,
     exclude_tests: bool,
-    _record: bool,
 ) -> std::io::Result<Vec<(std::fs::DirEntry, bool)>> {
-    let list = || {
-        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        let mut selected = Vec::new();
-        for entry in entries {
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                if !exclude_tests || entry.file_name() != "tests" {
-                    selected.push((entry, true));
-                }
-            } else if entry.path().extension().is_some_and(|x| x == "hirsel")
-                && (kind.is_file() || (kind.is_symlink() && entry.path().metadata()?.is_file()))
-            {
-                selected.push((entry, false));
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    let mut selected = Vec::new();
+    for entry in entries {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if !exclude_tests || entry.file_name() != "tests" {
+                selected.push((entry, true));
             }
+        } else if entry.path().extension().is_some_and(|x| x == "hirsel")
+            && (kind.is_file() || (kind.is_symlink() && entry.path().metadata()?.is_file()))
+        {
+            selected.push((entry, false));
         }
-        Ok(selected)
-    };
-    let entries = list();
-    #[cfg(unix)]
-    if _record {
-        use crate::input_watch::{self, Kind};
-        input_watch::record(dir, Kind::Directory { exclude_tests }, || {
-            entries
-                .as_ref()
-                .map_or_else(watch_read_error, |entries| source_entries_stamp(entries))
-        });
     }
-    entries
+    Ok(selected)
 }
 
 impl PackageManifest {
-    pub fn source_identity(
-        &self,
-        source: &ModuleSource,
-        manifest_name: Option<&str>,
-    ) -> std::io::Result<String> {
-        const MAPPED: &str = "@module";
-        let toolchain = self.toolchain
-            || self.package.package_is("std", "1")
-            || self.package.package_is("core", "1");
-        let relative = source
-            .package_path
-            .as_deref()
-            .or_else(|| {
-                manifest_name.filter(|path| {
-                    !toolchain
-                        && crate::source::relative(path)
-                        && path.split('/').next() != Some(MAPPED)
-                })
-            })
-            .map(str::to_owned)
-            .or_else(|| {
-                // Loose inputs outside the manifest have no physical package
-                // root. Keep every module component in their logical path.
-                let file = source.file.file_name()?.to_str()?;
-                let mut path: Vec<_> = source.modules.iter().map(String::as_str).collect();
-                if path
-                    .last()
-                    .is_some_and(|module| file.strip_suffix(".hirsel") == Some(*module))
-                {
-                    return Some(format!("{}.hirsel", path.join("/")));
-                }
-                // The prefix keeps mapped files distinct from directory paths.
-                path.insert(0, MAPPED);
-                path.push(file);
-                Some(path.join("/"))
-            })
-            .filter(|path| crate::source::relative(path))
-            .ok_or_else(|| std::io::Error::other("source has no package-relative path"))?;
-        let name = crate::source::name(&self.package, &relative, toolchain);
-        crate::source::split(&name)
-            .ok_or_else(|| std::io::Error::other("source has no logical package identity"))?;
-        Ok(name)
-    }
-
-    pub fn mapped(
-        root: &Path,
-        package: PackageId,
-        mapping: Vec<(String, String)>,
-        signatures: bool,
-        dependencies: Vec<PackageId>,
-    ) -> Self {
-        let sources = mapping
-            .into_iter()
-            .map(|(path, module)| ModuleSource {
-                file: root.join(&path),
-                package_path: Some(path),
-                modules: module.split('.').map(str::to_owned).collect(),
-                signatures,
-                foreign: None,
-                captured: None,
-            })
-            .collect();
-        Self {
-            package,
-            sources,
-            dependencies,
-            namespace: None,
-            toolchain: false,
-            comptime: Default::default(),
-        }
-    }
-
     pub fn directory(root: &Path, package: PackageId, signatures: bool) -> std::io::Result<Self> {
         fn walk(
             root: &Path,
@@ -435,7 +210,7 @@ impl PackageManifest {
             library: bool,
         ) -> std::io::Result<()> {
             let exclude_tests = library && dir == root;
-            let entries = source_entries(dir, exclude_tests, true)?;
+            let entries = source_entries(dir, exclude_tests)?;
             for (entry, directory) in entries {
                 let path = entry.path();
                 if directory {
@@ -479,47 +254,4 @@ impl PackageManifest {
             comptime: Default::default(),
         })
     }
-}
-
-pub fn short_name(package: &str) -> &str {
-    package.rsplit('/').next().unwrap_or(package)
-}
-
-impl PackageManifest {
-    pub fn aliases<'a>(&'a self, dependency: &'a PackageId) -> Vec<&'a str> {
-        let aliases: Vec<&str> = self
-            .namespace
-            .iter()
-            .flat_map(|namespace| &namespace.aliases)
-            .filter(|(_, bound)| *bound == dependency)
-            .map(|(alias, _)| alias.as_str())
-            .collect();
-        if aliases.is_empty() {
-            vec![short_name(&dependency.name)]
-        } else {
-            aliases
-        }
-    }
-}
-
-/// Slash-separated path relative to `root`; canonicalized first so relative inputs agree.
-pub fn manifest_name(root: &Path, file: &Path) -> std::io::Result<String> {
-    use std::path::Component;
-    let (root, file) = (std::path::absolute(root)?, std::path::absolute(file)?);
-    let normal = |p: &Path| -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for c in p.components() {
-            match c {
-                Component::ParentDir => drop(out.pop()),
-                Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-                _ => {}
-            }
-        }
-        out
-    };
-    let (root, file) = (normal(&root), normal(&file));
-    let shared = root.iter().zip(&file).take_while(|(a, b)| a == b).count();
-    let mut parts = vec![".."; root.len() - shared];
-    parts.extend(file[shared..].iter().map(String::as_str));
-    Ok(parts.join("/"))
 }

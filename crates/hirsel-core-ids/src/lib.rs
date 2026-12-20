@@ -125,10 +125,6 @@ impl WasmBinding {
 pub mod hex;
 pub mod hirsel_version;
 pub mod host_op;
-pub mod ice;
-#[cfg(unix)]
-pub mod input_watch;
-pub mod instructions;
 pub mod jcs;
 pub mod launch;
 #[cfg(unix)]
@@ -140,8 +136,6 @@ pub mod path_error;
 pub mod prepared;
 pub mod prof_job;
 pub mod prof_settings;
-pub mod published;
-pub mod relocate;
 pub mod replay_output;
 pub mod setting;
 pub mod work_steps;
@@ -150,40 +144,6 @@ pub mod work_steps;
 hirsel_guard::install!();
 
 use sha2::{Digest, Sha256};
-
-/// Discriminants are the native LLVM bridge ABI.
-/// Effective code generation policy. The discriminants are the native LLVM bridge ABI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[repr(u8)]
-pub enum CodegenProfile {
-    #[default]
-    Dev = 0,
-    Speed = 1,
-    Size = 2,
-}
-
-impl CodegenProfile {
-    pub fn optimized(self) -> bool {
-        self != Self::Dev
-    }
-
-    pub fn native_default(release: bool) -> Self {
-        if release { Self::Speed } else { Self::Dev }
-    }
-}
-
-impl std::str::FromStr for CodegenProfile {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "speed" => Ok(Self::Speed),
-            "size" => Ok(Self::Size),
-            _ => Err("--opt-goal expects speed or size"),
-        }
-    }
-}
 
 pub const CODE_IDENTITY_VERSION: u8 = 3;
 
@@ -341,19 +301,6 @@ impl PartsHasher {
     }
 
     #[inline]
-    pub fn part_byte_slice(&mut self, first: u8, rest: &[u8]) {
-        let length = (rest.len() + 1) as u64;
-        self.hash.update(length.to_le_bytes());
-        self.hash.update([first]);
-        self.hash.update(rest);
-    }
-
-    #[inline]
-    pub fn framed_parts(&mut self, bytes: &[u8]) {
-        self.hash.update(bytes);
-    }
-
-    #[inline]
     pub fn part_with(
         &mut self,
         length: u64,
@@ -408,23 +355,13 @@ impl PackageId {
     }
 
     #[inline]
-    pub fn name_is(&self, name: &str) -> bool {
-        self.name == name
-    }
-
-    #[inline]
     pub fn package_is(&self, name: &str, version: &str) -> bool {
-        self.name_is(name) && self.version == version
+        self.name == name && self.version == version
     }
 
     /// Requires `supplied_by_toolchain` so user manifests naming `runner@1` never qualify.
     pub fn is_toolchain_runner(&self, supplied_by_toolchain: bool) -> bool {
         supplied_by_toolchain && self.package_is("runner", "1")
-    }
-
-    /// Requires `supplied_by_toolchain` so user manifests naming `telemetry@1` never qualify.
-    pub fn is_toolchain_telemetry(&self, supplied_by_toolchain: bool) -> bool {
-        supplied_by_toolchain && self.package_is("telemetry", "1")
     }
 }
 #[derive(
@@ -434,16 +371,6 @@ pub struct ItemPath {
     pub package: PackageId,
     pub modules: Vec<String>,
     pub name: String,
-}
-impl ItemPath {
-    pub fn is_toolchain_registration(&self, supplied_by_toolchain: bool) -> bool {
-        self.package.is_toolchain_runner(supplied_by_toolchain)
-            && self.modules == ["runner"]
-            && matches!(
-                self.name.as_str(),
-                "describe_response" | "head_prepare_registered"
-            )
-    }
 }
 #[derive(
     serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
@@ -494,7 +421,7 @@ impl DefPath {
     pub fn package_is(&self, name: &str, version: &str) -> bool {
         self.0.package.package_is(name, version)
     }
-    pub fn write_to(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    fn write_to(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let item = &self.0;
         out.write_str(&item.package.name)?;
         out.write_str("@")?;
@@ -575,15 +502,6 @@ impl DefPath {
         let mut bytes = Vec::with_capacity(self.definition_identity_len());
         self.write_definition_identity(|chunk| bytes.extend_from_slice(chunk));
         String::from_utf8(bytes).expect("escaped definition identity is ASCII")
-    }
-
-    pub fn fingerprint(&self) -> ContentHash {
-        let p = &self.0;
-        let parts = std::iter::once(p.package.name.as_bytes())
-            .chain(std::iter::once(p.package.version.as_bytes()))
-            .chain(p.modules.iter().map(String::as_bytes))
-            .chain(std::iter::once(p.name.as_bytes()));
-        ContentHash::of_parts("hirsel.defpath.v1", parts)
     }
 }
 impl std::fmt::Display for DefPath {
@@ -667,10 +585,6 @@ mod tests {
             path("a.test/json").definition_identity(),
             path("b.test/json").definition_identity()
         );
-        assert_ne!(
-            path("a.test/json").fingerprint(),
-            path("b.test/json").fingerprint()
-        );
     }
 
     #[test]
@@ -697,69 +611,46 @@ mod tests {
     }
 
     #[test]
-    fn legacy_record_wire_vectors() {
+    fn fixed_record_wire_vectors() {
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
         fn expect<T: Serialize + DeserializeOwned + std::fmt::Debug + PartialEq>(
             value: T,
             fixed: &[u8],
-            compact: &[u8],
         ) {
             let mut out = Vec::new();
             encoding::write_fixed(&mut out, &value).unwrap();
             assert_eq!(out, fixed);
-            assert_eq!(encoding::fixed_size(&value).unwrap(), fixed.len() as u64);
+            assert_eq!(encoding::encode_fixed(&value).unwrap(), fixed);
             assert_eq!(encoding::read_fixed::<T>(fixed).unwrap(), value);
-            out.clear();
-            encoding::write_compact(&mut out, &value).unwrap();
-            assert_eq!(out, compact);
-            assert_eq!(encoding::read_compact::<T>(compact).unwrap(), value);
         }
 
-        for (value, compact) in [
-            (250u128, &[250][..]),
-            (251, &[251, 251, 0]),
-            (65_535, &[251, 255, 255]),
-            (65_536, &[252, 0, 0, 1, 0]),
-            (4_294_967_295, &[252, 255, 255, 255, 255]),
-            (4_294_967_296, &[253, 0, 0, 0, 0, 1, 0, 0, 0]),
-            (
-                18_446_744_073_709_551_616,
-                &[254, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
-            ),
+        for value in [
+            250u128,
+            251,
+            65_535,
+            65_536,
+            4_294_967_295,
+            4_294_967_296,
+            18_446_744_073_709_551_616,
         ] {
-            expect(value, &value.to_le_bytes(), compact);
+            expect(value, &value.to_le_bytes());
         }
-        expect(
-            (255u8, -1i8, -126i16),
-            &[255, 255, 130, 255],
-            &[255, 255, 251, 251, 0],
-        );
+        expect((255u8, -1i8, -126i16), &[255, 255, 130, 255]);
 
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         enum Field {
             Empty,
             Number(u16),
         }
-        expect(None::<Field>, &[0], &[0]);
-        expect(
-            Some(Field::Number(251)),
-            &[1, 1, 0, 0, 0, 251, 0],
-            &[1, 1, 251, 251, 0],
-        );
-        expect(vec![4u8, 5], &[2, 0, 0, 0, 0, 0, 0, 0, 4, 5], &[2, 4, 5]);
+        expect(None::<Field>, &[0]);
+        expect(Some(Field::Number(251)), &[1, 1, 0, 0, 0, 251, 0]);
+        expect(vec![4u8, 5], &[2, 0, 0, 0, 0, 0, 0, 0, 4, 5]);
 
-        assert!(encoding::read_compact::<u64>(&[255]).is_err());
-        assert!(encoding::read_compact::<u64>(&[251, 251]).is_err());
-        assert!(encoding::read_compact::<u16>(&[252, 0, 0, 1, 0]).is_err());
         assert!(encoding::read_fixed::<serde::de::IgnoredAny>(&[]).is_err());
-        for error in [
-            encoding::read_fixed::<u8>(&[42, 0]).unwrap_err(),
-            encoding::read_compact::<u8>(&[42, 0]).unwrap_err(),
-        ] {
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-            assert_eq!(error.to_string(), "trailing record bytes");
-        }
+        let error = encoding::read_fixed::<u8>(&[42, 0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "trailing record bytes");
     }
 }
 
@@ -776,10 +667,6 @@ impl CompilerIdentity {
         Self(compiler, compiler, None)
     }
 
-    pub const fn reviewing(self, x86_closure: Option<ContentHash>) -> Self {
-        Self(self.0, self.1, x86_closure)
-    }
-
     pub const fn checker(self) -> Self {
         Self(self.1, self.1, self.2)
     }
@@ -790,27 +677,3 @@ impl CompilerIdentity {
 }
 
 pub mod sha256;
-
-#[cfg(feature = "cost-profile")]
-pub mod cost;
-#[cfg(feature = "cost-profile")]
-pub fn cost_profiling() -> bool {
-    cost::profiling()
-}
-#[cfg(not(feature = "cost-profile"))]
-pub fn cost_profiling() -> bool {
-    false
-}
-
-#[cfg(feature = "cost-profile")]
-#[macro_export]
-macro_rules! cost_scope {
-    ($view:expr, $name:expr) => {
-        let _cost_scope = $crate::cost::Scope::enter($view, || ($name).into());
-    };
-}
-#[cfg(not(feature = "cost-profile"))]
-#[macro_export]
-macro_rules! cost_scope {
-    ($view:expr, $name:expr) => {};
-}

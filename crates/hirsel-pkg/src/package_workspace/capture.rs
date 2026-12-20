@@ -196,12 +196,8 @@ pub(super) fn read_manifest_bounded(
     let manifest = path.join(MANIFEST);
     let file = match walk(dir, Path::new(MANIFEST)) {
         Ok(file) => file,
-        Err(WalkError::Missing) => {
-            hirsel_core_ids::input_watch::file(&manifest, None);
-            return Ok(None);
-        }
+        Err(WalkError::Missing) => return Ok(None),
         Err(error) => {
-            watch_unreadable(&manifest);
             return Err(format!(
                 "{}: {}",
                 manifest.display(),
@@ -210,21 +206,14 @@ pub(super) fn read_manifest_bounded(
         }
     };
     let captured = file.read(budget.limit()).map_err(|error| {
-        watch_unreadable(&manifest);
         format!(
             "{}: {}",
             manifest.display(),
             error.explain("package", "a regular file")
         )
     })?;
-    hirsel_core_ids::input_watch::file(&manifest, Some(&captured.bytes));
     budget.debit(captured.bytes.len())?;
     Ok(Some(captured))
-}
-
-pub(super) fn watch_unreadable(path: &Path) {
-    use hirsel_core_ids::input_watch::{self, Kind, Stamp};
-    input_watch::record(path, Kind::File, || Stamp::Unreadable);
 }
 
 fn file_error(path: &Path, field: &str, file: &str, error: &WalkError) -> String {
@@ -249,17 +238,6 @@ pub(super) fn capture_member(
             return Ok(None);
         }
         let result = opened.and_then(|file| file.read(budget.limit()));
-        if hirsel_core_ids::input_watch::active() {
-            let path = manifest_path.with_file_name(file);
-            match &result {
-                Ok(captured) if !matches!(field, "sources:" | "tests.sources:") => {
-                    hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes));
-                }
-                Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
-                Err(_) => watch_unreadable(&path),
-                Ok(_) => {}
-            }
-        }
         let result = result.map_err(|error| file_error(manifest_path, field, file, &error))?;
         budget.debit(result.bytes.len())?;
         inputs.insert(result.identity);
@@ -280,7 +258,6 @@ pub(super) fn capture_member(
         remaining -= bytes.len();
         budget.debit(bytes.len())?;
         inputs.insert(identity);
-        hirsel_core_ids::input_watch::file(&manifest_path.with_file_name(path), Some(&bytes));
         content.assets.insert(path.clone(), bytes.into());
     }
     Ok((content, tests, refusals))

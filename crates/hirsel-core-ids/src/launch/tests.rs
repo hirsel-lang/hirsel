@@ -5,7 +5,6 @@ fn identity_unavailable() {
     let missing = std::env::temp_dir().join(format!("hirsel-no-image-{}", std::process::id()));
     let launch = Metadata::artifact(&missing, "aarch64-unknown-linux-gnu", 73, false);
     assert!(launch.digest().is_empty());
-    assert!(launch.unavailable().is_some());
     assert_eq!(launch.n_place(), 73);
     assert_eq!(launch.target(), "aarch64-unknown-linux-gnu");
     assert!(Metadata::source("test", 1, true).digest().is_empty());
@@ -117,38 +116,7 @@ fn place_registry_and_retention_have_distinct_launch_words() {
 }
 
 #[test]
-fn serving_assignment_encodes_both_hub_binding_kinds() {
-    let source = HubClassScope {
-        class_name: "src".into(),
-        tag: [1, 2, 3, 4, 5],
-        fence: b"s".into(),
-    };
-    let entry = HubBinding {
-        source: source.clone(),
-        source_template: Some([9; 32]),
-        parameter: "x".into(),
-        position: 2,
-        endpoint: HubEndpoint::HubEntry(HubEntryBinding {
-            name: "e".into(),
-            key: b"K".into(),
-            args: b"A".into(),
-            result: b"R".into(),
-            bytes_max: 13,
-            steps: 17,
-            reply_max: 19,
-        }),
-    };
-    let delegate = HubBinding {
-        source,
-        source_template: None,
-        parameter: "y".into(),
-        position: 3,
-        endpoint: HubEndpoint::DelegatedPlaces(HubClassScope {
-            class_name: "dst".into(),
-            tag: [1, 2, 3, 4, 6],
-            fence: b"t".into(),
-        }),
-    };
+fn serving_assignment_preserves_installed_hub_bindings() {
     let mut launch = Metadata::source("test", 16, false);
     for w in [0, 33, u32::MAX] {
         assert!(exchange::SourceWindow::from_installed(w).is_none());
@@ -166,22 +134,15 @@ fn serving_assignment_encodes_both_hub_binding_kinds() {
     let prefix = absent
         .strip_suffix(&[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         .expect("source window and empty call tables");
-    let installed = launch
-        .with_hub_bindings(HubBindings {
-            hub: "h".into(),
-            activation: 7,
-            catalog_instance: std::array::from_fn(|i| i as u8),
-            rows: vec![entry, delegate],
-        })
-        .serving_fields();
-    let bytes = installed
-        .strip_prefix(prefix)
-        .expect("unchanged serving fields");
     let fixture = "080000000100000001000000680700000000000000000102030405060708090a0b0c0d0e0f02000000030000007372630102030405010000007301000000090909090909090909090909090909090909090909090909090909090909090901000000780200000000000000000000000100000065010000004b010000004101000000520d0000000000000011000000000000001300000000000000030000007372630102030405010000007300000000010000007903000000000000000100000003000000647374010203040601000000740000000000000000";
-    assert_eq!(
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        fixture
-    );
+    let bytes = crate::hex::decode(fixture).unwrap();
+    let mut hub = bytes[4..].to_vec();
+    hub[9..17].fill(0);
+    assert!(!HubBindings::bind_genesis(&mut hub, "x", 7));
+    assert!(HubBindings::bind_genesis(&mut hub, "h", 7));
+    assert!(!HubBindings::bind_genesis(&mut hub, "h", 8));
+    let installed = launch.with_hub_binding_bytes(hub).serving_fields();
+    assert_eq!(installed.strip_prefix(prefix), Some(bytes.as_slice()));
     let decoded = Metadata::from_serving_fields(&installed).expect("installed fields decode");
     assert_eq!(decoded.serving_fields(), installed);
 }
@@ -331,6 +292,6 @@ fn native_metadata_digest_is_lazy_offloaded_once_and_cached_across_clones() {
 
     let mut image = Vec::new();
     running_image().unwrap().read_to_end(&mut image).unwrap();
-    let expected = hash_bytes(&image);
+    let expected: [u8; 32] = Sha256::digest(&image).into();
     assert_eq!(digest, &expected[..]);
 }

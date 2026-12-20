@@ -1,14 +1,10 @@
-use super::{Number, RECORDING};
+use super::Number;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default)]
 pub struct Assignments(BTreeMap<String, String>);
 
 impl Assignments {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn insert(&mut self, assignment: &str) -> Result<(), String> {
         let (key, value) = assignment
             .split_once('=')
@@ -30,24 +26,8 @@ impl Assignments {
         self.0.remove(key)
     }
 
-    pub fn take_scoped(&mut self, base: &str, scope: &str) -> Option<String> {
-        let scoped = self.0.remove(&format!("{base}.{scope}"));
-        let fallback = self.0.remove(base);
-        scoped.or(fallback)
-    }
-
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
-    }
-
-    pub fn recording(&mut self) -> Result<Option<bool>, String> {
-        self.take(RECORDING)
-            .map(|value| {
-                value
-                    .parse()
-                    .map_err(|_| format!("{RECORDING} requires true or false"))
-            })
-            .transpose()
     }
 
     pub fn finish(self) -> Result<(), String> {

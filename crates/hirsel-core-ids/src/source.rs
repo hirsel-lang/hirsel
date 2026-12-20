@@ -1,16 +1,8 @@
-use crate::PackageId;
-
-pub const COMP_DIR: &str = "/hirsel-source";
 const TOOLCHAIN: &str = "@toolchain/";
 
-pub fn relative(path: &str) -> bool {
+fn relative(path: &str) -> bool {
     path.split('/')
         .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))
-}
-
-pub fn name(package: &PackageId, path: &str, toolchain: bool) -> String {
-    let prefix = if toolchain { TOOLCHAIN } else { "" };
-    format!("{prefix}{}@{}/{path}", package.name, package.version)
 }
 
 pub fn split(name: &str) -> Option<(bool, &str, &str)> {

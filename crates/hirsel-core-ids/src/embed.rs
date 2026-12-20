@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 
 pub const ABI_VERSION: u32 = 4;
 
-pub const EXPORTS_V4: &[&str] = &[
+#[cfg(test)]
+const EXPORTS_V4: &[&str] = &[
     "hirsel_embed_v4_start",
     "hirsel_embed_v4_stop",
     "hirsel_embed_v4_dial",

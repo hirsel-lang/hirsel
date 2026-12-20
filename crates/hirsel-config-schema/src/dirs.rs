@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub fn process_env(name: &str) -> Option<OsString> {
+fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
@@ -14,7 +14,7 @@ fn absolute(env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<PathB
         .filter(|path| path.is_absolute())
 }
 
-pub fn home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     absolute(&env, "HOME")
 }
 
@@ -22,15 +22,15 @@ fn base(env: impl Fn(&str) -> Option<OsString>, name: &str, default: &str) -> Op
     absolute(&env, name).or_else(|| absolute(&env, "HOME").map(|home| home.join(default)))
 }
 
-pub fn config_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn config_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     base(env, "XDG_CONFIG_HOME", ".config")
 }
 
-pub fn cache_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn cache_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     base(env, "XDG_CACHE_HOME", ".cache")
 }
 
-pub fn state_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn state_home_in(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     base(env, "XDG_STATE_HOME", ".local/state")
 }
 

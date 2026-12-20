@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize, de, ser};
 use std::io::{self, Write};
 
 pub fn encode_fixed(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    crate::cost_scope!("encoding", "canonical key encoding");
     let mut bytes = Vec::with_capacity(64);
     write_fixed_vec(&mut bytes, value)?;
     Ok(bytes)
@@ -16,117 +15,18 @@ pub fn key(domain: &str, value: &impl Serialize) -> io::Result<crate::ContentHas
 }
 
 pub fn write_fixed(out: &mut impl Write, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
-    write::<false>(out, value)
+    value.serialize(&mut Encoder(out)).map_err(|error| error.0)
 }
 
-pub fn write_fixed_vec(out: &mut Vec<u8>, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
-    write_vec::<false>(out, value)
-}
-
-pub fn write_compact_vec(out: &mut Vec<u8>, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
-    write_vec::<true>(out, value)
-}
-
-fn write_vec<const COMPACT: bool>(
-    out: &mut Vec<u8>,
-    value: &(impl Serialize + ?Sized),
-) -> io::Result<()> {
-    let result = if crate::relocate::is_active() {
-        value.serialize(&mut VecEncoder::<COMPACT, true>(out))
-    } else {
-        value.serialize(&mut VecEncoder::<COMPACT, false>(out))
-    };
-    result.map_err(|VecError| take_vec_error())
-}
-
-pub fn fixed_size(value: &(impl Serialize + ?Sized)) -> io::Result<u64> {
-    #[derive(Default)]
-    struct Size(u64);
-    impl Write for Size {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| io::Error::other("record size overflow"))?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut size = Size::default();
-    write_fixed(&mut size, value)?;
-    Ok(size.0)
-}
-
-pub fn hash_fixed(
-    domain: &str,
-    value: &(impl Serialize + ?Sized),
-) -> io::Result<crate::ContentHash> {
-    crate::ContentHash::of_stream(domain, fixed_size(value)?, |digest| {
-        let mut buffered = io::BufWriter::new(digest);
-        write_fixed(&mut buffered, value)?;
-        buffered.flush()
-    })
-}
+pub use write_fixed as write_fixed_vec;
 
 pub fn read_fixed<T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    read::<false, T>(bytes)
-}
-
-pub fn read_fixed_prefix<T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<(T, &[u8])> {
-    read_prefix::<false, T>(bytes)
-}
-
-pub fn write_compact(out: &mut impl Write, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
-    write::<true>(out, value)
-}
-
-pub fn read_compact<T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    read::<true, T>(bytes)
-}
-
-pub fn read_compact_prefix<T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<(T, &[u8])> {
-    read_prefix::<true, T>(bytes)
-}
-
-fn write<const COMPACT: bool>(
-    out: &mut impl Write,
-    value: &(impl Serialize + ?Sized),
-) -> io::Result<()> {
-    if crate::relocate::is_active() {
-        value
-            .serialize(&mut Encoder::<_, COMPACT, true>(out))
-            .map_err(|error| error.0)
-    } else {
-        value
-            .serialize(&mut Encoder::<_, COMPACT, false>(out))
-            .map_err(|error| error.0)
-    }
-}
-
-fn read<const COMPACT: bool, T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    let (value, rest) = read_prefix::<COMPACT, T>(bytes)?;
-    if !rest.is_empty() {
+    let mut decoder = Decoder(bytes);
+    let value = T::deserialize(&mut decoder).map_err(|error| error.0)?;
+    if !decoder.0.is_empty() {
         return Err(invalid("trailing record bytes").0);
     }
     Ok(value)
-}
-
-fn read_prefix<const COMPACT: bool, T: de::DeserializeOwned>(
-    bytes: &[u8],
-) -> io::Result<(T, &[u8])> {
-    if crate::relocate::is_active() {
-        let mut decoder = Decoder::<COMPACT, true>(bytes);
-        let value = T::deserialize(&mut decoder).map_err(|error| error.0)?;
-        Ok((value, decoder.0))
-    } else {
-        let mut decoder = Decoder::<COMPACT, false>(bytes);
-        let value = T::deserialize(&mut decoder).map_err(|error| error.0)?;
-        Ok((value, decoder.0))
-    }
 }
 
 #[derive(Debug)]
@@ -158,34 +58,12 @@ fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Erro
 
 type Result<T = ()> = std::result::Result<T, Error>;
 
-struct Encoder<W, const COMPACT: bool, const RELOCATE: bool>(W);
+struct Encoder<W>(W);
 
-impl<W: Write, const COMPACT: bool, const RELOCATE: bool> Encoder<W, COMPACT, RELOCATE> {
+impl<W: Write> Encoder<W> {
     #[inline]
     fn bytes(&mut self, bytes: &[u8]) -> Result {
         self.0.write_all(bytes).map_err(Error)
-    }
-
-    #[inline]
-    fn varint(&mut self, value: u128) -> Result {
-        if value <= 250 {
-            return self.bytes(&[value as u8]);
-        }
-        if let Ok(value) = u16::try_from(value) {
-            self.tagged(251, value.to_le_bytes())
-        } else if let Ok(value) = u32::try_from(value) {
-            self.tagged(252, value.to_le_bytes())
-        } else if let Ok(value) = u64::try_from(value) {
-            self.tagged(253, value.to_le_bytes())
-        } else {
-            self.tagged(254, value.to_le_bytes())
-        }
-    }
-
-    #[inline]
-    fn tagged<const N: usize>(&mut self, tag: u8, payload: [u8; N]) -> Result {
-        self.bytes(&[tag])?;
-        self.bytes(&payload)
     }
 }
 
@@ -196,32 +74,9 @@ macro_rules! serialize_number {
             self.bytes(&value.to_le_bytes())
         }
     };
-    ($method:ident, $ty:ty, unsigned) => {
-        #[inline]
-        fn $method(self, value: $ty) -> Result {
-            if COMPACT {
-                self.varint(value as u128)
-            } else {
-                self.bytes(&value.to_le_bytes())
-            }
-        }
-    };
-    ($method:ident, $ty:ty, $unsigned:ty) => {
-        #[inline]
-        fn $method(self, value: $ty) -> Result {
-            if COMPACT {
-                let zigzag = ((value << 1) ^ (value >> (<$ty>::BITS - 1))) as $unsigned;
-                self.varint(zigzag as u128)
-            } else {
-                self.bytes(&value.to_le_bytes())
-            }
-        }
-    };
 }
 
-impl<W: Write, const COMPACT: bool, const RELOCATE: bool> ser::Serializer
-    for &mut Encoder<W, COMPACT, RELOCATE>
-{
+impl<W: Write> ser::Serializer for &mut Encoder<W> {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Self;
@@ -233,15 +88,15 @@ impl<W: Write, const COMPACT: bool, const RELOCATE: bool> ser::Serializer
     type SerializeStructVariant = Self;
 
     serialize_number!(serialize_u8, u8);
-    serialize_number!(serialize_u16, u16, unsigned);
-    serialize_number!(serialize_u32, u32, unsigned);
-    serialize_number!(serialize_u64, u64, unsigned);
-    serialize_number!(serialize_u128, u128, unsigned);
+    serialize_number!(serialize_u16, u16);
+    serialize_number!(serialize_u32, u32);
+    serialize_number!(serialize_u64, u64);
+    serialize_number!(serialize_u128, u128);
     serialize_number!(serialize_i8, i8);
-    serialize_number!(serialize_i16, i16, u16);
-    serialize_number!(serialize_i32, i32, u32);
-    serialize_number!(serialize_i64, i64, u64);
-    serialize_number!(serialize_i128, i128, u128);
+    serialize_number!(serialize_i16, i16);
+    serialize_number!(serialize_i32, i32);
+    serialize_number!(serialize_i64, i64);
+    serialize_number!(serialize_i128, i128);
     serialize_number!(serialize_f32, f32);
     serialize_number!(serialize_f64, f64);
 
@@ -292,25 +147,7 @@ impl<W: Write, const COMPACT: bool, const RELOCATE: bool> ser::Serializer
     }
 
     #[inline]
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        name: &'static str,
-        value: &T,
-    ) -> Result {
-        if RELOCATE {
-            let ordinal = || {
-                let mut bytes = [0u8; 4];
-                let mut rest = &mut bytes[..];
-                write_fixed(&mut rest, value)?;
-                if !rest.is_empty() {
-                    return Err(invalid("a row ordinal is not a u32").0);
-                }
-                Ok(u32::from_le_bytes(bytes))
-            };
-            if let Some(ordinal) = crate::relocate::relocated(name, ordinal) {
-                return self.serialize_u32(ordinal.map_err(Error)?);
-            }
-        }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Result {
         value.serialize(self)
     }
 
@@ -384,8 +221,8 @@ impl<W: Write, const COMPACT: bool, const RELOCATE: bool> ser::Serializer
 
 macro_rules! serialize_fields {
     ($trait:ident, $($method:ident($($field:ident: $ty:ty)?)),+) => {
-        impl<W: Write, const COMPACT: bool, const RELOCATE: bool> ser::$trait
-            for &mut Encoder<W, COMPACT, RELOCATE>
+        impl<W: Write> ser::$trait
+            for &mut Encoder<W>
         {
             type Ok = ();
             type Error = Error;
@@ -413,13 +250,9 @@ serialize_fields!(SerializeMap, serialize_key(), serialize_value());
 serialize_fields!(SerializeStruct, serialize_field(_name: &'static str));
 serialize_fields!(SerializeStructVariant, serialize_field(_name: &'static str));
 
-#[path = "encoding_vec.rs"]
-mod vec_encoder;
-use vec_encoder::{VecEncoder, VecError, take_vec_error};
+struct Decoder<'de>(&'de [u8]);
 
-struct Decoder<'de, const COMPACT: bool, const RELOCATE: bool>(&'de [u8]);
-
-impl<'de, const COMPACT: bool, const RELOCATE: bool> Decoder<'de, COMPACT, RELOCATE> {
+impl<'de> Decoder<'de> {
     #[inline]
     fn take(&mut self, len: usize) -> Result<&'de [u8]> {
         let (bytes, rest) = self
@@ -438,19 +271,6 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> Decoder<'de, COMPACT, RELOC
             .ok_or_else(|| Error(io::ErrorKind::UnexpectedEof.into()))?;
         self.0 = rest;
         Ok(*bytes)
-    }
-
-    #[inline]
-    fn varint(&mut self, width: usize) -> Result<u128> {
-        let [tag] = self.take_array()?;
-        match tag {
-            0..=250 => Ok(u128::from(tag)),
-            251 if width >= 2 => Ok(u16::from_le_bytes(self.take_array()?).into()),
-            252 if width >= 4 => Ok(u32::from_le_bytes(self.take_array()?).into()),
-            253 if width >= 8 => Ok(u64::from_le_bytes(self.take_array()?).into()),
-            254 if width >= 16 => Ok(u128::from_le_bytes(self.take_array()?)),
-            _ => Err(invalid("invalid compact integer tag")),
-        }
     }
 
     #[inline]
@@ -478,46 +298,21 @@ macro_rules! deserialize_number {
             visitor.$visit(<$ty>::from_le_bytes(self.take_array()?))
         }
     };
-    ($method:ident, $visit:ident, $ty:ty, unsigned) => {
-        #[inline]
-        fn $method<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-            let value = if COMPACT {
-                self.varint(size_of::<$ty>())? as $ty
-            } else {
-                <$ty>::from_le_bytes(self.take_array()?)
-            };
-            visitor.$visit(value)
-        }
-    };
-    ($method:ident, $visit:ident, $ty:ty, $unsigned:ty) => {
-        #[inline]
-        fn $method<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-            let value = if COMPACT {
-                let zigzag = self.varint(size_of::<$unsigned>())? as $unsigned;
-                ((zigzag >> 1) as $ty) ^ -((zigzag & 1) as $ty)
-            } else {
-                <$ty>::from_le_bytes(self.take_array()?)
-            };
-            visitor.$visit(value)
-        }
-    };
 }
 
-impl<'de, const COMPACT: bool, const RELOCATE: bool> de::Deserializer<'de>
-    for &mut Decoder<'de, COMPACT, RELOCATE>
-{
+impl<'de> de::Deserializer<'de> for &mut Decoder<'de> {
     type Error = Error;
 
     deserialize_number!(deserialize_u8, visit_u8, u8);
-    deserialize_number!(deserialize_u16, visit_u16, u16, unsigned);
-    deserialize_number!(deserialize_u32, visit_u32, u32, unsigned);
-    deserialize_number!(deserialize_u64, visit_u64, u64, unsigned);
-    deserialize_number!(deserialize_u128, visit_u128, u128, unsigned);
+    deserialize_number!(deserialize_u16, visit_u16, u16);
+    deserialize_number!(deserialize_u32, visit_u32, u32);
+    deserialize_number!(deserialize_u64, visit_u64, u64);
+    deserialize_number!(deserialize_u128, visit_u128, u128);
     deserialize_number!(deserialize_i8, visit_i8, i8);
-    deserialize_number!(deserialize_i16, visit_i16, i16, u16);
-    deserialize_number!(deserialize_i32, visit_i32, i32, u32);
-    deserialize_number!(deserialize_i64, visit_i64, i64, u64);
-    deserialize_number!(deserialize_i128, visit_i128, i128, u128);
+    deserialize_number!(deserialize_i16, visit_i16, i16);
+    deserialize_number!(deserialize_i32, visit_i32, i32);
+    deserialize_number!(deserialize_i64, visit_i64, i64);
+    deserialize_number!(deserialize_i128, visit_i128, i128);
     deserialize_number!(deserialize_f32, visit_f32, f32);
     deserialize_number!(deserialize_f64, visit_f64, f64);
 
@@ -587,18 +382,9 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> de::Deserializer<'de>
     #[inline]
     fn deserialize_newtype_struct<V: de::Visitor<'de>>(
         self,
-        name: &'static str,
+        _: &'static str,
         visitor: V,
     ) -> Result<V::Value> {
-        if RELOCATE {
-            let ordinal = crate::relocate::relocated(name, || {
-                u32::deserialize(&mut *self).map_err(|error| error.0)
-            });
-            if let Some(ordinal) = ordinal {
-                use de::IntoDeserializer;
-                return visitor.visit_newtype_struct(ordinal.map_err(Error)?.into_deserializer());
-            }
-        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -661,14 +447,12 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> de::Deserializer<'de>
     }
 }
 
-struct Fields<'a, 'de, const COMPACT: bool, const RELOCATE: bool> {
-    decoder: &'a mut Decoder<'de, COMPACT, RELOCATE>,
+struct Fields<'a, 'de> {
+    decoder: &'a mut Decoder<'de>,
     remaining: usize,
 }
 
-impl<'de, const COMPACT: bool, const RELOCATE: bool> de::SeqAccess<'de>
-    for Fields<'_, 'de, COMPACT, RELOCATE>
-{
+impl<'de> de::SeqAccess<'de> for Fields<'_, 'de> {
     type Error = Error;
 
     #[inline]
@@ -689,9 +473,7 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> de::SeqAccess<'de>
     }
 }
 
-impl<'de, const COMPACT: bool, const RELOCATE: bool> de::MapAccess<'de>
-    for Fields<'_, 'de, COMPACT, RELOCATE>
-{
+impl<'de> de::MapAccess<'de> for Fields<'_, 'de> {
     type Error = Error;
 
     #[inline]
@@ -710,9 +492,7 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> de::MapAccess<'de>
     }
 }
 
-impl<'de, const COMPACT: bool, const RELOCATE: bool> de::EnumAccess<'de>
-    for &mut Decoder<'de, COMPACT, RELOCATE>
-{
+impl<'de> de::EnumAccess<'de> for &mut Decoder<'de> {
     type Error = Error;
     type Variant = Self;
 
@@ -726,9 +506,7 @@ impl<'de, const COMPACT: bool, const RELOCATE: bool> de::EnumAccess<'de>
     }
 }
 
-impl<'de, const COMPACT: bool, const RELOCATE: bool> de::VariantAccess<'de>
-    for &mut Decoder<'de, COMPACT, RELOCATE>
-{
+impl<'de> de::VariantAccess<'de> for &mut Decoder<'de> {
     type Error = Error;
 
     fn unit_variant(self) -> Result {

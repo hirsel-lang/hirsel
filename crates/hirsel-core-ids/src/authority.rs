@@ -16,21 +16,7 @@ pub enum AuthorityVerdict {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReachedKinds(Vec<&'static str>);
 
-pub fn names(mask: u32) -> Vec<&'static str> {
-    GRANT_NAMES
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
-        .collect()
-}
-
 impl ReachedKinds {
-    pub fn from_mask(mask: u32) -> Option<Self> {
-        let kinds = names(mask);
-        (!kinds.is_empty() && kinds.len() == mask.count_ones() as usize).then_some(Self(kinds))
-    }
-
     pub fn names(&self) -> &[&'static str] {
         &self.0
     }

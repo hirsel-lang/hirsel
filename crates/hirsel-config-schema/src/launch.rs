@@ -38,7 +38,7 @@ const ROOT_MIN: u64 = 288;
 const TIME_MS_MAX: u64 = u64::MAX / 1_000_000;
 pub const DEVELOPMENT_ROOT: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_NATIVE_INSTANCE_LIMIT: u32 = 65_536;
-pub const DEV_PLACE_ROOT: u64 = 1536 * 1024 * 1024;
+const DEV_PLACE_ROOT: u64 = 1536 * 1024 * 1024;
 pub const TEST_DEFAULT_ROOT: u64 = 64 * 1024 * 1024;
 pub const PLACE_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
 pub const PLACE_TIMEOUT_MS: u64 = 10_000;
@@ -62,11 +62,6 @@ pub const NATIVE_INSTANCE_LIMIT: Number = Number {
     omitted: "",
     effect: "Bounds the number of reached instances in one source-native entry walk. Applies to build, run, native test, source tape replay and debug bundle. Recursive instantiation has its own bound.",
 };
-pub fn native_instance_limit(assignments: &mut Assignments) -> Result<usize, String> {
-    Ok(assignments
-        .number(NATIVE_INSTANCE_LIMIT)?
-        .unwrap_or(u64::from(DEFAULT_NATIVE_INSTANCE_LIMIT)) as usize)
-}
 pub const STACK_RESERVE: Number = Number {
     key: "build.stack.reserve_bytes",
     unit: "bytes",
@@ -85,16 +80,6 @@ pub const BUILD_WORKERS: Number = Number {
     omitted: "Defaults to max(1, C - P), where C is the CPUs the process may run on when it starts and P is the pinned foreign interfaces in its reach.",
     effect: "Sets the worker count of a standalone executable's unit pool. Absent from the executable's identity, the recipe and every pass key. Recipes and embedded images ignore the manifest's worker count and refuse explicit assignments. Place launches use their host's worker settings.",
 };
-pub fn stack_reserve(value: Option<u64>, page: u64) -> Result<u64, String> {
-    let bytes = STACK_RESERVE.check(value.or(STACK_RESERVE.default).unwrap())?;
-    if !hirsel_core_layout::stack::admits_reservation(bytes, page) {
-        return Err(format!(
-            "{}: {bytes} is not a whole number of {page}-byte target pages",
-            STACK_RESERVE.key
-        ));
-    }
-    Ok(bytes)
-}
 pub const TEST_ROOT: Number = Number {
     key: "tests.root_limit",
     unit: "bytes",
@@ -808,7 +793,7 @@ pub const NUMERIC: &[Number] = &[
     FETCH_WORKERS,
     WORKER_SILENCE,
 ];
-pub const RECORDING: &str = "build.recording";
+const RECORDING: &str = "build.recording";
 pub const OPERATOR_LISTEN: &str = "host.operator_listen";
 pub const FLEET_LISTEN: &str = "host.fleet.listen";
 pub const BUCKET_CRED: &str = "host.bucket.cred";
@@ -816,29 +801,6 @@ pub const JOURNAL: &str = "host.journal";
 pub const JOURNAL_OP_MS: &str = "host.journal.op_ms";
 pub const JOURNAL_LANES: &str = "host.journal.lanes";
 pub const JOURNAL_JANITOR_SHARE: &str = "host.journal.janitor_share";
-
-pub enum RootLimit {
-    Development,
-    Release,
-    AdHocTest,
-}
-
-pub fn root_limit(value: Option<u64>, scope: RootLimit) -> Result<u64, String> {
-    match (value, scope) {
-        (Some(value), RootLimit::AdHocTest) => TEST_ROOT.check(value),
-        (Some(value), _) => BUILD_ROOT.check(value),
-        (None, RootLimit::Development) => Ok(DEVELOPMENT_ROOT),
-        (None, RootLimit::Release) => Err(format!(
-            "{key} is required for release builds\n  \
-             pass --set {key}={DEVELOPMENT_ROOT} or write build: Some(Build(root_limit: Some({DEVELOPMENT_ROOT}))) in hirsel.hcfg\n  \
-             (a development build defaults to {DEVELOPMENT_ROOT} bytes)",
-            key = BUILD_ROOT.key
-        )),
-        (None, RootLimit::AdHocTest) => {
-            Err(format!("{} is required for ad hoc tests", TEST_ROOT.key))
-        }
-    }
-}
 
 pub const LAUNCHER_FRAME: u64 = 16 << 20;
 

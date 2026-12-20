@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::{self, Write};
 
-pub const OUTPUT_ENV: &str = "HIRSEL_LAW_REPORT";
 pub const WORKER_OUTPUT_ENV: &str = "HIRSEL_LAW_WORKER_REPORT";
 pub const WORKER_ID_ENV: &str = "HIRSEL_LAW_WORKER_ID";
 pub const WORKER_START_ENV: &str = "HIRSEL_LAW_WORKER_START_NS";
@@ -58,7 +57,7 @@ fn push_fields(line: &mut String, fields: &[(&str, &str)]) {
     line.push_str("}\n");
 }
 
-pub fn append(mut output: &File, line: &str) -> io::Result<()> {
+fn append(mut output: &File, line: &str) -> io::Result<()> {
     loop {
         match output.write(line.as_bytes()) {
             Ok(written) if written == line.len() => return Ok(()),

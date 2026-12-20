@@ -7,20 +7,19 @@ pub use release::compiler_installation;
 
 pub const REGISTRATION: &str = "hirsel-core-toolchain.json";
 pub const PACKAGES: &str = "core-packages";
-pub const COMPUTE: &str = "compute";
 pub const LINK_KIT: &str = "link/kit";
 pub const LIBEXEC: &str = "libexec/hirsel";
 pub const SOURCE_WORKER: &str = "hirsel-read-source";
 pub const GUEST_WORKER: &str = "hirsel-guest";
 /// The record of the release an installed toolchain root holds.
-pub const BUILD_RECORD: &str = "hirsel-build.json";
+const BUILD_RECORD: &str = "hirsel-build.json";
 
 pub fn under(path: &str, directory: &str) -> bool {
     path.strip_prefix(directory)
         .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-pub fn libexec_prefix(directory: &Path) -> Option<&Path> {
+fn libexec_prefix(directory: &Path) -> Option<&Path> {
     directory
         .ancestors()
         .nth(2)
