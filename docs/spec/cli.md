@@ -1110,6 +1110,13 @@ parse, resolution and materialized instances of a package that several
 members supply are made once, and their check, instance walk, code generation
 and link run on the `HIRSEL_JOBS` threads at once.
 
+`hirsel test --all --exact TEST --expect-try-sends DEFINITION=N` runs one local
+Linux Direct test without reading or writing cached verdicts. Both paths are
+fully qualified. The test must pass and make exactly `N` explicit
+`channel.try_send` calls on channels created in `DEFINITION`. The count includes
+unsuccessful attempts and excludes blocking sends. `N` must be positive.
+An unknown or ambiguous channel creator is refused.
+
 `hirsel test --all --workspace --exact DEFINITION` routes each fully qualified definition to
 its workspace member by package name and major version. Repeat `--exact` to select tests
 in one or several members. Repeating a definition selects it once. Members with no
