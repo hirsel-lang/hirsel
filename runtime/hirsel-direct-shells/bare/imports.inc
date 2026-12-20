@@ -42,3 +42,6 @@ struct ExecResource {
     next: u64, key: u64, kind: u64, port: u64, target: u64, cached: u64,
     id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4]
 }
+extern fn hirsel_core_provide_exec(ctx: u64, n: u64, site: u64) -> Outcome noalloc
+extern fn hirsel_core_process_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
+extern fn hirsel_core_provide_random_tape(ctx: u64, src: u64, site: u64) -> Outcome noalloc

@@ -255,6 +255,26 @@ pointers. TLS keys are borrowed Secret designations.
 | 242 | 1 | launcher_take_listener | role | Listener or 0 | 0 |
 | 242 | 2 | launcher_take_stream | role | Socket or 0 | 0 |
 | 242 | 3 | launcher_take_udp | role | UdpSocket or 0 | 0 |
+| 243 | 0 | connect_probe | address* | 1 if allowed, 0 otherwise | 0 |
+| 243 | 1 | launch_word | index | launch word or 0 | 0 |
+| 243 | 2 | launch_emit | byte count | 1 on complete write, 0 on failure | 0 |
+
+The global ELF function `hirsel_core_launch_io` marks modes 1 and 2 for
+trusted Runner calls. The two scalar arguments occupy `handle` and
+`operand`. Mode 1 takes a field and index. Mode 2 takes a data pointer
+and byte count, writes to fd 1, and retries interrupted and partial writes.
+Both return zero in `error` and `written`. Mode 0 retains the Net handle.
+
+`hirsel_core_os_run` borrows the launcher's argument views (excluding the
+executable), target view and optional 32-byte revision through task teardown.
+It consumes the [private prefix](../../docs/spec/launch.md) and exposes the
+remaining arguments verbatim through `args_len` and `args_get`. An explicit
+`--hirsel-n-place=16777216` sets field 16 even though field 0 then equals
+the default. Describe sets field 5. Preview also supplies fields 6–8 from
+stdin, bounded by the allowance. Place Store and Prepare paths must match
+the first supplied directory. Unknown fields, out-of-range byte indices
+and absent metadata (including image digest, retention and embedded input)
+return zero. No additional import slot is required.
 
 The global ELF function `hirsel_core_launcher_right_io` marks op 242 for
 trusted Runner calls on Linux. Pass the index in `handle` and the scalar
