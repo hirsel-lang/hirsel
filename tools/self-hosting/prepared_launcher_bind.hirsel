@@ -1836,3 +1836,151 @@ pub fn serve_git_inspector(
         Error(msg) => sh_err(1, msg),
     }
 }
+
+fn component_dir(path: String) -> Result[Dir, String] waits {
+    let (dir, _, _) = prepared_run.readonly_dir(path) ?=> |_| "cannot open \(path)"
+    Ok(dir)
+}
+
+fn component_capture(path: String, data: bool) -> Result[(Bytes, String), String] waits {
+    let mut member = "."
+    let root = if data {
+        let Some((parent, name)) = string.rsplit_once(path, "/") else {
+            return Error("expected workspace member path")
+        }
+        member = clone(name)
+        component_dir(parent)?
+    } else {
+        component_dir(path)?
+    }
+    let mut entries: List[
+        (String, Bytes),
+    ] = [("hirsel.hcfg", read_regular_bounded(root, "hirsel.hcfg", SOURCE_FILE_LIMIT_BYTES)?)]
+    let mut issue: Option[check.ManifestIssue] = None
+    let plan = check.capture_located(
+        frame_capture(entries),
+        member,
+        false,
+        false,
+        false,
+        false,
+        false,
+        mut issue,
+    )?
+    for name in plan.paths {
+        if name != "hirsel.lock" {
+            let raw = read_regular_bounded(root, name, SOURCE_FILE_LIMIT_BYTES)?
+            list.push(mut entries, (clone(name), take raw))
+        }
+    }
+    let lock = check.component_lock(frame_capture(entries), member)?
+    list.push(mut entries, ("hirsel.lock", take lock))
+    let sources = check.capture_located(
+        frame_capture(entries),
+        member,
+        false,
+        false,
+        false,
+        false,
+        true,
+        mut issue,
+    )?
+    for name in sources.paths {
+        let raw = read_regular_bounded(root, name, SOURCE_FILE_LIMIT_BYTES)?
+        list.push(mut entries, (clone(name), take raw))
+    }
+    Ok((frame_capture(entries), take member))
+}
+
+fn component_standard(path: String) -> Result[Bytes, String] waits {
+    let lib = component_dir("\(path)/std")?
+    let core_dir = component_dir("\(path)/core")?
+    let manifest = read_regular_bounded(lib, "hirsel.hcfg", SOURCE_FILE_LIMIT_BYTES)?
+    let doc = source.hcfg.read(clone(manifest), source.hcfg.limits()) ?=> |_| "invalid std manifest"
+    let mut entries: List[(String, Bytes)] = [("hirsel.hcfg", take manifest)]
+    for (name, _) in hcfg_read_sources(doc, source.hcfg.root())? {
+        let raw = read_regular_bounded(lib, name, SOURCE_FILE_LIMIT_BYTES)?
+        list.push(mut entries, (clone(name), take raw))
+    }
+    for name in [
+        "verify_hash",
+        "verify_field",
+        "verify_ecdsa",
+        "p256",
+        "p384",
+        "verify_ed",
+        "ed25519",
+        "verify_rsa",
+        "rsa",
+    ] {
+        let raw = read_regular_bounded(core_dir, "\(name).hirsel", SOURCE_FILE_LIMIT_BYTES)?
+        list.push(mut entries, ("core@1/\(name).hirsel", take raw))
+    }
+    Ok(frame_capture(entries))
+}
+
+fn component_output(d: Dir, path: String) -> Result[String, String] waits {
+    if !string.starts_with(path, "/") {
+        return Ok(clone(path))
+    }
+    let here = prepared_run.dir_identity(d, ".") ?=> |_| "cannot identify workspace"
+    let b = string.as_bytes(path)
+    for i in 1u64 .. list.len(b) {
+        if b[i] != b'/' {
+            continue
+        }
+        let (
+            _,
+            dev,
+            ino,
+        ) = prepared_run.readonly_dir(string.slice(path, 0, i)) ?=> |_| "cannot open output parent"
+        if (dev, ino) == here {
+            return Ok(clone(string.slice(path, i + 1, list.len(b))))
+        }
+    }
+    Error("closed component output outside workspace")
+}
+
+pub fn emit_component(d: Dir, t: Dir, words: List[String]) -> Result[(), String] waits {
+    if list.len(words) != 16
+        || words[2] != "--emit"
+        || words[3] != "module"
+        || words[4] != "--backend"
+        || words[6] != "--target"
+        || words[8] != "--source-core"
+        || words[9] != "--source-std"
+        || words[10] != "--libraries"
+        || words[12] != "--store"
+        || string.is_empty(words[13])
+        || words[14] != "-o" {
+        return Error("invalid closed component request")
+    }
+    if (words[5] != "cranelift" && words[5] != "llvm") || words[7] != "x86_64-unknown-linux-gnu" {
+        return Error("unsupported closed component target or backend")
+    }
+    let dest = component_output(d, words[15])?
+    let pkg = component_dir(words[1])?
+    let manifest = read_regular_bounded(pkg, "hirsel.hcfg", SOURCE_FILE_LIMIT_BYTES)?
+    let doc = source.hcfg.read(take manifest, source.hcfg.limits())
+        ?=> |_| "invalid component manifest"
+    let Some(node) = hcfg_find_field(doc, source.hcfg.root(), "name") else {
+        return Error("missing component package name")
+    }
+    let row = match hcfg_string_literal(doc, node) {
+        Some("hirsel.ai/guest_eval") => native.DataDecode,
+        Some("hirsel.ai/release_zstd") => native.ReleaseZstd,
+        _ => return Error("unexpected closed component package"),
+    }
+    let (raw, member) = component_capture(words[1], row == native.DataDecode)?
+    let input = check.member_input(raw, member, component_standard(words[11])?)?
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+        ?=> |f| driver_call.format_fault(input.text, input.units, clone(f))
+    let (shell, _) = prepared_run.load_shell(t) ?=> |_| "invalid target shell"
+    standalone.bind_target(mut m, shell) ?=> |_| "invalid target"
+    let checked = check.check_entry(mut m, Some(check.eval_library_entry(input)))
+        ?=> |r| driver_call.format_refusal(m, r)
+    let object = native.closed_component(m, take checked, input.selected, row)
+        ?=> |why| driver_call.place(input.text, input.units, why)
+    atomic_write_rel(d, dest, object)
+}

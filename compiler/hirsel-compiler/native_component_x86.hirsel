@@ -1,0 +1,610 @@
+type ComponentText {
+    code: Bytes,
+    labels: Map[String, u64],
+    patches: List[(u64, String)],
+    imports: List[(u64, u32)],
+}
+
+fn component_label(mut a: ComponentText, take name: String) {
+    map.insert(mut a.labels, take name, list.len(a.code))
+}
+
+fn component_ref(mut a: ComponentText, take name: String) {
+    list.push(mut a.patches, (list.len(a.code), take name))
+    list.put_word_le(mut a.code, 0u32)
+}
+
+fn provider_call(mut a: ComponentText, index: u32) {
+    list.push(mut a.imports, (list.len(a.code), index))
+    list.put_word_le(mut a.code, 0u32)
+}
+
+fn component_patch(mut code: Bytes, field: u64, dest: u64) -> Result[(), String] {
+    if list.len(code) > 2147483647 || field + 4 > list.len(code) || dest > list.len(code) {
+        return Error("component displacement outside image")
+    }
+    let delta = int.narrow::[u64, i64](dest) - int.narrow::[u64, i64](field + 4)
+    list.set_word_le(mut code, field, int.narrow::[i64, i32](delta))
+    Ok(())
+}
+
+fn component_bindings(
+    a: ComponentText,
+    row: ClosedComponent,
+    first: u32,
+) -> Map[member.Symbol, u64] {
+    let mut bindings: Map[member.Symbol, u64] = map.new()
+    if row == DataDecode {
+        let callbacks: List[String] = ["admit", "emit", "mirror"]
+        for i in 0u64 .. list.len(callbacks) {
+            map.insert(
+                mut bindings,
+                member.Function(first + int.narrow(i)),
+                option.unwrap(option.copied(map.get(a.labels, callbacks[i]))),
+            )
+        }
+    }
+    let names = direct.runtime_names()
+    for i in 0u64 .. list.len(names) {
+        let name = match names[i] {
+            "list_new" => "list_new",
+            "list_reserve" => "reserve",
+            "map_alloc" => "allocate",
+            "free" => "release",
+            "free_list" => "free_list",
+            _ => continue,
+        }
+        let offset = option.unwrap(option.copied(map.get(a.labels, name)))
+        map.insert(mut bindings, member.Runtime(direct.FIRST_RUNTIME + int.narrow(i)), offset)
+    }
+    let host_ops = direct.host_names()
+    for i in 0u64 .. list.len(host_ops) {
+        if host_ops[i] == "static_base" {
+            let at = option.unwrap(option.copied(map.get(a.labels, "static_base")))
+            map.insert(mut bindings, member.Runtime(direct.HOST_FIRST + int.narrow(i)), at)
+        }
+    }
+    let tick = option.unwrap(option.copied(map.get(a.labels, "tick")))
+    map.insert(mut bindings, member.Runtime(direct.TASK_FIRST + 7), tick)
+    take bindings
+}
+
+fn component_image(
+    row: ClosedComponent,
+    c: check.Checked,
+    root: u32,
+    state: u64,
+    members: List[member.Member],
+) -> Result[Bytes, String] {
+    let mut a = ComponentText(code: [], labels: map.new(), patches: [], imports: [])
+    let headers = 32 + c.static_count * 24
+    let size = headers + 8192 + state
+    if size > 2147483647 {
+        return Error("component state too large")
+    }
+    let first: u32 = int.narrow(list.len(c.signatures))
+    component_entry(
+        mut a,
+        row == DataDecode,
+        int.narrow(headers),
+        int.narrow(size),
+        int.narrow(c.static_count),
+        first,
+    )
+    let bindings = component_bindings(a, row, first)
+    if let Error((i, fault)) = direct_check.component_references(members, bindings) {
+        return Error(direct_error.member_ref_error("component", members, i, fault))
+    }
+    let mut targets = clone(bindings)
+    let mut calls: List[(u64, member.Symbol)] = []
+    let names = direct.runtime_names()
+    for item in members {
+        let sym = item.header.origin
+        if let member.Runtime(id) = sym {
+            if option.is_some(map.get(bindings, sym)) {
+                continue
+            }
+            if id < direct.FIRST_RUNTIME {
+                return Error("unbound runtime operation")
+            }
+            let k: u64 = int.widen(id - direct.FIRST_RUNTIME)
+            if k < list.len(names) {
+                match names[k] {
+                    "list_at"
+                        | "narrow"
+                        | "same_bytes"
+                        | "utf8_valid"
+                        | "move_bytes"
+                        | "hex_bytes"
+                        | "sha256_blocks"
+                        | "xxh3_short"
+                        | "xxh3_stripes"
+                        | "xxh3_blocks"
+                        | "ct_barrier"
+                        | "ct_eq_fixed"
+                        | "fail_status" => {},
+                    other => if !string.starts_with(other, "f32_")
+                        && !string.starts_with(other, "f64_") {
+                        return Error("operation outside closed component: \(other)")
+                    },
+                }
+            }
+        }
+        if option.is_some(map.get(targets, sym)) {
+            return Error("duplicate component symbol")
+        }
+        while list.len(a.code) % 16 != 0 {
+            list.push(mut a.code, 0x90)
+        }
+        map.insert(mut targets, sym, list.len(a.code))
+        if sym == member.Function(root) {
+            component_label(mut a, "root")
+        }
+        if let member.Function(_) = sym {
+            // Check the prospective stack pointer before opening the frame.
+            if item.exec.frame > 524288 {
+                return Error("component frame too large")
+            }
+            list.append(mut a.code, b"\x48\x8d\x84\x24")
+            list.put_word_le(mut a.code, -int.narrow::[u64, i32](item.exec.frame + 8))
+            list.append(mut a.code, b"\x49\x3b\x46\x28\x0f\x82")
+            component_ref(mut a, "failed")
+            if row == ReleaseZstd {
+                list.append(mut a.code, b"\x49\x83\x6e\x20\x01\x0f\x82")
+                component_ref(mut a, "exhausted")
+            }
+        }
+        for r in item.refs {
+            if r.kind != member.CallRel32
+                || r.section != 0
+                || r.addend != -4
+                || r.pc != member.FieldStart {
+                return Error("nonlocal component relocation")
+            }
+            list.push(mut calls, (list.len(a.code) + r.field, r.target))
+        }
+        list.append(mut a.code, item.bytes)
+    }
+    component_label(mut a, "statics")
+    list.append(mut a.code, c.statics)
+    for (field, name) in a.patches {
+        let Some(at) = map.get(a.labels, name) else {
+            return Error("missing adapter label \(name)")
+        }
+        component_patch(mut a.code, field, at)?
+    }
+    for (field, sym) in calls {
+        let Some(at) = map.get(targets, sym) else {
+            return Error("unresolved component call")
+        }
+        component_patch(mut a.code, field, at)?
+    }
+    component_elf(row, a.code, a.imports)
+}
+
+fn component_elf(
+    row: ClosedComponent,
+    code: Bytes,
+    imports: List[(u64, u32)],
+) -> Result[Bytes, String] {
+    let required = providers(row)
+    let mut names: Bytes = [0]
+    let text = add_name(mut names, ".text")
+    let rela = add_name(mut names, ".rela.text")
+    let sym = add_name(mut names, ".symtab")
+    let strings = add_name(mut names, ".strtab")
+    let stack = add_name(mut names, ".note.GNU-stack")
+    let entry = add_name(
+        mut names,
+        match row {
+            DataDecode => "hirsel_data_decode_component",
+            ReleaseZstd => "hirsel_release_zstd_v1",
+        },
+    )
+    let mut symbols: Bytes = []
+    symbol(mut symbols, 0, 0, 0, 0)
+    symbol(mut symbols, entry, 0x12, 1, list.len(code))
+    for name in required {
+        symbol(mut symbols, add_name(mut names, name), 0x10, 0, 0)
+    }
+    let mut used: Map[u32, bool] = map.new()
+    let mut relocations: Bytes = []
+    let mut end = 0u64
+    for (at, index) in imports {
+        if int.widen(index) >= list.len(required)
+            || at <= end
+            || at + 4 > list.len(code)
+            || code[at - 1] != 0xe8
+            || list.word_le::[u32](code, at) != 0 {
+            return Error("invalid component provider call")
+        }
+        end = at + 4
+        map.insert(mut used, index, true)
+        list.put_word_le(mut relocations, at)
+        list.put_word_le(mut relocations, 4u32)
+        list.put_word_le(mut relocations, index + 2)
+        list.put_word_le(mut relocations, -4i64)
+    }
+    if map.len(used) != list.len(required) {
+        return Error("missing component provider")
+    }
+    let rel = (64 + list.len(code) + 7) / 8 * 8
+    let table = rel + list.len(relocations)
+    let strs = table + list.len(symbols)
+    let sh = (strs + list.len(names) + 7) / 8 * 8
+    let mut b =
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x3e\x00\x01\x00\x00\x00"
+    list.fill(mut b, 16, 0)
+    list.put_word_le(mut b, sh)
+    list.put_word_le(mut b, 0u32)
+    for word in [64u16, 0u16, 0u16, 64u16, 6u16, 4u16] {
+        list.put_word_le(mut b, word)
+    }
+    list.append(mut b, code)
+    list.fill(mut b, rel - list.len(b), 0)
+    list.append(mut b, relocations)
+    list.append(mut b, symbols)
+    list.append(mut b, names)
+    list.fill(mut b, sh - list.len(b) + 64, 0)
+    section(mut b, text, 1, 6, 64, list.len(code), 0, 0, 16, 0)
+    section(mut b, rela, 4, 0, rel, list.len(relocations), 3, 1, 8, 24)
+    section(mut b, sym, 2, 0, table, list.len(symbols), 4, 1, 8, 24)
+    section(mut b, strings, 3, 0, strs, list.len(names), 0, 0, 1, 0)
+    section(mut b, stack, 1, 0, sh, 0, 0, 0, 1, 0)
+    Ok(take b)
+}
+
+// r14 points at the per-call frame. The first token owns the literal headers,
+// the Direct state and the retained codec. The provider owns every backing.
+// Frame words +0..56 are owner, call, reply, token, remaining work, stack floor,
+// virtual static base and accounting page. +64 and +72 survive provider calls.
+// Borrowed list headers and Direct overflow arguments start at +80.
+fn component_entry(
+    mut a: ComponentText,
+    data: bool,
+    headers: u32,
+    size: u32,
+    literals: u32,
+    first: u32,
+) {
+    list.append(
+        mut a.code,
+        b"\x55\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x81\xec\x38\x01\x00\x00\x49\x89\xe6\x49\x89\x7e\x08\x49\x89\x76\x10\x48\x8b\x07\x49\x89\x06\x31\xc0\x49\x89\x46\x18\x48\x8d\x84\x24\x00\x00\xf8\xff\x49\x89\x46\x28",
+    )
+    if data {
+        list.append(
+            mut a.code,
+            b"\x31\xc0\x48\x89\x06\x48\x89\x46\x08\x48\x89\x46\x10\x48\x89\x46\x18\x49\xc7\x46\x20\xff\xff\xff\xff\xe9",
+        )
+        component_ref(mut a, "fresh")
+    } else {
+        list.append(
+            mut a.code,
+            b"\x48\x89\xfb\x48\x89\xf7\x31\xc0\xb9\x06\x00\x00\x00\xf3\x48\xab\x48\x8b\x43\x48\x49\x89\x46\x20\x48\x83\x3b\x00\x0f\x84",
+        )
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x48\x8b\x43\x50\x48\xff\xc8\x48\x83\xf8\x04\x0f\x87")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x48\x81\x7b\x20\x00\x00\x02\x00\x0f\x87")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x48\x81\x7b\x28\x00\x00\x02\x00\x0f\x87")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x48\x83\x7b\x20\x00\x0f\x84")
+        component_ref(mut a, "check_output")
+        list.append(mut a.code, b"\x48\x83\x7b\x10\x00\x0f\x84")
+        component_ref(mut a, "invalid")
+        component_label(mut a, "check_output")
+        list.append(mut a.code, b"\x48\x83\x7b\x28\x00\x0f\x84")
+        component_ref(mut a, "validated")
+        list.append(mut a.code, b"\x48\x83\x7b\x18\x00\x0f\x84")
+        component_ref(mut a, "invalid")
+        component_label(mut a, "validated")
+        list.append(mut a.code, b"\x48\x8b\x7b\x08\x48\x85\xff\x0f\x85")
+        component_ref(mut a, "existing")
+        list.append(mut a.code, b"\x83\x7b\x50\x05\x0f\x84")
+        component_ref(mut a, "closed")
+        list.append(mut a.code, b"\x83\x7b\x50\x02\x0f\x87")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\xe9")
+        component_ref(mut a, "fresh")
+        component_label(mut a, "existing")
+        list.append(mut a.code, b"\x48\x8b\x03\x48\x39\x07\x0f\x85")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x48\x39\x7f\x08\x0f\x85")
+        component_ref(mut a, "invalid")
+        list.append(mut a.code, b"\x49\x89\x7e\x18\x83\x7b\x50\x05\x0f\x84")
+        component_ref(mut a, "closed")
+        list.append(mut a.code, b"\xe9")
+        component_ref(mut a, "setup")
+        component_label(mut a, "invalid")
+        list.append(mut a.code, b"\xb8\x1f\x00\x00\x00\xe9")
+        component_ref(mut a, "answer")
+        component_label(mut a, "closed")
+        list.append(mut a.code, b"\xb8\x05\x00\x00\x00\xe9")
+        component_ref(mut a, "destroy")
+    }
+    component_label(mut a, "fresh")
+    list.append(mut a.code, b"\x49\x8b\x3e\xbe")
+    list.put_word_le(mut a.code, size)
+    list.append(mut a.code, b"\xba\x08\x00\x00\x00\x49\x8d\x4e\x18\xe8")
+    provider_call(mut a, 0)
+    list.append(mut a.code, b"\x84\xc0\x0f\x85")
+    component_ref(mut a, "capacity")
+    list.append(mut a.code, b"\x49\x8b\x7e\x18\x48\x85\xff\x0f\x84")
+    component_ref(mut a, "capacity")
+    list.append(mut a.code, b"\x48\x89\xfb\xb9")
+    list.put_word_le(mut a.code, size)
+    list.append(
+        mut a.code,
+        b"\x31\xc0\xf3\xaa\x48\x89\xdf\x49\x8b\x06\x48\x89\x07\x48\x89\x7f\x08\x48\x8d\x97",
+    )
+    list.put_word_le(mut a.code, headers)
+    list.append(mut a.code, b"\x48\x8d\x35")
+    component_ref(mut a, "statics")
+    list.append(mut a.code, b"\xb9")
+    list.put_word_le(mut a.code, literals)
+    list.append(mut a.code, b"\x85\xc9\x0f\x84")
+    component_ref(mut a, "setup")
+    component_label(mut a, "headers")
+    list.append(
+        mut a.code,
+        b"\x48\x83\xea\x18\x8b\x06\x44\x8b\x46\x04\x48\x83\xc6\x08\x48\x89\x32\x48\x89\x42\x08\x4c\x89\x42\x10\x48\x83\xc0\x07\x48\x83\xe0\xf8\x48\x01\xc6\xff\xc9\x0f\x85",
+    )
+    component_ref(mut a, "headers")
+    // Direct static addresses grow down from the end of the literal headers.
+    component_label(mut a, "setup")
+    list.append(mut a.code, b"\x48\x8d\x87")
+    list.put_word_le(mut a.code, headers)
+    list.append(
+        mut a.code,
+        b"\x48\x8d\x90\x00\x10\xd0\xff\x49\x89\x56\x30\x48\x05\x00\x10\x00\x00\x49\x89\x46\x38\x49\x8b\x5e\x08",
+    )
+    if data {
+        // Limits, key and three scoped callbacks precede the overflow area (plan, ops, input, execute).
+        list.append(
+            mut a.code,
+            b"\x48\x8b\x43\x08\x48\x8b\x4b\x10\x49\x89\x46\x50\x49\x89\x4e\x58\x49\x89\x4e\x60\x49\x8d\x46\x50\x49\x89\x86\x98\x00\x00\x00\x48\x8b\x43\x18\x48\x8b\x4b\x20\x49\x89\x46\x68\x49\x89\x4e\x70\x49\x89\x4e\x78\x49\x8d\x46\x68\x49\x89\x86\xa0\x00\x00\x00\x48\x8b\x43\x28\x48\x8b\x4b\x30\x49\x89\x86\x80\x00\x00\x00\x49\x89\x8e\x88\x00\x00\x00\x49\x89\x8e\x90\x00\x00\x00\x49\x8d\x86\x80\x00\x00\x00\x49\x89\x86\xa8\x00\x00\x00\x0f\xb6\x83\xa0\x00\x00\x00\x49\x89\x86\xb0\x00\x00\x00\x48\x8d\x7b\x38\x48\x8d\xb3\x80\x00\x00\x00\x49\x8d\x96\xb8\x00\x00\x00\x49\x8d\x8e\xc8\x00\x00\x00\x4d\x8d\x86\xd8\x00\x00\x00\x4d\x8d\x8e\x98\x00\x00\x00\x48\xc7\x02",
+        )
+        list.put_word_le(mut a.code, first)
+        list.append(mut a.code, b"\x48\xc7\x01")
+        list.put_word_le(mut a.code, first + 1)
+        list.append(mut a.code, b"\x49\xc7\x00")
+        list.put_word_le(mut a.code, first + 2)
+        list.append(mut a.code, b"\x31\xc0\x48\x89\x42\x08\x48\x89\x41\x08\x49\x89\x40\x08\xe8")
+        component_ref(mut a, "root")
+        list.append(mut a.code, b"\x48\x85\xd2\x0f\x85")
+        component_ref(mut a, "failed")
+        list.append(mut a.code, b"\x49\x8b\x7e\x10\x4c\x89\x5f\x08\xe9")
+        component_ref(mut a, "destroy")
+        // Translate provider zero to true. A refusal writes the two capacity words at Reply+16.
+        component_label(mut a, "admit")
+        list.append(
+            mut a.code,
+            b"\x49\x8b\x56\x10\x48\x83\xc2\x10\x48\x89\xfe\x49\x8b\x3e\x48\x83\xec\x08\xe8",
+        )
+        provider_call(mut a, 2)
+        list.append(mut a.code, b"\x48\x83\xc4\x08\x84\xc0\x0f\x94\xc0\x0f\xb6\xc0\x31\xd2\xc3")
+        // SysV NativeBlock is 56 bytes. Expand the first argument from a borrowed header.
+        component_label(mut a, "emit")
+        list.append(
+            mut a.code,
+            b"\x48\x83\xec\x38\x48\x8b\x07\x48\x89\x04\x24\x48\x8b\x47\x08\x48\x89\x44\x24\x08\x48\x89\x74\x24\x10\x48\x89\x54\x24\x18\x48\x89\x4c\x24\x20\x4c\x89\x44\x24\x28\x4c\x89\x4c\x24\x30\x49\x8b\x3e\x48\x89\xe6\xe8",
+        )
+        provider_call(mut a, 3)
+        list.append(mut a.code, b"\x48\x83\xc4\x38\x84\xc0\x0f\x94\xc0\x0f\xb6\xc0\x31\xd2\xc3")
+        component_label(mut a, "mirror")
+        list.append(mut a.code, b"\x49\x8b\x46\x10\x48\x89\x78\x08\x31\xd2\xc3")
+        component_label(mut a, "capacity")
+        list.append(mut a.code, b"\xb8\x01\x00\x00\x00\xe9")
+        component_ref(mut a, "answer")
+        component_label(mut a, "failed")
+        list.append(mut a.code, b"\xb8\x04\x00\x00\x00\xe9")
+        component_ref(mut a, "destroy")
+        component_label(mut a, "exhausted")
+        list.append(mut a.code, b"\x49\xc7\x46\x20\x00\x00\x00\x00\xb8\x04\x00\x00\x00")
+    } else {
+        // Hidden result, session, output slot, input, op, then pledge and the two limits via r9.
+        list.append(
+            mut a.code,
+            b"\x48\x8d\xb0\x00\x10\x00\x00\x48\x8b\x43\x10\x49\x89\x46\x50\x48\x8b\x43\x20\x49\x89\x46\x58\x49\x89\x46\x60\x48\x8b\x43\x18\x49\x89\x46\x68\x49\xc7\x46\x70\x00\x00\x00\x00\x48\x8b\x43\x28\x49\x89\x46\x78\x49\x8d\x46\x68\x49\x89\x86\x80\x00\x00\x00\x49\x8d\xbe\x88\x00\x00\x00\x49\x8d\x96\x80\x00\x00\x00\x49\x8d\x4e\x50\x44\x8b\x43\x50\x4c\x8d\x4b\x30\xe8",
+        )
+        component_ref(mut a, "root")
+        list.append(mut a.code, b"\x48\x85\xd2\x0f\x85")
+        component_ref(mut a, "failed")
+        list.append(
+            mut a.code,
+            b"\x49\x8b\x5e\x08\x49\x8d\x46\x68\x49\x39\x86\x80\x00\x00\x00\x0f\x85",
+        )
+        component_ref(mut a, "failed")
+        list.append(mut a.code, b"\x48\x8b\x43\x18\x49\x39\x46\x68\x0f\x85")
+        component_ref(mut a, "failed")
+        list.append(mut a.code, b"\x48\x8b\x43\x28\x49\x39\x46\x78\x0f\x85")
+        component_ref(mut a, "failed")
+        list.append(mut a.code, b"\x49\x39\x46\x70\x0f\x87")
+        component_ref(mut a, "failed")
+        list.append(mut a.code, b"\x48\x8b\x43\x20\x49\x39\x86\x88\x00\x00\x00\x0f\x87")
+        component_ref(mut a, "failed")
+        list.append(
+            mut a.code,
+            b"\x49\x8b\x7e\x10\x41\x8b\x86\xa0\x00\x00\x00\x41\x8b\x8e\xa8\x00\x00\x00\x89\x4f\x2c\x83\xf8\x10\x0f\x83",
+        )
+        component_ref(mut a, "rejected")
+        list.append(mut a.code, b"\x49\x8b\x4e\x70\x49\x39\x8e\x90\x00\x00\x00\x0f\x85")
+        component_ref(mut a, "failed")
+        list.append(
+            mut a.code,
+            b"\x48\x89\x4f\x10\x49\x8b\x8e\x88\x00\x00\x00\x48\x89\x4f\x08\x49\x8b\x8e\x98\x00\x00\x00\x48\x89\x4f\x18\xe9",
+        )
+        component_ref(mut a, "keep")
+        component_label(mut a, "rejected")
+        list.append(mut a.code, b"\x49\x83\xbe\x90\x00\x00\x00\x00\x0f\x85")
+        component_ref(mut a, "failed")
+        component_label(mut a, "keep")
+        list.append(mut a.code, b"\x49\x8b\x4e\x18\x48\x89\x0f\xe9")
+        component_ref(mut a, "answer")
+        component_label(mut a, "capacity")
+        list.append(mut a.code, b"\xb8\x1c\x00\x00\x00\xe9")
+        component_ref(mut a, "answer")
+        component_label(mut a, "failed")
+        list.append(mut a.code, b"\xb8\x20\x00\x00\x00\xe9")
+        component_ref(mut a, "destroy")
+        component_label(mut a, "exhausted")
+        list.append(mut a.code, b"\x49\xc7\x46\x20\x00\x00\x00\x00\xb8\x1d\x00\x00\x00")
+    }
+    // A stack or work stop can jump here from any depth. Drain from the token, never the abandoned stack.
+    component_label(mut a, "destroy")
+    list.append(mut a.code, b"\x4c\x89\xf4\x41\x89\x46\x40\x49\x8b\x5e\x18\x48\x85\xdb\x0f\x84")
+    component_ref(mut a, "released")
+    component_label(mut a, "release_blocks")
+    list.append(mut a.code, b"\x48\x8b\x73\x10\x48\x85\xf6\x0f\x84")
+    component_ref(mut a, "release_token")
+    list.append(
+        mut a.code,
+        b"\x48\x8b\x06\x48\x89\x43\x10\x48\x8b\x56\x10\x49\x8b\x3e\xb9\x08\x00\x00\x00\xe8",
+    )
+    provider_call(mut a, 1)
+    list.append(mut a.code, b"\xe9")
+    component_ref(mut a, "release_blocks")
+    component_label(mut a, "release_token")
+    list.append(mut a.code, b"\x49\x8b\x3e\x48\x89\xde\xba")
+    list.put_word_le(mut a.code, size)
+    list.append(mut a.code, b"\xb9\x08\x00\x00\x00\xe8")
+    provider_call(mut a, 1)
+    component_label(mut a, "released")
+    list.append(mut a.code, b"\x41\x8b\x46\x40")
+    component_label(mut a, "answer")
+    list.append(mut a.code, b"\x49\x8b\x7e\x10")
+    if data {
+        list.append(mut a.code, b"\x88\x07")
+    } else {
+        list.append(
+            mut a.code,
+            b"\x89\x47\x28\x49\x8b\x56\x08\x48\x8b\x42\x48\x49\x2b\x46\x20\x48\x89\x47\x20",
+        )
+    }
+    list.append(
+        mut a.code,
+        b"\x4c\x89\xf4\x48\x81\xc4\x38\x01\x00\x00\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\x5d\xc3",
+    )
+    component_label(mut a, "static_base")
+    list.append(mut a.code, b"\x49\x8b\x46\x30\x31\xd2\xc3")
+    component_label(mut a, "tick")
+    list.append(mut a.code, b"\x49\x83\x6e\x20\x01\x0f\x82")
+    component_ref(mut a, "exhausted")
+    list.append(mut a.code, b"\x31\xd2\xc3")
+    component_heap(mut a)
+}
+
+// Prefix words are next, previous link, provider extent, payer epoch and logical charge.
+fn component_heap(mut a: ComponentText) {
+    component_label(mut a, "list_new")
+    list.append(mut a.code, b"\xbf\x18\x00\x00\x00\x31\xf6")
+    component_label(mut a, "allocate")
+    list.append(
+        mut a.code,
+        b"\x53\x41\x54\x41\x55\x49\x8b\x5e\x38\x49\x89\xfc\x49\x89\xf5\x49\x83\xc4\x28\x0f\x82",
+    )
+    component_ref(mut a, "denied")
+    list.append(mut a.code, b"\x48\x8b\x43\x18\x4c\x01\xe8\x0f\x82")
+    component_ref(mut a, "denied")
+    list.append(mut a.code, b"\x49\x8b\x3e\x4c\x89\xe6\xba\x08\x00\x00\x00\x49\x8d\x4e\x48\xe8")
+    provider_call(mut a, 0)
+    list.append(mut a.code, b"\x84\xc0\x0f\x85")
+    component_ref(mut a, "denied")
+    list.append(mut a.code, b"\x49\x8b\x7e\x48\x48\x85\xff\x0f\x84")
+    component_ref(mut a, "denied")
+    list.append(
+        mut a.code,
+        b"\x4c\x89\xe1\x31\xc0\xf3\xaa\x49\x8b\x46\x48\x49\x8b\x4e\x18\x48\x83\xc1\x10\x48\x8b\x11\x48\x89\x10\x48\x89\x48\x08\x48\x89\x01\x48\x85\xd2\x0f\x84",
+    )
+    component_ref(mut a, "account")
+    list.append(mut a.code, b"\x48\x89\x42\x08")
+    component_label(mut a, "account")
+    list.append(
+        mut a.code,
+        b"\x4c\x89\x60\x10\x48\x8b\x4b\x28\x48\x89\x48\x18\x4c\x89\x68\x20\x4c\x01\x6b\x18\x48\x83\xc0\x28\x41\x5d\x41\x5c\x5b\x31\xd2\xc3",
+    )
+    component_label(mut a, "denied")
+    list.append(
+        mut a.code,
+        b"\x48\x8b\x4b\x18\x48\xf7\xd1\x4c\x89\xab\xb0\x08\x00\x00\x48\x89\x8b\xb8\x08\x00\x00\x41\x5d\x41\x5c\x5b",
+    )
+    component_label(mut a, "refused")
+    list.append(mut a.code, b"\xba\x07\x00\x00\x00\xc3")
+    // The input and output headers on the entry stack have no allocation prefix.
+    component_label(mut a, "free_list")
+    list.append(mut a.code, b"\x48\x89\xf8\x4c\x29\xf0\x48\x3d\x38\x01\x00\x00\x0f\x82")
+    component_ref(mut a, "failed")
+    list.append(mut a.code, b"\x48\x85\xff\x0f\x84")
+    component_ref(mut a, "empty")
+    list.append(mut a.code, b"\x57\x48\x8b\x3f\xe8")
+    component_ref(mut a, "release")
+    list.append(mut a.code, b"\x5f")
+    component_label(mut a, "release")
+    list.append(mut a.code, b"\x48\x85\xff\x0f\x84")
+    component_ref(mut a, "empty")
+    list.append(
+        mut a.code,
+        b"\x48\x89\xfe\x48\x83\xee\x28\x48\x8b\x06\x48\x8b\x4e\x08\x48\x89\x01\x48\x85\xc0\x0f\x84",
+    )
+    component_ref(mut a, "refund")
+    list.append(mut a.code, b"\x48\x89\x48\x08")
+    component_label(mut a, "refund")
+    list.append(mut a.code, b"\x49\x8b\x46\x38\x48\x8b\x48\x20\x48\x83\xc0\x18\x48\x8b\x56\x18")
+    component_label(mut a, "payer")
+    list.append(mut a.code, b"\x48\x85\xc9\x0f\x84")
+    component_ref(mut a, "credit")
+    list.append(mut a.code, b"\x48\x3b\x51\x10\x0f\x83")
+    component_ref(mut a, "credit")
+    list.append(mut a.code, b"\x48\x89\xc8\x48\x8b\x49\x08\xe9")
+    component_ref(mut a, "payer")
+    component_label(mut a, "credit")
+    list.append(
+        mut a.code,
+        b"\x48\x8b\x56\x20\x48\x29\x10\x48\x8b\x56\x10\x49\x8b\x3e\xb9\x08\x00\x00\x00\x48\x83\xec\x08\xe8",
+    )
+    provider_call(mut a, 1)
+    list.append(mut a.code, b"\x48\x83\xc4\x08")
+    component_label(mut a, "empty")
+    list.append(mut a.code, b"\x31\xc0\x31\xd2\xc3")
+    // Never grow or free caller-owned storage. The codec writes up to the supplied capacity.
+    component_label(mut a, "reserve")
+    list.append(
+        mut a.code,
+        b"\x49\x89\xff\x48\x89\xd3\x49\x89\xf4\x4d\x8b\x57\x08\x49\x8b\x57\x10\x4d\x89\xd1\x49\x01\xd9\x0f\x82",
+    )
+    component_ref(mut a, "refused")
+    list.append(mut a.code, b"\x49\x39\xd1\x0f\x86")
+    component_ref(mut a, "room")
+    list.append(mut a.code, b"\x4c\x89\xf8\x4c\x29\xf0\x48\x3d\x38\x01\x00\x00\x0f\x82")
+    component_ref(mut a, "failed")
+    list.append(mut a.code, b"\x4c\x8d\x2c\x12\x49\x39\xd5\x0f\x82")
+    component_ref(mut a, "refused")
+    list.append(
+        mut a.code,
+        b"\x4d\x39\xcd\x4d\x0f\x42\xe9\x4d\x39\xc5\x4d\x0f\x42\xe8\x4c\x89\xe8\x49\xf7\xe4\x0f\x80",
+    )
+    component_ref(mut a, "refused")
+    list.append(
+        mut a.code,
+        b"\x48\x89\xc7\x4c\x89\xd0\x49\xf7\xe4\x49\x89\xc4\x4c\x89\xe8\x48\xf7\xe1\x0f\x80",
+    )
+    component_ref(mut a, "refused")
+    list.append(mut a.code, b"\x48\x83\xc0\x07\x0f\x82")
+    component_ref(mut a, "refused")
+    list.append(mut a.code, b"\x48\x83\xe0\xf8\x48\x89\xc6\x41\x57\xe8")
+    component_ref(mut a, "allocate")
+    list.append(mut a.code, b"\x41\x5f\x48\x85\xd2\x0f\x85")
+    component_ref(mut a, "refused")
+    list.append(
+        mut a.code,
+        b"\x48\x89\xc7\x49\x8b\x37\x4c\x89\xe1\xf3\xa4\x49\x8b\x3f\x49\x89\x07\x4d\x89\x6f\x10\x41\x57\xe8",
+    )
+    component_ref(mut a, "release")
+    list.append(mut a.code, b"\x41\x5f\xe9")
+    component_ref(mut a, "extend")
+    component_label(mut a, "room")
+    list.append(mut a.code, b"\x4c\x89\xd0\x49\xf7\xe4\x49\x89\xc4")
+    component_label(mut a, "extend")
+    list.append(mut a.code, b"\x49\x8b\x07\x4c\x01\xe0\x49\x01\x5f\x08\x31\xd2\xc3")
+}

@@ -6,7 +6,7 @@ load(":rust_rules.bzl", "SCRATCH_SH", "component_target")
 load(":toolchain_dist.bzl", "PRODUCT_MEMORY_LIMIT")
 
 def _closed_component_impl(ctx):
-    sources = ctx.actions.symlinked_dir("component-sources", {source.short_path: source for source in ctx.attrs.sources})
+    sources = ctx.actions.copied_dir("component-sources", {source.short_path: source for source in ctx.attrs.sources})
     entries = {}
     views = {}
     for triple in ctx.attrs.triples:
