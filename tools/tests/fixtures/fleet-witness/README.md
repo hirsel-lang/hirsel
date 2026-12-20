@@ -1,31 +1,21 @@
 # Fleet witness histories
 
-Run this offline fixture with a checkout of hirsel-lang/iroh containing
-`789df6decfc069626b97f374675d1944bd55654d`, the QUIC 1.6.0 archive from
-`04920fceed397a760b9300f96c0cff878e0a1287` and its populated package store.
-The staging command needs a new output directory. It copies Fleet's
-disruption reducer unchanged, reads Network's sources at the pinned commit
-and checks the archive digest. Offline resolution reads verified content
-from the store. Both the driver and lab resolve the same QUIC root as the
-fixture.
-
-From the language repository root, set `IROH`, `ARCHIVE`, `PACKAGES`, `DEST`,
-`HIRSEL`, `RUNTIME` and `CC` to absolute paths. Use the source compiler and
-its matching PIC runtime.
+Run from the repository root with absolute paths for the native CLI
+(`HIRSEL`), a checkout of hirsel-lang/iroh (`IROH`) and a new workspace
+outside both source trees (`DEST`). Staging reads the network lab and path
+driver at `13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad` and copies Fleet's
+disruption reducer unchanged. Offline resolution verifies the pinned QUIC
+package and its dependencies in `core/vendor`.
 
 ```bash
-python3 tools/tests/fixtures/fleet-witness/stage.py "$IROH" "$ARCHIVE" "$PACKAGES" "$DEST"
-"$HIRSEL" lock "$DEST" --offline --package-store "$DEST/packages"
-"$HIRSEL" test --all "$DEST/witness" --libraries "$PWD/core" --source-core --source-std \
-    --offline --package-store "$DEST/packages" --rerun --no-cache-write \
-    --backend direct --runtime "$RUNTIME" --cc "$CC" -j2 --test-timeout 300 \
-    --test-outputs "$DEST/results" \
-    --exact local/fleet_witness@1/laws/independent \
-    --exact local/fleet_witness@1/laws/shared_relay \
-    --exact local/fleet_witness@1/laws/earlier_relay_on_opposite_hop \
-    --exact local/fleet_witness@1/laws/missing_hop \
-    --exact local/fleet_witness@1/laws/observation_error \
-    --exact local/fleet_witness@1/laws/coverage_gap
+packages="$PWD/core/vendor"
+python3 tools/tests/fixtures/fleet-witness/stage.py "$IROH" "$DEST"
+(
+    cd "$DEST" || exit 1
+    "$HIRSEL" lock --offline --package-store "$packages" &&
+    "$HIRSEL" test witness --all --no-cache --frozen --package-store "$packages" \
+        --grant Random --grant Stdout -j 2 --test-timeout 300
+)
 ```
 
 Each case issues two probes for each of two silent targets. Network's lab
