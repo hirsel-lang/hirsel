@@ -406,6 +406,7 @@ pub fn native_helper(
         return release_handle(m, c, "task_socket_drop", mut p)
     }
     if action == RELEASE && p.tasks && c.served.net {
+        if ty == types.UDP_SOCKET { return release_handle(m, c, "task_socket_drop", mut p) }
         if let types.SecretOf(_) = c.tys[int.widen(ty)] {
             return release_handle(m, c, "task_secret_drop", mut p)
         }
@@ -1587,10 +1588,10 @@ fn udp_options(mut l: Lower, opts: List[ir.ValueId]) -> ir.ValueId {
     out
 }
 
-// UdpTx is fifteen Direct words. TxCarrier is six LP64 words, with a
-// native-endian Ip payload starting two bytes after its family tag.
-fn udp_tx_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId) {
-    let v = read_words(mut l, src, 0, 15)
+// Tx and staged packets share the LP64 peer address at the end of the
+// carrier. Load the whole row before compacting an owned UdpStaged in place.
+fn udp_pack_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId, staged: bool) {
+    let v = read_words(mut l, src, 0, if staged { 18 } else { 15 })
     let zero = constant(mut l, 0)
     let mut v4 = v[1]
     for i in 0u64 .. 4 {
@@ -1607,22 +1608,21 @@ fn udp_tx_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId) {
     }
     let mut last = live_pack(mut l, v[9], v[10], 16)
     last = live_pack(mut l, last, v[13], 32)
-    last = live_pack(mut l, last, v[14], 40)
-    store_words(mut l, dst, 0, [zero, v[11], v[12], first, mid, last])
+    if staged {
+        let stamp = live_pack(mut l, v[15], v[16], 8)
+        let none = constant(mut l, 2)
+        let tag = select(mut l, v[14], stamp, none)
+        let ns = select(mut l, v[14], v[17], zero)
+        store_words(mut l, dst, 0, [zero, ns, tag, v[11], v[12], first, mid, last])
+    } else {
+        last = live_pack(mut l, last, v[14], 40)
+        store_words(mut l, dst, 0, [zero, v[11], v[12], first, mid, last])
+    }
 }
 
-fn udp_send_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
-    let data = read_word(mut l, vs[2], 0)
-    let n = read_word(mut l, vs[2], 1)
-    let width = constant(mut l, 48)
-    let stride = constant(mut l, 120)
-    let size = binary_op(mut l, ir.Mul, types.U64, n, width)
-    let rows = one(runtime(mut l, "map_alloc", [size, size], 1, true))
-    let outer = l.fail
-    let cleanup = block(mut l, 0)
-    l.fail = Some(ir.BlockId(id: cleanup))
-    let packets = scratch_words(mut l, 3)
-    store_words(mut l, packets, 0, [rows, n, n])
+fn udp_pack_rows(mut l: Lower, data: ir.ValueId, rows: ir.ValueId, n: ir.ValueId, staged: bool) {
+    let stride = constant(mut l, if staged { 18 * 8 } else { 15 * 8 })
+    let width = constant(mut l, if staged { 64 } else { 48 })
     let zero = constant(mut l, 0)
     let head = block(mut l, 1)
     let pack = block(mut l, 0)
@@ -1637,11 +1637,38 @@ fn udp_send_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
     let to = wrap(mut l, ir.Mul, i, width)
     let src = wrap(mut l, ir.Add, data, from)
     let dst = wrap(mut l, ir.Add, rows, to)
-    udp_tx_row(mut l, src, dst)
+    udp_pack_row(mut l, src, dst, staged)
     let step = constant(mut l, 1)
     let next = wrap(mut l, ir.Add, i, step)
     jump(mut l, head, [next])
     l.cur = Some(done)
+}
+
+fn udp_staged_packets(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, x: source.syntax.ExprId,
+) -> Result[Option[ir.ValueId], String] {
+    let Some(v) = value_at(m, c, mut l, x, MOVE)? else { return Ok(None) }
+    // The port copies the rows. Release this list even on step or capacity failure.
+    hold_temp(m, c, mut l, v, type_at(c, x))
+    let packets = one(v)
+    let data = read_word(mut l, packets, 0)
+    let count = read_word(mut l, packets, 1)
+    udp_pack_rows(mut l, data, data, count, true)
+    Ok(Some(packets))
+}
+
+fn udp_send_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
+    let data = read_word(mut l, vs[2], 0)
+    let n = read_word(mut l, vs[2], 1)
+    let width = constant(mut l, 48)
+    let size = binary_op(mut l, ir.Mul, types.U64, n, width)
+    let rows = one(runtime(mut l, "map_alloc", [size, size], 1, true))
+    let outer = l.fail
+    let cleanup = block(mut l, 0)
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let packets = scratch_words(mut l, 3)
+    store_words(mut l, packets, 0, [rows, n, n])
+    udp_pack_rows(mut l, data, rows, n, false)
     let out = live_outcome(mut l, "live_udp_send", [vs[0], vs[1], packets, vs[3], vs[4], vs[5]])
     l.fail = outer
     let delivered = l.cur
@@ -1808,14 +1835,7 @@ fn live_operation(
     ty: u32,
 ) -> Result[Option[Values], String] {
     if is_host {
-        if name != "udp_send"
-            && name != "udp_recv"
-            && name != "udp_bind"
-            && name != "udp_local_addr"
-            && name != "listen"
-            && name != "connect" {
-            return Ok(None)
-        }
+        if !check.listed(" udp_send udp_recv udp_bind udp_open udp_local_addr ", name) { return Ok(None) }
     } else {
         if name == "sign_key_from_seed" {
             return Error("unsupported live Secret operation")
@@ -1870,19 +1890,18 @@ fn live_operation(
         udp_send_outcome(mut l, vs)
     } else if name == "udp_recv" {
         net_recv_outcome(mut l, vs, None)
+    } else if name == "udp_open" {
+        let opts = udp_options(mut l, list.slice(vs, 2, list.len(vs)))
+        live_outcome(mut l, "live_udp_open", [vs[0], vs[1], opts])
     } else if name == "udp_local_addr" {
         live_outcome(mut l, "live_udp_local_addr", [vs[0]])
     } else {
         let mut call_args: List[ir.ValueId] = [vs[0]]
         list.append(mut call_args, live_address(mut l, list.slice(vs, 1, 11)))
-        if name == "udp_bind" {
-            let opts = udp_options(mut l, list.slice(vs, 11, list.len(vs)))
-            list.push(mut call_args, opts)
-        } else {
-            list.append(mut call_args, list.slice(vs, 11, list.len(vs)))
-        }
-        live_outcome(mut l, "live_\(name)", take call_args)
+        let opts = udp_options(mut l, list.slice(vs, 11, list.len(vs)))
+        list.push(mut call_args, opts)
+        live_outcome(mut l, "live_udp_bind", take call_args)
     }
-    let addr = name == "udp_bind" || name == "udp_local_addr" || name == "listen"
+    let addr = name == "udp_bind" || name == "udp_local_addr"
     Ok(Some(Some(live_net_result(mut l, out, words(m, c, ty), addr, name != "udp_local_addr"))))
 }
