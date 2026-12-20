@@ -6,7 +6,9 @@ cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 release=$(dirname "$cli")/hirsel-release
 signer=$(dirname "$cli")/hirsel-candidate
 fetch=$(dirname "$cli")/hirsel-install-mirror
-candidate=$(realpath "$(dirname "$0")/candidate.c")
+sdk=$(realpath "$(dirname "$0")")
+candidate=$sdk/candidate.c
+hirsel=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
 work=${2:-$(mktemp -d)}
 runtimes=${3:+$(realpath "$3")}
 cd "$work"
@@ -16,6 +18,9 @@ cleanup() {
     if [[ -z $1 ]]; then rm -rf "$work"; fi
 }
 trap 'cleanup "${2:-}"' EXIT
+(cd "$sdk" && "$hirsel" config export host-inventory-v1.hcfg --json) >inventory.json
+cp -R "$sdk/../toolchain-dist/ready" ready
+"$hirsel" build ready --frozen --entry local/ready_cut@1/main/install_fixture --dir . --grant Stderr -o fixture
 host=x86_64-unknown-linux-gnu
 targets=("$host" aarch64-unknown-linux-gnu aarch64-apple-darwin)
 run() { "$cli" dist "$@"; }
@@ -32,47 +37,20 @@ refuse() {
 hash() { sha256sum "$1" | cut -d' ' -f1; }
 assemble() {
     local target=$1 base=$tag-$1 name=hirsel-$tag-$1.tar.gz
-    local suffix interp runtime path
+    local suffix path
     case $target in
-        x86_64-*) suffix=linux_x86_64; interp=/lib64/ld-linux-x86-64.so.2 ;;
-        aarch64-unknown-*) suffix=linux_arm64; interp=/lib/ld-linux-aarch64.so.1 ;;
-        aarch64-apple-*) suffix=darwin_arm64; interp= ;;
+        x86_64-*) suffix=linux_x86_64 ;;
+        aarch64-unknown-*) suffix=linux_arm64 ;;
+        aarch64-apple-*) suffix=darwin_arm64 ;;
     esac
     if [[ -n $runtimes ]]; then cp "$runtimes/libhirsel_rt_$suffix.a" runtime.a
     else printf %s "$target" >runtime.a; fi
-    runtime=lib/$(hash runtime.a)/libhirsel_rt_$suffix.a
-    mkdir "$base"
-    jq -cn --arg h "$target" --arg rt "$runtime" --arg interp "$interp" '
-      {version:1,target:$h,roles:{
-        assembly:(["bin/ld.lld","hirsel","hirsel-core-toolchain.json",$rt,
-          "link.json","link/kit/"+$h+"/stub","runtime/helper"] + (if $interp == "" then ["bin/llvm-ar","lib/libLLVM.1.dylib"] else [] end) | sort),
-        certificates:["libexec/hirsel/certs_host"],
-        platform:["core-packages/platform-1.hpkg","hirsel","libexec/hirsel/pin_reader"],
-        fleet:["core-packages/claim_rule-1.hpkg","core-packages/fleet_kernel-1.hpkg",
-          "libexec/hirsel/fleet_ask","libexec/hirsel/fleet_control","libexec/hirsel/fleet_link"],
-        ingress:["core-packages/runner-1.hpkg","hirsel"],
-        "serving-pack":["libexec/hirsel/pack_host"],
-        storage:["core-packages/claim_rule-1.hpkg","core-packages/runner-1.hpkg","core-packages/store-1.hpkg",
-          "libexec/hirsel/bucket_tool","libexec/hirsel/store_desk","libexec/hirsel/store_retain","libexec/hirsel/store_tool"]},
-        linux_floor:(if $interp == "" then null else {glibc:"2.28",interpreter:$interp,
-          shared_libraries:["libc.so.6","libdl.so.2","libgcc_s.so.1","libm.so.6","libpthread.so.0",
-            "librt.so.1","libstdc++.so.6","libz.so.1"]} end)}' >"$base/hirsel-host.json"
-    while read -r path; do
-        mkdir -p "$base/$(dirname "$path")"
-        printf %s "$path" >"$base/$path"
-        case $path in bin/*|libexec/*|runtime/helper|hirsel) chmod 700 "$base/$path" ;; esac
-    done < <(jq -r '.roles[][]' "$base/hirsel-host.json")
-    cp candidate "$base/hirsel"
-    cp runtime.a "$base/$runtime"
+    ./fixture "$target" "$tag" "$commit" "libhirsel_rt_$suffix.a"
+    while IFS= read -r path; do chmod 700 "$base/$path"; done <programs
     ln -s ../hirsel "$base/bin/alias"
-    jq -cn --arg commit "$commit" --arg sha "$(hash candidate)" \
-        '{commit:$commit,hirsel_sha256:$sha,generation_lease:1}' >"$base/hirsel-build.json"
-    jq -cn --arg host "$target" --arg path "$runtime" \
-        '{version:1,links:{($host):"link.json"},exec_helpers:{($host):"runtime/helper"},
-          runtimes:[{target:$host,path:$path}]}' >"$base/hirsel-core-toolchain.json"
     if [[ $i == 1 && $target == "$host" ]]; then
         mv "$base/hirsel-host.json" inventory
-        jq --arg rt "$runtime" '.roles.assembly -= [$rt]' inventory >"$base/hirsel-host.json"
+        jq --arg rt "$(jq -r '.runtimes[0].path' "$base/hirsel-core-toolchain.json")" '.roles.assembly -= [$rt]' inventory >"$base/hirsel-host.json"
         refuse 'unlisted host runtime' verify-host "$target" "$base" "$commit"
         refuse 'unlisted host runtime' assemble "$target" "$base" "$commit" "$name"
         test ! -e "$name"
@@ -85,23 +63,12 @@ assemble() {
     cmp "$name" original.tar.gz
 }
 approval() {
-    jq -cn --arg commit "$commit" --arg tag "$tag" \
-      '{configuration:"linux-pgo+darwin",commit:$commit,scope:"all hosts",owner:"Verification",
-        result:"approved",holds:"cleared",tag:$tag,decided_at:30,expires_at:50,rows:{}}' >approval.json
-    for row in focused safety integration migrations performance independent; do
-        jq --arg row "$row" --arg hash "$(printf %s "$row"|sha256sum|cut -d' ' -f1)" \
-          '.rows[$row]={configuration,commit,scope,expected:2,executed:2,result:"passed",
-            finished_at:20,expires_at:60,evidence_sha256:$hash}' approval.json >tmp
-        mv tmp approval.json
-    done
     local action=(approve approval.json "$tag" "$commit")
-    run "${action[@]}" 35 | grep -Fx approved
-    refuse approval "${action[@]}" 50
-    refuse approval approve approval.json "$tag" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 35
-    jq '.rows.safety.executed=0' approval.json >tmp && mv tmp approval.json
-    refuse 'incomplete safety' "${action[@]}" 35
-    jq 'del(.rows.safety)' approval.json >tmp && mv tmp approval.json
-    refuse 'six qualification' "${action[@]}" 35
+    run "${action[@]}" 1700000015 | grep -Fx approved
+    refuse approval "${action[@]}" 4000000000
+    refuse approval approve approval.json "$tag" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1700000015
+    refuse 'incomplete safety' approve zero.json "$tag" "$commit" 1700000015
+    refuse 'six qualification' approve missing.json "$tag" "$commit" 1700000015
 }
 selected() {
     test "$(readlink home/current)" = "${dir[$1]#home/}"
@@ -194,7 +161,7 @@ for i in 1 2 3 4; do
     fi
     if [[ $i == 1 ]]; then
         mkdir assets
-        mirror_install=("${HIRSEL:-hirsel}" launcher run "$fetch" -- "${args[@]}" home)
+        mirror_install=("$hirsel" launcher run "$fetch" -- "${args[@]}" home)
         mirror_refusal() {
             local rc=0
             "${mirror_install[@]}" "$2" >refused.out 2>refused.err || rc=$?
