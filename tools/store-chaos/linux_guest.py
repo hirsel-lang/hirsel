@@ -1,8 +1,8 @@
 """JSON-lines worker, run as root inside the disposable Linux guest or private mount namespace."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict
-import errno
 import gzip
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -75,9 +76,6 @@ class Guest:
             cmd = ['strace', '-D', '-f', '-yy', '-s', '128', '-o', self.trace, '-e',
                    'trace=openat,openat2,close,pwrite64,pwritev,pwritev2,write,fsync,fdatasync,renameat,renameat2',
                    *cmd]
-        else:
-            from ring import Ring
-            self.ring = Ring(self.vol.root, self.stack)
         self.writer = subprocess.Popen(cmd, cwd=self.vol.store, stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=sys.stderr, env=self.env, pass_fds=pass_fds)
         self.stack.callback(self.stop)
@@ -86,7 +84,7 @@ class Guest:
         if self.writer.stdout.readline() != b'READY\n':
             raise RuntimeError('fixture failed to open')
         if fault == 'ring':
-            self.ring.start(self.writer.pid)
+            self.start_ring()
         return dict(base=int(init.split()[1]), kernel=platform.release())
 
     def stop(self):
@@ -215,38 +213,56 @@ class Guest:
     def dump(self):
         return run(FIXTURE, 'dump', cwd=self.vol.store).decode()
 
+    def start_ring(self):
+        root = self.vol.root
+        chaos(ORACLE, root, 'ring-probe', self.writer.pid, self.vol.fs)
+        pool = self.stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        with (root / 'ring.err').open('wb') as err:
+            proc = subprocess.Popen(['bpftrace', '-q', '-B', 'line', root / 'ring.bt'],
+                                    stdout=subprocess.PIPE, stderr=err)
+        self.stack.enter_context(proc.stdout)
+        self.ring = proc
+        self.drain = None
+        self.stack.callback(self.stop_ring)
+        try:
+            ready = pool.submit(proc.stdout.readline).result(timeout=10)
+        except TimeoutError:
+            ready = b''
+        if ready != b'READY\n':
+            detail = (root / 'ring.err').read_text().strip()
+            raise RuntimeError(f'private ring observer failed to attach: {detail}'.rstrip(': '))
+
+        def record():
+            with (root / 'ring.log').open('wb') as log:
+                log.write(ready)
+                shutil.copyfileobj(proc.stdout, log)
+
+        self.drain = pool.submit(record)
+
+    def stop_ring(self):
+        proc = self.ring
+        if proc.poll() is None:
+            for sig in (signal.SIGINT, signal.SIGKILL):
+                if run('ps', '-o', 'comm=', '-p', str(proc.pid)).strip() != b'bpftrace':
+                    raise RuntimeError('ring observer PID changed')
+                proc.send_signal(sig)
+                try:
+                    proc.wait(timeout=10)
+                    break
+                except subprocess.TimeoutExpired:
+                    if sig == signal.SIGKILL:
+                        raise
+        if self.drain:
+            self.drain.result()
+
     def witness(self):
         if self.fault == 'ring':
-            native = self.ring.witness()
-        else:
-            patterns = {'space-journal': r'(?:pwritev2?|pwrite64)\(.*?/j-\d+>',
-                        'space-pack': r'(?:pwrite64|pwritev2?|write|fsync|fdatasync)\(.*?/p-\d+[^>]*>',
-                        'space-manifest': r'(?:pwrite64|pwritev2?|write|fsync|fdatasync)\(.*?/MANIFEST\.tmp>',
-                        'space-rename': r'renameat2?\(.*"MANIFEST\.tmp".*"MANIFEST\.[ab]"',
-                        'flakey-eio': r'(?:fsync|fdatasync|pwrite64|pwritev2?|write)\('}
-            pattern = patterns[self.fault]
-            err = 'EIO' if self.fault == 'flakey-eio' else 'ENOSPC'
-            native = [s for s in self.trace.read_text().splitlines()
-                      if re.search(pattern, s) and re.search(r'= -1 ' + err + r'\b', s)]
-        if not self.controller or not native:
-            return native
-        hold = self.controller.selected
-        # The independent trace must witness space exhaustion after the held
-        # call. The journal may exhaust a later segment after its rollover.
-        after = [e for e in self.controller.events if e.phase == disk.AFTER and
-                 e.sequence > hold.sequence and e.role == hold.role and
-                 (e.name == hold.name or hold.role == disk.JOURNAL)]
-        exhausted = [e for e in after if e.errno == errno.ENOSPC]
-        if self.fault == 'ring':
-            native = [entry for entry in native if any(e.name == entry['file'] for e in exhausted)]
-        else:
-            native = [line for line in native if any(
-                (f'/{e.name}>' in line or f'"{e.name}"' in line) for e in exhausted)]
-        if not native:
-            return []
-        return [dict(kernel=native, fill=self.controller.filler, hold=asdict(hold),
-                     completed=[asdict(e) for e in after if e.errno == errno.ENOSPC or
-                                e.short_write() or e.key() == hold.key()])]
+            self.stop_ring()
+        evidence = ''
+        if self.controller:
+            evidence = json.dumps(dict(hold=asdict(self.controller.selected), fill=self.controller.filler,
+                                       events=[asdict(e) for e in self.controller.events]))
+        return chaos(ORACLE, self.vol.root, 'witness', self.fault, data=evidence)
 
     def dust(self, kind):
         self.stop()

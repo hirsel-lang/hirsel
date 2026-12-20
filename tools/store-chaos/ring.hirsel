@@ -1,0 +1,150 @@
+fn ring_probe(d: Dir, pid: u64, fs: String) -> Result[String, String] waits {
+    if pid == 0 || pid > 2147483647 || (fs != "ext4" && fs != "xfs") {
+        return Error("invalid ring probe target")
+    }
+    // The filesystem sees the actual iov_iter byte count, including io-wq writes.
+    let probe =
+        #|
+        #|BEGIN { printf("READY\n"); }
+        #|tracepoint:io_uring:io_uring_submit_req /pid == PID && (args.opcode == 2 || args.opcode == 5 || args.opcode == 23)/ {
+        #|    @op[(uint64)args.req] = args.opcode;
+        #|}
+        #|kprobe:io_write, kprobe:io_write_fixed /@op[arg0]/ {
+        #|    @current[tid] = arg0;
+        #|}
+        #|kretprobe:io_write, kretprobe:io_write_fixed /@current[tid]/ {
+        #|    delete(@current[tid]);
+        #|}
+        #|kprobe:FS_WRITE /@current[tid]/ {
+        #|    $req = @current[tid];
+        #|    $iocb = (struct kiocb *)arg0;
+        #|    $iter = (struct iov_iter *)arg1;
+        #|    printf("W 0x%lx %u %s %lu\n", $req, @op[$req], str($iocb->ki_filp->f_path.dentry->d_name.name), $iter->count);
+        #|}
+        #|tracepoint:io_uring:io_uring_complete /@op[(uint64)args.req]/ {
+        #|    printf("C 0x%lx %u %d\n", (uint64)args.req, @op[(uint64)args.req], args.res);
+        #|    delete(@op[(uint64)args.req]);
+        #|}
+        #|END { clear(@op); clear(@current); }
+        #|
+    let mut targeted = string.new()
+    string.push_replaced(mut targeted, probe, "PID", "\(pid)")
+    let mut script = string.new()
+    string.push_replaced(mut script, targeted, "FS_WRITE", "\(fs)_file_write_iter")
+    std.file.replace(d, "ring.bt", string.as_bytes(script)) ?=> |_| "cannot write ring probe"
+    Ok("null")
+}
+
+type Submission {
+    opcode: u64,
+    file: String,
+    size: u64
+}
+
+type JournalStats {
+    writes: u64,
+    bytes: u64,
+    counts: Map[u64, u64],
+    short: String
+}
+
+fn opcode_name(op: u64) -> String {
+    match op {
+        2 => "WRITEV",
+        5 => "WRITE_FIXED",
+        23 => "WRITE",
+        _ => "",
+    }
+}
+
+fn ring_row(line: String) -> List[String] {
+    let mut fields: List[String] = []
+    let raw = string.as_bytes(line)
+    let mut at = 0u64
+    while at < list.len(raw) {
+        if int.is_ascii_whitespace(raw[at]) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < list.len(raw) && !int.is_ascii_whitespace(raw[at]) {
+            at += 1
+        }
+        list.push(mut fields, string.from(string.slice(line, start, at)))
+    }
+    take fields
+}
+
+fn journal_file(name: String) -> bool {
+    let Some(suffix) = string.strip_prefix(name, "j-") else {
+        return false
+    }
+    for b in string.as_bytes(suffix) {
+        if !int.is_ascii_digit(b) {
+            return false
+        }
+    }
+    suffix != ""
+}
+
+fn ring_entry(w: Submission, stats: JournalStats) -> String {
+    let mut members: List[String] = []
+    for op in [23u64, 2u64, 5u64] {
+        if let Some(count) = map.get(stats.counts, op) {
+            list.push(mut members, "\"\(opcode_name(op))\":\(count)")
+        }
+    }
+    let counts = joined(members)
+    let head = "\"file\":\"\(w.file)\",\"opcode\":\"\(opcode_name(w.opcode))\",\"submitted\":\(w.size),\"cqe\":-28"
+    "{\(head),\"completed_writes\":\(stats.writes),\"completed_bytes\":\(stats.bytes),\"opcodes\":{\(counts)}\(stats.short)}"
+}
+
+fn ring_witness(trace: String) -> Result[Option[(String, String)], String] {
+    let mut pending: Map[String, Submission] = map.new()
+    let mut journals: Map[String, JournalStats] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(trace, at) {
+        at = next
+        let row = ring_row(line)
+        if list.len(row) == 5 && row[0] == "W" {
+            let opcode = number(row[2])?
+            if opcode_name(opcode) != "" {
+                let w = Submission(opcode, file: clone(row[3]), size: number(row[4])?)
+                map.insert(mut pending, clone(row[1]), take w)
+            }
+            continue
+        }
+        if list.len(row) != 4 || row[0] != "C" {
+            continue
+        }
+        let Some(w) = map.remove(mut pending, row[1]) else {
+            continue
+        }
+        let cqe = int.parse_int(row[3], 10) ?=> |_| "invalid ring completion"
+        if !journal_file(w.file) {
+            continue
+        }
+        let mut stats = match map.remove(mut journals, w.file) {
+            Some(s) => take s,
+            None => JournalStats(writes: 0, bytes: 0, counts: map.new(), short: ""),
+        }
+        let count = map.get_or(stats.counts, w.opcode, 0u64)
+        map.insert(mut stats.counts, w.opcode, count + 1)
+        if cqe > 0 {
+            let n: u64 = int.narrow(cqe)
+            stats.writes += 1
+            let Some(total) = int.checked_add(stats.bytes, n) else {
+                return Error("ring byte count overflow")
+            }
+            stats.bytes = total
+            if n < w.size {
+                let short = "{\"opcode\":\"\(opcode_name(w.opcode))\",\"submitted\":\(w.size),\"positive_cqe\":\(n)}"
+                stats.short = ",\"short_write\":\(short),\"positive_cqe\":\(n),\"next_cqe\":-28"
+            }
+        } else if cqe == -28 && stats.writes > 0 {
+            return Ok(Some((clone(w.file), ring_entry(w, stats))))
+        }
+        map.insert(mut journals, clone(w.file), take stats)
+    }
+    Ok(None)
+}

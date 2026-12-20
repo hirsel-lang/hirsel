@@ -41,9 +41,6 @@ class Event:
     def key(self):
         return self.operation, self.role, self.ordinal
 
-    def short_write(self):
-        return self.phase == AFTER and self.operation in (WRITE, WRITEV) and 0 < self.result < self.offered
-
 
 def read_exact(sock, size, allow_eof=False):
     data = bytearray()

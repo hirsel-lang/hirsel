@@ -48,5 +48,5 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   mkdir "$output/verifier"
   cp -L "$compiler" "$output/verifier/hirsel"
   cp -RL "$kit"/{toolchain,lib,libexec,runtime} "$output/verifier/"
-  cp tools/store-chaos/{fault_disk,linux_guest,linux_devices,recover,ring}.py "$output/"
+  cp tools/store-chaos/{fault_disk,linux_guest,linux_devices,recover}.py "$output/"
 fi

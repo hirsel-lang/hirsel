@@ -1,0 +1,109 @@
+@test
+fn probe_targets_only_the_fixture_and_mounted_filesystem(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    for fs in ["ext4", "xfs"] {
+        assert(ring_probe(d, 417, fs) == Ok("null"))
+        let script = result.unwrap(load(d, "ring.bt"))
+        assert(string.contains(script, "/pid == 417 &&"))
+        assert(string.contains(script, "kprobe:\(fs)_file_write_iter /@current[tid]/"))
+        assert(string.contains(script, "io_uring_complete /@op[(uint64)args.req]/"))
+    }
+    let before = result.unwrap(load(d, "ring.bt"))
+    assert(ring_probe(d, 0, "ext4") == Error("invalid ring probe target"))
+    assert(ring_probe(d, 417, "tmpfs") == Error("invalid ring probe target"))
+    assert(load(d, "ring.bt") == Ok(before))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn ring_counts_matched_completions_once_per_journal() {
+    let trace =
+        #|READY
+        #|W a 23 j-1 8
+        #|W b 5 j-2 16
+        #|C b 5 4
+        #|C a 23 8
+        #|C b 5 -28
+        #|W a 2 j-2 4
+        #|C a 2 4
+        #|W c 23 j-1 16
+        #|W c 23 j-2 12
+        #|C c 23 -28
+    let expected =
+        #|{"file":"j-2","opcode":"WRITE","submitted":12,"cqe":-28,"completed_writes":2,"completed_bytes":8,"opcodes":{"WRITE":1,"WRITEV":1,"WRITE_FIXED":1},"short_write":{"opcode":"WRITE_FIXED","submitted":16,"positive_cqe":4},"positive_cqe":4,"next_cqe":-28}
+    assert(kernel_witness(trace, "ring", ["j-2"]) == Ok(expected))
+    assert(kernel_witness(trace, "ring", ["j-1"]) == Ok(""))
+    for bad in [
+        "W a 23 j-1 8\nC a 23 8",
+        "W a 23 j-2 8\nC a 23 0",
+        "W a 23 j-2 8\nC a 23 -5",
+        "W a 42 j-2 8\nC a 42 8",
+        "C a 2 8",
+        "W a 2 j-2 8\nC b 2 8",
+    ] {
+        assert(ring_witness("\(bad)\nW c 2 j-2 4\nC c 2 -28") == Ok(None))
+    }
+    for file in ["p-2", "j-2.end", "j-"] {
+        assert(ring_witness("W a 2 \(file) 4\nC a 2 4\nW b 2 \(file) 4\nC b 2 -28") == Ok(None))
+    }
+    assert(ring_witness("W a 2 j-2 4\nC a 2 ?") == Error("invalid ring completion"))
+}
+
+@test
+fn ring_requires_post_hold_exhaustion_even_on_rollover(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    result
+        .unwrap(std.file.write(
+        d,
+        "ring.log",
+        b"W a 23 j-2 4\nC a 23 4\nW a 23 j-2 8\nC a 23 -28\n",
+    ))
+    let hold =
+        #|{"role":2,"operation":1,"ordinal":3,"sequence":5,"name":"j-1"}
+    let early =
+        #|{"phase":2,"sequence":4,"role":2,"name":"j-2","errno":28}
+    let other =
+        #|{"phase":2,"sequence":9,"role":3,"name":"j-2","errno":28}
+    let issue =
+        #|{"phase":1,"sequence":8,"role":2,"name":"j-2","errno":28}
+    let held =
+        #|{"phase":2,"sequence":6,"role":2,"operation":1,"ordinal":3,"name":"j-1","offered":4,"result":4,"errno":0}
+    let short =
+        #|{"phase":2,"sequence":7,"role":2,"operation":2,"ordinal":1,"name":"j-1","offered":4,"result":2,"errno":0}
+    let exhausted =
+        #|{"phase":2,"sequence":10,"role":2,"operation":1,"ordinal":4,"name":"j-2","offered":8,"result":-1,"errno":28}
+    let start = "{\"hold\":\(hold),\"fill\":{},\"events\":[\(early),\(held),\(short),\(issue),\(other)"
+    assert(witness(d, "ring", "\(start)]}") == Ok("[]"))
+    let kernel =
+        #|{"file":"j-2","opcode":"WRITE","submitted":8,"cqe":-28,"completed_writes":1,"completed_bytes":4,"opcodes":{"WRITE":2}}
+    let expected = "[{\"kernel\":[\(kernel)],\"fill\":{},\"hold\":\(hold),\"completed\":[\(held),\(short),\(exhausted)]}]"
+    assert(witness(d, "ring", "\(start),\(exhausted)]}") == Ok(expected))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn syscall_witness_matches_fault_operation_file_and_errno() {
+    for (
+        fault,
+        file,
+        line,
+    ) in [
+        ("space-journal", "j-20", "17 pwritev2(3</s/j-20>, ...) = -1 ENOSPC"),
+        ("space-pack", "p-5.tmp", "write(4</s/p-5.tmp>, ...) = -1 ENOSPC"),
+        ("space-manifest", "MANIFEST.tmp", "fsync(5</s/MANIFEST.tmp>) = -1 ENOSPC"),
+        (
+            "space-rename",
+            "MANIFEST.b",
+            "renameat2(4, \"MANIFEST.tmp\", 4, \"MANIFEST.b\", 0) = -1 ENOSPC",
+        ),
+    ] {
+        assert(kernel_witness(line, fault, [clone(file)]) == Ok(std.json.quote(line)))
+        assert(kernel_witness(line, fault, ["j-2"]) == Ok(""))
+        assert(kernel_witness("\(line)_OTHER", fault, [clone(file)]) == Ok(""))
+    }
+    assert(kernel_witness("write(2</s/j-2>) = -1 ENOSPC", "space-journal", ["j-2"]) == Ok(""))
+    let trace = "close(3) = -1 EIO\nfdatasync(3) = -1 EIO\nwrite(3) = -1 ENOSPC"
+    assert(kernel_witness(trace, "flakey-eio", []) == Ok("\"fdatasync(3) = -1 EIO\""))
+}

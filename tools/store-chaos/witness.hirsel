@@ -1,0 +1,162 @@
+const JOURNAL: u64 = 2
+
+const WRITEV: u64 = 2
+
+const ENOSPC: u64 = 28
+
+fn joined(items: List[String]) -> String {
+    let mut s = string.new()
+    string.join(mut s, items, ",")
+    take s
+}
+
+fn trace_error(line: String, code: String) -> bool {
+    let Some((_, tail)) = string.split_once(line, "= -1 \(code)") else {
+        return false
+    }
+    let raw = string.as_bytes(tail)
+    list.len(raw) == 0 || (!int.is_ascii_alnum(raw[0]) && raw[0] != b'_')
+}
+
+fn trace_match(line: String, fault: String, exhausted: List[String]) -> bool {
+    let Some((call, args)) = string.split_once(line, "(") else {
+        return false
+    }
+    if fault == "space-rename" {
+        if !string.ends_with(call, "renameat") && !string.ends_with(call, "renameat2") {
+            return false
+        }
+        let Some((_, dest)) = string.split_once(args, "\"MANIFEST.tmp\"") else {
+            return false
+        }
+        for name in exhausted {
+            if (name == "MANIFEST.a" || name == "MANIFEST.b")
+                && string.contains(dest, "\"\(name)\"") {
+                return true
+            }
+        }
+        return false
+    }
+    let positioned = string.ends_with(call, "pwrite64")
+        || string.ends_with(call, "pwritev")
+        || string.ends_with(call, "pwritev2")
+    let other = string.ends_with(call, "write")
+        || string.ends_with(call, "fsync")
+        || string.ends_with(call, "fdatasync")
+    if !positioned && (fault == "space-journal" || !other) {
+        return false
+    }
+    if fault == "flakey-eio" {
+        return true
+    }
+    for name in exhausted {
+        if !string.contains(args, "/\(name)>") {
+            continue
+        }
+        if fault == "space-journal" && journal_file(name) {
+            return true
+        }
+        if fault == "space-pack"
+            && string.starts_with(name, "p-")
+            && string.byte_len(name) > 2
+            && int.is_ascii_digit(string.as_bytes(name)[2]) {
+            return true
+        }
+        if fault == "space-manifest" && name == "MANIFEST.tmp" {
+            return true
+        }
+    }
+    false
+}
+
+fn kernel_witness(trace: String, fault: String, exhausted: List[String]) -> Result[String, String] {
+    if fault == "ring" {
+        if let Some((file, entry)) = ring_witness(trace)? {
+            if list.contains(exhausted, file) {
+                return Ok(take entry)
+            }
+        }
+        return Ok("")
+    }
+    let code = if fault == "flakey-eio" {
+        "EIO"
+    } else {
+        "ENOSPC"
+    }
+    let mut lines: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(trace, at) {
+        at = next
+        if trace_error(line, code) && trace_match(line, fault, exhausted) {
+            list.push(mut lines, std.json.quote(line))
+        }
+    }
+    Ok(joined(lines))
+}
+
+fn witness(d: Dir, fault: String, body: String) -> Result[String, String] waits {
+    if !list.contains(
+        ["ring", "space-journal", "space-pack", "space-manifest", "space-rename", "flakey-eio"],
+        fault,
+    ) {
+        return Error("unknown kernel witness")
+    }
+    let trace = load(
+        d,
+        if fault == "ring" {
+            "ring.log"
+        } else {
+            "syscalls"
+        },
+    )?
+    if fault == "flakey-eio" {
+        let lines = kernel_witness(trace, fault, [])?
+        return Ok("[\(lines)]")
+    }
+    region r {
+        let doc = std.json.parse(r, body) ?=> |_| "invalid disk evidence"
+        let hold = std.json.object_field(doc, "hold") ?=> |_| "missing disk hold"
+        let fill = std.json.object_field(doc, "fill") ?=> |_| "missing disk fill"
+        let Ok(Arr(events)) = std.json.array_field(doc, "events") else {
+            return Error("missing disk events")
+        }
+        let role = field(hold, "role")?
+        let sequence = field(hold, "sequence")?
+        let operation = field(hold, "operation")?
+        let ordinal = field(hold, "ordinal")?
+        let held = std.json.text_field(hold, "name") ?=> |_| "missing held name"
+        let mut exhausted: List[String] = []
+        let mut completed: List[String] = []
+        for e in events {
+            if field(e, "phase")? != 2
+                || field(e, "sequence")? <= sequence
+                || field(e, "role")? != role {
+                continue
+            }
+            let name = std.json.text_field(e, "name") ?=> |_| "missing disk name"
+            // A journal can exhaust the successor segment after rollover.
+            if role != JOURNAL && name != held {
+                continue
+            }
+            let op = field(e, "operation")?
+            let n = std.json.i64_field(e, "result") ?=> |_| "invalid disk result"
+            let short = (op == WRITE || op == WRITEV)
+                && n > 0
+                && (int.narrow(n) : u64) < field(e, "offered")?
+            let full = field(e, "errno")? == ENOSPC
+            if full {
+                list.push(mut exhausted, take name)
+            }
+            if full || short || (op == operation && field(e, "ordinal")? == ordinal) {
+                list.push(mut completed, json(e))
+            }
+        }
+        let kernel = kernel_witness(trace, fault, exhausted)?
+        if kernel == "" {
+            return Ok("[]")
+        }
+        return Ok(
+            "[{\"kernel\":[\(kernel)],\"fill\":\(json(fill)),\"hold\":\(json(hold)),\"completed\":[\(joined(completed))]}]",
+        )
+    }
+}
