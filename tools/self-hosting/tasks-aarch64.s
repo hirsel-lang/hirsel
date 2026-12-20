@@ -1071,6 +1071,31 @@
     str x9, [x11], #8
     subs x10, x10, #8
     b.ne .Lscopy
+    ldr x9, [x22, #16]
+    cbz x9, .Largs_done
+    ldr x10, [x24]
+    add x11, x24, #8
+    cbz x10, .Largs_empty
+    sub x10, x10, #1
+.Largs_empty:
+    str x10, [x22, #16]
+.Largs_next:
+    cbz x10, .Largs_ready
+    ldr x12, [x11, x10, lsl #3]
+    mov x13, #0
+.Largs_length:
+    ldrb w14, [x12, x13]
+    cbz w14, .Largs_push
+    add x13, x13, #1
+    b .Largs_length
+.Largs_push:
+    stp x12, x13, [sp, #-16]!
+    sub x10, x10, #1
+    b .Largs_next
+.Largs_ready:
+    mov x9, sp
+    str x9, [x22, #8]
+.Largs_done:
     mov x0, x22
     sub x1, x23, #4096
     mov x2, #1

@@ -1188,3 +1188,30 @@
     xor eax, eax
     xor edx, edx
     ret
+
+.section .text.task_arg_views
+    mov rcx, [r12]
+    test rcx, rcx
+    jz .Largs_empty
+    sub rcx, 1
+.Largs_empty:
+    mov [rdi + 16], rcx
+.Largs_next:
+    test rcx, rcx
+    jz .Largs_ready
+    mov rax, [r12 + rcx*8 + 8]
+    xor edx, edx
+.Largs_length:
+    movzx r9d, byte ptr [rax + rdx]
+    test r9d, r9d
+    jz .Largs_push
+    add rdx, 1
+    jmp .Largs_length
+.Largs_push:
+    sub rsp, 16
+    mov [rsp], rax
+    mov [rsp + 8], rdx
+    sub rcx, 1
+    jmp .Largs_next
+.Largs_ready:
+    mov [rdi + 8], rsp

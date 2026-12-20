@@ -2385,7 +2385,32 @@
     str x13, [x22, x12]
     sub x10, x10, #1
     b 4b
-5:  mov x0, x22
+5:  ldr x9, [x22, #16]
+    cbz x9, .Largs_done
+    add x9, x22, #0x300, lsl #12
+    ldp x10, x11, [x9]
+    cbz x10, .Largs_empty
+    sub x10, x10, #1
+.Largs_empty:
+    str x10, [x22, #16]
+.Largs_next:
+    cbz x10, .Largs_ready
+    ldr x12, [x11, x10, lsl #3]
+    mov x13, #0
+.Largs_length:
+    ldrb w14, [x12, x13]
+    cbz w14, .Largs_push
+    add x13, x13, #1
+    b .Largs_length
+.Largs_push:
+    stp x12, x13, [sp, #-16]!
+    sub x10, x10, #1
+    b .Largs_next
+.Largs_ready:
+    mov x9, sp
+    str x9, [x22, #8]
+.Largs_done:
+    mov x0, x22
     mov x1, #0x300000
     mov w2, #1
     bl mprotect

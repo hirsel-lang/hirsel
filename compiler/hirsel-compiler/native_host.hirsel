@@ -1034,6 +1034,7 @@ fn scoped_data(
     darwin: bool,
     mut pointers: List[u64],
 ) -> Result[List[(u32, u64, bool, bool)], String] {
+    if c.fault_runtime { return fault_data(mut pool, m, c, grants, room, mut pointers) }
     let mut count = 0u64
     for g in grants {
         if g.kind != types.DIR && g.kind != types.ENV {
@@ -1178,4 +1179,74 @@ fn has_scope(grants: List[Grant]) -> bool {
         }
     }
     false
+}
+
+fn fault_kind(ty: u32) -> Option[u64] {
+    if ty == types.DIR { return Some(0) }
+    if ty == types.STDOUT { return Some(4) }
+    if ty == types.STDERR { return Some(5) }
+    if ty == types.STDIN { return Some(6) }
+    if ty == types.ARGS { return Some(10) }
+    if ty == types.TASKS || ty == types.CLOCK || ty == types.RANDOM { return launch_kind(ty) }
+    None
+}
+
+fn fault_data(
+    mut pool: Bytes, m: source.syntax.Module, c: check.Checked, grants: List[Grant],
+    room: u64, mut pointers: List[u64],
+) -> Result[List[(u32, u64, bool, bool)], String] {
+    if c.charge_report != None || c.try_sends != None { return Error("private runtime does not support observation") }
+    let entry = int.widen::[u32, u64](option.unwrap(c.entry))
+    let params = view c.signatures[entry].params
+    let first = check.low(m.functions[entry].params)
+    let count = list.len(params)
+    let req = 320 + count * 16
+    let dir = req + count * 16
+    if count > 16 || dir + 16 > room { return Error("invalid fault launch size") }
+    list.fill(mut pool, dir + 16, 0u8)
+    list.set_word_le(mut pool, 0, option.unwrap_or(c.root_limit, 67108864u64))
+    // The start routine replaces this nonzero length with argv views before sealing the pool.
+    list.set_word_le(mut pool, 16, 1u64)
+    list.set_word_le(mut pool, 24, check.STATIC + dir)
+    list.set_word_le(mut pool, 32, 1u64)
+    list.set_word_le(mut pool, 48, 1u32)
+    list.set_word_le(mut pool, 52, 2u32)
+    list.set_word_le(mut pool, 56, check.STATIC + req)
+    list.set_word_le(mut pool, 64, count)
+    list.push(mut pointers, 24)
+    list.push(mut pointers, 56)
+    let mut mask = 0u64
+    let mut args: List[(u32, u64, bool, bool)] = []
+    let mut next = 0u64
+    for i in 0u64 .. count {
+        let ty = params[i]
+        let Some(kind) = fault_kind(ty) else { return Error("unsupported private runtime parameter") }
+        let bit = 1u64 << kind
+        if mask & bit != 0 { return Error("duplicate private runtime parameter") }
+        mask = mask | bit
+        if !types.is_stream(ty) && ty != types.ARGS {
+            if next >= list.len(grants) || grants[next].kind != ty { return Error("missing private runtime grant") }
+            let g = view grants[next]
+            if ty == types.DIR {
+                if g.read_only || g.installed || string.is_empty(g.value) { return Error("expected a writable directory") }
+                list.push(mut pointers, dir)
+                launch_view(mut pool, dir, g.value)
+            }
+            next += 1
+        }
+        let name = check.token_text(m, m.params[first + i].name)
+        list.push(mut pointers, 320 + i * 16)
+        launch_view(mut pool, 320 + i * 16, name)
+        list.set_word_le(mut pool, req + i * 16, kind)
+        list.push(mut args, (ty, kind, false, false))
+    }
+    if next != list.len(grants) || mask & 1 == 0 { return Error("private runtime requires one directory") }
+    if c.single_worker {
+        if mask & (1u64 << 9) == 0 { return Error("build.workers requires Tasks") }
+        list.set_word_le(mut pool, 280, 1u64)
+    }
+    list.set_word_le(mut pool, 40, mask & ~((1u64 << 10) | 1u64))
+    while list.len(pool) % 8 != 0 { ir.put_byte(mut pool, 0u8) }
+    if list.len(pool) > room { return Error("invalid grant size") }
+    Ok(take args)
 }
