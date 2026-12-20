@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from store_tests import ROOT, inputs
+from store_tests import ROOT, inputs, vendored_sources_root
 
 
 PROBE = """pub fn main(out: Stdout) -> Result[(), Exit] waits {
@@ -42,12 +42,12 @@ def declaration(path):
 
 
 def _tracked_source(file_path):
-    rel = Path(file_path).relative_to(ROOT).as_posix()
-    prefix = ".buck2/vendor-sources/"
-    if rel.startswith(prefix):
-        digest = rel[len(prefix):].split("/", 1)[0]
+    path = Path(file_path)
+    vendored = vendored_sources_root()
+    if path.is_relative_to(vendored):
+        digest = path.relative_to(vendored).parts[0]
         return f"core/vendor/{digest[:2]}/{digest[2:]}"
-    return rel
+    return path.relative_to(ROOT).as_posix()
 
 
 def operator_inputs():

@@ -109,10 +109,16 @@ def _decode_vendored(path, expected_hex):
     return name, major, comptime, deps, files
 
 
+def vendored_sources_root():
+    """Writable, Buck2-free directory holding decoded core/vendor corpora, one subdirectory per digest."""
+    override = os.environ.get('HIRSEL_VENDOR_CACHE')
+    return Path(override) if override else Path(tempfile.gettempdir()) / 'hirsel-vendor-sources'
+
+
 def _vendored_corpus(root, hex_digest):
     blob = root / 'core/vendor' / hex_digest[:2] / hex_digest[2:]
     name, major, comptime, deps, files = _decode_vendored(blob, hex_digest)
-    dest_root = root / '.buck2/vendor-sources' / hex_digest
+    dest_root = vendored_sources_root() / hex_digest
     sources = []
     for rel, mod, body in files:
         dest = dest_root / rel
