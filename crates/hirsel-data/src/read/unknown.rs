@@ -1,5 +1,5 @@
 use super::{
-    Collector, Edit, Field, Pay, Site, Stop, Walk, copy_name, host_memory, label_origin, spend,
+    Collector, Edit, Field, Site, Stop, Walk, copy_name, host_memory, label_origin, spend,
 };
 
 #[derive(Default)]
@@ -33,13 +33,7 @@ impl<'a> Unknowns<'a> {
         }
         Ok(())
     }
-    pub(super) fn insert(
-        &mut self,
-        arg: Site<'a>,
-        cap: usize,
-        budget: &mut usize,
-        pay: &mut Pay<'_>,
-    ) -> Walk<()> {
+    pub(super) fn insert(&mut self, arg: Site<'a>, cap: usize, budget: &mut usize) -> Walk<()> {
         if cap == 0 {
             return Err(Stop::Full);
         }
@@ -50,7 +44,6 @@ impl<'a> Unknowns<'a> {
                 self.sift(cap, budget)?;
             }
         } else {
-            pay(64)?;
             self.heap.try_reserve(1).map_err(|_| host_memory())?;
             let mut child = self.heap.len();
             self.heap.push(arg);
@@ -88,7 +81,6 @@ impl<'a> Unknowns<'a> {
                     "decoded bytes",
                     arg,
                 )?;
-                (collector.pay)(name.len() as u64)?;
                 Some(Edit {
                     span: origin.span,
                     replacement: copy_name(name)?,

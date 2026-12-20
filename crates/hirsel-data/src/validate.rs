@@ -112,10 +112,6 @@ impl Descriptor {
         Ok(schema)
     }
 
-    pub fn validation_witness(&self) -> Option<&[u8]> {
-        self.validation.as_deref().map(|v| v.witness.as_slice())
-    }
-
     pub(crate) fn unrunnable(&self) -> Option<&'static str> {
         self.hooked()?;
         if self.validation.is_none() {
@@ -153,7 +149,7 @@ pub(crate) fn host(
     })
 }
 
-pub(crate) fn admit(
+fn admit(
     schema: &Descriptor,
     plan: &Plan,
     value: &Decoded,
@@ -299,8 +295,7 @@ impl<'s> Walk<'s, '_> {
         let image = if node.size == 0 {
             None
         } else {
-            let mut free = |_: u64| -> Result<()> { Ok(()) };
-            let mut out = Builder::new(self.plan, key, &mut free);
+            let mut out = Builder::new(self.plan, key);
             out.block(None, node.size, node.align, Some(0), false)?;
             out.value((0, 0), hook.value, value)?;
             Some(out.image)
@@ -481,7 +476,7 @@ impl<'s> Walk<'s, '_> {
 /// eight-byte count, a string or byte string an eight-byte length then its
 /// bytes, a map entry its key then its value, a sum or option an eight-byte
 /// case ordinal then its payload, and a scalar its width.
-pub fn canonical(types: &[Nominal], shape: &Shape, value: &Decoded) -> u64 {
+fn canonical(types: &[Nominal], shape: &Shape, value: &Decoded) -> u64 {
     let all = |shapes: &mut dyn Iterator<Item = &Shape>, m: &Members| {
         shapes
             .zip(members(m))
@@ -525,8 +520,7 @@ pub fn canonical(types: &[Nominal], shape: &Shape, value: &Decoded) -> u64 {
 
 fn sink(plan: &Plan, hook: &Hook, key: map_hash::PreparedKey, room: u64) -> Result<Image> {
     let node = &plan.nodes[hook.check];
-    let mut free = |_: u64| -> Result<()> { Ok(()) };
-    let mut out = Builder::new(plan, key, &mut free);
+    let mut out = Builder::new(plan, key);
     out.block(None, node.size, node.align, Some(0), false)?;
     let Construction::Record(fields) = &node.body else {
         unreachable!("a sink is a record")
@@ -637,23 +631,4 @@ fn text(memory: &dyn Memory, at: u64) -> Result<String> {
         memory.bytes(memory.load(at, 8), len)
     };
     String::from_utf8(bytes).map_err(|_| host_memory())
-}
-
-/// The rules of a witness whose plan has no hooks.
-pub struct NoRules;
-
-impl Rules for NoRules {
-    fn key(&self) -> map_hash::PreparedKey {
-        unreachable!("a plan without hooks runs no rule")
-    }
-    fn run(
-        &mut self,
-        _: usize,
-        _: u64,
-        _: Option<Image>,
-        _: Image,
-        _: &mut dyn FnMut(&dyn Memory, u64) -> Result<()>,
-    ) -> Result<Exit> {
-        unreachable!("a plan without hooks runs no rule")
-    }
 }

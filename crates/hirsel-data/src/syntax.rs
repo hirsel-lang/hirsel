@@ -1,5 +1,4 @@
-//! Self-contained bounded lexer, parser and literal decoder for HCFG data
-//! documents and standalone schema declarations.
+//! Bounded lexer, parser and literal decoder for HCFG documents.
 
 mod lex;
 mod parse;
@@ -7,7 +6,7 @@ mod parse;
 use crate::Span;
 use std::ops::Range;
 
-pub(crate) use parse::{parse_data, parse_data_file, parse_schema};
+pub(crate) use parse::{parse_data, parse_data_file};
 
 /// The significant tokens of an HCFG data document as written, or `None` when it does not lex.
 pub fn data_tokens(text: &str) -> Option<Vec<(&str, Span)>> {
@@ -46,27 +45,19 @@ pub(crate) enum TokenKind {
     RParen,
     LBracket,
     RBracket,
-    LBrace,
-    RBrace,
+    Punctuation,
     Comma,
     Colon,
     Dot,
     Minus,
-    Eq,
-    Pipe,
-    Plus,
-    At,
-    Semicolon,
     LineComment,
-    DocLine,
-    Other,
     Eof,
     Invalid,
 }
 
 impl TokenKind {
     pub(crate) fn is_trivia(self) -> bool {
-        matches!(self, Self::LineComment | Self::DocLine)
+        matches!(self, Self::LineComment)
     }
 
     pub(crate) fn is_keyword(self) -> bool {
@@ -82,7 +73,6 @@ pub(crate) struct Token {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeKind {
-    // Data document nodes
     Path,
     Call,
     LabelledArgument,
@@ -92,30 +82,6 @@ pub(crate) enum NodeKind {
     Unit,
     Unary,
     Literal,
-    // Schema declaration nodes
-    TypeDecl,
-    ResourceType,
-    ScopedType,
-    Public,
-    PackageVisibility,
-    Opaque,
-    Generics,
-    Generic,
-    Bounds,
-    BoundName,
-    Fields,
-    Field,
-    Variants,
-    Variant,
-    Payload,
-    Attribute,
-    Was,
-    WireName,
-    UnitType,
-    GroupType,
-    TupleType,
-    TypeArguments,
-    TypePath,
 }
 
 #[derive(Clone, Debug)]
@@ -178,60 +144,28 @@ impl Tree {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ItemRange {
-    pub file_offset: u32,
-    pub nodes: Range<u32>,
-    pub root: NodeId,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
     pub text: &'a str,
     pub tree: &'a Tree,
-    pub range: &'a ItemRange,
-    pub file_offset: u32,
     pub root: NodeId,
 }
 
 #[derive(Debug)]
-pub(crate) struct SyntaxFile {
-    pub source: String,
-    pub items: Vec<ItemRange>,
+pub(crate) struct Syntax<S> {
+    pub source: S,
+    pub root: NodeId,
     pub tree: Tree,
 }
 
-impl SyntaxFile {
-    pub(crate) fn item(&self, index: usize) -> Item<'_> {
-        let range = &self.items[index];
-        Item {
-            text: &self.source,
-            tree: &self.tree,
-            range,
-            file_offset: range.file_offset,
-            root: range.root,
-        }
-    }
+pub(crate) type SyntaxFile = Syntax<String>;
 
-    pub(crate) fn items(&self) -> impl Iterator<Item = Item<'_>> {
-        (0..self.items.len()).map(move |i| self.item(i))
-    }
-}
-
-pub(crate) struct DataSyntax<'a> {
-    text: &'a str,
-    tree: Tree,
-    range: ItemRange,
-}
-
-impl DataSyntax<'_> {
+impl<S: AsRef<str>> Syntax<S> {
     pub(crate) fn item(&self) -> Item<'_> {
         Item {
-            text: self.text,
+            text: self.source.as_ref(),
             tree: &self.tree,
-            range: &self.range,
-            file_offset: self.range.file_offset,
-            root: self.range.root,
+            root: self.root,
         }
     }
 }

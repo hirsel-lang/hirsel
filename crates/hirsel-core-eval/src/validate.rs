@@ -23,30 +23,6 @@ pub fn install() {
     hirsel_data::validate::install(&rules::Canonical);
 }
 
-pub fn witness_artifact(module: Module, entry: FuncId) -> Result<Vec<u8>, String> {
-    let module = PureModule::owned(module);
-    let prices = frame_prices(&module);
-    let account = Account {
-        prices: &prices,
-        root: Limit::new(64 << 20, None, 0),
-    };
-    let mut witness = Witness {
-        root: account.root.clone(),
-        envelope: None,
-    };
-    let run = run_embedded(
-        &module,
-        entry,
-        PureInput::constant(Default::default()),
-        &account,
-        &mut witness,
-    );
-    match (run.outcome, witness.envelope) {
-        (Outcome::Returned(_), Some(strings)) => Ok(strings),
-        (outcome, _) => Err(format!("the witness run ended with {outcome:?}")),
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Evaluated {
     Returned(Vec<u8>),
@@ -207,33 +183,6 @@ impl<'m> Embed<'m> for Guest {
                 m.get(m.load(at, 8), len).to_vec()
             }
         });
-    }
-}
-
-struct Witness {
-    root: Limit,
-    envelope: Option<Vec<u8>>,
-}
-
-impl<'m> Embed<'m> for Witness {
-    fn root(&self) -> Limit {
-        self.root.clone()
-    }
-
-    fn install(&mut self, _: &mut Machine<'m, Pure<'m>>) -> Vec<u64> {
-        Vec::new()
-    }
-
-    fn finish(&mut self, m: &Machine<'m, Pure<'m>>, destination: Option<u64>) {
-        let string = |at: u64| {
-            let len = m.load(at + 8, 8) as usize;
-            if len == 0 {
-                Vec::new()
-            } else {
-                m.get(m.load(at, 8), len).to_vec()
-            }
-        };
-        self.envelope = destination.map(string);
     }
 }
 

@@ -1,8 +1,3 @@
-// Built-in schema sources and their rule artifacts. `build.rs` includes this
-// file; the library exports it for the generator (`hirsel builtin-rules`),
-// so the build and the generator join every schema source the same way.
-// tools/self-hosting/config_export.py (SCHEMAS) exports the same files in the same order.
-
 use hirsel_core_ids::{ContentHash, encoding};
 use hirsel_data::Descriptor;
 use std::{fs, io, path::Path};
@@ -44,7 +39,7 @@ pub const MODULES: &[(&str, &[&str], bool)] = &[
 
 pub const LOCK_SCHEMA: &str = "../../../core/std/lock-schema.hirsel";
 
-pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
+fn parts(module: &str, with_grants: bool) -> Vec<String> {
     let mut parts = vec![if module == "registry" {
         "../../../core/programs/registry_policy/policy-schema.hirsel".to_owned()
     } else {
@@ -63,8 +58,7 @@ pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
     parts
 }
 
-#[derive(Clone)]
-pub struct Sources(pub Vec<(String, String)>);
+pub struct Sources(Vec<(String, String)>);
 
 impl Sources {
     pub fn read(base: &Path, module: &str, with_grants: bool) -> io::Result<Self> {
@@ -78,16 +72,15 @@ impl Sources {
             .map(Self)
     }
 
-    pub fn joined(&self, include_lock: bool) -> String {
+    pub fn joined(&self) -> String {
         self.0
             .iter()
-            .filter(|(path, _)| include_lock || path != LOCK_SCHEMA)
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    pub fn binding(
+    fn binding(
         &self,
         schema: &Descriptor,
         syntax: fn(&str) -> io::Result<ContentHash>,
@@ -108,16 +101,6 @@ const VERSION: &str = "hirsel.builtin.rules.v3";
 
 fn seal(binding: ContentHash, witness: &[u8]) -> ContentHash {
     ContentHash::of_parts(VERSION, [&binding.0[..], witness])
-}
-
-pub fn artifact(binding: ContentHash, witness: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "{VERSION}\nschema {binding}\nseal {}\n",
-        seal(binding, witness)
-    )
-    .into_bytes();
-    out.extend_from_slice(witness);
-    out
 }
 
 fn open_artifact<'a>(

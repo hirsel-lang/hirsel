@@ -61,10 +61,12 @@ impl Document<'_> {
     pub fn at(&self, path: &[PathPart]) -> Option<&Value> {
         lookup(&self.index, &self.value, path).map(|(_, v)| v)
     }
-    pub fn origin(&self, path: &[PathPart]) -> Option<Origin> {
+    #[cfg(test)]
+    pub(crate) fn origin(&self, path: &[PathPart]) -> Option<Origin> {
         Some(lookup(&self.index, &self.value, path)?.0.origin)
     }
-    pub fn key_origin(&self, path: &[PathPart]) -> Option<Origin> {
+    #[cfg(test)]
+    pub(crate) fn key_origin(&self, path: &[PathPart]) -> Option<Origin> {
         lookup(&self.index, &self.value, path)?.0.key
     }
     pub fn literal_span(&self, path: &[PathPart]) -> Option<Span> {
@@ -98,11 +100,8 @@ impl Document<'_> {
             return Ok(None);
         };
         let span = index.origin.span;
-        let item = self.syntax.item(0);
-        let array = item
-            .range
-            .nodes
-            .clone()
+        let item = self.syntax.item();
+        let array = (0..item.tree.nodes.len() as u32)
             .map(|i| Site(item, NodeId(i)))
             .find(|n| n.span() == span && n.kind() == NodeKind::Array)
             .ok_or_else(|| error(ErrorKind::Invalid("expected map literal"), span))?;
@@ -180,13 +179,7 @@ impl Document<'_> {
         if old == new {
             return Ok(None);
         }
-        if self
-            .syntax
-            .tree
-            .tokens
-            .iter()
-            .any(|t| t.kind.is_trivia() && t.span.start >= span.start && t.span.end <= span.end)
-        {
+        if self.has_comment(span.start, span.end) {
             return Err(error(
                 ErrorKind::Invalid("replacement would remove comments"),
                 span,
@@ -215,11 +208,8 @@ impl Document<'_> {
             target.push(part);
             return self.replace(&target, literal, limits);
         }
-        let item = self.syntax.item(0);
-        let node = item
-            .range
-            .nodes
-            .clone()
+        let item = self.syntax.item();
+        let node = (0..item.tree.nodes.len() as u32)
             .map(|i| Site(item, NodeId(i)))
             .find(|s| s.span() == span && matches!(s.kind(), NodeKind::Array | NodeKind::Call))
             .ok_or_else(|| error(ErrorKind::Invalid("expected editable collection"), span))?;

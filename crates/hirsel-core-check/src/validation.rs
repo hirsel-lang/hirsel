@@ -121,19 +121,6 @@ impl CheckProduct {
         (artifacts, refusals)
     }
 
-    /// The compiler witness and rule image that `function`, a function of no
-    /// arguments returning `data.Witness[T]`, builds on `target`: what a host
-    /// reader validates `T` with (`hirsel_data::Descriptor::validated`).
-    pub fn witness_artifact(&self, function: &DefPath, target: Target) -> Result<Vec<u8>, String> {
-        let (_, mut module, entry) = self
-            .joined(function, target)
-            .map_err(|_| format!("{function} is not built"))?;
-        module
-            .bind_constants(|p| self.computed(p, target).value.ok().map(|v| v.value.clone()))
-            .map_err(|constant| format!("{function} reads {constant}, which has no value"))?;
-        hirsel_core_eval::validate::witness_artifact(module, entry)
-    }
-
     /// PACK-3 `evaluate`: the closed module of `adapter` on `target` with its
     /// constants bound, once its call graph is admitted under the hook rule.
     pub fn evaluate_code(
@@ -713,5 +700,3 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-pub mod builtin;

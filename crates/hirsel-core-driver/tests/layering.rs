@@ -181,7 +181,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-resolve"
                         | "hirsel-core-rt"
                         | "hirsel-core-syntax"
-                        | "hirsel-data"
                         | "hirsel-distribution"
                         | "hirsel-durable-publish"
                         | "hirsel-envelope"
@@ -217,7 +216,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-diag"
                         | "hirsel-core-ids"
                         | "hirsel-core-ir"
-                        | "hirsel-data"
                         | "hirsel-durable-publish"
                         | "hirsel-envelope"
                         | "hirsel-guard"
@@ -689,7 +687,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             kind == Kind::Production
         }
         _ if from == "hirsel-core-eval" && to == "hirsel-code" => kind == Kind::Production,
-        _ if from == "hirsel-data" && to == "hirsel-core-syntax" => kind == Kind::Production,
         (_, Class::LeafUtility) => true,
         (_, Class::Data) => true,
         (Class::Wiring, Class::Implementation) => true,

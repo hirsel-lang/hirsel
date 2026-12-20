@@ -34,7 +34,6 @@ impl Index<'_> {
 }
 
 type Checked<'s> = (Decoded<'s>, Index<'s>);
-type Pay<'a> = dyn FnMut(u64) -> std::result::Result<(), ReadFault> + 'a;
 
 enum Stop {
     Fault(ReadFault),
@@ -47,20 +46,18 @@ impl From<ReadFault> for Stop {
 }
 type Walk<T> = Result<T, Stop>;
 
-struct Collector<'a, 's> {
-    pay: &'a mut Pay<'a>,
+struct Collector<'s> {
     cap: usize,
     decoded_bytes: usize,
     issues: Vec<Issue>,
     path: Vec<&'s str>,
 }
 
-impl<'a, 's> Collector<'a, 's> {
-    fn new(limits: Limits, pay: &'a mut Pay<'a>) -> Self {
+impl<'s> Collector<'s> {
+    fn new(limits: Limits) -> Self {
         Self {
             cap: limits.diagnostics,
             decoded_bytes: limits.decoded_bytes,
-            pay,
             issues: Vec::new(),
             path: Vec::new(),
         }
@@ -89,7 +86,6 @@ impl<'a, 's> Collector<'a, 's> {
             .decoded_bytes
             .checked_sub(usize::try_from(size).map_err(|_| host_memory())?)
             .ok_or_else(|| error(ErrorKind::Limit("decoded bytes"), primary.span))?;
-        (self.pay)(size)?;
         let mut path = storage(self.path.len())?;
         for name in &self.path {
             path.push(copy_name(name)?);
@@ -186,13 +182,12 @@ fn read_document<'s>(
     selected: &mut dyn FnMut(&Descriptor),
     admit: bool,
 ) -> Result<Document<'s>, Report> {
-    let mut pay = |_| Ok(());
-    let mut collector = Collector::new(limits, &mut pay);
+    let mut collector = Collector::new(limits);
     let result = (|| {
         input_limit(bytes, limits)?;
         let syntax = parse_data_file(bytes).map_err(parse_error)?;
         let checked = semantic(
-            syntax.item(0),
+            syntax.item(),
             roots,
             limits,
             &mut collector,
@@ -227,38 +222,11 @@ fn parse_error(e: DataParseError) -> ReadFault {
         DataParseError::Nesting(at) => error(ErrorKind::Limit("parser nesting"), at),
     }
 }
-pub(crate) fn guest_with_budget<'s, T>(
-    bytes: &[u8],
-    schema: &'s Descriptor,
-    limits: Limits,
-    pay: &mut Pay<'_>,
-    admit: impl FnOnce(Decoded<'s>, Index<'s>) -> T,
-) -> Result<T, Report> {
-    let mut collector = Collector::new(limits, pay);
-    let result = (|| {
-        input_limit(bytes, limits)?;
-        (collector.pay)(128 * (bytes.len() as u64).saturating_add(1))?;
-        let parsed = parse_data(bytes).map_err(parse_error)?;
-        Ok(semantic(
-            parsed.item(),
-            &[schema],
-            limits,
-            &mut collector,
-            &mut |_| (),
-            true,
-        )?
-        .map(|(_, value, index)| (value, index)))
-    })();
-    collector
-        .finish(result)
-        .map(|(value, index)| admit(value, index))
-}
-
 fn semantic<'s>(
     item: Item<'_>,
     roots: &[&'s Descriptor],
     limits: Limits,
-    collector: &mut Collector<'_, 's>,
+    collector: &mut Collector<'s>,
     selected: &mut dyn FnMut(&Descriptor),
     hooks: bool,
 ) -> Walk<Option<(&'s Descriptor, Decoded<'s>, Index<'s>)>> {
@@ -402,8 +370,7 @@ pub fn project_field<'s>(
     name: Option<&str>,
     limits: Limits,
 ) -> Result<(&'s Descriptor, Option<Value>, Span), Report> {
-    let mut pay = |_| Ok(());
-    let mut collector = Collector::new(limits, &mut pay);
+    let mut collector = Collector::new(limits);
     let result = (|| {
         input_limit(bytes, limits)?;
         let parsed = parse_data(bytes).map_err(parse_error)?;
@@ -491,10 +458,10 @@ pub fn project_field<'s>(
         .map(|(schema, value, span)| (schema, value.map(Decoded::projection), span))
 }
 
-struct Reader<'s, 'a, 'p> {
+struct Reader<'s, 'a> {
     schema: &'s Descriptor,
     limits: Limits,
-    collector: &'a mut Collector<'p, 's>,
+    collector: &'a mut Collector<'s>,
 }
 fn spend(budget: &mut usize, n: usize, label: &'static str, at: Site) -> Walk<()> {
     *budget = budget
@@ -502,7 +469,7 @@ fn spend(budget: &mut usize, n: usize, label: &'static str, at: Site) -> Walk<()
         .ok_or_else(|| error(ErrorKind::Limit(label), at.span()))?;
     Ok(())
 }
-impl<'s> Reader<'s, '_, '_> {
+impl<'s> Reader<'s, '_> {
     fn length(&self, n: usize, at: Site) -> Walk<()> {
         if n > self.limits.collection {
             return Err(error(ErrorKind::Limit("collection length"), at.span()).into());
@@ -512,7 +479,6 @@ impl<'s> Reader<'s, '_, '_> {
 
     fn children(&mut self, at: Site, n: usize) -> Walk<Vec<Index<'s>>> {
         spend(&mut self.limits.nodes, n, "nodes", at)?;
-        (self.collector.pay)((n as u64).checked_mul(96).ok_or_else(host_memory)?)?;
         Ok(storage(n)?)
     }
 
@@ -658,7 +624,6 @@ impl<'s> Reader<'s, '_, '_> {
             return Err(error(ErrorKind::Limit("depth"), at.span()).into());
         }
         self.length(kids.len().max(fields.len()), at)?;
-        (self.collector.pay)(fields.len() as u64 * 128 + kids.len() as u64 * 48)?;
         let mut slots = storage(fields.len())?;
         slots.resize_with(fields.len(), Vec::new);
         let mut unknown = Unknowns::default();
@@ -694,7 +659,6 @@ impl<'s> Reader<'s, '_, '_> {
                     arg,
                     self.collector.remaining(),
                     &mut self.limits.comparison_bytes,
-                    self.collector.pay,
                 )?;
             }
         }

@@ -9,7 +9,6 @@ use std::{
 };
 
 #[path = "src/rules.rs"]
-#[allow(dead_code)]
 mod rules;
 use rules::{MODULES, Sources};
 
@@ -65,7 +64,7 @@ fn main() {
         let files = Sources::read(&base, module, with_grants).unwrap();
         let mut args = vec!["--module", module];
         args.extend_from_slice(roots);
-        let mut product: &str = generate(&args, &files.joined(true)).leak();
+        let mut product: &str = generate(&args, &files.joined()).leak();
         for &root in roots {
             let (row, rest) = product.split_once('\n').expect("missing schema product");
             product = rest;

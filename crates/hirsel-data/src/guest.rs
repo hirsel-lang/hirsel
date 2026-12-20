@@ -130,12 +130,6 @@ impl Plan {
     }
 }
 
-/// Logical temporary storage for opening the compiler witness, including list
-/// rows and decoded scalar defaults. The price is independent of the engine.
-pub fn witness_charge(bytes: usize) -> u64 {
-    (bytes as u64).saturating_mul(16)
-}
-
 /// Work for opening the static descriptor and scanning an admitted source.
 pub fn steps(witness: usize, input: usize, limits: super::Limits) -> u64 {
     let source = if input <= limits.input_bytes {

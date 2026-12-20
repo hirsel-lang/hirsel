@@ -1,35 +1,50 @@
 use super::*;
 use serde_json::json;
 
-const SCHEMA: &str = r#"
-pub type Site: codec {
-    banner: String,
-    labels: Map[String, u64],
-    attempts: u8 = 3,
-    credential: Option[String] = None,
+fn record(module: &str, name: &str, fields: Vec<(&str, Shape, Option<Value>)>) -> Descriptor {
+    let fields = fields
+        .into_iter()
+        .map(|(name, shape, default)| Field {
+            name: name.into(),
+            shape,
+            default,
+        })
+        .collect();
+    Descriptor::from_parts(
+        module.into(),
+        vec![Nominal {
+            module: module.into(),
+            name: name.into(),
+            body: Body::Record(fields),
+            validate: None,
+        }],
+    )
+    .unwrap()
 }
-"#;
+
+fn site() -> Descriptor {
+    record(
+        "orders_v1",
+        "Site",
+        vec![
+            ("banner", Shape::Scalar(Scalar::String), None),
+            (
+                "labels",
+                Shape::Map(Box::new(Shape::Scalar(Scalar::U64))),
+                None,
+            ),
+            ("attempts", Shape::Scalar(Scalar::U8), Some(json!(3))),
+            (
+                "credential",
+                Shape::Option(Box::new(Shape::Scalar(Scalar::String))),
+                None,
+            ),
+        ],
+    )
+}
 
 #[test]
 fn checked_data_laws() {
-    let two = "pub type Pair { value: u64 }";
-    let lower = |nodes, depth| {
-        Descriptor::lower_with_limits(
-            "sample",
-            two,
-            "Pair",
-            SchemaLimits::new(nodes, depth).unwrap(),
-        )
-    };
-    assert!(lower(2, 2).is_ok());
-    assert_eq!(
-        lower(1, 2).unwrap_err().kind,
-        ErrorKind::Limit("host.data.schema_nodes")
-    );
-    assert_eq!(
-        lower(2, 1).unwrap_err().kind,
-        ErrorKind::Limit("host.data.schema_depth")
-    );
     for (nodes, depth, key) in [
         (0, 1, "host.data.schema_nodes"),
         (65_537, 1, "host.data.schema_nodes"),
@@ -38,7 +53,7 @@ fn checked_data_laws() {
     ] {
         assert_eq!(SchemaLimits::new(nodes, depth), Err(key));
     }
-    let schema = Descriptor::lower("orders_v1", SCHEMA, "Site").unwrap();
+    let schema = site();
     let read = |text: &str| decode(text.as_bytes(), &[&schema], Limits::default());
     let doc = read(
         r#"orders_v1.Site(labels: [("k", 18446744073709551615)], // stays
@@ -71,7 +86,6 @@ fn checked_data_laws() {
         &duplicate[first.start as usize..first.end as usize],
         r#""a""#
     );
-    assert!(Descriptor::lower("orders_v1", &SCHEMA.replace("= 3", "= 256"), "Site").is_err());
     let limits = Limits {
         input_bytes: 1,
         ..Limits::default()
@@ -85,63 +99,21 @@ fn checked_data_laws() {
 }
 
 #[test]
-fn host_and_guest_structure_preserve_values_and_error_spans() {
-    let grants = include_str!("../../hirsel-config-schema/schemas/grants.hirsel");
-    let package = include_str!("../../hirsel-config-schema/schemas/pkg_v1.hirsel");
-    let policy = include_str!("../../../core/programs/runner/edge-policy-schema.hirsel");
-    let package = format!("{package}\n{policy}\n{grants}");
-    let user = include_str!("../../hirsel-config-schema/schemas/user_v1.hirsel");
-    let user = format!("{user}\n{grants}");
-    let schemas = [
-        ("pkg_v1", "Package", package.as_str()),
-        ("pkg_v1", "Workspace", package.as_str()),
-        ("user_v1", "Config", user.as_str()),
-        (
-            "orders_v1",
-            "Site",
-            include_str!("../../hirsel-config-schema/fixtures/orders_v1.hirsel"),
-        ),
-    ]
-    .map(|(module, root, source)| {
-        let descriptor = Descriptor::lower(module, source, root).unwrap();
-        if (module, root) == ("user_v1", "Config") {
-            descriptor.with_empty_list_default("git_auth").unwrap()
-        } else {
-            descriptor
-        }
-    });
-    assert!(
-        schemas[0].hooked().is_some(),
-        "Package declares a validation hook"
+fn structural_discovery_cannot_admit_an_unwitnessed_hook() {
+    let mut types = site().types;
+    types[0].validate = Some("check_site".into());
+    let schema = Descriptor::from_parts("orders_v1".into(), types).unwrap();
+    let bytes = br#"orders_v1.Site(banner: "ready", labels: [])"#;
+    let roots = [&schema];
+    assert_eq!(
+        structure(bytes, &roots, Limits::default()).unwrap().value["banner"],
+        "ready"
     );
-    let docs: [&[u8]; 4] = [
-        include_bytes!("../../hirsel-config-schema/fixtures/app/hirsel.hcfg"),
-        include_bytes!("../../hirsel-config-schema/fixtures/hirsel.hcfg"),
-        include_bytes!("../../hirsel-config-schema/fixtures/config.hcfg"),
-        include_bytes!("../../hirsel-config-schema/fixtures/site.hcfg"),
-    ];
-    for (i, doc) in docs.into_iter().enumerate() {
-        for (j, schema) in schemas.iter().enumerate() {
-            let limits = Limits::default();
-            let host = structure(doc, &[schema], limits).map(|d| d.value);
-            let guest =
-                read::guest_with_budget(doc, schema, limits, &mut |_| Ok(()), |value, _| {
-                    value.projection()
-                });
-            assert_eq!(guest, host, "document {i}, schema {j}");
-            assert_eq!(host.is_ok(), i == j);
-            let admitted = decode(doc, &[schema], limits).map(|d| d.value);
-            if i == j && schema.hooked().is_some() {
-                let report = admitted.unwrap_err();
-                assert_eq!(report.outcome, Outcome::Invalid);
-                assert_eq!(report.issues.len(), 1);
-                assert_eq!(report.issues[0].code, "data.structure");
-                assert!(report.issues[0].message.contains("carries no rule image"));
-            } else {
-                assert_eq!(admitted, host, "document {i}, schema {j}");
-            }
-        }
-    }
+    let report = decode(bytes, &roots, Limits::default()).unwrap_err();
+    assert_eq!(report.outcome, Outcome::Invalid);
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].code, "data.structure");
+    assert!(report.issues[0].message.contains("carries no rule image"));
 }
 
 // tools/decoder-fuzz builds this crate's test configuration with the libFuzzer
@@ -170,22 +142,15 @@ enum Observed {
 }
 
 fn orders() -> Descriptor {
-    let source = include_str!("../../hirsel-config-schema/fixtures/orders_v1.hirsel");
-    Descriptor::lower("orders_v1", source, "Site").unwrap()
+    let (digest, json) = include_str!("../../hirsel-config-schema/fixtures/orders_v1.descriptor")
+        .trim_end()
+        .split_once(' ')
+        .unwrap();
+    Descriptor::embedded(json.as_bytes(), digest).unwrap()
 }
 
-/// The owner predicate of the `.hcfg` reader: the host's value or typed
-/// refusal, which the guest projection of the same bytes must equal.
 fn observe(schema: &Descriptor, bytes: &[u8]) -> Observed {
     let host = decode(bytes, &[schema], REVIEWED_LIMITS).map(|document| document.value);
-    let guest = read::guest_with_budget(
-        bytes,
-        schema,
-        REVIEWED_LIMITS,
-        &mut |_| Ok(()),
-        |value, _| value.projection(),
-    );
-    assert_eq!(guest, host, "guest and host readings");
     match host {
         Ok(value) => Observed::Decoded(value),
         Err(error) => match error.outcome {
@@ -285,12 +250,18 @@ fn reviewed_hcfg() {
 
 #[test]
 fn occurrence_reports_admit_only_complete_values() {
-    let schema = Descriptor::lower(
+    let byte = Shape::Scalar(Scalar::U8);
+    let schema = record(
         "app",
-        "pub type R: codec { n: u8, xs: List[u8], m: Map[String,u8], retry: u8 = 3, opt: Option[u8] }",
         "R",
-    )
-    .unwrap();
+        vec![
+            ("n", byte.clone(), None),
+            ("xs", Shape::List(Box::new(byte.clone())), None),
+            ("m", Shape::Map(Box::new(byte.clone())), None),
+            ("retry", byte.clone(), Some(json!(3))),
+            ("opt", Shape::Option(Box::new(byte)), None),
+        ],
+    );
     let valid = r#"app.R(n: 1, xs: [2, 0x02], m: [("a", 7)])"#;
     let field = |name: &str| PathPart::Field(name.to_owned());
     let limits = Limits {
@@ -342,25 +313,8 @@ fn occurrence_reports_admit_only_complete_values() {
         );
         assert_eq!(doc.literal_span(&[field(name)]), None);
     }
-    let admit = |bytes: &[u8], limits| {
-        read::guest_with_budget(bytes, &schema, limits, &mut |_| Ok(()), |value, _| {
-            value.projection()
-        })
-    };
-    assert_eq!(admit(valid.as_bytes(), limits).unwrap(), doc.value);
     let bad = r#"app.R(z: 1, b: 9, a: 7, xs: [false, "x"], m: [("a", 2), ("\u{61}", 1)])"#;
-    let verify = |source: &str, limits| {
-        let report = decode(source.as_bytes(), &[&schema], limits).unwrap_err();
-        let guest = read::guest_with_budget(
-            source.as_bytes(),
-            &schema,
-            limits,
-            &mut |_| Ok(()),
-            |_, _| panic!("incomplete input reached typed admission"),
-        );
-        assert_eq!(guest, Err::<(), _>(report.clone()));
-        report
-    };
+    let verify = |source: &str, limits| decode(source.as_bytes(), &[&schema], limits).unwrap_err();
     for cap in [0, 1, 2, 6, 7, 8] {
         let report = verify(
             bad,
@@ -445,7 +399,7 @@ fn occurrence_reports_admit_only_complete_values() {
 
 #[test]
 fn human_readable_hcfg_errors_render_location_line_suggestion_and_legal_fields() {
-    let schema = Descriptor::lower("orders_v1", SCHEMA, "Site").unwrap();
+    let schema = site();
     let doc = "orders_v1.Site(\n    baner: \"hi\",\n    labels: [],\n)\n";
     let report = decode(doc.as_bytes(), &[&schema], Limits::default()).unwrap_err();
     assert_eq!(report.issues[0].code, "data.unknown_field");
@@ -495,12 +449,16 @@ fn human_readable_hcfg_errors_render_location_line_suggestion_and_legal_fields()
     assert!(!fault_text.contains("Invalid("), "{fault_text}");
     assert!(fault_text.contains("wrong nominal root"), "{fault_text}");
 
-    let user_schema = Descriptor::lower(
+    let text = Shape::Scalar(Scalar::String);
+    let user_schema = record(
         "user_v1",
-        "pub type Config { host: Option[String], routes: List[String], cache: Option[String] }",
         "Config",
-    )
-    .unwrap();
+        vec![
+            ("host", Shape::Option(Box::new(text.clone())), None),
+            ("routes", Shape::List(Box::new(text.clone())), None),
+            ("cache", Shape::Option(Box::new(text)), None),
+        ],
+    );
     let old = "user_v1.Config(contexts: [], routes: [])\n";
     let old_report = decode(old.as_bytes(), &[&user_schema], Limits::default()).unwrap_err();
     let old_rendered = old_report.render(

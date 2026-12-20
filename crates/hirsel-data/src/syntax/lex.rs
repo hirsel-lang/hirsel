@@ -9,19 +9,10 @@ pub(super) struct LexOutput {
 }
 
 pub(super) fn lex_data(text: &str) -> Result<Result<LexOutput, Span>, TryReserveError> {
-    lex(text, true)
-}
-
-pub(super) fn lex_schema(text: &str) -> Result<Result<LexOutput, Span>, TryReserveError> {
-    lex(text, false)
-}
-
-fn lex(text: &str, data_only: bool) -> Result<Result<LexOutput, Span>, TryReserveError> {
     let mut scanner = Scanner {
         text,
         bytes: text.as_bytes(),
         pos: 0,
-        data_only,
         output: LexOutput::default(),
         first_error: None,
     };
@@ -48,7 +39,6 @@ struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    data_only: bool,
     output: LexOutput,
     first_error: Option<Span>,
 }
@@ -173,13 +163,9 @@ impl Scanner<'_> {
                 self.pos += 1;
                 TokenKind::RBracket
             }
-            b'{' => {
+            b'{' | b'}' | b'=' | b'|' | b'+' | b'@' | b';' => {
                 self.pos += 1;
-                TokenKind::LBrace
-            }
-            b'}' => {
-                self.pos += 1;
-                TokenKind::RBrace
+                TokenKind::Punctuation
             }
             b',' => {
                 self.pos += 1;
@@ -197,26 +183,6 @@ impl Scanner<'_> {
                 self.pos += 1;
                 TokenKind::Minus
             }
-            b'=' => {
-                self.pos += 1;
-                TokenKind::Eq
-            }
-            b'|' => {
-                self.pos += 1;
-                TokenKind::Pipe
-            }
-            b'+' => {
-                self.pos += 1;
-                TokenKind::Plus
-            }
-            b'@' => {
-                self.pos += 1;
-                TokenKind::At
-            }
-            b';' => {
-                self.pos += 1;
-                TokenKind::Semicolon
-            }
             b'/' if self.starts(b"//") => self.line_comment(),
             b'/' if self.starts(b"/*") => {
                 self.pos += 2;
@@ -227,11 +193,6 @@ impl Scanner<'_> {
             b'"' => self.string_literal(false),
             b'\'' => self.character_literal(false),
             b'0'..=b'9' => self.number(),
-            _ if !self.data_only => {
-                let (_, slen) = scalar(&self.bytes[self.pos..]);
-                self.pos += slen;
-                TokenKind::Other
-            }
             _ => {
                 let (_, slen) = scalar(&self.bytes[self.pos..]);
                 self.pos += slen;
@@ -243,14 +204,9 @@ impl Scanner<'_> {
     }
 
     fn line_comment(&mut self) -> TokenKind {
-        let doc = self.starts(b"///");
         self.pos += 2;
         self.skip_to_line_end();
-        if doc {
-            TokenKind::DocLine
-        } else {
-            TokenKind::LineComment
-        }
+        TokenKind::LineComment
     }
 
     fn skip_to_line_end(&mut self) {
@@ -360,27 +316,6 @@ impl Scanner<'_> {
                     self.pos += 1;
                     closed = true;
                     break;
-                }
-                b'\\' if !self.data_only && !bytes && self.starts(b"\\(") => {
-                    self.pos += 2;
-                    let mut depth = 1usize;
-                    while self.pos < self.bytes.len() && depth > 0 {
-                        match self.bytes[self.pos] {
-                            b'(' => {
-                                depth += 1;
-                                self.pos += 1;
-                            }
-                            b')' => {
-                                depth -= 1;
-                                self.pos += 1;
-                            }
-                            b'"' => {
-                                self.string_literal(false);
-                            }
-                            b'\r' | b'\n' => break,
-                            _ => self.pos += 1,
-                        }
-                    }
                 }
                 b'\r' | b'\n' => break,
                 _ => self.literal_unit(bytes),

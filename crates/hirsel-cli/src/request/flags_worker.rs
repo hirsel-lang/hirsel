@@ -107,7 +107,7 @@ pub(super) struct CompilerFlags {
     pub(super) logical_charge_report: Option<PathBuf>,
     pub(super) output_path: Option<PathBuf>,
     pub(super) root_limit: Option<u64>,
-    pub(super) schema_limits: Option<hirsel_data::SchemaLimits>,
+    pub(super) schema_limits: Option<hirsel_config_schema::SchemaLimits>,
     pub(super) stack_reserve: Option<u64>,
     pub(super) workers: Option<u32>,
     pub(super) instance_limit: usize,
@@ -444,7 +444,7 @@ impl CompilerFlags {
             flags.test_schedule.tape = flags.replay_tape.take().map(PathBuf::from);
         }
         if let Some((nodes, depth)) = plan.schema_limits {
-            flags.schema_limits = Some(hirsel_data::SchemaLimits::new(nodes, depth)?);
+            flags.schema_limits = Some(hirsel_config_schema::SchemaLimits::new(nodes, depth)?);
         }
         flags.root_limit = plan.root_limit;
         flags.workers = plan.workers;
@@ -773,13 +773,14 @@ fn root_budget_edit(
     amount: u64,
     limit: u64,
 ) -> Option<(hirsel_envelope::SourceSite, hirsel_envelope::Fix)> {
+    use hirsel_config_schema::PathPart::{Field, Index};
     use hirsel_config_schema::{Config, Limits, pkg_v1};
-    use hirsel_data::PathPart::{Field, Index};
     use hirsel_envelope::{Applicability, Edit, Fix};
     let path = directory.join(hirsel_pkg::package_dir::MANIFEST);
     let bytes = hirsel_config_schema::read_bounded(std::fs::File::open(&path).ok()?).ok()?;
     let limits = Limits::default();
-    let document = hirsel_data::decode(&bytes, &[pkg_v1::Package::schema()], limits).ok()?;
+    let document =
+        hirsel_config_schema::decode(&bytes, &[pkg_v1::Package::schema()], limits).ok()?;
     let field = [
         Field("build".into()),
         Index(0),

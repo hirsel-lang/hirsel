@@ -246,11 +246,7 @@ impl<'a> Site<'a> {
             .map(|t| self.0.tree.token_text(self.0.text, t))
     }
     fn span(self) -> Span {
-        let relative = self.0.tree.node(self.1).origin.span;
-        Span {
-            start: self.0.file_offset + relative.start,
-            end: self.0.file_offset + relative.end,
-        }
+        self.0.tree.node(self.1).origin.span
     }
     fn words(self) -> impl Iterator<Item = &'a str> {
         self.0

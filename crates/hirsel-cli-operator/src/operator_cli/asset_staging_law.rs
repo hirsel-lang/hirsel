@@ -717,7 +717,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 #[test]
 fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
     use crate::operator::Registration;
-    use hirsel_config_schema::{Config, Limits, pkg_v1::Package};
     if !isolated_store() {
         return;
     }
@@ -726,15 +725,8 @@ fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
     let (direct, _) = libraries(&store);
     let mut desired: serde_json::Value =
         serde_json::from_str(include_str!("saved_desired_v1.json")).unwrap();
-    let package = &mut desired[1]["front"]["package"];
-    let template = br#"pkg_v1.Package(name: "local/front", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([ReadOnlyDir("static")]))))"#;
-    let mut current = hirsel_data::structure(template, &[Package::schema()], Limits::default())
-        .unwrap()
-        .value;
-    current["deploy"] = package["deploy"].take();
-    current["dependencies"] = package["dependencies"].take();
-    current["dependencies"][0][1]["fields"]["root"] = direct.to_string().into();
-    *package = current;
+    desired[1]["front"]["package"]["dependencies"][0][1]["fields"]["root"] =
+        direct.to_string().into();
     let registration = Registration {
         stream_listen: String::new(),
         name: "front".into(),

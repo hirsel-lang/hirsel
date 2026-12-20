@@ -20,12 +20,34 @@ fn proposal_roots_and_app_edits() {
     assert!(private.routes.is_empty());
     let retired = br#"user_v1.Config(contexts: [("lab", Host(state: "/srv/host", catalog_id: "00000000000000000000000000000001", principal: Uid(1001)))], default_context: Some("lab"), routes: [])"#;
     assert!(user_v1::Config::read(retired, limits).is_err());
-    let s = Descriptor::lower(
-        "orders_v1",
-        include_str!("../fixtures/orders_v1.hirsel"),
-        "Site",
-    )
-    .unwrap();
+    let (digest, json) = include_str!("../fixtures/orders_v1.descriptor")
+        .trim_end()
+        .split_once(' ')
+        .unwrap();
+    let s = Descriptor::embedded(json.as_bytes(), digest).unwrap();
+    let roots = [
+        pkg_v1::Package::schema(),
+        pkg_v1::Workspace::schema(),
+        user_v1::Config::schema(),
+        &s,
+    ];
+    for (i, doc) in [
+        MEMBER,
+        WORKSPACE,
+        CONFIG,
+        include_bytes!("../fixtures/site.hcfg").as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (j, schema) in roots.iter().enumerate() {
+            assert_eq!(
+                hirsel_data::structure(doc, &[*schema], limits).is_ok(),
+                i == j,
+                "document {i}, schema {j}"
+            );
+        }
+    }
     let source = include_str!("../fixtures/site.hcfg")
         .replace("    timeout:", "    // author comment\n    timeout:");
     let doc = decode(source.as_bytes(), &[&s], limits).unwrap();

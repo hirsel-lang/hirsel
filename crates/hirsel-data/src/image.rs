@@ -20,83 +20,24 @@ pub struct Image {
 }
 
 type Result<T> = std::result::Result<T, ReadFault>;
-type Pay<'a> = dyn FnMut(u64) -> Result<()> + 'a;
 type Place = (usize, usize);
 
-impl Image {
-    /// Read `bytes` into `Result[T, data.Report]`. On a valid root, each
-    /// hook of the plan runs through `rules` before `T` is built; the hooks'
-    /// `validation_bytes` are paid as scratch first.
-    pub fn prepare(
-        descriptor: &Descriptor,
-        plan: &Plan,
-        bytes: &[u8],
-        limits: Limits,
-        key: map_hash::PreparedKey,
-        pay: &mut Pay<'_>,
-        rules: &mut dyn crate::validate::Rules,
-    ) -> Result<Self> {
-        let root = &plan.nodes[plan.result];
-        let mut out = Builder::new(plan, key, pay);
-        out.block(None, root.size, root.align, Some(0), false)?;
-        let read =
-            crate::read::guest_with_budget(bytes, descriptor, limits, out.pay, |v, i| (v, i));
-        let read = match read {
-            Ok((value, index)) if !plan.hooks.is_empty() => {
-                (out.pay)(limits.validation_bytes)?;
-                match crate::validate::admit(descriptor, plan, &value, &index, limits, rules)? {
-                    None => Ok(value),
-                    Some(report) => Err(report),
-                }
-            }
-            other => other.map(|(value, _)| value),
-        };
-        match read {
-            Ok(value) => {
-                let fields = out.case((0, 0), plan.result, "Ok");
-                out.value((0, fields[0].offset as usize), fields[0].node, &value)?;
-            }
-            Err(report) if report.outcome == Outcome::HostMemory => return Err(host_memory()),
-            Err(Report {
-                outcome:
-                    Outcome::Capacity {
-                        requested,
-                        available,
-                    },
-                ..
-            }) => {
-                return Err(ReadFault::resource(ErrorKind::Capacity {
-                    requested,
-                    available,
-                }));
-            }
-            Err(e) => {
-                let field = &out.case((0, 0), plan.result, "Error")[0];
-                out.report((0, field.offset as usize), field.node, &e)?;
-            }
-        }
-        Ok(out.image)
-    }
-}
-
-pub(crate) struct Builder<'s, 'a> {
+pub(crate) struct Builder<'s> {
     pub(crate) image: Image,
     plan: &'s Plan,
     key: map_hash::PreparedKey,
-    pay: &'a mut Pay<'a>,
 }
 
 fn add((block, off): Place, n: u64) -> Place {
     (block, off + n as usize)
 }
 
-impl<'s, 'a> Builder<'s, 'a> {
-    pub(crate) fn new(plan: &'s Plan, key: map_hash::PreparedKey, pay: &'a mut Pay<'a>) -> Self {
+impl<'s> Builder<'s> {
+    pub(crate) fn new(plan: &'s Plan, key: map_hash::PreparedKey) -> Self {
         Self {
             image: Image { blocks: Vec::new() },
             plan,
             key,
-            pay,
         }
     }
     pub(crate) fn block(
@@ -108,7 +49,6 @@ impl<'s, 'a> Builder<'s, 'a> {
         graph: bool,
     ) -> Result<usize> {
         let charge = charge.ok_or_else(host_memory)?;
-        (self.pay)(size.checked_add(96).ok_or_else(host_memory)?)?;
         let mut bytes = storage(usize::try_from(size).map_err(|_| host_memory())?)?;
         bytes.resize(size as usize, 0);
         self.image
@@ -297,99 +237,6 @@ impl<'s, 'a> Builder<'s, 'a> {
             self.value(add(entry, value), item, v)?;
         }
         Ok(())
-    }
-    fn record_fields(&self, node: usize) -> &'s [Field] {
-        let Construction::Record(fields) = &self.plan.nodes[node].body else {
-            unreachable!()
-        };
-        fields
-    }
-    fn report(&mut self, at: Place, node: usize, report: &Report) -> Result<()> {
-        for f in self.record_fields(node) {
-            let dest = add(at, f.offset);
-            match f.name.as_str() {
-                "outcome" => match &report.outcome {
-                    Outcome::Invalid => {
-                        self.case(dest, f.node, "Invalid");
-                    }
-                    Outcome::Limit(label) => {
-                        let arg = &self.case(dest, f.node, "Limit")[0];
-                        self.bytes(add(dest, arg.offset), label.as_bytes())?;
-                    }
-                    Outcome::ValidatorFault(site) => {
-                        let arg = &self.case(dest, f.node, "ValidatorFault")[0];
-                        let dest = add(dest, arg.offset);
-                        for field in self.record_fields(arg.node) {
-                            let slot = add(dest, field.offset);
-                            match field.name.as_str() {
-                                "source" => self.bytes(slot, site.source.as_bytes())?,
-                                "span" => self.span(slot, field.node, site.span),
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                    _ => unreachable!("outer refusal"),
-                },
-                "issues" => self.seq(dest, f.node, report.issues.len(), |b, at, node, i| {
-                    b.issue(at, node, &report.issues[i])
-                })?,
-                "truncated" => self.word(dest, 1, report.truncated as u64),
-                _ => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-    fn issue(&mut self, at: Place, node: usize, issue: &Issue) -> Result<()> {
-        for f in self.record_fields(node) {
-            let dest = add(at, f.offset);
-            match f.name.as_str() {
-                "code" => self.bytes(dest, issue.code.as_bytes())?,
-                "message" => self.bytes(dest, issue.message.as_bytes())?,
-                "path" => self.seq(dest, f.node, issue.path.len(), |b, at, _, i| {
-                    b.bytes(at, issue.path[i].as_bytes())
-                })?,
-                "primary" => self.origin(dest, f.node, issue.primary),
-                "related" => {
-                    if let Some(origin) = issue.related {
-                        let arg = &self.case(dest, f.node, "Some")[0];
-                        self.origin(add(dest, arg.offset), arg.node, origin);
-                    } else {
-                        self.case(dest, f.node, "None");
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-    fn origin(&mut self, at: Place, node: usize, origin: Origin) {
-        for f in self.record_fields(node) {
-            let dest = add(at, f.offset);
-            match f.name.as_str() {
-                "role" => {
-                    self.case(
-                        dest,
-                        f.node,
-                        match origin.role {
-                            Role::Value => "Value",
-                            Role::Label => "Label",
-                            Role::MapKey => "MapKey",
-                            Role::Omitted => "Omitted",
-                            Role::DeclaredDefault => "DeclaredDefault",
-                        },
-                    );
-                }
-                "span" => self.span(dest, f.node, origin.span),
-                _ => unreachable!(),
-            }
-        }
-    }
-    fn span(&mut self, at: Place, node: usize, span: Span) {
-        let Construction::Record(fs) = &self.plan.nodes[node].body else {
-            unreachable!()
-        };
-        self.word(add(at, fs[0].offset), 8, u64::from(span.start));
-        self.word(add(at, fs[1].offset), 8, u64::from(span.end));
     }
 }
 fn bits(ty: Scalar, v: &Value) -> u64 {
