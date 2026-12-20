@@ -1,0 +1,292 @@
+workflow_v1.Workflow(
+    name: "Nightly",
+    on: Triggers(schedule: Some(["40 1 * * *"]), workflow_dispatch: Some(Dispatch())),
+    permissions: [(Contents, Read)],
+    concurrency: Grouped(Concurrency(group: "nightly", cancel_in_progress: No)),
+    jobs: [
+        (
+            "plan",
+            Job(
+                if: Some("github.ref == 'refs/heads/main'"),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    outputs: Some([
+                        ("build", "${{ steps.version.outputs.build }}"),
+                        ("version", "${{ steps.version.outputs.version }}"),
+                        ("linux", "${{ steps.hosts.outputs.linux }}"),
+                        ("smoke", "${{ steps.hosts.outputs.smoke }}"),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Fix the nightly tag, or skip when the served nightly already selects this commit",
+                            ),
+                            id: Some("version"),
+                            action: Run(
+                                run: [
+                                    "python3 - <<'PY' >> \"$GITHUB_OUTPUT\"",
+                                    "import base64, json, os, re, subprocess, time",
+                                    "from urllib.error import HTTPError",
+                                    "from urllib.request import Request, urlopen",
+                                    "",
+                                    "head = os.environ[\"GITHUB_SHA\"]",
+                                    "base = \"https://hirsel.ai/releases/v2/\"",
+                                    "",
+                                    "def payload(path):",
+                                    "    request = Request(base + path, headers={\"User-Agent\": \"hirsel-nightly\"})",
+                                    "    with urlopen(request, timeout=30) as response:",
+                                    "        return json.loads(base64.b64decode(json.loads(response.read(131073))[\"payload\"]))",
+                                    "",
+                                    "try:",
+                                    "    served = payload(f\"tags/{payload('rolling/nightly.json')['tag']}.json\")",
+                                    "except HTTPError as error:",
+                                    "    # Before the catalog serves a nightly pointer, every run builds.",
+                                    "    if error.code != 404:",
+                                    "        raise",
+                                    "    served = None",
+                                    "# Skipping only saves a build; the signing host verifies whatever it signs.",
+                                    "if served is not None and served[\"commit\"] == head:",
+                                    "    print(\"build=false\")",
+                                    "    raise SystemExit",
+                                    "# <core> is one patch above the newest release tag reachable from the commit.",
+                                    "cores = [tuple(map(int, match.groups()))",
+                                    "         for tag in subprocess.check_output([\"git\", \"tag\", \"--merged\", head, \"--list\", \"v*\"], text=True).split()",
+                                    "         if (match := re.fullmatch(r\"v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?\", tag))]",
+                                    "major, minor, patch = max(cores)",
+                                    "instant = time.strftime(\"%Y%m%d%H%M%S\", time.gmtime())",
+                                    "print(\"build=true\")",
+                                    "print(f\"version=v{major}.{minor}.{patch + 1}-nightly.{instant}.g{head[:7]}\")",
+                                    "PY",
+                                    "cat \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Resolve host targets and runners"),
+                            id: Some("hosts"),
+                            if: Some("steps.version.outputs.build == 'true'"),
+                            action: Run(
+                                run: [
+                                    "tools/compiler-cycle native",
+                                    "HIRSEL_CONFIG_EXPORTER=$(tools/compiler-cycle config-exporter)",
+                                    "export HIRSEL_CONFIG_EXPORTER",
+                                    "python3 - <<'PY' >> \"$GITHUB_OUTPUT\"",
+                                    "import json, subprocess",
+                                    "linux = json.loads(subprocess.check_output(['python3', 'tools/toolchain-dist/hdata.py', 'linux-matrix'], text=True))",
+                                    "smoke = [{'runner': row['runner'], 'target': row['target'], 'image': image}",
+                                    "         for row in linux['include']",
+                                    "         for image in ('ubuntu:22.04', 'debian:bookworm-slim', 'ubuntu:24.04', 'debian:trixie-slim')]",
+                                    "print('linux=' + json.dumps(linux))",
+                                    "print('smoke=' + json.dumps({'include': smoke}))",
+                                    "PY",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the POSIX bootstrap"),
+                            if: Some("steps.version.outputs.build == 'true'"),
+                            action: Run(run: ["dash tools/toolchain-dist/check-installer dash"]),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "dist",
+            Job(
+                needs: Some(["plan"]),
+                if: Some("needs.plan.outputs.build == 'true'"),
+                work: Reuse(
+                    uses: "./.github/workflows/_dist-pipeline.yml",
+                    with: [
+                        ("version", "${{ needs.plan.outputs.version }}"),
+                        ("linux", "${{ needs.plan.outputs.linux }}"),
+                        ("smoke", "${{ needs.plan.outputs.smoke }}"),
+                        ("nightly", "true"),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "frontend-fuzz",
+            Job(
+                name: Some("Frontend fuzzing and Fleet scale"),
+                needs: Some(["plan", "dist"]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-x86_64-unknown-linux-gnu"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Extract the nightly compiler"),
+                            id: Some("extract"),
+                            env: Some([
+                                ("RELEASE_TAG", "${{ needs.plan.outputs.version }}"),
+                                ("TARGET", "x86_64-unknown-linux-gnu"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "mkdir \"$RUNNER_TEMP/frontend-toolchain\"",
+                                    "tar -xzf \"$RUNNER_TEMP/release/hirsel-$RELEASE_TAG-$TARGET.tar.gz\" -C \"$RUNNER_TEMP/frontend-toolchain\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run the 1,000-host Fleet simulation"),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "hirsel=\"$RUNNER_TEMP/frontend-toolchain/hirsel\"",
+                                    "\"$hirsel\" test --all core/programs/fleet --package-store core/vendor --grant Tasks \\",
+                                    "  --release --rerun --exact hirsel.ai/fleet@1/laws/sim_fleet_scale_1000_hosts --json |",
+                                    "  tee /dev/stderr | \"$hirsel\" run tools/tests/direct --frozen -- fleet 1000",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check diagnostic recovery and fixes across 10,000 seeds"),
+                            if: Some("${{ !cancelled() && steps.extract.outcome == 'success' }}"),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "hirsel=\"$RUNNER_TEMP/frontend-toolchain/hirsel\"",
+                                    "image=$(realpath \"$hirsel\"); sha=$(sha256sum \"$image\" | cut -d' ' -f1)",
+                                    "mkdir -p target",
+                                    "printf 'exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"%s\", sha256: \"%s\", argv0: \"hirsel\", args: [[Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"%s\"))], dirs: [(\"repo\", \"%s\")]))])\\n' \\",
+                                    "  \"$image\" \"$sha\" \"$HOME\" \"$PWD\" > target/recovery-fuzz-exec.hdata",
+                                    "# Four shards of 2,500 seeds, each with its own work package under target/recovery-fuzz.",
+                                    "pids=()",
+                                    "for shard in 0 1 2 3; do",
+                                    "  \"$hirsel\" run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks \\",
+                                    "    --grant \"Exec=target/recovery-fuzz-exec.hdata hirsel\" --dir . -- recovery-fuzz \\",
+                                    "    --seed $((shard * 2500)) --count 2500 --failure-dir target/recovery-fuzz-failures &",
+                                    "  pids+=(\"$!\")",
+                                    "done",
+                                    "status=0",
+                                    "for pid in \"${pids[@]}\"; do wait \"$pid\" || status=1; done",
+                                    "exit \"$status\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("${{ failure() }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "recovery-fuzz-failures"),
+                                    ("path", "target/recovery-fuzz-failures"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "qualified",
+            Job(
+                needs: Some(["plan", "dist", "frontend-fuzz"]),
+                permissions: Some([(Contents, Read), (IdToken, Write), (Attestations, Write)]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "inventory-${{ needs.plan.outputs.version }}"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("pattern", "receipt-*"),
+                                    ("merge-multiple", "true"),
+                                    ("path", "${{ runner.temp }}/receipts"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record the host qualification"),
+                            env: Some([("RELEASE_TAG", "${{ needs.plan.outputs.version }}")]),
+                            action: Run(
+                                run: [
+                                    "python3 - <<'PY'",
+                                    "import json",
+                                    "import os",
+                                    "from pathlib import Path",
+                                    "",
+                                    "temp = Path(os.environ[\"RUNNER_TEMP\"])",
+                                    "tag = os.environ[\"RELEASE_TAG\"]",
+                                    "rows = [json.loads((temp / \"receipts\" / name).read_text())",
+                                    "        for name in (\"receipt-x86_64-unknown-linux-gnu.json\", \"receipt-aarch64-unknown-linux-gnu.json\")]",
+                                    "if ({row[\"tag\"] for row in rows} != {tag}",
+                                    "        or {row[\"target\"] for row in rows} != {\"x86_64-unknown-linux-gnu\", \"aarch64-unknown-linux-gnu\"}",
+                                    "        or len({row[\"sums_sha256\"] for row in rows}) != 1",
+                                    "        or len({row[\"record_sha256\"] for row in rows}) != 1",
+                                    "        or any(row[\"record\"] != rows[0][\"record\"] for row in rows)):",
+                                    "    raise SystemExit(\"The host jobs qualified different releases\")",
+                                    "evidence = dict(v=1, tag=tag, sums_sha256=rows[0][\"sums_sha256\"],",
+                                    "                hosts={row[\"target\"]: row[\"archive_sha256\"] for row in rows},",
+                                    "                managed=all(row[\"managed\"] for row in rows),",
+                                    "                record_sha256=rows[0][\"record_sha256\"], record=rows[0][\"record\"])",
+                                    "(temp / \"qualified.json\").write_text(json.dumps(evidence) + \"\\n\")",
+                                    "PY",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Attest every sealed asset, including SHA256SUMS"),
+                            action: Uses(
+                                uses: "actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a",
+                                with: [("subject-path", "${{ runner.temp }}/release/*")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Attest the host qualification separately"),
+                            action: Uses(
+                                uses: "actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a",
+                                with: [("subject-path", "${{ runner.temp }}/qualified.json")],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    (
+                                        "name",
+                                        "qualified-${{ needs.plan.outputs.version }}-attempt-${{ github.run_attempt }}",
+                                    ),
+                                    ("path", "${{ runner.temp }}/qualified.json"),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)

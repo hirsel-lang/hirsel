@@ -84,7 +84,7 @@ The gate spawns these external programs through an Exec policy, one profile each
 The CLI writes build outputs only beneath its working directory, so the work directory must lie
 inside the checkout. Use `target/qns/work`, which is ignored by git.
 The trusted Exec loader refuses an image with any write bit, so `chmod a-w` each binary you build or
-download for a profile. `tools/ci/workflows/defs/linux-ci.hdata` writes the policy inline and is the
+download for a profile. `tools/ci/check/workflows/linux-ci.hdata` writes the policy inline and is the
 reference; it also pins the `h3`, `quic` and `bitpack` sources to their `hirsel-0.6` commits.
 
 ```bash

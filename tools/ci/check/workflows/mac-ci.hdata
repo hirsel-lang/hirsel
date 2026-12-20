@@ -1,0 +1,551 @@
+workflow_v1.Workflow(
+    name: "Mac CI",
+    on: Triggers(
+        schedule: Some(["30 3 * * *"]),
+        workflow_dispatch: Some(Dispatch(
+            inputs: Some([
+                (
+                    "lane",
+                    Input(
+                        description: Some("Select one Mac diagnostic"),
+                        type: ChoiceInput,
+                        default: Some(Text("fast")),
+                        options: Some(["fast", "apfs-cycle"]),
+                    ),
+                ),
+                (
+                    "control",
+                    Input(
+                        description: Some("Negative control for the fast diagnostic"),
+                        type: ChoiceInput,
+                        default: Some(Text("none")),
+                        options: Some(["none", "linux-platform", "unexplained-skip"]),
+                    ),
+                ),
+            ]),
+        )),
+        workflow_call: Some(Call(
+            inputs: Some([
+                ("release_cut", Input(required: true, type: BooleanInput)),
+                ("source_commit", Input(required: true, type: StringInput)),
+            ]),
+        )),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Grouped(Concurrency(
+        group: "mac-ci-${{ (inputs.release_cut || github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/ci/')) && format('exact-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'schedule' && 'timer' || format('diagnostic-{0}-{1}-{2}', github.ref, inputs.lane || 'fast', inputs.control || 'none') }}",
+        cancel_in_progress: When(
+            "${{ github.event_name == 'workflow_dispatch' && !inputs.release_cut && github.ref_type == 'branch' && !startsWith(github.ref, 'refs/heads/ci/') }}",
+        ),
+    )),
+    env: Some([
+        ("HIRSEL_SEED_LINUX_X86_64", "${{ vars.HIRSEL_SEED_LINUX_X86_64 }}"),
+        ("HIRSEL_SEED_DARWIN_ARM64", "${{ vars.HIRSEL_SEED_DARWIN_ARM64 }}"),
+    ]),
+    jobs: [
+        (
+            "plan",
+            Job(
+                name: Some("Plan Mac CI"),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    timeout_minutes: Some("20"),
+                    outputs: Some([
+                        ("scope", "${{ steps.plan.outputs.scope }}"),
+                        ("apfs", "${{ steps.plan.outputs.apfs }}"),
+                        ("apfs_reason", "${{ steps.plan.outputs.apfs_reason }}"),
+                        ("control", "${{ steps.plan.outputs.control }}"),
+                        ("cross_reason", "${{ steps.plan.outputs.cross_reason }}"),
+                        ("mac_reason", "${{ steps.plan.outputs.mac_reason }}"),
+                        ("nightly_cross_reason", "${{ steps.plan.outputs.nightly_cross_reason }}"),
+                        (
+                            "nightly_native_reason",
+                            "${{ steps.plan.outputs.nightly_native_reason }}",
+                        ),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record planned exclusions"),
+                            id: Some("plan"),
+                            env: Some([
+                                ("LANE", "${{ inputs.lane || 'fast' }}"),
+                                ("CONTROL", "${{ inputs.control || 'none' }}"),
+                                ("RELEASE_CUT", "${{ inputs.release_cut || false }}"),
+                                (
+                                    "PUBLIC_REPO",
+                                    "${{ toJSON(github.event.repository.private) == 'false' }}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" run tools/ci/check -- mac-aggregate plan \"$LANE\" \"$RELEASE_CUT\" \"$CONTROL\" \"$PUBLIC_REPO\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "cross",
+            Job(
+                name: Some("Cross-build the fast APFS fixture"),
+                needs: Some(["plan"]),
+                if: Some(
+                    "${{ needs.plan.outputs.cross_reason == '' && needs.plan.outputs.control != 'unexplained-skip' }}",
+                ),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    timeout_minutes: Some("30"),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Cross-link the fast APFS fixture"),
+                            action: Run(
+                                run: [
+                                    "HIRSEL_BIN=$(tools/compiler-cycle native)",
+                                    "export HIRSEL_BIN",
+                                    "\"$HIRSEL_BIN\" test tools/store-chaos --frozen --backend direct --all --filter apfs --grant Fs -j 2",
+                                    "python3 tools/store-chaos/test_harness.py ApfsImageCommands",
+                                    "mkdir -p target",
+                                    "\"$HIRSEL_BIN\" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant \"ReadOnlyDir=$(dirname \"$HIRSEL_BIN\")\" --dir . --grant Stderr -o target/store-policy",
+                                    "target/store-policy \"$PWD\" \"$HOME\" \"$HIRSEL_BIN\"",
+                                    "grant=$(<target/store-host.grant)",
+                                    "\"$HIRSEL_BIN\" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant \"Exec=$grant\" --dir . -o target/store-host",
+                                    "target/store-host \"--hirsel-exec=$grant\" \"$PWD\" \"$HIRSEL_BIN\" darwin-arm64 \"$RUNNER_TEMP/fast-apfs-build\"",
+                                    "mkdir \"$RUNNER_TEMP/fast-apfs-input\"",
+                                    "cp \"$RUNNER_TEMP/fast-apfs-build\"/{fixture,store-chaos} \"$RUNNER_TEMP/fast-apfs-input/\"",
+                                    "cd \"$RUNNER_TEMP/fast-apfs-input\"",
+                                    "sha256sum fixture store-chaos > sha256.txt",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "mac-fast-apfs-fixture-${{ github.run_attempt }}"),
+                                    ("path", "${{ runner.temp }}/fast-apfs-input"),
+                                    ("if-no-files-found", "error"),
+                                    ("retention-days", "1"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "mac",
+            Job(
+                name: Some("Run Mac laws"),
+                needs: Some(["plan", "cross"]),
+                if: Some(
+                    "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mac_reason == '' && (needs.cross.result == 'success' || needs.plan.outputs.cross_reason != '') }}",
+                ),
+                work: Steps(
+                    runs_on: Expr(
+                        "${{ needs.plan.outputs.control == 'linux-platform' && 'ubuntu-24.04' || 'macos-26' }}",
+                    ),
+                    timeout_minutes: Some("20"),
+                    outputs: Some([
+                        ("platform", "${{ steps.platform.outcome }}"),
+                        ("apfs_download", "${{ steps.apfs_download.outcome }}"),
+                        ("apfs", "${{ steps.apfs.outcome }}"),
+                        ("apfs_evidence", "${{ steps.apfs_evidence.outcome }}"),
+                        ("apfs_upload", "${{ steps.apfs_upload.outcome }}"),
+                        ("hygiene", "${{ steps.hygiene.outcome }}"),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Assert arm64 macOS 26"),
+                            id: Some("platform"),
+                            action: Run(
+                                run: [
+                                    "platform=\"$(uname -s)/$(uname -m)\"",
+                                    "[[ $platform == Darwin/arm64 ]] || { echo \"Expected macOS 26 on arm64, got $platform\" >&2; exit 1; }",
+                                    "version=$(sw_vers -productVersion)",
+                                    "[[ ${version%%.*} == 26 ]] || { echo \"Expected macOS 26, got $version\" >&2; exit 1; }",
+                                    "echo \"macOS $version on arm64\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            id: Some("apfs_download"),
+                            if: Some("needs.plan.outputs.apfs == 'true'"),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "mac-fast-apfs-fixture-${{ github.run_attempt }}"),
+                                    ("path", "${{ runner.temp }}/fast-apfs-input"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run one native APFS cycle"),
+                            id: Some("apfs"),
+                            if: Some("steps.apfs_download.outcome == 'success'"),
+                            env: Some([("ATTEMPT", "${{ github.run_attempt }}")]),
+                            action: Run(
+                                run: [
+                                    "cd \"$RUNNER_TEMP/fast-apfs-input\"",
+                                    "shasum -a 256 -c sha256.txt",
+                                    "chmod 700 fixture store-chaos",
+                                    "cd \"$GITHUB_WORKSPACE\"",
+                                    "python3 tools/store-chaos/recover.py apfs \"$RUNNER_TEMP/fast-apfs-input/fixture\" \\",
+                                    "  \"$RUNNER_TEMP/fast-apfs-receipts/store-apfs-evidence-$ATTEMPT-0\" qualification 0",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Validate the fast APFS receipt"),
+                            id: Some("apfs_evidence"),
+                            if: Some("steps.apfs.outcome == 'success'"),
+                            env: Some([("ATTEMPT", "${{ github.run_attempt }}")]),
+                            action: Run(
+                                run: [
+                                    "cd \"$RUNNER_TEMP/fast-apfs-receipts\"",
+                                    "\"$RUNNER_TEMP/fast-apfs-input/store-chaos\" apfs-aggregate qualification \"$ATTEMPT\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            id: Some("apfs_upload"),
+                            if: Some(
+                                "${{ !cancelled() && (steps.apfs.outcome == 'success' || steps.apfs.outcome == 'failure') }}",
+                            ),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "mac-fast-apfs-receipt-${{ github.run_attempt }}"),
+                                    ("path", "${{ runner.temp }}/fast-apfs-receipts"),
+                                    ("if-no-files-found", "error"),
+                                    ("retention-days", "3"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check tracked files"),
+                            id: Some("hygiene"),
+                            if: Some("${{ always() && steps.platform.outcome == 'success' }}"),
+                            action: Run(run: ["git diff --exit-code"]),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "nightly_cross",
+            Job(
+                name: Some("Build the release comparison corpus on Linux"),
+                needs: Some(["plan"]),
+                if: Some("${{ needs.plan.outputs.nightly_cross_reason == '' }}"),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    timeout_minutes: Some("120"),
+                    env: Some([
+                        (
+                            "IMAGE",
+                            "quay.io/pypa/manylinux_2_28_x86_64@sha256:55a36963bc0504cdf004011001c1072306402f0b8b83be5a5eba7068f93eec53",
+                        ),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Free runner disk and pull manylinux image"),
+                            action: Run(run: ["tools/toolchain-dist/free-runner-disk \"$IMAGE\""]),
+                        ),
+                        Step(
+                            name: Some("Build the Linux toolchain"),
+                            env: Some([("RELEASE_TAG", "v0.0.0-nightly")]),
+                            action: Manylinux(
+                                launch: [
+                                    "mkdir \"$RUNNER_TEMP/out\"",
+                                    "docker run --rm --cpus 4 --memory 14g --memory-swap 14g \\",
+                                    "  --cap-add SYS_ADMIN --security-opt seccomp=unconfined \\",
+                                    "  --security-opt apparmor=unconfined --security-opt systempaths=unconfined \\",
+                                    "  -w /src -v \"$GITHUB_WORKSPACE:/src\" -v \"$RUNNER_TEMP/out:/out\" \\",
+                                    "  -e HIRSEL_SEED_LINUX_X86_64 -e RELEASE_TAG -e \"HOST_UID=$(id -u)\" -e \"HOST_GID=$(id -g)\" \\",
+                                    "  \"$IMAGE\" \\",
+                                    "  bash -euxo pipefail -c '",
+                                    "    trap '\"'\"'chown -R \"$HOST_UID:$HOST_GID\" /out /src'\"'\"' EXIT",
+                                ],
+                                run: [
+                                    "    tools/toolchain-dist/build --local --num-threads 4 --output /out/prefix --work /out/prefix-work",
+                                    "    python3 tools/toolchain-dist/hdata.py export-runtimes aarch64-apple-darwin \\",
+                                    "      /out/prefix /out/darwin-runtime-archives",
+                                    "  '",
+                                    "df -h /",
+                                    "mv \"$RUNNER_TEMP/out/prefix\" \"$RUNNER_TEMP/prefix\"",
+                                    "mv \"$RUNNER_TEMP/out/darwin-runtime-archives\" \"$RUNNER_TEMP/darwin-runtime-archives\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Build the Linux-to-Darwin corpus"),
+                            action: Run(
+                                run: [
+                                    "# Link the S12 corpus with a fresh build cache per package and mode. A run reads its",
+                                    "# package and grants only inside its working directory.",
+                                    "hirsel=\"$RUNNER_TEMP/prefix/hirsel\"",
+                                    "mkdir -p \"$RUNNER_TEMP/realtime\"",
+                                    "realtime=$(PYTHONPATH=core/tools python3 -c 'import sys; from pathlib import Path; from pinned_workspace import realtime; print(realtime(Path(sys.argv[1]), Path(sys.argv[2]).resolve()))' \"$RUNNER_TEMP/realtime\" \"$hirsel\")",
+                                    "mkdir -p \"$RUNNER_TEMP/ci\"",
+                                    "cp -R tools/ci/. \"$RUNNER_TEMP/ci/\"",
+                                    "image=$(realpath \"$hirsel\")",
+                                    "cat > \"$RUNNER_TEMP/corpus-link.hdata\" <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"hirsel\", Profile(image: \"$image\", sha256: \"$(shasum -a 256 \"$image\" | cut -d' ' -f1)\", argv0: \"hirsel\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$PATH\")), (\"HOME\", Fixed(\"$HOME\")), (\"XDG_CACHE_HOME\", Caller), (\"XDG_STATE_HOME\", Caller), (\"TMPDIR\", Caller)], dirs: [(\"work\", \"$RUNNER_TEMP\")])),",
+                                    "])",
+                                    "EOF",
+                                    "jwtbind=\"$PWD/core/programs/jwtbind\"",
+                                    "cd \"$RUNNER_TEMP\"",
+                                    "\"$hirsel\" run ci/cli --grant Stdout --grant Stderr --grant Tasks --grant \"Exec=corpus-link.hdata hirsel\" --dir . -- corpus-link \\",
+                                    "  \"$RUNNER_TEMP\" linux-corpus \"$realtime/media_bits\" \"$jwtbind\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "linux-nightly-corpus"),
+                                    ("path", "${{ runner.temp }}/linux-corpus"),
+                                    ("if-no-files-found", "error"),
+                                    ("retention-days", "3"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "nightly-darwin-runtime-archives"),
+                                    ("path", "${{ runner.temp }}/darwin-runtime-archives"),
+                                    ("if-no-files-found", "error"),
+                                    ("retention-days", "3"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "nightly_native",
+            Job(
+                name: Some("Compare the native Mac release corpus with Linux"),
+                needs: Some(["plan", "nightly_cross"]),
+                if: Some("${{ needs.plan.outputs.nightly_native_reason == '' }}"),
+                work: Steps(
+                    runs_on: Macos26,
+                    timeout_minutes: Some("90"),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Assert arm64 macOS 26"),
+                            action: Run(
+                                run: [
+                                    "platform=\"$(uname -s)/$(uname -m)\"",
+                                    "[[ $platform == Darwin/arm64 ]] || { echo \"Expected macOS 26 on arm64, got $platform\" >&2; exit 1; }",
+                                    "version=$(sw_vers -productVersion)",
+                                    "[[ ${version%%.*} == 26 ]] || { echo \"Expected macOS 26, got $version\" >&2; exit 1; }",
+                                    "echo \"macOS $version on arm64\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "linux-nightly-corpus"),
+                                    ("path", "${{ runner.temp }}/linux-corpus"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "nightly-darwin-runtime-archives"),
+                                    ("path", "${{ runner.temp }}/darwin-runtime-archives"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Build the native toolchain"),
+                            env: Some([("RELEASE_TAG", "v0.0.0-nightly")]),
+                            action: Run(
+                                run: [
+                                    "HIRSEL_BIN=\"$(tools/compiler-cycle native)\"",
+                                    "export HIRSEL_BIN",
+                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "export HIRSEL_CONFIG_EXPORTER",
+                                    "tools/toolchain-dist/build --host aarch64-apple-darwin \\",
+                                    "  --runtime-archives \"$RUNNER_TEMP/darwin-runtime-archives\" --output \"$RUNNER_TEMP/prefix\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Compare cross-built and native Mach-O files"),
+                            action: Run(
+                                run: [
+                                    "# Hirsel image execution must not call xcrun: the build sees no SDK selection and an",
+                                    "# xcrun that fails.",
+                                    "unset SDKROOT DEVELOPER_DIR",
+                                    "guard=\"$RUNNER_TEMP/no-xcrun\"",
+                                    "mkdir -p \"$guard\"",
+                                    "printf '#!/bin/sh\\necho \"Hirsel image execution must not call xcrun\" >&2\\nexit 127\\n' > \"$guard/xcrun\"",
+                                    "chmod +x \"$guard/xcrun\"",
+                                    "export PATH=\"$guard:$PATH\"",
+                                    "# Link the S12 corpus with a fresh build cache per package and mode. A run reads its",
+                                    "# package and grants only inside its working directory.",
+                                    "hirsel=\"$RUNNER_TEMP/prefix/hirsel\"",
+                                    "mkdir -p \"$RUNNER_TEMP/realtime\"",
+                                    "realtime=$(PYTHONPATH=core/tools python3 -c 'import sys; from pathlib import Path; from pinned_workspace import realtime; print(realtime(Path(sys.argv[1]), Path(sys.argv[2]).resolve()))' \"$RUNNER_TEMP/realtime\" \"$hirsel\")",
+                                    "mkdir -p \"$RUNNER_TEMP/ci\"",
+                                    "cp -R tools/ci/. \"$RUNNER_TEMP/ci/\"",
+                                    "image=$(realpath \"$hirsel\")",
+                                    "cat > \"$RUNNER_TEMP/corpus-link.hdata\" <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"hirsel\", Profile(image: \"$image\", sha256: \"$(shasum -a 256 \"$image\" | cut -d' ' -f1)\", argv0: \"hirsel\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$PATH\")), (\"HOME\", Fixed(\"$HOME\")), (\"XDG_CACHE_HOME\", Caller), (\"XDG_STATE_HOME\", Caller), (\"TMPDIR\", Caller)], dirs: [(\"work\", \"$RUNNER_TEMP\")])),",
+                                    "])",
+                                    "EOF",
+                                    "jwtbind=\"$PWD/core/programs/jwtbind\"",
+                                    "cd \"$RUNNER_TEMP\"",
+                                    "\"$hirsel\" run ci/cli --grant Stdout --grant Stderr --grant Tasks --grant \"Exec=corpus-link.hdata hirsel\" --dir . -- corpus-link \\",
+                                    "  \"$RUNNER_TEMP\" mac-corpus \"$realtime/media_bits\" \"$jwtbind\"",
+                                    "prefix/hirsel test ci/check --all --filter /corpus/",
+                                    "prefix/hirsel run ci/check -- corpus-compare linux-corpus mac-corpus",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "aggregate",
+            Job(
+                name: Some("Strict Mac CI result"),
+                needs: Some(["plan", "cross", "mac", "nightly_cross", "nightly_native"]),
+                if: Some("${{ always() }}"),
+                permissions: Some([(Contents, Read)]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    timeout_minutes: Some("20"),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("persist-credentials", "false"),
+                                    ("ref", "${{ inputs.source_commit || github.sha }}"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Test the Mac CI gate"),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test tools/ci/check --all --grant Fs --filter /aggregate/",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Require a result or a planned exclusion for every job"),
+                            id: Some("aggregate"),
+                            env: Some([
+                                ("LANE", "${{ inputs.lane || 'fast' }}"),
+                                ("CONTROL", "${{ inputs.control || 'none' }}"),
+                                ("RELEASE_CUT", "${{ inputs.release_cut || false }}"),
+                                (
+                                    "PUBLIC_REPO",
+                                    "${{ toJSON(github.event.repository.private) == 'false' }}",
+                                ),
+                                ("NEEDS", "${{ toJSON(needs) }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "set -o pipefail",
+                                    "\"$HIRSEL_BIN\" run tools/ci/check -- mac-aggregate check \"$LANE\" \"$RELEASE_CUT\" \"$CONTROL\" \"$PUBLIC_REPO\" \"$NEEDS\" |",
+                                    "  tee -a \"$GITHUB_STEP_SUMMARY\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)

@@ -15,8 +15,8 @@ mkdir "$out"
 cp -R "$src/kit_manifest" "$work/"
 (cd "$work" && ./hirsel build kit_manifest --frozen -o manifest)
 mkdir -p target
-"$work/hirsel" build tools/ci/kit_inspect --frozen -o target/kit-inspect
-inspect=$PWD/target/kit-inspect
+"$work/hirsel" build tools/ci/check --frozen -o target/ci-check
+check=$PWD/target/ci-check
 slots=$PWD/tools/self-hosting/prepared_link.hirsel
 # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
 tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
@@ -76,7 +76,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
             install -m500 "$image" "$dest/libexec/hirsel/$name"
         done
     fi
-    (cd "$dest" && "$inspect" kit "$target" <"$slots")
+    (cd "$dest" && "$check" kit-inspect kit "$target" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.
     for x in "$dest"/runtime/*/*/hirsel-exec-helper "$dest"/libexec/hirsel/*; do test -x "$x"; done
     if [[ $target == linux-x86_64 ]]; then

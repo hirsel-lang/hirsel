@@ -1,0 +1,218 @@
+// The host timer's tick: start Linux CI tiers M and N, the nightly VOPR and the Darwin anti-rot
+// gate on origin/main (cadence.hirsel says when).
+//
+//   cadence tick NOW [--dry-run]        one timer cycle at NOW (Unix seconds)
+//
+// GitHub's `schedule` trigger dropped tier M's hourly cron entirely and ran the repository's daily
+// crons 7-9 h late, so both tiers' clock is this host timer (deploy/ci-cadence). Every 15 minutes
+// a tick moves its own detached checkout to origin/main and, for each workflow with no run on main
+// in flight, dispatches it at main through `tools/ci-dispatch` when it is due. A due test is
+// state, not the tick that happens to fire: a dispatch refused or skipped at its slot is retried
+// every tick until a run exists. A workflow whose step fails is logged and the tick goes on to the
+// others, then exits 1. `ci/watchdog` (tools/ci/cli tiers) goes red when this timer stops.
+//
+// Run from the timer's share directory (`--dir .`, holding `lock`) under an Exec policy for git,
+// gh and python3 whose `checkout` dir is the timer's checkout. --dry-run logs each dispatch it
+// would make instead.
+
+type Host {
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    programs: Exec,
+}
+
+fn log(h: Host, s: String) waits {
+    let _ = stdout.write(h.out, "ci-cadence: \(s)\n")
+}
+
+fn run(h: Host, program: String, args: List[String]) -> Result[tool.command.Text, String] waits {
+    let cmd = tool.command.new(program, "checkout", args)
+    tool.command.run(
+        h.tasks,
+        h.programs,
+        cmd,
+        tool.command.Limits(stdout: 16777216, stderr: 4194304),
+        Never,
+    )
+}
+
+fn output(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+    let text = tool.command.success(program, run(h, program, args)?)?
+    Ok(string.from(string.trim(text)))
+}
+
+// The timer's checkout, moved to origin/main's head; HEAD's sha.
+fn checkout(h: Host) -> Result[String, String] waits {
+    output(h, "git", ["fetch", "--quiet", "origin", "main"])?
+    output(h, "git", ["checkout", "--quiet", "--detach", "--force", "FETCH_HEAD"])?
+    output(h, "git", ["rev-parse", "HEAD"])
+}
+
+fn runs(h: Host, workflow: String) -> Result[List[cadence.Run], String] waits {
+    let text = output(
+        h,
+        "gh",
+        [
+            "run",
+            "list",
+            "-R",
+            cadence.REPO,
+            "--workflow",
+            clone(workflow),
+            "--branch",
+            "main",
+            "--limit",
+            "20",
+            "--json",
+            "databaseId,status,conclusion,headSha,url,createdAt",
+        ],
+    )?
+    cadence.parse_runs(text)
+}
+
+// The paths changed from BASE to HEAD, or None when BASE is not in the checkout.
+fn changed(h: Host, base: String, head: String) -> Result[Option[List[String]], String] waits {
+    let tool.command.Text(
+        code,
+        out: text,
+        ..,
+    ) = run(h, "git", ["diff", "--name-only", "--no-renames", clone(base), clone(head)])?
+    if code != 0 {
+        return Ok(None)
+    }
+    let mut paths: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if line != "" {
+            list.push(mut paths, string.from(line))
+        }
+    }
+    Ok(Some(paths))
+}
+
+// Why WORKFLOW must not be dispatched at HEAD now, or None when it is due.
+fn not_due(
+    h: Host,
+    workflow: String,
+    head: String,
+    recent: List[cadence.Run],
+    now: i64,
+) -> Result[Option[String], String] waits {
+    if let Some(reason) = cadence.hold(recent) {
+        return Ok(Some(reason))
+    }
+    if workflow == cadence.TIER_M {
+        let query = cadence.status_query(head)
+        let answer = output(h, "gh", ["api", "graphql", "-f", "query=\(query)"])?
+        if cadence.completed(answer)? {
+            return Ok(Some("\(cadence.short(head)) already carries ci/main"))
+        }
+        return Ok(None)
+    }
+    if workflow == cadence.DARWIN {
+        let Some(base) = cadence.tested(recent) else {
+            return Ok(None)
+        }
+        let paths = if base.head_sha == head {
+            None
+        } else {
+            changed(h, base.head_sha, head)?
+        }
+        return Ok(cadence.darwin_reason(head, base, paths))
+    }
+    cadence.daily_reason(workflow, recent, now)
+}
+
+fn step(
+    h: Host,
+    workflow: String,
+    head: String,
+    now: i64,
+    dry_run: bool,
+) -> Result[(), String] waits {
+    let recent = runs(h, workflow)?
+    if let Some(reason) = not_due(h, workflow, head, recent, now)? {
+        log(h, "\(workflow): \(reason)")
+        return Ok(())
+    }
+    if dry_run {
+        log(h, "\(workflow): due at \(cadence.short(head)); would dispatch")
+        return Ok(())
+    }
+    let tool.command.Text(
+        code,
+        out: text,
+        err: errs,
+    ) = run(h, "python3", ["tools/ci-dispatch", clone(workflow), "main"])?
+    let _ = stdout.write(h.out, text)
+    let _ = stderr.write(h.err, errs)
+    if code != 0 {
+        // Main moved between the fetch and the dispatch, or a gate refused; the next tick retries.
+        log(h, "\(workflow): ci-dispatch exited \(code) at \(cadence.short(head)); next tick")
+    }
+    Ok(())
+}
+
+// One timer cycle; true when every workflow's step ran.
+fn tick(h: Host, now: i64, dry_run: bool) -> Result[bool, String] waits {
+    let head = checkout(h)?
+    let mut ok = true
+    for workflow in cadence.WORKFLOWS {
+        if let Error(msg) = step(h, workflow, head, now, dry_run) {
+            // One workflow's failure must not stop the others' dispatch.
+            log(h, "\(workflow): step failed; next tick\n\(msg)")
+            ok = false
+        }
+    }
+    Ok(ok)
+}
+
+const USAGE: String = "usage: cadence tick NOW [--dry-run]"
+
+pub fn main(
+    words: List[String],
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    share: Dir,
+) -> Result[(), Exit] waits {
+    let n = list.len(words)
+    let usable = (n == 2 || (n == 3 && words[2] == "--dry-run")) && words[0] == "tick"
+    if !usable {
+        let _ = stderr.write(err, "\(USAGE)\n")
+        return Error(Exit(status: 2))
+    }
+    let Ok(now) = int.parse_int(words[1], 10) else {
+        let _ = stderr.write(err, "ci-cadence: NOW is not Unix seconds: \(words[1])\n")
+        return Error(Exit(status: 2))
+    }
+    let h = Host(out: out, err: err, tasks: tasks, programs: x)
+    let Ok(take f) = std.file.open(share, "lock", ReadWrite) else {
+        log(h, "cannot open the lock file")
+        return Error(Exit(status: 1))
+    }
+    let lock = match std.file.try_lock(take f) {
+        Ok(take l) => l,
+        Error(Held(_)) => {
+            log(h, "another tick holds the lock")
+            return Ok(())
+        },
+        Error(_) => {
+            log(h, "cannot take the lock")
+            return Error(Exit(status: 1))
+        },
+    }
+    let result = tick(h, now, n == 3)
+    let _ = std.file.unlock(take lock)
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Exit(status: 1)),
+        Error(msg) => {
+            log(h, msg)
+            Error(Exit(status: 1))
+        },
+    }
+}

@@ -1,0 +1,1438 @@
+workflow_v1.Workflow(
+    name: "Linux CI",
+    on: Triggers(
+        pull_request: Some(PullRequest(branches: Some(["main"]))),
+        workflow_dispatch: Some(Dispatch()),
+        workflow_call: Some(Call(
+            inputs: Some([("release_cut", Input(required: true, type: BooleanInput))]),
+        )),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Grouped(Concurrency(
+        group: "${{ github.workflow }}-${{ github.ref }}",
+        cancel_in_progress: When("${{ github.event_name == 'pull_request' }}"),
+    )),
+    env: Some([("HIRSEL_SEED_LINUX_X86_64", "${{ vars.HIRSEL_SEED_LINUX_X86_64 }}")]),
+    jobs: [
+        (
+            "plan",
+            Job(
+                name: Some("Find the tested window"),
+                if: Some("${{ !inputs.release_cut }}"),
+                permissions: Some([(Contents, Read), (Statuses, Read)]),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("30"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    outputs: Some([
+                        ("base", "${{ steps.base.outputs.base }}"),
+                        ("tested", "${{ steps.base.outputs.tested }}"),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the tiers status runner"),
+                            if: Some("${{ github.event_name != 'pull_request' }}"),
+                            env: Some([("GH_TOKEN", "${{ github.token }}")]),
+                            action: Run(
+                                run: [
+                                    "# The pinned seed stages this checkout's CLI, which runs tools/ci/cli tiers with gh and git under a pinned Exec policy.",
+                                    "hirsel=$(tools/compiler-cycle native)",
+                                    "mkdir -p target/tiers",
+                                    "(umask 077; {",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  for t in gh git; do",
+                                    "    i=$(realpath \"$(command -v \"$t\")\")",
+                                    "    echo \"  (\\\"$t\\\", Profile(image: \\\"$i\\\", sha256: \\\"$(sha256sum \"$i\" | cut -d' ' -f1)\\\", argv0: \\\"$t\\\", args: [[Rest]], env: [(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$HOME\\\")), (\\\"GH_TOKEN\\\", Fixed(\\\"$GH_TOKEN\\\"))], dirs: [(\\\"repo\\\", \\\"$PWD\\\")])),\"",
+                                    "  done",
+                                    "  echo '])'",
+                                    "} > target/tiers/exec.hdata)",
+                                    "printf 'tiers() { %q run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks --grant \"Exec=target/tiers/exec.hdata gh,git\" --dir . -- tiers \"$@\"; }\\n' \"$hirsel\" > \"$RUNNER_TEMP/tiers.bash\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Find the tested base"),
+                            id: Some("base"),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                ("EVENT", "${{ github.event_name }}"),
+                                ("PR_BASE", "${{ github.event.pull_request.base.sha }}"),
+                                ("HEAD_SHA", "${{ github.sha }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "if [[ \"$EVENT\" == pull_request ]]; then",
+                                    "  echo \"base=$PR_BASE\" >> \"$GITHUB_OUTPUT\"",
+                                    "  exit 0",
+                                    "fi",
+                                    "source \"$RUNNER_TEMP/tiers.bash\"",
+                                    "tested=$(tiers tested \"$GITHUB_REPOSITORY\" \"$HEAD_SHA\")",
+                                    "echo \"tested=$tested\" >> \"$GITHUB_OUTPUT\"",
+                                    "echo \"base=$tested\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "release-records",
+            Job(
+                name: Some("Release canary, cut and compute archive checks"),
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() }}"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("30"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Check canary behavior, release candidate preparation and promotion",
+                            ),
+                            action: Run(
+                                run: [
+                                    "compiler=$(tools/compiler-cycle native)",
+                                    "HIRSEL_BIN=\"$compiler\" python3 -B tools/toolchain-dist/hdata.py test",
+                                    "\"$compiler\" test tools/toolchain-dist/ready --all --frozen --exact local/ready_cut@1/main/approval_identity",
+                                    "HIRSEL_BIN=\"$compiler\" python3 -B tools/toolchain-dist/fixtures/verification.py",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the native compute archive"),
+                            action: Run(
+                                run: ["python3 tools/tests/native_toolchain.py ComputeArchive"],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "native",
+            Job(
+                name: Some("Native compiler gates"),
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() && !inputs.release_cut }}"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("180"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([
+                        ("BASE", "${{ needs.plan.outputs.base }}"),
+                        (
+                            "H2SPEC_URL",
+                            "https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz",
+                        ),
+                        (
+                            "H2SPEC_SHA256",
+                            "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318",
+                        ),
+                        (
+                            "H3SPEC_URL",
+                            "https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64",
+                        ),
+                        (
+                            "H3SPEC_SHA256",
+                            "c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830",
+                        ),
+                    ]),
+                    outputs: Some([("gates", "${{ steps.gates.outputs.gates }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y bubblewrap lld llvm python3-venv strace zstd",
+                                    "# The Exec law pins this system tool with O_NOFOLLOW.",
+                                    "if [[ -L /bin/cat ]]; then",
+                                    "  cp -L -- /bin/cat \"$RUNNER_TEMP/hirsel-cat\"",
+                                    "  sudo install -m 0755 -- \"$RUNNER_TEMP/hirsel-cat\" /bin/cat",
+                                    "fi",
+                                    "[[ -f /bin/cat && -x /bin/cat && ! -L /bin/cat ]]",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage this checkout's native Hirsel compiler"),
+                            id: Some("native-cli"),
+                            action: Run(
+                                run: [
+                                    "compiler=$(tools/compiler-cycle native)",
+                                    "test -x \"$compiler\"",
+                                    "echo \"HIRSEL_BIN=$compiler\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run pinned library vectors"),
+                            id: Some("library-vectors"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            env: Some([
+                                ("HIRSEL_SHA1", "portable"),
+                                ("HIRSEL_SHA256", "portable"),
+                                ("HIRSEL_SHA512", "portable"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test --workspace core/vector-tests --frozen --all --rerun --grant Fs -j 2",
+                                    "\"$HIRSEL_BIN\" test config/schema --frozen --all --rerun --grant Fs -j 2",
+                                    "\"$HIRSEL_BIN\" test core/tools/frame_vectors --frozen --all --rerun --grant Fs -j 2",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Test the direct Hirsel CI runner"),
+                            id: Some("hirsel-ci-runner"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test tools/ci/tooling --all --grant Tasks",
+                                    "\"$HIRSEL_BIN\" test tools/ci/projection --all",
+                                    "\"$HIRSEL_BIN\" test tools/ci/cli --all",
+                                    "\"$HIRSEL_BIN\" test tools/ci/check --all --grant Fs",
+                                    "\"$HIRSEL_BIN\" run tools/ci/check -- compiler-project --check",
+                                    "\"$HIRSEL_BIN\" run tools/ci/check -- workflows --check",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the Runner Front law gate"),
+                            id: Some("runner-front"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/programs/runner/runner-front-*.hirsel' core/programs/runner/http_front.hirsel core/programs/runner/hirsel.hdata \\",
+                                    "    core/programs/hirsel.lock core/programs/hirsel.test.lock core/vendor core/core/net.hirsel core/std/net.hirsel \\",
+                                    "    'core/std/http*.hirsel' 'core/std/stream*.hirsel' core/programs/platform runtime \\",
+                                    "    tools/toolchain-dist/programs tools/toolchain-dist/verification tools/toolchain-dist/hdata.py tools/toolchain-dist/product.hdata \\",
+                                    "    tools/ci/cli tools/ci/tooling tools/ci/projection tools/ci/hirsel.hdata tools/ci/hirsel.lock \\",
+                                    "    .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run the Runner Front laws on Direct"),
+                            id: Some("runner-front-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.runner-front.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "HIRSEL_CONFIG_EXPORTER=$(tools/compiler-cycle config-exporter)",
+                                    "export HIRSEL_CONFIG_EXPORTER",
+                                    "python3 tools/toolchain-dist/hdata.py places \"$HIRSEL_BIN\" \"$(dirname \"$HIRSEL_BIN\")/libexec/hirsel\"",
+                                    "work=target/hirsel-test",
+                                    "mkdir -p \"$work\"",
+                                    "image=$(realpath \"$HIRSEL_BIN\"); sha=$(sha256sum \"$image\" | cut -d' ' -f1)",
+                                    "printf 'exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"%s\", sha256: \"%s\", argv0: \"hirsel\", args: [[Rest]], env: [(\"PATH\", Fixed(\"%s\")), (\"HOME\", Fixed(\"%s\")), (\"HIRSEL_CACHE_DIR\", Caller), (\"TMPDIR\", Caller), (\"HIRSEL_CONFIG_EXPORTER\", Fixed(\"%s\"))], dirs: [(\"repo\", \"%s\")])),])\\n' \\",
+                                    "  \"$image\" \"$sha\" \"$PATH\" \"$HOME\" \"$HIRSEL_CONFIG_EXPORTER\" \"$PWD\" > \"$work/exec.hdata\"",
+                                    "\"$HIRSEL_BIN\" run tools/ci/cli --offline --grant Stdout --grant Stderr --grant Tasks \\",
+                                    "  --grant \"Exec=$work/exec.hdata hirsel\" --dir . -- hirsel-test \\",
+                                    "  --root \"$PWD\" --scratch \"$work/scratch\" --hirsel \"$HIRSEL_BIN\" --hirsel-sha256 \"$sha\" \\",
+                                    "  --suite-group runner-front-pr --cache-dir \"$RUNNER_TEMP/hirsel-cache\" --report \"$work/runner-front-pr.json\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Check repository policies, CLI references and agent documentation budgets",
+                            ),
+                            id: Some("agent-docs"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "HIRSEL=\"$HIRSEL_BIN\" tools/hirsel-ci/build.sh linux-x86_64",
+                                    "d=\"$PWD/target/hirsel-ci/linux-x86_64\"",
+                                    "\"$d/native-ci\" \"--hirsel-exec=$d/exec.hdata git,hirsel,rt-build\" \\",
+                                    "  gate no-new-scripts,core-names,bug-classes,boundaries,spec-narration,doc-refs,doc-registry,agent-docs \\",
+                                    "  --base \"${BASE:-HEAD}\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run finite HTTP/1 request and relay laws"),
+                            id: Some("http1"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -n \"$BASE\" ]] && git diff --quiet \"$BASE\" HEAD -- \\",
+                                    "    core/core/net.hirsel 'core/std/http*.hirsel' 'core/std/stream*.hirsel' \\",
+                                    "    core/std/net.hirsel core/std/router.hirsel core/std/sim 'core/std/tests/http*.hirsel' \\",
+                                    "    'core/programs/runner/runner-front-*.hirsel' 'core/programs/runner/runner-http-*.hirsel' \\",
+                                    "    core/std/tests/direct_http core/std/tests/hirsel.hdata core/std/tests/hirsel.lock \\",
+                                    "    .github/workflows/linux-ci.yml; then",
+                                    "  exit 0",
+                                    "fi",
+                                    "\"$HIRSEL_BIN\" test core/std/tests --all --grant Net --grant Tasks --grant Clock",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the h2spec gate"),
+                            id: Some("h2spec"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/programs/runner/runner-front-*.hirsel' core/programs/runner/hirsel.hdata \\",
+                                    "    core/programs/hirsel.lock core/vendor core/programs/wire/h2spec.hirsel \\",
+                                    "    'core/std/http*.hirsel' tools/qns/gate .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run h2spec --strict against the Edge Front's HTTP/2 path"),
+                            id: Some("h2spec-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.h2spec.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$RUNNER_TEMP/h2spec.tar.gz\" \"$H2SPEC_URL\"",
+                                    "echo \"$H2SPEC_SHA256  $RUNNER_TEMP/h2spec.tar.gz\" | sha256sum --check",
+                                    "tar -xzf \"$RUNNER_TEMP/h2spec.tar.gz\" -C \"$RUNNER_TEMP\" h2spec",
+                                    "work=\"$GITHUB_WORKSPACE/target/qns/h2spec\"",
+                                    "mkdir -p \"$work\"",
+                                    "\"$HIRSEL_BIN\" build core/programs/wire --package-store core/vendor --backend direct \\",
+                                    "  --entry hirsel.ai/wire@1/h2spec/serve --set build.root_limit=268435456 \\",
+                                    "  --grant Stdout --grant Stderr --grant Clock --grant Random --grant Tasks \\",
+                                    "  --grant 'Net=Listen 127.0.0.0/8 0-65535' -o target/qns/h2spec/serve",
+                                    "# The pinned Go 1.12 client opts into TLS 1.3 through GODEBUG.",
+                                    "digest() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                                    "cat >target/qns/h2spec.hdata <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"endpoint\", Profile(image: \"$work/serve\", sha256: \"$(digest \"$work/serve\")\", argv0: \"serve\", args: [[]], env: [], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"h2spec\", Profile(image: \"$RUNNER_TEMP/h2spec\", sha256: \"$(digest \"$RUNNER_TEMP/h2spec\")\", argv0: \"h2spec\", args: [[Lit(\"--strict\"), Rest]], env: [(\"GODEBUG\", Fixed(\"tls13=1\"))], dirs: [(\"work\", \"$work\")])),",
+                                    "])",
+                                    "EOF",
+                                    "\"$HIRSEL_BIN\" build tools/qns/gate --frozen --grant Stdout --grant Clock --grant Random \\",
+                                    "  --grant ReadOnlyDir=/ --dir \"$work\" --grant \"Exec=target/qns/h2spec.hdata endpoint,h2spec\" \\",
+                                    "  -o target/qns/h2spec-gate",
+                                    "target/qns/h2spec-gate \"--hirsel-exec=target/qns/h2spec.hdata endpoint,h2spec\" h2spec \\",
+                                    "  --repo \"$GITHUB_WORKSPACE\" --work \"$work\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the h3spec gate"),
+                            id: Some("h3spec"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/programs/runner/runner-front-h3*.hirsel' core/programs/runner/hirsel.hdata \\",
+                                    "    core/programs/hirsel.lock core/vendor core/programs/wire/qns_h3.hirsel \\",
+                                    "    'core/std/http*.hirsel' tools/qns tools/tests/_support/identity.go \\",
+                                    "    .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run h3spec against the Edge Front's HTTP/3 path"),
+                            id: Some("h3spec-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.h3spec.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$RUNNER_TEMP/h3spec\" \"$H3SPEC_URL\"",
+                                    "echo \"$H3SPEC_SHA256  $RUNNER_TEMP/h3spec\" | sha256sum --check",
+                                    "chmod 555 \"$RUNNER_TEMP/h3spec\"",
+                                    "fetch() {",
+                                    "  local name=$1 rev=$2 sha=$3",
+                                    "  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$RUNNER_TEMP/$name.tar.gz\" \\",
+                                    "    \"https://github.com/hirsel-lang/$name/archive/$rev.tar.gz\"",
+                                    "  echo \"$sha  $RUNNER_TEMP/$name.tar.gz\" | sha256sum --check",
+                                    "  mkdir -p \"$RUNNER_TEMP/qns-$name\"",
+                                    "  tar -xzf \"$RUNNER_TEMP/$name.tar.gz\" -C \"$RUNNER_TEMP/qns-$name\" --strip-components=1",
+                                    "}",
+                                    "fetch h3 f7df9a0530e3bf37645386fc6fc06ddcb8be0caf d6666c6dceacd232ddd9b8aaf5a89ea641420e7f5ae8979d98d451463b4aee93",
+                                    "fetch quic c33fc5e768fe8293f880187625142651bc222375 870db8241ca6e0c126fa0519f1f3820bf388b25d4d7d541a566adcd42ba69570",
+                                    "fetch bitpack 135422240986569669f617e3314a9e0f999c4313 ca6110534a29723bff2055f1598401984d495e1d9208104e78350792a3f9ffb7",
+                                    "go build -o \"$RUNNER_TEMP/identity\" tools/tests/_support/identity.go",
+                                    "chmod 555 \"$RUNNER_TEMP/identity\"",
+                                    "work=\"$GITHUB_WORKSPACE/target/qns/h3spec\"",
+                                    "mkdir -p \"$work\"",
+                                    "digest() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                                    "cat > target/qns/h3spec.hdata <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"hirsel\", Profile(image: \"$HIRSEL_BIN\", sha256: \"$(digest \"$HIRSEL_BIN\")\", argv0: \"hirsel\", args: [[Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"TMPDIR\", Fixed(\"$RUNNER_TEMP\"))], dirs: [(\"root\", \"$GITHUB_WORKSPACE\"), (\"work\", \"$work\")])),",
+                                    "    (\"endpoint\", Profile(image: \"/usr/bin/env\", sha256: \"$(digest /usr/bin/env)\", argv0: \"env\", args: [[Lit(\"$work/bin/endpoint-h3-local\"), Rest]], env: [], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"identity\", Profile(image: \"$RUNNER_TEMP/identity\", sha256: \"$(digest \"$RUNNER_TEMP/identity\")\", argv0: \"identity\", args: [[Lit(\"cert-ed25519\"), Rest]], env: [], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"h3spec\", Profile(image: \"$RUNNER_TEMP/h3spec\", sha256: \"$H3SPEC_SHA256\", argv0: \"h3spec\", args: [[Lit(\"--debug\"), Rest]], env: [(\"SSL_CERT_FILE\", Caller), (\"SSL_CERT_DIR\", Caller), (\"SYSTEM_CERTIFICATE_PATH\", Caller)], dirs: [(\"work\", \"$work\")])),",
+                                    "])",
+                                    "EOF",
+                                    "\"$HIRSEL_BIN\" build tools/qns/gate --offline --grant Stdout --grant Clock --grant Random \\",
+                                    "  --grant ReadOnlyDir=/ --dir \"$work\" --grant \"Exec=target/qns/h3spec.hdata hirsel,endpoint,identity,h3spec\" \\",
+                                    "  -o target/qns/h3spec-gate",
+                                    "target/qns/h3spec-gate \"--hirsel-exec=target/qns/h3spec.hdata hirsel,endpoint,identity,h3spec\" h3spec \\",
+                                    "  --repo \"$GITHUB_WORKSPACE\" --work \"$work\" \\",
+                                    "  --h3-src \"$RUNNER_TEMP/qns-h3\" --quic-src \"$RUNNER_TEMP/qns-quic\" --bitpack-src \"$RUNNER_TEMP/qns-bitpack\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run the 50-host Fleet simulation"),
+                            id: Some("fleet-sim"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "\"$HIRSEL_BIN\" test --all core/programs/fleet --package-store core/vendor --grant Tasks \\",
+                                    "  --release --rerun --exact hirsel.ai/fleet@1/laws/sim_fleet_scale_50_hosts --json |",
+                                    "  tee /dev/stderr | \"$HIRSEL_BIN\" run tools/tests/direct --frozen -- fleet 50",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run seeded Store crash simulation"),
+                            id: Some("crash-sim"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            env: Some([
+                                ("HEAD_SHA", "${{ github.sha }}"),
+                                ("RUN_NUMBER", "${{ github.run_number }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "seed=${HIRSEL_CRASH_SIM_SEED:-$(\"$HIRSEL_BIN\" run tools/tests/direct --frozen -- seed \"$HEAD_SHA\" \"$RUN_NUMBER\")}",
+                                    "law=store@1/store/test_store_crash_sim",
+                                    "command=(test --all core/programs/store --package-store core/vendor --grant Tasks",
+                                    "  --frozen --rerun --exact \"$law\" --seed \"$seed\" --test-timeout 300 --json)",
+                                    "printf '### Store crash simulation\\n\\nSeed %s\\n\\nRepro hirsel %s\\n\\n' \"$seed\" \"${command[*]}\" |",
+                                    "  tee -a \"$GITHUB_STEP_SUMMARY\"",
+                                    "status=FAIL",
+                                    "simulation_summary() { echo \"$status after ${SECONDS}s\" >> \"$GITHUB_STEP_SUMMARY\"; }",
+                                    "trap simulation_summary EXIT",
+                                    "for run in 1 2; do",
+                                    "  echo \"Store crash simulation run $run\" >&2",
+                                    "  \"$HIRSEL_BIN\" \"${command[@]}\" | tee /dev/stderr || exit 1",
+                                    "done | \"$HIRSEL_BIN\" run tools/tests/direct --frozen -- store \"$seed\" | tee -a \"$GITHUB_STEP_SUMMARY\"",
+                                    "status=PASS",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the VOPR tooling gate"),
+                            id: Some("vopr"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    core/tools/vopr 'core/tools/vopr_*' core/tools/sim_campaign.py \\",
+                                    "    'tools/sim-campaign*' tools/test_sim_campaign.py tools/nightly-vopr.sh \\",
+                                    "    .github/workflows/vopr.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Run the VOPR failure-group, receipt, shard and sweep tests",
+                            ),
+                            id: Some("vopr-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.vopr.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test core/tools/vopr --all",
+                                    "bash -n tools/nightly-vopr.sh",
+                                    "python3 tools/test_sim_campaign.py",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the scalar compute SDK release ceiling"),
+                            id: Some("sdk-ceiling"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test --all tools/sdk-compute --backend direct --exact hirsel.ai/sdk_compute@1/loader/scalar_compute_loader_fits_release_ceiling --test-timeout 300 -j 2",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the Autobahn WebSocket gate"),
+                            id: Some("autobahn"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/std/websocket*.hirsel' 'core/std/wsock*.hirsel' core/programs/wire \\",
+                                    "    tools/tests/wire_autobahn.py tools/tests/wire_build.py .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run native WebSocket loopback laws"),
+                            id: Some("wire-loopback"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.autobahn.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test core/programs/wire --libraries core -j 2 --all --filter loopback_ \\",
+                                    "  --package-store core/vendor --frozen --grant Tasks --grant Clock --grant Net --grant Random --rerun",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Run the Autobahn fuzzingclient, sections 1-7 and 9, against the wsock echo",
+                            ),
+                            id: Some("autobahn-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.autobahn.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "python3 tools/tests/wire_autobahn.py --compiler \"$HIRSEL_BIN\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the Front gate"),
+                            id: Some("deploy-front"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    tools/tests/fixtures/front.tar.gz compiler/hirsel-guest-eval/launch_config.hirsel \\",
+                                    "    tools/tests/front_gate.py .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Build and test Front, its control-socket reload and its real-SIGHUP law",
+                            ),
+                            id: Some("deploy-front-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.deploy-front.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "HIRSEL_PLACE_TEST_INSTALL=\"$(dirname \"$HIRSEL_BIN\")\" python3 tools/tests/front_gate.py",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the Edge QNS and latency prep gates"),
+                            id: Some("edge-prep"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/programs/runner/runner-front-*.hirsel' core/programs/runner/hirsel.hdata \\",
+                                    "    core/programs/hirsel.lock core/vendor core/programs/wire/edge_latency.hirsel \\",
+                                    "    core/programs/wire/qns_h3.hirsel core/programs/wire/hirsel.hdata 'core/std/http*.hirsel' \\",
+                                    "    core/tools/http_assets*.py tools/qns \\",
+                                    "    tools/tests/edge_latency_*.py .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run Edge QNS and 168-ESM latency prep gates"),
+                            id: Some("edge-prep-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.edge-prep.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "fetch() {",
+                                    "  local name=$1 rev=$2 sha=$3",
+                                    "  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$RUNNER_TEMP/$name.tar.gz\" \\",
+                                    "    \"https://github.com/hirsel-lang/$name/archive/$rev.tar.gz\"",
+                                    "  echo \"$sha  $RUNNER_TEMP/$name.tar.gz\" | sha256sum --check",
+                                    "  mkdir -p \"$RUNNER_TEMP/qns-$name\"",
+                                    "  tar -xzf \"$RUNNER_TEMP/$name.tar.gz\" -C \"$RUNNER_TEMP/qns-$name\" --strip-components=1",
+                                    "}",
+                                    "fetch h3 f7df9a0530e3bf37645386fc6fc06ddcb8be0caf d6666c6dceacd232ddd9b8aaf5a89ea641420e7f5ae8979d98d451463b4aee93",
+                                    "fetch quic c33fc5e768fe8293f880187625142651bc222375 870db8241ca6e0c126fa0519f1f3820bf388b25d4d7d541a566adcd42ba69570",
+                                    "fetch bitpack 135422240986569669f617e3314a9e0f999c4313 ca6110534a29723bff2055f1598401984d495e1d9208104e78350792a3f9ffb7",
+                                    "# tools/qns/README.md: the gate's Exec policy pins this CLI, the Go identity oracle and",
+                                    "# the two endpoint paths it builds.",
+                                    "go build -o \"$RUNNER_TEMP/identity\" tools/tests/_support/identity.go",
+                                    "chmod 555 \"$RUNNER_TEMP/identity\"",
+                                    "work=\"$GITHUB_WORKSPACE/target/qns/work\"",
+                                    "mkdir -p \"$work\"",
+                                    "digest() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                                    "cat > target/qns/exec.hdata <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"hirsel\", Profile(image: \"$HIRSEL_BIN\", sha256: \"$(digest \"$HIRSEL_BIN\")\", argv0: \"hirsel\", args: [[Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"TMPDIR\", Fixed(\"$RUNNER_TEMP\"))], dirs: [(\"root\", \"$GITHUB_WORKSPACE\"), (\"work\", \"$work\")])),",
+                                    "    (\"endpoint\", Profile(image: \"/usr/bin/env\", sha256: \"$(digest /usr/bin/env)\", argv0: \"env\", args: [[Lit(\"$work/bin/endpoint-hq-local\"), Rest], [Lit(\"$work/bin/endpoint-h3-local\"), Rest]], env: [], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"identity\", Profile(image: \"$RUNNER_TEMP/identity\", sha256: \"$(digest \"$RUNNER_TEMP/identity\")\", argv0: \"identity\", args: [[Lit(\"cert-ed25519\"), Rest]], env: [], dirs: [(\"work\", \"$work\")])),",
+                                    "])",
+                                    "EOF",
+                                    "\"$HIRSEL_BIN\" build tools/qns/gate --offline --grant Stdout --grant Clock --grant Random \\",
+                                    "  --grant ReadOnlyDir=/ --dir \"$work\" --grant \"Exec=target/qns/exec.hdata hirsel,endpoint,identity\" \\",
+                                    "  -o target/qns/qns-gate",
+                                    "target/qns/qns-gate \"--hirsel-exec=target/qns/exec.hdata hirsel,endpoint,identity\" loopback \\",
+                                    "  --repo \"$GITHUB_WORKSPACE\" --work \"$work\" \\",
+                                    "  --h3-src \"$RUNNER_TEMP/qns-h3\" --quic-src \"$RUNNER_TEMP/qns-quic\" --bitpack-src \"$RUNNER_TEMP/qns-bitpack\"",
+                                    "python3 tools/tests/edge_latency_gate.py --compiler \"$HIRSEL_BIN\" --mode prep",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the checkbox wire gate"),
+                            id: Some("checkbox-wire"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            env: Some([
+                                ("EVENT", "${{ github.event_name }}"),
+                                ("PR_BASE", "${{ github.event.pull_request.base.sha }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "if [[ \"$EVENT\" != pull_request ]] || git diff --name-only \"$PR_BASE\" HEAD -- \\",
+                                    "    core/programs/checkbox core/programs/checkbox_rules tools/tests/direct \\",
+                                    "    .github/workflows/linux-ci.yml | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the VS Code real-server gate"),
+                            id: Some("vscode"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || ! git diff --quiet \"$BASE\" HEAD -- \\",
+                                    "    editors/clients.rev editors/tree-sitter-hirsel \\",
+                                    "    compiler/hirsel-cli-args compiler/hirsel-core-diag tools/self-hosting \\",
+                                    "    .github/workflows/linux-ci.yml .github/workflows/editor-release.yml; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select installed compiler, editor and SDK checks"),
+                            id: Some("installed"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || ! git diff --quiet \"$BASE\" HEAD -- \\",
+                                    "    compiler runtime config/schema core/core core/std core/sdk_client core/programs/runner \\",
+                                    "    proofs/gate/check proofs/checked-ir/contracts.json docs/spec/CLIENT-SPEC.md \\",
+                                    "    tools/sdk-bindings tools/sdk-dist tools/distribution tools/self-hosting tools/compiler_cycle \\",
+                                    "    tools/compiler-cycle tools/ci tools/tests/lsp-stdio .github/workflows/linux-ci.yml; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && (steps.installed.outputs.run == 'true' || steps.vscode.outputs.run == 'true' || steps.checkbox-wire.outputs.run == 'true') }}",
+                            ),
+                            action: Uses(
+                                uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+                                with: [("node-version", "22.21.1")],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Check the installed editor and generated SDK clients outside the checkout",
+                            ),
+                            id: Some("installed-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.installed.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "d=target/installed-kit",
+                                    "mkdir -p \"$d\"",
+                                    "work=$(mktemp -d \"$RUNNER_TEMP/installed.XXXXXXXX\")",
+                                    "kit=$work/kit",
+                                    "# Stage the actual Exec runtime so the installed compiler can launch the editor and clients.",
+                                    "LLD_DIR=/usr/bin bash runtime/hirsel-direct-shells/build.sh \"$d/shells\" \"$HIRSEL_BIN\"",
+                                    "\"$d/shells/rt-build\" --runtime-build --emit=obj --entry=hirsel_core_exec_main \\",
+                                    "  runtime/hirsel-exec-helper/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel > \"$d/helper.o\"",
+                                    "ld -static -e hirsel_core_exec_main \"$d/helper.o\" -o \"$d/helper\"",
+                                    "launcher=$(dirname \"$HIRSEL_BIN\")/toolchain/launcher-shell",
+                                    "launcher=$(realpath --relative-to=. \"$launcher\")",
+                                    "\"$HIRSEL_BIN\" self-host stage --no-refresh-units --out \"$d/prefix\" \\",
+                                    "  --exec-shell \"$d/shells/exec.shell\" \"$d/helper\" --tasks-shell \"$d/shells/sim.shell\" \\",
+                                    "  --launcher-shell \"$launcher\" \"$(sha256sum \"$launcher\" | cut -d' ' -f1)\"",
+                                    "mv \"$d/prefix\" \"$kit\"",
+                                    "HIRSEL=\"$kit/hirsel\" RT_BUILD=\"$PWD/$d/shells/rt-build\" LLVM_NM=llvm-nm LLVM_AR=llvm-ar \\",
+                                    "  bash tools/sdk-dist/build.sh \"$d/sdk\"",
+                                    "install -m 500 \"$d/sdk/hirsel-sdk-dist\" \"$kit/hirsel-sdk-dist\"",
+                                    "mkdir -p \"$work\"/{home,scratch,recordings,editor,absence,cold,cold-scratch}",
+                                    "cp -R tools/ci tools/tests/lsp-stdio core/sdk_client \"$work/\"",
+                                    "cp core/programs/runner/tests/{client*.mjs,client-*.json} \"$work/recordings/\"",
+                                    "cp tools/ci/installed/editor.hdata \"$work/editor/hirsel.hdata\"",
+                                    "node=$work/node",
+                                    "install -m 500 \"$(command -v node)\" \"$node\"",
+                                    "digest() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                                    "cat > \"$work/lsp-stdio/lsp-kit.hdata\" <<EOF",
+                                    "exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"$kit/hirsel\", sha256: \"$(digest \"$kit/hirsel\")\", argv0: \"hirsel\", args: [[Lit(\"lsp\")]], env: [(\"HOME\", Fixed(\"$work/home\"))], dirs: [(\"work\", \"$work/editor\")]))])",
+                                    "EOF",
+                                    "envs=$(printf '[(\"HOME\", Fixed(\"%s/home\")), (\"TMPDIR\", Fixed(\"%s/scratch\")), (\"PATH\", Fixed(\"/usr/bin:/bin\"))]' \"$work\" \"$work\")",
+                                    "bare=$(printf '[(\"HOME\", Fixed(\"%s/cold\")), (\"TMPDIR\", Fixed(\"%s/cold-scratch\")), (\"PATH\", Fixed(\"/nonexistent\"))]' \"$work\" \"$work\")",
+                                    "cat > \"$work/exec.hdata\" <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"bare\", Profile(image: \"$kit/hirsel\", sha256: \"$(digest \"$kit/hirsel\")\", argv0: \"hirsel\", args: [[Rest]], env: $bare, dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"hirsel\", Profile(image: \"$kit/hirsel\", sha256: \"$(digest \"$kit/hirsel\")\", argv0: \"hirsel\", args: [[Rest]], env: $envs, dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"sdk\", Profile(image: \"$kit/hirsel-sdk-dist\", sha256: \"$(digest \"$kit/hirsel-sdk-dist\")\", argv0: \"hirsel-sdk-dist\", args: [[Lit(\"sdk\"), Lit(\"client\"), Lit(\"client\")]], env: $envs, dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"node\", Profile(image: \"$node\", sha256: \"$(digest \"$node\")\", argv0: \"node\", args: [[Lit(\"--input-type=module\"), Lit(\"--eval\"), Rest]], env: $envs, dirs: [(\"work\", \"$work\")])),",
+                                    "])",
+                                    "EOF",
+                                    "cd \"$work\"",
+                                    "unset HIRSEL_BIN HIRSEL HIRSEL_CACHE_DIR",
+                                    "export HOME=\"$work/home\" TMPDIR=\"$work/scratch\" PATH=/usr/bin:/bin",
+                                    "\"$kit/hirsel\" test ci/installed --all --frozen --no-cache",
+                                    "\"$kit/hirsel\" build ci/installed --frozen --grant Tasks --grant Clock --grant Stdout --grant Stderr --dir . --grant 'Exec=exec.hdata bare,hirsel,sdk,node' -o gate",
+                                    "./gate '--hirsel-exec=exec.hdata bare,hirsel,sdk,node'",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run the checkbox wire laws and their server mutants"),
+                            id: Some("checkbox-wire-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.checkbox-wire.outputs.run == 'true' }}",
+                            ),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "qualify=core/programs/checkbox/qualify.py",
+                                    "gate=(\"$HIRSEL_BIN\" run tools/tests/direct --frozen -- checkbox)",
+                                    "python3 \"$qualify\" --list-wire | \"${gate[@]}\" > \"$RUNNER_TEMP/checkbox-plan\"",
+                                    "failed=0",
+                                    "while read -r variant law; do",
+                                    "  flags=()",
+                                    "  if [[ \"$variant\" != HEAD ]]; then flags=(--mutant \"$variant\"); fi",
+                                    "  status=0",
+                                    "  python3 \"$qualify\" --hirsel \"$HIRSEL_BIN\" --timeout 180 \"${flags[@]}\" \"$law\" \\",
+                                    "    < /dev/null > \"$RUNNER_TEMP/checkbox-output\" 2>&1 || status=$?",
+                                    "  cat \"$RUNNER_TEMP/checkbox-output\"",
+                                    "  \"${gate[@]}\" \"$variant\" \"$law\" \"$status\" < \"$RUNNER_TEMP/checkbox-output\" || failed=1",
+                                    "done < \"$RUNNER_TEMP/checkbox-plan\"",
+                                    "exit \"$failed\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Run the VS Code extension bundle against the real hirsel server",
+                            ),
+                            id: Some("vscode-run"),
+                            if: Some(
+                                "${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.vscode.outputs.run == 'true' }}",
+                            ),
+                            env: Some([
+                                (
+                                    "EMSDK_IMAGE",
+                                    "emscripten/emsdk@sha256:47d573d5a86379a06f850de200d69407e6baa2d2f9c19d9e156a67db57f80f2f",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "docker pull \"$EMSDK_IMAGE\"",
+                                    "docker tag \"$EMSDK_IMAGE\" emscripten/emsdk:4.0.4",
+                                    "HIRSEL_TEST_DRIVER=\"$HIRSEL_BIN\"",
+                                    "export HIRSEL_TEST_DRIVER",
+                                    "rev=$(cat editors/clients.rev)",
+                                    "[[ \"$rev\" =~ ^[0-9a-f]{40}$ ]]",
+                                    "git init --quiet \"$RUNNER_TEMP/editor-clients\"",
+                                    "git -C \"$RUNNER_TEMP/editor-clients\" fetch --quiet --depth=1 --no-tags https://github.com/hirsel-lang/editors.git \"$rev\"",
+                                    "git -C \"$RUNNER_TEMP/editor-clients\" checkout --quiet --detach \"$rev\"",
+                                    "cd \"$RUNNER_TEMP/editor-clients/vscode\"",
+                                    "npm ci",
+                                    "npm run build",
+                                    "xvfb-run -a npm run test:bundle",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record each gate's outcome for ci/main"),
+                            id: Some("gates"),
+                            if: Some("${{ always() }}"),
+                            env: Some([
+                                (
+                                    "OUTCOMES",
+                                    "{\"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\"}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "echo \"gates=$(jq -c . <<< \"$OUTCOMES\")\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "lint",
+            Job(
+                name: Some("Source lints"),
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() }}"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("60"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([("BASE", "${{ needs.plan.outputs.base }}")]),
+                    outputs: Some([("gates", "${{ steps.gates.outputs.gates }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Set the base for change-aware linters"),
+                            if: Some("${{ !inputs.release_cut }}"),
+                            action: Run(
+                                run: [
+                                    "if [[ -n \"$BASE\" ]]; then",
+                                    "  git update-ref refs/remotes/origin/main \"$BASE\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check source lints and the editor corpus"),
+                            id: Some("lint"),
+                            action: Run(
+                                run: [
+                                    "python3 editors/tree-sitter-hirsel/check-local --prepare",
+                                    "failed=0",
+                                    "check() { echo \"::group::$1\"; shift; \"$@\" || { echo \"::error::lint failed: $*\"; failed=1; }; echo \"::endgroup::\"; }",
+                                    "check \"workflows\" python3 tools/check_workflows.py",
+                                    "check \"heap projection\" python3 compiler/hirsel-compiler/project_heap.py --check",
+                                    "check \"distribution floor\" python3 tools/toolchain-dist/release_version.py --floor",
+                                    "check \"editor corpus\" python3 editors/tree-sitter-hirsel/check-local --check-only",
+                                    "exit \"$failed\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record each gate's outcome for ci/main"),
+                            id: Some("gates"),
+                            if: Some("${{ always() && !inputs.release_cut }}"),
+                            env: Some([("OUTCOMES", "{\"lint\": \"${{ steps.lint.outcome }}\"}")]),
+                            action: Run(
+                                run: [
+                                    "echo \"gates=$(jq -c . <<< \"$OUTCOMES\")\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "qns-quinn",
+            Job(
+                name: Some("quinn HTTP/3 interop with GOAWAY"),
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() && !inputs.release_cut }}"),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    timeout_minutes: Some("75"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([("BASE", "${{ needs.plan.outputs.base }}")]),
+                    outputs: Some([("gates", "${{ steps.gates.outputs.gates }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Select the quinn interop gate"),
+                            id: Some("qns"),
+                            action: Run(
+                                run: [
+                                    "if [[ -z \"$BASE\" ]] || git diff --name-only \"$BASE\" HEAD -- \\",
+                                    "    'core/programs/runner/runner-front-h3*.hirsel' core/programs/runner/hirsel.hdata \\",
+                                    "    core/programs/hirsel.lock core/vendor core/programs/wire/qns_h3.hirsel \\",
+                                    "    'core/std/http*.hirsel' tools/qns \\",
+                                    "    | grep -q .; then",
+                                    "  echo run=true >> \"$GITHUB_OUTPUT\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("${{ steps.qns.outputs.run == 'true' }}"),
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [
+                                    ("repository", "quic-interop/quic-interop-runner"),
+                                    ("ref", "6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a"),
+                                    ("path", ".qns-runner"),
+                                    ("persist-credentials", "false"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Set up Docker for the QNS simulator"),
+                            if: Some("${{ steps.qns.outputs.run == 'true' }}"),
+                            action: Uses(
+                                uses: "docker/setup-docker-action@e43656e248c0bd0647d3f5c195d116aacf6fcaf4",
+                                with: [("version", "v29.6.2")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            if: Some("${{ steps.qns.outputs.run == 'true' }}"),
+                            action: Run(
+                                run: [
+                                    "sudo add-apt-repository -y ppa:wireshark-dev/stable",
+                                    "sudo apt-get install -y --no-install-recommends tshark bubblewrap lld python3-venv zstd",
+                                    "python3 -m venv \"$RUNNER_TEMP/qns-venv\"",
+                                    "\"$RUNNER_TEMP/qns-venv/bin/python\" -m pip install --only-binary=:all: --require-hashes -r tools/qns/requirements.txt",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage this checkout's native Hirsel compiler"),
+                            if: Some("${{ steps.qns.outputs.run == 'true' }}"),
+                            action: Run(
+                                run: [
+                                    "compiler=$(tools/compiler-cycle native)",
+                                    "echo \"HIRSEL_BIN=$compiler\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Qualify quinn against the Edge Front's GOAWAY drain"),
+                            id: Some("qns-quinn"),
+                            if: Some("${{ steps.qns.outputs.run == 'true' }}"),
+                            action: Run(
+                                run: [
+                                    "# tools/qns/README.md: the server image comes from the Hirsel gate's h3-image mode.",
+                                    "work=\"$GITHUB_WORKSPACE/target/qns/work\"",
+                                    "mkdir -p \"$work\"",
+                                    "digest() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                                    "# The venv interpreter, by its real path; argv0 `python` finds the venv on PATH.",
+                                    "python=$(readlink -f \"$RUNNER_TEMP/qns-venv/bin/python\")",
+                                    "cat > target/qns/exec.hdata <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"hirsel\", Profile(image: \"$HIRSEL_BIN\", sha256: \"$(digest \"$HIRSEL_BIN\")\", argv0: \"hirsel\", args: [[Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"TMPDIR\", Fixed(\"$RUNNER_TEMP\"))], dirs: [(\"root\", \"$GITHUB_WORKSPACE\"), (\"work\", \"$work\")])),",
+                                    "    (\"docker\", Profile(image: \"$(command -v docker)\", sha256: \"$(digest \"$(command -v docker)\")\", argv0: \"docker\", args: [[Lit(\"build\"), Rest], [Lit(\"version\"), Rest], [Lit(\"pull\"), Rest], [Lit(\"image\"), Lit(\"inspect\"), Rest], [Lit(\"ps\"), Rest], [Lit(\"compose\"), Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"COMPOSE_PROJECT_NAME\", Caller), (\"COMPOSE_ANSI\", Caller), (\"COMPOSE_PROGRESS\", Caller), (\"CLIENT\", Caller), (\"SERVER\", Caller), (\"CERTS\", Caller), (\"CLIENT_WWW\", Caller), (\"CLIENT_DOWNLOADS\", Caller), (\"SERVER_WWW\", Caller), (\"SERVER_DOWNLOADS\", Caller)], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"git\", Profile(image: \"$(command -v git)\", sha256: \"$(digest \"$(command -v git)\")\", argv0: \"git\", args: [[Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"archive\"), Lit(\"-o\"), Any, Any]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"tar\", Profile(image: \"$(command -v tar)\", sha256: \"$(digest \"$(command -v tar)\")\", argv0: \"tar\", args: [[Lit(\"-xf\"), Any, Lit(\"-C\"), Any]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"tshark\", Profile(image: \"$(command -v tshark)\", sha256: \"$(digest \"$(command -v tshark)\")\", argv0: \"tshark\", args: [[Lit(\"--version\")], [Lit(\"-n\"), Lit(\"-r\"), Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"editcap\", Profile(image: \"$(command -v editcap)\", sha256: \"$(digest \"$(command -v editcap)\")\", argv0: \"editcap\", args: [[Lit(\"--version\")]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"work\", \"$work\")])),",
+                                    "    (\"runner\", Profile(image: \"$python\", sha256: \"$(digest \"$python\")\", argv0: \"python\", args: [[Lit(\"run.py\"), Rest]], env: [(\"HOME\", Fixed(\"$HOME\")), (\"PATH\", Fixed(\"$RUNNER_TEMP/qns-venv/bin:/usr/bin:/bin\")), (\"COMPOSE_PROJECT_NAME\", Caller), (\"COMPOSE_ANSI\", Caller), (\"COMPOSE_PROGRESS\", Caller)], dirs: [(\"work\", \"$work\")])),",
+                                    "])",
+                                    "EOF",
+                                    "\"$HIRSEL_BIN\" build tools/qns/gate --offline --grant Stdout --grant Clock --grant Random \\",
+                                    "  --grant ReadOnlyDir=/ --dir \"$work\" --grant \"Exec=target/qns/exec.hdata hirsel,docker,git,tar,tshark,editcap,runner\" -o target/qns/qns-gate",
+                                    "target/qns/qns-gate \"--hirsel-exec=target/qns/exec.hdata hirsel,docker,git,tar,tshark,editcap,runner\" h3-image \\",
+                                    "  --repo \"$GITHUB_WORKSPACE\" --work \"$work\" --tag hirsel-qns-h3:local",
+                                    "target/qns/qns-gate \"--hirsel-exec=target/qns/exec.hdata hirsel,docker,git,tar,tshark,editcap,runner\" interop \\",
+                                    "  --repo \"$GITHUB_WORKSPACE\" --work \"$work\" --tag hirsel-qns-h3:local \\",
+                                    "  --qns-runner \"$GITHUB_WORKSPACE/.qns-runner\" --peers quinn --case goaway",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Upload the quinn cell verdict"),
+                            if: Some("${{ always() && steps.qns.outputs.run == 'true' }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "qns-quinn"),
+                                    ("path", "target/qns/work/interop/matrix.json"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record each gate's outcome for ci/main"),
+                            id: Some("gates"),
+                            if: Some("${{ always() && !inputs.release_cut }}"),
+                            env: Some([
+                                ("OUTCOMES", "{\"qns-quinn\": \"${{ steps.qns-quinn.outcome }}\"}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "echo \"gates=$(jq -c . <<< \"$OUTCOMES\")\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "proofs",
+            Job(
+                name: Some("CoreIR ownership proof"),
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() }}"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("45"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([
+                        ("ELAN_VERSION", "4.2.4"),
+                        (
+                            "ELAN_SHA256",
+                            "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63",
+                        ),
+                    ]),
+                    outputs: Some([("gates", "${{ steps.gates.outputs.gates }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y bubblewrap lld zstd",
+                                    "sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Resolve the admission window"),
+                            id: Some("window"),
+                            env: Some([
+                                ("EVENT", "${{ github.event_name }}"),
+                                ("PR_BASE", "${{ github.event.pull_request.base.sha }}"),
+                                ("PR_HEAD", "${{ github.event.pull_request.head.sha }}"),
+                                ("BEFORE", "${{ github.event.before }}"),
+                                ("SHA", "${{ github.sha }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "case \"$EVENT\" in",
+                                    "  pull_request) base=$PR_BASE head=$PR_HEAD ;;",
+                                    "  push) base=$BEFORE head=$SHA ;;",
+                                    "  *) base='' head=$SHA ;;",
+                                    "esac",
+                                    "commit() { git cat-file -e \"$1^{commit}\" 2>/dev/null || git fetch -q --no-tags origin \"$1\"; }",
+                                    "commit \"$head\"",
+                                    "if [[ ! \"$base\" =~ ^[0-9a-f]{40}$ || \"$base\" =~ ^0+$ ]]; then",
+                                    "  git fetch -q --no-tags --deepen=1 origin \"$head\" 2>/dev/null || true",
+                                    "  base=$(git rev-parse \"$head^\")",
+                                    "fi",
+                                    "commit \"$base\"",
+                                    "head=$(git rev-parse --verify \"$head^{commit}\")",
+                                    "base=$(git rev-parse --verify \"$base^{commit}\")",
+                                    "echo \"base=$base\" >> \"$GITHUB_OUTPUT\"",
+                                    "echo \"head=$head\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the protected proof gate from the accepted base"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "# Nothing from the candidate runs here: its two contract tables are data for the base's verifier.",
+                                    "set -euo pipefail",
+                                    "umask 022",
+                                    "gate=$RUNNER_TEMP/gate git=$RUNNER_TEMP/proof-git src=$RUNNER_TEMP/verifier-src",
+                                    "git worktree add -q --detach \"$gate\" \"$BASE\"",
+                                    "for side in target candidate; do",
+                                    "  git init -q --bare -b main \"$git/$side\"",
+                                    "  echo \"$PWD/.git/objects\" > \"$git/$side/objects/info/alternates\"",
+                                    "done",
+                                    "git --git-dir=\"$git/target\" update-ref refs/heads/main \"$BASE\"",
+                                    "git --git-dir=\"$git/candidate\" update-ref refs/heads/main \"$HEAD\"",
+                                    "mkdir \"$src\"",
+                                    "git archive \"$BASE\" | tar -x -C \"$src\"",
+                                    "for f in compiler/hirsel-compiler/verify.json proofs/checked-ir/contracts.json; do",
+                                    "  git show \"$HEAD:$f\" > \"$src/$f\"",
+                                    "done",
+                                    "cd \"$gate\"",
+                                    "hirsel=$(tools/compiler-cycle native)",
+                                    "echo \"GATE_HIRSEL=$hirsel\" >> \"$GITHUB_ENV\"",
+                                    "curl --proto '=https' --tlsv1.2 -sSfL -o \"$RUNNER_TEMP/gate-elan.tar.gz\" \\",
+                                    "  \"https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz\"",
+                                    "echo \"$ELAN_SHA256  $RUNNER_TEMP/gate-elan.tar.gz\" | sha256sum --check",
+                                    "mkdir \"$RUNNER_TEMP/gate-elan-init\"",
+                                    "tar -xzf \"$RUNNER_TEMP/gate-elan.tar.gz\" -C \"$RUNNER_TEMP/gate-elan-init\"",
+                                    "ELAN_HOME=$RUNNER_TEMP/gate-elan \"$RUNNER_TEMP/gate-elan-init/elan-init\" -y --no-modify-path \\",
+                                    "  --default-toolchain \"$(cat proofs/checked-ir/lean-toolchain)\"",
+                                    "tools=target/proof-tools",
+                                    "mkdir -p \"$tools/bin\" \"$RUNNER_TEMP/gate-home\"",
+                                    "mv \"$RUNNER_TEMP\"/gate-elan/toolchains/leanprover--lean4---* \"$tools/lean\"",
+                                    "install -m 500 \"$tools/lean/bin/lean\" \"$tools/bin/lean\"",
+                                    "install -m 500 \"$tools/lean/bin/con-leche\" \"$tools/bin/con-leche\"",
+                                    "ln -s lean/lib \"$tools/lib\"",
+                                    "(cd \"$src\" && \"$hirsel\" self-host stage --out stage)",
+                                    "mv \"$src/stage\" \"$tools/$HEAD\"",
+                                    "install -m 500 \"$tools/bin/con-leche\" \"$tools/$HEAD/toolchain/libexec/hirsel/con-leche\"",
+                                    "env=\"[(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$RUNNER_TEMP/gate-home\\\"))]\"",
+                                    "gitenv=\"[(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$RUNNER_TEMP/gate-home\\\")), (\\\"GIT_CONFIG_NOSYSTEM\\\", Fixed(\\\"1\\\")), (\\\"GIT_CONFIG_GLOBAL\\\", Fixed(\\\"/dev/null\\\"))]\"",
+                                    "repo=\"[(\\\"repo\\\", \\\"$PWD\\\")]\"",
+                                    "profile() {",
+                                    "  printf '    (\"%s\", Profile(image: \"%s\", sha256: \"%s\", argv0: \"%s\", args: [[Rest]], env: %s, dirs: %s)),\\n' \\",
+                                    "    \"$1\" \"$2\" \"$(sha256sum \"$2\" | cut -d' ' -f1)\" \"${2##*/}\" \"$3\" \"$4\"",
+                                    "}",
+                                    "{",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  profile git \"$(realpath \"$(command -v git)\")\" \"$gitenv\" \"[(\\\"target\\\", \\\"$git/target\\\"), (\\\"candidate\\\", \\\"$git/candidate\\\")]\"",
+                                    "  profile builder \"$(realpath \"$(command -v bwrap)\")\" \"$env\" \"$repo\"",
+                                    "  profile recheck \"$PWD/$tools/$HEAD/hirsel\" \"$env\" \"$repo\"",
+                                    "  profile lean \"$PWD/$tools/bin/lean\" \"$env\" \"$repo\"",
+                                    "  profile checker \"$PWD/$tools/bin/con-leche\" \"$env\" \"$repo\"",
+                                    "  echo '])'",
+                                    "} > target/producer-exec.hdata",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Produce the candidate's checked-IR proofs"),
+                            id: Some("produce"),
+                            working_directory: Some("${{ runner.temp }}/gate"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "umask 022",
+                                    "\"$GATE_HIRSEL\" run proofs/gate/check --grant Stdout --grant Stderr \\",
+                                    "  --grant \"Exec=target/producer-exec.hdata git,builder,recheck\" \\",
+                                    "  --dir . --dir target/proof-tools -- --root \"$PWD\" --tools \"$PWD/target/proof-tools\" \\",
+                                    "  lean produce --base \"$BASE\" --candidate \"$HEAD\"",
+                                    "chmod -R u-w,go-rwx target/proof-tools",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Admit the candidate's checked-IR proofs"),
+                            id: Some("admission"),
+                            working_directory: Some("${{ runner.temp }}/gate"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "\"$GATE_HIRSEL\" run proofs/gate/check --grant Stdout --grant Stderr \\",
+                                    "  --grant \"Exec=target/producer-exec.hdata git,lean,checker,recheck\" \\",
+                                    "  --dir . --grant ReadOnlyDir=target/proof-tools -- --root \"$PWD\" --tools \"$PWD/target/proof-tools\" \\",
+                                    "  lean admission --base \"$BASE\" --candidate \"$HEAD\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Cache the Lean toolchain"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "~/.elan"),
+                                    (
+                                        "key",
+                                        "linux-ci-lean-v1-${{ runner.arch }}-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/core-ir/lean-toolchain') }}",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Cache the CoreIR Lake build"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "proofs/core-ir/.lake"),
+                                    (
+                                        "key",
+                                        "linux-ci-lean-lake-v1-${{ runner.arch }}-${{ hashFiles('proofs/core-ir/lean-toolchain', 'proofs/core-ir/lakefile.*', 'proofs/core-ir/lake-manifest.json') }}-${{ hashFiles('proofs/core-ir/**/*.lean') }}",
+                                    ),
+                                    (
+                                        "restore-keys",
+                                        "linux-ci-lean-lake-v1-${{ runner.arch }}-${{ hashFiles('proofs/core-ir/lean-toolchain', 'proofs/core-ir/lakefile.*', 'proofs/core-ir/lake-manifest.json') }}-\n",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install elan"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Run(
+                                run: [
+                                    "if [[ ! -x \"$HOME/.elan/bin/elan\" ]]; then",
+                                    "  curl --proto '=https' --tlsv1.2 -sSfL -o \"$RUNNER_TEMP/elan.tar.gz\" \\",
+                                    "    \"https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz\"",
+                                    "  echo \"$ELAN_SHA256  $RUNNER_TEMP/elan.tar.gz\" | sha256sum --check",
+                                    "  tar -xzf \"$RUNNER_TEMP/elan.tar.gz\" -C \"$RUNNER_TEMP\"",
+                                    "  \"$RUNNER_TEMP/elan-init\" -y --default-toolchain none --no-modify-path",
+                                    "fi",
+                                    "echo \"$HOME/.elan/bin\" >> \"$GITHUB_PATH\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Approve lake"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Run(
+                                run: [
+                                    "mkdir -p target/proofs-gate/veil target/proofs-gate/tools",
+                                    "image=$(realpath \"$(command -v lake)\")",
+                                    "digest=$(sha256sum \"$image\" | cut -d' ' -f1)",
+                                    "cat > target/proofs-gate/exec.hdata <<EOF",
+                                    "exec_v1.Policy(profiles: [",
+                                    "    (\"lake\", Profile(image: \"$image\", sha256: \"$digest\", argv0: \"lake\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\"))], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$PWD/target/proofs-gate/veil\")])),",
+                                    "])",
+                                    "EOF",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the ownership soundness and checked-IR proofs"),
+                            id: Some("lean"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Run(
+                                run: [
+                                    "python3 tools/lean/test_check.py",
+                                    "for proof in core-ir checked-ir; do",
+                                    "  \"$HIRSEL_BIN\" run proofs/gate/check --grant Stdout --grant Stderr --grant \"Exec=target/proofs-gate/exec.hdata lake\" \\",
+                                    "    --dir . --dir target/proofs-gate/tools -- --root \"$PWD\" --tools \"$PWD/target/proofs-gate/tools\" lean \"$proof\"",
+                                    "done",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record each gate's outcome for ci/main"),
+                            id: Some("gates"),
+                            if: Some("${{ always() && !inputs.release_cut }}"),
+                            env: Some([
+                                (
+                                    "OUTCOMES",
+                                    "{\"proofs-lean\": \"${{ steps.admission.outcome == 'success' && steps.lean.outcome || 'failure' }}\"}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "echo \"gates=$(jq -c . <<< \"$OUTCOMES\")\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "proofs-tla",
+            Job(
+                needs: Some(["plan"]),
+                if: Some("${{ !cancelled() && !inputs.release_cut }}"),
+                work: Reuse(
+                    uses: "./.github/workflows/formal-proofs.yml",
+                    with: [("tier", "M"), ("base", "${{ needs.plan.outputs.base }}")],
+                ),
+            ),
+        ),
+        (
+            "status",
+            Job(
+                name: Some("Post ci/main"),
+                needs: Some([
+                    "plan",
+                    "release-records",
+                    "native",
+                    "lint",
+                    "qns-quinn",
+                    "proofs",
+                    "proofs-tla",
+                ]),
+                if: Some(
+                    "${{ always() && !inputs.release_cut && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}",
+                ),
+                permissions: Some([(Actions, Read), (Contents, Read), (Statuses, Write)]),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("15"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false"), ("fetch-depth", "0")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the tiers status runner"),
+                            env: Some([("GH_TOKEN", "${{ github.token }}")]),
+                            action: Run(
+                                run: [
+                                    "# The pinned seed stages this checkout's CLI, which runs tools/ci/cli tiers with gh and git under a pinned Exec policy.",
+                                    "hirsel=$(tools/compiler-cycle native)",
+                                    "mkdir -p target/tiers",
+                                    "(umask 077; {",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  for t in gh git; do",
+                                    "    i=$(realpath \"$(command -v \"$t\")\")",
+                                    "    echo \"  (\\\"$t\\\", Profile(image: \\\"$i\\\", sha256: \\\"$(sha256sum \"$i\" | cut -d' ' -f1)\\\", argv0: \\\"$t\\\", args: [[Rest]], env: [(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$HOME\\\")), (\\\"GH_TOKEN\\\", Fixed(\\\"$GH_TOKEN\\\"))], dirs: [(\\\"repo\\\", \\\"$PWD\\\")])),\"",
+                                    "  done",
+                                    "  echo '])'",
+                                    "} > target/tiers/exec.hdata)",
+                                    "printf 'tiers() { %q run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks --grant \"Exec=target/tiers/exec.hdata gh,git\" --dir . -- tiers \"$@\"; }\\n' \"$hirsel\" > \"$RUNNER_TEMP/tiers.bash\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Compare the failing labels with the known reds"),
+                            if: Some("${{ !cancelled() }}"),
+                            env: Some([
+                                ("NEEDS", "${{ toJSON(needs) }}"),
+                                (
+                                    "WINDOW",
+                                    "${{ format('{0}..{1}', needs.plan.outputs.tested, github.sha) }}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "source \"$RUNNER_TEMP/tiers.bash\"",
+                                    "mkdir -p target/tiers/verdicts",
+                                    "if [[ -d \"$RUNNER_TEMP/verdicts\" ]]; then cp -R \"$RUNNER_TEMP/verdicts/.\" target/tiers/verdicts/; fi",
+                                    "tiers status ci/main target/tiers/verdicts target/tiers/status.json --needs \"$NEEDS\" --window \"$WINDOW\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                    "cp target/tiers/status.json \"$RUNNER_TEMP/status.json\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Post ci/main on the tested commit"),
+                            if: Some("${{ always() }}"),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                ("HEAD_SHA", "${{ github.sha }}"),
+                                (
+                                    "RUN_URL",
+                                    "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "if [[ -s \"$RUNNER_TEMP/status.json\" ]]; then",
+                                    "  state=$(jq -r .state \"$RUNNER_TEMP/status.json\")",
+                                    "  description=$(jq -r .description \"$RUNNER_TEMP/status.json\")",
+                                    "else",
+                                    "  state=error",
+                                    "  description=\"ci/main could not compare this run with the known reds\"",
+                                    "fi",
+                                    "gh api \"repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA\" -f context=ci/main -f state=\"$state\" \\",
+                                    "  -f description=\"$description\" -f target_url=\"$RUN_URL\" > /dev/null",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Post ci/watchdog on main's head"),
+                            if: Some("${{ always() }}"),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                (
+                                    "RUN_URL",
+                                    "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "git fetch --quiet origin main",
+                                    "source \"$RUNNER_TEMP/tiers.bash\"",
+                                    "tiers watchdog \"$GITHUB_REPOSITORY\" \"$(git rev-parse FETCH_HEAD)\" --now \"$(date +%s)\" --run-url \"$RUN_URL\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)
