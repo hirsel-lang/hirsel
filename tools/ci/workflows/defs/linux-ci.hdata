@@ -1046,7 +1046,7 @@ workflow_v1.Workflow(
                 if: Some("${{ !cancelled() }}"),
                 work: Steps(
                     runs_on: UbuntuLatest,
-                    timeout_minutes: Some("20"),
+                    timeout_minutes: Some("45"),
                     defaults: Some(Defaults(shell: Some("bash"))),
                     env: Some([
                         ("ELAN_VERSION", "4.2.4"),
@@ -1064,7 +1064,148 @@ workflow_v1.Workflow(
                             ),
                         ),
                         Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y bubblewrap lld zstd",
+                                    "sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Resolve the admission window"),
+                            id: Some("window"),
+                            env: Some([
+                                ("EVENT", "${{ github.event_name }}"),
+                                ("PR_BASE", "${{ github.event.pull_request.base.sha }}"),
+                                ("PR_HEAD", "${{ github.event.pull_request.head.sha }}"),
+                                ("BEFORE", "${{ github.event.before }}"),
+                                ("SHA", "${{ github.sha }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
+                                    "case \"$EVENT\" in",
+                                    "  pull_request) base=$PR_BASE head=$PR_HEAD ;;",
+                                    "  push) base=$BEFORE head=$SHA ;;",
+                                    "  *) base='' head=$SHA ;;",
+                                    "esac",
+                                    "commit() { git cat-file -e \"$1^{commit}\" 2>/dev/null || git fetch -q --no-tags origin \"$1\"; }",
+                                    "commit \"$head\"",
+                                    "if [[ ! \"$base\" =~ ^[0-9a-f]{40}$ || \"$base\" =~ ^0+$ ]]; then",
+                                    "  git fetch -q --no-tags --deepen=1 origin \"$head\" 2>/dev/null || true",
+                                    "  base=$(git rev-parse \"$head^\")",
+                                    "fi",
+                                    "commit \"$base\"",
+                                    "head=$(git rev-parse --verify \"$head^{commit}\")",
+                                    "base=$(git rev-parse --verify \"$base^{commit}\")",
+                                    "echo \"base=$base\" >> \"$GITHUB_OUTPUT\"",
+                                    "echo \"head=$head\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the protected proof gate from the accepted base"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "# Nothing from the candidate runs here: its two contract tables are data for the base's verifier.",
+                                    "set -euo pipefail",
+                                    "umask 022",
+                                    "gate=$RUNNER_TEMP/gate git=$RUNNER_TEMP/proof-git src=$RUNNER_TEMP/verifier-src",
+                                    "git worktree add -q --detach \"$gate\" \"$BASE\"",
+                                    "for side in target candidate; do",
+                                    "  git init -q --bare -b main \"$git/$side\"",
+                                    "  echo \"$PWD/.git/objects\" > \"$git/$side/objects/info/alternates\"",
+                                    "done",
+                                    "git --git-dir=\"$git/target\" update-ref refs/heads/main \"$BASE\"",
+                                    "git --git-dir=\"$git/candidate\" update-ref refs/heads/main \"$HEAD\"",
+                                    "mkdir \"$src\"",
+                                    "git archive \"$BASE\" | tar -x -C \"$src\"",
+                                    "for f in compiler/hirsel-compiler/verify.json proofs/checked-ir/contracts.json; do",
+                                    "  git show \"$HEAD:$f\" > \"$src/$f\"",
+                                    "done",
+                                    "cd \"$gate\"",
+                                    "hirsel=$(tools/compiler-cycle native)",
+                                    "echo \"GATE_HIRSEL=$hirsel\" >> \"$GITHUB_ENV\"",
+                                    "curl --proto '=https' --tlsv1.2 -sSfL -o \"$RUNNER_TEMP/gate-elan.tar.gz\" \\",
+                                    "  \"https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz\"",
+                                    "echo \"$ELAN_SHA256  $RUNNER_TEMP/gate-elan.tar.gz\" | sha256sum --check",
+                                    "mkdir \"$RUNNER_TEMP/gate-elan-init\"",
+                                    "tar -xzf \"$RUNNER_TEMP/gate-elan.tar.gz\" -C \"$RUNNER_TEMP/gate-elan-init\"",
+                                    "ELAN_HOME=$RUNNER_TEMP/gate-elan \"$RUNNER_TEMP/gate-elan-init/elan-init\" -y --no-modify-path \\",
+                                    "  --default-toolchain \"$(cat proofs/checked-ir/lean-toolchain)\"",
+                                    "tools=target/proof-tools",
+                                    "mkdir -p \"$tools/bin\" \"$RUNNER_TEMP/gate-home\"",
+                                    "mv \"$RUNNER_TEMP\"/gate-elan/toolchains/leanprover--lean4---* \"$tools/lean\"",
+                                    "install -m 500 \"$tools/lean/bin/lean\" \"$tools/bin/lean\"",
+                                    "install -m 500 \"$tools/lean/bin/con-leche\" \"$tools/bin/con-leche\"",
+                                    "ln -s lean/lib \"$tools/lib\"",
+                                    "(cd \"$src\" && \"$hirsel\" self-host stage --out stage)",
+                                    "mv \"$src/stage\" \"$tools/$HEAD\"",
+                                    "install -m 500 \"$tools/bin/con-leche\" \"$tools/$HEAD/toolchain/libexec/hirsel/con-leche\"",
+                                    "env=\"[(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$RUNNER_TEMP/gate-home\\\"))]\"",
+                                    "gitenv=\"[(\\\"PATH\\\", Fixed(\\\"/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$RUNNER_TEMP/gate-home\\\")), (\\\"GIT_CONFIG_NOSYSTEM\\\", Fixed(\\\"1\\\")), (\\\"GIT_CONFIG_GLOBAL\\\", Fixed(\\\"/dev/null\\\"))]\"",
+                                    "repo=\"[(\\\"repo\\\", \\\"$PWD\\\")]\"",
+                                    "profile() {",
+                                    "  printf '    (\"%s\", Profile(image: \"%s\", sha256: \"%s\", argv0: \"%s\", args: [[Rest]], env: %s, dirs: %s)),\\n' \\",
+                                    "    \"$1\" \"$2\" \"$(sha256sum \"$2\" | cut -d' ' -f1)\" \"${2##*/}\" \"$3\" \"$4\"",
+                                    "}",
+                                    "{",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  profile git \"$(realpath \"$(command -v git)\")\" \"$gitenv\" \"[(\\\"target\\\", \\\"$git/target\\\"), (\\\"candidate\\\", \\\"$git/candidate\\\")]\"",
+                                    "  profile builder \"$(realpath \"$(command -v bwrap)\")\" \"$env\" \"$repo\"",
+                                    "  profile recheck \"$PWD/$tools/$HEAD/hirsel\" \"$env\" \"$repo\"",
+                                    "  profile lean \"$PWD/$tools/bin/lean\" \"$env\" \"$repo\"",
+                                    "  profile checker \"$PWD/$tools/bin/con-leche\" \"$env\" \"$repo\"",
+                                    "  echo '])'",
+                                    "} > target/producer-exec.hcfg",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Produce the candidate's checked-IR proofs"),
+                            id: Some("produce"),
+                            working_directory: Some("${{ runner.temp }}/gate"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "umask 022",
+                                    "\"$GATE_HIRSEL\" run proofs/gate/check --grant Stdout --grant Stderr \\",
+                                    "  --grant \"Exec=target/producer-exec.hcfg git,builder,recheck\" \\",
+                                    "  --dir . --dir target/proof-tools -- --root \"$PWD\" --tools \"$PWD/target/proof-tools\" \\",
+                                    "  lean produce --base \"$BASE\" --candidate \"$HEAD\"",
+                                    "chmod -R u-w,go-rwx target/proof-tools",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Admit the candidate's checked-IR proofs"),
+                            id: Some("admission"),
+                            working_directory: Some("${{ runner.temp }}/gate"),
+                            env: Some([
+                                ("BASE", "${{ steps.window.outputs.base }}"),
+                                ("HEAD", "${{ steps.window.outputs.head }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "\"$GATE_HIRSEL\" run proofs/gate/check --grant Stdout --grant Stderr \\",
+                                    "  --grant \"Exec=target/producer-exec.hcfg git,lean,checker,recheck\" \\",
+                                    "  --dir . --grant ReadOnlyDir=target/proof-tools -- --root \"$PWD\" --tools \"$PWD/target/proof-tools\" \\",
+                                    "  lean admission --base \"$BASE\" --candidate \"$HEAD\"",
+                                ],
+                            ),
+                        ),
+                        Step(
                             name: Some("Cache the Lean toolchain"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Uses(
                                 uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
                                 with: [
@@ -1078,6 +1219,7 @@ workflow_v1.Workflow(
                         ),
                         Step(
                             name: Some("Cache the CoreIR Lake build"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Uses(
                                 uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
                                 with: [
@@ -1095,6 +1237,7 @@ workflow_v1.Workflow(
                         ),
                         Step(
                             name: Some("Install elan"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Run(
                                 run: [
                                     "if [[ ! -x \"$HOME/.elan/bin/elan\" ]]; then",
@@ -1109,13 +1252,8 @@ workflow_v1.Workflow(
                             ),
                         ),
                         Step(
-                            name: Some("Install host dependencies"),
-                            action: Run(
-                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
-                            ),
-                        ),
-                        Step(
                             name: Some("Stage the native Hirsel compiler"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Run(
                                 run: [
                                     "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
@@ -1124,6 +1262,7 @@ workflow_v1.Workflow(
                         ),
                         Step(
                             name: Some("Approve lake"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Run(
                                 run: [
                                     "mkdir -p target/proofs-gate/veil target/proofs-gate/tools",
@@ -1140,6 +1279,7 @@ workflow_v1.Workflow(
                         Step(
                             name: Some("Check the ownership soundness and checked-IR proofs"),
                             id: Some("lean"),
+                            if: Some("${{ !cancelled() }}"),
                             action: Run(
                                 run: [
                                     "python3 tools/lean/test_check.py",
@@ -1155,7 +1295,10 @@ workflow_v1.Workflow(
                             id: Some("gates"),
                             if: Some("${{ always() && !inputs.release_cut }}"),
                             env: Some([
-                                ("OUTCOMES", "{\"proofs-lean\": \"${{ steps.lean.outcome }}\"}"),
+                                (
+                                    "OUTCOMES",
+                                    "{\"proofs-lean\": \"${{ steps.admission.outcome == 'success' && steps.lean.outcome || 'failure' }}\"}",
+                                ),
                             ]),
                             action: Run(
                                 run: [

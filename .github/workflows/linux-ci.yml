@@ -698,7 +698,7 @@ jobs:
       - plan
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -712,12 +712,125 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap lld zstd
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Resolve the admission window
+        id: window
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base=$PR_BASE head=$PR_HEAD ;;
+            push) base=$BEFORE head=$SHA ;;
+            *) base='' head=$SHA ;;
+          esac
+          commit() { git cat-file -e "$1^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$1"; }
+          commit "$head"
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]]; then
+            git fetch -q --no-tags --deepen=1 origin "$head" 2>/dev/null || true
+            base=$(git rev-parse "$head^")
+          fi
+          commit "$base"
+          head=$(git rev-parse --verify "$head^{commit}")
+          base=$(git rev-parse --verify "$base^{commit}")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+      - name: Stage the protected proof gate from the accepted base
+        env:
+          BASE: ${{ steps.window.outputs.base }}
+          HEAD: ${{ steps.window.outputs.head }}
+        run: |
+          # Nothing from the candidate runs here: its two contract tables are data for the base's verifier.
+          set -euo pipefail
+          umask 022
+          gate=$RUNNER_TEMP/gate git=$RUNNER_TEMP/proof-git src=$RUNNER_TEMP/verifier-src
+          git worktree add -q --detach "$gate" "$BASE"
+          for side in target candidate; do
+            git init -q --bare -b main "$git/$side"
+            echo "$PWD/.git/objects" > "$git/$side/objects/info/alternates"
+          done
+          git --git-dir="$git/target" update-ref refs/heads/main "$BASE"
+          git --git-dir="$git/candidate" update-ref refs/heads/main "$HEAD"
+          mkdir "$src"
+          git archive "$BASE" | tar -x -C "$src"
+          for f in compiler/hirsel-compiler/verify.json proofs/checked-ir/contracts.json; do
+            git show "$HEAD:$f" > "$src/$f"
+          done
+          cd "$gate"
+          hirsel=$(tools/compiler-cycle native)
+          echo "GATE_HIRSEL=$hirsel" >> "$GITHUB_ENV"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/gate-elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  $RUNNER_TEMP/gate-elan.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/gate-elan-init"
+          tar -xzf "$RUNNER_TEMP/gate-elan.tar.gz" -C "$RUNNER_TEMP/gate-elan-init"
+          ELAN_HOME=$RUNNER_TEMP/gate-elan "$RUNNER_TEMP/gate-elan-init/elan-init" -y --no-modify-path \
+            --default-toolchain "$(cat proofs/checked-ir/lean-toolchain)"
+          tools=target/proof-tools
+          mkdir -p "$tools/bin" "$RUNNER_TEMP/gate-home"
+          mv "$RUNNER_TEMP"/gate-elan/toolchains/leanprover--lean4---* "$tools/lean"
+          install -m 500 "$tools/lean/bin/lean" "$tools/bin/lean"
+          install -m 500 "$tools/lean/bin/con-leche" "$tools/bin/con-leche"
+          ln -s lean/lib "$tools/lib"
+          (cd "$src" && "$hirsel" self-host stage --out stage)
+          mv "$src/stage" "$tools/$HEAD"
+          install -m 500 "$tools/bin/con-leche" "$tools/$HEAD/toolchain/libexec/hirsel/con-leche"
+          env="[(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$RUNNER_TEMP/gate-home\"))]"
+          gitenv="[(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$RUNNER_TEMP/gate-home\")), (\"GIT_CONFIG_NOSYSTEM\", Fixed(\"1\")), (\"GIT_CONFIG_GLOBAL\", Fixed(\"/dev/null\"))]"
+          repo="[(\"repo\", \"$PWD\")]"
+          profile() {
+            printf '    ("%s", Profile(image: "%s", sha256: "%s", argv0: "%s", args: [[Rest]], env: %s, dirs: %s)),\n' \
+              "$1" "$2" "$(sha256sum "$2" | cut -d' ' -f1)" "${2##*/}" "$3" "$4"
+          }
+          {
+            echo 'exec_v1.Policy(profiles: ['
+            profile git "$(realpath "$(command -v git)")" "$gitenv" "[(\"target\", \"$git/target\"), (\"candidate\", \"$git/candidate\")]"
+            profile builder "$(realpath "$(command -v bwrap)")" "$env" "$repo"
+            profile recheck "$PWD/$tools/$HEAD/hirsel" "$env" "$repo"
+            profile lean "$PWD/$tools/bin/lean" "$env" "$repo"
+            profile checker "$PWD/$tools/bin/con-leche" "$env" "$repo"
+            echo '])'
+          } > target/producer-exec.hcfg
+      - name: Produce the candidate's checked-IR proofs
+        id: produce
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          BASE: ${{ steps.window.outputs.base }}
+          HEAD: ${{ steps.window.outputs.head }}
+        run: |
+          umask 022
+          "$GATE_HIRSEL" run proofs/gate/check --grant Stdout --grant Stderr \
+            --grant "Exec=target/producer-exec.hcfg git,builder,recheck" \
+            --dir . --dir target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
+            lean produce --base "$BASE" --candidate "$HEAD"
+          chmod -R u-w,go-rwx target/proof-tools
+      - name: Admit the candidate's checked-IR proofs
+        id: admission
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          BASE: ${{ steps.window.outputs.base }}
+          HEAD: ${{ steps.window.outputs.head }}
+        run: |
+          "$GATE_HIRSEL" run proofs/gate/check --grant Stdout --grant Stderr \
+            --grant "Exec=target/producer-exec.hcfg git,lean,checker,recheck" \
+            --dir . --grant ReadOnlyDir=target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
+            lean admission --base "$BASE" --candidate "$HEAD"
       - name: Cache the Lean toolchain
+        if: ${{ !cancelled() }}
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.elan
           key: linux-ci-lean-v1-${{ runner.arch }}-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/core-ir/lean-toolchain') }}
       - name: Cache the CoreIR Lake build
+        if: ${{ !cancelled() }}
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: proofs/core-ir/.lake
@@ -725,6 +838,7 @@ jobs:
           restore-keys: |
             linux-ci-lean-lake-v1-${{ runner.arch }}-${{ hashFiles('proofs/core-ir/lean-toolchain', 'proofs/core-ir/lakefile.*', 'proofs/core-ir/lake-manifest.json') }}-
       - name: Install elan
+        if: ${{ !cancelled() }}
         run: |
           if [[ ! -x "$HOME/.elan/bin/elan" ]]; then
             curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
@@ -734,13 +848,11 @@ jobs:
             "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lld zstd
       - name: Stage the native Hirsel compiler
+        if: ${{ !cancelled() }}
         run: echo "HIRSEL_BIN=$(tools/compiler-cycle native)" >> "$GITHUB_ENV"
       - name: Approve lake
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p target/proofs-gate/veil target/proofs-gate/tools
           image=$(realpath "$(command -v lake)")
@@ -752,6 +864,7 @@ jobs:
           EOF
       - name: Check the ownership soundness and checked-IR proofs
         id: lean
+        if: ${{ !cancelled() }}
         run: |
           python3 tools/lean/test_check.py
           for proof in core-ir checked-ir; do
@@ -762,7 +875,7 @@ jobs:
         id: gates
         if: ${{ always() && !inputs.release_cut }}
         env:
-          OUTCOMES: "{\"proofs-lean\": \"${{ steps.lean.outcome }}\"}"
+          OUTCOMES: "{\"proofs-lean\": \"${{ steps.admission.outcome == 'success' && steps.lean.outcome || 'failure' }}\"}"
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
   proofs-tla:
     needs:
