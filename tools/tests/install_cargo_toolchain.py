@@ -97,11 +97,9 @@ class InstallCargoToolchainDarwin(unittest.TestCase):
                 '    handle.write(json.dumps(sys.argv[1:]) + "\\n")\n'
                 'if sys.argv[1:3] == ["config", "export"]:\n'
                 '    print(json.dumps(hcfg.project(sys.argv[3])))\n'
-                'elif sys.argv[1] == "--stage-toolchain-package":\n'
-                '    print((Path(sys.argv[2]) / "hirsel.hcfg").read_text(), end="")\n'
-                'elif sys.argv[1] == "pack":\n'
-                '    archive = Path(sys.argv[sys.argv.index("--output") + 1])\n'
-                '    archive.write_bytes((Path(sys.argv[2]) / "hirsel.hcfg").read_bytes())\n'
+                'elif sys.argv[1:3] == ["self-host", "pack-toolchain"]:\n'
+                '    Path("hirsel.lock").touch()\n'
+                '    Path(f"{sys.argv[3]}-1.hpkg").write_bytes(Path("hirsel.hcfg").read_bytes())\n'
                 'else:\n'
                 '    stage = Path(sys.argv[sys.argv.index("--install") + 1])\n'
                 '    stage.mkdir(parents=True, exist_ok=True)\n'
@@ -234,6 +232,8 @@ class InstallCargoToolchainDarwin(unittest.TestCase):
             self.assertEqual(calls[1][calls[1].index('--target') + 1], TARGET)
             programs = ROOT / 'core/programs'
             names = hcfg.read(programs / 'toolchain-packages.hcfg', 'toolchain_v1.Packages')['packages']
+            self.assertEqual([call for call in calls if call[0] == 'self-host'],
+                             [['self-host', 'pack-toolchain', name] for name in names])
             expected = {}
             for name in names:
                 manifest = programs / name / 'hirsel.hcfg'
