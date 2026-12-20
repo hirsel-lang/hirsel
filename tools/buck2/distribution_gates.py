@@ -335,17 +335,14 @@ def distribution_gates(out, call, Raw, reads, slots):
                            srcs={flag: target for flag, target in runtimes.items()
                                  if "standalone" in slots[flag]["features"]}))
     helpers = release_product(reads)['helpers'].values()
-    # Stage what toolchain_programs.stage_helper locks: each workspace's Path closure, tests included.
     programs = reads.root / "core/programs"
-    helper_packages = set()
-    for helper in helpers:
-        if 'source_package' in helper:
-            continue
-        roots = {member: programs / member
-                 for member in helper.get('source_workspace') or [helper.get('package', 'platform')]}
-        for member, source in hcfg.path_closure(roots, programs, include_tests=True).items():
-            reads.bytes(source / "hirsel.hcfg")
-            helper_packages.add(member)
+    roots = {member: programs / member for helper in helpers if 'source_package' not in helper
+             for member in helper.get('source_workspace') or [helper.get('package', 'platform')]}
+    # stage_helper runs offline lock, which resolves both workspace locks before the frozen build.
+    reads.bytes(reads.root / "tools/lib/hcfg.py")
+    helper_packages = hcfg.path_closure(roots, programs, include_tests=True)
+    for directory in helper_packages.values():
+        reads.bytes(directory / "hirsel.hcfg")
     helper_patterns = ["core/vendor/**", "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     helper_patterns.extend(f"core/programs/{package}/**/{file}" for package in sorted(helper_packages)
                            for file in ("*.hirsel", "hirsel.hcfg"))
