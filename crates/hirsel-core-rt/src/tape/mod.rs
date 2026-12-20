@@ -29,16 +29,15 @@ pub(crate) mod managed;
 mod observations;
 mod pace;
 mod panic_trace;
-pub use pace::Cell;
+use pace::Cell;
 pub(crate) mod helper_replay;
-pub mod post_pass;
 mod reader;
 mod record_delivery;
 mod recorder;
 mod replay_delivery;
 mod replayer;
 pub(crate) mod retirement;
-pub mod run;
+mod run;
 pub(crate) mod schedule;
 mod secret;
 mod tls;
@@ -53,7 +52,7 @@ use reader::FrameReader;
 use verdict::FrameEvidence;
 pub(crate) use verdict::format_verdict;
 pub(crate) mod writer;
-pub(crate) use dispatch::{owns, source};
+use dispatch::owns;
 pub use error::{OpenError, Refusal};
 pub use hirsel_tape_format as format;
 use schedule::TapeState;
@@ -109,7 +108,7 @@ pub struct Expect<'a> {
 pub(crate) const STATUS_REFUSED: u8 = 2;
 
 /// An operation that the tape refused.
-pub const REFUSED: Outcome = Outcome {
+const REFUSED: Outcome = Outcome {
     value: 0,
     error: IoError::OK,
     written: 0,
@@ -117,20 +116,6 @@ pub const REFUSED: Outcome = Outcome {
     kind: 0,
 };
 
-thread_local! {
-    /// The reason of the latest refusal on this thread (a run's tasks share
-    /// one): the printed `Tape` cause renders it (D-B4).
-    static LAST: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
-}
-/// Refuse with `f`, keeping it as the reason a printed `Tape` cause names.
-pub(crate) fn refuse(f: Fault) -> Fault {
-    LAST.set(Some(f));
-    f
-}
-/// The reason of the latest refusal on this thread.
-pub(crate) fn last_fault() -> Option<Fault> {
-    LAST.get()
-}
 /// The inner (provider, provider-local handle) an object designates.
 #[derive(Clone, Copy)]
 struct Inner {
@@ -792,7 +777,7 @@ impl Tape {
             .map(|(p, h, _)| (p, h))
     }
 
-    pub fn on_tape_stream(
+    pub(crate) fn on_tape_stream(
         &self,
         kind: StreamGrant,
         source: (Provider, u64),
@@ -801,14 +786,9 @@ impl Tape {
         let (p, h, stored) = self.grant(GrantBody::Stream { kind, terminal }, Some(source))?;
         Ok((p, h, stored == [1]))
     }
-    /// The label of an across open: the tape's revision is not the
-    /// opener's. False for every other open.
-    pub fn revision_differs(&self) -> bool {
-        self.differs
-    }
     /// `std.args.on_tape`: Record writes the whole vector into the GRANT
     /// frame and returns it; Replay returns the recorded vector.
-    pub fn on_tape_args(&self, args: &[&[u8]]) -> Result<Vec<Vec<u8>>, Fault> {
+    fn on_tape_args(&self, args: &[&[u8]]) -> Result<Vec<Vec<u8>>, Fault> {
         let mut vector = Vec::new();
         for a in args {
             put_varint(&mut vector, a.len() as u64);
@@ -837,12 +817,12 @@ impl Tape {
         tasks::before_tape_frame(self.group(), false);
         let mut s = self.cell.lock();
         if s.generation != self.generation {
-            return Err(refuse(Fault::Ended));
+            return Err(Fault::Ended);
         }
         let generation = s.generation;
         let live = s.live.as_mut().unwrap();
         if let Some(f) = live.fault {
-            return Err(refuse(f));
+            return Err(f);
         }
         let stored = match live.side.mode() {
             Mode::Record => {
@@ -882,15 +862,13 @@ impl Tape {
                     Err(f) => Err(f),
                 };
                 stored.inspect_err(|&f| {
-                    live.fault = Some(refuse(f));
-                    live.abort_replay(f, 0);
+                    live.stop_replay(f);
                 })?
             }
         };
         if kind == GrantKind::Exec {
             let rules = exec_snapshot_rules(&stored).map_err(|_| {
-                live.fault = Some(refuse(Fault::Corrupt));
-                live.abort_replay(Fault::Corrupt, 0);
+                live.stop_replay(Fault::Corrupt);
                 Fault::Corrupt
             })?;
             live.exec_rules
@@ -938,9 +916,6 @@ unsafe fn source_handle(request: &Request, inner: Inner) -> u64 {
     };
     inner.handle | u64::from(direction)
 }
-
-/// A first non-ready answer opens W explicitly. Subsequent callbacks keep
-/// that WAIT open until the scheduler records WAKE, or cancellation closes W.
 
 fn done(outcome: Outcome) -> Step {
     Step {

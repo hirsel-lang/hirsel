@@ -94,10 +94,7 @@ impl FrameReader {
             if let Some(entry) = self.decoder.take_entry() {
                 return Ok(entry);
             }
-            if self.frames.as_slice().first().is_some() {
-                return Err(Fault::Corrupt);
-            }
-            if self.corrupt_after_frames {
+            if !self.frames.as_slice().is_empty() || self.corrupt_after_frames {
                 return Err(Fault::Corrupt);
             }
             self.retained_block = None;

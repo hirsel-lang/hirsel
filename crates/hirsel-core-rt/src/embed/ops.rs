@@ -120,6 +120,7 @@ unsafe impl Send for EmbedGrantOps {}
 unsafe impl Sync for EmbedGrantOps {}
 
 impl EmbedGrantOps {
+    #[cfg(any(test, feature = "embed-gate"))]
     pub const fn all() -> Self {
         Self::with_compiler(hirsel_rt_host::host::compiler::operations())
     }

@@ -24,16 +24,11 @@ pub type Admit<'a> = dyn FnMut(u64) -> Result<(), ReadFault> + 'a;
 pub struct Workspace {
     cap: u64,
     used: u64,
-    peak: u64,
 }
 
 impl Workspace {
     pub fn new(cap: u64) -> Self {
-        Self {
-            cap,
-            used: 0,
-            peak: 0,
-        }
+        Self { cap, used: 0 }
     }
 
     /// The workspace a decode under `limits` receives.
@@ -51,7 +46,6 @@ impl Workspace {
         match self.used.checked_add(n).filter(|&u| u <= self.cap) {
             Some(u) => {
                 self.used = u;
-                self.peak = self.peak.max(u);
                 Ok(())
             }
             None => Err(ReadFault::resource(ErrorKind::HostMemory)),
@@ -60,10 +54,6 @@ impl Workspace {
 
     pub fn release(&mut self, n: u64) {
         self.used = self.used.saturating_sub(n);
-    }
-
-    pub fn peak(&self) -> u64 {
-        self.peak
     }
 }
 

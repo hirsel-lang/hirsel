@@ -210,16 +210,16 @@ fn merge_head<T, Q: Fifo<T>>(ports: &[Port<T, Q>], merge: &[usize]) -> Head {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Halt {
+pub(crate) enum Halt {
     OutOfTime,
     Failed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Failure {
-    pub stage: usize,
-    pub key: u64,
-    pub halt: Halt,
+pub(crate) struct Failure {
+    pub(crate) stage: usize,
+    pub(crate) key: u64,
+    pub(crate) halt: Halt,
 }
 
 // A cheap four-worker wave costs about 1.3 us above local execution. A
@@ -270,7 +270,7 @@ impl<T> Stage<T> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum Pull<T> {
+pub(crate) enum Pull<T> {
     Item(u64, usize, T),
     Dropped(usize, u64),
     End,
@@ -278,7 +278,7 @@ pub enum Pull<T> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum PushError<T> {
+pub(crate) enum PushError<T> {
     Ended(T),
     Order(T),
     Closed(T),
@@ -287,7 +287,7 @@ pub enum PushError<T> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum WireError {
+pub(crate) enum WireError {
     Started,
     Zero,
     Foreign,
@@ -295,7 +295,7 @@ pub enum WireError {
 }
 
 #[derive(Clone, Copy)]
-pub struct Endpoint(u64);
+pub(crate) struct Endpoint(u64);
 
 /// Endpoints are plain words and may outlive the flow that made them.
 static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
@@ -307,13 +307,13 @@ fn endpoint_id() -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Foreign;
+pub(crate) struct Foreign;
 
-pub struct StageCharge {
-    pub output: u64,
-    pub working: u64,
-    pub state: u64,
-    pub item_steps: u64,
+pub(crate) struct StageCharge {
+    pub(crate) output: u64,
+    pub(crate) working: u64,
+    pub(crate) state: u64,
+    pub(crate) item_steps: u64,
 }
 
 /// The ordered graph. Items are plain, so preparing a stage's call can view
@@ -372,7 +372,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         merge
     }
 
-    pub fn sink(&mut self) -> Result<Endpoint, WireError> {
+    pub(crate) fn sink(&mut self) -> Result<Endpoint, WireError> {
         if self.sealed {
             return Err(WireError::Started);
         }
@@ -404,7 +404,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
     }
 
     #[cfg(test)]
-    pub fn port(
+    pub(crate) fn port(
         &mut self,
         context: &hirsel_rt_kernel::Context,
         to: Endpoint,
@@ -414,7 +414,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         self.port_with_size(context, to, cap, item_size, 0)
     }
 
-    pub fn port_with_size(
+    pub(crate) fn port_with_size(
         &mut self,
         context: &hirsel_rt_kernel::Context,
         to: Endpoint,
@@ -429,7 +429,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
     }
 
     #[cfg(test)]
-    pub fn stage(
+    pub(crate) fn stage(
         &mut self,
         context: &hirsel_rt_kernel::Context,
         to: Endpoint,
@@ -440,7 +440,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         self.stage_with_size(context, to, cap, charge, 0, || body)
     }
 
-    pub fn stage_with_size<F>(
+    pub(crate) fn stage_with_size<F>(
         &mut self,
         context: &hirsel_rt_kernel::Context,
         to: Endpoint,
@@ -755,7 +755,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         }
     }
 
-    pub fn push(&mut self, port: Endpoint, key: u64, value: T) -> Result<(), PushError<T>> {
+    pub(crate) fn push(&mut self, port: Endpoint, key: u64, value: T) -> Result<(), PushError<T>> {
         self.operate();
         let port = match self.index(port) {
             Ok(port) => port,
@@ -778,21 +778,21 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         }
     }
 
-    pub fn advance(&mut self, port: Endpoint, key: u64) -> Result<(), Foreign> {
+    pub(crate) fn advance(&mut self, port: Endpoint, key: u64) -> Result<(), Foreign> {
         self.operate();
         let port = self.index(port)?;
         self.ports[port].advance(key);
         Ok(())
     }
 
-    pub fn end(&mut self, port: Endpoint) -> Result<(), Foreign> {
+    pub(crate) fn end(&mut self, port: Endpoint) -> Result<(), Foreign> {
         self.operate();
         let port = self.index(port)?;
         self.ports[port].end();
         Ok(())
     }
 
-    pub fn next(&mut self, sink: Endpoint) -> Result<Pull<T>, Foreign> {
+    pub(crate) fn next(&mut self, sink: Endpoint) -> Result<Pull<T>, Foreign> {
         self.operate();
         let sink = self.index(sink)?;
         let beside = self.lazy() && self.beside();
@@ -812,7 +812,7 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
         }
     }
 
-    pub fn finish(mut self) -> Result<(), Failure> {
+    pub(crate) fn finish(mut self) -> Result<(), Failure> {
         self.finish_stages()
     }
 

@@ -285,8 +285,7 @@ impl Helper {
                     match ended {
                         Ok(()) => Ok(take(ending, written)),
                         Err(fault) => {
-                            live.fault = Some(refuse(fault));
-                            live.abort_replay(fault, 0);
+                            live.stop_replay(fault);
                             Err(DIVERGED)
                         }
                     }

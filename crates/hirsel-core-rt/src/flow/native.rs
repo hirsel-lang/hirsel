@@ -189,7 +189,7 @@ fn wire(result: Result<Endpoint, WireError>) -> [u64; 4] {
     clippy::unreachable,
     reason = "New and Finish are answered before dispatch"
 )]
-pub unsafe extern "C" fn hirsel_core_flow(
+pub(crate) unsafe extern "C" fn hirsel_core_flow(
     context: *mut Context,
     flow: *mut u8,
     command: u8,
@@ -351,7 +351,7 @@ pub unsafe extern "C" fn hirsel_core_flow(
 /// # Safety
 /// `flow` is the unique live carrier being mechanically cleaned.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_flow_drop(flow: *mut u8) {
+pub(crate) unsafe extern "C" fn hirsel_core_flow_drop(flow: *mut u8) {
     // SAFETY: the compiler transfers the live resource to its mechanical drop.
     unsafe { drop(Box::from_raw(flow.cast::<NativeFlow>())) };
 }

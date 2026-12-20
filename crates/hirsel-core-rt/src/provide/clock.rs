@@ -214,7 +214,7 @@ pub(super) unsafe fn call_until(vocab: Vocab, request: &Request) -> Option<(Prov
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_clock(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_clock(
     context: *mut Context,
     mono: u64,
     wall: u64,
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn hirsel_core_provide_clock(
 /// # Safety
 /// Context is running inside the entry trampoline.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_entry_sim_clock(
+pub(crate) unsafe extern "C" fn hirsel_core_entry_sim_clock(
     context: *mut Context,
     start_mono_ns: u64,
     start_wall_ms: u64,
@@ -329,7 +329,7 @@ fn sim_telemetry_stamp() -> u64 {
 /// # Safety
 /// Context is running inside the entry trampoline.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_entry_sim_telemetry(
+pub(crate) unsafe extern "C" fn hirsel_core_entry_sim_telemetry(
     _context: *mut Context,
     granted: u64,
 ) -> u64 {
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn hirsel_core_entry_sim_telemetry(
 /// # Safety
 /// Context is running and `hand` is a live ClockHand.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_clock_idle(
+pub(crate) unsafe extern "C" fn hirsel_core_clock_idle(
     context: *mut Context,
     hand: u64,
     site: u64,
@@ -364,7 +364,7 @@ pub(super) const IDLE_ARMED: u8 = 1;
 /// # Safety
 /// Context is running and `hand` is a live ClockHand.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_clock_idle_armed(
+pub(crate) unsafe extern "C" fn hirsel_core_clock_idle_armed(
     context: *mut Context,
     hand: u64,
     site: u64,
@@ -575,7 +575,7 @@ pub(crate) fn first_channel_arm(clock: ChannelClock) -> Option<(u64, u64)> {
 /// # Safety
 /// Context is running and `hand` is a live ClockHand.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_clock_advance_to(
+pub(crate) unsafe extern "C" fn hirsel_core_clock_advance_to(
     context: *mut Context,
     hand: u64,
     mono: u64,
@@ -589,7 +589,7 @@ pub unsafe extern "C" fn hirsel_core_clock_advance_to(
 /// # Safety
 /// Context is running and `hand` is a live ClockHand.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_clock_advance_to_with_boot(
+pub(crate) unsafe extern "C" fn hirsel_core_clock_advance_to_with_boot(
     context: *mut Context,
     hand: u64,
     mono: u64,
@@ -667,7 +667,7 @@ unsafe fn advance(
 /// # Safety
 /// Context is running and `hand` is a live ClockHand.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_clock_set_wall(
+pub(crate) unsafe extern "C" fn hirsel_core_clock_set_wall(
     context: *mut Context,
     hand: u64,
     wall: u64,

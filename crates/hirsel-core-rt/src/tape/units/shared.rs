@@ -23,7 +23,6 @@ pub(in crate::tape) struct StandInNode {
     pub(in crate::tape) blob_digest: [u8; 32],
     pub(in crate::tape) bytes: u64,
     pub(in crate::tape) owners: Vec<[u64; 4]>,
-    pub(in crate::tape) dir_mounts: Vec<format::DirMount>,
 }
 
 /// Cached `BLOB_STREAM` digest for a live `Shared` node (immutable by CONC-15).
@@ -74,7 +73,7 @@ pub(super) fn node_layout(live: &Live, node: usize) -> Option<(u64, Vec<[u64; 4]
 /// `shared.new`: the node's ordinal in its home stream, and its payload's
 /// layout for the snapshots that carry it out.
 #[unsafe(export_name = "hirsel_rt_recording_shared_new")]
-pub(crate) fn shared_new(group: Option<Group>, node: usize, payload: &Cross) {
+fn shared_new(group: Option<Group>, node: usize, payload: &Cross) {
     noting_metadata(group, |live| {
         let ordinal = live.unit_object();
         live.takes.nodes.insert(node, ordinal);

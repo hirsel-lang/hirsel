@@ -17,7 +17,7 @@ thread_local! {
 
 /// Register `store@1/store/verify_teardown` at test-process entry.
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_db_teardown_register(f: *const ()) {
+pub(crate) extern "C" fn hirsel_core_test_db_teardown_register(f: *const ()) {
     TEARDOWN_FN.store(f.cast_mut(), Ordering::Release);
 }
 
@@ -30,7 +30,7 @@ pub extern "C" fn hirsel_core_test_db_teardown_register(f: *const ()) {
 /// `context` is the running task's exclusive context and `db` points to a live
 /// `store@1/store/Db` value whose fields have not been dropped yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_db_teardown(
+pub(crate) unsafe extern "C" fn hirsel_core_test_db_teardown(
     context: *mut Context,
     db: *const u8,
     site: u64,

@@ -10,7 +10,9 @@
 //! Only a coverage executable's entry references these functions, so a plain
 //! link has no caller of them.
 use std::os::unix::ffi::OsStringExt as _;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "record"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 const MAGIC: &[u8; 8] = b"HIRSELCV";
 const VERSION: u32 = 1;
@@ -25,9 +27,11 @@ static FILE: AtomicI32 = AtomicI32::new(-1);
 /// sealed replay, the model checker's verdict) instead of returning to the
 /// entry. Only [`hirsel_core_coverage_open`] names the outcome function, so a
 /// plain link that drops `open` drops it too.
+#[cfg(any(test, feature = "record"))]
 static OUTCOME: AtomicUsize = AtomicUsize::new(0);
 
 /// Record `status` as the outcome before the runtime itself ends the process.
+#[cfg(any(test, feature = "record"))]
 pub(crate) fn exiting(status: i32) {
     let outcome = OUTCOME.load(Ordering::Relaxed);
     if outcome != 0 {
@@ -46,7 +50,7 @@ type Main = unsafe extern "C" fn(i32, *const *const std::ffi::c_char) -> i32;
 /// The entry calls this once, single-threaded, before user code, with the
 /// linker-defined bounds of the `hirsel_cov` section and its own C entry point.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_coverage_open(start: *mut u8, length: u64, main: Main) {
+unsafe extern "C" fn hirsel_core_coverage_open(start: *mut u8, length: u64, main: Main) {
     let path = std::env::var_os("HIRSEL_COVERAGE");
     // SAFETY: the entry calls this at single-threaded process entry.
     unsafe { std::env::remove_var("HIRSEL_COVERAGE") };
@@ -80,15 +84,18 @@ pub unsafe extern "C" fn hirsel_core_coverage_open(start: *mut u8, length: u64, 
     }
     if let Some(fd) = opened {
         FILE.store(fd, Ordering::Relaxed);
-        let outcome: extern "C" fn(u32) = hirsel_core_coverage_outcome;
-        OUTCOME.store(outcome as usize, Ordering::Relaxed);
+        #[cfg(any(test, feature = "record"))]
+        {
+            let outcome: extern "C" fn(u32) = hirsel_core_coverage_outcome;
+            OUTCOME.store(outcome as usize, Ordering::Relaxed);
+        }
     }
 }
 
 /// Record the run's outcome from the exit status the entry returns: 1 when
 /// it is 0, else 2. A run that ends another way leaves 0, "not recorded".
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_coverage_outcome(status: u32) {
+extern "C" fn hirsel_core_coverage_outcome(status: u32) {
     let fd = FILE.load(Ordering::Relaxed);
     if fd < 0 {
         return;

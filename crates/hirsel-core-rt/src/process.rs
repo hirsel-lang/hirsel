@@ -6,10 +6,8 @@ use hirsel_core_ids::launch::{
 };
 use hirsel_rt_host::entry::ServingExecution as _;
 use hirsel_rt_host::{host_file, runner_bindings::serving_input};
-use hirsel_rt_kernel::context;
-use hirsel_rt_kernel::{Context, cause::Cause, causes, process::stop, provider::Provider};
-
-use hirsel_rt_kernel::process::{MainResult, View};
+use hirsel_rt_kernel::process::{Config, Entry, MainResult, NOT_STARTED, stop};
+use hirsel_rt_kernel::{Context, causes, context};
 
 /// Take the error text, if any, leaving none.
 fn take_text(result: &mut MainResult) -> Option<Box<[u8]>> {
@@ -34,7 +32,7 @@ fn take_text(result: &mut MainResult) -> Option<Box<[u8]>> {
     clippy::expect_used,
     reason = "the build encodes the entry text program"
 )]
-pub unsafe extern "C" fn hirsel_core_main_error(
+pub(crate) unsafe extern "C" fn hirsel_core_main_error(
     _context: *mut Context,
     value: *const u8,
     program: *const u8,
@@ -65,13 +63,15 @@ pub unsafe extern "C" fn hirsel_core_main_error(
         (*out).text = Box::into_raw(text).cast();
     }
 }
-use hirsel_rt_kernel::process::{Config, Entry, NOT_STARTED, deny_describe_capability};
 
 /// Transfer the connected ingress stream into the current run's socket registry.
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context, entry: u64) -> u64 {
+pub(crate) unsafe extern "C" fn hirsel_core_front_session(
+    context: *mut Context,
+    entry: u64,
+) -> u64 {
     let Some(startup) = (unsafe { serving_input(context, entry) }) else {
         return 0;
     };
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context, entry:
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_ingress_right(
+pub(crate) unsafe extern "C" fn hirsel_core_ingress_right(
     context: *mut Context,
     transfer: u64,
     role: u64,
@@ -132,7 +132,7 @@ pub unsafe extern "C" fn hirsel_core_ingress_right(
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_seat_right(
+pub(crate) unsafe extern "C" fn hirsel_core_seat_right(
     context: *mut Context,
     index: u64,
     role: u64,
@@ -230,7 +230,10 @@ unsafe fn adopt_startup_stream(context: *mut Context, fd: Option<std::os::fd::Ow
 /// # Safety
 /// The active worker pins its context and host files.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_lifecycle_session(context: *mut Context, entry: u64) -> u64 {
+pub(crate) unsafe extern "C" fn hirsel_core_lifecycle_session(
+    context: *mut Context,
+    entry: u64,
+) -> u64 {
     let Some(startup) = (unsafe { serving_input(context, entry) }) else {
         return 0;
     };
@@ -255,7 +258,10 @@ pub unsafe extern "C" fn hirsel_core_lifecycle_session(context: *mut Context, en
 /// # Safety
 /// The active worker pins its context and host files.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_startup_scratch(context: *mut Context, entry: u64) -> u64 {
+pub(crate) unsafe extern "C" fn hirsel_core_startup_scratch(
+    context: *mut Context,
+    entry: u64,
+) -> u64 {
     let Some(startup) = (unsafe { serving_input(context, entry) }) else {
         return 0;
     };
@@ -272,7 +278,7 @@ pub unsafe extern "C" fn hirsel_core_startup_scratch(context: *mut Context, entr
 /// # Safety
 /// The context pins launch metadata; output is a fresh three-word String view.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_launch_target(
+pub(crate) unsafe extern "C" fn hirsel_core_launch_target(
     context: *const Context,
     output: *mut hirsel_rt_kernel::provider::Buffer,
 ) {
@@ -323,7 +329,7 @@ pub unsafe extern "C" fn hirsel_core_describe_emit(
 /// The configuration, entry, and callback state remain live through the run.
 #[cfg(feature = "testing")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_run_scripted(
+pub(crate) unsafe extern "C" fn hirsel_core_test_run_scripted(
     config: *const Config,
     entry: Entry,
     seed: u64,
@@ -340,54 +346,20 @@ pub unsafe extern "C" fn hirsel_core_test_run_scripted(
 /// The configuration, entry, and callback state remain live through the run.
 #[cfg(feature = "testing")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_run_last(config: *const Config, entry: Entry) -> u8 {
+pub(crate) unsafe extern "C" fn hirsel_core_test_run_last(
+    config: *const Config,
+    entry: Entry,
+) -> u8 {
     let script = std::sync::Arc::new(hirsel_rt_kernel::schedule_script::ScheduleScript::last());
     // SAFETY: the native fixture pins the configuration and entry for this call.
     script.install(|| unsafe { hirsel_core_run(config, entry) })
-}
-
-/// An OS launch for a recording or replay run.
-/// # Safety
-/// As [`hirsel_core_run`].
-pub(crate) unsafe fn launch_taped(config: &Config, entry: Entry) -> u8 {
-    // SAFETY: forwarded caller contract.
-    unsafe { hirsel_rt_host::entry::launch_with(config, entry, |c, e| run_taped(c, e)) }
-}
-
-/// [`launch_taped`] with a pre-started foreign run (live recording with opaque helpers).
-/// # Safety
-/// As [`hirsel_core_run`]; `state` remains live through the run.
-pub(crate) unsafe fn launch_taped_foreign(
-    config: &Config,
-    entry: Entry,
-    state: &hirsel_rt_kernel::foreign::Run,
-) -> u8 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        hirsel_rt_host::entry::launch_with(config, entry, |c, e| {
-            run_config(c, e, |ctx, main| Ok(enter_foreign(ctx, main, state)))
-        })
-    }
-}
-
-/// [`hirsel_core_run`] for a replayed run, as [`launch_taped`].
-///
-/// # Safety
-/// As [`hirsel_core_run`].
-pub(crate) unsafe fn run_taped(config: &Config, entry: Entry) -> u8 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        run_config(config, entry, |context, main| {
-            with_foreign(context, main, false, &[])
-        })
-    }
 }
 
 /// # Safety
 /// Config, entry and all borrowed grants/arguments remain live through the run.
 /// The generated entry thunk returns only after cleanup on every exit edge.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_run(config: *const Config, entry: Entry) -> u8 {
+pub(crate) unsafe extern "C" fn hirsel_core_run(config: *const Config, entry: Entry) -> u8 {
     // SAFETY: caller pins the configuration and entry through the run.
     unsafe { run_config(&*config, entry, run_plain) }
 }
@@ -408,7 +380,7 @@ fn run_plain(
 /// # Safety
 /// As hirsel_core_run. The entry may use the pool until its last task ends.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_run_with_foreign(
+pub(crate) unsafe extern "C" fn hirsel_core_run_with_foreign(
     config: *const Config,
     entry: Entry,
     waits: bool,
@@ -416,14 +388,18 @@ pub unsafe extern "C" fn hirsel_core_run_with_foreign(
     // SAFETY: caller pins the configuration and entry through the run.
     unsafe {
         run_config(&*config, entry, |context, main| {
-            with_foreign(context, main, waits, &[])
+            with_foreign(context, main, waits)
         })
     }
 }
 
 /// Run a sourced executable with the foreign resources prepared by its OS entry.
 #[unsafe(export_name = "hirsel_rt_process_run_foreign")]
-unsafe fn run_foreign(config: &Config, entry: Entry, state: &hirsel_rt_kernel::foreign::Run) -> u8 {
+pub(crate) unsafe fn run_foreign(
+    config: &Config,
+    entry: Entry,
+    state: &hirsel_rt_kernel::foreign::Run,
+) -> u8 {
     // SAFETY: the OS launch pins configuration and state through retirement.
     unsafe {
         run_config(config, entry, |context, main| {
@@ -436,7 +412,6 @@ unsafe fn with_foreign(
     context: &mut Context,
     main: &mut RunMain<'_>,
     waits: bool,
-    pins: &[u8],
 ) -> std::io::Result<Result<(u8, i32), hirsel_rt_kernel::run_stop::EndReason>> {
     // SAFETY: the run pins its optional launch metadata until cleanup.
     let settings = unsafe {
@@ -447,7 +422,7 @@ unsafe fn with_foreign(
     }
     .map(|launch| launch.foreign)
     .unwrap_or_default();
-    let state = hirsel_rt_kernel::foreign::Plan::new(waits, pins, settings)?.start()?;
+    let state = hirsel_rt_kernel::foreign::Plan::new(waits, &[], settings)?.start()?;
     // SAFETY: this scope owns the state and completes native calls before dropping it.
     Ok(unsafe { enter_foreign(context, main, &state) })
 }
@@ -608,7 +583,7 @@ unsafe fn run_pinned_root(
 /// Archive marker for the native test runner's I/O sweep.
 #[cfg(feature = "charge-observation")]
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_io_sweep() {}
+pub(crate) extern "C" fn hirsel_core_test_io_sweep() {}
 
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 #[cfg_attr(
@@ -884,7 +859,7 @@ unsafe fn diagnostic(config: &Config, bytes: &[u8]) {
     }
 }
 #[repr(C)]
-pub struct ByteGrant {
+pub(crate) struct ByteGrant {
     kind: u64,
     limit: u64,
 }
@@ -894,7 +869,7 @@ pub struct ByteGrant {
 /// # Safety
 /// The running Unit owns the context throughout the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_byte_grant(
+pub(crate) unsafe extern "C" fn hirsel_core_byte_grant(
     context: *const Context,
     current: u64,
 ) -> ByteGrant {
@@ -917,14 +892,14 @@ pub unsafe extern "C" fn hirsel_core_byte_grant(
 /// # Safety
 /// Args is the run's live configuration; the returned view stays pinned by it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_args_len(context: *const Context, args: u64) -> u64 {
+pub(crate) unsafe extern "C" fn hirsel_core_args_len(context: *const Context, args: u64) -> u64 {
     // SAFETY: the run owns immutable argument descriptors.
     unsafe { host_file::args(context, args).len() as u64 }
 }
 /// # Safety
 /// Same as args_len. Index is user input and is checked before address arithmetic.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_args_get(
+pub(crate) unsafe extern "C" fn hirsel_core_args_get(
     context: *const Context,
     args: u64,
     index: u64,

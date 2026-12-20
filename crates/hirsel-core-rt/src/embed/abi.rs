@@ -14,7 +14,7 @@ use std::{
     ptr,
     sync::{Arc, Mutex},
 };
-pub type HirselStatus = i32;
+pub(super) type HirselStatus = i32;
 pub const HIRSEL_OK: HirselStatus = 0;
 pub const HIRSEL_ABI_MISMATCH: HirselStatus = 1;
 pub const HIRSEL_REFUSED: HirselStatus = 2;
@@ -40,15 +40,15 @@ pub const HIRSEL_READY_SEND: u32 = 2;
 pub const HIRSEL_READY_END: u32 = 4;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HirselRuntime {
-    pub generation: u64,
+struct HirselRuntime {
+    generation: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HirselSession {
-    pub generation: u64,
-    pub session: u64,
+struct HirselSession {
+    generation: u64,
+    session: u64,
 }
 
 #[repr(C)]
@@ -83,7 +83,7 @@ impl HirselBytes {
     ///
     /// # Safety
     /// If `len > 0`, `ptr` must point to `len` readable bytes.
-    pub unsafe fn as_slice<'a>(self) -> Result<&'a [u8], HirselStatus> {
+    pub(super) unsafe fn as_slice<'a>(self) -> Result<&'a [u8], HirselStatus> {
         if self.len == 0 {
             return Ok(&[]);
         }
@@ -96,10 +96,10 @@ impl HirselBytes {
 }
 
 #[repr(C)]
-pub struct HirselBuffer {
-    pub ptr: *mut u8,
-    pub cap: usize,
-    pub len: usize,
+struct HirselBuffer {
+    ptr: *mut u8,
+    cap: usize,
+    len: usize,
 }
 
 pub(super) struct Output<'a>(&'a mut HirselBuffer);
@@ -129,19 +129,19 @@ impl Output<'_> {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct HirselEmbedConfig {
-    pub size: u32,
-    pub abi: u32,
-    pub manifest_fp: HirselBytes,
-    pub digest: HirselBytes,
-    pub n_place: u64,
-    pub client_bytes: u64,
-    pub start_timeout_ms: u32,
-    pub grants: HirselBytes,
-    pub dir_bases: HirselBytes,
-    pub store_dir: HirselBytes,
-    pub exec_helper: HirselBytes,
-    pub inputs: *const super::inputs::HirselEmbedInputs,
+struct HirselEmbedConfig {
+    size: u32,
+    abi: u32,
+    manifest_fp: HirselBytes,
+    digest: HirselBytes,
+    n_place: u64,
+    client_bytes: u64,
+    start_timeout_ms: u32,
+    grants: HirselBytes,
+    dir_bases: HirselBytes,
+    store_dir: HirselBytes,
+    exec_helper: HirselBytes,
+    inputs: *const super::inputs::HirselEmbedInputs,
 }
 
 /// Guard-page safe read of a `size`-prefixed C struct:
@@ -174,7 +174,7 @@ pub(super) unsafe fn read_sized_struct<T: Copy>(ptr: *const T) -> Result<T, Hirs
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_v4_manifest() -> HirselBytes {
+extern "C" fn hirsel_embed_v4_manifest() -> HirselBytes {
     match current_program() {
         Some(prog) => HirselBytes::from_slice(prog.manifest),
         None => HirselBytes::default(),
@@ -185,7 +185,7 @@ pub extern "C" fn hirsel_embed_v4_manifest() -> HirselBytes {
 /// `config` and `out` follow the `hirsel_embed.h` ABI v4 contract.
 #[unsafe(no_mangle)]
 #[expect(clippy::unwrap_used, reason = "a 32-byte slice converts to its array")]
-pub unsafe extern "C" fn hirsel_embed_v4_start(
+unsafe extern "C" fn hirsel_embed_v4_start(
     config: *const HirselEmbedConfig,
     out: *mut HirselRuntime,
     reason: *mut HirselBuffer,
@@ -340,7 +340,7 @@ const BEARER: &[u8] = b"Bearer ";
 /// The token must be readable for the duration of this call. Output arguments must point
 /// to disjoint writable storage.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_v4_dial(
+unsafe extern "C" fn hirsel_embed_v4_dial(
     runtime: HirselRuntime,
     token: HirselBytes,
     max: *mut u64,
@@ -383,7 +383,7 @@ pub unsafe extern "C" fn hirsel_embed_v4_dial(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_v4_hangup(session: HirselSession) -> HirselStatus {
+extern "C" fn hirsel_embed_v4_hangup(session: HirselSession) -> HirselStatus {
     let Some((g, _guard)) = registry::admit(session.generation) else {
         return HIRSEL_STOPPED;
     };
@@ -393,7 +393,7 @@ pub extern "C" fn hirsel_embed_v4_hangup(session: HirselSession) -> HirselStatus
 /// # Safety
 /// The frame must be readable for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_v4_send(
+unsafe extern "C" fn hirsel_embed_v4_send(
     session: HirselSession,
     frame: HirselBytes,
 ) -> HirselStatus {
@@ -412,7 +412,7 @@ pub unsafe extern "C" fn hirsel_embed_v4_send(
 /// # Safety
 /// The buffer must name writable caller-owned storage.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_v4_recv(
+unsafe extern "C" fn hirsel_embed_v4_recv(
     session: HirselSession,
     frame: *mut HirselBuffer,
 ) -> HirselStatus {
@@ -431,7 +431,7 @@ pub unsafe extern "C" fn hirsel_embed_v4_recv(
 /// # Safety
 /// The output sequence and readiness flags must be disjoint and writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_v4_wait(
+unsafe extern "C" fn hirsel_embed_v4_wait(
     session: HirselSession,
     interests: u32,
     after: u64,
@@ -471,7 +471,7 @@ pub unsafe extern "C" fn hirsel_embed_v4_wait(
 /// # Safety
 /// The buffer must name writable caller-owned storage.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_v4_stop(
+unsafe extern "C" fn hirsel_embed_v4_stop(
     runtime: HirselRuntime,
     end: *mut HirselBuffer,
 ) -> HirselStatus {

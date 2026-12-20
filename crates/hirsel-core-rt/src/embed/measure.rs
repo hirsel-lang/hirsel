@@ -7,7 +7,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIVE_FIBERS: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_harness_measure_fibers(enable: u32) {
+extern "C" fn hirsel_embed_harness_measure_fibers(enable: u32) {
     if enable != 0 {
         LIVE_FIBERS.store(0, Relaxed);
     }
@@ -15,7 +15,7 @@ pub extern "C" fn hirsel_embed_harness_measure_fibers(enable: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_harness_live_fibers() -> u64 {
+extern "C" fn hirsel_embed_harness_live_fibers() -> u64 {
     LIVE_FIBERS.load(Relaxed)
 }
 

@@ -73,6 +73,7 @@ impl PortCall {
         self.taken
     }
 
+    #[cfg(test)]
     pub(super) fn answer(&self) -> Option<Outcome> {
         self.answer
     }
@@ -245,6 +246,7 @@ impl Calls {
     }
 
     /// Every call in id order.
+    #[cfg(test)]
     #[expect(clippy::expect_used, reason = "a live call or handle is registered")]
     pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &PortCall)> {
         self.order.iter().map(|(id, &slot)| {

@@ -480,8 +480,7 @@ impl Live {
                 at,
                 kind: Mismatch::Schedule,
             });
-            self.fault = Some(refuse(f));
-            self.abort_replay(f, 0);
+            self.stop_replay(f);
         }
     }
 
@@ -504,8 +503,7 @@ impl Live {
             }
             Err(stop) => stop,
         };
-        self.fault = Some(refuse(f));
-        self.abort_replay(f, 0);
+        self.stop_replay(f);
     }
 
     pub(super) fn turn(&mut self) -> Turn {
@@ -569,8 +567,7 @@ impl Live {
                 _ => return event,
             },
             Err(f) => {
-                self.fault = Some(refuse(f));
-                self.abort_replay(f, 0);
+                self.stop_replay(f);
                 return Turn::Fifo;
             }
         };
@@ -578,8 +575,7 @@ impl Live {
             Some(position) if position > self.schedule.events => event,
             Some(position) if position == self.schedule.events => turn,
             None => {
-                self.fault = Some(refuse(Fault::Corrupt));
-                self.abort_replay(Fault::Corrupt, 0);
+                self.stop_replay(Fault::Corrupt);
                 Turn::Fifo
             }
             Some(_) => {
@@ -706,10 +702,10 @@ pub(super) unsafe extern "C" fn wait(state: *mut u8, r: *mut Request, token: u64
     }
     if !schedule::member(cell, generation) {
         let live = s.live.as_mut().unwrap();
-        live.fault = Some(refuse(Fault::Diverged(Divergence {
+        live.fault = Some(Fault::Diverged(Divergence {
             at: live.side.replay_ref().map_or(1, |r| r.taken + 1),
             kind: Mismatch::Schedule,
-        })));
+        }));
         return Wait::default();
     }
     let live = s.live.as_mut().unwrap();
@@ -759,7 +755,7 @@ pub(super) unsafe extern "C" fn wait(state: *mut u8, r: *mut Request, token: u64
             }
             Err(f) => f,
         };
-        live.fault = Some(refuse(result));
+        live.fault = Some(result);
         live.abort_replay(result, unsafe { (*r).site });
         return Wait::default();
     }

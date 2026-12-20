@@ -5,13 +5,13 @@ use hirsel_rt_kernel::data_decode::Pending;
 use hirsel_rt_kernel::{Context, block, causes};
 use std::{mem::ManuallyDrop, ptr::NonNull};
 
-pub mod boundary;
+pub(crate) mod boundary;
 #[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
 mod entry_stop_tests;
-pub mod native;
-pub mod witness;
+pub(crate) mod native;
+pub(crate) mod witness;
 
 use boundary::{Refused, Settled};
 use witness::Witness;
@@ -65,8 +65,8 @@ unsafe extern "C" {
     /// # Safety
     /// FORM supplies live borrowed envelope and Bytes headers, the writable result
     /// slot the envelope describes, and the exclusively running context.
-    pub fn hirsel_core_data_decode(
-        cx: *mut Context,
+    pub(crate) fn hirsel_core_data_decode(
+        cx: *mut std::ffi::c_void,
         witness: *const hirsel_rt_kernel::provider::Buffer,
         bytes: *const hirsel_rt_kernel::provider::Buffer,
         input: u64,

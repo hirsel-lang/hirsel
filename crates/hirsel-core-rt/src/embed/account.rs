@@ -45,7 +45,7 @@ impl PipeAccount {
 
     pub fn reserve(self: &Arc<Self>) -> Option<PipeLease> {
         self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_sub(self.charge)
             })
             .ok()?;

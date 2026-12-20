@@ -5,7 +5,7 @@
 //! variable and returns `Err("UnsupportedCpu")` instead of calling `exit`
 //! (EMB-3).
 #[cfg(target_arch = "x86_64")]
-use hirsel_core_layout::isa::{X86_64_BASE, detect_x86_64};
+use hirsel_core_layout::isa::X86_64_BASE;
 #[cfg(target_arch = "x86_64")]
 use std::sync::{
     Once,
@@ -21,7 +21,7 @@ pub static hirsel_core_isa_level: AtomicU8 = AtomicU8::new(X86_64_BASE.number);
 /// slot.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_init_isa() {
+extern "C" fn hirsel_core_init_isa() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         let Some(level) = hirsel_core_layout::isa::standalone_level() else {
@@ -38,8 +38,9 @@ pub extern "C" fn hirsel_core_init_isa() {
 /// Embedded launch ISA check (EMB-3): reads no environment variable and
 /// returns `Err("UnsupportedCpu")` to its caller instead of exiting.
 #[cfg(target_arch = "x86_64")]
-pub fn init_embedded() -> Result<u8, &'static str> {
-    init_embedded_with(|| detect_x86_64(u8::MAX))
+#[cfg(not(feature = "standalone"))]
+pub(crate) fn init_embedded() -> Result<u8, &'static str> {
+    init_embedded_with(|| hirsel_core_layout::isa::detect_x86_64(u8::MAX))
 }
 
 /// Embedded ISA check through an explicit detector seam (used by tests to
@@ -54,7 +55,8 @@ pub fn init_embedded_with(detect: impl FnOnce() -> Option<u8>) -> Result<u8, &'s
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn init_embedded() -> Result<u8, &'static str> {
+#[cfg(not(feature = "standalone"))]
+pub(crate) fn init_embedded() -> Result<u8, &'static str> {
     Ok(0)
 }
 

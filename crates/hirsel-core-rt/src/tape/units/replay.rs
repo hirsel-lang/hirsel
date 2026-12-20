@@ -23,14 +23,14 @@ impl Live {
 
     /// End the replay at `fault`, as a provider issue's replay does.
     pub(in crate::tape) fn stop_replay(&mut self, fault: Fault) {
-        self.fault = Some(refuse(fault));
+        self.fault = Some(fault);
         self.abort_replay(fault, 0);
     }
 
     /// End the replay at what this build does not replay: `replay: refused:
     /// WHY`, exit 2, as a refusal at open. It ends every unit's replay.
     pub(in super::super) fn refuse_replay(&mut self, why: &str) {
-        self.fault = Some(refuse(Fault::Corrupt));
+        self.fault = Some(Fault::Corrupt);
         if let Some(abort) = self.replay_abort {
             let line = format!("replay: refused: {why}\n");
             // SAFETY: `abort.stderr` is the launcher's stderr fd.

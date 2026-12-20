@@ -134,7 +134,7 @@ pub(super) unsafe fn telemetry() -> bool {
 /// The generated config, names, source tables, entry, 32-byte revision and
 /// 32-byte build digest stay pinned for the call. Identity is a NUL-terminated native string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_run_recording(
+pub(super) unsafe extern "C" fn hirsel_core_os_run_recording(
     input: *const OsConfig,
     names: *const View,
     sources: *const SourceTable,

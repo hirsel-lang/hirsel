@@ -172,7 +172,7 @@ fn every_s1_kind_recorded_on_the_os_replays_with_no_host() {
             )
         }
         .task;
-        assert!(!task.is_null(), "spawn failed: {:?}", last_fault());
+        assert!(!task.is_null(), "spawn: {:?}", tape.group().check());
         obs.push(plain(file, SYNC, 0, &[]));
         // SAFETY: the task is this one's child.
         unsafe { hirsel_rt_kernel::tasks::hirsel_core_join(context, task, ptr::null_mut(), 0) };

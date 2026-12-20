@@ -14,7 +14,7 @@ use super::{
 use hirsel_core_layout::cross::FUNCTION;
 use hirsel_rt_host::host_file;
 use hirsel_rt_kernel::recording::group::Group;
-use hirsel_rt_kernel::unit::spawn::{Ready, SpawnEntry};
+use hirsel_rt_kernel::unit::spawn::Ready;
 
 /// One helper stream of the tape, read through its own file.
 pub(super) struct Stream {

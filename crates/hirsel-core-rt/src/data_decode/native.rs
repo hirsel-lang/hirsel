@@ -1,6 +1,6 @@
 //! The private C ABI `data_decode/1` a compiled decode component implements
 //! behind [`boundary`](super::boundary). The component exports one entry,
-//! [`SYMBOL`], which receives borrowed witness parts, input, limits, the map
+//! `hirsel_data_decode_component`, which receives borrowed witness parts, input, limits, the map
 //! key and an opaque per-call `state`. It calls back into nothing: it imports
 //! exactly four fixed core-rt providers, each taking that `state`:
 //!
@@ -104,12 +104,9 @@ pub const CAPACITY: u8 = 2;
 pub const WITNESS: u8 = 3;
 /// The component trapped or broke an invariant. Any status outside this list
 /// is treated the same: the run stop `Code`.
-pub const FAULT: u8 = 4;
+#[cfg(test)]
+pub(super) const FAULT: u8 = 4;
 
-/// The ABI revision the entry and providers carry.
-pub const ABI: &str = "data_decode/1";
-/// The symbol the compiled `hirsel.ai/guest_eval` component exports.
-pub const SYMBOL: &str = "hirsel_data_decode_component";
 /// SHA-256 of `witness.TABLE` (closed ops v4, bound to the `data_decode/1`
 /// ABI) in `compiler/hirsel-source/witness.hirsel`, as the compiler seals it.
 pub const COMPONENT: Digest = [

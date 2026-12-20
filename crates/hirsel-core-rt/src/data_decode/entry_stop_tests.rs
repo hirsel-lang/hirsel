@@ -25,7 +25,7 @@ unsafe fn decode(context: *mut Context, envelope: &'static [u8]) -> u8 {
     // SAFETY: both headers and the destination outlive the call.
     unsafe {
         super::hirsel_core_data_decode(
-            context,
+            context.cast(),
             &witness,
             &input,
             1 << 10,

@@ -27,7 +27,7 @@ unsafe fn fill_virtual(provider: &Provider, handle: u64, out: &mut [u8]) -> Resu
 /// # Safety
 /// A running context and a pinned, initialized Bytes carrier consumed by the caller.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_random_tape(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_random_tape(
     context: *mut Context,
     source: *const Buffer,
     _site: u64,

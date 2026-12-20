@@ -27,7 +27,7 @@ static TABLE: OnceLock<Table> = OnceLock::new();
 /// Call at process entry, before the launcher takes `HIRSEL_LAWS` and before
 /// threads start. `keys` names `len` bytes of UTF-8 that live for the process.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_law_reach_sites(keys: *const u8, len: usize, count: usize) {
+unsafe extern "C" fn hirsel_core_law_reach_sites(keys: *const u8, len: usize, count: usize) {
     if std::env::var_os("HIRSEL_LAWS").is_none() {
         return;
     }
@@ -44,7 +44,7 @@ pub unsafe extern "C" fn hirsel_core_law_reach_sites(keys: *const u8, len: usize
 /// Count one evaluation of tripwire `site`, and a failure when `cond` is 0.
 /// A run that is not observed, and an index past the table, count nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_law_reach(site: u64, cond: u8) {
+extern "C" fn hirsel_core_law_reach(site: u64, cond: u8) {
     let Some(site) = TABLE.get().and_then(|table| table.sites.get(site as usize)) else {
         return;
     };
@@ -60,7 +60,7 @@ pub extern "C" fn hirsel_core_law_reach(site: u64, cond: u8) {
 /// refuses included. A run that is not observed, and an index past the
 /// table, count nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_law_reach_loop(site: u64, entered: u64) {
+extern "C" fn hirsel_core_law_reach_loop(site: u64, entered: u64) {
     let Some(site) = TABLE.get().and_then(|table| table.sites.get(site as usize)) else {
         return;
     };
@@ -72,13 +72,13 @@ pub extern "C" fn hirsel_core_law_reach_loop(site: u64, entered: u64) {
 }
 
 fn bump(counter: &AtomicU64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
 }
 
 /// Each site's key with its hits and its fails (`assert`) or high-water
 /// entry count (`loop`), in dense index order. Empty when
 /// the run is not observed or its entry named no sites.
-pub fn rows() -> impl Iterator<Item = (&'static str, u64, u64)> {
+pub(crate) fn rows() -> impl Iterator<Item = (&'static str, u64, u64)> {
     TABLE.get().into_iter().flat_map(|table| {
         table.keys.lines().zip(&table.sites).map(|(key, site)| {
             (

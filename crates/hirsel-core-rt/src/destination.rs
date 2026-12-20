@@ -15,7 +15,7 @@ fn take(counter: &AtomicU64) -> u64 {
 /// `rt.dest_id`: a fresh destination identity. No admission, allocation or
 /// failure status. Identities never wrap; exhausting u64 is a run stop (FAIL-15).
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_dest_id() -> u64 {
+pub(crate) extern "C" fn hirsel_core_dest_id() -> u64 {
     take(&DESTINATIONS)
 }
 

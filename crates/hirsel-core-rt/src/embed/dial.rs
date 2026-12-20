@@ -4,6 +4,7 @@
 //! One lightweight I/O thread per generation owns a single `UnitCtx::unfunded()`
 //! and multiplexes all open embedded sessions' `Dial`, `Accepted`, and `Bytes`
 //! connections without sockets, environment reads, or polling loops.
+#[cfg(any(test, feature = "embed-gate"))]
 pub mod server;
 
 use super::{
@@ -85,7 +86,7 @@ impl Drop for OwnedClient {
 }
 
 /// Commands sent from host threads into the generation's transport I/O thread.
-pub(crate) enum TransportCmd {
+pub(super) enum TransportCmd {
     Dial {
         session: u64,
         pipe: Arc<Pipe>,
@@ -154,7 +155,7 @@ struct InFlightSend {
 }
 
 /// Handle to the generation's in-process transport thread.
-pub(crate) struct Transport {
+pub(super) struct Transport {
     cmds: Arc<Mutex<VecDeque<TransportCmd>>>,
     wake_client: Arc<OwnedClient>,
     stopped: AtomicBool,
@@ -162,7 +163,7 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub(crate) fn spawn(dialer: OwnedClient) -> std::io::Result<Arc<Self>> {
+    pub(super) fn spawn(dialer: OwnedClient) -> std::io::Result<Arc<Self>> {
         let mut unit = UnitCtx::unfunded();
         let (wake_inbox, wake_client) = unit.conn_open(4, 0, 0, 0, &EMPTY_ROWS);
         let wake_for_handle = Arc::new(OwnedClient::new(wake_client));
@@ -182,7 +183,7 @@ impl Transport {
         }))
     }
 
-    pub(crate) fn send_cmd(&self, cmd: TransportCmd) -> bool {
+    pub(super) fn send_cmd(&self, cmd: TransportCmd) -> bool {
         let mut cmds = self
             .cmds
             .lock()
@@ -196,7 +197,7 @@ impl Transport {
         true
     }
 
-    pub(crate) fn wake(&self) {
+    pub(super) fn wake(&self) {
         let dummy: u8 = 0;
         let mut scratch: Option<UnitCtx> = None;
         // SAFETY: zero-byte non-blocking wake item; if the 4-slot wake inbox is
@@ -213,7 +214,7 @@ impl Transport {
         };
     }
 
-    pub(crate) fn shutdown_and_join(&self) {
+    pub(super) fn shutdown_and_join(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.cmds
                 .lock()

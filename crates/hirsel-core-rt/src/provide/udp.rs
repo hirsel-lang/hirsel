@@ -241,7 +241,7 @@ fn release_udp(provider: &Provider, key: u64, retirement: Retirement) {
 /// The server owns the typed port, call, and staged packet list.
 #[unsafe(no_mangle)]
 #[expect(clippy::unwrap_used, reason = "a live call or handle is registered")]
-pub unsafe extern "C" fn hirsel_core_udp_fill_packets(
+pub(crate) unsafe extern "C" fn hirsel_core_udp_fill_packets(
     context: *mut Context,
     served_key: u64,
     call_key: u64,

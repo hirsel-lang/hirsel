@@ -33,12 +33,12 @@ use wake::{deliver, ready_all, ready_servers};
 pub(crate) mod random;
 mod replies;
 mod transport;
-pub use transport::*;
+pub(crate) use transport::*;
 pub(crate) mod udp;
 mod wake;
 #[cfg(all(test, feature = "record"))]
 pub(crate) use clock::next_call_id;
-use clock::{ClockCell, IDLE_ARMED, call_until};
+use clock::{ClockCell, call_until};
 #[cfg(test)]
 pub(crate) use clock::{
     first_channel_arm, hirsel_core_clock_advance_to, hirsel_core_clock_idle,
@@ -49,10 +49,7 @@ use hirsel_core_ids::{
     dir_rights::DirRights,
 };
 use hirsel_core_layout::charge::PROVIDE_CELL;
-use hirsel_core_net::{
-    exec::{ExecRules, served as exec},
-    random_stream::RandomStream,
-};
+use hirsel_core_net::{exec::served as exec, random_stream::RandomStream};
 use hirsel_rt_host::unix_net::{
     SERVED_DATAGRAM_RECV, SERVED_UNIX_LISTEN, UnixField, UnixHandle, UnixOperation, UnixReply,
     UnixRequest,
@@ -69,7 +66,7 @@ use replies::{answer, unix_reply};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ptr,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Mutex, MutexGuard},
 };
 enum Cell {
     Clock(Mutex<ClockCell>),
@@ -770,7 +767,7 @@ unsafe fn held<'a>(context: *mut Context, key: u64) -> Option<(&'a Cell, *mut u8
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_random(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_random(
     context: *mut Context,
     seed: u64,
     _site: u64,
@@ -796,7 +793,10 @@ pub unsafe extern "C" fn hirsel_core_provide_random(
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_process(context: *mut Context, _site: u64) -> Outcome {
+pub(crate) unsafe extern "C" fn hirsel_core_provide_process(
+    context: *mut Context,
+    _site: u64,
+) -> Outcome {
     // SAFETY: forwarded.
     let files = unsafe { files(context) };
     // SAFETY: forwarded.
@@ -818,7 +818,7 @@ pub unsafe extern "C" fn hirsel_core_provide_process(context: *mut Context, _sit
 /// # Safety
 /// Context is running and `trigger` is a live StopTrigger.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_process_trigger(
+pub(crate) unsafe extern "C" fn hirsel_core_process_trigger(
     context: *mut Context,
     trigger: u64,
     site: u64,
@@ -863,7 +863,7 @@ fn empty_request(operation: u8, handle: u64, site: u64) -> Request {
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_dir(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_dir(
     context: *mut Context,
     n: u64,
     _site: u64,
@@ -875,7 +875,7 @@ pub unsafe extern "C" fn hirsel_core_provide_dir(
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_net(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_net(
     context: *mut Context,
     n: u64,
     _site: u64,
@@ -887,7 +887,7 @@ pub unsafe extern "C" fn hirsel_core_provide_net(
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_exec(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_exec(
     context: *mut Context,
     n: u64,
     _site: u64,
@@ -899,7 +899,7 @@ pub unsafe extern "C" fn hirsel_core_provide_exec(
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_stdout(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_stdout(
     context: *mut Context,
     n: u64,
     size: u64,
@@ -912,7 +912,7 @@ pub unsafe extern "C" fn hirsel_core_provide_stdout(
 /// # Safety
 /// Context is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_provide_stderr(
+pub(crate) unsafe extern "C" fn hirsel_core_provide_stderr(
     context: *mut Context,
     n: u64,
     size: u64,

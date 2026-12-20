@@ -27,9 +27,11 @@ mod allocator;
 mod channel;
 pub mod contain;
 mod coverage;
-pub mod data_decode;
+mod data_decode;
 mod destination;
-#[cfg(not(feature = "standalone"))]
+#[cfg(all(not(feature = "standalone"), not(feature = "embed-gate"), not(test)))]
+mod embed;
+#[cfg(all(not(feature = "standalone"), any(feature = "embed-gate", test)))]
 pub mod embed;
 #[cfg(test)]
 mod fiber {
@@ -43,7 +45,7 @@ pub mod isa;
 #[cfg(feature = "record")]
 mod law;
 #[cfg(feature = "record")]
-pub mod law_reach;
+mod law_reach;
 #[cfg(test)]
 mod limit;
 pub mod pack_rows;
@@ -61,7 +63,7 @@ pub mod tape;
 mod task_heap;
 #[cfg(test)]
 mod tasks;
-pub mod test_teardown;
+mod test_teardown;
 #[cfg(test)]
 mod units;
 #[cfg(test)]
@@ -70,6 +72,7 @@ mod units_lang;
 #[cfg(test)]
 mod frame_list;
 
+#[cfg(test)]
 use hirsel_rt_kernel::Context;
 #[cfg(test)]
 mod causes_tests;
@@ -163,4 +166,4 @@ mod prof;
 
 #[cfg(feature = "prof")]
 #[unsafe(no_mangle)]
-pub static hirsel_core_prof_runtime: u8 = 1;
+static hirsel_core_prof_runtime: u8 = 1;

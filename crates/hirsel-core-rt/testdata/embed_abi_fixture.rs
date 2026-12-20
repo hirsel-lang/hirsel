@@ -289,7 +289,6 @@ static PROGRAM: EmbedProgram = EmbedProgram {
     parameters: PARAMS,
     parameter_names: PARAM_NAMES,
     revision: None,
-    place: true,
     foreign_waits: false,
     foreign_pins: &[],
     sources: ptr::null(),

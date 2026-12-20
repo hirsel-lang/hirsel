@@ -39,7 +39,7 @@ fn recorded_panic_names_the_replay_truncation() {
         let config = config(&args, b"panic-test", 1, 2);
         // SAFETY: all launch operands are pinned through process exit.
         let status = unsafe {
-            hirsel_core_os_run_recording(
+            start::hirsel_core_os_run_recording(
                 &config,
                 ptr::null(),
                 ptr::null(),

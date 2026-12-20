@@ -36,6 +36,7 @@ impl Handles {
         self.by_id.contains_key(id)
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }

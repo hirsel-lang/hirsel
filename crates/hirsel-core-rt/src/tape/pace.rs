@@ -81,7 +81,7 @@ impl Live {
 
 /// One slot of the table. Cells are never freed; a reused cell has a new
 /// generation, so a handle from its earlier tape stays ended.
-pub struct Cell {
+pub(super) struct Cell {
     pub(super) state: Mutex<State>,
     pub(super) panic_stream: Mutex<Option<panic_trace::Stream>>,
     /// The tape's `Pace` since the state's last unlock.

@@ -49,7 +49,7 @@ fn dialing<R>(f: impl FnOnce(&mut HashMap<usize, Arc<LifecycleBridge>>) -> R) ->
         .get_or_insert_with(HashMap::new))
 }
 
-pub fn maybe_capture_dialer(client: &hirsel_rt_kernel::unit::ledger::conn::Client) {
+pub(super) fn maybe_capture_dialer(client: &hirsel_rt_kernel::unit::ledger::conn::Client) {
     let Some(execution) = hirsel_rt_kernel::run_stop::current_execution() else {
         return;
     };
@@ -399,8 +399,9 @@ fn build_embed_process(
     for extra in resolved.extra_dirs {
         dir_handles.push(adopt_dir(&mut os, extra)?);
     }
-    // Probe openat2 / directory support on store dir (`None` uses real `OsProvider::probe_directory`).
-    let probe = program.probe_dir.unwrap_or(OsProvider::probe_directory);
+    let probe = OsProvider::probe_directory;
+    #[cfg(feature = "embed-gate")]
+    let probe = program.probe_dir.unwrap_or(probe);
     probe(&os, dir_handles[0]).map_err(|e| {
         format!(
             "DirUnavailable(probe, {})",
@@ -938,11 +939,11 @@ fn embedded_place_retires_parked_units_and_idle_peer_before_restart() {
         parameters: &[],
         parameter_names: &[],
         revision: None,
-        place: true,
         foreign_waits: false,
         foreign_pins: &[],
         sources: ptr::null(),
         entry,
+        #[cfg(feature = "embed-gate")]
         probe_dir: None,
         ops: super::EmbedGrantOps::all(),
     };

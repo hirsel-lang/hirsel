@@ -1,16 +1,16 @@
 //! Embedded Place lifecycle and bounded Frame Pipe.
 pub mod abi;
-pub mod account;
+mod account;
 pub mod dial;
 #[cfg(feature = "embed-gate")]
-pub mod gate;
-pub mod grants;
-pub mod inputs;
-pub mod launch;
+mod gate;
+mod grants;
+mod inputs;
+mod launch;
 pub(crate) mod measure;
-pub mod ops;
+mod ops;
 mod pipe;
-pub mod registry;
+mod registry;
 mod stop;
 pub mod ws;
 
@@ -31,12 +31,11 @@ pub struct EmbedProgram {
     pub parameters: &'static [Requirement],
     pub parameter_names: &'static [&'static str],
     pub revision: Option<[u8; 32]>,
-    pub place: bool,
     pub foreign_waits: bool,
     pub foreign_pins: &'static [u8],
     pub sources: *const SourceTable,
     pub entry: Entry,
-    /// Optional directory probe override (`None` runs `OsProvider::probe_directory`).
+    #[cfg(feature = "embed-gate")]
     pub probe_dir: Option<fn(&hirsel_rt_host::os::OsProvider, u64) -> std::io::Result<()>>,
     /// Grant-gated startup operations (linked only for grants declared in `parameters`).
     pub ops: EmbedGrantOps,
@@ -95,7 +94,7 @@ unsafe extern "C" fn default_embed(
         return -1;
     }
     // SAFETY: caller provides live compiler-emitted OsConfig, View tables, and manifest bytes.
-    let (target, root_limit, params, param_names, revision, place, manifest) = unsafe {
+    let (target, root_limit, params, param_names, revision, manifest) = unsafe {
         let cfg = &*input;
         let target_bytes = if cfg.target.len == 0 {
             &[][..]
@@ -147,7 +146,6 @@ unsafe extern "C" fn default_embed(
             params,
             param_names,
             revision,
-            cfg.place != 0,
             manifest,
         )
     };
@@ -159,7 +157,6 @@ unsafe extern "C" fn default_embed(
         parameters: params,
         parameter_names: param_names,
         revision,
-        place,
         foreign_waits: foreign_waits != 0,
         // SAFETY: the harness supplies valid immutable compiler-emitted pin bytes.
         foreign_pins: unsafe {
@@ -174,6 +171,7 @@ unsafe extern "C" fn default_embed(
         },
         sources,
         entry,
+        #[cfg(feature = "embed-gate")]
         probe_dir: None,
         ops: EmbedGrantOps::with_compiler(compiler),
     }));
@@ -186,7 +184,7 @@ unsafe extern "C" fn default_embed(
 /// # Safety
 /// `manifest_ptr` must be readable for `manifest_len`; `out_32` must be writable for 32 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_harness_manifest_fp(
+unsafe extern "C" fn hirsel_embed_harness_manifest_fp(
     manifest_ptr: *const u8,
     manifest_len: usize,
     out_32: *mut u8,

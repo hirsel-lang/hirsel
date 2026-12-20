@@ -19,7 +19,6 @@ use hirsel_rt_kernel::{
     Context,
     abi_sites::SourceTable,
     cause::Cause,
-    causes,
     entry::Grant,
     process::{Config, MainResult, View},
 };
@@ -187,7 +186,7 @@ static NO_HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Count calls to the refuse-all provider in a standalone replay test process.
 #[cfg(feature = "testing")]
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_replay_provider_calls() -> usize {
+extern "C" fn hirsel_core_test_replay_provider_calls() -> usize {
     NO_HOST_CALLS.load(Ordering::Relaxed)
 }
 
@@ -364,7 +363,7 @@ unsafe extern "C" fn invoke(
         {
             return stopped(run, fault);
         }
-        if tape.revision_differs() {
+        if tape.differs {
             let label = b"replay: revision differs\n";
             hirsel_rt_host::os::diagnostic(run.stderr, label.as_ptr(), label.len());
         }
@@ -606,8 +605,6 @@ unsafe extern "C" fn invoke(
     }
 }
 
-pub use start::hirsel_core_os_run_recording;
-
 unsafe fn run_recording_config(
     input: *const OsConfig,
     names: *const View,
@@ -732,7 +729,7 @@ unsafe fn run_recording_config(
 /// the link's static descriptor index and spawn table.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_replay(
+unsafe extern "C" fn hirsel_core_os_replay(
     input: *const OsConfig,
     names: *const View,
     sources: *const SourceTable,
@@ -916,11 +913,10 @@ unsafe fn run_taped(
         config.close_grants = None;
         config.describe_output = Some(describe_run::emit_describe);
         let status = if mode == 0 {
-            if let Some(foreign_state) = foreign {
-                process::launch_taped_foreign(&config, invoke, foreign_state)
-            } else {
-                process::launch_taped(&config, invoke)
-            }
+            entry::launch_with(&config, invoke, |config, entry| match foreign {
+                Some(state) => process::run_foreign(config, entry, state),
+                None => process::hirsel_core_run_with_foreign(config, entry, false),
+            })
         } else {
             let (dir, name) = match tape_directory(&mut run.sink, &run.path) {
                 Ok(place) => place,
@@ -943,7 +939,7 @@ unsafe fn run_taped(
                 Err(_) => return refused(&mut run, OpenError::Unreadable(Fault::Corrupt)),
             };
             run.replay = Some(replay);
-            process::run_taped(&config, invoke)
+            process::hirsel_core_run_with_foreign(&config, invoke, false)
         };
         // The recording launch reports it with every other stream's.
         if let Some((at, err)) = run.record_truncated {

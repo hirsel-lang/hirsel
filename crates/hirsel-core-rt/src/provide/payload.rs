@@ -8,7 +8,7 @@ use hirsel_rt_kernel::cause;
 /// Context is running, `call` is a live `Call` key and `out` a live mutable
 /// Bytes carrier.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_call_payload(
+pub(crate) unsafe extern "C" fn hirsel_core_call_payload(
     context: *mut Context,
     call: u64,
     field: u64,
@@ -25,7 +25,7 @@ pub unsafe extern "C" fn hirsel_core_call_payload(
 /// Context is running, `call` is a live `Call` key and `out` a live mutable
 /// Bytes carrier.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_call_payload_prefix(
+pub(crate) unsafe extern "C" fn hirsel_core_call_payload_prefix(
     context: *mut Context,
     call: u64,
     field: u64,

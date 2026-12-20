@@ -6,7 +6,6 @@ use super::{
     close_replay::{is_close, ordered_close, replay_close},
     dir_calls, done, empty_buffer, generation_of, ordinal_of, pending,
     record_delivery::{record_delivery, record_out},
-    refuse,
     replay_delivery::{ReadSpace, replay_out},
     request, schedule, secret, sink, source_handle, stream_wait, unix,
     verdict::IssueEvidence,
@@ -64,10 +63,7 @@ unsafe fn check_tasks(context: *const hirsel_rt_kernel::Context, word: u64) -> R
     };
     Group::root(cell_of(provider.state), generation_of(handle))
         .check()
-        .map_err(|fault| {
-            refuse(fault);
-            REFUSED.status
-        })
+        .map_err(|_| REFUSED.status)
 }
 
 /// True iff the running task belongs to a live recording or replaying tape unit
@@ -174,13 +170,11 @@ pub(super) unsafe fn issue_in(cell: &Cell, r: &mut Request, token: u64) -> Step 
             // SAFETY: the inner file is still the run's; nothing records it.
             let _ = unsafe { sink(inner, request(r.operation, 0, 0, &[], empty_buffer())) };
         }
-        refuse(Fault::Ended);
         return done(REFUSED);
     }
     let generation = s.generation;
     let live = s.live.as_mut().unwrap();
-    if let Some(f) = live.fault {
-        refuse(f);
+    if live.fault.is_some() {
         return done(REFUSED);
     }
     live.waiting.remove(&key);
@@ -204,7 +198,7 @@ pub(super) unsafe fn issue_in(cell: &Cell, r: &mut Request, token: u64) -> Step 
         return match step {
             Ok(step) => step,
             Err(f) => {
-                live.fault = Some(refuse(f));
+                live.fault = Some(f);
                 live.abort_replay(f, r.site);
                 done(REFUSED)
             }
@@ -337,11 +331,10 @@ unsafe fn replay(
         object: ordinal as u64,
         args,
     };
-    let frame = rep.next().map_err(|fault| {
+    let frame = rep.next().inspect_err(|fault| {
         if let Fault::Diverged(_) = fault {
             rep.note_next(format_args!("{observed}"));
         }
-        fault
     })?;
     let immediate_next = matches!(&frame,
         Frame::Issue { op: PORT_NEXT, args: Args::Literal(mark), .. } if mark == &[1]
@@ -484,12 +477,6 @@ unsafe fn complete(state: *mut u8, r: *mut Request, token: u64, why: Option<u8>)
     {
         // A sync the inner provider accepted before the fault or the end:
         // wait for its result, deliver it to the inner provider, and refuse.
-        let fault = s
-            .live
-            .as_ref()
-            .filter(|_| current)
-            .and_then(|live| live.fault)
-            .unwrap_or(Fault::Ended);
         drop(s);
         debug_assert!(why.is_none(), "an issued sync is never aborted");
         // SAFETY: forward with the pinned inner provider's own handle.
@@ -519,18 +506,16 @@ unsafe fn complete(state: *mut u8, r: *mut Request, token: u64, why: Option<u8>)
                 refused: true,
             },
         );
-        refuse(fault);
         return done(REFUSED);
     }
     if !current {
-        refuse(Fault::Ended);
         return done(REFUSED);
     }
     let generation = s.generation;
     let Some(live) = s.live.as_mut() else {
         return done(REFUSED);
     };
-    if let Some(f) = live.fault {
+    if live.fault.is_some() {
         let pending = live.pending.remove(&key);
         drop(s);
         if let Some(Pending {
@@ -541,7 +526,6 @@ unsafe fn complete(state: *mut u8, r: *mut Request, token: u64, why: Option<u8>)
         {
             crate::provide::retire_dir_next(inner.provider, inner.handle, token);
         }
-        refuse(f);
         return done(REFUSED);
     }
     if live.side.mode() == Mode::Replay {
@@ -586,7 +570,7 @@ unsafe fn complete(state: *mut u8, r: *mut Request, token: u64, why: Option<u8>)
         return match result {
             Ok(o) => done(o),
             Err(f) => {
-                live.fault = Some(refuse(f));
+                live.fault = Some(f);
                 live.abort_replay(f, unsafe { (*r).site });
                 done(REFUSED)
             }

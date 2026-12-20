@@ -195,7 +195,7 @@ fn with_dir_handle<R>(
 #[cfg(feature = "record")]
 pub(crate) fn dir_crossable(provider: &Provider, handle: u64) -> bool {
     with_dir_handle(provider, handle, |port, _, _| {
-        port.calls.iter().next().is_none() && dir_objects(port).is_some()
+        port.calls.keys().next().is_none() && dir_objects(port).is_some()
     })
     .unwrap_or(false)
 }

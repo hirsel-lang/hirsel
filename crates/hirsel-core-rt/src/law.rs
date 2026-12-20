@@ -175,7 +175,7 @@ impl Drop for Run {
 /// # Safety
 /// `label` borrows an initialized String carrier and its UTF-8 bytes through the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_law_witness(
+unsafe extern "C" fn hirsel_core_law_witness(
     label: *const u8,
     cond: u8,
     context: *const hirsel_rt_kernel::Context,
@@ -262,7 +262,7 @@ fn failure(read: &impl Fn(u64, u64) -> u64, base: u64, fields: &[u64]) -> (u64, 
     clippy::unwrap_used,
     reason = "an observed call is registered at its start"
 )]
-pub unsafe extern "C" fn hirsel_core_law_observe(
+unsafe extern "C" fn hirsel_core_law_observe(
     context: *const hirsel_rt_kernel::Context,
     operation: u64,
     callee: u64,

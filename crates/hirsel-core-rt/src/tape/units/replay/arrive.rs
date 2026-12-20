@@ -503,7 +503,6 @@ fn unpack_shared_blob(
             blob_digest,
             bytes: payload.flat_bytes,
             owners: payload.owners,
-            dir_mounts: Vec::new(),
         },
     );
     Ok(node as u64)

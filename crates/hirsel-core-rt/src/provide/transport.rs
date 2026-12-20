@@ -6,7 +6,7 @@ use super::*;
 /// # Safety
 /// Context is running and `served` is a live `Served` key.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_port_next(
+pub(crate) unsafe extern "C" fn hirsel_core_port_next(
     context: *mut Context,
     served: u64,
     site: u64,
@@ -51,7 +51,7 @@ pub(super) unsafe fn call_of<'a>(
 /// # Safety
 /// Context is running and `call` is a live `Call` key.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_call_word(
+pub(crate) unsafe extern "C" fn hirsel_core_call_word(
     context: *mut Context,
     call: u64,
     i: u64,
@@ -83,7 +83,7 @@ pub unsafe extern "C" fn hirsel_core_call_word(
 /// # Safety
 /// Context is running and `call` is a live `Call` key.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_call_secret(
+pub(crate) unsafe extern "C" fn hirsel_core_call_secret(
     context: *mut Context,
     call: u64,
     i: u64,
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn hirsel_core_call_secret(
 /// Context is running, `served` a live `Served` key, `call` a live `Call` key
 /// and `b` a live Bytes carrier.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_port_fill(
+pub(crate) unsafe extern "C" fn hirsel_core_port_fill(
     context: *mut Context,
     served: u64,
     call: u64,
@@ -121,6 +121,7 @@ pub unsafe extern "C" fn hirsel_core_port_fill(
     // SAFETY: forwarded.
     unsafe {
         let registry = &files(context).registry;
+        #[cfg(feature = "record")]
         let (provider, id) = registry.resolve(call);
         let own = registry.resolve(served);
         let bytes = request_bytes((*b).data, (*b).len);
@@ -130,7 +131,7 @@ pub unsafe extern "C" fn hirsel_core_port_fill(
         }
         #[cfg(feature = "record")]
         let recorded = crate::tape::dir_calls::recorded(&provider, id);
-        let (port, _, state) = call_of(context, call);
+        let (port, id, state) = call_of(context, call);
         #[cfg(feature = "record")]
         let own = source(own.0, own.1);
         let (own, root) = own;
@@ -207,7 +208,7 @@ fn fill_live(
 /// `Call` key, consumed here.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn hirsel_core_port_reply(
+pub(crate) unsafe extern "C" fn hirsel_core_port_reply(
     context: *mut Context,
     served: u64,
     call: u64,
@@ -381,7 +382,7 @@ unsafe fn reply_live(
             .registry
             .run_grants()
             .next_port_key;
-        let reserved = next_key.fetch_update(order, order, |next| {
+        let reserved = next_key.try_update(order, order, |next| {
             next.checked_add(count).filter(|end| *end <= PORT_KEYS >> 2)
         });
         let Ok(start) = reserved else {

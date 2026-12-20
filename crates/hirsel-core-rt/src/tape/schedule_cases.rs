@@ -189,7 +189,7 @@ unsafe extern "C" fn root(context: *mut Context, _: *mut u8, input: *mut u8) -> 
                 0,
             )
             .task;
-            assert!(!task.is_null(), "spawn failed: {:?}", last_fault());
+            assert!(!task.is_null(), "spawn: {:?}", tape.group().check());
             handles.push(task);
         }
         hirsel_core_sender_drop(channel.sender);

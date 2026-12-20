@@ -22,7 +22,6 @@ mod shared;
 pub(crate) mod verdicts;
 
 pub(in crate::tape) use posted::posted_snapshot;
-pub(crate) use shared::shared_new;
 pub(super) use shared::{
     HomedReplayNode, SharedSink, StandInNode, UNNAMED_NODE, arrive, encode_shared_snapshot,
     ensure_shared_blob, shared_dir_mounts, shared_sender_snapshot,

@@ -1,7 +1,7 @@
 //! RFC 6455 client framing. The decoder consumes only through the next event.
 pub const OP_BINARY: u8 = 2;
 pub const OP_CLOSE: u8 = 8;
-pub const OP_PING: u8 = 9;
+const OP_PING: u8 = 9;
 pub const OP_PONG: u8 = 10;
 
 pub(super) fn encode(op: u8, payload: &[u8]) -> Result<Vec<u8>, ()> {

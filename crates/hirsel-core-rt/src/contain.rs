@@ -1,8 +1,7 @@
 //! PACK-12 fused scope rows: one call that makes two enters, and one that makes
 //! a run of leaves. Each performs exactly the rows it stands for, in their
 //! order, through those rows' own entries.
-use hirsel_rt_kernel::{Context, isolate, reserve};
-use hirsel_rt_kernel::{abi, limit, steps};
+use hirsel_rt_kernel::{Context, isolate, limit, reserve, steps};
 
 /// The number of enters made (the second is tried only when the first is
 /// admitted) and the byte bound's `available` result, when its enter ran.

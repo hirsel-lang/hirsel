@@ -72,10 +72,7 @@ fn with_pipe(
 /// until the sequence advances before it returns. A frame staged in that gap lands between
 /// the host's empty receive and its `wait`, so the wait/register edge is taken every time.
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_gate_pause_empty_recv(
-    generation: u64,
-    session: u64,
-) -> HirselStatus {
+extern "C" fn hirsel_embed_gate_pause_empty_recv(generation: u64, session: u64) -> HirselStatus {
     with_pipe(generation, session, |_, pipe| {
         pipe.gate.pause_empty_recv.store(true, Ordering::Release);
         HIRSEL_OK
@@ -85,11 +82,7 @@ pub extern "C" fn hirsel_embed_gate_pause_empty_recv(
 /// Closes (`open == 0`) or opens the session's reads from the Place. While closed, the I/O
 /// thread leaves Place bytes in the dial inbox, so the Place meets a slow reader.
 #[unsafe(no_mangle)]
-pub extern "C" fn hirsel_embed_gate_reads(
-    generation: u64,
-    session: u64,
-    open: u32,
-) -> HirselStatus {
+extern "C" fn hirsel_embed_gate_reads(generation: u64, session: u64, open: u32) -> HirselStatus {
     with_pipe(generation, session, |g, pipe| {
         pipe.gate.reads_closed.store(open == 0, Ordering::Release);
         if open == 0 || g.transport.send_cmd(TransportCmd::Drive { session }) {
@@ -105,7 +98,7 @@ pub extern "C" fn hirsel_embed_gate_reads(
 /// # Safety
 /// `out` must point to writable storage for one `HirselGateBytes`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_gate_bytes(
+unsafe extern "C" fn hirsel_embed_gate_bytes(
     generation: u64,
     session: u64,
     reset: u32,
@@ -138,7 +131,7 @@ pub unsafe extern "C" fn hirsel_embed_gate_bytes(
 /// # Safety
 /// `ptr` must be readable for `len` bytes for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_gate_inject(
+unsafe extern "C" fn hirsel_embed_gate_inject(
     generation: u64,
     session: u64,
     ptr: *const u8,
