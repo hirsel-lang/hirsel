@@ -1052,6 +1052,11 @@ fn conforms(defs: schema.Value, s: schema.Value, x: std.json.Json) -> bool {
     if count_of(s, "oneOf") > 0 && conforms_all(defs, s, "oneOf", x) != 1 {
         return false
     }
+    if let Some(negated) = schema_get(s, "not") {
+        if conforms(defs, negated, x) {
+            return false
+        }
+    }
     if let Some(condition) = schema_get(s, "if") {
         if conforms(defs, condition, x) {
             if let Some(then) = schema_get(s, "then") {
@@ -1101,31 +1106,8 @@ fn refusal_fault(
         let Ok(doc) = std.json.parse(r, clone(out)) else {
             return Error("not JSON")
         }
-        let Obj(ms) = doc else {
-            return Error("not an object")
-        }
-        for m in ms {
-            let key = core.text.as_string(m.key)
-            if !list.contains(
-                [
-                    "v",
-                    "command",
-                    "contract",
-                    "exit",
-                    "exit_class",
-                    "outcome",
-                    "result",
-                    "diagnostics",
-                    "error",
-                    "next",
-                ],
-                key,
-            ) {
-                return Error("unpublished member \(key)")
-            }
-        }
-        if u64_at(doc, "v") != Some(2) {
-            return Error("v is not 2")
+        if !conforms(defs, def("Envelope"), doc) {
+            return Error("not a published Envelope")
         }
         if text_at(doc, "command") != command {
             return Error("command is not \(command)")
@@ -1137,15 +1119,6 @@ fn refusal_fault(
         }
         if contract != advertised && contract != "plan" {
             return Error("contract \(contract) is not \(advertised) or plan")
-        }
-        let checks = [("exit_class", "ExitClass"), ("outcome", "Outcome"), ("error", "Refusal")]
-        for (key, name) in checks {
-            let Some(v) = std.json.field(doc, key) else {
-                return Error("missing \(key)")
-            }
-            if !conforms(defs, def(name), v) {
-                return Error("\(key) is not a published \(name)")
-            }
         }
         let Some(outcome) = std.json.field(doc, "outcome") else {
             return Error("missing outcome")
@@ -1160,36 +1133,12 @@ fn refusal_fault(
         if text_at(error, "exit_class") != class {
             return Error("error.exit_class differs from exit_class")
         }
-        let Some(diagnostics) = std.json.field(doc, "diagnostics") else {
-            return Error("missing diagnostics")
-        }
-        let listed = schema
-            .object([
-            ("type", schema.text("array")),
-            ("minItems", Int(1)),
-            ("items", def("Diagnostic")),
-        ])
-        if !conforms(defs, listed, diagnostics) {
-            return Error("diagnostics are not published Diagnostics")
-        }
-        let Some(next) = std.json.field(doc, "next") else {
-            return Error("missing next")
-        }
-        if std.json.array_len(next) == None {
-            return Error("next is not an array")
-        }
         let Some(exit) = u64_at(doc, "exit") else {
             return Error("exit is not a status")
         }
         let forwards = match schema_get(result, "exit_forwarded") {
             Some(Bool(b)) => b,
             _ => false,
-        }
-        if class == "forwarded" {
-            if !forwards {
-                return Error("\(command) does not forward a status")
-            }
-            return Ok(())
         }
         let mut advertised_exit = false
         if let Some(Arr(codes)) = schema_get(result, "exit_codes") {
@@ -1198,6 +1147,12 @@ fn refusal_fault(
                     advertised_exit = advertised_exit || n == exit
                 }
             }
+        }
+        if class == "forwarded" {
+            if !forwards && !advertised_exit {
+                return Error("\(command) does not forward status \(exit)")
+            }
+            return Ok(())
         }
         if !advertised_exit {
             return Error("exit \(exit) is not advertised for \(command)")
@@ -1211,6 +1166,54 @@ fn refusal_fault(
     Ok(())
 }
 
+/// The first reference in `v` that names no shared definition: a `$ref`, or a `*_ref` member.
+fn dangling(defs: schema.Value, v: schema.Value) -> Option[String] {
+    match v {
+        Obj(members) => {
+            for m in members {
+                if m.key == "$ref" || string.ends_with(m.key, "_ref") {
+                    let Str(target) = m.value else {
+                        return Some(clone(m.key))
+                    }
+                    let Some(name) = string.strip_prefix(target, "#/$defs/") else {
+                        return Some(clone(target))
+                    }
+                    if option.is_none(schema_get(defs, name)) {
+                        return Some(clone(target))
+                    }
+                }
+                if let Some(bad) = dangling(defs, m.value) {
+                    return Some(bad)
+                }
+            }
+            None
+        },
+        Arr(items) => {
+            for item in items {
+                if let Some(bad) = dangling(defs, item) {
+                    return Some(bad)
+                }
+            }
+            None
+        },
+        _ => None,
+    }
+}
+
+@test
+fn every_published_reference_resolves() {
+    let commands = table.table()
+    let defs = schema.shared_defs()
+    if let Some(bad) = dangling(defs, defs) {
+        fail("shared definitions: \(bad)")
+    }
+    for i in 0u64 .. list.len(commands) {
+        if let Some(bad) = dangling(defs, schema.record(describe.describe(commands, i))) {
+            fail("\(commands[i].name): \(bad)")
+        }
+    }
+}
+
 fn conforming(commands: List[table.Command], command: String, out: render.Output) {
     if let Error(why) = refusal_fault(commands, command, out.out) {
         fail("\(command): \(why): \(out.out)")
@@ -1220,6 +1223,19 @@ fn conforming(commands: List[table.Command], command: String, out: render.Output
 @test
 fn every_refusal_conforms_to_the_published_schema() {
     let commands = table.table()
+    // `test` reports a launcher or compile failure as forwarded status 70.
+    conforming(
+        commands,
+        "test",
+        render.refusal_json(
+            "test",
+            "execute",
+            ForwardedStatus(70),
+            "failed",
+            "cannot run demo",
+            None,
+        ),
+    )
     // The parser's refusals.
     conforming(commands, "check", expect_done(commands, ["check", "--no-such-option", "--json"]))
     conforming(commands, "check", expect_done(commands, ["check", "--watch", "--remote", "--json"]))
