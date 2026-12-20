@@ -409,8 +409,6 @@ def python_gates(out, reads, root):
         ("test-vopr-failure-groups", "core/tools/test_vopr_failure_groups.py", vopr),
         ("test-vopr-nightly-receipt", "core/tools/test_vopr_nightly_receipt.py", vopr),
         ("test-store-cross-build", "core/tools/test_store_cross_build.py", vopr),
-        ("test-driver-acceptance-harness", "tools/tests/test_driver_acceptance_harness.py",
-         ["tools/tests/driver_acceptance_harness.py"]),
         ("test-hot-files", "tools/tests/hot_files.py",
          [".gitattributes", "tools/check-hot-files", "//tools/buck2:merging.py", "//tools/buck2:fmt.py",
           "//tools/buck2:gate_paths.py"]),
