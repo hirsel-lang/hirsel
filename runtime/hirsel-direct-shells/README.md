@@ -354,3 +354,34 @@ child policies and incorrect seed lengths return Invalid (2). Capacity
 (4) reports required and available bytes in `value` and `written` for
 either public room or child admission. Cancellation sets status 1.
 Failures leave the public buffer unchanged.
+
+## Virtual process stops
+
+The global ELF function `hirsel_core_provide_process` marks support for
+`hirsel_core_host_io(ctx, 228, 0, 0, 0, site)`. Success returns a Process in
+`value` and its StopTrigger in `written`. The current limit pays 32 bytes.
+Capacity refusal returns error 1, `value = 32` and `written = available`.
+
+Call `hirsel_core_host_io(ctx, 228, trigger, 0, 1, site)` to fire the trigger.
+Firing is idempotent and needs no allocation. All current and future
+`hirsel_core_host_io(ctx, 28, process, 0, 0, site)` waits then complete.
+Handle 9 continues to wait on OS signals with a Process grant.
+`hirsel_core_hostfile_drop` closes the trigger without firing it.
+When the creating limit ends, its cells are withdrawn and refunded.
+Parked waits and later calls on either handle raise Bounds at the call site.
+Dropping a withdrawn trigger succeeds.
+
+## Schedule retirement
+
+The global ELF function `hirsel_core_schedule_retire` marks support for
+`hirsel_core_host_io(ctx, 229, schedule, space, 0, site)`. The space tags
+are Initial (0), Handshake (1), Application (2), Rtp (3) and Rtcp (4).
+Only a TLS 1.3 schedule's Handshake space can be retired. Success returns
+zero in every field and wipes that epoch without allocating. Application
+traffic and resumption derivation remain available.
+
+The ScheduleError codes are Denied (1), Invalid (2), Issued (3), Spent (4)
+and Capacity (5, with requested and available in `value` and `written`).
+Retirement denies a missing schedule or unsupported mode, returns Invalid
+for an inapplicable space and returns Spent on repeated retirement.
+Both operations use the existing host I/O slot.

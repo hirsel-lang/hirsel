@@ -50,6 +50,8 @@ for kind in network sim; do
     nm -g --defined-only "$prefix.shell" | awk '$2=="T" {print $3}' | sort > "$prefix.linked"
     sort -cu "$prefix.linked"
     grep -Fxq hirsel_core_secret_sign_key_from_seed "$prefix.linked"
+    grep -Fxq hirsel_core_provide_process "$prefix.linked"
+    grep -Fxq hirsel_core_schedule_retire "$prefix.linked"
     status=0
     "${runner[@]}" "$prefix.shell" || status=$?
     test "$status" = 103

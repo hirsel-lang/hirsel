@@ -12,12 +12,12 @@ if [[ ${2:-} == aarch64 ]]; then
 fi
 mkdir -p files
 printf ping > files/ping
-cat "$here"/{abi,imports,crypto,host}.inc "$here"/{shared,host,crypto,hkdf,dispatch}.hirsel |
+cat "$here"/{abi,imports,crypto,host}.inc "$here"/{shared,host,crypto,hkdf,process,dispatch}.hirsel |
     ./rt-build --runtime-build --emit=obj --target="$target" > dispatch.o
 "$cc" -Wl,-z,noexecstack,--defsym,main=hirsel_core_dispatch_test,-Map,dispatch.map dispatch.o runtime.a -pthread -o dispatch
 grep -Fq 'runtime.a(runtime.o)' dispatch.map
 "${runner[@]}" ./dispatch
-echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
+echo "RFC 5869, QUIC, ML-KEM-768, TLS, schedule retirement, virtual stops, grant refusals and host dispatch passed"
 cp "$here/../../../crates/hirsel-core-rt/testdata/tls/ca.pem" ca.pem
 cp "$here"/../../../core/core/tests/vectors/hse1/hse1-* .
 cp -r "$here/../../../crates/hirsel-core-rt/testdata/tls/server" .
