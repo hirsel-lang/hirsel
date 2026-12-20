@@ -563,7 +563,7 @@ def generator_root_rules(root):
         json.loads(reads.text(root / 'tools/buck2/test-sizes.json')),
         json.loads(reads.text(root / 'tools/buck2/action-sizes.json'))['special_requests'],
     )
-    starlark_emit.emit_native_driver_and_llvm_gates(out, '')
+    starlark_emit.emit_native_driver_and_arm_gates(out, '')
     starlark_emit.emit_core_and_tool_script_gates(
         out, '',
         lambda: distribution_gates.distribution_gates(out, starlark_emit.call, starlark_emit.Raw, reads, slots),
