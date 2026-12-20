@@ -557,7 +557,7 @@ def generator_root_rules(root):
     out = []
     python_gates.python_gates(out, reads, root)
     core_gates.core_gates(
-        out, starlark_emit.call, starlark_emit.Raw, reads, lambda *a, **kw: [],
+        out, starlark_emit.call, starlark_emit.Raw, reads,
         json.loads(reads.text(root / 'tools/buck2/test-sizes.json')),
         json.loads(reads.text(root / 'tools/buck2/action-sizes.json'))['special_requests'],
     )
