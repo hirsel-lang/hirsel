@@ -1,0 +1,189 @@
+// A packed member is one x86 code section with its sole definition at zero.
+// Retain code and rel32 fields in pages so that short-lived selection and
+// validation tables do not share allocations with the finished image.
+type Destination = Local(u32) | Direct(Hash) | Address(Hash) | Slot(u32) | Pool(u32)
+
+type Patch {
+    field: u32,
+    target: Destination,
+}
+
+type Page {
+    text: Bytes,
+    patches: List[Patch],
+}
+
+type Code {
+    page: u64,
+    start: u64,
+    length: u64,
+    first: u64,
+    end: u64,
+}
+
+fn retain_code(
+    mut pages: List[Page],
+    m: hcompiler.member.Member,
+    targets: Option[List[Hash]],
+) -> Result[Code, String] {
+    let len = list.len(m.bytes)
+    if m.header.target != hcompiler.member.X86_64Linux
+        || list.len(m.sections) != 1
+        || m.sections[0].start != 0
+        || m.sections[0].len != len
+        || m.sections[0].zero != 0
+        || m.sections[0].align > int.widen(ALIGN)
+        || list.len(m.defs) != 1
+        || m.defs[0].offset != 0
+        || m.defs[0].symbol != m.header.origin {
+        return Error("unsupported packed code section")
+    }
+    let n = list.len(pages)
+    if n == 0 {
+        list.push(mut pages, Page(text: [], patches: []))
+    } else if list.len(pages[n - 1].text) + len > hcompiler.x86_64.LIMIT {
+        let text: Bytes = list.with_capacity(hcompiler.x86_64.LIMIT)
+        let patches: List[Patch] = list.with_capacity(list.len(pages[n - 1].patches))
+        list.push(mut pages, Page(text: take text, patches: take patches))
+    }
+    let page = list.len(pages) - 1
+    let start = list.len(pages[page].text)
+    let first = list.len(pages[page].patches)
+    list.append(mut pages[page].text, m.bytes)
+    let mut at = 0u64
+    for r in m.refs {
+        if r.pc != hcompiler.member.FieldStart || r.addend != -4 {
+            return Error("unsupported packed displacement")
+        }
+        let target = match r.target {
+            hcompiler.member.Slot(row) => Slot(row),
+            hcompiler.member.Pool(k) => Pool(k),
+            hcompiler.member.Function(f) => {
+                if r.kind != hcompiler.member.CallRel32 && r.kind != hcompiler.member.AddressRel32 {
+                    return Error("unsupported packed function reference")
+                }
+                if let Some(keys) = view targets {
+                    if at >= list.len(keys) {
+                        return Error("missing packed target")
+                    }
+                    let key = keys[at]
+                    at += 1
+                    if r.kind == hcompiler.member.AddressRel32 {
+                        Address(key)
+                    } else {
+                        Direct(key)
+                    }
+                } else {
+                    Local(f)
+                }
+            },
+            _ => return Error("unsupported packed reference"),
+        }
+        list.push(mut pages[page].patches, Patch(field: int.narrow(r.field), target: take target))
+    }
+    Ok(Code(
+        page: page,
+        start: start,
+        length: len,
+        first: first,
+        end: list.len(pages[page].patches),
+    ))
+}
+
+type Text {
+    bytes: Bytes,
+    spans: List[hirsel_mod.Span],
+    imports: List[u32],
+    fixups: List[hirsel_mod.Fixup],
+}
+
+fn packed_text(
+    pages: List[Page],
+    reached: List[Reached],
+    ids: Map[Hash, u32],
+    mut pool: Constants,
+    packed: bool,
+) -> Result[Text, String] {
+    let mut spans: List[hirsel_mod.Span] = list.with_capacity(list.len(reached))
+    let mut size = 0u64
+    let cell: u64 = int.widen(ALIGN)
+    for r in reached {
+        let n = r.code.length
+        let start = size
+        size += (n + cell - 1) & ~(cell - 1)
+        if size > hcompiler.layout.LIMIT {
+            return Error(hcompiler.direct_error.link_error(
+                "",
+                Some(hcompiler.member.X86_64Linux),
+                false,
+                hcompiler.layout.Full,
+            ))
+        }
+        list.push(mut spans, hirsel_mod.Span(start: int.narrow(start), length: int.narrow(n)))
+    }
+    let mut text = list.filled(size, 0xccu8)
+    let mut sites: List[hcompiler.layout.SlotSite] = []
+    let mut fixups: List[hirsel_mod.Fixup] = []
+    let mut seen: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(reached) {
+        let r = view reached[i]
+        let c = view r.code
+        let page = view pages[c.page]
+        let start: u64 = int.widen(spans[i].start)
+        list.copy_from_slice(mut text, start, list.slice(page.text, c.start, c.start + c.length))
+        let mut offsets: Map[u32, u32] = map.new()
+        for (key, item) in r.data {
+            let offset = data_offset(ids, reached, r, item, mut pool)?
+            map.insert(mut offsets, key, offset)
+        }
+        for j in c.first .. c.end {
+            let p = view page.patches[j]
+            let site = start + int.widen(p.field)
+            let target = match p.target {
+                Local(k) => k,
+                Direct(key) => index_of(ids, r.name, key)?,
+                Address(key) => external_index(ids, pool.native, r.name, key)?,
+                Slot(row) => {
+                    if option.is_none(map.get(seen, row)) {
+                        map.insert(mut seen, row, true)
+                        list.push(mut sites, hcompiler.layout.SlotSite(field: site, row: row))
+                    }
+                    data_field(mut text, mut fixups, site, 8 * int.widen(row))
+                    continue
+                },
+                Pool(k) => {
+                    let Some(offset) = map.get(offsets, k) else {
+                        return Error("missing data reference")
+                    }
+                    data_field(mut text, mut fixups, site, int.widen(offset))
+                    continue
+                },
+            }
+            if int.widen(target) >= list.len(spans) {
+                return Error("missing packed member")
+            }
+            let dest: i64 = int.widen(spans[int.widen(target)].start)
+            let next: i64 = int.narrow(site + 4)
+            let Some(delta): Option[i32] = int.try_narrow(dest - next) else {
+                return Error("packed displacement out of range")
+            }
+            list.set_word_le(mut text, site, delta)
+        }
+    }
+    let imported = checked_rows(sites, packed)?
+    list.sort(
+        mut fixups,
+        fn(a: hirsel_mod.Fixup, b: hirsel_mod.Fixup) -> Order {
+            order.compare(a.site, b.site)
+        },
+    )
+    Ok(Text(bytes: take text, spans: take spans, imports: take imported, fixups: take fixups))
+}
+
+fn data_field(mut text: Bytes, mut fixups: List[hirsel_mod.Fixup], site: u64, addend: u64) {
+    list.set_word_le(mut text, site, 0u32)
+    list.push(
+        mut fixups,
+        hirsel_mod.Fixup(site: int.narrow(site), kind: REL32_DATA, bias: 4, addend: addend),
+    )
+}
