@@ -46,8 +46,11 @@ const RANDOM_PROVIDER: u32 = 16777216
 const PROCESS_PROVIDER: u32 = 33554432
 const EXEC_PROVIDER: u32 = 67108864
 const HALF_USE: u32 = 134217728
-// Places, a ServingEntry or a wire held, before it is known whether one can exist.
+// A Places, Net, Cred or exchange key value held, before it is known where it came from.
 const PLACES_HELD: u32 = 268435456
+const NET_HELD: u32 = 536870912
+const CRED_HELD: u32 = 1073741824
+const SECRET_HELD: u32 = 2147483648
 
 // Manifest kinds in library card ordinal order. Provider provenance and
 // toolchain-only capabilities never appear in a dependency ceiling.
@@ -144,14 +147,23 @@ fn handle_call_authority(m: source.syntax.Module, e: u32, owner_local: bool) -> 
         // Sealing the program's own bytes needs no Secret launch input.
         // A dependency must still declare Secret reach for sealing (CAP-10).
         if owner_local && spelled(m, op, "seal") { return Some(0u32) }
+        // Nor does an exchange on a share the program drew itself; its Random is charged.
+        if owner_local && (spelled(m, op, "key_share") || spelled(m, op, "agreement_key")
+            || spelled(m, op, "offer_client") || spelled(m, op, "answer_server") || spelled(m, op, "finish_client")
+            || spelled(m, op, "agree") || spelled(m, op, "agree_with")) {
+            return Some(0u32)
+        }
         return Some(SECRET_USE)
     }
     // These schedule constructors consume secret material (HANDLE_TAKE).
     // Operations on an existing Schedule or packet key have no such reach.
-    if spelled(m, q, "schedule")
-        && (spelled(m, op, "tls13") || spelled(m, op, "tls13_pq") || spelled(m, op, "dtls12")
-            || spelled(m, op, "import_traffic") || spelled(m, op, "import_srtp") || spelled(m, op, "import_sframe")) {
-        return Some(SECRET_USE)
+    if spelled(m, q, "schedule") {
+        if spelled(m, op, "tls13") || spelled(m, op, "tls13_pq") || spelled(m, op, "dtls12") {
+            return Some(if owner_local { 0u32 } else { SECRET_USE })
+        }
+        if spelled(m, op, "import_traffic") || spelled(m, op, "import_srtp") || spelled(m, op, "import_sframe") {
+            return Some(SECRET_USE)
+        }
     }
     if spelled(m, q, "cred") { return Some(CRED_USE) }
     if spelled(m, q, "clock") { return Some(CLOCK_USE) }
@@ -200,7 +212,7 @@ fn reached_capability(t: u32) -> u32 {
     if t == types.PROCESS || t == types.STOP_TRIGGER { return PROCESS_USE }
     // The accepted link and both halves retain the same Places ceiling as places.split.
     if t == types.PLACES || t == types.SERVING_ENTRY || t == types.PLACE_WIRE
-        || t == types.WIRE_IN || t == types.WIRE_OUT { return PLACES_HELD }
+        || t == types.WIRE_IN || t == types.WIRE_OUT { return PLACES_USE }
     if t == types.CLOCK || t == types.CLOCK_HAND { return CLOCK_USE }
     if t == types.READ_HALF || t == types.WRITE_HALF { return HALF_USE }
     if t == types.NET || (t >= 45u32 && t <= 52u32) || t == 67u32 || t == types.UNIX_CLIENT { return NET_USE }
@@ -211,9 +223,13 @@ fn reached_capability(t: u32) -> u32 {
     cap_bit(t)
 }
 
-fn takes_places(c: Ctx, i: u64) -> bool {
-    for t in view c.signatures[i].params { if t == types.PLACES || t == types.SERVING_ENTRY { return true } }
-    false
+// Only a root's parameters, a dependency or the owner's own exchange hand owner code
+// these values. The parameters answer to the root's grants, a dependency to its ceiling.
+// A core or std operation on a Net, Cred or key is charged by holding it, so it still counts.
+fn held_capability(t: u32, pkg: u32) -> u32 {
+    let k = reached_capability(t)
+    if k == PLACES_USE { PLACES_HELD } else if pkg <= STD_PACKAGE { k }
+    else if k == NET_USE { NET_HELD } else if k == CRED_USE { CRED_HELD } else if k == SECRET_USE { SECRET_HELD } else { k }
 }
 
 // Sealing or opening with a key the program holds has no kind (packages.md §11).
@@ -534,7 +550,7 @@ fn selected_authority(
         while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
         if next == 0 { return Error(refuse(m, 0, "member capability unsupported")) }
         let fi = next - 1
-        let b = reached_capability(t)
+        let b = held_capability(t, m.units[int.widen(m.functions[fi].unit)].package)
         if b == 0 && !held_key(t) { unsup[fi] = (m.functions[fi].name, t) } else { bits[fi] = bits[fi] | b }
     }
     let mut edges: List[(u32, u32, u32)] = list.new()
@@ -579,6 +595,14 @@ fn selected_authority(
                 bits[fi] = bits[fi] | CLOCK_PROVIDER | CLOCK_USE
             } else if k == LIBRARY_CALL && c.target[i] == types.RANDOM {
                 bits[fi] = bits[fi] | RANDOM_PROVIDER | RANDOM_USE
+            } else if k == LIBRARY_CALL || k == HOST_CALL {
+                // A core operation reaches the Net or Cred it is handed, where holding one does not.
+                if let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ei)) {
+                    for j in low(args) .. high(args) {
+                        let b = reached_capability(c.types[int.widen(m.args[j].value.index)])
+                        bits[fi] = bits[fi] | (b & (NET_USE | CRED_USE))
+                    }
+                }
             } else if k == WRITE_BYTES {
                 bits[fi] = bits[fi] | stream_bit(if (c.target[i] & 1) == 1 { types.STDOUT } else { types.STDERR })
             } else if k == STDIN_READ || k == STDIN_TRY_READ {
@@ -602,7 +626,7 @@ fn selected_authority(
                 bits[fi] = bits[fi] | SERVED_STREAM
             }
             if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
-                let b = reached_capability(t)
+                let b = held_capability(t, fpkg)
                 if b == 0 && !held_key(t) {
                     let at = token_of(m, source.syntax.ExprId(index: ei))
                     unsup[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, t)
@@ -702,11 +726,13 @@ fn selected_authority(
             bits[fi] = bits[fi] & ~HALF_USE
             if allowed & EXEC_USE == 0 { bits[fi] = bits[fi] | NET_USE }
         }
-        // Only an entry or test parameter brings Places or a ServingEntry, so owner code
-        // reached from a root without one holds neither. A dependency answers to its ceiling.
-        if bits[fi] & PLACES_HELD != 0 {
-            bits[fi] = bits[fi] & ~PLACES_HELD
-            if fpkg != owner || takes_places(c, fi) { bits[fi] = bits[fi] | PLACES_USE }
+        let held = bits[fi] & (PLACES_HELD | NET_HELD | CRED_HELD | SECRET_HELD)
+        bits[fi] = bits[fi] & ~held
+        if fpkg != owner {
+            if held & PLACES_HELD != 0 { bits[fi] = bits[fi] | PLACES_USE }
+            if held & NET_HELD != 0 { bits[fi] = bits[fi] | NET_USE }
+            if held & CRED_HELD != 0 { bits[fi] = bits[fi] | CRED_USE }
+            if held & SECRET_HELD != 0 { bits[fi] = bits[fi] | SECRET_USE }
         }
         let (site, handle) = unsup[fi]
         if site != source.syntax.NO_TOKEN {
