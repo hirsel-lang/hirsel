@@ -62,7 +62,7 @@ pub fn caught() -> Result[(), Exit] {
                             outcomes.append(response)
                             continue
                         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-                        run = subprocess.run([binary], capture_output=True)
+                        run = subprocess.run([binary], cwd=scratch, capture_output=True)
                         self.assertEqual(run.returncode, expected, run.stderr)
                         outcomes.append((run.returncode, run.stdout, run.stderr))
                         if observed:
@@ -98,7 +98,7 @@ pub fn caught() -> Result[(), Exit] {
                                         '--logical-charge-report', name + '.json'],
                                        cwd=scratch, capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-                self.assertEqual(subprocess.run([scratch / name]).returncode, 7)
+                self.assertEqual(subprocess.run([scratch / name], cwd=scratch).returncode, 7)
                 self.assertTrue(json.loads((scratch / (name + '.json')).read_text())['observation_mode'], name)
 
 
