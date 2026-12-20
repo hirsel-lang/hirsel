@@ -261,7 +261,6 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
             srcs=Raw('glob(["crates/hirsel-core-rt/src/**"])'), features=features, deps=runtime_deps(features),
             manifest_dir="crates/hirsel-core-rt", package_name="hirsel-core-rt", version="0.1.0", edition="2024"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-runtime-pic", library=":hirsel-core-rt-native-fixture"))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-scripted-record-runtime-pic", library=":hirsel-core-rt-record-native-fixture"))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-scripted-runtime-archives", library=":hirsel-core-rt-native-fixture", archive_name="libhirsel_core_rt.a", role="program", shipped=False))
     out.append("\n" + native_host(call, "hirsel-core-rt", [], fixture_deps))
     out.append("\n" + native_host(call, "hirsel-core-rt-contained", ["contained"], fixture_deps))

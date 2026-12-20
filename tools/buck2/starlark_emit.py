@@ -202,13 +202,10 @@ def emit_native_driver_and_arm_gates(out: list[str], std_schema_vectors: str) ->
          files_env={"HIRSEL_PIPE_COMPILER": "//:hirsel-native"},
          data=Raw('glob(["core/core/**", "core/std/**"])'))
     emit(out, "hirsel_script_test", name="core-store-no-sync", script="tools/tests/core_store_no_sync.py", host=True,
-         files_env={"HIRSEL_SYNC_COMPILER": "//:hirsel-native",
-                    "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain",
-                    "HIRSEL_CORE_RT_DEFAULT_ARCHIVES": "//:hirsel-core-rt-archives",
-                    "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic"},
-         data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"]) + ["tools/tests/fixtures/store_sync_trace.c", "tools/tests/fixtures/tape_tls_observe.c", "tools/loopback_peer.py", "core/tools/operator_fixture.py"]'))
+         files_env={"HIRSEL_SYNC_COMPILER": "//:hirsel-native", "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"},
+         data=Raw('glob(["core/core/**", "core/std/**"]) + ["tools/tests/fixtures/store_sync_trace.c", "core/tools/operator_fixture.py"]'))
     emit(out, "hirsel_script_test", name="core-memory-report", script="tools/tests/core_memory_report.py",
-         files_env={"HIRSEL_REPORT_COMPILER": "//:hirsel-native", "HIRSEL_CORE_RT_DEFAULT_ARCHIVES": "//:hirsel-core-rt-archives", "HIRSEL_CORE_RT_OBSERVED_ARCHIVES": "//:hirsel-core-rt-observed-archives"},
+         files_env={"HIRSEL_REPORT_COMPILER": "//:hirsel-native"},
          data=Raw('glob(["core/core/**", "core/std/**"])'))
 
 
