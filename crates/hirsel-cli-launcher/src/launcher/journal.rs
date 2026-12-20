@@ -667,12 +667,6 @@ impl<I: super::Images> super::Launcher<I> {
 
     pub(super) fn start_mode(&mut self, launch: Launch, claim: bool) {
         let child = launch.child();
-        if self.dev.as_ref().is_some_and(|link| link.preparing) {
-            return self.emit(Event::Refused(
-                child,
-                Refusal::Image("dev preparation cannot launch a Place".into()),
-            ));
-        }
         child.wake_mark("launcher_start_received");
         if claim && !super::handover::allowed(&launch) {
             return self.emit(Event::Refused(child, Refusal::Mismatch));

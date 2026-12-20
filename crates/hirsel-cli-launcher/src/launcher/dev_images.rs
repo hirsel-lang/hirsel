@@ -75,12 +75,6 @@ impl DevImages {
             images.remove(&digest);
         }
     }
-
-    pub(super) fn retain(&mut self, member: &str, digest: [u8; 32]) {
-        if let Some(images) = self.members.get_mut(member) {
-            images.retain(|key, _| *key == digest);
-        }
-    }
 }
 
 impl Images for DevImages {

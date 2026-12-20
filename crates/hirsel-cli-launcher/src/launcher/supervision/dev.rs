@@ -25,16 +25,6 @@ impl ChildSupervisor {
         let &(place, incarnation) = self.child_place.get(child)?;
         self.places.path(place, incarnation).ok()
     }
-
-    /// The process serving `child`: its own, or the pack host of the room that holds it.
-    pub(in crate::launcher) fn serving_pid(&self, child: &Child) -> Option<libc::pid_t> {
-        let dedicated = self
-            .children
-            .get(child)
-            .and_then(|kept| kept.process.as_ref()?.child.as_ref())
-            .map(|process| process.process.pid());
-        dedicated.or_else(|| self.packs().find(|pack| pack.holds(child))?.pid())
-    }
 }
 
 pub(super) fn stage_verdict(reply: &HostReply) -> Option<bool> {

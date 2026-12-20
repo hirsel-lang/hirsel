@@ -141,6 +141,8 @@ pub fn services(plan: &LaunchPlan) -> Result<Services, String> {
         exec: false,
     })
 }
+
+#[cfg(test)]
 pub fn net_rule(rule: &hirsel_core_net::GrantRule) -> Result<String, String> {
     fn eval(r: &impl Serialize) -> Result<String, String> {
         let input = encoding::encode_fixed(r).map_err(|e| e.to_string())?;

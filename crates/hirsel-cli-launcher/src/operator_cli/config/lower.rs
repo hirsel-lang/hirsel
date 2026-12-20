@@ -279,88 +279,6 @@ fn class(plan: &CheckedPlan, fact: &Fact, package: h::Package) -> Result<Class, 
     })
 }
 
-/// Immutable template bindings shared by all Place members of one dev session.
-/// Each root is read before review and then admitted by the launcher under its class policy.
-#[derive(Clone, Default)]
-pub struct DevRecipes {
-    roots: BTreeMap<String, hirsel_core_ids::ContentHash>,
-    pub(crate) store: Option<hirsel_code_admission::code_store::CodeStore>,
-}
-
-impl DevRecipes {
-    pub fn open<'a>(
-        plan: &CheckedPlan,
-        capture: &impl Manifests,
-        bindings: impl Iterator<Item = &'a str>,
-        directory: &Path,
-    ) -> Result<Self, Error> {
-        use hirsel_code_admission::{code_store::CodeStore, read_stored_recipe};
-        use hirsel_core_ir::release_recipe::{Role, Serve};
-        let mut roots = BTreeMap::new();
-        for binding in bindings {
-            let (key, hash) = binding
-                .split_once('=')
-                .ok_or("--recipe requires MEMBER=HASH")?;
-            let root = hirsel_code_admission::parse_root(hash)?;
-            if roots.insert(key.to_owned(), root).is_some() {
-                return Err(format!("duplicate --recipe binding for {key}").into());
-            }
-        }
-        let templates = plan
-            .own
-            .configuration
-            .iter()
-            .filter(|f| f.kind == Kind::Class && f.required)
-            .map(|f| (f.peer.as_str(), f))
-            .collect::<BTreeMap<_, _>>();
-        for key in roots.keys() {
-            if !templates.contains_key(key.as_str()) {
-                return Err(format!("no selected pinned template named {key}").into());
-            }
-        }
-        if templates.is_empty() {
-            return Err("--code-store requires a pinned template".into());
-        }
-        let store = CodeStore::new(directory);
-        let limits = crate::launcher::admit::launcher_envelope(&mut Default::default(), None)?;
-        for (key, fact) in templates {
-            let root = roots.get(key).ok_or_else(|| missing_recipe(fact))?;
-            let recipe = read_stored_recipe(&store, *root, &limits)
-                .map_err(|why| format!("template {key} recipe {root}: {why}"))?;
-            if recipe.launch.target != hirsel_pack::TARGET.triple() {
-                return Err(
-                    format!("template {key}: attested recipe cannot run on this host").into(),
-                );
-            }
-            let package = captured_manifest(capture, &fact.selector)?.0;
-            let major = package.version.split('.').next().unwrap_or_default();
-            if !recipe.serve().is_some_and(|serve| {
-                matches!(serve.role, Role::Serve(Serve::Place(_)))
-                    && serve
-                        .identity
-                        .definition
-                        .0
-                        .package
-                        .package_is(&package.name, major)
-            }) {
-                return Err(format!(
-                    "template {key}: recipe does not serve Place package {}",
-                    package.name
-                )
-                .into());
-            }
-        }
-        Ok(Self {
-            roots,
-            store: Some(store),
-        })
-    }
-
-    pub(crate) fn contains(&self, root: hirsel_core_ids::ContentHash) -> bool {
-        self.roots.values().any(|r| *r == root)
-    }
-}
-
 fn missing_recipe(fact: &Fact) -> String {
     format!(
         "Places `{}`: missing attested recipe for {}; pass --recipe {}=HASH",
@@ -372,7 +290,7 @@ pub fn dev_class_lines(
     plan: &CheckedPlan,
     capture: &impl Manifests,
     member: &str,
-    recipes: &DevRecipes,
+    recipes: &BTreeMap<String, hirsel_core_ids::ContentHash>,
 ) -> Result<Vec<ClassLine>, Error> {
     let mut classes = plan.own.classes_for(member).peekable();
     if classes.peek().is_none() {
@@ -395,7 +313,6 @@ pub fn dev_class_lines(
             let class = class(plan, fact, captured_manifest(capture, &fact.selector)?.0)?;
             let code = if class.pinned {
                 let root = recipes
-                    .roots
                     .get(&class.template)
                     .ok_or_else(|| missing_recipe(fact))?;
                 crate::operator::Code::Pinned(root.0)

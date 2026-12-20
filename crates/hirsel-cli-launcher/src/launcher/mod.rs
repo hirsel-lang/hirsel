@@ -721,7 +721,8 @@ impl<I: Images> Launcher<I> {
             Request::JournalDecision(transfer, child, reason) => {
                 self.journal_decision(transfer, child, reason);
             }
-            Request::DevResult(id, child, why, place) => self.dev_result(id, child, why, place),
+            // The package dev client has moved out of the Rust launcher.
+            Request::DevResult(..) => {}
             Request::ForkLinkDecision(t, a, g, why) => self.fork_link_decision(t, a, g, why),
         }
     }
@@ -915,7 +916,7 @@ impl<I: Images> Launcher<I> {
             bucket.turn(events)?;
         }
         if let Some(controller) = &mut self.controller {
-            controller.turn(&self.poll, events, self.local_bucket.as_ref())?;
+            controller.turn(events)?;
         }
         if let Some(bootstrap) = &mut self.bootstrap {
             bootstrap.turn(&self.poll, events)?;

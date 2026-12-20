@@ -121,6 +121,3 @@ impl ChildSupervisor {
         }
     }
 }
-
-#[path = "../../host/linux/cross_kernel_supervision.rs"]
-mod cross_kernel;

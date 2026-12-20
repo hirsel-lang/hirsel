@@ -12,8 +12,6 @@ pub use describe::inspect_packed_place;
 use notices::Board;
 #[cfg(test)]
 use notices::NoticesStalled;
-mod prepare;
-pub use prepare::run_packed_prepare;
 #[cfg(test)]
 mod open_place_law;
 #[cfg(test)]
@@ -890,62 +888,6 @@ impl Host<'_> {
                 crate::packed_writer::release_process_memory();
                 dirty_since = None;
             }
-        }
-    }
-}
-
-/// # Safety
-/// Call only at single-threaded process startup. The launcher transfers
-/// the order socket and any telemetry descriptor with no other owners.
-#[doc(hidden)]
-pub unsafe fn run_worker(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    workspace: WorkspaceSettings,
-    room: &str,
-    retired_code_bytes: u64,
-) -> i32 {
-    let Some(room) = super::session::PoolId::from_argument(room) else {
-        eprintln!("hirsel pack host: invalid pool");
-        return 1;
-    };
-    // SAFETY: the launcher transfers the connected socket at startup.
-    let orders = match unsafe { notices::take_orders(ORDER_FD) } {
-        Ok(stream) => Arc::new(stream),
-        Err(error) => {
-            eprintln!("hirsel pack host: invalid launcher order stream: {error}");
-            return 1;
-        }
-    };
-    // SAFETY: the worker has started no thread yet.
-    if let Err(error) = unsafe { hirsel_rt_kernel::telemetry::bootstrap() } {
-        eprintln!("hirsel pack host: {error}");
-        return 1;
-    }
-    let workers = hirsel_rt_kernel::units::resolve_workers(0, 0);
-    let served = HostPool::scope(workers, POOL_BYTES, |pool| {
-        let installer =
-            start_installer(retired_code_bytes).map_err(|refused| format!("{refused:?}"))?;
-        let notices = Board::new(orders.clone());
-        let board = Arc::new(Mutex::new(notices.map_err(|e| e.to_string())?));
-        let mut host = Host {
-            compiler,
-            pool,
-            workspace: WorkspacePool::new(workspace),
-            installer,
-            board,
-            places: BTreeMap::new(),
-            reapable: BTreeSet::new(),
-            admitted: AdmittedCache::default(),
-        };
-        ContainedWorker::scope(|runtime| host.orders(runtime, &orders, &room))
-            .map_err(|stop| format!("{stop:?}"))?
-            .map_err(|error| error.to_string())
-    });
-    match served.and_then(std::convert::identity) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("hirsel pack host: {error}");
-            70
         }
     }
 }

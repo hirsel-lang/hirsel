@@ -2,7 +2,6 @@ use super::*;
 use crate::launcher::spawn::layout::Dev;
 use ingress::{Ingress, Notice, WAKE_WAITERS};
 use session::{HostCommand, PlaceReady, write_frame};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::dev_telemetry;
@@ -10,29 +9,24 @@ use crate::launch_settings::DevTiming;
 
 use super::store_open::StoreId;
 
+#[cfg(test)]
 #[path = "dev_approval.rs"]
 mod approval;
 #[path = "dev_catalog.rs"]
 mod catalog;
-#[path = "dev_desk.rs"]
-mod desk;
 pub(super) use catalog::CatalogLink;
-pub use catalog::StartupCause;
-use desk::PackedDesk;
+pub use catalog::{ClassChild, StartupCause};
 #[path = "dev_history.rs"]
 pub mod history;
+#[cfg(test)]
 #[path = "dev_images.rs"]
 mod images;
-pub use super::bootstrap::RestartBackoff;
-pub use approval::{approve_dev_classes, dev_class_approval};
-pub use desk::{DeskEndpoint, DevEndpoint};
+#[cfg(test)]
 use images::DevImages;
-pub use images::DevPolicy;
 
 pub use super::assets::DevAssets;
 
 pub enum Open {
-    Ended(ServingExit),
     Ready(Option<DevChild>, Option<PlaceReady>),
     Refused(HostReply),
     Unproved(String),
@@ -45,10 +39,68 @@ pub enum AttachFailure {
     Unavailable(&'static str),
 }
 
+struct DevEndpoint {
+    stream: UnixStream,
+    input: Vec<u8>,
+    closed: bool,
+    history: Option<Box<history::Route>>,
+}
+
+impl DevEndpoint {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            input: Vec::new(),
+            closed: false,
+            history: None,
+        })
+    }
+
+    fn history_turn(&mut self) {
+        while let Some(frame) = self.frame() {
+            if let Some(route) = &mut self.history
+                && let Ok(HostReply::History(ask, body)) = HostReply::decode(&frame)
+            {
+                route.answer(ask, &body);
+            }
+        }
+        if !self.closed
+            && let Some(command) = self.history.as_mut().and_then(|route| route.issue())
+        {
+            self.closed = write_frame(&mut self.stream, &command).is_err();
+        }
+    }
+
+    fn fill(&mut self) {
+        let mut buffer = [0; 1 << 16];
+        loop {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return self.closed = true,
+                Ok(n) => self.input.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return self.closed = true,
+            }
+        }
+    }
+
+    fn frame(&mut self) -> Option<Vec<u8>> {
+        let size = u32::from_le_bytes(self.input.get(..4)?.try_into().unwrap()) as usize;
+        if size > session::MAX_FRAME {
+            self.closed = true;
+            return None;
+        }
+        let body = self.input.get(4..4 + size)?.to_vec();
+        self.input.drain(..4 + size);
+        Some(body)
+    }
+}
+
 pub struct DevChild {
     timing: DevTiming,
     child: RunningChild,
-    endpoint: Arc<Mutex<Option<DevEndpoint>>>,
+    endpoint: Option<DevEndpoint>,
     telemetry: Option<dev_telemetry::Reader>,
     front: Option<UnixStream>,
 }
@@ -105,11 +157,6 @@ impl DevIngress {
         });
         self.held = held;
         Ok((lost, notices))
-    }
-
-    pub fn lost(&mut self) -> io::Result<bool> {
-        let attached = self.held.is_some();
-        Ok(self.turn(Duration::ZERO)?.0 && attached)
     }
 
     fn attach(
@@ -180,14 +227,6 @@ impl DevIngress {
 }
 
 impl DevChild {
-    pub fn pid(&self) -> libc::pid_t {
-        self.child.process.pid()
-    }
-
-    pub fn desk_endpoint(&self) -> DeskEndpoint {
-        DeskEndpoint::Dedicated(Arc::clone(&self.endpoint))
-    }
-
     fn drain_telemetry(&mut self) {
         let ended = self.child.status.is_some();
         let result = if ended {
@@ -202,9 +241,7 @@ impl DevChild {
     }
 
     pub fn exited(&mut self) -> io::Result<Option<Status>> {
-        if let Ok(mut guard) = self.endpoint.try_lock()
-            && let Some(endpoint) = guard.as_mut()
-        {
+        if let Some(endpoint) = &mut self.endpoint {
             endpoint.fill();
             endpoint.history_turn();
         }
@@ -216,25 +253,16 @@ impl DevChild {
         Ok(self.child.status)
     }
 
-    fn end_history(&self) {
-        if self.timing.desk_timeline_bytes == 0 {
-            return;
-        }
-        if let Some(endpoint) = self
-            .endpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
+    fn end_history(&mut self) {
+        if let Some(endpoint) = &mut self.endpoint
             && let Some(mut route) = endpoint.history.take()
         {
             route.teardown();
         }
     }
 
-    pub fn stop(&self) {
-        if self.timing.desk_timeline_bytes != 0
-            && let Ok(mut guard) = self.endpoint.try_lock()
-            && let Some(endpoint) = guard.as_mut()
+    fn stop(&mut self) {
+        if let Some(endpoint) = &mut self.endpoint
             && let Some(route) = &mut endpoint.history
         {
             route.drain();
@@ -344,7 +372,7 @@ fn spawn_child(
             status: None,
             oom_kills: None,
         },
-        endpoint: Arc::new(Mutex::new(endpoint)),
+        endpoint,
         front,
         telemetry,
     })
@@ -460,8 +488,7 @@ pub fn open(
     let deadline = Instant::now() + timing.ready;
     while !stopped() && Instant::now() < deadline {
         let (frame, closed) = {
-            let mut guard = child.endpoint.lock().unwrap();
-            let endpoint = guard.as_mut().expect("serving endpoint");
+            let endpoint = child.endpoint.as_mut().expect("serving endpoint");
             endpoint.fill();
             (endpoint.frame(), endpoint.closed)
         };
@@ -473,8 +500,7 @@ pub fn open(
                         Err(why) => return Ok(Open::Unproved(why.to_string())),
                     };
                     {
-                        let mut guard = child.endpoint.lock().unwrap();
-                        let endpoint = guard.as_mut().expect("serving endpoint");
+                        let endpoint = child.endpoint.as_mut().expect("serving endpoint");
                         endpoint.stream.set_nonblocking(false)?;
                         hirsel_host_tools::socket_option(
                             endpoint.stream.set_write_timeout(Some(
@@ -537,6 +563,6 @@ pub fn open(
     Ok(Open::Unproved("place did not send an open reply".into()))
 }
 
+#[cfg(test)]
 #[path = "dev_packed.rs"]
 mod packed;
-pub use packed::{ClassChild, Packed, PackedStage, Packing, ServingExit};

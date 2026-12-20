@@ -38,33 +38,11 @@ fn positional_reader(file: File) -> impl Fn(u64, &mut [u8]) -> io::Result<usize>
 }
 
 #[cfg(test)]
-fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
-    let read_at = tape_reader(path)?;
-    let (index, _) = Index::open(read_at).map_err(block_error)?;
-    let mut opaque = Vec::new();
-    let mut pruned = Vec::new();
-    for (id, name) in index.paths() {
-        match index.stream_state(id) {
-            Some(format::StreamState::Opaque { .. }) => opaque.push(name),
-            Some(format::StreamState::Pruned { .. }) => pruned.push(name),
-            Some(format::StreamState::Recorded { .. }) | None => {}
-        }
-    }
-    Ok((opaque, pruned))
-}
-
-#[cfg(test)]
 #[path = "tape_desk.rs"]
 mod verdict;
 
-#[path = "replay_outputs.rs"]
-pub mod outputs;
-
 #[path = "tape_portable.rs"]
 pub mod portable;
-
-#[path = "tape_telemetry.rs"]
-pub mod telemetry;
 
 #[path = "tape_prune.rs"]
 mod prune_cli;

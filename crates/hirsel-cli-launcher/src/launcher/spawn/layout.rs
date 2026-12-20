@@ -33,7 +33,6 @@ layout!(Application {
     EdgeRights = FIRST_INHERITED_FD + 1, JournalData = 10, JournalControl = 11, Assets = 12, Store = 13,
     Handover = HANDOVER_FD, StreamListener = STREAM_LISTENER_FD,
     JournalObject = 14, Retention = RETENTION_FD, HubBindings = HUB_BINDINGS_FD,
-    #[cfg(hirsel_fault_laws)] FaultInstaller = hirsel_test_platform::fault::INSTALL_FD,
 });
 layout!(Ingress {
     Rights = ingress::RIGHTS_FD, Control = ingress::CONTROL_FD,
@@ -91,36 +90,6 @@ pub(super) fn install_fields(
             *activation
         }
     }
-}
-
-#[cfg(hirsel_fault_laws)]
-pub(super) fn fault_install(
-    command: &mut Command,
-    slots: &mut Vec<(OwnedFd, Application)>,
-    launch: &crate::launcher::session::Launch,
-    image: [u8; 32],
-    answer: &std::fs::File,
-) -> io::Result<()> {
-    use crate::launcher::session::{InstallKind, Mode};
-    use hirsel_test_platform::fault::{INSTALL_FLAG, InstallScope};
-
-    if let Mode::Install(attempt, InstallKind::Class { store, .. }, _) = &launch.mode
-        && let Some(subject) = crate::fault::installer(
-            InstallScope {
-                image,
-                store: *store,
-                attempt: *attempt,
-            },
-            answer,
-        )?
-    {
-        command.arg(format!("{INSTALL_FLAG}{attempt}"));
-        slots.push((
-            crate::launcher::above_launch_slots(subject.as_raw_fd())?,
-            Application::FaultInstaller,
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

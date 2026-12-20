@@ -99,13 +99,6 @@ impl ClassApproval {
         w.0
     }
 
-    pub(super) fn digest(&self) -> hirsel_core_ids::ContentHash {
-        hirsel_core_ids::ContentHash::of_parts(
-            "hirsel.dev-class-approval.v1",
-            [self.encode().as_slice()],
-        )
-    }
-
     /// Each member and every child its approval admits may be live at once, and each live
     /// group may hold a replacement journal slot while a crashed predecessor's pin remains.
     pub(super) fn headroom(&self, members: u64) -> io::Result<Headroom> {
@@ -141,28 +134,6 @@ impl ClassApproval {
             self.lines(member).to_vec(),
         )
     }
-}
-
-/// The class lines the developer approved for `member` in the package dev Catalog state
-/// `state`.
-pub fn dev_class_approval(state: &Path, member: &str) -> io::Result<Vec<ClassLine>> {
-    Ok(ClassApproval::load(state)?.lines(member).to_vec())
-}
-
-/// Record the developer's explicit approval of `lines` for `member` in `state`, before the
-/// Catalog of a session of `members` members starts there; it starts with the headroom the
-/// approval covers.
-pub fn approve_dev_classes(
-    state: &Path,
-    members: u64,
-    member: &str,
-    lines: Vec<ClassLine>,
-) -> io::Result<()> {
-    let state = private_dir(state.to_path_buf())?;
-    let memory = crate::host::host_memory_capacity_bytes();
-    ClassApproval::load(&state)?
-        .approve(&state, member, lines, (members, memory))
-        .map(drop)
 }
 
 fn too_large(param: &str) -> io::Error {

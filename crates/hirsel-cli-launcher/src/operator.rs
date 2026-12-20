@@ -7,7 +7,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
 
 mod wire;
 pub use wire::{InlineBytes, StoreClaim};
@@ -224,12 +223,6 @@ impl HeldFate {
             _ => Err(malformed("held fate tag")),
         }
     }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Release => "release",
-            Self::Cancel => "cancel",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -348,12 +341,6 @@ impl Wire for TriggerReport {
     }
 }
 
-impl Decision {
-    pub(crate) fn shows_held(&self) -> bool {
-        !self.triggers.unmatched.is_empty() || self.triggers.rows.iter().any(|t| t.class == 1)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Needed {
     Object(ObjectKey),
@@ -410,10 +397,9 @@ impl Wire for Vec<Needed> {
 }
 
 pub struct Connection {
-    pub(crate) peer_evidence: Option<hirsel_tls::PeerEvidence>,
     reply_bytes: u64,
     stream: UnixStream,
-    relay: Option<Arc<ClientRelay>>,
+    _relay: Option<ClientRelay>,
 }
 
 pub fn operator_uid() -> u32 {
@@ -556,33 +542,20 @@ impl Connection {
         Self {
             stream,
             reply_bytes,
-            peer_evidence: None,
-            relay: None,
+            _relay: None,
         }
     }
 
-    pub(crate) fn remote(
-        stream: UnixStream,
-        evidence: hirsel_tls::PeerEvidence,
-        relay: ClientRelay,
-    ) -> Self {
-        let mut connection = Self::stream(stream, MAX_FRAME as u64);
-        connection.peer_evidence = Some(evidence);
-        connection.relay = Some(Arc::new(relay));
-        connection
+    pub(crate) fn remote(stream: UnixStream, relay: ClientRelay) -> Self {
+        Self {
+            stream,
+            reply_bytes: MAX_FRAME as u64,
+            _relay: Some(relay),
+        }
     }
 
     pub(crate) fn limit_replies(&mut self, bytes: u64) {
         self.reply_bytes = bytes;
-    }
-
-    pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self {
-            reply_bytes: self.reply_bytes,
-            stream: self.stream.try_clone()?,
-            peer_evidence: self.peer_evidence.clone(),
-            relay: self.relay.clone(),
-        })
     }
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
@@ -679,10 +652,6 @@ impl Connection {
             rest = &mut rest[count..];
         }
         Answer::decode(&body).map(Some)
-    }
-
-    pub fn shutdown(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 

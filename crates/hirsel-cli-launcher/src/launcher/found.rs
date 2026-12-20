@@ -9,7 +9,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
     above_launch_slots,
@@ -126,41 +128,25 @@ pub(crate) fn controller_lock(state: &Path) -> io::Result<File> {
 
 pub(super) struct Controller {
     state: std::path::PathBuf,
-    running: Option<Running>,
+    running: Running,
     _bootstrap: File,
     vault: crate::sealed_store::Vault,
     clock: crate::host::fleet_clock::ClockBound,
     bucket: Option<Bootstrap>,
-    dev: Option<DevRestart>,
-    routed: bool,
     /// The ingress end of the controller's route stream until the ingress receives it.
     pub(super) route: Option<UnixStream>,
 }
 
-struct DevRestart {
-    listen: String,
-    backoff: super::bootstrap::RestartBackoff,
-    timing: crate::launch_settings::DevTiming,
-    phase: ControllerPhase,
-}
-
-enum ControllerPhase {
-    Ready,
-    Due(Instant),
-    Opening(Instant),
-    Refused(String),
-}
-
 struct Running {
     watch: Watch,
-    process: Option<spawn::Spawned>,
+    process: spawn::Spawned,
     dns_right: Option<SecretDelivery>,
     seal: super::control_session::Conn,
-    since: Instant,
 }
 
 // The controller binds placement only after opening its Store. A socket path
 // alone is neither a readiness proof nor permission to replace a listener.
+#[cfg(test)]
 fn placement_ready(state: &Path, pid: libc::pid_t, deadline: Instant) -> io::Result<bool> {
     match crate::host::connect_socket(state, "placement.sock") {
         Ok(stream) if hirsel_host_tools::peer_pid(&stream) == Some(pid) => Ok(true),
@@ -186,6 +172,7 @@ fn placement_ready(state: &Path, pid: libc::pid_t, deadline: Instant) -> io::Res
     }
 }
 
+#[cfg(test)]
 fn permanent(code: Option<i32>) -> bool {
     matches!(code, Some(2 | 64 | 65 | 66 | 78))
         || code == Some(hirsel_rt_kernel::process::NOT_STARTED.into())
@@ -288,28 +275,12 @@ impl Controller {
         Ok(Self {
             state: state.to_owned(),
             _bootstrap: bootstrap,
-            running: Some(running),
+            running,
             vault: crate::sealed_store::Vault::at(state),
             clock: crate::host::fleet_clock::ClockBound::new(),
             bucket: shared,
-            dev: None,
-            routed,
             route,
         })
-    }
-
-    pub(super) fn supervise_dev(
-        &mut self,
-        listen: String,
-        policy: crate::launch_settings::HostPolicy,
-        timing: crate::launch_settings::DevTiming,
-    ) {
-        self.dev = Some(DevRestart {
-            listen,
-            backoff: super::bootstrap::RestartBackoff::new(policy),
-            timing,
-            phase: ControllerPhase::Ready,
-        });
     }
 
     fn launch(
@@ -390,108 +361,20 @@ impl Controller {
         })?;
         let running = Running {
             watch,
-            process: Some(process),
+            process,
             dns_right,
             seal,
-            since: Instant::now(),
         };
         Ok((running, route))
     }
 
-    pub(super) fn available(&self) -> io::Result<()> {
-        match self.dev.as_ref().map(|dev| &dev.phase) {
-            None | Some(ControllerPhase::Ready) => Ok(()),
-            Some(ControllerPhase::Refused(detail)) => Err(io::Error::other(detail.clone())),
-            _ => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Fleet controller unavailable",
-            )),
+    pub(super) fn turn(&mut self, events: &[ReadyEvent]) -> io::Result<()> {
+        let running = &mut self.running;
+        if running.watch.fired(events) {
+            return Err(io::Error::other(
+                "Fleet controller exited; inspect its service log",
+            ));
         }
-    }
-
-    pub(super) fn turn(
-        &mut self,
-        poll: &Readiness,
-        events: &[ReadyEvent],
-        local: Option<&super::loopback::Bucket>,
-    ) -> io::Result<()> {
-        if self.running.as_ref().is_some_and(|r| r.watch.fired(events)) {
-            let Some(dev) = &mut self.dev else {
-                return Err(io::Error::other(
-                    "Fleet controller exited; inspect its service log",
-                ));
-            };
-            let running = self.running.take().unwrap();
-            self.route = None;
-            let ran = running.since.elapsed();
-            let status = running.reap()?;
-            dev.phase = if permanent(status.code()) {
-                let reason =
-                    format!("Fleet controller refused startup ({status}); inspect its service log");
-                eprintln!("hirsel dev: {reason}");
-                ControllerPhase::Refused(reason)
-            } else {
-                let delay = dev.backoff.delay(ran);
-                eprintln!(
-                    "hirsel dev: Fleet controller exited ({status}); restarting in {delay:?}"
-                );
-                // Reap and release the old watches before probing the listeners
-                // on the next supervisor poll, even for an immediate restart.
-                ControllerPhase::Due(Instant::now() + delay.max(dev.timing.poll))
-            };
-        }
-        if let Some(dev) = &mut self.dev {
-            match dev.phase {
-                ControllerPhase::Due(due) if Instant::now() >= due => {
-                    let start = prepare_sockets(&self.state)
-                        .map_err(Error::from)
-                        .and_then(|()| {
-                            Self::launch(poll, &self.state, &dev.listen, None, local, self.routed)
-                        });
-                    match start {
-                        Ok((running, route)) => {
-                            self.route = route;
-                            dev.phase = ControllerPhase::Opening(running.since + dev.timing.ready);
-                            self.running = Some(running);
-                        }
-                        Err(error) => {
-                            eprintln!("hirsel dev: Fleet controller restart refused: {error}");
-                            dev.phase = ControllerPhase::Refused(error.to_string());
-                        }
-                    }
-                }
-                ControllerPhase::Opening(deadline) => {
-                    let pid = self
-                        .running
-                        .as_ref()
-                        .unwrap()
-                        .process
-                        .as_ref()
-                        .unwrap()
-                        .pid();
-                    match placement_ready(&self.state, pid, deadline) {
-                        Ok(true) => dev.phase = ControllerPhase::Ready,
-                        Ok(false) => (),
-                        Err(error) => {
-                            eprintln!("hirsel dev: {error}");
-                            self.running.take();
-                            self.route = None;
-                            dev.phase = if error.kind() == io::ErrorKind::TimedOut {
-                                ControllerPhase::Due(
-                                    Instant::now() + dev.backoff.delay(Duration::ZERO),
-                                )
-                            } else {
-                                ControllerPhase::Refused(error.to_string())
-                            };
-                        }
-                    }
-                }
-                _ => (),
-            }
-        }
-        let Some(running) = &mut self.running else {
-            return Ok(());
-        };
         if let Some(delivery) = &mut running.dns_right
             && delivery.watch.fired(events)
             && delivery.send()?
@@ -542,21 +425,10 @@ impl Controller {
         Ok(())
     }
 }
-impl Running {
-    fn reap(mut self) -> io::Result<std::process::ExitStatus> {
-        let status = wait_pid(self.process.as_ref().unwrap().pid())?;
-        let process = self.process.take();
-        drop(self); // Unregister the exit watch before closing the process handle.
-        drop(process);
-        Ok(status)
-    }
-}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(process) = &self.process {
-            let _ = process.signal(libc::SIGKILL);
-            let _ = wait_pid(process.pid());
-        }
+        let _ = self.process.signal(libc::SIGKILL);
+        let _ = wait_pid(self.process.pid());
     }
 }

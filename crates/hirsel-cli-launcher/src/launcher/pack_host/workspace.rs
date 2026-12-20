@@ -21,19 +21,6 @@ impl WorkspaceSettings {
     pub fn arguments(self) -> [String; 3] {
         [self.bytes, self.reserve, self.hold_ms].map(|n| n.to_string())
     }
-
-    pub fn parse(args: &[std::ffi::OsString]) -> Option<Self> {
-        let [bytes, reserve, hold_ms] = args else {
-            return None;
-        };
-        let number = |arg: &std::ffi::OsString| arg.to_str()?.parse::<u64>().ok();
-        let settings = Self {
-            bytes: number(bytes)?,
-            reserve: number(reserve)?,
-            hold_ms: number(hold_ms)?,
-        };
-        (settings.reserve < settings.bytes && settings.hold_ms > 0).then_some(settings)
-    }
 }
 
 pub(in crate::launcher) struct WorkspacePool {

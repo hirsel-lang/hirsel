@@ -259,7 +259,7 @@ pub(crate) fn edge_start(
     Ok((rights, words))
 }
 
-fn resolve_dns_credential_inner(
+fn resolve_dns_credential(
     state: Option<&std::path::Path>,
     provider: &hirsel_config_schema::host_v1::DnsProviderSpec,
     relative_to: Option<&std::path::Path>,
@@ -351,15 +351,6 @@ fn resolve_dns_credential_inner(
     Ok(material)
 }
 
-pub fn resolve_dns_credential(
-    state: Option<&std::path::Path>,
-    provider: &hirsel_config_schema::host_v1::DnsProviderSpec,
-    relative_to: Option<&std::path::Path>,
-) -> std::io::Result<hirsel_core_net::host_envelope::PrivateBytes> {
-    resolve_dns_credential_inner(state, provider, relative_to)
-        .map_err(|(kind, failure)| std::io::Error::new(kind, failure.to_string()))
-}
-
 fn dns_right(
     state: &std::path::Path,
     scope: &'static str,
@@ -397,7 +388,7 @@ fn dns_right(
             Malformed(fault.to_string()),
         ));
     }
-    let material = resolve_dns_credential_inner(Some(state), provider, relative_to)
+    let material = resolve_dns_credential(Some(state), provider, relative_to)
         .map_err(|(kind, failure)| refused(kind, failure))?;
     Ok(match provider {
         DnsProviderSpec::Cloudflare { .. } => SecretRight {

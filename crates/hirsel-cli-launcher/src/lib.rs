@@ -11,7 +11,6 @@ mod child_env;
 #[cfg(test)]
 mod fixtures;
 mod packed_writer;
-pub use child_env::compiler_command;
 #[doc(hidden)]
 pub use packed_writer::run_packed_writer;
 pub mod describe;
@@ -315,8 +314,8 @@ pub mod sizing {
 hirsel_guard::install!();
 #[cfg(test)]
 use hirsel_test_platform::openat2_required;
-#[cfg(hirsel_fault_laws)]
-pub mod fault;
+#[cfg(all(test, hirsel_fault_laws))]
+mod fault;
 #[cfg(test)]
 mod native_kit_direct_laws;
 #[cfg(test)]

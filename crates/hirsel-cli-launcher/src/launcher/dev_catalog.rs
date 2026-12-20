@@ -177,6 +177,23 @@ impl Opening {
     }
 }
 
+/// A start or end of a child the session's Catalog runs that serves no member: a class
+/// child, named by its PlaceKey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassChild {
+    /// The child started, keeping its Store in `store`.
+    Started {
+        child: Child,
+        store: Option<PathBuf>,
+    },
+    Ended {
+        child: Child,
+        status: Status,
+        startup_cause: Option<StartupCause>,
+        end_reason: Option<&'static str>,
+    },
+}
+
 /// One failure across the shared Catalog, independent of which member reaps first.
 pub type FirstChildFailure = Arc<std::sync::OnceLock<ClassChild>>;
 
@@ -184,7 +201,8 @@ pub type FirstChildFailure = Arc<std::sync::OnceLock<ClassChild>>;
 /// ("" when accepted) and the member's persisted Place, whenever the request names a
 /// registered member.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevReply {
+#[cfg(test)]
+struct DevReply {
     pub child: Option<Child>,
     pub error: String,
     pub place: Option<u64>,
@@ -196,6 +214,7 @@ struct Member {
     /// The member's `/place/` route, when its key is routable.
     route: Option<String>,
     /// The Place the Catalog persisted for the member, once it answered for it.
+    #[cfg(test)]
     place: Option<u64>,
 }
 
@@ -204,13 +223,10 @@ struct Member {
 #[derive(Default)]
 pub(in crate::launcher) struct CatalogLink {
     members: BTreeMap<String, Member>,
-    pub(in crate::launcher) preparing: bool,
     observed: Vec<Event>,
     running: BTreeMap<Child, Opening>,
     children: Vec<ClassChild>,
     pub(in crate::launcher) first_failure: FirstChildFailure,
-    pub(in crate::launcher) reply: Option<(u64, DevReply)>,
-    request: u64,
 }
 
 impl CatalogLink {
@@ -223,7 +239,8 @@ impl CatalogLink {
     }
 
     /// The Place the Catalog persisted for `member`, once it answered a request for it.
-    pub(super) fn place(&self, member: &str) -> Option<u64> {
+    #[cfg(test)]
+    fn place(&self, member: &str) -> Option<u64> {
         self.members.get(member).and_then(|m| m.place)
     }
 
@@ -304,6 +321,7 @@ impl CatalogLink {
 
     /// Record `member`'s Place from an answer. A member's Place is fixed when it registers,
     /// so an answer naming another one for it is refused.
+    #[cfg(test)]
     fn settle(&mut self, member: &str, reply: &DevReply) -> io::Result<()> {
         let known = self.members.get_mut(member).expect("registered member");
         match (known.place, reply.place) {
@@ -343,205 +361,6 @@ impl<I: Images> Launcher<I> {
             self.supervisor.bind(&self.poll, group, address, stream)
         };
         self.emit(event);
-    }
-
-    pub(in crate::launcher) fn dev_result(
-        &mut self,
-        id: u64,
-        child: Option<Child>,
-        error: String,
-        place: Option<u64>,
-    ) {
-        if let Some(dev) = &mut self.dev {
-            dev.reply = Some((
-                id,
-                DevReply {
-                    child,
-                    error,
-                    place,
-                },
-            ));
-        }
-    }
-}
-
-impl Launcher<DevImages> {
-    pub(super) fn start_package_catalog(
-        &mut self,
-        compiler: hirsel_core_ids::CompilerIdentity,
-        state: &Path,
-        program: super::embedded_host::PlatformHost,
-        policy: crate::launch_settings::HostPolicy,
-        timing: DevTiming,
-        (members, headroom): (u64, super::approval::Headroom),
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if members == 0 {
-            return Err("a package dev session has at least one member".into());
-        }
-        let mut settings = crate::launch_settings::Assignments::default();
-        let limits = admit::launcher_envelope(&mut settings, None)?;
-        let bounds = crate::operator_cli::bounds::to_wire(&limits, policy, state)?;
-        let profile = loopback::profile(&mut settings)?;
-        admit::write_envelope(state, &limits, policy)?;
-        self.start_local_bucket(state, &profile)?;
-        let control_name = "launcher.sock";
-        let directory = File::open(state)?;
-        self.listen(crate::host::with_socket_path(
-            &directory,
-            Path::new(control_name),
-            cli::bind_control,
-        )?)?;
-        // The launcher binds the operator listener owner-only, as it binds its own.
-        let operator = crate::host::with_socket_path(
-            &directory,
-            Path::new(hirsel_pkg::bundled::OPERATOR_SOCKET),
-            |path| bootstrap::Operator::new(cli::bind_control(path)?),
-        )?;
-        let journal = crate::operator_cli::installed("fleet_janitor")?;
-        self.supervise_journal(
-            journal,
-            journal::Config::local(headroom.journal_slots)?,
-            state.to_owned(),
-        );
-        self.dev = Some(CatalogLink::default());
-        self.supervise_catalog(
-            program,
-            state.to_owned(),
-            control_name.into(),
-            (hirsel_pkg::bundled::OPERATOR_SOCKET.into(), Some(operator)),
-            policy,
-            bootstrap::CatalogSettings {
-                compiler,
-                bounds,
-                max_places: headroom.max_places,
-                idle_ms: hirsel_config_schema::host_v1::DEFAULT_IDLE_MS,
-                fleet_listen: None,
-                fleet_region: None,
-                streamed: true,
-                mode: bootstrap::CatalogMode::PackageDev,
-            },
-        )?;
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let address = udp.local_addr()?;
-        drop(udp);
-        let listen = address.to_string();
-        self.start_founder(state, &listen)?;
-        self.controller
-            .as_mut()
-            .unwrap()
-            .supervise_dev(listen, policy, timing);
-        Ok(())
-    }
-
-    /// Add `member`, whose group is named by its exact member key, with the listener its
-    /// group serves on, and register it with the Catalog. Returns the member's persisted
-    /// Place.
-    pub(super) fn register_package_member(
-        &mut self,
-        member: &str,
-        listener: &TcpListener,
-        timing: DevTiming,
-        stopped: &impl Fn() -> bool,
-    ) -> io::Result<u64> {
-        let address = listener.local_addr()?.to_string();
-        let link = self.dev.as_mut().expect("package dev Catalog");
-        if !link.members.contains_key(member) {
-            link.members.insert(
-                member.to_owned(),
-                Member {
-                    listener: listener.try_clone()?,
-                    route: super::place_key(member).map(str::to_owned),
-                    place: None,
-                },
-            );
-        }
-        let key = member.to_owned();
-        self.ask_package_catalog(
-            member,
-            |id| Event::DevRegister(id, key.clone(), address.clone()),
-            timing,
-            stopped,
-        )?;
-        let link = self.dev.as_ref().expect("package dev Catalog");
-        Ok(link
-            .place(member)
-            .expect("an accepted member has its Place"))
-    }
-
-    /// Send the request `request` builds for `member` until the Catalog answers it. A busy
-    /// Catalog is asked again; any other refusal is the error.
-    pub(super) fn ask_package_catalog(
-        &mut self,
-        member: &str,
-        request: impl Fn(u64) -> Event,
-        timing: DevTiming,
-        stopped: &impl Fn() -> bool,
-    ) -> io::Result<DevReply> {
-        if !self
-            .dev
-            .as_ref()
-            .expect("package dev Catalog")
-            .members
-            .contains_key(member)
-        {
-            return Err(io::Error::other(format!(
-                "{member} is not a registered package dev member"
-            )));
-        }
-        let deadline = Instant::now() + timing.ready;
-        let mut pending = None;
-        let mut retry_at = Instant::now();
-        while !stopped() && Instant::now() < deadline {
-            let session = self.session.inventoried();
-            if pending.is_some_and(|(_, sent_on)| Some(sent_on) != session) {
-                pending = None;
-            }
-            if pending.is_none()
-                && let Some(controller) = &self.controller
-            {
-                controller.available()?;
-            }
-            if let Some(session) = session
-                && pending.is_none()
-                && Instant::now() >= retry_at
-            {
-                let link = self.dev.as_mut().expect("package dev Catalog");
-                link.request += 1;
-                let id = link.request;
-                pending = Some((id, session));
-                self.emit(request(id));
-            }
-            self.wait_turn(Some(timing.poll))?;
-            if let Some(code) = self
-                .bootstrap
-                .as_ref()
-                .and_then(bootstrap::Bootstrap::stopped)
-            {
-                return Err(io::Error::other(format!(
-                    "the dev Catalog ended with status {code}"
-                )));
-            }
-            if let Some((id, reply)) = self.dev.as_mut().expect("package dev Catalog").reply.take()
-                && pending.is_some_and(|(seq, sent_on)| {
-                    seq == id && self.session.inventoried() == Some(sent_on)
-                })
-            {
-                let link = self.dev.as_mut().expect("package dev Catalog");
-                link.settle(member, &reply)?;
-                match reply.error.as_str() {
-                    "" => return Ok(reply),
-                    "busy" => {
-                        retry_at = Instant::now() + timing.poll;
-                        pending = None;
-                    }
-                    _ => return Err(io::Error::other(reply.error)),
-                }
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the dev Catalog did not approve the request",
-        ))
     }
 }
 

@@ -545,5 +545,6 @@ impl Outcome {
 #[cfg(test)]
 mod laws;
 
+#[cfg(test)]
 #[path = "../host/linux/cross_kernel.rs"]
 pub(super) mod cross_kernel;

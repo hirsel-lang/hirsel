@@ -10,7 +10,7 @@ fn replay_guest_exit_and_first_diagnostic_survive_the_envelope() {
     "#]);
     let mut env = crate::finite::Envelope::read("tape replay");
     env.result_mut()["source"] = json!("recorded");
-    super::verdict::execute(&mut command, None, None, None, false, &mut env).unwrap();
+    super::verdict::execute(&mut command, false, &mut env).unwrap();
     assert_eq!(env.exit, 23);
     assert_eq!(env.outcome.kind, "Truncated");
     assert_eq!(
@@ -52,7 +52,7 @@ fn replay_guest_build_check_overrides_a_successful_exit() {
             line,
         ]);
         let mut env = crate::finite::Envelope::read("tape replay");
-        super::verdict::execute(&mut command, None, None, None, true, &mut env).unwrap();
+        super::verdict::execute(&mut command, true, &mut env).unwrap();
         assert_eq!(env.exit, exit);
         assert_eq!(env.result_ref()["verdict"], verdict);
         assert_eq!(

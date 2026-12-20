@@ -57,14 +57,14 @@ pub(super) fn connect(
                     result = open(&host, pin, &identity, tls::ALPN) => result,
                     _ = &mut stopped => return,
                 };
-                let (endpoint, conn, send, recv, evidence) = match result {
+                let (endpoint, conn, send, recv, _) = match result {
                     Ok(exchange) => exchange,
                     Err(e) => {
                         let _ = ready.send(Err(e));
                         return;
                     }
                 };
-                if ready.send(Ok(evidence)).is_ok() {
+                if ready.send(Ok(())).is_ok() {
                     if let Ok(local) = tokio::net::UnixStream::from_std(remote) {
                         tokio::select! {
                             () = relay(local, send, recv) => (),
@@ -77,10 +77,9 @@ pub(super) fn connect(
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.wait_idle()).await;
             });
         })?;
-    let evidence = connected.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
+    connected.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
     Ok(operator::Connection::remote(
         client,
-        evidence,
         ClientRelay {
             stop: Some(stop),
             thread: Some(thread),

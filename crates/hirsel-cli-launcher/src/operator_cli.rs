@@ -7,6 +7,7 @@ pub mod bounds;
 pub mod bucket;
 #[cfg(test)]
 mod class_history;
+#[cfg(test)]
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;

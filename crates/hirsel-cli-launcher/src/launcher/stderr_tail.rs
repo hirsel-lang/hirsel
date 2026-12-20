@@ -57,7 +57,8 @@ impl StderrTail {
         self.watch.as_ref().map(Watch::token)
     }
 
-    pub(super) fn store_error(&self) -> Option<String> {
+    #[cfg(test)]
+    fn store_error(&self) -> Option<String> {
         let text = String::from_utf8_lossy(&self.kept);
         text.lines()
             .map(str::trim)

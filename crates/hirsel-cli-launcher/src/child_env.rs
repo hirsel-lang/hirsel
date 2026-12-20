@@ -212,10 +212,6 @@ impl Kind<'_> {
     }
 }
 
-pub fn compiler_command(program: impl AsRef<OsStr>) -> Command {
-    command(program, Kind::Compiler)
-}
-
 pub fn helper_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = command(program, Kind::Helper);
     apply_default_worker_cap(&mut command, HELPER_DEFAULT_MAX_WORKERS);

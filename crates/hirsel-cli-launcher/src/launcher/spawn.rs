@@ -821,12 +821,6 @@ pub(super) fn spawn_child(
                 16
             };
             answer = Some((tempfile::tempfile()?, limit));
-            #[cfg(hirsel_fault_laws)]
-            if dev_workdir.is_some()
-                && let Some((out, _)) = &answer
-            {
-                layout::fault_install(&mut command, &mut slots, launch, image.digest, out)?;
-            }
             command.args(&image.prefix).arg(&n_place);
             if dev_workdir.is_some() && matches!(kind, InstallKind::Class { .. }) {
                 launch_arguments(&mut command, "--hirsel-dev-install", &launch.args);

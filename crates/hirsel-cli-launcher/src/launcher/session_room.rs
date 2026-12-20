@@ -35,13 +35,6 @@ impl PoolId {
     pub fn argument(&self) -> String {
         hirsel_core_ids::hex::encode(&self.encode())
     }
-
-    pub fn from_argument(text: &str) -> Option<Self> {
-        if text.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        Self::decode(&hirsel_core_ids::hex::decode(text)?).ok()
-    }
 }
 
 impl Wire for ResolvedRoom {
