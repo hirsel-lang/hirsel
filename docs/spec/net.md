@@ -795,7 +795,7 @@ operator who must exclude one writes prefixes that leave it out.
 
 **Laws.**
 
-- [Address classification cases](../../core/std/tests/net.hirsel)
+- [Address classification cases](../../core/hosts/net/address_laws.hirsel)
 - [Public rule narrowing cases](../../core/hosts/net/laws.hirsel)
 - [Public connect and UDP laws](../../core/std/tests/net.hirsel)
 - [HTTP rebinding law](../../core/std/tests/http_fetch.hirsel)
