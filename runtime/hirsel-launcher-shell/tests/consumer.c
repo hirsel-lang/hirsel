@@ -19,7 +19,7 @@ typedef Reply (*Slot)();
 extern struct {
     char magic[16];
     W version, count, pool, code, id;
-    Slot slot[35];
+    Slot slot[36];
 } hirsel_launcher_abi;
 extern void hirsel_core_boot(char **, void *, void *);
 extern W hirsel_core_slot_laws(void);
@@ -111,6 +111,15 @@ static void processes(W dir, Result fixture) {
     script = Z("read x; printf %s \"$x\"");
     CALL(16, exe.a, dir, ARG(args), ARG(input), ARG(identity));
     reap(1, "piped");
+    // A sealed rights descriptor reaches only fd 7, named by the launcher's
+    // own pid, and ends there. A descriptor of another version never spawns.
+    List rights = TEXT("\001sealed-rights-law\n");
+    script = Z("test \"$HIRSEL_SECRET_RIGHTS\" = \"$PPID:7\" && read -r x <&7 && ! read -r y <&7 && printf %s \"$x\"");
+    CALL(35, exe.a, dir, ARG(args), ARG(rights), ARG(identity));
+    reap(1, "\001sealed-rights-law");
+    List stale = TEXT("\002sealed-rights-law\n");
+    CALL(35, exe.a, dir, ARG(args), ARG(stale), ARG(identity));
+    assert(r.tag == 1 && !r.a && !r.b);
     close(exe.a);
     List truncated = {image.p,64,64};
     CALL(0, ARG(truncated));
@@ -261,13 +270,13 @@ static void report_cases(char *stamp, char *digest) {
 
 int main(int argc, char **argv, char **envp) {
     assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI03",16));
-    assert(hirsel_launcher_abi.count == 35 && hirsel_launcher_abi.version == 1);
-    for (int i=0;i<35;i++) assert(hirsel_launcher_abi.slot[i]);
+    assert(hirsel_launcher_abi.count == 36 && hirsel_launcher_abi.version == 1);
+    for (int i=0;i<36;i++) assert(hirsel_launcher_abi.slot[i]);
     char stamp[128] = {7}, digest[32] = {42};
     W failures = hirsel_core_slot_laws();
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
     assert(!failures);
-    puts("31/31 bare Hirsel slot checks passed");
+    puts("32/32 bare Hirsel slot checks passed");
     report_cases(stamp,digest);
     hirsel_core_boot(envp,stamp,digest);
     if (argc == 2 && !strcmp(argv[1],"--report-only")) return 0;
@@ -364,6 +373,6 @@ int main(int argc, char **argv, char **envp) {
     Result fixture = r;
     assert(ok() >= 3);
     processes(root,fixture);
-    assert(used == 0x7ffffffffUL);
-    puts("35/35 table entries exercised");
+    assert(used == 0xfffffffffUL);
+    puts("36/36 table entries exercised");
 }

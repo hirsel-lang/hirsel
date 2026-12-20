@@ -36,7 +36,7 @@ Lentry:
 .globl _hirsel_launcher_abi
 _hirsel_launcher_abi:
     .ascii "HIRSEL_LSH_ABI03"
-    .quad 1, 35, Lpool, Lentry, _generation_compiler_identity
+    .quad 1, 36, Lpool, Lentry, _generation_compiler_identity
     launcher_slots
 
 .text

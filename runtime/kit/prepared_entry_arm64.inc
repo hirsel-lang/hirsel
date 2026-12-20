@@ -55,4 +55,5 @@
     slot startup_dir_metadata
     slot startup_file_metadata
     slot startup_inherit
+    slot issue_test_rights
 .endm

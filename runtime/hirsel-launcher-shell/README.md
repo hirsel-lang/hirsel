@@ -20,7 +20,7 @@ SDK symbols are resolved only on a native link. The ARM entry placeholders
 are literal addresses. The x86 binder uses a pool immediate and a rel32 jump.
 
 The second command takes a trusted prepared x86-64 ELF and its sibling
-toolchain. The test extractor verifies the 35 jumps against the source table,
+toolchain. The test extractor verifies the 36 jumps against the source table,
 restores the compiler's trap slots, and passes the code, pool and identity to
 the repository's Hirsel ELF binder. No code from the old launcher enters the
 shell. The test toolchain contains the core and task shells, descriptors,
@@ -46,7 +46,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 |---|---|
 | `--fixtures OUT` | Build all three targets and extract their symbol tables for CI. |
 | `--tables OUT` | Extract the linked symbols in compiler declaration order. |
-| `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, and check the default `hirsel test` width against `HIRSEL_MAX_JOBS` and `-j`. |
+| `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, check the default `hirsel test` width against `HIRSEL_MAX_JOBS` and `-j`, and run a sealed `Cred` law only under its matching grant. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
 
@@ -77,9 +77,18 @@ The smoke test checks raw startup refusal and a launcher-backed lookup.
 A separate wire client uses the same compiled grant table to check wrong
 instances and names outside the grant before a successful lookup.
 
+## Sealed test credentials
+
+`issue_test_rights` (slot 35) starts a selected test like `issue_piped`,
+with a complete version 1 rights descriptor instead of stdin. The launcher
+writes it to a pipe and closes the write end before spawn. The child gets
+the read end at fd 7 and `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`, the only
+form the Direct child accepts. Any other version, an empty descriptor or one
+over 64 KiB is refused before spawn.
+
 ## Compiler compute units
 
-The private ABI03 table still has 35 slots. Pass a 32-byte mutable buffer
+The private ABI03 table has 36 slots. Pass a 32-byte mutable buffer
 starting with the 16 ASCII bytes `HIRSEL_UNITS_V01` to `startup_image`
 (zero-based slot 26). On `Ok(32)`, read two little-endian u64 words at
 offsets 16 and 24. They hold the worker count (slot 11, 1–32) and the
