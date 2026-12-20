@@ -53,7 +53,8 @@ pub fn getaddrinfo(name: &CStr, capacity: usize) -> Answer {
         code => return Err(Failure::Resolver(code)),
     }
     let list = AddrInfo(head);
-    Ok(distinct_addresses(
+    let mut seen = std::collections::HashSet::new();
+    Ok(
         std::iter::successors(std::ptr::NonNull::new(list.0), |entry| {
             // SAFETY: the list owns all records until iteration is complete.
             std::ptr::NonNull::new(unsafe { entry.as_ref() }.ai_next)
@@ -72,21 +73,9 @@ pub fn getaddrinfo(name: &CStr, capacity: usize) -> Answer {
                 }
                 _ => None,
             }
-        }),
-        capacity,
-    ))
-}
-
-fn distinct_addresses(ordered: impl IntoIterator<Item = IpAddr>, capacity: usize) -> Vec<IpAddr> {
-    let mut seen = std::collections::HashSet::new();
-    ordered
-        .into_iter()
+        })
         .filter(|address| seen.insert(*address))
         .take(capacity)
-        .collect()
-}
-
-#[cfg(hirsel_fault_laws)]
-pub fn fixture_answer(ordered: impl IntoIterator<Item = IpAddr>, capacity: usize) -> Answer {
-    Ok(distinct_addresses(ordered, capacity))
+        .collect(),
+    )
 }
