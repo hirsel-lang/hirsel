@@ -1,0 +1,177 @@
+type Observer {
+    child: Proc,
+    log: Task[Result[(), String]],
+    errors: Task[Result[(), String]]
+}
+
+type Drain: send {
+    pipe: ReadHalf,
+    file: HostFile
+}
+
+fn log_stream(take job: Drain) -> Result[(), String] waits {
+    let Drain(pipe: take pipe, file: take file) = take job
+    let mut source = take pipe
+    let mut dest = take file
+    let mut buf: Bytes = list.with_capacity(8192)
+    loop {
+        list.clear(mut buf)
+        let n = host.recv_bounded(mut source, mut buf, 8192, Never)
+            ?=> |_| "cannot read observer stream"
+        if n == 0 {
+            break
+        }
+        host.write(mut dest, buf) ?=> |_| "cannot write observer log"
+    }
+    host.close(take dest) ?=> |_| "cannot close observer log"
+    Ok(())
+}
+
+fn observe_ring(m: Machine, v: Volume) -> Result[Observer, String] waits {
+    let pid = number(string.trim_ascii(utility(m, v.work, ["fuser", "mnt/s"])?))?
+    let comm = utility(m, "", ["ps", "-o", "comm=", "-p", "\(pid)"])?
+    if string.trim_ascii(comm) != "fixture" {
+        return Error("unexpected ring observer target")
+    }
+    let _ = ring_probe(v.dir, pid, v.fs)?
+    let mut cmd = machine_command(v.work, ["bpftrace", "-q", "-B", "line", "ring.bt"])
+    let Ok(
+        Spawned(take child, _, Some(take output), Some(take errors)),
+    ) = exec.spawn(m.tools, cmd) else {
+        return Error("cannot attach ring probe")
+    }
+    let error_file = host.open(v.dir, "ring.err", CreateNew) ?=> |_| "cannot create ring error log"
+    let err = task.spawn(
+        m.tasks,
+        bytes 65536,
+        Drain(pipe: take errors, file: take error_file),
+        log_stream,
+    )
+    let mut reader = take output
+    let mut first: Bytes = list.with_capacity(6)
+    let until = At(m.clock, host.mono_ns(m.clock) + 10000000000)
+    while list.len(first) < 6 {
+        let room = 6 - list.len(first)
+        if (host.recv_bounded(mut reader, mut first, room, until) ?=> |_| "ring probe timeout")
+            == 0 {
+            break
+        }
+    }
+    if first != b"READY\n" {
+        return Error("private ring probe failed to attach")
+    }
+    let mut log = host.open(v.dir, "ring.log", CreateNew) ?=> |_| "cannot create ring log"
+    host.write(mut log, first) ?=> |_| "cannot log ring startup"
+    let worker = task.spawn(
+        m.tasks,
+        bytes 65536,
+        Drain(pipe: take reader, file: take log),
+        log_stream,
+    )
+    Ok(Observer(child: take child, log: take worker, errors: take err))
+}
+
+fn stop_ring(m: Machine, mut g: Guest) -> Result[(), String] waits {
+    if let Some(
+        Observer(child: take child, log: take log, errors: take errors),
+    ) = replace(mut g.observer, None) {
+        let mut p = take child
+        let _ = exec.signal(mut p, SigInt)
+        if let Error(_) = exec.wait(mut p, At(m.clock, host.mono_ns(m.clock) + 10000000000)) {
+            let _ = exec.signal(mut p, SigKill)
+            let _ = exec.wait(mut p, At(m.clock, host.mono_ns(m.clock) + 10000000000))
+                ?=> |_| "cannot reap ring observer"
+        }
+        let Ok(Ok(())) = task.join(take log) else {
+            return Error("ring log failed")
+        }
+        let Ok(Ok(())) = task.join(take errors) else {
+            return Error("ring diagnostics failed")
+        }
+    }
+    Ok(())
+}
+
+fn first_extent(raw: String) -> Result[Option[u64], String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some(tail) = string.strip_prefix(string.trim_ascii(line), "0:") {
+            let Some((logical, physical)) = string.split_once(tail, ":") else {
+                return Ok(None)
+            }
+            let Some((start, _)) = string.split_once(logical, "..") else {
+                return Ok(None)
+            }
+            if string.trim_ascii(start) != "0" {
+                return Ok(None)
+            }
+            let Some((block, _)) = string.split_once(physical, "..") else {
+                return Ok(None)
+            }
+            return Ok(Some(number(string.trim_ascii(block))?))
+        }
+    }
+    Ok(None)
+}
+
+fn dust(m: Machine, mut v: Volume, kind: String) -> Result[String, String] waits {
+    let prefix = match kind {
+        "pack" => "p-",
+        "journal" => "j-",
+        _ => return Error("invalid dust target")
+    }
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(v.dir, mut files, Some("mnt/s")) ?=> |_| "cannot inspect dust target"
+    let mut latest = 0u64
+    let mut file = ""
+    for item in files {
+        if let Some(suffix) = string.strip_prefix(item.name, prefix) {
+            if let Ok(seq1) = number(suffix) {
+                if file == "" || seq1 > latest {
+                    latest = seq1
+                    file = clone(item.name)
+                }
+            }
+        }
+    }
+    if file == "" {
+        return Error("missing dust target")
+    }
+    let mapping = utility(m, v.work, ["filefrag", "-v", "-b4096", "mnt/s/\(file)"])?
+    let Some(block) = first_extent(mapping)? else {
+        return Ok("[]")
+    }
+    unmount(m, mut v)?
+    system_call(m, v.work, ["dmsetup", "message", clone(v.name), "0", "addbadblock", "\(block)"])?
+    system_call(m, v.work, ["dmsetup", "message", clone(v.name), "0", "enable"])?
+    let dev = "/dev/mapper/\(v.name)"
+    mount_loop(m, mut v, dev)?
+    let dd = checked(
+        m,
+        machine_command(
+            v.work,
+            [
+                "dd", "if=\(dev)",
+                "bs=4096", "skip=\(block)",
+                "count=1",
+                "iflag=direct",
+                "status=none",
+                "of=/dev/null",
+            ],
+        ),
+    )?
+    let reply = checked(m, fixture_command("\(v.work)/mnt/s", ["dump"]))?
+    if status_code(dd.termination) == 0 {
+        return Ok("[]")
+    }
+    let raw = string.lossy_utf8(reply.stdout.data)
+    if status_code(reply.termination) != 4
+        || !list.contains(["OPEN Io", "OPEN Corrupt"], string.trim_ascii(raw)) {
+        return Error("bad sector did not yield a typed Store error")
+    }
+    let diagnostic = std.json.quote(string.lossy_utf8(dd.stderr.data))
+    Ok(
+        "[{\"file\":\(std.json.quote(file)),\"block\":\(block),\"device\":\(diagnostic),\"store\":\(std.json.quote(raw))}]",
+    )
+}

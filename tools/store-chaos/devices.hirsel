@@ -1,0 +1,300 @@
+type Machine {
+    root: Dir,
+    clock: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    random: Random,
+    base: String
+}
+
+fn machine_command(path: String, argv: List[String]) -> Launch {
+    let mut args1: List[Bytes] = [b"--"]
+    for word in argv {
+        list.push(mut args1, clone(string.as_bytes(word)))
+    }
+    Launch(
+        program: "system",
+        dir: "guest",
+        path: clone(path),
+        args: take args1,
+        env: [],
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+}
+
+fn checked(m: Machine, cmd: Launch) -> Result[std.exec.Output, String] waits {
+    let result1 = std.exec.output(m.tasks, m.tools, cmd, bytes 4194304, bytes 1048576, Never)
+        ?=> |_| "cannot execute guest utility"
+    if result1.stdout.truncated || result1.stderr.truncated {
+        return Error("guest command output truncated")
+    }
+    Ok(take result1)
+}
+
+fn utility(m: Machine, path: String, argv: List[String]) -> Result[String, String] waits {
+    let output = checked(m, machine_command(path, argv))?
+    let Exited(0) = output.termination else {
+        return Error("\(argv[0]): \(string.lossy_utf8(output.stderr.data))")
+    }
+    Ok(string.lossy_utf8(output.stdout.data))
+}
+
+fn system_call(m: Machine, path: String, argv: List[String]) -> Result[(), String] waits {
+    let _ = utility(m, path, argv)?
+    Ok(())
+}
+
+type Volume {
+    work: String,
+    dir: Dir,
+    fs: String,
+    options: String,
+    name: String,
+    blocks: u64,
+    loops: List[String],
+    mapped: bool,
+    mounted: bool,
+    replay: String,
+    window: String,
+    cuts: List[String]
+}
+
+fn new_volume(m: Machine, fs: String) -> Result[Volume, String] waits {
+    if !list.contains(["delalloc", "nodelalloc", "xfs"], fs) {
+        return Error("unsupported filesystem")
+    }
+    let mut work = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut work, "chaos-")
+    let dir = std.dir.create_temp(m.root, mut work) ?=> |_| "cannot create cell directory"
+    let xfs = fs == "xfs"
+    Ok(Volume(
+        name: "hirsel-\(work)",
+        work: take work,
+        dir: dir,
+        fs: if xfs {
+            "xfs"
+        } else {
+            "ext4"
+        },
+        options: if xfs {
+            "nouuid"
+        } else {
+            clone(fs)
+        },
+        blocks: 0,
+        loops: [],
+        mapped: false,
+        mounted: false,
+        replay: "",
+        window: "",
+        cuts: [],
+    ))
+}
+
+fn attach_loop(m: Machine, v: Volume, file: String) -> Result[String, String] waits {
+    let raw = utility(m, v.work, ["losetup", "--find", "--show", clone(file)])?
+    let dev = string.trim_ascii(raw)
+    let Some(suffix) = string.strip_prefix(dev, "/dev/loop") else {
+        return Error("invalid loop device")
+    }
+    let _ = number(suffix)?
+    Ok(clone(dev))
+}
+
+fn mount_loop(m: Machine, mut v: Volume, device: String) -> Result[(), String] waits {
+    system_call(
+        m,
+        v.work,
+        ["mount", "-t", clone(v.fs), "-o", clone(v.options), clone(device), "mnt"],
+    )?
+    v.mounted = true
+    Ok(())
+}
+
+fn unmount(m: Machine, mut v: Volume) -> Result[(), String] waits {
+    if v.mounted {
+        system_call(m, v.work, ["umount", "mnt"])?
+        v.mounted = false
+    }
+    Ok(())
+}
+
+fn close_replay(m: Machine, mut v: Volume) -> Result[(), String] waits {
+    unmount(m, mut v)?
+    if v.replay != "" {
+        system_call(m, v.work, ["losetup", "-d", clone(v.replay)])?
+        v.replay = ""
+    }
+    Ok(())
+}
+
+fn unmap(m: Machine, mut v: Volume) -> Result[(), String] waits {
+    if v.mapped {
+        system_call(m, v.work, ["dmsetup", "remove", "--retry", clone(v.name)])?
+        v.mapped = false
+    }
+    Ok(())
+}
+
+fn release_volume(m: Machine, mut v: Volume) -> Result[(), String] waits {
+    close_replay(m, mut v)?
+    unmap(m, mut v)?
+    while !list.is_empty(v.loops) {
+        let dev = clone(v.loops[list.len(v.loops) - 1])
+        system_call(m, v.work, ["losetup", "-d", take dev])?
+        let _ = list.pop(mut v.loops)
+    }
+    std.dir.remove_all(m.root, v.work) ?=> |_| "cannot remove released volume"
+    Ok(())
+}
+
+fn copy_sparse(m: Machine, v: Volume, from: String, to: String) -> Result[(), String] waits {
+    system_call(m, v.work, ["cp", "--reflink=auto", "--sparse=always", clone(from), clone(to)])
+}
+
+fn make_volume(m: Machine, mut v: Volume, fault: String) -> Result[(), String] waits {
+    std.dir.create_dir(v.dir, "mnt") ?=> |_| "cannot create mount directory"
+    let xfs = v.fs == "xfs"
+    let size = if xfs {
+        402653184u64
+    } else {
+        67108864u64
+    }
+    system_call(m, v.work, ["truncate", "-s", "\(size)", "data"])?
+    if xfs {
+        system_call(m, v.work, ["mkfs.xfs", "-q", "-f", "-K", "data"])?
+    } else {
+        system_call(
+            m,
+            v.work,
+            [
+                "mkfs.ext4",
+                "-q",
+                "-F",
+                "-m",
+                "0",
+                "-E",
+                "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
+                "data",
+            ],
+        )?
+    }
+    let mut f = host.open(v.dir, "data", Append) ?=> |_| "cannot open device sentinel"
+    let mut zero: Bytes = list.with_capacity(4096)
+    list.fill(mut zero, 4096, 0u8)
+    host.write(mut f, zero) ?=> |_| "cannot append sentinel"
+    host.close(take f) ?=> |_| "cannot close sentinel"
+    v.blocks = (size + 4096) / 512
+    let dev = attach_loop(m, v, "data")?
+    list.push(mut v.loops, clone(dev))
+    let mut table = "linear \(dev) 0"
+    if fault == "log-writes" {
+        copy_sparse(m, v, "data", "base")?
+        system_call(m, v.work, ["truncate", "-s", "96M", "writes"])?
+        let log = attach_loop(m, v, "writes")?
+        table = "log-writes \(dev) \(log)"
+        list.push(mut v.loops, take log)
+    } else if string.starts_with(fault, "dust-") {
+        table = "dust \(dev) 0 4096"
+    }
+    system_call(
+        m,
+        v.work,
+        ["dmsetup", "create", clone(v.name), "--table", "0 \(v.blocks) \(table)"],
+    )?
+    v.mapped = true
+    let path = "/dev/mapper/\(v.name)"
+    mount_loop(m, mut v, path)?
+    std.dir.create_dir(v.dir, "mnt/s") ?=> |_| "cannot create Store on loop device"
+    Ok(())
+}
+
+fn switch_table(m: Machine, v: Volume, feature: String) -> Result[(), String] waits {
+    let table = if feature == "" {
+        "linear \(v.loops[0]) 0"
+    } else {
+        "flakey \(v.loops[0]) 0 0 3600 1 \(feature)"
+    }
+    system_call(m, v.work, ["dmsetup", "suspend", "--noflush", "--nolockfs", clone(v.name)])?
+    let load1 = system_call(
+        m,
+        v.work,
+        ["dmsetup", "load", clone(v.name), "--table", "0 \(v.blocks) \(table)"],
+    )
+    system_call(m, v.work, ["dmsetup", "resume", clone(v.name)])?
+    take load1
+}
+
+fn device_mark(m: Machine, v: Volume, tag: String) -> Result[(), String] waits {
+    system_call(m, v.work, ["dmsetup", "message", clone(v.name), "0", "mark", clone(tag)])
+}
+
+fn drop_witness(m: Machine, v: Volume) -> Result[String, String] waits {
+    let offset = v.blocks / 8 - 1
+    let mut sample: Bytes = list.with_capacity(4096)
+    list.fill(mut sample, 4096, 0u8)
+    host.random(m.random, mut sample)
+    std.file.write(v.dir, "sample", sample) ?=> |_| "cannot stage sentinel"
+    system_call(
+        m,
+        v.work,
+        [
+            "dd",
+            "if=sample", "of=/dev/mapper/\(v.name)",
+            "bs=4096", "seek=\(offset)",
+            "oflag=direct",
+            "conv=notrunc",
+            "status=none",
+        ],
+    )?
+    system_call(
+        m,
+        v.work,
+        [
+            "dd", "if=\(v.loops[0])",
+            "of=actual",
+            "bs=4096", "skip=\(offset)",
+            "iflag=direct",
+            "count=1",
+            "status=none",
+        ],
+    )?
+    let actual = contents(v.dir, "actual")?
+    if list.len(actual) != 4096 {
+        return Error("short sentinel read")
+    }
+    for b in actual {
+        if b != 0 {
+            return Error("drop_writes changed the sentinel")
+        }
+    }
+    Ok(
+        "{\"dm\":\"flakey\",\"feature\":\"drop_writes\",\"completed_bytes\":4096,\"underlying_changed\":false}",
+    )
+}
+
+fn finish_log(m: Machine, mut v: Volume, window1: String) -> Result[String, String] waits {
+    device_mark(m, v, "end-window")?
+    unmount(m, mut v)?
+    unmap(m, mut v)?
+    v.window = clone(window1)
+    let raw = disk(v.dir, window1, None)?
+    v.cuts = checkpoint_cuts("{\"cases\":\(raw)}")?
+    Ok(take raw)
+}
+
+fn open_replay(m: Machine, mut v: Volume, cut: String) -> Result[(), String] waits {
+    let mut index = 0u64
+    while index < list.len(v.cuts) && v.cuts[index] != cut {
+        index += 1
+    }
+    if index == list.len(v.cuts) {
+        return Error("unexpected replay cut")
+    }
+    close_replay(m, mut v)?
+    copy_sparse(m, v, "base", "replay")?
+    let _ = disk(v.dir, v.window, Some(index))?
+    let dev = attach_loop(m, v, "replay")?
+    v.replay = clone(dev)
+    mount_loop(m, mut v, dev)
+}

@@ -1,0 +1,176 @@
+fn close_cell(m: Machine, mut g: Guest) -> Result[String, String] waits {
+    let mut result1: Result[(), String] = Ok(())
+    if let Some(take volume) = replace(mut g.current, None) {
+        let mut v = take volume
+        result1 = stop_writer(m, v, mut g)
+        let ring = stop_ring(m, mut g)
+        release_volume(m, mut v)?
+        ring?
+    }
+    if let Some(take source) = replace(mut g.source, None) {
+        let mut v = take source
+        release_volume(m, mut v)?
+    }
+    result1?
+    Ok("{}")
+}
+
+fn operate(
+    m: Machine,
+    mut v: Volume,
+    mut g: Guest,
+    a: List[String],
+) -> Result[String, String] waits {
+    match a[0] {
+        "tx" if list.len(a) == 2 || list.len(a) == 4 => {
+            let op: u8 = int.parse(a[1]) ?=> |_| "invalid transaction byte"
+            let flags = list.len(a) == 4
+            guest_transaction(m, v, mut g, op, flags && a[2] == "true", flags && a[3] == "true")
+        },
+        "arm" => arm(m, v, mut g),
+        "cold" => cold(m, mut v, mut g),
+        "image" if list.len(a) == 2 => {
+            if a[1] != "null" {
+                open_replay(m, mut v, a[1])?
+            }
+            image_data(v.dir, "mnt/s")
+        },
+        "seed" if list.len(a) == 2 => recovery_seed(m, mut v, mut g, a[1]),
+        "recover" => recover_open(m, v, mut g),
+        "observed" => {
+            device_mark(m, v, "open-reply")?
+            Ok("null")
+        },
+        "continuation" if list.len(a) == 3 => {
+            let mut rows: List[String] = []
+            for i in 1u64 .. 3 {
+                let op: u8 = int.parse(a[i]) ?=> |_| "invalid continuation byte"
+                list.push(mut rows, guest_reply(m, v, mut g, op)?)
+            }
+            disk_json(rows)
+        },
+        "finish_recovery" => {
+            device_mark(m, v, "continued")?
+            stop_writer(m, v, mut g)?
+            let cuts = finish_log(m, mut v, "recovery")?
+            region r {
+                let doc = std.json.parse(r, g.evidence) ?=> |_| "missing recovery report"
+                let events = std.json.array_field(doc, "events") ?=> |_| "missing recovery events"
+                return Ok("{\"cases\":\(cuts),\"events\":\(json(events))}")
+            }
+        },
+        "dump" => Ok(std.json.quote(plain_fixture(m, "\(v.work)/mnt/s", "dump")?)),
+        "witness" => {
+            stop_ring(m, mut g)?
+            witness(v.dir, g.fault, g.evidence)
+        },
+        "dust" if list.len(a) == 2 => dust(m, mut v, a[1]),
+        "damage" if list.len(a) == 3 => damage(v.dir, number(a[1])?, number(a[2])?),
+        _ => Error("unknown guest request"),
+    }
+}
+
+fn guest_words(raw: String) -> Result[List[String], String] {
+    let mut a: List[String] = []
+    region r {
+        let Arr(items) = std.json.parse(r, raw) ?=> |_| "invalid guest request" else {
+            return Error("expected guest array")
+        }
+        for item in items {
+            if let Some(word) = std.json.as_text(item) {
+                list.push(mut a, clone(word))
+            } else {
+                list.push(mut a, json(item))
+            }
+        }
+    }
+    if list.is_empty(a) {
+        return Error("missing guest operation")
+    }
+    Ok(take a)
+}
+
+fn dispatch(m: Machine, mut g: Guest, raw: String) -> Result[String, String] waits {
+    let a = guest_words(raw)?
+    if a[0] == "close" {
+        return close_cell(m, mut g)
+    }
+    if a[0] == "setup" && list.len(a) == 3 {
+        return setup_cell(m, mut g, a[1], a[2])
+    }
+    let Some(take volume) = replace(mut g.current, None) else {
+        return Error("no active volume")
+    }
+    let mut v = take volume
+    let response1 = operate(m, mut v, mut g, a)
+    g.current = Some(take v)
+    take response1
+}
+
+fn serve_guest(m: Machine, mut g: Guest, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    let mut stream = std.io.buffered_input(Stdin(input), 65536)
+    loop {
+        let mut raw: Bytes = []
+        if !(std.io.read_until_lf(mut stream, mut raw) ?=> |_| "guest disconnected") {
+            break
+        }
+        let request1 = string.from_utf8(take raw) ?=> |_| "invalid guest input"
+        let reply = match dispatch(m, mut g, request1) {
+            Ok(data) => "{\"ok\":\(data)}\n",
+            Error(why) => "{\"error\":\(std.json.quote(why))}\n",
+        }
+        stdout.write(out, reply) ?=> |_| "guest channel closed"
+    }
+    Ok(())
+}
+
+pub fn linux_guest(
+    argv: Args,
+    root: Dir,
+    c: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    random: Random,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(base) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let m = Machine(
+        root: root,
+        clock: c,
+        tools: tools,
+        tasks: tasks,
+        random: random,
+        base: clone(base),
+    )
+    let mut g = Guest(
+        fault: "",
+        recovery: false,
+        current: None,
+        source: None,
+        writer: None,
+        floor: "",
+        torn: "",
+        evidence: "",
+        observer: None,
+        reactor: if let Some(option1) = args.get(argv, 1) {
+            clone(option1)
+        } else {
+            ""
+        },
+    )
+    let result1 = serve_guest(m, mut g, input, out)
+    let cleanup = close_cell(m, mut g)
+    if let Error(why) = cleanup {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    if let Error(why) = result1 {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

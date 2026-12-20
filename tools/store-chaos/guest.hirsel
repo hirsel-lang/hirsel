@@ -1,0 +1,334 @@
+type Guest {
+    fault: String,
+    recovery: bool,
+    current: Option[Volume],
+    source: Option[Volume],
+    writer: Option[Writer],
+    floor: String,
+    torn: String,
+    evidence: String,
+    observer: Option[Observer],
+    reactor: String
+}
+
+fn kernel_target(fault: String) -> Result[String, String] {
+    match fault {
+        "dust-pack" | "dust-journal" => Ok("dust"),
+        "flakey-eio" | "flakey-drop" => Ok("flakey"),
+        "log-writes" => Ok("log-writes"),
+        "damage-D6"
+            | "space-journal"
+            | "space-pack"
+            | "space-manifest"
+            | "space-rename"
+            | "ring" => Ok("linear"),
+        _ => Error("unknown Linux fault"),
+    }
+}
+
+fn support(m: Machine, fault: String, kernel: String) -> Result[String, String] waits {
+    let name = kernel_target(fault)?
+    let module = if name == "log-writes" {
+        "log_writes"
+    } else {
+        clone(name)
+    }
+    let _ = checked(m, machine_command("", ["modprobe", "dm_\(module)"]))?
+    let targets = utility(m, "", ["dmsetup", "targets"])?
+    let mut at = 0u64
+    let mut found = false
+    while let Some((line, next)) = string.next_line(targets, at) {
+        at = next
+        if string.starts_with(line, "\(name) ") || string.starts_with(line, "\(name)\t") {
+            found = true
+        }
+    }
+    if !found {
+        return Ok("unavailable dm-\(name)")
+    }
+    if fault == "ring" {
+        let Some((major, suffix)) = string.split_once(kernel, ".") else {
+            return Error("invalid kernel")
+        }
+        let Some((minor, _)) = string.split_once(suffix, ".") else {
+            return Error("invalid kernel")
+        }
+        if number(major)? < 6 || (number(major)? == 6 && number(minor)? < 13) {
+            return Ok("\(kernel) selects epoll")
+        }
+        let check = checked(m, machine_command("", ["bpftrace", "--version"]))?
+        if status_code(check.termination) != 0 {
+            return Ok("bpftrace required for native ring CQEs")
+        }
+    }
+    Ok("")
+}
+
+fn setup_cell(m: Machine, mut g: Guest, fs: String, fault: String) -> Result[String, String] waits {
+    if option.is_some(g.current) {
+        return Error("previous cell remains active")
+    }
+    let kernel = string.from(string.trim_ascii(utility(m, "", ["uname", "-r"])?))
+    let why = support(m, fault, kernel)?
+    if why != "" {
+        return Ok("{\"reason\":\(std.json.quote(why))}")
+    }
+    g.evidence = ""
+    g.fault = clone(fault)
+    g.recovery = fs == "delalloc" && fault == "log-writes"
+    g.current = Some(new_volume(m, fs)?)
+    if let Some(mut v) = g.current {
+        make_volume(m, mut v, fault)?
+    }
+    let Some(v) = g.current else {
+        return Error("missing volume")
+    }
+    let reply = plain_fixture(m, "\(v.work)/mnt/s", "init")?
+    let Some(version) = string.strip_prefix(string.trim_ascii(reply), "BASE ") else {
+        return Error("invalid fixture base")
+    }
+    let backend = match g.reactor {
+        "epoll" => "Epoll",
+        "auto" => "Auto",
+        "io_uring" => "IoUring",
+        "" => if fault == "ring" {
+            "Auto"
+        } else {
+            "Epoll"
+        },
+        _ => return Error("unknown reactor"),
+    }
+    let settings = "host_v1.Network(udp: Some(UdpSettings(backend: Some(\(backend)))))"
+    std.file.write(v.dir, "network.hdata", string.as_bytes(settings))
+        ?=> |_| "cannot write network settings"
+    let private1 = string.starts_with(fault, "space-") || fault == "ring"
+    let mut words1: List[String] = []
+    if fault != "ring" {
+        for arg in [
+            "strace",
+            "-D",
+            "-f",
+            "-yy",
+            "-s",
+            "128",
+            "-o", "\(m.base)/\(v.work)/syscalls",
+            "-e",
+            "trace=openat,openat2,close,pwrite64,pwritev,pwritev2,write,fsync,fdatasync,renameat,renameat2", "\(m.base)/fixture",
+        ] {
+            list.push(mut words1, clone(arg))
+        }
+    }
+    if private1 {
+        list.push(mut words1, "--hirsel-fault-disk=stdio")
+    }
+    list.push(mut words1, "serve")
+    let path = "\(v.work)/mnt/s"
+    let mut cmd = if fault == "ring" {
+        fixture_command(path, words1)
+    } else {
+        machine_command(path, words1)
+    }
+    cmd.env = [("HIRSEL_NETWORK_SETTINGS", string.into_bytes("\(m.base)/\(v.work)/network.hdata"))]
+    let mut writer = start_writer(m, path, v.fs, fault, private1, take cmd)?
+    let _ = read_rows(m, "\(v.work)/mnt", mut writer, true)?
+    if fault == "ring" {
+        g.observer = Some(observe_ring(m, v)?)
+    }
+    g.writer = Some(take writer)
+    Ok("{\"base\":\(number(version)?),\"kernel\":\(std.json.quote(kernel))}")
+}
+
+fn stop_writer(m: Machine, v: Volume, mut g: Guest) -> Result[(), String] waits {
+    if let Some(take writer) = replace(mut g.writer, None) {
+        let mut w = take writer
+        let _ = drain_writer(m, "\(v.work)/mnt", mut w, true)?
+        if w.private1 {
+            let raw = disk_finish(w.state)?
+            if w.fill != "" {
+                let Some(rest) = string.strip_prefix(raw, "{") else {
+                    return Error("invalid disk report")
+                }
+                g.evidence = "{\"fill\":\(w.fill),\(rest)"
+            } else {
+                g.evidence = take raw
+            }
+        }
+    }
+    Ok(())
+}
+
+fn guest_reply(m: Machine, v: Volume, mut g: Guest, op: u8) -> Result[String, String] waits {
+    let Some(take writer) = replace(mut g.writer, None) else {
+        return Error("no fixture writer")
+    }
+    let mut w = take writer
+    let sent = send_op(m, mut w, op)
+    let reply = read_rows(m, "\(v.work)/mnt", mut w, false)
+    let done = w.done
+    g.writer = Some(take w)
+    if !done {
+        sent?
+    }
+    take reply
+}
+
+fn guest_transaction(
+    m: Machine,
+    v: Volume,
+    mut g: Guest,
+    op: u8,
+    ambiguous: bool,
+    crash: bool,
+) -> Result[String, String] waits {
+    let raw = guest_reply(m, v, mut g, op)?
+    if g.recovery && op == 2 {
+        g.floor = clone(raw)
+    }
+    if g.recovery && ambiguous {
+        let a = frame(g.floor)?
+        let b = frame(raw)?
+        let seed = std.dir.narrow(v.dir, "torn") ?=> |_| "missing torn Store"
+        g.torn = tear(contents(v.dir, "mnt/s/j-\(a.0)")?, seed, a.0, a.1, b.0, b.1)?
+    }
+    if crash {
+        stop_writer(m, v, mut g)?
+    }
+    if ambiguous {
+        return Ok("\"\"")
+    }
+    Ok(std.json.quote(raw))
+}
+
+fn arm(m: Machine, v: Volume, mut g: Guest) -> Result[String, String] waits {
+    if let Some(mut writer) = g.writer {
+        if writer.private1 {
+            writer.armed = true
+        }
+    }
+    if g.fault == "log-writes" {
+        if g.recovery {
+            system_call(m, v.work, ["cp", "-a", "mnt/s", "torn"])?
+        }
+        device_mark(m, v, "ack-floor")?
+    } else if g.fault == "flakey-drop" {
+        stop_writer(m, v, mut g)?
+        switch_table(m, v, "drop_writes")?
+        return drop_witness(m, v)
+    } else if g.fault == "flakey-eio" {
+        switch_table(m, v, "error_writes")?
+    } else if g.fault == "damage-D6" {
+        host.sleep_until(m.clock, host.mono_ns(m.clock) + 50000000)
+    }
+    Ok("{}")
+}
+
+fn cold(m: Machine, mut v: Volume, mut g: Guest) -> Result[String, String] waits {
+    stop_writer(m, v, mut g)?
+    if g.fault == "log-writes" {
+        let cases1 = finish_log(m, mut v, "checkpoint")?
+        return Ok("{\"cases\":\(cases1)}")
+    }
+    if string.starts_with(g.fault, "flakey-") {
+        switch_table(m, v, "")?
+    }
+    match host.remove(v.dir, "mnt/fill") {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => return Error("cannot remove pressure fill"),
+    }
+    unmount(m, mut v)?
+    let device = "/dev/mapper/\(v.name)"
+    mount_loop(m, mut v, device)?
+    Ok("{}")
+}
+
+fn image_data(dir: Dir, path: String) -> Result[String, String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(dir, mut entries, Some(clone(path))) ?=> |_| "cannot list cold Store"
+    let mut text1 = "{"
+    for entry in entries {
+        if let File = entry.kind {
+            let bytes1 = contents(dir, "\(path)/\(entry.name)")?
+            let mut packed: Bytes = []
+            std.flate.encode(mut packed, Gzip, bytes1, option.unwrap(std.flate.checked_level(1)))
+            if text1 != "{" {
+                string.push(mut text1, ",")
+            }
+            string.push(mut text1, "\(std.json.quote(entry.name)):\"")
+            std.base64.encode(mut text1, packed)
+            string.push(mut text1, "\"")
+        }
+    }
+    Ok("\(text1)}")
+}
+
+fn recovery_seed(
+    m: Machine,
+    mut v: Volume,
+    mut g: Guest,
+    split: String,
+) -> Result[String, String] waits {
+    if !g.recovery {
+        return Error("unexpected recovery seed")
+    }
+    if option.is_none(g.source) {
+        g.source = Some(replace(mut v, new_volume(m, "delalloc")?))
+    } else {
+        release_volume(m, mut v)?
+        v = new_volume(m, "delalloc")?
+    }
+    if let Some(mut src) = g.source {
+        let mut path = "torn"
+        if split != "null" {
+            open_replay(m, mut src, split)?
+            path = "mnt/s"
+        }
+        make_volume(m, mut v, "log-writes")?
+        system_call(m, v.work, ["cp", "-a", "\(m.base)/\(src.work)/\(path)/.", "mnt/s"])?
+        system_call(m, v.work, ["sync", "-f", "mnt/s"])?
+        let native = if split == "null" {
+            clone(g.torn)
+        } else {
+            clone(split)
+        }
+        let content = image_data(v.dir, "mnt/s")?
+        return Ok("{\"image\":\(content),\"native\":\(native)}")
+    }
+    Error("missing seed source")
+}
+
+fn recover_open(m: Machine, v: Volume, mut g: Guest) -> Result[String, String] waits {
+    let path = "\(v.work)/mnt/s"
+    let mut cmd = fixture_command(path, ["--hirsel-fault-disk=stdio", "serve", "recover"])
+    let Some(src) = g.source else {
+        return Error("missing recovery source")
+    }
+    cmd.env = [("HIRSEL_NETWORK_SETTINGS", string.into_bytes("\(m.base)/\(src.work)/network.hdata"))]
+    device_mark(m, v, "open-start")?
+    let mut w = start_writer(m, path, v.fs, "observe", true, take cmd)?
+    let dump1 = read_rows(m, "\(v.work)/mnt", mut w, true)?
+    device_mark(m, v, "open-ready")?
+    g.writer = Some(take w)
+    Ok(std.json.quote(dump1))
+}
+
+fn damage(d: Dir, segment: u64, end: u64) -> Result[String, String] waits {
+    let journal = "mnt/s/j-\(segment)"
+    let raw = contents(d, "\(journal).end")?
+    if list.len(raw) < 96 {
+        return Error("truncated journal end")
+    }
+    let covered: u64 = list.word_le(raw, 88)
+    if covered >= end {
+        return Ok("{}")
+    }
+    let mut file = host.open(d, journal, ReadWrite) ?=> |_| "cannot open journal"
+    let mut buf: Bytes = list.with_capacity(1)
+    if (host.read_at(mut file, end - 1, mut buf) ?=> |_| "cannot read frame") != 1 {
+        return Error("acked frame past file")
+    }
+    buf[0] = buf[0] ^ 1u8
+    host.write_at(mut file, end - 1, buf) ?=> |_| "cannot flip frame"
+    host.sync(mut file) ?=> |_| "cannot sync damage"
+    host.close(take file) ?=> |_| "cannot close journal"
+    Ok("{\"segment\":\(segment),\"covered\":\(covered),\"synced_end\":\(end),\"flip\":\(end-1)}")
+}

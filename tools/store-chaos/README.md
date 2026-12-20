@@ -5,7 +5,7 @@ The native `store-chaos` executable records the two-key workload and checks its 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p target
-"$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o target/store-chaos
+"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --backend direct --no-debug-bundle -o target/store-chaos
 "$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs --grant Stdout -j 2
 "$HIRSEL" test tools/store-chaos/stage --frozen --backend direct --all --grant Fs --grant Stdin --grant Stdout -j 2
 python3 -B tools/store-chaos/test_harness.py
@@ -38,7 +38,7 @@ work=$(mktemp -d target/bucket-fixture.XXXXXXXX)
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
 "$DRIVER" build "$work/src/store" --frozen --package-store core/vendor "${args[@]}" -o "$work/bucket"
-"$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o "$work/store-chaos"
+"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --backend direct --no-debug-bundle -o "$work/store-chaos"
 mv "$work/bucket" "$work/store-chaos" "$BIN/"
 ```
 
@@ -83,9 +83,9 @@ mapfile -t args <"$work/args"
   --no-debug-bundle "${args[@]}" -o "$work/fixture"
 ```
 
-Linux and APFS launch `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
+APFS launches `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
 
-The host passes the socket to the fixture and handles any request to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
+The APFS host passes the socket to the fixture. The Linux guest sends the same plan on standard input and reads receipts from standard error while draining regular fixture replies from standard output. Each host handles requests to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
 
 ## APFS publication and crash recovery
 
@@ -95,7 +95,18 @@ Use `qualification` for one cycle on shard 0 or `deep` for three shards of at le
 
 ## Linux replay
 
-Run `python3 -B tools/store-chaos/recover.py linux GUEST_COMMAND ...` with the command that starts `linux_guest.py` inside a disposable guest. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The host forwards guest calls and verifies preserved copies with `hirsel store verify`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
+Use a disposable Linux guest with private mounts and loop devices. Transfer the fixture and `controller` sources from the disk build. In that directory, use the guest's native compiler to pin its utilities and fixture and build the worker. On a matching Linux architecture the staged `verifier/hirsel` can serve as the compiler.
+
+```bash
+set -e
+"$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/guest_policy --grant ReadOnlyDir=/usr/bin --dir . --grant Stderr -o guest-policy
+./guest-policy "$PWD"
+grant="guest.hdata system,fixture"
+"$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/linux_guest --grant Tasks --grant Random --grant Clock --dir . --grant Stdin --grant Stdout --grant Stderr --grant "Exec=$grant" -o guest
+./guest "--hirsel-exec=$grant" "$PWD"
+```
+
+The last command runs as root inside the guest. It takes an optional reactor argument (`auto`, `epoll` or `io_uring`). Run `python3 -B tools/store-chaos/recover.py linux GUEST_COMMAND ...` on the host with a guest command that starts this worker and forwards its standard streams. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The host forwards guest calls and verifies preserved copies with `hirsel store verify`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
 
 The guest runs `ring-probe PID FILESYSTEM` to generate the io_uring probe for the fixture. It launches bpftrace and saves the kernel events in `ring.log`. For space faults, `witness FAULT` matches that log or the `syscalls` trace against the held operation and disk completions on standard input. A ring witness requires a positive write followed by ENOSPC on the same journal. The exhausted journal may be a successor of the held segment.
 

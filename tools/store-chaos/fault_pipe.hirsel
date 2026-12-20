@@ -1,0 +1,377 @@
+type Writer {
+    child: Proc,
+    input: Option[WriteHalf],
+    output: ReadHalf,
+    errors: ReadHalf,
+    buffer: Bytes,
+    frames: Bytes,
+    echo: bool,
+    done: bool,
+    drained: bool,
+    armed: bool,
+    private1: bool,
+    state: DiskState,
+    fill: String
+}
+
+fn status_code(t: Termination) -> i64 {
+    match t {
+        Exited(n) => int.widen(n),
+        Signalled(n) => -(int.widen(n) : i64)
+    }
+}
+
+fn fixture_command(path: String, argv: List[String]) -> Launch {
+    let mut args1: List[Bytes] = []
+    for arg in argv {
+        list.push(mut args1, clone(string.as_bytes(arg)))
+    }
+    Launch(
+        program: "fixture",
+        dir: "guest",
+        path: clone(path),
+        args: take args1,
+        env: [],
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+}
+
+fn plain_fixture(m: Machine, path: String, mode: String) -> Result[String, String] waits {
+    let raw = checked(m, fixture_command(path, [clone(mode)]))?
+    if status_code(raw.termination) != 0 {
+        return Error("fixture \(mode) failed: \(string.lossy_utf8(raw.stderr.data))")
+    }
+    Ok(string.lossy_utf8(raw.stdout.data))
+}
+
+fn mount_stat(m: Machine, path: String, file: String) -> Result[(u64, u64), String] waits {
+    let raw = if target.os == (Macos : target.Os) {
+        utility(m, path, ["stat", "-f", "%d %i", clone(file)])?
+    } else {
+        utility(m, path, ["stat", "-c", "%d %i", clone(file)])?
+    }
+    let Some((device, inode)) = string.split_once(string.trim_ascii(raw), " ") else {
+        return Error("invalid inode identity")
+    }
+    Ok((number(device)?, number(inode)?))
+}
+
+fn control_bytes(c: Clock, mut w: Writer, data: Bytes) -> Result[(), String] waits {
+    let Some(take pipe) = replace(mut w.input, None) else {
+        return Error("fixture input closed")
+    }
+    let mut dest = take pipe
+    let result1 = std.net.send_all(mut dest, data, b"", At(c, host.mono_ns(c) + 300000000000))
+    w.input = Some(take dest)
+    result1 ?=> |_| "cannot send fixture control"
+    Ok(())
+}
+
+fn start_writer(
+    m: Machine,
+    path: String,
+    fs: String,
+    fault: String,
+    private1: bool,
+    take launch: Launch,
+) -> Result[Writer, String] waits {
+    let (device, inode) = mount_stat(m, path, ".")?
+    let mut data: Bytes = list.with_capacity(8)
+    list.fill(mut data, 8, 0u8)
+    host.random(m.random, mut data)
+    let plan = disk_plan(
+        fs,
+        if private1 {
+            clone(fault)
+        } else {
+            "observe"
+        },
+        order.max(1u64, list.word_le(data, 0)),
+        device,
+        inode,
+    )?
+    let mut cmd = take launch
+    cmd.io = Streams(stdin: Piped, stdout: Piped, stderr: Piped)
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), Some(take errors)),
+    ) = exec.spawn(m.tools, cmd) else {
+        return Error("failed to start fixture")
+    }
+    let mut w = Writer(
+        child: take child,
+        input: Some(take input),
+        output: take output,
+        errors: take errors,
+        buffer: [],
+        frames: [],
+        echo: false,
+        done: false,
+        drained: false,
+        armed: false,
+        private1: private1,
+        state: disk_state(plan),
+        fill: "",
+    )
+    if private1 {
+        control_bytes(m.clock, mut w, plan_bytes(m.root, "fixture", plan)?)?
+    }
+    Ok(take w)
+}
+
+fn fill_blocks(
+    mut file: HostFile,
+    chunks: List[u64],
+    apfs: bool,
+) -> Result[(u64, u64), String] waits {
+    let mut count = 0u64
+    for round in 1u64 .. 33 {
+        let start = count
+        for size in chunks {
+            let mut block: Bytes = list.with_capacity(size)
+            list.fill(mut block, size, 0u8)
+            if apfs {
+                block[0] = 1
+            }
+            loop {
+                match host.write(mut file, block) {
+                    Ok(()) => {
+                        count += size
+                    },
+                    Error(WriteError(error: NoSpace, written: n)) => {
+                        count += n
+                        break
+                    },
+                    Error(_) => return Error("disposable fill failed before ENOSPC"),
+                }
+            }
+        }
+        match host.sync(mut file) {
+            Ok(()) => {},
+            Error(NoSpace) => return Ok((count, round)),
+            Error(_) => return Error("cannot sync volume filler"),
+        }
+        if !apfs || start == count {
+            return Ok((count, round))
+        }
+    }
+    Error("APFS fill did not converge")
+}
+
+fn fill_mount(
+    m: Machine,
+    path: String,
+    store: String,
+    request1: FillRequest,
+    apfs: bool,
+) -> Result[(String, String), String] waits {
+    let (device, _) = mount_stat(m, path, ".")?
+    let (parent, _) = mount_stat(m, path, "..")?
+    if device != request1.device
+        || device == parent
+        || !std.path.is_name(request1.source)
+        || mount_stat(m, path, "\(store)/\(request1.source)")? != (device, request1.inode) {
+        return Error("wrong disk hold or mount identity")
+    }
+    let mut file = host.open(m.root, "\(path)/fill", CreateNew)
+        ?=> |_| "cannot create pressure file"
+    let held = host.stat_file(mut file) ?=> |_| "cannot stat pressure file"
+    if mount_stat(m, path, "fill")? != (device, held.inode)
+        || mount_stat(m, path, ".")?.0 != device {
+        return Error("wrong filler mount")
+    }
+    let (count, rounds) = fill_blocks(mut file, request1.chunks, apfs)?
+    if count == 0 {
+        return Error("empty pressure file")
+    }
+    if request1.leave != 0 {
+        system_call(m, path, ["truncate", "-s", "-\(request1.leave)", "fill"])?
+        host.sync(mut file) ?=> |_| "cannot sync pressure reserve"
+    }
+    match host.close(take file) {
+        Ok(()) | Error(NoSpace) => (),
+        Error(_) => return Error("cannot close filler")
+    }
+    let raw = if apfs {
+        utility(m, path, ["df", "-kP", "."])?
+    } else {
+        utility(m, path, ["stat", "-f", "-c", "%a %S", "."])?
+    }
+    let available = available_bytes(raw, apfs)?
+    Ok((
+        "{\"bytes\":\(count),\"errno\":28,\"rounds\":\(rounds),\"available\":\(available)}", "FILL \(count) 28 \(rounds) \(available)",
+    ))
+}
+
+fn available_bytes(raw: String, apfs: bool) -> Result[u64, String] {
+    if !apfs {
+        let Some((blocks, size)) = string.split_once(string.trim_ascii(raw), " ") else {
+            return Error("invalid volume space")
+        }
+        return Ok(number(blocks)? * number(size)?)
+    }
+    let Some((_, line)) = string.split_once(raw, "\n") else {
+        return Error("invalid APFS space")
+    }
+    let mut at = 0u64
+    let mut i = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        at = next
+        if word != "" {
+            if i == 3 {
+                return Ok(number(word)? * 1024)
+            }
+            i += 1
+        }
+    }
+    Error("missing APFS available blocks")
+}
+
+fn consume_receipts(m: Machine, mount: String, mut w: Writer) -> Result[(), String] waits {
+    let mut at = 0u64
+    if !w.echo {
+        if list.len(w.frames) < 8 {
+            return Ok(())
+        }
+        if list.word_le(w.frames, 0) != w.state.plan.invocation {
+            return Error("wrong disk fixture handshake")
+        }
+        at = 8
+        w.echo = true
+    }
+    while list.len(w.frames) - at >= 74 {
+        let end = at + 74 + (int.widen(w.frames[at + 5]) : u64)
+        if end > list.len(w.frames) {
+            break
+        }
+        let e = decode_receipt(list.slice(w.frames, at, end))?
+        disk_event(mut w.state, e)?
+        if e.action == 1 {
+            let apfs = w.state.plan.apfs
+            let (fill, trace) = fill_mount(
+                m,
+                mount,
+                if apfs {
+                    "store"
+                } else {
+                    "s"
+                },
+                fill_request(w.state.plan, e),
+                apfs,
+            )?
+            w.fill = take fill
+            if apfs {
+                let i = list.len(w.state.report.trace) - 1
+                w.state.report.trace[i] = take trace
+            }
+            control_bytes(m.clock, mut w, b"\x02")?
+        }
+        at = end
+    }
+    if at != 0 {
+        w.frames = clone(list.slice(w.frames, at, list.len(w.frames)))
+    }
+    Ok(())
+}
+
+fn pump(m: Machine, mount: String, mut w: Writer, until: u64) -> Result[(), String] waits {
+    let now = host.mono_ns(m.clock)
+    if now >= until {
+        return Error("fixture I/O timed out")
+    }
+    if !w.drained {
+        list.reserve(mut w.frames, 65536)
+        let limit = if w.done {
+            until
+        } else {
+            now + 1000000
+        }
+        match host.recv_bounded(mut w.errors, mut w.frames, 65536, At(m.clock, limit)) {
+            Ok(0) => {
+                w.drained = true
+            },
+            Ok(_) => {
+                if w.private1 {
+                    consume_receipts(m, mount, mut w)?
+                }
+            },
+            Error(TimedOut) => {},
+            Error(_) => return Error("cannot read fixture receipts"),
+        }
+    }
+    if !w.done {
+        list.reserve(mut w.buffer, 65536)
+        let limit = if w.drained {
+            until
+        } else {
+            host.mono_ns(m.clock) + 2000000
+        }
+        match host.recv_bounded(mut w.output, mut w.buffer, 65536, At(m.clock, limit)) {
+            Ok(0) => {
+                w.done = true
+            },
+            Ok(_) | Error(TimedOut) => {},
+            Error(_) => return Error("cannot read fixture output"),
+        }
+    }
+    Ok(())
+}
+
+fn read_rows(
+    m: Machine,
+    mount: String,
+    mut w: Writer,
+    ready: bool,
+) -> Result[String, String] waits {
+    let until = host.mono_ns(m.clock) + 300000000000
+    let mut rows = ""
+    loop {
+        if let Some(i) = list.find_byte(w.buffer, 0, list.len(w.buffer), 10) {
+            let line = string.from_utf8(clone(list.slice(w.buffer, 0, i)))
+                ?=> |_| "invalid fixture row"
+            w.buffer = clone(list.slice(w.buffer, i + 1, list.len(w.buffer)))
+            if ready && line == "READY" {
+                return Ok(take rows)
+            }
+            string.push(mut rows, "\(line)\n")
+            if !ready && (string.starts_with(line, "ACK ") || string.starts_with(line, "CUT")) {
+                return Ok(take rows)
+            }
+        } else if w.done {
+            if ready {
+                return Error("fixture failed before READY: \(rows)")
+            }
+            return Ok(take rows)
+        } else {
+            pump(m, mount, mut w, until)?
+        }
+    }
+}
+
+fn send_op(m: Machine, mut w: Writer, op: u8) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    if w.private1 {
+        if w.armed {
+            list.push(mut data, 1u8)
+            w.armed = false
+        }
+        list.push(mut data, 0u8)
+    }
+    list.push(mut data, op)
+    control_bytes(m.clock, mut w, data)
+}
+
+fn drain_writer(m: Machine, mount: String, mut w: Writer, kill: bool) -> Result[i64, String] waits {
+    if kill && !w.done {
+        let _ = exec.signal(mut w.child, SigKill)
+    }
+    w.input = None
+    let until = host.mono_ns(m.clock) + 300000000000
+    while !w.done || !w.drained {
+        pump(m, mount, mut w, until)?
+    }
+    let code = exec.wait(mut w.child, At(m.clock, until)) ?=> |_| "cannot reap fixture"
+    if w.private1 && (!w.echo || !list.is_empty(w.frames)) {
+        return Error("truncated disk receipts")
+    }
+    Ok(status_code(code))
+}
