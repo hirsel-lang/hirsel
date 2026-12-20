@@ -537,3 +537,164 @@ fn a_suite_counting_steps_runs_under_the_task_runtime() -> Result[(), ()] {
     assert(!lower.task_root(p))
     Ok(())
 }
+
+@test
+fn direct_counted_unique_updates_and_snapshot_lifetimes() -> Result[(), ()] {
+    let source =
+        #|type Row: shareable + send { n: u64, data: List[u64] }
+        #|fn bump(mut r: Row) -> u64 { r.n += 1; r.n }
+        #|fn main() -> i64 {
+        #|    let mut a = arc.new(Row(n: 39, data: [1u64, 2u64]))
+        #|    let alias: Arc[Row] = clone(a)
+        #|    assert(arc.with_unique(mut a, bump) == None)
+        #|    assert(alias.n == 39)
+        #|    drop(take alias)
+        #|    assert(arc.with_unique(mut a, bump) == Some(40))
+        #|    let copied: Row = clone(a)
+        #|    let h = latest.new(take a)
+        #|    let k = latest.handle(h)
+        #|    let old = latest.read(k)
+        #|    latest.publish(h, arc.new(take copied))
+        #|    drop(take h)
+        #|    let current = latest.read(k)
+        #|    drop(take k)
+        #|    assert(old.n == 40)
+        #|    int.narrow(current.n + current.data[1])
+        #|}
+        #|
+    assert(rn_gave(source, 42, ""))
+    Ok(())
+}
+
+@test
+fn a_held_place_is_read_through_its_payload_where_only_the_payload_fits() -> Result[(), ()] {
+    // OWN-8: a Box or Arc place passed where its own type does not fit is read through its
+    // payloads, outermost first, as far as the expected type, or for a core list read as far
+    // as the first list. A value that is not a place, a
+    // `take` parameter and a payload that never fits stay refused. Direct passes only an
+    // exact Arc payload to a plain parameter, never the holder's pointer. A field
+    // or index step reads through to the first payload that is not a holder, and a field or
+    // element reached through an Arc is never written. A held argument never fixes a type parameter, but
+    // reads through where the call's types are written.
+    let decl = "type Body { input: Arc[Bytes], boxed: Box[Arc[Bytes]] }\nfn size(input: Bytes) -> u64 { list.len(input) }\n"
+    let held = "\(decl)fn piece(b: Body) -> u64 { size(b.input) + size(b.boxed) }\nfn main() -> u64 { 0 }\n"
+    assert(checked(take held) == Ok(()))
+    let arc = "type Body { input: Arc[Bytes] }\nfn size(input: Bytes) -> u64 { list.len(input) }\nfn piece(b: Body) -> u64 { size(b.input) }\nfn main() -> u64 { 0 }\n"
+    assert(lowered(["main"], [clone(arc)]) == Ok(()))
+    let core = "type Body { input: Arc[Bytes], boxed: Box[Arc[Bytes]], at: u64 }\nfn piece(b: Body) -> u64 {\n    let n = list.len(b.boxed) + list.capacity(b.input) + list.len(list.slice(b.input, 0, 1))\n    if list.is_empty(b.input) || list.starts_with_at(b.input, 0, b.input) { return n }\n    match list.find_byte(b.boxed, 0, n, 10) { Some(i) => i, None => n }\n}\nfn main() -> u64 { 0 }\n"
+    assert(checked(take core) == Ok(()))
+    let core_arc = "type Body { input: Arc[Bytes] }\nfn piece(b: Body) -> u64 { list.len(b.input) }\nfn main() -> u64 { 0 }\n"
+    assert(lowered(["main"], [take core_arc]) == Ok(()))
+    assert(checked("type Body { input: Arc[u64] }\nfn piece(b: Body) -> u64 { list.len(b.input) }\nfn main() -> u64 { 0 }\n") == Error("`list.len` needs a list"))
+    let taken = "type Body { input: Arc[Bytes] }\nfn size(take input: Bytes) -> u64 { list.len(input) }\nfn piece(b: Body) -> u64 { size(b.input) }\nfn main() -> u64 { 0 }\n"
+    assert(checked(take taken) == Error("expected List[u8], found Arc[List[u8]]"))
+    let wide = "\(decl)fn wide(input: List[u64]) -> u64 { list.len(input) }\nfn piece(b: Body) -> u64 { wide(b.input) }\nfn main() -> u64 { 0 }\n"
+    assert(checked(take wide) == Error("expected List[u64], found Arc[List[u8]]"))
+    let rows = "type Rows: shareable + send { rows: u64, links: List[u32] }\nfn len(f: Arc[Rows], g: Box[Arc[Rows]]) -> u64 { f.rows + g.rows + list.len(f.links) }\nfn main() -> u64 { 0 }\n"
+    assert(checked(take rows) == Ok(()))
+    assert(lowered(["main"], ["type Rows: shareable + send { rows: u64 }\nfn len(f: Arc[Rows]) -> u64 { f.rows }\nfn main() -> u64 { 0 }\n"]) == Ok(()))
+    assert(checked("type Rows: shareable + send { rows: u64 }\nfn put(mut f: Arc[Rows]) { f.rows = 1 }\nfn main() -> u64 { 0 }\n") == Error("a field reached through an Arc or Shared is not a writable place"))
+    assert(checked("fn at(a: Arc[List[u64]], b: Box[Arc[List[u64]]]) -> u64 { a[0] + b[1] }\nfn main() -> u64 { 0 }\n") == Ok(()))
+    assert(lowered(["main"], ["fn at(a: Arc[List[u64]]) -> u64 { a[0] }\nfn main() -> u64 { 0 }\n"]) == Ok(()))
+    assert(checked("fn put(mut a: Arc[List[u64]]) { a[0] = 1 }\nfn main() -> u64 { 0 }\n") == Error("an element reached through an Arc or Shared is not a writable place"))
+    assert(checked("type Rows: shareable + send { rows: u64 }\nfn bump(mut x: u64) { x += 1 }\nfn put(mut f: Box[Arc[Rows]]) { bump(mut f.rows) }\nfn main() -> u64 { 0 }\n") == Error("a field reached through an Arc or Shared is not a writable place"))
+    assert(checked("type T[I: plain + shareable + send]: shareable + send { n: u64, x: I }\nfn price[I: integer + plain + shareable + send](t: T[I], k: u64) -> u64 { t.n + k }\nfn run(a: Arc[T[u32]]) -> u64 { price(a, a.n) }\nfn main() -> u64 { 0 }\n") == Ok(()))
+    assert(checked("fn only_plain[T: plain](x: T) -> u64 { 0 }\nfn run(a: Arc[u64]) -> u64 { only_plain(a) }\nfn main() -> u64 { 0 }\n") == Error("Arc[u64] is not plain, as `T` requires"))
+    assert(checked("type T[I: plain + shareable + send]: shareable + send { n: u64, x: I }\nfn price[I: integer + plain + shareable + send](t: T[I], k: u64) -> u64 { t.n + k }\nfn run(a: Arc[T[u32]]) -> u64 { price::[u32](a, a.n) }\nfn main() -> u64 { 0 }\n") == Ok(()))
+    assert(checked("type T[I: plain + shareable + send]: shareable + send { n: u64, x: I }\nfn price[I: integer + plain + shareable + send](t: T[I], k: u64) -> u64 { t.n + k }\nfn run(a: Arc[T[u32]]) -> u64 { price::[u64](a, a.n) }\nfn main() -> u64 { 0 }\n") == Error("expected T, found Arc[T]"))
+    let keep = "fn keep[T: shareable + send](x: Arc[T]) -> Arc[T] { arc.share(x) }\n"
+    let read = "\(keep)fn read(a: Arc[Option[u64]]) -> Option[u64] {\n    let x: Option[u64] = keep(a)\n    x\n}\nfn main() -> u64 { 0 }\n"
+    assert(checked(clone(read)) == Ok(()))
+    assert(lowered(["main"], [clone(read)]) == Error("handle lifetime operations are outside the native subset"))
+    let owned = "\(keep)fn read(a: Arc[String]) -> u64 {\n    let x: String = keep(a)\n    string.byte_len(x)\n}\nfn main() -> u64 { 0 }\n"
+    assert(checked(take owned) == Error("expected String, found Arc[String]"))
+    let node = "type Node: shareable + send = Leaf(u64) | Branch(bool) | Empty\nfn deep(n: Arc[Node]) -> bool {\n    match n {\n        Leaf(x) => x > 0,\n        Branch(b) => b,\n        Empty => false,\n    }\n}\nfn main() -> u64 { 0 }\n"
+    assert(checked(clone(node)) == Ok(()))
+    assert(lowered(["main"], [clone(node)]) == Error("@105: a match read through its Box or Arc payload is outside the native subset"))
+    assert(checked(swap(node, "        Empty => false,\n", "")) == Error("match does not cover every value"))
+    let whole = "fn held(a: Arc[Node]) -> bool { true }\n\(swap(node, "        Empty => false,\n", "        other => held(other),\n"))"
+    assert(checked(take whole) == Ok(()))
+    let band = "fn band(n: Arc[u8]) -> u64 { match n { 0 ..= 127 => 1, 128 ..= 255 => 2 } }\nfn main() -> u64 { 0 }\n"
+    assert(checked(clone(band)) == Ok(()))
+    assert(checked(swap(band, "128", "127")) == Error("overlapping pattern ranges"))
+    // A Shared is a holder too, read only, as COOKBOOK's zero-copy fan-out reads one.
+    let fan = "fn byte_len_unit(take buf: Shared[Bytes]) -> u64 {\n    list.len(buf)\n}\nfn main() -> u64 { 0 }\n"
+    assert(checked(clone(fan)) == Ok(()))
+    assert(lowered(["main"], [take fan]) == Error("an argument read through its Box or Arc payload is outside the native subset"))
+    assert(checked("fn put(mut a: Shared[List[u64]]) { a[0] = 1 }\nfn main() -> u64 { 0 }\n") == Error("an element reached through an Arc or Shared is not a writable place"))
+    let first = "fn first[I: integer + plain](xs: List[I]) -> u64 { list.len(xs) }\nfn run(a: Shared[List[u32]]) -> u64 { first(a) }\nfn main() -> u64 { 0 }\n"
+    assert(checked(clone(first)) == Ok(()))
+    assert(checked(swap(first, "first(a)", "first::[u32](a)")) == Ok(()))
+    Ok(())
+}
+
+@test
+fn direct_counted_tasks_use_scheduler_events_for_arcs_and_latest() -> Result[(), ()] {
+    let source =
+        #|type Row: shareable + send { n: u64 }
+        #|fn bump(mut r: Row) -> u64 { r.n += 1; r.n }
+        #|fn update(take h: Latest[Row]) -> u64 {
+        #|    let old = latest.read(h)
+        #|    let r: Row = clone(old)
+        #|    let mut node = arc.new(take r)
+        #|    assert(arc.with_unique(mut node, bump) == Some(42))
+        #|    latest.publish(h, take node)
+        #|    old.n
+        #|}
+        #|@test
+        #|fn run(t: Tasks) waits {
+        #|    let a = arc.new::[Row](Row(n: 41))
+        #|    let h = latest.new(arc.share(a))
+        #|    let child = task.spawn(t, bytes 65536, latest.handle(h), update)
+        #|    let Ok(n) = task.join(take child) else { fail("child failed") }
+        #|    assert(n == 41 && a.n == 41 && latest.read(h).n == 42)
+        #|}
+        #|
+    let cap = cbp_fixture_ws_capture("Tasks", "", source)
+    let input = check.member_test_input(cap, "app", b"") ?=> |_| ()
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 1048576, check.source_reads(false), mut next) ?=> |_| ()
+    let entry = check.prepare_selected_tests(input, mut m, ["local/app@1/laws/run"], []) ?=> |_| ()
+    let c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    assert(lower.task_root(c))
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, [], target, false) { fail(why) }
+        let Some(link) = native.checked_link(session) else { fail("missing link") }
+        let imports = native.task_imports(link, false) ?=> |_| ()
+        for suffix in [
+            "counted_init", "share", "try_unwrap", "arc_decrement_for_replay",
+            "latest_new", "latest_handle", "latest_read", "latest_publish", "latest_drop",
+        ] {
+            let mut found = false
+            for (_, name) in imports {
+                if name == "hirsel_core_\(suffix)" { found = true }
+            }
+            assert(found)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn direct_counted_router_reads_method_through_indexed_entries() -> Result[(), ()] {
+    let source =
+        #|type RouteName: shareable + send { method: String, registered: String }
+        #|type Entry { name: Arc[RouteName] }
+        #|fn same(entries: List[Entry], i: u64, j: u64) -> bool {
+        #|    entries[i].name.method == entries[j].name.method
+        #|}
+        #|fn main() -> i64 {
+        #|    let a = arc.new(RouteName(method: "GET", registered: "/foo"))
+        #|    let b = box.new(arc.share(a))
+        #|    assert(b.method == "GET")
+        #|    let entries: List[Entry] = [Entry(name: arc.share(a)), Entry(name: take a)]
+        #|    if same(entries, 0, 1) { 42 } else { 0 }
+        #|}
+        #|
+    assert(rn_gave(source, 42, ""))
+    Ok(())
+}

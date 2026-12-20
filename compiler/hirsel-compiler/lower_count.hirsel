@@ -1,17 +1,38 @@
-// Only layouts whose native drop glue can reclaim the complete payload.
-// Neither a borrowed argument nor a byte slice transfers an owning word.
+// The checker enforces the payload bounds. Native construction also needs
+// a logical size and release glue for every owning part.
 fn counted_payload(c: check.Checked, t: u32) -> Option[u32] {
     if int.widen(t) < types.FIRST_COMPOSITE { return None }
-    let item = match c.tys[int.widen(t)] {
-        types.ArcOf(x) | types.RcOf(x) => x,
-        _ => return None,
-    }
-    if int.widen(item) < types.FIRST_COMPOSITE { return Some(item) }
-    match c.tys[int.widen(item)] {
-        types.ListOf(el) if el == types.U8 => Some(item),
-        types.RecordOf(_) | types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => Some(item),
+    match c.tys[int.widen(t)] {
+        types.ArcOf(x) | types.RcOf(x) => Some(x),
         _ => None,
     }
+}
+
+// OWN-8 follows the checked chain of holders without moving any of them.
+// A Box starts at word zero. Counted payloads start after the count.
+fn held_words(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, v: List[ir.ValueId], want: u32,
+) -> Option[List[ir.ValueId]] {
+    let mut cur = t
+    let mut data = clone(v)
+    while cur != want {
+        let (inner, offset) = match c.tys[int.widen(cur)] {
+            types.BoxOf(x) => (x, 0u64),
+            types.ArcOf(x) | types.RcOf(x) => (x, 1u64),
+            _ => return None,
+        }
+        data = read_words(mut l, data[0], offset, words(m, c, inner))
+        cur = inner
+    }
+    Some(take data)
+}
+
+fn held_base(c: check.Checked, t: u32) -> u32 {
+    let mut cur = t
+    while types.held(c.tys, cur) != types.NO_TYPE {
+        cur = types.held(c.tys, cur)
+    }
+    cur
 }
 
 // A condition or `!` operand, read through a counted holder of a `bool` to its payload
@@ -50,75 +71,56 @@ fn held_tail(
 ) -> Result[Values, String] {
     let got = type_at(c, x)
     if !holder_read(c, got, t) { return tail_value(m, c, mut l, x, level, tail) }
-    let offset = match c.tys[int.widen(got)] {
-        types.BoxOf(p) if p == t => 0u64,
-        types.ArcOf(p) | types.RcOf(p) if p == t => 1u64,
-        _ => {
-            let at = source.syntax.token(m, check.token_of(m, x)).span.start
-            return Error("@\(at): a value read through its Box or Arc payload is outside the native subset")
-        },
-    }
     let holder = sub(m, c, mut l, x)?
     if l.cur == None { return Ok(None) }
     l.owned = false
-    Ok(Some(read_words(mut l, holder[0], offset, words(m, c, t))))
+    let Some(data) = held_words(m, c, mut l, got, holder, t) else { return Error(HOLDER_READ) }
+    Ok(Some(take data))
 }
 
 // OWN-8: a `let` of a written view binds a Box, Arc or Rc payload by loan, in place, while
 // the holder keeps it.
 fn held_binding(m: source.syntax.Module, c: check.Checked, mut l: Lower, v: source.syntax.ExprId, local: u64) -> Result[(), String] {
     let t = c.local_ty[local]
-    let placed = place_root(m, c, v) != None
-    let offset = match c.tys[int.widen(type_at(c, v))] {
-        types.BoxOf(x) if placed && x == t => 0u64,
-        types.ArcOf(x) | types.RcOf(x) if placed && x == t => 1u64,
-        _ => {
-            let at = source.syntax.token(m, check.token_of(m, v)).span.start
-            return Error("@\(at): a value read through its Box or Arc payload is outside the native subset")
-        },
-    }
+    let mark = list.len(l.scope)
     let holder = sub(m, c, mut l, v)?
     if l.cur == None { return Ok(()) }
-    let payload = read_words(mut l, holder[0], offset, words(m, c, t))
+    let Some(payload) = held_words(m, c, mut l, type_at(c, v), holder, t) else {
+        return Error(HOLDER_READ)
+    }
+    if types.plain(m, c.tys, c.field_ty, t) {
+        close_to(m, c, mut l, mark)
+        if l.cur == None { return Ok(()) }
+        if c.local_mut[local] {
+            settle(mut l, local, payload)
+            return Ok(())
+        }
+    }
     let row = bind_local(mut l, local)
     l.locals[row].words = payload
     Ok(())
 }
 
-fn byte_arc(c: check.Checked, t: u32) -> bool {
-    let Some(item) = counted_payload(c, t) else { return false }
-    types.element(c.tys, item) == Some(types.U8)
+fn held_list_arg(kind: u8, i: u64) -> bool {
+    i == 0 && (kind == check.LIST_LEN || kind == check.LIST_CAPACITY || kind == check.LIST_IS_EMPTY
+        || kind == check.LIST_SLICE || kind == check.LIST_FIND_BYTE || kind == check.LIST_STARTS_WITH_AT)
+        || i == 2 && kind == check.LIST_STARTS_WITH_AT
 }
 
-fn arc_operation(m: source.syntax.Module, e: source.syntax.ExprId, name: String) -> bool {
-    let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, e) else { return false }
-    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return false }
-    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return false }
-    args.len == 1 && (check.spelled(m, t, "arc") || check.spelled(m, t, "rc")) && check.spelled(m, n, name)
-}
-
-fn counted_call_match(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId, kind: u8, ty: u32) -> bool {
+fn counted_call_match(m: source.syntax.Module, e: source.syntax.ExprId, kind: u8) -> bool {
     if kind != check.HANDLE_CALL && kind != check.HANDLE_TAKE { return false }
-    counted_payload(c, ty) != None || kind == check.HANDLE_TAKE && arc_operation(m, e, "try_unwrap")
+    let Some((q, _)) = check.handle_call_target(m, e.index) else {
+        return kind == check.HANDLE_CALL && check.payload_clone(m, e.index)
+    }
+    check.spelled(m, q, "arc") || check.spelled(m, q, "rc") || check.spelled(m, q, "latest")
 }
 
-fn rc_field_value(
+fn held_field_value(
     m: source.syntax.Module, c: check.Checked, mut l: Lower, bt: u32, v: List[ir.ValueId], k: u64, ty: u32,
 ) -> Option[List[ir.ValueId]] {
-    let mut cur = bt
-    let mut vals = clone(v)
-    let mut saw_rc = false
-    while int.widen(cur) >= types.FIRST_COMPOSITE {
-        match c.tys[int.widen(cur)] {
-            types.RcOf(inner) => {
-                saw_rc = true
-                vals = read_words(mut l, vals[0], 1, words(m, c, inner))
-                cur = inner
-            }
-            _ => break,
-        }
-    }
-    if !saw_rc || !types.is_product(c.tys, cur) { return None }
+    let cur = held_base(c, bt)
+    if !types.is_product(c.tys, cur) { return None }
+    let vals = held_words(m, c, mut l, bt, v, cur)?
     Some(slice(vals, offset_of(m, c, cur, k), words(m, c, ty)))
 }
 
@@ -126,13 +128,133 @@ fn rc_field_value(
 // counted lifetime. Only a checked constructor supplies one. A constructor
 // for another payload cannot authorize cleanup of an opaque handle's fields.
 fn constructs_counted(m: source.syntax.Module, c: check.Checked, ty: u32) -> bool {
-    if counted_payload(c, ty) == None { return false }
     for i in 0u64 .. list.len(c.kind) {
         if c.kind[i] != check.HANDLE_TAKE || c.types[i] != ty { continue }
         let e = source.syntax.ExprId(index: int.narrow(i))
-        if arc_operation(m, e, "new") { return true }
+        let Some((_, op)) = check.handle_call_target(m, e.index) else { continue }
+        if check.spelled(m, op, "new") && counted_call_match(m, e, check.HANDLE_TAKE) { return true }
     }
     false
+}
+
+fn observed_arc(c: check.Checked, l: Lower, ty: u32) -> bool {
+    if !l.program.tasks { return false }
+    match c.tys[int.widen(ty)] {
+        types.ArcOf(_) => true,
+        _ => false,
+    }
+}
+
+fn share_node(c: check.Checked, mut l: Lower, ty: u32, node: ir.ValueId) {
+    let op = if observed_arc(c, l, ty) { "task_share" } else { "arc_share" }
+    let _ = runtime(mut l, op, [node], 0, false)
+}
+
+// Both operations observe the same uniqueness event. Only try_unwrap
+// consumes the holder. with_unique lends the payload in its original slot.
+fn unique_node(c: check.Checked, mut l: Lower, ty: u32, node: ir.ValueId) -> ir.ValueId {
+    if observed_arc(c, l, ty) {
+        return one(runtime(mut l, "task_try_unwrap", [node], 1, false))
+    }
+    let count = read_word(mut l, node, 0)
+    let unit = constant(mut l, 1)
+    compare(mut l, ir.Eq, types.U64, count, unit)
+}
+
+fn with_unique(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, ty: u32,
+) -> Result[Values, String] {
+    let x = m.args[check.low(args)].value
+    let f = m.args[check.low(args) + 1].value
+    let handle = sub(m, c, mut l, x)?
+    if l.cur == None { return Ok(None) }
+    let callee = sub(m, c, mut l, f)?
+    if l.cur == None { return Ok(None) }
+    let Some(result) = types.option_of(c.tys, ty) else { return Error("missing unique result type") }
+    let unique = unique_node(c, mut l, type_at(c, x), handle[0])
+    let yes = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = block(mut l, words(m, c, ty))
+    branch(mut l, unique, yes, no)
+    l.cur = Some(no)
+    let none = variant_value(m, c, mut l, ty, 0, [])
+    jump(mut l, done, none)
+    l.cur = Some(yes)
+    let out = map_invoke_callback(m, c, mut l, f, callee, handle[0], 1, result)?
+    let some = variant_value(m, c, mut l, ty, 1, out)
+    jump(mut l, done, some)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+// CONC-13. In an unobserved unit the charged root holds its handle
+// count and one owning Arc. Tasks use the scheduler's opaque root instead.
+fn latest_new(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, x: source.syntax.ExprId,
+) -> Result[Values, String] {
+    let arc = type_at(c, x)
+    let data = owned_value(m, c, mut l, x)?
+    if l.cur == None { return Ok(None) }
+    hold_temp(m, c, mut l, data, arc)
+    let price = constant(mut l, 32)
+    let root = if l.program.tasks {
+        let ir.Direct(adapter) = helper(mut l, TASK_CLEAN, arc) else { return Error("missing Arc cleanup") }
+        let clean = one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
+        let site = task_site(mut l)
+        let got = runtime(mut l, "task_latest_new", [data[0], clean], 2, false)
+        let null = constant(mut l, 0)
+        let ok = compare(mut l, ir.Ne, types.U64, got[0], null)
+        provider_capacity(mut l, ok, site, price, got[1])
+        got[0]
+    } else {
+        let ptr = one(runtime(mut l, "map_alloc", [price, price], 1, true))
+        let _ = runtime(mut l, "arc_init", [ptr], 0, false)
+        store_words(mut l, ptr, 1, data)
+        ptr
+    }
+    let _ = pop_hold(m, c, mut l)
+    Ok(Some([root]))
+}
+
+fn latest_call(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    e: source.syntax.ExprId, args: source.syntax.Range, ty: u32, op: u32,
+) -> Result[Values, String] {
+    let x = m.args[check.low(args)].value
+    if check.spelled(m, op, "new") { return latest_new(m, c, mut l, x) }
+    let handle = sub(m, c, mut l, x)?
+    if l.cur == None { return Ok(None) }
+    let root = handle[0]
+    if check.spelled(m, op, "handle") {
+        if l.program.tasks { return Ok(Some(runtime(mut l, "task_latest_handle", [root], 1, false))) }
+        let _ = runtime(mut l, "latest_handle", [root], 0, false)
+        return Ok(Some([root]))
+    }
+    if check.spelled(m, op, "read") {
+        if l.program.tasks { return Ok(Some(runtime(mut l, "task_latest_read", [root], 1, false))) }
+        let node = read_word(mut l, root, 1)
+        share_node(c, mut l, ty, node)
+        return Ok(Some([node]))
+    }
+    if !check.spelled(m, op, "publish") { return refuse(m, e, "unknown Latest operation") }
+    let y = m.args[check.low(args) + 1].value
+    let data = owned_value(m, c, mut l, y)?
+    if l.cur == None { return Ok(None) }
+    if l.program.tasks {
+        let _ = runtime(mut l, "task_latest_publish", [root, data[0]], 0, false)
+    } else {
+        let old = read_word(mut l, root, 1)
+        store_words(mut l, root, 1, data)
+        drop_value(m, c, mut l, type_at(c, y), [old])
+    }
+    Ok(Some([]))
+}
+
+fn latest_arc(c: check.Checked, payload: u32) -> Option[u32] {
+    for i in types.FIRST_COMPOSITE .. list.len(c.tys) {
+        if c.tys[i] == types.ArcOf(payload) { return Some(int.narrow(i)) }
+    }
+    None
 }
 
 fn counted_call(
@@ -140,16 +262,24 @@ fn counted_call(
     e: source.syntax.ExprId, args: source.syntax.Range, kind: u8, ty: u32,
 ) -> Result[Values, String] {
     let x = m.args[check.low(args)].value
-    if kind == check.HANDLE_TAKE && arc_operation(m, e, "try_unwrap") {
+    let Some((q, op)) = check.handle_call_target(m, e.index) else {
+        // MEM-17 selects a payload when the requested type differs from the holder.
+        let holder = sub(m, c, mut l, x)?
+        if l.cur == None { return Ok(None) }
+        let Some(v) = held_words(m, c, mut l, type_at(c, x), holder, ty) else { return Error(HOLDER_READ) }
+        let Some(out) = clone_value(m, c, mut l, ty, v) else { return refuse(m, e, "unsupported payload clone") }
+        return Ok(Some(take out))
+    }
+    if check.spelled(m, q, "latest") { return latest_call(m, c, mut l, e, args, ty, op) }
+    if check.spelled(m, op, "with_unique") { return with_unique(m, c, mut l, args, ty) }
+    if kind == check.HANDLE_TAKE && check.spelled(m, op, "try_unwrap") {
         let Some(payload) = counted_payload(c, type_at(c, x)) else {
             return refuse(m, e, "unsupported counted operation")
         }
         let handle = owned_value(m, c, mut l, x)?
         if l.cur == None { return Ok(None) }
         let node = handle[0]
-        let count = read_word(mut l, node, 0)
-        let one_c = constant(mut l, 1)
-        let unique = compare(mut l, ir.Eq, types.U64, count, one_c)
+        let unique = unique_node(c, mut l, type_at(c, x), node)
         let ok_b = block(mut l, 0)
         let err_b = block(mut l, 0)
         let join = block(mut l, words(m, c, ty))
@@ -167,13 +297,13 @@ fn counted_call(
         return Ok(Some(params_of(l, join)))
     }
     let share = kind == check.HANDLE_CALL
-    if !arc_operation(m, e, if share { "share" } else { "new" }) {
+    if !check.spelled(m, op, if share { "share" } else { "new" }) {
         return refuse(m, e, "unsupported counted operation")
     }
     if share && type_at(c, x) == ty {
         let handle = sub(m, c, mut l, x)?
         if l.cur == None { return Ok(None) }
-        let _ = runtime(mut l, "arc_share", [handle[0]], 0, false)
+        share_node(c, mut l, ty, handle[0])
         return Ok(Some(take handle))
     }
     if kind != check.HANDLE_TAKE || counted_payload(c, ty) != Some(type_at(c, x)) {
@@ -197,7 +327,8 @@ fn counted_call(
     let node = one(runtime(mut l, "map_alloc", [physical, price], 1, true))
     if list.len(l.scope) > mark { let _ = pop_hold(m, c, mut l) }
     store_words(mut l, node, 1, data)
-    let _ = runtime(mut l, "arc_init", [node], 0, false)
+    let init = if observed_arc(c, l, ty) { "task_counted_init" } else { "arc_init" }
+    let _ = runtime(mut l, init, [node], 0, false)
     Ok(Some([node]))
 }
 
@@ -445,4 +576,31 @@ fn close_connection(
     let _ = runtime(mut l, "free", [q], 0, false)
     jump(mut l, done, [])
     l.cur = Some(done)
+}
+
+// A deep copy of a value of type `t`: lists get new storage, records and sums copy each
+// field, plain values are their words.
+fn clone_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+) -> Option[List[ir.ValueId]] {
+    if types.plain(m, c.tys, c.field_ty, t) {
+        return Some(clone(v))
+    }
+    if counted_payload(c, t) != None {
+        share_node(c, mut l, t, v[0])
+        return Some(clone(v))
+    }
+    if let Some(el) = list_element(c, t) {
+        if types.plain(m, c.tys, c.field_ty, el) {
+            return copy_parts(m, c, mut l, t, v)
+        }
+    }
+    if helper_hazard(m, c, t, COPY) {
+        return None
+    }
+    Some(helper_call(m, c, mut l, COPY, t, v))
 }
