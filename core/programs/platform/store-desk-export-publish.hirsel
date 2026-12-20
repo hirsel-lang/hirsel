@@ -1,0 +1,154 @@
+type ExportPublishFault =
+    OutExists
+    | StageIo(IoError)
+    | StageProtocol(String)
+    | ProducerEnded(Exit)
+    | StageLeft(String, IoError)
+
+type ExportStage {
+    dir: Dir,
+    file: Option[HostFile],
+    names: Map[String, bool],
+    manifest: bool,
+    fault: Option[ExportPublishFault]
+}
+
+fn export_name_ok(name: String) -> bool {
+    if name == "manifest.json" {
+        return true
+    }
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n < 6 || !string.starts_with(name, "part-") {
+        return false
+    }
+    let mut i = 5u64
+    while i < n && (raw[i] == b'-' || (raw[i] >= b'0' && raw[i] <= b'9')) {
+        i += 1
+    }
+    if i == 5 || i >= n || raw[i] != b'.' {
+        return false
+    }
+    let ext = string.from_utf8(clone(list.slice(raw, i + 1, n)))
+    ext == Ok("jsonl") || ext == Ok("csv") || ext == Ok("parquet")
+}
+
+fn export_stage_close_file(mut s: ExportStage) -> Result[(), ExportPublishFault] waits {
+    let Some(f0) = replace(mut s.file, None) else {
+        return Ok(())
+    }
+    let mut f = take f0
+    let synced = host.sync(mut f)
+    let closed = host.close(take f)
+    synced ?=> |e| StageIo(e)
+    closed ?=> |e| StageIo(e)
+    Ok(())
+}
+
+fn export_stage_record(
+    mut s: ExportStage,
+    write: scoped fn(mut HostFile, Bytes) -> Result[(), WriteError] waits,
+    tag: u8,
+    body: Bytes,
+) -> Result[(), ExportPublishFault] waits {
+    if tag == RECORD_FILE {
+        if s.manifest {
+            return Error(StageProtocol("a file follows manifest.json"))
+        }
+        let Ok(take name) = string.from_utf8(clone(body)) else {
+            return Error(StageProtocol("a file name is not UTF-8"))
+        }
+        if !export_name_ok(name) || map.contains(s.names, name) {
+            return Error(StageProtocol("bad or repeated file name \(name)"))
+        }
+        if map.len(s.names) > export_limits().files {
+            return Error(StageProtocol("more than \(export_limits().files) files"))
+        }
+        export_stage_close_file(mut s)?
+        let f = host.open(s.dir, name, CreateNew) ?=> |e| StageIo(e)
+        s.file = Some(take f)
+        s.manifest = name == "manifest.json"
+        map.insert(mut s.names, take name, true)
+        return Ok(())
+    }
+    if tag == RECORD_DATA {
+        let Some(f0) = replace(mut s.file, None) else {
+            return Error(StageProtocol("data before a file"))
+        }
+        let mut f = take f0
+        let wrote = write(mut f, body)
+        s.file = Some(take f)
+        if let Error(e) = wrote {
+            return Error(StageIo(e.error))
+        }
+        return Ok(())
+    }
+    Error(StageProtocol("unknown record \(tag)"))
+}
+
+// Runs `produce` with a sink that stages each emitted file in a private
+// directory beside `out`, and publishes that directory at `out` with one
+// no-replace rename only after `produce` succeeds and `manifest.json`, which
+// must be its last file, is complete. A failed write ends `produce` at its next
+// record. On any failure the staged directory is removed, or StageLeft names
+// it, and whatever holds `out` is left untouched.
+fn export_publish(
+    parent: Dir,
+    out: String,
+    write: scoped fn(mut HostFile, Bytes) -> Result[(), WriteError] waits,
+    produce: scoped fn(ExportEmit) -> Result[(), Exit] waits,
+) -> Result[(), ExportPublishFault] waits {
+    match host.stat(parent, out) {
+        Ok(_) => return Error(OutExists),
+        Error(NotFound) => {},
+        Error(e) => return Error(StageIo(e)),
+    }
+    let mut name = string.with_capacity(64)
+    string.push(mut name, ".hirsel-export-")
+    let dir = host.mkdtemp(parent, mut name) ?=> |e| StageIo(e)
+    let mut stage = ExportStage(dir, file: None, names: map.new(), manifest: false, fault: None)
+    let send = scoped fn(tag: u8, body: Bytes) -> Result[(), Exit] waits {
+        if let Some(_) = view stage.fault {
+            return Error(Exit(status: 1u8))
+        }
+        match export_stage_record(mut stage, write, tag, body) {
+            Ok(()) => Ok(()),
+            Error(take f) => {
+                stage.fault = Some(take f)
+                Error(Exit(status: 1u8))
+            },
+        }
+    }
+    let produced = produce(send)
+    let closed = export_stage_close_file(mut stage)
+    let fault: Option[
+        ExportPublishFault,
+    ] = match (replace(mut stage.fault, None), produced, closed) {
+        (Some(take f), _, _) => Some(take f),
+        (None, Error(e), _) => Some(ProducerEnded(e)),
+        (None, Ok(()), Error(take f)) => Some(take f),
+        (None, Ok(()), Ok(())) if !stage.manifest => Some(StageProtocol("no manifest.json")),
+        (None, Ok(()), Ok(())) => match host.sync_dir(stage.dir) {
+            Ok(()) => None,
+            Error(e) => Some(StageIo(e)),
+        },
+    }
+    if let Some(take f) = fault {
+        host.remove_tree(parent, name) ?=> |e| StageLeft(clone(name), e)
+        return Error(take f)
+    }
+    match host.rename_dir(parent, name, out) {
+        Ok(()) => {},
+        Error(e) => {
+            host.remove_tree(parent, name) ?=> |left| StageLeft(clone(name), left)
+            return Error(
+                match e {
+                    Exists => OutExists,
+                    _ => StageIo(e),
+                },
+            )
+        },
+    }
+    host.sync_dir(parent) ?=> |e| StageIo(e)
+    Ok(())
+}

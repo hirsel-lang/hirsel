@@ -2,6 +2,33 @@ const EXPORT_CHUNK: u64 = 65536
 
 const EXPORT_PARQUET_GROUP_ROWS: u64 = 4096
 
+// Bounds for one Parquet export. A part closes between complete row groups
+// before it would pass `part_bytes`, `footer_bytes` of footer metadata or
+// `row_groups` groups. A group closes at `group_rows` rows or before its charged
+// values would pass `group_bytes`. One row above `row_bytes` refuses the
+// export, and `files` bounds the parts every manifest lists.
+type ExportLimits: send {
+    row_bytes: u64,
+    group_rows: u64,
+    group_bytes: u64,
+    part_bytes: u64,
+    footer_bytes: u64,
+    row_groups: u64,
+    files: u64
+}
+
+fn export_limits() -> ExportLimits {
+    ExportLimits(
+        row_bytes: 8388608,
+        group_rows: EXPORT_PARQUET_GROUP_ROWS,
+        group_bytes: 67108864,
+        part_bytes: 536870912,
+        footer_bytes: 8388608,
+        row_groups: 65536,
+        files: 16384,
+    )
+}
+
 type ExportFormat: key = ExportJsonl | ExportCsv | ExportParquet
 
 type ExportSince {
@@ -14,7 +41,8 @@ type ExportSince {
 type ExportArgs {
     format: ExportFormat,
     since: Option[ExportSince],
-    scope: List[String]
+    scope: List[String],
+    limits: ExportLimits
 }
 
 type ExportBoundary {
@@ -105,12 +133,16 @@ fn export_args(argv: Args, first: u64) -> Result[ExportArgs, Exit] {
         list.push(mut scope, string.from(name))
         i += 1
     }
-    Ok(ExportArgs(format, since: take since, scope: take scope))
+    Ok(ExportArgs(format, since: take since, scope: take scope, limits: export_limits()))
 }
 
-fn export_part_name(index: u64, format: ExportFormat) -> String {
-    let part = std.format.pad_left("\(index)", 4, '0')
-    "part-\(part).\(export_format_name(format))"
+fn export_part_name(index: u64, part: u64, format: ExportFormat) -> String {
+    let col = std.format.pad_left("\(index)", 4, '0')
+    if part == 0 {
+        return "part-\(col).\(export_format_name(format))"
+    }
+    let next = std.format.pad_left("\(part)", 4, '0')
+    "part-\(col)-\(next).\(export_format_name(format))"
 }
 
 fn export_sink_open(send: ExportEmit, name: String) -> Result[ExportHasher, Exit] waits {
@@ -583,12 +615,72 @@ fn export_manifest_json(
     take text
 }
 
+type ExportPart {
+    part: parquet.Part,
+    sink: ExportHasher,
+    path: String,
+    rows: u64
+}
+
+fn export_part_open(
+    send: ExportEmit,
+    take path: String,
+    columns: List[parquet.Column],
+    notes: List[(String, String)],
+    limits: ExportLimits,
+) -> Result[Result[ExportPart, parquet.Fault], Exit] waits {
+    let group_rows = order.min(limits.group_rows, EXPORT_PARQUET_GROUP_ROWS)
+    let mut w = match parquet.writer(clone(columns), Zstd(3), group_rows) {
+        Ok(take opened) => take opened,
+        Error(_) => return Ok(Error(Shape("writer"))),
+    }
+    for (k, v) in notes {
+        parquet.note(mut w, clone(k), clone(v))
+    }
+    let bounds = parquet.WriteLimits(
+        row_bytes: limits.row_bytes,
+        group_bytes: limits.group_bytes,
+        footer_bytes: limits.footer_bytes,
+        row_groups: limits.row_groups,
+        file_bytes: limits.part_bytes,
+    )
+    let mut part = match parquet.bounded(take w, bounds) {
+        Ok(take bounded) => take bounded,
+        Error(take f) => return Ok(Error(take f)),
+    }
+    let mut sink = export_sink_open(send, clone(path))?
+    export_sink_write(send, mut sink, parquet.drain(mut part))?
+    Ok(Ok(ExportPart(part: take part, sink: take sink, path: take path, rows: 0)))
+}
+
+fn export_part_finish(
+    send: ExportEmit,
+    take part: ExportPart,
+) -> Result[ExportFileReceipt, Exit] waits {
+    let ExportPart(part, sink, path, rows) = take part
+    let mut out = take sink
+    export_sink_write(send, mut out, parquet.finish_part(take part))?
+    let size = out.size
+    let digest = std.digest.to_hex(std.sha256.finish(out.hasher))
+    Ok(ExportFileReceipt(path: take path, rows, size, sha256: take digest))
+}
+
+fn export_fault_text(f: parquet.Fault) -> String {
+    match f {
+        Over(what) => clone(what),
+        Shape(what) => clone(what),
+        _ => "Parquet",
+    }
+}
+
 fn export_write_collection(
     store_id: String,
     boundary: ExportBoundary,
     index: u64,
     format: ExportFormat,
     incremental: bool,
+    limits: ExportLimits,
+    files_before: u64,
     col: store.desk_frame.Collection,
     schemas: List[(u16, std.codec.Schema)],
     drive: scoped fn(
@@ -604,48 +696,72 @@ fn export_write_collection(
     let form = key_form(col.key)
     let key_type = clone(export_key_leaf(form).type_text)
     let key_fp = std.codec.fingerprint_of(col.key)
-    let path = export_part_name(index, format)
+    if files_before >= limits.files {
+        return Error(desk_refusal(
+            err, "TooLarge: the export needs more than \(limits.files) files",
+        ))
+    }
     let mut plan: Option[ExportPlan] = None
-    let mut parquet_writer: Option[parquet.Writer] = None
     if format != ExportJsonl {
-        let built = match export_plan(form, schemas, incremental) {
-            Ok(take p) => take p,
-            Error(r) => return Error(desk_refusal(err, refusal_text(r))),
+        plan = Some(
+            match export_plan(form, schemas, incremental) {
+                Ok(take p) => take p,
+                Error(r) => return Error(desk_refusal(err, refusal_text(r))),
+            },
+        )
+    }
+    let mut columns: List[parquet.Column] = list.new()
+    let mut notes: List[(String, String)] = list.new()
+    let mut part: Option[ExportPart] = None
+    let mut text_sink: Option[ExportHasher] = None
+    if format == ExportParquet {
+        if let Some(p) = view plan {
+            columns = export_columns(p)
         }
-        if format == ExportParquet {
-            let mut w = match parquet.writer(
-                export_columns(built),
-                Zstd(3),
-                EXPORT_PARQUET_GROUP_ROWS,
-            ) {
-                Ok(take opened) => take opened,
-                Error(_) => return Error(desk_refusal(err, "Parquet")),
-            }
-            parquet.note(mut w, "hirsel.store_id", clone(store_id))
-            parquet.note(mut w, "hirsel.collection", clone(col.name))
-            parquet.note(mut w, "hirsel.boundary.version", "\(boundary.version)")
-            parquet.note(
-                mut w,
+        list.push(mut notes, ("hirsel.store_id", clone(store_id)))
+        list.push(mut notes, ("hirsel.collection", clone(col.name)))
+        list.push(mut notes, ("hirsel.boundary.version", "\(boundary.version)"))
+        list.push(
+            mut notes,
+            (
                 "hirsel.export.mode",
                 if incremental {
                     "since"
                 } else {
                     "full"
                 },
-            )
-            parquet_writer = Some(take w)
+            ),
+        )
+        let opened = match export_part_open(
+            send,
+            export_part_name(index, 0, format),
+            columns,
+            notes,
+            limits,
+        )? {
+            Ok(take o) => take o,
+            Error(f) => {
+                return Error(desk_refusal(
+                    err, "TooLarge: \(col.name) does not fit the Parquet \(export_fault_text(f)) bound",
+                ))
+            },
         }
-        plan = Some(take built)
+        part = Some(take opened)
+    } else {
+        let mut sink = export_sink_open(send, export_part_name(index, 0, format))?
+        if format == ExportCsv {
+            if let Some(p) = view plan {
+                let mut header: Bytes = list.new()
+                csv_header(p, mut header)
+                export_sink_write(send, mut sink, header)?
+            }
+        }
+        text_sink = Some(take sink)
     }
-    let mut sink = export_sink_open(send, clone(path))?
+    let mut files: List[ExportFileReceipt] = list.new()
     let mut wrote_ok = true
-    if format == ExportCsv {
-        if let Some(p) = view plan {
-            let mut header: Bytes = list.new()
-            csv_header(p, mut header)
-            export_sink_write(send, mut sink, header)?
-        }
-    }
+    let mut oversized = false
+    let mut too_many = false
     let mut row_count = 0u64
     let mut upserts = 0u64
     let mut deletes = 0u64
@@ -679,10 +795,15 @@ fn export_write_collection(
                 std.json.end_object(mut doc)
                 let mut line = std.json.finish_builder(take doc)
                 string.push_char(mut line, '\n')
-                if let Error(_) = export_sink_write(send, mut sink, string.as_bytes(line)) {
+                let Some(s0) = replace(mut text_sink, None) else {
+                    return Error(Malformed)
+                }
+                let mut s = take s0
+                if let Error(_) = export_sink_write(send, mut s, string.as_bytes(line)) {
                     wrote_ok = false
                     return Error(Store("Io"))
                 }
+                text_sink = Some(take s)
                 return Ok(())
             }
             let Some(p) = view plan else {
@@ -692,37 +813,100 @@ fn export_write_collection(
             if format == ExportCsv {
                 list.clear(mut buf)
                 csv_row(cells, mut buf)
-                if let Error(_) = export_sink_write(send, mut sink, buf) {
+                let Some(s0) = replace(mut text_sink, None) else {
+                    return Error(Malformed)
+                }
+                let mut s = take s0
+                if let Error(_) = export_sink_write(send, mut s, buf) {
                     wrote_ok = false
                     return Error(Store("Io"))
                 }
+                text_sink = Some(take s)
                 return Ok(())
             }
-            let Some(w0) = replace(mut parquet_writer, None) else {
+            let Some(p0) = replace(mut part, None) else {
                 return Error(Malformed)
             }
-            let mut w = take w0
-            parquet.push_cells(mut w, cells)
-            parquet_writer = Some(take w)
+            let mut cur = take p0
+            let fits = match parquet.admit(mut cur.part, cells) {
+                Ok(f) => f,
+                Error(Over(_)) => {
+                    oversized = true
+                    return Error(Store("TooLarge"))
+                },
+                Error(_) => return Error(Malformed),
+            }
+            if !fits {
+                if files_before + list.len(files) + 1 >= limits.files {
+                    too_many = true
+                    return Error(Store("TooLarge"))
+                }
+                match export_part_finish(send, take cur) {
+                    Ok(take receipt) => list.push(mut files, take receipt),
+                    Error(_) => {
+                        wrote_ok = false
+                        return Error(Store("Io"))
+                    },
+                }
+                let next = export_part_name(index, list.len(files), format)
+                cur = match export_part_open(send, take next, columns, notes, limits) {
+                    Ok(Ok(take opened)) => take opened,
+                    Ok(Error(_)) => return Error(Malformed),
+                    Error(_) => {
+                        wrote_ok = false
+                        return Error(Store("Io"))
+                    },
+                }
+                match parquet.admit(mut cur.part, cells) {
+                    Ok(true) => {},
+                    Ok(false) | Error(Over(_)) => {
+                        oversized = true
+                        return Error(Store("TooLarge"))
+                    },
+                    Error(_) => return Error(Malformed),
+                }
+            }
+            cur.rows += 1
+            if let Error(_) = export_sink_write(send, mut cur.sink, parquet.drain(mut cur.part)) {
+                wrote_ok = false
+                return Error(Store("Io"))
+            }
+            part = Some(take cur)
             Ok(())
         },
     )
     match run {
         Ok(()) => {},
         Error(_) if !wrote_ok => return Error(Exit(status: 1u8)),
+        Error(_) if oversized => {
+            return Error(desk_refusal(
+                err, "TooLarge: a row of \(col.name) does not fit the \(limits.row_bytes)-byte row bound",
+            ))
+        },
+        Error(_) if too_many => {
+            return Error(desk_refusal(
+                err, "TooLarge: the export needs more than \(limits.files) files",
+            ))
+        },
         Error(r) => return Error(desk_refusal(err, refusal_text(r))),
     }
-    if let Some(take w) = take parquet_writer {
-        let parquet_bytes = parquet.finish(take w)
-        export_sink_write(send, mut sink, parquet_bytes)?
+    if let Some(take cur) = take part {
+        let receipt = export_part_finish(send, take cur)?
+        list.push(mut files, take receipt)
     }
-    let file_size = sink.size
-    let digest = std.digest.to_hex(std.sha256.finish(sink.hasher))
-    let mut files: List[ExportFileReceipt] = list.with_capacity(1)
-    list.push(
-        mut files,
-        ExportFileReceipt(path: take path, rows: row_count, size: file_size, sha256: take digest),
-    )
+    if let Some(take s) = take text_sink {
+        let size = s.size
+        let digest = std.digest.to_hex(std.sha256.finish(s.hasher))
+        list.push(
+            mut files,
+            ExportFileReceipt(
+                path: export_part_name(index, 0, format),
+                rows: row_count,
+                size,
+                sha256: take digest,
+            ),
+        )
+    }
     let cols_meta: List[parquet.Leaf] = match take plan {
         Some(take p) => clone(p.leaves),
         None => list.new(),
@@ -739,6 +923,14 @@ fn export_write_collection(
         columns: take cols_meta,
         files: take files,
     ))
+}
+
+fn export_receipt_files(receipts: List[ExportCollectionReceipt]) -> u64 {
+    let mut n = 0u64
+    for r in receipts {
+        n += list.len(r.files)
+    }
+    n
 }
 
 fn export_full(
@@ -781,6 +973,8 @@ fn export_full_with_id(
             i,
             a.format,
             false,
+            a.limits,
+            export_receipt_files(receipts),
             col,
             schemas,
             scoped fn(
@@ -930,6 +1124,8 @@ fn export_since(
             i,
             a.format,
             true,
+            a.limits,
+            export_receipt_files(receipts),
             col,
             schemas,
             scoped fn(

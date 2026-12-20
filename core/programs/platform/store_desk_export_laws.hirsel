@@ -73,12 +73,16 @@ fn export_json_raw(doc: std.json.Json, path: String) -> String {
     take s
 }
 
+// Checks every collection's ordered files against the bytes emitted: each
+// file's length and digest, Parquet magic, and that the collection's rows equal
+// the sum over its files.
 fn export_verify_manifest(
     files: Map[String, Bytes],
     expected_mode: String,
     expected_format: String,
 ) -> String {
     let text = export_file_text(files, "manifest.json")
+    let mut listed = 1u64
     region r {
         let Ok(doc) = std.json.parse(r, text) else {
             fail("manifest.json did not parse: \(text)")
@@ -96,28 +100,104 @@ fn export_verify_manifest(
             fail("manifest format was \(fmt), expected \(expected_format)")
         }
         let mut ci = 0u64
-        loop {
-            let Some(file) = std.json.pointer(doc, "/collections/\(ci)/files/0") else {
-                break
+        while let Some(col) = std.json.pointer(doc, "/collections/\(ci)") {
+            let rows_text = std.test.require(std.test.expect_ok(std.json.text_field(col, "rows")))
+            let mut rows = 0u64
+            let mut fi = 0u64
+            while let Some(file) = std.json.pointer(doc, "/collections/\(ci)/files/\(fi)") {
+                let path = std.test.require(std.test.expect_ok(std.json.text_field(file, "path")))
+                let size_str = std
+                    .test
+                    .require(std.test.expect_ok(std.json.text_field(file, "bytes")))
+                let sha_str = std
+                    .test
+                    .require(std.test.expect_ok(std.json.text_field(file, "sha256")))
+                let file_rows = std
+                    .test
+                    .require(std.test.expect_ok(std.json.text_field(file, "rows")))
+                rows += export_parse_u64(file_rows, "file rows")
+                let raw = export_file_bytes(files, path)
+                if "\(list.len(raw))" != size_str {
+                    fail("manifest size mismatch for \(path): \(list.len(raw)) != \(size_str)")
+                }
+                let actual_sha = std.digest.sha256_hex(raw)
+                if actual_sha != sha_str {
+                    fail("manifest sha256 mismatch for \(path): \(actual_sha) != \(sha_str)")
+                }
+                if expected_format == "parquet" && !export_has_parquet_magic(raw) {
+                    fail("exported parquet file \(path) lacks PAR1 magic")
+                }
+                listed += 1
+                fi += 1
             }
-            let path = std.test.require(std.test.expect_ok(std.json.text_field(file, "path")))
-            let size_str = std.test.require(std.test.expect_ok(std.json.text_field(file, "bytes")))
-            let sha_str = std.test.require(std.test.expect_ok(std.json.text_field(file, "sha256")))
-            let raw = export_file_bytes(files, path)
-            if "\(list.len(raw))" != size_str {
-                fail("manifest size mismatch for \(path): \(list.len(raw)) != \(size_str)")
+            if fi == 0 {
+                fail("manifest collection \(ci) lists no files")
             }
-            let actual_sha = std.digest.sha256_hex(raw)
-            if actual_sha != sha_str {
-                fail("manifest sha256 mismatch for \(path): \(actual_sha) != \(sha_str)")
-            }
-            if expected_format == "parquet" && !export_has_parquet_magic(raw) {
-                fail("exported parquet file \(path) lacks PAR1 magic")
+            if "\(rows)" != rows_text {
+                fail(
+                    "manifest collection \(ci) rows \(rows_text) differ from its files' sum \(rows)",
+                )
             }
             ci += 1
         }
     }
+    if listed != map.len(files) {
+        fail("manifest lists \(listed) files but the export emitted \(map.len(files))")
+    }
     take text
+}
+
+// The ordered (path, rows) entries of collection `ci`.
+fn export_collection_files(manifest: String, ci: u64) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    region r {
+        let Ok(doc) = std.json.parse(r, manifest) else {
+            fail("manifest.json did not parse: \(manifest)")
+        }
+        let mut fi = 0u64
+        while let Some(file) = std.json.pointer(doc, "/collections/\(ci)/files/\(fi)") {
+            let path = std.test.require(std.test.expect_ok(std.json.text_field(file, "path")))
+            let rows = std.test.require(std.test.expect_ok(std.json.text_field(file, "rows")))
+            list.push(mut out, (take path, export_parse_u64(rows, "file rows")))
+            fi += 1
+        }
+    }
+    take out
+}
+
+// Every row of collection `ci`, read back part by part in manifest order. Each
+// part opens on its own under the default reader limits and holds exactly the
+// rows its entry names.
+fn export_collection_rows[T: codec](files: Map[String, Bytes], ci: u64) -> List[T] {
+    let manifest = export_file_text(files, "manifest.json")
+    let mut rows: List[T] = list.new()
+    for (path, count) in export_collection_files(manifest, ci) {
+        let part: List[T] = export_parquet_rows(files, path)
+        if list.len(part) != count {
+            fail("\(path) holds \(list.len(part)) rows, its manifest entry \(count)")
+        }
+        for row in part {
+            list.push(mut rows, clone(row))
+        }
+    }
+    take rows
+}
+
+fn export_collection_parts(files: Map[String, Bytes], ci: u64) -> u64 {
+    list.len(export_collection_files(export_file_text(files, "manifest.json"), ci))
+}
+
+// Two rows a group and two groups a part, so a ten-row table spans three parts.
+fn export_small_limits() -> ExportLimits {
+    ExportLimits(
+        row_bytes: 4096,
+        group_rows: 2,
+        group_bytes: 65536,
+        part_bytes: 1048576,
+        footer_bytes: 1048576,
+        row_groups: 2,
+        files: 256,
+    )
 }
 
 fn export_run_dir(
@@ -125,6 +205,7 @@ fn export_run_dir(
     c: Clock,
     format: ExportFormat,
     take scope: List[String],
+    limits: ExportLimits,
 ) -> Result[Map[String, Bytes], String] waits {
     let source = match open_source(ro, c) {
         Ok(take s) => take s,
@@ -143,7 +224,7 @@ fn export_run_dir(
     let err = scoped fn(line: String) {
         list.push(mut complaints, clone(line))
     }
-    let args = ExportArgs(format, since: None, scope: take scope)
+    let args = ExportArgs(format, since: None, scope: take scope, limits)
     let boundary = ExportBoundary(branch: 0, version: 0, token: None)
     match export_full(ask, boundary, args, send, err) {
         Ok(()) => Ok(replace(mut cap.files, map.new())),
@@ -258,10 +339,10 @@ type ExportAccountRow: codec {
     value: u64
 }
 
-// Decodes every row of a `Table[u64, u64]` Parquet export, in file order.
-fn export_account_rows_parquet(files: Map[String, Bytes], name: String) -> List[(u64, u64)] {
+// Decodes every row of collection `ci`, a `Table[u64, u64]` Parquet export, across its parts.
+fn export_account_rows_parquet(files: Map[String, Bytes], ci: u64) -> List[(u64, u64)] {
     let mut rows: List[(u64, u64)] = list.new()
-    let read_back: List[ExportAccountRow] = export_parquet_rows(files, name)
+    let read_back: List[ExportAccountRow] = export_collection_rows(files, ci)
     for row in read_back {
         list.push(mut rows, (row.key, row.value))
     }
@@ -327,6 +408,31 @@ fn export_manifest_boundary(manifest: String) -> String {
     }
 }
 
+// The balances the frozen boundary must hold: the writer's forty transfers replayed
+// on a model of both tables.
+fn export_account_model() -> (List[(u64, u64)], List[(u64, u64)]) {
+    let mut a = list.filled(10, 1000u64)
+    let mut b = list.filled(10, 0u64)
+    for step in 0 .. 40u64 {
+        let k = step % 10u64
+        let amount = (step % 7u64) + 1u64
+        if a[k] >= amount {
+            a[k] -= amount
+            b[k] += amount
+        } else if b[k] >= amount {
+            a[k] += amount
+            b[k] -= amount
+        }
+    }
+    let mut ra: List[(u64, u64)] = list.new()
+    let mut rb: List[(u64, u64)] = list.new()
+    for k in 0u64 .. 10 {
+        list.push(mut ra, (k, a[k]))
+        list.push(mut rb, (k, b[k]))
+    }
+    (take ra, take rb)
+}
+
 type ExportReaderJob: send {
     ro: Dir,
     clock: Clock
@@ -342,7 +448,7 @@ fn export_reader_worker(take job: ExportReaderJob) -> Result[(), String] waits {
         } else {
             ExportParquet
         }
-        let files = export_run_dir(ro, clock, fmt, list.new())?
+        let files = export_run_dir(ro, clock, fmt, list.new(), export_small_limits())?
         let _ = export_verify_manifest(files, "full", export_format_name(fmt))
         if fmt == ExportJsonl {
             let a = export_account_rows_jsonl(export_file_text(files, "part-0000.jsonl"))
@@ -357,8 +463,8 @@ fn export_reader_worker(take job: ExportReaderJob) -> Result[(), String] waits {
                 return Error("L-D10: CSV snapshot broke the account law: \(why)")
             }
         } else {
-            let a = export_account_rows_parquet(files, "part-0000.parquet")
-            let b = export_account_rows_parquet(files, "part-0001.parquet")
+            let a = export_account_rows_parquet(files, 0)
+            let b = export_account_rows_parquet(files, 1)
             if let Error(why) = export_account_law(a, b) {
                 return Error("L-D10: Parquet snapshot broke the account law: \(why)")
             }
@@ -537,13 +643,13 @@ fn export_consistency_and_formats(
         Error(_) => fail("L-D10: concurrent reader task failed"),
     }
     store.close(take db)?
-    let Ok(fj) = export_run_dir(ro, c, ExportJsonl, list.new()) else {
+    let Ok(fj) = export_run_dir(ro, c, ExportJsonl, list.new(), export_limits()) else {
         fail("L-D10: frozen JSONL export failed")
     }
-    let Ok(fc) = export_run_dir(ro, c, ExportCsv, list.new()) else {
+    let Ok(fc) = export_run_dir(ro, c, ExportCsv, list.new(), export_limits()) else {
         fail("L-D10: frozen CSV export failed")
     }
-    let Ok(fp) = export_run_dir(ro, c, ExportParquet, list.new()) else {
+    let Ok(fp) = export_run_dir(ro, c, ExportParquet, list.new(), export_small_limits()) else {
         fail("L-D10: frozen Parquet export failed")
     }
     let bj = export_manifest_boundary(export_verify_manifest(fj, "full", "jsonl"))
@@ -558,9 +664,46 @@ fn export_consistency_and_formats(
         || export_account_rows_csv(export_file_text(fc, "part-0001.csv")) != jb {
         fail("L-D10: CSV rows differ from JSONL rows at the frozen boundary")
     }
-    if export_account_rows_parquet(fp, "part-0000.parquet") != ja
-        || export_account_rows_parquet(fp, "part-0001.parquet") != jb {
+    if export_account_rows_parquet(fp, 0) != ja || export_account_rows_parquet(fp, 1) != jb {
         fail("L-D10: Parquet rows read back differ from JSONL rows at the frozen boundary")
+    }
+    if export_collection_parts(fp, 0) != 3 || export_collection_parts(fp, 1) != 3 {
+        fail("L-D10: ten rows at two a group and two groups a part did not span three parts")
+    }
+    let (model_a, model_b) = export_account_model()
+    if ja != model_a || jb != model_b {
+        fail("L-D10: exported rows differ from the writer's transfers at the frozen boundary")
+    }
+    let Ok(fd) = export_run_dir(ro, c, ExportParquet, list.new(), export_limits()) else {
+        fail("L-D10: frozen Parquet export under the default limits failed")
+    }
+    let _ = export_verify_manifest(fd, "full", "parquet")
+    if export_collection_parts(fd, 0) != 1 || export_collection_parts(fd, 1) != 1 {
+        fail("L-D10: a small collection did not stay in one file")
+    }
+    if export_account_rows_parquet(fd, 0) != ja || export_account_rows_parquet(fd, 1) != jb {
+        fail("L-D10: one-file Parquet rows differ from JSONL rows")
+    }
+    let mut single = export_small_limits()
+    single.group_rows = 1
+    single.row_groups = 1
+    let Ok(fs) = export_run_dir(ro, c, ExportParquet, list.new(), single) else {
+        fail("L-D10: frozen Parquet export of one-row groups failed")
+    }
+    let _ = export_verify_manifest(fs, "full", "parquet")
+    if export_collection_parts(fs, 0) != 10
+        || export_account_rows_parquet(fs, 0) != ja
+        || export_account_rows_parquet(fs, 1) != jb {
+        fail("L-D10: one-row parts did not read back as the frozen rows")
+    }
+    let mut wide = export_limits()
+    wide.part_bytes = parquet.limits().file_bytes + 1
+    match export_run_dir(ro, c, ExportParquet, list.new(), wide) {
+        Error(why) if string.contains(why, "file_bytes") => {},
+        Error(
+            why,
+        ) => fail("L-D10: a part bound above the reader's file bound failed oddly: \(why)"),
+        Ok(_) => fail("L-D10: a part bound above the reader's file bound was accepted"),
     }
     if let Error(why) = export_account_law(ja, jb) {
         fail("L-D10: frozen export broke the account law: \(why)")
@@ -741,7 +884,7 @@ fn export_consistency_and_formats(
     let _ = store.checkpoint(mut rdb)?
     store.close(take rdb)?
     let rro = host.read_only(rdir)
-    let Ok(jfiles) = export_run_dir(rro, c, ExportJsonl, list.new()) else {
+    let Ok(jfiles) = export_run_dir(rro, c, ExportJsonl, list.new(), export_limits()) else {
         fail("L-D10: rich JSONL export failed")
     }
     let _ = export_verify_manifest(jfiles, "full", "jsonl")
@@ -772,7 +915,7 @@ fn export_consistency_and_formats(
     if !string.contains(rec_lines[3], "\"added\":\"v1-only\"") {
         fail("L-D10: schema-1 row 4 JSONL mismatch: \(rec_lines[3])")
     }
-    let Ok(cfiles) = export_run_dir(rro, c, ExportCsv, list.new()) else {
+    let Ok(cfiles) = export_run_dir(rro, c, ExportCsv, list.new(), export_limits()) else {
         fail("L-D10: rich CSV export failed")
     }
     let _ = export_verify_manifest(cfiles, "full", "csv")
@@ -789,7 +932,10 @@ fn export_consistency_and_formats(
     if !string.contains(csv_text, "\"v1-only\"") {
         fail("L-D10: CSV missing schema-1 value")
     }
-    let Ok(pfiles) = export_run_dir(rro, c, ExportParquet, list.new()) else {
+    let mut per_row = export_small_limits()
+    per_row.group_rows = 1
+    per_row.row_groups = 1
+    let Ok(pfiles) = export_run_dir(rro, c, ExportParquet, list.new(), per_row) else {
         fail("L-D10: rich Parquet export failed")
     }
     let pmanifest = export_verify_manifest(pfiles, "full", "parquet")
@@ -799,7 +945,10 @@ fn export_consistency_and_formats(
     ) {
         fail("L-D10: Parquet manifest did not mark schema-1 column nullable: \(pmanifest)")
     }
-    let read_back: List[ExportRecordRow] = export_parquet_rows(pfiles, "part-0001.parquet")
+    if export_collection_parts(pfiles, 1) != 4 {
+        fail("L-D10: four one-row groups a part apart did not give four record parts")
+    }
+    let read_back: List[ExportRecordRow] = export_collection_rows(pfiles, 1)
     let mut written: List[ExportRecordRow] = list.new()
     list.push(mut written, ExportRecordRow(key: 1u64, value: take row1))
     list.push(mut written, ExportRecordRow(key: 2u64, value: take row2))
@@ -808,9 +957,16 @@ fn export_consistency_and_formats(
     if !export_same_records(read_back, written) {
         fail("L-D10: Parquet records read back differ from the rows written")
     }
+    let mut tight = export_small_limits()
+    tight.row_bytes = 64
+    match export_run_dir(rro, c, ExportParquet, list.new(), tight) {
+        Error(msg) if string.contains(msg, "TooLarge: a row of records holds") => {},
+        Error(msg) => fail("L-D10: an oversized row refused the wrong way: \(msg)"),
+        Ok(_) => fail("L-D10: a row above the row bound exported"),
+    }
     let mut only_meta: List[String] = list.new()
     list.push(mut only_meta, "meta")
-    let Ok(sfiles) = export_run_dir(rro, c, ExportJsonl, take only_meta) else {
+    let Ok(sfiles) = export_run_dir(rro, c, ExportJsonl, take only_meta, export_limits()) else {
         fail("L-D10: scoped export failed")
     }
     let _ = export_verify_manifest(sfiles, "full", "jsonl")
@@ -819,7 +975,7 @@ fn export_consistency_and_formats(
     }
     let mut bogus: List[String] = list.new()
     list.push(mut bogus, "no_such_table")
-    match export_run_dir(rro, c, ExportJsonl, take bogus) {
+    match export_run_dir(rro, c, ExportJsonl, take bogus, export_limits()) {
         Error(msg) if string.contains(msg, "Unknown") => {},
         _ => fail("L-D10: unknown scope did not refuse Unknown"),
     }
@@ -1002,6 +1158,208 @@ type ExportEventDelta: codec + key {
     value: Option[String]
 }
 
+// An `items` delta written while only schema 0 is retained, and the empty
+// collection's delta, which shares that schema.
+type ExportIncDeltaV0Value: codec + key {
+    label: Option[String],
+    val: Option[u64]
+}
+
+type ExportIncDeltaV0: codec + key {
+    op: String,
+    key: u64,
+    value: ExportIncDeltaV0Value
+}
+
+type ExportIncFullV0: codec {
+    key: u64,
+    value: ExportIncV0
+}
+
+type ExportIncFullValue: codec + key {
+    label: String,
+    val: u64,
+    note: Option[String]
+}
+
+type ExportIncFullV1: codec {
+    key: u64,
+    value: ExportIncFullValue
+}
+
+type ExportEventFull: codec {
+    key: u64,
+    value: String
+}
+
+fn export_items_v0(rows: List[ExportIncFullV0]) -> Map[u64, ExportIncFullValue] {
+    let mut out: Map[u64, ExportIncFullValue] = map.new()
+    for row in rows {
+        map.insert(
+            mut out,
+            row.key,
+            ExportIncFullValue(label: clone(row.value.label), val: row.value.val, note: None),
+        )
+    }
+    take out
+}
+
+fn export_items_v1(rows: List[ExportIncFullV1]) -> Map[u64, ExportIncFullValue] {
+    let mut out: Map[u64, ExportIncFullValue] = map.new()
+    for row in rows {
+        map.insert(mut out, row.key, clone(row.value))
+    }
+    take out
+}
+
+fn export_events(rows: List[ExportEventFull]) -> Map[u64, String] {
+    let mut out: Map[u64, String] = map.new()
+    for row in rows {
+        map.insert(mut out, row.key, clone(row.value))
+    }
+    take out
+}
+
+fn export_delta_value(
+    take label: Option[String],
+    val: Option[u64],
+    take note: Option[String],
+) -> ExportIncFullValue {
+    let Some(l) = label else {
+        fail("L-D11: an upsert row has a null value.label")
+    }
+    let Some(v) = val else {
+        fail("L-D11: an upsert row has a null value.val")
+    }
+    ExportIncFullValue(label: take l, val: v, note: take note)
+}
+
+// Applies decoded `items` delta rows to a previous full export's rows.
+fn export_apply_items_v0(
+    take base: Map[u64, ExportIncFullValue],
+    delta: List[ExportIncDeltaV0],
+) -> Map[u64, ExportIncFullValue] {
+    let mut state = take base
+    for row in delta {
+        if row.op == "upsert" {
+            let value = export_delta_value(clone(row.value.label), row.value.val, None)
+            map.insert(mut state, row.key, take value)
+        } else if row.op == "delete" {
+            if let Some(_) = row.value.label {
+                fail("L-D11: a delete row carries a value")
+            }
+            let _ = map.remove(mut state, row.key)
+        } else {
+            fail("L-D11: unexpected Parquet delta op \(row.op)")
+        }
+    }
+    take state
+}
+
+fn export_apply_items_v1(
+    take base: Map[u64, ExportIncFullValue],
+    delta: List[ExportIncDelta],
+) -> Map[u64, ExportIncFullValue] {
+    let mut state = take base
+    for row in delta {
+        if row.op == "upsert" {
+            let value = export_delta_value(
+                clone(row.value.label),
+                row.value.val,
+                clone(row.value.note),
+            )
+            map.insert(mut state, row.key, take value)
+        } else if row.op == "delete" {
+            let _ = map.remove(mut state, row.key)
+        } else {
+            fail("L-D11: unexpected Parquet delta op \(row.op)")
+        }
+    }
+    take state
+}
+
+fn export_apply_events(
+    take base: Map[u64, String],
+    delta: List[ExportEventDelta],
+) -> Map[u64, String] {
+    let mut state = take base
+    for row in delta {
+        if row.op == "upsert" {
+            let Some(v) = row.value else {
+                fail("L-D11: an event upsert has a null value")
+            }
+            map.insert(mut state, row.key, clone(v))
+        } else if row.op == "delete" {
+            let _ = map.remove(mut state, row.key)
+        } else {
+            fail("L-D11: unexpected Parquet delta op \(row.op)")
+        }
+    }
+    take state
+}
+
+// One row a group and one group a part, so every non-empty collection spans a
+// part per row.
+fn export_part_per_row() -> ExportLimits {
+    let mut l = export_small_limits()
+    l.group_rows = 1
+    l.row_groups = 1
+    l
+}
+
+fn export_place_ok(
+    mut src: store.RestoreSource,
+    selector: DeskSelector,
+    format: ExportFormat,
+    take since: Option[ExportSince],
+    limits: ExportLimits,
+    label: String,
+) -> Map[String, Bytes] waits {
+    let (
+        ended,
+        files,
+        complaints,
+    ) = export_run_place(
+        mut src,
+        selector,
+        ExportArgs(format, since: take since, scope: list.new(), limits),
+    )
+    if let Error(_) = ended {
+        fail("L-D11: \(label) failed: \(desk_law_lines(complaints))")
+    }
+    take files
+}
+
+fn export_same_items(a: Map[u64, ExportIncFullValue], b: Map[u64, ExportIncFullValue]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (k, v) in a {
+        let Some(w) = map.get(b, k) else {
+            return false
+        }
+        if v.label != w.label || v.val != w.val || v.note != w.note {
+            return false
+        }
+    }
+    true
+}
+
+fn export_same_events(a: Map[u64, String], b: Map[u64, String]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (k, v) in a {
+        let Some(w) = map.get(b, k) else {
+            return false
+        }
+        if v != w {
+            return false
+        }
+    }
+    true
+}
+
 fn export_optional_text(x: std.json.Json, key: String) -> Option[String] {
     match std.json.text_field(x, key) {
         Ok(take s) => Some(take s),
@@ -1088,6 +1446,9 @@ fn place_export_incremental_since(
     let items0 = store.finish(mut sc0, take ci0)?
     let events = store.declare_log(mut sc0, "events", std.codec.of_string(), Forever)?
     let config = store.declare_cell(mut sc0, "config", std.codec.of_u64())?
+    let empty_codec0: std.codec.Codec[ExportIncV0] = std.codec.of()
+    let ce0 = store.declare_table_with(mut sc0, "zz_empty", std.codec.key_u64(), take empty_codec0)?
+    let _ = store.finish(mut sc0, take ce0)?
     let _ = store.seal(mut db, take sc0)?
     place_law_checkpoint(mut db)?
     let wa = store.run(
@@ -1139,6 +1500,9 @@ fn place_export_incremental_since(
     let items1 = store.finish(mut sc1, take ci1)?
     let events1 = store.declare_log(mut sc1, "events", std.codec.of_string(), Forever)?
     let config1 = store.declare_cell(mut sc1, "config", std.codec.of_u64())?
+    let empty_codec1: std.codec.Codec[ExportIncV0] = std.codec.of()
+    let ce1 = store.declare_table_with(mut sc1, "zz_empty", std.codec.key_u64(), take empty_codec1)?
+    let _ = store.finish(mut sc1, take ce1)?
     let sealed1 = store.seal(mut db, take sc1)?
     store.durable(mut db, sealed1)?
     place_law_offer_time(db, fleet, r, PLACE_DESK_T0 + PLACE_DESK_HOUR_MS)?
@@ -1200,7 +1564,7 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_a,
-        ExportArgs(format: ExportJsonl, since: None, scope: list.new()),
+        ExportArgs(format: ExportJsonl, since: None, scope: list.new(), limits: export_limits()),
     )
     if let Error(_) = ra {
         fail("L-D11: JSONL full a failed: \(desk_law_lines(ea))")
@@ -1213,7 +1577,7 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_b,
-        ExportArgs(format: ExportJsonl, since: None, scope: list.new()),
+        ExportArgs(format: ExportJsonl, since: None, scope: list.new(), limits: export_limits()),
     )
     if let Error(_) = rb {
         fail("L-D11: JSONL full b failed: \(desk_law_lines(eb))")
@@ -1226,7 +1590,12 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_b,
-        ExportArgs(format: ExportJsonl, since: Some(clone(since_a)), scope: list.new()),
+        ExportArgs(
+            format: ExportJsonl,
+            since: Some(clone(since_a)),
+            scope: list.new(),
+            limits: export_limits(),
+        ),
     )
     if let Error(_) = rab {
         fail("L-D11: JSONL --since a at b failed: \(desk_law_lines(eab))")
@@ -1286,7 +1655,7 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_c,
-        ExportArgs(format: ExportJsonl, since: None, scope: list.new()),
+        ExportArgs(format: ExportJsonl, since: None, scope: list.new(), limits: export_limits()),
     )
     if let Error(_) = rc {
         fail("L-D11: JSONL full c failed: \(desk_law_lines(ec))")
@@ -1299,7 +1668,12 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_c,
-        ExportArgs(format: ExportJsonl, since: Some(clone(since_b)), scope: list.new()),
+        ExportArgs(
+            format: ExportJsonl,
+            since: Some(clone(since_b)),
+            scope: list.new(),
+            limits: export_limits(),
+        ),
     )
     if let Error(_) = rbc {
         fail("L-D11: JSONL --since b at c failed: \(desk_law_lines(ebc))")
@@ -1345,7 +1719,7 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_a,
-        ExportArgs(format: ExportCsv, since: None, scope: list.new()),
+        ExportArgs(format: ExportCsv, since: None, scope: list.new(), limits: export_limits()),
     )
     if let Error(_) = rca {
         fail("L-D11: CSV full a failed: \(desk_law_lines(eca))")
@@ -1358,7 +1732,7 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_b,
-        ExportArgs(format: ExportCsv, since: None, scope: list.new()),
+        ExportArgs(format: ExportCsv, since: None, scope: list.new(), limits: export_limits()),
     )
     if let Error(_) = rcb {
         fail("L-D11: CSV full b failed: \(desk_law_lines(ecb))")
@@ -1371,7 +1745,12 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_b,
-        ExportArgs(format: ExportCsv, since: Some(clone(since_a)), scope: list.new()),
+        ExportArgs(
+            format: ExportCsv,
+            since: Some(clone(since_a)),
+            scope: list.new(),
+            limits: export_limits(),
+        ),
     )
     if let Error(_) = rcab {
         fail("L-D11: CSV --since a at b failed: \(desk_law_lines(ecab))")
@@ -1394,18 +1773,30 @@ fn place_export_incremental_since(
         "csv a->b items",
     )
 
-    let (
-        rp,
-        fp,
-        ep,
-    ) = export_run_place(
+    let pl = export_part_per_row()
+    let fpa = export_place_ok(mut src, sel_a, ExportParquet, None, pl, "Parquet full a")
+    let fpb = export_place_ok(mut src, sel_b, ExportParquet, None, pl, "Parquet full b")
+    let fpc = export_place_ok(mut src, sel_c, ExportParquet, None, pl, "Parquet full c")
+    let fpab = export_place_ok(
+        mut src,
+        sel_b,
+        ExportParquet,
+        Some(clone(since_a)),
+        pl,
+        "Parquet --since a at b",
+    )
+    let fp = export_place_ok(
         mut src,
         sel_c,
-        ExportArgs(format: ExportParquet, since: Some(clone(since_b)), scope: list.new()),
+        ExportParquet,
+        Some(clone(since_b)),
+        pl,
+        "Parquet --since b at c",
     )
-    if let Error(_) = rp {
-        fail("L-D11: Parquet --since b at c failed: \(desk_law_lines(ep))")
-    }
+    let _ = export_verify_manifest(fpa, "full", "parquet")
+    let _ = export_verify_manifest(fpb, "full", "parquet")
+    let _ = export_verify_manifest(fpc, "full", "parquet")
+    let _ = export_verify_manifest(fpab, "since", "parquet")
     let pman = export_verify_manifest(fp, "since", "parquet")
     if !string.contains(pman, "\"name\":\"op\"")
         || !string.contains(
@@ -1414,13 +1805,53 @@ fn place_export_incremental_since(
         ) {
         fail("L-D11: Parquet --since manifest missing op or nullable value.note: \(pman)")
     }
+    if export_collection_parts(fpb, 2) != 4 || export_collection_parts(fpc, 2) != 4 {
+        fail("L-D11: four items at one row a part did not span four parts")
+    }
+    for files in [clone(fpa), clone(fpb), clone(fpc), clone(fpab), clone(fp)] {
+        let entries = export_collection_files(export_file_text(files, "manifest.json"), 3)
+        if list.len(entries) != 1 || entries[0].1 != 0 {
+            fail("L-D11: the empty collection did not export as one file of zero rows")
+        }
+    }
+    let empty_full: List[ExportIncFullV0] = export_collection_rows(fpc, 3)
+    let empty_delta: List[ExportIncDeltaV0] = export_collection_rows(fp, 3)
+    if list.len(empty_full) != 0 || list.len(empty_delta) != 0 {
+        fail("L-D11: the empty collection read back rows")
+    }
+    let items_a: List[ExportIncFullV0] = export_collection_rows(fpa, 2)
+    let items_b: List[ExportIncFullV0] = export_collection_rows(fpb, 2)
+    let items_c: List[ExportIncFullV1] = export_collection_rows(fpc, 2)
+    let items_ab: List[ExportIncDeltaV0] = export_collection_rows(fpab, 2)
+    if !export_same_items(
+        export_apply_items_v0(export_items_v0(items_a), items_ab),
+        export_items_v0(items_b),
+    ) {
+        fail("L-D11: Parquet a->b items applied to full a differ from full b")
+    }
+    let events_a: List[ExportEventFull] = export_collection_rows(fpa, 1)
+    let events_b: List[ExportEventFull] = export_collection_rows(fpb, 1)
+    let events_c: List[ExportEventFull] = export_collection_rows(fpc, 1)
+    let events_ab: List[ExportEventDelta] = export_collection_rows(fpab, 1)
+    if !export_same_events(
+        export_apply_events(export_events(events_a), events_ab),
+        export_events(events_b),
+    ) {
+        fail("L-D11: Parquet a->b events applied to full a differ from full b")
+    }
     // The b->c delta, written at c: key 3 deleted (no value, so every value
     // column null) and key 6 put under schema 1. The JSONL delta of the same
     // window already reproduces full c from full b, so the Parquet rows must
-    // equal it row for row.
-    let it_rows: List[ExportIncDelta] = export_parquet_rows(fp, "part-0002.parquet")
+    // equal it row for row, and applying them to full b must give full c.
+    let it_rows: List[ExportIncDelta] = export_collection_rows(fp, 2)
     if it_rows != export_inc_delta_jsonl(export_file_text(fbc, "part-0002.jsonl")) {
         fail("L-D11: Parquet b->c items delta differs from the JSONL delta")
+    }
+    if !export_same_items(
+        export_apply_items_v1(export_items_v0(items_b), it_rows),
+        export_items_v1(items_c),
+    ) {
+        fail("L-D11: Parquet b->c items applied to full b differ from full c")
     }
     let deleted = ExportIncDelta(
         op: "delete",
@@ -1435,9 +1866,15 @@ fn place_export_incremental_since(
     if !list.contains(it_rows, deleted) || !list.contains(it_rows, put) {
         fail("L-D11: Parquet b->c items delta lacks the delete of 3 or the put of 6")
     }
-    let ev_rows: List[ExportEventDelta] = export_parquet_rows(fp, "part-0001.parquet")
+    let ev_rows: List[ExportEventDelta] = export_collection_rows(fp, 1)
     if ev_rows != export_event_delta_jsonl(export_file_text(fbc, "part-0001.jsonl")) {
         fail("L-D11: Parquet b->c events delta differs from the JSONL delta")
+    }
+    if !export_same_events(
+        export_apply_events(export_events(events_b), ev_rows),
+        export_events(events_c),
+    ) {
+        fail("L-D11: Parquet b->c events applied to full b differ from full c")
     }
     let added = ExportEventDelta(op: "upsert", key: 7u64, value: Some("e7"))
     if !list.contains(ev_rows, added) {
@@ -1457,7 +1894,12 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         sel_b,
-        ExportArgs(format: ExportJsonl, since: Some(take foreign_since), scope: list.new()),
+        ExportArgs(
+            format: ExportJsonl,
+            since: Some(take foreign_since),
+            scope: list.new(),
+            limits: export_limits(),
+        ),
     )
     if let Ok(()) = rf {
         fail("L-D11: foreign --since succeeded unexpectedly")
@@ -1487,7 +1929,12 @@ fn place_export_incremental_since(
     ) = export_run_place(
         mut src,
         DeskLatest,
-        ExportArgs(format: ExportJsonl, since: Some(take since_a), scope: list.new()),
+        ExportArgs(
+            format: ExportJsonl,
+            since: Some(take since_a),
+            scope: list.new(),
+            limits: export_limits(),
+        ),
     )
     if let Ok(()) = rbl {
         fail("L-D11: reclaimed --since succeeded unexpectedly")
@@ -1508,5 +1955,283 @@ fn place_export_incremental_since(
         true,
         "L-D11 BelowFloor",
     )
+    Ok(())
+}
+
+// One `export_publish` run of a full export of `ro`. `hook` sees each record
+// before the stage does and false fails it. Returns the outcome, the source
+// requests made, and the requests made when a record first failed.
+fn export_publish_probe(
+    parent: Dir,
+    out: String,
+    ro: Dir,
+    c: Clock,
+    limits: ExportLimits,
+    write: scoped fn(mut HostFile, Bytes) -> Result[(), WriteError] waits,
+    hook: scoped fn(u8, Bytes) -> bool waits,
+) -> (Result[(), ExportPublishFault], u64, Option[u64]) waits {
+    let source = match open_source(ro, c) {
+        Ok(take s) => take s,
+        Error(e) => fail("publish probe: source did not open: \(store.refusal_name(e))"),
+    }
+    let asks = cell.new(0u64)
+    let mut failed_at: Option[u64] = None
+    let ask = scoped fn(
+        request: store.desk_frame.Request,
+    ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
+        cell.set(asks, cell.get(asks) + 1)
+        exchange(ro, c, source, request, false)
+    }
+    let err = scoped fn(line: String) {
+        let _ = string.byte_len(line)
+    }
+    let produce = scoped fn(send: ExportEmit) -> Result[(), Exit] waits {
+        let guarded = scoped fn(tag: u8, body: Bytes) -> Result[(), Exit] waits {
+            let sent = if hook(tag, body) {
+                send(tag, body)
+            } else {
+                Error(Exit(status: 1u8))
+            }
+            if let Error(_) = sent {
+                if let None = failed_at {
+                    failed_at = Some(cell.get(asks))
+                }
+            }
+            sent
+        }
+        let args = ExportArgs(format: ExportParquet, since: None, scope: list.new(), limits)
+        export_full(ask, ExportBoundary(branch: 0, version: 0, token: None), args, guarded, err)
+    }
+    let outcome = export_publish(parent, out, write, produce)
+    (outcome, cell.get(asks), failed_at)
+}
+
+fn export_publish_clean(parent: Dir, out: String, label: String) waits {
+    match host.stat(parent, out) {
+        Error(NotFound) => {},
+        _ => fail("publish \(label): \(out) is visible after a failed export"),
+    }
+    export_publish_no_stage(parent, label)
+}
+
+fn export_publish_no_stage(parent: Dir, label: String) waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    if let Error(_) = std.dir.list(parent, mut entries, None) {
+        fail("publish \(label): the parent did not list")
+    }
+    for e in entries {
+        if string.starts_with(e.name, ".hirsel-export-") {
+            fail("publish \(label): staging \(e.name) was left behind")
+        }
+    }
+}
+
+fn export_publish_stopped(asks: u64, failed_at: Option[u64], label: String) {
+    let Some(at) = failed_at else {
+        fail("publish \(label): no record failed")
+    }
+    if asks != at {
+        fail("publish \(label): \(asks - at) source requests followed the failed record")
+    }
+}
+
+fn export_published_files(parent: Dir, out: String) -> Map[String, Bytes] waits {
+    let Ok(d) = host.open_dir(parent, out) else {
+        fail("publish: \(out) did not open")
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    if let Error(_) = std.dir.list(d, mut entries, None) {
+        fail("publish: \(out) did not list")
+    }
+    let mut files: Map[String, Bytes] = map.new()
+    for e in entries {
+        let mut raw: Bytes = list.new()
+        if let Error(_) = std.file.read(d, mut raw, e.name) {
+            fail("publish: \(e.name) did not read")
+        }
+        map.insert(mut files, clone(e.name), take raw)
+    }
+    take files
+}
+
+// L-D10 publication: a Parquet export reaches its destination with one
+// no-replace rename of a private stage, and only whole. Failing mid-group,
+// after a part closes, by disk exhaustion, by a slow failing sink, by an
+// oversized row, or by a destination that appears before publication leaves no
+// destination (or the one already there, unchanged), no stage, and no source
+// request after the failure.
+@test
+fn export_publish_whole_or_nothing(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "export-pub-")
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let options = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = store.open(tasks, dir, c, r, options)?
+    let mut schema = store.declare(db, Migrate)?
+    let ca = store.declare_table_with(mut schema, "acct", std.codec.key_u64(), std.codec.of_u64())?
+    let acct = store.finish(mut schema, take ca)?
+    let _ = store.seal(mut db, take schema)?
+    let seeded = store.run(
+        mut db,
+        None,
+        clone(acct),
+        fn(mut tx: store.Tx, t: store.Table[u64, u64]) -> Result[(), store.Error] {
+            for k in 0 .. 10u64 {
+                store.put(mut tx, t, k, k * 7u64)?
+            }
+            Ok(())
+        },
+    )?
+    desk_law_ticket(mut db, seeded)?
+    let _ = store.checkpoint(mut db)?
+    store.close(take db)?
+    let ro = host.read_only(dir)
+    let mut pname = string.with_capacity(64)
+    string.push(mut pname, "export-pub-out-")
+    let parent = result.unwrap(host.mkdtemp(d, mut pname))
+    let limits = export_small_limits()
+    let plain = scoped fn(mut f: HostFile, data: Bytes) -> Result[(), WriteError] waits {
+        std.file.write_all(mut f, data)
+    }
+    let pass = scoped fn(tag: u8, body: Bytes) -> bool waits {
+        let _ = tag
+        let _ = list.len(body)
+        true
+    }
+
+    let (ok, _, _) = export_publish_probe(parent, "out-ok", ro, c, limits, plain, pass)
+    if let Error(_) = ok {
+        fail("publish: a whole export did not publish")
+    }
+    let files = export_published_files(parent, "out-ok")
+    let _ = export_verify_manifest(files, "full", "parquet")
+    if export_collection_parts(files, 0) != 3 {
+        fail("publish: ten rows at two a group and two groups a part did not span three parts")
+    }
+    let rows = export_account_rows_parquet(files, 0)
+    if list.len(rows) != 10 {
+        fail("publish: the published parts hold \(list.len(rows)) rows, not 10")
+    }
+    for i in 0 .. 10u64 {
+        if rows[i] != (i, i * 7u64) {
+            fail("publish: published row \(i) differs from the source")
+        }
+    }
+    export_publish_no_stage(parent, "whole")
+
+    let mut data_seen = 0u64
+    let mid_group = scoped fn(tag: u8, body: Bytes) -> bool waits {
+        let _ = list.len(body)
+        if tag == RECORD_DATA {
+            data_seen += 1
+        }
+        data_seen < 3
+    }
+    let (mid, asks, at) = export_publish_probe(parent, "out-mid", ro, c, limits, plain, mid_group)
+    match mid {
+        Error(ProducerEnded(_)) => {},
+        _ => fail("publish mid-group: the export did not end at the failed record"),
+    }
+    export_publish_stopped(asks, at, "mid-group")
+    export_publish_clean(parent, "out-mid", "mid-group")
+
+    let mut files_seen = 0u64
+    let after_close = scoped fn(tag: u8, body: Bytes) -> bool waits {
+        let _ = list.len(body)
+        if tag == RECORD_FILE {
+            files_seen += 1
+        }
+        files_seen < 2
+    }
+    let (
+        closed,
+        asks,
+        at,
+    ) = export_publish_probe(parent, "out-closed", ro, c, limits, plain, after_close)
+    match closed {
+        Error(ProducerEnded(_)) => {},
+        _ => fail("publish after a closed part: the export did not end at the failed record"),
+    }
+    export_publish_stopped(asks, at, "after a closed part")
+    export_publish_clean(parent, "out-closed", "after a closed part")
+
+    let racer = scoped fn(tag: u8, body: Bytes) -> bool waits {
+        if tag == RECORD_FILE && body == b"manifest.json" {
+            result.unwrap(host.mkdir(parent, "out-race"))
+            let Ok(o) = host.open_dir(parent, "out-race") else {
+                fail("publish race: the racing destination did not open")
+            }
+            result.unwrap(std.file.write(o, "sentinel", b"theirs"))
+        }
+        true
+    }
+    let (raced, _, _) = export_publish_probe(parent, "out-race", ro, c, limits, plain, racer)
+    match raced {
+        Error(OutExists) => {},
+        _ => fail("publish race: a destination made before publication was not refused"),
+    }
+    let theirs = export_published_files(parent, "out-race")
+    if map.len(theirs) != 1 || map.get(theirs, "sentinel") != Some(b"theirs") {
+        fail("publish race: the destination made before publication changed")
+    }
+    export_publish_no_stage(parent, "race")
+
+    let (held, asks, _) = export_publish_probe(parent, "out-race", ro, c, limits, plain, pass)
+    match held {
+        Error(OutExists) => {},
+        _ => fail("publish onto an existing destination was not refused"),
+    }
+    if asks != 0 {
+        fail("publish onto an existing destination asked the source \(asks) times")
+    }
+
+    let mut room = 2048u64
+    let full = scoped fn(mut f: HostFile, data: Bytes) -> Result[(), WriteError] waits {
+        if list.len(data) > room {
+            return Error(WriteError(written: 0, error: NoSpace))
+        }
+        room -= list.len(data)
+        std.file.write_all(mut f, data)
+    }
+    let (spent, asks, at) = export_publish_probe(parent, "out-full", ro, c, limits, full, pass)
+    match spent {
+        Error(StageIo(NoSpace)) => {},
+        _ => fail("publish onto a full disk did not report NoSpace"),
+    }
+    export_publish_stopped(asks, at, "full disk")
+    export_publish_clean(parent, "out-full", "full disk")
+
+    let mut records = 0u64
+    let slow = scoped fn(tag: u8, body: Bytes) -> bool waits {
+        let _ = tag
+        let _ = list.len(body)
+        clock.sleep_ns(c, 1000000)
+        records += 1
+        records < 6
+    }
+    let (slowed, asks, at) = export_publish_probe(parent, "out-slow", ro, c, limits, plain, slow)
+    match slowed {
+        Error(ProducerEnded(_)) => {},
+        _ => fail("publish through a slow failing sink did not end at the failure"),
+    }
+    if records != 6 {
+        fail("publish through a slow failing sink saw \(records - 6) records after the failure")
+    }
+    export_publish_stopped(asks, at, "slow sink")
+    export_publish_clean(parent, "out-slow", "slow sink")
+
+    let mut tight = export_small_limits()
+    tight.row_bytes = 8
+    let (big, _, _) = export_publish_probe(parent, "out-big", ro, c, tight, plain, pass)
+    match big {
+        Error(ProducerEnded(_)) => {},
+        _ => fail("publish of a row above the row bound did not refuse"),
+    }
+    export_publish_clean(parent, "out-big", "oversized row")
     Ok(())
 }
