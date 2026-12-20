@@ -1,8 +1,8 @@
 // A checked shape keeps the source labels, even when the target puts
 // the fields in a different order. Indices below refer to writer rows.
 type DataItem: plain =
-    ViewField(u32)
-    | ArrayField(u8, u64)
+    ArrayField(u8, u64)
+    | ArrayRow(u32, u64)
     | ScalarField(u8)
     | FunctionField(u8, u32)
     | FrozenField
@@ -17,7 +17,7 @@ type DataEdge: plain {
     item: DataItem
 }
 
-type DataField: plain = Edge(DataEdge) | MapField(DataEdge, DataEdge)
+type DataField: plain = Edge(DataEdge) | ViewEdge(DataEdge) | MapField(DataEdge, DataEdge)
 
 fn single(item: DataItem) -> DataField {
     Edge(DataEdge(lists: 0, item: item))
@@ -32,6 +32,7 @@ type DataShape {
     name: String,
     cases: List[DataCase],
     variant: bool,
+    is_scoped: bool,
     word: Option[u8],
     empty: bool,
     held: bool,
@@ -65,10 +66,10 @@ fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
         lists += 1
         ScalarField(6)
     } else if let Some((element, n)) = types.inline_parts(c.tys, t) {
-        let Ok(k) = tag(element) else {
-            return None
+        match tag(element) {
+            Ok(k) => ArrayField(k, n),
+            Error(_) => ArrayRow(inline_layout(c, ids, element)?.row, n),
         }
-        ArrayField(k, n)
     } else {
         match tag(field_carrier(ids, t)) {
             Ok(s) => ScalarField(s),
@@ -83,6 +84,7 @@ fn sequence_shape(take name: String, field: DataField, take label: String) -> Da
         name: take name,
         cases: [DataCase(name: "", fields: [(take label, field)])],
         variant: false,
+        is_scoped: false,
         word: None,
         empty: false,
         held: true,
@@ -132,6 +134,7 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
                 name: take name,
                 cases: [DataCase(name: "", fields: [("callable", Edge(edge))])],
                 variant: false,
+                is_scoped: false,
                 word: None,
                 empty: false,
                 held: true,
@@ -178,6 +181,7 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
                 name: take name,
                 cases: [DataCase(name: "", fields: [("entries", take entries)])],
                 variant: false,
+                is_scoped: false,
                 word: None,
                 empty: false,
                 held: false,
@@ -194,6 +198,7 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
                 name: take name,
                 cases: [DataCase(name: "", fields: [("handle", single(HandleField(handle)))])],
                 variant: false,
+                is_scoped: false,
                 word: None,
                 empty: false,
                 held: handle != 0 && handle != 5,
@@ -206,15 +211,11 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
             types.RecordOf(..)
                 | types.SumOf(..)
                 | types.TupleOf(..)
+                | types.OptionViewOf(..)
                 | types.OptionOf(..)
                 | types.ResultOf(..) => (),
             _ if t == types.UNIT || t == types.EXIT || t == types.CAPACITY => (),
             _ => continue,
-        }
-        if let types.RecordOf(r) = c.tys[i] {
-            if m.records[int.widen(r)].is_scoped {
-                continue
-            }
         }
         if let Some(take shape) = checked_data(m, c, ids, t) {
             ir.map_insert(mut shapes, layout.row, take shape)
@@ -233,6 +234,12 @@ fn checked_data(
         "core@1/core/Foreign[\(iface)]"
     } else {
         check.normal_type(m, c, t)?
+    }
+    let is_scoped = match c.tys[int.widen(t)] {
+        types.RecordOf(r) => m.records[int.widen(r)].is_scoped,
+        types.SumOf(s) => m.sums[int.widen(s)].is_scoped,
+        types.OptionViewOf(..) => true,
+        _ => false,
     }
     let tags = types.tags(m, c.tys, t)
     let count = if tags == 0 {
@@ -253,7 +260,7 @@ fn checked_data(
                 start = item.fields.start
                 check.token_text(m, item.name)
             },
-            types.OptionOf(_) => if arm == 0 {
+            types.OptionOf(_) | types.OptionViewOf(..) => if arm == 0 {
                 "None"
             } else {
                 "Some"
@@ -287,7 +294,14 @@ fn checked_data(
             } else {
                 check.token_text(m, token)
             }
-            let data = Edge(checked_edge(c, ids, item)?)
+            let edge = checked_edge(c, ids, item)?
+            let borrowed = is_scoped
+                && (start == check.NONE || check.direct_view(m, m.fields[int.widen(start) + k].ty))
+            let data = if borrowed {
+                ViewEdge(edge)
+            } else {
+                Edge(edge)
+            }
             ir.push(mut fields, (take field, take data))
         }
         ir.push(mut cases, DataCase(name: take label, fields: take fields))
@@ -303,10 +317,11 @@ fn checked_data(
         name: take name,
         cases: take cases,
         variant: tags != 0,
+        is_scoped: is_scoped,
         word: word,
         empty: t == types.UNIT,
         held: false,
-        sendable: true,
+        sendable: !is_scoped,
     ))
 }
 
@@ -318,6 +333,10 @@ fn data_field(
     wide: bool,
 ) -> Result[(), String] {
     match field {
+        ViewEdge(x) => {
+            shape_word(mut out, 11, wide)
+            data_edge(mut out, x, mut rows, signatures, wide)?
+        },
         Edge(x) => data_edge(mut out, x, mut rows, signatures, wide)?,
         MapField(key, value) => {
             shape_word(mut out, 13, wide)
@@ -339,15 +358,16 @@ fn data_edge(
         shape_word(mut out, 3, wide)
     }
     match edge.item {
-        ViewField(row) => {
-            shape_word(mut out, 11, wide)
-            shape_word(mut out, 1, wide)
-            shape_word(mut out, number_row(mut rows, row), wide)
-        },
         ArrayField(k, n) => {
             shape_word(mut out, 7, wide)
             shape_word(mut out, 0, wide)
             shape_word(mut out, int.widen(k), wide)
+            ir.put_word_le(mut out, n)
+        },
+        ArrayRow(child, n) => {
+            shape_word(mut out, 7, wide)
+            shape_word(mut out, 1, wide)
+            shape_word(mut out, number_row(mut rows, child), wide)
             ir.put_word_le(mut out, n)
         },
         FrozenField => shape_word(mut out, 20, wide),
@@ -402,14 +422,9 @@ fn data_row(
 ) -> Result[Bytes, String] {
     let mut out: Bytes = []
     shape_name(mut out, shape.name, wide)
-    let is_view = shape.held
-        && match shape.cases[0].fields[0].1 {
-            Edge(DataEdge(item: ViewField(_), ..)) => true,
-            _ => false
-        }
     shape_word(
         mut out,
-        if is_view {
+        if shape.is_scoped {
             4u32
         } else {
             0u32
@@ -477,7 +492,7 @@ fn wide_edge(
     mut rows: Numbering,
     mut sigs: DataSignatures,
 ) -> Result[(), String] {
-    if let InlineField(child) | ViewField(child) | NodeField(_, child) = edge.item {
+    if let InlineField(child) | ArrayRow(child, _) | NodeField(_, child) = edge.item {
         let _ = number_row(mut rows, child)
     } else if let FunctionField(_, number) = edge.item {
         if option.is_none(ir.map_get(sigs.ids, Callback(number))) {
@@ -514,7 +529,7 @@ fn data_digest(c: check.Checked, ids: Indices, root: u32) -> Result[Inline[u8, 3
         for arm in shape.cases {
             for (_, field) in arm.fields {
                 match field {
-                    Edge(x) => wide_edge(c, ids, x, mut rows, mut sigs)?,
+                    Edge(x) | ViewEdge(x) => wide_edge(c, ids, x, mut rows, mut sigs)?,
                     MapField(key, value) => {
                         wide_edge(c, ids, key, mut rows, mut sigs)?
                         wide_edge(c, ids, value, mut rows, mut sigs)?
@@ -550,7 +565,7 @@ fn data_digest(c: check.Checked, ids: Indices, root: u32) -> Result[Inline[u8, 3
 }
 
 fn edge_layout(c: check.Checked, ids: Indices, mut p: Plan, edge: DataEdge) -> Result[(), String] {
-    if let InlineField(child) | ViewField(child) | NodeField(_, child) = edge.item {
+    if let InlineField(child) | ArrayRow(child, _) | NodeField(_, child) = edge.item {
         if option.is_none(ir.map_get(p.shapes.ids, child)) {
             let _ = number_row(mut p.shapes, child)
             data_layout(c, ids, mut p, child)?
@@ -569,7 +584,7 @@ fn data_layout(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result[
     for arm in shape.cases {
         for (_, field) in arm.fields {
             match field {
-                Edge(x) => edge_layout(c, ids, mut p, x)?,
+                Edge(x) | ViewEdge(x) => edge_layout(c, ids, mut p, x)?,
                 MapField(key, value) => {
                     edge_layout(c, ids, mut p, key)?
                     edge_layout(c, ids, mut p, value)?
@@ -612,6 +627,7 @@ fn own_data(
         name: take name,
         cases: [DataCase(name: "", fields: take fields)],
         variant: false,
+        is_scoped: false,
         word: None,
         empty: false,
         held: false,
@@ -666,8 +682,16 @@ fn result_views(
             }
             let shape = DataShape(
                 name: "View[\(name)]",
-                cases: [DataCase(name: "", fields: [("value", single(ViewField(layout.row)))])],
+                cases: [
+                    DataCase(
+                        name: "",
+                        fields: [
+                            ("value", ViewEdge(DataEdge(lists: 0, item: InlineField(layout.row)))),
+                        ],
+                    ),
+                ],
                 variant: false,
+                is_scoped: true,
                 word: None,
                 empty: false,
                 held: true,

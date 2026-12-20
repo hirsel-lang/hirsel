@@ -2,6 +2,10 @@
 // callbacks. A task and a failure's cause chain are distinct tokens.
 const TASK_TOKEN: u32 = 0xfffffffd
 
+const SENDER_TOKEN: u32 = 0xfffffff9
+
+const RECEIVER_TOKEN: u32 = 0xfffffff8
+
 const LATEST_TOKEN: u32 = 0xfffffffa
 
 const CAUSE_TOKEN: u32 = 0xfffffffc
@@ -93,6 +97,7 @@ fn scalar_shapes(
                 name: "core@1/core/\(family)[\(name)]",
                 cases: [DataCase(name: "", fields: [("node", field)])],
                 variant: false,
+                is_scoped: false,
                 word: None,
                 empty: false,
                 held: held,
@@ -101,7 +106,7 @@ fn scalar_shapes(
             ir.map_insert(mut ids.data, layout.row, take shape)
             continue
         }
-        if task_type(c, t) && option.is_some(ir.map_get(ids.fixed, t)) {
+        if (task_type(c, t) || channel_end(c, t)) && option.is_some(ir.map_get(ids.fixed, t)) {
             needed = true
         }
     }
@@ -138,6 +143,7 @@ fn scalar_shapes(
             name: take name,
             cases: [DataCase(name: "", fields: take fields)],
             variant: false,
+            is_scoped: false,
             word: word,
             empty: t == types.UNIT,
             held: false,
@@ -161,6 +167,41 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
     let mut row: Bytes = []
     if op >= 10 && op <= 13 {
         latest_signature(mut row, mut p, op, x)
+    } else if op == 4 {
+        ir.put_bytes(mut row, [1u8, 0, 0, 9, 3, 1])
+        index_v14(mut row, number_row(mut p.pointees, SENDER_TOKEN))
+        ir.put_byte(mut row, 1u8)
+        index_v14(mut row, number_row(mut p.pointees, RECEIVER_TOKEN))
+        ir.put_bytes(mut row, [0u8, 0, 9])
+    } else if op == 6 || op == 8 {
+        ir.put_bytes(mut row, [2u8, 3])
+        index_v14(
+            mut row,
+            number_row(
+                mut p.pointees,
+                if op == 6 {
+                    SENDER_TOKEN
+                } else {
+                    RECEIVER_TOKEN
+                },
+            ),
+        )
+        ir.put_bytes(mut row, [1u8, 1, 1])
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_bytes(
+            mut row,
+            [
+                if op == 6 {
+                    2u8
+                } else {
+                    0u8
+                },
+                1,
+                0,
+                0,
+                0,
+            ],
+        )
     } else if op == 2 {
         ir.put_bytes(mut row, [1u8, 3])
         index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
@@ -237,6 +278,18 @@ fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
         return None
     }
     let source.syntax.Name(token: t) = source.syntax.expr(m, q) else {
+        return None
+    }
+    if check.spelled(m, t, "channel") {
+        if check.spelled(m, n, "new") {
+            return Some(4u8)
+        }
+        if check.spelled(m, n, "send") {
+            return Some(6u8)
+        }
+        if check.spelled(m, n, "receive") {
+            return Some(8u8)
+        }
         return None
     }
     if !check.spelled(m, t, "task") {
@@ -316,23 +369,7 @@ fn task_spawn(
     }
     let overhead = literal(mut w, types.U64, total)?
     let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
-    let max = literal(mut w, types.U64, int.U64_MAX)?
-    let over = block(mut w)
-    let fits = block(mut w)
-    let mut limit = Join(
-        block: check.NONE,
-        result: register(mut w, types.U64)?,
-        scalar: true,
-        site: check.NONE,
-        bytes: false,
-        row: check.NONE,
-    )
-    split(mut w, overflow, over, fits)
-    start(mut w, over, 0)
-    leg(mut w, mut limit, max)?
-    start(mut w, fits, 0)
-    leg(mut w, mut limit, price)?
-    let requested = resume(mut w, limit)
+    let requested = saturated_price(mut w, price, overflow)?
     let handle = pointer(mut w, TASK_TOKEN)
     let available = register(mut w, types.U64)?
     task_header(mut w, 0, x, r, code, [(0u8, budget), (1u8, from), (0u8, function), (0u8, tasks)])
@@ -671,7 +708,20 @@ fn task_temporary(m: source.syntax.Module, c: check.Checked, x: source.syntax.Ex
     }
 }
 
+fn channel_end(c: check.Checked, t: u32) -> bool {
+    if let types.SenderOf(_) | types.ReceiverOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    false
+}
+
 fn task_owner(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if let types.TupleOf(..) = c.tys[int.widen(t)] {
+        let pair = types.items(c.tys, t)
+        if list.len(pair) == 2 && channel_end(c, pair[0]) && channel_end(c, pair[1]) {
+            return true
+        }
+    }
     if let types.ResultOf(ok: inner, err: h) = c.tys[int.widen(t)] {
         if task_type(c, h) && join_type(m, c, inner) {
             return true
@@ -997,4 +1047,159 @@ fn latest_call(
         return Error(Layout(ty))
     }
     Ok(store_holder(mut w, layout, output, result_ty, result))
+}
+
+fn saturated_price(mut w: Writer, price: u32, overflow: u32) -> Result[u32, Issue] {
+    let max = literal(mut w, types.U64, int.U64_MAX)?
+    let over = block(mut w)
+    let fits = block(mut w)
+    let mut limit = Join(
+        block: check.NONE,
+        result: register(mut w, types.U64)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    split(mut w, overflow, over, fits)
+    start(mut w, over, 0)
+    leg(mut w, mut limit, max)?
+    start(mut w, fits, 0)
+    leg(mut w, mut limit, price)?
+    Ok(resume(mut w, limit))
+}
+
+fn channel_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let first = m.args[check.low(args)].value
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    if code == 4 {
+        let pair = types.items(c.tys, ty)
+        let types.SenderOf(item) = c.tys[int.widen(pair[0])] else {
+            return Error(Layout(ty))
+        }
+        let row = task_argument(m, c, ids, item)?
+        let count = expression(m, c, ids, mut w, first)?
+        step(mut w)
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+            return Error(Layout(item))
+        }
+        let stride = literal(mut w, types.U64, size)?
+        let header = literal(mut w, types.U64, 64)?
+        let (extent, large) = arithmetic(mut w, 2, count, stride, true)?
+        let (total, carry) = arithmetic(mut w, 0, extent, header, true)?
+        let overflow = combine(mut w, 8, types.BOOL, large, carry)?
+        let requested = saturated_price(mut w, total, overflow)?
+        let sender = pointer(mut w, SENDER_TOKEN)
+        let receiver = pointer(mut w, RECEIVER_TOKEN)
+        let available = register(mut w, types.U64)?
+        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, count)])
+        id(mut w, 3)
+        id(mut w, sender)
+        id(mut w, receiver)
+        id(mut w, available)
+        failure_edge(mut w)
+        require_node(mut w, SENDER_TOKEN, sender, requested, available)?
+        let tx = pointer_field(mut w, 2, dst, 0, SENDER_TOKEN)
+        write(mut w, tx, sender)
+        let rx = pointer_field(mut w, 2, dst, 1, RECEIVER_TOKEN)
+        write(mut w, rx, receiver)
+        return Ok(address_of(mut w, dst, layout.row))
+    }
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let h = c.types[int.widen(first.index)]
+    let (item, token) = match c.tys[int.widen(h)] {
+        types.SenderOf(item) if code == 6 => (item, SENDER_TOKEN),
+        types.ReceiverOf(item) if code == 8 => (item, RECEIVER_TOKEN),
+        _ => return Error(Layout(h)),
+    }
+    if !types.plain(m, c.tys, c.field_ty, item) {
+        return Error(Layout(item))
+    }
+    let row = task_argument(m, c, ids, item)?
+    let base = operand(m, c, ids, mut w, first)?
+    let handle = holder_word(mut w, base, token, false)
+    let size = if let Some(inner) = declared(c, ids, item) {
+        inner.size
+    } else {
+        8u64
+    }
+    let buffer = declared_slot(mut w, row, size)
+    if code == 6 {
+        let x = m.args[check.low(args) + 1].value
+        let v = operand(m, c, ids, mut w, x)?
+        if option.is_some(declared(c, ids, item)) {
+            transfer(mut w, buffer, v)
+        } else if item != types.UNIT {
+            let at = task_address(mut w, 2, buffer, 0, item)?
+            write(mut w, at, v)
+        }
+    }
+    step(mut w)
+    let success = register(mut w, types.BOOL)?
+    task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
+    id(mut w, 1)
+    id(mut w, success)
+    failure_edge(mut w)
+    let ok = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    split(mut w, success, ok, refused)
+    start(mut w, ok, 0)
+    set_case(mut w, dst, 0)
+    if code == 8 {
+        channel_item(c, ids, mut w, dst, buffer, item)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let closed = field_place(c, ids, mut w, dst, 1, 0, err)?
+    set_case(mut w, closed, 0)
+    if code == 6 {
+        channel_item(c, ids, mut w, closed, buffer, item)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn channel_item(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    buffer: u32,
+    item: u32,
+) -> Result[(), Issue] {
+    if item == types.UNIT {
+        return Ok(())
+    }
+    let field = field_place(c, ids, mut w, dst, 0, 0, item)?
+    if option.is_some(declared(c, ids, item)) {
+        transfer(mut w, field, buffer)
+    } else {
+        let at = task_address(mut w, 2, buffer, 0, item)?
+        let value = read(mut w, at, item)?
+        write(mut w, field, value)
+    }
+    Ok(())
 }
