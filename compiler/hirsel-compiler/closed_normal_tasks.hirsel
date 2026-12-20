@@ -1,0 +1,405 @@
+// Runtime calls transport work in declared places even for scalar
+// callbacks. A task and a failure's cause chain are distinct tokens.
+const TASK_TOKEN: u32 = 0xfffffffd
+
+const CAUSE_TOKEN: u32 = 0xfffffffc
+
+fn task_type(c: check.Checked, t: u32) -> bool {
+    if let types.TaskOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    false
+}
+
+fn task_layout(c: check.Checked, t: u32) -> bool {
+    t == types.CAUSES || task_type(c, t)
+}
+
+fn task_row(ids: Indices, ty: u32) -> u32 {
+    ids.rows + ty
+}
+
+fn task_argument(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    t: u32,
+) -> Result[u32, Issue] {
+    if let Some(layout) = declared(c, ids, t) {
+        if !types.plain(m, c.tys, c.field_ty, t) && !octets(c, t) {
+            return Error(Layout(t))
+        }
+        return Ok(layout.row)
+    }
+    if t != types.UNIT {
+        let _ = tag(t)?
+    }
+    Ok(task_row(ids, t))
+}
+
+fn task_scalars(m: source.syntax.Module, c: check.Checked, mut ids: Indices) -> Result[(), String] {
+    let mut needed = false
+    for i in 0u64 .. list.len(c.tys) {
+        let t: u32 = int.narrow(i)
+        if task_type(c, t) && option.is_some(map.get(ids.fixed, t)) {
+            needed = true
+            break
+        }
+    }
+    if !needed {
+        return Ok(())
+    }
+    for t in [
+        types.UNIT,
+        types.BOOL,
+        types.CHAR,
+        types.U8,
+        types.U16,
+        types.U32,
+        types.U64,
+        types.I8,
+        types.I16,
+        types.I32,
+        types.I64,
+        types.F32,
+        types.F64,
+    ] {
+        let row = task_row(ids, t)
+        let mut fields: List[(String, DataField)] = []
+        let mut word: Option[u8] = None
+        if t != types.UNIT {
+            let Ok(k) = tag(t) else {
+                return Error(normal_problem(Layout(t)))
+            }
+            list.push(mut fields, ("0", ScalarField(k)))
+            word = Some(k)
+        }
+        let name = types.type_text(m, c.tys, t)
+        let shape = DataShape(
+            name: take name,
+            cases: [DataCase(name: "", fields: take fields)],
+            variant: false,
+            word: word,
+            empty: t == types.UNIT,
+        )
+        map.insert(mut ids.data, row, take shape)
+    }
+    Ok(())
+}
+
+fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Result[(), String] {
+    if option.is_some(map.get(p.signatures, key)) {
+        return Ok(())
+    }
+    let TaskSig(op, x, r, callback) = key else {
+        return Error("invalid task signature")
+    }
+    let index: u32 = int.narrow(list.len(p.table))
+    map.insert(mut p.signatures, key, index)
+    list.push(mut p.table, [])
+    let mut row: Bytes = []
+    if op == 0 {
+        list.append(mut row, [4u8, 0, 0, 9, 1, 1])
+        list.append(mut row, normal_shape(c, ids, mut p, x, false)?)
+        list.append(mut row, [2u8, 3])
+        normal_pointer_ref(c, ids, mut p, mut row, callback, false)?
+        list.append(mut row, [1u8, 0, 0, 9, 2, 1])
+        index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
+        list.append(mut row, [0u8, 0, 9])
+    } else {
+        list.append(mut row, [2u8, 3])
+        index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
+        list.append(mut row, [1u8, 1, 1])
+        list.append(mut row, normal_shape(c, ids, mut p, r, false)?)
+        list.append(mut row, [0u8, 2, 0, 0, 6, 1])
+        index_v14(mut row, number_row(mut p.pointees, CAUSE_TOKEN))
+    }
+    list.append(mut row, [0u8, 0, 0])
+    p.table[int.widen(index)] = take row
+    Ok(())
+}
+
+fn task_header(mut w: Writer, op_code: u8, x: u32, r: u32, callback: u32, args: List[(u8, u32)]) {
+    op(mut w, 17)
+    byte(mut w, 6)
+    byte(mut w, op_code)
+    id(mut w, x)
+    id(mut w, r)
+    id(mut w, callback)
+    id(mut w, int.narrow(list.len(args)))
+    for (mode, arg) in args {
+        byte(mut w, mode)
+        id(mut w, arg)
+    }
+}
+
+fn task_outputs(mut w: Writer, a: u32, b: u32) {
+    id(mut w, 2)
+    id(mut w, a)
+    id(mut w, b)
+    failure_edge(mut w)
+}
+
+fn task_address(mut w: Writer, kind: u8, root: u32, index: u32, ty: u32) -> Result[u32, Issue] {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, kind)
+    list.put_word_le(mut w.addresses, root)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, index)
+    list.append(mut w.addresses, [0u8, 0, tag(ty)?])
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    Ok(dst)
+}
+
+fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
+    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else {
+        return None
+    }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else {
+        return None
+    }
+    if !check.spelled(m, t, "task") {
+        return None
+    }
+    if check.spelled(m, n, "spawn") {
+        return Some(0u8)
+    }
+    if check.spelled(m, n, "join") {
+        return Some(1u8)
+    }
+    None
+}
+
+fn task_spawn(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.TaskOf(result) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let first = check.low(args)
+    let input = m.args[first + 2].value
+    let callback = m.args[first + 3].value
+    let xt = c.types[int.widen(input.index)]
+    let ft = c.types[int.widen(callback.index)]
+    let Some(code) = code_row(ids, ft) else {
+        return Error(Layout(ft))
+    }
+    let x = task_argument(m, c, ids, xt)?
+    let r = task_argument(m, c, ids, result)?
+    let tasks = expression(m, c, ids, mut w, m.args[first].value)?
+    let budget = expression(m, c, ids, mut w, m.args[first + 1].value)?
+    let value = expression(m, c, ids, mut w, input)?
+    let function = expression(m, c, ids, mut w, callback)?
+    step(mut w)
+    let from = if let Some(source) = declared(c, ids, xt) {
+        declared_place(mut w, 1, value, source.row)
+    } else {
+        let home = declared_slot(mut w, x, 8)
+        if xt != types.UNIT {
+            let at = task_address(mut w, 2, home, 0, xt)?
+            write(mut w, at, value)
+        }
+        home
+    }
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, result) else {
+        return Error(Layout(result))
+    }
+    // The parent's reservation includes the task record and the cause cell.
+    let Some(total) = int.checked_add(size, 256u64 + 32u64) else {
+        return Error(Layout(result))
+    }
+    let overhead = literal(mut w, types.U64, total)?
+    let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
+    let max = literal(mut w, types.U64, int.U64_MAX)?
+    let over = block(mut w)
+    let fits = block(mut w)
+    let mut limit = Join(
+        block: check.NONE,
+        result: register(mut w, types.U64)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    split(mut w, overflow, over, fits)
+    start(mut w, over, 0)
+    leg(mut w, mut limit, max)?
+    start(mut w, fits, 0)
+    leg(mut w, mut limit, price)?
+    let requested = resume(mut w, limit)
+    let handle = pointer(mut w, TASK_TOKEN)
+    let available = register(mut w, types.U64)?
+    task_header(mut w, 0, x, r, code, [(0u8, budget), (1u8, from), (0u8, function), (0u8, tasks)])
+    task_outputs(mut w, handle, available)
+    let null = pointer(mut w, TASK_TOKEN)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0)
+    let got = binary(mut w, source.syntax.NE, types.U64, handle, null)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    split(mut w, got, ok, refused)
+    start(mut w, refused, 0)
+    end(mut w, 69)
+    byte(mut w, 4)
+    id(mut w, requested)
+    id(mut w, available)
+    failure_edge(mut w)
+    start(mut w, ok, 0)
+    if octets(c, xt) {
+        if c.kind[int.widen(input.index)] != check.LOCAL {
+            return Error(Expression(input.index))
+        }
+        clear_move_flag(mut w, c.target[int.widen(input.index)])
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let slot = pointer_field(mut w, 2, dst, 0, TASK_TOKEN)
+    write(mut w, slot, handle)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn task_set_case(mut w: Writer, at: u32, arm: u32) {
+    op(mut w, 27)
+    id(mut w, at)
+    id(mut w, arm)
+}
+
+fn task_join(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: t, err: e) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let input = m.args[check.low(args)].value
+    let i: u64 = int.widen(input.index)
+    let h = c.types[i]
+    if c.kind[i] != check.LOCAL || !task_type(c, h) {
+        return Error(Expression(input.index))
+    }
+    let r = task_argument(m, c, ids, t)?
+    let ptr = expression(m, c, ids, mut w, input)?
+    step(mut w)
+    let slot = pointer_field(mut w, 1, ptr, 0, TASK_TOKEN)
+    let task = pointer(mut w, TASK_TOKEN)
+    op(mut w, 12)
+    id(mut w, task)
+    id(mut w, slot)
+    byte(mut w, 0)
+    let size = if let Some(shape) = declared(c, ids, t) {
+        shape.size
+    } else {
+        8u64
+    }
+    let out = declared_slot(mut w, r, size)
+    let status = register(mut w, types.U8)?
+    let causes = pointer(mut w, CAUSE_TOKEN)
+    task_header(mut w, 1, check.NONE, r, check.NONE, [(0u8, task), (1u8, out)])
+    task_outputs(mut w, status, causes)
+    clear_move_flag(mut w, c.target[i])
+    let zero = literal(mut w, types.U8, 0)?
+    let ok = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    let success = block(mut w)
+    let failure = block(mut w)
+    let done = block(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    split(mut w, ok, success, failure)
+    start(mut w, success, 0)
+    task_set_case(mut w, dst, 0)
+    if t != types.UNIT {
+        let target = field_place(c, ids, mut w, dst, 0, 0, t)?
+        if option.is_some(declared(c, ids, t)) {
+            transfer(mut w, target, out)
+        } else {
+            let field = task_address(mut w, 2, out, 0, t)?
+            let result = read(mut w, field, t)?
+            write(mut w, target, result)
+        }
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, failure, 0)
+    task_set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, e)?
+    let one = literal(mut w, types.U8, 1)?
+    let failed = binary(mut w, source.syntax.EQ, types.U8, status, one)?
+    let fail_block = block(mut w)
+    let cancelled = block(mut w)
+    split(mut w, failed, fail_block, cancelled)
+    for (target, arm) in [(fail_block, 0u32), (cancelled, 1u32)] {
+        start(mut w, target, 0)
+        task_set_case(mut w, error, arm)
+        let field = pointer_case(mut w, error, arm, CAUSE_TOKEN)
+        write(mut w, field, causes)
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn pointer_case(mut w: Writer, base: u32, arm: u32, token: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, base)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, arm)
+    list.put_word_le(mut w.addresses, 0u32)
+    list.append(mut w.addresses, [0u8, 1])
+    list.put_word_le(mut w.addresses, token)
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    dst
+}
+
+fn join_type(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let error = match c.tys[int.widen(t)] {
+        types.ResultOf(err: e, ..) => e,
+        _ => t,
+    }
+    let types.SumOf(s) = c.tys[int.widen(error)] else {
+        return false
+    }
+    let def = m.sums[int.widen(s)]
+    if !check.spelled(m, def.name, "JoinError") || def.variants.len != 2 {
+        return false
+    }
+    for arm in 0u32 .. 2 {
+        if types.payload(m, c.tys, c.field_ty, error, arm) != [types.CAUSES] {
+            return false
+        }
+    }
+    true
+}
