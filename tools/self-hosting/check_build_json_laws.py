@@ -227,8 +227,39 @@ fn d_pass() {}
         assert "test parameters exceed declared test stream grants" in doc["error"]["message"], doc
 
 
+def verify_test_directory_grants(*, scoped: bool) -> None:
+    with tempfile.TemporaryDirectory(prefix="test-directory-") as tmp:
+        ws = Path(tmp)
+        files = cli_dev_loop.workspace()
+        grants = b'Dir("sandbox")'
+        params = b'root: Dir'
+        args = ["test", "app", "--all", "--no-cache", "--json"]
+        if scoped:
+            grants += b', Clock, Tasks, Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535))'
+            params += b', clock: Clock, tasks: Tasks, net: Net'
+            args += ["--grant", "Clock", "--grant", "Tasks", "--grant", "Net"]
+        files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(b'grants: []', b'grants: [' + grants + b']')
+        files["app/tests/laws.hirsel"] = (
+            b'@test\nfn write_here(' + params + b') waits { result.unwrap(host.mkdir(root, "created")) }\n'
+        )
+        cli_dev_loop.write(ws, files)
+        sandbox = ws / "sandbox"
+        sandbox.mkdir()
+        rc, out, err = _run(args, ws)
+        doc = json.loads(out)
+        assert rc == 1 and not err and doc["result"] is None, (rc, out, err)
+        assert doc["error"]["message"] == "missing --grant Fs", doc
+        assert not list(sandbox.iterdir()) and not (ws / "created").exists()
+        rc, out, err = _run([*args, "--grant", "Fs"], ws)
+        doc = json.loads(out)
+        assert rc == 0 and not err and doc["result"]["summary"]["passed"] == 1, (rc, out, err)
+        assert doc["result"]["tests"][0]["source"] == "executed"
+        assert (sandbox / "created").is_dir() and not (ws / "created").exists()
+
+
 def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = False) -> None:
     verify_test_run_groups()
+    verify_test_directory_grants(scoped=False)
     compiler = ROOT / "compiler"
     repo_wasm_laws = (ROOT / "core/programs/wasm_laws").resolve()
     has_repo_wasm = (repo_wasm_laws / "box.wasm").is_file()
@@ -236,6 +267,8 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
         assert has_repo_wasm, f"missing {repo_wasm_laws / 'box.wasm'}"
 
     staged_rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
+    if staged_rec.get("tasks_shell_digest"):
+        verify_test_directory_grants(scoped=True)
     if has_repo_wasm:
         rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)
