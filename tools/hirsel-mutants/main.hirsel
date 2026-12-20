@@ -1,18 +1,20 @@
 // Mutation campaign over an allowlisted .hirsel state-machine file, run from the checkout root:
 //
-//   hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--enforce]
+//   hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--private-store] [--enforce]
 //
 // The run grants the checkout as a directory, Tasks, and an Exec policy whose profile `hirsel`
 // is the compiler under test with the checkout as its `repo` dir. The target's workspace is
 // copied once per worker under target/hirsel-mutants; each mutant rewrites the target file in
-// its worker's copy and runs the target's laws there with `hirsel test --json`, seeded from the
-// unmutated baseline's store. A mutant is killed when a law fails, survives when every law
+// its worker's copy and runs the target's laws there with `hirsel test --json`. Every run shares
+// the compiler's default store, so a mutant compiles only what its edit changes;
+// `--private-store` gives each worker its own store, seeded from the unmutated baseline's.
+// Workers default to 2. A mutant is killed when a law fails, survives when every law
 // passes and is unviable when the run fails otherwise (it does not build). Prints
 // `FILE: killed=K survived=S unviable=U total=T kill_rate=R%` and each survivor; `--enforce`
 // exits 1 when any mutant survives. `--list` prints the mutants and runs nothing.
 
 const USAGE: String =
-    "usage: hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--enforce]"
+    "usage: hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--private-store] [--enforce]"
 
 const WORK: String = "target/hirsel-mutants"
 
@@ -64,10 +66,18 @@ type Options {
     jobs: u64,
     timeout: u64,
     enforce: bool,
+    private_store: bool,
 }
 
 fn options(words: List[String]) -> Result[Options, String] {
-    let mut o = Options(target: string.new(), list: false, jobs: 2, timeout: 60, enforce: false)
+    let mut o = Options(
+        target: string.new(),
+        list: false,
+        jobs: 2,
+        timeout: 60,
+        enforce: false,
+        private_store: false,
+    )
     let n = list.len(words)
     let mut i = 0u64
     while i < n {
@@ -97,6 +107,8 @@ fn options(words: List[String]) -> Result[Options, String] {
             o.list = true
         } else if w == "--enforce" {
             o.enforce = true
+        } else if w == "--private-store" {
+            o.private_store = true
         } else {
             return Error(clone(USAGE))
         }
@@ -127,34 +139,16 @@ fn read_text(h: Host, path: String) -> Result[String, String] waits {
     Ok(text)
 }
 
-// to as a fresh copy of every directory and regular file below from. (std.dir.copy_tree copies
-// through io.Input, which would make the program reach Stdin.)
+// Replaces to with a fresh copy of every directory and regular file below from.
 fn fresh_copy(h: Host, from: String, to: String) -> Result[(), String] waits {
     let _ = std.dir.remove_all(h.root, to)
     let _ = std.dir.create_dir_all(h.root, to) ?=> |_| "cannot create \(to)"
     let source = std.dir.narrow(h.root, from) ?=> |_| "cannot open \(from)"
-    let mut w = std.dir.walk(source, None)
-    let mut data: Bytes = list.new()
-    loop {
-        let found = match std.dir.next(mut w) {
-            Ok(Some(take e)) => take e,
-            Ok(None) => break,
-            Error(_) => return Error("cannot list \(from)"),
-        }
-        let Entry(name: take p, kind: kind) = take found
-        let path = "\(to)/\(p)"
-        match kind {
-            Directory => {
-                let _ = std.dir.create_dir_all(h.root, path) ?=> |_| "cannot create \(path)"
-            },
-            File => {
-                list.clear(mut data)
-                std.file.read(source, mut data, p) ?=> |_| "cannot read \(from)/\(p)"
-                std.file.write(h.root, path, data) ?=> |_| "cannot write \(path)"
-            },
-            _ => return Error("\(from)/\(p) is neither a directory nor a regular file"),
-        }
-    }
+    let target = std.dir.narrow(h.root, to) ?=> |_| "cannot open \(to)"
+    let mut scratch: Bytes = list.with_capacity(65536u64)
+    let limits = std.dir.CopyLimits(entries: 1u64 << 20, bytes: 1u64 << 34)
+    let _ = std.dir.copy_tree(source, target, limits, mut scratch)
+        ?=> |_| "cannot copy \(from) to \(to)"
     Ok(())
 }
 
@@ -245,10 +239,13 @@ fn launch_test(h: Host, t: Target, o: Options, slot: String) -> Result[Running, 
         "--json",
         "--rerun",
         "--test-timeout", "\(o.timeout)",
-        "--store", "\(slot)/store",
         "--package-store",
         "core/vendor",
     ]
+    if o.private_store {
+        list.push(mut words, "--store")
+        list.push(mut words, "\(slot)/store")
+    }
     for e in t.exact {
         list.push(mut words, "--exact")
         list.push(mut words, clone(e))
@@ -310,14 +307,16 @@ fn campaign(
     for k in 0u64 .. jobs {
         fresh_copy(h, t.workspace, "\(slot_dir(k))/ws")?
     }
-    // The baseline runs unmutated in slot 0 and must pass; its store seeds every mutant's.
+    // The baseline runs unmutated in slot 0 and must pass; a private store seeds every mutant's.
     let base = launch_test(h, t, o, slot_dir(0))?
     let (code, out, err) = await_test(take base)?
     if code != 0 {
         return Error("baseline failed (exit \(code)):\n\(err)\(out)")
     }
     let baseline_store = "\(WORK)/baseline-store"
-    fresh_copy(h, "\(slot_dir(0))/store", baseline_store)?
+    if o.private_store {
+        fresh_copy(h, "\(slot_dir(0))/store", baseline_store)?
+    }
 
     let mut results: List[(Status, String)] = list.new()
     let mut running: Deque[Running] = deque.with_capacity(jobs)
@@ -330,7 +329,9 @@ fn campaign(
                 string.as_bytes(apply(source, ms[next])),
             )
                 ?=> |_| "cannot write mutant \(ms[next].index)"
-            fresh_copy(h, baseline_store, "\(slot)/store")?
+            if o.private_store {
+                fresh_copy(h, baseline_store, "\(slot)/store")?
+            }
             let r = launch_test(h, t, o, slot)?
             deque.push_back(mut running, take r)
             next = next + 1
