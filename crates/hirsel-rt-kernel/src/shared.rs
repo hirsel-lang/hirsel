@@ -628,7 +628,7 @@ mod intern_tests {
             .map(|_| std::thread::spawn(move || (intern(&kept).addr(), intern(&kept).addr())))
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|h| h.join().expect("intern thread"))
+            .map(crate::Joined::joined)
             .map(|(a, b)| {
                 assert_eq!(a, b);
                 a

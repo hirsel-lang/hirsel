@@ -59,7 +59,7 @@ impl ProviderPort {
     /// During capture a taped clock still waits on its real cell. Replay
     /// obtains the wake from the stream and has no such source.
     #[cfg(feature = "record")]
-    pub fn clock_source(&self, request: &Request) -> Option<(Provider, u64)> {
+    pub(crate) fn clock_source(&self, request: &Request) -> Option<(Provider, u64)> {
         use hirsel_core_ids::host_op::{CLOCK_IDLE, SLEEP_UNTIL, SLEEP_UNTIL_WALL};
         if !matches!(
             request.operation,
@@ -90,12 +90,12 @@ impl ProviderPort {
     }
 
     #[cfg(feature = "prof")]
-    pub fn is_os(&self) -> bool {
+    pub(crate) fn is_os(&self) -> bool {
         os_owns(&self.0)
     }
 
     #[cfg(feature = "record")]
-    pub fn driven_by(&self, group: crate::recording::group::Group) -> bool {
+    pub(crate) fn driven_by(&self, group: crate::recording::group::Group) -> bool {
         group.drives_replay(self.0)
     }
 

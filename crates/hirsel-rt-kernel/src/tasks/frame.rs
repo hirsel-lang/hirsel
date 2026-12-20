@@ -149,7 +149,7 @@ pub unsafe extern "C" fn hirsel_core_frame_record(context: *mut Context, size: u
 
 /// # Safety
 /// The running task owns this send and has no other unsettled operation.
-pub unsafe fn hold_send(context: &Context, send: SendRec) -> *mut SendRec {
+pub(crate) unsafe fn hold_send(context: &Context, send: SendRec) -> *mut SendRec {
     unsafe {
         let frame = FrameRecord::current();
         debug_assert!((*frame).wait.is_none());
@@ -161,7 +161,7 @@ pub unsafe fn hold_send(context: &Context, send: SendRec) -> *mut SendRec {
 /// # Safety
 /// The returning call resumes the same send it previously registered.
 #[expect(clippy::unreachable, reason = "called only in that wait")]
-pub unsafe fn held_send() -> *mut SendRec {
+pub(crate) unsafe fn held_send() -> *mut SendRec {
     unsafe {
         let Some(Held::Send(send)) = &(*FrameRecord::current()).wait else {
             unreachable!("active send")

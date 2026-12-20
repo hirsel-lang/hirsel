@@ -261,13 +261,13 @@ fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
         for _ in 0..64 {
             let due = heap.park_trim().unwrap();
             assert_eq!(heap.deferred_trim.get(), expected);
-            heap.finish_park_trim_at(due - 1);
+            heap.finish_park_trim_with(|| due - 1);
             assert_eq!(heap.deferred_trim.get(), 0);
         }
         assert_eq!(heap.page_accesses.get(), visits);
         drop(cache);
         let due = heap.park_trim().unwrap();
-        heap.finish_park_trim_at(due);
+        heap.finish_park_trim_with(|| due);
         assert!(heap.page_accesses.get() > visits);
         assert_eq!(heap.check_trim_bytes(), 0);
         for b in live {

@@ -30,13 +30,13 @@ use std::{
     ptr::NonNull,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 mod drain;
 use drain::Binding;
-pub use drain::{check_unbound, preserve_binding};
+pub(crate) use drain::{check_unbound, preserve_binding};
 #[cfg(feature = "unit-check")]
 mod inspection;
 
@@ -422,7 +422,7 @@ impl Funding {
         self.bind();
     }
 
-    pub fn fast(&self) -> *mut LimitRecord {
+    pub(crate) fn fast(&self) -> *mut LimitRecord {
         self.payer.get().canonical().local()
     }
     #[inline(always)]
@@ -438,7 +438,7 @@ impl Funding {
         unsafe { (*self.payer.get().canonical().links()).live.capacity }
     }
     /// Whether the live limit is a unit's root, reserved from no other (MEM-19).
-    pub fn is_root(&self) -> bool {
+    pub(crate) fn is_root(&self) -> bool {
         if self.payer.get().domain().compact() {
             return true;
         }
@@ -448,7 +448,7 @@ impl Funding {
     }
 
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
-    pub fn observation_capacity(&self) -> u64 {
+    pub(crate) fn observation_capacity(&self) -> u64 {
         self.capacity()
     }
     pub fn admit(&self, bytes: Option<u64>) -> Result<(), Capacity> {
@@ -607,7 +607,7 @@ impl Funding {
 
     /// Move a retained forwarding handle to its canonical record at a context switch.
     #[inline(always)]
-    pub fn normalize(&self) {
+    pub(crate) fn normalize(&self) {
         // SAFETY: Funding handles contain untagged slot pointers, unlike block words.
         if !self.payer.get().domain().compact()
             && unsafe { (*self.payer.get().links()).parent.is_some() }
@@ -624,7 +624,7 @@ impl Funding {
         self.payer.set(canonical);
     }
     #[inline(always)]
-    pub fn raw_local(&self) -> *mut LimitRecord {
+    pub(crate) fn raw_local(&self) -> *mut LimitRecord {
         self.payer.get().0.as_ptr().cast()
     }
     #[inline(always)]

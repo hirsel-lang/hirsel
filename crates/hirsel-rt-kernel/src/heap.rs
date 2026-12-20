@@ -70,7 +70,7 @@ impl Drop for Mapping {
     }
 }
 
-pub const MIN_PAGE_BYTES: usize = 4096;
+pub(crate) const MIN_PAGE_BYTES: usize = 4096;
 
 /// The native page granularity used to align reservations and discard pages.
 #[derive(Clone, Copy)]
@@ -187,15 +187,15 @@ impl Mapping {
 }
 
 impl Range {
-    pub fn live_granules(&self) -> usize {
+    pub(crate) fn live_granules(&self) -> usize {
         self.live
     }
 
-    pub fn granules(&self) -> usize {
+    pub(crate) fn granules(&self) -> usize {
         self.mapping.granules
     }
 
-    pub fn from_mapping(mapping: Mapping) -> Self {
+    pub(crate) fn from_mapping(mapping: Mapping) -> Self {
         let granules = mapping.granules;
         Self {
             mapping,
@@ -270,7 +270,7 @@ impl Range {
         }
     }
 
-    pub fn claim_one(&mut self) -> Option<u32> {
+    pub(crate) fn claim_one(&mut self) -> Option<u32> {
         if self.live == self.mapping.granules {
             return None;
         }
@@ -291,7 +291,12 @@ impl Range {
 
     /// # Safety
     /// Count is positive, alignment is a power of two, and prefix is zero or one granule.
-    pub unsafe fn claim_run(&mut self, count: usize, align: usize, prefix: usize) -> Option<u32> {
+    pub(crate) unsafe fn claim_run(
+        &mut self,
+        count: usize,
+        align: usize,
+        prefix: usize,
+    ) -> Option<u32> {
         if self.mapping.granules - self.live < count {
             return None;
         }
@@ -312,7 +317,7 @@ impl Range {
 
     /// # Safety
     /// The caller owns the old span. The new count must be at least the old count.
-    pub unsafe fn try_extend(&mut self, start: u32, old_count: u32, new_count: u32) -> bool {
+    pub(crate) unsafe fn try_extend(&mut self, start: u32, old_count: u32, new_count: u32) -> bool {
         let start = start as usize;
         let old_end = start + old_count as usize;
         let new_end = start + new_count as usize;
@@ -334,7 +339,7 @@ impl Range {
 
     /// # Safety
     /// The caller holds the claimed span exclusively. All live uses of its pages have ended.
-    pub unsafe fn unclaim(&mut self, start: u32, count: u32) -> bool {
+    pub(crate) unsafe fn unclaim(&mut self, start: u32, count: u32) -> bool {
         let start = start as usize;
         let count = count as usize;
         self.set_bits(start, count);

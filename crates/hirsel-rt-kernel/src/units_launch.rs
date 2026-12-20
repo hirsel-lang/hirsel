@@ -52,7 +52,7 @@ pub fn env_untied_workers() -> Option<usize> {
 /// Pure helper for [`resolve_workers`]: honors an explicit compiled
 /// `build.workers` count first, then an explicit positive `HIRSEL_UNTIED`
 /// override, and otherwise derives `max(1, allowed_cpus - pinned_lanes)`.
-pub fn resolve_workers_with(
+pub(super) fn resolve_workers_with(
     configured: u64,
     pinned_lanes: usize,
     env_override: Option<usize>,
@@ -408,7 +408,8 @@ impl WorkerSpawner {
 
 impl Pool {
     /// Number of worker threads currently spawned in this pool (`1..=w`).
-    pub fn spawned_workers(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn spawned_workers(&self) -> usize {
         self.workers.live_count()
     }
 }

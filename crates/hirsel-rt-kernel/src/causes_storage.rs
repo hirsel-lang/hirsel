@@ -195,7 +195,7 @@ impl Drop for OwnedCell {
 pub struct ReservedStorage(NonNull<MaybeUninit<Cell>>);
 
 impl ReservedStorage {
-    pub fn new_uninit() -> Self {
+    pub(crate) fn new_uninit() -> Self {
         Self(reserve_cell_slot())
     }
 
@@ -241,7 +241,10 @@ impl Cell {
     /// # Safety
     /// `cell` must be live, exclusively owned and pinned until dropped.
     /// For `Fail`, the detail has at most `ASSERT_DETAIL_BYTES` bytes.
-    pub unsafe fn set_detail(cell: *mut Self, detail: hirsel_core_layout::show::AbortDetail) {
+    pub(crate) unsafe fn set_detail(
+        cell: *mut Self,
+        detail: hirsel_core_layout::show::AbortDetail,
+    ) {
         let bytes = detail.as_str().as_bytes();
         // SAFETY: this slot and its prepaid diagnostic have the same lifetime.
         unsafe {

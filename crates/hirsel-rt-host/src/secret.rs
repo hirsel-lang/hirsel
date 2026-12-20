@@ -727,7 +727,7 @@ pub unsafe extern "C" fn hirsel_core_secret_share(context: *mut Context, handle:
 /// # Safety
 /// `context` is the running task's, with the run's host files installed. `handle` designates a live
 /// Secret grant of this run.
-pub unsafe fn resolve_designation(context: *const Context, handle: u64) -> (u64, Secret) {
+pub(crate) unsafe fn resolve_designation(context: *const Context, handle: u64) -> (u64, Secret) {
     unsafe {
         if handle & DYNAMIC_GRANT != 0 {
             let mut secrets = (*host_file::files(context))
@@ -752,7 +752,7 @@ pub unsafe fn resolve_designation(context: *const Context, handle: u64) -> (u64,
 
 /// # Safety
 /// As for `resolve_designation`.
-pub unsafe fn resolve_identity(context: *const Context, handle: u64) -> (u64, Secret) {
+pub(crate) unsafe fn resolve_identity(context: *const Context, handle: u64) -> (u64, Secret) {
     unsafe {
         if handle & DYNAMIC_GRANT != 0 {
             let mut secrets = (*host_file::files(context))

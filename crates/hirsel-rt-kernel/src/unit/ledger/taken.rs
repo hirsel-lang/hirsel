@@ -120,7 +120,7 @@ impl ConnCore {
 
     /// # Safety
     /// Only the owning Unit may iterate, with no simultaneous take or clean.
-    pub unsafe fn taken_newest_first(&self) -> impl Iterator<Item = &Taken> {
+    pub(crate) unsafe fn taken_newest_first(&self) -> impl Iterator<Item = &Taken> {
         let mut next = unsafe { (*self.side.get()).taken.newest };
         let tail = next;
         std::iter::from_fn(move || {
@@ -134,7 +134,7 @@ impl ConnCore {
 
 impl ConnCore {
     /// The caller owns the inbox and holds this item's reservation.
-    pub fn flat_ptr(&self, t: &Taken) -> *const u8 {
+    pub(crate) fn flat_ptr(&self, t: &Taken) -> *const u8 {
         match &self.extra {
             Some(extra) => Self::flat_slot(extra, t.slot),
             None => t.value.scalar_ptr(),
@@ -142,7 +142,7 @@ impl ConnCore {
     }
 
     #[cfg(feature = "unit-check")]
-    pub fn front_tag(&self) -> Option<u64> {
+    pub(crate) fn front_tag(&self) -> Option<u64> {
         self.side().taken.front(self).map(|t| t.value.tag)
     }
 

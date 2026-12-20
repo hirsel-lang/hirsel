@@ -136,7 +136,7 @@ impl Funding {
     /// Update `task_owner` and bind this funding's inbox in one lookup of the
     /// live limit record (hot path of `causes::finalizer_begin`).
     #[inline(always)]
-    pub fn task_owner_and_bind(&self, owner: u64) {
+    pub(crate) fn task_owner_and_bind(&self, owner: u64) {
         let payer = self.payer.get();
         let domain = payer.slot().domain;
         // SAFETY: every occupied slot pins its table's domain.

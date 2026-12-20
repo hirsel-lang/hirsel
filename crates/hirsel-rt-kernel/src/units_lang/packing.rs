@@ -41,7 +41,7 @@ pub(super) unsafe fn cross_resources(unit: &mut LangUnit, value: *const u8, owne
 /// # Safety
 /// `value` holds an item laid out as `owners` describe that owns each nonempty sequence buffer,
 /// charged at its capacity. Those buffers are not used again.
-pub unsafe fn free_owners(context: Option<&Context>, value: *const u8, owners: &[[u64; 4]]) {
+pub(crate) unsafe fn free_owners(context: Option<&Context>, value: *const u8, owners: &[[u64; 4]]) {
     // SAFETY: the value owns each nonempty buffer, charged at its capacity.
     unsafe {
         for o in owners {
@@ -90,7 +90,7 @@ pub unsafe fn unpack(
 /// # Safety
 /// `context` is the running task's. `dest` holds the item's flat bytes and `content` its packed
 /// sequence content, laid out as `owners` describe, and the owners' charge to `payer` was admitted.
-pub unsafe fn unpack_owners(
+pub(crate) unsafe fn unpack_owners(
     context: *mut Context,
     payer: crate::funding::Payer,
     content: *const u8,
@@ -132,7 +132,7 @@ pub unsafe fn unpack_owners(
 /// # Safety
 /// `context` is the running task's in `unit`. `flat` holds the item as it was packed, laid out as
 /// `owners` describe, and the item owns `sockets`.
-pub unsafe fn drop_packed_owners(
+pub(crate) unsafe fn drop_packed_owners(
     context: *mut Context,
     unit: &mut LangUnit,
     flat: *const u8,

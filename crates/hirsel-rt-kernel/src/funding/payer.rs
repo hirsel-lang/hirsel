@@ -3,7 +3,7 @@ impl Payer {
     /// Use the slot that paid for the spawn, even after a handover.
     /// # Safety
     /// The running Unit owns this payer and the spawn reservation pins it.
-    pub unsafe fn helper_pool(self) -> std::sync::Arc<DomainPool> {
+    pub(crate) unsafe fn helper_pool(self) -> std::sync::Arc<DomainPool> {
         // SAFETY: only the owning Unit calls this while the spawn charge pins the slot.
         unsafe { &mut *self.slot().state().children.get() }
             .get_or_insert_with(Default::default)
@@ -88,12 +88,12 @@ impl Payer {
     }
 
     /// Whether both payers belong to one unit's limit table.
-    pub fn same_domain(self, other: Payer) -> bool {
+    pub(crate) fn same_domain(self, other: Payer) -> bool {
         std::ptr::eq(self.domain(), other.domain())
     }
 
     /// The helper reads this after all of its tasks have ended.
-    pub fn run_owned(self) -> u64 {
+    pub(crate) fn run_owned(self) -> u64 {
         self.domain().run_owned.load(Ordering::Relaxed)
     }
 
@@ -119,7 +119,7 @@ impl Payer {
     /// slow path follows unions and foreign owners, reusing `context` to
     /// avoid TLS lookups on the same domain.
     #[inline(always)]
-    pub fn settle_in(self, context: &crate::Context, bytes: u64) {
+    pub(crate) fn settle_in(self, context: &crate::Context, bytes: u64) {
         if bytes != 0 {
             let current = context.limit_record();
             if self.0.as_ptr().cast::<LimitRecord>() == current
@@ -232,7 +232,7 @@ impl Payer {
     /// released by a run-wide count"): a post from another unit marks its
     /// refund `TAKE` counted.
     #[cfg(feature = "record")]
-    pub fn settle_counted(self, bytes: u64) {
+    pub(crate) fn settle_counted(self, bytes: u64) {
         let d = self.domain();
         let (bound_domain, unit_key, current_task) = crate::worker_tls::settle_snapshot();
         let local = bound_domain == self.slot().domain.as_ptr().cast()
@@ -322,7 +322,7 @@ impl Payer {
         }
     }
 
-    pub fn prepaid(self, bytes: u64) -> Funding {
+    pub(crate) fn prepaid(self, bytes: u64) -> Funding {
         let parent = self.canonical();
         let f = self.forest();
         // SAFETY: this reservation draws from the payer's current owner.

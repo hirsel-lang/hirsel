@@ -31,7 +31,7 @@ use native::{KernelCharge, Received};
 use std::{
     collections::BTreeMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     num::{NonZeroU16, NonZeroU64},
     ptr,
     sync::{Arc, Mutex, PoisonError, Weak},

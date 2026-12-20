@@ -135,7 +135,8 @@ pub unsafe extern "C" fn hirsel_core_code_share(code: *mut u8) -> *mut u8 {
         // SAFETY: `code` is a live dynamic handle.
         Some(ops) => {
             let shared = unsafe { (ops.code_share)(code) };
-            Owner::Code.acquire(shared);
+            // SAFETY: the callback transfers one live Code reference on success.
+            unsafe { Owner::Code.acquire(shared) };
             shared
         }
         None => code,
@@ -168,7 +169,8 @@ pub unsafe extern "C" fn hirsel_core_code_slot_new(loader: u64) -> *mut u8 {
         // SAFETY: registered pack host callback.
         Some(ops) => {
             let slot = unsafe { (ops.slot_new)(loader) };
-            Owner::Slot.acquire(slot);
+            // SAFETY: the callback transfers one live Slot reference on success.
+            unsafe { Owner::Slot.acquire(slot) };
             slot
         }
         None => ptr::null_mut(),

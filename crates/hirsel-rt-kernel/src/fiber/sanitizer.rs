@@ -99,7 +99,7 @@ thread_local! {
 /// # Safety
 /// Must be called immediately before `hs_switch` to `target`.
 #[inline(always)]
-pub unsafe fn asan_start_switch(target: StackBounds) -> AsanSave {
+unsafe fn asan_start_switch(target: StackBounds) -> AsanSave {
     #[cfg(feature = "sanitizer-asan")]
     {
         let mut save = std::ptr::null_mut();
@@ -120,7 +120,7 @@ pub unsafe fn asan_start_switch(target: StackBounds) -> AsanSave {
 /// # Safety
 /// Must be called immediately before `hs_switch` out of a dying fiber.
 #[inline(always)]
-pub unsafe fn asan_start_switch_exit(target: StackBounds) {
+pub(crate) unsafe fn asan_start_switch_exit(target: StackBounds) {
     #[cfg(feature = "sanitizer-asan")]
     {
         if !target.bottom.is_null() && target.size != 0 {
@@ -140,7 +140,7 @@ pub unsafe fn asan_start_switch_exit(target: StackBounds) {
 /// # Safety
 /// Must be called immediately after `hs_switch` resumes or at fiber entry.
 #[inline(always)]
-pub unsafe fn asan_finish_switch(save: AsanSave) -> StackBounds {
+unsafe fn asan_finish_switch(save: AsanSave) -> StackBounds {
     #[cfg(feature = "sanitizer-asan")]
     {
         let mut bottom = std::ptr::null();
@@ -161,7 +161,7 @@ pub unsafe fn asan_finish_switch(save: AsanSave) -> StackBounds {
 /// # Safety
 /// Must be called on the caller/host stack immediately after `hs_switch` returns.
 #[inline(always)]
-pub unsafe fn asan_finish_switch_caller(save: AsanSave, caller_bounds: StackBounds) {
+unsafe fn asan_finish_switch_caller(save: AsanSave, caller_bounds: StackBounds) {
     #[cfg(feature = "sanitizer-asan")]
     {
         if !ASAN_SWITCH_PENDING.replace(false)
@@ -198,7 +198,7 @@ pub unsafe fn asan_finish_switch_caller(save: AsanSave, caller_bounds: StackBoun
 /// # Safety
 /// `[addr, addr + size)` must be an idle fiber stack region with no live frames.
 #[inline(always)]
-pub unsafe fn asan_unpoison(addr: *const u8, size: usize) {
+pub(crate) unsafe fn asan_unpoison(addr: *const u8, size: usize) {
     #[cfg(feature = "sanitizer-asan")]
     {
         if !addr.is_null() && size != 0 {
@@ -286,7 +286,7 @@ impl TsanFiber {
     /// # Safety
     /// `self` must be a live TSan fiber handle, called immediately before `hs_switch`.
     #[inline(always)]
-    pub unsafe fn switch_to(self) {
+    pub(crate) unsafe fn switch_to(self) {
         #[cfg(feature = "sanitizer-tsan")]
         {
             if !self.ptr.is_null() {
@@ -299,7 +299,7 @@ impl TsanFiber {
     /// # Safety
     /// `self` must be the live host TSan fiber for the current stack.
     #[inline(always)]
-    pub unsafe fn ensure_current(self) {
+    pub(crate) unsafe fn ensure_current(self) {
         #[cfg(feature = "sanitizer-tsan")]
         {
             if !self.ptr.is_null() && Self::current() != self {
@@ -312,7 +312,7 @@ impl TsanFiber {
     /// # Safety
     /// Must not be called while `self` is the currently active fiber.
     #[inline(always)]
-    pub unsafe fn destroy(self) {
+    pub(crate) unsafe fn destroy(self) {
         #[cfg(feature = "sanitizer-tsan")]
         {
             if !self.ptr.is_null() {

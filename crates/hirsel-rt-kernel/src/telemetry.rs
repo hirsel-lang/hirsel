@@ -32,11 +32,11 @@ pub(crate) use tail::{forget_execution, on_unit_join, on_unit_leave};
 /// admits such a record into its reserved eighth.
 pub const FAILED: u32 = 1 << 31;
 /// The longest record body in bytes (TEL-4).
-pub const MAX_BODY: usize = 240;
+pub(crate) const MAX_BODY: usize = 240;
 /// A histogram's buckets. Bucket `i` counts the durations in
 /// `(2^(i-1), 2^i]` nanoseconds: the OTLP exponential histogram of scale 0
 /// with offset -1.
-pub const BUCKETS: usize = 65;
+const BUCKETS: usize = 65;
 
 /// A record's header in ring words: `kind | flags << 8 | len << 16 | name << 32`,
 /// then its stamp. `len` is the bytes that follow the header.
@@ -54,10 +54,10 @@ const HISTOGRAM: usize = BUCKETS + 2;
 /// The words before the counters in [`Sink::cell`]: spans lost at `open`,
 /// updates past the cell bounds, unreported drops by class, ring bytes in use,
 /// ring bytes, counters, histograms.
-pub const STATS: usize = 8;
+pub(crate) const STATS: usize = 8;
 
 /// The bytes of a sink region's header: [`Config::words`] as little-endian words.
-pub const REGION_HEADER: u64 = 6 * 8;
+const REGION_HEADER: u64 = 6 * 8;
 /// The region's words after its header: the operations that had no sink, then the
 /// tied sinks handed out.
 const PROCESS_WORDS: usize = 3;
@@ -237,7 +237,7 @@ impl<'a> Region<'a> {
     }
 
     /// The operations that had no sink.
-    pub fn unit_lost(&self) -> u64 {
+    pub(crate) fn unit_lost(&self) -> u64 {
         self.process(0).load(RELAXED)
     }
 
@@ -281,7 +281,7 @@ impl<'a> Region<'a> {
     fn next_tied(&self) -> Option<u32> {
         let tied = u64::from(self.config.tied);
         self.process(1)
-            .fetch_update(RELAXED, RELAXED, |next| (next < tied).then_some(next + 1))
+            .try_update(RELAXED, RELAXED, |next| (next < tied).then_some(next + 1))
             .ok()
             .map(|at| at as u32)
     }
@@ -536,12 +536,12 @@ impl Sink<'_> {
     }
 
     /// Spans whose start found no table slot.
-    pub fn open_lost(&self) -> u64 {
+    pub(crate) fn open_lost(&self) -> u64 {
         self.control[OPEN_LOST].load(RELAXED)
     }
 
     /// Updates aimed past the counter or histogram bound.
-    pub fn cell_lost(&self) -> u64 {
+    pub(crate) fn cell_lost(&self) -> u64 {
         self.control[CELL_LOST].load(RELAXED)
     }
 }

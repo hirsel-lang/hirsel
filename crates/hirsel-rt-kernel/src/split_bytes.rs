@@ -1,7 +1,7 @@
 //! Two independently charged byte ranges in one short task-heap slot.
 use crate::funding::Payer;
 use crate::limit::Capacity;
-use crate::{Context, block, task_heap};
+use crate::{Context, block};
 use hirsel_core_layout::abi_layout;
 use std::{
     cell::UnsafeCell,

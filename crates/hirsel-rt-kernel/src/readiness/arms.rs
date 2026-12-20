@@ -1,5 +1,5 @@
 //! Provider wait registrations and captured readiness for one scheduling turn.
-pub const CHANNEL_TOKEN_TAG: u64 = 1 << 63;
+pub(crate) const CHANNEL_TOKEN_TAG: u64 = 1 << 63;
 
 #[derive(Clone, Copy, Eq)]
 struct ReadyToken(u64);
@@ -61,7 +61,7 @@ impl<T> Default for WaitArms<T> {
 
 impl<T> WaitArms<T> {
     /// Even after the last arm retires, its identity must not be reused.
-    pub fn has_issued_arm(&self) -> bool {
+    pub(crate) fn has_issued_arm(&self) -> bool {
         self.next_identity != 0
     }
 
@@ -122,7 +122,7 @@ impl<T> WaitArms<T> {
     }
 
     /// A stack-free park releases an empty table and preserves the next arm identity.
-    pub fn release_inactive(&mut self) {
+    pub(crate) fn release_inactive(&mut self) {
         if self.is_empty() {
             self.live = None;
         }

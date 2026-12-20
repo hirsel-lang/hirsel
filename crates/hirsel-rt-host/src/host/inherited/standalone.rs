@@ -1,7 +1,7 @@
 use crate::{
     entry::prepare_hex,
     net::{Address, NetworkRequest},
-    os_net::{error, register_socket, retry},
+    os_net::{register_socket, retry},
 };
 use hirsel_rt_kernel::provider::{Outcome, Request, Step};
 use std::{
@@ -180,13 +180,9 @@ pub(crate) unsafe fn adopt_listener(request: *mut Request, fd: OwnedFd) -> Step 
         let value =
             unsafe { register_socket(n, listener.into()) }.map_err(TcpOptionError::Errno)?;
         unsafe {
-            (*n.sockets).set_tcp_state(
-                value,
-                hirsel_rt_reactor::TcpSocketState {
-                    inherited: true,
-                    ..hirsel_rt_reactor::TcpSocketState::new(opts, Some(charge))
-                },
-            );
+            let mut state = hirsel_rt_reactor::TcpSocketState::new(opts, Some(charge));
+            state.inherited = true;
+            (*n.sockets).set_tcp_state(value, state);
         }
         n.address = address;
         Ok(value)

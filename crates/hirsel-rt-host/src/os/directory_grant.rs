@@ -127,7 +127,7 @@ pub fn open_read_only(
 /// Why the read-only grant `path` failed when the staged asset tree `assets` owns it: the
 /// generation that tree belongs to and the staged root the path is under, or the `..` it
 /// names. `None` when the path opens in the workdir.
-pub fn staged_owner(assets: Option<BorrowedFd<'_>>, path: &Path) -> Option<String> {
+pub(crate) fn staged_owner(assets: Option<BorrowedFd<'_>>, path: &Path) -> Option<String> {
     let tree = assets?;
     let names = match staged_names(path) {
         Ok(names) => names?,

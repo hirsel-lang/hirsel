@@ -12,7 +12,6 @@ mod tickets;
 use crate::{
     net::{SecureStream, ZeroCopy, tls_failure},
     os_net,
-    provider::*,
 };
 use hirsel_core_net::{
     Name,

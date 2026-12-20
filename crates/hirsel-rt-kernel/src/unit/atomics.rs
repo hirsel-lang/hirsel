@@ -93,19 +93,6 @@ macro_rules! int_atomic {
                 r
             }
             #[track_caller]
-            pub fn fetch_update<F: FnMut($t) -> Option<$t>>(
-                &self,
-                s: Ordering,
-                f: Ordering,
-                g: F,
-            ) -> Result<$t, $t> {
-                at_point(self.a(), "fetch_update", Location::caller());
-                let r = self.0.fetch_update(s, f, g);
-                let now = self.0.load(Ordering::SeqCst);
-                note(|| format!("{r:?} => {now}"));
-                r
-            }
-            #[track_caller]
             pub fn try_update<F: FnMut($t) -> Option<$t>>(
                 &self,
                 s: Ordering,

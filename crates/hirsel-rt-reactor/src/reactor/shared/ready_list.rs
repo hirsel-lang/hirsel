@@ -109,10 +109,6 @@ impl ReadyList {
         self.len == 0
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
     pub(super) fn socket(&self, id: u32) -> u64 {
         self.node(id).socket
     }
@@ -129,21 +125,6 @@ impl ReadyList {
             tail => self.node_mut(tail).next = id,
         }
         self.tail = id;
-        self.len += 1;
-    }
-
-    pub(super) fn push_front(&mut self, id: u32) {
-        let head = self.head;
-        let node = self.node_mut(id);
-        debug_assert!(!node.linked);
-        node.linked = true;
-        node.prev = NIL;
-        node.next = head;
-        match head {
-            NIL => self.tail = id,
-            head => self.node_mut(head).prev = id,
-        }
-        self.head = id;
         self.len += 1;
     }
 
@@ -221,18 +202,11 @@ mod tests {
                     list.release(id);
                     model.retain(|&queued| queued != id);
                 }
-                2 | 3 if !registered.is_empty() => {
+                2..=4 if !registered.is_empty() => {
                     let id = registered[pick(registered.len())];
                     if !model.contains(&id) {
                         list.push_back(id);
                         model.push(id);
-                    }
-                }
-                4 if !registered.is_empty() => {
-                    let id = registered[pick(registered.len())];
-                    if !model.contains(&id) {
-                        list.push_front(id);
-                        model.insert(0, id);
                     }
                 }
                 5 => {
@@ -246,7 +220,7 @@ mod tests {
                 }
                 _ => {}
             }
-            assert_eq!(list.len(), model.len());
+            assert_eq!(list.len, model.len());
             let mut names = vec![0; model.len() + 1];
             assert_eq!(list.names(&mut names), model.len());
             for (name, &id) in names.iter().zip(&model) {
@@ -269,7 +243,7 @@ mod tests {
             assert!(
                 visits <= 2,
                 "push_back at len={} visited {visits} nodes",
-                list.len()
+                list.len
             );
         }
 
@@ -311,10 +285,10 @@ mod tests {
             "unlink(head) at M={M} visited {head_visits} nodes"
         );
 
-        // push_front and pop_front stay O(1).
-        list.push_front(head);
+        // Requeueing at the tail and popping the new head stay O(1).
+        list.push_back(head);
         assert!(list.take_node_visits() <= 2);
-        assert_eq!(list.pop_front(), Some(head));
+        assert_eq!(list.pop_front(), Some(ids[1]));
         assert!(list.take_node_visits() <= 2);
 
         // Releasing a queued node near the tail stays O(1).
@@ -328,8 +302,9 @@ mod tests {
         );
 
         // Order of the remaining M - 3 entries is preserved.
-        let expected: Vec<u64> = (0..M)
-            .filter(|&i| i != 0 && i != M / 2 && i != M - 2)
+        let expected: Vec<u64> = (2..M)
+            .filter(|&i| i != M / 2 && i != M - 2)
+            .chain([0])
             .map(|i| (i as u64) + 1)
             .collect();
         let mut actual = vec![0u64; expected.len()];

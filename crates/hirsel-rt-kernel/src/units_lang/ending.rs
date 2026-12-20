@@ -10,7 +10,7 @@ use crate::Context;
 /// # Safety
 /// The owner runs the take in a commit; the handle is live.
 #[expect(clippy::unreachable, reason = "an ended helper is published")]
-pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
+pub(crate) unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
     #[cfg(feature = "record")]
     let key = std::ptr::from_ref(h).expose_provenance();
     let JoinState::Ended(outcome) = &mut h.state else {
@@ -115,7 +115,7 @@ unsafe fn request_cancel(task: *mut tasks::TaskHandle) {
 /// # Safety
 /// `context` is the running task's, and the owner pins helper handle `h` through the wait.
 #[inline(always)]
-pub unsafe fn wait_end<const REC: bool>(
+pub(crate) unsafe fn wait_end<const REC: bool>(
     context: *mut Context,
     h: *mut HelperH,
     site: u64,

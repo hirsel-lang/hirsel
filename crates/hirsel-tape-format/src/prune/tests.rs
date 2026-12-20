@@ -405,15 +405,20 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     .unwrap();
     assert_eq!(report.kept_recorded, 3);
     assert_eq!(report.opaque, 0);
-    assert_eq!(report.pruned_now, 2);
     assert_eq!(report.pruned_total, 2);
     assert_eq!(report.blobs_before, 4);
     assert_eq!(report.blobs_kept, 3);
     assert_eq!(report.blobs_dropped, 1);
-    assert_eq!(report.dropped_units, vec!["root.0", "root.1"]);
 
     let (idx, _) = Index::open(read_slice(&pruned)).unwrap();
     assert!(idx.is_complete());
+    let dropped: Vec<_> = idx
+        .paths()
+        .filter_map(|(id, name)| {
+            matches!(idx.stream_state(id), Some(StreamState::Pruned { .. })).then_some(name)
+        })
+        .collect();
+    assert_eq!(dropped, ["root.0", "root.1"]);
     assert_eq!(
         idx.paths().collect::<Vec<_>>(),
         vec![

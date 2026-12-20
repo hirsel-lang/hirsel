@@ -294,7 +294,7 @@ impl UnitCtx {
 
     /// Spawn an owned helper whose bytes the program's limits account for
     /// (units_lang): its handle index and its unit.
-    pub fn spawn_unit(&mut self, port: PortRef) -> (usize, Box<UnitCtx>) {
+    pub(crate) fn spawn_unit(&mut self, port: PortRef) -> (usize, Box<UnitCtx>) {
         self.new_helper(None, port)
     }
 
@@ -313,7 +313,7 @@ impl UnitCtx {
     }
 
     /// Create a helper whose parent already owns a stable join slot.
-    pub fn child_for_join(&mut self, k: usize, port: PortRef) -> UnitCtx {
+    pub(crate) fn child_for_join(&mut self, k: usize, port: PortRef) -> UnitCtx {
         #[cfg(feature = "unit-check")]
         let label = {
             let spawn = self.next_spawn;
@@ -369,7 +369,7 @@ impl UnitCtx {
     /// together. A discarded arrival drops both without touching its parent.
     /// # Safety
     /// The parent pins the join designated at spawn until this result is taken.
-    pub unsafe fn end_join(self, result: Box<dyn JoinResult>) -> NonNull<UnitCtx> {
+    pub(crate) unsafe fn end_join(self, result: Box<dyn JoinResult>) -> NonNull<UnitCtx> {
         self.publish_end(HelperResult::Join(result))
     }
 
@@ -630,7 +630,7 @@ impl UnitCtx {
     /// As [`Self::take`], also returning the live guest inbox handle directly
     /// for `Took::Item` so `pump_unit` avoids probing `other_connections`.
     #[inline(always)]
-    pub fn take_for_pump(&mut self) -> Option<(LedgerTake, Option<NonNull<ConnCore>>)> {
+    pub(crate) fn take_for_pump(&mut self) -> Option<(LedgerTake, Option<NonNull<ConnCore>>)> {
         #[cfg(any(feature = "unit-check", feature = "record"))]
         let hooked = self.held.is_some();
         #[cfg(not(any(feature = "unit-check", feature = "record")))]

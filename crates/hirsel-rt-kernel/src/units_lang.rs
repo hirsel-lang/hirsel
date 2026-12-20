@@ -58,9 +58,7 @@ pub mod replay;
 pub mod sockets;
 use sockets::{attach_sockets, detach_sockets, socket_offsets, take_sockets};
 pub mod takes;
-use crate::unit::packing::{
-    CrossSend, item_charge, live_charge, live_rows, pack, round8, set_word, word,
-};
+use crate::unit::packing::{item_charge, live_charge, live_rows, pack, round8, set_word, word};
 use packing::{drop_packed_owners, free_owners, unpack, unpack_owners};
 
 /// Keyed by addresses and slot ids; a fixed seed keeps lookups cheap.

@@ -6,10 +6,7 @@ pub use std::sync::atomic as atomics;
 pub mod cross;
 pub mod files;
 
-use std::{
-    ptr,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static UNTIED: AtomicBool = AtomicBool::new(false);
 
@@ -24,7 +21,7 @@ pub fn untied() -> bool {
 
 /// # Safety
 /// Call only after the scheduler has installed the pool's operations.
-pub unsafe fn enable_pool() {
+pub(crate) unsafe fn enable_pool() {
     UNTIED.store(true, Ordering::SeqCst);
 }
 
@@ -33,8 +30,9 @@ pub(crate) fn disable_pool() {
 }
 
 /// The schedule checker excludes the pool-mode word from its memory comparisons.
-pub fn mode_address() -> usize {
-    ptr::from_ref(&UNTIED).addr()
+#[cfg(feature = "unit-check")]
+pub(crate) fn mode_address() -> usize {
+    std::ptr::from_ref(&UNTIED).addr()
 }
 
 /// Resolve the worker's binding after each migration.
@@ -58,7 +56,7 @@ const TIED_OWNER: u64 = 1 << 63;
 
 fn next_tied_owner() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(TIED_OWNER);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .unwrap_or_else(|_| crate::run_stop::stop_static(b"FundingOwners"))
 }
 
@@ -74,7 +72,7 @@ pub(crate) fn funding_owner_from_key(key: UnitKey) -> u64 {
 /// A domain follows its Unit across workers, including while posted refunds
 /// keep a retired payer alive. Tied owners survive OS thread address reuse.
 #[inline(always)]
-pub fn funding_owner() -> u64 {
+pub(crate) fn funding_owner() -> u64 {
     if untied() {
         let key = current_key();
         if key != UnitKey::NONE {
@@ -123,14 +121,14 @@ pub struct Wake {
 }
 static WAKE: std::sync::OnceLock<Wake> = std::sync::OnceLock::new();
 
-pub fn install_wake(ops: Wake) {
+pub(crate) fn install_wake(ops: Wake) {
     let _ = WAKE.set(ops);
 }
 #[expect(clippy::unwrap_used, reason = "WAKE is installed before units run")]
 pub fn wake_key(id: UnitKey) {
     (WAKE.get().unwrap().unit)(id);
 }
-pub fn wake_execution(end: &crate::run_stop::RunEnd) {
+pub(crate) fn wake_execution(end: &crate::run_stop::RunEnd) {
     if let Some(wake) = WAKE.get() {
         (wake.stop)(end);
     }
@@ -144,7 +142,7 @@ pub mod sockets;
 pub mod spawn;
 
 #[cfg(feature = "unit-check")]
-pub mod checked_lock;
+pub(crate) mod checked_lock;
 #[cfg(feature = "unit-check")]
 pub use checked_lock::{Mutex, MutexGuard};
 #[cfg(not(feature = "unit-check"))]

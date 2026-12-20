@@ -30,7 +30,7 @@ pub fn allocate(
     payload
 }
 #[inline(always)]
-pub fn owns_heap_in(context: &Context, heap: &Arc<Heap>) -> bool {
+pub(crate) fn owns_heap_in(context: &Context, heap: &Arc<Heap>) -> bool {
     context
         .heap
         .get()
@@ -38,7 +38,7 @@ pub fn owns_heap_in(context: &Context, heap: &Arc<Heap>) -> bool {
 }
 
 #[inline]
-pub fn owns_heap(context: Option<&Context>, heap: &Arc<Heap>) -> bool {
+pub(crate) fn owns_heap(context: Option<&Context>, heap: &Arc<Heap>) -> bool {
     match context {
         Some(context) => owns_heap_in(context, heap),
         None => unsafe { crate::tasks::running::current().as_ref() }

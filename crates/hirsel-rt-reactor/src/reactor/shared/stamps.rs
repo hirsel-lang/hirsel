@@ -15,7 +15,7 @@ pub(super) fn drain_tx_errqueue_for_set(
             fd,
             None,
             config,
-            crate::TimestampSettings::DEFAULT.tx_stamp_batch as usize,
+            crate::reactor::plan::TimestampSettings::DEFAULT.tx_stamp_batch as usize,
             |_| {},
         );
         return so_error;

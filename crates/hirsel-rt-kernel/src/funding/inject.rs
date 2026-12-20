@@ -13,7 +13,12 @@ pub enum AdmissionSite {
 
 impl Payer {
     #[inline(always)]
-    pub fn injected(self, site: AdmissionSite, requested: Option<u64>, available: u64) -> bool {
+    pub(crate) fn injected(
+        self,
+        site: AdmissionSite,
+        requested: Option<u64>,
+        available: u64,
+    ) -> bool {
         #[cfg(any(feature = "unit-check", feature = "testing"))]
         {
             let forest = self.forest();

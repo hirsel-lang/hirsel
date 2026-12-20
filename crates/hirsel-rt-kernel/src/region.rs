@@ -120,7 +120,7 @@ impl Region {
     }
 
     #[expect(clippy::unwrap_used, reason = "guest custody opens regions first")]
-    pub fn open_guest(context: &Context) -> *mut Self {
+    pub(crate) fn open_guest(context: &Context) -> *mut Self {
         let region = Box::into_raw(Self::open(context));
         if context.allocation_custody != 0 {
             context
@@ -137,7 +137,7 @@ impl Region {
 
     /// # Safety
     /// `region` came from `open_guest`, is closed once, and no reference into it survives the call.
-    pub unsafe fn close_guest(region: *mut Self) {
+    pub(crate) unsafe fn close_guest(region: *mut Self) {
         let owned = unsafe { Box::from_raw(region) };
         if let Some(cache) = owned.cache.upgrade() {
             cache.guest.borrow_mut().remove(&NonNull::from(&*owned));
@@ -226,7 +226,7 @@ impl Region {
     }
 
     #[inline]
-    pub fn allocate_admitted(
+    pub(crate) fn allocate_admitted(
         &mut self,
         payer: Payer,
         bytes: usize,
@@ -259,7 +259,7 @@ impl Region {
     }
 
     #[cold]
-    pub fn refill(&mut self, bytes: usize, align: usize) -> NonNull<u8> {
+    pub(crate) fn refill(&mut self, bytes: usize, align: usize) -> NonNull<u8> {
         let slot = Layout::from_size_align(bytes.max(1), align)
             .unwrap_or_else(|_| crate::run_stop::stop_static(b"HostMemory"))
             .pad_to_align();

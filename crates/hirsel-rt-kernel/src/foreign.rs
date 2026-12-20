@@ -56,8 +56,8 @@ const _: () = {
 };
 
 /// The helper protocol uses the scheduler's parking adapter privately.
-pub const WAIT_OP: u8 = u8::MAX;
-pub const RELEASE_WAIT_OP: u8 = u8::MAX - 1;
+pub(crate) const WAIT_OP: u8 = u8::MAX;
+pub(crate) const RELEASE_WAIT_OP: u8 = u8::MAX - 1;
 
 /// Foreign execution resources owned by one native run.
 pub struct Run {
@@ -120,7 +120,7 @@ impl<'a> Plan<'a> {
         })
     }
 
-    pub fn claims_initial(&self) -> bool {
+    pub(crate) fn claims_initial(&self) -> bool {
         self.initial.is_some()
     }
 

@@ -40,16 +40,6 @@ impl Queue {
     pub(super) fn is_empty(&self) -> bool {
         self.head.is_none()
     }
-    #[cfg(feature = "unit-check")]
-    pub(super) fn debug_state(&self) -> (Option<usize>, Option<usize>, Option<u64>, Option<usize>) {
-        let id = |p: Option<NonNull<Slot>>| p.map(|p| unsafe { p.as_ref().state().id });
-        (
-            id(self.head),
-            id(self.tail),
-            self.inbox.map(|p| unsafe { p.as_ref().owner }),
-            id(self.next),
-        )
-    }
 }
 
 #[repr(C)]
@@ -699,7 +689,7 @@ impl Payer {
     }
 
     #[cfg(feature = "record")]
-    pub fn post_retirement(self, bytes: u64, retirement: crate::recording::Retirement) {
+    pub(crate) fn post_retirement(self, bytes: u64, retirement: crate::recording::Retirement) {
         self.post_refund(bytes, None, Some(retirement), false, None);
     }
 
@@ -809,7 +799,7 @@ impl Funding {
         Ok(())
     }
     #[cold]
-    pub fn drain_pending(&self) {
+    pub(crate) fn drain_pending(&self) {
         let domain = self.payer.get().domain();
         #[cfg(feature = "record")]
         let recording = crate::tasks::running::current_group().is_some();
@@ -961,7 +951,7 @@ impl Funding {
     /// the Unit ends, applying their refunds to the root record before its
     /// remaining `run_owned()` and `usage()` are read.
     #[cold]
-    pub fn withdraw_root_cells(&self) {
+    pub(crate) fn withdraw_root_cells(&self) {
         let payer = self.payer.get().canonical();
         let d = payer.domain();
         if d.compact() {

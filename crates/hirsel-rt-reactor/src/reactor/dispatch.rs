@@ -172,7 +172,7 @@ impl Sockets {
                     fd,
                     None,
                     config,
-                    crate::TimestampSettings::DEFAULT.tx_stamp_batch as usize,
+                    crate::reactor::plan::TimestampSettings::DEFAULT.tx_stamp_batch as usize,
                     |_| {},
                 );
                 so_error

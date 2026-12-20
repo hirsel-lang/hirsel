@@ -41,7 +41,7 @@ pub fn current() -> *mut RunningTask {
 }
 
 #[inline(always)]
-pub fn current_here() -> *mut RunningTask {
+pub(crate) fn current_here() -> *mut RunningTask {
     crate::worker_tls::current_task_here().cast()
 }
 
@@ -56,7 +56,7 @@ pub unsafe fn bind(task: *mut RunningTask) {
 /// # Safety
 /// As for bind. No stack switch may occur during this worker-local access.
 #[inline(always)]
-pub unsafe fn bind_here(task: *mut RunningTask) {
+pub(crate) unsafe fn bind_here(task: *mut RunningTask) {
     crate::worker_tls::set_current_task_here(task.cast());
 }
 

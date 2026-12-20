@@ -1,6 +1,8 @@
 //! Fork and cut management wire shapes (`ENSURE_FROM` tag 8, `RESOLVE_CUT` tag 7),
 //! selector-3 (`Cut(CutId)`) admission, and recording refusal checks.
-use super::{ENSURE_FROM, FULL, INSPECT, OK, RESOLVE_CUT, UPGRADE, take_field, valid_full};
+#[cfg(feature = "unit-check")]
+use super::{ENSURE_FROM, INSPECT, RESOLVE_CUT, UPGRADE};
+use super::{FULL, OK, take_field, valid_full};
 
 /// Fixed 101-byte LE `CutId` wire representation.
 pub(super) const CUT_ID_BYTES: usize = 101;

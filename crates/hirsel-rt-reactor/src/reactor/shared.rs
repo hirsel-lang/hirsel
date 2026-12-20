@@ -92,7 +92,8 @@ struct Set {
 
 impl Set {
     fn new(notify: Option<SharedReady>) -> Self {
-        let ts = crate::timestamp_settings().unwrap_or(crate::TimestampSettings::DEFAULT);
+        let ts =
+            crate::timestamp_settings().unwrap_or(crate::reactor::plan::TimestampSettings::DEFAULT);
         Self {
             #[cfg(target_os = "linux")]
             arrivals: Arc::new(uring::recv::Arrivals::new(notify.clone())),

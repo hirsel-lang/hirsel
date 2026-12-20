@@ -505,6 +505,14 @@ fn evidence(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only moves an existing coordination token between states, never publishes profile data"
+)]
+fn move_token(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 pub(super) fn start(
     path: &Path,
     budget: usize,
@@ -550,7 +558,7 @@ pub(super) fn start(
                 } else if idle.try_exists()?
                     && let Some(due) = recorder.due(now_ns())
                 {
-                    match std::fs::rename(&idle, &automatic) {
+                    match move_token(&idle, &automatic) {
                         Ok(()) => Some((&automatic, Some(due))),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             eprintln!("hirsel: threshold coalesced with manual snapshot");
@@ -580,9 +588,9 @@ pub(super) fn start(
                         });
                     if let Err(error) = result {
                         eprintln!("hirsel: rolling snapshot failed: {error}");
-                        std::fs::rename(claim, &failed)?;
+                        move_token(claim, &failed)?;
                     } else {
-                        std::fs::rename(claim, &ready)?;
+                        move_token(claim, &ready)?;
                     }
                 }
                 let mut deadline = now_ns().saturating_add(5_000_000);

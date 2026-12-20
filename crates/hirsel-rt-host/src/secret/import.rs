@@ -1,5 +1,4 @@
 use super::Secret;
-use crate::host_file;
 use hirsel_core_net::{ImportRefusal, ImportSpend, ImportUse, SecretPolicy, Spending};
 use hirsel_rt_kernel::{Context, provider::Outcome};
 use zeroize::Zeroizing;
@@ -41,7 +40,11 @@ impl<'a> SecretImport<'a> {
             deliver(issued)
         };
         #[cfg(feature = "record")]
-        if unsafe { (*host_file::files(context)).secret_mac_tape.is_some() } {
+        if unsafe {
+            (*crate::host_file::files(context))
+                .secret_mac_tape
+                .is_some()
+        } {
             use super::capture::{self, Delivery};
             use hirsel_core_net::ImportKind;
             let operation = match self.authority.kind() {

@@ -81,13 +81,13 @@ impl Group {
     }
 
     #[inline]
-    pub fn fifo(self) -> bool {
+    pub(crate) fn fifo(self) -> bool {
         Pace::fifo(self.pace, self.generation)
     }
 
     /// Whether `turn` is the plain FIFO event without taking the tape lock.
     #[inline]
-    pub fn plain_fifo(self) -> bool {
+    pub(crate) fn plain_fifo(self) -> bool {
         Pace::plain_fifo(self.pace, self.generation)
     }
 
@@ -109,7 +109,7 @@ impl Group {
         self.owner.abort_corrupt(self);
     }
 
-    pub fn poster_address(self) -> usize {
+    pub(crate) fn poster_address(self) -> usize {
         std::ptr::from_ref(self.owner).cast::<()>().addr()
     }
 
@@ -122,7 +122,7 @@ impl Group {
         }
     }
 
-    pub fn receive_credit(self, from: usize, credit: hirsel_tape_format::Credit) {
+    pub(crate) fn receive_credit(self, from: usize, credit: hirsel_tape_format::Credit) {
         if self.poster_address() != from {
             self.owner.receive_credit(self, credit);
         }
@@ -130,11 +130,11 @@ impl Group {
 
     /// A counted release this unit pays, refunded at its own drop: its
     /// `refund` take, at the take point the drop reached.
-    pub fn take_refund(self, credit: hirsel_tape_format::Credit) {
+    pub(crate) fn take_refund(self, credit: hirsel_tape_format::Credit) {
         self.owner.receive_credit(self, credit);
     }
 
-    pub fn replay_credits(self, apply: &mut ApplyCredit<'_>) {
+    pub(crate) fn replay_credits(self, apply: &mut ApplyCredit<'_>) {
         self.owner.replay_credits(self, apply);
     }
 
@@ -157,7 +157,7 @@ impl Group {
         self.recording() == other.recording()
     }
 
-    pub fn drives_replay(self, provider: Provider) -> bool {
+    pub(crate) fn drives_replay(self, provider: Provider) -> bool {
         self.owns_provider(&provider) && self.replaying()
     }
 
@@ -165,13 +165,13 @@ impl Group {
         provider.state == self.owner.provider_state()
     }
 
-    pub fn seal_deadlock(self) -> Result<(), Deadlock> {
+    pub(crate) fn seal_deadlock(self) -> Result<(), Deadlock> {
         self.owner.seal_deadlock(self)
     }
     pub fn check(self) -> Result<(), Fault> {
         self.owner.check(self)
     }
-    pub fn cancel_wait(self, request: *mut Request) {
+    pub(crate) fn cancel_wait(self, request: *mut Request) {
         self.owner.cancel_wait(self, request);
     }
     pub fn child(self) -> Self {
@@ -190,7 +190,7 @@ impl Group {
         }
         self.owner.turn(self)
     }
-    pub fn take_turn(self, ready: bool, select: &mut dyn FnMut(u64) -> bool) -> bool {
+    pub(crate) fn take_turn(self, ready: bool, select: &mut dyn FnMut(u64) -> bool) -> bool {
         self.owner.take_turn(self, ready, select)
     }
     /// Record the dispatch of this task.
@@ -214,7 +214,7 @@ impl Group {
     pub fn wake(self, request: *mut Request, reason: hirsel_tape_format::WakeReason) {
         self.owner.wake(self, request, reason);
     }
-    pub fn wake_local(self, reason: hirsel_tape_format::WakeReason) {
+    pub(crate) fn wake_local(self, reason: hirsel_tape_format::WakeReason) {
         self.owner.wake_local(self, reason);
     }
     pub fn cancel(self, source: Option<Self>) -> bool {
@@ -265,7 +265,7 @@ thread_local! {
 }
 
 /// Run the scheduler's drain at a task's bind, whose takes are kind 1.
-pub fn at_bind(drain: impl FnOnce()) {
+pub(crate) fn at_bind(drain: impl FnOnce()) {
     BINDING.set(true);
     drain();
     BINDING.set(false);

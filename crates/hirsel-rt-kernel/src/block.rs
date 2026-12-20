@@ -28,7 +28,7 @@ pub const fn own_prefix(kind: u8) -> usize {
     }
 }
 
-use crate::{Context, task_heap};
+use crate::Context;
 
 use crate::funding::Payer;
 use crate::limit::Capacity;
@@ -37,7 +37,7 @@ use std::ptr::NonNull;
 pub const PLAIN: u8 = abi_layout::NATIVE_PLAIN;
 pub const GRAPH: u8 = abi_layout::NATIVE_GRAPH;
 pub const RESOURCE: u8 = abi_layout::NATIVE_RESOURCE;
-pub const SPLIT_BYTES: u8 = abi_layout::NATIVE_SPLIT_BYTES;
+pub(crate) const SPLIT_BYTES: u8 = abi_layout::NATIVE_SPLIT_BYTES;
 
 /// Immutable generated metadata for one concrete fixed owning shape, followed
 /// inline by its suspension [`Point`](crate::block::Point)s (abi_layout::fixed_point).
@@ -69,7 +69,7 @@ unsafe fn frame(payload: NonNull<u8>) -> *mut Frame {
 }
 /// # Safety
 /// `payload` is a fresh RESOURCE allocation, whose native pointer slot precedes it.
-pub unsafe fn set_resource(payload: NonNull<u8>, resource: *mut crate::causes::Resource) {
+pub(crate) unsafe fn set_resource(payload: NonNull<u8>, resource: *mut crate::causes::Resource) {
     // SAFETY: fresh RESOURCE allocation has this native pointer slot.
     unsafe {
         payload
@@ -94,7 +94,7 @@ pub unsafe fn resource(payload: NonNull<u8>) -> *mut crate::causes::Resource {
 
 /// # Safety
 /// `payload` is a live RESOURCE block whose state slot `set_resource` wrote.
-pub unsafe fn resource_state(payload: NonNull<u8>) -> *mut crate::causes::Resource {
+pub(crate) unsafe fn resource_state(payload: NonNull<u8>) -> *mut crate::causes::Resource {
     // SAFETY: the caller supplies a live RESOURCE block with a state slot.
     unsafe { payload.cast::<*mut crate::causes::Resource>().sub(1).read() }
 }
@@ -104,7 +104,7 @@ pub unsafe fn resource_state(payload: NonNull<u8>) -> *mut crate::causes::Resour
 /// The buffer is exclusively owned and not already queued, and its parent pins
 /// the payload until this child finishes. The emitter has established
 /// capacity != 0; a static carrier is never enqueued.
-pub unsafe fn dead_buffer(
+pub(crate) unsafe fn dead_buffer(
     block: NonNull<u8>,
     charge: u64,
     recipe: crate::counted::Recipe,
@@ -161,7 +161,7 @@ pub fn admit_storage(payer: Payer, charge: Option<u64>) -> Result<(), Capacity> 
 /// Physical storage for `charge`, already admitted against `payer`.
 #[inline]
 #[cfg_attr(hirsel_runtime_size, optimize(speed))]
-pub fn allocate_admitted(
+pub(crate) fn allocate_admitted(
     context: &Context,
     payer: Payer,
     charge: u64,
@@ -231,7 +231,7 @@ pub unsafe fn free_with(payload: NonNull<u8>, charge: u64, context: Option<&Cont
 /// # Safety
 /// As `free_with`. The page is the one that holds the live block.
 #[inline(always)]
-pub unsafe fn free_on_page(
+unsafe fn free_on_page(
     page: NonNull<crate::task_heap::Page>,
     payload: NonNull<u8>,
     charge: u64,
@@ -247,7 +247,7 @@ pub unsafe fn free_on_page(
 /// # Safety
 /// As `free_on_page`, with `kind == Page::kind(page)` already loaded.
 #[inline(always)]
-pub unsafe fn free_on_page_with_kind(
+pub(crate) unsafe fn free_on_page_with_kind(
     page: NonNull<crate::task_heap::Page>,
     payload: NonNull<u8>,
     kind: u8,
@@ -312,7 +312,7 @@ unsafe fn free_unsplit_detached_with_kind(
 /// The caller owns a cleaned fixed node or graph buffer, its exact charge and
 /// a live task context. Split byte ranges are terminal and never enter the drain.
 #[inline(always)]
-pub unsafe fn free_dead_in(context: &Context, payload: NonNull<u8>, charge: u64) {
+pub(crate) unsafe fn free_dead_in(context: &Context, payload: NonNull<u8>, charge: u64) {
     // SAFETY: the exclusive slot is unsplit and pins its page and payer.
     unsafe {
         let page = crate::task_heap::release::page_of(payload);
@@ -422,7 +422,7 @@ impl Block {
     /// # Safety
     /// The callback consumes the live slot and its exact charge after worker
     /// quiescence. The caller transfers this allocation to a raw guest owner.
-    pub unsafe fn into_raw_with(
+    pub(crate) unsafe fn into_raw_with(
         self,
         charge: u64,
         release: unsafe fn(NonNull<u8>, u64),

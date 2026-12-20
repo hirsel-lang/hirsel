@@ -49,7 +49,7 @@ pub trait Positions<K> {
 
 impl<K: Copy> TimerHeap<K> {
     /// Even after the last arm retires, its identity must not be reused.
-    pub fn has_issued_arm(&self) -> bool {
+    pub(crate) fn has_issued_arm(&self) -> bool {
         self.sequence != 0
     }
 
@@ -76,7 +76,7 @@ impl<K: Copy> TimerHeap<K> {
 
     /// Arm with the caller's own tie-break at equal deadlines, for heaps
     /// that expire through `pop_due` rather than `capture_due`.
-    pub fn insert_keyed(
+    pub(crate) fn insert_keyed(
         &mut self,
         positions: &mut impl Positions<K>,
         key: K,
@@ -113,7 +113,7 @@ impl<K: Copy> TimerHeap<K> {
     }
 
     /// Unlink the earliest timer if it is due by `now`.
-    pub fn pop_due(&mut self, positions: &mut impl Positions<K>, now: u64) -> Option<K> {
+    pub(crate) fn pop_due(&mut self, positions: &mut impl Positions<K>, now: u64) -> Option<K> {
         let storage = self.active.as_mut()?;
         let entry = storage
             .entries
@@ -171,7 +171,7 @@ impl<K: Copy> TimerHeap<K> {
     }
     /// The dispatch turn has delivered every captured expiry. An empty heap
     /// can release its scratch without reusing any previous arm number.
-    pub fn release_inactive(&mut self) {
+    pub(crate) fn release_inactive(&mut self) {
         if self.deadline().is_none() {
             self.active = None;
         }

@@ -32,7 +32,7 @@ impl ReactorChoice {
 }
 
 /// Default dedicated-shard wait spin duration in microseconds (`9554b` locked default).
-pub const DEFAULT_DEDICATED_SPIN_US: u32 = 50;
+pub(super) const DEFAULT_DEDICATED_SPIN_US: u32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DedicatedConfig {
@@ -61,7 +61,7 @@ pub struct CorePlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorkerLayout {
+pub(super) struct WorkerLayout {
     /// General work-stealing workers: slots `0..pool`.
     pub pool: usize,
     /// Dedicated shard slots: slots `pool..pool + shards`.
@@ -329,7 +329,7 @@ fn reactor_plan(
 }
 
 impl UntiedPlan {
-    pub fn total_slots(&self) -> usize {
+    pub(crate) fn total_slots(&self) -> usize {
         self.workers + self.dedicated_shards
     }
 
@@ -343,7 +343,8 @@ impl UntiedPlan {
         Self::with_dedicated(k, w, 0, root_limit, host, choice, Default::default())
     }
 
-    pub fn derive_with_dedicated(
+    #[cfg(any(test, feature = "unit-check"))]
+    pub(crate) fn derive_with_dedicated(
         k: usize,
         w: usize,
         dedicated_shards: usize,

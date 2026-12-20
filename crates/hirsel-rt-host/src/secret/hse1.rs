@@ -14,11 +14,11 @@ use hirsel_core_net::{
 use hirsel_rt_kernel::cause;
 
 /// Tape modes of MEDIA_CAPTURE for HSE1 (recording.md).
-pub const HSE1_RECIPIENT: u8 = 29;
-pub const HSE1_OPEN: u8 = 30;
-pub const HSE1_OPEN_CHUNK: u8 = 31;
-pub const HSE1_SEAL: u8 = 32;
-pub const HSE1_SEAL_CHUNK: u8 = 33;
+const HSE1_RECIPIENT: u8 = 29;
+const HSE1_OPEN: u8 = 30;
+const HSE1_OPEN_CHUNK: u8 = 31;
+const HSE1_SEAL: u8 = 32;
+const HSE1_SEAL_CHUNK: u8 = 33;
 pub(crate) const CLOSE_HSE1: u8 = u8::MAX - 2;
 
 /// An `Opening`'s charge: its private chunk of 65,536 bytes and its state.

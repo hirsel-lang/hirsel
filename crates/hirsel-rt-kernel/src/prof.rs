@@ -95,7 +95,7 @@ impl Writer {
         self.append_at(now_ns(), kind, words, bytes);
     }
 
-    pub fn append_at(&mut self, now: u64, kind: Kind, words: &[u64], bytes: &[u8]) {
+    pub(crate) fn append_at(&mut self, now: u64, kind: Kind, words: &[u64], bytes: &[u8]) {
         self.attempts += 1;
         self.memory_emitted += u64::from(kind.is_memory());
         let cause = if self.flush_gaps(now) {

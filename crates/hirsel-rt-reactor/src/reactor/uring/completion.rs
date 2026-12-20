@@ -32,7 +32,7 @@ impl Completion {
 
     pub(in crate::reactor) fn reserve_send(&self) -> bool {
         self.credits
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |used| (used + 2 <= TCP_DATA_CREDITS).then_some(used + 2),

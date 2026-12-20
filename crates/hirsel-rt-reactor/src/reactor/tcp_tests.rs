@@ -1,5 +1,6 @@
+use super::plan::TcpSettings;
 use super::*;
-use crate::{TcpKernelAllowance, TcpSettings, TcpSocketState};
+use crate::{TcpKernelAllowance, TcpSocketState};
 use hirsel_core_net::tcp_options::TcpOptions;
 use std::os::unix::net::UnixStream;
 

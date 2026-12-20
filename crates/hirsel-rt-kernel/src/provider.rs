@@ -161,7 +161,7 @@ pub struct Provider {
 }
 
 /// A clock row's read, through its C symbol.
-pub mod clock_row {
+pub(crate) mod clock_row {
     use super::{Buffer, Outcome};
 
     unsafe extern "C" {
@@ -214,7 +214,7 @@ pub fn cancellation_point(operation: u8) -> bool {
 /// # Safety
 /// A non-null provider points at six readable pointer-sized words.
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-pub unsafe fn try_install(provider: *const Provider) -> Result<(), crate::run_stop::Stop> {
+pub(crate) unsafe fn try_install(provider: *const Provider) -> Result<(), crate::run_stop::Stop> {
     if provider.is_null() {
         return Ok(());
     }

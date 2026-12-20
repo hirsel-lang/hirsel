@@ -323,13 +323,13 @@ impl Port {
 
     /// # Safety
     /// The caller transfers the final release of this live shared node to its owning unit.
-    pub unsafe fn release_shared(&self, address: usize) {
+    pub(crate) unsafe fn release_shared(&self, address: usize) {
         self.publish(ArrivalRef::boxed(Body::SharedRelease(address)));
     }
 
     /// # Safety
     /// The caller transfers the final release of this live `Posted` root to its owning unit.
-    pub unsafe fn release_posted(&self, address: usize) {
+    pub(crate) unsafe fn release_posted(&self, address: usize) {
         self.publish(ArrivalRef::boxed(Body::PostedRelease(address)));
     }
 
@@ -388,7 +388,7 @@ impl Port {
     }
 
     /// Before the directory publishes a pooled record: its key and its view.
-    pub fn publish_unit(
+    pub(crate) fn publish_unit(
         &self,
         unit: crate::unit::UnitKey,
         run: std::sync::Arc<crate::readiness::quiescence::RunView>,
@@ -397,7 +397,7 @@ impl Port {
         self.wake.publish_run(run);
     }
 
-    pub fn run_view(&self) -> Option<&crate::readiness::quiescence::RunView> {
+    pub(crate) fn run_view(&self) -> Option<&crate::readiness::quiescence::RunView> {
         self.wake.run_view()
     }
 
@@ -405,7 +405,7 @@ impl Port {
         self.wake.run()
     }
 
-    pub fn spin_before_park(&self, settling_on: Option<&Self>) -> bool {
+    pub(crate) fn spin_before_park(&self, settling_on: Option<&Self>) -> bool {
         let peer = match settling_on {
             Some(port) => port.key(),
             None => crate::unit::UnitKey(self.last_waker.load(Ordering::Acquire)),

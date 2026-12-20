@@ -1,6 +1,6 @@
 //! The idle searcher's spin before it parks, and its backoff.
 
-use super::{IDLE_SPIN_NS, Pool, Unit, UnitPointer, check_slot, find, now};
+use super::{Pool, Unit, UnitPointer, check_slot, find, now};
 use std::sync::atomic::Ordering;
 
 /// Each idle search that ends without work halves the next one's spin, down
@@ -79,7 +79,8 @@ fn idle_spin(p: &Pool, ix: usize, budget_ns: u64) -> Option<UnitPointer<Unit>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_SPIN_NS, idle_spin_budget};
+    use super::idle_spin_budget;
+    use crate::units::launch::IDLE_SPIN_NS;
 
     /// The backoff halves per miss down to an eighth, never spins longer than
     /// configured, and spins in full on every eighth miss so a pool whose gaps

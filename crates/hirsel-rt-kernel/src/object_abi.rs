@@ -374,7 +374,7 @@ pub unsafe extern "C" fn hirsel_core_free(pointer: NonNull<u8>, charge: u64) {
 }
 
 #[inline(always)]
-pub fn scope_allocation(context: *mut Context, result: Result<(), Capacity>) -> Allocation {
+pub(crate) fn scope_allocation(context: *mut Context, result: Result<(), Capacity>) -> Allocation {
     match result {
         Ok(()) => Allocation {
             pointer: context.cast(),

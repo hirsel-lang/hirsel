@@ -19,20 +19,20 @@ pub const FLAG: &str = "--hirsel-wake-phases";
 
 /// Telemetry diagnostic name base reserved outside real OTLP name registries
 /// (bit 31 clear so `FAILED` is never set; >2e9 above registered names).
-pub const DIAG_NAME_BASE: u32 = 0x7FFF_0000;
+pub(crate) const DIAG_NAME_BASE: u32 = 0x7FFF_0000;
 /// Diagnostic `telemetry.emit` carrying one little-endian `u64` phase code.
-pub const DIAG_WAKE_PHASE: u32 = 0x7FFF_0001;
+const DIAG_WAKE_PHASE: u32 = 0x7FFF_0001;
 /// Diagnostic `telemetry.emit` carrying `(segments_replayed, frames_replayed, sweep_entries)`.
-pub const DIAG_STORE_OPEN: u32 = 0x7FFF_0002;
+const DIAG_STORE_OPEN: u32 = 0x7FFF_0002;
 
-pub const PHASE_CODE_STORE_OPEN_START: u64 = 1;
-pub const PHASE_CODE_STORE_MANIFEST_DECODED: u64 = 2;
-pub const PHASE_CODE_STORE_JOURNAL_REPLAY_DONE: u64 = 3;
-pub const PHASE_CODE_FRONT_REGISTERED: u64 = 4;
-pub const PHASE_CODE_FIRST_DISPATCH: u64 = 5;
-pub const PHASE_CODE_STORE_OPEN_DONE: u64 = 6;
-pub const PHASE_CODE_HEAD_PREPARED: u64 = 7;
-pub const PHASE_CODE_OPEN_READY: u64 = 8;
+const PHASE_CODE_STORE_OPEN_START: u64 = 1;
+const PHASE_CODE_STORE_MANIFEST_DECODED: u64 = 2;
+const PHASE_CODE_STORE_JOURNAL_REPLAY_DONE: u64 = 3;
+const PHASE_CODE_FRONT_REGISTERED: u64 = 4;
+const PHASE_CODE_FIRST_DISPATCH: u64 = 5;
+const PHASE_CODE_STORE_OPEN_DONE: u64 = 6;
+const PHASE_CODE_HEAD_PREPARED: u64 = 7;
+const PHASE_CODE_OPEN_READY: u64 = 8;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SINK_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -256,7 +256,7 @@ impl PackedStart {
 /// seeded with monotonic phases captured before `Execution` construction.
 #[cold]
 #[inline(never)]
-pub fn register_execution(
+fn register_execution(
     exec_key: usize,
     mode: &'static str,
     group: &str,
@@ -325,7 +325,7 @@ pub fn record_phase(exec_key: Option<usize>, phase: &'static str) {
 /// Record a phase with a pre-captured monotonic timestamp.
 #[cold]
 #[inline(never)]
-pub fn record_phase_at(exec_key: Option<usize>, phase: &'static str, ts_ns: u64) {
+fn record_phase_at(exec_key: Option<usize>, phase: &'static str, ts_ns: u64) {
     if !enabled() {
         return;
     }
@@ -368,7 +368,7 @@ pub fn record_phase_once(exec_key: Option<usize>, phase: &'static str) -> bool {
 /// Decode diagnostic `telemetry.emit` payloads from `store` and `runner`.
 #[cold]
 #[inline(never)]
-pub fn handle_diag(name: u32, body: &[u8]) {
+pub(crate) fn handle_diag(name: u32, body: &[u8]) {
     if !enabled() {
         return;
     }
@@ -500,7 +500,7 @@ pub fn flush_execution(exec_key: Option<usize>, remove: bool) {
 /// Flush all remaining buffered timelines at process/pool exit.
 #[cold]
 #[inline(never)]
-pub fn flush_all() {
+pub(crate) fn flush_all() {
     if !enabled() {
         return;
     }
@@ -637,7 +637,7 @@ mod tests {
             flush_execution(Some(2), true);
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::test_harness()
             .args([
                 "--exact",
                 "wake_phases::tests::packed_start_keeps_interleaved_generations_separate",

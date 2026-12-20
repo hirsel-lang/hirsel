@@ -9,7 +9,6 @@ use hirsel_core_net::{
     packet_nonce::{NonceFormat, ReceiverNonce, SenderCounter},
     packet_schedule::{self, Space, snapshot_packet_profile},
 };
-use hirsel_rt_kernel::context;
 use hirsel_tape_format::{Corrupt, Cursor, put_varint};
 
 pub(super) type Part = Result<Vec<u8>, &'static str>;

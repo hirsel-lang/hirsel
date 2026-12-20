@@ -219,7 +219,7 @@ pub struct Admitted {
 }
 
 impl Admitted {
-    pub fn release_id(&self) -> ReleaseId {
+    pub(crate) fn release_id(&self) -> ReleaseId {
         self.release
     }
 

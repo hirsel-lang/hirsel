@@ -185,9 +185,9 @@ static POOLS: AtomicPtr<Pool> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Registered pools and private executions share the same never-reused namespace.
 #[expect(clippy::expect_used, reason = "a u64 pool id does not wrap")]
-pub fn fresh_pool_id() -> u64 {
+pub(crate) fn fresh_pool_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("pool identifiers exhausted")
 }
 
@@ -246,7 +246,7 @@ pub fn locate(pc: usize) -> Option<Option<Hit>> {
 /// Resolve a non-empty static literal `[ptr, ptr + len)` against the data band of the
 /// pool that holds it (PACK-9.7). Returns `None` for host/immortal literals. Allocates
 /// and admits nothing.
-pub fn locate_literal(ptr: usize, len: usize) -> Option<LiteralOwner> {
+pub(crate) fn locate_literal(ptr: usize, len: usize) -> Option<LiteralOwner> {
     let band = pools()
         .map(|(_, band)| band)
         .find(|band| (band.data_low..band.data_high).contains(&ptr))?;
@@ -346,7 +346,7 @@ impl Record {
     }
 }
 
-pub mod custody;
+pub(crate) mod custody;
 
 /// Execution-scoped custody handle for a [`CodePin`] (PACK-16 / FAIL-15).
 ///

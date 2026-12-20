@@ -43,27 +43,12 @@ impl<K: MovedKey> Moved<K> {
         K::key().replace(v)
     }
 }
-impl<K: MovedKey<T: Default>> Moved<K> {
-    #[inline(never)]
-    pub fn take(&'static self) -> K::T {
-        K::key().take()
-    }
-}
-#[macro_export]
 macro_rules! moved_tls {
-    (pub(crate) static $name:ident: $t:ty = $init:expr;) => {
-        $crate::moved_tls!(@ (pub(crate)) (pub(crate)) $name: $t = $init);
-    };
     (static $name:ident: $t:ty = $init:expr;) => {
-        $crate::moved_tls!(@ () (pub(super)) $name: $t = $init);
-    };
-    (@ ($($vis:tt)*) ($($key:tt)*) $name:ident: $t:ty = $init:expr) => {
         #[allow(non_snake_case)]
-        $($vis)* mod $name {
-            #[allow(unused_imports)]
-            use super::*;
+        mod $name {
             thread_local! { static INNER: std::cell::Cell<$t> = const { std::cell::Cell::new($init) }; }
-            $($key)* struct Key;
+            pub(super) struct Key;
             impl $crate::worker_tls::MovedKey for Key {
                 type T = $t;
                 #[inline(always)]
@@ -72,9 +57,11 @@ macro_rules! moved_tls {
                 }
             }
         }
-        $($vis)* static $name: $crate::worker_tls::Moved<$name::Key> = $crate::worker_tls::Moved(std::marker::PhantomData);
+        static $name: $crate::worker_tls::Moved<$name::Key> = $crate::worker_tls::Moved(std::marker::PhantomData);
     };
 }
+
+pub(crate) use moved_tls;
 
 /// Number of cached internal runtime monotonic reads served before refreshing
 /// from `CLOCK_MONOTONIC` within an active Unit turn. Bounds staleness on long

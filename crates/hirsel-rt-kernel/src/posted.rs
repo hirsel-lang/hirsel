@@ -516,6 +516,10 @@ pub unsafe fn current_version(root: *const PostedRoot) -> u64 {
 
 /// Allocate an uncharged replay stand-in `PostedRoot` initialized at `version`
 /// (`current_version` for an arriving `Publisher[T]`, `1` for an arriving `Reader[T]`).
+///
+/// # Safety
+/// Keep the returned handle in replay only. Its initial reference must be
+/// released exactly once through the stand-in drop path.
 #[cfg(feature = "record")]
 pub unsafe fn replay_stand_in(version: u64) -> *mut PostedRoot {
     use std::alloc::{Layout, alloc, handle_alloc_error};

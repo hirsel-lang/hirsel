@@ -33,7 +33,6 @@ impl Arms {
         (target.readies, target.token)
     }
 
-    #[expect(clippy::unwrap_used, reason = "callers fire a pending entry")]
     pub fn fire_first(&mut self) {
         let (readies, token) = self.pop_first();
         readies.push(token);

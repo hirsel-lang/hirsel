@@ -113,7 +113,7 @@ impl<P: PoolStacks> Stock<P> {
                 local.kept.push((stack, held));
             }
             None if SURPLUS
-                .fetch_update(Relaxed, Relaxed, |count| {
+                .try_update(Relaxed, Relaxed, |count| {
                     (count < MAX_SURPLUS).then_some(count + 1)
                 })
                 .is_ok() =>
@@ -137,7 +137,7 @@ impl<P> Stock<P> {
     }
 
     /// Drop every kept and surplus stack whole (used at generation teardown).
-    pub fn clear_all(&mut self) {
+    pub(crate) fn clear_all(&mut self) {
         self.release();
         self.local = None;
     }

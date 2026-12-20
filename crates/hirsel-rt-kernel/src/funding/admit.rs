@@ -53,14 +53,14 @@ impl Payer {
     /// cell merging into a bound scope that then outranks this record) may
     /// make another record current, and `refund_frame` credits that one.
     #[inline(always)]
-    pub fn admit_frame(self, bytes: Option<u64>) -> Result<(), Capacity> {
+    pub(crate) fn admit_frame(self, bytes: Option<u64>) -> Result<(), Capacity> {
         self.debit::<false>(bytes)
     }
     /// Return a frame charge to this record, the context's current one. The
     /// body that admitted it enters no bound scope (frame lists and logs), so
     /// the current limit is the admitting limit, now led by this record.
     #[inline(always)]
-    pub fn refund_frame(self, bytes: u64) {
+    pub(crate) fn refund_frame(self, bytes: u64) {
         // SAFETY: the current record is canonical and task-exclusive.
         let r = unsafe { &mut *self.local() };
         #[cfg(any(

@@ -413,8 +413,8 @@ pub fn spawn_job(job: Job) -> Result<(), SpawnErr> {
 
 /// Run a new helper bound for its entire lifetime to dedicated shard
 /// `shard_offset` (`0..pool().dedicated_shards()`). The caller must have
-/// acquired `shard_offset` via [`super::acquire_dedicated_shard`].
-pub fn spawn_job_on_dedicated(job: Job, shard_offset: usize) -> Result<(), SpawnErr> {
+/// acquired `shard_offset` via the pool.
+pub(super) fn spawn_job_on_dedicated(job: Job, shard_offset: usize) -> Result<(), SpawnErr> {
     spawn_job_placed(job, Some(shard_offset))
 }
 
@@ -548,7 +548,7 @@ pub fn spawn_language_job(job: Job) {
 }
 
 /// Spawn a language helper bound to dedicated shard `shard_offset`.
-pub fn spawn_language_job_on_dedicated(job: Job, shard_offset: usize) {
+pub(crate) fn spawn_language_job_on_dedicated(job: Job, shard_offset: usize) {
     if let Err(err) = spawn_job_on_dedicated(job, shard_offset) {
         handle_spawn_err(err);
     }
@@ -579,7 +579,7 @@ fn handle_spawn_err(err: SpawnErr) {
     }
 }
 
-pub fn create_unit(id: u32, execution: &crate::run_stop::Execution) {
+pub(crate) fn create_unit(id: u32, execution: &crate::run_stop::Execution) {
     let p = pool();
     let key = {
         let mut claims = p
@@ -672,52 +672,6 @@ fn publish_unit_placed(
         );
     }
     enqueue(p, &unit);
-}
-
-/// An optional owner installed once by any thread and freed with its record.
-pub(super) struct OnceBox<T>(std::sync::atomic::AtomicPtr<T>);
-
-impl<T> OnceBox<T> {
-    pub(super) const fn new() -> Self {
-        Self(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
-    }
-
-    pub(super) fn get(&self) -> Option<&T> {
-        // SAFETY: an installed owner lives until the record drops.
-        unsafe { self.0.load(Ordering::Acquire).as_ref() }
-    }
-
-    pub(super) fn get_or_init(&self, make: fn() -> Box<T>) -> &T {
-        if let Some(installed) = self.get() {
-            return installed;
-        }
-        let made = Box::into_raw(make());
-        let installed = match self.0.compare_exchange(
-            std::ptr::null_mut(),
-            made,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => made,
-            Err(first) => {
-                // SAFETY: the losing owner was never shared.
-                drop(unsafe { Box::from_raw(made) });
-                first
-            }
-        };
-        // SAFETY: as in get.
-        unsafe { &*installed }
-    }
-}
-
-impl<T> Drop for OnceBox<T> {
-    fn drop(&mut self) {
-        let installed = *self.0.get_mut();
-        if !installed.is_null() {
-            // SAFETY: the record's last owner frees what get_or_init installed.
-            drop(unsafe { Box::from_raw(installed) });
-        }
-    }
 }
 
 #[cfg(test)]

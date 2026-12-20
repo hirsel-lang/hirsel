@@ -14,13 +14,13 @@ use std::{hash::RandomState, ptr, sync::Mutex};
 pub type Argument = [u64; 2];
 
 pub const RELEASED: u8 = 2;
-pub const IN_USE: u8 = 3;
-pub const WRONG_KIND: u8 = 4;
-pub const ALREADY_HELD: u8 = 5;
-pub const NEEDS_HOST_DIR: u8 = 6;
+pub(crate) const IN_USE: u8 = 3;
+pub(crate) const WRONG_KIND: u8 = 4;
+pub(crate) const ALREADY_HELD: u8 = 5;
+pub(crate) const NEEDS_HOST_DIR: u8 = 6;
 /// FFI-13: the handle's instance was discarded.
-pub const DISCARDED: u8 = 7;
-pub const WRONG_INSTANCE: u8 = 8;
+pub(crate) const DISCARDED: u8 = 7;
+pub(crate) const WRONG_INSTANCE: u8 = 8;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]

@@ -69,7 +69,7 @@ impl<H, T> PortAllocation<H, T> {
     /// The record ahead of a tail in its allocation.
     /// # Safety
     /// `tail` addresses the tail of a live allocation of these types.
-    pub unsafe fn record_of(tail: *const T) -> *const H {
+    pub(crate) unsafe fn record_of(tail: *const T) -> *const H {
         // SAFETY: the tail and record share one allocation.
         unsafe {
             let slot = tail
@@ -147,7 +147,7 @@ impl<H> Clone for PortOwner<H> {
 
 impl<H: PortHeader> PortOwner<H> {
     /// A pool job that has no language inbox.
-    pub fn dormant(record: H) -> Self {
+    pub(crate) fn dormant(record: H) -> Self {
         Self::allocate(record, SchedulerWake::unbound())
     }
 
@@ -173,7 +173,7 @@ impl<H> PortOwner<H> {
 
     /// # Safety
     /// `record` is the header record of a live allocation of this type.
-    pub unsafe fn port_of(record: &H) -> &Port {
+    pub(crate) unsafe fn port_of(record: &H) -> &Port {
         // SAFETY: the port is the offset-zero prefix of the record's header.
         unsafe {
             &*std::ptr::from_ref(record)
@@ -265,7 +265,7 @@ impl<H: PortHeader, T: PooledPort<H>> PortRecord<H, T> {
         self.header.port()
     }
     /// The port this record begins with, uncounted.
-    pub fn port_address(&self) -> *const Port {
+    pub(crate) fn port_address(&self) -> *const Port {
         self.header.port.0.as_ptr()
     }
 }

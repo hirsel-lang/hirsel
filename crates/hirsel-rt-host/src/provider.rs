@@ -6,7 +6,7 @@ pub use hirsel_core_ids::host_op::*;
 use hirsel_rt_kernel::provider::*;
 
 /// Whether the compiler provider serves `operation`.
-pub fn compiler_operation(operation: u8) -> bool {
+pub(crate) fn compiler_operation(operation: u8) -> bool {
     matches!(
         operation,
         CHECK_LIBRARY
@@ -103,7 +103,6 @@ fn os_owns(provider: &Provider) -> bool {
 /// # Safety
 /// Provider and request obey the pinned callback contract for a first issue.
 #[unsafe(export_name = "hirsel_rt_provider_issue")]
-#[inline]
 pub unsafe fn issue(provider: &Provider, request: *mut Request, token: u64) -> Step {
     unsafe {
         #[cfg(any(feature = "charge-observation", feature = "unit-check"))]

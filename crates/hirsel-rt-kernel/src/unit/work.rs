@@ -68,7 +68,7 @@ impl<T> WorkQueues<T> {
     pub fn queued(&self, order: Ordering) -> usize {
         self.queued.load(order)
     }
-    pub fn local_queued(&self, ix: usize, order: Ordering) -> usize {
+    pub(crate) fn local_queued(&self, ix: usize, order: Ordering) -> usize {
         self.local_queued[ix].load(order)
     }
     pub fn private(&self, ix: usize) -> Option<&AtomicPtr<T>> {
@@ -110,7 +110,7 @@ impl<T> WorkQueues<T> {
     /// The owning worker cannot finish its turn. Let a searcher claim the
     /// task it would otherwise run from its private slot, returning the
     /// shared unit's preferred worker when a unit was shared.
-    pub fn share_private(
+    pub(crate) fn share_private(
         &self,
         ix: usize,
         target: impl FnOnce(UnitPointer<T>) -> Option<usize>,
@@ -129,7 +129,7 @@ impl<T> WorkQueues<T> {
     /// return its preferred worker if it did. Its sender kept its turn past
     /// the slot's grace, so a searcher takes the unit rather than wait for
     /// the sender's slice.
-    pub fn share_private_from(
+    pub(crate) fn share_private_from(
         &self,
         ix: usize,
         cutoff: u64,
@@ -287,25 +287,25 @@ impl<T> WorkQueues<T> {
 
 #[cfg(feature = "unit-check")]
 impl<T> WorkQueues<T> {
-    pub fn checked_count(&self) -> &AtomicUsize {
+    pub(crate) fn checked_count(&self) -> &AtomicUsize {
         &self.queued
     }
-    pub fn checked_local_queued(&self, ix: usize) -> &AtomicUsize {
+    pub(crate) fn checked_local_queued(&self, ix: usize) -> &AtomicUsize {
         &self.local_queued[ix]
     }
     pub fn local(&self, ix: usize) -> &Mutex<VecDeque<UnitPointer<T>>> {
         &self.locals[ix]
     }
-    pub fn lifo(&self, ix: usize) -> &AtomicPtr<T> {
+    pub(crate) fn lifo(&self, ix: usize) -> &AtomicPtr<T> {
         &self.lifo[ix]
     }
-    pub fn lifo_at(&self, ix: usize) -> &AtomicU64 {
+    pub(crate) fn lifo_at(&self, ix: usize) -> &AtomicU64 {
         &self.lifo_at[ix]
     }
-    pub fn lifo_runs(&self, ix: usize) -> &AtomicU32 {
+    pub(crate) fn lifo_runs(&self, ix: usize) -> &AtomicU32 {
         &self.lifo_runs[ix]
     }
-    pub fn injector(&self) -> &Mutex<VecDeque<UnitPointer<T>>> {
+    pub(crate) fn injector(&self) -> &Mutex<VecDeque<UnitPointer<T>>> {
         &self.injector
     }
 }

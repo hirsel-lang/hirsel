@@ -23,7 +23,7 @@ impl Backing {
         })
     }
 
-    pub fn take_partner(&self, size: usize) -> Option<Self> {
+    pub(crate) fn take_partner(&self, size: usize) -> Option<Self> {
         let mut payload = self
             .spare
             .lock()

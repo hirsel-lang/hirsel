@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the operation table and batch envelope this host speaks.
 /// Version 2 adds the Direct operations (tags 10 and 11).
-pub const OPERATION_ABI_VERSION: u16 = 2;
+pub(crate) const OPERATION_ABI_VERSION: u16 = 2;
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];

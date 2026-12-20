@@ -79,12 +79,15 @@ impl Call {
 /// # Safety
 /// As for [`step`].
 pub(super) unsafe fn issue_call(row: &mut Request, token: u64) -> Step {
-    hirsel_rt_kernel::tasks::on_host_stack(
-        false,
-        #[cfg(feature = "prof")]
-        row.site,
-        || unsafe { step_call(row, token, true) },
-    )
+    // SAFETY: the adapter pins the row throughout this non-suspending issue.
+    unsafe {
+        hirsel_rt_kernel::tasks::on_host_stack(
+            false,
+            #[cfg(feature = "prof")]
+            row.site,
+            || step_call(row, token, true),
+        )
+    }
 }
 
 /// The OS provider's step for `PLACES_CALL`.

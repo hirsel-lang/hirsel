@@ -351,6 +351,7 @@ impl Scheduler {
         false
     }
 
+    #[cfg(any(feature = "testing", feature = "unit-check"))]
     pub(super) unsafe fn live_recorded_tasks(&self) -> Vec<(u64, *mut Task)> {
         let mut live = Vec::new();
         let mut task = self.tasks.first_task();

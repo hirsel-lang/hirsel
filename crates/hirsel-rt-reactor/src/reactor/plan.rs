@@ -66,8 +66,8 @@ impl TcpSettings {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimestampSettings {
     pub hw_timestamps: bool,
-    pub tx_stamp_queue: u32,
-    pub tx_stamp_batch: u32,
+    pub(super) tx_stamp_queue: u32,
+    pub(super) tx_stamp_batch: u32,
 }
 
 impl TimestampSettings {

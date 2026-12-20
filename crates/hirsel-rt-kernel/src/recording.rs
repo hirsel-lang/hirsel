@@ -145,7 +145,7 @@ pub struct Retirement {
 }
 
 impl Retirement {
-    pub fn survivor(self) -> SurvivorName {
+    pub(crate) fn survivor(self) -> SurvivorName {
         SurvivorName {
             kind: self.kind,
             stream: self.stream,

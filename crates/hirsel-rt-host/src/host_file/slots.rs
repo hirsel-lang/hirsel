@@ -159,7 +159,7 @@ impl<T> LazyMap<T> {
 
 impl super::RunGrants {
     #[cfg(feature = "sim-world")]
-    pub fn set_sim_world(
+    pub(crate) fn set_sim_world(
         &self,
         world: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     ) -> Result<(), std::sync::Arc<dyn std::any::Any + Send + Sync>> {

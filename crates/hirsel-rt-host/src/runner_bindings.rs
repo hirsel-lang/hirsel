@@ -224,7 +224,7 @@ pub unsafe extern "C" fn hirsel_core_serving_fields(
 }
 
 /// Set the private fields before the one-shot Prepare entry runs.
-pub fn bind_prepare_fields(
+pub(crate) fn bind_prepare_fields(
     execution: &Execution,
     launch: &hirsel_core_ids::launch::Metadata,
 ) -> io::Result<()> {

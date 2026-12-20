@@ -25,7 +25,7 @@ impl UnitCtx {
         }
     }
 
-    pub fn inbox_handle(&self, key: usize) -> Option<NonNull<()>> {
+    pub(crate) fn inbox_handle(&self, key: usize) -> Option<NonNull<()>> {
         let core = self
             .first_connection
             .as_ref()

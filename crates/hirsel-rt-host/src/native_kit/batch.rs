@@ -11,7 +11,7 @@ use super::{Digest, OPERATION_ABI_VERSION, Operation};
 use hirsel_core_layout::Target;
 
 /// The wire tag of a kit target.
-pub fn target_tag(target: Target) -> u8 {
+pub(crate) fn target_tag(target: Target) -> u8 {
     match target {
         Target::X86_64Linux => 1,
         Target::Aarch64Linux => 2,

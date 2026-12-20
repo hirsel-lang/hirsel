@@ -23,10 +23,10 @@ pub(crate) use kqueue as sys;
 mod plan;
 mod tls_settings;
 pub use plan::{
-    Choice, Fallback, ReactorPlan, TcpSettings, TimestampSettings, UdpBackend, UdpSettings,
-    busy_poll_us, slot_pollers, slot_readiness_pollers, tcp_settings, timestamp_settings, udp_dscp,
+    Choice, Fallback, ReactorPlan, UdpBackend, busy_poll_us, slot_pollers, slot_readiness_pollers,
+    tcp_settings, timestamp_settings, udp_dscp,
 };
-use plan::{NetworkSettings, TurnPlan};
+use plan::{NetworkSettings, TurnPlan, UdpSettings};
 pub use tls_settings::{TlsSettingFailure, TlsSettings, TlsSettingsError};
 mod udp_group;
 #[cfg(target_os = "linux")]

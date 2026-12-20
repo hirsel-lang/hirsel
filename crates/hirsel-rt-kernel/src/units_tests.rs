@@ -16,8 +16,7 @@ fn in_fresh_pool_process(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let exe = std::env::current_exe().unwrap();
-    let out = std::process::Command::new(exe)
+    let out = crate::test_harness()
         .args([
             "--exact",
             &format!("units::tests::{name}"),

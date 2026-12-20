@@ -725,7 +725,7 @@ impl SeatFunding {
     fn release(&self, bytes: u64, shrink: impl FnOnce() -> Result<(), Capacity>) -> u64 {
         if let Err(debt) = self
             .debt
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
                 debt.checked_sub(bytes)
             })
         {

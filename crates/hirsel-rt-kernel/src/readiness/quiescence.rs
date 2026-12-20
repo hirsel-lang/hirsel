@@ -126,7 +126,7 @@ impl Quiet {
         }
     }
 
-    pub fn unquiet(&self, view: &RunView) {
+    pub(crate) fn unquiet(&self, view: &RunView) {
         if self.0.load(SeqCst) == ACTIVE {
             return;
         }

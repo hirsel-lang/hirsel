@@ -124,7 +124,7 @@ impl Funding {
     /// charge goes back with `isolate_refund` or becomes a record with
     /// `isolate_keep` while the same logical scope is current.
     #[inline(always)]
-    pub fn isolate_reserve(&mut self) -> Result<(), Capacity> {
+    pub(crate) fn isolate_reserve(&mut self) -> Result<(), Capacity> {
         self.debit_scope(ISOLATE_CELL)
     }
 
@@ -133,7 +133,7 @@ impl Funding {
     /// moved this scope's balance into it, so the cell comes back to the same
     /// logical limit it left.
     #[inline(always)]
-    pub fn isolate_refund(&self) {
+    pub(crate) fn isolate_refund(&self) {
         // SAFETY: the task exclusively owns its live canonical context record.
         unsafe {
             let r = &mut *self.raw_local();
@@ -152,7 +152,7 @@ impl Funding {
     /// (a replacement cell lives until the task's Context drops). The record
     /// pins its parent and finishes through `Payer::finish_reserved`, which
     /// merges it back into the live limit whichever task drops the cell.
-    pub fn isolate_keep(&mut self) -> (Payer, fn(Payer, u64)) {
+    pub(crate) fn isolate_keep(&mut self) -> (Payer, fn(Payer, u64)) {
         let parent = self.payer.get();
         // SAFETY: the task owns the canonical record and its domain's forest.
         unsafe {

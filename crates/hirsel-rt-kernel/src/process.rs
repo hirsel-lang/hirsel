@@ -28,7 +28,7 @@ impl Default for MainResult {
     }
 }
 
-crate::moved_tls! { static STOP_FD: i32 = 2; }
+crate::worker_tls::moved_tls! { static STOP_FD: i32 = 2; }
 
 pub fn stop_fd() -> i32 {
     STOP_FD.get()
@@ -38,7 +38,7 @@ pub fn set_stop_fd(fd: i32) -> i32 {
 }
 /// `set_stop_fd` on a stack that does not move threads (a worker's host stack).
 #[inline(always)]
-pub fn set_stop_fd_here(fd: i32) -> i32 {
+pub(crate) fn set_stop_fd_here(fd: i32) -> i32 {
     STOP_FD.replace_here(fd)
 }
 
@@ -103,7 +103,7 @@ pub(crate) fn stop_to(fd: i32, name: &[u8]) -> ! {
 
 /// Standalone fallback when a stop occurs outside any contained generation
 /// (e.g. a standalone direct unit test calling an internal helper directly).
-pub fn uncontained_stop(reason: crate::run_stop::Stop) -> ! {
+pub(crate) fn uncontained_stop(reason: crate::run_stop::Stop) -> ! {
     stop(reason.as_bytes())
 }
 

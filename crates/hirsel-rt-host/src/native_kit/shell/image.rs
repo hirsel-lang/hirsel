@@ -19,7 +19,7 @@ pub const X86_64_ENTRY_STUB: [u8; 16] = [
 ];
 
 /// AArch64: mov w0, #103; ret; brk #0; brk #0.
-pub const AARCH64_ENTRY_STUB: [u8; 16] = [
+const AARCH64_ENTRY_STUB: [u8; 16] = [
     0xe0, 0x0c, 0x80, 0x52, 0xc0, 3, 0x5f, 0xd6, 0, 0, 0x20, 0xd4, 0, 0, 0x20, 0xd4,
 ];
 
@@ -141,7 +141,7 @@ pub enum ShellImageRefusal {
 /// and loader contract, the entry protocol and the exact runtime surface.
 /// A layout computes it from the same inventories, so a shell that exports
 /// a different surface implements a different ABI.
-pub fn shell_abi(
+fn shell_abi(
     target: Target,
     exports: &BTreeSet<String>,
     imports: &BTreeSet<String>,

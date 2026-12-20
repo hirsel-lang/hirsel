@@ -356,7 +356,7 @@ impl OsProcess {
                     (None, None)
                 };
                 // SAFETY: startup is single-threaded until the workers below start.
-                unsafe { (activation.ingress)() }?;
+                (activation.ingress)()?;
                 received
             } else {
                 (None, None)

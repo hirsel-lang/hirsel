@@ -179,6 +179,7 @@ const DARWIN_TCP_CONNECTION_INFO: libc::c_int = 0x106;
 /// Linux `struct tcp_info` through `tcpi_total_retrans`; every mandatory field lives here.
 const LINUX_MANDATORY_PREFIX: usize = offset_of!(LinuxTcpInfo, tcpi_pacing_rate);
 /// XNU `TCP_CONNECTION_INFO` is only accepted whole.
+#[cfg(any(test, target_vendor = "apple"))]
 const DARWIN_MANDATORY_PREFIX: usize = size_of::<DarwinTcpConnectionInfo>();
 
 #[inline]
@@ -203,6 +204,7 @@ pub(crate) const fn linux_state(code: u8) -> TcpState {
     }
 }
 
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) const fn darwin_state(code: u8) -> TcpState {
     match code {
         0 => TcpState::Close,
@@ -300,6 +302,7 @@ pub(crate) fn normalize_linux(raw: &LinuxTcpInfo, optlen: usize) -> Result<TcpIn
 /// Millisecond RTT fields are scaled to microseconds (`saturating_mul(1000)`) and byte-native
 /// congestion window fields are preserved. `tcpi_snd_sbbytes` counts in-flight plus unsent bytes
 /// and `tcpi_snd_wnd` scaling is unproved, so `unsent_bytes` and `peer_window_bytes` stay `None`.
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) fn normalize_darwin(
     raw: &DarwinTcpConnectionInfo,
     optlen: usize,

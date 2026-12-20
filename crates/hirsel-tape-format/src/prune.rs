@@ -18,12 +18,10 @@ pub struct PruneOptions {
 pub struct PruneReport {
     pub kept_recorded: usize,
     pub opaque: usize,
-    pub pruned_now: usize,
     pub pruned_total: usize,
     pub blobs_before: usize,
     pub blobs_kept: usize,
     pub blobs_dropped: usize,
-    pub dropped_units: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -291,7 +289,6 @@ pub fn prune_tape<E, W>(
     let blobs_before = index.blobs().len();
 
     let mut tombstones = Vec::new();
-    let mut dropped_units = Vec::new();
     let mut opaque = Vec::new();
     let mut recorded = Vec::new();
     for (id, name) in &paths {
@@ -299,7 +296,6 @@ pub fn prune_tape<E, W>(
             let parent = index
                 .stream_parent(*id)
                 .ok_or(PruneError::Read(Stop::Corrupt.into()))?;
-            dropped_units.push(name.clone());
             tombstones.push((*id, parent));
             continue;
         }
@@ -369,12 +365,10 @@ pub fn prune_tape<E, W>(
     Ok(PruneReport {
         kept_recorded: recorded.len(),
         opaque: opaque.len(),
-        pruned_now: dropped_units.len(),
         pruned_total: tombstones.len(),
         blobs_before,
         blobs_kept,
         blobs_dropped: blobs_before.saturating_sub(blobs_kept),
-        dropped_units,
     })
 }
 

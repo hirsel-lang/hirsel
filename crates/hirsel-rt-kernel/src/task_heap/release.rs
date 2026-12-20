@@ -25,7 +25,7 @@ pub unsafe fn kind(payload: NonNull<u8>) -> u8 {
 /// new charge. On success the caller must install the new logical capacity
 /// and settle the returned payer with the old charge.
 #[cfg(not(feature = "memcheck"))]
-pub unsafe fn try_reassign_plain_slab(
+pub(crate) unsafe fn try_reassign_plain_slab(
     payload: NonNull<u8>,
     payer: Payer,
     bytes: usize,
@@ -121,7 +121,7 @@ pub unsafe fn try_grow_in_place(
 /// The caller transfers the unique cleaned slot after its logical refund, and
 /// `page` is the owning page returned by `page_of(payload)` for that slot.
 #[inline(always)]
-pub unsafe fn release_page(
+pub(crate) unsafe fn release_page(
     page: PagePointer,
     payload: NonNull<u8>,
     owns_heap: impl FnOnce(&Arc<Heap>) -> bool,
@@ -135,7 +135,7 @@ pub unsafe fn release_page(
 /// # Safety
 /// As [`release_page`], with `kind == Page::kind(page)` already loaded.
 #[inline(always)]
-pub unsafe fn release_page_with_kind(
+pub(crate) unsafe fn release_page_with_kind(
     page: PagePointer,
     payload: NonNull<u8>,
     kind: u8,
@@ -187,7 +187,7 @@ pub unsafe fn release_page_with_kind(
 /// # Safety
 /// The quarantine transfers the exclusive slot and its live page count.
 #[cfg(any(feature = "unit-check", feature = "memcheck"))]
-pub unsafe fn release_quarantined(page: PagePointer, payload: NonNull<u8>) {
+pub(crate) unsafe fn release_quarantined(page: PagePointer, payload: NonNull<u8>) {
     // SAFETY: the retained live count pins the page until publication, even
     // after heap closure. The inbox handles returns to a sealed heap.
     unsafe {

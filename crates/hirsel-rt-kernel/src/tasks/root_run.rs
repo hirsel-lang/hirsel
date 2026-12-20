@@ -31,13 +31,13 @@ impl RunSpill {
 
 impl RootRun {
     /// Take the parked ABI's custody, which only a parked root can hold.
-    pub fn take_abi(&mut self) -> Option<crate::context::ParkedControl> {
+    pub(crate) fn take_abi(&mut self) -> Option<crate::context::ParkedControl> {
         self.root.as_mut().and_then(|root| root.abi.take())
     }
 
     /// Hand the ABI's custody to the root this turn parked. A run that kept
     /// no root returns it, so the caller still owns it.
-    pub fn keep_abi(
+    pub(crate) fn keep_abi(
         &mut self,
         control: crate::context::ParkedControl,
     ) -> Result<(), crate::context::ParkedControl> {
@@ -584,7 +584,7 @@ impl DirectoryRef {
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::unreachable, reason = "a thread-bound run stays put")]
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-pub unsafe fn run_root_scheduler(
+pub(crate) unsafe fn run_root_scheduler(
     context: *mut Context,
     body: Body,
     argument: *mut u8,

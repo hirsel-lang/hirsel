@@ -3,7 +3,7 @@ use crate::readiness::quiescence::{Decision, RunView};
 use std::sync::Arc;
 
 /// The running task's run view, if a task runs.
-pub fn current_run_view() -> Option<Arc<RunView>> {
+fn current_run_view() -> Option<Arc<RunView>> {
     let mut task = crate::tasks::current_task();
     if task.is_null() {
         task = super::CALLBACK_TASK.get();
@@ -12,7 +12,7 @@ pub fn current_run_view() -> Option<Arc<RunView>> {
     unsafe { task.as_ref().and_then(|t| (&(*t.run).readies).run()) }
 }
 
-pub fn current_member() -> crate::readiness::quiescence::Member {
+pub(crate) fn current_member() -> crate::readiness::quiescence::Member {
     crate::readiness::quiescence::Member::of(
         current_run_view().unwrap_or_else(|| crate::run_stop::stop_static(b"UnitOutsideTask")),
     )

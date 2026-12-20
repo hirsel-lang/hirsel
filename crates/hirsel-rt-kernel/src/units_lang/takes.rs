@@ -5,8 +5,6 @@
 use super::{ClientH, Ended, LangUnit, Took, tasks};
 #[cfg(feature = "record")]
 use crate::recording::units::{self, Arrival};
-#[cfg(feature = "record")]
-use std::sync::Arc;
 
 #[cfg(feature = "record")]
 impl LangUnit {

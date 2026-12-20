@@ -6,7 +6,7 @@ use std::sync::Weak;
 impl Page {
     /// # Safety
     /// The caller owns this live slot and supplies its exact charge and destructor.
-    pub unsafe fn own_raw(payload: NonNull<u8>, charge: u64, release: Release) {
+    pub(crate) unsafe fn own_raw(payload: NonNull<u8>, charge: u64, release: Release) {
         // SAFETY: caller owns live slot storage.
         let page = unsafe { page_of(payload).as_ref() };
         if let Some(ledger) = &page.heap.raw_storage {
@@ -18,11 +18,11 @@ impl Page {
     /// A raw heap-backed message now belongs to an independently retained cell.
     /// # Safety
     /// The caller transfers custody of a live slot to the retained cell.
-    pub unsafe fn take_raw(payload: NonNull<u8>) {
+    pub(crate) unsafe fn take_raw(payload: NonNull<u8>) {
         unsafe { page_of(payload).as_ref().forget_raw(payload) };
     }
 
-    pub fn forget_raw(&self, payload: NonNull<u8>) {
+    pub(crate) fn forget_raw(&self, payload: NonNull<u8>) {
         if let Some(ledger) = &self.heap.raw_storage {
             remove_slot(ledger, payload);
         }

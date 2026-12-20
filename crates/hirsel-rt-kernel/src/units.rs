@@ -22,11 +22,11 @@ use memory::UnitStack;
 pub(crate) use memory::{Memory, SharedMemory};
 #[path = "units_directory.rs"]
 pub mod directory;
+#[cfg(any(test, feature = "unit-check"))]
+use directory::spawn_job_on_dedicated;
+pub(crate) use directory::spawn_language_job_on_dedicated;
 use directory::{UnitDirectory, create_unit};
-pub use directory::{
-    admit_root, spawn_job, spawn_job_on_dedicated, spawn_language_job,
-    spawn_language_job_on_dedicated,
-};
+pub use directory::{admit_root, spawn_job, spawn_language_job};
 #[cfg(feature = "unit-check")]
 #[path = "units_check.rs"]
 pub mod check;
@@ -38,15 +38,17 @@ use host_calls::Helpers;
 pub use host_calls::{HostCall, off_slot, off_slot_charged};
 #[path = "units_dedicated.rs"]
 pub(super) mod dedicated;
+#[cfg(any(test, feature = "unit-check"))]
+use dedicated::dedicated_slot_of;
 #[cfg(feature = "unit-check")]
 use dedicated::dedicated_worker_main_check;
+#[cfg(test)]
+use dedicated::launch_planned_with_dedicated;
 pub(crate) use dedicated::on_dedicated_slot;
+use dedicated::resolve_worker_layout;
 use dedicated::{DedicatedTable, push_unit};
-pub use dedicated::{
-    acquire_dedicated_shard, dedicated_shard_count, dedicated_slot_of,
-    launch_planned_with_dedicated, launch_with_dedicated, release_dedicated_shard,
-    resolve_worker_layout, resolve_worker_layout_with,
-};
+pub(crate) use dedicated::{acquire_dedicated_shard, release_dedicated_shard};
+pub use dedicated::{dedicated_shard_count, launch_with_dedicated};
 #[path = "units_launch.rs"]
 pub mod launch;
 #[path = "units_ledger.rs"]
@@ -55,22 +57,21 @@ pub mod ledger;
 use launch::worker_main;
 pub use launch::{
     HELPER_DEFAULT_MAX_WORKERS, HostPool, UNTIED_WORKERS_ENV, capped_default_workers,
-    env_untied_workers, launch, parse_untied_workers, resolve_workers, resolve_workers_with,
+    env_untied_workers, launch, parse_untied_workers, resolve_workers,
 };
 #[path = "units_plan.rs"]
 pub mod plan;
 pub use crate::unit::untied;
 use hooks::{POOL, installed_pool, with_installed_pool, with_pool};
-pub use hooks::{PoolHooks, Stock, install_pool, memory, pool, pool_hooks};
-pub use plan::{
-    CorePlan, DEFAULT_DEDICATED_SPIN_US, DedicatedConfig, UntiedPlan, WorkerLayout,
-    select_core_plan, select_core_plan_with,
-};
+pub use hooks::{Stock, memory, pool};
+use hooks::{install_pool, pool_hooks};
+pub use plan::{CorePlan, DedicatedConfig, UntiedPlan, select_core_plan, select_core_plan_with};
+use plan::{DEFAULT_DEDICATED_SPIN_US, WorkerLayout};
 #[path = "units_reply.rs"]
-pub mod reply;
+mod reply;
 pub use reply::{Reply, file_poller, file_request, uses_file_ring};
 #[path = "units_report.rs"]
-pub mod report;
+mod report;
 #[cfg(feature = "unit-check")]
 use report::USTATS;
 use report::{
@@ -79,7 +80,7 @@ use report::{
     add_stat, bump, bump_host,
 };
 #[path = "units_timers.rs"]
-pub mod timers;
+mod timers;
 use timers::{Deadlines, add_timer, clear_timer, fire_timers, fire_timers_at};
 #[path = "units_sync.rs"]
 pub(crate) mod sync;
@@ -143,7 +144,7 @@ pub fn current() -> u32 {
 // worker when that worker is parked or searching, otherwise to any idle worker
 // with the searching role.
 use crate::unit::{NONE, UnitKey};
-use directory::{Dispatch, OnceBox};
+use directory::Dispatch;
 pub(crate) use directory::{Job, UnitPin};
 const WAKE_TAG: u64 = u64::MAX;
 const CONNECTION_SPINS: u64 = 16;
@@ -712,7 +713,7 @@ fn requeue_detached() {
 /// Publish readiness to the next entry. Only a parked unit needs a queue item.
 fn mark_ready(u: &Unit) -> bool {
     u.state()
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| match phase {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |phase| match phase {
             PARKED => Some(QUEUED),
             RUNNING => Some(NOTIFIED),
             QUEUED | NOTIFIED => Some(phase),
@@ -795,8 +796,9 @@ pub mod poll;
 pub(crate) use hooks::{has_xready, take_xready};
 #[cfg(not(test))]
 use poll::check_slot;
+pub use poll::here;
+use poll::wake_slot;
 use poll::{has_poll_sources, notify_worker, park_slot};
-pub use poll::{here, wake_slot};
 #[cfg(test)]
 use tests::idle_search_check_slot as check_slot;
 

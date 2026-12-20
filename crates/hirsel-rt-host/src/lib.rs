@@ -47,8 +47,8 @@ pub mod signature;
 pub mod sim_world;
 pub mod stdin;
 pub mod stdin_secret;
-pub mod stop_signals;
-pub mod term_restore;
+mod stop_signals;
+mod term_restore;
 pub mod tls;
 pub mod tls_server;
 pub mod udp_net;
@@ -57,7 +57,6 @@ pub mod work;
 pub mod xxh3;
 pub mod zero;
 
-use hirsel_rt_kernel::Context;
 use host::unix_api as os_unix;
 
 #[cfg(hirsel_fault_laws)]

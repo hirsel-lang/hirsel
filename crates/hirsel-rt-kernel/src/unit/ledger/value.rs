@@ -129,7 +129,7 @@ impl Value {
         }
     }
 
-    pub fn cross_parts(&self) -> (u64, *const u8) {
+    pub(crate) fn cross_parts(&self) -> (u64, *const u8) {
         #[expect(clippy::unwrap_used, reason = "callers pass a crossing value")]
         let room = self.cross_room().unwrap();
         let content = if room.is_empty() {
@@ -149,7 +149,7 @@ impl Value {
         }
     }
 
-    pub fn item_sockets(&self) -> Option<&crate::unit::sockets::CrossingSockets> {
+    pub(crate) fn item_sockets(&self) -> Option<&crate::unit::sockets::CrossingSockets> {
         match &self.data {
             ValueData::Extra(extra) => extra.sockets.as_ref(),
             ValueData::CrossSockets(item) => Some(&item.sockets),
@@ -157,7 +157,7 @@ impl Value {
         }
     }
 
-    pub fn set_item(
+    pub(crate) fn set_item(
         &mut self,
         item: Vec<u8>,
         sockets: Option<crate::unit::sockets::CrossingSockets>,

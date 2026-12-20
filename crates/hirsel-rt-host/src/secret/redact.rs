@@ -64,7 +64,7 @@ pub(super) unsafe fn issue(request: &mut Request) -> Outcome {
             };
             // The limit admitted the class's matcher before this issue.
             if engine.add(secret, class).is_err() {
-                return hirsel_rt_kernel::run_stop::stop_static(b"HostMemory");
+                hirsel_rt_kernel::run_stop::stop_static(b"HostMemory");
             }
             return Outcome::default();
         }

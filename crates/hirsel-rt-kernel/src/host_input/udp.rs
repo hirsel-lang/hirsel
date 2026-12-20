@@ -29,7 +29,7 @@ impl UdpHandles {
     pub fn native(&self, count: u64) -> Option<u64> {
         let index = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
                 (index + count <= HANDLE).then_some(index + count)
             })
             .ok()?;

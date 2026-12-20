@@ -1,8 +1,6 @@
 //! Optional MEM-19 balances and native backing observations. Shipping builds
 //! omit the module and all hooks. An active observer follows its running unit across workers.
-use crate::context;
-use crate::{Context, funding::Funding, object_abi, region};
-use hirsel_core_layout::abi_layout;
+use crate::{Context, funding::Funding, region};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,

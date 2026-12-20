@@ -1,6 +1,8 @@
-use super::{Answer, Completion, Instant, NonZeroU64, Outside, UnixStream, exchange, link};
+use super::{Answer, Completion, Instant, UnixStream, link};
+use hirsel_core_ids::launch::exchange;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
 /// Answers reach their own callers in any order, and a cancelled call keeps its window
 /// place until the peer answers it.

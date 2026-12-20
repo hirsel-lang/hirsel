@@ -408,7 +408,7 @@ unsafe extern "C" fn sim_net_issue(_state: *mut u8, request: *mut Request, token
                             })
                         })
                     }
-                    _ => unreachable!(),
+                    _ => return done(crate::os_net::error(libc::EOPNOTSUPP)),
                 };
                 match attempt {
                     Ok(Some(outcome)) => done(outcome),

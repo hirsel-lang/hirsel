@@ -157,7 +157,5 @@ pub(super) fn check_intents() -> io::Result<()> {
     assert_eq!(call(1, &valid), u64::from(INTENT_IN_DOUBT));
     assert_eq!(call(2, &upgrade), u64::from(INTENT_IN_DOUBT));
     assert_eq!(call(2, &upgrade), u64::from(super::UNAVAILABLE));
-    server
-        .join()
-        .map_err(|_| io::Error::other("unexpected management frame"))?
+    hirsel_rt_kernel::Joined::joined(server)
 }

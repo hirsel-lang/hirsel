@@ -304,7 +304,7 @@ impl Alternate {
 
     /// Install an alternate signal stack only if this thread does not already
     /// have one installed by its worker entry.
-    pub fn install_if_needed() -> Result<Option<Self>, Stop> {
+    pub(crate) fn install_if_needed() -> Result<Option<Self>, Stop> {
         if HAS_ALTERNATE.get() {
             Ok(None)
         } else {

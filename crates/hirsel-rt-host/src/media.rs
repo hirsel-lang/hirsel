@@ -218,7 +218,11 @@ impl Payment {
 
     /// A counted release of a tracked charge: `ChargeCell::release_paid`.
     #[cfg(feature = "record")]
-    pub fn release_paid(self, local: Payer, group: hirsel_rt_kernel::recording::group::Group) {
+    pub(crate) fn release_paid(
+        self,
+        local: Payer,
+        group: hirsel_rt_kernel::recording::group::Group,
+    ) {
         if let Some((_, cell)) = &self.tracked {
             cell.release_paid(local, group);
         }

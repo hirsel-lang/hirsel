@@ -15,7 +15,9 @@ mod record;
 
 use super::link::{Rights, Waiter};
 use hirsel_rt_kernel::funding::charge::ChargeCell;
-pub(super) use record::{INLINE_LIMIT, SEALED, write_frame_parts, write_frame_parts_with};
+pub(super) use record::write_frame_parts;
+#[cfg(feature = "unit-check")]
+pub(super) use record::{INLINE_LIMIT, SEALED, write_frame_parts_with};
 use record::{
     RECEIPT_POLL_FIRST, RECEIPT_POLL_LAST, ReadFrame, Sent, peer_hung_up, read_frame, write_frame,
 };
@@ -36,7 +38,9 @@ pub(super) const FRAME_LIMIT: usize = 1 << 24;
 const QUEUE_LIMIT: usize = 256;
 /// What the frame slots of an end's two queues occupy beyond their frame bytes.
 pub(super) const SLOT_OVERHEAD: u64 = 2 * QUEUE_LIMIT as u64 * size_of::<Vec<u8>>() as u64;
+#[cfg(feature = "unit-check")]
 const GONE: u8 = 3;
+#[cfg(feature = "unit-check")]
 const BUSY: u8 = 10;
 /// Half-close bitmask for op 229 (`PLACE_LINK_CLOSE`).
 pub(super) const CLOSE_IN: u8 = 1;

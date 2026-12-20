@@ -145,7 +145,7 @@ impl ScheduleScript {
         }
     }
 
-    pub fn choose_task(&self, domain: u64, live: usize, runnable: &[usize]) -> usize {
+    pub(crate) fn choose_task(&self, domain: u64, live: usize, runnable: &[usize]) -> usize {
         if runnable.len() == 1 {
             return runnable[0];
         }

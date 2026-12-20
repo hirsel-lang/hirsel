@@ -2,7 +2,6 @@
 //! launcher on Linux and macOS, this process on iOS.
 use crate::{
     os_net::{Operations, signal},
-    provider::*,
     resolve::{ResolveRequest, append, spare},
 };
 use hirsel_core_net::{

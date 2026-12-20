@@ -4,17 +4,26 @@
 #[cfg(test)]
 hirsel_guard::install!();
 
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "re-executes only this test harness to isolate process-global runtime state"
+)]
+fn test_harness() -> std::process::Command {
+    std::process::Command::new(std::env::current_exe().unwrap())
+}
+
 pub mod abi;
 pub mod abi_sites;
 pub mod abi_tasks;
 #[cfg(feature = "charge-observation")]
 pub mod admission_sweep;
 #[cfg(feature = "memcheck")]
-pub mod allocation_check;
+mod allocation_check;
 #[cfg(feature = "allocation-count")]
 pub mod allocation_count;
 pub mod allocator;
-pub mod backing_observation;
+mod backing_observation;
 pub mod block;
 pub mod cause;
 pub mod cause_data;
@@ -22,14 +31,14 @@ pub mod causes;
 pub mod cell;
 pub mod channel;
 #[cfg(any(feature = "unit-check", feature = "memcheck"))]
-pub mod checked_heap;
+mod checked_heap;
 pub mod code;
 pub mod context;
 pub mod counted;
-pub mod custody;
+mod custody;
 pub mod data_decode;
 pub mod entry;
-pub mod execution;
+mod execution;
 pub mod extent;
 #[cfg(all(hirsel_fault_laws, feature = "testing"))]
 pub mod fault_fixture;
@@ -53,7 +62,7 @@ mod mailbox;
 #[cfg(feature = "prof")]
 pub mod mem_prof;
 #[cfg(any(test, feature = "prof"))]
-pub mod mem_sampler;
+mod mem_sampler;
 pub mod object_abi;
 pub mod outcome;
 #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
@@ -85,8 +94,8 @@ pub mod shards;
 pub mod shared;
 pub mod sim_hooks;
 mod size_class;
-pub mod slot_pool;
-pub mod split_bytes;
+mod slot_pool;
+mod split_bytes;
 pub mod stack;
 pub mod stack_guard;
 pub mod steps;
@@ -98,7 +107,7 @@ pub mod units;
 pub mod units_lang;
 pub mod wake_phases;
 pub mod worker_fault;
-pub mod worker_tls;
+mod worker_tls;
 
 pub use context::{Context, HelperAbi, HelperBindings, MapKeys, map_keys};
 

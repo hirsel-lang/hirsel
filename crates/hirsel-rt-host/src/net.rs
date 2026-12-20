@@ -7,7 +7,7 @@ use crate::{
     provider::*,
 };
 use addr::address_op;
-pub use addr::{Counts, Denials, Refusal, authorize, denials, listen_ports, permits_address};
+pub use addr::{Counts, Denials, Refusal, authorize, denials, permits_address};
 #[cfg(feature = "record")]
 pub use addr::{address_bytes, denial};
 pub use addr::{
@@ -81,7 +81,7 @@ impl RulesStorage {
         Self::with_ceiling(storage, None)
     }
 
-    pub fn with_ceiling(
+    pub(crate) fn with_ceiling(
         storage: impl IntoIterator<Item = GrantRule>,
         ceiling: Option<hirsel_core_net::tcp_options::SocketCeiling>,
     ) -> Self {
@@ -987,7 +987,7 @@ pub unsafe extern "C" fn hirsel_core_net_narrow_resolve(
     unsafe { narrow_add(builder, rule.map(GrantRule::Resolve)) }
 }
 
-pub(crate) use addr::{narrow, rule_view};
+pub(crate) use addr::{listen_ports, narrow, rule_view};
 
 pub fn tls_failure(case: u8, detail: u8) -> Outcome {
     Outcome {

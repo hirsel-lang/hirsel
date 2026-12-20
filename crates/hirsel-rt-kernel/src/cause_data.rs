@@ -21,7 +21,7 @@ pub static hirsel_core_cause_owner: usize = 0;
 
 /// Bit 0 of `Cell::owner` marks a pointer to an [`OwnerPair`] (site first,
 /// literal second). Unset bit 0 with a nonzero word is a direct `*const CauseData`.
-pub const PAIR_TAG: usize = 1;
+pub(crate) const PAIR_TAG: usize = 1;
 
 /// Prepaid two-reference owner record for causes whose site and literal come
 /// from different origins (site owner first, literal owner second).

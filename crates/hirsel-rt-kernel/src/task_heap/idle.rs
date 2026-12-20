@@ -57,7 +57,7 @@ impl Heap {
     /// # Safety
     /// The caller has exclusive custody of this heap (or owns it during drop).
     #[inline]
-    pub unsafe fn cancel_deferred_trim(&self) {
+    pub(crate) unsafe fn cancel_deferred_trim(&self) {
         self.deferred_trim_due.set(None);
         let held = self.deferred_trim.replace(0);
         if held != 0 {
@@ -69,7 +69,7 @@ impl Heap {
     /// Monotonic deadline (ns) at which a parked custodian must execute a
     /// deferred trim, if one is currently armed for this heap.
     #[inline]
-    pub fn deferred_trim_due(&self) -> Option<u64> {
+    pub(crate) fn deferred_trim_due(&self) -> Option<u64> {
         self.deferred_trim_due.get()
     }
 
@@ -103,28 +103,16 @@ impl Heap {
     /// The caller has exclusive context custody. The heap is open.
     #[inline]
     pub unsafe fn finish_park_trim(&self) {
-        if let Some(due) = self.deferred_trim_due.get() {
-            // SAFETY: caller has exclusive custody of the open heap.
-            unsafe {
-                if crate::tasks::clock::HostDeadline::expired(due) {
-                    self.trim();
-                } else {
-                    self.cancel_deferred_trim();
-                }
-            }
-        }
+        // SAFETY: caller has exclusive custody of the open heap.
+        unsafe { self.finish_park_trim_with(crate::tasks::clock::turn_monotonic_ns) }
     }
 
-    /// Complete a deferred park-time trim against an already-sampled monotonic timestamp.
-    ///
-    /// # Safety
-    /// The caller has exclusive context custody. The heap is open.
     #[inline]
-    pub unsafe fn finish_park_trim_at(&self, now: u64) {
+    unsafe fn finish_park_trim_with(&self, now: impl FnOnce() -> u64) {
         if let Some(due) = self.deferred_trim_due.get() {
             // SAFETY: caller has exclusive custody of the open heap.
             unsafe {
-                if crate::tasks::clock::HostDeadline::expired_at(due, now) {
+                if now() >= due {
                     self.trim();
                 } else {
                     self.cancel_deferred_trim();
@@ -148,7 +136,7 @@ impl Heap {
             }
             if bytes <= DEFERRED_TRIM_CAP_BYTES
                 && DEFERRED_TRIM_BYTES
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                         used.checked_add(bytes)
                             .filter(|&next| next <= DEFERRED_TRIM_CAP_BYTES)
                     })

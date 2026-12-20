@@ -72,7 +72,7 @@ fn pool_abandon_charged_call() {
     }
 }
 
-pub struct PoolHooks {
+pub(super) struct PoolHooks {
     pub(super) memory: fn() -> Option<Arc<dyn SharedMemory>>,
     pub(super) heap: fn() -> std::sync::Arc<crate::task_heap::Heap>,
     pub(super) alone: fn() -> *const crate::tasks::Alone,
@@ -89,7 +89,7 @@ pub struct PoolHooks {
 
 static POOL_HOOKS: OnceLock<PoolHooks> = OnceLock::new();
 
-pub fn install_pool(pool: Pool) -> Result<(), String> {
+pub(super) fn install_pool(pool: Pool) -> Result<(), String> {
     let _ = POOL_HOOKS.set(PoolHooks {
         memory: pool_memory,
         heap: pool_heap,
@@ -128,11 +128,11 @@ pub fn install_pool(pool: Pool) -> Result<(), String> {
 // A launcher installs these callbacks before any worker starts. A tied
 // scheduler does not name the pool's records or queues through its wait path.
 #[expect(clippy::unwrap_used, reason = "launch installs the hooks")]
-pub fn pool_hooks() -> &'static PoolHooks {
+pub(super) fn pool_hooks() -> &'static PoolHooks {
     POOL_HOOKS.get().unwrap()
 }
 
-pub fn has_xready() -> bool {
+pub(crate) fn has_xready() -> bool {
     (pool_hooks().has_ready)()
 }
 

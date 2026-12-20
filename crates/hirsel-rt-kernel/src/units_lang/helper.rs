@@ -282,7 +282,7 @@ impl Drop for HelperRecord {
 unsafe impl Send for HelperJob {}
 
 #[allow(clippy::too_many_arguments)]
-pub fn helper_job(
+pub(crate) fn helper_job(
     pool: Arc<crate::funding::DomainPool>,
     hctx: UnitCtx,
     data: Vec<u8>,

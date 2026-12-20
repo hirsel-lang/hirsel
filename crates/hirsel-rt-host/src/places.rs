@@ -13,15 +13,14 @@
 //! incompatible templates for `ensure`, `ensure_from`, `list` and `upgrade`, class-wide
 //! operations through a scoped grant, or any call once the partition was contradicted.
 use crate::{entry, host_file};
-use hirsel_core_ids::launch::{GrantKind, exchange};
+use hirsel_core_ids::launch::GrantKind;
 use hirsel_rt_kernel::{
     Context,
-    provider::{Buffer, IoError, Outcome, Request, STEP_PENDING, Step},
+    provider::{Buffer, IoError, Outcome, Request, Step},
     tasks::Outside,
 };
 use std::{
     io::{Read, Write},
-    num::NonZeroU64,
     os::unix::net::UnixStream,
     sync::{Arc, Mutex},
     time::Instant,

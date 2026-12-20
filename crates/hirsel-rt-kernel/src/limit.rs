@@ -180,7 +180,6 @@ impl<T> SlotPages<T> {
     }
 }
 
-use crate::region;
 pub struct Scheduler;
 pub static OPERATIONS: &dyn crate::funding::Operations = &Scheduler;
 impl Scheduler {
@@ -245,7 +244,7 @@ impl crate::funding::Operations for Scheduler {
     ))]
     fn region_refill(
         &self,
-        region: &region::Region,
+        region: &crate::region::Region,
         #[cfg(feature = "prof")] pointer: *const u8,
         bytes: usize,
     ) {
@@ -255,7 +254,7 @@ impl crate::funding::Operations for Scheduler {
         crate::mem_prof::region_refill(region, pointer, bytes);
     }
     #[cfg(feature = "prof")]
-    fn region_suspend(&self, region: &region::Region) {
+    fn region_suspend(&self, region: &crate::region::Region) {
         crate::mem_prof::region_suspend(region);
     }
     #[cfg(feature = "prof")]

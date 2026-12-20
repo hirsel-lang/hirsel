@@ -40,7 +40,7 @@ pub fn init_from_env() {
 }
 
 /// Write a `RunStop` record without allocating; safe inside a signal handler.
-pub fn write_stop_signal_safe(name: &[u8]) {
+pub(crate) fn write_stop_signal_safe(name: &[u8]) {
     let fd = OUTCOME_FD.load(Ordering::Acquire);
     if fd < 0 {
         return;

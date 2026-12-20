@@ -1,5 +1,5 @@
 use super::{MAC_PROVIDER, key::KeyRequest};
-use crate::{host_file, provider::drive};
+use crate::provider::drive;
 use hirsel_rt_kernel::{
     Context,
     provider::{Outcome, Provider, Request},
@@ -35,7 +35,7 @@ pub(crate) unsafe fn drive_secret_sink(
     request: &mut Request,
 ) -> Outcome {
     #[cfg(feature = "record")]
-    if let Some(tape) = unsafe { (*host_file::files(context)).secret_mac_tape } {
+    if let Some(tape) = unsafe { (*crate::host_file::files(context)).secret_mac_tape } {
         request.handle = tape.handle;
         return unsafe { tape.drive_object(context, request) };
     }

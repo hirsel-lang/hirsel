@@ -39,7 +39,7 @@ pub fn link((member, id): (Entity, u64), (container, of): (Entity, u64)) {
     append(Kind::Link, &[member as u64, id, container as u64, of], &[]);
 }
 
-pub fn unit_state(unit: u64, state: UnitState, cause: UnitCause, pending: u64) {
+fn unit_state(unit: u64, state: UnitState, cause: UnitCause, pending: u64) {
     append(
         Kind::UnitState,
         &[unit, state as u64, cause as u64, pending],

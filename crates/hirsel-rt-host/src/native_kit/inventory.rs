@@ -88,7 +88,7 @@ impl Kit {
     /// Read each input consumed by the approved roles on this side exactly
     /// once. Paths and file metadata never enter a pin. The target shell is
     /// bound by its verified descriptor, including the image digest.
-    pub fn from_artifacts(
+    pub(crate) fn from_artifacts(
         origin: Digest,
         target: Target,
         operation_table: Vec<u8>,

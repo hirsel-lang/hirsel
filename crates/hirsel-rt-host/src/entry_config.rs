@@ -185,7 +185,7 @@ impl OsConfig {
         })
     }
 
-    pub fn cores_grant(&self) -> Option<u32> {
+    pub(crate) fn cores_grant(&self) -> Option<u32> {
         u32::try_from(self.cores.checked_sub(1)?).ok()
     }
 

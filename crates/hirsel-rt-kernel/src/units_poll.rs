@@ -67,7 +67,7 @@ fn hand_search(
 
 /// Wake slot `ix`'s thread out of its poller, or make its next wait return
 /// at once: a MSG_RING completion on io_uring, the set's own wake otherwise.
-pub fn wake_slot(p: &Pool, ix: usize) {
+pub(super) fn wake_slot(p: &Pool, ix: usize) {
     bump(S_OS_WAKES);
     let io = p.slots[ix].io();
     match io.waker {
@@ -313,7 +313,7 @@ pub(super) fn check_slot_if_due_dedicated(p: &Pool, ix: usize, turn: &WorkerTurn
 /// poller holds without blocking (an io_uring ring says so without a
 /// syscall; epoll is asked every `POLL_EVERY_NS` once sockets exist), then
 /// fire the slot's due timers.
-pub fn check_slot(p: &Pool, ix: usize) {
+pub(crate) fn check_slot(p: &Pool, ix: usize) {
     let mut sampled = None;
     let poller = p.slots[ix].poller();
     let due = if p.pollers.choice().reactor().completes_files() {

@@ -55,13 +55,13 @@ impl WorkerFaultSlot {
     /// # Safety
     /// The worker owns the slot and the bounds describe its live, pinned stack.
     #[inline(always)]
-    pub unsafe fn set_guard(&self, base: usize, end: usize, top: usize, kind: StackKind) {
+    pub(crate) unsafe fn set_guard(&self, base: usize, end: usize, top: usize, kind: StackKind) {
         self.guard.set(base, end, top, kind);
     }
     /// # Safety
     /// Called by the owner while leaving this stack, or in its fault handler.
     #[inline(always)]
-    pub unsafe fn clear_guard(&self) {
+    pub(crate) unsafe fn clear_guard(&self) {
         self.guard.set(0, 0, 0, StackKind::None);
     }
     const fn empty() -> Self {
@@ -77,7 +77,7 @@ impl WorkerFaultSlot {
     }
 
     #[inline(always)]
-    pub fn get_idle_sanitizer(
+    pub(crate) fn get_idle_sanitizer(
         &self,
     ) -> (
         crate::fiber::sanitizer::StackBounds,
@@ -173,7 +173,7 @@ fn current_tid() -> usize {
 /// Async-signal-safe lookup of the current thread's fault slot. Returns `None`
 /// on host threads that have never registered a Hirsel stack or generation.
 #[inline]
-pub fn find_current_slot_signal_safe() -> Option<&'static WorkerFaultSlot> {
+pub(crate) fn find_current_slot_signal_safe() -> Option<&'static WorkerFaultSlot> {
     if ACTIVE_SLOTS.load(Ordering::Acquire) == 0 {
         return None;
     }
@@ -192,8 +192,8 @@ pub fn find_current_slot_signal_safe() -> Option<&'static WorkerFaultSlot> {
 
 // Per-thread cached index into SLOTS (or usize::MAX when unregistered).
 // `moved_tls!` ensures no address is cached across a unit stack switch.
-crate::moved_tls! { static SLOT_INDEX: usize = usize::MAX; }
-crate::moved_tls! { static SLOT_DEPTH: usize = 0; }
+crate::worker_tls::moved_tls! { static SLOT_INDEX: usize = usize::MAX; }
+crate::worker_tls::moved_tls! { static SLOT_DEPTH: usize = 0; }
 
 struct SlotThreadCleanup;
 impl Drop for SlotThreadCleanup {
@@ -277,7 +277,7 @@ fn release_slot_if_idle() {
 }
 
 #[inline(always)]
-pub fn current_slot_or_acquire() -> &'static WorkerFaultSlot {
+pub(crate) fn current_slot_or_acquire() -> &'static WorkerFaultSlot {
     slot(acquire_slot())
 }
 
@@ -288,12 +288,12 @@ pub fn current_slot() -> Option<&'static WorkerFaultSlot> {
 }
 
 #[inline(always)]
-pub fn current_slot_here() -> Option<&'static WorkerFaultSlot> {
+fn current_slot_here() -> Option<&'static WorkerFaultSlot> {
     let idx = SLOT_INDEX.get_here();
     (idx != usize::MAX).then(|| slot(idx))
 }
 
-pub fn maybe_release_slot() {
+pub(crate) fn maybe_release_slot() {
     release_slot_if_idle();
 }
 
@@ -333,7 +333,7 @@ impl Drop for GenerationScope {
 #[inline(always)]
 /// # Safety
 /// The worker pins the saved stack slot until it clears or replaces this pointer.
-pub unsafe fn set_idle_ptr(idle: *const *mut u8) -> *mut *mut u8 {
+pub(crate) unsafe fn set_idle_ptr(idle: *const *mut u8) -> *mut *mut u8 {
     if idle.is_null() {
         if let Some(slot) = current_slot() {
             let prev = slot.idle_ptr.load(Ordering::Relaxed);
@@ -446,7 +446,7 @@ impl SuspendedFault {
 #[inline(always)]
 /// # Safety
 /// Both handles describe the saved host stack through the return switch.
-pub unsafe fn set_idle_sanitizer(
+pub(crate) unsafe fn set_idle_sanitizer(
     asan: crate::fiber::sanitizer::StackBounds,
     tsan: crate::fiber::sanitizer::TsanFiber,
 ) {

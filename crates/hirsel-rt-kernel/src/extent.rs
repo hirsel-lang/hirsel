@@ -22,7 +22,7 @@ pub unsafe trait HeapStock: Sync {
 
 static STOCK: std::sync::OnceLock<fn() -> Option<std::sync::Arc<dyn HeapStock>>> =
     std::sync::OnceLock::new();
-pub fn install_stock(lookup: fn() -> Option<std::sync::Arc<dyn HeapStock>>) {
+pub(crate) fn install_stock(lookup: fn() -> Option<std::sync::Arc<dyn HeapStock>>) {
     let _ = STOCK.set(lookup);
 }
 pub fn stock() -> Option<std::sync::Arc<dyn HeapStock>> {
@@ -35,11 +35,11 @@ pub fn stock() -> Option<std::sync::Arc<dyn HeapStock>> {
 #[cfg(feature = "unit-check")]
 thread_local! {pub static MAP_REQUESTS: Cell<usize> = const { Cell::new(0) };}
 #[cold]
-pub fn host_memory<T>() -> T {
+pub(crate) fn host_memory<T>() -> T {
     crate::run_stop::stop_static(b"HostMemory")
 }
 
-pub fn reserve_range(granules: usize, align: usize, prefix: usize) -> Option<Mapping> {
+pub(crate) fn reserve_range(granules: usize, align: usize, prefix: usize) -> Option<Mapping> {
     Mapping::reserve(granules, align, prefix, native_page_size(), || {
         #[cfg(feature = "unit-check")]
         MAP_REQUESTS.with(|count| count.set(count.get() + 1));
@@ -89,16 +89,16 @@ pub struct Extent {
 }
 
 impl Extent {
-    pub fn start_allocation(&self, stride: usize) {
+    pub(crate) fn start_allocation(&self, stride: usize) {
         self.reused.set(self.born.get() != 0);
         if !self.grown.get() {
             self.born.set(stride);
         }
     }
-    pub fn mark_grown(&self) {
+    pub(crate) fn mark_grown(&self) {
         self.grown.set(true);
     }
-    pub fn retention_key(&self) -> (usize, usize, bool) {
+    pub(crate) fn retention_key(&self) -> (usize, usize, bool) {
         (self.born.get(), self.used.get(), self.grown.get())
     }
 
@@ -176,7 +176,7 @@ impl Extent {
         (extent, payload)
     }
 
-    pub fn granules(&self) -> usize {
+    pub(crate) fn granules(&self) -> usize {
         self.span.granules()
     }
 
@@ -184,7 +184,7 @@ impl Extent {
         self.prefix
     }
 
-    pub fn payload_aligned(&self, align: usize) -> bool {
+    pub(crate) fn payload_aligned(&self, align: usize) -> bool {
         (self.span.base().addr().get() + self.prefix) & (align - 1) == 0
     }
 
@@ -193,7 +193,7 @@ impl Extent {
     /// that grew in place. The second case keeps a repeated growth sequence on
     /// its resident extent; an exact-only match would miss it every time and
     /// claim fresh granules that grow into another extent the stock keeps.
-    pub fn serves(&self, granules: usize, align: usize, prefix: usize) -> bool {
+    pub(crate) fn serves(&self, granules: usize, align: usize, prefix: usize) -> bool {
         if self.prefix != prefix || !self.payload_aligned(align) {
             return false;
         }
@@ -217,7 +217,7 @@ impl Extent {
     }
 
     #[cfg(feature = "unit-check")]
-    pub fn raw_span(&self) -> (NonNull<u8>, usize) {
+    pub(crate) fn raw_span(&self) -> (NonNull<u8>, usize) {
         (self.span.base(), self.committed_bytes())
     }
 
@@ -249,7 +249,7 @@ impl Extent {
         self.span.extend(needed)
     }
 
-    pub fn backed(&self, _payload: NonNull<u8>) -> usize {
+    pub(crate) fn backed(&self, _payload: NonNull<u8>) -> usize {
         let used = self.used.get();
         if used == 0 {
             0
@@ -259,7 +259,7 @@ impl Extent {
     }
 
     #[inline(never)]
-    pub fn use_extent(&self, payload: NonNull<u8>, bytes: usize) -> usize {
+    pub(crate) fn use_extent(&self, payload: NonNull<u8>, bytes: usize) -> usize {
         self.used
             .set(self.used.get().max(bytes.next_multiple_of(page_bytes())));
         self.backed(payload)

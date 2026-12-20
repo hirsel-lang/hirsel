@@ -145,6 +145,6 @@ pub fn low_word(top: usize) -> *mut usize {
 }
 
 /// Async-signal-safe retired flag stored in the unused half of `HEADER`.
-pub fn retired_word(top: usize) -> *const AtomicUsize {
+pub(crate) fn retired_word(top: usize) -> *const AtomicUsize {
     std::ptr::with_exposed_provenance::<AtomicUsize>(top - 2 * size_of::<usize>())
 }

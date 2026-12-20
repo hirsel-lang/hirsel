@@ -141,7 +141,7 @@ impl Bound {
     }
 
     /// Lend nothing more; the account's budget names the refusal.
-    pub fn exhaust(&mut self) -> u64 {
+    pub(crate) fn exhaust(&mut self) -> u64 {
         match self {
             Self::Inline { balance, .. } => {
                 balance.exhausted = true;
@@ -246,7 +246,7 @@ impl Ids {
     #[cold]
     fn refill(&mut self) {
         self.next = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 id.checked_add(ID_RANGE)
             })
             .unwrap_or_else(|_| crate::run_stop::stop_static(b"StepIds"));

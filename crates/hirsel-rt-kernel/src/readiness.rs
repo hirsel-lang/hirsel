@@ -1,7 +1,6 @@
 //! Provider arrivals and stop notifications shared by all live waiters.
 pub mod arms;
 mod posted;
-pub(crate) use posted::Extension;
 pub mod quiescence;
 use quiescence::RunView;
 use std::collections::HashMap;
@@ -176,7 +175,7 @@ impl SchedulerWake {
     }
 
     /// A scheduler's run view.
-    pub fn run_view(&self) -> Option<&RunView> {
+    pub(crate) fn run_view(&self) -> Option<&RunView> {
         // SAFETY: the bound wake owns one strong count until it drops.
         unsafe { self.run.load(Ordering::Relaxed).as_ref() }
     }
@@ -193,7 +192,7 @@ impl SchedulerWake {
         }
     }
 
-    pub fn unit_key(&self) -> crate::unit::UnitKey {
+    pub(crate) fn unit_key(&self) -> crate::unit::UnitKey {
         crate::unit::UnitKey(self.unit.load(Ordering::Relaxed))
     }
     fn scheduler(&self) -> bool {
@@ -231,21 +230,21 @@ impl SchedulerWake {
         }
     }
 
-    pub fn set_thread_poller(&self, poller: Option<Arc<hirsel_rt_reactor::Poller>>) {
+    pub(crate) fn set_thread_poller(&self, poller: Option<Arc<hirsel_rt_reactor::Poller>>) {
         if self.unit_key() == crate::unit::UnitKey::NONE {
             self.set_poller(poller);
         }
     }
 
-    pub fn has_thread_poller(&self) -> bool {
+    pub(crate) fn has_thread_poller(&self) -> bool {
         self.unit_key() == crate::unit::UnitKey::NONE && self.has_poller()
     }
     #[cfg(feature = "unit-check")]
-    pub fn has_outside(&self) -> bool {
+    pub(crate) fn has_outside(&self) -> bool {
         self.outside()
     }
     #[cfg(feature = "unit-check")]
-    pub fn take_for_test(&self, token: u64) -> bool {
+    pub(crate) fn take_for_test(&self, token: u64) -> bool {
         self.take(token)
     }
 }
@@ -273,7 +272,7 @@ pub(crate) fn next_token_seq() -> u64 {
 /// Issue a provider operation token that routes `hirsel_core_ready(token)`
 /// directly to `waiter` in O(1) without touching the global waiter registry.
 #[inline]
-pub fn operation_token_for(waiter: &Readies) -> u64 {
+pub(crate) fn operation_token_for(waiter: &Readies) -> u64 {
     let slot_id = waiter.slot_id();
     let seq = next_token_seq();
     (u64::from(slot_id) << SEQ_BITS) | seq
@@ -402,13 +401,13 @@ impl Registered {
 }
 
 impl crate::unit::ledger::UnitCtx {
-    pub fn scheduler_waiter(&self) -> Readies {
+    pub(crate) fn scheduler_waiter(&self) -> Readies {
         debug_assert!(self.owns_registration);
         Readies(self.port.clone())
     }
 
     /// The returning guard keeps the helper active through END publication.
-    pub fn retire_scheduler(&mut self) -> Option<quiescence::Member> {
+    pub(crate) fn retire_scheduler(&mut self) -> Option<quiescence::Member> {
         if !std::mem::take(&mut self.owns_registration) {
             return None;
         }

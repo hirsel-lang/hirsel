@@ -43,11 +43,11 @@ static SHARDS: [Mutex<Shard>; SHARD_COUNT] = [const {
 // Slabs on every shard's retained stack, so an idle worker with none skips the locks.
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
 
-pub fn retaining() -> bool {
+pub(crate) fn retaining() -> bool {
     RETAINED.load(Ordering::Relaxed) != 0
 }
 
-pub fn next_shard() -> usize {
+pub(crate) fn next_shard() -> usize {
     static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
     NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARD_COUNT
 }
@@ -140,7 +140,7 @@ impl Slab {
     /// Called by the memory thread (or `Page::dispose`) for an empty slab.
     /// Retain its claimed bit until discard completes, so workers cannot reuse
     /// its pages while the syscall runs without the shard lock.
-    pub fn dispose(self) -> Result<(), HostMemory> {
+    pub(crate) fn dispose(self) -> Result<(), HostMemory> {
         let slab = std::mem::ManuallyDrop::new(self);
         release_extent(slab.shard, slab.range, slab.start, slab.index, 1)
     }
@@ -180,7 +180,7 @@ impl Span {
     pub fn base(&self) -> NonNull<u8> {
         self.base
     }
-    pub fn granules(&self) -> usize {
+    pub(crate) fn granules(&self) -> usize {
         self.count.get() as usize
     }
 

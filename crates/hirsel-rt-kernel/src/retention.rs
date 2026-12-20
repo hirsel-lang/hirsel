@@ -48,7 +48,7 @@ impl Budget {
             self.headroom
         };
         self.used
-            .fetch_update(Relaxed, Relaxed, |used| {
+            .try_update(Relaxed, Relaxed, |used| {
                 used.checked_add(bytes).filter(|&next| next <= headroom)
             })
             .ok()?;

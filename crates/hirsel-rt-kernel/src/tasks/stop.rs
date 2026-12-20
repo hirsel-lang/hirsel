@@ -282,7 +282,7 @@ pub(super) unsafe fn resume_parked_guest(task: *mut Task) {
 /// # Safety
 /// `task` is the running task, on its own stack, and its run's dispatcher owns the idle stack it
 /// switches to.
-pub unsafe fn switch_to_idle(task: *mut Task) {
+pub(crate) unsafe fn switch_to_idle(task: *mut Task) {
     // SAFETY: the running task is pinned here; only its run's dispatcher owns the idle stack.
     unsafe {
         // MEM-30: a fiber off the CPU holds no step credit; it draws again at
@@ -297,7 +297,7 @@ pub unsafe fn switch_to_idle(task: *mut Task) {
 
 /// # Safety
 /// As for `switch_to_idle`. The task's stack is never resumed.
-pub unsafe fn switch_to_idle_exit(task: *mut Task) {
+pub(crate) unsafe fn switch_to_idle_exit(task: *mut Task) {
     // SAFETY: terminal exit from this task stack; it will not be resumed.
     unsafe {
         crate::steps::suspend(&mut *(*task).running.context);
@@ -311,7 +311,7 @@ pub unsafe fn switch_to_idle_exit(task: *mut Task) {
 /// Called on the idle dispatcher's stack. `task` is mounted, with its stack pinned and its saved
 /// `sp`; `idle` receives the dispatcher's stack pointer.
 #[expect(clippy::unwrap_used, reason = "a mounted task has a stack")]
-pub unsafe fn switch_to_task(task: *mut Task, idle: *mut *mut u8) {
+pub(crate) unsafe fn switch_to_task(task: *mut Task, idle: *mut *mut u8) {
     // SAFETY: task stack is mounted and pinned while the dispatcher switches in.
     unsafe {
         let task_stack = (*task).stack.as_ref().unwrap();
@@ -326,7 +326,7 @@ pub unsafe fn switch_to_task(task: *mut Task, idle: *mut *mut u8) {
 /// `run` is `task`'s scheduler. `task` has exited its stack, returned to the idle dispatcher and
 /// still holds its mounted stack.
 #[expect(clippy::unwrap_used, reason = "a mounted task has a stack")]
-pub unsafe fn recycle_ended(run: *mut Scheduler, task: *mut Task) {
+pub(crate) unsafe fn recycle_ended(run: *mut Scheduler, task: *mut Task) {
     // SAFETY: task has exited its stack and returned to the idle dispatcher.
     unsafe {
         (*task).sanitizer.clear();
@@ -341,7 +341,7 @@ pub unsafe fn recycle_ended(run: *mut Scheduler, task: *mut Task) {
 /// # Safety
 /// The idle dispatcher has exclusive custody of the pinned root and its heap.
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-pub unsafe fn release_idle(run: &mut Scheduler, root: *mut Task) {
+pub(crate) unsafe fn release_idle(run: &mut Scheduler, root: *mut Task) {
     // SAFETY: the root context stays live and no task runs during idle release.
     unsafe {
         if let Some(heap) = (*(*root).running.context).existing_heap() {

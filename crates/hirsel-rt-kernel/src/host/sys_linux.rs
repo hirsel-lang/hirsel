@@ -292,7 +292,7 @@ pub fn thread_id() -> u64 {
 
 /// This thread's stack as `(lowest address, one past the highest)`.
 #[inline]
-pub fn stack_bounds() -> Option<(usize, usize)> {
+pub(crate) fn stack_bounds() -> Option<(usize, usize)> {
     // SAFETY: pthread attributes are initialized by pthread_getattr_np and
     // destroyed once.
     unsafe {
@@ -309,7 +309,7 @@ pub fn stack_bounds() -> Option<(usize, usize)> {
     }
 }
 
-pub fn is_initial_thread() -> bool {
+pub(crate) fn is_initial_thread() -> bool {
     // SAFETY: both syscalls query the calling thread or its process.
     unsafe { hs_syscall6(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
 }
@@ -432,12 +432,12 @@ pub fn allowed_cpus() -> Vec<usize> {
 }
 
 /// Pin the calling OS thread to a single CPU (`sched_setaffinity`).
-pub fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), String> {
+pub(crate) fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), String> {
     pin_current_thread_to_cpus(std::slice::from_ref(&cpu))
 }
 
 /// Pin the calling OS thread to `cpus` (`sched_setaffinity`).
-pub fn pin_current_thread_to_cpus(cpus: &[usize]) -> Result<(), String> {
+pub(crate) fn pin_current_thread_to_cpus(cpus: &[usize]) -> Result<(), String> {
     if cpus.is_empty() {
         return Err("sched_setaffinity requires at least one CPU".into());
     }
@@ -465,7 +465,7 @@ pub fn pin_current_thread_to_cpus(cpus: &[usize]) -> Result<(), String> {
 }
 
 /// Parse a Linux sysfs CPU list such as `"0,8"` or `"0-3,8-11"`.
-pub fn parse_cpu_list(text: &str) -> Vec<usize> {
+fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus = Vec::new();
     for part in text.trim().split(',') {
         let part = part.trim();
@@ -489,7 +489,7 @@ pub fn parse_cpu_list(text: &str) -> Vec<usize> {
 
 /// Logical SMT siblings sharing `cpu`'s physical core, read from sysfs.
 /// Falls back to `[cpu]` if sysfs is unavailable.
-pub fn thread_siblings(cpu: usize) -> Vec<usize> {
+pub(crate) fn thread_siblings(cpu: usize) -> Vec<usize> {
     let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
     let parsed = std::fs::read_to_string(path)
         .ok()
@@ -499,7 +499,7 @@ pub fn thread_siblings(cpu: usize) -> Vec<usize> {
 }
 
 /// Kernel-isolated CPUs listed in `/sys/devices/system/cpu/isolated`, if any.
-pub fn isolated_cpus() -> Vec<usize> {
+pub(crate) fn isolated_cpus() -> Vec<usize> {
     std::fs::read_to_string("/sys/devices/system/cpu/isolated")
         .ok()
         .map(|s| parse_cpu_list(&s))
@@ -671,7 +671,7 @@ pub(crate) fn shared_memory_object(_fd: RawFd, mode: libc::mode_t) -> bool {
 
 /// An unnamed shared memory object of `bytes`, sealed against growing and shrinking: a
 /// telemetry sink region (launch.md "The Telemetry Unit").
-pub fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {
+pub(crate) fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {
     // SAFETY: memfd_create reads one NUL-terminated name.
     let raw = unsafe {
         libc::memfd_create(
@@ -699,7 +699,7 @@ pub fn shared_memory_size(bytes: u64) -> u64 {
 }
 
 /// Whether the shared memory object `fd` can neither grow nor shrink.
-pub fn shared_memory_fixed(fd: RawFd) -> bool {
+pub(crate) fn shared_memory_fixed(fd: RawFd) -> bool {
     // SAFETY: F_GET_SEALS only reads the object's seals.
     let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
     let fixed = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;

@@ -6,11 +6,11 @@ use hirsel_core_layout::charge::{
 use std::sync::atomic::Ordering;
 
 pub const SEALED: u64 = 1 << 63;
-pub const WAITERS: u64 = 1 << 62;
+pub(crate) const WAITERS: u64 = 1 << 62;
 const SLOT_SHIFT: u32 = 40;
 const SLOT: u64 = 1 << SLOT_SHIFT;
 const BYTES: u64 = MAX_ROOM;
-pub const BITMAP_CAP: u32 = 22;
+pub(crate) const BITMAP_CAP: u32 = 22;
 const SLOTS: u64 = MAX_CAP << SLOT_SHIFT;
 
 fn first_free_bit(w: u64) -> u64 {
@@ -33,12 +33,12 @@ impl Room {
         self.0 >> SLOT_SHIFT
     }
 
-    pub fn first_free_slot(before: u64) -> u32 {
+    pub(crate) fn first_free_slot(before: u64) -> u32 {
         first_free_bit(before).trailing_zeros() - SLOT_SHIFT
     }
 
     #[inline]
-    pub fn admit_fast(&self, word: &AtomicU64, bytes: u64) -> Result<u64, u64> {
+    pub(crate) fn admit_fast(&self, word: &AtomicU64, bytes: u64) -> Result<u64, u64> {
         word.compare_exchange(0, SLOT + bytes, Ordering::AcqRel, Ordering::Acquire)
             .or_else(|w| {
                 if w & (SEALED | WAITERS) != 0 {
@@ -65,7 +65,7 @@ impl Room {
     }
 
     #[inline]
-    pub fn admit_item(&self, w: u64, bytes: u64) -> Option<u64> {
+    pub(crate) fn admit_item(&self, w: u64, bytes: u64) -> Option<u64> {
         let bit = if self.slots() <= u64::from(BITMAP_CAP) {
             let bit = first_free_bit(w);
             if bit == 0 || bit.trailing_zeros() - SLOT_SHIFT >= self.slots() as u32 {

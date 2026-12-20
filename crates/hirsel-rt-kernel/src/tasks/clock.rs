@@ -20,7 +20,7 @@ pub fn observe_host_monotonic_ns(ns: u64) {
 /// bounded clock cache when available, and falls back to an exact [`monotonic_ns`]
 /// read outside an active turn or after the per-turn budget expires.
 #[inline(always)]
-pub fn turn_monotonic_ns() -> u64 {
+pub(crate) fn turn_monotonic_ns() -> u64 {
     if let Some(cached) = crate::worker_tls::take_turn_clock() {
         return cached;
     }
@@ -77,12 +77,7 @@ impl HostDeadline {
         turn_monotonic_ns() >= at
     }
 
-    #[inline(always)]
-    pub fn expired_at(at: u64, now: u64) -> bool {
-        now >= at
-    }
-
-    pub fn poll_timeout(deadline: Option<u64>) -> Option<u64> {
+    pub(crate) fn poll_timeout(deadline: Option<u64>) -> Option<u64> {
         deadline.map(|at| at.saturating_sub(turn_monotonic_ns()))
     }
 }

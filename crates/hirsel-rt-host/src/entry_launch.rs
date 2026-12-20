@@ -92,7 +92,7 @@ impl ServingStartup {
 
     /// True when this startup serves a Place through a Front (or replays one),
     /// false for a control-only prepare launch.
-    pub fn serves_front(&self) -> bool {
+    pub(crate) fn serves_front(&self) -> bool {
         !self.serving_fields.is_empty()
     }
 
@@ -162,7 +162,6 @@ pub(super) struct LaunchOptions<'a> {
     pub(super) describe_mode: bool,
     pub(super) preview_mode: bool,
     pub(super) wake: bool,
-    pub(super) wake_phases: bool,
     pub(super) generation: Option<u64>,
     pub(super) asset_generation: Option<[u8; 32]>,
     pub(super) install_child: Option<u64>,
@@ -556,7 +555,6 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         describe_mode,
         preview_mode,
         wake,
-        wake_phases,
         generation,
         asset_generation,
         install_child,

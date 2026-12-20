@@ -18,7 +18,7 @@ impl TestChooser {
         }
     }
 
-    pub fn from_launch() -> Option<Self> {
+    pub(crate) fn from_launch() -> Option<Self> {
         let seed = std::env::var(TEST_SCHEDULE_ENV).ok()?.parse().ok()?;
         Some(Self::from_seed(seed))
     }

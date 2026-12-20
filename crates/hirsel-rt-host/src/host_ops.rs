@@ -907,7 +907,7 @@ pub(crate) unsafe fn install_reply(
         let charge = hirsel_core_layout::charge::seq(len as u64, 1);
         match hirsel_rt_kernel::block::allocate(
             ctx,
-            unsafe { ctx.current.payer() },
+            ctx.current.payer(),
             charge,
             len,
             8,

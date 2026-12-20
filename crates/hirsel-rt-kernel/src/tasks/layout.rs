@@ -24,7 +24,7 @@ pub struct TaskLayout {
 }
 
 impl TaskLayout {
-    pub fn pin_recipes(&self, context: &Context, body: Body) -> Box<[ExecutionPin]> {
+    pub(crate) fn pin_recipes(&self, context: &Context, body: Body) -> Box<[ExecutionPin]> {
         [
             ExecutionPin::pin_pc(Some(context), body as usize),
             ExecutionPin::recipe(context, self.input.clean),

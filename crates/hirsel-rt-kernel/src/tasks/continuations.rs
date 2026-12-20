@@ -204,7 +204,7 @@ impl DirectoryRef {
     /// Route every pooled directory's optional storage. The route stays
     /// opaque to the optimizer, which would otherwise inline it into every
     /// image.
-    pub fn route_pooled(route: PooledRare) {
+    pub(crate) fn route_pooled(route: PooledRare) {
         POOLED_RARE.store(std::hint::black_box(route as *mut ()), Ordering::Relaxed);
     }
 

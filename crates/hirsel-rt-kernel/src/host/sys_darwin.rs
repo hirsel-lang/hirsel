@@ -442,7 +442,7 @@ pub fn thread_id() -> u64 {
 /// This thread's stack as `(lowest address, one past the highest)`. Darwin
 /// reports the stack's top address and its size.
 #[inline]
-pub fn stack_bounds() -> Option<(usize, usize)> {
+pub(crate) fn stack_bounds() -> Option<(usize, usize)> {
     // SAFETY: queries on the calling thread.
     let (top, size) = unsafe {
         let this = libc::pthread_self();
@@ -455,13 +455,13 @@ pub fn stack_bounds() -> Option<(usize, usize)> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn is_initial_thread() -> bool {
+pub(crate) fn is_initial_thread() -> bool {
     // SAFETY: this query has no operands.
     unsafe { libc::pthread_main_np() == 1 }
 }
 
 #[cfg(target_os = "ios")]
-pub fn is_initial_thread() -> bool {
+pub(crate) fn is_initial_thread() -> bool {
     // iOS images enter through an embedding host, which owns this thread.
     false
 }
@@ -527,25 +527,25 @@ pub fn allowed_cpus() -> Vec<usize> {
 
 /// Darwin cannot pin a thread to a CPU; honest scheduler-level exclusivity only.
 #[inline]
-pub fn pin_current_thread_to_cpu(_cpu: usize) -> Result<(), String> {
+pub(crate) fn pin_current_thread_to_cpu(_cpu: usize) -> Result<(), String> {
     Ok(())
 }
 
 /// Darwin cannot pin a thread to a CPU set; honest scheduler-level exclusivity only.
 #[inline]
-pub fn pin_current_thread_to_cpus(_cpus: &[usize]) -> Result<(), String> {
+pub(crate) fn pin_current_thread_to_cpus(_cpus: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
 /// Darwin exposes no Linux sysfs SMT topology.
 #[inline]
-pub fn thread_siblings(cpu: usize) -> Vec<usize> {
+pub(crate) fn thread_siblings(cpu: usize) -> Vec<usize> {
     vec![cpu]
 }
 
 /// Darwin exposes no Linux kernel-isolated CPU list.
 #[inline]
-pub fn isolated_cpus() -> Vec<usize> {
+pub(crate) fn isolated_cpus() -> Vec<usize> {
     Vec::new()
 }
 
@@ -714,7 +714,7 @@ pub fn mappings() -> Option<Vec<u8>> {
 }
 
 #[cfg(all(feature = "prof", target_os = "macos"))]
-pub fn executable_mapping(out: &mut Vec<u8>) {
+pub(crate) fn executable_mapping(out: &mut Vec<u8>) {
     // Only the main image is guaranteed to remain loaded across the cut.
     image_mappings(out, 1, true);
 }
@@ -837,7 +837,7 @@ pub(crate) fn shared_memory_object(_fd: RawFd, _mode: libc::mode_t) -> bool {
 
 /// An unlinked POSIX shared memory object of `bytes`: a telemetry sink region
 /// (launch.md "The Telemetry Unit").
-pub fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {
+pub(crate) fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = std::ffi::CString::new(format!(
@@ -877,6 +877,6 @@ pub fn shared_memory_size(bytes: u64) -> u64 {
 
 /// Whether the shared memory object `fd` can neither grow nor shrink: Darwin cannot
 /// resize a POSIX shared memory object once it has a size.
-pub fn shared_memory_fixed(_fd: RawFd) -> bool {
+pub(crate) fn shared_memory_fixed(_fd: RawFd) -> bool {
     true
 }

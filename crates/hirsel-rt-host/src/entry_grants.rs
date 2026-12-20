@@ -246,7 +246,7 @@ impl ExecutionGrants {
 
     /// Open the candidate's grants against the exported snapshot, without a
     /// live Store, resolver, listener or Front.
-    pub fn open_prepare(
+    pub(crate) fn open_prepare(
         plan: &LaunchPlan,
         prepare: PrepareScope,
         entries: EntryRights,

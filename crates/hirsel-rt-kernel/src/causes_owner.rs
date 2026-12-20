@@ -42,7 +42,7 @@ pub unsafe fn static_string_in(
     pair
 }
 
-pub fn string_owner(capacity: u64) -> Option<*const CauseData> {
+pub(crate) fn string_owner(capacity: u64) -> Option<*const CauseData> {
     let tag = hirsel_core_layout::STRING_LITERAL_TAG;
     hirsel_core_layout::is_string_literal_capacity(capacity)
         .then(|| ptr::with_exposed_provenance(((capacity & !tag) << 2) as usize))
@@ -91,11 +91,7 @@ pub unsafe extern "C" fn hirsel_core_static_frozen(ptr: *const u8, len: usize) -
 /// # Safety
 /// `ptr` points to `len` valid immutable bytes (or is null when `len == 0`);
 /// a non-null `context` is the calling task's live context.
-pub unsafe fn static_frozen_in(
-    context: *const Context,
-    ptr: *const u8,
-    len: usize,
-) -> StaticFrozen {
+unsafe fn static_frozen_in(context: *const Context, ptr: *const u8, len: usize) -> StaticFrozen {
     let uncharged = StaticFrozen {
         data: ptr.cast_mut(),
         meta: hirsel_core_layout::FROZEN_STATIC_UNCHARGED,

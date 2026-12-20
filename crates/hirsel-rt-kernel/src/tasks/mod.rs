@@ -21,13 +21,14 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 mod cancel;
+pub(crate) use cancel::foreign_cancel_flag;
 pub(crate) use cancel::{cancel_pending_for, check_cancel_for};
-pub use cancel::{check_abort, check_cancel, foreign_cancel_flag, hirsel_core_check_cancel};
+pub use cancel::{check_abort, check_cancel, hirsel_core_check_cancel};
 pub mod continuations;
 pub use continuations::TaskHandle;
 pub use continuations::Waiters;
@@ -37,8 +38,9 @@ mod events;
 #[cfg(feature = "record")]
 pub use events::before_port_next_entry;
 #[cfg(feature = "prof")]
-pub use events::prof_current_task;
-pub use events::{arc_unobserved, before_commit, before_provider_entry, event, event_in};
+pub(crate) use events::prof_current_task;
+pub(crate) use events::{arc_unobserved, event_in};
+pub use events::{before_commit, before_provider_entry, event};
 pub(crate) use events::{
     before_commit_for, capacity_refused, event_committed, latest_read_and_share, poll_after_refund,
     poll_after_refund_with_task, record_refund, record_refund_with_task,
@@ -87,8 +89,10 @@ use crate::readiness::{
 use frame::FrameRecord;
 #[cfg(feature = "unit-check")]
 pub(crate) use frame::hirsel_core_frame_record;
-pub use frame::{NetHome, finish_wait, held_network, held_send, hold_send};
-pub use quiet::{current_member, current_run_view, run_tag};
+pub use frame::{NetHome, finish_wait, held_network};
+pub(crate) use frame::{held_send, hold_send};
+pub(crate) use quiet::current_member;
+pub use quiet::run_tag;
 use storage::{ChildTask, MAX_SPARE_TASK_BYTES};
 pub use storage::{HomeLayout, ResumeTarget, RootHomes, RootShape, Storage};
 pub use transfer::hirsel_core_transfer;
@@ -279,9 +283,6 @@ pub struct Scheduler {
 const _: () =
     assert!(std::mem::offset_of!(Task, running.arc_runtime) == abi_layout::TASK_ARC_REPLAY);
 const _: () = assert!(std::mem::offset_of!(Task, running.arc_hooks) == abi_layout::TASK_ARC_HOOKS);
-
-#[cfg(feature = "unit-check")]
-pub(crate) use continuations::{task_stack, task_waits_for_provider};
 
 impl Scheduler {
     /// Whether something beyond a task's own tape observes Arc count events:
@@ -796,7 +797,7 @@ pub(crate) fn check_idle_tls() {
 
 #[cfg(feature = "record")]
 #[path = "../tasks_tape.rs"]
-pub mod tape_tasks;
+mod tape_tasks;
 #[cfg(feature = "record")]
 pub use tape_tasks::{
     ParkedPortNext, attach_tape, before_tape_frame, detach_tape, group_index, promote_port_nexts,
@@ -888,7 +889,7 @@ pub mod layout;
 pub mod running;
 pub mod shared_receives;
 pub mod timers;
-pub mod wait_queue;
+pub(crate) mod wait_queue;
 
 pub mod clock;
 pub mod queue;

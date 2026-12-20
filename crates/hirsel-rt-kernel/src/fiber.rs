@@ -10,7 +10,6 @@
 //! retained stock. Recycling returns a stack that grew to its first `COMMIT`.
 //! The top 16 bytes hold two words: the low-water address (`top - 8`) and the
 //! async-signal-safe retired flag (`top - 16`).
-use crate::retention::{Budget, RETENTION, Retained};
 use crate::{
     run_stop::Stop,
     stack_guard::{StackKind, low_word, retired_word},
@@ -79,7 +78,7 @@ const GROW: usize = 256 << 10;
 const HEADER: usize = 16;
 
 #[cfg(feature = "prof")]
-pub fn profile_stack_top(sp: usize) -> Option<usize> {
+pub(crate) fn profile_stack_top(sp: usize) -> Option<usize> {
     let (_, guard_end, top) = guarded();
     if guard_end == 0 {
         return None;
@@ -164,7 +163,7 @@ pub fn page() -> usize {
     try_page().unwrap_or_else(|stop| crate::run_stop::raise(stop))
 }
 
-pub fn try_page_bytes(value: libc::c_long) -> Result<usize, Stop> {
+fn try_page_bytes(value: libc::c_long) -> Result<usize, Stop> {
     match usize::try_from(value) {
         Ok(bytes) if bytes != 0 => Ok(bytes),
         _ => Err(Stop::from_static(b"PageSize")),
@@ -194,7 +193,7 @@ impl Stack {
         Self::try_new().unwrap_or_else(|stop| crate::run_stop::raise(stop))
     }
 
-    pub fn try_new() -> Result<Self, Stop> {
+    pub(crate) fn try_new() -> Result<Self, Stop> {
         Self::try_new_with_reserve(reserve())
     }
 
@@ -266,12 +265,12 @@ impl Stack {
 
     /// True when an `mprotect` growth failure retired this stack (EMB-3). A
     /// retired stack is never trimmed or recycled; it is unmapped whole on drop.
-    pub fn is_retired(&self) -> bool {
+    pub(crate) fn is_retired(&self) -> bool {
         // SAFETY: top header page is always writable while `self` is live.
         unsafe { (*retired_word(self.top())).load(Acquire) != 0 }
     }
 
-    pub fn guard_bytes(&self) -> usize {
+    pub(crate) fn guard_bytes(&self) -> usize {
         self.guard_end - self.base.as_ptr().addr()
     }
 
@@ -370,7 +369,7 @@ impl Stack {
     #[cfg(any(test, feature = "unit-check", debug_assertions, feature = "testing"))]
     /// # Safety
     /// The stack is idle. Its saved pointer lies inside the live mapping.
-    pub unsafe fn poison_above(&self, sp: *mut u8) {
+    pub(crate) unsafe fn poison_above(&self, sp: *mut u8) {
         if self.is_retired() {
             return;
         }
@@ -406,7 +405,7 @@ impl Stack {
     /// Return a stack that grew to its first `COMMIT` bytes. A stack that never
     /// left them costs one load and compare, inlined into recycling.
     #[inline]
-    pub fn try_trim(&self) -> Result<(), Stop> {
+    pub(crate) fn try_trim(&self) -> Result<(), Stop> {
         if self.is_retired() {
             return Ok(());
         }

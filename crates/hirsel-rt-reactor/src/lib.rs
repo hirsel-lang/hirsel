@@ -18,10 +18,9 @@ pub use reactor::{
     Choice, Fallback, FileEntry, FileRequest, Here, LibraryInputSocket, Poller, RESERVED_UNIT,
     Reactor, ReactorPlan, SEND_ZC_ENV, SHARED_UNIT_SHIFT, SharedDetached, SharedReady,
     SharedReadyQueue, SharedSent, SharedSentStamped, SharedTaken, SlotPollers, SocketTransfer,
-    Sockets, TcpSettings, TerminalMaster, TimestampSettings, TlsSettingFailure, TlsSettings,
-    TlsSettingsError, TxSlot, TxState, UdpBackend, UdpMember, UdpSettings, busy_poll_us, file_ring,
-    imds_ttl_s, reactor, slot_pollers, slot_readiness_pollers, tcp_settings, timestamp_settings,
-    udp_backend, udp_dscp, udp_settings,
+    Sockets, TerminalMaster, TlsSettingFailure, TlsSettings, TlsSettingsError, TxSlot, TxState,
+    UdpBackend, UdpMember, busy_poll_us, file_ring, imds_ttl_s, reactor, slot_pollers,
+    slot_readiness_pollers, tcp_settings, timestamp_settings, udp_backend, udp_dscp, udp_settings,
 };
 pub use tcp_allowance::{TcpKernelAllowance, TcpKernelCharge, TcpSocketState};
 

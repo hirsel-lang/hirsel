@@ -175,11 +175,11 @@ impl Memory {
 
     fn try_reserve_retained(&self, bytes: usize) -> bool {
         let cap = self.plan.retained_bytes;
-        let Ok(prev) =
-            self.retained_used
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(bytes).filter(|&next| next <= cap)
-                })
+        let Ok(prev) = self
+            .retained_used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|&next| next <= cap)
+            })
         else {
             return false;
         };
@@ -414,7 +414,7 @@ impl Memory {
     pub fn admit_stackful(&self, must: bool) -> bool {
         let budget = self.plan.stackful_units;
         self.stackful
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (must || held < budget).then_some(held + 1)
             })
             .is_ok()

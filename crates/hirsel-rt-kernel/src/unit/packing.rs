@@ -26,7 +26,7 @@ pub unsafe fn word(at: *const u8) -> u64 {
 }
 /// # Safety
 /// `at` points to 8 writable bytes.
-pub unsafe fn set_word(at: *mut u8, v: u64) {
+pub(crate) unsafe fn set_word(at: *mut u8, v: u64) {
     // SAFETY: as `word`.
     unsafe { at.cast::<u64>().write_unaligned(v) }
 }
@@ -38,7 +38,7 @@ pub unsafe fn set_word(at: *mut u8, v: u64) {
 ///
 /// # Safety
 /// `value` holds an initialized value laid out as `rows` describe.
-pub unsafe fn live_rows<'r>(value: *const u8, rows: &'r [[u64; 4]]) -> Cow<'r, [[u64; 4]]> {
+pub(crate) unsafe fn live_rows<'r>(value: *const u8, rows: &'r [[u64; 4]]) -> Cow<'r, [[u64; 4]]> {
     if !cross::guarded(rows) {
         return Cow::Borrowed(rows);
     }
@@ -53,14 +53,14 @@ pub unsafe fn live_rows<'r>(value: *const u8, rows: &'r [[u64; 4]]) -> Cow<'r, [
 }
 
 /// The charge of a seq of `len` elements at length capacity.
-pub fn seq_charge(len: u64, logical: u64) -> u64 {
+pub(crate) fn seq_charge(len: u64, logical: u64) -> u64 {
     round8(len * logical)
 }
 
 /// The charge `x` carries across: its owners' content at length capacity.
 /// # Safety
 /// `value` holds an initialized value laid out as `owners` describe.
-pub unsafe fn item_charge(value: *const u8, owners: &[[u64; 4]]) -> u64 {
+pub(crate) unsafe fn item_charge(value: *const u8, owners: &[[u64; 4]]) -> u64 {
     let mut total = 0u64;
     for o in owners {
         if o[1] == SEQ {
@@ -75,7 +75,7 @@ pub unsafe fn item_charge(value: *const u8, owners: &[[u64; 4]]) -> u64 {
 /// `item_charge` over the rows that hold for the value (`live_rows`).
 /// # Safety
 /// `value` holds an initialized value laid out as `rows` describe.
-pub unsafe fn live_charge(value: *const u8, rows: &[[u64; 4]]) -> u64 {
+pub(crate) unsafe fn live_charge(value: *const u8, rows: &[[u64; 4]]) -> u64 {
     // SAFETY: as `live_rows` and `item_charge`.
     unsafe { item_charge(value, &live_rows(value, rows)) }
 }
@@ -186,7 +186,7 @@ unsafe fn content(value: *const u8, [offset, _, stride, _]: &[u64; 4]) -> (*cons
 /// `packed` holds a value laid out as `rows` describe, and each holding
 /// sequence's elements after its flat bytes.
 #[cfg(feature = "record")]
-pub unsafe fn unpack_in_place(
+pub(crate) unsafe fn unpack_in_place(
     packed: &mut [u8],
     stride: usize,
     rows: &[[u64; 4]],

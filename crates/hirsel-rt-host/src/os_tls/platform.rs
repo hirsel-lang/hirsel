@@ -235,6 +235,6 @@ thread_local! {
 }
 
 #[cfg(all(feature = "unit-check", target_vendor = "apple"))]
-pub fn test_trust() -> Option<Arc<TestTrust>> {
+pub(crate) fn test_trust() -> Option<Arc<TestTrust>> {
     TEST_TRUST.with_borrow(Clone::clone)
 }

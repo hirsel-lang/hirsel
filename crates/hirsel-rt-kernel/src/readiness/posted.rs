@@ -230,7 +230,7 @@ impl SchedulerWake {
     }
 
     #[expect(clippy::expect_used, reason = "open installs the extension")]
-    pub fn begin_outside(&self) {
+    pub(crate) fn begin_outside(&self) {
         self.lock().open();
         let count = self
             .opened()
@@ -242,14 +242,14 @@ impl SchedulerWake {
     }
 
     #[expect(clippy::expect_used, reason = "begin_outside opened it")]
-    pub fn finish_outside(&self) {
+    pub(crate) fn finish_outside(&self) {
         let opened = self.opened().expect("outside job");
         if opened.outside.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.notify();
         }
     }
 
-    pub fn outside(&self) -> bool {
+    pub(crate) fn outside(&self) -> bool {
         self.opened()
             .is_some_and(|opened| opened.outside.load(Ordering::SeqCst) != 0)
     }
@@ -268,7 +268,7 @@ impl SchedulerWake {
 
     /// The owner has unregistered its token route and holds no outside job.
     /// A publisher that already owns a pin can still post a real token.
-    pub fn release_empty(&self) {
+    pub(crate) fn release_empty(&self) {
         let mut slot = self.lock();
         if slot
             .get()
@@ -279,7 +279,7 @@ impl SchedulerWake {
         }
     }
 
-    pub fn begin_port_drain(&self) {
+    pub(crate) fn begin_port_drain(&self) {
         self.port.store(false, Ordering::Relaxed);
     }
 
@@ -301,7 +301,7 @@ impl SchedulerWake {
         Some(std::mem::replace(&mut queue.values, spare))
     }
 
-    pub fn take_if_pending(&self, token: u64) -> bool {
+    pub(crate) fn take_if_pending(&self, token: u64) -> bool {
         self.tokens_pending() && self.take(token)
     }
 

@@ -12,7 +12,7 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub const DEPTH: usize = 256;
+    pub(crate) const DEPTH: usize = 256;
 }
 
 pub trait Sampler {

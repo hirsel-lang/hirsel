@@ -90,7 +90,7 @@ impl RunEnd {
 
     /// Async-signal-safe first-stop-wins publication. No locks, no allocation,
     /// no stdio. Returns true if this call was the winning first end.
-    pub fn record_stop_bytes(&self, name: &[u8]) -> bool {
+    pub(crate) fn record_stop_bytes(&self, name: &[u8]) -> bool {
         let won = self
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -416,12 +416,6 @@ impl Execution {
     #[inline(always)]
     pub fn is_ended(&self) -> bool {
         self.generation.end.is_ended()
-    }
-
-    /// Async-signal-safe first-stop-wins publication. No locks, no allocation,
-    /// no stdio. Returns true if this call was the winning first end.
-    pub fn record_stop_bytes(&self, name: &[u8]) -> bool {
-        self.generation.end.record_stop_bytes(name)
     }
 
     pub fn record_stop(&self, stop: Stop) -> bool {

@@ -8,10 +8,11 @@ use hirsel_core_layout::abi_layout;
 mod owner;
 
 use crate::cause_data::{CauseData, OwnerPair, PAIR_TAG};
+pub(crate) use owner::drop_frozen_bytes;
 pub use owner::{
-    StaticFrozen, drop_frozen_bytes, hirsel_core_drop_static_strings,
-    hirsel_core_release_static_bytes, hirsel_core_share_static_frozen, hirsel_core_static_frozen,
-    hirsel_core_static_string, static_frozen_in, static_string_in,
+    StaticFrozen, hirsel_core_drop_static_strings, hirsel_core_release_static_bytes,
+    hirsel_core_share_static_frozen, hirsel_core_static_frozen, hirsel_core_static_string,
+    static_string_in,
 };
 
 use crate::funding::{
@@ -111,7 +112,7 @@ impl Cell {
     /// # Safety
     /// The caller transfers every backing reference encoded by the value and has
     /// disposed of any previous message in the cell.
-    pub unsafe fn set_cause(&mut self, cause: Cause) {
+    pub(crate) unsafe fn set_cause(&mut self, cause: Cause) {
         self.cause = cause;
         if self.cause.kind() == FAIL {
             // SAFETY: this live slot is exclusively owned.
@@ -124,7 +125,7 @@ impl Cell {
         self.finish_reservation.is_some()
     }
 
-    pub fn prepaid(funding: Payer) -> OwnedCell {
+    pub(crate) fn prepaid(funding: Payer) -> OwnedCell {
         let cell = OwnedCell::alloc(Self {
             cause: Cause::default(),
             next: ptr::null_mut(),
@@ -241,7 +242,7 @@ impl Cell {
     /// # Safety
     /// `cell` is a live, exclusively owned cell with `owner == 0`. Non-null
     /// owners must point to live [`CauseData`] allocations.
-    pub unsafe fn install_owners(
+    pub(crate) unsafe fn install_owners(
         cell: *mut Cell,
         site_owner: *const CauseData,
         literal_owner: *const CauseData,
@@ -297,7 +298,7 @@ impl Cell {
     /// # Safety
     /// `owner` still holds the counts this cell took when its owner was installed, and the cell has
     /// not moved since (a pair word records `pair`'s address).
-    pub unsafe fn release_owner(&mut self) {
+    pub(crate) unsafe fn release_owner(&mut self) {
         let word = self.owner;
         if word == 0 {
             return;
@@ -427,7 +428,7 @@ impl Causes {
         ManuallyDrop::new(self).head
     }
 
-    pub fn append_chain(&mut self, other: Causes) {
+    pub(crate) fn append_chain(&mut self, other: Causes) {
         let mut other = ManuallyDrop::new(other);
         if other.head.is_null() {
             return;
@@ -659,7 +660,7 @@ fn take_cell(context: &mut Context) -> OwnedCell {
 /// # Safety
 /// Same obligation and source ownership contract as [`record`]. The renderer
 /// writes valid UTF-8 into the array and returns its initialized prefix length.
-pub unsafe fn record_unwrap(
+pub(crate) unsafe fn record_unwrap(
     context: &mut Context,
     site: u64,
     render: impl FnOnce(*mut DisplayBytes) -> usize,
@@ -686,7 +687,7 @@ pub unsafe fn record_unwrap(
 /// The caller transfers an owned buffer with positive capacity or a non-owning
 /// carrier with capacity zero. A non-owning data pointer may be static and nonnull
 /// at any length, including zero. It owns the current task/resource's unused cause cell.
-pub unsafe fn record_string(context: &mut Context, site: u64, message: StringMessage) {
+pub(crate) unsafe fn record_string(context: &mut Context, site: u64, message: StringMessage) {
     // SAFETY: the caller transfers the String into its unused obligation cell.
     unsafe { record(context, Cause::fail(message, site)) };
 }
@@ -878,7 +879,7 @@ pub unsafe extern "C" fn hirsel_core_resource_origin(
 /// # Safety
 /// The caller transfers the exclusively owned resource; the recipe is its
 /// type's and lives as long as the compiled program.
-pub unsafe fn resource_begin(
+pub(crate) unsafe fn resource_begin(
     pointer: std::ptr::NonNull<u8>,
     recipe: crate::counted::Recipe,
     storage: u64,
@@ -898,7 +899,7 @@ pub unsafe fn resource_begin(
 /// free the resource (its frame goes with it).
 /// # Safety
 /// The holder is one resource_begin returned, linked by the running drain.
-pub unsafe fn resource_step(
+pub(crate) unsafe fn resource_step(
     context: *mut Context,
     holder: *mut crate::counted::Holder,
     list: *mut crate::counted::Worklist,
@@ -925,7 +926,7 @@ pub unsafe fn resource_step(
 /// The caller owns a live block and has moved or cleaned all fields. A resource
 /// has not begun finalization, and `charge` is its complete remaining charge.
 #[inline(always)]
-pub unsafe fn free_value(context: &Context, pointer: NonNull<u8>, charge: u64) {
+pub(crate) unsafe fn free_value(context: &Context, pointer: NonNull<u8>, charge: u64) {
     // SAFETY: the caller owns the block and its initialized allocation metadata.
     unsafe {
         let page = crate::task_heap::release::page_of(pointer);

@@ -96,10 +96,6 @@ fn bind_pair(
     Ok((service.bind(a), service.bind(b)))
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "a unit check stops at the first broken op outcome"
-)]
 pub fn check_link_close_both() -> std::io::Result<()> {
     let provider = sync_provider();
     let (binding, _peer, grants, launch, mut context) = close_harness(&provider)?;
@@ -162,7 +158,8 @@ fn check_run_stop_joins_pumps(
 ) -> std::io::Result<()> {
     use hirsel_rt_kernel::funding::charge::{Charge, ChargeCell};
     const ROOM: u64 = 3 * carrier::INLINE_LIMIT as u64;
-    let bytes = carrier::carrier_room(ROOM).unwrap();
+    let bytes = carrier::carrier_room(ROOM)
+        .ok_or_else(|| std::io::Error::other("carrier room overflow"))?;
     // SAFETY: the check's context is installed and runs on this thread.
     let payer = unsafe { context.current.payer() };
     payer
@@ -178,10 +175,11 @@ fn check_run_stop_joins_pumps(
             paid: Some(cell),
         },
     );
-    end.outbound
-        .push(vec![7; carrier::INLINE_LIMIT + 1])
-        .unwrap();
-    end.outbound.push(vec![7; 100]).unwrap();
+    for len in [carrier::INLINE_LIMIT + 1, 100] {
+        end.outbound.push(vec![7; len]).map_err(|status| {
+            std::io::Error::other(format!("queueing {len} bytes failed with status {status}"))
+        })?;
+    }
     std::thread::sleep(std::time::Duration::from_millis(20));
     end.apply_close(carrier::CLOSE_OUT);
     binding.places[0].service.bind(end);
@@ -194,10 +192,6 @@ fn check_run_stop_joins_pumps(
     Ok(())
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "a unit check stops at the first broken op outcome"
-)]
 pub fn check_link_close_split_half() -> std::io::Result<()> {
     let provider = sync_provider();
     let (binding, _peer, grants, launch, mut context) = close_harness(&provider)?;
@@ -348,10 +342,6 @@ pub fn check_link_close_idempotent_and_unknown() -> std::io::Result<()> {
 }
 
 #[cfg(feature = "record")]
-#[expect(
-    clippy::unwrap_used,
-    reason = "a unit check stops at the first broken recording check"
-)]
 pub fn check_link_close_recording_noop(taped: Provider) -> std::io::Result<()> {
     assert!(hirsel_rt_kernel::recording::owns(&taped));
     let (binding, _peer, grants, launch, mut context) = close_harness(&taped)?;

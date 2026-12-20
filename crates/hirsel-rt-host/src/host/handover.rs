@@ -214,7 +214,7 @@ impl Client {
         Ok(req)
     }
 
-    pub fn decline(&mut self, id: u64, reason: String) -> Result<(), Error> {
+    pub(crate) fn decline(&mut self, id: u64, reason: String) -> Result<(), Error> {
         self.broker()?;
         self.active
             .filter(|r| r.id == id)

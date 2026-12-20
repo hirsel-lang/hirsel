@@ -36,7 +36,7 @@ impl UnitCtx {
     }
 
     /// Test hook: when holding, what was published to the port is held.
-    pub fn hold_published(&mut self) {
+    pub(crate) fn hold_published(&mut self) {
         if self.held.is_none() {
             return;
         }
@@ -73,7 +73,7 @@ impl UnitCtx {
 
     /// Test hook: hooked, and an arrival the hook let reach the unit waits
     /// for a take. Unhooked units keep the port's own answer.
-    pub fn has_reached(&self) -> bool {
+    pub(crate) fn has_reached(&self) -> bool {
         self.held.is_some() && !self.reached_is_empty()
     }
 

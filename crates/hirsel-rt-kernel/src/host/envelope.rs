@@ -1,7 +1,7 @@
 //! Host limits used for scheduler startup admission.
 use std::io;
 
-pub const HAS_IO_URING: bool = cfg!(target_os = "linux");
+pub(crate) const HAS_IO_URING: bool = cfg!(target_os = "linux");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostEnvelope {
@@ -67,7 +67,7 @@ impl HostEnvelope {
 }
 
 #[inline]
-pub fn min_limit<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+pub(crate) fn min_limit<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

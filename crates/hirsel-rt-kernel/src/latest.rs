@@ -9,8 +9,8 @@ use crate::{
     Context,
     block::Block,
     counted::{Holder, Recipe, Worklist},
+    tasks,
 };
-use crate::{counted, tasks};
 use hirsel_core_layout::charge;
 use std::ptr::{self, NonNull};
 

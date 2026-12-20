@@ -12,7 +12,7 @@ struct Block {
 impl Block {
     fn claim(budget: &Arc<AtomicUsize>) -> io::Result<Option<Self>> {
         if budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.checked_sub(BLOCK)
             })
             .is_err()
@@ -159,7 +159,6 @@ pub(super) fn start(
                 .name("hirsel-profile-file".into())
                 .spawn_scoped(scope, move || sink.finish(file))?;
             let result = drain(&shared, collector, rss_ns);
-            #[expect(clippy::disallowed_methods, reason = "report a stopped file writer")]
             let written = writer
                 .join()
                 .map_err(|_| io::Error::other("profile file writer stopped"))?;

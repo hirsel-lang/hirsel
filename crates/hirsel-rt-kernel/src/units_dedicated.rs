@@ -154,19 +154,19 @@ impl DedicatedTable {
 impl Pool {
     /// Total worker slots: `w` general work-stealing workers + `D` dedicated shards.
     #[inline(always)]
-    pub fn total_slots(&self) -> usize {
+    pub(crate) fn total_slots(&self) -> usize {
         self.w + self.dedicated.len()
     }
 
     /// Number of dedicated shard slots configured in this pool (`0` when unconfigured).
     #[inline(always)]
-    pub fn dedicated_shards(&self) -> usize {
+    pub(crate) fn dedicated_shards(&self) -> usize {
         self.dedicated.len()
     }
 
     /// True when `ix` names a dedicated shard slot (`w .. w + D`).
     #[inline(always)]
-    pub fn is_dedicated_slot(&self, ix: usize) -> bool {
+    pub(crate) fn is_dedicated_slot(&self, ix: usize) -> bool {
         ix >= self.w && ix < self.total_slots()
     }
 
@@ -233,12 +233,12 @@ pub(super) fn push_unit(p: &Pool, origin: Option<usize>, up: UnitPointer<Unit>) 
 
 /// Acquire a free dedicated shard offset (`0..D`) from the installed pool.
 /// Returns `None` when no dedicated shards are configured or all are leased.
-pub fn acquire_dedicated_shard() -> Option<usize> {
+pub(crate) fn acquire_dedicated_shard() -> Option<usize> {
     with_installed_pool(|p| p.dedicated.acquire()).flatten()
 }
 
 /// Release a previously acquired dedicated shard offset back to the free list.
-pub fn release_dedicated_shard(shard_offset: usize) {
+pub(crate) fn release_dedicated_shard(shard_offset: usize) {
     with_installed_pool(|p| p.release_dedicated(shard_offset));
 }
 
@@ -248,7 +248,8 @@ pub fn dedicated_shard_count() -> usize {
 }
 
 /// Absolute worker slot index (`w + shard_offset`) of a dedicated shard offset.
-pub fn dedicated_slot_of(shard_offset: usize) -> Option<usize> {
+#[cfg(any(test, feature = "unit-check"))]
+pub(super) fn dedicated_slot_of(shard_offset: usize) -> Option<usize> {
     with_installed_pool(|p| (shard_offset < p.dedicated_shards()).then_some(p.w + shard_offset))
         .flatten()
 }
@@ -259,59 +260,30 @@ pub(crate) fn on_dedicated_slot() -> bool {
     !unit_ptr.is_null() && with_installed_pool(|p| p.is_dedicated_slot(ix)).unwrap_or(false)
 }
 
-/// Pure helper for [`resolve_worker_layout`]: computes the SMT-safe `CorePlan`
-/// first when `dedicated.cores > 0`, then derives the general worker pool count
-/// from `|pool_cpus|` (never logical `C - P - D`).
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_worker_layout_with(
-    configured: u64,
-    pinned_lanes: usize,
-    env_override: Option<usize>,
-    allowed_cpus: &[usize],
-    dedicated: DedicatedConfig,
-    affinity: bool,
-    siblings_of: impl Fn(usize) -> Vec<usize>,
-    isolated: &[usize],
-    launcher_override: Option<CorePlan>,
-) -> Result<(WorkerLayout, CorePlan), String> {
-    if dedicated.cores == 0 {
-        let pool = resolve_workers_with(configured, pinned_lanes, env_override, allowed_cpus.len());
-        return Ok((
-            WorkerLayout { pool, shards: 0 },
-            CorePlan {
-                dedicated_cpus: Vec::new(),
-                pool_cpus: allowed_cpus.to_vec(),
-            },
-        ));
-    }
-    let core_plan = plan::select_core_plan_with(
-        allowed_cpus,
-        dedicated.cores,
-        pinned_lanes,
-        affinity,
-        siblings_of,
-        isolated,
-        launcher_override,
-    )?;
-    let pool = resolve_workers_with(
-        configured,
-        pinned_lanes,
-        env_override,
-        core_plan.pool_cpus.len(),
-    );
-    Ok((
+impl CorePlan {
+    /// Count general workers only after excluding the dedicated cores and their SMT siblings.
+    pub(super) fn worker_layout(
+        &self,
+        configured: u64,
+        pinned_lanes: usize,
+        env_override: Option<usize>,
+    ) -> WorkerLayout {
         WorkerLayout {
-            pool,
-            shards: dedicated.cores,
-        },
-        core_plan,
-    ))
+            pool: resolve_workers_with(
+                configured,
+                pinned_lanes,
+                env_override,
+                self.pool_cpus.len(),
+            ),
+            shards: self.dedicated_cpus.len(),
+        }
+    }
 }
 
 /// Resolve both general pool workers and dedicated shards together, computing
 /// the SMT-safe `CorePlan` first when `dedicated.cores > 0`. When
 /// `dedicated.cores == 0`, preserves the exact `resolve_workers` fast path.
-pub fn resolve_worker_layout(
+pub(super) fn resolve_worker_layout(
     configured: u64,
     pinned_lanes: usize,
     dedicated: DedicatedConfig,
@@ -332,17 +304,8 @@ pub fn resolve_worker_layout(
     let allowed = crate::host::sys::allowed_cpus();
     let core_plan =
         plan::select_core_plan(&allowed, dedicated.cores, pinned_lanes, launcher_override)?;
-    let pool = resolve_workers_with(
-        configured,
-        pinned_lanes,
-        env_untied_workers(),
-        core_plan.pool_cpus.len(),
-    );
     Ok((
-        WorkerLayout {
-            pool,
-            shards: dedicated.cores,
-        },
+        core_plan.worker_layout(configured, pinned_lanes, env_untied_workers()),
         core_plan,
     ))
 }
@@ -454,7 +417,8 @@ pub(super) fn prepare_pool_with_dedicated(
 }
 
 /// Launch a pre-derived `UntiedPlan` with explicit dedicated-shard configuration.
-pub fn launch_planned_with_dedicated(
+#[cfg(test)]
+pub(super) fn launch_planned_with_dedicated(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
     core_plan: CorePlan,

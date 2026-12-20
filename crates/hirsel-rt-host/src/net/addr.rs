@@ -514,7 +514,7 @@ pub(crate) unsafe fn narrow(
 
 /// # Safety
 /// `handle` designates a live Net grant, which the request pins through bind.
-pub unsafe fn listen_ports(handle: u64, addr: Address) -> hirsel_core_net::BindPorts {
+pub(crate) unsafe fn listen_ports(handle: u64, addr: Address) -> hirsel_core_net::BindPorts {
     let rules = unsafe { Rules::from_handle(handle).as_slice() };
     hirsel_core_net::listen_ports(
         rules.iter().filter_map(GrantRule::as_address),

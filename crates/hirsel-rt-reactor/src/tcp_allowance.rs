@@ -28,12 +28,12 @@ pub struct TcpSocketState {
     pub charge: Option<TcpKernelCharge>,
     /// Wrapping mod `2^32` committed TX byte cursor for Linux `SOF_TIMESTAMPING_OPT_ID`
     /// correlation (`seq = old_cursor.wrapping_add(committed as u32).wrapping_sub(1)`).
-    pub tx_byte_cursor: u32,
+    pub(crate) tx_byte_cursor: u32,
     /// True once `SOF_TIMESTAMPING_OPT_ID` has been armed on a connected/accepted TX-stamped
     /// TCP socket, so `EPOLLERR` drains `MSG_ERRQUEUE` and checks `SO_ERROR`.
     pub tx_opt_id_armed: bool,
     /// Real socket error observed via `SO_ERROR` after draining `MSG_ERRQUEUE`.
-    pub pending_error: Option<i32>,
+    pub(crate) pending_error: Option<i32>,
 }
 
 impl TcpSocketState {
@@ -53,14 +53,9 @@ impl TcpSocketState {
             Some(st) => st.mask.any_tx(),
             None => false,
         };
-        Self {
-            inherited: false,
-            options,
-            charge,
-            tx_byte_cursor: 0,
-            tx_opt_id_armed,
-            pending_error: None,
-        }
+        let mut state = Self::new(options, charge);
+        state.tx_opt_id_armed = tx_opt_id_armed;
+        state
     }
 }
 

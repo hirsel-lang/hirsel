@@ -8,7 +8,7 @@ pub type TapeHelper = Option<Box<dyn crate::recording::units::Helper>>;
 pub(super) type TapeHelper = ();
 
 #[cfg(feature = "record")]
-pub fn tape_group(tape: &TapeHelper) -> tasks::UnitGroup {
+pub(crate) fn tape_group(tape: &TapeHelper) -> tasks::UnitGroup {
     tape.as_ref().and_then(|h| h.group())
 }
 #[cfg(not(feature = "record"))]

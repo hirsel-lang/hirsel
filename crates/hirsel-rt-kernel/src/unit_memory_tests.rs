@@ -22,10 +22,9 @@ fn slab_discard_refusal_stops_on_worker_and_off_worker() {
         run_discard_refusal(&mode);
         return;
     }
-    let exe = std::env::current_exe().unwrap();
     let test = TEST.split_once("::").unwrap().1;
     for mode in ["worker", "memory thread", "teardown"] {
-        let output = std::process::Command::new(&exe)
+        let output = crate::test_harness()
             .args(["--exact", test, "--test-threads=1"])
             .env(MODE, mode)
             .output()

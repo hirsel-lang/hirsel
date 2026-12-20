@@ -15,7 +15,7 @@ impl PoolStacks for Standalone {
 fn busy_stack_stock_bounds_mappings_and_dirty_pages() {
     const CHILD: &str = "HIRSEL_TEST_STACK_STOCK_PSS";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::test_harness()
             .args([
                 "--exact",
                 "host::stack_tests::busy_stack_stock_bounds_mappings_and_dirty_pages",

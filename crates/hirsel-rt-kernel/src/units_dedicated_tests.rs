@@ -16,8 +16,7 @@ fn in_fresh_pool_process(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let exe = std::env::current_exe().unwrap();
-    let out = std::process::Command::new(exe)
+    let out = crate::test_harness()
         .args([
             "--exact",
             &format!("units::dedicated_tests::{name}"),
@@ -56,21 +55,8 @@ fn select_core_plan_excludes_smt_siblings_prefers_isolated_and_refuses_empty_poo
         vec![base, base + 8]
     };
 
-    let (layout, plan) = resolve_worker_layout_with(
-        0,
-        0,
-        None,
-        &allowed,
-        DedicatedConfig {
-            cores: 2,
-            spin_us: DEFAULT_DEDICATED_SPIN_US,
-        },
-        true,
-        siblings,
-        &[],
-        None,
-    )
-    .unwrap();
+    let plan = select_core_plan_with(&allowed, 2, 0, true, siblings, &[], None).unwrap();
+    let layout = plan.worker_layout(0, 0, None);
     assert_eq!(
         layout,
         WorkerLayout {
@@ -88,21 +74,7 @@ fn select_core_plan_excludes_smt_siblings_prefers_isolated_and_refuses_empty_poo
         );
     }
 
-    let (_, iso_plan) = resolve_worker_layout_with(
-        0,
-        0,
-        None,
-        &allowed,
-        DedicatedConfig {
-            cores: 2,
-            spin_us: 50,
-        },
-        true,
-        siblings,
-        &[6, 15],
-        None,
-    )
-    .unwrap();
+    let iso_plan = select_core_plan_with(&allowed, 2, 0, true, siblings, &[6, 15], None).unwrap();
     assert_eq!(iso_plan.dedicated_cpus, vec![Some(6), Some(15)]);
     assert_eq!(iso_plan.pool_cpus.len(), 12);
     for excluded in [6, 14, 7, 15] {
@@ -133,21 +105,9 @@ fn select_core_plan_excludes_smt_siblings_prefers_isolated_and_refuses_empty_poo
         "unexpected error: {err}"
     );
 
-    let (darwin_layout, darwin_plan) = resolve_worker_layout_with(
-        0,
-        1,
-        None,
-        &[0, 1, 2, 3],
-        DedicatedConfig {
-            cores: 2,
-            spin_us: 50,
-        },
-        false,
-        |c| vec![c],
-        &[],
-        None,
-    )
-    .unwrap();
+    let darwin_plan =
+        select_core_plan_with(&[0, 1, 2, 3], 2, 1, false, |c| vec![c], &[], None).unwrap();
+    let darwin_layout = darwin_plan.worker_layout(0, 1, None);
     assert_eq!(darwin_layout, WorkerLayout { pool: 1, shards: 2 });
     assert_eq!(darwin_plan.dedicated_cpus, vec![None, None]);
     assert_eq!(darwin_plan.pool_cpus.len(), 2);

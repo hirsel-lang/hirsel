@@ -11,9 +11,6 @@ use super::{
 use crate::funding::Payer;
 use crate::unit::Mutex;
 use crate::unit::atomics::AtomicU64;
-pub(crate) use hirsel_core_layout::charge::{
-    CONNECTION_MAX_CAPACITY as MAX_CAP, CONNECTION_MAX_ROOM as MAX_ROOM,
-};
 use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
@@ -145,7 +142,7 @@ impl ConnCore {
     /// Bind guest custody before publishing the two endpoints.
     /// # Safety
     /// Only the receiving Unit may initialize these fields.
-    pub unsafe fn bind_guest(
+    pub(crate) unsafe fn bind_guest(
         &self,
         files: crate::unit::files::HostFiles,
         mut charge: super::charge::Held,
@@ -165,7 +162,7 @@ impl ConnCore {
 
     /// # Safety
     /// The owning Unit is cleaning this inbox and will retain its charge.
-    pub unsafe fn take_guest_charge(&self) -> Option<super::charge::Held> {
+    pub(crate) unsafe fn take_guest_charge(&self) -> Option<super::charge::Held> {
         let payer = self.guest_payer.take()?;
         // SAFETY: bind_guest transferred exactly header + room to this slot.
         Some(unsafe { super::charge::Held::from_channel(payer, self.header() + self.room.bytes()) })
@@ -173,8 +170,11 @@ impl ConnCore {
 
     /// # Safety
     /// The receiving Unit pins its file binding through the take.
-    #[expect(clippy::expect_used, reason = "socket crossings have extra slots")]
-    pub unsafe fn guest_files(&self) -> crate::unit::files::HostFiles {
+    #[cfg_attr(
+        not(feature = "record"),
+        expect(clippy::expect_used, reason = "socket crossings have extra slots")
+    )]
+    pub(crate) unsafe fn guest_files(&self) -> crate::unit::files::HostFiles {
         #[cfg(feature = "record")]
         return unsafe { (*self.side.get()).guest_files };
         #[cfg(not(feature = "record"))]
@@ -190,7 +190,7 @@ impl ConnCore {
         self.guest_payer.get().is_some()
     }
 
-    pub fn receive_waiters(&self) -> *mut crate::tasks::wait_queue::WaitQueue {
+    pub(crate) fn receive_waiters(&self) -> *mut crate::tasks::wait_queue::WaitQueue {
         self.receive_waiters.get()
     }
 
@@ -226,11 +226,11 @@ impl ConnCore {
         self.extra.as_ref().is_some_and(|extra| extra.guarded)
     }
 
-    pub fn seqs(&self) -> &[[u64; 4]] {
+    pub(crate) fn seqs(&self) -> &[[u64; 4]] {
         self.extra.as_ref().map_or(&[], |extra| &extra.seqs)
     }
 
-    pub fn socket_offsets(&self) -> &[u64] {
+    pub(crate) fn socket_offsets(&self) -> &[u64] {
         self.extra
             .as_ref()
             .map_or(&[], |extra| &extra.socket_offsets)
@@ -331,7 +331,7 @@ impl ConnCore {
     /// # Safety
     /// Only the owning unit may call this while `slot` is taken and before `release_item`.
     #[cfg(feature = "record")]
-    pub unsafe fn slot_provenance(&self, slot: u32) -> (u32, u64) {
+    pub(crate) unsafe fn slot_provenance(&self, slot: u32) -> (u32, u64) {
         // SAFETY: written exclusively by the sender before publish; read exclusively
         // by the owning receiver before release_item.
         unsafe { *self.record_meta.slots[slot as usize].get() }
@@ -420,7 +420,7 @@ unsafe extern "Rust" {
 }
 
 impl ConnCore {
-    pub fn receiver_port(&self) -> &super::Port {
+    pub(crate) fn receiver_port(&self) -> &super::Port {
         &self.owner
     }
 }
@@ -428,7 +428,7 @@ impl ConnCore {
 impl Client {
     /// # Safety
     /// A live client owns a strong reference at this address throughout the call.
-    pub unsafe fn clone_from_channel(channel: *const ConnCore) -> Self {
+    pub(crate) unsafe fn clone_from_channel(channel: *const ConnCore) -> Self {
         // SAFETY: the caller pins the channel while a new client acquires its reference.
         unsafe {
             Arc::increment_strong_count(channel);
@@ -708,7 +708,7 @@ impl UnitCtx {
     /// FIFO `send_seq` assigned on immediate acceptance (0 otherwise).
     /// # Safety
     /// Same as `send_cross`.
-    pub unsafe fn send_cross_seq<'a>(
+    pub(crate) unsafe fn send_cross_seq<'a>(
         c: &ConnCore,
         source: crate::unit::packing::CrossSend,
         bytes: u64,

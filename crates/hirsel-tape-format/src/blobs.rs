@@ -7,8 +7,8 @@ use super::{
     put_varint,
 };
 
-pub const BLOB_START: u8 = 0x01;
-pub const BLOB_CHUNK: u8 = 0x02;
+pub(super) const BLOB_START: u8 = 0x01;
+pub(super) const BLOB_CHUNK: u8 = 0x02;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -36,9 +36,9 @@ pub fn blob_digest(kind: BlobKind, body: &[u8]) -> [u8; 32] {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlobSlice {
-    pub block_number: u64,
+    pub(super) block_number: u64,
     pub block_offset: u64,
-    pub block_seq: u64,
+    pub(super) block_seq: u64,
     pub payload_offset: u32,
     pub len: u32,
 }

@@ -24,7 +24,7 @@ impl Drop for ChildTask {
 
 // Keep one small block per scheduler. Large or unusually aligned tasks must
 // release their backing if the combined layout exceeds this bound.
-pub const MAX_SPARE_TASK_BYTES: usize = 4096;
+pub(crate) const MAX_SPARE_TASK_BYTES: usize = 4096;
 
 /// Host bookkeeping storage, whose logical charge was already admitted whole.
 pub struct Storage {

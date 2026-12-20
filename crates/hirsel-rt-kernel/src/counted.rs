@@ -97,7 +97,7 @@ impl Worklist {
     /// Hand over buffer storage from point `point`; see block::dead_buffer.
     /// # Safety
     /// As for stage_fixed, plus block::dead_buffer's contract.
-    pub unsafe fn stage_buffer(
+    pub(crate) unsafe fn stage_buffer(
         &mut self,
         buffer: NonNull<u8>,
         charge: u64,
@@ -116,7 +116,7 @@ impl Worklist {
     /// once it is linked.
     /// # Safety
     /// As for stage_fixed; the holder stays live until its step returns true.
-    pub unsafe fn stage_holder(&mut self, holder: *mut Holder, step: Step, point: u64) {
+    pub(crate) unsafe fn stage_holder(&mut self, holder: *mut Holder, step: Step, point: u64) {
         debug_assert!(!self.staged());
         // SAFETY: the caller hands over the holder's frame words.
         unsafe { (*holder).step = step };
@@ -232,7 +232,7 @@ unsafe fn clean_fixed(
 /// constant native stack. Returns whether anything it cleaned failed (FAIL-10).
 /// # Safety
 /// As stage_buffer; the carrier stays put until this returns; the context is live.
-pub unsafe fn drain_buffer(
+pub(crate) unsafe fn drain_buffer(
     context: *mut Context,
     buffer: NonNull<u8>,
     charge: u64,
@@ -258,7 +258,7 @@ pub unsafe fn drain_buffer(
 /// it. Returns whether anything it cleaned failed (FAIL-10).
 /// # Safety
 /// The holder's cleanup has begun and its frame words are free; the context is live.
-pub unsafe fn drain_holder(
+pub(crate) unsafe fn drain_holder(
     context: *mut Context,
     holder: *mut Holder,
     step: Step,
@@ -281,7 +281,7 @@ pub unsafe fn drain_holder(
 /// # Safety
 /// `context` is the running task's. `place` holds a live value that `recipe` cleans, and the caller
 /// owns that slot until the recipe completes.
-pub unsafe fn drain_place(context: *mut Context, place: *mut u8, recipe: Recipe) {
+pub(crate) unsafe fn drain_place(context: *mut Context, place: *mut u8, recipe: Recipe) {
     // SAFETY: `context` is live and exclusively owned by this task.
     let saved = unsafe { (*context).site_owner };
     let mut list = Worklist::new(0, std::ptr::null());
