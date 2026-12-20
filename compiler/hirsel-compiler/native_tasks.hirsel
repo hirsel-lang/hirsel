@@ -104,7 +104,7 @@ pkg fn task_adapters(target: member.Target) -> List[(List[String], Bytes)] {
     for (name, n) in direct.provider_ops() {
         ir.push(mut rows, task_adapter(ir.dup(name), provider_adapter(arm, n)))
     }
-    ir.push(mut rows, task_adapter("channel_sender", channel_word_adapter(arm)))
+    ir.push(mut rows, resource_row(target, 4))
     ir.push(mut rows, task_adapter("receive_until", receive_until_adapter(arm)))
     ir.push(mut rows, task_adapter("socket_drop", provider_drop(arm)))
     for name in direct.counted_ops() {
@@ -127,22 +127,8 @@ pkg fn task_adapters(target: member.Target) -> List[(List[String], Bytes)] {
         ir.push(mut rows, task_adapter(ir.dup(name), network_adapter(arm, n)))
     }
     ir.push(mut rows, task_adapter("media_drop", provider_drop(arm)))
-    ir.push(mut rows, task_adapter("resource_alloc", resource_alloc_adapter(arm)))
-    ir.push(mut rows, task_adapter("finalizer_begin", provider_drop(arm)))
-    ir.push(mut rows, task_adapter("finalizer_end", provider_drop(arm)))
-    // resource_free(ptr, storage) has no Context. Both arguments are
-    // already in their C registers, as for causes_drop's pointer.
-    ir.push(
-        mut rows,
-        (
-            ["resource_free"],
-            if arm {
-                arm_task_causes_drop()
-            } else {
-                task_causes_drop()
-            },
-        ),
-    )
+    // resource_alloc, finalizer_begin, finalizer_end, resource_free
+    for mode in [0u8, 2u8, 3u8, 1u8] { ir.push(mut rows, resource_row(target, mode)) }
     for (name, n) in direct.live_key_ops() {
         ir.push(mut rows, task_adapter(ir.dup(name), network_adapter(arm, n)))
     }
@@ -150,6 +136,8 @@ pkg fn task_adapters(target: member.Target) -> List[(List[String], Bytes)] {
     ir.push(mut rows, task_adapter("work_steps", if arm { arm_task_work_steps() } else { task_work_steps() }))
     // FFI-3: (call, args, out, site) -> foreign_call(ctx, call, args, out, site), status as work_steps'.
     ir.push(mut rows, task_adapter("foreign_call", if arm { arm_task_work_steps() } else { task_work_steps() }))
+    // FFI-6: (value, paths, words) -> foreign_cleanup(ctx, value, paths, words).
+    ir.push(mut rows, task_adapter("foreign_cleanup", foreign_cleanup_adapter(arm)))
     // Telemetry and Net policy have separate capability markers.
     for _ in 0u64 .. 2 { ir.push(mut rows, task_adapter("host_io", provider_adapter(arm, 5))) }
     ir.push(mut rows, (ir.empty_list(), if arm { arm_task_root_limit() } else { task_root_limit() }))
@@ -211,21 +199,90 @@ pub fn needs_task_op(link: layout.Link, op: String) -> bool {
     false
 }
 
-// Direct (out, bytes, storage, grant) -> C Allocation(ctx, bytes, 8, storage, grant).
-// The three-word indirect result carries Capacity as data, never a failure.
-fn resource_alloc_adapter(arm: bool) -> Bytes {
-    if arm {
+// Linux shells serve resource, finalizer and channel_sender calls through
+// host_io op 239 with the Direct arguments lent as operand words. The
+// canonical Darwin shells still export them directly.
+fn resource_row(target: member.Target, mode: u8) -> (List[String], Bytes) {
+    if target == member.X86_64Linux { return task_adapter("host_io", resource_io_adapter(mode)) }
+    if target == member.Aarch64Linux { return task_adapter("host_io", arm_resource_io_adapter(mode)) }
+    if mode == 0u8 {
+        // Direct (out, bytes, storage, grant) -> C Allocation(ctx, bytes, 8, storage, grant).
         // x8 = out, x4 = grant, x3 = storage, x2 = alignment, x0 = Context.
         let mut code: Bytes = ir.empty_list()
         for word in [0xAA0003E8u32, 0xAA0303E4u32, 0xAA0203E3u32, 0xD2800102u32, 0xAA1C03E0u32] {
             ir.put_word_le(mut code, word)
         }
         ir.put_bytes(mut code, arm_task_causes_drop())
+        return task_adapter("resource_alloc", take code)
+    }
+    // resource_free(ptr, storage) has no Context; both arguments are in place.
+    if mode == 1u8 { return task_adapter("resource_free", arm_task_causes_drop()) }
+    if mode == 4u8 { return task_adapter("channel_sender", channel_word_adapter(true)) }
+    task_adapter(if mode == 2u8 { "finalizer_begin" } else { "finalizer_end" }, provider_drop(true))
+}
+
+// host_io(x8 = Outcome, x0 = Context, w1 = 239, x2 = 0, x3 = operand, w4 = mode, x5 = site 0).
+// Mode 0 lends [bytes, 8, storage, grant] and writes the Allocation at the
+// saved out pointer as on x86-64. The other modes lend [x0, x1] and return Outcome.value.
+fn arm_resource_io_adapter(mode: u8) -> Bytes {
+    let alloc = mode == 0u8
+    let m: u32 = int.widen(mode)
+    let head: List[u32] = if alloc {
+        // sub sp, #0x50; stp out, lr, [sp, #0x40]; [bytes, 8, storage, grant] at sp; Outcome at sp+0x20
+        [0xD10143FFu32, 0xA9047BE0u32, 0xD2800109u32, 0xA90027E1u32, 0xA9010FE2u32, 0x910083E8u32]
+    } else {
+        // sub sp, #0x40; str lr, [sp, #0x30]; [x0, x1] at sp; Outcome at sp+0x10
+        [0xD10103FFu32, 0xF9001BFEu32, 0xA90007E0u32, 0x910043E8u32]
+    }
+    let mut code: Bytes = ir.empty_list()
+    for word in head { ir.put_word_le(mut code, word) }
+    for word in [0x910003E3u32, 0xAA1C03E0u32, 0x52801DE1u32, 0xAA1F03E2u32, 0x52800004u32 | (m << 5), 0xAA1F03E5u32] {
+        ir.put_word_le(mut code, word)
+    }
+    // Authenticated import call.
+    for word in [0xD4200020u32, 0xF9400210u32, 0xD63F0200u32] { ir.put_word_le(mut code, word) }
+    let tail: List[u32] = if alloc {
+        // x9 = out, (x10, x11) = (value, error), x12 = written; csel the Allocation.
+        [0xF94023E9u32, 0xA9422FEAu32, 0xF9401BECu32, 0xF100017Fu32, 0x9A9F014Du32, 0x9A8A03EEu32,
+            0x9A8C03EFu32, 0xA900392Du32, 0xF900092Fu32, 0xAA0903E0u32, 0xF94027FEu32, 0x910143FFu32]
+    } else {
+        [0xF9400BE0u32, 0xF9401BFEu32, 0x910103FFu32]
+    }
+    for word in tail { ir.put_word_le(mut code, word) }
+    for word in [0xAA1F03E1u32, 0xD65F03C0u32] { ir.put_word_le(mut code, word) }
+    take code
+}
+
+// host_io(sret, ctx, 239, 0, operand, mode, site 0) with the Direct
+// arguments lent as operand words at rsp+0x28. Mode 0 passes
+// [bytes, 8, storage, grant] and rewrites the Outcome as the three-word
+// Allocation at the saved out pointer: Capacity (error 2) carries
+// requested in value and available in written, never a failure.
+// The other modes pass [rdi, rsi] and return Outcome.value.
+fn resource_io_adapter(mode: u8) -> Bytes {
+    let alloc = mode == 0u8
+    let mut code = ir.dup(if alloc {
+        // Save out, then lend [bytes, 8, storage, grant].
+        b"\x48\x83\xec\x58\x48\x89\x7c\x24\x48\x48\x89\x74\x24\x28\x48\xc7\x44\x24\x30\x08\x00\x00\x00\x48\x89\x54\x24\x38\x48\x89\x4c\x24\x40"
+    } else {
+        b"\x48\x83\xec\x38\x48\x89\x7c\x24\x28\x48\x89\x74\x24\x30"
+    })
+    // site, sret, Context, op 239, handle 0, operand, mode
+    ir.put_bytes(mut code, b"\x48\xc7\x04\x24\x00\x00\x00\x00\x48\x8d\x7c\x24\x08\x4c\x89\xf6")
+    ir.put_bytes(mut code, b"\xba\xef\x00\x00\x00\x31\xc9\x4c\x8d\x44\x24\x28\x41\xb9")
+    let m: u32 = int.widen(mode)
+    ir.put_word_le(mut code, m)
+    ir.put_bytes(mut code, b"\xff\x15\x00\x00\x00\x00\x48\x8b\x44\x24\x08")
+    if !alloc {
+        ir.put_bytes(mut code, b"\x48\x83\xc4\x38\x31\xd2\xc3")
         return take code
     }
-    // rdi = out, r9 = grant, r8 = storage, rdx = bytes, rcx = alignment, rsi = Context.
-    let mut code = b"\x49\x89\xc9\x49\x89\xd0\x48\x89\xf2\xb9\x08\x00\x00\x00\x4c\x89\xf6"
-    ir.put_bytes(mut code, task_causes_drop())
+    // rdi = out, rcx = error, rsi = written. Success: (value, 0, 0).
+    // Otherwise: (0, value, written).
+    ir.put_bytes(mut code, b"\x48\x8b\x7c\x24\x48\x48\x8b\x4c\x24\x10\x48\x8b\x74\x24\x18\x31\xd2")
+    ir.put_bytes(mut code, b"\x48\x85\xc9\x74\x07\x48\x89\xc2\x31\xc0\xeb\x02\x31\xf6")
+    ir.put_bytes(mut code, b"\x48\x89\x07\x48\x89\x57\x08\x48\x89\x77\x10\x48\x89\xf8")
+    ir.put_bytes(mut code, b"\x48\x83\xc4\x58\x31\xd2\xc3")
     take code
 }
 
@@ -579,6 +636,20 @@ fn provider_adapter(arm: bool, n: u64) -> Bytes {
         b"\xff\x15\x00\x00\x00\x00\x0f\xb6\x50\x18\x48\x83\xc4\x38\x85\xd2\x74\x05\xba\xff\x00\x00\x00\xc3",
     )
     take code
+}
+
+fn foreign_cleanup_adapter(arm: bool) -> Bytes {
+    if arm {
+        let mut code: Bytes = ir.empty_list()
+        // Save fp/lr, shift (x0, x1, x2) up one register, x0 = Context, then call.
+        for word in [0xA9BF7BFDu32, 0xAA0203E3u32, 0xAA0103E2u32, 0xAA0003E1u32, 0xAA1C03E0u32,
+            0xD4200020u32, 0xF9400210u32, 0xD63F0200u32, 0xA8C17BFDu32, 0xAA1F03E1u32, 0xD65F03C0u32] {
+            ir.put_word_le(mut code, word)
+        }
+        return take code
+    }
+    // rcx = rdx, rdx = rsi, rsi = rdi, rdi = Context.
+    b"\x48\x89\xd1\x48\x89\xf2\x48\x89\xfe\x4c\x89\xf7\x48\x83\xec\x08\xff\x15\x00\x00\x00\x00\x48\x83\xc4\x08\x31\xd2\xc3"
 }
 
 fn provider_drop(arm: bool) -> Bytes {
