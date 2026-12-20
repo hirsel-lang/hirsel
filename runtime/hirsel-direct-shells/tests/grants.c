@@ -18,6 +18,10 @@ typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
+extern uint8_t hirsel_core_os_run_without_digest(Word *, Word, Word, Entry);
+extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
+extern void *hirsel_core_foreign_resolve(Word, const char *, const char *, const char *);
+extern Word hirsel_core_causes_take(Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
@@ -124,7 +128,65 @@ static uint8_t piped(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static unsigned foreign_entries, foreign_calls;
+
+static Word add_one(Word *args) {
+    foreign_calls++;
+    return args[0] + 1;
+}
+
+static uint8_t foreign_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    foreign_entries++;
+    assert(hirsel_core_entry_grant(cfg, 9, 0) == 10);
+    assert(hirsel_core_entry_grant(cfg, 12, 0) == 13);
+    assert(!hirsel_core_entry_grant(cfg, 12, 1));
+    assert(hirsel_core_foreign_resolve(ctx, NULL, "strlen", NULL));
+    Word call[5] = {(Word)add_one}, args[2] = {41}, result = 0;
+    assert(!hirsel_core_foreign_call(ctx, call, args, &result, 7) && result == 42);
+    call[4] = 1UL << 8; // waiting call
+    result = 0;
+    assert(!hirsel_core_foreign_call(ctx, call, args, &result, 8) && result == 42);
+    return 0;
+}
+
+static uint8_t tasks_only(Word ctx, Word cfg, Word out) {
+    (void)out;
+    assert(!hirsel_core_entry_grant(cfg, 12, 0));
+    assert(!hirsel_core_foreign_resolve(ctx, NULL, "strlen", NULL));
+    Word call[5] = {(Word)add_one}, args[2] = {41}, result = 99;
+    assert(hirsel_core_foreign_call(ctx, call, args, &result, 9) == 1 && result == 99);
+    Word cause = hirsel_core_causes_take(ctx);
+    assert(cause && ((Word *)cause)[3] == 9);
+    hirsel_core_causes_drop(cause);
+    return 0;
+}
+
+static void foreign_grants(void) {
+    const Word tasks = 1UL << 9, foreign = 1UL << 12;
+    Word params[][2] = {{9, 0}, {12, 0}, {12, 0}};
+    Word input[40] = {1048576, [5] = tasks | foreign, [7] = (Word)params, [8] = 2};
+    assert(!hirsel_core_os_run_without_digest(input, 0, 0, foreign_entry));
+    assert(!hirsel_core_os_run(input, 0, foreign_entry));
+    assert(foreign_entries == 2 && foreign_calls == 4);
+    for (Word count = 1; count <= 3; count++) {
+        input[8] = count;
+        input[5] = tasks | (count == 2 ? 1UL << 11 : foreign);
+        assert(hirsel_core_os_run_without_digest(input, 0, 0, foreign_entry) == 103);
+        assert(hirsel_core_os_run(input, 0, foreign_entry) == 103);
+    }
+    input[8] = 2;
+    input[5] = tasks | foreign | (1UL << 62);
+    assert(hirsel_core_os_run(input, 0, foreign_entry) == 103);
+    input[8] = 1;
+    input[5] = tasks;
+    assert(!hirsel_core_os_run_without_digest(input, 0, 0, tasks_only));
+    assert(!hirsel_core_os_run(input, 0, tasks_only));
+    assert(foreign_entries == 2 && foreign_calls == 4);
+}
+
 int main(void) {
+    foreign_grants();
     struct sigaction ignore = {.sa_handler = SIG_IGN};
     assert(!sigaction(SIGINT, &ignore, NULL) && !sigaction(SIGTERM, &ignore, NULL));
     static const Word ops[10] = {[3] = (Word)add};
@@ -182,5 +244,5 @@ int main(void) {
         assert(!hirsel_core_os_run_with_sources(streams, 0, 0, piped) && entered == 4 + streams[8]);
     char got[3] = {0};
     assert(read(pipe_fds[0], got, sizeof got) == 2 && !memcmp(got, "ok", 2));
-    puts("Scoped Process, Telemetry and Sim Stdin grants, cancellation, signals and refusals passed");
+    puts("Foreign, scoped Process, Telemetry and Sim Stdin grants, cancellation, signals and refusals passed");
 }
