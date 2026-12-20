@@ -63,6 +63,41 @@ fn listing() -> String {
     out
 }
 
+fn call_listing() -> String {
+    let lines: List[String] = [
+        "     200:\tpush   %rbp",
+        "     201:\tmov    %rsp,%rbp",
+        // Before the first call: entry.
+        "     204:\tmov    %rdi,-0x8(%rbp)",
+        "     208:\tmov    %rsi,%rbx",
+        "     20b:\tcall   300 <g>",
+        // The result, then a copy of the copy.
+        "     210:\tmov    %rax,%r12",
+        "     213:\tmov    %r12,%r13",
+        // Argument set-up; a slot store between is no argument.
+        "     216:\tmov    -0x10(%rbp),%rdi",
+        "     21a:\tmov    %r13,%rsi",
+        "     21d:\tmov    %rbx,0x8(%rsp)",
+        "     222:\tcall   300 <g>",
+        // The call's status check keeps the result in view.
+        "     223:\ttest   %rdx,%rdx",
+        "     225:\tjne    240 <f+0x40>",
+        "     227:\tmov    %rax,-0x18(%rbp)",
+        "     22b:\ttest   %rax,%rax",
+        "     22e:\tje     240 <f+0x40>",
+        // A run ending in ret: exit, though %rdx is an argument register.
+        "     230:\tmov    -0x18(%rbp),%rax",
+        "     234:\tmov    %rax,%rdx",
+        "     237:\tpop    %rbp",
+        "     238:\tret",
+        // An argument register written with no call after it is body.
+        "     240:\tmov    %rdx,%rcx",
+    ]
+    let mut out = string.new()
+    string.join(mut out, lines, "\n")
+    out
+}
+
 fn image() -> census.Image {
     let fs = result.unwrap(census.functions(DWARF))
     result.unwrap(census.scan(listing(), fs))
@@ -110,6 +145,49 @@ fn subprograms_become_sorted_ranges_and_overlaps_are_refused() -> Result[(), Str
     Ok(())
 }
 
+// `.dynsym` comes first and would overlap; only `.symtab` counts. Sizes over 99999 print as hex.
+const SYMTAB: String =
+    "\nSymbol table '.dynsym' contains 2 entries:\n   Num:    Value          Size Type    Bind   Vis      Ndx Name\n     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND \n     1: 0000000000000150   256 FUNC    GLOBAL DEFAULT   13 dynfn\n\nSymbol table '.symtab' contains 11 entries:\n   Num:    Value          Size Type    Bind   Vis      Ndx Name\n     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND \n     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND printf\n     2: 0000000000000120    16 FUNC    LOCAL  DEFAULT   13 run_alias\n     3: 0000000000000158     8 FUNC    GLOBAL DEFAULT   13 memcpy_alias\n     4: 0000000000000158     8 FUNC    GLOBAL DEFAULT   13 memcpy\n     5: 0000000000000170     0 FUNC    LOCAL  DEFAULT   13 stub\n     6: 00000000000001a0    16 FUNC    LOCAL  DEFAULT   13 lock\n     7: 0000000000000180    32 FUNC    LOCAL  DEFAULT   13 lock\n     8: 00000000000001b0     8 OBJECT  LOCAL  DEFAULT   15 table\n     9: 0000000000000200 0x40 FUNC    GLOBAL DEFAULT   13 big\n    10: 000000000000013c     8 FUNC    LOCAL  DEFAULT   13 straddle\n"
+
+@test
+fn symbol_table_functions_are_the_sized_ranges_outside_debug_ones() -> Result[(), String] {
+    let debug = result.unwrap(census.functions(DWARF))
+    // run_alias lies inside `run` and straddle crosses its end; memcpy ends where the closure
+    // ends, so touches nothing. Equal names at two addresses stay two functions.
+    let want = census.Symbols(
+        funcs: [
+            census.Func(name: "memcpy=memcpy_alias", low: 0x158u64, end: 0x160u64),
+            census.Func(name: "lock", low: 0x180u64, end: 0x1a0u64),
+            census.Func(name: "lock", low: 0x1a0u64, end: 0x1b0u64),
+            census.Func(name: "big", low: 0x200u64, end: 0x240u64),
+        ],
+        zero_size: 1u64,
+        in_debug: 2u64,
+    )
+    if census.symbols(SYMTAB, debug) != Ok(want) {
+        return Error(string.from("runtime symbols differ"))
+    }
+    let overlap = swap(SYMTAB, "00000000000001a0    16", "000000000000019f    16")
+    match census.symbols(overlap, debug) {
+        Ok(_) => return Error(string.from("overlapping symbols accepted")),
+        Error(e) => if !string.contains(e, "overlaps") {
+            return Error("overlap refused for \(e)")
+        },
+    }
+    let (dynamic, _) = result.unwrap(string_split(SYMTAB, "\nSymbol table '.symtab'"))
+    if census.symbols(dynamic, debug) != Ok(census.no_symbols()) {
+        return Error(string.from("a dump without .symtab gave runtime symbols"))
+    }
+    Ok(())
+}
+
+fn string_split(s: String, at: String) -> Result[(String, String), String] {
+    match string.split_once(s, at) {
+        Some((a, b)) => Ok((string.from(a), string.from(b))),
+        None => Error("no \(at)"),
+    }
+}
+
 @test
 fn chains_need_two_adjacent_pairs_on_one_register_and_only_functions_count() -> Result[(), String] {
     let img = image()
@@ -149,6 +227,29 @@ fn chains_need_two_adjacent_pairs_on_one_register_and_only_functions_count() -> 
     }
     if census.closure_bodies(img) != 1u64 {
         return Error(string.from("closure bodies differ"))
+    }
+    // Causes, read off the call-shaped listing below line by line.
+    let calls = result
+        .unwrap(census.scan(call_listing(), [census.Func(name: "f", low: 0x200u64, end: 0x250u64)]))
+    let (stack, copies) = census.cause_counts(calls)
+    // entry, exit, call_arg, call_result, move_chain, body
+    if stack != [1u64, 1u64, 1u64, 1u64, 0u64, 1u64] {
+        return Error(string.from("stack causes differ"))
+    }
+    if copies != [1u64, 1u64, 1u64, 1u64, 1u64, 1u64] {
+        return Error(string.from("copy causes differ"))
+    }
+    // The chain listing has no call: its one run ending in `ret` holds an exit copy.
+    let causes: List[
+        (u64, census.Cause),
+    ] = [(0x128u64, Body), (0x12cu64, Body), (0x13du64, Exit), (0x156u64, Body)]
+    for (at, want_cause) in causes {
+        let Some(m) = census.mark_at(img.marks, at) else {
+            return Error("no mark at \(at)")
+        }
+        if m.cause != want_cause {
+            return Error("cause at \(at) differs")
+        }
     }
     let reversed = swap(listing(), "     156:\tmov    %rdi,%rsi", "     151:\tmov    %rdi,%rsi")
     if result.is_ok(census.scan(reversed, img.funcs)) {
@@ -225,6 +326,61 @@ fn only_executable_loads_map_file_offsets_to_addresses() -> Result[(), String] {
     Ok(())
 }
 
+// An ELF64 header and one SHT_NOTE section at 0x40: an ABI-tag note named GNU (type 1), then
+// the build ID note (type 3) whose four bytes are `id`.
+fn noted(id: u64) -> Bytes {
+    let mut b: Bytes = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 2u8, 1u8, 1u8]
+    while list.len(b) < 0x28u64 {
+        list.push(mut b, 0u8)
+    }
+    put(mut b, 0x80u64, 8u64)
+    while list.len(b) < 0x3au64 {
+        list.push(mut b, 0u8)
+    }
+    put(mut b, 64u64, 2u64)
+    put(mut b, 1u64, 2u64)
+    while list.len(b) < 0x40u64 {
+        list.push(mut b, 0u8)
+    }
+    for (kind, desc) in [(1u64, 0x01020304u64), (3u64, id)] {
+        put(mut b, 4u64, 4u64)
+        put(mut b, 4u64, 4u64)
+        put(mut b, kind, 4u64)
+        put(mut b, 0x00554e47u64, 4u64)
+        put(mut b, desc, 4u64)
+    }
+    while list.len(b) < 0x80u64 {
+        list.push(mut b, 0u8)
+    }
+    put(mut b, 0u64, 4u64)
+    put(mut b, 7u64, 4u64)
+    // sh_flags, sh_addr; sh_offset, sh_size; sh_link..sh_entsize.
+    for v in [0u64, 0u64, 0x40u64, 40u64, 0u64, 0u64, 0u64] {
+        put(mut b, v, 8u64)
+    }
+    b
+}
+
+@test
+fn a_debug_file_matches_its_image_only_by_build_id() -> Result[(), String] {
+    // Little-endian 0xefbeadde is the bytes de ad be ef.
+    if census.build_id(noted(0xefbeaddeu64)) != Ok(Some(string.from("deadbeef"))) {
+        return Error(string.from("build ID differs"))
+    }
+    if census.matched_debug(noted(0xefbeaddeu64), noted(0xefbeaddeu64))
+        != Ok(string.from("deadbeef")) {
+        return Error(string.from("a matching debug file refused"))
+    }
+    if result.is_ok(census.matched_debug(noted(0xefbeaddeu64), noted(0xefbeaddfu64))) {
+        return Error(string.from("a debug file of another build accepted"))
+    }
+    // The program-header image carries no note section, so it has no build ID to match.
+    if census.build_id(elf()) != Ok(None) || result.is_ok(census.matched_debug(elf(), elf())) {
+        return Error(string.from("an image without a build ID matched"))
+    }
+    Ok(())
+}
+
 // File offset o lies at address o + 0x100.
 fn segs() -> List[census.Segment] {
     [census.Segment(offset: 0u64, vaddr: 0x100u64, size: 0x100u64)]
@@ -257,12 +413,14 @@ const META: String =
 @test
 fn samples_attribute_through_the_segment_and_unresolved_ones_stay_apart() -> Result[(), String] {
     let img = image()
-    let t = result.unwrap(census.tally(script(), META, "app", segs(), img))
+    let none = census.no_symbols()
+    let t = result.unwrap(census.tally(script(), META, "app", segs(), img, none))
     let w = model.census.Weight(
         event: "cycles:u",
         period: 1000u64,
         samples: 10u64,
         attributed: 6u64,
+        runtime: 0u64,
         unresolved: 4u64,
         lost: 2u64,
         throttles: 1u64,
@@ -270,9 +428,35 @@ fn samples_attribute_through_the_segment_and_unresolved_ones_stay_apart() -> Res
     if t.weight != w {
         return Error(string.from("weight differs"))
     }
+    // A runtime symbol over [0x140, 0x148) takes the sample past `run`; one over the other
+    // object's offset takes nothing, since that sample is not in the image.
+    let rt = census.Symbols(
+        funcs: [
+            census.Func(name: "lock", low: 0x140u64, end: 0x148u64),
+            census.Func(name: "other", low: 0x1334u64, end: 0x1340u64),
+        ],
+        zero_size: 0u64,
+        in_debug: 0u64,
+    )
+    let r = result.unwrap(census.tally(script(), META, "app", segs(), img, rt))
+    if (r.weight.attributed, r.weight.runtime, r.weight.unresolved) != (6u64, 1u64, 3u64) {
+        return Error(string.from("the runtime split differs"))
+    }
+    if r.by_runtime != [1u64, 0u64] {
+        return Error(string.from("per-symbol samples differ"))
+    }
+    // 0x128 is a body stack store and 0x12e a body copy, both in `run`.
+    let body: List[u64] = [0u64, 0u64, 0u64, 0u64, 0u64, 1u64]
+    if t.stack_by_cause != body || t.copies_by_cause != body {
+        return Error(string.from("sampled causes differ"))
+    }
+    if t.stack_by_func != [1u64, 0u64] || t.copies_by_func != [1u64, 0u64] {
+        return Error(string.from("per-function movement samples differ"))
+    }
     // perf prints only nonzero counters; an unthrottle alone is no throttle.
     let quiet = swap(META, "            THROTTLE events:          1  ( 2.5%)\n", "")
-    if result.unwrap(census.tally(script(), quiet, "app", segs(), img)).weight.throttles != 0u64 {
+    if result.unwrap(census.tally(script(), quiet, "app", segs(), img, none)).weight.throttles
+        != 0u64 {
         return Error(string.from("an unthrottle counted as a throttle"))
     }
     if (t.chain, t.stack, t.copies, t.closures) != (2u64, 1u64, 1u64, 1u64) {
@@ -310,7 +494,7 @@ fn samples_attribute_through_the_segment_and_unresolved_ones_stay_apart() -> Res
         ),
     ]
     for (s, m, why) in refusals {
-        match census.tally(s, m, "app", segs(), img) {
+        match census.tally(s, m, "app", segs(), img, none) {
             Ok(_) => return Error("accepted evidence that should be refused for \(why)"),
             Error(e) => if !string.contains(e, why) {
                 return Error("refused for \(e), not \(why)")

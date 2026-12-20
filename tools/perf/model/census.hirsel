@@ -42,24 +42,32 @@ fn digest(s: String) -> bool {
         && wire.is_hex(string.slice(s, 7u64, 71u64), 64u64)
 }
 
-pub type Kind: key = Dispatch | Spills | Captures
+/// What a census looks at: compare dispatch, stack and register traffic, closure captures, and
+/// the native runtime the image links beside its Hirsel code.
+pub type Kind: key = Dispatch | Spills | Captures | Runtime
 
 pub fn kinds() -> List[Kind] {
-    [Dispatch, Spills, Captures]
+    [Dispatch, Spills, Captures, Runtime]
 }
+
+/// Which part of a weight a sampled subset is drawn from: its Hirsel-attributed samples or its
+/// runtime-attributed ones.
+pub type Share: key = Hirsel | Native
 
 pub type Basis: key = Static | Dynamic | Unavailable
 
-/// One sampled event of a run. Every recorded sample landed either in a function the image's
-/// debug information names (`attributed`) or anywhere else (`unresolved`: outside every
-/// function range, outside the image, or where ranges disagree). `lost` samples were dropped
-/// by the kernel buffer and `throttles` counts the episodes in which the kernel stopped
-/// sampling; neither is part of `samples`, and the samples a throttle cost are not known.
+/// One sampled event of a run. Every recorded sample landed in exactly one of three places: a
+/// Hirsel function the image's debug information names (`attributed`), a native runtime
+/// function only the image's symbol table names (`runtime`), or anywhere else (`unresolved`:
+/// outside every range, outside the image, kernel addresses). `lost` samples were dropped by
+/// the kernel buffer and `throttles` counts the episodes in which the kernel stopped sampling;
+/// neither is part of `samples`, and the samples a throttle cost are not known.
 pub type Weight: key {
     event: String,
     period: u64,
     samples: u64,
     attributed: u64,
+    runtime: u64,
     unresolved: u64,
     lost: u64,
     throttles: u64
@@ -69,20 +77,20 @@ pub type Weight: key {
 ///
 /// - `Counted(metric, n)`: n sites or instructions in the binary's code.
 /// - `Exact(metric, n)`: n events over the whole process, from a counting instrument.
-/// - `Sampled(w, metric, n)`: n of `w`'s attributed samples landed on the metric's
+/// - `Sampled(w, share, metric, n)`: n of `w`'s samples in `share` landed on the metric's
 ///   instructions. It is a share of samples, not a number of executions.
 /// - `Gap(metric, reason)`: the metric cannot be observed with the tooling at hand.
 pub type Observed: key =
     Counted(String, u64)
     | Exact(String, u64)
-    | Sampled(Weight, String, u64)
+    | Sampled(Weight, Share, String, u64)
     | Gap(String, String)
 
 pub fn basis(o: Observed) -> Basis {
     match o {
         Counted(_, _) => Static,
         Exact(_, _) => Dynamic,
-        Sampled(_, _, _) => Dynamic,
+        Sampled(_, _, _, _) => Dynamic,
         Gap(_, _) => Unavailable,
     }
 }
@@ -91,7 +99,7 @@ pub fn metric(o: Observed) -> String {
     match o {
         Counted(m, _) => clone(m),
         Exact(m, _) => clone(m),
-        Sampled(w, m, _) => "\(w.event)/\(m)",
+        Sampled(w, _, m, _) => "\(w.event)/\(m)",
         Gap(m, _) => clone(m),
     }
 }
@@ -112,7 +120,7 @@ pub type CensusError: key =
     | NoWorkload
     | Unnamed(Kind)
     | NoPeriod(String)
-    | Unpartitioned(String, u64, u64, u64)
+    | Unpartitioned(String, u64, u64, u64, u64)
     | OverAttributed(String, String, u64, u64)
     | NoReason(String)
     | Uncovered(Kind)
@@ -122,11 +130,15 @@ pub fn check_weight(w: Weight) -> Result[(), CensusError] {
     if w.period == 0u64 {
         return Error(NoPeriod(clone(w.event)))
     }
-    match int.checked_add(w.attributed, w.unresolved) {
+    let split = Unpartitioned(clone(w.event), w.samples, w.attributed, w.runtime, w.unresolved)
+    let Some(placed) = int.checked_add(w.attributed, w.runtime) else {
+        return Error(split)
+    }
+    match int.checked_add(placed, w.unresolved) {
         Some(n) => if n != w.samples {
-            return Error(Unpartitioned(clone(w.event), w.samples, w.attributed, w.unresolved))
+            return Error(split)
         },
-        None => return Error(Unpartitioned(clone(w.event), w.samples, w.attributed, w.unresolved)),
+        None => return Error(split),
     }
     Ok(())
 }
@@ -137,13 +149,17 @@ pub fn check_cell(c: Cell) -> Result[(), CensusError] {
         return Error(Unnamed(c.kind))
     }
     match c.observed {
-        Sampled(w, m, n) => {
+        Sampled(w, share, m, n) => {
             check_weight(w)?
             if string.byte_len(m) == 0u64 {
                 return Error(Unnamed(c.kind))
             }
-            if n > w.attributed {
-                return Error(OverAttributed(clone(w.event), clone(m), n, w.attributed))
+            let pool = match share {
+                Hirsel => w.attributed,
+                Native => w.runtime,
+            }
+            if n > pool {
+                return Error(OverAttributed(clone(w.event), clone(m), n, pool))
             }
         },
         Gap(_, why) => if string.byte_len(string.trim(why)) == 0u64 {
