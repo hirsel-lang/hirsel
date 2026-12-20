@@ -1,0 +1,759 @@
+// The nightly VOPR's evidence tool, run by tools/nightly-vopr.sh with the root directory
+// granted and absolute paths:
+//
+//   vopr slice LISTED NIGHT SHARD SHARDS --inventory PATH
+//     Print one shard's laws for the night (YYYY-MM-DD) and, when it has any, write its
+//     inventory: its laws and the canary.
+//   vopr pack RUN MANIFEST
+//     Make a shard's night directory self-contained: its manifest and the recordings of
+//     laws with a retained tape.
+//   vopr failure RUN PHASE STATUS HEAD TAIL -- COMMAND...
+//     Keep a failed step: its command, exit status and stderr excerpt (HEAD holds its first
+//     50 lines, TAIL its last 200 after those) in RUN/failures.jsonl.
+//   vopr verdict NIGHT SHARDS COMMIT [DIRECTORY]... [--build-log PATH] [--build-failed]
+//       [--summary PATH]
+//     Join the shards' directories into NIGHT, group its failures and append its receipt
+//     to receipts.ndjson beside it; exit with the night's status. --summary appends the
+//     case-coverage table (the workflow's step summary).
+//   vopr history PREVIOUS TONIGHT NIGHT
+//     Print the failure history after tonight.
+
+type Host {
+    root: Dir,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+}
+
+fn rel(p: String) -> Result[String, String] {
+    match string.strip_prefix(p, "/") {
+        Some(r) => {
+            if string.is_empty(r) {
+                return Error("the root directory is not a night path")
+            }
+            Ok(string.from(r))
+        },
+        None => Error("\(p): not an absolute path"),
+    }
+}
+
+fn parent(p: String) -> String {
+    match string.rfind(p, "/") {
+        Some(at) => string.from(string.slice(p, 0, at)),
+        None => string.new(),
+    }
+}
+
+fn base(p: String) -> String {
+    match string.rfind(p, "/") {
+        Some(at) => string.from(string.slice(p, at + 1, string.byte_len(p))),
+        None => string.from(p),
+    }
+}
+
+fn say(h: Host, line: String) waits {
+    let _ = stderr.write_line(h.err, line)
+}
+
+fn kind(h: Host, p: String) -> Option[Kind] waits {
+    let Ok(r) = rel(p) else {
+        return None
+    }
+    match std.dir.stat(h.root, r) {
+        Ok(st) => Some(st.kind),
+        Error(_) => None,
+    }
+}
+
+fn exists(h: Host, p: String) -> bool waits {
+    option.is_some(kind(h, p))
+}
+
+fn is_file(h: Host, p: String) -> bool waits {
+    match kind(h, p) {
+        Some(File) => true,
+        _ => false,
+    }
+}
+
+fn is_dir(h: Host, p: String) -> bool waits {
+    match kind(h, p) {
+        Some(Directory) => true,
+        _ => false,
+    }
+}
+
+fn read_bytes(h: Host, p: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(h.root, mut data, rel(p)?) ?=> |_| "\(p): cannot read"
+    Ok(take data)
+}
+
+fn read(h: Host, p: String) -> Result[String, String] waits {
+    let data = read_bytes(h, p)?
+    Ok(string.lossy_utf8(data))
+}
+
+// A file that may be absent: None when it is not a file.
+fn read_opt(h: Host, p: String) -> Option[Result[String, String]] waits {
+    if !is_file(h, p) {
+        return None
+    }
+    Some(read(h, p))
+}
+
+fn write(h: Host, p: String, content: String) -> Result[(), String] waits {
+    std.file.write(h.root, rel(p)?, string.as_bytes(content)) ?=> |_| "\(p): cannot write"
+    Ok(())
+}
+
+fn append(h: Host, p: String, content: String) -> Result[(), String] waits {
+    let mut f = std.file.open(h.root, rel(p)?, Append) ?=> |_| "\(p): cannot open"
+    std.file.write_all(mut f, string.as_bytes(content)) ?=> |_| "\(p): cannot append"
+    std.file.close(take f) ?=> |_| "\(p): cannot close"
+    Ok(())
+}
+
+fn make_dirs(h: Host, p: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(h.root, rel(p)?) ?=> |_| "\(p): cannot create"
+    Ok(())
+}
+
+fn names(h: Host, p: String) -> Result[List[String], String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(h.root, mut entries, Some(rel(p)?)) ?=> |_| "\(p): cannot list"
+    let mut out: List[String] = list.new()
+    for e in entries {
+        list.push(mut out, clone(e.name))
+    }
+    Ok(out)
+}
+
+// Copies a file. The nightly script marks recordings and replay images executable, since
+// a program may not create executables.
+fn copy_file(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let data = read_bytes(h, from)?
+    std.file.write(h.root, rel(to)?, data) ?=> |_| "\(to): cannot write"
+    Ok(())
+}
+
+fn copy_tree(h: Host, from: String, to: String) -> Result[(), String] waits {
+    make_dirs(h, to)?
+    let source = std.dir.narrow(h.root, rel(from)?) ?=> |_| "\(from): cannot open"
+    let dest = std.dir.narrow(h.root, rel(to)?) ?=> |_| "\(to): cannot open"
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 1048576, bytes: 68719476736)
+    let _ = std.dir.copy_tree(source, dest, limits, mut scratch)
+        ?=> |_| "cannot copy \(from) to \(to)"
+    Ok(())
+}
+
+// Copies a shard's file or directory into the night, which must not have it yet.
+fn copy_new(h: Host, from: String, to: String) -> Result[(), String] waits {
+    if exists(h, to) {
+        return Error("two shards wrote \(base(to))")
+    }
+    if is_dir(h, from) {
+        return copy_tree(h, from, to)
+    }
+    copy_file(h, from, to)
+}
+
+fn gunzip(data: Bytes) -> Result[String, String] {
+    let mut out: Bytes = list.new()
+    std.flate.decode(mut out, Gzip, data, 17179869184) ?=> |_| "not a gzip stream"
+    Ok(string.lossy_utf8(out))
+}
+
+// One evidence file's rows: none when absent, those before the first unreadable line.
+fn evidence(h: Host, p: String) -> Evidence waits {
+    if !is_file(h, p) {
+        return no_evidence()
+    }
+    let text = if string.ends_with(p, ".gz") {
+        match read_bytes(h, p) {
+            Ok(data) => gunzip(data),
+            Error(why) => Error(take why),
+        }
+    } else {
+        read(h, p)
+    }
+    match text {
+        Ok(t) => {
+            let (rs, error) = rows(t)
+            Evidence(rows: take rs, error: take error)
+        },
+        Error(why) => Evidence(rows: list.new(), error: Some(clone(why))),
+    }
+}
+
+fn batch_names(h: Host, run: String) -> List[String] waits {
+    let mut out: List[String] = list.new()
+    if let Ok(all) = names(h, run) {
+        for name in all {
+            if string.ends_with(name, ".jsonl.gz") {
+                list.push(mut out, clone(name))
+            }
+        }
+    }
+    out
+}
+
+fn gather(h: Host, run: String) -> Night waits {
+    let mut batches: List[Batch] = list.new()
+    for name in batch_names(h, run) {
+        list.push(mut batches, Batch(name: clone(name), evidence: evidence(h, "\(run)/\(name)")))
+    }
+    let inventory = match read_opt(h, "\(run)/inventory") {
+        Some(Ok(t)) => Some(take t),
+        _ => None,
+    }
+    Night(
+        manifest_name: "manifest.json",
+        manifest: read_opt(h, "\(run)/manifest.json"),
+        inventory: take inventory,
+        prepare: evidence(h, "\(run)/prepare.jsonl"),
+        declarations: if exists(h, "\(run)/probe-declarations.json") {
+            Some(read(h, "\(run)/probe-declarations.json"))
+        } else {
+            None
+        },
+        batches: take batches,
+        cross_build: evidence(h, "\(run)/cross-build.jsonl"),
+        ace: read_opt(h, "\(run)/ace.json"),
+        focused: exists(h, "\(run)/focused"),
+        build_log: read_opt(h, "\(run)/build.log"),
+        second_witness: evidence(h, "\(run)/second-witness.jsonl"),
+        runner_events: evidence(h, "\(run)/runner-events-witness.jsonl"),
+        negative: evidence(h, "\(run)/negative.jsonl"),
+    )
+}
+
+// Keeps a failing row's SEM-8 tape below run/tapes, from the batch's tapes beside it.
+fn retain_tape(h: Host, run: String, receipt: String, tape: Value) -> Result[String, String] waits {
+    let Str(name) = tape else {
+        return Error("\(receipt): invalid tape name \(compact(tape))")
+    }
+    if !tape_name_ok(name) {
+        return Error("\(receipt): invalid tape name '\(name)'")
+    }
+    let batch = match string.strip_suffix(receipt, ".jsonl.gz") {
+        Some(b) => string.from(b),
+        None => clone(receipt),
+    }
+    let source = "\(run)/\(batch).tapes/\(name)"
+    let st = std.dir.stat(h.root, rel(source)?) ?=> |_| "\(source): no such tape"
+    if st.size == 0 {
+        return Error("\(source): empty tape")
+    }
+    make_dirs(h, "\(run)/tapes/\(batch)")?
+    copy_file(h, source, "\(run)/tapes/\(batch)/\(name)")?
+    Ok("tapes/\(batch)/\(name)")
+}
+
+fn hint(h: Host, run: String, law: String, tape: String) -> Result[String, String] waits {
+    let manifest = read(h, "\(run)/manifest.json")?
+    let Arr(laws) = parse(manifest)? else {
+        return Error("the manifest is not a list")
+    }
+    let mut recording: Option[String] = None
+    for entry in laws {
+        if str_is(field(entry, "law"), law) {
+            recording = str_field(entry, "recording")
+        }
+    }
+    let Some(r) = recording else {
+        return Error("missing recording image")
+    }
+    let source = "\(run)/\(r)"
+    let digest = std.sha256.hex(read_bytes(h, source)?)
+    let image = "\(run)/tapes/images/\(digest)"
+    if !is_file(h, image) {
+        make_dirs(h, "\(run)/tapes/images")?
+        copy_file(h, source, image)?
+    }
+    Ok(replay_hint(image, "\(run)/\(tape)"))
+}
+
+// Writes run/failure-groups.jsonl and returns the groups' status (group_status).
+fn publish(
+    h: Host,
+    run: String,
+    not_run: bool,
+    reds: List[Value],
+    negatives: List[Value],
+) -> Result[u64, String] waits {
+    let nights = parent(run)
+    let mut previous: List[String] = list.new()
+    for name in names(h, nights)? {
+        let report = "\(nights)/\(name)/failure-groups.jsonl"
+        if "\(nights)/\(name)" != run && is_file(h, report) {
+            for k in previous_keys(read(h, report)?) {
+                list.push(mut previous, clone(k))
+            }
+        }
+    }
+    let mut files: List[(String, bool)] = list.new()
+    if is_file(h, "\(run)/prepare.jsonl") {
+        list.push(mut files, ("prepare.jsonl", false))
+    }
+    for name in batch_names(h, run) {
+        list.push(mut files, (clone(name), true))
+    }
+    let mut receipts: List[Receipt] = list.new()
+    for (name, batch) in files {
+        let ev = evidence(h, "\(run)/\(name)")
+        if let Some(why) = ev.error {
+            return Error("\(name): \(why)")
+        }
+        let mut tapes: List[Option[Result[String, String]]] = list.new()
+        for row in ev.rows {
+            if counted(row, true) && has(row, "sem8_tape") {
+                let kept = retain_tape(h, run, name, field(row, "sem8_tape"))
+                if let Error(why) = kept {
+                    say(h, "\(run)/\(name): could not retain tape: \(why)")
+                }
+                list.push(mut tapes, Some(take kept))
+            } else {
+                list.push(mut tapes, None)
+            }
+        }
+        list.push(
+            mut receipts,
+            Receipt(name: clone(name), batch: batch, rows: clone(ev.rows), tapes: take tapes),
+        )
+    }
+    let mut g = group_receipts(receipts, true, reds, not_run, negatives)
+    for (receipt, text) in g.messages {
+        if string.is_empty(receipt) {
+            say(h, "\(run): \(text)")
+        } else {
+            say(h, "\(run)/\(receipt): \(text)")
+        }
+    }
+    for i in 0u64 .. list.len(g.slots) {
+        let mut tape: Option[String] = None
+        let mut seed = Null
+        for (k, v) in g.slots[i].sample {
+            if k == "sem8_tape" {
+                if let Str(t) = v {
+                    tape = Some(clone(t))
+                }
+            }
+            if k == "seed" {
+                seed = clone(v)
+            }
+        }
+        let Some(t) = tape else {
+            continue
+        }
+        let Arr(parts) = clone(g.slots[i].key) else {
+            continue
+        }
+        let law = match parts[0] {
+            Str(x) => clone(x),
+            other => compact(other),
+        }
+        let mut sample = clone(g.slots[i].sample)
+        match hint(h, run, law, t) {
+            Ok(command) => put(mut sample, "tape_replay_hint", s(command)),
+            Error(why) => {
+                g.artifact_error = true
+                say(h, "\(law) seed \(status_text(seed)): could not generate a replay hint: \(why)")
+                put(mut sample, "tape_replay_hint_error", s(why))
+            },
+        }
+        g.slots[i].sample = take sample
+    }
+    let report = render(g.slots, previous)
+    let d = std.dir.narrow(h.root, rel(run)?) ?=> |_| "\(run): cannot open"
+    std.file.replace(d, "failure-groups.jsonl", string.as_bytes(report))
+        ?=> |_| "\(run)/failure-groups.jsonl: cannot write"
+    for m in replay_messages(g.slots) {
+        say(h, m)
+    }
+    if g.empty_batches > 0 && g.canary_ok && !g.artifact_error {
+        say(h, "\(run): \(g.empty_batches) batch(es) returned no seeded results")
+    } else if g.not_run && g.canary_ok && !g.artifact_error {
+        say(h, "\(run): the sweep ran no batch; no seeds ran")
+    }
+    Ok(group_status(g))
+}
+
+fn now_utc(h: Host) -> String waits {
+    let mut out = string.new()
+    if let Some(t) = std.time.from_unix_ms(host.wall_ms(h.clock)) {
+        let _ = std.time.push_rfc3339(mut out, t, 0, 6)
+    }
+    match string.strip_suffix(out, "Z") {
+        Some(stem) => "\(stem)+00:00",
+        None => out,
+    }
+}
+
+// Appends the receipt unless the night already has one; returns the kept receipt's status.
+fn append_once(h: Host, p: String, receipt: Value) -> Result[u64, String] waits {
+    let held = std.file.open(h.root, rel(p)?, ReadWrite) ?=> |_| "\(p): cannot open"
+    let lock = match std.file.try_lock(take held) {
+        Ok(take l) => take l,
+        Error(_) => return Error("\(p): another verdict holds its lock"),
+    }
+    let (existing, error) = rows(read(h, p)?)
+    if let Some(why) = error {
+        return Error("\(p): \(why)")
+    }
+    for row in existing {
+        if same(field(row, "night"), field(receipt, "night")) {
+            let _ = std.file.unlock(take lock)
+            return Ok(option.unwrap_or(int_at(row, "status"), 2))
+        }
+    }
+    let mut f = std.file.open(h.root, rel(p)?, Append) ?=> |_| "\(p): cannot open"
+    std.file.write_all(mut f, string.as_bytes(line(receipt))) ?=> |_| "\(p): cannot append"
+    host.sync(mut f) ?=> |_| "\(p): cannot sync"
+    std.file.close(take f) ?=> |_| "\(p): cannot close"
+    let _ = std.file.unlock(take lock)
+    Ok(option.unwrap_or(int_at(receipt, "status"), 2))
+}
+
+// Summarizes the night, groups its failures past the build and appends its receipt.
+fn finish(
+    h: Host,
+    night: String,
+    commit: String,
+    phase: String,
+    status: u64,
+    failures: List[Value],
+    summary: Option[String],
+) -> Result[u64, String] waits {
+    let mut sum = summarize(gather(h, night), commit)
+    let focused = exists(h, "\(night)/focused")
+    let missing = negatives_missing(sum, focused)
+    if phase == "finished" && sum.workload_seeds == 0 {
+        list.push(mut sum.errors, "zero fresh seeds outside the canary")
+    }
+    let mut code = status
+    if phase == "finished" || phase == "sweep-failed" || phase == "sweep-not-run" {
+        match publish(h, night, phase == "sweep-not-run", probe_reds(sum, commit), sum.negatives) {
+            Ok(grouped) => {
+                if phase == "finished" && sum.workload_seeds > 0 && (grouped == 0 || grouped == 3) {
+                    let marker = if focused {
+                        "focused-complete"
+                    } else {
+                        "complete"
+                    }
+                    write(h, "\(night)/\(marker)", "")?
+                }
+                if grouped != 0 {
+                    code = grouped
+                }
+            },
+            Error(why) => list.push(mut sum.errors, "failure groups: \(why)"),
+        }
+    }
+    let final = night_status(phase, code, sum, focused, missing)
+    let stamp = Stamp(
+        night: base(night),
+        commit: clone(commit),
+        finished_utc: now_utc(h),
+        focused: focused,
+        full_sweep: !focused && is_file(h, "\(night)/complete") && sum.workload_seeds > 0,
+        phase: clone(phase),
+        status: final,
+    )
+    let kept = append_once(
+        h, "\(parent(night))/receipts.ndjson",
+        receipt(stamp, sum, failures, missing),
+    )?
+    if let Some(p) = summary {
+        let table = coverage_markdown(sum)
+        if !string.is_empty(table) {
+            append(h, p, table)?
+        }
+    }
+    Ok(kept)
+}
+
+fn join(
+    h: Host,
+    night: String,
+    dirs: List[String],
+    shards: u64,
+) -> Result[(String, u64, List[Value]), String] waits {
+    let mut states: List[Option[State]] = list.new()
+    for _ in 0u64 .. shards {
+        list.push(mut states, None)
+    }
+    let mut failures: List[Value] = list.new()
+    let mut inventory: List[String] = list.new()
+    let mut declarations: List[(String, Value)] = list.new()
+    let mut entries: List[(String, Value)] = list.new()
+    for d in dirs {
+        if !is_file(h, "\(d)/shard.json") {
+            say(h, "\(d): no shard state; the shard is lost")
+            continue
+        }
+        let st = read_state(read(h, "\(d)/shard.json")?)?
+        let shard = st.shard
+        if shard >= shards || option.is_some(states[shard]) {
+            return Error("\(d): unexpected shard \(shard)")
+        }
+        states[shard] = Some(take st)
+        let tag = "s\(shard)"
+        for name in names(h, d)? {
+            let from = "\(d)/\(name)"
+            let to = "\(night)/\(name)"
+            match placement(name) {
+                Copy => copy_new(h, from, to)?,
+                Append => append(h, to, read(h, from)?)?,
+                Tagged => {
+                    make_dirs(h, to)?
+                    copy_new(h, from, "\(to)/\(tag)")?
+                },
+                Failures => {
+                    for row in shard_failures(read(h, from)?, shard)? {
+                        list.push(mut failures, clone(row))
+                    }
+                },
+                Inventory => {
+                    for law in lines(read(h, from)?) {
+                        if !contains(inventory, law) {
+                            list.push(mut inventory, clone(law))
+                        }
+                    }
+                },
+                Declarations => {
+                    let Obj(fs) = parse(read(h, from)?)? else {
+                        return Error("\(from): not an object")
+                    }
+                    for (k, v) in fs {
+                        put(mut declarations, k, v)
+                    }
+                },
+                Focused => write(h, to, "")?,
+                Manifest => merge_manifest(mut entries, read(h, from)?, tag)?,
+                Skip => {},
+            }
+        }
+    }
+    if list.len(inventory) > 0 {
+        let mut text = string.new()
+        for law in inventory {
+            string.push(mut text, "\(law)\n")
+        }
+        write(h, "\(night)/inventory", text)?
+    }
+    if list.len(declarations) > 0 {
+        write(h, "\(night)/probe-declarations.json", line(Obj(take declarations)))?
+    }
+    if list.len(entries) > 0 {
+        let mut laws: List[Value] = list.new()
+        for (_, e) in entries {
+            list.push(mut laws, clone(e))
+        }
+        write(h, "\(night)/manifest.json", "\(pretty(Arr(take laws), 2))\n")?
+    }
+    let mut rows: List[Value] = list.new()
+    for st in states {
+        match st {
+            Some(x) => list.push(mut rows, clone(x.row)),
+            None => list.push(mut rows, Null),
+        }
+    }
+    write(h, "\(night)/shards.json", line(Arr(take rows)))?
+    let (phase, status) = joined_phase(states)?
+    sort_failures(mut failures)
+    Ok((phase, status, failures))
+}
+
+fn number(word: String) -> Result[u64, String] {
+    let Some(x) = as_int(Num(clone(word))) else {
+        return Error("\(word): not a count")
+    }
+    Ok(x)
+}
+
+fn usage() -> String {
+    "usage: vopr slice|pack|failure|verdict|history ... (see core/tools/vopr/main.hirsel)"
+}
+
+fn slice(h: Host, words: List[String]) -> Result[u64, String] waits {
+    if list.len(words) != 6 || words[4] != "--inventory" {
+        return Error(usage())
+    }
+    let Some(day) = day_of_year(words[1]) else {
+        return Error("\(words[1]): not a date")
+    }
+    let shards = number(words[3])?
+    if shards == 0 {
+        return Error("no shards")
+    }
+    let laws = shard_laws(lines(read(h, words[0])?), number(words[2])?, shards, day)
+    let mut text = string.new()
+    for law in laws {
+        string.push(mut text, "\(law)\n")
+    }
+    if list.len(laws) > 0 {
+        write(h, words[5], "\(text)\(CANARY)\n")?
+    }
+    stdout.write(h.out, text) ?=> |_| "cannot write stdout"
+    Ok(0)
+}
+
+fn pack(h: Host, words: List[String]) -> Result[u64, String] waits {
+    if list.len(words) != 2 {
+        return Error(usage())
+    }
+    let run = clone(words[0])
+    let manifest = clone(words[1])
+    let mut taped: List[String] = list.new()
+    for name in batch_names(h, run) {
+        let ev = evidence(h, "\(run)/\(name)")
+        if let Some(why) = ev.error {
+            return Error("\(name): \(why)")
+        }
+        taped_laws(mut taped, ev.rows)
+    }
+    let (text, copies) = pack_manifest(read(h, manifest)?, taped)?
+    for (recording, index) in copies {
+        make_dirs(h, "\(run)/recordings")?
+        copy_file(h, "\(parent(manifest))/\(recording)", "\(run)/recordings/\(index)")?
+    }
+    write(h, "\(run)/manifest.json", text)?
+    Ok(0)
+}
+
+fn failure(h: Host, words: List[String]) -> Result[u64, String] waits {
+    if list.len(words) < 7 || words[5] != "--" {
+        return Error(usage())
+    }
+    let run = clone(words[0])
+    make_dirs(h, run)?
+    let mut command: List[String] = list.new()
+    for i in 6u64 .. list.len(words) {
+        list.push(mut command, clone(words[i]))
+    }
+    let row = Obj([
+        ("phase", s(words[1])),
+        ("command", strs(command)),
+        ("exit_status", n(number(words[2])?)),
+        ("stderr_tail", s(excerpt(read(h, words[3])?, read(h, words[4])?, 4000))),
+    ])
+    append(h, "\(run)/failures.jsonl", line(row))?
+    Ok(0)
+}
+
+fn verdict(h: Host, words: List[String]) -> Result[u64, String] waits {
+    let mut positional: List[String] = list.new()
+    let mut build_log: Option[String] = None
+    let mut summary: Option[String] = None
+    let mut built = true
+    let mut i = 0u64
+    while i < list.len(words) {
+        let w = clone(words[i])
+        if w == "--build-failed" {
+            built = false
+        } else if w == "--build-log" || w == "--summary" {
+            let Some(value) = list.get(words, i + 1) else {
+                return Error(usage())
+            }
+            if w == "--build-log" {
+                build_log = Some(clone(value))
+            } else {
+                summary = Some(clone(value))
+            }
+            i = i + 1
+        } else {
+            list.push(mut positional, take w)
+        }
+        i = i + 1
+    }
+    if list.len(positional) < 3 {
+        return Error(usage())
+    }
+    let night = clone(positional[0])
+    let shards = number(positional[1])?
+    let commit = clone(positional[2])
+    let mut dirs: List[String] = list.new()
+    for j in 3u64 .. list.len(positional) {
+        list.push(mut dirs, clone(positional[j]))
+    }
+    std.dir.create_dir(h.root, rel(night)?) ?=> |_| "\(night): cannot create"
+    if let Some(log) = build_log {
+        if is_file(h, log) {
+            copy_file(h, log, "\(night)/build.log")?
+        }
+    }
+    let (phase, status, failures) = if built {
+        match join(h, night, dirs, shards) {
+            Ok(take joined) => take joined,
+            Error(why) => {
+                say(h, "\(night): could not join the shards: \(why)")
+                ("shard-lost", 2u64, list.new())
+            },
+        }
+    } else {
+        ("build", 2u64, list.new())
+    }
+    finish(h, night, commit, phase, status, failures, summary)
+}
+
+fn history_of(h: Host, words: List[String]) -> Result[u64, String] waits {
+    if list.len(words) != 3 {
+        return Error(usage())
+    }
+    let previous = if is_file(h, words[0]) {
+        read(h, words[0])?
+    } else {
+        string.new()
+    }
+    let tonight = if is_file(h, words[1]) {
+        read(h, words[1])?
+    } else {
+        string.new()
+    }
+    let text = history(previous, tonight, words[2])?
+    stdout.write(h.out, text) ?=> |_| "cannot write stdout"
+    Ok(0)
+}
+
+fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
+    let Some(command) = list.get(words, 0) else {
+        return Error(usage())
+    }
+    let mut rest: List[String] = list.new()
+    for i in 1u64 .. list.len(words) {
+        list.push(mut rest, clone(words[i]))
+    }
+    if command == "slice" {
+        return slice(h, rest)
+    }
+    if command == "pack" {
+        return pack(h, rest)
+    }
+    if command == "failure" {
+        return failure(h, rest)
+    }
+    if command == "verdict" {
+        return verdict(h, rest)
+    }
+    if command == "history" {
+        return history_of(h, rest)
+    }
+    Error(usage())
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr, c: Clock, root: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    match run(Host(root: root, out: out, err: err, clock: c), words) {
+        Ok(0) => Ok(()),
+        Ok(code) => Error(Exit(status: int.narrow(code))),
+        Error(why) => {
+            let _ = stderr.write_line(err, "vopr: \(why)")
+            Error(Exit(status: 1))
+        },
+    }
+}

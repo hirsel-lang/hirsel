@@ -1,0 +1,318 @@
+// Nightly VOPR across shards: each night's laws are rotated over the shards, and the shards'
+// directories are joined into one night with one receipt.
+
+/// A shard's phases in the order a night runs them; a joined night takes its earliest.
+pub fn phases() -> List[String] {
+    ["build", "shard-lost", "inventory", "prepare", "sweep-not-run", "sweep-failed", "finished"]
+}
+
+/// Files the controls on shard 0 write, copied unchanged into the night.
+pub fn controls() -> List[String] {
+    [
+        "negative.jsonl",
+        "cross-build.jsonl",
+        "ace.json",
+        "second-witness.jsonl",
+        "runner-events-witness.jsonl",
+        "cross-build-stage",
+    ]
+}
+
+pub fn phase_index(phase: String) -> Option[u64] {
+    let ps = phases()
+    for i in 0u64 .. list.len(ps) {
+        if ps[i] == phase {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The day of the year (1 for January 1) of a YYYY-MM-DD date.
+pub fn day_of_year(date: String) -> Option[u64] {
+    let Ok(d) = std.time.parse_date(date) else {
+        return None
+    }
+    let Some(first) = std.time.date(std.time.year(d), 1, 1) else {
+        return None
+    }
+    int.try_narrow(std.time.days(d) - std.time.days(first) + 1)
+}
+
+/// The shard's laws tonight: the listed laws but the canary, rotated by the day.
+pub fn shard_laws(listed: List[String], shard: u64, shards: u64, day: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut index = 0u64
+    for law in listed {
+        if law == CANARY {
+            continue
+        }
+        if (index + day) % shards == shard {
+            list.push(mut out, clone(law))
+        }
+        index = index + 1
+    }
+    out
+}
+
+/// A failing command's first lines (its diagnosis) and last lines (its traceback), at most
+/// keep characters.
+pub fn excerpt(head: String, tail: String, keep: u64) -> String {
+    let joined = "\(head)\(tail)"
+    let text = string.trim(joined)
+    if string.scalar_count(text) <= keep {
+        return string.from(text)
+    }
+    let first = first_scalars(string.from(string.trim(head)), keep / 2)
+    let rest = last_scalars(string.from(text), keep - string.scalar_count(first))
+    "\(first)\n...\n\(rest)"
+}
+
+/// The failure history after tonight: each group and seed once, at its latest night,
+/// tonight's entries stamped with night.
+pub fn history(previous: String, tonight: String, night: String) -> Result[String, String] {
+    let mut keys: List[String] = list.new()
+    let mut entries: List[Value] = list.new()
+    for (text, stamp) in [(clone(previous), false), (clone(tonight), true)] {
+        let (parsed, error) = rows(text)
+        if let Some(why) = error {
+            return Error(clone(why))
+        }
+        for row in parsed {
+            let mut entry = clone(row)
+            if stamp {
+                let Obj(fs) = clone(row) else {
+                    return Error("not an object: \(compact(row))")
+                }
+                let mut fields = clone(fs)
+                put(mut fields, "night", s(night))
+                entry = Obj(take fields)
+            }
+            let key = compact(Arr([field(entry, "group"), field(entry, "seed")]))
+            for i in 0u64 .. list.len(keys) {
+                if keys[i] == key {
+                    list.remove(mut keys, i)
+                    list.remove(mut entries, i)
+                    break
+                }
+            }
+            list.push(mut keys, take key)
+            list.push(mut entries, take entry)
+        }
+    }
+    let mut out = string.new()
+    for e in entries {
+        string.push(mut out, line(e))
+    }
+    Ok(out)
+}
+
+/// One shard's shard.json: its index, last phase and status.
+pub type State {
+    shard: u64,
+    phase: String,
+    status: u64,
+    row: Value,
+}
+
+pub fn read_state(text: String) -> Result[State, String] {
+    let v = parse(text)?
+    let Some(shard) = int_at(v, "shard") else {
+        return Error("no shard index")
+    }
+    let Some(status) = int_at(v, "status") else {
+        return Error("no status")
+    }
+    Ok(State(shard: shard, phase: text_at(v, "phase"), status: status, row: take v))
+}
+
+/// The night's phase and status: the earliest phase of any shard, a missing shard as lost,
+/// and the first nonzero status in shard order.
+pub fn joined_phase(states: List[Option[State]]) -> Result[(String, u64), String] {
+    let mut phase = "finished"
+    let mut at = option.unwrap(phase_index("finished"))
+    let mut status = 0u64
+    for st in states {
+        let (p, code) = match st {
+            Some(x) => (clone(x.phase), x.status),
+            None => ("shard-lost", 2u64),
+        }
+        let Some(i) = phase_index(p) else {
+            return Error("unknown phase \(p)")
+        }
+        if i < at {
+            at = i
+            phase = take p
+        }
+        if status == 0 {
+            status = code
+        }
+    }
+    Ok((phase, status))
+}
+
+/// The earliest phase's failures first, they stopped the night; then by shard.
+pub fn sort_failures(mut failures: List[Value]) {
+    let last = list.len(phases())
+    list.sort_stable(
+        mut failures,
+        fn(a: Value, b: Value) -> Order {
+            let pa = option.unwrap_or(phase_index(text_at(a, "phase")), last)
+            let pb = option.unwrap_or(phase_index(text_at(b, "phase")), last)
+            match order.compare(pa, pb) {
+                Equal => order.compare(
+                    option.unwrap_or(int_at(a, "shard"), 0),
+                    option.unwrap_or(int_at(b, "shard"), 0),
+                ),
+                other => other,
+            }
+        },
+    )
+}
+
+/// A shard's failures.jsonl rows, each with its shard.
+pub fn shard_failures(text: String, shard: u64) -> Result[List[Value], String] {
+    let mut out: List[Value] = list.new()
+    for l in lines(text) {
+        let row = parse(l)?
+        let Obj(fs) = clone(row) else {
+            return Error("a failure is not an object")
+        }
+        let mut fields: List[(String, Value)] = [("shard", n(shard))]
+        for (k, v) in fs {
+            put(mut fields, k, v)
+        }
+        list.push(mut out, Obj(take fields))
+    }
+    Ok(out)
+}
+
+/// Adds a shard's manifest entries, their recordings below the shard's tag. Only the canary
+/// may run on two shards; its first entry is kept.
+pub fn merge_manifest(
+    mut entries: List[(String, Value)],
+    text: String,
+    tag: String,
+) -> Result[(), String] {
+    let Arr(rows) = parse(text)? else {
+        return Error("the manifest is not a list")
+    }
+    for row in rows {
+        let Obj(fs) = clone(row) else {
+            return Error("a manifest entry is not an object")
+        }
+        let mut fields = clone(fs)
+        if let Some(Str(recording)) = get(row, "recording") {
+            let moved = match string.rfind(recording, "/") {
+                Some(
+                    at,
+                ) => "\(string.slice(recording, 0, at))/\(tag)/\(string.slice(recording, at + 1, string.byte_len(recording)))",
+                None => "./\(tag)/\(recording)",
+            }
+            put(mut fields, "recording", s(moved))
+        }
+        let law = text_at(row, "law")
+        let mut seen = false
+        for (k, _) in entries {
+            seen = seen || k == law
+        }
+        if seen && law != CANARY {
+            return Error("\(law) ran on two shards")
+        }
+        if !seen {
+            list.push(mut entries, (take law, Obj(take fields)))
+        }
+    }
+    Ok(())
+}
+
+/// A shard's self-contained manifest: no executables or coverage, and a recording, copied
+/// to recordings/INDEX, only for a law with a retained tape. Returns the manifest and the
+/// copies as (prepared recording, index).
+pub fn pack_manifest(
+    text: String,
+    taped: List[String],
+) -> Result[(String, List[(String, u64)]), String] {
+    let Arr(rows) = parse(text)? else {
+        return Error("the manifest is not a list")
+    }
+    let mut entries: List[Value] = list.new()
+    let mut copies: List[(String, u64)] = list.new()
+    for index in 0u64 .. list.len(rows) {
+        let row = clone(rows[index])
+        let Obj(fs) = clone(row) else {
+            return Error("a manifest entry is not an object")
+        }
+        let mut fields: List[(String, Value)] = list.new()
+        for (k, v) in fs {
+            if k != "executable" && k != "recording" && k != "coverage" {
+                list.push(mut fields, (clone(k), clone(v)))
+            }
+        }
+        if contains(taped, text_at(row, "law")) {
+            list.push(mut copies, (text_at(row, "recording"), index))
+            put(mut fields, "recording", s("recordings/\(index)"))
+        }
+        list.push(mut entries, Obj(take fields))
+    }
+    Ok(("\(pretty(Arr(take entries), 2))\n", copies))
+}
+
+/// The laws with a retained tape in a batch's rows.
+pub fn taped_laws(mut taped: List[String], rows: List[Value]) {
+    for row in rows {
+        if has(row, "sem8_tape") {
+            let law = text_at(row, "law")
+            if !contains(taped, law) {
+                list.push(mut taped, take law)
+            }
+        }
+    }
+}
+
+/// Where a joined shard's file goes.
+pub type Placement =
+    Copy
+    | Append
+    | Tagged
+    | Failures
+    | Inventory
+    | Declarations
+    | Focused
+    | Manifest
+    | Skip
+
+pub fn placement(name: String) -> Placement {
+    if string.ends_with(name, ".jsonl.gz")
+        || (string.ends_with(name, ".tapes") && name != "reds-first.tapes") {
+        return Copy
+    }
+    if contains(controls(), name) {
+        return Copy
+    }
+    if name == "prepare.jsonl" || name == "reds-first.jsonl" {
+        return Append
+    }
+    if name == "prepared"
+        || name == "coverage"
+        || name == "recordings"
+        || name == "reds-first.tapes" {
+        return Tagged
+    }
+    if name == "failures.jsonl" {
+        return Failures
+    }
+    if name == "inventory" {
+        return Inventory
+    }
+    if name == "probe-declarations.json" {
+        return Declarations
+    }
+    if name == "focused" {
+        return Focused
+    }
+    if name == "manifest.json" {
+        return Manifest
+    }
+    Skip
+}

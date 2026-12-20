@@ -1,0 +1,990 @@
+// The night's receipt: what ran, what failed, what was sampled and what was never covered,
+// read from the night directory's evidence files.
+
+pub const PROBE_DIVISOR: u64 = 20000
+
+/// The night's negative controls, each an injected fault its checker must reject.
+pub fn control_names() -> List[String] {
+    ["index-vs-table", "scrub", "W2 prefix", "SEM-8 replay"]
+}
+
+fn not_covered() -> List[String] {
+    [
+        "real-disk power loss, device write reordering, and sector damage",
+        "the W2 crash-cut and Lean suites",
+        "laws, fault classes, and schedules outside this run's recorded evidence",
+    ]
+}
+
+const COVERAGE_LAW: String = "store@1/store/test_model"
+
+const COVERAGE_LABEL: String = "64 or more commands"
+
+// The case-coverage floor for COVERAGE_LAW's COVERAGE_LABEL, in percent.
+const COVERAGE_FLOOR: u64 = 40
+
+const L69: String = "store@1/store/test_l69_random_arm"
+
+fn crash_probe(label: String) -> Option[String] {
+    if label == "crash before the rename" {
+        return Some("power-cut-before-rename")
+    }
+    if label == "crash after the rename" {
+        return Some("power-cut-after-rename")
+    }
+    None
+}
+
+/// One evidence file: its rows up to the first unreadable one, and that error.
+pub type Evidence {
+    rows: List[Value],
+    error: Option[String],
+}
+
+pub fn no_evidence() -> Evidence {
+    Evidence(rows: list.new(), error: None)
+}
+
+pub type Batch {
+    name: String,
+    evidence: Evidence,
+}
+
+/// What the night directory holds. A None file is absent.
+pub type Night {
+    manifest_name: String,
+    manifest: Option[Result[String, String]],
+    inventory: Option[String],
+    prepare: Evidence,
+    declarations: Option[Result[String, String]],
+    batches: List[Batch],
+    cross_build: Evidence,
+    ace: Option[Result[String, String]],
+    focused: bool,
+    build_log: Option[Result[String, String]],
+    second_witness: Evidence,
+    runner_events: Evidence,
+    negative: Evidence,
+}
+
+pub type Probe {
+    law: String,
+    label: String,
+    runs: u64,
+    observed_runs: u64,
+    hits: u64,
+    true_calls: u64,
+    rare: Option[bool],
+    severity: Option[u64],
+}
+
+pub type Coverage {
+    site: Option[String],
+    hits: u64,
+    cases: u64,
+    decision: String,
+}
+
+pub type Summary {
+    build_log: bool,
+    stderr_tail: Option[String],
+    prepared: List[String],
+    unprepared: List[(String, Value)],
+    revisions: List[(String, Value)],
+    seeds_executed: u64,
+    workload_seeds: u64,
+    seeds_failed: u64,
+    first_red: Value,
+    deterministic_reds: List[String],
+    trace_diversity_reds: u64,
+    replays_diverged: u64,
+    probes: List[Probe],
+    probes_missed: List[(String, String)],
+    coverage: List[Coverage],
+    faults: List[String],
+    canary_red: Option[bool],
+    negatives: List[Value],
+    cross_build: Value,
+    ace: bool,
+    second_witness: Value,
+    runner_events: Value,
+    errors: List[String],
+}
+
+/// Wilson's 95% interval for hits of cases against floor: met when its low end reaches the
+/// floor, insufficient when its high end is below it.
+pub fn coverage_decision(hits: u64, cases: u64, floor_percent: u64) -> String {
+    if cases == 0 {
+        return "insufficient-evidence"
+    }
+    let z: f64 = 1.959963984540054
+    let floor: f64 = float.from_int(floor_percent) / 100.0
+    let total: f64 = float.from_int(cases)
+    let rate: f64 = float.from_int(hits) / total
+    let correction = z * z / total
+    let center = (rate + correction / 2.0) / (1.0 + correction)
+    let radius = z
+        * float.sqrt((rate * (1.0 - rate) + correction / 4.0) / total)
+        / (1.0 + correction)
+    if float.ge(center - radius, floor) {
+        return "met"
+    }
+    if float.lt(center + radius, floor) {
+        return "insufficient"
+    }
+    "insufficient-evidence"
+}
+
+/// A probe is missed when one hit in PROBE_DIVISOR runs, or fewer, reached it.
+pub fn frequency_missed(hits: u64, runs: u64) -> bool {
+    hits * PROBE_DIVISOR <= runs
+}
+
+/// The store test report has every wanted law executed and passing; checked refusals may
+/// pass alongside them.
+pub fn store_laws_passed(report: String, wanted: List[String]) -> Result[bool, String] {
+    let doc = parse(report)?
+    let Some(Arr(tests)) = get(field(doc, "result"), "tests") else {
+        return Error("no result tests")
+    }
+    let mut executed: List[String] = list.new()
+    for t in tests {
+        if !matches_true(field(t, "passed")) {
+            return Ok(false)
+        }
+        let source = field(t, "source")
+        if str_is(source, "checked") && matches_true(field(t, "refusal")) {
+            continue
+        }
+        if !str_is(source, "executed") {
+            return Ok(false)
+        }
+        list.push(mut executed, text_at(t, "definition"))
+    }
+    if list.len(executed) != list.len(wanted) {
+        return Ok(false)
+    }
+    for w in wanted {
+        if !contains(executed, w) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn matches_true(v: Value) -> bool {
+    match v {
+        True => true,
+        _ => false,
+    }
+}
+
+fn ace_laws() -> List[String] {
+    let mut out: List[String] = list.new()
+    for i in 1u64 .. 9u64 {
+        list.push(mut out, "store@1/store/test_ace_exhaustive_\(i)")
+    }
+    out
+}
+
+fn find_name(xs: List[(String, Value)], name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i].0 == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_probe(ps: List[Probe], law: String, label: String) -> Option[u64] {
+    for i in 0u64 .. list.len(ps) {
+        if ps[i].law == law && ps[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn probe_slot(mut ps: List[Probe], law: String, label: String) -> u64 {
+    match find_probe(ps, law, label) {
+        Some(i) => i,
+        None => {
+            list.push(
+                mut ps,
+                Probe(
+                    law: clone(law),
+                    label: clone(label),
+                    runs: 0,
+                    observed_runs: 0,
+                    hits: 0,
+                    true_calls: 0,
+                    rare: None,
+                    severity: None,
+                ),
+            )
+            list.len(ps) - 1
+        },
+    }
+}
+
+fn add_pair(mut xs: List[(String, String)], a: String, b: String) {
+    for (x, y) in xs {
+        if x == a && y == b {
+            return
+        }
+    }
+    list.push(mut xs, (clone(a), clone(b)))
+}
+
+fn add_name(mut xs: List[String], x: String) {
+    if !contains(xs, x) {
+        list.push(mut xs, clone(x))
+    }
+}
+
+fn count(xs: List[(String, u64)], name: String) -> u64 {
+    for (k, v) in xs {
+        if k == name {
+            return v
+        }
+    }
+    0
+}
+
+fn bump(mut xs: List[(String, u64)], name: String) {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i].0 == name {
+            xs[i].1 = xs[i].1 + 1
+            return
+        }
+    }
+    list.push(mut xs, (clone(name), 1))
+}
+
+fn first_row(e: Evidence, name: String, mut errors: List[String]) -> Value {
+    match list.get(e.rows, 0) {
+        Some(row) => clone(row),
+        None => {
+            if let Some(why) = e.error {
+                list.push(mut errors, "\(name): \(why)")
+            }
+            Null
+        },
+    }
+}
+
+fn evidence_rows(e: Evidence, name: String, mut errors: List[String]) -> List[Value] {
+    if let Some(why) = e.error {
+        list.push(mut errors, "\(name): \(why)")
+    }
+    clone(e.rows)
+}
+
+fn omitted() -> Value {
+    Obj([("status", s("omitted")), ("reason", s("focused"))])
+}
+
+fn tail_of(log: String) -> Option[String] {
+    let mut kept: List[String] = list.new()
+    for l in lines(log) {
+        if !string.is_empty(string.trim(l)) {
+            list.push(mut kept, clone(l))
+        }
+    }
+    if list.len(kept) == 0 {
+        return None
+    }
+    let from = if list.len(kept) > 20 {
+        list.len(kept) - 20
+    } else {
+        0
+    }
+    let mut joined = string.new()
+    string.join(mut joined, list.slice(kept, from, list.len(kept)), "\n")
+    Some(last_scalars(joined, 2000))
+}
+
+/// Reads the night's evidence for commit: prepared and unprepared laws, seeds, reds, probe
+/// frequencies, case coverage, the canary and the controls. Unreadable evidence is an error.
+pub fn summarize(night: Night, commit: String) -> Summary {
+    let mut errors: List[String] = list.new()
+    let mut prepared: List[(String, Value)] = list.new()
+    let mut revisions: List[(String, Value)] = list.new()
+    match night.manifest {
+        Some(Ok(t)) => {
+            match parse(t) {
+                Ok(Arr(laws)) => {
+                    for law in laws {
+                        let name = text_at(law, "law")
+                        if !str_is(field(law, "build"), commit)
+                            || option.is_some(find_name(prepared, name)) {
+                            list.push(
+                                mut errors, "\(night.manifest_name): unexpected prepared law: \(name)",
+                            )
+                            break
+                        }
+                        list.push(mut prepared, (take name, clone(law)))
+                    }
+                },
+                Ok(_) => list.push(mut errors, "\(night.manifest_name): not a list of laws"),
+                Error(why) => list.push(mut errors, "\(night.manifest_name): \(why)"),
+            }
+        },
+        Some(Error(why)) => list.push(mut errors, "\(night.manifest_name): \(why)"),
+        None => {},
+    }
+    for (name, law) in prepared {
+        let revision = field(law, "code_revision")
+        let mut valid = false
+        if let Obj(fs) = revision {
+            valid = list.len(fs) == 2
+                && option.is_some(str_field(revision, "normal"))
+                && option.is_some(str_field(revision, "recording"))
+        }
+        if valid {
+            list.push(mut revisions, (clone(name), clone(revision)))
+        } else {
+            list.push(mut errors, "\(name): no valid code revision note in the manifest")
+        }
+    }
+
+    let mut unprepared: List[(String, Value)] = list.new()
+    if let Some(inventory) = night.inventory {
+        for law in lines(inventory) {
+            if option.is_none(find_name(prepared, law)) {
+                put(mut unprepared, law, s("no prepared executable"))
+            }
+        }
+    }
+    for row in evidence_rows(night.prepare, "prepare.jsonl", mut errors) {
+        if str_is(field(row, "build"), commit) {
+            put(mut unprepared, text_at(row, "law"), field(row, "reason"))
+        }
+    }
+
+    let mut seeds_executed = 0u64
+    let mut seeds_failed = 0u64
+    let mut trace_diversity_reds = 0u64
+    let mut replays_diverged = 0u64
+    let mut first_red = Null
+    let mut misses: List[(String, String)] = list.new()
+    let mut faults: List[String] = list.new()
+    let mut seen: List[u64] = list.new()
+    let mut failed_at_zero: List[String] = list.new()
+    let mut canary_red: Option[bool] = None
+    let mut runs: List[(String, u64)] = list.new()
+    let mut observed_runs: List[(String, u64)] = list.new()
+    let mut probes: List[Probe] = list.new()
+    let mut sites: List[(String, u64, u64)] = list.new()
+    let mut declared = Obj(list.new())
+    match night.declarations {
+        Some(Ok(t)) => {
+            match parse(t) {
+                Ok(take v) => {
+                    declared = take v
+                },
+                Error(why) => list.push(mut errors, "probe-declarations.json: \(why)"),
+            }
+        },
+        Some(Error(why)) => list.push(mut errors, "probe-declarations.json: \(why)"),
+        None => {},
+    }
+    if let Obj(laws) = declared {
+        for (law, labels) in laws {
+            if let Obj(ls) = labels {
+                for (label, _) in ls {
+                    let _ = probe_slot(mut probes, law, label)
+                }
+            }
+        }
+    }
+    for (law, entry) in prepared {
+        if let Some(Arr(labels)) = get(entry, "required_witnesses") {
+            for label in labels {
+                if let Str(l) = label {
+                    let _ = probe_slot(mut probes, law, l)
+                }
+            }
+        }
+    }
+    for batch in night.batches {
+        let mut canaries: List[(u64, bool)] = list.new()
+        let mut seeded_batch = false
+        for row in evidence_rows(batch.evidence, batch.name, mut errors) {
+            let law = text_at(row, "law")
+            if !str_is(field(row, "build"), commit) || option.is_none(find_name(prepared, law)) {
+                list.push(mut errors, "\(batch.name): unexpected result for \(law)")
+                continue
+            }
+            let kind = field(row, "kind")
+            if str_is(kind, "reach_red") {
+                add_pair(mut misses, law, text_at(row, "label"))
+            }
+            if str_is(kind, "trace_diversity_red") {
+                trace_diversity_reds = trace_diversity_reds + 1
+            }
+            let failed = truthy(field(row, "status"))
+            let Some(seed) = int_at(row, "seed") else {
+                continue
+            }
+            if seed == 0 {
+                if failed {
+                    add_name(mut failed_at_zero, law)
+                }
+                continue
+            }
+            if list.contains(seen, seed) {
+                list.push(mut errors, "\(batch.name): duplicate fresh seed \(seed)")
+                continue
+            }
+            list.push(mut seen, seed)
+            seeded_batch = true
+            seeds_executed = seeds_executed + 1
+            if truthy(field(row, "tape_divergence"))
+                || truthy(field(row, "same_build_nondeterminism")) {
+                replays_diverged = replays_diverged + 1
+            }
+            let expected_red = law == CANARY && expected_canary(row)
+            if law == CANARY {
+                list.push(mut canaries, (seed % 2, expected_red))
+            }
+            if failed && !expected_red {
+                seeds_failed = seeds_failed + 1
+                if is_null(first_red) {
+                    let mut red: List[(String, Value)] = [("law", s(law)), ("seed", n(seed))]
+                    let script = field(row, "script")
+                    if truthy(script) {
+                        put(mut red, "script", field(script, "script"))
+                    }
+                    first_red = Obj(take red)
+                }
+            }
+            bump(mut runs, law)
+            if law == COVERAGE_LAW {
+                if let Some(Arr(rows)) = get(row, "case_coverage") {
+                    for c in rows {
+                        if !str_is(field(c, "label"), COVERAGE_LABEL) {
+                            continue
+                        }
+                        let site = text_at(c, "site")
+                        let hits = option.unwrap_or(int_at(c, "hits"), 0)
+                        let cases = option.unwrap_or(int_at(c, "cases"), 0)
+                        let mut found = false
+                        for i in 0u64 .. list.len(sites) {
+                            if sites[i].0 == site {
+                                sites[i].1 = sites[i].1 + hits
+                                sites[i].2 = sites[i].2 + cases
+                                found = true
+                            }
+                        }
+                        if !found {
+                            list.push(mut sites, (take site, hits, cases))
+                        }
+                    }
+                }
+            }
+            if let Some(Obj(witnesses)) = get(row, "witnesses") {
+                bump(mut observed_runs, law)
+                for (label, calls_v) in witnesses {
+                    let calls = option.unwrap_or(int(calls_v), 0)
+                    let at = probe_slot(mut probes, law, label)
+                    if calls > 0 {
+                        probes[at].hits = probes[at].hits + 1
+                    }
+                    probes[at].true_calls = probes[at].true_calls + calls
+                    if calls > 0 {
+                        if let Some(fault) = string.strip_prefix(label, "fault:") {
+                            add_name(mut faults, string.from(fault))
+                        } else if law == L69 {
+                            if let Some(fault) = crash_probe(label) {
+                                add_name(mut faults, fault)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !seeded_batch {
+            continue
+        }
+        let good = list.len(canaries) == 2
+            && canaries[0].1
+            && canaries[1].1
+            && canaries[0].0 != canaries[1].0
+        canary_red = match canary_red {
+            None => Some(good),
+            Some(was) => Some(was && good),
+        }
+    }
+    list.sort_stable(
+        mut probes,
+        fn(a: Probe, b: Probe) -> Order {
+            match order.compare(a.law, b.law) {
+                Equal => order.compare(a.label, b.label),
+                other => other,
+            }
+        },
+    )
+    for i in 0u64 .. list.len(probes) {
+        let law = clone(probes[i].law)
+        probes[i].runs = count(runs, law)
+        probes[i].observed_runs = count(observed_runs, law)
+        if let Some(Obj(labels)) = get(declared, law) {
+            for (label, rare_v) in labels {
+                if label != probes[i].label {
+                    continue
+                }
+                let rare = truthy(rare_v)
+                let missed = frequency_missed(probes[i].hits, probes[i].runs) && seeds_executed > 0
+                probes[i].rare = Some(rare)
+                probes[i].severity = if missed {
+                    Some(
+                        if rare {
+                            30u64
+                        } else {
+                            40u64
+                        },
+                    )
+                } else {
+                    None
+                }
+                if missed {
+                    add_pair(mut misses, law, probes[i].label)
+                }
+            }
+        }
+    }
+    list.sort_stable(
+        mut misses,
+        fn(a: (String, String), b: (String, String)) -> Order {
+            match order.compare(a.0, b.0) {
+                Equal => order.compare(a.1, b.1),
+                other => other,
+            }
+        },
+    )
+
+    let mut coverage: List[Coverage] = list.new()
+    if option.is_some(find_name(prepared, COVERAGE_LAW))
+        || option.is_some(find_name(unprepared, COVERAGE_LAW)) {
+        list.sort_stable(
+            mut sites,
+            fn(a: (String, u64, u64), b: (String, u64, u64)) -> Order {
+                order.compare(a.0, b.0)
+            },
+        )
+        for (site, hits, cases) in sites {
+            list.push(
+                mut coverage,
+                Coverage(
+                    site: Some(clone(site)),
+                    hits: hits,
+                    cases: cases,
+                    decision: coverage_decision(hits, cases, COVERAGE_FLOOR),
+                ),
+            )
+        }
+        if list.len(sites) == 0 {
+            list.push(
+                mut coverage,
+                Coverage(
+                    site: None,
+                    hits: 0,
+                    cases: 0,
+                    decision: coverage_decision(0, 0, COVERAGE_FLOOR),
+                ),
+            )
+        }
+    }
+
+    let mut cross_build = Null
+    for row in evidence_rows(night.cross_build, "cross-build.jsonl", mut errors) {
+        if str_is(field(row, "kind"), "summary") {
+            let mut kept: List[(String, Value)] = list.new()
+            for name in [
+                "status",
+                "saved_commit",
+                "saved_format",
+                "current_format",
+                "checked",
+                "failed",
+            ] {
+                if let Some(v) = get(row, name) {
+                    list.push(mut kept, (clone(name), v))
+                }
+            }
+            cross_build = Obj(take kept)
+        }
+    }
+    let mut ace = false
+    match night.ace {
+        Some(Ok(t)) => {
+            match store_laws_passed(t, ace_laws()) {
+                Ok(true) => {
+                    ace = true
+                },
+                Ok(
+                    false,
+                ) => list.push(
+                    mut errors,
+                    "ace.json: expected all eight ACE shards to execute and pass",
+                ),
+                Error(why) => list.push(mut errors, "ace.json: \(why)"),
+            }
+        },
+        Some(Error(why)) => list.push(mut errors, "ace.json: \(why)"),
+        None => {},
+    }
+    let mut stderr_tail: Option[String] = None
+    let mut build_log = false
+    match night.build_log {
+        Some(Ok(t)) => {
+            build_log = true
+            stderr_tail = tail_of(t)
+        },
+        Some(Error(why)) => {
+            build_log = true
+            list.push(mut errors, "build.log: \(why)")
+        },
+        None => {},
+    }
+    let mut second_witness = first_row(night.second_witness, "second-witness.jsonl", mut errors)
+    let mut runner_events = first_row(
+        night.runner_events,
+        "runner-events-witness.jsonl",
+        mut errors,
+    )
+    if night.focused {
+        if is_null(second_witness) {
+            second_witness = omitted()
+        }
+        if is_null(runner_events) {
+            runner_events = omitted()
+        }
+    }
+    let mut negatives: List[Value] = list.new()
+    for row in evidence_rows(night.negative, "negative.jsonl", mut errors) {
+        list.push(
+            mut negatives,
+            Obj([
+                ("oracle", field(row, "oracle")),
+                ("rejected", field(row, "rejected")),
+                ("exit_status", field(row, "exit_status")),
+            ]),
+        )
+    }
+    let mut names: List[String] = list.new()
+    for (name, _) in prepared {
+        list.push(mut names, clone(name))
+    }
+    sort_strings(mut names)
+    sort_strings(mut failed_at_zero)
+    sort_strings(mut faults)
+    let workload = seeds_executed - count(runs, CANARY)
+    Summary(
+        build_log: build_log,
+        stderr_tail: take stderr_tail,
+        prepared: take names,
+        unprepared: take unprepared,
+        revisions: take revisions,
+        seeds_executed: seeds_executed,
+        workload_seeds: workload,
+        seeds_failed: seeds_failed,
+        first_red: take first_red,
+        deterministic_reds: take failed_at_zero,
+        trace_diversity_reds: trace_diversity_reds,
+        replays_diverged: replays_diverged,
+        probes: take probes,
+        probes_missed: take misses,
+        coverage: take coverage,
+        faults: take faults,
+        canary_red: canary_red,
+        negatives: take negatives,
+        cross_build: take cross_build,
+        ace: ace,
+        second_witness: take second_witness,
+        runner_events: take runner_events,
+        errors: take errors,
+    )
+}
+
+/// The probe rows that failed their frequency gate, as reach reds.
+pub fn probe_reds(sum: Summary, commit: String) -> List[Value] {
+    let mut out: List[Value] = list.new()
+    for p in sum.probes {
+        if let Some(severity) = p.severity {
+            list.push(
+                mut out,
+                Obj([
+                    ("law", s(p.law)),
+                    ("label", s(p.label)),
+                    ("hits", n(p.hits)),
+                    ("runs", n(p.runs)),
+                    ("severity", n(severity)),
+                    ("kind", s("reach_red")),
+                    ("build", s(commit)),
+                ]),
+            )
+        }
+    }
+    out
+}
+
+/// The controls that did not reject their fault, unless the night is focused.
+pub fn negatives_missing(sum: Summary, focused: bool) -> List[String] {
+    let mut out: List[String] = list.new()
+    if focused {
+        return out
+    }
+    for name in control_names() {
+        let mut passed = false
+        for row in sum.negatives {
+            if str_is(field(row, "oracle"), name) && matches_true(field(row, "rejected")) {
+                passed = true
+            }
+        }
+        if !passed {
+            list.push(mut out, clone(name))
+        }
+    }
+    sort_strings(mut out)
+    out
+}
+
+fn witness_phase(phase: String) -> bool {
+    phase == "sweep-failed" || phase == "sweep-not-run" || phase == "finished"
+}
+
+fn runner_events_clean(w: Value) -> bool {
+    if !str_is(field(w, "status"), "clean") {
+        return false
+    }
+    match get(w, "replays") {
+        None => true,
+        Some(Null) => true,
+        Some(Obj(rs)) => {
+            if list.len(rs) == 0 {
+                return false
+            }
+            for (_, row) in rs {
+                if !str_is(field(row, "status"), "clean") {
+                    return false
+                }
+            }
+            true
+        },
+        Some(_) => false,
+    }
+}
+
+/// The night's status: the earlier status first, then 2 for unreadable evidence or an
+/// unverified canary, then 1 for any red, missed probe, unproven control, failed reopen or
+/// missing or unclean witness on a full night.
+pub fn night_status(
+    phase: String,
+    status: u64,
+    sum: Summary,
+    focused: bool,
+    missing: List[String],
+) -> u64 {
+    let mut out = status
+    let canary_ok = match sum.canary_red {
+        Some(true) => true,
+        _ => false,
+    }
+    if out == 0 && (list.len(sum.errors) > 0 || !canary_ok) {
+        out = 2
+    }
+    let red = sum.seeds_failed > 0
+        || list.len(sum.deterministic_reds) > 0
+        || sum.trace_diversity_reds > 0
+        || sum.replays_diverged > 0
+        || list.len(sum.probes_missed) > 0
+    if out == 0 && red {
+        out = 1
+    }
+    if out == 0 && list.len(missing) > 0 {
+        out = 1
+    }
+    if out == 0 && option.unwrap_or(int_at(sum.cross_build, "failed"), 0) > 0 {
+        out = 1
+    }
+    if out == 0 && !focused {
+        if is_null(sum.second_witness) {
+            if witness_phase(phase) {
+                out = 1
+            }
+        } else {
+            let st = field(sum.second_witness, "status")
+            if !str_is(st, "clean") && !str_is(st, "inconclusive") {
+                out = 1
+            }
+        }
+    }
+    if out == 0 && !focused {
+        if is_null(sum.runner_events) {
+            if witness_phase(phase) {
+                out = 1
+            }
+        } else if !runner_events_clean(sum.runner_events) {
+            out = 1
+        }
+    }
+    out
+}
+
+fn probe_value(p: Probe) -> Value {
+    let mut fs: List[
+        (String, Value),
+    ] = [
+        ("law", s(p.law)),
+        ("label", s(p.label)),
+        ("runs", n(p.runs)),
+        ("observed_runs", n(p.observed_runs)),
+        ("hits", n(p.hits)),
+        ("true_calls", n(p.true_calls)),
+    ]
+    if let Some(rare) = p.rare {
+        list.push(mut fs, ("rare", b(rare)))
+        list.push(mut fs, ("divisor", n(PROBE_DIVISOR)))
+        list.push(
+            mut fs,
+            (
+                "severity",
+                match p.severity {
+                    Some(x) => n(x),
+                    None => Null,
+                },
+            ),
+        )
+    }
+    Obj(take fs)
+}
+
+fn coverage_value(c: Coverage) -> Value {
+    Obj([
+        ("law", s(COVERAGE_LAW)),
+        ("site", opt(clone(c.site))),
+        ("label", s(COVERAGE_LABEL)),
+        ("hits", n(c.hits)),
+        ("cases", n(c.cases)),
+        ("floor", Num("0.4")),
+        ("decision", s(c.decision)),
+    ])
+}
+
+/// The receipt line's fields.
+pub type Stamp {
+    night: String,
+    commit: String,
+    finished_utc: String,
+    focused: bool,
+    full_sweep: bool,
+    phase: String,
+    status: u64,
+}
+
+pub fn receipt(st: Stamp, sum: Summary, failures: List[Value], missing: List[String]) -> Value {
+    let mut probes: List[Value] = list.new()
+    for p in sum.probes {
+        list.push(mut probes, probe_value(p))
+    }
+    let mut misses: List[Value] = list.new()
+    for (law, label) in sum.probes_missed {
+        list.push(mut misses, Arr([s(law), s(label)]))
+    }
+    let mut coverage: List[Value] = list.new()
+    for c in sum.coverage {
+        list.push(mut coverage, coverage_value(c))
+    }
+    let mut revisions: List[(String, Value)] = list.new()
+    for (k, v) in sum.revisions {
+        put(mut revisions, k, v)
+    }
+    let tail = if st.phase != "build" {
+        match list.get(failures, 0) {
+            Some(f) => field(f, "stderr_tail"),
+            None => Null,
+        }
+    } else {
+        opt(clone(sum.stderr_tail))
+    }
+    let canary = match sum.canary_red {
+        Some(x) => b(x),
+        None => Null,
+    }
+    let ace = if sum.ace {
+        Obj([("max_len", n(3)), ("total_workloads", n(768)), ("failed", n(0))])
+    } else {
+        Null
+    }
+    Obj([
+        ("night", s(st.night)),
+        ("commit", s(st.commit)),
+        ("finished_utc", s(st.finished_utc)),
+        (
+            "scope",
+            s(
+                if st.focused {
+                    "focused"
+                } else {
+                    "full"
+                },
+            ),
+        ),
+        ("full_sweep", b(st.full_sweep)),
+        ("phase", s(st.phase)),
+        ("status", n(st.status)),
+        ("not_covered", strs(not_covered())),
+        (
+            "build_log",
+            if sum.build_log {
+                s("build.log")
+            } else {
+                Null
+            },
+        ),
+        ("stderr_tail", tail),
+        ("laws_prepared", strs(sum.prepared)),
+        ("laws_unprepared", Obj(clone(sum.unprepared))),
+        ("code_revision", Obj(take revisions)),
+        ("seeds_executed", n(sum.seeds_executed)),
+        ("workload_seeds", n(sum.workload_seeds)),
+        ("seeds_failed", n(sum.seeds_failed)),
+        ("first_seed_red", clone(sum.first_red)),
+        ("deterministic_reds", strs(sum.deterministic_reds)),
+        ("trace_diversity_reds", n(sum.trace_diversity_reds)),
+        ("replays_diverged", n(sum.replays_diverged)),
+        ("probes", Arr(take probes)),
+        ("probes_missed", Arr(take misses)),
+        ("case_coverage", Arr(take coverage)),
+        ("fault_classes_sampled", strs(sum.faults)),
+        ("canary_red", canary),
+        ("negative_controls", Arr(clone(sum.negatives))),
+        ("cross_build_reopen", clone(sum.cross_build)),
+        ("ace_enumeration", ace),
+        ("second_witness", clone(sum.second_witness)),
+        ("runner_events_witness", clone(sum.runner_events)),
+        ("evidence_errors", strs(sum.errors)),
+        ("failures", Arr(clone(failures))),
+        ("negative_controls_unproven", strs(missing)),
+    ])
+}
+
+/// The R28 case-coverage table for the workflow's step summary.
+pub fn coverage_markdown(sum: Summary) -> String {
+    if list.len(sum.coverage) == 0 {
+        return string.new()
+    }
+    let mut out = "\n| Property | Evidence (R28) |\n| --- | --- |\n"
+    for c in sum.coverage {
+        let site = match c.site {
+            Some(x) => clone(x),
+            None => COVERAGE_LAW,
+        }
+        string.push(
+            mut out, "| `\(site)` · \(COVERAGE_LABEL) | \(c.hits)/\(c.cases) passing random cases, \(c.decision) at \(COVERAGE_FLOOR)% |\n",
+        )
+    }
+    out
+}

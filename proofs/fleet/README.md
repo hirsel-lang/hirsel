@@ -40,7 +40,7 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
   outbox sequence, no recovery claim to replay), and the sweep requires that witness too. Deliberate V1 state-loss controls
   (forgetting an open permit across restart after `ClaimUndecided`) are rejected by both
   the durable restoration oracle (`restart:forgotten-open-permit`) and `std.model.follow`
-  (`model_follow:action_disabled`) and grouped cleanly by `core/tools/vopr_failure_groups.py`.
+  (`model_follow:action_disabled`) and grouped cleanly by `core/tools/vopr/groups.hirsel`.
 - **`FleetControl.tla` + `FleetControl.cfg`**: Bounded TLA+ model of shared controller
   election (FLT-3): the observer window and its reset rule, the progress-conditioned Adopt
   CAS, beats racing the Adopt, lost replies and deposed writers. TLC checks that at most one
