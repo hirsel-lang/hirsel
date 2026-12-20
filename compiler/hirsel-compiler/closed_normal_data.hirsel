@@ -1,6 +1,12 @@
 // A checked shape keeps the source labels, even when the target puts
 // the fields in a different order. Indices below refer to writer rows.
-type DataField = SequenceField(u8) | ScalarField(u8) | InlineField(u32) | HandleField(u8)
+type DataField =
+    ViewField(u32)
+    | ArrayField(u8, u64)
+    | SequenceField(u8)
+    | ScalarField(u8)
+    | InlineField(u32)
+    | HandleField(u8)
 
 type DataCase {
     name: String,
@@ -13,6 +19,7 @@ type DataShape {
     variant: bool,
     word: Option[u8],
     empty: bool,
+    held: Option[DataField],
 }
 
 fn sequence_shape(take name: String, k: u8) -> DataShape {
@@ -22,6 +29,7 @@ fn sequence_shape(take name: String, k: u8) -> DataShape {
         variant: false,
         word: None,
         empty: false,
+        held: None,
     )
 }
 
@@ -34,6 +42,22 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
     for i in 0u64 .. list.len(c.tys) {
         let t: u32 = int.narrow(i)
         let Some(layout) = map.get(ids.fixed, t) else {
+            continue
+        }
+        if let Some((item, n)) = types.inline_parts(c.tys, t) {
+            if let Ok(k) = tag(item) {
+                if let Some(take name) = check.normal_type(m, c, t) {
+                    let shape = DataShape(
+                        name: take name,
+                        cases: [DataCase(name: "", fields: [("0", ArrayField(k, n))])],
+                        variant: false,
+                        word: None,
+                        empty: false,
+                        held: Some(ArrayField(k, n)),
+                    )
+                    map.insert(mut shapes, layout.row, take shape)
+                }
+            }
             continue
         }
         if let types.ListOf(item) = c.tys[i] {
@@ -59,6 +83,7 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
                 variant: false,
                 word: None,
                 empty: false,
+                held: None,
             )
             map.insert(mut shapes, layout.row, take shape)
             continue
@@ -167,13 +192,68 @@ fn checked_data(
         variant: tags != 0,
         word: word,
         empty: t == types.UNIT,
+        held: None,
     ))
+}
+
+fn data_field(mut out: Bytes, field: DataField, mut rows: Numbering, wide: bool) {
+    match field {
+        ViewField(row) => {
+            shape_word(mut out, 11, wide)
+            shape_word(mut out, 1, wide)
+            shape_word(mut out, number_row(mut rows, row), wide)
+        },
+        ArrayField(k, n) => {
+            shape_word(mut out, 7, wide)
+            shape_word(mut out, 0, wide)
+            shape_word(mut out, int.widen(k), wide)
+            list.put_word_le(mut out, n)
+        },
+        SequenceField(k) => {
+            shape_word(mut out, 3, wide)
+            shape_word(mut out, 0, wide)
+            shape_word(mut out, int.widen(k), wide)
+        },
+        ScalarField(k) => {
+            shape_word(mut out, 0, wide)
+            shape_word(mut out, int.widen(k), wide)
+        },
+        HandleField(k) => {
+            shape_word(mut out, 12, wide)
+            shape_word(mut out, int.widen(k), wide)
+        },
+        InlineField(row) => {
+            shape_word(mut out, 1, wide)
+            shape_word(mut out, number_row(mut rows, row), wide)
+        },
+    }
+}
+
+fn held_field(mut out: Bytes, held: Option[DataField], mut rows: Numbering, wide: bool) {
+    if let Some(field) = held {
+        list.push(mut out, 1u8)
+        data_field(mut out, field, mut rows, wide)
+    } else {
+        list.push(mut out, 0u8)
+    }
 }
 
 fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
     let mut out: Bytes = []
     shape_name(mut out, shape.name, wide)
-    shape_word(mut out, 0, wide)
+    let is_view = match shape.held {
+        Some(ViewField(_)) => true,
+        _ => false
+    }
+    shape_word(
+        mut out,
+        if is_view {
+            4u32
+        } else {
+            0u32
+        },
+        wide,
+    )
     if shape.empty {
         shape_word(mut out, 2, wide)
     } else if let Some(k) = shape.word {
@@ -196,39 +276,26 @@ fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
         shape_length(mut out, list.len(arm.fields), wide)
         for (name, field) in arm.fields {
             shape_name(mut out, name, wide)
-            match field {
-                SequenceField(k) => {
-                    shape_word(mut out, 3, wide)
-                    shape_word(mut out, 0, wide)
-                    shape_word(mut out, int.widen(k), wide)
-                },
-                ScalarField(k) => {
-                    shape_word(mut out, 0, wide)
-                    shape_word(mut out, int.widen(k), wide)
-                },
-                HandleField(k) => {
-                    shape_word(mut out, 12, wide)
-                    shape_word(mut out, int.widen(k), wide)
-                },
-                InlineField(row) => {
-                    shape_word(mut out, 1, wide)
-                    shape_word(mut out, number_row(mut rows, row), wide)
-                },
-            }
+            data_field(mut out, field, mut rows, wide)
         }
     }
-    list.fill(
+    // The compact body carries the held field before hooks. Expanded
+    // closure identities place it after the grant and send flag.
+    if !wide {
+        held_field(mut out, shape.held, mut rows, wide)
+    }
+    list.fill(mut out, 11, 0u8)
+    list.push(
         mut out,
-        if wide {
-            11u64
+        if is_view {
+            0u8
         } else {
-            12u64
+            1u8
         },
-        0u8,
     )
-    list.push(mut out, 1u8)
     if wide {
-        list.fill(mut out, 4, 0u8)
+        held_field(mut out, shape.held, mut rows, wide)
+        list.fill(mut out, 3, 0u8)
     }
     take out
 }
@@ -269,7 +336,7 @@ fn data_layout(ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
     }
     for arm in shape.cases {
         for (_, field) in arm.fields {
-            if let InlineField(child) = field {
+            if let InlineField(child) | ViewField(child) = field {
                 if option.is_none(map.get(p.shapes.ids, child)) {
                     let _ = number_row(mut p.shapes, child)
                     data_layout(ids, mut p, child)?
@@ -323,5 +390,70 @@ fn own_data(
         variant: false,
         word: None,
         empty: false,
+        held: None,
     ))
+}
+
+// A returned sequence view is a scoped wrapper. The checked anchor
+// names a source parameter, while the ABI counts only carried inputs.
+fn result_views(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    mut ids: Indices,
+) -> Result[(), String] {
+    let mut views: Map[u32, u32] = map.new()
+    for i in 0u64 .. list.len(graph.members) {
+        let f = int.widen::[u32, u64](graph.members[i])
+        let def = view m.functions[f]
+        let Some(result) = def.result else {
+            continue
+        }
+        if result.anchor == source.syntax.NO_TOKEN {
+            continue
+        }
+        let sig = view c.signatures[f]
+        let ty = sig.result
+        if !check.direct_view(m, result) || !(scalar_list(c, ids, ty) || ty == types.STRING) {
+            return Error("unsupported anchored CoreIR result")
+        }
+        let source_key = check.normal_anchor(m, def, result.anchor)
+        let index: u64 = int.widen(source_key)
+        if index >= list.len(sig.params)
+            || sig.modes[index] == source.syntax.TAKE
+            || option.is_none(declared(c, ids, sig.params[index])) {
+            return Error("unsupported CoreIR view anchor")
+        }
+        let mut param = 0u32
+        for k in 0u64 .. index {
+            if sig.params[k] != types.UNIT {
+                param += 1
+            }
+        }
+        let Some(layout) = declared(c, ids, ty) else {
+            return Error(normal_problem(Layout(ty)))
+        }
+        let row = if let Some(view_id) = map.get(views, layout.row) {
+            clone(view_id)
+        } else {
+            let Some(name) = check.normal_type(m, c, ty) else {
+                return Error(normal_problem(Layout(ty)))
+            }
+            let shape = DataShape(
+                name: "View[\(name)]",
+                cases: [DataCase(name: "", fields: [("value", ViewField(layout.row))])],
+                variant: false,
+                word: None,
+                empty: false,
+                held: Some(ViewField(layout.row)),
+            )
+            let id = ids.rows
+            ids.rows += 1
+            map.insert(mut ids.data, id, take shape)
+            map.insert(mut views, layout.row, id)
+            id
+        }
+        map.insert(mut ids.view_results, int.narrow::[u64, u32](i), (row, param))
+    }
+    Ok(())
 }
