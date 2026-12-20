@@ -213,6 +213,7 @@ _SIM_FUNCTIONS = {
     "provide_stderr": "Outcome(ctx,u64,u64,u64)",
     "provide_stdout": "Outcome(ctx,u64,u64,u64)",
     "receive_until": "ReceiveUntil(ctx,ptr,ptr,u8,u64,u64,u64)",
+    "shared_release": "void(ctx,ptr)",
 }
 
 _ARC_FUNCTIONS = {
