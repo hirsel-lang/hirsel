@@ -360,14 +360,8 @@ def main():
             source = Path(scratch) / "runtime.a"
             bundle(tool("llvm-ar"), source, [rust_archive, *args.native_archive],
                    args.native_object, environment)
-        # Wasmtime's raw libcalls use #[used] to survive Rust LTO. Once Rust has
-        # emitted native objects, the VM's builtin table supplies their live
-        # relocations. Remove the ELF retention markers so that programs with
-        # no contained modules can discard the VM at the final link.
         debug_flags = [] if args.keep_dwarf else ["--strip-debug"]
-        subprocess.run([tool("llvm-objcopy"), *debug_flags, "--wildcard",
-                        "--remove-section=.data.rel.ro.*8wasmtime7runtime2vm8libcalls3raw*9I_AM_USED",
-                        source, args.output],
+        subprocess.run([tool("llvm-objcopy"), *debug_flags, source, args.output],
                        check=True, env=environment)
         if args.role == "program":
             refuse_macho_initializers(args.output)

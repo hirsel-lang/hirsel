@@ -23,7 +23,7 @@ RUNNER_BASE_DATA = (
 )
 RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json"]'
 RUNNER_PLACES_ENV = {
-    "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+    "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
     "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install",
 }
 
@@ -145,14 +145,14 @@ def runner_gates(out):
                                   "--node", "buck-out/tmp/cargo-bin-exe/core-room-client-parity/node"],
                             bin_exes={"hirsel": "//:hirsel-native",
                                       "node": "//tools/buck2:sdk-node[bin/node]"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                        "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/**/*.hirsel"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/runner/tests/client_room.mjs", "core/programs/runner/tests/client_room.ts", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "core/tools/case_progress.py", "tools/loopback_peer.py", "tools/sdk-bindings/client/package.json"]')))
     out.append("\n" + call("hirsel_script_test", name="core-client-kernel-corpus", script="core/tools/client_kernel.py",
                             host=True, native_tools=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-client-kernel-corpus/hirsel"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
     reader_sources = [
@@ -224,7 +224,7 @@ def runner_gates(out):
             data += ' + ["Cargo.toml", "tools/sdk-bindings/customer.hirsel", "core/tools/frame_timing.py", "core/tools/client_erasure.py"]'
         else:
             args += ["--node", prefix + "node", "--control", "all"]
-            files["HIRSEL_CORE_RT_ARCHIVE"] = "//:runtime-contained-pic"
+            files["HIRSEL_CORE_RT_ARCHIVE"] = "//:runtime-pic"
             binaries["node"] = "//tools/buck2:sdk-node[bin/node]"
         out.append("\n" + call("hirsel_script_test", name=name, script="tools/sdk-dist/corpus.sh",
                                host=True, native_tools=True, args=args, bin_exes=binaries,
@@ -233,7 +233,7 @@ def runner_gates(out):
                             production=True, native_tools=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-runner-frame-schema/hirsel", "--check"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel"]) + ["tools/sdk-bindings/client/package.json", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/runner/frame-schema.bin", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "core/tools/case_progress.py", "tools/loopback_peer.py"]')))
     # Runner laws that launch Places need the helper in the compiler installation.
     out.append("\n" + call("genrule", name="runner-places-test-install", out="install", remote=True,
@@ -249,7 +249,7 @@ def runner_gates(out):
                             host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-runner-wire/hirsel", "--part", "wire"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                        "HIRSEL_WIRE_FAULT_INSTALL": "//:place-fault-install"},
                             data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**", ' + WORKSPACE + ']) + ["core/tools/runner_host_laws.py", "core/tools/store_r6.py", "core/tools/frame_vectors.py", "core/tools/runner_host.py", "core/tools/operator_fixture.py", "core/tools/runner_rest.py", "core/programs/runner/frame-vectors.json", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/store_tests.py", "core/tools/fault_fixture.py", "tools/tests/wire_build.py", "tools/tests/wire_admission.py", "tools/tests/wire_migration.py", "tools/tests/wire_wsock.py", "tools/tests/wire_process.py"] + ["core/tools/case_progress.py"]')))
     # The wire fixtures (core/programs/wire) and their loopback checks.
@@ -257,7 +257,7 @@ def runner_gates(out):
                             host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-wire-fixtures/hirsel"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                        "HIRSEL_WIRE_FAULT_INSTALL": "//:place-fault-install"},
                             data=Raw('glob(["core/core/**", "core/std/**", ' + WORKSPACE + ']) + ["tools/tests/wire_gate.py", "tools/tests/wire_build.py", "tools/tests/wire_wsock.py", "tools/tests/wire_finish.py", "tools/tests/wire_admission.py", "tools/tests/wire_migration.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]')))
     # Dev watches an installed package through an edit on the same subscription.
@@ -277,7 +277,7 @@ def runner_gates(out):
                             # The script enters a Docker anchor's loopback-only namespace itself.
                             extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", ' + WORKSPACE + ']) + ["tools/tests/wire_autobahn.py", "tools/tests/wire_build.py", "tools/tests/wire_wsock.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]')))
     # The checkbox wire laws: bit_order_msb and unchecked_u32_arg each turn their case red,
     # then HEAD passes every case against its expected board bytes.
@@ -287,7 +287,7 @@ def runner_gates(out):
                                   "--node", "buck-out/tmp/cargo-bin-exe/core-checkbox-wire/node"],
                             bin_exes={"hirsel": "//:hirsel-native",
                                       "node": "//tools/buck2:sdk-node[bin/node]"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/runner/tests/client*.mjs", "tools/sdk-bindings/client/*.ts", "tools/sdk-bindings/client/*.js", "tools/sdk-bindings/client/protocol/**", ' + WORKSPACE + ']) + ["tools/sdk-bindings/client/package.json", "core/programs/checkbox/qualify.py", "core/programs/checkbox/wire-laws.mjs", "tools/tests/checkbox_wire.py", "tools/tests/library_root.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]')))
     # The Edge Front's HTTP/2 path under h2spec --strict (pinned in the script):
     # 147 executed, 145 pass + 2 exact upstream h2spec 2.6.0 hardcoded-4096 bugs.
@@ -295,7 +295,7 @@ def runner_gates(out):
                             host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-h2spec/hirsel"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                        "HIRSEL_H2SPEC": "//tools/buck2:h2spec[h2spec]"},
                             data=Raw('glob(["core/core/**", "core/std/**", ' + WORKSPACE + ']) + ["tools/tests/h2spec_gate.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]')))
     # The Edge Front's HTTP/3 path under h3spec 0.1.15 (//tools/buck2:h3spec): every case but the
@@ -307,7 +307,7 @@ def runner_gates(out):
                                 host=True,
                                 args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{name}/hirsel"] + (["--red", red] if red else []),
                                 bin_exes={"hirsel": "//:hirsel-native"},
-                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                            "HIRSEL_H3SPEC": "//tools/buck2:h3spec"},
                                 data=h3spec_data))
     out.append("\n" + call("hirsel_script_test", name="core-deploy-front", script="tools/tests/front_gate.py",
@@ -329,7 +329,7 @@ def runner_gates(out):
                                 "--compiler", "buck-out/tmp/cargo-bin-exe/ingress-front/hirsel",
                             ],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                        "HIRSEL_QNS_H3_SRC": "//tools/buck2:qns-h3-src",
                                        "HIRSEL_QNS_QUIC_SRC": "//tools/buck2:qns-quic-src",
                                        "HIRSEL_QNS_BITPACK_SRC": "//tools/buck2:qns-bitpack-src",
@@ -348,5 +348,5 @@ def runner_gates(out):
                             host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-edge-latency-prep/hirsel", "--mode", "prep"],
                             bin_exes={"hirsel": "//:hirsel-native"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", ' + WORKSPACE + '], exclude = ["core/std/tests/**"]) + ["core/tools/http_assets.py", "core/tools/http_assets_js.py", "tools/tests/edge_latency_fixture.py", "tools/tests/edge_latency_gate.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]')))

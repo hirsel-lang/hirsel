@@ -215,7 +215,7 @@ class MacCiWorkflowTest(unittest.TestCase):
     def test_cross_and_mac_fast_wire_the_darwin_inputs_at_build_and_run(self):
         cross = self._job_block("cross")
         stage_step = self._step_block(cross, "Stage native Mac Cargo fixtures, decode component, and supervisor")
-        self.assertIn("needs.plan.outputs.native == 'true' && matrix.part == 'contained'", stage_step)
+        self.assertIn("needs.plan.outputs.native == 'true' && matrix.part == 'native'", stage_step)
         self.assertIn('mac_native.py export-mapped-srcs "$RUNNER_TEMP/mac-native-mapped-srcs"', stage_step)
         self.assertIn(
             'tar -cf "$RUNNER_TEMP/mac-native-inputs/mapped-srcs.tar" -C "$RUNNER_TEMP/mac-native-mapped-srcs" .',

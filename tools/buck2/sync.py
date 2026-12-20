@@ -634,9 +634,7 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
     product_inputs.bytes(os.environ.get("HIRSEL_CONFIG_EXPORTER") or compiler_source.hcfg.projection_path())
     slots = archive_slots(product_inputs)
     runtime_features = [slot["features"] for slot in slots.values()]
-    # Each slot's base twin leaves out the contained Wasm runtime.
-    runtime_features.extend([f for f in features if f != "contained"] for features in list(runtime_features))
-    runtime_features.extend([["contained", "standalone", "allocation-count"], ["contained"], ["contained", "record"],
+    runtime_features.extend([["standalone", "allocation-count"], [], ["record"],
                              *NATIVE_RUNTIME_FIXTURES.values()])
     env = rust_environment.environment(ROOT)
     cargo_home = rust_environment.cargo_home(ROOT, env)

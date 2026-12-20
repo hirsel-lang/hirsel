@@ -212,16 +212,16 @@ fn native_kit_direct_authority_refusals_follow_dn6() {
 #[test]
 fn native_kit_direct_replay_under_another_role_or_kit_refuses_before_work() {
     let (producer, target) = (full(1, HOST), full(2, OUTPUT));
-    let cranelift = Role::ModuleGen {
-        engine: Engine::Cranelift,
+    let llvm = Role::ModuleGen {
+        engine: Engine::Llvm,
     };
     // An edge pinned for one role replayed as another.
     let replays = [
         (EMIT, PACKED),
         (PACKED, STANDALONE),
         (STANDALONE, PACKED),
-        (cranelift, EMIT),
-        (EMIT, cranelift),
+        (llvm, EMIT),
+        (EMIT, llvm),
         (Role::Link, STANDALONE),
     ];
     for (pinned, replayed) in replays {

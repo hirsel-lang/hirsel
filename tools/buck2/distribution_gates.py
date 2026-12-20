@@ -91,7 +91,7 @@ def compute_kit_gate(out, call, Raw, host):
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_RESERVATION_PACKAGE": "//:toolchain-package-reservation",
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-contained-pic",
+                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-pic",
                                        "HIRSEL_NODE": "//tools/buck2:sdk-node[bin/node]",
                                        "HIRSEL_TYPESCRIPT": "//tools/buck2:sdk-typescript"},
                             extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
@@ -101,7 +101,7 @@ def compute_kit_gate(out, call, Raw, host):
                             files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-native",
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-contained-pic"},
+                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-pic"},
                             extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
     return kit
 
@@ -245,7 +245,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             script="tools/tests/buck2_kit.py", needs_llvm=False,
                             data=["//tools/buck2:cargo_units.py", "//tools/buck2:rust_environment.py"]))
     kit_files = {"HIRSEL_KIT_" + name.upper(): "//:kit-" + name + "[static_pic]"
-                 for name in ("kernel", "provider", "supervisor", "loader", "cranelift", "wasm")}
+                 for name in ("kernel", "provider", "supervisor", "loader")}
     kit_files["HIRSEL_KIT_LLVM"] = "//:kit-llvm"
     for arch in ("x86_64", "aarch64"):
         kit_files["HIRSEL_KIT_PROVIDER_" + arch.upper()] = f"//:kit-provider-{arch}[static_pic]"

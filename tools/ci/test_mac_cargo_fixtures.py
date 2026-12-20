@@ -252,12 +252,9 @@ def _rust(rule, name, **attrs):
             decode_path.parent.mkdir(parents=True)
             decode_path.write_bytes(b"!<arch>\ndecode\n")
 
-            @contextmanager
-            def fake_cargo_home(env=None):
-                clean = {k: v for k, v in (os.environ if env is None else env).items()
-                         if k not in ("LLVM_SYS_231_PREFIX", mac_native.DATA_DECODE_COMPONENT_ENV)}
-                clean.update(CARGO_HOME="/tmp/patched-cargo", SDKROOT=str(sdk))
-                yield clean
+            self.enterContext(patch.dict(os.environ, SDKROOT=str(sdk)))
+            for name in ("LLVM_SYS_231_PREFIX", mac_native.DATA_DECODE_COMPONENT_ENV):
+                os.environ.pop(name, None)
 
             @contextmanager
             def fake_fixtures(*_args, env=None, **_kwargs):
@@ -266,7 +263,6 @@ def _rust(rule, name, **attrs):
 
             manifest = root / "native-tests.json"
             with (patch.object(mac_native, "PINNED_LLVM_PREFIX", llvm),
-                  patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
                   patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
                   patch.object(mac_native, "cargo_executable", side_effect=["launcher"]) as cargo):
                 mac_native.build(manifest, mac_native.FAST_SUITES)
@@ -284,7 +280,6 @@ def _rust(rule, name, **attrs):
                 return {name: out for name in mac_native.DRIVER_PARTS[part]}
 
             with (patch.object(mac_native, "PINNED_LLVM_PREFIX", llvm),
-                  patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
                   patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
                   patch.object(mac_native, "driver_cargo_outputs", side_effect=fake_driver_outputs)):
                 mac_native.build_driver_part(part_dest, "unit")

@@ -65,8 +65,8 @@ def assert_inputs(case, profile, name, prefix, helpers):
         case.assertIn('/hirsel-native/' + compiler, product)
         case.assertFalse(any('toolchain-helpers' in k or 'pack-host' in k for k in deps))
         if stage == 'products':
-            runtime = 'fault' if prefix == 'place-fault' else 'contained'
-            case.assertTrue(any(f'//:runtime-{runtime}-pic ' in k for k in deps))
+            runtime = 'runtime-fault-pic' if prefix == 'place-fault' else 'runtime-pic'
+            case.assertTrue(any(f'//:{runtime} ' in k for k in deps))
             case.assertTrue(any('native-toolchain:kit ' in k for k in deps))
         else:
             case.assertTrue(any('place-starter-packages ' in k for k in deps))

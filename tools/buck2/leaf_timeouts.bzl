@@ -153,7 +153,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-pack-test-pack_held": 600,
     "hirsel-pack-unittest": 600,
     "hirsel-pkg-unittest": 600,
-    "hirsel-rt-contained-unittest": 600,
     "hirsel-rt-kernel-unittest": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.a_busy_socket_does_not_starve_a_quiet_one_on_each_backend": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.a_lent_half_reports_its_progress_and_one_wake_on_each_backend": 600,

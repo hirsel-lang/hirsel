@@ -6,20 +6,13 @@ load("//tools/buck2:rust_rules.bzl", "DISTRIBUTION_READER")
 def _registry(ctx):
     out = ctx.actions.declare_output("vendor", dir = True)
     command = cmd_args("/usr/bin/python3", ctx.attrs._script, "vendor", out.as_output())
-    # Check the patched crate sources the Buck build compiles (third_party.bzl).
-    patched = {source.basename: source for source in ctx.attrs._patched}
-    archives = {archive.basename: archive for archive in ctx.attrs.crates}
-    for name in patched:
-        if name not in archives:
-            fail("Apple checks have no vendored crate to patch with " + name)
     for archive, checksum in ctx.attrs.crates.items():
-        command.add(checksum, patched.get(archive.basename, archive))
+        command.add(checksum, archive)
     ctx.actions.run(command, category = "apple_check_registry")
     return [DefaultInfo(default_output = out)]
 
 cargo_registry = rule(impl = _registry, attrs = {
     "crates": attrs.dict(attrs.source(allow_directory = True), attrs.string()),
-    "_patched": attrs.list(attrs.source(allow_directory = True), default = ["root//third-party:wasmtime-checkpoints"]),
     "_script": attrs.source(default = "root//tools/buck2:apple_action.py"),
 })
 

@@ -1,12 +1,7 @@
-//! The runtime's host seam. The `contained` variant links the contained Wasm
-//! runtime. The seam also runs the host owners' tests: every host export reaches
-//! the runtime through its link contracts, so those tests link in the runtime's
-//! test build. Each test module mirrors the host module whose items its tests use.
-
-// Generated code reaches the contained runtime only through its C symbols, so
-// an archive without `contained` refuses a contained program at link.
-#[cfg(all(feature = "contained", any(target_os = "linux", target_os = "macos")))]
-extern crate hirsel_rt_contained as _;
+//! The runtime's host seam. The seam also runs the host owners' tests: every host
+//! export reaches the runtime through its link contracts, so those tests link in
+//! the runtime's test build. Each test module mirrors the host module whose items
+//! its tests use.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod settings;

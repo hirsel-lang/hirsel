@@ -9,7 +9,6 @@ import re
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/mac-ci.yml"
 SCOPES = {
     "fast": ("mac",),
-    "images": ("mac",),
     "host-laws": ("mac",),
     "apfs-cycle": ("mac",),
     "driver": ("mac_driver",),
@@ -17,10 +16,7 @@ SCOPES = {
 RELEASE = ("mac", "mac_driver", "mac_compute", "ios_simulator", "nightly_native")
 MAC_STEPS = {
     "platform": "Host platform assertion",
-    "download": "Linux artifact download",
-    "digests": "Linux image digests",
     "keychain": "Keychain bootstrap",
-    "images": "Linux-built Mach-O laws",
     "build": "Native backend test build",
     "laws": "Native backend laws",
     "apfs_download": "APFS fixture download",
@@ -110,23 +106,22 @@ def plan(scope, release_cut, control, public, *, workflow=WORKFLOW):
         if job not in required:
             required.add(job)
             pending.extend(needs[job])
-    images = scope in ("fast", "images", "release")
     native = scope in ("fast", "host-laws", "release")
     apfs = public and scope in ("fast", "apfs-cycle") and control == "none"
-    parts = ["contained"] if images else ["apfs"] if apfs else []
+    parts = ["native"] if scope in ("fast", "release") else ["apfs"] if apfs else []
     if not parts:
         required.discard("cross")
     reason = f"The {scope} plan does not include this job."
     outputs = {"scope": scope, "control": control, "parts": json.dumps(parts),
-               "images": str(images).lower(), "native": str(native).lower(),
+               "native": str(native).lower(),
                "apfs": str(apfs).lower()}
     if scope == "fast" and not public:
         outputs["apfs_reason"] = "Fast APFS requires a public repository."
     outputs.update({f"{job}_reason": reason for job in jobs if job not in required})
     if control == "linux-platform":
-        outputs["cross_reason"] = "The platform negative control needs no image artifacts."
+        outputs["cross_reason"] = "The platform negative control needs no Linux-built inputs."
     elif control == "unexplained-skip":
-        outputs["mac_reason"] = "The aggregate negative control skips the Linux image build."
+        outputs["mac_reason"] = "The aggregate negative control skips the Linux cross build."
     return outputs
 
 
@@ -165,8 +160,6 @@ def aggregate(jobs, *, scope="fast", release_cut=False, control="none", public=T
     if drift:
         failures["mac-plan"] = f"Unexpected plan outputs: {', '.join(sorted(drift))}."
     mac_steps = {"platform", "hygiene"}
-    if planned["images"] == "true":
-        mac_steps.update(("download", "digests", "images"))
     if planned["native"] == "true":
         mac_steps.update(("keychain", "build", "laws"))
     if planned["apfs"] == "true":

@@ -12,19 +12,14 @@ class NativeKitAliases(unittest.TestCase):
     def test_execution_units_stay_on_the_producer(self):
         platforms = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
         graph = Resolution.__new__(Resolution)
-        graph.preferred = {'hirsel-rt-contained-unittest': 'admission'}
         graph.runtime_unit = lambda features: 'base'
         graph.label = lambda key: '//:' + key
-        graph.units = {'base': {'variants': {}}, 'admission': {'variants': {}}}
+        graph.units = {'base': {'variants': {}}}
         for platform, arch in platforms.items():
             graph.units['base']['variants'][platform] = dict(edges=[
                 ('hirsel_rt_host', 'provider-' + arch), ('hirsel_rt_kernel', 'kernel-' + arch)])
-            graph.units['admission']['variants'][platform] = dict(edges=[
-                ('hirsel_core_contained', 'contained-' + arch)])
             graph.units['provider-' + arch] = {'variants': {
                 platform: dict(edges=[('hirsel_compiler', 'supervisor-' + arch)])}}
-            graph.units['contained-' + arch] = {'variants': {
-                platform: dict(edges=[('cranelift_codegen', 'cranelift-' + arch), ('wasmtime', 'wasm-' + arch)])}}
         for graph.host_platform, arch in platforms.items():
             rules = {}
             for _, call, attrs in calls('\n'.join(graph.native_kit_aliases())):
@@ -34,13 +29,11 @@ class NativeKitAliases(unittest.TestCase):
                 rules[name] = (ast.literal_eval(attrs['actual']), ast.literal_eval(attrs['platform']))
             expected = {}
             for name in ('kernel', 'provider', 'supervisor', 'loader'):
-                label = 'hirsel-core-rt-standalone-base-native-host' if name == 'loader' else name + '-' + arch
+                label = 'hirsel-core-rt-standalone-native-host' if name == 'loader' else name + '-' + arch
                 expected['kit-' + name] = ('//:' + label, 'root//tools/buck2:runtime-' + arch)
             for output in platforms.values():
                 expected['kit-provider-' + output] = ('//:provider-' + output, 'root//tools/buck2:runtime-' + output)
-            for engine in ('wasm', 'cranelift', 'llvm'):
-                label = 'toolchains//:engine-llvm' if engine == 'llvm' else '//:' + engine + '-' + arch
-                expected['kit-' + engine] = (label, 'root//tools/buck2:checked')
+            expected['kit-llvm'] = ('toolchains//:engine-llvm', 'root//tools/buck2:checked')
             self.assertEqual(rules, expected)
 
         graph.host_platform = 'linux-x86_64'

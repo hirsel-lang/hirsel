@@ -12,7 +12,7 @@ targets and pinned linker. Use a fresh output directory for another compiler.
 ```sh
 python3 tools/tests/wire_build.py \
   --compiler <hirsel-cli-bin-hirsel> \
-  --runtime <runtime-contained-pic> --cc <hirsel-clang> \
+  --runtime <runtime-pic> --cc <hirsel-clang> \
   --backend llvm --output /tmp/wire-fixtures
 python3 tools/tests/wire_finish.py --probe /tmp/wire-fixtures/finish-llvm
 python3 tools/tests/wire_wsock.py \

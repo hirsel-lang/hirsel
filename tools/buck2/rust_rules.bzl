@@ -228,7 +228,7 @@ CLIPPY_TWINS = read_root_config("hirsel", "clippy", "false") == "true"
 # The runtime crates take calls from C: a panic there unwinds into a foreign
 # frame, and a disallowed method trusts foreign bytes. Their libraries' Clippy
 # twins refuse both; a site that no input reaches expects the lint with its proof.
-RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host", "hirsel_rt_kernel"]
+RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_host", "hirsel_rt_kernel"]
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
 DISTRIBUTION_READER = "//:hirsel-distribution-reader-{}"
@@ -448,23 +448,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
         exec_compatible_with = _compile_constraints(harness),
         visibility = ["PUBLIC"],
     )
-    if name == "hirsel-rt-contained-unittest":
-        # Explicit release measurements with the same fixtures as the laws.
-        native.rust_binary(
-            name = "wasm-import-floor",
-            incoming_transition = "root//tools/buck2:release_tool_transition",
-            crate = crate,
-            crate_root = crate_root,
-            srcs = srcs,
-            features = features,
-            deps = deps,
-            edition = edition,
-            env = _compile_env(package_name, crate, version, build_script),
-            rustc_flags = _flags(manifest_dir, ["--test"] + EXECUTABLE_LINK_FLAGS, target = harness),
-            exec_compatible_with = _compile_constraints(harness),
-            labels = ["gate"],
-            visibility = ["PUBLIC"],
-        )
     if name == "hirsel-core-rt-unittest":
         # Cross harness is opt-in, not a host test/tool or a shipping archive.
         # Same sources/deps as the ordinary harness, with real ARM cfg/std/link.

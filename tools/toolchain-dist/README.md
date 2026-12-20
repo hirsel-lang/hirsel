@@ -362,7 +362,7 @@ alternative; a missing Cargo license expression is reported as a manifest gap.
 `required_texts` names the explicitly required mimalloc v3 and
 ring/BoringSSL/fiat/once_cell texts.
 
-For listed Wasmtime workspace crates that omit their license, packaging fetches
+For listed upstream workspace crates that omit their license, packaging fetches
 the upstream root license at the exact Git revision recorded in the locked
 archive. It checks the crate's source path and declared license, then verifies
 the license bytes against the pinned SHA-256. Run
@@ -500,7 +500,7 @@ Focused checks:
 python3 tools/tests/native_toolchain.py
 ```
 
-For Wasmtime archives that omit `LICENSE`, `notice-sources.json` specifies the
+For crate archives that omit `LICENSE`, `notice-sources.json` specifies the
 upstream package paths and license checksum. The notice generator uses the VCS
 revision from each locked archive and verifies the upstream license text against
 that checksum. The manifest records each omission, checksum and upstream URL.

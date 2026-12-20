@@ -17,14 +17,12 @@ use std::path::Path;
 
 pub(crate) const HOST: Target = Target::X86_64Linux;
 pub(crate) const OUTPUT: Target = Target::Aarch64Linux;
-pub(crate) const ALL_OPERATIONS: [Operation; 11] = [
+pub(crate) const ALL_OPERATIONS: [Operation; 9] = [
     Operation::Launch,
     Operation::Check,
     Operation::Evaluate,
     Operation::RegistryCheck,
-    Operation::Emit(Engine::Cranelift),
     Operation::Emit(Engine::Llvm),
-    Operation::Emit(Engine::Wasm),
     Operation::Link,
     Operation::Admit,
     Operation::DirectEmit,
@@ -265,8 +263,8 @@ pub(crate) const EXECUTION: [KitInput; 4] = [
 
 #[test]
 fn native_kit_valid_edges_admit_only_consumed_inputs_and_publish() {
-    let cranelift = Role::ModuleGen {
-        engine: Engine::Cranelift,
+    let llvm = Role::ModuleGen {
+        engine: Engine::Llvm,
     };
     let link_target = [
         KitInput::Kernel,
@@ -277,12 +275,12 @@ fn native_kit_valid_edges_admit_only_consumed_inputs_and_publish() {
         KitInput::RuntimeObjects,
     ];
     // Each kit holds only what its role consumes: no emitter for Check, no
-    // other engine for a Cranelift module generator.
+    // linker for an LLVM module generator.
     let cases: [(Role, Vec<KitInput>, Option<Vec<KitInput>>); 3] = [
         (Role::Check, EXECUTION.to_vec(), None),
         (
-            cranelift,
-            [EXECUTION.as_slice(), &[KitInput::Engine(Engine::Cranelift)]].concat(),
+            llvm,
+            [EXECUTION.as_slice(), &[KitInput::Engine(Engine::Llvm)]].concat(),
             Some(vec![KitInput::Provider]),
         ),
         (

@@ -17,12 +17,10 @@ def worker_digest(worker):
 
 
 class SourcePins(unittest.TestCase):
-    def test_registration_matches_worker_and_leaves_both_archives_unbound(self):
+    def test_registration_matches_worker_and_leaves_the_archive_unbound(self):
         digest = worker_digest(Path(os.environ['SOURCE_WORKER']).read_bytes())
         self.assertEqual(Path(os.environ['SOURCE_PIN']).read_bytes(), digest)
-        for variant in ('BASE', 'CONTAINED'):
-            with self.subTest(variant=variant):
-                self.assertNotIn(MARKER, Path(os.environ[variant]).read_bytes())
+        self.assertNotIn(MARKER, Path(os.environ['RUNTIME']).read_bytes())
 
     def test_multiple_records_and_invalid_inputs(self):
         program = os.environ['SOURCE_BINDER']

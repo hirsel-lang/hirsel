@@ -101,14 +101,10 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
     rules = []
     # Test-only variants: allocation counting, and the embed slot with the Apple gate's
     # Pipe controls. Neither ships.
-    tests = {"-allocation-count": ["contained", "standalone", "allocation-count"],
-             "-embed-gate": ["contained", "embed-gate"]}
-    # Each shipped slot's base twin: the same slot without the contained Wasm runtime.
-    # Not shipped until the installation selects a variant from the checked program.
-    bases = {slot["buck_suffix"] + "-base": [f for f in slot["features"] if f != "contained"]
-             for slot in slots.values()}
+    tests = {"-allocation-count": ["standalone", "allocation-count"],
+             "-embed-gate": ["embed-gate"]}
     for suffix, features in [*((s["buck_suffix"], s["features"]) for s in slots.values()),
-                             *tests.items(), *bases.items()]:
+                             *tests.items()]:
         standalone = "-standalone" if "standalone" in features else ""
         library = f"{name}{standalone}{suffix}"
         rules.append(call("hirsel_library", name=library, deps=runtime_deps(features),
@@ -116,7 +112,7 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
         if standalone:
             rules.append(native_host_fn(call, library, features, fixture_deps))
             library += "-native-host"
-        shipped = suffix not in tests and suffix not in bases
+        shipped = suffix not in tests
         rules.append(call("hirsel_core_runtime_archives", name=f"{name}{suffix}-archives",
                           library=f"//:{library}", archive_name=archive, role="program",
                           linux_dwarf=bool(standalone), profiling="prof" in features,
@@ -215,7 +211,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          features=[], deps=[], manifest_dir=".", package_name="test-tool-profile",
          version="0.1.0", edition="2024")
     emit(out, "hirsel_dev_fixture_cache", name="dev-fixture-cache", install="//:place-test-install",
-         runtime="//:runtime-contained-pic")
+         runtime="//:runtime-pic")
     emit(out, "hirsel_dev_fixture_cache", name="dev-fault-cache", install="//:place-fault-install",
          runtime="//:runtime-fault-pic", dedicated=True)
     emit_distribution_gates()
@@ -237,8 +233,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          arm=True)
     emit(out, "hirsel_script_test", name="test-source-worker-pins", script="tools/tests/source_worker_pins.py", data=[],
          needs_llvm=False, files_env={"SOURCE_BINDER": "//:hirsel-pin-source", "SOURCE_WORKER": "//:hirsel-read-source",
-                                      "BASE": "//:runtime-base-pic",
-                                      "CONTAINED": "//:runtime-contained-pic",
+                                      "RUNTIME": "//:runtime-pic",
                                       "SOURCE_PIN": "//:hirsel-read-source[pin]"})
     emit(out, "hirsel_compiler_pair",
          name="hirsel-compiler-pair", hirsel="//:hirsel-native",
@@ -255,7 +250,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          production=True, native_tools=True,
          bin_exes={"hirsel": "//:hirsel-native"},
          args=["--check", "--compiler", "buck-out/tmp/cargo-bin-exe/core-sdk-package/hirsel"],
-         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                     "HIRSEL_SDK_NODE_DIST": "//tools/buck2:sdk-node",
                     "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
                     "HIRSEL_SDK_NODE_TYPES": "//tools/buck2:sdk-node-types",
@@ -287,7 +282,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
         emit(out, "hirsel_script_test", name=target, script="core/tools/store_tests.py",
              args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--no-checker", "--schedules-only"],
              bin_exes={"hirsel": "//:hirsel-native"},
-             files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+             files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                                            "HIRSEL_STD_SCHEDULE_RUNTIME": "//:core-std-schedule-runtime[x86_64]",
                                            "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-fault-laws",
                                            "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"},
@@ -319,7 +314,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                               "--schedule-runtime", "buck-out/tmp/cargo-bin-exe/" + name + "/schedule-runtime.a", *selection],
              bin_exes=compiler_bins | {"node": "//tools/buck2:sdk-node[bin/node]",
                                        "schedule-runtime.a": "//:core-std-schedule-runtime[x86_64]"},
-             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic",
                         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
                         "HIRSEL_STD_HOST_RUNTIME": "//:core-std-host-runtime[x86_64]",
                         "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-fault-laws",

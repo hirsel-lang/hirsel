@@ -15,7 +15,7 @@ import sys
 
 RUNTIME = re.compile(
     r"hirsel_(?:core_prof_|rt_prof_|rt_provider_issue_parked|rt_provider_os_owns)"
-    r"|hirsel_(?:core_rt|rt_kernel|rt_host|rt_contained|pack)::(?:\w+::)*"
+    r"|hirsel_(?:core_rt|rt_kernel|rt_host|pack)::(?:\w+::)*"
     r"(?:prof(?:_\w+)?|mem_prof|mem_sampler)::"
     r"|hirsel_rt_kernel::(?:code::frames|fiber::profile_stack_top|tasks::\w+::prof_)"
 )

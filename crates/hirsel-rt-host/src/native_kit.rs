@@ -42,13 +42,11 @@ pub fn digest(bytes: &[u8]) -> Digest {
 /// A pinned native code generation engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Engine {
-    Cranelift,
     Llvm,
-    Wasm,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 3] = [Engine::Cranelift, Engine::Llvm, Engine::Wasm];
+    pub const ALL: [Engine; 1] = [Engine::Llvm];
 }
 
 /// A separately linked compiler or tool process root.
@@ -73,19 +71,13 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 12] = [
+    pub const ALL: [Role; 10] = [
         Role::Cli,
         Role::Check,
         Role::GuestEval,
         Role::RegistryCheck,
         Role::ModuleGen {
-            engine: Engine::Cranelift,
-        },
-        Role::ModuleGen {
             engine: Engine::Llvm,
-        },
-        Role::ModuleGen {
-            engine: Engine::Wasm,
         },
         Role::Link,
         Role::Admission,
@@ -182,14 +174,8 @@ impl Role {
             Role::GuestEval => 2,
             Role::RegistryCheck => 3,
             Role::ModuleGen {
-                engine: Engine::Cranelift,
-            } => 4,
-            Role::ModuleGen {
                 engine: Engine::Llvm,
             } => 5,
-            Role::ModuleGen {
-                engine: Engine::Wasm,
-            } => 6,
             Role::Link => 7,
             Role::Admission => 8,
             Role::DirectEmit => 9,
@@ -251,10 +237,8 @@ impl Operation {
             Operation::Check => 2,
             Operation::Evaluate => 3,
             Operation::RegistryCheck => 4,
-            // Retired at the Direct cutover; never reassigned.
-            Operation::Emit(Engine::Cranelift) => 5,
+            // Tags 5 and 7 named retired engines; never reassigned.
             Operation::Emit(Engine::Llvm) => 6,
-            Operation::Emit(Engine::Wasm) => 7,
             Operation::Link => 8,
             Operation::Admit => 9,
             Operation::DirectEmit => 10,
@@ -268,9 +252,7 @@ impl Operation {
             2 => Operation::Check,
             3 => Operation::Evaluate,
             4 => Operation::RegistryCheck,
-            5 => Operation::Emit(Engine::Cranelift),
             6 => Operation::Emit(Engine::Llvm),
-            7 => Operation::Emit(Engine::Wasm),
             8 => Operation::Link,
             9 => Operation::Admit,
             10 => Operation::DirectEmit,
@@ -295,15 +277,13 @@ pub enum Grant {
 }
 
 impl Grant {
-    pub const ALL: [Grant; 11] = [
+    pub const ALL: [Grant; 9] = [
         Grant::SourceRoots,
         Grant::ArtifactRead,
         Grant::ArtifactPublish,
         Grant::Exec,
         Grant::Observe,
-        Grant::Engine(Engine::Cranelift),
         Grant::Engine(Engine::Llvm),
-        Grant::Engine(Engine::Wasm),
         Grant::Linker,
         Grant::ProviderBindings,
         Grant::ExecutableOutput,
@@ -319,9 +299,7 @@ impl Grant {
             Grant::ArtifactPublish => 2,
             Grant::Exec => 3,
             Grant::Observe => 4,
-            Grant::Engine(Engine::Cranelift) => 5,
             Grant::Engine(Engine::Llvm) => 6,
-            Grant::Engine(Engine::Wasm) => 7,
             Grant::Linker => 8,
             Grant::ProviderBindings => 9,
             Grant::ExecutableOutput => 10,
@@ -368,15 +346,13 @@ pub enum KitInput {
 }
 
 impl KitInput {
-    pub const ALL: [KitInput; 11] = [
+    pub const ALL: [KitInput; 9] = [
         KitInput::Kernel,
         KitInput::Provider,
         KitInput::Supervisor,
         KitInput::LauncherPlatform,
         KitInput::Loader,
-        KitInput::Engine(Engine::Cranelift),
         KitInput::Engine(Engine::Llvm),
-        KitInput::Engine(Engine::Wasm),
         KitInput::Linker,
         KitInput::RuntimeObjects,
         KitInput::TargetShell,
@@ -390,9 +366,7 @@ impl KitInput {
             KitInput::Supervisor => 2,
             KitInput::LauncherPlatform => 3,
             KitInput::Loader => 4,
-            KitInput::Engine(Engine::Cranelift) => 5,
             KitInput::Engine(Engine::Llvm) => 6,
-            KitInput::Engine(Engine::Wasm) => 7,
             KitInput::Linker => 8,
             KitInput::RuntimeObjects => 9,
             KitInput::TargetShell => 10,

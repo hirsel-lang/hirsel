@@ -14,22 +14,19 @@ RELEASE_JOBS = {
 }
 ROUTES = {
     "fast": {"plan", "cross", "mac"},
-    "images": {"plan", "cross", "mac"},
     "host-laws": {"plan", "mac"},
     "apfs-cycle": {"plan", "cross", "mac"},
     "driver": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "mac_driver"},
 }
 COMMON = {"platform", "hygiene"}
-IMAGES = {"download", "digests", "images"}
 HOST_LAWS = {"keychain", "build", "laws"}
 APFS = {"apfs_download", "apfs", "apfs_evidence", "apfs_upload"}
 ROUTE_STEPS = {
-    "fast": COMMON | IMAGES | HOST_LAWS | APFS,
-    "images": COMMON | IMAGES,
+    "fast": COMMON | HOST_LAWS | APFS,
     "host-laws": COMMON | HOST_LAWS,
     "apfs-cycle": COMMON | APFS,
     "driver": set(),
-    "release": COMMON | IMAGES | HOST_LAWS,
+    "release": COMMON | HOST_LAWS,
 }
 SOURCE = "a" * 40
 SHARDS = {f"{index}.sha": SOURCE for index in range(8)}
@@ -155,11 +152,11 @@ class AggregateTest(unittest.TestCase):
     def test_mac_step_failures_report_named_cases(self):
         jobs = run_state()
         jobs["mac"] = {"result": "failure", "outputs": {
-            "images": "failure", "images_failures": '["patch_macho_image"]',
+            "build": "failure",
             "laws": "failure", "laws_failures": '["darwin_abi_law"]',
         }}
         failures, _ = aggregate(jobs)
-        self.assertEqual(set(failures), {"mac-patch_macho_image", "mac-darwin_abi_law"})
+        self.assertEqual(set(failures), {"mac-build", "mac-darwin_abi_law"})
 
     def test_workflow_job_omitted_from_aggregate_needs_fails(self):
         workflow_text = mac_aggregate.WORKFLOW.read_text(encoding="utf-8") + """

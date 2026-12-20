@@ -51,7 +51,7 @@ class Cycle(unittest.TestCase):
         'root//:toolchain-packages': 'hirsel_toolchain_packages',
         'root//:toolchain-package-store': '_toolchain_package',
         'root//:apple-check-aarch64-apple-darwin': 'apple_metadata_check',
-        'root//:runtime-contained-pic': '_pic_staticlib',
+        'root//:runtime-pic': '_pic_staticlib',
         'root//:hirsel-cli-launcher': 'rust_library',
         'root//:hirsel-cli-launcher-features-1c406dea5077': 'rust_library',
         'root//:hirsel-cli-launcher-example-fixture': 'rust_binary',
@@ -61,7 +61,7 @@ class Cycle(unittest.TestCase):
     }
     TARGETS = {
         '//:apple-check-aarch64-apple-darwin',
-        '//:runtime-contained-pic',
+        '//:runtime-pic',
         '//:hirsel-cli-launcher[check]',
         '//:hirsel-cli-launcher-features-1c406dea5077[check]',
         '//:hirsel-cli-launcher-example-fixture[check]',

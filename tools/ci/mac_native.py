@@ -15,7 +15,6 @@ import signal
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 
@@ -80,8 +79,6 @@ LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
 DECODE_COMPONENT = DATA_DECODE_COMPONENT_TARGET
 PLACE_PACKAGES = "root//:place-starter-packages"
-WASMTIME_CRATE = "wasmtime-48.0.10"
-WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
 DARWIN_RUNTIME = "libhirsel_rt_darwin_arm64.a"
 INSTALL_HELPERS = ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor")
 DARWIN_MAP_PRIVATE = 0x0002
@@ -188,44 +185,6 @@ def install_helpers(source, install):
         shutil.copy2(source / helper / helper, libexec / helper)
 
 
-@contextmanager
-def patched_cargo_home(env=None):
-    """Build Cargo crates against a private CARGO_HOME carrying the Wasmtime checkpoint patch."""
-    base_env = os.environ if env is None else env
-    base_home = Path(base_env.get("CARGO_HOME") or Path.home() / ".cargo")
-    cache_root = base_home / "registry/cache"
-    archives = sorted(cache_root.glob(f"*/{WASMTIME_CRATE}.crate"))
-    if not archives:
-        raise SystemExit(
-            f"missing {WASMTIME_CRATE}.crate in {cache_root}; run `cargo fetch --locked` "
-            "or review the Wasmtime continuation patch before upgrading"
-        )
-    with tempfile.TemporaryDirectory(prefix="hirsel-cargo-home-") as scratch:
-        home = Path(scratch)
-        registry = home / "registry"
-        src_root = registry / "src"
-        src_root.mkdir(parents=True)
-        os.symlink(cache_root, registry / "cache")
-        for relative in ("registry/index", "git", "config.toml", "config"):
-            source = base_home / relative
-            if source.exists():
-                os.symlink(source, home / relative)
-        for archive in archives:
-            index_src = src_root / archive.parent.name
-            index_src.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(archive, "r:gz") as crate:
-                if hasattr(tarfile, "data_filter"):
-                    crate.extractall(index_src, filter="data")
-                else:
-                    crate.extractall(index_src)
-            unpacked = index_src / WASMTIME_CRATE
-            if not unpacked.is_dir():
-                raise SystemExit(f"{archive}: expected extracted directory {WASMTIME_CRATE}")
-            subprocess.run([sys.executable, str(WASMTIME_PATCH), str(unpacked)], check=True)
-            (unpacked / ".cargo-ok").write_text('{"v":1}')
-        yield dict(base_env, CARGO_HOME=str(home))
-
-
 def cargo_executable(command, env, *, test):
     with subprocess.Popen([*command, "--message-format=json"], stdout=subprocess.PIPE,
                           text=True, env=env) as cargo:
@@ -281,8 +240,8 @@ def resolve_supervisor_dir(supervisor_dir=None, *, default_dir=None, env=None):
 
 def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
     harnesses = {}
-    with (patched_cargo_home(os.environ) as base_env,
-          staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=base_env)):
+    base_env = dict(os.environ)
+    with staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=base_env):
         ensure_llvm_prefix(base_env)
         for package, (selection, _) in suites.items():
             command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
@@ -499,8 +458,8 @@ def driver_manifest(directory, part):
 
 
 def build_driver_part(destination, part, *, mapped_srcs_dir=None):
-    with (patched_cargo_home(os.environ) as env,
-          staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=env)):
+    env = dict(os.environ)
+    with staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=env):
         ensure_llvm_prefix(env)
         files = driver_cargo_outputs(part, env)
         destination.mkdir(parents=True)
