@@ -593,20 +593,47 @@
     b.ne 1b
 2:  finish
 
-.macro write_all
+.macro write_all positioned=0
     ldp x1, x2, [x1]
     mov x4, #0
+    .if \positioned
+        tbz x9, #35, .Lpwrite_checked
+        orr x5, x1, x2
+        orr x5, x5, x3
+        tst x5, #4095
+        b.ne .Lpwrite_invalid
+.Lpwrite_checked:
+    .endif
     mov x0, #0
     cbz x2, 3f
-1:  mov w0, w3
-    mov x8, #64
+1:  .if \positioned
+        tbnz x3, #63, .Lpwrite_range
+        mov w0, w9
+        mov x8, #68
+    .else
+        mov w0, w3
+        mov x8, #64
+    .endif
     svc #0
     cmn x0, #4
     b.eq 1b
+    .if \positioned
+        tbz x9, #35, .Lpwrite_result
+        cmn x0, #11
+        b.eq 1b
+.Lpwrite_result:
+    .endif
     tbnz x0, #63, 3f
     cbz x0, 2f
     add x4, x4, x0
     add x1, x1, x0
+    .if \positioned
+        add x3, x3, x0
+        tbz x9, #35, .Lpwrite_next
+        tst x0, #4095
+        b.ne 2f
+.Lpwrite_next:
+    .endif
     subs x2, x2, x0
     b.ne 1b
     mov x0, #0
@@ -626,6 +653,26 @@
     mov w3, w0
     write_all
 4:  mov x0, #-13
+    mov x2, #0
+    finish
+
+.section .text.file_write_at,"ax"
+    tbz x0, #33, .Lpwrite_denied
+    tbnz x0, #34, .Lpwrite_denied
+    mov x9, x0
+    mov x3, x1
+    mov x1, x2
+    write_all 1
+.Lpwrite_range:
+    mov x0, #-27
+    mov x2, x4
+    finish
+.Lpwrite_invalid:
+    mov x0, #-22
+    mov x2, #0
+    finish
+.Lpwrite_denied:
+    mov x0, #-13
     mov x2, #0
     finish
 
@@ -751,10 +798,10 @@
     b.eq .Lexclusive
     cmp x9, #4
     b.eq .Lboth
-    cmp x9, #5
-    b.ne .Lunsupported
-    orr x11, x11, #0x100000
-    orr x11, x11, #0x1000
+    cmp x9, #6
+    b.hi .Lunsupported
+    mov x12, #384
+    orr x11, x11, #0x1000           // O_DSYNC, including buffered fallback
 .Lwrite:
     add x11, x11, #0x241
     b .Lpath
@@ -841,6 +888,8 @@
     b.ne .Lnot_append
     orr x10, x10, #0x400000000
 .Lnot_append:
+    cmp x9, #6
+    b.eq .Ldirect
     cmp x9, #4
     b.ne .Lrights
     orr x10, x10, #0x100000000
@@ -848,6 +897,60 @@
     orr x0, x0, x10
 .Ldone:
     finish
+.Ldirect:
+    // Keep the Direct tag on buffered files too. Only set O_DIRECT
+    // when both statx alignment requirements divide a 4096-byte block.
+    orr x10, x10, #0x800000000
+    mov x13, x0
+    sub sp, sp, #272
+    add x1, sp, #256
+    str xzr, [x1]
+    mov x2, #4096                   // AT_EMPTY_PATH
+    mov x3, #0x2000                 // STATX_DIOALIGN
+    mov x4, sp
+    mov x8, #291
+    svc #0
+    cbnz x0, .Lbuffered
+    ldr w2, [sp]
+    tbz w2, #13, .Lbuffered
+    add x1, sp, #152
+    mov w2, #2
+.Ldirect_align:
+    ldr w3, [x1], #4
+    sub w4, w3, #1
+    cmp w4, #4095
+    b.hi .Lbuffered
+    tst w3, w4
+    b.ne .Lbuffered
+    subs w2, w2, #1
+    b.ne .Ldirect_align
+    mov x0, x13
+    mov x1, #3                      // F_GETFL
+    mov x8, #25
+    svc #0
+    tbnz x0, #63, .Ldirect_error
+    orr x2, x0, #0x10000            // O_DIRECT (arm64)
+    mov x0, x13
+    mov x1, #4                      // F_SETFL
+    mov x8, #25
+    svc #0
+    tbz x0, #63, .Lbuffered
+.Ldirect_error:
+    cmn x0, #22
+    b.eq .Lbuffered
+    cmn x0, #95
+    b.eq .Lbuffered
+    mov x10, x0
+    mov x0, x13
+    mov x8, #57
+    svc #0
+    add sp, sp, #272
+    mov x0, x10
+    finish
+.Lbuffered:
+    add sp, sp, #272
+    mov x0, x13
+    b .Lrights
 5:  add sp, sp, #4096
     add sp, sp, #32
 .Ldenied:
@@ -2515,22 +2618,28 @@
 .section .text.file_zero_at,"ax"
     tbz x0, #33, .Lzero_denied
     tbnz x0, #34, .Lzero_denied
+    tbz x0, #35, .Lzero_checked
+    orr x9, x1, x2
+    tst x9, #4095
+    b.ne .Lzero_invalid
+.Lzero_checked:
     adds x9, x1, x2
     b.cs .Lzero_range
     b.mi .Lzero_range
-    mov w9, w0
+    mov x9, x0
     mov x0, #0
     cbz x2, .Lzero_done
     mov x3, x1
     mov x10, x2
-    sub sp, sp, #4096
-    mov x1, sp
+    sub sp, sp, #8192
+    add x1, sp, #4095
+    and x1, x1, #-4096
     mov x11, #256
 .Lzero_fill:
     stp xzr, xzr, [x1], #16
     subs x11, x11, #1
     b.ne .Lzero_fill
-    mov x1, sp
+    sub x1, x1, #4096
     mov x11, #4096
 .Lzero_more:
     mov w0, w9
@@ -2540,6 +2649,13 @@
     svc #0
     cmn x0, #4
     b.eq .Lzero_more
+    tbz x9, #35, .Lzero_result
+    cmn x0, #11
+    b.eq .Lzero_more
+    tbnz x0, #63, .Lzero_release
+    cmp x0, x2
+    b.ne .Lzero_short
+.Lzero_result:
     tbnz x0, #63, .Lzero_release
     cbz x0, .Lzero_short
     add x3, x3, x0
@@ -2547,8 +2663,11 @@
     b.ne .Lzero_more
     mov x0, #0
 .Lzero_release:
-    add sp, sp, #4096
+    add sp, sp, #8192
 .Lzero_done:
+    finish
+.Lzero_invalid:
+    mov x0, #-22
     finish
 .Lzero_short:
     mov x0, #-5

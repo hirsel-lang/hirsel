@@ -570,20 +570,64 @@
 .Linitial:
     .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
 
-.macro write_all
+// x19 carries the tagged descriptor, x22 the accepted prefix. Preserve
+// a write error across F_FULLFSYNC, but count no bytes if the flush fails.
+.macro durable_sync
+    tbz x19, #36, .Lsync_done\@
+    cbz x22, .Lsync_done\@
+    mov x24, x0
+    mov w0, w19
+    mov w1, #51                     // F_FULLFSYNC
+    str xzr, [sp, #-16]!
+    bl fcntl
+    add sp, sp, #16
+    tbnz w0, #31, .Lsync_error\@
+    mov x0, x24
+    b .Lsync_done\@
+.Lsync_error\@:
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+    mov x22, #0
+.Lsync_done\@:
+.endm
+
+.macro write_all file=0, positioned=0
     stp x29, x30, [sp, #-16]!
     ldp x20, x21, [x1]
     mov x22, #0
+    .if \positioned
+        tbz x19, #35, .Lpwrite_checked
+        orr x9, x20, x21
+        orr x9, x9, x23
+        tst x9, #4095
+        b.ne .Lpwrite_invalid
+.Lpwrite_checked:
+    .endif
     mov x0, #0
     cbz x21, 3f
 1:  mov w0, w19
     mov x1, x20
     mov x2, x21
-    bl write
+    .if \positioned
+        tbnz x23, #63, .Lpwrite_range
+        mov x3, x23
+        bl pwrite
+    .else
+        bl write
+    .endif
     tbnz x0, #63, 4f
     cbz x0, 2f
     add x22, x22, x0
     add x20, x20, x0
+    .if \positioned
+        add x23, x23, x0
+        tbz x19, #35, .Lpwrite_next
+        tst x0, #4095
+        b.ne 2f
+.Lpwrite_next:
+    .endif
     subs x21, x21, x0
     b.ne 1b
     mov x0, #0
@@ -592,11 +636,28 @@
     ldr w0, [x0]
     cmp w0, #4                      // EINTR
     b.eq 1b
+    .if \positioned
+        tbz x19, #35, .Lpwrite_error
+        cmp w0, #35                 // EAGAIN
+        b.eq 1b
+.Lpwrite_error:
+    .endif
     normalize_errno
     neg x0, x0
     b 3f
+    .if \positioned
+.Lpwrite_invalid:
+        mov x0, #-22
+        b 3f
+.Lpwrite_range:
+        mov x0, #-27
+        b 3f
+    .endif
 2:  mov x0, #-5
-3:  mov x2, x22
+3:  .if \file
+        durable_sync
+    .endif
+    mov x2, x22
     ldp x29, x30, [sp], #16
     finish
 .endm
@@ -608,8 +669,19 @@
 
 .section .text.file_write,"ax"
     tbz x0, #33, 5f
-    mov w19, w0
-    write_all
+    mov x19, x0
+    write_all 1
+5:  mov x0, #-13
+    mov x2, #0
+    finish
+
+.section .text.file_write_at,"ax"
+    tbz x0, #33, 5f
+    tbnz x0, #34, 5f
+    mov x19, x0
+    mov x23, x1
+    mov x1, x2
+    write_all 1, 1
 5:  mov x0, #-13
     mov x2, #0
     finish
@@ -804,9 +876,9 @@
     b.eq .Ldo_excl
     cmp x20, #4
     b.eq .Ldo_both
-    cmp x20, #5
-    b.ne .Ldo_unsupported
-    orr w22, w22, #0x80             // O_SYNC
+    cmp x20, #6
+    b.hi .Ldo_unsupported
+    mov x23, #384                   // 0600
 .Ldo_write:
     add w22, w22, #0x601            // O_WRONLY | O_CREAT | O_TRUNC
     b .Ldo_path
@@ -875,6 +947,34 @@
     b.ne .Lnot_append
     orr x21, x21, #0x400000000
 .Lnot_append:
+    cmp x20, #5
+    b.lo .Ldo_ordinary
+    orr x21, x21, #0x1000000000     // flush each accepted prefix
+    b.eq .Ldo_rights
+    orr x21, x21, #0x800000000      // Direct even when buffered
+    mov w19, w0
+    mov w1, #48                     // F_NOCACHE
+    mov x9, #1
+    str x9, [sp, #-16]!
+    bl fcntl
+    add sp, sp, #16
+    tbz w0, #31, .Ldo_direct
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    cmp w0, #22
+    b.eq .Ldo_direct
+    cmp w0, #95
+    b.eq .Ldo_direct
+    neg x20, x0
+    mov w0, w19
+    bl close
+    mov x0, x20
+    b .Ldo_done
+.Ldo_direct:
+    mov w0, w19
+    b .Ldo_rights
+.Ldo_ordinary:
     cmp x20, #4
     b.ne .Ldo_rights
     orr x21, x21, #0x100000000
@@ -2172,38 +2272,52 @@
 .section .text.file_zero_at,"ax"
     tbz x0, #33, .Lzero_denied
     tbnz x0, #34, .Lzero_denied
+    tbz x0, #35, .Lzero_checked
+    orr x9, x1, x2
+    tst x9, #4095
+    b.ne .Lzero_invalid
+.Lzero_checked:
     adds x9, x1, x2
     b.cs .Lzero_range
     b.mi .Lzero_range
-    mov w19, w0
+    mov x19, x0
     mov x0, #0
     cbz x2, .Lzero_done
     mov x20, x1
     mov x21, x2
     stp x29, x30, [sp, #-16]!
-    sub sp, sp, #4096
-    mov x1, sp
+    sub sp, sp, #8192
+    add x1, sp, #4095
+    and x23, x1, #-4096
+    mov x1, x23
     mov x9, #256
 .Lzero_fill:
     stp xzr, xzr, [x1], #16
     subs x9, x9, #1
     b.ne .Lzero_fill
-    mov x22, #4096
+    mov x22, #0
 .Lzero_more:
     mov w0, w19
-    mov x1, sp
-    cmp x21, x22
-    csel x2, x21, x22, lo
+    mov x1, x23
+    mov x9, #4096
+    cmp x21, x9
+    csel x2, x21, x9, lo
     mov x3, x20
     bl pwrite
     tbnz x0, #63, .Lzero_error
     cbz x0, .Lzero_short
+    add x22, x22, x0
+    tbz x19, #35, .Lzero_next
+    cmp x0, #4096
+    b.ne .Lzero_short
+.Lzero_next:
     add x20, x20, x0
     subs x21, x21, x0
     b.ne .Lzero_more
     mov x0, #0
 .Lzero_release:
-    add sp, sp, #4096
+    add sp, sp, #8192
+    durable_sync
     ldp x29, x30, [sp], #16
 .Lzero_done:
     finish
@@ -2212,12 +2326,19 @@
     ldr w0, [x0]
     cmp w0, #4
     b.eq .Lzero_more
+    tbz x19, #35, .Lzero_errno
+    cmp w0, #35
+    b.eq .Lzero_more
+.Lzero_errno:
     normalize_errno
     neg x0, x0
     b .Lzero_release
 .Lzero_short:
     mov x0, #-5
     b .Lzero_release
+.Lzero_invalid:
+    mov x0, #-22
+    finish
 .Lzero_range:
     mov x0, #-27
     finish

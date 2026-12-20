@@ -102,9 +102,10 @@
     je .Lexclusive
     cmp r8, 4
     je .Lboth
-    cmp r8, 5
-    jne .Lunsupported
-    or r11d, 0x101000                # O_SYNC
+    cmp r8, 6
+    ja .Lunsupported
+    mov QWORD PTR [rbp-16], 384     # Durable and Direct create with 0600
+    or r11d, 0x1000                  # O_DSYNC, including buffered fallback
 .Lwrite:
     or r11d, 0x241
     jmp .Lpath
@@ -145,6 +146,8 @@
     mov rdx, 0x600000000
     jmp .Lrights
 .Lnot_append:
+    cmp r8, 6
+    je .Ldirect
     cmp r8, 4
     jne .Lrights
     mov rdx, 0x300000000
@@ -153,6 +156,62 @@
     jmp .Ldone
 .Lchild:
     or rax, r9
+    jmp .Ldone
+.Ldirect:
+    # Reuse the path scratch. Only enable O_DIRECT when both statx
+    # alignment requirements divide the language's 4096-byte block.
+    mov edi, eax
+    mov r8, rsp
+    mov rsi, rsp
+    add rsi, 256
+    mov QWORD PTR [rsi], 0
+    mov edx, 4096                    # AT_EMPTY_PATH
+    mov r10d, 0x2000                 # STATX_DIOALIGN
+    mov eax, 332
+    syscall
+    test rax, rax
+    jnz .Ldirect_tag
+    mov ecx, [r8]
+    and ecx, 0x2000
+    jz .Ldirect_tag
+    add r8, 152
+    mov r9d, 2
+.Ldirect_align:
+    mov ecx, [r8]
+    mov edx, ecx
+    sub edx, 1
+    cmp edx, 4095
+    ja .Ldirect_tag
+    test edx, ecx
+    jnz .Ldirect_tag
+    add r8, 4
+    sub r9d, 1
+    jnz .Ldirect_align
+    mov esi, 3                       # F_GETFL
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Ldirect_error
+    mov edx, eax
+    or edx, 0x4000                   # O_DIRECT (x86-64)
+    mov esi, 4                       # F_SETFL
+    mov eax, 72
+    syscall
+    test rax, rax
+    jns .Ldirect_tag
+.Ldirect_error:
+    cmp rax, -22
+    je .Ldirect_tag
+    cmp rax, -95
+    je .Ldirect_tag
+    mov r8, rax
+    mov eax, 3
+    syscall
+    mov rax, r8
+    jmp .Ldone
+.Ldirect_tag:
+    mov rax, 0xa00000000             # writable + Direct even on fallback
+    or rax, rdi
     jmp .Ldone
 .Lunsupported:
     mov rax, -95
@@ -2445,9 +2504,13 @@
 # second result is the committed prefix.
 .section .text.file_write_at,"ax"
     xor r8d, r8d
-    mov rax, 0x200000000
+    mov rax, 0x600000000
     and rax, rdi
-    jz .Lpwrite_denied
+    mov rcx, 0x200000000
+    cmp rax, rcx
+    jne .Lpwrite_denied
+    mov r9, 0x800000000
+    and r9, rdi
     mov edi, edi
     mov r10, rsi
     mov rsi, rdx
@@ -2455,14 +2518,27 @@
     mov rcx, [rsi]
     mov rsi, [rdx]
     mov rdx, rcx
+    test r9, r9
+    jz .Lpwrite_more
+    or rcx, rsi
+    or rcx, r10
+    and ecx, 4095
+    jnz .Lpwrite_invalid
 .Lpwrite_more:
     xor eax, eax
     test rdx, rdx
     jz .Lpwrite_written
+    test r10, r10
+    js .Lpwrite_range
     mov eax, 18
     syscall
     cmp rax, -4
     je .Lpwrite_more
+    test r9, r9
+    jz .Lpwrite_result
+    cmp rax, -11
+    je .Lpwrite_more
+.Lpwrite_result:
     test rax, rax
     js .Lpwrite_written
     jz .Lpwrite_zero
@@ -2470,7 +2546,18 @@
     add rsi, rax
     add r10, rax
     sub rdx, rax
+    test r9, r9
+    jz .Lpwrite_more
+    mov rcx, rdx
+    and ecx, 4095
+    jnz .Lpwrite_zero
     jmp .Lpwrite_more
+.Lpwrite_invalid:
+    mov rax, -22
+    jmp .Lpwrite_written
+.Lpwrite_range:
+    mov rax, -27
+    jmp .Lpwrite_written
 .Lpwrite_zero:
     mov rax, -5
     jmp .Lpwrite_written
@@ -4068,6 +4155,14 @@
     mov rcx, 0x200000000
     cmp rax, rcx
     jne .Lzero_denied
+    mov r9, 0x800000000
+    and r9, rdi
+    jz .Lzero_checked
+    mov rcx, rsi
+    or rcx, rdx
+    and ecx, 4095
+    jnz .Lzero_invalid
+.Lzero_checked:
     mov r10, rsi
     add rsi, rdx
     jc .Lzero_range
@@ -4077,15 +4172,17 @@
     jz .Lzero_done
     mov edi, edi
     mov r8, rdx
-    sub rsp, 4096
+    sub rsp, 8192
     mov rsi, rsp
+    add rsi, 4095
+    and rsi, -4096
     mov ecx, 512
 .Lzero_fill:
     mov [rsi], rax
     add rsi, 8
     sub rcx, 1
     jnz .Lzero_fill
-    mov rsi, rsp
+    sub rsi, 4096
 .Lzero_more:
     mov edx, 4096
     cmp r8, rdx
@@ -4096,6 +4193,15 @@
     syscall
     cmp rax, -4
     je .Lzero_issue
+    test r9, r9
+    jz .Lzero_result
+    cmp rax, -11
+    je .Lzero_issue
+    test rax, rax
+    js .Lzero_release
+    cmp rax, rdx
+    jne .Lzero_short
+.Lzero_result:
     test rax, rax
     js .Lzero_release
     jz .Lzero_short
@@ -4104,8 +4210,11 @@
     jnz .Lzero_more
     xor eax, eax
 .Lzero_release:
-    add rsp, 4096
+    add rsp, 8192
 .Lzero_done:
+    finish
+.Lzero_invalid:
+    mov rax, -22
     finish
 .Lzero_short:
     mov rax, -5
