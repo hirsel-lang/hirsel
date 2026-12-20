@@ -15,30 +15,16 @@ class BugClasses(unittest.TestCase):
         found = list(check_bug_classes.try_send_violations('core/std/x.hirsel', source))
         self.assertEqual(found, [('core/std/x.hirsel', 2, 'try-send-drop', 'channel.try_send(to, Done)')])
 
-    def test_unbounded_read_needs_a_reason(self):
-        source = ('fn f(bytes: &[u8]) {\n'
-                  '    let a = Group::decode(bytes, &DecodeBudget::built().debit());\n'
-                  '    // unbounded-ok: decodes the bytes encoded just above\n'
-                  '    let b = Group::decode(bytes, &DecodeBudget::built().debit());\n'
-                  '    let c = read_optional(&path, u64::MAX)?;\n'
-                  '    let d = Group::decode(bytes, &limits::local_budget().debit());\n'
-                  '    let e = Group::decode(bytes, &DecodeBudget::fixture().debit());\n'
+    def test_an_unlimited_read_needs_a_reason(self):
+        source = ('fn f(path: &Path) {\n'
+                  '    let a = read_optional(&path, u64::MAX)?;\n'
+                  '    // unbounded-ok: reads a file this process wrote\n'
+                  '    let b = read_checked(&path, usize::MAX)?;\n'
+                  '    let c = read_optional(&path, limit)?;\n'
+                  '    let d = read_checked(&path, cap(u64::MAX))?;\n'
                   '}\n')
         found = [line for _, line, _, _ in check_bug_classes.unbounded_violations('crates/x/src/y.rs', source)]
-        self.assertEqual(found, [2, 5, 6, 7])
-
-    def test_each_budget_stands_only_on_its_listed_paths(self):
-        source = ('pub(crate) fn local_budget() -> DecodeBudget {\n'
-                  '    budget(&local_admission_limits(), None)\n'
-                  '}\n'
-                  'fn f(bytes: &[u8]) {\n'
-                  '    let a = Group::decode(bytes, &limits::local_budget().debit());\n'
-                  '    let b = Group::decode(bytes, &DecodeBudget::built().debit());\n'
-                  '    let c = Group::decode(bytes, &DecodeBudget::fixture().debit());\n'
-                  '}\n')
-        found = [line for _, line, _, _ in check_bug_classes.unbounded_violations(
-            'crates/hirsel-code-admission/src/receive.rs', source)]
-        self.assertEqual(found, [6, 7])
+        self.assertEqual(found, [2, 6])
 
     def test_place_never_waits_on_a_child_inbox(self):
         source = ('fn f(seed: PlaceLoopSeed) {\n'

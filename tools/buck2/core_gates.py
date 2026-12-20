@@ -13,7 +13,7 @@ NATIVE_RUNTIME_FIXTURES = {
 }
 
 
-def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests):
+def core_gates(out, call, Raw, reads, test_sizes, special_requests):
     panic_source = "tools/tests/fixtures/panic_fixture.rs"
     for target, build_id, prof in (
         ("panic-fixture", "sha1", True),
@@ -236,37 +236,6 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 crate=suite, crate_root=entry, srcs=[":langarena-matched-" + path for path in [entry, *sources]],
                                 features=[], deps=[], manifest_dir=".", package_name="langarena-rust",
                                 version="0.0.0", edition="2024"))
-    out.append("\n" + call("hirsel_library", name="core-embed-stop-fixture",
-        crate="embed_stop_fixture", crate_root="crates/hirsel-core-rt/testdata/embed_stop_fixture.rs",
-        srcs=["crates/hirsel-core-rt/testdata/embed_stop_fixture.rs"], features=[], deps=fixture_deps("hirsel-core-rt", [], "hirsel_rt_kernel", "libc"),
-        manifest_dir="crates/hirsel-core-rt", package_name="hirsel-core-rt", version="0.1.0", edition="2024"))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-stop-fixture-pic", library=":core-embed-stop-fixture"))
-    out.append("\n" + call("hirsel_script_test", name="core-embed-stop-laws", script="tools/tests/core_embed_stop_laws.py",
-        files_env={"HIRSEL_EMBED_STOP_FIXTURE": "//:core-embed-stop-fixture-pic"},
-        data=Raw('glob(["crates/hirsel-core-rt/src/**/*.rs", "crates/hirsel-rt-kernel/src/**/*.rs", "crates/hirsel-rt-contained/src/**/*.rs", "crates/hirsel-rt-host/src/**/*.rs"]) + ["crates/hirsel-core-rt/testdata/embed_stop_wrap.c"]')))
-    out.append("\n" + call("hirsel_library", name="core-embed-abi-fixture",
-        crate="embed_abi_fixture", crate_root="crates/hirsel-core-rt/testdata/embed_abi_fixture.rs",
-        srcs=["crates/hirsel-core-rt/testdata/embed_abi_fixture.rs"], features=[],
-        # The gate runtime: the race harness drives the Apple gate's Pipe controls too.
-        deps=fixture_deps("hirsel-core-rt-embed-gate", ["contained", "embed-gate"], "hirsel_core_ids", "hirsel_core_layout", "hirsel_rt_host", "hirsel_rt_kernel", "libc"),
-        manifest_dir="crates/hirsel-core-rt", package_name="hirsel-core-rt", version="0.1.0", edition="2024"))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-abi-fixture-pic", library=":core-embed-abi-fixture"))
-    out.append("\n" + call("hirsel_script_test", name="core-embed-abi-laws", script="tools/tests/core_embed_abi_laws.py",
-        files_env={"HIRSEL_EMBED_ABI_FIXTURE": "//:core-embed-abi-fixture-pic"},
-        data=Raw('["crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/src/embed/abi.rs", "crates/hirsel-core-rt/testdata/embed_abi_asan.c", "crates/hirsel-core-rt/testdata/embed_abi_oom.c"]')))
-    # host: ASan shadow memory reservation requires unbounded RLIMIT_AS.
-    out.append("\n" + call("hirsel_script_test", name="core-embed-abi-asan", script="tools/tests/core_embed_abi_asan.py", host=True,
-        files_env={"HIRSEL_EMBED_ABI_FIXTURE": "//:core-embed-abi-fixture-pic"},
-        data=Raw('["crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/testdata/embed_abi_asan.c"]')))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-runtime-pic", library=":hirsel-core-rt-contained"))
-    # host: compiles and runs a real Hirsel runner place on disk with openat2, dir_bases, and durability crash tests.
-    out.append("\n" + call("hirsel_script_test", name="core-embed-place-laws", script="tools/tests/core_embed_place_laws.py", host=True,
-        args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-embed-place-laws/hirsel"],
-        bin_exes={"hirsel": "//:hirsel-native"},
-        files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
-                   "HIRSEL_EMBED_RT_ARCHIVE": "//:core-embed-runtime-pic"},
-        data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "crates/hirsel-core-rt/include/**", "crates/hirsel-core-rt/testdata/embed_place/**"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/testdata/embed_place_host.c", "crates/hirsel-core-rt/testdata/embed_inputs_law.h", "crates/hirsel-core-rt/testdata/pipe_peer.h"]')))
-
 
 def native_host(call, library: str, features: list, fixture_deps) -> str:
     """Bundle the optional pack join against exactly the archived runtime's kernel."""

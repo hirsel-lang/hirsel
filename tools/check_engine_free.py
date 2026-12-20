@@ -15,8 +15,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 ROOTS = ('hirsel-compiler',)
 ENGINES = {
-    'hirsel-cli', 'hirsel-core-contained', 'hirsel-core-driver', 'hirsel-core-rt', 'hirsel-cranelift',
-    'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link', 'hirsel-rt-contained', 'regalloc2', 'wasmtime',
+    'hirsel-cli', 'hirsel-core-driver', 'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
+    'hirsel-rt-host', 'hirsel-rt-kernel', 'regalloc2', 'wasmtime',
 }
 ENGINE_PREFIXES = ('cranelift-', 'wasmtime-')
 LINKED = ('dependencies',)

@@ -13,7 +13,6 @@ from check_bug_classes import code_part, production_paths
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = (
     "hirsel-core-ids",
-    "hirsel-core-ir",
     "hirsel-core-layout",
 )
 UNREACHABLE = re.compile(

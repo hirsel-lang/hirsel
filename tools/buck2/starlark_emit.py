@@ -198,14 +198,6 @@ def emit_native_driver_and_arm_gates(out: list[str], std_schema_vectors: str) ->
              args=arguments, bin_exes=binaries, production=True, native_tools=True, host=True,
              files_env=env, extra_env=extra,
              data=Raw('glob(["core/core/**", "core/std/**", "core/front/runtime/**", "core/programs/m1/**", "core/corpus/m1/**", "crates/hirsel-core-rt/include/**"]) + ["core/tools/aarch64.py", "core/tools/front_native.py", "core/front/cases/body/map-update.hirsel", "core/tools/m1.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/std_native_owners.json", "core/tools/fault_fixture.py"] + ["core/tools/case_progress.py"]' + tls + (std_schema_vectors + ' + ["core/tools/aarch64_guest.py", "core/programs/platform/host-settings.hirsel", "core/programs/runner/edge-policy-schema.hirsel", "core/programs/runner/frame-vectors.json", "tools/sdk-bindings/sdk_codec.js"] + glob(["core/programs/runner/tests/**", "tools/sdk-bindings/client/protocol/**"])' if phase == "std" else "")))
-    emit(out, "hirsel_script_test", name="core-aarch64-provider", script="tools/tests/core_aarch64_provider.py", host=True,
-         files_env={"HIRSEL_CORE_RT_ARCHIVES": "//:hirsel-core-rt-archives",
-                    "HIRSEL_TOOLCHAIN_ARM": "//tools/buck2/native-toolchain:arm",
-                    "HIRSEL_TOOLCHAIN_QEMU": "//tools/buck2/native-toolchain:qemu"},
-         data=Raw('glob(["crates/hirsel-core-rt/include/**"]) + ["tools/tests/fixtures/core_aarch64_provider.c"]'))
-    emit(out, "hirsel_script_test", name="core-bookkeeping-stop", script="tools/tests/core_bookkeeping_stop.py",
-         files_env={"HIRSEL_CORE_RT_ARCHIVES": "//:hirsel-core-rt-archives"},
-         data=Raw('glob(["crates/hirsel-core-rt/include/**"]) + ["crates/hirsel-core-rt/testdata/bookkeeping_stop.c"]'))
     emit(out, "hirsel_script_test", name="core-closed-pipe", script="tools/tests/core_closed_pipe.py",
          files_env={"HIRSEL_PIPE_COMPILER": "//:hirsel-native"},
          data=Raw('glob(["core/core/**", "core/std/**"])'))
@@ -217,7 +209,7 @@ def emit_native_driver_and_arm_gates(out: list[str], std_schema_vectors: str) ->
          data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"]) + ["tools/tests/fixtures/store_sync_trace.c", "tools/tests/fixtures/tape_tls_observe.c", "tools/loopback_peer.py", "core/tools/operator_fixture.py"]'))
     emit(out, "hirsel_script_test", name="core-memory-report", script="tools/tests/core_memory_report.py",
          files_env={"HIRSEL_REPORT_COMPILER": "//:hirsel-native", "HIRSEL_CORE_RT_DEFAULT_ARCHIVES": "//:hirsel-core-rt-archives", "HIRSEL_CORE_RT_OBSERVED_ARCHIVES": "//:hirsel-core-rt-observed-archives"},
-         data=Raw('glob(["crates/hirsel-core-rt/include/**", "core/core/**", "core/std/**"]) + ["crates/hirsel-core-rt/testdata/memory_report.c"]'))
+         data=Raw('glob(["core/core/**", "core/std/**"])'))
 
 
 def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emit_distribution_gates, emit_runner_gates) -> None:

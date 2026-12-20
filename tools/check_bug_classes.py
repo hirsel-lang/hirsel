@@ -6,11 +6,8 @@ discards a full or closed channel error. Each site carries `// wake-only: <why>`
 nudge: a pending message already wakes the receiver) or `// try_send-drop-ok: <why>` (no message
 can be lost: a requester-owned reply, reserved capacity, a fresh channel).
 
-`unbounded-read`: a decode budget no envelope or listed length bounds (`DecodeBudget::built()`,
-`local_budget()`, `DecodeBudget::fixture()`), or `u64::MAX`/`usize::MAX` as the limit of
-`read_optional` or `read_checked`, in non-test Rust. Each budget site sits under a path its
-BUDGET_SITES entry lists, and every other site carries `// unbounded-ok: <why>` (trusted or
-already bounded input).
+`unbounded-read`: `u64::MAX`/`usize::MAX` as the limit of `read_optional` or `read_checked` in
+non-test Rust. Each site carries `// unbounded-ok: <why>` (trusted or already bounded input).
 
 `place-child-send`: `channel.send(` on `head_to` or `serve_to` in the Place loop's files. A
 blocking send from the Place to a child inbox can wedge the Place against a child parked on the
@@ -56,26 +53,7 @@ PLACE_LOOP_PATHS = ('core/programs/runner/runner-place-loop.hirsel', 'core/progr
 # Rust twins, coordinate-sensitive front-end cases, and generator tooling.
 TRY_SEND_EXCLUDED = ('core/programs/m1/', 'core/twins/', 'core/langarena/', 'core/front/', 'core/tools/',
                      'core/std/tests/', 'core/programs/store-crash/')
-# The paths where each unbounded decode budget may stand, and why. `built()` walks a module this
-# process built; `local_budget()` re-reads code this host already admitted (the envelope governs
-# new admissions only, launch.md); `fixture()` is test-only, so no production path lists it.
-LOCAL_BUDGET = 're-reads code this host admitted; its listed length bounds the bytes'
-BUDGET_SITES = {
-    'DecodeBudget::built()': {
-        'crates/hirsel-core-ir/src/wf.rs': 'wraps an in-memory module the compiler built',
-        'crates/hirsel-core-ir/src/wf/': 'wraps an in-memory module the compiler built',
-        'crates/hirsel-core-ir/src/extent.rs': 'wraps an in-memory module the compiler built',
-        'crates/hirsel-core-ir/src/ir/closure.rs': 'walks an in-memory module the compiler built',
-        'crates/hirsel-core-ir/src/normal/wire.rs': 'walks a module the decode just admitted',
-    },
-    'local_budget()': {path: LOCAL_BUDGET for path in (
-        'crates/hirsel-code-admission/src/receive.rs',
-    )},
-    'DecodeBudget::fixture()': {},
-}
-
 DROP = re.compile(r'\blet\s+_\s*=\s*([^;=\n]*?\btry_send\s*)\(')
-BUDGET = re.compile(r'(?<!fn )\b(?:DecodeBudget::(?:built|fixture)\(\)|local_budget\(\))')
 MAX_READ = re.compile(r'\b(?:read_optional|read_checked)\s*\(')
 MAX_LIMIT = re.compile(r'\b(?:u64|usize)::MAX\b')
 CHILD_SEND = re.compile(r'\bchannel\s*\.\s*send\s*\(\s*(?:[\w.]+\.)?(head_to|serve_to)\s*[,)]')
@@ -94,8 +72,7 @@ NEEDLES = {
     'try_send': ('try_send',),
     'cfg_test': ('#[cfg(test)]',),
     'include': ('include!("',),
-    'unbounded': ('DecodeBudget::built()', 'DecodeBudget::fixture()', 'local_budget()', 'read_optional',
-                  'read_checked'),
+    'unbounded': ('read_optional', 'read_checked'),
     'sigpipe': ('SIGPIPE',),
 }
 
@@ -291,16 +268,11 @@ def production_paths(root, hits, *scans):
 
 def unbounded_violations(path, text, tests=()):
     lines = text.split('\n')
-    def listed(budget):
-        return any(path == prefix or (prefix.endswith('/') and path.startswith(prefix)) for prefix in BUDGET_SITES[budget])
     for i, line in enumerate(lines):
         code = code_part(line)
-        hit = BUDGET.search(code)
-        if hit and listed(hit[0]):
-            continue
-        if not hit and (call := MAX_READ.search(code)):
-            end = closing(code, call.end())
-            hit = MAX_LIMIT.search(code, call.end(), end)
+        hit = None
+        if call := MAX_READ.search(code):
+            hit = MAX_LIMIT.search(code, call.end(), closing(code, call.end()))
         if not hit or any(a <= i <= b for a, b in tests):
             continue
         if not has_marker(lines, i, MARKERS['unbounded-read']):

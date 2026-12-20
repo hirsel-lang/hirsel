@@ -16,8 +16,173 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.tests import core_embed_place_laws as wire
+
+
+# Hirsel WebSocket session frames: just enough to call one entry and read its outcome.
+def ws_send_binary(sock: socket.socket, payload: bytes):
+    mask = os.urandom(4)
+    n = len(payload)
+    hdr = bytearray([0x82])
+    if n <= 125:
+        hdr.append(0x80 | n)
+    elif n <= 65535:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack(">H", n))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack(">Q", n))
+    hdr.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    sock.sendall(bytes(hdr) + masked)
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    out = bytearray()
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            raise RuntimeError("WS EOF")
+        out.extend(chunk)
+    return bytes(out)
+
+
+def ws_recv_binary(sock: socket.socket) -> bytes:
+    while True:
+        h = recv_exact(sock, 2)
+        op = h[0] & 0x0F
+        ln = h[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", recv_exact(sock, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", recv_exact(sock, 8))[0]
+        body = recv_exact(sock, ln) if ln else b""
+        if op == 2:
+            return body
+        if op == 9:
+            ws_send_binary(sock, body)
+        elif op == 8:
+            raise RuntimeError(f"WS closed: {body!r}")
+
+
+def enc_hello(manifest: dict, item_sizes: list[int]) -> bytes:
+    # Frame::Hello includes the entry's recovery mode and the initial call demand.
+    out = bytearray(struct.pack("<II", 0, len(manifest["entries"])))
+    for e in manifest["entries"]:
+        ident = bytes(e["identity"])
+        out.extend(struct.pack("<I", len(ident)))
+        out.extend(ident)
+        out.extend(struct.pack("<QQ", int(e["args_fp"]), int(e["result_fp"])))
+        recovery = e["recovery"]
+        out.extend(struct.pack("<I", 0) if recovery is None else
+                   struct.pack("<II", 1, {"recovered": 0, "unrecovered": 1}[recovery]))
+    out.extend(struct.pack("<IQIII", len(item_sizes), sum(item_sizes), item_sizes[0], 0, 0xFFFFFFFF))
+    return bytes(out)
+
+
+def enc_call(stream_t: int, stream_n: int, p: int, want: int, deadline_ms: int, args: bytes) -> bytes:
+    return (
+        struct.pack("<IIIIQQQIII", 1, 1, 0, len(args), stream_t, stream_n, p, want, deadline_ms, len(args))
+        + args + struct.pack("<II", 0, 0)
+    )
+
+
+def parse_welcome_now_ms(payload: bytes) -> int:
+    # Frame::Welcome (tag 4): caller, epoch, grant, frame limit, budget,
+    # digest Bytes, target String, n_place u64, now_ms u64, retention_ms u64
+    off = 0
+    (tag,) = struct.unpack_from("<I", payload, off)
+    assert tag == 4, f"expected Welcome tag 4, got {tag}"
+    off += 4
+    off += 1  # caller.issuer
+    (subj_len,) = struct.unpack_from("<I", payload, off)
+    off += 4 + subj_len
+    off += struct.calcsize("<QQQIQIQ")  # epoch, grant (QQIQ), frame limit, budget
+    (dig_len,) = struct.unpack_from("<I", payload, off)
+    off += 4 + dig_len
+    (tgt_len,) = struct.unpack_from("<I", payload, off)
+    off += 4 + tgt_len
+    off += 8  # n_place
+    (now_ms,) = struct.unpack_from("<Q", payload, off)
+    return now_ms
+
+
+def extract_first_outcome_from_batch(payload: bytes) -> bytes:
+    # Frame::Batch (tag 6): version u64, serving node, age_ms, groups list<Group>, outcomes list<Done>, local list<LocalDone>
+    off = 0
+    tag, version, by, age_ms, n_groups = struct.unpack_from("<IQIQI", payload, off)
+    assert (by, age_ms) == (0, 0)
+    assert tag == 6, f"expected Batch tag 6, got {tag}"
+    off += 28
+    for _ in range(n_groups):
+        # Complete (0): sub, value, rows, covers. Delta (1): sub, Option[value], rows, events, covers.
+        kind, _ = struct.unpack_from("<II", payload, off)
+        off += 8
+        if kind == 1:
+            (present,) = struct.unpack_from("<I", payload, off)
+            off += 4
+        if kind == 0 or present == 1:
+            (vlen,) = struct.unpack_from("<I", payload, off)
+            off += 4 + vlen
+        (n_rows,) = struct.unpack_from("<I", payload, off)
+        off += 4
+        for _ in range(n_rows):
+            _, klen = struct.unpack_from("<HI", payload, off)
+            off += 6 + klen
+            (opt,) = struct.unpack_from("<I", payload, off)
+            off += 4
+            if opt == 1:
+                (rlen,) = struct.unpack_from("<I", payload, off)
+                off += 4 + rlen
+        if kind == 1:
+            (n_events,) = struct.unpack_from("<I", payload, off)
+            off += 4
+            for _ in range(n_events):
+                _, plen = struct.unpack_from("<II", payload, off)
+                off += 8 + plen
+        off = skip_covers(payload, off)
+    (n_out,) = struct.unpack_from("<I", payload, off)
+    assert n_out == 1, "expected one outcome in Batch"
+    off += 4
+    # Done carries the stream and position, then the outcome: Returned (0) is its result bytes.
+    off += 24
+    kind, length = struct.unpack_from("<II", payload, off)
+    assert kind == 0, f"expected a Returned outcome, got {kind}"
+    end = off + 8 + length
+    # The empty local and ordered outcome lists follow, then Option[CallCredit] and Option[Round].
+    assert payload[end:end + 8] == bytes(8), "expected empty local and ordered outcome lists"
+    return payload[off:end]
+
+
+def skip_covers(payload: bytes, off: int) -> int:
+    # List[SlotCover]: slot u16, then Coverage Opaque (0) or Covered (1) spans and Option[u64] tail.
+    def bound(off):
+        (present,) = struct.unpack_from("<I", payload, off)
+        return off + 4 + (4 + struct.unpack_from("<I", payload, off + 4)[0] if present else 0)
+    (n_covers,) = struct.unpack_from("<I", payload, off)
+    off += 4
+    for _ in range(n_covers):
+        _, kind = struct.unpack_from("<HI", payload, off)
+        off += 6
+        if kind == 1:
+            (n_spans,) = struct.unpack_from("<I", payload, off)
+            off += 4
+            for _ in range(n_spans):
+                off = bound(bound(off))
+            (tail,) = struct.unpack_from("<I", payload, off)
+            off += 4 + (8 if tail else 0)
+    return off
+
+
+def recv_batch(sock: socket.socket) -> bytes:
+    while True:
+        payload = ws_recv_binary(sock)
+        (tag,) = struct.unpack_from("<I", payload)
+        if tag != 13:  # Credit may be written before the Batch.
+            return payload
+
+
+def recv_batch_outcome(sock: socket.socket) -> str:
+    return extract_first_outcome_from_batch(recv_batch(sock)).hex()
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -218,11 +383,11 @@ def native(base, delta=None, expected=None):
             if delta is None:
                 return
             argument = struct.pack("<Q", delta)
-            wire.ws_send_binary(sock, wire.enc_hello({"entries": [bump]}, [48 + len(argument)]))
-            now = wire.parse_welcome_now_ms(wire.ws_recv_binary(sock))
-            assert struct.unpack_from("<I", wire.ws_recv_binary(sock))[0] == 5
-            wire.ws_send_binary(sock, wire.enc_call(now, 1, 0, 0, 5000, argument))
-            result = wire.recv_batch_outcome(sock)
+            ws_send_binary(sock, enc_hello({"entries": [bump]}, [48 + len(argument)]))
+            now = parse_welcome_now_ms(ws_recv_binary(sock))
+            assert struct.unpack_from("<I", ws_recv_binary(sock))[0] == 5
+            ws_send_binary(sock, enc_call(now, 1, 0, 0, 5000, argument))
+            result = recv_batch_outcome(sock)
             print("bump", base, delta, result, flush=True)
             assert result == struct.pack("<IIIQ", 0, 12, 0, expected).hex(), (base, result, expected)
     finally:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observed memory figures are JSON, exact at checkpoints and behavior-neutral."""
+"""The compiler's logical charge report is exact JSON and leaves a program's behavior unchanged."""
 import argparse
 import json
 import os
@@ -8,51 +8,9 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
 
 
 class MemoryReport(unittest.TestCase):
-    def test_native_phases_charge_backing_slack_and_cleanup(self):
-        archive = Path(os.environ['HIRSEL_CORE_RT_OBSERVED_ARCHIVES']).resolve() / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
-        cc = Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
-        with tempfile.TemporaryDirectory(prefix='hirsel-memory-report-') as scratch:
-            binary = Path(scratch) / 'run'
-            subprocess.run([str(cc), '-O2', '-std=c11', '-I', str(ROOT / 'crates/hirsel-core-rt/include'),
-                            str(ROOT / 'crates/hirsel-core-rt/testdata/memory_report.c'), str(archive),
-                            '-lgcc_s', '-lpthread', '-ldl', '-lm', '-lrt', '-lutil', '-o', str(binary)], check=True)
-            run = subprocess.run([binary], capture_output=True, check=True)
-            refused = subprocess.run([binary, 'below-startup'], capture_output=True, check=True)
-            self.assertEqual(run.stderr, b'')
-            self.assertEqual(refused.stderr, b"not started: the root limit is below main's startup charge of 288 bytes\n")
-            refused_report = json.loads(refused.stdout)
-            self.assertEqual([refused_report[x] for x in [
-                'peak_root_reserved_bytes', 'peak_charged_bytes', 'charged_bytes',
-                'retained_bytes', 'slack_bytes',
-            ]], [0, 0, 0, 0, 0])
-            self.assertEqual([p['name'] for p in refused_report['phases']], ['run_start', 'run_end'])
-            report = json.loads(run.stdout)
-            self.assertEqual(report['metric_version'], 2)
-            self.assertEqual(report['peak_root_reserved_bytes'], 296)
-            self.assertEqual(report['peak_charged_bytes'], 296)
-            self.assertEqual([report[x] for x in ['charged_bytes', 'retained_bytes', 'slack_bytes']], [0, 0, 0])
-            phases = {x['name']: x for x in report['phases']}
-            allocated = phases['allocated\n"λ"']
-            trimmed = phases['trimmed']
-            closed = phases['closed']
-            # The label byte 0xff then a quote: valid JSON, with 0xff written `\xff`.
-            self.assertIn('\\xff"', phases)
-            self.assertEqual(allocated['charged_bytes'], 296)
-            self.assertEqual(trimmed['charged_bytes'], 288)
-            self.assertEqual(allocated['retained_bytes'], trimmed['retained_bytes'])
-            self.assertGreater(allocated['retained_bytes'], closed['retained_bytes'] + 128)
-            self.assertEqual([allocated['slack_bytes'], trimmed['slack_bytes'], closed['slack_bytes']], [4088, 4088, 0])
-            self.assertEqual(closed['peak_charged_bytes'], 288)
-            self.assertEqual(phases['run_end']['retained_bytes'], 0)
-            for phase in report['phases']:
-                self.assertLessEqual(phase['slack_bytes'], phase['retained_bytes'])
-                for field in ['charged_bytes', 'retained_bytes', 'slack_bytes']:
-                    self.assertGreaterEqual(phase['peak_' + field], phase[field])
-
     def test_driver_option_preserves_status_and_output_on_both_engines(self):
         compiler = Path(os.environ['HIRSEL_REPORT_COMPILER']).resolve()
         cc = Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'

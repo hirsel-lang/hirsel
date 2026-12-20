@@ -94,7 +94,7 @@ class ToolsLibTests(unittest.TestCase):
                 export.assert_called_once_with([expected, "config", "export", "./hirsel.hcfg", "--json"],
                                                input=None, cwd=manifest.parent)
 
-    def test_harness_free_port_wait_tcp_and_extract_header_v4(self):
+    def test_harness_free_port_and_wait_tcp(self):
         port = harness.free_port()
         self.assertIsInstance(port, int)
         self.assertGreater(port, 0)
@@ -106,12 +106,6 @@ class ToolsLibTests(unittest.TestCase):
             listener.listen(1)
             harness.wait_tcp("127.0.0.1", listener.getsockname()[1], timeout=2.0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            embed = root / "crates/hirsel-core-ids/src/embed.rs"
-            embed.parent.mkdir(parents=True)
-            embed.write_text('pub const HEADER_V4: &str = r#"#define HIRSEL_EMBED_ABI 4\n"#;\n')
-            self.assertEqual(harness.extract_header_v4(root), "#define HIRSEL_EMBED_ABI 4\n")
 
 
 if __name__ == "__main__":

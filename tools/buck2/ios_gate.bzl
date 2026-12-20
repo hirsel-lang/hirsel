@@ -68,6 +68,7 @@ hirsel_ios_gate_inputs = rule(
         "_llvm": attrs.source(default = "//tools/buck2/native-toolchain:llvm"),
         "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
         "_link_kit_source": attrs.source(default = "//tools/buck2/native-toolchain:link-kit-source"),
+        # Rust-built runtimes: runtime/build.sh has no iOS target and no embed gate (Pipe controls).
         "_mac_runtime": attrs.source(default = "//:hirsel-core-rt-archives[aarch64-apple-darwin]"),
         "_mac_embed": attrs.source(default = "//:hirsel-core-rt-embed-archives[aarch64-apple-darwin]"),
         "_ios_embed": attrs.source(default = "//:hirsel-core-rt-ios-embed-archives"),

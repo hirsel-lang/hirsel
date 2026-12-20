@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import ssl
@@ -95,16 +94,6 @@ def make_tls_ca(
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(directory / "fixture.pem", directory / "fixture.key")
     return context
-
-
-def extract_header_v4(root: Path | None = None) -> str:
-    """Extract the canonical C11 `HEADER_V4` constant from `crates/hirsel-core-ids/src/embed.rs`."""
-    base = ROOT if root is None else Path(root)
-    src = (base / "crates/hirsel-core-ids/src/embed.rs").read_text()
-    match = re.search(r'pub const HEADER_V4: &str = r#"([\s\S]*?)"#;', src)
-    if not match:
-        raise AssertionError("HEADER_V4 not found in crates/hirsel-core-ids/src/embed.rs")
-    return match.group(1)
 
 
 def run_hirsel_json(

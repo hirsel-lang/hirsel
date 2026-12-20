@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep platform decisions target-driven and exhaustive.
 
-Three rules over every first-party Rust source under crates/:
+Three rules over every first-party Rust source under crates/ but the RETIRING crates:
 
 * host-cfg: `target_os` in a `cfg`, `cfg!` or `cfg_attr`, or any `cfg!(target_...)`,
   appears only in the host-seam directories (HOST_SEAMS) and the files in HOST_FILES.
@@ -25,11 +25,14 @@ from check_file_lengths import git_paths, snapshot
 
 
 CRATES = 'crates/'
+# Crates the native runtime and compiler replace, deleted whole; nothing reads their platform
+# decisions any more. Delete this with them.
+RETIRING = tuple(f'crates/{name}/' for name in (
+    'hirsel-code-admission', 'hirsel-core-contained', 'hirsel-core-ir', 'hirsel-core-rt', 'hirsel-pack',
+    'hirsel-rt-contained'))
 # Directories whose whole purpose is one host OS (one file or directory per host).
 HOST_SEAMS = (
     'crates/hirsel-rt-kernel/src/host/',
-    'crates/hirsel-rt-contained/src/',
-    'crates/hirsel-core-rt/src/host/',
     'crates/hirsel-rt-host/src/host/',
     'crates/hirsel-cli-launcher/src/host/',
     'crates/hirsel-distribution/src/host/',
@@ -37,7 +40,6 @@ HOST_SEAMS = (
     'crates/hirsel-test-platform/src/host/',
     'crates/hirsel-guard/src/host/',
     'crates/hirsel-compiler/src/host/',
-    'crates/hirsel-pack/src/code/host/',
     'crates/hirsel-core-net/src/host/',
     'crates/hirsel-resolver/src/host/',
     'crates/hirsel-rt-reactor/src/',
@@ -47,11 +49,7 @@ HOST_SEAMS = (
 # it behind a seam; remove an entry when it no longer reads the host. A stale entry
 # fails the check.
 HOST_FILES = {
-    # The runtime host seam and its Darwin provider.
-    'crates/hirsel-core-rt/src/exec_provider_tests.rs': 'macos-s6-host-seam-2498',
-    'crates/hirsel-core-rt/src/provider_tests.rs': 'macos-s6-host-seam-2498',
-    'crates/hirsel-core-rt/src/task_heap.rs': 'macos-s6-host-seam-2498',
-    'crates/hirsel-core-rt/src/tests.rs': 'macos-s6-host-seam-2498',
+    # The kernel's task heap on a Darwin host.
     'crates/hirsel-rt-kernel/src/task_heap/executing.rs': 'macos-s6-host-seam-2498',
     # The driver on a Mac host (sealed files, launcher, compiler identity).
     'crates/hirsel-core-ids/src/launch.rs': 'macos-s12-driver-2828',
@@ -219,13 +217,15 @@ def source_violations(path, source):
         yield line(offset), 'target-match'
 
 
+def scanned(path):
+    return path.startswith(CRATES) and path.endswith('.rs') and not path.startswith(RETIRING)
+
+
 def sources(root, staged):
     if staged:
-        paths = [p for p in git_paths(root, 'ls-files', '-z', '--', CRATES) if p.endswith('.rs')]
-        return snapshot(root, ':0', paths)
-    paths = [p for p in git_paths(root, 'ls-files', '-z', '--cached', '--others',
-                                  '--exclude-standard', '--', CRATES) if p.endswith('.rs')]
-    return snapshot(root, None, paths)
+        return snapshot(root, ':0', list(filter(scanned, git_paths(root, 'ls-files', '-z', '--', CRATES))))
+    return snapshot(root, None, list(filter(scanned, git_paths(
+        root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', CRATES))))
 
 
 MESSAGES = {
@@ -244,7 +244,7 @@ def check(root, staged=False, paths=None):
     ok = True
     try:
         files = (snapshot(root, ':0' if staged else None,
-                          [path for path in paths if path.startswith(CRATES) and path.endswith('.rs')])
+                          list(filter(scanned, paths)))
                  if paths is not None else sources(root, staged))
     except OSError as error:
         print(f'check_target: {error}', file=sys.stderr)

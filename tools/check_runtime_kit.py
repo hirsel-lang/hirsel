@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Keep Rust compiler crates and code-generation engines out of the native runtime kit.
 
-The kit's roots (kernel, runtime objects, the archive's loader, host,
-module reader, exec helper, launcher and compiler supervisor) are linked into programs and
-the installation, never into a compiler. Each root is resolved as Cargo builds it: normal
-and target dependencies, with an optional dependency only when an enabled feature turns it
-on. The runtime is resolved twice: with every feature but `contained`, the base archive a
-program without contained Wasm links, and with `contained` as well. The base closures may
-only add the edges `tools/runtime_kit_baseline.tsv` lists, and a listed edge that no longer
-exists must be deleted, so the closure only shrinks. `contained` may add exactly the edges
-in `CONTAINED`: the execution-only contained Wasm runtime and nothing else.
+The kit's Rust roots (kernel, host, module reader, exec helper, launcher and compiler
+supervisor) are linked into programs and the installation, never into a compiler. Each root
+is resolved as Cargo builds it: normal and target dependencies, with an optional dependency
+only when an enabled feature turns it on. The closures may only add the edges
+`tools/runtime_kit_baseline.tsv` lists, and a listed edge that no longer exists must be
+deleted, so the closure only shrinks. No runtime crate's features turn on profiling unless
+`prof` is asked for explicitly.
 """
 
 from pathlib import Path
@@ -20,19 +18,16 @@ import check_engine_free
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = 'tools/runtime_kit_baseline.tsv'
-# The archive compiles the loader with these runtime and module dependencies.
-# The Cargo package also enables contained Wasm for the launcher.
 ROOTS = (
-    'hirsel-compiler', 'hirsel-core-ids', 'hirsel-core-layout', 'hirsel-core-rt', 'hirsel-distribution', 'hirsel-host-tools',
+    'hirsel-compiler', 'hirsel-core-ids', 'hirsel-core-layout', 'hirsel-distribution', 'hirsel-host-tools',
     'hirsel-mod', 'hirsel-rt-host', 'hirsel-rt-kernel',
 )
-RUNTIME = 'hirsel-core-rt'
-CONTAINED_FEATURE = 'contained'
-CONTAINED = {('hirsel-rt-contained', 'hirsel-core-contained')}
+# The runtime crates whose features must not turn on profiling implicitly.
+RUNTIMES = ('hirsel-rt-host', 'hirsel-rt-kernel')
 FORBIDDEN = {
     'hirsel-core-diag', 'hirsel-core-driver', 'hirsel-core-eval', 'hirsel-core-front',
-    'hirsel-core-ir', 'hirsel-core-materialize', 'hirsel-core-resolve', 'hirsel-core-syntax',
-    'hirsel-core-contained', 'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
+    'hirsel-core-materialize', 'hirsel-core-resolve', 'hirsel-core-syntax',
+    'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
     'regalloc2', 'wasmtime',
 }
 FORBIDDEN_PREFIXES = ('cranelift-', 'wasmtime-')
@@ -136,13 +131,9 @@ class Workspace:
 
 
 def crossings(root):
-    """The base configurations' edges, and the edges `contained` adds to the runtime."""
+    """The forbidden edges of every root's closure."""
     workspace = Workspace(root)
-    runtime = set(workspace.manifests[RUNTIME].get('features', {})) - {'default'}
-    base, _ = workspace.closure(RUNTIME, runtime - {CONTAINED_FEATURE})
-    full, _ = workspace.closure(RUNTIME, runtime)
-    found = base.union(*(workspace.closure(name)[0] for name in ROOTS))
-    return found, full - base
+    return set().union(*(workspace.closure(name)[0] for name in ROOTS))
 
 
 def baseline(root):
@@ -157,7 +148,7 @@ def baseline(root):
 def implicit_profiling(root):
     workspace = Workspace(root)
     profiled = set()
-    for name in (RUNTIME, 'hirsel-rt-host', 'hirsel-rt-kernel', 'hirsel-rt-contained'):
+    for name in RUNTIMES:
         features = set(workspace.manifests[name].get('features', {})) - {'prof'}
         _, enabled = workspace.closure(name, features)
         profiled.update(enabled)
@@ -165,7 +156,7 @@ def implicit_profiling(root):
 
 
 def check(root=ROOT):
-    (found, added), known = crossings(root), baseline(root)
+    found, known = crossings(root), baseline(root)
     profiled = implicit_profiling(root)
     for name in sorted(profiled):
         print(f'{name} enables profiling without an explicit prof feature', file=sys.stderr)
@@ -173,11 +164,7 @@ def check(root=ROOT):
         print(f'runtime kit links a compiler or engine crate: {crate} -> {dependency}', file=sys.stderr)
     for crate, dependency in sorted(known - found):
         print(f'{BASELINE}: {crate} -> {dependency} no longer links. Delete it.', file=sys.stderr)
-    for crate, dependency in sorted(added ^ CONTAINED):
-        state = 'adds' if (crate, dependency) in added else 'no longer adds'
-        print(f'`{CONTAINED_FEATURE}` {state} {crate} -> {dependency}; it adds exactly {sorted(CONTAINED)}',
-              file=sys.stderr)
-    return not profiled and found == known and added == CONTAINED
+    return not profiled and found == known
 
 
 if __name__ == '__main__':
