@@ -310,12 +310,16 @@ fn lower_limit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) -> io:
 }
 
 /// Run in the worker between `fork` and `exec`: `cpu` seconds of processor time, no
-/// file longer than `file` bytes, no core dump.
+/// file longer than `file` bytes, no core dump, limit signals fatal even if ignored.
 pub(crate) fn confine(cpu: u64, file: u64) -> io::Result<()> {
     lower_limit(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1))?;
     limit(libc::RLIMIT_CORE, 0, 0)?;
     lower_limit(libc::RLIMIT_FSIZE, file, file)?;
-    // SAFETY: prctl with this option reads its one integer argument.
+    // SAFETY: signal and prctl are async-signal-safe and read only their arguments.
+    unsafe {
+        libc::signal(libc::SIGXCPU, libc::SIG_DFL);
+        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+    }
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -473,18 +477,12 @@ impl Confinement {
         let cgroup_procs_fd = self.cgroup.procs_fd.as_raw_fd();
         let parent = std::process::id() as libc::pid_t;
         let filter = build_seccomp_filter(true);
-        // SAFETY: closure executes async-signal-safe syscalls only on
-        // pre-allocated data before exec.
+        // SAFETY: async-signal-safe syscalls on pre-allocated data before exec.
         unsafe {
             command.pre_exec(move || {
                 join_cgroup(cgroup_procs_fd)?;
-                lower_limit(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1))?;
-                limit(libc::RLIMIT_CORE, 0, 0)?;
-                lower_limit(libc::RLIMIT_FSIZE, file, file)?;
+                confine(cpu, file)?;
                 lower_limit(libc::RLIMIT_DATA, memory, memory)?;
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
                 if libc::getppid() != parent {
                     return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
@@ -494,9 +492,7 @@ impl Confinement {
                 if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // Mark every descriptor above stderr close-on-exec (including the
-                // ruleset fd, cgroup fd, and any inherited parent descriptors) while
-                // keeping Rust's internal pre_exec error pipe intact until execve succeeds.
+                // Keeps Rust's pre_exec error pipe open until execve succeeds.
                 cloexec_above_stderr()?;
                 install_seccomp(&filter, 0)?;
                 Ok(())

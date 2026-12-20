@@ -69,10 +69,15 @@ fn limit(resource: libc::c_int, soft: u64, hard: u64) -> io::Result<()> {
 }
 
 /// Run in the worker between `fork` and `exec`: `cpu` seconds of processor time, no
-/// file longer than `file` bytes, no core dump.
+/// file longer than `file` bytes, no core dump, limit signals fatal even if ignored.
 pub(crate) fn confine(cpu: u64, file: u64) -> io::Result<()> {
     limit(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1))?;
     limit(libc::RLIMIT_CORE, 0, 0)?;
+    // SAFETY: signal is async-signal-safe and reads only its arguments.
+    unsafe {
+        libc::signal(libc::SIGXCPU, libc::SIG_DFL);
+        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+    }
     limit(libc::RLIMIT_FSIZE, file, file)
 }
 

@@ -188,19 +188,11 @@ pub(super) fn configured_caps() {
 #[test]
 fn guest_compiles_against_the_pinned_export() {
     use std::fmt::Write as _;
-    use std::path::Path;
     use std::process::Command;
     if guest_evaluation_unconfined() {
         return;
     }
     let scratch = tempfile::tempdir().unwrap();
-    let input = |name| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(std::env::var_os(name).unwrap())
-            .canonicalize()
-            .unwrap()
-    };
     let guest = scratch.path().join("guest");
     let bot = scratch.path().join("bot");
     std::fs::create_dir(&bot).unwrap();
@@ -258,7 +250,7 @@ fn guest_compiles_against_the_pinned_export() {
                 "host.registry.check.memory_bytes=268435456",
                 "--runtime",
             ])
-            .arg(input("HIRSEL_CORE_RT_ARCHIVE"))
+            .arg(super::test_executable("HIRSEL_CORE_RT_ARCHIVE"))
             .arg(&guest);
         if one_cpu && !super::host::on_one_cpu(&mut command) {
             continue;
@@ -291,6 +283,8 @@ fn guest_producer_keeps_custody_and_output_cap() {
         ..caps()
     };
     worker::guest::check_custody(bounds);
+    // SAFETY: no SIGXFSZ handler; ignored as a CI runner may, restored below.
+    let inherited = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     let oversized = service(
         dir.path(),
         "exec /usr/bin/printf '%1000000s' '' > artifact",
@@ -311,6 +305,8 @@ fn guest_producer_keeps_custody_and_output_cap() {
         .err(),
         Some(Refusal::Limit(Limit::Output))
     );
+    // SAFETY: as above.
+    unsafe { libc::signal(libc::SIGXFSZ, inherited) };
     assert_scratch_empty(&dir.path().join("scratch"));
 }
 
