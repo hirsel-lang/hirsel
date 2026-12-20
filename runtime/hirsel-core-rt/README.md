@@ -127,13 +127,18 @@ abort/resume and transferred descriptors remain outside this model.
 
 ## Other native limits
 
-- Embed tests use a synchronous transport installed through the entry's
-  state pointer. Full Place startup, the WebSocket server pump, timeout
-  enforcement and grant authority are outstanding. Fingerprints handle
+- Embed startup binds the declared handles in parameter order for the
+  synchronous transport installed through the entry's state pointer. It
+  accepts Args, explicit Env, typed Secrets, named directory descriptors,
+  absolute paths to existing directories, Process, Stderr, Clock, Random,
+  Tasks, Telemetry and Net with Connect rules. Unsupported grant sources
+  and network rules refuse startup. The generation owns the inputs until
+  stop. Place readiness, dialer capture, the WebSocket server pump, live
+  TLS and timeout enforcement remain open. Fingerprints handle
   UTF-8, key sorting, launch and revision projection, and ordinary escapes.
   Escaped keys and Unicode escape sequences are refused. The three
   operation tables contain native byte operations. They cannot serve as
-  Rust function tables. Nonempty launch grants are refused.
+  Rust function tables.
 - The process entry still needs production launch rights, error rendering,
   foreign workers and full simulator and scripted scheduling support.
   Provider transport needs scheduler ingress, typed operation responses,

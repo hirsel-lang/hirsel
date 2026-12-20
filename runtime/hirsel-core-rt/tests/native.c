@@ -232,6 +232,8 @@ static void embed(word *os) {
     assert(hirsel_embed_v4_recv(s, &out) == 3);
 }
 
+#include "embed_grants.h"
+
 static int runs, code = 8, refuse;
 static byte simple(void *ctx, word *cfg, byte *out) {
     assert(ctx && cfg[0] == 65536);
@@ -310,6 +312,7 @@ void core_checks(void) {
     assert(hirsel_core_run(cfg, exercise) == 42);
     puts("process, containment, providers, flow and decode passed");
     embed(os);
+    embed_grants();
     puts("embed passed");
     tape("record.htb");
     puts("record and replay passed");

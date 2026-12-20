@@ -1,0 +1,223 @@
+// The host owns the v4 tables only for start. Validate their entire shape
+// before looking up a name, copying material or acquiring a descriptor.
+@private_kernel
+fn embed_view(v: u64) -> bool noalloc { valid_span(rt.load64(v), rt.load64(v + 8)) }
+
+@private_kernel
+fn embed_sized(p: u64, size: u64) -> bool noalloc {
+    let mut ok = p != 0 && (p & 7) == 0 && rt.load32(p) >= size && rt.load32(p + 4) == 4 && valid_span(p, rt.load32(p))
+    let mut i = size
+    while ok && i < rt.load32(p) {
+        ok = rt.load8(p + i) == 0
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn embed_rows(pair: u64, width: u64, views: u64, room: u64) -> i32 noalloc {
+    let n = rt.load64(pair + 8)
+    let rows = rt.load64(pair)
+    let mut status = 0i32
+    if n > quotient(rt.load64(room), width) { status = 7i32 }
+    else if n != 0 && (rows == 0 || (rows & 7) != 0) { status = 1i32 }
+    else if !valid_span(rows, n * width) { status = 7i32 }
+    else { rt.store64(room, rt.load64(room) - n * width) }
+    let mut i = 0
+    while status == 0i32 && i < n {
+        let mut j = 0
+        while status == 0i32 && j < views {
+            let v = rows + i * width + j * 16
+            let len = rt.load64(v + 8)
+            if len != 0 && rt.load64(v) == 0 { status = 1i32 }
+            else if !embed_view(v) || len > rt.load64(room) { status = 7i32 }
+            else { rt.store64(room, rt.load64(room) - len) }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    status
+}
+
+@private_kernel
+fn embed_inputs(p: u64, allowance: u64) -> i32 noalloc {
+    let mut status = 0i32
+    if p != 0 {
+        let room = rt.stack_alloc(8, 8)
+        rt.store64(room, allowance)
+        status = if embed_sized(p, 72) { embed_rows(p + 8, 16, 1, room) } else { 1i32 }
+        if status == 0i32 { status = embed_rows(p + 24, 32, 2, room) }
+        if status == 0i32 { status = embed_rows(p + 40, 48, 3, room) }
+        if status == 0i32 { status = embed_rows(p + 56, 24, 1, room) }
+    }
+    status
+}
+
+@private_kernel
+fn embed_no_nul(p: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(p + i) != 0 { i = i + 1 }
+    i == n
+}
+
+@private_kernel
+fn embed_charge(state: u64, n: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let ok = n <= rt.load64(t.input) - t.charge
+    if ok { t.charge = t.charge + n } else { t.fault = 7 }
+    ok
+}
+
+@private_kernel
+fn embed_alloc(state: u64, n: u64) -> u64 noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let mut p = 0
+    if embed_charge(state, n) {
+        p = core_pages(n)
+        if p == 0 { t.fault = 11 }
+    }
+    p
+}
+
+@private_kernel
+fn embed_args(state: u64, inputs: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let argc = rt.load64(inputs + 16)
+    let mut size = argc * 24
+    let mut j = 0
+    while j < argc {
+        size = size + rt.load64(rt.load64(inputs + 8) + j * 16 + 8)
+        j = j + 1
+    }
+    let args = embed_alloc(state, size)
+    rt.store64(state + rt.offset_of(EmbedRun, args_size), size)
+    let mut data = args + argc * 24
+    rt.store64(t.input + 8, args)
+    rt.store64(t.input + 16, argc)
+    let mut i = 0
+    let mut ok = args != 0
+    while ok && i < argc {
+        let v = rt.load64(inputs + 8) + i * 16
+        let n = rt.load64(v + 8)
+        rt.store64(args + 24 * i, data)
+        rt.store64(args + 24 * i + 8, n)
+        ok = embed_no_nul(rt.load64(v), n) && core_utf8(rt.load64(v), n)
+        if ok { rt.copy(data, rt.load64(v), n) }
+        data = data + n
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn embed_env(state: u64, inputs: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = inputs != 0 && rt.load64(inputs + 24) != 0
+    while ok && i < rt.load64(inputs + 32) {
+        let v = rt.load64(inputs + 24) + 32 * i
+        let key = rt.load64(v)
+        let size = rt.load64(v + 8)
+        let value = rt.load64(v + 16)
+        let n = rt.load64(v + 24)
+        ok = env_key(key, size) && embed_charge(state, bytes[Environment] + size + n) && embed_no_nul(value, n)
+        let mut link = state + rt.offset_of(TapeRun, environment)
+        let mut before = false
+        while ok && !before && rt.load64(link) != 0 {
+            let item = rt.borrow(Environment, rt.load64(link))
+            let order = hirsel_core_compare_bytes(key, size, item.name, item.size)
+            ok = order != 0i8
+            before = order < 0i8
+            if !before { link = rt.load64(link) }
+        }
+        if ok {
+            let p = core_pages(bytes[Environment] + size + n)
+            ok = p != 0
+            if ok {
+                let item = rt.borrow_mut(Environment, p)
+                item.next = rt.load64(link)
+                item.name = p + bytes[Environment]
+                item.size = size
+                item.value = item.name + size
+                item.length = n
+                rt.copy(item.name, key, size)
+                rt.copy(item.value, value, n)
+                rt.store64(link, p)
+            } else {
+                let t = rt.borrow_mut(TapeRun, state)
+                t.fault = 11
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn embed_secret(state: u64, row: u64, v: u64) -> bool noalloc {
+    let b = rt.borrow_mut(Binding, row)
+    b.length = rt.load64(v + 24)
+    b.policy = secret_policy(rt.load64(v + 32), rt.load64(v + 40))
+    if b.length != 0 && b.policy != 0 {
+        b.secret = embed_alloc(state, b.length + 1)
+        if b.secret != 0 {
+            b.holders = 1
+            rt.copy(b.secret, rt.load64(v + 16), b.length)
+        }
+    }
+    b.secret != 0
+}
+
+// Compare pinned identities in both directions. Never compare the host's
+// path strings or reopen a borrowed descriptor by its numeric name.
+const parent_name: u64 = 0x2e2e
+
+@private_kernel
+fn outside_tree(fd: u64, root: u64) -> bool noalloc {
+    let a = rt.stack_alloc(bytes[FileInfo], 8)
+    let b = rt.stack_alloc(bytes[FileInfo], 8)
+    let mut current = fd
+    let mut done = false
+    let mut ok = file_info(fd, a) == 0
+    let mut depth = 0
+    while ok && !done && depth < 4096 {
+        ok = !equal(a + 8, root + 8, 16)
+        if ok {
+            let next = embed_parent(current, rt.global(parent_name))
+            if current != fd { let closed = hirsel_core_host_close(current) }
+            current = next
+            ok = rt.sys_errno(next) == 0 && file_info(next, b) == 0
+            done = ok && equal(a + 8, b + 8, 16)
+            if ok { rt.copy(a, b, bytes[FileInfo]) }
+        }
+        depth = depth + 1
+    }
+    if current != fd && rt.sys_errno(current) == 0 { let closed = hirsel_core_host_close(current) }
+    ok && done
+}
+
+@private_kernel
+fn embed_dir(row: u64, store: u64, path: u64, n: u64, access: u64, source: u64) -> bool noalloc {
+    let dir = rt.borrow_mut(Binding, row)
+    let meta = rt.stack_alloc(bytes[FileInfo], 8)
+    let mut fd = 0 - 1
+    if access == 2 || (access == 1 && store != 0) {
+        if source != 0 && n == 0 && rt.load32(source + 16) < 0x80000000 {
+            fd = embed_dup(rt.load32(source + 16))
+        } else if source == 0 && core_text(path, n) && rt.load8(path) == 47 && core_utf8(path, n) {
+            let buf = rt.stack_alloc(4096, 8)
+            copy_name(buf, path, n)
+            fd = core_dir(buf)
+        }
+    }
+    let mut ok = rt.sys_errno(fd) == 0
+    if ok {
+        dir.fd = fd + 1
+        dir.readonly = if access == 1 { 1 } else { 0 }
+        ok = file_info(fd, meta) == 0 && (rt.load64(meta) & 0xf000) == 0x4000
+        if ok && store != 0 {
+            let root = rt.stack_alloc(bytes[FileInfo], 8)
+            ok = file_info(store - 1, root) == 0 && outside_tree(fd, root) && outside_tree(store - 1, meta)
+        }
+    }
+    ok
+}
