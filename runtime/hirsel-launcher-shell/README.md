@@ -103,7 +103,8 @@ little-endian words at offset 8192 for PID, report status and opaque token.
 Status 0 means `HIRSEL_LAW_REPORT` is unset, 1 means the launcher holds an
 append sink, and 2 means opening or validating the file failed. Only status 1
 has a nonzero token. The first three-page request resolves the sink once.
-The launcher creates missing files with mode 0600 and accepts only regular,
+The caller must pre-create the sink. A missing file stays absent and returns
+status 2 for the rest of that boot. The launcher accepts only regular,
 singly linked files owned by the caller without group or other write access.
 The descriptor closes on exec, process exit or a new boot.
 

@@ -218,6 +218,14 @@ static void report_cases(char *stamp, char *digest) {
     CALL(26,ARG(old));
     assert(ok() && legacy[4096] == 1 && !strcmp(legacy+4097,"/test-cache"));
     assert(access("report",F_OK) && errno == ENOENT);
+    startup_report(2);
+    CALL(26,ARG(b));
+    assert(r.tag == 1 && r.a == 3);
+    assert(access("report",F_OK) && errno == ENOENT);
+    int sink = open("report",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(sink >= 0 && !close(sink));
+    startup_report(2);
+    hirsel_core_boot(env,stamp,digest);
     W token = startup_report(1);
     struct stat s, held;
     assert(!stat("report",&s) && (s.st_mode & 0777) == 0600);
