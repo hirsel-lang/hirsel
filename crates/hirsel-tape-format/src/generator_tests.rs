@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixtures::{encode_frames, read_slice};
+use crate::fixtures::{encode_frames, read_slice, test_header};
 
 struct SplitMix64(u64);
 
@@ -210,22 +210,13 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
     let mut post_publish = None;
     if opcode == op::UNIT_SPAWN {
         value = size as u64 % u64::from(BLOB_STREAM - 1) + 1;
-    } else if opcode == op::CONN_SEND {
-        value = size as u64 % 2;
+    } else if matches!(opcode, op::CONN_SEND | op::CONN_TRY_SEND) {
+        value = size as u64 % if opcode == op::CONN_SEND { 2 } else { 3 };
         send = Some(SendMeta {
             inbox_stream: size as u32 % 5,
             conn_ordinal: 1 + size as u64 % 7,
             send_seq: if value == 0 { size as u64 } else { 0 },
         });
-    } else if opcode == op::CONN_TRY_SEND {
-        value = size as u64 % 3;
-        send = Some(SendMeta {
-            inbox_stream: size as u32 % 5,
-            conn_ordinal: 1 + size as u64 % 7,
-            send_seq: if value == 0 { size as u64 } else { 0 },
-        });
-    } else if opcode == op::UNIT_CANCEL {
-        value = 0;
     } else if opcode == op::POST_PUBLISH {
         value = 2 + size as u64;
         post_publish = Some(PostPublishMeta {
@@ -235,15 +226,13 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
         });
     } else if matches!(
         opcode,
-        op::MEDIA_SIGN_KEY | op::MEDIA_KEY_SHARE | op::SECRET_KDF | op::STDIN_SECRET
+        op::MEDIA_SIGN_KEY | op::MEDIA_KEY_SHARE | op::SECRET_KDF | op::STDIN_SECRET | op::SCRAM
     ) {
         value = size as u64 + 1;
     } else if opcode == op::MEDIA_AGREEMENT {
         value = size as u64 % 3;
     } else if opcode == op::SCRAM_VERIFY {
         value = size as u64 % 2;
-    } else if opcode == op::SCRAM {
-        value = size as u64 + 1;
     }
     Out {
         value,
@@ -597,10 +586,7 @@ fn generated_frame_variants_round_trip() {
             out: Out::default(),
         }]);
     }
-    let end = [Frame::End {
-        gap: 0,
-        ending: Ending::returned(&0u32.to_le_bytes()),
-    }];
+    let end = [root_end_frame()];
     assert_eq!(roundtrip(&end, true, false).unwrap(), end);
 }
 
@@ -649,20 +635,7 @@ fn refund_take() -> Frame {
 }
 
 fn three_stream_tape() -> Vec<u8> {
-    let header = Header {
-        kind: TapeKind::Run(Grants::default()),
-        tape_id: ID,
-        identity: Vec::new(),
-        revision: [0; 32],
-        charge_policy: 0,
-        limit: 65_536,
-        bound: 0,
-        chooser: Chooser::Fifo,
-        arg: Vec::new(),
-    }
-    .encode([0; 32])
-    .unwrap();
-    let root0 = stream_block(&ID, 0, 0, 0, &header);
+    let root0 = test_header(ID);
     let helper1 = stream_block(&ID, 0, 1, 0, &helper_header(0, 0));
     let helper2 = stream_block(&ID, 0, 2, 0, &helper_header(0, 1));
     let helper1_end = stream_block(&ID, END, 1, 1, &encode_frames(&[helper_end_frame()]));

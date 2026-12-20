@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::blobs::{BlobIndex, BlobKind, SharedPayload, encode_blob_payloads};
 use crate::blocks::{check_digest, check_head, header_payload, read_block, sequence, stream};
+pub use crate::index::index_blob_blocks;
 use crate::{
     Arrival, BLOB_STREAM, Decoder, END, Frame, HelperOutcome, Index, PRUNED, ReadError, Settlement,
     Stop, StreamState, TRUNCATED, op, stream_block,
@@ -120,13 +121,6 @@ fn collect_frame_blob_digests(frame: &Frame, out: &mut BTreeSet<[u8; 32]>) {
     }
 }
 
-pub fn index_blob_blocks<E>(
-    tape_id: [u8; 16],
-    read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-) -> Result<BlobIndex, ReadError<E>> {
-    Index::index_blob_stream(tape_id, read)
-}
-
 pub fn collect_spool_blob_digests<E>(
     tape_id: &[u8; 16],
     stream_id: u32,
@@ -235,8 +229,8 @@ pub fn prune_tape<E, W>(
     mut write: impl FnMut(&[u8]) -> Result<(), W>,
     options: &PruneOptions,
 ) -> Result<PruneReport, PruneError<E, W>> {
-    let (mut index, _header) = Index::open(&mut read).map_err(PruneError::Read)?;
-    let tape_id = index.tape_id();
+    let (mut index, header) = Index::open(&mut read).map_err(PruneError::Read)?;
+    let tape_id = header.tape_id;
     let paths: Vec<(u32, String)> = index.paths().collect();
     let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut stream_states: BTreeMap<u32, StreamState> = BTreeMap::new();
@@ -268,10 +262,10 @@ pub fn prune_tape<E, W>(
             return Err(PruneError::CannotDropRoot);
         }
         match stream_states.get(&id) {
-            Some(StreamState::Recorded { ended: true, .. }) => {
+            Some(StreamState::Recorded { ended: true }) => {
                 drop_set.insert(id);
             }
-            Some(StreamState::Recorded { ended: false, .. }) => {
+            Some(StreamState::Recorded { ended: false }) => {
                 return Err(PruneError::UnfinishedStream {
                     unit: unit.clone(),
                     stream: id,
@@ -289,7 +283,7 @@ pub fn prune_tape<E, W>(
         let mut root_epochs = Vec::new();
         for (id, name) in &paths {
             if let Some(&(0, spawn)) = stream_parents.get(id)
-                && let Some(StreamState::Recorded { ended, .. }) = stream_states.get(id)
+                && let Some(StreamState::Recorded { ended }) = stream_states.get(id)
             {
                 root_epochs.push((spawn, *id, name, *ended));
             }

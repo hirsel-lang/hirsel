@@ -75,7 +75,7 @@ impl BareGrant {
 }
 
 impl SlotGrant {
-    pub fn of(kind: GrantKind) -> Option<Self> {
+    fn of(kind: GrantKind) -> Option<Self> {
         match kind {
             GrantKind::Places => Some(Self::Places),
             GrantKind::Hub => Some(Self::Hub),

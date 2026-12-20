@@ -37,14 +37,7 @@ pub fn carries_payload(op: u8) -> bool {
             | UDP_TRY_RECV
             | UDP_LOCAL_ADDR
             | PORT_NEXT
-            | PLACES_CALL
-            | SEED_READ
-            | HUB_CALL
-            | CHILD_CALL
-            | PLACE_LINK_OPEN
-            | PLACE_LINK_SEND
-            | PLACE_LINK_RECV
-    )
+    ) || slot_op(op)
 }
 
 pub(super) fn slot_op(op: u8) -> bool {

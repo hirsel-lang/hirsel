@@ -18,11 +18,7 @@ pub enum BlobKind {
 }
 
 impl BlobKind {
-    pub const fn tag(self) -> u8 {
-        self as u8
-    }
-
-    pub fn read(tag: u8) -> Result<Self, Corrupt> {
+    pub(super) fn read(tag: u8) -> Result<Self, Corrupt> {
         match tag {
             0 => Ok(Self::RawBytes),
             1 => Ok(Self::SharedPayload),
@@ -33,7 +29,7 @@ impl BlobKind {
 
 pub fn blob_digest(kind: BlobKind, body: &[u8]) -> [u8; 32] {
     let mut h = hirsel_core_ids::sha256::Sha256Writer::default();
-    let _ = h.write_all(&[kind.tag()]);
+    let _ = h.write_all(&[kind as u8]);
     let _ = h.write_all(body);
     h.finish()
 }
@@ -181,7 +177,7 @@ pub fn encode_blob_payloads(digest: [u8; 32], kind: BlobKind, body: &[u8]) -> Ve
     let mut buf = Vec::with_capacity(48 + first);
     buf.push(BLOB_START);
     buf.extend_from_slice(&digest);
-    buf.push(kind.tag());
+    buf.push(kind as u8);
     put_varint(&mut buf, body.len() as u64);
     put_bytes(&mut buf, &body[..first]);
     let mut payloads = vec![buf];

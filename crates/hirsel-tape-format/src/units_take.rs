@@ -234,7 +234,7 @@ impl TakeBody {
                 put_varint(&mut out, pr.reader_ordinal);
                 out.extend_from_slice(&pr.home_stream.to_le_bytes());
                 put_varint(&mut out, pr.home_reg_ord);
-                out.push(pr.kind.tag());
+                out.push(pr.kind as u8);
                 put_varint(&mut out, pr.version);
                 if pr.kind != PostedReadKind::ReadIfNewerNone {
                     out.extend_from_slice(&pr.blob_digest.unwrap_or([0; 32]));

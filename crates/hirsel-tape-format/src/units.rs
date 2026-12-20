@@ -91,11 +91,7 @@ pub enum PostedReadKind {
 }
 
 impl PostedReadKind {
-    pub const fn tag(self) -> u8 {
-        self as u8
-    }
-
-    pub fn read(tag: u8) -> Result<Self, Corrupt> {
+    fn read(tag: u8) -> Result<Self, Corrupt> {
         match tag {
             0 => Ok(Self::Read),
             1 => Ok(Self::ReadIfNewerSome),

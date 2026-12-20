@@ -19,7 +19,6 @@ struct Location {
 pub enum StreamState {
     Recorded {
         ended: bool,
-        truncated: bool,
     },
     Opaque {
         parent: (u32, u64),
@@ -75,7 +74,6 @@ impl Stream {
         match self {
             Self::Recorded { flags, .. } => StreamState::Recorded {
                 ended: *flags == END,
-                truncated: *flags == TRUNCATED,
             },
             Self::Opaque {
                 parent, descriptor, ..
@@ -373,10 +371,6 @@ impl Index {
         self.streams.get(&id).and_then(Stream::parent)
     }
 
-    pub fn tape_id(&self) -> [u8; 16] {
-        self.tape_id
-    }
-
     pub(crate) fn is_blob_truncated(&self) -> bool {
         self.blob_truncated
     }
@@ -422,19 +416,6 @@ impl Index {
         check_head(&bytes, number)?;
         check_digest(&bytes, tape_id, number)?;
         Ok(bytes)
-    }
-
-    pub(crate) fn index_blob_stream<E>(
-        tape_id: [u8; 16],
-        read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-    ) -> Result<BlobIndex, ReadError<E>> {
-        let mut index = Self::new(tape_id);
-        index.scan(0, Vec::new(), read)?;
-        Ok(BlobIndex {
-            tape_id,
-            partial: index.partial,
-            blobs: index.blobs,
-        })
     }
 
     pub fn paths(&self) -> impl Iterator<Item = (u32, String)> + '_ {
@@ -484,6 +465,19 @@ impl Index {
             bytes: Vec::new(),
         })
     }
+}
+
+pub fn index_blob_blocks<E>(
+    tape_id: [u8; 16],
+    read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+) -> Result<BlobIndex, ReadError<E>> {
+    let mut index = Index::new(tape_id);
+    index.scan(0, Vec::new(), read)?;
+    Ok(BlobIndex {
+        tape_id,
+        partial: index.partial,
+        blobs: index.blobs,
+    })
 }
 
 pub struct StreamBlocks {

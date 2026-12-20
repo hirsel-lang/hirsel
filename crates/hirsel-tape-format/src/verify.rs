@@ -41,7 +41,7 @@ pub fn verify<E>(
     mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
 ) -> Result<VerifyReport, VerifyError<E>> {
     let mut register_verifier = PostedRegisterVerifier::default();
-    let (mut index, _header) = match Index::open(&mut read) {
+    let (mut index, header) = match Index::open(&mut read) {
         Ok(opened) => opened,
         Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
         Err(ReadError::Format(Stop::UnsupportedFormat(v))) => {
@@ -99,7 +99,7 @@ pub fn verify<E>(
                 frame: 0,
             };
             match &st {
-                StreamState::Recorded { ended: true, .. } => sealed += 1,
+                StreamState::Recorded { ended: true } => sealed += 1,
                 StreamState::Recorded { .. } => {}
                 StreamState::Opaque { .. } => {
                     opaque += 1;
@@ -117,7 +117,6 @@ pub fn verify<E>(
         }
     }
 
-    let tape_id = index.tape_id();
     let mut blob_cut = index.is_blob_truncated();
     if blob_cut {
         gaps.push(Gap {
@@ -133,7 +132,7 @@ pub fn verify<E>(
     let mut referenced_blobs: Vec<(String, u32, u64, [u8; 32])> = Vec::new();
 
     for (&digest, entry) in index.blobs() {
-        match entry.read_body(&tape_id, &mut read) {
+        match entry.read_body(&header.tape_id, &mut read) {
             Ok(body) => {
                 let actual = blob_digest(entry.kind, &body);
                 if actual != digest {
@@ -675,7 +674,7 @@ pub fn verify<E>(
             let mut sorted: Vec<&HelperEndTakeRec> = takes.iter().collect();
             sorted.sort_by_key(|t| t.helper_ord);
             for (sp, take) in spawns.iter().zip(sorted.into_iter()) {
-                let Some(StreamState::Recorded { ended, .. }) = stream_states.get(&sp.child_stream)
+                let Some(StreamState::Recorded { ended }) = stream_states.get(&sp.child_stream)
                 else {
                     continue;
                 };

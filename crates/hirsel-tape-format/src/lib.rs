@@ -377,7 +377,7 @@ pub enum Status {
     TimedOut,
 }
 impl Status {
-    pub const fn tag(self) -> u8 {
+    const fn tag(self) -> u8 {
         match self {
             Self::Ok => 0,
             Self::Error { .. } => 1,
@@ -450,7 +450,7 @@ impl Out {
         }
     }
     fn encodable(&self, op: u8) -> Result<(), Corrupt> {
-        let keeps_payload = self.payload.is_empty() || op == op::PORT_NEXT || carries_payload(op);
+        let keeps_payload = self.payload.is_empty() || carries_payload(op);
         let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
         let is_post = op == op::POST_PUBLISH;
         if keeps_payload
@@ -463,17 +463,10 @@ impl Out {
             Err(Corrupt)
         }
     }
-    pub fn check(&self, op: u8) -> Result<(), Corrupt> {
+    fn check(&self, op: u8) -> Result<(), Corrupt> {
         use Status::{Error, Ok as Done};
+        self.encodable(op)?;
         let (status, value) = (self.status, self.value);
-        let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
-        let is_post = op == op::POST_PUBLISH;
-        if self.written.is_some() != has_written(op, status)
-            || self.send.is_some() != is_send
-            || self.post_publish.is_some() != is_post
-        {
-            return Err(Corrupt);
-        }
         if let Some(send) = self.send
             && (send.conn_ordinal == 0 || (value != 0 && send.send_seq != 0))
         {

@@ -175,15 +175,6 @@ fn read_net_rules(c: &mut Cursor<'_>) -> Result<Vec<GrantRule>, Corrupt> {
     Ok(rules)
 }
 
-fn write_net_rules(rules: &[GrantRule]) -> Result<Vec<u8>, HeaderTooLarge> {
-    if rules.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut out = vec![NET_KIND];
-    out.extend(net_snapshot(rules)?);
-    Ok(out)
-}
-
 pub fn read_net_snapshot(bytes: &[u8]) -> Result<Vec<GrantRule>, Corrupt> {
     let mut c = Cursor::new(bytes);
     let rules = read_net_rules(&mut c)?;
@@ -370,13 +361,13 @@ fn varint_len(value: usize) -> usize {
 }
 
 impl Header {
-    pub fn encoded_len(
-        identity: usize,
-        arg: usize,
-        grants: usize,
-    ) -> Result<usize, HeaderTooLarge> {
+    pub fn encode(&self, revision: [u8; 32]) -> Result<Vec<u8>, HeaderTooLarge> {
+        let grants = match &self.kind {
+            TapeKind::Run(grants) => grants.encode()?,
+            TapeKind::Call => Vec::new(),
+        };
         let mut len = 2 + 1 + 16 + 32 + 4 + 8 + 8 + 1;
-        for field in [identity, arg, grants] {
+        for field in [self.identity.len(), self.arg.len(), grants.len()] {
             if field > MAX_LEN {
                 return Err(HeaderTooLarge);
             }
@@ -385,15 +376,6 @@ impl Header {
         if len > MAX_LEN {
             return Err(HeaderTooLarge);
         }
-        Ok(len)
-    }
-
-    pub fn encode(&self, revision: [u8; 32]) -> Result<Vec<u8>, HeaderTooLarge> {
-        let grants = match &self.kind {
-            TapeKind::Run(grants) => grants.encode()?,
-            TapeKind::Call => Vec::new(),
-        };
-        let len = Self::encoded_len(self.identity.len(), self.arg.len(), grants.len())?;
         let mut out = Vec::with_capacity(len);
         out.extend_from_slice(&FORMAT.to_le_bytes());
         out.push(self.kind.tag());
@@ -456,7 +438,11 @@ impl Header {
 
 impl Grants {
     fn encode(&self) -> Result<Vec<u8>, HeaderTooLarge> {
-        let mut grants = write_net_rules(&self.net_rules)?;
+        let mut grants = Vec::new();
+        if !self.net_rules.is_empty() {
+            grants.push(NET_KIND);
+            grants.extend(net_snapshot(&self.net_rules)?);
+        }
         if let Some(env) = &self.env {
             grants.push(ENV_KIND);
             grants.extend(env_snapshot(env)?);
@@ -483,8 +469,6 @@ impl Grants {
         let mut grants = Cursor::new(grants);
         let net_rules = if grants.bytes.first() == Some(&NET_KIND) {
             grants.u8()?;
-            // A header grants no empty Net: `write_net_rules` writes no kind
-            // byte for one.
             let rules = read_net_rules(&mut grants)?;
             if rules.is_empty() {
                 return Err(Corrupt);
