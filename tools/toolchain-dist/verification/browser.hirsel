@@ -1,0 +1,170 @@
+type Driver {
+    net: Net,
+    clock: Clock,
+    port: u16,
+    out: Stdout,
+}
+
+fn signin_url(url: String) -> bool {
+    let Some(rest) = string.strip_prefix(url, "http://127.0.0.1:") else {
+        return false
+    }
+    let Some((number, token)) = std.string.split_once(rest, "/#dev-token=") else {
+        return false
+    }
+    let Ok(port): Result[u16, ParseError] = int.parse(number) else {
+        return false
+    }
+    if port == 0 || "\(port)" != number || token == "" {
+        return false
+    }
+    for ch in string.as_bytes(token) {
+        if !std.int.is_ascii_alnum(ch) && ch != b'-' && ch != b'.' && ch != b'_' {
+            return false
+        }
+    }
+    true
+}
+
+fn webdriver(driver: Driver, method: String, path: String, payload: J) -> Result[J, String] waits {
+    let raw = if method == "DELETE" {
+        ""
+    } else {
+        doc.json.compact(payload)
+    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(driver.clock), 60000)
+    let address = Addr(ip: std.net.LOCALHOST_V4, port: driver.port)
+    let mut conn = std.http_client.open(
+        driver.net,
+        address, "127.0.0.1:\(driver.port)",
+        driver.clock,
+        deadline,
+    )
+        ?=> |_| "cannot connect to ChromeDriver"
+    let request = std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: [std.http_client.Header(name: "Content-Type", value: Public(b"application/json"))],
+        body: Fixed(string.byte_len(raw)),
+    )
+    std.http_client.start(mut conn, request, deadline) ?=> |_| "cannot start WebDriver request"
+    if raw != "" {
+        std.http_client.write(mut conn, string.as_bytes(raw))
+            ?=> |_| "cannot send WebDriver request"
+    }
+    std.http_client.finish_request(mut conn, 1048576) ?=> |_| "missing WebDriver response"
+    let status = std.http_client.status(std.http_client.head(conn))
+    if status != 200 {
+        return Error("WebDriver \(method) returned HTTP \(status)")
+    }
+    let mut body: Bytes = list.with_capacity(1048577)
+    while (std.http_client.read(mut conn, mut body) ?=> |_| "cannot read WebDriver response")
+        != 0 {}
+    let response = string.from_utf8(take body) ?=> |_| "invalid WebDriver response"
+    need(doc.json.parse(response)?, "value")
+}
+
+fn observe(
+    driver: Driver,
+    session: String,
+    expected: String,
+    note: bool,
+) -> Result[(), String] waits {
+    let script =
+        #|const [want, note, done] = arguments;
+        #|const observer = new MutationObserver(check);
+        #|const timer = setTimeout(() => finish(false), 20000);
+        #|function finish(ok) { observer.disconnect(); clearTimeout(timer); done(ok); }
+        #|function check() {
+        #|  if (note ? [...document.querySelectorAll('#notes li')].some(row => row.textContent === want)
+        #|           : document.querySelector('#status')?.textContent === want) finish(true);
+        #|}
+        #|observer.observe(document.documentElement, {subtree:true, childList:true, attributes:true, characterData:true});
+        #|check();
+    let args: J = Arr([
+        Str(clone(expected)),
+        if note {
+            True
+        } else {
+            False
+        },
+    ])
+    let payload: J = Obj([("script", Str(take script)), ("args", take args)])
+    let True = webdriver(driver, "POST", "\(session)/execute/async", payload)? else {
+        return Error("Chromium did not show \(expected)")
+    }
+    Ok(())
+}
+
+fn observed(driver: Driver, name: String, value: String) -> Result[(), String] waits {
+    let line = doc.json.compact(doc.json.strs(["Chromium \(name)", clone(value)]))
+    stdout.write(driver.out, "\(line)\n") ?=> |_| "cannot report browser result"
+    Ok(())
+}
+
+fn walkthrough(driver: Driver, session: String, req: J) -> Result[(), String] waits {
+    let signin: J = Obj([("url", Str(text(req, "url")?))])
+    let navigate = "\(session)/url"
+    let _ = webdriver(driver, "POST", navigate, signin)?
+    observe(driver, session, "Signed in.", false)?
+    observed(driver, "sign-in", "Chrome \(text(req,"version")?): Signed in.")?
+    let note = text(req, "note")?
+    let edit: J = Obj([
+        (
+            "script",
+            Str(
+                "document.querySelector('#note').value = arguments[0]; document.querySelector('#edit button').click();",
+            ),
+        ),
+        ("args", doc.json.strs([clone(note)])),
+    ])
+    let _ = webdriver(driver, "POST", "\(session)/execute/sync", edit)?
+    observe(driver, session, "Saved note 1.", false)?
+    observed(driver, "save", "Saved note 1.")?
+    let _ = webdriver(driver, "POST", navigate, Obj([("url", Str("about:blank"))]))?
+    let _ = webdriver(driver, "POST", navigate, signin)?
+    observe(driver, session, "Signed in.", false)?
+    let row = "1. \(note) (local)"
+    observe(driver, session, row, true)?
+    observed(driver, "read", row)
+}
+
+fn browser_run(net: Net, clock: Clock, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    std.io.read_all(input, mut data) ?=> |_| "cannot read browser request"
+    let raw = string.from_utf8(take data) ?=> |_| "invalid browser request"
+    let req = doc.json.parse(raw)?
+    if !signin_url(text(req, "url")?) {
+        return Error("hirsel dev did not print a loopback sign-in URL")
+    }
+    let port: u16 = int.parse(text(req, "port")?) ?=> |_| "invalid ChromeDriver port"
+    let driver = Driver(net, clock, port, out)
+    let options: J = Obj([
+        ("binary", Str(text(req, "chrome")?)),
+        ("args", doc.json.strs(["--headless", "--no-proxy-server"])),
+    ])
+    let caps: J = Obj([("browserName", Str("chrome")), ("goog:chromeOptions", take options)])
+    let payload: J = Obj([("capabilities", Obj([("alwaysMatch", take caps)]))])
+    let opened = webdriver(driver, "POST", "/session", payload)?
+    let id = text(opened, "sessionId")?
+    let session = "/session/\(id)"
+    let outcome = walkthrough(driver, session, req)
+    let closed = webdriver(driver, "DELETE", session, Null)
+    outcome?
+    let _ = closed?
+    Ok(())
+}
+
+pub fn browser(
+    net: Net,
+    clock: Clock,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = browser_run(net, clock, input, out) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

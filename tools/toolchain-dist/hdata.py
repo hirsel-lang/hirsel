@@ -45,7 +45,8 @@ def policy(destination=None):
 @lru_cache(maxsize=1)
 def verifier():
     work = Path(workspace().name)
-    subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '-o', 'verify'], cwd=work, check=True)
+    subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '--grant', 'Stdin',
+                    '--grant', 'Stdout', '--grant', 'Stderr', '-o', 'verify'], cwd=work, check=True)
     return work / 'verify'
 
 

@@ -4,20 +4,22 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
+from selectors import DefaultSelector, EVENT_READ
 import shlex
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
 
 import hdata
-import stranger_browser
 from release_queue import write_json
 from release_record import TAG, check, checksums, sha
 
@@ -46,6 +48,55 @@ def output(*args):
 
 def fetch(url):
     return run("curl", "-q", "-fsSL", url, stdout=subprocess.PIPE).stdout
+
+
+def wait_line(process, pattern, seconds, log):
+    """Read startup output up to a matching line without logging its captures."""
+    deadline = time.monotonic() + seconds
+    pending = b""
+    with DefaultSelector() as selector:
+        selector.register(process.stdout, EVENT_READ)
+        while selector.select(max(0, deadline - time.monotonic())):
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                raise ValueError(f"{process.args[-1]} exited before reporting readiness")
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                line = line.decode(errors="replace").strip()
+                if match := pattern.fullmatch(line):
+                    return match[1]
+                if "dev-token=" not in line:
+                    log(line)
+            if time.monotonic() >= deadline:
+                break
+    raise ValueError(f"{process.args[-1]} did not report readiness within {seconds}s")
+
+
+def walkthrough(url, step, note):
+    pair = Path.home() / ".local/share/hirsel-browser/current"
+    driver = pair / "chromedriver"
+    chrome = pair / "chrome"
+    versions = [subprocess.check_output([path, "--version"], text=True) for path in (chrome, driver)]
+    numbers = [re.search(r"\b[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\b", version) for version in versions]
+    check(all(numbers) and numbers[0][0] == numbers[1][0], "Chrome and ChromeDriver versions differ")
+    with subprocess.Popen([driver, "--port=0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        try:
+            port = wait_line(process, re.compile(r"ChromeDriver was started successfully on port ([0-9]+)\."), 15,
+                             lambda line: None)
+            work = Path(hdata.workspace().name)
+            run(hdata.compiler(), "build", "toolchain-dist/verification", "--frozen",
+                "--entry", "local/release_verification@1/main/browser", "--grant", "Clock",
+                "--grant", "Stdin", "--grant", "Stdout", "--grant", "Stderr",
+                "--grant", f"Net=Connect 127.0.0.1/32 {port}-{port}", "-o", "browser", cwd=work)
+            request = dict(chrome=str(chrome), version=numbers[0][0], note=note, port=port, url=url)
+            result = subprocess.run([work / "browser"], cwd=work, input=json.dumps(request),
+                                    text=True, capture_output=True)
+            for line in result.stdout.splitlines():
+                step(*json.loads(line))
+            check(result.returncode == 0, result.stderr.strip() or "browser check failed")
+        finally:
+            process.terminate()
 
 
 def stage_assets(args, gate):
@@ -155,17 +206,17 @@ def walk(args, receipt, gate, mounts, route):
         current = "hirsel new app --place"
         hirsel("new", "app", "--place")
         current = "hirsel test --all"
-        result = hirsel("test", "--all", cwd=PROJECT + "/app")
+        result = hirsel("test", "--all", "-j", "2", cwd=PROJECT + "/app")
         check(re.search(r"^test result: [1-9][0-9]* passed, 0 failed, 0 timed out, 0 cached, 0 not run$", result, re.M),
               "hirsel test did not report fresh passing test bodies")
         current = "hirsel dev"
         with subprocess.Popen(["docker", "exec", "--workdir", PROJECT + "/app", name, *plan["hirsel"], "dev"],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as dev:
             try:
-                url = stranger_browser.wait_line(dev, SIGN_IN, 300, lambda line: print(line, flush=True))
+                url = wait_line(dev, SIGN_IN, 300, lambda line: print(line, flush=True))
                 record(current, "Printed local sign-in URL.")
                 current = "Chromium sign-in and note read/write"
-                stranger_browser.walkthrough(url, record, f"Stranger {uuid4().hex}")
+                walkthrough(url, record, f"Stranger {uuid4().hex}")
             except ERRORS as error:
                 record(current, str(error), "fail")
             finally:
