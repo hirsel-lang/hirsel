@@ -57,6 +57,7 @@ Choose a mode from the table. Use the installed development CLI for
 | Mode | Checks and requirements |
 | --- | --- |
 | [symbols](inventory.hirsel) | Check the [kernel ABI](../hirsel-rt-kernel/symbols.tsv) against live declarations and Linux x86-64 exports. Read the [import registry](../../compiler/hirsel-packed-place/rows.hirsel) and check compiler task adapters against the [Direct slots](../hirsel-direct-shells/shell-abi.txt). Write `$d/symbols.tsv` and reject duplicates and missing required symbols. |
+| [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
 | [archives](inventory.hirsel) | Link static hooks, check slots, observers and worker timing, run `symbols` and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). |
 | [programs](programs.hirsel) | Link bare and Direct probes, then build 25 programs each on LLVM and Cranelift with the ordinary runtime. Check exit status, diagnostics, output and linked symbols. |
 | [host](../hirsel-rt-host/ABI.md) | Linux file, network, process and cgroup operations. Only ENOSYS and EPERM skip the io_uring probe. |
@@ -71,3 +72,25 @@ Choose a mode from the table. Use the installed development CLI for
 | [fault-pipes](../private-faults/README.md) | Pass the absolute build store path and optionally QEMU AArch64 after the CLI. Exercises Exec launches of native W2 and native or ARM64 disk fixtures. |
 | [exec-inspect](exec.hirsel) | Pass a desktop target and helper image to check its executable format, imports, symbols and linkage. |
 | [exec](../hirsel-exec-helper/README.md) | Run the Linux helper protocol and injected wait failure. Optionally pass a helper image and an emulator path. |
+
+## Measured Linux Direct image
+
+Pass the executable's checkout-relative path and the `sha256:<hex>` digest
+recorded when profiling. This mode needs only the launcher and driver.
+
+```sh
+"$d/launch" "$d/driver" "$d" direct-symbols "$H" "$image" "$recorded_digest"
+```
+
+The check runs GNU readelf on a digest-checked copy with external debug
+links disabled. It leaves the executable and the release build unchanged.
+For Linux x86-64 Direct images, use the following attribution rules.
+
+* Map file offsets to virtual addresses through the corresponding `PT_LOAD`.
+* In native `.text`, use named `.symtab` functions, including local helpers.
+  Match `[st_value, st_value + st_size)` by address. Names can repeat.
+  The check compares all positive-size ranges with `.eh_frame`, rejects
+  overlaps and reports zero-size labels and each unresolved interval.
+* In `.text.hirsel`, Direct DWARF subprograms use `low_pc` and a byte count
+  in `high_pc`. The check verifies that these ranges lie in generated code.
+  Leave samples outside known ranges unattributed.

@@ -1,0 +1,173 @@
+fn symbol_failure(h: Host, take reason: String) -> Never waits {
+    note(h, reason)
+    fail(take reason)
+}
+
+fn elf_columns(line: String) -> List[String] {
+    let mut fields: List[String] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        at = next
+        if !string.is_empty(word) {
+            list.push(mut fields, clone(word))
+        }
+    }
+    take fields
+}
+
+fn elf_hex(s: String) -> u64 {
+    result.unwrap(int.parse_uint(s, 16))
+}
+
+fn text_section(h: Host, headers: String, name: String) -> (String, u64, u64) waits {
+    for line in lines(headers) {
+        if let Some((index, row)) = string.split_once(line, "] ") {
+            let fields = elf_columns(row)
+            if fields[0] == name {
+                let (_, number) = option.unwrap(string.split_once(index, "["))
+                let start = elf_hex(fields[2])
+                let size = elf_hex(fields[4])
+                assert(size > 0 && string.contains(fields[6], "X"))
+                return (clone(string.trim_ascii(number)), start, start + size)
+            }
+        }
+    }
+    symbol_failure(h, "missing executable section \(name)")
+}
+
+fn by_address(a: (u64, u64), b: (u64, u64)) -> Order {
+    order.compare(a.0, b.0)
+}
+
+// Local names can recur and zero-size CRT labels own no known bytes.
+fn runtime_functions(h: Host, table: String, section: String) -> List[(u64, u64)] waits {
+    let locals: List[String] = ["debit", "lock", "small", "block"]
+    let globals: List[String] = ["hirsel_core_alloc", "hirsel_core_share"]
+    let mut found: List[String] = []
+    let mut ranges: List[(u64, u64)] = []
+    for line in lines(table) {
+        if !string.contains(line, " FUNC ") {
+            continue
+        }
+        let fields = elf_columns(line)
+        if fields[3] != "FUNC" || fields[6] != section {
+            continue
+        }
+        let start = elf_hex(fields[1])
+        let size: u64 = result.unwrap(int.parse_uint(fields[2], 10))
+        if size == 0 {
+            note(h, "zero size: \(line)")
+            continue
+        }
+        assert(list.len(fields) >= 8)
+        list.push(mut ranges, (start, start + size))
+        let name = fields[7]
+        if (fields[4] == "LOCAL" && list.contains(locals, name))
+            || (fields[4] == "GLOBAL" && list.contains(globals, name)) {
+            note(h, "\(name) 0x\(start:x) + \(size) bytes")
+            list.push(mut found, clone(name))
+        }
+    }
+    for group in [locals, globals] {
+        for name in group {
+            if !list.contains(found, name) {
+                symbol_failure(h, "missing sized .text function \(name)")
+            }
+        }
+    }
+    list.sort(mut ranges, by_address)
+    take ranges
+}
+
+fn frame_ranges(frames: String) -> List[(u64, u64)] {
+    let mut ranges: List[(u64, u64)] = []
+    for line in lines(frames) {
+        if string.contains(line, " FDE ") {
+            let (_, pc) = option.unwrap(string.split_once(line, " pc="))
+            let (start, end) = option.unwrap(string.split_once(pc, ".."))
+            list.push(mut ranges, (elf_hex(start), elf_hex(end)))
+        }
+    }
+    list.sort(mut ranges, by_address)
+    take ranges
+}
+
+// Direct emits low_pc and a byte count in high_pc for generated subprograms.
+fn generated_functions(info: String, start: u64, end: u64) -> u64 {
+    let mut at = 0u64
+    let mut count = 0u64
+    let mut pending = false
+    let mut low: Option[u64] = None
+    while let Some((line, next)) = string.next_line(info, at) {
+        at = next
+        if string.contains(line, "(DW_TAG_") {
+            assert(!pending)
+            pending = string.contains(line, "(DW_TAG_subprogram)")
+        } else if pending && string.contains(line, "DW_AT_low_pc") {
+            let (_, pc) = option.unwrap(string.rsplit_once(line, "0x"))
+            low = Some(elf_hex(pc))
+        } else if pending && string.contains(line, "DW_AT_high_pc") {
+            let (_, length) = option.unwrap(string.rsplit_once(line, "0x"))
+            let size = elf_hex(length)
+            let pc = option.unwrap(low)
+            assert(pc >= start && size > 0 && pc + size <= end)
+            count += 1
+            pending = false
+            low = None
+        }
+    }
+    assert(!pending && count > 0)
+    count
+}
+
+fn direct_symbols(h: Host, image: String, expected: String) waits {
+    let raw = load(h, image)
+    let digest = "sha256:\(std.sha256.hex(raw))"
+    if digest != expected {
+        symbol_failure(h, "image digest \(digest) differs from measurement \(expected)")
+    }
+    let path = "\(h.work)/image"
+    put(h, path, raw)
+    note(h, digest)
+    // Keep readelf on the hashed bytes, with separate debug links disabled.
+    let dump = capture(
+        h,
+        ["env", "LC_ALL=C", "readelf", "-W", "-S", "-s", "-wF", "-wi", "-wN", clone(path)],
+    )
+    let Some((headers, rest)) = string.split_once(dump, "Symbol table '.symtab'") else {
+        symbol_failure(h, "missing .symtab in measured image")
+    }
+    let (section, start, end) = text_section(h, headers, ".text")
+    let (_, generated, limit) = text_section(h, headers, ".text.hirsel")
+    assert(end <= generated)
+    let Some(
+        (symbols, unwind),
+    ) = string.split_once(rest, "Contents of the .eh_frame section:") else {
+        symbol_failure(h, "missing native unwind records")
+    }
+    let Some(
+        (frames, info),
+    ) = string.split_once(unwind, "Contents of the .debug_info section:") else {
+        symbol_failure(h, "missing embedded Direct DWARF")
+    }
+    let ranges = runtime_functions(h, symbols, section)
+    let mut cursor = start
+    let mut covered = 0u64
+    for (low, high) in ranges {
+        assert(cursor <= low && high <= end)
+        if cursor < low {
+            note(h, "unresolved [0x\(cursor:x), 0x\(low:x))")
+        }
+        covered += high - low
+        cursor = high
+    }
+    if cursor < end {
+        note(h, "unresolved [0x\(cursor:x), 0x\(end:x))")
+    }
+    note(h, ".text .symtab: \(list.len(ranges)) functions, \(covered)/\(end - start) bytes")
+    if ranges != frame_ranges(frames) {
+        symbol_failure(h, ".text function ranges disagree with .eh_frame")
+    }
+    let count = generated_functions(info, generated, limit)
+    note(h, "DWARF: \(count) subprograms in .text.hirsel, 0 in .text")
+}
