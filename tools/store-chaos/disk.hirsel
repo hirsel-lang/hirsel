@@ -1,0 +1,404 @@
+type DiskPlan {
+    invocation: u64,
+    device: u64,
+    inode: u64,
+    rule: u8,
+    ordinal: u8,
+    apfs: bool
+}
+
+type DiskEvent: codec {
+    operation: u64,
+    role: u64,
+    phase: u8,
+    action: u8,
+    ring: u8,
+    invocation: u64,
+    sequence: u64,
+    ordinal: u64,
+    device: u64,
+    inode: u64,
+    offset: i64,
+    offered: u64,
+    result: i64,
+    errno: i32,
+    name: String
+}
+
+type DiskReport: codec {
+    events: List[DiskEvent],
+    trace: List[String],
+    hold: Option[DiskEvent]
+}
+
+type FillRequest: codec {
+    source: String,
+    device: u64,
+    inode: u64,
+    chunks: List[u64],
+    leave: u64
+}
+
+type DiskState {
+    plan: DiskPlan,
+    sequence: u64,
+    ordinals: Map[(u64, u64), u64],
+    pending: Map[(u64, u64, u64), DiskEvent],
+    selected: bool,
+    synced: Option[u64],
+    report: DiskReport
+}
+
+fn disk_state(plan: DiskPlan) -> DiskState {
+    DiskState(
+        plan,
+        sequence: 0,
+        ordinals: map.new(),
+        pending: map.new(),
+        selected: false,
+        synced: None,
+        report: DiskReport(events: [], trace: [], hold: None),
+    )
+}
+
+fn disk_plan(
+    fs: String,
+    fault: String,
+    invocation: u64,
+    device: u64,
+    inode: u64,
+) -> Result[DiskPlan, String] {
+    let apfs = fs == "apfs"
+    if (!apfs && fs != "ext4" && fs != "xfs") || invocation == 0 || inode == 0 {
+        return Error("invalid disk fixture identity")
+    }
+    let rule: u8 = if fault == "observe" {
+        0
+    } else if apfs {
+        match fault {
+            "enospc" => 4,
+            "1-before" | "2-before" => 6,
+            "1-after" | "2-after" => 7,
+            _ => return Error("unknown APFS disk fault"),
+        }
+    } else {
+        match fault {
+            "space-journal" => if fs == "xfs" {
+                2
+            } else {
+                1
+            },
+            "space-pack" => 3,
+            "space-manifest" => 4,
+            "space-rename" => 5,
+            "ring" => 8,
+            _ => return Error("unknown Linux disk fault"),
+        }
+    }
+    let ordinal: u8 = if rule == 0 {
+        0
+    } else if string.starts_with(fault, "2-") {
+        2
+    } else {
+        1
+    }
+    Ok(DiskPlan(invocation, device, inode, rule, ordinal, apfs))
+}
+
+fn plan_bytes(d: Dir, image: String, p: DiskPlan) -> Result[Bytes, String] waits {
+    if !std.path.is_name(image) {
+        return Error("invalid fixture name")
+    }
+    let mut f = host.open(d, image, Read) ?=> |_| "cannot open disk fixture"
+    let mut buf: Bytes = list.with_capacity(1048576)
+    let mut hash = std.sha256.start()
+    loop {
+        list.clear(mut buf)
+        let n = host.read(mut f, mut buf) ?=> |_| "cannot read disk fixture"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hash, buf, 0, n)
+    }
+    host.close(take f) ?=> |_| "cannot close disk fixture"
+    let digest = std.sha256.finish(hash)
+    let mut plan = b"HFD1"
+    list.put_word_le(mut plan, p.invocation)
+    list.append(mut plan, inline.as_list(digest))
+    list.put_word_le(mut plan, p.device)
+    list.put_word_le(mut plan, p.inode)
+    let deferred: u8 = if !p.apfs && p.rule != 0 {
+        1
+    } else {
+        0
+    }
+    list.append(mut plan, [p.rule, p.ordinal, deferred, 0])
+    Ok(take plan)
+}
+
+fn decode_receipt(raw: Bytes) -> Result[DiskEvent, String] {
+    if list.len(raw) < 74 || raw[5] == 0 || list.len(raw) != 74 + (int.widen(raw[5]) : u64) {
+        return Error("invalid disk receipt length")
+    }
+    let suffix = list.slice(raw, 74, list.len(raw))
+    for b in suffix {
+        if b == 0 || b >= 128 || b == b'/' {
+            return Error("invalid disk receipt name")
+        }
+    }
+    let name = string.from_utf8(clone(suffix)) ?=> |_| "invalid disk receipt name"
+    Ok(DiskEvent(
+        operation: int.widen(raw[0]),
+        role: int.widen(raw[1]),
+        phase: raw[2],
+        action: raw[3],
+        ring: raw[4],
+        invocation: list.word_le(raw, 6),
+        sequence: list.word_le(raw, 14),
+        ordinal: list.word_le(raw, 22),
+        device: list.word_le(raw, 30),
+        inode: list.word_le(raw, 38),
+        offset: list.word_le(raw, 46),
+        offered: list.word_le(raw, 54),
+        result: list.word_le(raw, 62),
+        errno: list.word_le(raw, 70),
+        name: take name,
+    ))
+}
+
+fn expected_hold(rule: u8, e: DiskEvent) -> bool {
+    let write = e.operation == WRITE || e.operation == WRITEV
+    let positioned = e.operation == WRITE && e.offset >= 4096
+    match rule {
+        1 => e.role == JOURNAL && e.ring == 0 && (e.operation == WRITEV || positioned),
+        2 => e.role == JOURNAL && e.ring == 0 && positioned,
+        3 => e.role == 3 && write,
+        4 => e.role == 4 && write,
+        5 => e.role == 5 && e.operation == RENAME,
+        8 => e.role == JOURNAL && write && e.ring == 1,
+        _ => false,
+    }
+}
+
+fn disk_pair(mut s: DiskState, e: DiskEvent) -> Result[(), String] {
+    if e.invocation != s.plan.invocation
+        || e.sequence != s.sequence + 1
+        || e.device != s.plan.device
+        || e.inode == 0
+        || e.operation < WRITE
+        || e.operation > 6
+        || e.role < 1
+        || e.role > 5
+        || e.ring > 1
+        || e.name == ".."
+        || (e.role == 1 && (e.name != "." || e.inode != s.plan.inode)) {
+        return Error("invalid disk receipt identity")
+    }
+    let family = (e.operation, e.role)
+    let key = (e.operation, e.role, e.ordinal)
+    if e.phase == 1 {
+        if e.action > 2
+            || e.result != 0
+            || e.errno != 0
+            || e.ordinal != map.get_or(s.ordinals, family, 0u64) + 1 {
+            return Error("invalid disk issue")
+        }
+        map.insert(mut s.ordinals, family, e.ordinal)
+        map.insert(mut s.pending, key, clone(e))
+    } else if e.phase == 2 {
+        let Some(before) = map.remove(mut s.pending, key) else {
+            return Error("unmatched disk completion")
+        }
+        if (e.action != 0 && e.action != 2)
+            || before.ring != e.ring
+            || before.inode != e.inode
+            || before.name != e.name
+            || before.offset != e.offset
+            || before.offered != e.offered
+            || (e.result == -1) != (e.errno > 0)
+            || e.result < -1
+            || (e.result > 0 && (int.narrow(e.result) : u64) > e.offered) {
+            return Error("invalid disk completion")
+        }
+    } else {
+        return Error("invalid disk phase")
+    }
+    s.sequence += 1
+    Ok(())
+}
+
+fn apfs_trace(mut s: DiskState, e: DiskEvent) -> Result[(), String] {
+    if e.operation == RENAME && e.phase == 1 {
+        if s.synced != Some(e.inode) {
+            return Error("manifest rename lacks its F_FULLFSYNC")
+        }
+        s.synced = None
+    }
+    if e.action == 1 {
+        list.push(mut s.report.trace, "FILL")
+    }
+    if e.phase == 2 {
+        if e.operation == 6 {
+            let kind = if e.role == 1 {
+                "directory"
+            } else {
+                "file"
+            }
+            list.push(mut s.report.trace, "FULLFSYNC \(e.name) \(kind) \(e.result) \(e.errno)")
+            if e.role == 4 && e.result == 0 {
+                s.synced = Some(e.inode)
+            }
+        } else if e.operation == RENAME {
+            list.push(mut s.report.trace, "RENAME \(e.ordinal) \(e.name) \(e.result) \(e.errno)")
+        } else if (e.operation == WRITE || e.operation == WRITEV) && e.role == 4 {
+            list.push(mut s.report.trace, "WRITE \(e.name) \(e.result) \(e.errno)")
+        }
+    }
+    if e.action == 2 {
+        let phase = if e.phase == 1 {
+            "before"
+        } else {
+            "after"
+        }
+        list.push(mut s.report.trace, "CUT \(e.ordinal) \(phase) \(e.name)")
+    }
+    Ok(())
+}
+
+fn disk_event(mut s: DiskState, e: DiskEvent) -> Result[(), String] {
+    disk_pair(mut s, e)?
+    if e.action != 0 {
+        if s.selected {
+            return Error("disk fault action repeated")
+        }
+        if e.action == 1 {
+            if !expected_hold(s.plan.rule, e) {
+                return Error("unexpected disk hold")
+            }
+            s.report.hold = Some(clone(e))
+        } else if e.operation != RENAME
+            || e.ordinal != int.widen(s.plan.ordinal)
+            || !(
+                (s.plan.rule == 6 && e.phase == 1)
+                    || (s.plan.rule == 7 && e.phase == 2 && e.result == 0)
+            ) {
+            return Error("unexpected disk cut")
+        }
+        s.selected = true
+    }
+    if s.plan.apfs {
+        apfs_trace(mut s, e)?
+    }
+    if s.plan.apfs || e.phase == 2 {
+        list.push(mut s.report.events, clone(e))
+    }
+    Ok(())
+}
+
+fn disk_json[T: codec](value: T) -> Result[String, String] {
+    let mut text = string.new()
+    let mut scratch: Bytes = []
+    std.json.push_typed(
+        mut text,
+        result.unwrap(std.json.interop(RejectUnknown)),
+        value,
+        mut scratch,
+    )
+        ?=> |_| "cannot encode disk report"
+    Ok(take text)
+}
+
+fn fill_request(p: DiskPlan, e: DiskEvent) -> FillRequest {
+    let source = if e.operation == RENAME {
+        "MANIFEST.tmp"
+    } else {
+        clone(e.name)
+    }
+    let leave: u64 = if p.rule == 8 {
+        4096
+    } else {
+        0
+    }
+    let mut chunks: List[u64] = if p.apfs {
+        [1048576, 65536, 4096]
+    } else {
+        [65536, 16384, 4096]
+    }
+    if p.apfs && e.offered > 0 && e.offered < 4096 {
+        list.push(mut chunks, e.offered)
+    } else if !p.apfs && leave == 0 {
+        list.append(mut chunks, [1024, 256])
+    }
+    FillRequest(source: take source, device: e.device, inode: e.inode, chunks: take chunks, leave)
+}
+
+fn disk_finish(s: DiskState) -> Result[String, String] {
+    if s.plan.rule != 0 && !s.selected {
+        return Error("disk fault point was never reached")
+    }
+    if let Some(e) = s.report.hold {
+        if map.contains(s.pending, (e.operation, e.role, e.ordinal)) {
+            return Error("held disk operation never completed")
+        }
+    }
+    disk_json(s.report)
+}
+
+fn disk_peer(
+    d: Dir,
+    clock: Clock,
+    input: Stdin,
+    out: Stdout,
+    words: List[String],
+) -> Result[String, String] waits {
+    let plan = disk_plan(
+        words[2],
+        words[3],
+        number(words[4])?,
+        number(words[5])?,
+        number(words[6])?,
+    )?
+    stdout.write_bytes(out, plan_bytes(d, words[1], plan)?) ?=> |_| "cannot send disk plan"
+    let mut s = disk_state(plan)
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut handshake = false
+    loop {
+        let until = At(clock, int.saturating_add(host.mono_ns(clock), 300000000000u64))
+        let n = stdin.read(input, mut data, until) ?=> |_| "cannot read disk receipts"
+        if n == 0 {
+            if !handshake || !list.is_empty(data) {
+                return Error("truncated disk fault receipt")
+            }
+            return disk_finish(s)
+        }
+        let mut at = 0u64
+        if !handshake {
+            if list.len(data) < 8 {
+                continue
+            }
+            if list.word_le(data, 0) != plan.invocation {
+                return Error("wrong disk fixture handshake")
+            }
+            handshake = true
+            at = 8
+        }
+        while list.len(data) - at >= 74 {
+            let end = at + 74 + (int.widen(data[at + 5]) : u64)
+            if end > list.len(data) {
+                break
+            }
+            let e = decode_receipt(list.slice(data, at, end))?
+            disk_event(mut s, e)?
+            if e.action == 1 {
+                let request = disk_json(fill_request(plan, e))?
+                stdout.write(out, "\(request)\n") ?=> |_| "cannot request disk fill"
+            }
+            at = end
+        }
+        if at != 0 {
+            let tail = clone(list.slice(data, at, list.len(data)))
+            list.clear(mut data)
+            list.append(mut data, tail)
+        }
+    }
+}

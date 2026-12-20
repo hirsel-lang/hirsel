@@ -19,6 +19,12 @@ The working directory is the evidence directory. The controller runs `base FILE 
 
 Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FILE` and `observe FILE` read a fixture dump on standard input and return the checked counts and state digest as JSON. Only `observe` appends a successful open. Its order and the absence of earlier operations bind all later recoveries on that branch.
 
+## Disk fixtures
+
+Linux and APFS launch `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
+
+The host passes the socket to the fixture and handles any request to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
+
 ## Linux replay
 
 Run the Linux controller with the guest command as its arguments. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The controller starts `store-chaos linux FILESYSTEM FAULT` for each selection. It forwards guest calls and checks preserved copies with `hirsel store verify` before returning control to the native checker.

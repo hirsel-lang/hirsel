@@ -2,7 +2,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict
 import gzip
 import json
 import os
@@ -16,9 +15,8 @@ import subprocess
 import sys
 import time
 
-import fault_disk as disk
 from linux_devices import ORACLE, Volume, run
-from recover import chaos
+from recover import DiskController, chaos
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
@@ -58,18 +56,11 @@ class Guest:
         settings.write_text(f'host_v1.Network(udp: Some(UdpSettings(backend: Some({backend}))))')
         self.env = dict(os.environ, HIRSEL_NETWORK_SETTINGS=str(settings))
         cmd = [str(FIXTURE), 'serve']
-        rules = {'space-journal': disk.JOURNAL_POSITIONED if fs == 'xfs' else disk.JOURNAL_WRITE,
-                 'space-pack': disk.PACK_WRITE, 'space-manifest': disk.MANIFEST_WRITE,
-                 'space-rename': disk.RENAME_SLOT, 'ring': disk.RING_JOURNAL}
         self.controller = None
         pass_fds = ()
-        if fault in rules:
-            def fill(event):
-                return disk.fill_volume(self.vol.mount, self.vol.store, event,
-                                        leave=4096 if fault == 'ring' else 0)
-
-            self.controller = self.stack.enter_context(disk.Controller(
-                FIXTURE, self.vol.store, rules[fault], ordinal=1, deferred=True, fill=fill))
+        if fault.startswith('space-') or fault == 'ring':
+            self.controller = self.stack.enter_context(DiskController(
+                ORACLE, FIXTURE, self.vol.mount, self.vol.store, self.vol.fs, fault))
             cmd.insert(1, self.controller.argument())
             pass_fds = (self.controller.peer.fileno(),)
         if fault != 'ring':
@@ -151,7 +142,7 @@ class Guest:
     def cold(self):
         self.stop()
         if self.controller:
-            self.controller.finish()
+            self.evidence = self.controller.finish()
         if self.fault == 'log-writes':
             return dict(cases=self.vol.finish_log())
         if self.fault.startswith('flakey'):
@@ -180,7 +171,8 @@ class Guest:
         return dict(image=self.image(), native=split or self.tear)
 
     def recover(self):
-        self.controller = self.stack.enter_context(disk.Controller(FIXTURE, self.vol.store))
+        self.controller = self.stack.enter_context(DiskController(
+            ORACLE, FIXTURE, self.vol.mount, self.vol.store, self.vol.fs, 'observe'))
         self.vol.mark('open-start')
         self.writer = subprocess.Popen([FIXTURE, self.controller.argument(), 'serve', 'recover'],
                                        cwd=self.vol.store, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -206,9 +198,8 @@ class Guest:
     def finish_recovery(self):
         self.vol.mark('continued')
         self.stop()
-        self.controller.finish()
-        return dict(cases=self.vol.finish_log('recovery'),
-                    events=[asdict(e) for e in self.controller.events if e.phase == disk.AFTER])
+        report = self.controller.finish()
+        return dict(cases=self.vol.finish_log('recovery'), events=report['events'])
 
     def dump(self):
         return run(FIXTURE, 'dump', cwd=self.vol.store).decode()
@@ -258,10 +249,7 @@ class Guest:
     def witness(self):
         if self.fault == 'ring':
             self.stop_ring()
-        evidence = ''
-        if self.controller:
-            evidence = json.dumps(dict(hold=asdict(self.controller.selected), fill=self.controller.filler,
-                                       events=[asdict(e) for e in self.controller.events]))
+        evidence = json.dumps(self.evidence) if self.controller else ''
         return chaos(ORACLE, self.vol.root, 'witness', self.fault, data=evidence)
 
     def dust(self, kind):

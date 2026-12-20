@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict
 import errno
 import hashlib
 import json
@@ -16,8 +15,7 @@ import sys
 import tempfile
 import time
 
-import fault_disk as disk
-from recover import History, require
+from recover import DiskController, History, require
 
 SLOTS = ('MANIFEST.a', 'MANIFEST.b')
 CUTS = ('1-before', '1-after', '2-before', '2-after')
@@ -199,14 +197,8 @@ def fixture(image, store, mode, data=b'', *, cut=None, pressure=False):
     if mode in ('init', 'dump'):
         proc = subprocess.run([image, mode], input=data, cwd=store, capture_output=True)
         return proc.returncode, proc.stdout.decode(), [], proc.stderr.decode(errors='replace'), []
-    rule, ordinal = disk.OBSERVE, 0
-    if cut:
-        number, phase = cut.split('-')
-        rule, ordinal = (disk.CUT_BEFORE if phase == 'before' else disk.CUT_AFTER), int(number)
-    elif pressure:
-        rule, ordinal = disk.MANIFEST_WRITE, 1
-    with disk.Controller(image, store, rule, ordinal, fill=lambda event:
-                         disk.fill_volume(store.parent, store, event, apfs=True)) as controller:
+    fault = cut or ('enospc' if pressure else 'observe')
+    with DiskController(image.with_name('store-chaos'), image, store.parent, store, 'apfs', fault) as controller:
         with subprocess.Popen([image, controller.argument(), mode], cwd=store, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               pass_fds=(controller.peer.fileno(),)) as proc:
@@ -220,31 +212,8 @@ def fixture(image, store, mode, data=b'', *, cut=None, pressure=False):
                     proc.kill()
                 proc.communicate()
                 raise
-        controller.finish()
-        events = []
-        synced_manifest = None
-        for event in controller.events:
-            if event.operation == disk.RENAME and event.phase == disk.BEFORE:
-                require(synced_manifest == event.inode, f'manifest rename lacks its F_FULLFSYNC: {event}')
-                synced_manifest = None
-            if event.action == disk.HOLD:
-                fill = controller.filler
-                events.append(f"FILL {fill['bytes']} {fill['errno']} {fill['rounds']} {fill['available']}")
-            if event.phase == disk.AFTER:
-                if event.operation == disk.FULL_SYNC:
-                    kind = 'directory' if event.role == disk.ROOT else 'file'
-                    events.append(f'FULLFSYNC {event.name} {kind} {event.result} {event.errno}')
-                    if event.role == disk.MANIFEST and event.result == 0:
-                        synced_manifest = event.inode
-                elif event.operation == disk.RENAME:
-                    events.append(f'RENAME {event.ordinal} {event.name} {event.result} {event.errno}')
-                elif event.operation in (disk.WRITE, disk.WRITEV) and event.role == disk.MANIFEST:
-                    events.append(f'WRITE {event.name} {event.result} {event.errno}')
-            if event.action == disk.EXIT:
-                phase = 'before' if event.phase == disk.BEFORE else 'after'
-                events.append(f'CUT {event.ordinal} {phase} {event.name}')
-        return (proc.returncode, out.decode(), events, err.decode(errors='replace'),
-                [asdict(event) for event in controller.events])
+        report = controller.finish()
+        return proc.returncode, out.decode(), report['trace'], err.decode(errors='replace'), report['events']
 
 
 class PressureNotEstablished(Exception):

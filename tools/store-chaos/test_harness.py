@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline unit/self-checks for the Phase 6 chaos harness (zero external infra)."""
 import base64
-from dataclasses import asdict
 import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import http.client
@@ -21,7 +20,6 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
 
 from _support.harness import identity
 
-import fault_disk as disk
 import linux
 from recover import verify_copy
 from relay import running
@@ -123,17 +121,20 @@ class RecoveryControllerTests(unittest.TestCase):
             return {k: base64.b64encode(gzip.compress(v)).decode() for k, v in files.items()}
 
         def completion(op, role, name):
-            return asdict(disk.Event(op, role, disk.AFTER, 0, 0, 1, 1, 1, 1, 5, 0, 0, 0, 0, name))
+            return dict(operation=op, role=role, phase=2, action=0, ring=0, invocation=1, sequence=1,
+                        ordinal=1, device=1, inode=5, offset=0, offered=0, result=0, errno=0, name=name)
 
         def capture(split):
-            directory = completion(disk.DIR_SYNC, disk.ROOT, '.')
-            events = [directory, completion(disk.DATA_SYNC, disk.JOURNAL, 'j-2')]
+            WRITE, RENAME, DATA_SYNC, DIR_SYNC = 1, 3, 4, 5
+            ROOT, JOURNAL, MANIFEST, SLOT = 1, 2, 4, 5
+            directory = completion(DIR_SYNC, ROOT, '.')
+            events = [directory, completion(DATA_SYNC, JOURNAL, 'j-2')]
             if split:
-                events.append(completion(disk.WRITE, disk.MANIFEST, 'MANIFEST.tmp'))
+                events.append(completion(WRITE, MANIFEST, 'MANIFEST.tmp'))
                 if fault != 'omit sync':
-                    events.append(completion(disk.DATA_SYNC, disk.MANIFEST, 'MANIFEST.tmp'))
-                events.extend([completion(disk.RENAME, disk.SLOT, 'MANIFEST.a'), directory])
-            events.extend([completion(disk.WRITE, disk.JOURNAL, 'j-3'), directory])
+                    events.append(completion(DATA_SYNC, MANIFEST, 'MANIFEST.tmp'))
+                events.extend([completion(RENAME, SLOT, 'MANIFEST.a'), directory])
+            events.extend([completion(WRITE, JOURNAL, 'j-3'), directory])
             return dict(events=events, cases=[dict(phase='during', variant='barrier'),
                                              dict(phase='replied'), dict(phase='continued')])
 
