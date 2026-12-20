@@ -85,8 +85,8 @@ runtime/tests/ios-embed.sh "$out/embed" "$out/embed-gate"
 
 Each profile produces `<triple>/libhirsel_core_rt.a` for
 `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
-The builder stamps the shared arm64 object with the target platform and
-checks the 26.0 deployment floor. Both profiles use the iOS host subset.
+The compiler emits a separate arm64 archive for each platform. The build
+checks each platform and its 26.0 deployment floor. Both profiles use the iOS host subset.
 Only `embed-gate` exports the four Pipe controls. The test links all six
 archives against the project's libSystem stubs with `ld64.lld`
 (override with `LD64_LLD`).
