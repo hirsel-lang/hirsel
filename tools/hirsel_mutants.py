@@ -38,7 +38,7 @@ class Mutant:
 @dataclass(frozen=True)
 class MutantResult:
     mutant: Mutant
-    status: str  # killed | survived | unviable | timeout
+    status: str  # killed | survived | unviable
     detail: str = ""
 
 
@@ -294,13 +294,15 @@ def _run_hirsel_test(
         "--test-timeout",
         str(timeout),
         "--store",
-        str(store_dir),
+        str(store_dir.relative_to(ROOT)),
+        "--package-store",
+        "core/vendor",
     ]
     for case in exact:
         cmd.extend(["--exact", case])
     if filter_text:
         cmd.extend(["--filter", filter_text])
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout + 30)
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
 
 
 def _copy_tree(src: Path, dst: Path, *, hardlink: bool = False) -> None:
@@ -314,7 +316,7 @@ def _copy_tree(src: Path, dst: Path, *, hardlink: bool = False) -> None:
 
 
 def _prepare_template(package_dir: Path, template_root: Path) -> tuple[Path, Path]:
-    """Copy package_dir (and its parent workspace if present) once into template_root.
+    """Copy package_dir, or its whole parent workspace with its manifest and locks, into template_root.
 
     Returns (template_ws_root, relative_package_path).
     """
@@ -322,25 +324,7 @@ def _prepare_template(package_dir: Path, template_root: Path) -> tuple[Path, Pat
     parent = package_dir.parent
     if (parent / "hirsel.hcfg").is_file():
         ws_root = template_root / "ws"
-        ws_root.mkdir(parents=True, exist_ok=True)
-        staged: list[str] = []
-        queue = [package_dir.name]
-        while queue:
-            name = queue.pop(0)
-            if name in staged:
-                continue
-            src_dir = parent / name
-            if not src_dir.is_dir():
-                continue
-            _copy_tree(src_dir, ws_root / name)
-            staged.append(name)
-            manifest = src_dir / "hirsel.hcfg"
-            if manifest.is_file():
-                for sibling in sorted(set(re.findall(r'"\.\./([A-Za-z0-9_.-]+)"', manifest.read_text(encoding="utf-8")))):
-                    if sibling not in staged:
-                        queue.append(sibling)
-        members = ", ".join(f'"{m}"' for m in sorted(staged))
-        (ws_root / "hirsel.hcfg").write_text(f"pkg_v1.Workspace(\n    members: [{members}],\n)\n", encoding="utf-8")
+        _copy_tree(parent, ws_root)
         return ws_root, Path(package_dir.name)
     pkg_dst = template_root / package_dir.name
     _copy_tree(package_dir, pkg_dst)
@@ -383,7 +367,9 @@ def run_campaign(
     if not mutants:
         return []
 
-    with tempfile.TemporaryDirectory(prefix="hirsel-mutants-") as work_root_str:
+    scratch = ROOT / "target"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="hirsel-mutants-", dir=scratch) as work_root_str:
         work_root = Path(work_root_str)
         template_root, rel_pkg = _prepare_template(package_dir, work_root / "template")
         base_pkg = _stage_from_template(template_root, rel_pkg, rel_file, work_root / "baseline")
@@ -408,8 +394,6 @@ def run_campaign(
                 )
                 status, detail = classify_run(done.returncode, done.stdout, done.stderr)
                 return MutantResult(mutant=mutant, status=status, detail=detail)
-            except subprocess.TimeoutExpired:
-                return MutantResult(mutant=mutant, status="timeout", detail=f">{timeout}s")
             finally:
                 shutil.rmtree(m_dir, ignore_errors=True)
 
@@ -432,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--filter", dest="filter_text", help="Substring filter for hirsel test.")
     parser.add_argument("--fn", action="append", default=[], help="Restrict mutation to named function(s).")
     parser.add_argument("-j", "--jobs", type=int, default=2, help="Parallel workers (default: 2).")
-    parser.add_argument("--timeout", type=int, default=60, help="Per-mutant timeout in seconds.")
+    parser.add_argument("--timeout", type=int, default=60, help="Per-law --test-timeout in seconds.")
     parser.add_argument("--list", action="store_true", help="List generated mutants without running.")
     parser.add_argument("--json", type=Path, dest="json_out", help="Write JSON report to this path.")
     parser.add_argument("--enforce", action="store_true", help="Exit non-zero if any mutant survives.")
@@ -478,13 +462,12 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
     )
     killed = sum(r.status == "killed" for r in results)
-    timeout_n = sum(r.status == "timeout" for r in results)
     survived = [r for r in results if r.status == "survived"]
     unviable = sum(r.status == "unviable" for r in results)
-    tested = killed + timeout_n + len(survived)
-    rate = 100.0 * (killed + timeout_n) / tested if tested else 0.0
+    tested = killed + len(survived)
+    rate = 100.0 * killed / tested if tested else 0.0
     print(
-        f"{target_file.name}: killed={killed} timeout={timeout_n} survived={len(survived)} "
+        f"{target_file.name}: killed={killed} survived={len(survived)} "
         f"unviable={unviable} total={len(results)} kill_rate={rate:.1f}%",
         flush=True,
     )
@@ -497,7 +480,6 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "file": str(target_file),
                     "killed": killed,
-                    "timeout": timeout_n,
                     "survived": len(survived),
                     "unviable": unviable,
                     "total": len(results),
