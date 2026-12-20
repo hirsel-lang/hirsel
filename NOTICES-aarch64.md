@@ -243,7 +243,7 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | rfc6979-0.6.0 | Apache-2.0 OR MIT | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b` |
 | ring-0.17.14 | Apache-2.0 AND ISC | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7` |
 | rustc-demangle-0.1.28 | MIT/Apache-2.0 | none | `b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb` |
-| rustc-hash-2.1.3 | Apache-2.0 OR MIT | `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d` |
+| rustc-hash-2.1.3 | Apache-2.0 OR MIT | none | `6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d` |
 | rustc_version-0.4.1 | MIT OR Apache-2.0 | none | `cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92` |
 | rustix-1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa` |
 | rustls-0.23.46 | Apache-2.0 OR ISC OR MIT | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf` |
@@ -1716,11 +1716,7 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "checksum": "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d",
    "crate": "rustc-hash-2.1.3",
    "license": "Apache-2.0 OR MIT",
-   "linked": [
-    "libexec/hirsel/prof",
-    "runtime/*/*/hirsel-exec-helper",
-    "runtime/*/*/libhirsel_core_rt.a"
-   ]
+   "linked": []
   },
   {
    "checksum": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
