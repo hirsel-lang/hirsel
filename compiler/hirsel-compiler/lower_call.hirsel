@@ -100,24 +100,39 @@ fn descriptor_call(
     Ok(Some([buffer]))
 }
 
-fn sequence_ok(c: check.Checked, t: u32) -> bool {
-    let Some((ok, _)) = result_parts(c, t) else { return false }
-    ok == types.STRING || types.element(c.tys, ok) != None
+// View is erased in ResultOf. Distinguish a loan of the whole Result
+// from a loan of just its Ok payload using the checked declaration.
+fn view_ok(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
+    let Some((ok, _)) = result_parts(c, c.signatures[f].result) else { return false }
+    let Some(t) = m.functions[f].result else { return false }
+    let Named(name: n, args: a) = source.syntax.type_expr_of(m, t) else { return false }
+    check.spelled(m, n, "Result") && a.len == 2 && check.direct_view(m, m.type_args[check.low(a)])
+        && word_view(m, c, ok)
 }
 
-// A copy here would die in the next frame when it forwards the slice.
+fn view_ok_call(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] != check.FUNCTION || result_parts(c, c.types[at]) == None { return false }
+    let f: u64 = int.widen(c.target[at])
+    direct_only(m, c, f) && view_ok(m, c, f)
+}
+
+// Lend the payload words. A copy would lose the anchor and may be
+// impossible for a record containing an owning callback.
 fn anchored_ok(
     m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId,
 ) -> Result[Values, String] {
     let Call(args: args, ..) = source.syntax.expr(m, e) else { return refuse(m, e, "expected Ok") }
-    let Some(v) = value_at(m, c, mut l, m.args[check.low(args)].value, ANCHORED)? else { return Ok(None) }
+    let Some((ok, _)) = result_parts(c, l.result) else { return refuse(m, e, "expected Result") }
+    let Some(v) = held_tail(m, c, mut l, m.args[check.low(args)].value, ANCHORED, NO_MARK, ok)? else { return Ok(None) }
     Ok(Some(variant_value(m, c, mut l, l.result, 0, v)))
 }
 
 // A temporary in another argument cannot back a view anchored to a local.
 fn borrows_place(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
     let x = match source.syntax.expr(m, e) {
-        Try(value: v, ..) => v,
+        Try(value: v, ..) | TryMap(value: v, ..) => v,
+        Call(args: a, ..) if c.kind[int.widen(e.index)] == check.UNWRAP_VIEW => m.args[check.low(a)].value,
         _ => e,
     }
     let at: u64 = int.widen(x.index)
@@ -278,7 +293,11 @@ fn args_into(
             let field = check.low(fs) + if named { int.widen(c.arg_field[check.low(args) + i]) } else { i }
             if borrowed_slot(m, c, field) { c.field_ty[field] } else { types.NO_TYPE }
         } else { types.NO_TYPE }
-        let level = if borrowed != types.NO_TYPE || kind == check.VARIANT && types.callback_option(c.tys, result) {
+        let level = if kind == check.UNWRAP_VIEW && view_ok_call(m, c, a.value) {
+            // Unwrap releases the error on its failing edge. No result
+            // temporary should outlive the projection of the Ok words.
+            PASS
+        } else if borrowed != types.NO_TYPE || kind == check.VARIANT && types.callback_option(c.tys, result) {
             VIEW
         } else {
             arg_level(kind, i)
@@ -400,6 +419,21 @@ fn bind_result(
 ) -> Result[bool, String] {
     let at: u64 = int.widen(v.index)
     let kind = c.kind[at]
+    if view_ok_call(m, c, v) {
+        let Some(x) = value_at(m, c, mut l, v, MOVE)? else {
+            close_to(m, c, mut l, mark)
+            return Ok(true)
+        }
+        let slot = hold_error(m, c, mut l, c.local_ty[local], x)
+        let row = bind_local(mut l, local)
+        if slot == check.NONE {
+            l.locals[row].words = x
+        } else {
+            l.locals[row].slot = slot
+            l.locals[row].error_slot = true
+        }
+        return Ok(true)
+    }
     if (kind != check.FUNCTION && kind != check.RECORD) || l.program.captured[local] || c.constant[at] {
         return Ok(false)
     }
