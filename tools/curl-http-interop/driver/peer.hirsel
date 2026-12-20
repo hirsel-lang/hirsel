@@ -1,0 +1,314 @@
+type Peer: send {
+    listener: Listener,
+    clock: Clock,
+    done: Receiver[()],
+    number: u64,
+    replies: List[(u64, Bytes)],
+    delay: u64,
+    after: u64
+}
+
+type Trace: send {
+    requests: List[Bytes]
+}
+
+fn number(row: std.json.Json, key: String) -> u64 {
+    result.unwrap(std.json.u64_field(row, key))
+}
+
+fn field(row: std.json.Json, key: String) -> String {
+    result.unwrap(std.json.text_field(row, key))
+}
+
+fn split(s: String, sep: String) -> List[String] {
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(s, at, sep) {
+        list.push(mut parts, clone(part))
+        at = next
+    }
+    parts
+}
+
+fn substitute(s: String, key: String, value: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, split(s, key), value)
+    out
+}
+
+fn unpack(s: String) -> Bytes {
+    if let Some(raw) = string.strip_prefix(s, "z") {
+        let mut data: Bytes = []
+        result
+            .unwrap(std.zstd.decode(
+            mut data,
+            result.unwrap(std.hex.decode_string(raw)),
+            LINE_MAX,
+            LINE_MAX,
+        ))
+        return take data
+    }
+    result.unwrap(std.hex.decode_string(s))
+}
+
+fn lower(s: String) -> String {
+    let mut out = clone(s)
+    string.make_ascii_lower(mut out)
+    out
+}
+
+fn head_end(wire: Bytes) -> Option[u64] {
+    let mut start = 0u64
+    while let Some(end) = list.find_byte(wire, start, list.len(wire), 10) {
+        if end == start || (end == start + 1 && wire[start] == 13) {
+            return Some(end + 1)
+        }
+        start = end + 1
+    }
+    None
+}
+
+fn read_request(mut input: ReadHalf) -> Option[Bytes] waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    while option.is_none(head_end(wire)) {
+        list.reserve(mut wire, 4096)
+        let Ok(read) = host.recv_bounded(mut input, mut wire, 4096, Never) else {
+            return None
+        }
+        if read == 0 {
+            return None
+        }
+    }
+    let end = option.unwrap(head_end(wire))
+    let header = string.lossy_utf8(list.slice(wire, 0, end))
+    for line in split(header, "\r\n") {
+        if let Some(value) = string.strip_prefix(lower(line), "content-length:") {
+            let size: u64 = result.unwrap(int.parse(string.trim(value)))
+            let Ok(
+                std.net.Complete,
+            ) = std.net.read_exact_to(mut input, mut wire, end + size, Never) else {
+                return None
+            }
+        }
+    }
+    Some(take wire)
+}
+
+fn requested(wire: Bytes, fallback: u64) -> (u64, u64) {
+    let first = option.unwrap(list.find_byte(wire, 0, list.len(wire), 10))
+    let words = split(string.lossy_utf8(list.slice(wire, 0, first)), " ")
+    if list.len(words) > 1 {
+        if let Some((_, tail)) = string.rsplit_once(words[1], "/") {
+            let b = string.as_bytes(tail)
+            let mut k = 0u64
+            while k < list.len(b) && b[k] >= 48 && b[k] <= 57 {
+                k += 1
+            }
+            if let Ok(id) = int.parse_decimal_span(b, 0, k, int.U64_MAX) {
+                if id > 10000 {
+                    return (id / 10000, id % 10000)
+                }
+                if id > 0 {
+                    return (id, 0)
+                }
+            }
+        }
+    }
+    (fallback, 0)
+}
+
+fn pause(c: Clock, ms: u64) waits {
+    if ms > 0 {
+        result.unwrap(host.wait_until(c, host.mono_ns(c) + ms * 1000000))
+    }
+}
+
+fn serve(take peer: Peer) -> Trace waits {
+    let Peer(
+        listener: take listener,
+        clock,
+        done: take done,
+        number,
+        replies: take replies,
+        delay,
+        after,
+    ) = take peer
+    let mut site = take listener
+    let mut requests: List[Bytes] = []
+    let mut bounce: Option[u64] = None
+    loop {
+        let (sock, _) = result.unwrap(host.accept(mut site, Never))
+        if result.is_ok(channel.try_receive(done)) {
+            break
+        }
+        let (rx, tx) = net.split(take sock)
+        let mut input = take rx
+        let mut output = take tx
+        while let Some(take wire) = read_request(mut input) {
+            let (id, part) = requested(wire, number)
+            list.push(mut requests, take wire)
+            let wanted = option.unwrap_or(bounce, part)
+            bounce = None
+            let mut close = true
+            for (index, data) in replies {
+                if id != number || index != wanted || list.is_empty(data) {
+                    continue
+                }
+                let text = string.lossy_utf8(data)
+                if string.contains(text, "swsbounce") {
+                    bounce = Some(index + 1)
+                }
+                close = string.contains(text, "swsclose")
+                let mut pos = 0u64
+                while pos < list.len(data) {
+                    let end = std.order.min(pos + 20, list.len(data))
+                    if result
+                        .is_err(std.net.send_all(
+                        mut output,
+                        list.slice(data, pos, end),
+                        b"",
+                        Never,
+                    )) {
+                        close = true
+                        break
+                    }
+                    pos = end
+                    pause(clock, delay)
+                }
+                pause(clock, after)
+            }
+            if close {
+                break
+            }
+        }
+    }
+    Trace(requests: take requests)
+}
+
+fn framing(s: String) -> bool {
+    list.contains(
+        ["content-length", "transfer-encoding", "connection", "content-encoding", "location"],
+        lower(s),
+    )
+}
+
+fn alter(mut data: Bytes, kind: String) {
+    let end = option.unwrap(head_end(data))
+    let header = string.lossy_utf8(list.slice(data, 0, end))
+    if kind == "body" {
+        let at = if string.contains(lower(header), "transfer-encoding: chunked") {
+            option.unwrap(list.find_byte(data, end, list.len(data), 10)) + 1
+        } else {
+            list.len(data) - 1
+        }
+        data[at] ^= 1
+        return
+    }
+    if kind == "status" {
+        let at = option.unwrap(list.find_byte(data, 0, end, 32)) + 3
+        assert(data[at] == 48)
+        data[at] = 49
+        return
+    }
+    let mut pos = if kind == "trailer" {
+        let raw = string.lossy_utf8(data)
+        option.unwrap(string.find(raw, end, "\r\n0\r\n")) + 5
+    } else {
+        0u64
+    }
+    while let Some(next) = list.find_byte(data, pos, list.len(data), 10) {
+        let line = string.lossy_utf8(list.slice(data, pos, next))
+        if let Some((name, _)) = string.split_once(line, ":") {
+            if kind == "trailer" || !framing(name) {
+                let at = if data[next - 1] == 13 {
+                    next - 1
+                } else {
+                    next
+                }
+                let tail = clone(list.slice(data, at, list.len(data)))
+                list.truncate(mut data, at)
+                list.append(mut data, b"-altered")
+                list.append(mut data, tail)
+                return
+            }
+        }
+        pos = next + 1
+    }
+    fail("no field to alter")
+}
+
+fn closed_port(n: Net) -> u16 waits {
+    let (_, here) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    here.port
+}
+
+fn one(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    kind: String,
+    source: String,
+) -> Result[String, String] waits {
+    let (listener, here) = host.listen(n, std.net.localhost(0), 64) ?=> |_| "cannot bind loopback"
+    let closed = closed_port(n)
+    let line = substitute(
+        substitute(source, "%PORT", std.hex.encode(string.as_bytes("\(here.port)"))),
+        "%CLOSED",
+        std.hex.encode(string.as_bytes("\(closed)")),
+    )
+    let mut replies: List[(u64, Bytes)] = []
+    region r {
+        let row = result.unwrap(std.json.parse(r, line))
+        let parts = result.unwrap(std.json.array_field(row, "parts"))
+        for i in 0u64 .. option.unwrap(std.json.array_len(parts)) {
+            let part = option.unwrap(std.json.array_get(parts, i))
+            let index = number(part, "part")
+            let mut data = unpack(field(part, "wire"))
+            if kind != "run" && index == 0 {
+                alter(mut data, kind)
+            }
+            list.push(mut replies, (index, take data))
+        }
+        let (take tx, take rx): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = Peer(
+            listener: take listener,
+            clock: c,
+            done: take rx,
+            number: number(row, "id"),
+            replies: take replies,
+            delay: number(row, "delay"),
+            after: number(row, "wait"),
+        )
+        let server = task.spawn(tasks, bytes 33554432, take peer, serve)
+        let mut rules: List[Rule] = []
+        for port in [here.port, closed] {
+            list.push(
+                mut rules,
+                Rule(dir: Connect, prefix: here.ip, bits: 32, ports: (port, port), reach: Any),
+            )
+        }
+        let client = result.unwrap(net.narrow(n, rules))
+        let answer = run_case(client, c, tasks, string.as_bytes(field(row, "request")))
+        result.unwrap(channel.try_send(tx, ()))
+        let _ = host.connect(n, here, Never)
+        let trace = task.join(take server) ?=> |_| "peer failed"
+        let Some(result) = answer else {
+            return Error("invalid request plan")
+        }
+        return Ok(compare(row, trace, result))
+    }
+}
+
+pub fn main(n: Net, c: Clock, tasks: Tasks, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    let mut cases = std.io.lines(Stdin(input), 1048576)
+    let mut line = string.new()
+    if !(std.io.read_line(mut cases, mut line) ?=> |_| "cannot read case") {
+        return Error("empty case")
+    }
+    let Some((kind, source)) = string.split_once(line, " ") else {
+        return Error("missing case")
+    }
+    let observed = one(n, c, tasks, kind, source)?
+    stdout.write(out, observed) ?=> |_| "cannot write result"
+    Ok(())
+}

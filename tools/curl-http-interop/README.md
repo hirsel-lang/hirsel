@@ -1,6 +1,6 @@
 # curl HTTP interoperability suite
 
-`interop.py` runs curl's own HTTP test cases against `std.http_client`. curl is pinned at
+The Hirsel test driver runs curl's HTTP cases against `std.http_client`. curl is pinned at
 `2f5c65743b4af7f8cc0bd0305740237bd054774c`. The inventory is every `tests/data/testN` whose
 keywords include `HTTP`, and each ID gets exactly one status:
 
@@ -20,45 +20,43 @@ The suite is a conformance report. It is not a benchmark, it is separate from
 
 ## Running
 
-Build the repro toolchain, then run the suite from the repository root:
+Build the [runtime test driver](../../runtime/README.md#runtime-test-driver) on Linux
+x86-64. From the repository root, use the same shell and run
 
 ```sh
-.buck2/bin/buck2 build //:hirsel-repro --show-full-output
-TMPDIR=/dev/shm/curl-interop python3 tools/curl-http-interop/interop.py \
-  --hirsel <the printed install directory>/hirsel
+"$runner/host" "$runner/driver" curl-http "$HIRSEL" target/curl-http-interop
 ```
 
-The first run fetches curl's `tests/data` into `$HIRSEL_CACHE_DIR/curl-tests-2f5c657` with a
-sparse clone. Pass `--curl-tests DIR` to use a checkout of the pinned commit elsewhere.
-`--only N ...` runs some IDs. A run writes `cases.json` (one entry per ID, with its reason or
-failures) and `summary.json` (counts, reason totals and negative controls) under `--out`,
-which defaults to `target/curl-http-interop`. A failed case keeps its work directory there,
-with `server.input` holding the requests the fixture received.
-
-The run exits 1 if the statuses do not account for every ID exactly once, or if a negative
-control is not detected. Failed cases do not fail the run, because they are the result being
-reported.
+Append one or more numeric test IDs for a focused run. The output directory receives
+`cases.json` with per-case results and `summary.json` with counts, reason totals and
+negative controls. Each failed comparison saves the fixture's received bytes in
+`work/<id>/server.input`. Unknown IDs, malformed fixtures, a peer that fails to run,
+incomplete accounting and missed controls fail the command. Differences from curl
+are conformance results and appear as failed cases in the report.
 
 ## How a case runs
 
-`driver/` is a Hirsel program that reads one case per line and runs it with
-`std.http_client.fetch` over a pool with the `PublicWeb1` trust (or, for single-hop
-local cases whose reply head declares `Trailer:` fields, with `std.http_client.dial`,
-`finish_request`, `watch_trailers` before the first `read`, and `take_trailers` after
-EOF, keeping captured trailers separate from body bytes per `core/std/api/http_client.md`).
-Each case gets a new driver process, the way each curl test runs a new curl. The fixture is a
-Python reimplementation of curl's `tests/server/sws.c` on an ephemeral 127.0.0.1 port. It
-selects reply parts from the request target, honours `servercmd`, writes in 20-byte pieces
-and closes as sws does.
+[The fixture data](cases.jsonl) is an offline snapshot of the pinned curl tests,
+under [curl's license](COPYING). It records a reason for each excluded test. Each
+runnable row contains curl's request options and inputs, raw reply parts, delivery
+timing, expected protocol, output and file checks, and accepted exit codes. The
+expected bytes come from curl's test definitions. The fixture contains no measured
+client results. Updating curl requires updating the inventory and the case data together.
 
-`curl_cases.py` preprocesses each test as `runtests.pl` does and maps the curl command line
-onto a fetch: URL, method, headers in curl's order with curl's defaults, body (`-d`,
-`--data-*`, `--json`, `-T`, `-G`), redirects (`-L`, `--max-redirs`), decoding
-(`--compressed`), `--max-filesize`, `-m`, `-f`, `-i`, `-o` and `-D`. Options that only change
-curl's presentation are no-ops. Any other option decides the status, using the tables in
-`curl_cases.py`.
+The `request` fields are deadline in milliseconds, redirect count or `return`, decode
+flag, body limit, stop-on-failure flag, comma-separated trailer names or `-`, method,
+URL, body and alternating header names and values. Byte fields use hex. In wire
+and expected values a leading `z` indicates a Zstandard frame encoded as hex.
+`%PORT` and `%CLOSED` expand to the hex digits of the two decimal loopback ports.
 
-Classification takes the first match in this order:
+Each case starts a fresh [Hirsel process](driver) with a loopback listener. The client
+gets only the two connection ports. A peer task selects the reply part from the request
+target, honours bounce, close and delay instructions, and writes pieces of at most
+20 bytes. The client uses `std.http_client.fetch` with a `PublicWeb1` pool. Single-hop
+cases with declared trailers use `watch_trailers` before reading and `take_trailers`
+after EOF to keep trailers separate from the body.
+
+Exclusions in the snapshot take the first match in this order:
 
 1. libcurl test programs, script commands and CLI presentation options or features are
    inapplicable.
@@ -72,8 +70,8 @@ Classification takes the first match in this order:
 
 ## What is compared
 
-The comparisons are those of `runtests.pl`, using the same `<strip>`, `<strippart>` and
-`<stripfile>` rules from the test:
+The fixture incorporates curl’s expected-output transformations. The peer applies the
+corresponding request header rules to the bytes it receives.
 
 - **protocol**: every request the fixture received. The request line and the body are
   compared byte for byte. Header fields are compared as a block ordered by field name,

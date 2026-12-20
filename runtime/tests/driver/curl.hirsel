@@ -1,0 +1,212 @@
+const CURL_CASES: String = "tools/curl-http-interop"
+
+fn curl_driver(h: Host, work: String, cli: String) -> Result[(), String] waits {
+    run(h, CURL_CASES, ["cp", "-R", "driver", clone(work)])?
+    run(
+        h,
+        work,
+        [
+            clone(cli),
+            "build",
+            "driver",
+            "--frozen",
+            "--set",
+            "build.root_limit=268435456",
+            "--grant",
+            "Stdin",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Clock",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535",
+            "-o",
+            "peer",
+        ],
+    )
+}
+
+fn curl_exchange(
+    h: Host,
+    work: String,
+    row: String,
+    kind: String,
+) -> Result[(String, String, Bytes), String] waits {
+    let output = capture(h, work, ["./peer"], string.as_bytes("\(kind) \(row)\n"))?
+    let answer = string.from_utf8(take output) ?=> |_| "invalid HTTP peer output"
+    if let Some((line, wire)) = string.split_once(answer, "\n") {
+        let Some(reason) = string.strip_prefix(line, "fail ") else {
+            return Error("missing comparison failure")
+        }
+        verify(!string.is_empty(reason), "empty comparison failure")?
+        return Ok(("failed", clone(reason), decoded(wire)?))
+    }
+    verify(list.contains(["ok", "body", "trailer"], answer), "invalid HTTP peer result")?
+    Ok(("passed", take answer, []))
+}
+
+fn quoted_json(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    out
+}
+
+fn curl_controls(
+    h: Host,
+    work: String,
+    id: u64,
+    row: String,
+    scope: String,
+    mut controls: List[String],
+    mut problems: List[String],
+) -> Result[(), String] waits {
+    for kind in ["body", "status", "header", "trailer"] {
+        if kind == "trailer" && scope != "trailer" {
+            continue
+        }
+        let (status, detail, _) = curl_exchange(h, work, row, kind)?
+        let caught = status == "failed"
+        if !caught {
+            list.push(mut problems, quoted_json("test\(id) missed \(kind) change"))
+        }
+        let failures = if caught {
+            "[\(quoted_json(detail))]"
+        } else {
+            "null"
+        }
+        list.push(
+            mut controls, "{\"id\":\(id),\"mutation\":\"\(kind)\",\"status\":\"\(status)\",\"detected\":\(caught),\"failures\":\(failures)}",
+        )
+    }
+    Ok(())
+}
+
+fn curl_reasons(reasons: List[(String, String)]) -> String {
+    let mut groups: List[String] = []
+    for name in ["blocked", "unsupported", "inapplicable"] {
+        let mut counts: Map[String, u64] = map.new()
+        let mut keys: List[String] = []
+        for (status, reason) in reasons {
+            if status != name {
+                continue
+            }
+            let n = match map.get(counts, reason) {
+                Some(x) => x,
+                None => {
+                    list.push(mut keys, clone(reason))
+                    0u64
+                },
+            }
+            map.insert(mut counts, clone(reason), n + 1)
+        }
+        let mut members: List[String] = []
+        for key in keys {
+            let count = option.unwrap(map.get(counts, key))
+            list.push(mut members, "\(quoted_json(key)):\(count)")
+        }
+        let body = joined(members, ",")
+        list.push(mut groups, "\"\(name)\":{\(body)}")
+    }
+    joined(groups, ",")
+}
+
+fn curl_http(
+    h: Host,
+    work: String,
+    cli: String,
+    out: String,
+    only: List[String],
+) -> Result[(), String] waits {
+    curl_driver(h, work, cli)?
+    let source = string.from_utf8(get(h, "\(CURL_CASES)/cases.jsonl")?)
+        ?=> |_| "invalid curl inventory"
+    run(h, ".", ["mkdir", "-p", "--", clone(out)])?
+    let mut ids: List[String] = []
+    let mut cases: List[String] = []
+    let mut reasons: List[(String, String)] = []
+    let mut controls: List[String] = []
+    let mut problems: List[String] = []
+    let mut counts: List[u64] = [0; 5]
+    let names: List[String] = ["passed", "failed", "blocked", "unsupported", "inapplicable"]
+    let mut prev = 0u64
+    for line in lines(source) {
+        region r {
+            let row = std.json.parse(r, line) ?=> |_| "invalid curl fixture"
+            let id = std.json.u64_field(row, "id") ?=> |_| "missing curl ID"
+            verify(id > prev, "duplicate or unordered curl ID \(id)")?
+            prev = id
+            if !list.is_empty(only) && !list.contains(only, "\(id)") {
+                continue
+            }
+            list.push(mut ids, "\(id)")
+            let status = if let Ok(name) = std.json.text_field(row, "status") {
+                verify(
+                    list.contains(
+                        ["blocked", "unsupported", "inapplicable"],
+                        name,
+                    ), "invalid exclusion for test\(id)",
+                )?
+                let reason = std.json.text_field(row, "reason")
+                    ?=> |_| "missing reason for test\(id)"
+                list.push(mut reasons, (clone(name), take reason))
+                list.push(mut cases, clone(line))
+                clone(name)
+            } else {
+                let (
+                    verdict,
+                    detail,
+                    wire,
+                ) = curl_exchange(h, work, line, "run") ?=> |why| "test\(id): \(why)"
+                let mut extra = string.new()
+                if verdict == "failed" {
+                    let dir = "\(out)/work/\(id)"
+                    run(h, ".", ["mkdir", "-p", "--", clone(dir)])?
+                    put(h, "\(dir)/server.input", wire)?
+                    extra = ",\"failures\":[\(quoted_json(detail))]"
+                    report(h, "test\(id) failed: \(detail)")?
+                } else if list.is_empty(only) && detail != "ok" {
+                    curl_controls(h, work, id, line, detail, mut controls, mut problems)?
+                }
+                list.push(mut cases, "{\"id\":\(id),\"status\":\"\(verdict)\"\(extra)}")
+                clone(verdict)
+            }
+            for i in 0u64 .. list.len(names) {
+                if status == names[i] {
+                    counts[i] += 1
+                }
+            }
+        }
+    }
+    for id in only {
+        verify(list.contains(ids, id), "unknown curl HTTP test \(id)")?
+    }
+    let supported = counts[0] + counts[1]
+    let total = list.len(ids)
+    verify(
+        total != 0
+            && list.len(cases) == total
+            && supported + counts[2] + counts[3] + counts[4] == total,
+        "incomplete curl inventory",
+    )?
+    if list.is_empty(only) && list.is_empty(controls) {
+        list.push(mut problems, quoted_json("no negative controls"))
+    }
+    let cases_json = joined(cases, ",\n")
+    save(h, "\(out)/cases.json", "[\n\(cases_json)\n]\n")?
+    let mut summary = "{\"curl_commit\":\"2f5c65743b4af7f8cc0bd0305740237bd054774c\",\"total\":\(total),\"supported\":\(supported),\"supported_coverage\":\"\(counts[0])/\(supported)\""
+    for i in 0u64 .. list.len(names) {
+        string.push(mut summary, ",\"\(names[i])\":\(counts[i])")
+    }
+    let negatives = joined(controls, ",")
+    let errors = joined(problems, ",")
+    string.push(
+        mut summary, ",\"reasons\":{\(curl_reasons(reasons))},\"negative_control\":[\(negatives)],\"problems\":[\(errors)]}\n",
+    )
+    save(h, "\(out)/summary.json", summary)?
+    report(
+        h, "curl HTTP: \(counts[0])/\(supported) passed, \(counts[1]) failed, \(total) cases, \(list.len(controls)) controls",
+    )?
+    verify(list.is_empty(problems), errors)
+}
