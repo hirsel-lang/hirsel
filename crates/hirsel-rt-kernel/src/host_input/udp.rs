@@ -12,16 +12,8 @@ pub struct UdpHandles {
 
 impl Default for UdpHandles {
     fn default() -> Self {
-        let next = 1;
-        #[cfg(all(feature = "testing", feature = "record"))]
-        let next =
-            if std::env::var_os("HIRSEL_TEST_UDP_EXHAUSTED").is_some_and(|value| value == "1") {
-                HANDLE
-            } else {
-                next
-            };
         Self {
-            next: AtomicU64::new(next),
+            next: AtomicU64::new(1),
             #[cfg(feature = "record")]
             replay_next: AtomicU64::new(1),
         }

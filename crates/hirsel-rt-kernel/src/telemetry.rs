@@ -25,7 +25,7 @@ mod tail;
 pub use record::decode;
 use sim::now;
 pub use sim::{bind_sim, process_region};
-pub use tail::{MAX_TAIL_BYTES, MAX_TAIL_CURSOR_BYTES, Peek, TailSlice, peek_execution};
+pub use tail::{TailSlice, peek_execution};
 pub(crate) use tail::{forget_execution, on_unit_join, on_unit_leave};
 
 /// The bit of a name that marks a record reporting a failed status. The ring
@@ -197,14 +197,6 @@ pub struct Loss {
     pub last: u64,
 }
 
-/// A latency histogram's cells (see [`BUCKETS`]).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Histogram {
-    pub sum: u64,
-    pub zero: u64,
-    pub buckets: [u64; BUCKETS],
-}
-
 /// One sink: views of its words in a region.
 #[derive(Clone, Copy)]
 pub struct Sink<'a> {
@@ -240,17 +232,8 @@ pub struct Region<'a> {
 }
 
 impl<'a> Region<'a> {
-    pub fn config(&self) -> Config {
-        self.config
-    }
-
     fn process(&self, word: usize) -> &'a AtomicU64 {
         &self.words[REGION_HEADER as usize / 8 + word]
-    }
-
-    /// Whether a recording runtime mapped the region for writing.
-    pub fn writer_attached(&self) -> bool {
-        self.process(WRITER_ATTACHED).load(RELAXED) == 1
     }
 
     /// The operations that had no sink.
@@ -545,15 +528,6 @@ impl Sink<'_> {
 
     pub fn counter(&self, cell: u32) -> Option<u64> {
         Some(self.counters.get(cell as usize)?.load(RELAXED))
-    }
-
-    pub fn histogram(&self, name: u32) -> Option<Histogram> {
-        let cells = self.histogram_cells(name)?;
-        Some(Histogram {
-            sum: cells[0].load(RELAXED),
-            zero: cells[1].load(RELAXED),
-            buckets: std::array::from_fn(|i| cells[2 + i].load(RELAXED)),
-        })
     }
 
     fn histogram_cells(&self, name: u32) -> Option<&[AtomicU64]> {

@@ -22,8 +22,6 @@ unsafe impl<T: Sync> Send for UnitPointer<T> {}
 #[derive(Clone, Copy)]
 pub enum Queue {
     Private,
-    Local,
-    Injector,
     Stolen,
 }
 
@@ -194,7 +192,6 @@ impl<T> WorkQueues<T> {
         target: impl Fn(UnitPointer<T>) -> Option<usize>,
         notify: impl FnOnce(Option<usize>),
         count: impl Fn(Queue),
-        #[cfg(feature = "testing")] found: impl Fn(Queue),
     ) -> Option<UnitPointer<T>> {
         // Give the injector and sibling queues separate turns in each
         // 61-turn cycle (PACK-13). Only the sibling turn needs the cursor.
@@ -208,11 +205,11 @@ impl<T> WorkQueues<T> {
             let ready = if self.queued.load(Ordering::SeqCst) == 0 {
                 None
             } else if sibling_turn {
-                self.steal_oldest(ix).map(|u| (u, Queue::Stolen))
+                self.steal_oldest(ix)
             } else {
-                self.pop_injector().map(|u| (u, Queue::Injector))
+                self.pop_injector()
             };
-            if let Some((u, from)) = ready {
+            if let Some(u) = ready {
                 self.queued.fetch_sub(1, Ordering::SeqCst);
                 // This unit may itself compute without bound, and no other
                 // worker reaches this worker's private slot.
@@ -221,11 +218,9 @@ impl<T> WorkQueues<T> {
                 {
                     notify(preferred);
                 }
-                if matches!(from, Queue::Stolen) {
+                if sibling_turn {
                     count(Queue::Stolen);
                 }
-                #[cfg(feature = "testing")]
-                found(from);
                 return Some(u);
             }
         }
@@ -236,8 +231,6 @@ impl<T> WorkQueues<T> {
             if runs < LIFO_RUNS {
                 self.lifo_runs[ix].store(runs + 1, Ordering::Relaxed);
                 count(Queue::Private);
-                #[cfg(feature = "testing")]
-                found(Queue::Private);
                 return Some(UnitPointer(l));
             }
             // Out of private runs. Take the slot only when this worker's
@@ -248,8 +241,6 @@ impl<T> WorkQueues<T> {
                 .is_empty()
             {
                 self.lifo_runs[ix].store(0, Ordering::Relaxed);
-                #[cfg(feature = "testing")]
-                found(Queue::Private);
                 return Some(UnitPointer(l));
             }
             let unit = UnitPointer(l);
@@ -274,13 +265,9 @@ impl<T> WorkQueues<T> {
             .pop_front()
         {
             self.local_queued[ix].fetch_sub(1, Ordering::Relaxed);
-            #[cfg(feature = "testing")]
-            found(Queue::Local);
             return taken(u);
         }
         if let Some(u) = self.pop_injector() {
-            #[cfg(feature = "testing")]
-            found(Queue::Injector);
             return taken(u);
         }
         for j in 1..self.locals.len() {
@@ -290,8 +277,6 @@ impl<T> WorkQueues<T> {
                     drop(q);
                     self.local_queued[v].fetch_sub(1, Ordering::Relaxed);
                     count(Queue::Stolen);
-                    #[cfg(feature = "testing")]
-                    found(Queue::Stolen);
                     return taken(u);
                 }
             }
@@ -343,17 +328,7 @@ mod tests {
             let mut last_served = vec![0; workers + 1];
             let sibling_bound = 61 * (workers - 1);
             for turn in 1..=3 * sibling_bound {
-                let unit = queues
-                    .find(
-                        0,
-                        || {},
-                        |_| None,
-                        |_| {},
-                        |_| {},
-                        #[cfg(feature = "testing")]
-                        |_| {},
-                    )
-                    .unwrap();
+                let unit = queues.find(0, || {}, |_| None, |_| {}, |_| {}).unwrap();
                 let ix = units.iter().position(|u| ptr::eq(u, unit.0)).unwrap();
                 queues.push((ix < workers).then_some(ix), unit);
                 last_served[ix.min(workers)] = turn;

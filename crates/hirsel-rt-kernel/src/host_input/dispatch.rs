@@ -47,10 +47,6 @@ impl Scheduler {
         let Some(first) = first else {
             return ptr::null_mut();
         };
-        #[cfg(feature = "testing")]
-        if crate::units::observe::sample_depth() {
-            crate::units::observe::depth(self.runnable.depth(&self.tasks));
-        }
         #[cfg(any(feature = "unit-check", feature = "testing"))]
         if let Some(script) = self.script.clone() {
             let selected = self.scripted_task(&script, first);

@@ -33,7 +33,7 @@ fn cross_plain(bytes: u64) -> Cross {
     }
 }
 
-fn value_layout(bytes: usize) -> ValueLayout {
+pub(super) fn value_layout(bytes: usize) -> ValueLayout {
     ValueLayout {
         bytes,
         align: 8,
@@ -42,7 +42,7 @@ fn value_layout(bytes: usize) -> ValueLayout {
     }
 }
 
-fn run_root_fn(root_limit: u64, body: tasks::layout::Body) -> u8 {
+pub(super) fn run_root_fn(root_limit: u64, body: tasks::layout::Body) -> u8 {
     let mut ctx = context::new(root_limit);
     causes::task_start(&mut ctx).expect("start root causes");
     let mut arg = 0u64;

@@ -630,6 +630,4 @@ fn dedicated_worker_main(p: &Pool, ix: usize) {
         std::process::abort();
     }
     report::flush_worker();
-    #[cfg(feature = "testing")]
-    super::observe::flush();
 }

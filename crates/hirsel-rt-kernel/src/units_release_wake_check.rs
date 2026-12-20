@@ -29,8 +29,6 @@ use crate::{Context, context, tasks::*};
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-/// Two items queued on `B` + one on `C`; last `client_drop(A)` triggers release.
-const MODE_CLIENT_DROP_TWO: u64 = 0;
 /// One item queued on `B` + one on `C`; last `client_drop(A)` triggers release.
 const MODE_CLIENT_DROP_ONE: u64 = 1;
 /// Two items queued on `B` + one on `C`; `inbox_drop(A)` after client drop.

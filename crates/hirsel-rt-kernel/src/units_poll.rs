@@ -138,8 +138,6 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
             let ident = tag & ((1 << hirsel_rt_reactor::SHARED_UNIT_SHIFT) - 1);
             push_arrival(&u, ident, e.ready());
             if mark_ready(&u) {
-                #[cfg(feature = "testing")]
-                observe::queued(&u);
                 // Put arrivals on this slot's queue in event order (or route
                 // dedicated Units to their exclusive shard via `push_unit`).
                 if push_unit(p, Some(ix), UnitPointer(&*u)) {

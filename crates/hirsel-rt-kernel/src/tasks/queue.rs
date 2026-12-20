@@ -118,14 +118,6 @@ impl<K: Copy + Eq> ReadyQueues<K> {
         }
     }
 
-    #[cfg(feature = "testing")]
-    pub fn depth(&self, links: &impl ReadyLinks<K>) -> u64 {
-        [self.current.head, self.deferred.head]
-            .into_iter()
-            .map(|first| std::iter::successors(first, |&key| links.next(key)).count() as u64)
-            .sum()
-    }
-
     #[expect(clippy::unwrap_used, reason = "a counted queue is nonempty")]
     pub fn choose(&mut self, links: &mut impl ReadyLinks<K>, chooser: &mut TestChooser) -> K {
         if chooser.remaining == 0 {

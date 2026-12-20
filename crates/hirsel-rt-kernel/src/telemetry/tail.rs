@@ -6,9 +6,9 @@ use std::sync::atomic::{Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
 /// Maximum raw ring record bytes returned by one bounded tail poll.
-pub const MAX_TAIL_BYTES: usize = 65_536;
+pub(super) const MAX_TAIL_BYTES: usize = 65_536;
 /// Maximum opaque cursor bytes accepted or returned by one bounded tail poll.
-pub const MAX_TAIL_CURSOR_BYTES: usize = 4_096;
+const MAX_TAIL_CURSOR_BYTES: usize = 4_096;
 /// Maximum per-sink cursor entries encoded in one opaque cursor.
 const MAX_CURSOR_ENTRIES: usize = 256;
 /// Longest single record in 8-byte ring words: header + span prefix + max body.
@@ -16,7 +16,7 @@ const LONGEST_WORDS: u64 = HEADER + (MAX_BODY as u64 + 16).div_ceil(8);
 
 /// Result of one non-consuming bounded read from a single [`Sink`] ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Peek {
+struct Peek {
     /// Bytes copied into `out` (whole little-endian ring records, oldest first).
     pub bytes: usize,
     /// Monotonic word cursor for the next poll.
@@ -36,7 +36,7 @@ pub struct TailSlice {
 
 impl Sink<'_> {
     /// Current monotonic head word of this sink's ring.
-    pub fn head(&self) -> u64 {
+    pub(super) fn head(&self) -> u64 {
         self.control[HEAD].load(Ordering::Acquire)
     }
 
@@ -46,7 +46,7 @@ impl Sink<'_> {
     /// Never writes to shared memory and therefore never competes with the Telemetry Unit's
     /// consuming drain. Uses a safety margin of [`LONGEST_WORDS`] against the live `HEAD`
     /// so a concurrent writer cannot overwrite a word while it is being copied.
-    pub fn peek_into(
+    fn peek_into(
         &self,
         cursor: Option<u64>,
         start_head: u64,
@@ -129,7 +129,7 @@ impl Sink<'_> {
 }
 
 /// Encode an opaque tail cursor: `source (u64) || count (u32) || (id: u32, offset: u64)*`.
-pub fn encode_cursor(source: u64, offsets: &[(u32, u64)]) -> Vec<u8> {
+fn encode_cursor(source: u64, offsets: &[(u32, u64)]) -> Vec<u8> {
     let count = offsets.len().min(MAX_CURSOR_ENTRIES);
     let mut out = Vec::with_capacity(12 + count * 12);
     out.extend_from_slice(&source.to_le_bytes());
@@ -142,7 +142,7 @@ pub fn encode_cursor(source: u64, offsets: &[(u32, u64)]) -> Vec<u8> {
 }
 
 /// Decode an opaque tail cursor when well-formed and matching `expected_source`.
-pub fn decode_cursor(raw: &[u8], expected_source: u64) -> HashMap<u32, u64> {
+fn decode_cursor(raw: &[u8], expected_source: u64) -> HashMap<u32, u64> {
     let mut map = HashMap::new();
     if raw.len() < 12 || raw.len() > MAX_TAIL_CURSOR_BYTES {
         return map;

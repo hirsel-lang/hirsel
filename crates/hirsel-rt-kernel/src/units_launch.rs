@@ -860,8 +860,6 @@ fn worker_main_with(p: &Pool, ix: usize, initially_handed: bool) {
         std::process::abort();
     }
     report::flush_worker();
-    #[cfg(feature = "testing")]
-    observe::flush();
 }
 
 #[cfg(test)]

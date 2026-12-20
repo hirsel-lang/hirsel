@@ -369,14 +369,6 @@ fn probed_udp_queue_bytes() -> Option<(u64, u64)> {
     Some((size(libc::SO_RCVBUF)?, size(libc::SO_SNDBUF)?))
 }
 
-/// The CPU this thread is running on, for the unit observer's trace lines.
-#[cfg(feature = "testing")]
-#[inline]
-pub fn cpu() -> u32 {
-    // SAFETY: sched_getcpu takes no pointers and has no program-visible effect.
-    unsafe { libc::sched_getcpu() as u32 }
-}
-
 /// The count of CPUs this process may run on when it starts (`sched_getaffinity`).
 #[inline]
 pub fn allowed_cpu_count() -> usize {
@@ -588,9 +580,6 @@ pub fn running_image(fd: RawFd) -> io::Result<bool> {
     let running = std::fs::metadata("/proc/self/exe")?;
     Ok((image.dev(), image.ino()) == (running.dev(), running.ino()))
 }
-
-/// The path that opens the store directory a launcher passed on descriptor 5.
-pub const INHERITED_STORE: &[u8] = b"/proc/self/fd/5";
 
 /// This process's page map (`/proc/self/pagemap`): one word per virtual page
 /// whose bits 63 (present) and 62 (swapped) tell a page with no page table

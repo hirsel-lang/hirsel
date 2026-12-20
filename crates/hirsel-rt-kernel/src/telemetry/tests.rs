@@ -4,6 +4,7 @@
     clippy::unreachable,
     reason = "a test fails by panicking"
 )]
+use super::tail::MAX_TAIL_BYTES;
 use super::*;
 use std::os::fd::AsFd;
 
@@ -29,7 +30,7 @@ fn mapped(config: Config) -> (Mapping, Mapping) {
         word.store(value, RELAXED);
     }
     let writer = Mapping::open(fd.as_fd(), None).unwrap();
-    assert_eq!(writer.region().config(), config);
+    assert_eq!(writer.region().config, config);
     (writer, reader)
 }
 
@@ -194,11 +195,15 @@ fn close_measures_a_span_from_its_open_stamp() {
             (77, 9, None, 7000, vec![]),
         ]
     );
-    let histogram = sink.histogram(3).unwrap();
-    let mut buckets = [0; BUCKETS];
-    buckets[6] = 1;
-    assert_eq!((histogram.sum, histogram.zero), (64, 1));
-    assert_eq!(histogram.buckets, buckets);
+    let start = STATS + config(4096).counters as usize + 3 * HISTOGRAM;
+    let mut expected = [0; HISTOGRAM];
+    expected[0] = 64;
+    expected[1] = 1;
+    expected[2 + 6] = 1;
+    for (index, value) in expected.into_iter().enumerate() {
+        assert_eq!(sink.cell((start + index) as u64), Some(value));
+    }
+    assert_eq!(sink.cell((start + HISTOGRAM) as u64), None);
     assert_eq!(sink.cell_lost(), 0);
     assert_eq!(sink.open_lost(), 1);
 }
@@ -383,7 +388,7 @@ fn sink_requires_shared_memory_of_the_declared_size() {
     let shape = config(4096);
     let fd = Mapping::create(shape).unwrap();
     assert_eq!(
-        Mapping::open(fd.as_fd(), None).unwrap().region().config(),
+        Mapping::open(fd.as_fd(), None).unwrap().region().config,
         shape
     );
     assert!(Mapping::open(fd.as_fd(), Some(config(1 << 20))).is_err());

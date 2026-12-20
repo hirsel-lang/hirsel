@@ -505,15 +505,6 @@ fn sysctl_size(name: &std::ffi::CStr) -> Option<u64> {
     u64::try_from(value).ok()
 }
 
-/// The CPU this thread is running on, for the unit observer's trace lines:
-/// `u32::MAX`, the observer's "not recorded", until pthread_cpu_number_np is on
-/// the libSystem allowlist.
-#[cfg(feature = "testing")]
-#[inline]
-pub fn cpu() -> u32 {
-    u32::MAX
-}
-
 /// The count of CPUs this process may run on when it starts.
 /// Darwin has no affinity masks, so this is `available_parallelism`.
 #[inline]
@@ -679,10 +670,6 @@ pub fn running_image(fd: RawFd) -> io::Result<bool> {
     let running = std::fs::metadata(hirsel_core_ids::launch::current_exe()?)?;
     Ok((image.st_dev as u64, image.st_ino) == (running.dev(), running.ino()))
 }
-
-/// The path that opens the store directory a launcher passed on descriptor 5;
-/// Darwin's /dev/fd opens a duplicate of it.
-pub const INHERITED_STORE: &[u8] = b"/dev/fd/5";
 
 /// No page map: Darwin has no query that tells a never-backed page from one
 /// the kernel compressed (`mincore` reports both as not resident), so a zero

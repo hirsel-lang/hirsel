@@ -16,11 +16,8 @@
 //! unit operations and helper replay are not built.
 #[path = "unit_memory.rs"]
 pub mod memory;
-#[path = "units_note.rs"]
-mod note;
-#[cfg(feature = "testing")]
-#[path = "units_observe.rs"]
-pub(crate) mod observe;
+#[cfg(feature = "prof")]
+use crate::prof_units::{Phase, UnitClock};
 use memory::UnitStack;
 pub(crate) use memory::{Memory, SharedMemory};
 #[path = "units_directory.rs"]
@@ -236,8 +233,8 @@ impl Default for UnitExtensions {
 }
 
 pub struct Unit {
-    #[cfg(any(feature = "testing", feature = "prof"))]
-    note: note::Marks,
+    #[cfg(feature = "prof")]
+    clock: UnitClock,
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
     pub(crate) observations: crate::peak::Stack,
     pub(super) sanitizer: crate::fiber::sanitizer::FiberState,
@@ -246,7 +243,6 @@ pub struct Unit {
 // observation and sanitizer builds add their own fields to it.
 #[cfg(not(any(
     feature = "unit-check",
-    feature = "testing",
     feature = "prof",
     feature = "charge-observation",
     feature = "sanitizer-asan",
@@ -750,7 +746,8 @@ fn wake_id(id: u32) {
 }
 
 fn enqueue(p: &Pool, u: &Unit) {
-    note::queued(u);
+    #[cfg(feature = "prof")]
+    u.clock.enter(Phase::Runnable);
     if let Some(shard_ix) = u.dedicated_slot(p) {
         p.enqueue_dedicated(shard_ix, UnitPointer(u));
         return;
@@ -812,10 +809,7 @@ fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
         |queue| match queue {
             Queue::Private => bump_host(S_LIFO),
             Queue::Stolen => bump_host(S_STEALS),
-            _ => {}
         },
-        #[cfg(feature = "testing")]
-        observe::found,
     )
 }
 
@@ -833,9 +827,6 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
         // A parked Unit can resume on another worker. Bind its stop domain on
         // this host stack for the turn, including any dispatch-time failure.
         let _execution = crate::run_stop::ExecutionScope::enter(u.execution());
-        #[cfg(feature = "testing")]
-        let entry_ns = if observe::enabled() { now() } else { 0 };
-
         // Acquire readiness published while this entry was already queued.
         let _prior = u.state().swap(RUNNING, Ordering::SeqCst);
         #[cfg(feature = "unit-check")]
@@ -846,7 +837,8 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             std::process::abort();
         }
         u.record_worker(ix);
-        note::running(u);
+        #[cfg(feature = "prof")]
+        u.clock.enter(Phase::Running);
         let (stack, job, stackful) = match u.take_dispatch() {
             Dispatch::Suspended(stack) => (stack, None, true),
             dispatch => match start_turn(p, ix, u) {
@@ -862,10 +854,6 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             },
         };
         bump_host(S_RESUMES);
-        #[cfg(feature = "testing")]
-        if entry_ns != 0 {
-            observe::enter(u, ix, entry_ns);
-        }
         // Any park this entry ends is over: its deadline no longer applies.
         clear_timer(p, u);
         // The worker's host stack does not move threads.
@@ -904,7 +892,16 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             After::Run if u.execution().is_ended() => After::Done(0),
             other => other,
         };
-        note::left(u, &after);
+        #[cfg(feature = "prof")]
+        match after {
+            After::Wait(Some(_)) | After::Vacate(Some(_)) => {
+                u.clock.leave(u.key().0, Some(Phase::Timer))
+            }
+            After::Vacate(None) => u.clock.leave(u.key().0, Some(Phase::Vacate)),
+            After::Wait(None) => u.clock.leave(u.key().0, Some(Phase::Wake)),
+            After::Done(_) => u.clock.leave(u.key().0, None),
+            After::Run | After::Yield => {}
+        }
         if matches!(after, After::Done(_) | After::Vacate(_))
             && let Some(call) = u.take_charged_call()
         {
@@ -941,7 +938,8 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
                 retire(p, up);
             }
             After::Yield => {
-                note::queued(u);
+                #[cfg(feature = "prof")]
+                u.clock.enter(Phase::Runnable);
                 u.state().swap(QUEUED, Ordering::SeqCst);
                 let _ = push_unit(p, None, up);
             }
@@ -955,7 +953,8 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
                 {
                     // Woken while it ran: run it again.
                     bump_host(S_NOTIFIED_REQUEUE);
-                    note::queued(u);
+                    #[cfg(feature = "prof")]
+                    u.clock.enter(Phase::Runnable);
                     u.state().swap(QUEUED, Ordering::SeqCst);
                     let _ = push_unit(p, Some(ix), up);
                 }

@@ -478,14 +478,6 @@ pub fn abandon(context: &mut Context) {
     context.steps = 0;
 }
 
-/// Whether two tasks hold a common account.
-#[cfg(feature = "record")]
-pub(crate) fn shares(a: &Context, b: &Context) -> bool {
-    a.step_bounds
-        .iter()
-        .any(|x| b.step_bounds.iter().any(|y| x.id() == y.id()))
-}
-
 pub fn leave(context: &mut Context) {
     #[cfg(feature = "prof")]
     if let Some(left) = remaining(context) {

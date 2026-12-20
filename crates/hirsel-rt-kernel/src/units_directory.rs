@@ -617,8 +617,8 @@ impl Unit {
     /// the directory can see the header only after publish_unit installs it.
     pub(crate) fn unpublished() -> Self {
         Self {
-            #[cfg(any(feature = "testing", feature = "prof"))]
-            note: Default::default(),
+            #[cfg(feature = "prof")]
+            clock: Default::default(),
             #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
             observations: Default::default(),
             sanitizer: crate::fiber::sanitizer::FiberState::new(),

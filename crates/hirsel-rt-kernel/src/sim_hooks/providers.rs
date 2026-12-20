@@ -16,8 +16,6 @@ use hirsel_core_net::tcp_options::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimSocketMeta {
     pub options: TcpOptions,
-    pub tx_byte_cursor: u32,
-    pub stamp_clock: Option<SimClockId>,
 }
 
 /// Outcome of a `SharedReceive` take on a `WorldSimNet` member.
@@ -53,28 +51,6 @@ pub struct SimNetAddr {
     pub hi: u64,
     pub lo: u64,
     pub port: u16,
-}
-
-impl From<std::net::SocketAddr> for SimNetAddr {
-    fn from(addr: std::net::SocketAddr) -> Self {
-        match addr.ip() {
-            std::net::IpAddr::V4(ip) => Self {
-                family: 0,
-                hi: 0,
-                lo: u64::from(u32::from(ip)),
-                port: addr.port(),
-            },
-            std::net::IpAddr::V6(ip) => {
-                let bits = u128::from(ip);
-                Self {
-                    family: 1,
-                    hi: (bits >> 64) as u64,
-                    lo: bits as u64,
-                    port: addr.port(),
-                }
-            }
-        }
-    }
 }
 
 impl From<SimNetAddr> for std::net::SocketAddr {
