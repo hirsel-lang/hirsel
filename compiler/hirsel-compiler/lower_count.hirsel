@@ -16,15 +16,10 @@ fn held_words(
     let mut cur = t
     let mut data = clone(v)
     while cur != want {
-        // A runtime Shared node points at its count. The following payload
-        // holds the three buffer words inline. Direct borrows their address
-        // for the lifetime of the holder, without copying or freeing them.
-        if let types.SharedOf(item) = c.tys[int.widen(cur)] && l.program.tasks
-            && item == want && types.element(c.tys, item) == Some(types.U8) {
-            let header = address(mut l, ir.ValueBase(data[0]), [ir.Field(1)])
-            let ptr = value(mut l)
-            emit(mut l, ir.Locate(result: ptr, address: header))
-            return Some([ptr])
+        if let types.SharedOf(item) = c.tys[int.widen(cur)] && l.program.tasks {
+            data = shared_words(m, c, mut l, item, data[0])?
+            cur = item
+            continue
         }
         let (inner, offset) = match c.tys[int.widen(cur)] {
             types.BoxOf(x) => (x, 0u64),
@@ -130,6 +125,56 @@ fn retain_shared(mut l: Lower, node: ir.ValueId) -> List[ir.ValueId] {
     runtime(mut l, "task_shared_share", [node], 1, false)
 }
 
+// Direct keeps a pointer to a list header. Cross stores the three header
+// words inline, so construction and borrowed reads must agree on every offset.
+type SharedPart = PlainWords(u64) | SequenceHeader(ListLayout) | SharedHandle
+
+fn shared_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut parts: List[SharedPart]) -> bool {
+    if types.plain(m, c.tys, c.field_ty, t) {
+        list.push(mut parts, PlainWords(words(m, c, t)))
+    } else if let types.SharedOf(_) = c.tys[int.widen(t)] {
+        list.push(mut parts, SharedHandle)
+    } else if let Some(el) = types.element(c.tys, t) {
+        if !types.plain(m, c.tys, c.field_ty, el) { return false }
+        let Ok(layout) = list_layout(m, c, el) else { return false }
+        list.push(mut parts, SequenceHeader(layout))
+    } else if types.is_product(c.tys, t) {
+        for field in types.payload(m, c.tys, c.field_ty, t, 0) {
+            if !shared_parts(m, c, field, mut parts) { return false }
+        }
+    } else if let Some((el, count)) = types.inline_parts(c.tys, t) {
+        for _ in 0u64 .. count {
+            if !shared_parts(m, c, el, mut parts) { return false }
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+fn shared_words(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, item: u32, node: ir.ValueId,
+) -> Option[List[ir.ValueId]] {
+    let mut parts: List[SharedPart] = []
+    if !shared_parts(m, c, item, mut parts) { return None }
+    let mut data: List[ir.ValueId] = []
+    let mut offset = 1u64
+    for part in parts {
+        if let SequenceHeader(_) = part {
+            let header = address(mut l, ir.ValueBase(node), [ir.Field(int.narrow(offset))])
+            let ptr = value(mut l)
+            emit(mut l, ir.Locate(result: ptr, address: header))
+            list.push(mut data, ptr)
+            offset += 3
+        } else {
+            let count = if let PlainWords(n) = part { n } else { 1u64 }
+            list.append(mut data, read_words(mut l, node, offset, count))
+            offset += count
+        }
+    }
+    Some(take data)
+}
+
 fn shared_call(
     m: source.syntax.Module, c: check.Checked, mut l: Lower,
     e: source.syntax.ExprId, x: source.syntax.ExprId, ty: u32, op: u32,
@@ -141,31 +186,62 @@ fn shared_call(
         if l.cur == None { return Ok(None) }
         return Ok(Some(retain_shared(mut l, holder[0])))
     }
-    if !check.spelled(m, op, "new") || types.element(c.tys, item) != Some(types.U8) {
-        return refuse(m, e, "native shared.new requires Bytes")
+    let mut parts: List[SharedPart] = []
+    if !check.spelled(m, op, "new") || !shared_parts(m, c, item, mut parts) {
+        return refuse(m, e, "unsupported shared.new Cross layout")
     }
+    let Some(logical) = types.logical_size(m, c.tys, c.field_ty, item) else { return refuse(m, e, "unknown Shared payload size") }
+    let Some(cost) = charge.shared(logical) else { return refuse(m, e, "Shared payload size overflow") }
     let data = owned_value(m, c, mut l, x)?
     if l.cur == None { return Ok(None) }
+    let mark = list.len(l.scope)
     hold_temp(m, c, mut l, data, item)
-    // Cross copies the first three list words inline and interns one
-    // SEQ owner at offset zero, with physical and logical stride one.
     let zero = constant(mut l, 0)
-    let unit = constant(mut l, 1)
-    let size = constant(mut l, 24)
-    let owners = scratch_words(mut l, 4)
-    store_words(mut l, owners, 0, [zero, zero, unit, unit])
+    let mut payload: List[ir.ValueId] = []
+    let mut rows: List[ir.ValueId] = []
+    let mut headers: List[ir.ValueId] = []
+    let mut at = 0u64
+    for part in parts {
+        if let PlainWords(n) = part {
+            list.append(mut payload, slice(data, at, n))
+            at += n
+            continue
+        }
+        let off = constant(mut l, 8 * list.len(payload))
+        if let SequenceHeader(layout) = part {
+            let stride = constant(mut l, layout.stride)
+            let width = constant(mut l, layout.logical)
+            list.append(mut rows, [off, zero, stride, width])
+            list.append(mut payload, read_words(mut l, data[at], 0, 3))
+            list.push(mut headers, data[at])
+        } else {
+            let shared = constant(mut l, 3)
+            list.append(mut rows, [off, shared, zero, zero])
+            list.push(mut payload, data[at])
+        }
+        at += 1
+    }
+    let input = scratch_words(mut l, list.len(payload))
+    store_words(mut l, input, 0, payload)
+    let owners = scratch_words(mut l, list.len(rows))
+    store_words(mut l, owners, 0, rows)
+    let size = constant(mut l, 8 * list.len(payload))
+    let count = constant(mut l, list.len(rows) / 4)
+    let width = constant(mut l, logical)
     let cross = scratch_words(mut l, 5)
-    store_words(mut l, cross, 0, [size, owners, unit, zero, size])
-    let price = constant(mut l, 40 + 24)
+    store_words(mut l, cross, 0, [size, owners, count, zero, width])
+    let price = constant(mut l, cost)
     let site = task_site(mut l)
-    let got = runtime(mut l, "task_shared_new", [data[0], cross, price], 2, false)
+    let got = runtime(mut l, "task_shared_new", [input, cross, price], 2, false)
     let ok = compare(mut l, ir.Ne, types.U64, got[0], zero)
     provider_capacity(mut l, ok, site, price, got[1])
-    // Refusal unwinds the full list. Only on success does the node own
-    // the backing and its existing charge. Free just Direct's header.
-    let _ = pop_hold(m, c, mut l)
-    store_word(mut l, data[0], 0, zero)
-    let _ = runtime(mut l, "free_list", take data, 0, false)
+    // Refusal unwinds the original owners. On success the node owns every
+    // backing and nested handle, leaving only Direct's headers to release.
+    if list.len(l.scope) > mark { let _ = pop_hold(m, c, mut l) }
+    for header in headers {
+        store_word(mut l, header, 0, zero)
+        let _ = runtime(mut l, "free_list", [header], 0, false)
+    }
     Ok(Some([got[0]]))
 }
 
