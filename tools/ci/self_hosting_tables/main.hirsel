@@ -1,0 +1,222 @@
+// Generated self-hosting tables, written or (--check) compared, run from the checkout root:
+//
+//   self-hosting-tables live-metadata-arm [--check]
+//   self-hosting-tables toolchain-lock [--check]
+//
+// The run grants the checkout as a directory, Tasks, and an Exec policy whose profiles run
+// with the checkout as their `repo` dir: `hirsel` (config export) for toolchain-lock, and
+// `as`, `objcopy` and `readelf` (aarch64-linux-gnu-as, aarch64-linux-gnu-objcopy, readelf)
+// for live-metadata-arm, whose scratch objects go under target/self-hosting-tables.
+
+const USAGE: String = "usage: self-hosting-tables live-metadata-arm|toolchain-lock [--check]"
+
+const LOCK_FILE: String = "tools/self-hosting/prepared_dep_edit_hcfg.hirsel"
+
+const WORK: String = "target/self-hosting-tables"
+
+type Host {
+    err: Stderr,
+    tasks: Tasks,
+    programs: Exec,
+    root: Dir,
+}
+
+fn read(h: Host, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(h.root, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(raw)
+}
+
+fn read_text(h: Host, path: String) -> Result[String, String] waits {
+    let raw = read(h, path)?
+    Ok(string.from_utf8(take raw) ?=> |_| "\(path) is not UTF-8")
+}
+
+fn tool_run(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+    let cmd = tool.command.new(program, "repo", args)
+    let reply = tool.command.run(
+        h.tasks,
+        h.programs,
+        cmd,
+        tool.command.Limits(stdout: 16777216, stderr: 1048576),
+        Never,
+    )?
+    tool.command.success(program, take reply)
+}
+
+fn export(h: Host, path: String) -> Result[doc.json.Value, String] waits {
+    let out = tool_run(h, "hirsel", ["config", "export", clone(path), "--json"])?
+    Ok(doc.hcfg.project(out, []) ?=> |e| "\(path): \(e)")
+}
+
+fn member(h: Host, darwin: bool) -> Result[(Bytes, List[(u64, String)]), String] waits {
+    let obj = "\(WORK)/member.o"
+    let raw = "\(WORK)/member.bin"
+    let mut args: List[String] = if darwin {
+        ["--defsym", "DARWIN=1"]
+    } else {
+        list.new()
+    }
+    list.push(mut args, arm.ASSEMBLY)
+    list.push(mut args, "-o")
+    list.push(mut args, clone(obj))
+    let _ = tool_run(h, "as", args)?
+    let _ = tool_run(h, "objcopy", ["-O", "binary", "-j", ".text", clone(obj), clone(raw)])?
+    let code = read(h, raw)?
+    let refs = arm.relocations(tool_run(h, "readelf", ["-rW", clone(obj)])?)?
+    arm.verify(code, refs, darwin)?
+    Ok((code, refs))
+}
+
+fn live_metadata_arm(h: Host) -> Result[String, String] waits {
+    let lib = doc.json.parse(read_text(h, "tools/native-toolchain/darwin/libSystem.symbols")?)?
+    let Some(symbols) = doc.json.get(lib, "symbols") else {
+        return Error("libSystem.symbols has no symbols")
+    }
+    let mut approved = doc.json.str_at(lib, "floor") == Some("26.0")
+    for name in arm.darwin_imports() {
+        let kind = match doc.json.get(symbols, "_\(name)") {
+            Some(s) => doc.json.str_at(s, "kind"),
+            None => None,
+        }
+        approved = approved && kind == Some("function")
+    }
+    if !approved {
+        return Error("Darwin metadata differs from approved imports")
+    }
+    let _ = std.dir.remove_all(h.root, WORK)
+    let _ = std.dir.create_dir_all(h.root, WORK) ?=> |_| "cannot create \(WORK)"
+    let made = member(h, false)
+    let apple = match made {
+        Ok(_) => member(h, true),
+        Error(e) => Error(clone(e)),
+    }
+    let _ = std.dir.remove_all(h.root, WORK)
+    let (linux, _) = made?
+    let (darwin, calls) = apple?
+    Ok(arm.render(linux, darwin, calls))
+}
+
+fn toolchain_lock(h: Host) -> Result[String, String] waits {
+    let index = export(h, "core/programs/toolchain-packages.hcfg")?
+    let installed = match doc.json.get(index, "packages") {
+        Some(Arr(xs)) => {
+            let mut names: List[String] = list.new()
+            for x in xs {
+                let Str(s) = x else {
+                    return Error("toolchain-packages.hcfg: a package is not a name")
+                }
+                list.push(mut names, clone(s))
+            }
+            names
+        },
+        _ => return Error("toolchain-packages.hcfg: no package list"),
+    }
+    let mut packages: List[
+        lock.Row,
+    ] = [lock.Row(id: "std@1", version: "", root: "", bindings: list.new())]
+    for name in installed {
+        let manifest = export(h, "core/programs/\(name)/hirsel.hcfg")?
+        let named = match doc.json.str_at(manifest, "name") {
+            Some(n) => n,
+            None => string.new(),
+        }
+        if named != name {
+            return Error("\(name): manifest names '\(named)'")
+        }
+        let version = match doc.json.str_at(manifest, "version") {
+            Some(v) => v,
+            None => return Error("\(name): no version"),
+        }
+        let major = match string.split_once(version, ".") {
+            Some((m, _)) => string.from(m),
+            None => clone(version),
+        }
+        let deps = match doc.json.items(manifest, "dependencies") {
+            Some(xs) => xs,
+            None => list.new(),
+        }
+        list.push(
+            mut packages,
+            lock.Row(
+                id: "\(name)@\(major)",
+                version: "",
+                root: "",
+                bindings: lock.closed(name, deps, installed)?,
+            ),
+        )
+    }
+    let mut vendored: List[lock.Row] = list.new()
+    let mut shards: List[String] = list.new()
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(h.root, mut entries, Some("core/vendor")) ?=> |_| "cannot list core/vendor"
+    for e in entries {
+        if e.name != "git" {
+            list.push(mut shards, clone(e.name))
+        }
+    }
+    list.sort_ordered(mut shards)
+    for shard in shards {
+        let mut files: List[std.dir.Entry] = list.new()
+        std.dir.list(h.root, mut files, Some("core/vendor/\(shard)"))
+            ?=> |_| "cannot list core/vendor/\(shard)"
+        let mut names: List[String] = list.new()
+        for f in files {
+            list.push(mut names, clone(f.name))
+        }
+        list.sort_ordered(mut names)
+        for name in names {
+            let data = read(h, "core/vendor/\(shard)/\(name)")?
+            let row = lock.library("\(shard)\(name)", data)
+                ?=> |e| "core/vendor/\(shard)/\(name): \(e)"
+            list.push(mut vendored, take row)
+        }
+    }
+    let current = read_text(h, LOCK_FILE)?
+    Ok(
+        lock.splice(current, lock.render(lock.sort_rows(packages), vendored))
+            ?=> |e| "\(LOCK_FILE): \(e)",
+    )
+}
+
+fn run(h: Host, words: List[String]) -> Result[(), String] waits {
+    let p = tool.flags.parse(words, list.new(), ["--check"])?
+    if list.len(p.positional) != 1 {
+        return Error(clone(USAGE))
+    }
+    let (path, text) = if p.positional[0] == "live-metadata-arm" {
+        (arm.MEMBERS, live_metadata_arm(h)?)
+    } else if p.positional[0] == "toolchain-lock" {
+        (LOCK_FILE, toolchain_lock(h)?)
+    } else {
+        return Error(clone(USAGE))
+    }
+    if tool.flags.on(p, "--check") {
+        let current = read(h, path)?
+        return tool.verdict.diff(
+            "\(path) is stale; run self-hosting-tables \(p.positional[0])",
+            string.as_bytes(text),
+            current,
+        )
+    }
+    std.file.write(h.root, path, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+pub fn main(argv: Args, err: Stderr, tasks: Tasks, x: Exec, root: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut words, clone(w))
+    }
+    let h = Host(err: err, tasks: tasks, programs: x, root: root)
+    match run(h, words) {
+        Ok(()) => Ok(()),
+        Error(msg) => {
+            stderr.write(err, "self-hosting-tables: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 1))
+        },
+    }
+}

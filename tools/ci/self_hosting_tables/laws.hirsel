@@ -1,0 +1,217 @@
+// Laws over the table generators' parsing, validation and layout.
+
+fn dep(alias: String, case: String, fields: List[(String, doc.json.Value)]) -> doc.json.Value {
+    Arr([Str(clone(alias)), Obj([("case", Str(clone(case))), ("fields", Obj(clone(fields)))])])
+}
+
+fn none() -> doc.json.Value {
+    Arr(list.new())
+}
+
+/// Only bare toolchain deps, installed siblings and sha256-published deps close; the rest
+/// are refused rather than silently dropped from the lock table.
+@test
+fn closed_bindings_follow_the_installed_binding_rules() -> Result[(), String] {
+    let installed: List[String] = ["claim_rule"]
+    let deps: List[
+        doc.json.Value,
+    ] = [
+        dep(
+            "s3",
+            "Published",
+            [("package", Str("hirsel.ai/s3")), ("major", Num("1")), ("root", Str("sha256:ab"))],
+        ),
+        dep(
+            "std",
+            "Toolchain",
+            [("package", Str("std")), ("major", Num("1")), ("authority", none())],
+        ),
+        dep(
+            "claim_rule",
+            "Path",
+            [("package", Str("claim_rule")), ("major", Num("1")), ("path", Str("../claim_rule"))],
+        ),
+        dep("x", "Open", list.new()),
+    ]
+    let got = lock.closed("store", deps, installed)?
+    let want: List[
+        (String, String),
+    ] = [("claim_rule@1", ""), ("hirsel.ai/s3@1", "ab"), ("std@1", "")]
+    if got != want {
+        return Error("closed bindings differ")
+    }
+    let refused: List[
+        List[doc.json.Value],
+    ] = [
+        [
+            dep(
+                "other",
+                "Path",
+                [("package", Str("other")), ("major", Num("1")), ("path", Str("../other"))],
+            ),
+        ],
+        [
+            dep(
+                "std",
+                "Toolchain",
+                [("package", Str("std")), ("major", Num("1")), ("authority", Arr([Str("Net")]))],
+            ),
+        ],
+        [
+            dep(
+                "s3",
+                "Published",
+                [("package", Str("s3")), ("major", Num("1")), ("root", Str("blake3:ab"))],
+            ),
+        ],
+    ]
+    for r in refused {
+        if result.is_ok(lock.closed("store", r, installed)) {
+            return Error("an unclosed dependency was accepted")
+        }
+    }
+    Ok(())
+}
+
+/// A hand-encoded v8 library: header, name, 2.3.4-rc, charge, and bindings with tags 0
+/// (no root), 1 (root) and 2 (root and two trailing fields).
+@test
+fn library_reads_id_version_and_sorted_bindings() -> Result[(), String] {
+    let mut data: Bytes = [8, 0, 0, 0, 3]
+    list.append(mut data, b"lib")
+    list.append(mut data, [2, 3, 4, 2])
+    list.append(mut data, b"rc")
+    list.append(mut data, [9])
+    list.append(mut data, b"charge-v1")
+    list.append(mut data, [0, 0, 0, 0, 3])
+    list.append(mut data, [1])
+    list.append(mut data, b"z")
+    list.append(mut data, [3])
+    list.append(mut data, b"zed")
+    list.append(mut data, [1, 0])
+    list.append(mut data, [1])
+    list.append(mut data, b"a")
+    list.append(mut data, [3])
+    list.append(mut data, b"abc")
+    list.append(mut data, [0x82, 0x01, 1])
+    for k in 0u64 .. 32 {
+        list.push(mut data, int.narrow(k))
+    }
+    list.append(mut data, [1])
+    list.append(mut data, b"m")
+    list.append(mut data, [3])
+    list.append(mut data, b"mid")
+    list.append(mut data, [1, 2])
+    for _ in 0u64 .. 32 {
+        list.push(mut data, 0xff)
+    }
+    list.append(mut data, [5, 6])
+    let row = lock.library("root", data)?
+    let digest = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let ff = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let want: List[(String, String)] = [("abc@130", digest), ("mid@1", ff), ("zed@1", "")]
+    if row.id != "lib@2" || row.version != "2.3.4-rc" || row.bindings != want {
+        return Error("library = \(row.id) \(row.version), bindings differ")
+    }
+    let _ = list.pop(mut data)
+    let _ = list.pop(mut data)
+    let _ = list.pop(mut data)
+    if result.is_ok(lock.library("root", data)) {
+        return Error("a truncated library was read")
+    }
+    data[0] = 6
+    if result.is_ok(lock.library("root", data)) {
+        return Error("an unknown encoding was read")
+    }
+    Ok(())
+}
+
+/// A row that fits in 100 columns stays on one line; a longer one breaks per field.
+@test
+fn rows_wrap_only_past_one_hundred_columns() -> Result[(), String] {
+    let short = lock.Row(id: "std@1", version: "", root: "", bindings: list.new())
+    let long = lock.Row(
+        id: "a@1",
+        version: "1.0.0",
+        root: "0123456789abcdef",
+        bindings: [("std@1", "")],
+    )
+    let text = lock.render([short], [long])
+    let want_short =
+        "        ToolchainLockEntry(id: \"std@1\", version: \"\", root: \"\", bindings: list.new()),\n"
+    let want_long =
+        "        ToolchainLockEntry(\n            id: \"a@1\",\n            version: \"1.0.0\",\n            root: \"0123456789abcdef\",\n            bindings: [ToolchainLockBinding(id: \"std@1\", root: \"\")],\n        ),\n"
+    if !string.contains(text, want_short) || !string.contains(text, want_long) {
+        return Error("render = \(text)")
+    }
+    let spliced = lock.splice("head\n\(lock.BEGIN)old\n\(lock.END)tail\n", "NEW\n")?
+    if spliced != "head\nNEW\ntail\n" {
+        return Error("splice = \(spliced)")
+    }
+    if result.is_ok(lock.splice("head\n\(lock.BEGIN)old\n", "NEW\n")) {
+        return Error("a section without its end was spliced")
+    }
+    Ok(())
+}
+
+/// Relocations parse only as zero-addend CALL26s against zero-valued symbols.
+@test
+fn relocations_accept_only_unbound_call26() -> Result[(), String] {
+    let header =
+        "Relocation section '.rela.text' at offset 0x3f0 contains 1 entry:\n    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend\n"
+    let good = "\(header)000000000000005c  000000080000011b R_AARCH64_CALL26       0000000000000000 fstat + 0\n"
+    let got = arm.relocations(good)?
+    if got != [(92u64, "fstat")] {
+        return Error("relocations differ")
+    }
+    for bad in [
+        "0000005c  0000011b R_AARCH64_ADR_PREL_PG_HI21 0000000000000000 fstat + 0\n",
+        "0000005c  0000011b R_AARCH64_CALL26 0000000000000000 fstat + 4\n",
+        "0000005c  0000011b R_AARCH64_CALL26 0000000000000010 fstat + 0\n",
+    ] {
+        if result.is_ok(arm.relocations(bad)) {
+            return Error("accepted \(bad)")
+        }
+    }
+    Ok(())
+}
+
+fn word(mut code: Bytes, w: u32) {
+    list.push(mut code, int.truncate(w))
+    list.push(mut code, int.truncate(w >> 8))
+    list.push(mut code, int.truncate(w >> 16))
+    list.push(mut code, int.truncate(w >> 24))
+}
+
+/// Darwin code passes only with one zero BL per expected import at its relocation and no
+/// raw `svc #0`; Linux code has no calls at all.
+@test
+fn members_verify_calls_against_relocations() -> Result[(), String] {
+    let mut code: Bytes = list.new()
+    let mut refs: List[(u64, String)] = list.new()
+    for name in arm.darwin_imports() {
+        word(mut code, 0xd503201f)
+        list.push(mut refs, (list.len(code), clone(name)))
+        word(mut code, 0x94000000)
+    }
+    arm.verify(code, refs, true)?
+    if result.is_ok(arm.verify(code, refs, false)) {
+        return Error("Linux code with calls verified")
+    }
+    let mut shifted = clone(code)
+    shifted[4] = 1
+    if result.is_ok(arm.verify(shifted, refs, true)) {
+        return Error("a bound displacement verified")
+    }
+    let mut raw = clone(code)
+    word(mut raw, 0xd4000001)
+    if result.is_ok(arm.verify(raw, refs, true)) {
+        return Error("a Darwin svc verified")
+    }
+    let mut moved = clone(refs)
+    moved[0] = (0, clone(moved[0].1))
+    if result.is_ok(arm.verify(code, moved, true)) {
+        return Error("a call off its relocation verified")
+    }
+    Ok(())
+}
