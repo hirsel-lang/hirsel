@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 import release_prepare
 import release_decision
+from hcfg import verify
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
 from release_record import check, checksums, encode, sha
 
@@ -71,26 +72,6 @@ def rolling_channels(queue, verifier):
                        key=lambda path: path.stat().st_mtime, default=None)
     check(verifier is not None, "pass --verifier or HIRSEL_RELEASE_TOOL to verify the signed rolling version floor")
     return json.loads(output(TOOLS / "catalog", "--tool", verifier.resolve(strict=True), "rolling-channels"))
-
-
-def github_metadata(tag):
-    pages = json.loads(output("gh", "api", "--paginate", "--slurp", RELEASES_API))
-    matches = [row for page in pages for row in page if row["tag_name"] == tag]
-    check(len(matches) <= 1, f"multiple GitHub releases for {tag}")
-    return next(iter(matches), None)
-
-
-def github_inventory(metadata, expected):
-    check(metadata["prerelease"], "GitHub release is not a prerelease")
-    uploaded = set()
-    for asset in metadata["assets"]:
-        name = asset["name"]
-        check(name in expected and name not in uploaded, f"unexpected GitHub release asset {name}")
-        check(asset["state"] == "uploaded" and asset["size"] == expected[name][0]
-              and asset["digest"] == "sha256:" + expected[name][1],
-              f"GitHub asset {name} differs from the sealed candidate")
-        uploaded.add(name)
-    return uploaded
 
 
 def prepare_darwin(directory, request, run):
@@ -157,7 +138,8 @@ def github_stage(queue, directory, request, ready):
         check(not path.is_symlink() and path.is_file() and sha(path) == digest, f"changed release asset {name}")
         expected[name] = path.stat().st_size, digest
     marker = f"<!-- hirsel-candidate-sha256 {prerelease_payload(directory, ready)['sums_sha256']} -->"
-    metadata = github_metadata(tag)
+    pages = output("gh", "api", "--paginate", "--slurp", RELEASES_API)
+    metadata = verify("github-metadata", tag=tag, pages=pages)
     if metadata is None:
         notes = queue.git("show", f"{commit}:docs/releases/{tag}.md")
         check(notes.strip(), f"missing release notes for {tag}")
@@ -169,30 +151,21 @@ def github_stage(queue, directory, request, ready):
                                      "-F", "draft=true", "-F", "prerelease=true", "-f", "make_latest=false",
                                      "-F", f"body=@{notes_path}"))
         print(metadata["html_url"], flush=True)
-    if metadata["draft"]:
-        check(marker in (metadata["body"] or "").splitlines(), "GitHub draft belongs to another candidate")
+    plan = verify("github-plan", tag=tag, marker=marker, metadata=metadata, expected=expected)
+    if plan["upload"]:
         endpoint = f"{RELEASES_API}/{metadata['id']}"
-        # GitHub can leave a zero-byte starter row after an interrupted transfer.
-        retained = []
-        for asset in metadata["assets"]:
-            if (asset["name"] in expected and asset["state"] == "starter" and asset["size"] == 0
-                    and asset["digest"] is None):
-                invoke("gh", "api", "--method", "DELETE", f"{RELEASES_API}/assets/{asset['id']}")
-            else:
-                retained.append(asset)
-        missing = expected.keys() - github_inventory(dict(metadata, assets=retained), expected)
-        if missing:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                transfers = [pool.submit(invoke, "gh", "api", "--method", "POST",
-                                         f"https://uploads.github.com/{endpoint}/assets",
-                                         "--header", "Content-Type: application/octet-stream", "--silent",
-                                         "-f", f"name={name}", "--input", sources[name][0])
-                             for name in sorted(missing)]
-                for transfer in transfers:
-                    transfer.result()
-            metadata = json.loads(output("gh", "api", endpoint))
-    check(github_inventory(metadata, expected) == expected.keys(),
-          "GitHub prerelease lacks the exact qualified inventory")
+        for asset_id in plan["delete"]:
+            invoke("gh", "api", "--method", "DELETE", f"{RELEASES_API}/assets/{asset_id}")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            transfers = [pool.submit(invoke, "gh", "api", "--method", "POST",
+                                     f"https://uploads.github.com/{endpoint}/assets",
+                                     "--header", "Content-Type: application/octet-stream", "--silent",
+                                     "-f", f"name={name}", "--input", sources[name][0])
+                         for name in plan["upload"]]
+            for transfer in transfers:
+                transfer.result()
+        metadata = json.loads(output("gh", "api", endpoint))
+        verify("github-inventory", tag=tag, marker=marker, metadata=metadata, expected=expected)
     return metadata, expected
 
 
@@ -205,8 +178,8 @@ def github_publish(queue, directory, request, ready):
                                          darwin=(directory / "darwin/receipt.json").is_file())
         metadata = json.loads(output("gh", "api", "--method", "PATCH", f"{RELEASES_API}/{metadata['id']}",
                                      "-F", "draft=false", "-f", "make_latest=false"))
-    check(not metadata["draft"] and github_inventory(metadata, expected) == expected.keys(),
-          "published GitHub prerelease differs from its qualified inventory")
+        check(metadata["draft"] is False, "GitHub prerelease is still a draft")
+        verify("github-inventory", tag=tag, metadata=metadata, expected=expected)
     check(tag_on_origin(queue, tag) == commit, f"origin tag {tag} changed during publication")
     return int(datetime.fromisoformat(metadata["published_at"]).timestamp())
 

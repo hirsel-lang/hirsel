@@ -99,13 +99,8 @@ def controller(op, args):
             raise KeyboardInterrupt
         checkout = preparation.checkout_at(q, 'checkout-x86-64', request['commit'])
         gates = preparation.gates(directory, request, checkout)
-        release = directory / 'release'
-        release.mkdir()
-        asset = release / 'kit.tar.gz'
-        asset.write_bytes(b'fixture')
-        sums = release / 'SHA256SUMS'
-        sums.write_text(f'{sha(asset)}  {asset.name}\n')
-        candidate = dict(tag=request['tag'], commit=request['commit'], sums_sha256=sha(sums),
+        release = Path(shutil.copytree('template', directory / 'release'))
+        candidate = dict(tag=request['tag'], commit=request['commit'], sums_sha256=sha(release / 'SHA256SUMS'),
                          hosts=settings.get('hosts', []), published_at=1)
         candidate['class'] = request['kind']
         (directory / 'candidate').mkdir()
