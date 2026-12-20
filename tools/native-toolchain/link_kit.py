@@ -516,7 +516,6 @@ def symbol_fixture(clang, kit, triple, output):
 def fixture_main(argv):
     parser = argparse.ArgumentParser(description="Generate an iOS object for an SDK symbol link.")
     parser.add_argument("--llvm", type=Path, required=True)
-    parser.add_argument("--install-tools", type=Path, help="ship tools for this target from a different LLVM tree")
     parser.add_argument("--kit", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -537,7 +536,7 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--llvm", type=Path, required=True)
-    parser.add_argument("--install-tools", type=Path, help="ship tools for this target from a different LLVM tree")
+    parser.add_argument("--install-tools", type=Path, help="ship the linker from a different LLVM tree")
     parser.add_argument("--arm-sysroot", type=Path, required=True)
     parser.add_argument("--abilists", type=Path, required=True)
     parser.add_argument("--libunwind", type=Path, required=True)
@@ -574,12 +573,8 @@ def main():
         debs[key] = Path(path)
     output = args.output
     output.mkdir(parents=True)
-    archive_tools = {name: llvm / "bin" / name for name in ("llvm-ar", "llvm-objcopy")}
-    installed_tools = {"ld.lld": lld, **archive_tools}
-    if args.install_tools:
-        installed_tools = {name: args.install_tools / "bin" / name for name in installed_tools}
-    for name, tool in installed_tools.items():
-        shutil.copy2(tool, output / name)
+    installed_lld = (args.install_tools or llvm) / "bin/ld.lld"
+    shutil.copy2(installed_lld, output / "ld.lld")
     pins = json.loads(args.pins.read_text())
     manifest = {
         "schema": 1,
@@ -587,16 +582,13 @@ def main():
         "tools": {
             "clang": subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0],
             "ld.lld": subprocess.check_output([str(lld), "--version"], text=True).strip(),
-            # The linker every kit line runs: its executable and the LLVM library it loads.
             "ld.lld.sha256": sha256(lld),
-            **{f"{name}.sha256": sha256(path) for name, path in archive_tools.items()},
-            "libLLVM.sha256": sha256(next(llvm.glob("lib/libLLVM.so.*"))),
         },
         "sources": pins,
         "targets": {},
     }
     if args.install_tools:
-        manifest["installed_tools"] = {name: sha256(path) for name, path in installed_tools.items()}
+        manifest["installed_tools"] = {"ld.lld": sha256(installed_lld)}
     abilists = Abilists(args.abilists.read_bytes())
     with tempfile.TemporaryDirectory(prefix="hirsel-link-kit-") as scratch:
         scratch = Path(scratch)

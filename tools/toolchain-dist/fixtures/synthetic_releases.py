@@ -37,8 +37,6 @@ if os.environ.get("SYNTHETIC_SELECTION"):
 if sys.argv[1:] == ["--version"]:
     if {smoke_failure!r}:
         sys.exit("synthetic smoke failure")
-    if not (root / "lib/libLLVM.so").is_file():
-        sys.exit("hirsel: error while loading shared libraries: libLLVM.so")
     print("hirsel " + version)
     print("compiler synthetic-release-fixture")
     print("docs https://hirsel.ai")
@@ -106,7 +104,9 @@ def fixture_host(product, target):
              for role in product["host_payload"].values() for path, kind in role.items()}
     files.update(store_companions(target))
     files.update({row["path"]: 0o644 for row in rows})
-    files.update({helper: 0o755, link: 0o644, kit: 0o644, product["hosts"][target]["llvm_library"]: 0o644})
+    files.update({helper: 0o755, link: 0o644, kit: 0o644})
+    if target == "aarch64-apple-darwin":
+        files.update({"bin/llvm-ar": 0o755, product["hosts"][target]["llvm_library"]: 0o644})
     return host_inventory(product, target, files, registration, recipe), registration, files, recipe
 
 
@@ -158,8 +158,6 @@ def write_release(directory, version, targets=None, *, reported_version=None,
                 member(name, b"#!/bin/sh\nexit 0\n", 0o755)
             member("link/kit/SYNTHETIC", b"SYNTHETIC old-installer fixture\n", 0o664)
             member("compute/compute-rt.a", b"SYNTHETIC old-installer fixture\n")
-            member("lib/libLLVM.so.23", b"SYNTHETIC LLVM\n")
-            _link(archive, "lib/libLLVM.so", "libLLVM.so.23")
             if target == "aarch64-apple-darwin":
                 kit = "libexec/hirsel/darwin-foreign"
                 member(f"{kit}/darwin-cc", b"#!/bin/sh\nexit 0\n", 0o755)

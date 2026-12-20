@@ -1753,8 +1753,8 @@ in its own process, and the server keeps serving. A server re-reads its executab
 request, refuses the request and exits once the file holds another
 toolchain or is gone.
 
-A tool a compiler starts for the user (`ld.lld` for compute, the link editor, `llvm-ar` and `llvm-objcopy`) runs under a limit the compiler
-sets in it, never one it inherits by accident. On Linux that is the
+The compiler sets the memory limit for tools it starts, including the link editor
+and the macOS archive tools `llvm-ar` and `llvm-objcopy`. On Linux that is the
 compiler's own memory limit (`HIRSEL_MEMORY_LIMIT`, 4G when unset), set as
 the tool's soft `RLIMIT_DATA` when it starts. On macOS the compiler's limit
 is its own allocator's arena, which a tool does not share, so a tool runs

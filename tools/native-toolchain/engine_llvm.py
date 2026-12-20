@@ -61,7 +61,9 @@ _spec.loader.exec_module(arena_run)
 
 HOSTS = hcfg.release_product()['hosts']
 TARGET = hcfg.host_target(HOSTS)
-ENGINE = Path(hcfg.query('llvm-engine', hosts=HOSTS, target=TARGET, tag=''))
+VERSION = next(line.split()[1] for line in Path(__file__).with_name('llvm-23.lock').read_text().splitlines()
+               if line.startswith('llvm_version '))
+ENGINE = Path('engine') / ('libLLVM.so.' + VERSION.rsplit('.', 1)[0])
 TREE = Path('tools/buck2/toolchains/llvm-files')
 PIN = ROOT / 'tools/buck2/toolchains/llvm-files/lib'
 CC = ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang'

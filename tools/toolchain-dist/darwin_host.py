@@ -90,7 +90,7 @@ def llvm_tree(work):
     return llvm
 
 
-def link_kit_tree(work):
+def link_kit_tree(work, llvm):
     kit = work / 'kit'
     if kit.exists():
         shutil.rmtree(kit)
@@ -100,7 +100,10 @@ def link_kit_tree(work):
     pin = json.loads((NATIVE / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
     stub = INPUTS['fetch'](pin, work / 'cache').read_text()
     row = link_kit.darwin_kit(kit, allowlists, stub, APPLE, REGISTRY)
-    link_kit.write_manifest(kit, {'targets': {TARGET: row}})
+    linker = kit / 'ld.lld'
+    shutil.copy2(llvm / 'bin/ld.lld', linker)
+    link_kit.write_manifest(kit, {'targets': {TARGET: row},
+                                 'installed_tools': {'ld.lld': link_kit.sha256(linker)}})
     return kit
 
 
@@ -122,7 +125,7 @@ def build(output, work, archives, images):
     for binary in (helper_image, retain, validator, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
     llvm = llvm_tree(work)
-    kit = link_kit_tree(work)
+    kit = link_kit_tree(work, llvm)
     scratch = work / 'install'
     if scratch.exists():
         shutil.rmtree(scratch)
@@ -136,6 +139,9 @@ def build(output, work, archives, images):
          *[option for slot, archive in archives.items() for option in (f'--{slot}', archive)],
          '--target', TARGET, '--link-kit', kit, '--exec-helper', helper_image],
         env=install, stdout=subprocess.DEVNULL)
+    for name in (LIBLLVM, 'bin/llvm-ar', 'bin/llvm-objcopy'):
+        (output / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(llvm / name, output / name)
     run([NATIVE / 'build-compute-kit', llvm, output, work / 'compute-kit',
          '--jobs', str(jobs)], cwd=ROOT)
     hcfg.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)

@@ -32,20 +32,20 @@ refuse() {
 hash() { sha256sum "$1" | cut -d' ' -f1; }
 assemble() {
     local target=$1 base=$tag-$1 name=hirsel-$tag-$1.tar.gz
-    local suffix llvm=lib/libLLVM.so.1 interp runtime path
+    local suffix interp runtime path
     case $target in
         x86_64-*) suffix=linux_x86_64; interp=/lib64/ld-linux-x86-64.so.2 ;;
         aarch64-unknown-*) suffix=linux_arm64; interp=/lib/ld-linux-aarch64.so.1 ;;
-        aarch64-apple-*) suffix=darwin_arm64; interp=; llvm=lib/libLLVM.1.dylib ;;
+        aarch64-apple-*) suffix=darwin_arm64; interp= ;;
     esac
     if [[ -n $runtimes ]]; then cp "$runtimes/libhirsel_rt_$suffix.a" runtime.a
     else printf %s "$target" >runtime.a; fi
     runtime=lib/$(hash runtime.a)/libhirsel_rt_$suffix.a
     mkdir "$base"
-    jq -cn --arg h "$target" --arg lib "$llvm" --arg rt "$runtime" --arg interp "$interp" '
+    jq -cn --arg h "$target" --arg rt "$runtime" --arg interp "$interp" '
       {version:1,target:$h,roles:{
-        assembly:(["bin/ld.lld","bin/llvm-ar","hirsel","hirsel-core-toolchain.json",$lib,$rt,
-          "link.json","link/kit/"+$h+"/stub","runtime/helper"]|sort),
+        assembly:(["bin/ld.lld","hirsel","hirsel-core-toolchain.json",$rt,
+          "link.json","link/kit/"+$h+"/stub","runtime/helper"] + (if $interp == "" then ["bin/llvm-ar","lib/libLLVM.1.dylib"] else [] end) | sort),
         certificates:["libexec/hirsel/certs_host"],
         platform:["core-packages/platform-1.hpkg","hirsel","libexec/hirsel/pin_reader"],
         fleet:["core-packages/claim_rule-1.hpkg","core-packages/fleet_kernel-1.hpkg",

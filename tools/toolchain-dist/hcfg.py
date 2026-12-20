@@ -246,7 +246,7 @@ def main():
     notice.add_argument('--bundle', type=Path)
     for op in ('matrix', 'linux-matrix', 'target'):
         sub.add_parser(op)
-    for op in ('asset', 'fixture-asset', 'llvm-path', 'llvm-engine', 'assets', 'installer'):
+    for op in ('asset', 'fixture-asset', 'llvm-path', 'assets', 'installer'):
         cmd = sub.add_parser(op)
         if not op.startswith('llvm-'):
             cmd.add_argument('tag')

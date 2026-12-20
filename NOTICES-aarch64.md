@@ -66,11 +66,8 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/.hirsel-debug/*.debug` | detached debug information for the platform executables | Hirsel |
 | `libexec/hirsel/darwin-foreign/*` | Hirsel's Darwin foreign archive scripts, input pins and link stubs | Hirsel |
 | `bin/ld.lld` | the linker, a static PIE (tools/native-toolchain/build-static-lld) | native component `static_lld_aarch64`, below |
-| `bin/llvm-ar` | the static library archiver | native component `bootstrap_llvm_aarch64`, below |
-| `bin/llvm-objcopy` | the static library symbol rewriter | native component `bootstrap_llvm_aarch64`, below |
 | `compute/*` | the freestanding WebAssembly compute runtime archive and its surface | LLVM licenses under `compute/` |
 | `share/hirsel/docs/*` | the signed offline documentation and symbol index sidecar | Hirsel |
-| `lib/libLLVM.so.23.1` | the compiler's LLVM library (tools/native-toolchain/build-libllvm) | native component `engine_llvm_aarch64`, below |
 
 ## Native components
 
@@ -81,55 +78,6 @@ llvm-23.lock `static_lld_aarch64`: `ld.lld-23.1.5-elf-macho-wasm-static-pie-many
 | Source file | SHA-256 |
 |---|---|
 | `lld/LICENSE.TXT` | `f7891568956e34643eb6a0db1462db30820d40d7266e2a78063f2fe233ece5a0` |
-| `llvm/LICENSE.TXT` | `8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee` |
-| `llvm/include/llvm/Support/ConvertUTF.h` | `ec95a5b9bd32ebebde9c780833bdfc089f473ba9e9d1d7a6e0e3320b13f57c0e` |
-| `llvm/include/llvm/Support/LICENSE.TXT` | `54cbc326a78b9400065bfc5830a57fdcdaf808286d4ac35d8a9e324aa77b7241` |
-| `llvm/include/llvm/Support/MD5.h` | `a27dd8e5f9ceb72062bf0de61e9a81c21ae33e059e11ee8ca4a87ec53d7d4c1a` |
-| `llvm/include/llvm/Support/xxhash.h` | `2a5c9e06ca8ad4cbd4d0da6ba4c135e11626bf369be1490769d7bee9499c4b4b` |
-| `llvm/include/llvm/WindowsDriver/MSVCSetupApi.h` | `d4341b292369b13be4c4b3de1c7dd87bc9f79d3aa25eb80a632d742e20da44a8` |
-| `llvm/lib/Passes/PassBuilderPipelines.cpp` | `b9c1d966a530d87054513e6dddda3b78115d6e92dec421753df4a07f0c713fa0` |
-| `llvm/lib/Support/BLAKE3/CMakeLists.txt` | `893c4edb261e2974a569af7d0333ab9610a1017782dab4716044e0668a4bee01` |
-| `llvm/lib/Support/BLAKE3/LICENSE` | `6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e` |
-| `llvm/lib/Support/COPYRIGHT.regex` | `0424e57d4303164dc59a8509c20dae0518b853692e5c2b0e98b11816fdbc97c7` |
-| `llvm/lib/Support/ConvertUTF.cpp` | `bdbbdf159f5dda86bf70faa4be49f810a01c9e4c4f866889aedf2eec1efcd798` |
-| `llvm/lib/Support/MD5.cpp` | `7b7e82f5508a7d5551b78a1140b1d6aa9cba87282168219743cb6377cd5f9acd` |
-| `llvm/lib/Support/UnicodeNameToCodepointGenerated.cpp` | `36d0880990bab4f512d943df0225080c1cd68d7c5721da2f50fac7346083e48c` |
-| `llvm/lib/Support/regcomp.c` | `7f930ec43f21e591d6d2fc814b4557d597a2146b2c64c16ae7aff255f28d9a0c` |
-| `llvm/lib/Support/regengine.inc` | `cfbc4a3fbf0d7e7dc806d3f68e4b3f3042cdce6306ffc22e6f62b232ca1efe6a` |
-| `llvm/lib/Support/regerror.c` | `438f947e063eb351ed2830c384b8451a66a1caecfb36758f1c4395527c6bbf24` |
-| `llvm/lib/Support/regex2.h` | `ce6f38306170673c9bda3a5d2d638e7af858662d388e0b3884372677998fb7dd` |
-| `llvm/lib/Support/regex_impl.h` | `90cf33f4d2c50f516b669e8d17310e94f9241eb33b3ca2098478c41dab130f52` |
-| `llvm/lib/Support/regexec.c` | `b26ab983413177c81034ad4dfa66280697fc304a8b27d15b5eb7bf1955cb9745` |
-| `llvm/lib/Support/regfree.c` | `cab827cecccf9f9446f1b1990b7ad5ae3ba930ba004c3ea04daed5753ce4557d` |
-| `llvm/lib/Support/regstrlcpy.c` | `b717e3355fdca040c161a7a179de9db1c9253da6519e60b77a074cbf5f7d423f` |
-| `llvm/lib/Support/regutils.h` | `80606b2d8f0f063b9ddaa7b909fc1ef9c344807f22fd2f3a8cb4187f88734ac3` |
-| `llvm/lib/Support/rpmalloc/README.md` | `1eacd60371e6b992dcb861860755698bc79182478ed64d5899c6ab7bb38b1554` |
-| `llvm/lib/Support/xxhash.cpp` | `699389b388a56d0caf330bb872739b2e23d51a22b7e2f758f2c11fac9936752d` |
-| `llvm/lib/Transforms/Utils/LowerCommentStringPass.cpp` | `32efac8529ff3b355a215f5df6df7b3de6bdc470f45144ed8aca0ac0f4f1929d` |
-| `llvm/lib/Transforms/Utils/SCCPSolver.cpp` | `db491fca6872d48e1b7bf86a21e9f2644f8e6c1681c33643126c507d7d59d30b` |
-
-### `bin/llvm-ar`
-
-llvm-23.lock `bootstrap_llvm_aarch64`: `llvm-23.1.5-bootstrap-manylinux_2_28-aarch64.tar.xz`, 38138256 bytes, SHA-256 `5f8619381bb7bb462c533cb80b6efdbc5c9a0245a1dbd7970a86e63d39f71ce5`. Built from https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz (SHA-256 `51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5`), whose notices follow. Runtimes linked statically: . The archive tools load the shipped LLVM library and the system C and C++ libraries.
-
-| Source file | SHA-256 |
-|---|---|
-| `llvm/LICENSE.TXT` | `8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee` |
-
-### `bin/llvm-objcopy`
-
-llvm-23.lock `bootstrap_llvm_aarch64`: `llvm-23.1.5-bootstrap-manylinux_2_28-aarch64.tar.xz`, 38138256 bytes, SHA-256 `5f8619381bb7bb462c533cb80b6efdbc5c9a0245a1dbd7970a86e63d39f71ce5`. Built from https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz (SHA-256 `51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5`), whose notices follow. Runtimes linked statically: . The archive tools load the shipped LLVM library and the system C and C++ libraries.
-
-| Source file | SHA-256 |
-|---|---|
-| `llvm/LICENSE.TXT` | `8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee` |
-
-### `lib/libLLVM.so.23.1`
-
-llvm-23.lock `engine_llvm_aarch64`: `libLLVM-23.1.5-engine-bolt-manylinux_2_28-aarch64.so`, 157396832 bytes, SHA-256 `f87f165e94e61696801ba562f49f1d96d4cac5aa9bfc5e2b0584958925ea1b08`. Built from https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz (SHA-256 `51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5`), whose notices follow. Runtimes linked statically: glibc, gcc. Linked by clang and lld in manylinux_2_28 against AlmaLinux's glibc and GCC Toolset 14. These notices cover the startup objects and the libgcc, libstdc++ and libc_nonshared parts linked into the library.
-
-| Source file | SHA-256 |
-|---|---|
 | `llvm/LICENSE.TXT` | `8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee` |
 | `llvm/include/llvm/Support/ConvertUTF.h` | `ec95a5b9bd32ebebde9c780833bdfc089f473ba9e9d1d7a6e0e3320b13f57c0e` |
 | `llvm/include/llvm/Support/LICENSE.TXT` | `54cbc326a78b9400065bfc5830a57fdcdaf808286d4ac35d8a9e324aa77b7241` |
@@ -178,7 +126,7 @@ AlmaLinux 8.10 in manylinux_2_28 gcc-toolset-14-gcc and gcc-toolset-14-libstdc++
 
 ### glibc
 
-AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53. Corresponding source: https://vault.almalinux.org/8.10/BaseOS/Source/Packages/glibc-2.28-251.el8_10.53.src.rpm. See tools/native-toolchain/build-static-lld and build-libllvm for rebuilding and relinking the components.
+AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53. Corresponding source: https://vault.almalinux.org/8.10/BaseOS/Source/Packages/glibc-2.28-251.el8_10.53.src.rpm. See tools/native-toolchain/build-static-lld for rebuilding the linker.
 
 | Text | From | SHA-256 |
 |---|---|---|
@@ -464,16 +412,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "path": "bin/ld.lld"
   },
   {
-   "contents": "the static library archiver",
-   "native": "bootstrap_llvm_aarch64",
-   "path": "bin/llvm-ar"
-  },
-  {
-   "contents": "the static library symbol rewriter",
-   "native": "bootstrap_llvm_aarch64",
-   "path": "bin/llvm-objcopy"
-  },
-  {
    "contents": "the freestanding WebAssembly compute runtime archive and its surface",
    "notice_dir": "compute",
    "path": "compute/*"
@@ -481,11 +419,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the signed offline documentation and symbol index sidecar",
    "path": "share/hirsel/docs/*"
-  },
-  {
-   "contents": "the compiler's LLVM library (tools/native-toolchain/build-libllvm)",
-   "native": "engine_llvm_aarch64",
-   "path": "lib/libLLVM.so.23.1"
   }
  ],
  "host_runtimes": {
@@ -523,7 +456,7 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   "glibc": {
    "distribution": "AlmaLinux 8.10 in manylinux_2_28",
    "package": "glibc-devel and glibc-static",
-   "source": "Corresponding source: https://vault.almalinux.org/8.10/BaseOS/Source/Packages/glibc-2.28-251.el8_10.53.src.rpm. See tools/native-toolchain/build-static-lld and build-libllvm for rebuilding and relinking the components.",
+   "source": "Corresponding source: https://vault.almalinux.org/8.10/BaseOS/Source/Packages/glibc-2.28-251.el8_10.53.src.rpm. See tools/native-toolchain/build-static-lld for rebuilding the linker.",
    "texts": [
     {
      "path": "tools/toolchain-dist/licenses/almalinux-glibc/COPYING",
@@ -605,166 +538,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
      "path": "lld/LICENSE.TXT",
      "sha256": "f7891568956e34643eb6a0db1462db30820d40d7266e2a78063f2fe233ece5a0"
     },
-    {
-     "path": "llvm/LICENSE.TXT",
-     "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"
-    },
-    {
-     "path": "llvm/include/llvm/Support/ConvertUTF.h",
-     "sha256": "ec95a5b9bd32ebebde9c780833bdfc089f473ba9e9d1d7a6e0e3320b13f57c0e"
-    },
-    {
-     "path": "llvm/include/llvm/Support/LICENSE.TXT",
-     "sha256": "54cbc326a78b9400065bfc5830a57fdcdaf808286d4ac35d8a9e324aa77b7241"
-    },
-    {
-     "path": "llvm/include/llvm/Support/MD5.h",
-     "sha256": "a27dd8e5f9ceb72062bf0de61e9a81c21ae33e059e11ee8ca4a87ec53d7d4c1a"
-    },
-    {
-     "path": "llvm/include/llvm/Support/xxhash.h",
-     "sha256": "2a5c9e06ca8ad4cbd4d0da6ba4c135e11626bf369be1490769d7bee9499c4b4b"
-    },
-    {
-     "path": "llvm/include/llvm/WindowsDriver/MSVCSetupApi.h",
-     "sha256": "d4341b292369b13be4c4b3de1c7dd87bc9f79d3aa25eb80a632d742e20da44a8"
-    },
-    {
-     "path": "llvm/lib/Passes/PassBuilderPipelines.cpp",
-     "sha256": "b9c1d966a530d87054513e6dddda3b78115d6e92dec421753df4a07f0c713fa0"
-    },
-    {
-     "path": "llvm/lib/Support/BLAKE3/CMakeLists.txt",
-     "sha256": "893c4edb261e2974a569af7d0333ab9610a1017782dab4716044e0668a4bee01"
-    },
-    {
-     "path": "llvm/lib/Support/BLAKE3/LICENSE",
-     "sha256": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e"
-    },
-    {
-     "path": "llvm/lib/Support/COPYRIGHT.regex",
-     "sha256": "0424e57d4303164dc59a8509c20dae0518b853692e5c2b0e98b11816fdbc97c7"
-    },
-    {
-     "path": "llvm/lib/Support/ConvertUTF.cpp",
-     "sha256": "bdbbdf159f5dda86bf70faa4be49f810a01c9e4c4f866889aedf2eec1efcd798"
-    },
-    {
-     "path": "llvm/lib/Support/MD5.cpp",
-     "sha256": "7b7e82f5508a7d5551b78a1140b1d6aa9cba87282168219743cb6377cd5f9acd"
-    },
-    {
-     "path": "llvm/lib/Support/UnicodeNameToCodepointGenerated.cpp",
-     "sha256": "36d0880990bab4f512d943df0225080c1cd68d7c5721da2f50fac7346083e48c"
-    },
-    {
-     "path": "llvm/lib/Support/regcomp.c",
-     "sha256": "7f930ec43f21e591d6d2fc814b4557d597a2146b2c64c16ae7aff255f28d9a0c"
-    },
-    {
-     "path": "llvm/lib/Support/regengine.inc",
-     "sha256": "cfbc4a3fbf0d7e7dc806d3f68e4b3f3042cdce6306ffc22e6f62b232ca1efe6a"
-    },
-    {
-     "path": "llvm/lib/Support/regerror.c",
-     "sha256": "438f947e063eb351ed2830c384b8451a66a1caecfb36758f1c4395527c6bbf24"
-    },
-    {
-     "path": "llvm/lib/Support/regex2.h",
-     "sha256": "ce6f38306170673c9bda3a5d2d638e7af858662d388e0b3884372677998fb7dd"
-    },
-    {
-     "path": "llvm/lib/Support/regex_impl.h",
-     "sha256": "90cf33f4d2c50f516b669e8d17310e94f9241eb33b3ca2098478c41dab130f52"
-    },
-    {
-     "path": "llvm/lib/Support/regexec.c",
-     "sha256": "b26ab983413177c81034ad4dfa66280697fc304a8b27d15b5eb7bf1955cb9745"
-    },
-    {
-     "path": "llvm/lib/Support/regfree.c",
-     "sha256": "cab827cecccf9f9446f1b1990b7ad5ae3ba930ba004c3ea04daed5753ce4557d"
-    },
-    {
-     "path": "llvm/lib/Support/regstrlcpy.c",
-     "sha256": "b717e3355fdca040c161a7a179de9db1c9253da6519e60b77a074cbf5f7d423f"
-    },
-    {
-     "path": "llvm/lib/Support/regutils.h",
-     "sha256": "80606b2d8f0f063b9ddaa7b909fc1ef9c344807f22fd2f3a8cb4187f88734ac3"
-    },
-    {
-     "path": "llvm/lib/Support/rpmalloc/README.md",
-     "sha256": "1eacd60371e6b992dcb861860755698bc79182478ed64d5899c6ab7bb38b1554"
-    },
-    {
-     "path": "llvm/lib/Support/xxhash.cpp",
-     "sha256": "699389b388a56d0caf330bb872739b2e23d51a22b7e2f758f2c11fac9936752d"
-    },
-    {
-     "path": "llvm/lib/Transforms/Utils/LowerCommentStringPass.cpp",
-     "sha256": "32efac8529ff3b355a215f5df6df7b3de6bdc470f45144ed8aca0ac0f4f1929d"
-    },
-    {
-     "path": "llvm/lib/Transforms/Utils/SCCPSolver.cpp",
-     "sha256": "db491fca6872d48e1b7bf86a21e9f2644f8e6c1681c33643126c507d7d59d30b"
-    }
-   ]
-  },
-  {
-   "asset": "llvm-23.1.5-bootstrap-manylinux_2_28-aarch64.tar.xz",
-   "lock": "bootstrap_llvm_aarch64",
-   "note": "The archive tools load the shipped LLVM library and the system C and C++ libraries.",
-   "path": "bin/llvm-ar",
-   "sha256": "5f8619381bb7bb462c533cb80b6efdbc5c9a0245a1dbd7970a86e63d39f71ce5",
-   "size": 38138256,
-   "source": {
-    "sha256": "51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5",
-    "url": "https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz"
-   },
-   "static": [],
-   "texts": [
-    {
-     "path": "llvm/LICENSE.TXT",
-     "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"
-    }
-   ]
-  },
-  {
-   "asset": "llvm-23.1.5-bootstrap-manylinux_2_28-aarch64.tar.xz",
-   "lock": "bootstrap_llvm_aarch64",
-   "note": "The archive tools load the shipped LLVM library and the system C and C++ libraries.",
-   "path": "bin/llvm-objcopy",
-   "sha256": "5f8619381bb7bb462c533cb80b6efdbc5c9a0245a1dbd7970a86e63d39f71ce5",
-   "size": 38138256,
-   "source": {
-    "sha256": "51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5",
-    "url": "https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz"
-   },
-   "static": [],
-   "texts": [
-    {
-     "path": "llvm/LICENSE.TXT",
-     "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"
-    }
-   ]
-  },
-  {
-   "asset": "libLLVM-23.1.5-engine-bolt-manylinux_2_28-aarch64.so",
-   "lock": "engine_llvm_aarch64",
-   "note": "Linked by clang and lld in manylinux_2_28 against AlmaLinux's glibc and GCC Toolset 14. These notices cover the startup objects and the libgcc, libstdc++ and libc_nonshared parts linked into the library.",
-   "path": "lib/libLLVM.so.23.1",
-   "sha256": "f87f165e94e61696801ba562f49f1d96d4cac5aa9bfc5e2b0584958925ea1b08",
-   "size": 157396832,
-   "source": {
-    "sha256": "51f5bf7d7af1c72e1b16eb48bf14872a6e7bf6be0dc3d3b5d6a04386e70e88d5",
-    "url": "https://github.com/hirsel-lang/hirsel/releases/download/toolchain-llvm-23.1.5/llvm-project-23.1.5.src.tar.xz"
-   },
-   "static": [
-    "glibc",
-    "gcc"
-   ],
-   "texts": [
     {
      "path": "llvm/LICENSE.TXT",
      "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"

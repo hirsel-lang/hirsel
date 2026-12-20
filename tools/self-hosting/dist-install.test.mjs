@@ -73,8 +73,8 @@ function release(version) {
         writeFileSync(path, contents, {mode})
     }
     const roles = {
-        assembly: ['bin/ld.lld', 'bin/llvm-ar', 'hirsel', 'hirsel-core-toolchain.json',
-            'lib/libLLVM.so.1', 'link.json', `link/kit/${host}/stub`, 'runtime/helper', 'runtime/runtime.a'],
+        assembly: ['bin/ld.lld', 'hirsel', 'hirsel-core-toolchain.json',
+            'link.json', `link/kit/${host}/stub`, 'runtime/helper', 'runtime/runtime.a'],
         certificates: ['libexec/hirsel/certs_host'],
         platform: ['core-packages/platform-1.hpkg', 'hirsel', 'libexec/hirsel/pin_reader'],
         fleet: ['core-packages/claim_rule-1.hpkg', 'core-packages/fleet_kernel-1.hpkg',

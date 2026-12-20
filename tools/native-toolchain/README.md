@@ -20,26 +20,46 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
   `bin/ld.lld` (the lock's `static_lld` record). See below.
 - `darwin/<library>.symbols` and `linux/<library>.symbols`: the audited FFI-3 imports
   for each supported library. See Link kit.
-- `build-libllvm DIR ARTIFACTS`, `engine_llvm.py`, `engine_guard.py`: build the compiler's engine libLLVM
-  (the lock's `engine_llvm` record) and guard it. See below.
+- `build-libllvm DIR ARTIFACTS`, `engine_llvm.py`, `engine_guard.py` build and
+  measure the historical compiler engine against its pinned workloads.
+
+## LLVM dependencies by consumer
+
+Linux rows cover x86-64 and AArch64 unless specified. The Linux release
+inventory requires `bin/ld.lld` even for a program that never starts it.
+The compiler installs the linker's digest from `installed_tools` for a
+cross-built host or `tools` for a local one. No Linux assembly role, link
+recipe or product cache key requires an engine library or archive tools.
+
+| Consumer and target | LLVM tools and shared libraries | Inputs and outputs |
+|---|---|---|
+| Direct compilation and execution, Linux | No LLVM process or library | The compiler fills the target shell using its descriptor. The executable runs with the target system ABI. |
+| Direct shell producer, Linux | `ld.lld -r`, `llvm-objcopy` and the GCC driver with LLD | Combines runtime objects, fixes loader sections and links the Network, Sim and Exec shells. The compiler emits descriptors. |
+| Direct shell producer, Darwin arm64 | `llvm-ar`, `llvm-nm`, `llvm-objdump` and `ld64.lld` | Builds archives with slot veneers, checks exports, relocations and imports against libSystem stubs. |
+| Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
+| Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
+| macOS arm64 host | `ld.lld`, `llvm-ar` and `llvm-objcopy` load `@rpath/libLLVM.23.1.dylib`. System `codesign` checks signatures. | The host kit retains the signed tools and dylib, runtime archives and text stubs. |
+| Linux link kit producer | Bootstrap Clang, `llvm-ar` and `llvm-readelf` load stock libLLVM. Static LLD loads none. | Produces the ABI stubs, CRT objects, unwind archives and link manifest. Only the linker ships as a tool. |
+| Linux link recipes including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
+| Darwin foreign archive producer, Linux and macOS | Private pinned Clang, `llvm-ar`, `llvm-objcopy` and LLD with the host's tool libraries | `darwin/prepare-inputs.py` stages headers and tools separately. `foreign-archive.sh` links, limits exports and archives the object. |
+| Empty shell bootstrap, Linux x86-64 | Bootstrap Clang and `llvm-readelf` with stock libLLVM, static `ld.lld` | Builds and checks libc stubs, then links the CRT and empty shell. |
+| Fresh compiler driver rebuild, Linux x86-64 | No LLVM tool or shared library | The installed compiler and shell rebuild the driver from Hirsel sources. |
+| SDK and runtime archive producers, desktop targets | `llvm-ar`, `llvm-nm`, `llvm-objdump`, Clang and `llvm-objcopy` where required. The Linux SDK uses GNU objcopy. | Package objects and ABI sections, inspect members, check imports and exports. |
+| Pack host, precompiler and profiler producers | Clang, LLD, `llvm-nm`, `llvm-ar` and objcopy variants by target | Build helper images, rewrite entry symbols and inspect native sections. |
+| Wasm32 compute kit producer | Pinned Clang, `ld.lld -flavor wasm -r` and `llvm-ar` | Builds `compute-rt.a` from bitcode and checks it against its surface. Module links use the installed linker. |
+| Engine profiling and qualification, Linux | Instrumented, reference and optimized libLLVM, `llvm-profdata`, plus BOLT on x86-64 | Measures a historical compiler against the training and held-out programs. These assets stay with the producer. |
 
 ## Freestanding compute compiler tools
 
 The distribution build installs the compute runtime archive `compute-rt.a` and
-its surface `compute-rt.json` under `PREFIX/compute`. Compute lowers through the
-compiler's own LLVM and links with the installation's `bin/ld.lld -flavor wasm`.
-The native and Compute links share the pinned executable. On Darwin its
-installed libLLVM dylib also contributes to the Compute toolchain identity.
-
-To stage the Compute inputs in a prefix that already contains the native
-linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WORK`,
-where LLVM_PREFIX holds the pinned clang that builds the runtime. The kit is the
-same on every host. It builds and audits the runtime from the locked LLVM
-source.
+its surface `compute-rt.json` under `PREFIX/compute`. Module links use
+`bin/ld.lld -flavor wasm`. To stage the inputs in a prefix that already has
+the linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WORK`.
+`LLVM_PREFIX` holds the pinned build tools.
 
 ## Static ld.lld
 
-The distributed `static_lld` pin contains the ELF and Mach-O ports.
+The distributed `static_lld` pin contains the ELF, Mach-O and Wasm ports.
 The current `build-static-lld` recipe builds the ELF, Mach-O and Wasm ports
 from the locked source archive with `lld-ports.patch`. It enables the X86,
 AArch64 and WebAssembly targets and builds Release without assertions,
@@ -141,13 +161,9 @@ The ARM guard loads the retained Debian Snapshot libLLVM 23.1.5-1 with its
 pinned libxml2 and Z3 on Ubuntu 24.04. The x86 guard uses its original retained
 apt.llvm.org package.
 
-The bootstrap places the stock library in the tree's `lib/` and the optimized
-library in its `engine/`. The compiler's RPATH selects the engine while clang
-and the LLVM tools select the stock library. The installation ships the
-engine, the static linker, and the dynamic inputs of the pinned link kit.
-
-A Linux host takes the kit's static linker for all targets, including
-`aarch64-apple-darwin`.
+The guard's build tree places the stock library in `lib/` for Clang and
+the LLVM tools. Its historical compiler loads the optimized library from
+`engine/`. Neither directory is needed by the Linux Direct compiler.
 
 ## Linux ARM64 producer inputs
 
@@ -171,8 +187,8 @@ pinned source by `build-libllvm-darwin DIR` on an Apple Silicon Mac with the
 Xcode command line tools, cmake and ninja. It holds `lib/libLLVM.23.1.dylib`
 (named `@rpath/libLLVM.23.1.dylib`, no search path of its own), its
 `libLLVM-23.dylib` alias, `bin/ld.lld` with the ELF and Mach-O ports of lld,
-`bin/llvm-config`, `bin/llvm-ar` and `bin/llvm-objdump` (the bridge build
-scripts' archiver and LC_UUID reader), and the `llvm` and `llvm-c` headers.
+`bin/llvm-config`, `bin/llvm-ar`, `bin/llvm-objcopy`, `bin/llvm-objdump` and
+the `llvm` and `llvm-c` headers.
 Each tool loads the dylib through its one search path, `@loader_path/../lib`, so the
 installer can copy `bin/ld.lld` and `lib/libLLVM.23.1.dylib` from this prefix
 into an installation unchanged. The build is a plain Release (no profile, LTO
@@ -233,7 +249,7 @@ and default versions, cross-checked against abilists; `crtbeginS.o`/`crtendS.o`
 from compiler-rt's `crtbegin.c`/`crtend.c`; and a static `libunwind.a` built with
 LLVM's own static configuration against the 2.28 headers. `manifest.json`
 records each file's SHA-256, source and flags, the clang and lld versions and
-the SHA-256 of `ld.lld` and libLLVM; `digest` (the manifest's SHA-256) is the
+the SHA-256 of `ld.lld`; `digest` (the manifest's SHA-256) is the
 kit's identity and enters every build ID. The runtime archive's own
 `compiler_builtins` provides every compiler builtin, and the kit supplies the C unwind personality for static glibc.
 

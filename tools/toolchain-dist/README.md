@@ -1,6 +1,6 @@
 # Distribution compiler experiments
 
-`product.hcfg` declares the published hosts and their LLVM library paths, the
+`product.hcfg` declares the published hosts, the macOS linker library, the
 supported runtime targets and feature variants, and the installed helper
 entries and socket names. Stage each host's `hirsel-install-<target>` worker and
 `hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/hcfg.py installer
@@ -267,13 +267,14 @@ The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
 Regenerate both with `python3 tools/toolchain-dist/hcfg.py notices --write`.
 Add `--bundle DIR` to check a local installation before writing its record.
 
-`notice-sources.json` assigns each shipped file to one class. It names the
-LLVM library, linker and archive tool pins in `tools/native-toolchain/llvm-23.lock`.
+`notice-sources.json` assigns each shipped file to one class. Linux ships the
+static linker from `tools/native-toolchain/llvm-23.lock`. macOS uses the Darwin
+tools pin for the linker, shared library and archive tools.
 The generator checks the LLVM source archive against `source_sha256` and retains
 the upstream license and copyright-bearing files selected by `native_text_rule`.
 Set `HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
-the download under `$XDG_CACHE_HOME/hirsel/llvm-source`. The same cache
-holds the pinned archives used to check the installed LLVM tools.
+the download under `$XDG_CACHE_HOME/hirsel/llvm-source`. Linux checks the
+installed linker directly against its host pin.
 The C and C++ runtime notices for the host and link kit live in `licenses/`.
 
 Run `python3 tools/toolchain-dist/hcfg.py notices --check` to check the declared
