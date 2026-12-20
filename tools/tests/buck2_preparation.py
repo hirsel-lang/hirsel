@@ -347,6 +347,20 @@ class Preparation(unittest.TestCase):
             self.assertTrue((helpers / 'linux-arm64/libexec/hirsel/prof').is_file())
             self.assertTrue((helpers / 'darwin-arm64/libexec/hirsel/store_retain').is_file())
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'desktop builder')
+    def test_native_prepare_without_a_bootstrap_compiler_skips_the_helpers(self):
+        # A fresh CI runner has no ~/.hirsel; staging must not stop preparation.
+        import prepare
+
+        root = self.directory()
+        native = root / 'tools/buck2/toolchains/hirsel-native'
+        with patch.object(prepare, 'ROOT', root), patch.dict(os.environ, {'HOME': str(root), 'CI': 'true'}, clear=True), \
+             patch.object(prepare, 'prepare_native_cli', return_value=native / 'hirsel'), \
+             patch.object(prepare.subprocess, 'run') as run, patch('builtins.print'):
+            self.assertEqual(prepare.main(['--native-only']), 0)
+            run.assert_not_called()
+            self.assertFalse((root / 'tools/buck2/toolchains/hirsel-helpers').exists())
+
     def test_old_seed_reads_protocol_in_private_source_view_only(self):
         import prepare
         from tools.compiler_cycle import cache

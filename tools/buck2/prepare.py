@@ -145,7 +145,8 @@ def helper_inputs(native, sdk):
         'core/programs/platform/store-tool-publication.hirsel', 'tools/hirsel-precompile',
         'tools/buck2/stage-helpers.sh', 'tools/self-hosting/bootstrap_zero_rust.sh', 'tools/self-hosting/build_helpers.sh',
         *('compiler/hirsel-' + name for name in ('compiler', 'source', 'read-source', 'code-admission', 'runtime-build',
-                                                'macho-input', 'unicode-text', 'guest-eval', 'registry-check')),
+                                                'macho-input', 'unicode-text', 'guest-eval', 'registry-check',
+                                                'native-archive')),
     ]
     if sdk:
         sources.extend(['tools/prof', 'core/hosts/prof_image', 'tools/buck2/native-toolchain/link_kit.py',
@@ -161,25 +162,31 @@ def helper_inputs(native, sdk):
     for name in sorted(filter(None, files)):
         if (ROOT / name).is_file():
             include(name, ROOT / name)
-    compiler = Path(os.environ.get('HIRSEL_BOOTSTRAP') or Path.home() / '.hirsel/bin/hirsel').resolve(strict=True)
+    compiler = bootstrap_compiler().resolve(strict=True)
     include('bootstrap', compiler)
     libraries = os.environ.get('HIRSEL_BOOTSTRAP_LIBRARIES')
     if not libraries:
         package = json.loads((compiler.parent / 'hirsel-core-toolchain.json').read_text())['products']['core']
         libraries = compiler.parent / package / 'sources/core'
-    for directory in (libraries, sdk and os.environ.get('HIRSEL_DARWIN_FRAMEWORKS')):
-        if directory:
-            for path in sorted(Path(directory).rglob('*')):
-                if path.is_file():
-                    include(str(path.relative_to(directory)), path)
+    for path in sorted(Path(libraries).rglob('*')):
+        if path.is_file():
+            include(str(path.relative_to(libraries)), path)
     if sdk:
         include('libSystem.tbd', sdk)
     record = json.loads((native / 'record.json').read_text())
     return dict(compiler=record['driver_digest'], cli=record['digest'], sources=digest.hexdigest(), cross=bool(sdk))
 
 
+def bootstrap_compiler():
+    return Path(os.environ.get('HIRSEL_BOOTSTRAP') or Path.home() / '.hirsel/bin/hirsel')
+
+
 def stage_desktop_helpers(state):
     if (sys.platform, os.uname().machine) != ('linux', 'x86_64'):
+        return
+    # Only the Store receiver still needs an external compiler; an explicit HIRSEL_BOOTSTRAP must exist.
+    if 'HIRSEL_BOOTSTRAP' not in os.environ and not bootstrap_compiler().exists():
+        print(f'prepare: no {bootstrap_compiler()}; skipping desktop helpers', file=sys.stderr)
         return
     tools = ROOT / 'tools/buck2/toolchains'
     destination = tools / 'hirsel-helpers'
