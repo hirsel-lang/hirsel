@@ -163,6 +163,8 @@ fn map_hash_body(
     let count = if n <= 2 { n } else { 1u64 }
     let entry = block(mut l, count)
     l.cur = Some(entry)
+    task_stack_check(mut l)
+    key_visit(m, c, mut l, t)
     let ps = params_of(l, entry)
     let mut v: List[ir.ValueId] = list.new()
     if n <= 2 {
@@ -408,7 +410,10 @@ fn map_probe(
         branch(mut l, candidate, check_key, advance)
         l.cur = Some(check_key)
         let old = read_words(mut l, row, 0, list.len(key))
-        let Some(equal) = same_value(m, c, mut l, k, old, key) else {
+        let prior = replace(mut l.probe, true)
+        let comparison = same_value(m, c, mut l, k, old, key)
+        l.probe = prior
+        let Some(equal) = comparison else {
             return Error(ir.cat2("map key equality is outside the native subset for ", types.type_text(m, c.tys, k)))
         }
         let hit = block(mut l, 0)
@@ -753,6 +758,7 @@ fn map_remove_op(
     let v_width = words(m, c, v)
     let field: u32 = int.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
+    let hash = query_hash(m, c, mut l, k, key)
     let n = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let empty = compare(mut l, ir.Eq, types.U64, n, zero)
@@ -762,7 +768,6 @@ fn map_remove_op(
     let done = block(mut l, 1 + v_width)
     branch(mut l, empty, miss, search)
     l.cur = Some(search)
-    let hash = map_hash_call(m, c, mut l, k, key)
     let table = map_block(mut l, ptr, size)
     let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
     l.cur = Some(miss)
@@ -882,6 +887,7 @@ fn map_update_op(
     let r_width = if res_ty == types.NEVER { 0u64 } else { words(m, c, res_ty) }
     let field: u32 = int.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
+    let hash = query_hash(m, c, mut l, k, key)
     let n = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let empty = compare(mut l, ir.Eq, types.U64, n, zero)
@@ -891,7 +897,6 @@ fn map_update_op(
     let done = block(mut l, 1 + r_width)
     branch(mut l, empty, miss, search)
     l.cur = Some(search)
-    let hash = map_hash_call(m, c, mut l, k, key)
     let table = map_block(mut l, ptr, size)
     let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
     l.cur = Some(miss)
@@ -920,6 +925,7 @@ fn map_update_or_insert_op(
     f: source.syntax.ExprId,
     callee: List[ir.ValueId],
     res_ty: u32,
+    hash: ir.ValueId,
 ) -> Result[List[ir.ValueId], String] {
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
@@ -927,7 +933,6 @@ fn map_update_or_insert_op(
     let v_width = words(m, c, v)
     let field: u32 = int.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
-    let hash = map_hash_call(m, c, mut l, k, key)
     let n = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let empty = compare(mut l, ir.Eq, types.U64, n, zero)
@@ -965,6 +970,13 @@ fn map_view(
     Ok(Some(take payload))
 }
 
+fn query_hash(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, k: u32, key: List[ir.ValueId],
+) -> ir.ValueId {
+    if l.program.tasks { task_tick(mut l) }
+    map_hash_call(m, c, mut l, k, key)
+}
+
 fn map_expr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -978,7 +990,7 @@ fn map_expr(
     if op == check.MAP_OP_STRONG {
         let key = sub(m, c, mut l, receiver)?
         if l.cur == None { return Ok(None) }
-        return Ok(Some([map_hash_call(m, c, mut l, type_at(c, receiver), key)]))
+        return Ok(Some([query_hash(m, c, mut l, type_at(c, receiver), key)]))
     }
     let lookup = op == check.MAP_OP_GET || op == check.MAP_OP_CONTAINS
     let table_ty = if lookup { held_base(c, type_at(c, receiver)) } else { type_at(c, receiver) }
@@ -988,7 +1000,10 @@ fn map_expr(
     if lookup {
         let Some(table) = map_view(m, c, mut l, receiver, table_ty)? else { return Ok(None) }
         let Some(key) = map_view(m, c, mut l, m.args[first + 1].value, k)? else { return Ok(None) }
-        let got = map_access(m, c, mut l, k, v, table[0], key, list.new(), None)?
+        // The fused contains still pays for the projected call to get.
+        if op == check.MAP_OP_CONTAINS && l.program.tasks { task_tick(mut l) }
+        let hash = query_hash(m, c, mut l, k, key)
+        let got = map_access(m, c, mut l, k, v, table[0], key, list.new(), None, hash)?
         if op == check.MAP_OP_CONTAINS { return Ok(Some([got[0]])) }
         return Ok(Some(take got))
     }
@@ -1032,19 +1047,21 @@ fn map_expr(
     let update = op == check.MAP_OP_UPDATE_OR_INSERT
     let key = input_value(m, c, mut l, mut pending, m.args[first + 1].value, true, false)?
     if l.cur == None { return Ok(None) }
-    let item = input_value(m, c, mut l, mut pending, m.args[first + 2].value, true, !update)?
+    let item = input_value(m, c, mut l, mut pending, m.args[first + 2].value, true, false)?
     if update && l.cur != None {
         let f = m.args[first + 3].value
         let callee = sub(m, c, mut l, f)?
-        commit_arguments(m, c, mut l, pending)
         if l.cur == None { return Ok(None) }
-        return Ok(Some(map_update_or_insert_op(m, c, mut l, p, k, v, key, item, f, callee, type_at(c, e))?))
+        let hash = query_hash(m, c, mut l, k, key)
+        commit_arguments(m, c, mut l, pending)
+        return Ok(Some(map_update_or_insert_op(m, c, mut l, p, k, v, key, item, f, callee, type_at(c, e), hash)?))
     }
-    commit_arguments(m, c, mut l, pending)
     if l.cur == None { return Ok(None) }
+    let hash = query_hash(m, c, mut l, k, key)
+    commit_arguments(m, c, mut l, pending)
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
-    Ok(Some(map_access(m, c, mut l, k, v, ptr, key, item, Some(p))?))
+    Ok(Some(map_access(m, c, mut l, k, v, ptr, key, item, Some(p), hash)?))
 }
 
 fn map_access(
@@ -1057,13 +1074,13 @@ fn map_access(
     key: List[ir.ValueId],
     item: List[ir.ValueId],
     destination: Option[Place],
+    hash: ir.ValueId,
 ) -> Result[List[ir.ValueId], String] {
     let insert = match destination { Some(_) => true, None => false }
     let k_width = words(m, c, k)
     let v_width = words(m, c, v)
     let field: u32 = int.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
-    let hash = map_hash_call(m, c, mut l, k, key)
     let n = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let empty = compare(mut l, ir.Eq, types.U64, n, zero)
