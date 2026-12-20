@@ -1,0 +1,298 @@
+// The checked writer uses fixed-width, function-local indices. A normal
+// member numbers definitions in DFS order and tables on first reference.
+type Atom: plain =
+    Octet(u8)
+    | Bits(u64)
+    | Count(u32)
+    | Value(u32)
+    | Block(u32)
+    | Slot(u32)
+    | Address(u32)
+    | Callee(u32)
+    | Signature(u32)
+    | CallRow
+    | EdgeRow
+
+type NormalBlock {
+    fields: List[Atom],
+    calls: List[List[Atom]],
+    edges: List[List[Atom]],
+    definitions: List[u32],
+    successors: List[u32],
+    instructions: u32,
+}
+
+fn next_byte(raw: Bytes, mut at: u64) -> u8 {
+    let v = raw[at]
+    at += 1
+    v
+}
+
+fn next_id(raw: Bytes, mut at: u64) -> u32 {
+    let v: u32 = list.word_le(raw, at)
+    at += 4
+    v
+}
+
+fn normal_values(
+    raw: Bytes,
+    mut at: u64,
+    mut fields: List[Atom],
+    mut defs: List[u32],
+    define: bool,
+) {
+    let count = next_id(raw, mut at)
+    list.push(mut fields, Count(count))
+    for _ in 0u32 .. count {
+        let v = next_id(raw, mut at)
+        if define {
+            list.push(mut defs, v)
+        }
+        list.push(mut fields, Value(v))
+    }
+}
+
+fn normal_failure(raw: Bytes, mut at: u64, mut fields: List[Atom], mut successors: List[u32]) {
+    let present = next_byte(raw, mut at)
+    list.push(mut fields, Octet(present))
+    if present != 0 {
+        let target = next_id(raw, mut at)
+        list.push(mut fields, Block(target))
+        list.push(mut successors, target)
+    }
+}
+
+fn normal_call(raw: Bytes, mut at: u64, mut b: NormalBlock) -> Result[(), String] {
+    if next_byte(raw, mut at) != 0 {
+        return Error("unsupported indirect CoreIR call")
+    }
+    let target = next_id(raw, mut at)
+    let sig = next_id(raw, mut at)
+    if sig != target {
+        return Error("inconsistent direct call signature")
+    }
+    let argc = next_id(raw, mut at)
+    let mut row: List[Atom] = [Octet(0), Callee(target), Signature(sig), Count(argc)]
+    for _ in 0u32 .. argc {
+        let mode = next_byte(raw, mut at)
+        let v = next_id(raw, mut at)
+        list.push(mut row, Octet(mode))
+        list.push(
+            mut row,
+            if mode == 0 {
+                Value(v)
+            } else {
+                Address(v)
+            },
+        )
+    }
+    normal_values(raw, mut at, mut row, mut b.definitions, true)
+    normal_failure(raw, mut at, mut row, mut b.successors)
+    list.push(mut b.calls, take row)
+    list.push(mut b.fields, CallRow)
+    Ok(())
+}
+
+fn normal_instruction(raw: Bytes, mut at: u64, mut b: NormalBlock) -> Result[(), String] {
+    let t = next_byte(raw, mut at)
+    list.push(mut b.fields, Octet(t))
+    if t == 0 || (t >= 4 && t <= 10) || t == 12 || t == 18 {
+        let dst = next_id(raw, mut at)
+        list.push(mut b.definitions, dst)
+        list.push(mut b.fields, Value(dst))
+        if t == 7 || t == 8 {
+            let present = next_byte(raw, mut at)
+            list.push(mut b.fields, Octet(present))
+            if present != 0 {
+                let v = next_id(raw, mut at)
+                list.push(mut b.definitions, v)
+                list.push(mut b.fields, Value(v))
+            }
+        }
+    }
+    match t {
+        0 => {
+            list.push(mut b.fields, Bits(list.word_le(raw, at)))
+            at += 8
+        },
+        4 | 5 | 6 | 8 | 9 | 10 => {
+            if t != 9 {
+                list.push(mut b.fields, Octet(next_byte(raw, mut at)))
+            }
+            if t == 8 {
+                list.push(mut b.fields, Octet(next_byte(raw, mut at)))
+            }
+            list.push(mut b.fields, Value(next_id(raw, mut at)))
+            if t != 4 && t != 10 {
+                list.push(mut b.fields, Value(next_id(raw, mut at)))
+            }
+            if t == 9 {
+                list.push(mut b.fields, Value(next_id(raw, mut at)))
+            }
+        },
+        7 => {
+            list.push(mut b.fields, Value(next_id(raw, mut at)))
+            list.push(mut b.fields, Octet(next_byte(raw, mut at)))
+        },
+        11 | 12 | 13 | 18 => {
+            list.push(mut b.fields, Address(next_id(raw, mut at)))
+            if t == 12 {
+                list.push(mut b.fields, Octet(next_byte(raw, mut at)))
+            }
+            if t == 13 {
+                list.push(mut b.fields, Value(next_id(raw, mut at)))
+            }
+        },
+        14 | 15 => list.push(mut b.fields, Slot(next_id(raw, mut at))),
+        17 => normal_call(raw, mut at, mut b)?,
+        37 | 49 | 50 => (),
+        _ => return Error("unsupported checked CoreIR instruction \(t)"),
+    }
+    if t == 4 || t == 5 || t == 11 || t == 37 || t == 49 {
+        normal_failure(raw, mut at, mut b.fields, mut b.successors)
+    }
+    Ok(())
+}
+
+fn normal_edge(raw: Bytes, mut at: u64, mut b: NormalBlock) {
+    let target = next_id(raw, mut at)
+    list.push(mut b.successors, target)
+    let mut row: List[Atom] = [Block(target)]
+    normal_values(raw, mut at, mut row, mut b.definitions, false)
+    list.push(mut b.edges, take row)
+    list.push(mut b.fields, EdgeRow)
+}
+
+fn normal_block(raw: Bytes) -> Result[NormalBlock, String] {
+    let mut b = NormalBlock(
+        fields: [],
+        calls: [],
+        edges: [],
+        definitions: [],
+        successors: [],
+        instructions: 0,
+    )
+    let mut at = 0u64
+    normal_values(raw, mut at, mut b.fields, mut b.definitions, true)
+    let count = next_id(raw, mut at)
+    b.instructions = count
+    list.push(mut b.fields, Count(count))
+    for _ in 0u32 .. count {
+        normal_instruction(raw, mut at, mut b)?
+    }
+    let term = next_byte(raw, mut at)
+    list.push(mut b.fields, Octet(term - 64))
+    match term {
+        64 => normal_edge(raw, mut at, mut b),
+        65 => {
+            list.push(mut b.fields, Value(next_id(raw, mut at)))
+            normal_edge(raw, mut at, mut b)
+            normal_edge(raw, mut at, mut b)
+        },
+        67 => normal_values(raw, mut at, mut b.fields, mut b.definitions, false),
+        68 | 70 => (),
+        _ => return Error("unsupported CoreIR terminator \(term)"),
+    }
+    if at != list.len(raw) {
+        return Error("trailing checked block operands")
+    }
+    Ok(take b)
+}
+
+type Numbering {
+    order: List[u32],
+    ids: Map[u32, u32],
+}
+
+fn numbering() -> Numbering {
+    Numbering(order: [], ids: map.new())
+}
+
+fn number_row(mut n: Numbering, row: u32) -> u32 {
+    if let Some(id) = map.get(n.ids, row) {
+        return clone(id)
+    }
+    let id: u32 = int.narrow(list.len(n.order))
+    map.insert(mut n.ids, row, id)
+    list.push(mut n.order, row)
+    id
+}
+
+type Plan {
+    blocks: Numbering,
+    values: Numbering,
+    slots: Numbering,
+    addresses: Numbering,
+    functions: Numbering,
+    calls: u32,
+    edges: u32,
+    insts: u64,
+}
+
+fn plan_blocks(w: Writer, mut p: Plan) -> Result[List[NormalBlock], String] {
+    let mut queue: List[u32] = [0u32]
+    let mut blocks: List[NormalBlock] = []
+    while let Some(id) = list.pop(mut queue) {
+        if option.is_some(map.get(p.blocks.ids, id)) {
+            continue
+        }
+        let _ = number_row(mut p.blocks, id)
+        let b = normal_block(w.blocks[int.widen(id)])?
+        for v in b.definitions {
+            let _ = number_row(mut p.values, v)
+        }
+        let mut i = list.len(b.successors)
+        while i > 0 {
+            i -= 1
+            list.push(mut queue, b.successors[i])
+        }
+        p.insts += int.widen(b.instructions)
+        list.push(mut blocks, take b)
+    }
+    Ok(take blocks)
+}
+
+fn emit_fields(
+    mut out: Bytes,
+    fields: List[Atom],
+    mut p: Plan,
+    signatures: List[u32],
+) -> Result[(), String] {
+    for atom in fields {
+        match atom {
+            Octet(b) => list.push(mut out, b),
+            Bits(n) => list.put_word_le(mut out, n),
+            Count(n) => index_v14(mut out, n),
+            Value(id) => {
+                let Some(v) = map.get(p.values.ids, id) else {
+                    return Error("undefined CoreIR value")
+                }
+                index_v14(mut out, v)
+            },
+            Block(id) => {
+                let Some(b) = map.get(p.blocks.ids, id) else {
+                    return Error("missing CoreIR successor")
+                }
+                index_v14(mut out, b)
+            },
+            Slot(id) => index_v14(mut out, number_row(mut p.slots, id)),
+            Address(id) => index_v14(mut out, number_row(mut p.addresses, id)),
+            Callee(id) => index_v14(mut out, number_row(mut p.functions, id)),
+            Signature(id) => {
+                let Some(k) = map.get(p.functions.ids, id) else {
+                    return Error("missing CoreIR callee")
+                }
+                index_v14(mut out, signatures[int.widen(k)])
+            },
+            CallRow => {
+                index_v14(mut out, p.calls)
+                p.calls += 1
+            },
+            EdgeRow => {
+                index_v14(mut out, p.edges)
+                p.edges += 1
+            },
+        }
+    }
+    Ok(())
+}
