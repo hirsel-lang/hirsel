@@ -1,13 +1,15 @@
 use crate::{Digest, Failure, Result, Tag, install::valid_hex};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
+use ring::signature::{ED25519, UnparsedPublicKey};
+#[cfg(test)]
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
 pub const ENVELOPE_LIMIT: usize = 128 * 1024;
-const RECORD: &[u8] = b"hirsel.release.record.v2\0";
+pub(crate) const RECORD: &[u8] = b"hirsel.release.record.v2\0";
 const POINTER: &[u8] = b"hirsel.release.pointer.v2\0";
-const KEYS: &[u8] = b"hirsel.release.keys.v2\0";
+pub(crate) const KEYS: &[u8] = b"hirsel.release.keys.v2\0";
 const CHANNEL_AND_SERIES: &str = "channel-and-series";
 
 fn require(condition: bool, reason: &'static str) -> Result<()> {
@@ -114,7 +116,8 @@ impl Envelope {
     }
 }
 
-fn seal(domain: &[u8], key: &Ed25519KeyPair, bytes: &[u8]) -> Result<Vec<u8>> {
+#[cfg(test)]
+pub(crate) fn seal(domain: &[u8], key: &Ed25519KeyPair, bytes: &[u8]) -> Result<Vec<u8>> {
     let public = key.public_key().as_ref();
     let envelope = Envelope {
         key_id: Digest::of(public),
@@ -181,16 +184,7 @@ pub struct Trust {
 impl Trust {
     pub fn update(root: &[u8; 32], bytes: &[u8], previous_sequence: u64) -> Result<Self> {
         let raw = Envelope::read(bytes)?.open(KEYS, root)?;
-        Self::from_payload(root, &raw, previous_sequence, false)
-    }
-
-    fn from_payload(
-        root: &[u8; 32],
-        raw: &[u8],
-        previous_sequence: u64,
-        strict_scopes: bool,
-    ) -> Result<Self> {
-        let keys: Keys = parse(raw)?;
+        let keys: Keys = parse(&raw)?;
         require(
             keys.schema == 2 && keys.sequence > previous_sequence,
             "stale or unsupported key authorization",
@@ -211,14 +205,12 @@ impl Trust {
                     role: grant.role,
                     scope: grant.scope.clone(),
                 });
-            } else {
-                require(!strict_scopes, "invalid key scope")?;
             }
         }
         Ok(Self {
             sequence: keys.sequence,
             grants,
-            payload_digest: Digest::of(raw),
+            payload_digest: Digest::of(&raw),
         })
     }
 
@@ -453,6 +445,7 @@ pub struct Asset {
     pub sha256: Digest,
 }
 
+#[cfg(test)]
 impl Asset {
     pub fn verify(&self, bytes: &[u8]) -> Result<()> {
         require(
@@ -598,35 +591,6 @@ impl Pointer {
         )?;
         Ok(record)
     }
-}
-
-pub fn authorize(key: &Ed25519KeyPair, bytes: &[u8]) -> Result<Vec<u8>> {
-    require(bytes.len() <= ENVELOPE_LIMIT, "oversize release payload")?;
-    let root = key
-        .public_key()
-        .as_ref()
-        .try_into()
-        .map_err(|_| Failure::integrity("invalid root key"))?;
-    Trust::from_payload(root, bytes, 0, true)?;
-    seal(KEYS, key, bytes)
-}
-
-/// The producer has already checked the qualification evidence and asset bytes.
-/// Verify the output against the installed delegation before returning it.
-pub fn sign_record(
-    trust: &Trust,
-    key: &Ed25519KeyPair,
-    bytes: &[u8],
-    tag: &Tag,
-) -> Result<Vec<u8>> {
-    let record: Record = parse(bytes)?;
-    require(
-        record.schema == 3,
-        "new signatures require a schema 3 release record",
-    )?;
-    let envelope = seal(RECORD, key, bytes)?;
-    trust.record(&envelope, tag, None)?;
-    Ok(envelope)
 }
 
 #[cfg(test)]

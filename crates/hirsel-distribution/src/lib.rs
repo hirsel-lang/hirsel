@@ -28,19 +28,20 @@ pub mod launcher;
 mod path;
 mod release;
 pub mod selection;
-pub mod startup;
-pub mod statements;
+mod startup;
+mod statements;
+pub use statements::ENVELOPE_LIMIT;
 mod transaction;
 mod transport;
 mod tree;
 pub mod worker;
 
 use archive::{ArchiveLimits, Member, MemberKind};
-pub use install::{
-    Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path, installed_archive,
-};
-pub use release::{Channel, Digest, Status, Tag, UpgradeFacts};
-pub use transaction::{Barrier, Hooks, Locked};
+use install::{Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path};
+pub use release::Digest;
+use release::{Channel, Status, Tag, UpgradeFacts};
+use transaction::Locked;
+pub use transaction::{Barrier, Hooks};
 pub use transport::ReleaseSource;
 
 use hirsel_host_tools::envelope as hirsel_envelope;

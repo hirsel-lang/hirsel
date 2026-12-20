@@ -42,13 +42,6 @@ fn exercise(c: &Case, corpus: &Corpus, root: &[u8; 32]) -> Result<()> {
     if c.op == "keys" {
         return Trust::update(root, &input, previous).map(|_| ());
     }
-    if c.op == "authorize" {
-        use sha2::{Digest as _, Sha256};
-        let seed = Sha256::digest(b"Hirsel v2 public fixture root");
-        let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let payload = Envelope::read(&input)?.open(KEYS, root)?;
-        return authorize(&key, &payload).map(|_| ());
-    }
     let trust = Trust::update(
         root,
         corpus.inputs[c.trust.as_deref().unwrap_or("keys1")].as_bytes(),
@@ -99,7 +92,10 @@ fn signed_release_fixture_table() {
     ))
     .unwrap();
     let root = b64(&corpus.root).unwrap().try_into().unwrap();
-    for c in cases.into_iter().filter(|case| case.op != "core") {
+    for c in cases
+        .into_iter()
+        .filter(|case| !matches!(case.op.as_str(), "core" | "authorize"))
+    {
         let outcome = exercise(&c, &corpus, &root);
         match (outcome, c.expect.as_str()) {
             (Ok(()), "ok") => (),
@@ -110,7 +106,7 @@ fn signed_release_fixture_table() {
 }
 
 #[test]
-fn signer_emits_metadata_only_records_while_reader_accepts_frozen_predecessors() {
+fn reader_accepts_frozen_predecessors_and_refuses_invalid_metadata() {
     use serde_json::{Value, json};
     use sha2::{Digest as _, Sha256};
 
@@ -128,14 +124,12 @@ fn signer_emits_metadata_only_records_while_reader_accepts_frozen_predecessors()
         let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
         let valid = &corpus.record_expectations[&format!("{class}-release")];
         let tag = valid["tag"].as_str().unwrap().parse().unwrap();
-        let sign =
-            |value: &Value| sign_record(&trust, &key, &serde_json::to_vec(value).unwrap(), &tag);
+        let sign = |value: &Value| seal(RECORD, &key, &serde_json::to_vec(value).unwrap());
         let signed = sign(valid).unwrap();
         trust.record(&signed, &tag, None).unwrap();
 
         let refuse = |bad: Value| {
-            assert!(sign(&bad).is_err(), "signed {bad}");
-            let envelope = seal(RECORD, &key, &serde_json::to_vec(&bad).unwrap()).unwrap();
+            let envelope = sign(&bad).unwrap();
             assert!(
                 trust.record(&envelope, &tag, None).is_err(),
                 "accepted {bad}"
@@ -143,8 +137,7 @@ fn signer_emits_metadata_only_records_while_reader_accepts_frozen_predecessors()
         };
         let mut old = valid.clone();
         old["schema"] = json!(2);
-        assert!(sign(&old).is_err());
-        let envelope = seal(RECORD, &key, &serde_json::to_vec(&old).unwrap()).unwrap();
+        let envelope = sign(&old).unwrap();
         trust.record(&envelope, &tag, None).unwrap();
 
         let mut outcome = valid.clone();

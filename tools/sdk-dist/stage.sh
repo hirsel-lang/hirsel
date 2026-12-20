@@ -23,7 +23,7 @@ cp -RL core/net_client "$work/net_client"
 if [[ ${2:-} == hirsel-release ]]; then
     echo 'pkg_v1.Workspace(members: ["cli", "net_client", "pack-ops"])' > "$work/hirsel.hcfg"
     cp tools/sdk-dist/release.hcfg "$app/hirsel.hcfg"
-    cp tools/sdk-dist/{release,release_docs}.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
+    cp tools/sdk-dist/{release,release_sign,release_docs}.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
         tools/distribution/archive.hirsel tools/self-hosting/hirsel_install_{catalog,online,statements}.hirsel "$app/"
     (cd "$work" && "${HIRSEL:-hirsel}" lock . --offline)
     exit 0
@@ -31,7 +31,7 @@ fi
 cp -RL compiler/hirsel-macho-input "$work/"
 cat tools/sdk-dist/macho.hirsel >> "$work/hirsel-macho-input/archive.hirsel"
 echo 'pkg_v1.Workspace(members: ["cli", "release", "install", "net_client", "pack-ops", "hirsel-macho-input"])' > "$work/hirsel.hcfg"
-cp tools/sdk-dist/{cli.hcfg,archive_check.hirsel,main.hirsel,approval.hirsel,release.hirsel,release_docs.hirsel,publication.hirsel,live.hirsel,probe.hirsel,bundles.hirsel,*_laws.hirsel} "$app/"
+cp tools/sdk-dist/{cli.hcfg,archive_check.hirsel,main.hirsel,approval.hirsel,release.hirsel,release_sign.hirsel,release_docs.hirsel,publication.hirsel,live.hirsel,probe.hirsel,bundles.hirsel,*_laws.hirsel} "$app/"
 mv "$app/cli.hcfg" "$app/hirsel.hcfg"
 cp compiler/hirsel-cli-args/ed25519_core.hirsel tools/distribution/*.hirsel tools/sdk-bindings/*.hirsel \
     tools/sdk-compute/{loader,loader_laws,templates}.hirsel \
@@ -44,5 +44,5 @@ cp tools/sdk-dist/install.hcfg "$work/install/hirsel.hcfg"
 cp tools/sdk-dist/mirror.hirsel "$app"/{live,probe,ed25519_core,archive,assemble,dir_access,regular,maintenance,host,transaction,hirsel_install_catalog,hirsel_install_online,hirsel_install_statements,hirsel_install_transaction}.hirsel "$work/install/"
 mkdir "$work/release"
 cp tools/sdk-dist/release.hcfg "$work/release/hirsel.hcfg"
-cp "$app"/{release,release_docs,ed25519_core,archive,hirsel_install_catalog,hirsel_install_online,hirsel_install_statements}.hirsel "$work/release/"
+cp "$app"/{release,release_sign,release_docs,ed25519_core,archive,hirsel_install_catalog,hirsel_install_online,hirsel_install_statements}.hirsel "$work/release/"
 (cd "$work" && "${HIRSEL:-hirsel}" lock . --offline)

@@ -34,6 +34,9 @@ else
 fi
 chmod +x "$work/cc"
 args=(--frozen --target "$triple" --runtime "$work/runtime.a" --cc "$work/cc" --no-debug-bundle)
+if [[ $SDK_ARCH == x86_64 ]]; then
+    tools/sdk-dist/build-candidate.sh "$work/hirsel-candidate"
+fi
 cd "$work/source"
 "$HIRSEL" build cli "${args[@]}" -o hirsel-sdk-dist
 "$HIRSEL" build release "${args[@]}" -o hirsel-release

@@ -142,6 +142,8 @@ class Queue:
               "candidate source still embeds qualification claims in signed release records")
         check(self.git("ls-tree", commit, "--", "tools/toolchain-dist/archive_members.py"),
               "commit predates the ready-candidate packager")
+        check(self.git("ls-tree", commit, "--", "tools/sdk-dist/build-candidate.sh"),
+              "commit predates the Hirsel candidate signer")
 
     def get(self, tag):
         version_core(tag)

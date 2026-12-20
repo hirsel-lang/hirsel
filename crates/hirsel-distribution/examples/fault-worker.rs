@@ -63,14 +63,11 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(hirsel_fault_laws)]
     let (fault, args) = arm(&args).unwrap();
-    if args.first().is_some_and(|verb| verb == "candidate") {
-        return finish(qualification::candidate(&args[1..]));
-    }
     let fixture = match args.split_first() {
         Some((verb, args)) if verb == "qualify" => Fixture::explicit(args),
         _ => Err(hirsel_distribution::Failure::input(
             "qualification",
-            "expected qualify ROOT GRANTS CATALOG ASSETS -- ARGV or candidate DIR TAG PAYLOAD",
+            "expected qualify ROOT GRANTS CATALOG ASSETS -- ARGV",
         )),
     };
     #[cfg(hirsel_fault_laws)]

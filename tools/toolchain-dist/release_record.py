@@ -14,7 +14,7 @@ import tarfile
 from product import (DOCS_MAX_ENTRY_BYTES, DOCS_PREFIX, HOST_INVENTORY, host_inventory, load,
                      verify_docs_sidecar)
 
-# Keep the release producer within hirsel-distribution's admission bounds.
+# Keep the release producer within the signed catalog's admission bounds.
 MAX_HOST_ARCHIVE_BYTES = 2 << 30
 MAX_HOST_EXPANDED_BYTES = 8 << 30
 MAX_HOST_MEMBERS = 500_000

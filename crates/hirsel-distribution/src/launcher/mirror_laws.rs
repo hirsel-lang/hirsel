@@ -51,7 +51,12 @@ impl Published {
         let payload = json!({"schema": 2, "sequence": 1, "keys": [{
             "role": "record", "scope": "*", "public_key": STANDARD.encode(signer.public_key()),
         }]});
-        let grants = statements::authorize(&root, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        let grants = statements::seal(
+            statements::KEYS,
+            &root,
+            &serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
         fs::write(dir.path().join("keys.json"), &grants).unwrap();
         Self {
             catalog: Mirror::new(dir.path()).unwrap(),
@@ -80,7 +85,8 @@ impl Published {
         }))
         .unwrap();
         let trust = statements::Trust::update(&self.root, &self.grants, 0).unwrap();
-        let signed = statements::sign_record(&trust, &self.signer, &payload, &tag).unwrap();
+        let signed = statements::seal(statements::RECORD, &self.signer, &payload).unwrap();
+        trust.record(&signed, &tag, None).unwrap();
         let record = Digest::of(&payload);
         for path in [
             format!("tags/{}", tag.canonical()),
@@ -410,13 +416,7 @@ fn archive_promotion_across_interruption() {
     );
     let compiler = target.join("hirsel");
     let archive_of = |image: &Path| {
-        crate::installed_archive(
-            &compiler,
-            &image.metadata().unwrap(),
-            &target,
-            "9.1.0",
-            HOST,
-        )
+        crate::install::standalone(&compiler, &image.metadata().unwrap(), "9.1.0", HOST).ok()
     };
     assert_eq!(archive_of(&compiler), Some(Digest::of(&next.archive)));
     assert_eq!(archive_of(&home.join("bin/hirsel")), None);
@@ -519,7 +519,7 @@ fn interrupted_host_download() {
             let writer = super::lock(&home, false).unwrap().unwrap();
             let root = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
             let keys = br#"{"schema":2,"sequence":2,"keys":[]}"#;
-            let envelope = statements::authorize(&root, keys).unwrap();
+            let envelope = statements::seal(statements::KEYS, &root, keys).unwrap();
             fsx::write_record(
                 writer.state(),
                 "release-keys.json",

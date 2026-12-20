@@ -491,6 +491,9 @@ class LinuxQualificationTest(unittest.TestCase):
             )
 
             build_cmd = next(cmd for cmd, _ in invocations if cmd[0].endswith("tools/toolchain-dist/build") and "--output" in cmd)
+            signer, env = next((cmd, env) for cmd, env in invocations if cmd[0].endswith("build-candidate.sh"))
+            self.assertEqual(signer[1], str(work / "hirsel-candidate"))
+            self.assertEqual(env["HIRSEL"], str((work / "prefix/hirsel").resolve()))
             self.assertIn("--docs-signing-key", build_cmd)
             self.assertEqual(build_cmd[build_cmd.index("--docs-signing-key") + 1], str(key))
 
@@ -513,6 +516,7 @@ class LinuxQualificationTest(unittest.TestCase):
             barrier = Barrier(2, timeout=5)
 
             def seal(command, **kwargs):
+                self.assertIn(work / linux_cut.TARGETS[0] / "hirsel-candidate", command)
                 candidate = work / "candidate"
                 candidate.mkdir()
                 (candidate / "candidate.json").write_text(json.dumps({

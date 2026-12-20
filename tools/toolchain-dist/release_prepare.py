@@ -115,6 +115,7 @@ def seal(directory, request, checkout, timed):
             (work / target / "fault-worker").hardlink_to(host / "build/fault-worker")
             for asset in (host / "assets").iterdir():
                 (release / asset.name).hardlink_to(asset)
+        (work / X86 / "hirsel-candidate").hardlink_to(directory / X86 / "build/hirsel-candidate")
         assets = {}
         for build in timed["builds"].values():
             check(assets.keys().isdisjoint(build["assets"]), "duplicate host output in the candidate")

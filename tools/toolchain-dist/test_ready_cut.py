@@ -46,7 +46,8 @@ class ReadyCutTest(unittest.TestCase):
         self.commit("crates/hirsel-pkg/src/package_content.rs",
                     "pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 4, 4)\n}\n")
         self.commit(CANARY_EVIDENCE, "schema 3")
-        self.first = self.commit("tools/toolchain-dist/archive_members.py", "packager")
+        self.before_signer = self.commit("tools/toolchain-dist/archive_members.py", "packager")
+        self.first = self.commit("tools/sdk-dist/build-candidate.sh", "signer")
         self.git("tag", "v0.4.4-pre")
         self.queue = Queue(self.root / "state", self.origin)
         self.controller = runpy.run_path(str(HERE / "cut"))
@@ -92,6 +93,12 @@ class ReadyCutTest(unittest.TestCase):
         write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"},
                                               "verification": decision(tag, self.first)})
         return directory, request
+
+    def test_queue_requires_the_signer_in_the_selected_checkout(self):
+        tag = self.tag(self.before_signer)
+        with self.assertRaisesRegex(ValueError, "predates the Hirsel candidate signer"):
+            self.queue.request("canary", self.before_signer, tag, (self.first,))
+        self.assertFalse((self.queue.candidates / tag).exists())
 
     def test_exact_request_survives_interruption_and_rejects_bad_identity(self):
         tag = self.tag(self.first)

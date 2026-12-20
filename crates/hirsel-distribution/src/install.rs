@@ -60,19 +60,6 @@ pub enum PathStatus {
     Pending,
 }
 
-pub fn installed_archive(
-    executable: &Path,
-    metadata: &Metadata,
-    root: &Path,
-    version: &str,
-    target: &str,
-) -> Option<Digest> {
-    if executable.parent() != Some(root) || managers::classify(executable, false).is_some() {
-        return None;
-    }
-    standalone(executable, metadata, version, target).ok()
-}
-
 pub(crate) fn manager_refusal(executable: &Path) -> Option<Failure> {
     managers::classify(executable, true)
 }
@@ -147,7 +134,7 @@ pub(crate) struct BuildRecord {
     pub(crate) hirsel_sha256: Digest,
 }
 
-fn standalone(
+pub(crate) fn standalone(
     executable: &Path,
     executable_metadata: &Metadata,
     version: &str,

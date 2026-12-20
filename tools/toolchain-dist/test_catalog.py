@@ -46,6 +46,58 @@ class Store:
 
 
 class CatalogTest(unittest.TestCase):
+    def test_signing_scopes_and_metadata_only_records(self):
+        fixtures = HERE.parent / "distribution/fixtures"
+        corpus = json.loads((fixtures / "corpus.json").read_bytes())
+        oracle = json.loads((fixtures / "oracle.json").read_bytes())
+        tool = Path(os.environ["HIRSEL_RELEASE_TOOL"]).resolve()
+        with TemporaryDirectory() as temporary:
+            catalog = Catalog(Store({}), tool, Path(temporary), now=300)
+            root = catalog.file("root.pub", base64.b64decode(corpus["root"]))
+
+            def key(label):
+                seed = hashlib.sha256(f"Hirsel v2 public fixture {label}".encode()).digest()
+                path = catalog.file(label + ".der", bytes.fromhex("302e020100300506032b657004220420") + seed)
+                path.chmod(0o600)
+                return path
+
+            def check_signing(why, *args):
+                result = subprocess.run([tool, *args], capture_output=True, text=True)
+                if why == "ok":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout.encode()
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(why, result.stderr)
+                self.assertFalse(result.stdout)
+
+            cases = [case for case in oracle if case["op"] == "authorize"]
+            self.assertTrue(cases)
+            for case in cases:
+                with self.subTest(case=case["name"]):
+                    envelope = json.loads(corpus["inputs"][case["input"]])
+                    payload = catalog.file("authorization", base64.b64decode(envelope["payload"]))
+                    signed = check_signing(case["expect"], "authorize", key("root"), payload)
+                    if signed:
+                        self.assertEqual(json.loads(signed), envelope)
+
+            for kind, label, grants in [("canary", "rolling", "keys-rolling"), ("pre", "record", "keys-pre-only")]:
+                keys = catalog.file("keys.json", corpus["inputs"][grants].encode())
+                record = corpus["record_expectations"][kind + "-release"]
+                tag = record["tag"]
+                args = ("sign-record", root, keys, key(label), tag)
+                body = SOURCE["encode"](record)
+                signed = check_signing("ok", *args, catalog.file("record", body))
+                self.assertEqual(catalog.run("verify-record", root, keys, tag, hashlib.sha256(body).hexdigest(),
+                                             catalog.file("signed", signed)), body)
+                check_signing("only schema 3", *args, catalog.file("record", SOURCE["encode"](dict(record, schema=2))))
+                rejected = [dict(record, evidence={"selected_tests": "passed"})]
+                if kind == "canary":
+                    first, *rest = record["hosts"]
+                    rejected.extend([dict(record, hosts=rest),
+                                     dict(record, hosts=[dict(first, assets=first["assets"][1:]), *rest])])
+                for bad in rejected:
+                    check_signing("invalid or unauthorized record", *args, catalog.file("record", SOURCE["encode"](bad)))
+
     def test_tagged_cores(self):
         oracle = HERE.parents[1] / "tools/distribution/fixtures/oracle.json"
         cases = [case for case in json.loads(oracle.read_bytes()) if case["op"] == "core"]

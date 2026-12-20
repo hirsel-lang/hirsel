@@ -87,6 +87,9 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
             options.extend(['--docs-trust-keys', trust_keys])
     invoke(TOOLS / 'pack-release', '--linux-target', target, '--prefix', prefix,
            '--release', tag, '--output', release, *options, env=environment)
+    if target == TARGETS[0]:
+        invoke('tools/sdk-dist/build-candidate.sh', work / 'hirsel-candidate',
+               env=dict(environment, HIRSEL=str((prefix / 'hirsel').resolve())))
     shutil.rmtree(prefix)
     shutil.rmtree(work / 'prefix-work', ignore_errors=True)
 
@@ -108,8 +111,8 @@ def qualify(checkout, targets, tag, commit, work, release, *, rolling, invoke=No
     (release / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
                                              for name, digest in sorted(asset_digests.items())))
     candidate = work / 'candidate'
-    first = work / targets[0] / 'fault-worker'
-    invoke(TOOLS / 'candidate', 'build', tag, commit, release, first, candidate,
+    signer = work / TARGETS[0] / 'hirsel-candidate'
+    invoke(TOOLS / 'candidate', 'build', tag, commit, release, signer, candidate,
            *[arg for target in targets for arg in ('--host', target)])
     sealed = (candidate / 'candidate.json').read_bytes()
     archives = {entry['host']: entry['sha256'] for entry in json.loads(sealed)['hosts']}

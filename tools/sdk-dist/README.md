@@ -53,6 +53,13 @@ and documentation manifests. Use a raw 32-byte root public key and an owner-only
 Ed25519 PKCS#8 DER file for signing. The tool reads regular files and refuses symlinks
 at the input filename. Archive verification streams the signed host's exact bytes.
 
+Build the candidate signer separately on the qualification host with
+`tools/sdk-dist/build-candidate.sh /absolute/path/to/hirsel-candidate`.
+Run `hirsel-candidate TAG` in a fresh directory containing `candidate.json`.
+It validates the schema and tag, signs the exact payload, prints its digest
+and creates `root.pub`, `grants.json` and `catalog/`. The private keys stay
+in memory. The x86-64 SDK build includes this signer for the installer smoke test.
+
 ## Commands
 
 Use paths relative to the working directory. Supply the public root separately

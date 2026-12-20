@@ -6,9 +6,12 @@ entries and socket names. Stage each host's `hirsel-install-<target>` worker and
 `hirsel-launcher-<target>` launcher in the release directory, then run `python3 tools/toolchain-dist/product.py installer
 "$RELEASE_TAG" "$RELEASE_DIR" > "$RELEASE_DIR/install.sh"`. The generated script
 pins the bootstrap tag and each selected host's worker digest. The worker installs the launcher
-the signed record names at `bin/hirsel`. `candidate build` and `candidate stage`
-qualify the same assets before a record is signed. This reads the checkout's config
-projections. For an explicitly local release
+the signed record names at `bin/hirsel`. `candidate build` runs the host's
+Hirsel candidate signer against the sealed inventory. It creates a disposable
+root and signing key in memory and writes the public catalog beside
+`candidate.json`. `candidate stage` takes the target host's fault worker to
+exercise the same install and launch paths under that root. Both commands
+read the checkout's config projections. For an explicitly local release
 build, set `HIRSEL_CONFIG_EXPORTER` to the path printed by
 `python3 tools/buck2/bootstrap_config_exporter.py` before running the release
 tools.

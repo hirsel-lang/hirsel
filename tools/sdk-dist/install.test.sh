@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 release=$(dirname "$cli")/hirsel-release
+signer=$(dirname "$cli")/hirsel-candidate
 fetch=$(dirname "$cli")/hirsel-install-mirror
 candidate=$(realpath "$(dirname "$0")/candidate.c")
 work=${2:-$(mktemp -d)}
@@ -139,6 +140,21 @@ for i in 1 2 3 4; do
     done
     args=("$anchor" "$mirror" "$tag" "$host")
     if [[ $i == 1 ]]; then
+        mkdir staged
+        cp payload staged/candidate.json
+        (cd staged && "$signer" "$tag") | grep -Fx "${id[i]}"
+        cmp staged/grants.json staged/catalog/keys.json
+        cmp "staged/catalog/tags/$tag.json" "staged/catalog/records/${id[i]}.json"
+        "$release" verify-record "$PWD/staged/root.pub" "$PWD/staged/grants.json" \
+            "$tag" "${id[i]}" "$PWD/staged/catalog/tags/$tag.json" | cmp - payload
+        if (cd staged && "$signer" "$tag") 2>error; then exit 1; fi
+        grep -q 'cannot create candidate catalog' error
+        mkdir refused
+        jq '.schema = 2' payload >refused/candidate.json
+        if (cd refused && "$signer" "$tag") 2>error; then exit 1; fi
+        grep -q 'only schema 3 can be signed' error
+        test ! -e refused/catalog
+        test ! -e refused/root.pub
         cp "$record" original.json
         jq -cj --arg sig "$(head -c 64 /dev/zero | base64 -w0)" '.signature=$sig' original.json >"$record"
         refuse 'invalid release record' "${check[@]}"

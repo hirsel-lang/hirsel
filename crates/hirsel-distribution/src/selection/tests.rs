@@ -87,7 +87,7 @@ fn toolchain_selection_contract() {
     fs::write(root.join(".git"), "gitdir: /outside").unwrap();
     let project = app.join("hirsel.hcfg");
     let old = "1.0.0-rc.2";
-    use crate::statements::{Trust, sign_record};
+    use crate::statements::{RECORD, Trust, seal};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::signature::Ed25519KeyPair;
     use sha2::{Digest as _, Sha256};
@@ -111,7 +111,7 @@ fn toolchain_selection_contract() {
     let signer =
         Ed25519KeyPair::from_seed_unchecked(&Sha256::digest(b"Hirsel v2 public fixture record"))
             .unwrap();
-    let signed_old = sign_record(&trust, &signer, &payload, &old_tag).unwrap();
+    let signed_old = seal(RECORD, &signer, &payload).unwrap();
     let default = corpus["digest"].as_str().unwrap().parse().unwrap();
     let private = Request::Published("stable".parse().unwrap());
     fs::write(&project, manifest(&pin(old, old, digest))).unwrap();
