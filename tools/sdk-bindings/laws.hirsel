@@ -136,6 +136,144 @@ fn sdk_publication(tasks: Tasks) -> Result[(), ()] waits {
     Ok(())
 }
 
+type FaultedMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    port: Served[DirOp],
+    clock: Clock
+}
+
+fn faulted_served(take m: FaultedMount) -> std.sim.fs.Fs waits {
+    let FaultedMount(image: take image, plan: take scripted, port: take port, clock) = take m
+    let mut fs = take image
+    let mut plan = take scripted
+    std.sim.fs.serve(mut fs, mut plan, clock, take port)
+    take fs
+}
+
+// An image holding a user's `sdk/notes` and, when `existing`, the tree itself.
+fn seeded(
+    tasks: Tasks,
+    clock: Clock,
+    existing: bool,
+    files: List[(String, Bytes)],
+) -> std.sim.fs.Fs waits {
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let _ = result.unwrap(std.dir.create_dir_all(d, "sdk"))
+    result.unwrap(std.file.write(d, "sdk/notes", b"mine"))
+    if existing {
+        assert(publish(d, "sdk/main", files) == Ok(()))
+    }
+    drop(take d)
+    result.unwrap(task.join(take server))
+}
+
+// Publishes with Eio at each served-op index in `sites`.
+fn publish_faulted(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    sites: List[u64],
+    files: List[(String, Bytes)],
+) -> (Result[(), String], std.sim.fs.Fs) waits {
+    let mut plan = std.sim.world.plan(0)
+    for site in sites {
+        std.sim.world.script(mut plan, site, Eio)
+    }
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        FaultedMount(image: take image, plan: take plan, port: take port, clock: clock),
+        faulted_served,
+    )
+    let r = publish(d, "sdk/main", files)
+    drop(take d)
+    (r, result.unwrap(task.join(take server)))
+}
+
+// `sdk/main` is absent or exactly `files`, and only a reported cleanup failure
+// leaves anything else beside the user's files.
+fn inspect(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    r: Result[(), String],
+    existing: bool,
+    files: List[(String, Bytes)],
+) waits {
+    let (d, server) = std.sim.fs.mount(tasks, clock, take image, 65536, bytes 16777216)
+    let text = match r {
+        Ok(()) => "",
+        Error(e) => clone(e),
+    }
+    let mut mine: Bytes = list.new()
+    result.unwrap(std.file.read(d, mut mine, "sdk/notes"))
+    assert(mine == b"mine")
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(d, mut entries, Some("sdk")))
+    let mut present = false
+    for e in entries {
+        if e.name == "main" {
+            present = true
+        } else if e.name != "notes" {
+            assert(string.starts_with(e.name, ".hirsel-bindings-"))
+            assert(string.contains(text, "\ncleanup remove "))
+        }
+    }
+    if present {
+        let sdk = result.unwrap(host.open_dir(d, "sdk"))
+        assert(matches(result.unwrap(host.open_dir(sdk, "main")), files) == Ok(()))
+    } else {
+        assert(!existing && r != Ok(()) && !string.contains(text, "\neffect committed"))
+    }
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+}
+
+fn first_line(text: String) -> String {
+    match string.find(text, 0, "\n") {
+        Some(end) => clone(string.slice(text, 0, end)),
+        None => clone(text),
+    }
+}
+
+// Every served operation of a fresh or reusing publication fails once in turn,
+// then again with a second failure in the cleanup that follows it.
+@test
+fn sdk_publication_under_each_failed_operation(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let files: List[(String, Bytes)] = [("index.js", b"entry"), ("lib/codec.js", b"codec")]
+    for existing in [false, true] {
+        let mut faulted = 0u64
+        let mut clean_tail = false
+        for k in 0u64 .. 96u64 {
+            let image = seeded(tasks, clock, existing, files)
+            let (r, after) = publish_faulted(tasks, clock, take image, [k], files)
+            inspect(tasks, clock, take after, r, existing, files)
+            let Error(first) = r else {
+                clean_tail = true
+                continue
+            }
+            clean_tail = false
+            faulted += 1
+            for j in 1u64 .. 4u64 {
+                let image = seeded(tasks, clock, existing, files)
+                let (again, after) = publish_faulted(tasks, clock, take image, [k, k + j], files)
+                inspect(tasks, clock, take after, again, existing, files)
+                let Error(second) = again else {
+                    fail("a later failure hid the first")
+                }
+                // A failed cleanup is reported after the error, never instead.
+                assert(first_line(second) == first_line(first))
+            }
+        }
+        // Faults landed, and the sweep ran past the publication's last operation.
+        assert(faulted > 0 && clean_tail)
+    }
+    Ok(())
+}
+
 fn check_rust(d: Dir) waits {
     let Error(_) = publish_rust(d, "hirsel-client", "") else {
         fail("reserved Rust crate")

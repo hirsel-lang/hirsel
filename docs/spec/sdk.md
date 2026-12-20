@@ -791,6 +791,12 @@ defaults to `sdk/main/`):
 - `hirsel sdk ts-protocol -o DIR [--browser-only]` — shared TypeScript protocol codecs.
 - `hirsel sdk rust-protocol -o DIR` — Rust kernel protocol module.
 
+`sdk ts` and the protocol commands own their output directory. Each one
+publishes the complete tree at once and leaves other files under the parent
+directory untouched. Running it again reuses an identical tree. It refuses a
+directory that holds anything else (for example, Node output when a
+`--browser-only` run targets it) and leaves that directory unmodified.
+
 A built executable that is a generation of a live `hirsel dev` session, the
 packed Place module at `<package>/.hirsel-dev/gen/<n>/place`, is described by
 that session: the command takes the Describe the session's Place reported over
