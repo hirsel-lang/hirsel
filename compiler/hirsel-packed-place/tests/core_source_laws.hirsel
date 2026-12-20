@@ -16,7 +16,10 @@ fn source_normalized(text: String, entry: u32) -> List[List[hcompiler.closed.Nor
     }
 }
 
-fn verify_source_member(row: hcompiler.closed.Normalized, entry: bool) {
+fn verify_source_member(
+    row: hcompiler.closed.Normalized,
+    entry: bool,
+) -> admission.publication.LocalBody {
     let limits = admission.publication.Limits(
         recipe_bytes: 65536,
         closure_objects: 8,
@@ -51,6 +54,10 @@ fn verify_source_member(row: hcompiler.closed.Normalized, entry: bool) {
     if let Error(take why) = translated(row.body, 0) {
         fail(take why)
     }
+    let Some(b) = view decoded.module.functions[0].body else {
+        fail("missing root body")
+    }
+    clone(b)
 }
 
 fn expect_member(row: hcompiler.closed.Normalized, expected: Bytes, entry: bool) {
@@ -63,7 +70,7 @@ fn expect_member(row: hcompiler.closed.Normalized, expected: Bytes, entry: bool)
         }
     }
     assert(row.body == expected)
-    verify_source_member(row, entry)
+    let _ = verify_source_member(row, entry)
 }
 
 @test
@@ -104,14 +111,14 @@ fn source_core_normalizes_mutable_loan_and_recursive_group() {
         #|fn even(n: u64) -> bool { if n == 0 { true } else { odd(n - 1) } }
         #|
     let loan = source_normalized(text, 1)
-    verify_source_member(loan[0][0], false)
-    verify_source_member(loan[1][0], true)
+    let _ = verify_source_member(loan[0][0], false)
+    let _ = verify_source_member(loan[1][0], true)
     let cycle = source_normalized(text, 2)
     assert(list.len(cycle) == 1 && list.len(cycle[0]) == 2)
     assert(cycle[0][0].definition == "local%2Fapp@1/main/even")
     assert(cycle[0][0].slots == [2u32] && cycle[0][1].slots == [3u32])
-    verify_source_member(cycle[0][0], false)
-    verify_source_member(cycle[0][1], true)
+    let _ = verify_source_member(cycle[0][0], false)
+    let _ = verify_source_member(cycle[0][1], true)
 }
 
 @test
@@ -120,15 +127,31 @@ fn source_core_release_reaches_checked_unit_entry() {
         "fn bump(mut n: u64) { n += 1 }\nfn main() {\n    let mut x = 1u64\n    bump(mut x)\n}\n",
         1,
     )
+    let entry = reached_source(take groups, 1, [])
+    assert(list.is_empty(entry.grants))
+    assert(list.len(entry.exports) == 1 && list.len(entry.exports[0]) == 2)
+}
+
+fn reached_source(
+    take groups: List[List[hcompiler.closed.Normalized]],
+    root: u32,
+    take grants: List[hcompiler.release.Grant],
+) -> admission.publication.ReachedEntry {
     let launch = hcompiler.release.Launch(
         target: "x86_64-unknown-linux-gnu",
         root_limit: 1048576,
         n_place: 1,
         unit: true,
         exit_status: false,
-        grants: [],
+        grants: take grants,
     )
-    let publication = match hcompiler.release.from_normalized(take groups, 1, [], [], take launch) {
+    let publication = match hcompiler.release.from_normalized(
+        take groups,
+        root,
+        [],
+        [],
+        take launch,
+    ) {
         Ok(take output) => take output,
         Error(take why) => fail(take why),
     }
@@ -156,6 +179,115 @@ fn source_core_release_reaches_checked_unit_entry() {
         Error(_) => fail("source publication rejected"),
     }
     assert(entry.root == publication.root && entry.owner == "local%2Fapp@1")
-    assert(entry.definition == "main/main" && list.is_empty(entry.grants))
-    assert(list.len(entry.exports) == 1 && list.len(entry.exports[0]) == 2)
+    assert(entry.definition == "main/main")
+    take entry
+}
+
+@test
+fn source_core_task_check_uses_granted_entry_and_runtime_call() {
+    let groups = source_normalized("fn main(tasks: Tasks) waits { task.check_cancel() }\n", 0)
+    let body = verify_source_member(groups[0][0], true)
+    assert(list.len(body.calls) == 1)
+    let at = body.calls[0].row.start
+    assert(list.slice(groups[0][0].body, at, at + 2) == b"\x02\x03")
+    let entry = reached_source(
+        take groups,
+        0,
+        [hcompiler.release.Parameter(kind: 9, values: ["Tasks"])],
+    )
+    assert(entry.grants == [9u8])
+}
+
+@test
+fn source_core_growing_byte_list_owns_storage_through_drop() {
+    let groups = source_normalized(
+        #|fn main() {
+        #|    let mut buffer: Bytes = list.new()
+        #|    list.push(mut buffer, 7u8)
+        #|    list.fill(mut buffer, 8, 1u8)
+        #|    let n = buffer[0]
+        #|    if n == 7 { task.check_cancel() }
+        #|}
+        #|
+        ,
+        0,
+    )
+    let body = verify_source_member(groups[0][0], true)
+    let mut grow = false
+    let mut drop = false
+    let mut unwind = false
+    let mut capacity = false
+    for inst in body.instructions {
+        if inst.opcode == 23 {
+            grow = true
+        }
+        if inst.opcode == 31 {
+            drop = true
+        }
+    }
+    for block in body.blocks {
+        if block.term.opcode == 5 && groups[0][0].body[block.term.row.start + 1] == 3 {
+            let refs = view block.term.row.refs
+            assert(list.len(refs) == 3 && refs[2].kind == admission.publication.BlockRef)
+            capacity = true
+        }
+        if block.term.opcode == 6 {
+            unwind = true
+        }
+    }
+    assert(grow && drop && unwind && capacity)
+    let entry = reached_source(take groups, 0, [])
+    assert(list.is_empty(entry.grants))
+}
+
+@test
+fn source_core_bytes_cross_mutable_view_and_destination_boundaries() {
+    let groups = source_normalized(
+        #|fn fill(mut buffer: Bytes) { list.push(mut buffer, 7u8) }
+        #|fn count(buffer: Bytes) -> u64 { list.len(buffer) }
+        #|fn make() -> Bytes {
+        #|    let mut buf: Bytes = list.new()
+        #|    fill(mut buf)
+        #|    take buf
+        #|}
+        #|fn main() {
+        #|    let data = make()
+        #|    if count(data) == 1 { task.check_cancel() }
+        #|}
+        #|
+        ,
+        3,
+    )
+    assert(list.len(groups) == 4)
+    for group in groups {
+        let _ = verify_source_member(group[0], group[0].function == 3)
+    }
+    let _ = reached_source(take groups, 3, [])
+}
+
+@test
+fn source_core_bytes_transfer_cleanup_to_take_parameter() {
+    let groups = source_normalized(
+        #|fn consume(take buffer: Bytes) { list.push(mut buffer, 3u8) }
+        #|fn main() {
+        #|    let mut buffer: Bytes = list.new()
+        #|    list.push(mut buffer, 7u8)
+        #|    consume(take buffer)
+        #|}
+        #|
+        ,
+        1,
+    )
+    assert(list.len(groups) == 2)
+    for group in groups {
+        let body = verify_source_member(group[0], group[0].function == 1)
+        let mut drops = 0u64
+        for inst in body.instructions {
+            if inst.opcode == 31 {
+                drops += 1
+            }
+        }
+        assert(drops >= 2)
+    }
+    let _ = reached_source(take groups, 1, [])
 }
