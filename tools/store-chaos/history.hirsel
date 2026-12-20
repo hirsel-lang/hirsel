@@ -1,0 +1,300 @@
+type Operation {
+    id: u64,
+    start: u64,
+    end: u64,
+    version: u64,
+    left: u64,
+    right: u64,
+    recovered: bool
+}
+
+type Ledger {
+    base: u64,
+    ops: List[Operation],
+    acks: u64,
+    boundary: u64,
+    prefix: List[u64]
+}
+
+fn values(line: String, width: u64) -> Result[List[u64], String] {
+    let mut xs: List[u64] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        at = next
+        if word != "" {
+            list.push(mut xs, number(word)?)
+        }
+    }
+    if list.len(xs) != width {
+        return Error("malformed fixture row")
+    }
+    Ok(take xs)
+}
+
+fn reply(op: u64, lines: String) -> Result[String, String] {
+    let mut at = 0u64
+    let mut ack = ""
+    while let Some((line, next)) = string.next_line(lines, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "ACK ") {
+            if ack != "" {
+                return Error("more than one durable reply")
+            }
+            let xs = values(rest, 4)?
+            if xs[1] != op {
+                return Error("unknown operation in reply")
+            }
+            ack = "\"event\":\"ack\",\"op\":\(op),\"version\":\(xs[0]),\"reads\":[\(xs[2]),\(xs[3])]"
+        }
+    }
+    if ack == "" {
+        return Ok("\"event\":\"timeout\",\"op\":\(op)")
+    }
+    Ok(take ack)
+}
+
+fn index(ops: List[Operation], id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(ops) {
+        if ops[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn field(row: std.json.Json, key: String) -> Result[u64, String] {
+    Ok(std.json.u64_field(row, key) ?=> |_| "invalid history \(key)")
+}
+
+fn array(row: std.json.Json, key: String) -> Result[List[u64], String] {
+    let Ok(Arr(items)) = std.json.array_field(row, key) else {
+        return Error("invalid history \(key)")
+    }
+    let mut result: List[u64] = []
+    for item in items {
+        let Some(n) = std.json.as_u64(item) else {
+            return Error("invalid history \(key)")
+        }
+        list.push(mut result, n)
+    }
+    Ok(take result)
+}
+
+fn binding(h: Ledger, order: List[u64]) -> Result[(), String] {
+    if list.len(order) < list.len(h.prefix)
+        || list.slice(order, 0, list.len(h.prefix)) != h.prefix {
+        return Error("observed recovery prefix changed")
+    }
+    for i in 0u64 .. h.boundary {
+        let id = h.ops[i].id
+        if !list.contains(h.prefix, id) && list.contains(order, id) {
+            return Error("absent transaction reappeared after recovery")
+        }
+    }
+    Ok(())
+}
+
+fn event(mut h: Ledger, row: std.json.Json, seq: u64) -> Result[(), String] {
+    let kind = std.json.text_field(row, "event") ?=> |_| "invalid history event"
+    if seq == 0 {
+        if kind != "base" {
+            return Error("missing history base")
+        }
+        h.base = field(row, "version")?
+        return Ok(())
+    }
+    if kind == "branch" {
+        return Ok(())
+    }
+    if kind == "open" {
+        let order = array(row, "ordered")?
+        if field(row, "boundary")? != list.len(h.ops)
+            || int.checked_add(h.base, list.len(order)) != Some(field(row, "head")?) {
+            return Error("invalid recovery boundary")
+        }
+        binding(h, order)?
+        for i in 0u64 .. list.len(order) {
+            if index(h.ops, order[i]) == None || list.contains(list.slice(order, 0, i), order[i]) {
+                return Error("invalid recovery prefix")
+            }
+        }
+        h.boundary = list.len(h.ops)
+        h.prefix = take order
+        return Ok(())
+    }
+    let id = field(row, "op")?
+    if kind == "invoke" {
+        if index(h.ops, id) != None {
+            return Error("op id reused")
+        }
+        if id == 0 || id > 255 {
+            return Error("invalid fixture operation")
+        }
+        list.push(
+            mut h.ops,
+            Operation(id, start: seq, end: 0, version: 0, left: 0, right: 0, recovered: false),
+        )
+        return Ok(())
+    }
+    if kind == "timeout" {
+        return Ok(())
+    }
+    if kind != "ack" {
+        return Error("unknown history event")
+    }
+    let Some(i) = index(h.ops, id) else {
+        return Error("unmatched durable reply")
+    }
+    if h.ops[i].end != 0 {
+        return Error("unmatched durable reply")
+    }
+    let reads = array(row, "reads")?
+    if list.len(reads) != 2 {
+        return Error("invalid history reads")
+    }
+    h.ops[i].end = seq
+    h.ops[i].version = field(row, "version")?
+    h.ops[i].left = reads[0]
+    h.ops[i].right = reads[1]
+    h.acks += 1
+    Ok(())
+}
+
+fn ledger(raw: String) -> Result[Ledger, String] {
+    let mut h = Ledger(base: 0, ops: [], acks: 0, boundary: 0, prefix: [])
+    let mut at = 0u64
+    let mut seq = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        region r {
+            let row = std.json.parse(r, line) ?=> |_| "invalid history JSON"
+            event(mut h, row, seq)?
+        }
+        seq += 1
+    }
+    if seq == 0 || !string.ends_with(raw, "\n") {
+        return Error("incomplete history")
+    }
+    Ok(take h)
+}
+
+fn transaction(
+    mut h: Ledger,
+    mut state: List[u64],
+    mut order: List[u64],
+    xs: List[u64],
+) -> Result[(), String] {
+    let v = xs[0]
+    let id = xs[1]
+    if int.checked_add(h.base, list.len(order) + 1) != Some(v) {
+        return Error("noncontiguous recovered versions")
+    }
+    let Some(i) = index(h.ops, id) else {
+        return Error("phantom or duplicate transaction")
+    }
+    if h.ops[i].recovered {
+        return Error("phantom or duplicate transaction")
+    }
+    let a = id % 7
+    let b = (a + 3) % 7
+    let left = state[a]
+    let right = state[b]
+    if xs[2] != left || xs[3] != right {
+        return Error("transaction \(id) read differs at v-1")
+    }
+    if h.ops[i].end != 0
+        && (h.ops[i].version != v || h.ops[i].left != left || h.ops[i].right != right) {
+        return Error("returned version or reads differ")
+    }
+    for op in h.ops {
+        if op.end != 0 && op.end < h.ops[i].start && !op.recovered {
+            return Error("real-time order inverted")
+        }
+    }
+    state[a] = right + id
+    state[b] = left + id + 1
+    h.ops[i].recovered = true
+    list.push(mut order, id)
+    Ok(())
+}
+
+fn digest(state: List[u64]) -> String {
+    let mut s = "["
+    for k in 0u64 .. 7 {
+        if state[k] == 0 {
+            continue
+        }
+        if s != "[" {
+            string.push(mut s, ",")
+        }
+        string.push(mut s, "[\(k),\(state[k])]")
+    }
+    string.push(mut s, "]")
+    std.sha256.hex(string.as_bytes(s))
+}
+
+fn check(raw: String, dump: String) -> Result[(String, String), String] {
+    let mut h = ledger(raw)?
+    let mut order: List[u64] = []
+    let mut state = list.filled(7, 0u64)
+    let mut actual = list.filled(7, 0u64)
+    let mut head: Option[u64] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(dump, at) {
+        at = next
+        let Some((kind, rest)) = string.split_once(line, " ") else {
+            return Error("malformed dump row")
+        }
+        if kind == "TX" {
+            transaction(mut h, mut state, mut order, values(rest, 4)?)?
+        } else if kind == "KEY" {
+            let pair = values(rest, 2)?
+            if pair[0] >= 7 || pair[1] == 0 {
+                return Error("final state differs from ledger replay")
+            }
+            if actual[pair[0]] != 0 {
+                return Error("duplicate final key")
+            }
+            actual[pair[0]] = pair[1]
+        } else if kind == "HEAD" {
+            if head != None {
+                return Error("duplicate or malformed head")
+            }
+            let nums = values(rest, 1)?
+            head = Some(nums[0])
+        } else {
+            return Error("unknown dump row \(kind)")
+        }
+    }
+    let mut seen = 0u64
+    for op in h.ops {
+        if op.recovered && op.end != 0 {
+            seen += 1
+        }
+    }
+    if seen == 0 || seen != h.acks {
+        return Error("lost durable acknowledgement or empty control")
+    }
+    let count = list.len(order)
+    let Some(version) = head else {
+        return Error("missing recovered head")
+    }
+    if int.checked_add(h.base, count) != head {
+        return Error("inconsistent recovered head")
+    }
+    if actual != state {
+        return Error("final state differs from ledger replay")
+    }
+    binding(h, order)?
+    let mut ids = "["
+    for id in order {
+        if ids != "[" {
+            string.push(mut ids, ",")
+        }
+        string.push(mut ids, "\(id)")
+    }
+    string.push(mut ids, "]")
+    let report = "{\"acked\":\(seen),\"recovered\":\(count),\"acked_loss\":0,\"digest\":\"\(digest(actual))\"}"
+    let snapshot = "\"event\":\"open\",\"head\":\(version),\"ordered\":\(ids),\"boundary\":\(list.len(h.ops))"
+    Ok((take report, take snapshot))
+}

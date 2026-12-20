@@ -1,0 +1,295 @@
+const FLUSH: u64 = 1
+
+const FUA: u64 = 2
+
+const DISCARD: u64 = 4
+
+const MARK: u64 = 8
+
+type Entry {
+    block: u64,
+    count: u64,
+    flags: u64,
+    offset: u64,
+    label: String
+}
+
+type Cut {
+    stop: u64,
+    epoch: u64,
+    variant: String,
+    selected: u64,
+    flags: u64,
+    phase: String
+}
+
+fn read_at(mut f: HostFile, mut buf: Bytes, offset: u64, n: u64) -> Result[(), String] waits {
+    list.clear(mut buf)
+    while list.len(buf) < n {
+        let got = host.read_at(mut f, offset + list.len(buf), mut buf)
+            ?=> |_| "cannot read device log"
+        if got == 0 {
+            return Error("truncated dm-log-writes log")
+        }
+    }
+    list.truncate(mut buf, n)
+    Ok(())
+}
+
+fn entries(mut log: HostFile) -> Result[(u64, List[Entry]), String] waits {
+    let stat = host.stat_file(mut log) ?=> |_| "cannot stat device log"
+    let mut buf: Bytes = list.with_capacity(512)
+    read_at(mut log, mut buf, 0, 512)?
+    let magic: u64 = list.word_le(buf, 0)
+    let version: u64 = list.word_le(buf, 8)
+    let count: u64 = list.word_le(buf, 16)
+    let width: u32 = list.word_le(buf, 24)
+    let size: u64 = int.widen(width)
+    if magic != 0x6a736677736872 || version != 1 || (size != 512 && size != 4096) {
+        return Error("invalid dm-log-writes superblock")
+    }
+    let mut records: List[Entry] = []
+    let mut offset = size
+    buf = list.with_capacity(size)
+    if size > stat.size || count > (stat.size - size) / size {
+        return Error("truncated dm-log-writes log")
+    }
+    for i in 0u64 .. count {
+        read_at(mut log, mut buf, offset, size)?
+        offset += size
+        let block: u64 = list.word_le(buf, 0)
+        let sectors: u64 = list.word_le(buf, 8)
+        let flags: u64 = list.word_le(buf, 16)
+        let length: u64 = list.word_le(buf, 24)
+        if length > size - 32 {
+            return Error("oversize log marker")
+        }
+        let mut label = ""
+        if flags & MARK != 0 {
+            let mut end = 32 + length
+            while end > 32 && buf[end - 1] == 0 {
+                end -= 1
+            }
+            label = string.from_utf8(clone(list.slice(buf, 32, end))) ?=> |_| "invalid log marker"
+        }
+        list.push(mut records, Entry(block, count: sectors, flags, offset, label: take label))
+        if flags & DISCARD == 0 {
+            if sectors > (stat.size - offset) / size {
+                return Error("truncated device log payload")
+            }
+            offset += sectors * size
+        }
+    }
+    Ok((size, take records))
+}
+
+fn marker(records: List[Entry], name: String) -> Result[u64, String] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(records) {
+        if records[i].flags & MARK != 0 && records[i].label == name {
+            if found != None {
+                return Error("duplicate \(name) marker")
+            }
+            found = Some(i)
+        }
+    }
+    let Some(n) = found else {
+        return Error("missing \(name) marker")
+    }
+    Ok(n)
+}
+
+fn payload(e: Entry) -> bool {
+    e.count > 0 && e.flags & (MARK | DISCARD) == 0
+}
+
+fn window(records: List[Entry], lo: u64, hi: u64) -> Result[(), String] {
+    let mut writes = false
+    let mut barrier = false
+    for i in lo + 1 .. hi {
+        writes = writes || payload(records[i])
+        barrier = barrier || records[i].flags & (FLUSH | FUA) != 0
+    }
+    if !writes || !barrier {
+        return Error("no writes or barriers in recovery or continuation")
+    }
+    Ok(())
+}
+
+fn barriers(records: List[Entry], start: u64, end: u64, phase: String) -> List[Cut] {
+    let mut cuts: List[Cut] = []
+    let mut epoch = start + 1
+    let mut writes = 0u64
+    let mut last = 0u64
+    for i in start + 1 .. end {
+        let flags = records[i].flags
+        if flags & (FLUSH | FUA) == 0 {
+            if payload(records[i]) {
+                writes += 1
+                last = i
+            }
+            continue
+        }
+        list.push(
+            mut cuts,
+            Cut(stop: i + 1, epoch, variant: "barrier", selected: 0, flags, phase: clone(phase)),
+        )
+        if writes > 0 {
+            list.push(
+                mut cuts,
+                Cut(
+                    stop: i,
+                    epoch,
+                    variant: "omit-sector",
+                    selected: last,
+                    flags,
+                    phase: clone(phase),
+                ),
+            )
+        }
+        if writes >= 2 {
+            list.push(
+                mut cuts,
+                Cut(
+                    stop: i,
+                    epoch,
+                    variant: "later-sector-first",
+                    selected: last,
+                    flags,
+                    phase: clone(phase),
+                ),
+            )
+        }
+        epoch = i + 1
+        writes = 0
+    }
+    take cuts
+}
+
+fn cases(records: List[Entry], mode: String) -> Result[List[Cut], String] {
+    let end = marker(records, "end-window")?
+    if mode == "checkpoint" {
+        let start = marker(records, "ack-floor")?
+        if start >= end {
+            return Error("checkpoint markers out of order")
+        }
+        return Ok(barriers(records, start, end, ""))
+    }
+    if mode != "recovery" {
+        return Error("unknown cut window")
+    }
+    let start = marker(records, "open-start")?
+    let ready = marker(records, "open-ready")?
+    let replied = marker(records, "open-reply")?
+    let continued = marker(records, "continued")?
+    if start >= ready || ready >= replied || replied >= continued || continued >= end {
+        return Error("recovery markers out of order")
+    }
+    window(records, start, ready)?
+    window(records, replied, continued)?
+    let mut cuts = barriers(records, start, ready, "during")
+    list.push(
+        mut cuts,
+        Cut(stop: replied, epoch: 0, variant: "prefix", selected: 0, flags: 0, phase: "replied"),
+    )
+    list.push(
+        mut cuts,
+        Cut(
+            stop: continued,
+            epoch: 0,
+            variant: "prefix",
+            selected: 0,
+            flags: 0,
+            phase: "continued",
+        ),
+    )
+    Ok(take cuts)
+}
+
+fn describe(cuts: List[Cut]) -> String {
+    let mut s = "["
+    for cut in cuts {
+        if s != "[" {
+            string.push(mut s, ",")
+        }
+        string.push(mut s, "{\"stop\":\(cut.stop),\"variant\":\"\(cut.variant)\"")
+        if cut.phase != "" {
+            string.push(mut s, ",\"phase\":\"\(cut.phase)\"")
+        }
+        if cut.variant != "prefix" {
+            string.push(mut s, ",\"epoch\":\(cut.epoch),\"flags\":\(cut.flags)")
+        }
+        if cut.variant == "omit-sector" {
+            string.push(mut s, ",\"omit\":\(cut.selected)")
+        }
+        if cut.variant == "later-sector-first" {
+            string.push(mut s, ",\"later\":\(cut.selected)")
+        }
+        string.push(mut s, "}")
+    }
+    string.push(mut s, "]")
+    take s
+}
+
+fn replay(
+    d: Dir,
+    mut log: HostFile,
+    size: u64,
+    records: List[Entry],
+    cut: Cut,
+) -> Result[(), String] waits {
+    let stat = host.stat(d, "replay") ?=> |_| "missing replay image"
+    let mut image = host.open(d, "replay", ReadWrite) ?=> |_| "cannot open replay image"
+    let mut buf: Bytes = []
+    for i in 0u64 .. cut.stop {
+        let e = view records[i]
+        if e.flags & MARK != 0 || e.count == 0 {
+            continue
+        }
+        let mut sectors = e.count
+        if cut.variant == "omit-sector" && i == cut.selected {
+            sectors -= 1
+        }
+        if cut.variant == "later-sector-first" && i >= cut.epoch {
+            if i != cut.selected {
+                continue
+            }
+            sectors = 1
+        }
+        if e.block > stat.size / size || sectors > stat.size / size - e.block {
+            return Error("device log write outside replay image")
+        }
+        let mut done = 0u64
+        while done < sectors * size {
+            let n = order.min(1048576u64, sectors * size - done)
+            if list.capacity(buf) != n {
+                buf = list.with_capacity(n)
+            }
+            if e.flags & DISCARD != 0 {
+                list.clear(mut buf)
+                list.fill(mut buf, n, 0)
+            } else {
+                read_at(mut log, mut buf, e.offset + done, n)?
+            }
+            host.write_at(mut image, e.block * size + done, buf) ?=> |_| "cannot write replay image"
+            done += n
+        }
+    }
+    host.sync(mut image) ?=> |_| "cannot sync replay image"
+    host.close(take image) ?=> |_| "cannot close replay image"
+    Ok(())
+}
+
+fn disk(d: Dir, mode: String, selected: Option[u64]) -> Result[String, String] waits {
+    let mut log = host.open(d, "writes", Read) ?=> |_| "cannot open device log"
+    let (size, records) = entries(mut log)?
+    let cuts = cases(records, mode)?
+    if let Some(i) = selected {
+        let Some(cut) = list.get(cuts, i) else {
+            return Error("unknown replay cut")
+        }
+        replay(d, mut log, size, records, cut)?
+        return Ok("null")
+    }
+    Ok(describe(cuts))
+}

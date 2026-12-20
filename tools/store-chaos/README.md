@@ -1,0 +1,24 @@
+# Store chaos recovery checks
+
+The native `store-chaos` executable records the two-key workload and checks its recovered state. On Linux it also enumerates and replays dm-log-writes cuts. Build the controller's copy from the repository root.
+
+```sh
+HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+mkdir -p target
+"$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o target/store-chaos
+"$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs -j 2
+python3 -B tools/store-chaos/test_harness.py
+python3 -B tools/store-chaos/test_apfs.py
+```
+
+The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. The Linux controller uses `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The Linux guest, APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
+
+## Recovery history
+
+The working directory is the evidence directory. The controller runs `base FILE VERSION` once, then `invoke FILE OP` before issuing each operation and `reply FILE OP` with the fixture output on standard input. Missing acknowledgements record a timeout. The command syncs each event before returning.
+
+Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FILE` and `observe FILE` read a fixture dump on standard input and return the checked counts and state digest as JSON. Only `observe` appends a successful open. Its order and the absence of earlier operations bind all later recoveries on that branch.
+
+## Linux replay
+
+After closing the log device, run `cuts checkpoint` or `cuts recovery` in the directory containing the frozen `writes` file. For each cut, copy the clean base image to `replay`, then run `replay WINDOW INDEX` using the same window and zero-based cut index. Mount the reconstructed image only after the command succeeds. Keep the log unchanged until all images have been reconstructed.

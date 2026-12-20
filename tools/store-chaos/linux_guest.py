@@ -17,7 +17,6 @@ import time
 
 import fault_disk as disk
 from linux_devices import Volume, run
-from log_writes import recovery_cases
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = Path(os.environ.get('HIRSEL_CHAOS_FIXTURE', str(HERE / 'fixture')))
@@ -230,7 +229,7 @@ class Guest:
         self.vol.mark('continued')
         self.stop()
         self.controller.finish()
-        return dict(cases=self.vol.finish_log(recovery_cases),
+        return dict(cases=self.vol.finish_log('recovery'),
                     events=[asdict(e) for e in self.controller.events if e.phase == disk.AFTER])
 
     def dump(self):

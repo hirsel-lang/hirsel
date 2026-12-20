@@ -22,15 +22,10 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedError
 
-from history import History
+from recover import History, require
 from relay import running
 
 DATA = b'0123456789abcdef' * 4096
-
-
-def require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
 
 
 def cleanup(s3, name, prefix):
@@ -211,7 +206,7 @@ def bucket_init(fixture, endpoint, region, bucket, prefix, access_id, cert, tmp,
     res = run_bucket(fixture, 'init', endpoint, region, bucket, prefix, access_id, cert)
     require(res.returncode == 0 and res.stdout.startswith('BASE '), f'bucket init failed: {res.stdout!r}')
     base = int(res.stdout.split()[1])
-    return History(tmp / f'{name}.history', base)
+    return History(tmp / f'{name}.history', base, tool=fixture.with_name('store-chaos'))
 
 
 def bucket_dump(fixture, endpoint, region, bucket, prefix, access_id, cert):

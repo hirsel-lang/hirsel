@@ -22,205 +22,10 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
 from _support.harness import identity
 
 import fault_disk as disk
-from history import History, digest
 from linux_guest import torn_tail
 import linux
-from log_writes import DISCARD, FLUSH, FUA, MARK, cases, entries, recovery_cases, replay
 from recover import verify_copy
 from relay import running
-
-
-class HistoryOracleTests(unittest.TestCase):
-    def test_exact_history_and_uncertain_recovery(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            h = History(Path(tmp) / 'h.ndjson', base=1)
-            h.invoke(1)
-            h.returned(1, 'ACK 2 1 0 0\n')
-            h.invoke(2)
-            h.returned(2, 'ACK 3 2 0 0\n')
-            h.invoke(3)
-            h.returned(3, '')  # timeout / uncertain
-            # Model after ops 1, 2, 3:
-            # op 1: a=1, b=4 -> read [0, 0], write data[1]=1, data[4]=2
-            # op 2: a=2, b=5 -> read [0, 0], write data[2]=2, data[5]=3
-            # op 3: a=3, b=6 -> read [0, 0], write data[3]=3, data[6]=4
-            dump_with_3 = '\n'.join([
-                'TX 2 1 0 0',
-                'TX 3 2 0 0',
-                'TX 4 3 0 0',
-                'KEY 1 1', 'KEY 2 2', 'KEY 3 3', 'KEY 4 2', 'KEY 5 3', 'KEY 6 4',
-                'HEAD 4',
-            ])
-            res = h.verify(dump_with_3)
-            self.assertEqual(res['acked'], 2)
-            self.assertEqual(res['recovered'], 3)
-            self.assertEqual(res['acked_loss'], 0)
-            self.assertEqual(res['digest'], digest({1: 1, 2: 2, 3: 3, 4: 2, 5: 3, 6: 4}))
-
-            dump_without_3 = '\n'.join([
-                'TX 2 1 0 0',
-                'TX 3 2 0 0',
-                'KEY 1 1', 'KEY 2 2', 'KEY 4 2', 'KEY 5 3',
-                'HEAD 3',
-            ])
-            res2 = h.verify(dump_without_3)
-            self.assertEqual(res2['acked'], 2)
-            self.assertEqual(res2['recovered'], 2)
-
-    def test_observation_binds_order_absence_and_invocation_boundary_per_branch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            h = History(root / 'history', 1)
-            h.invoke(1)
-            h.returned(1, 'ACK 2 1 0 0')
-            for op in (2, 3):
-                h.invoke(op)
-                h.returned(op, '')
-            one = 'TX 2 1 0 0\nKEY 1 1\nKEY 4 2\n'
-            two = 'TX 3 2 0 0\nKEY 2 2\nKEY 5 3\n'
-            three = 'TX 4 3 0 0\nKEY 3 3\nKEY 6 4\n'
-            before = one + 'HEAD 2'
-            after = one + two + three + 'HEAD 4'
-            swapped = one + 'TX 3 3 0 0\nTX 4 2 0 0\nKEY 3 3\nKEY 6 4\nKEY 2 2\nKEY 5 3\nHEAD 4'
-            short, long = h.branch(root / 'short'), h.branch(root / 'long')
-            short.observe(before)
-            long.observe(after)
-            self.assertEqual(h.verify(swapped), long.verify(after))
-            with self.assertRaisesRegex(ValueError, 'prefix changed'):
-                long.observe(swapped)
-            with self.assertRaisesRegex(ValueError, 'prefix changed'):
-                long.verify(before)
-            with self.assertRaisesRegex(ValueError, 'absent transaction reappeared'):
-                short.observe(after)
-            short.observe(before)
-            short.invoke(8)
-            short.returned(8, 'ACK 3 8 1 2')
-            extension = 'TX 2 1 0 0\nTX 3 8 1 2\nKEY 1 10\nKEY 4 10\n'
-            short.observe(extension + 'HEAD 3')
-            with self.assertRaisesRegex(ValueError, 'absent transaction reappeared'):
-                short.verify(extension + three + 'HEAD 4')
-            with self.assertRaisesRegex(ValueError, 'lost durable acknowledgement'):
-                short.verify(before)
-            with self.assertRaisesRegex(ValueError, 'phantom'):
-                long.verify(extension + 'HEAD 3')
-
-    def test_continuation_checks_acknowledged_version_and_reads(self):
-        for ack in ('ACK 4 8 1 2', 'ACK 3 8 0 0'):
-            with self.subTest(ack=ack), tempfile.TemporaryDirectory() as tmp:
-                h = History(Path(tmp) / 'ledger', 1)
-                h.invoke(1)
-                h.returned(1, 'ACK 2 1 0 0')
-                h.observe('TX 2 1 0 0\nKEY 1 1\nKEY 4 2\nHEAD 2')
-                h.invoke(8)
-                h.returned(8, ack)
-                with self.assertRaisesRegex(ValueError, 'returned version or reads differ'):
-                    h.observe('TX 2 1 0 0\nTX 3 8 1 2\nKEY 1 10\nKEY 4 10\nHEAD 3')
-
-    def test_rejects_lost_ack_wrong_read_and_digest_mismatch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            h = History(Path(tmp) / 'h.ndjson', base=1)
-            h.invoke(1)
-            h.returned(1, 'ACK 2 1 0 0\n')
-            h.invoke(2)
-            h.returned(2, 'ACK 3 2 0 0\n')
-
-            with self.assertRaisesRegex(ValueError, 'lost durable acknowledgement'):
-                h.verify('TX 2 1 0 0\nKEY 1 1\nKEY 4 2\nHEAD 2\n')
-            with self.assertRaisesRegex(ValueError, 'read differs'):
-                h.verify('TX 2 1 9 0\nTX 3 2 0 0\nKEY 1 1\nKEY 2 2\nKEY 4 2\nKEY 5 3\nHEAD 3\n')
-            with self.assertRaisesRegex(ValueError, 'final state differs'):
-                h.verify('TX 2 1 0 0\nTX 3 2 0 0\nKEY 1 99\nKEY 2 2\nKEY 4 2\nKEY 5 3\nHEAD 3\n')
-
-            h2 = History(Path(tmp) / 'h2.ndjson', base=1)
-            h2.invoke(1)
-            h2.returned(1, 'ACK 2 1 0 0\n')
-            h2.invoke(2)
-            h2.returned(2, '')  # timed out after op 1 acked
-            with self.assertRaisesRegex(ValueError, 'real-time order inverted'):
-                h2.verify('TX 2 2 0 0\nTX 3 1 0 0\nKEY 1 1\nKEY 2 2\nKEY 4 2\nKEY 5 3\nHEAD 3\n')
-
-
-class LogWritesTests(unittest.TestCase):
-    def _build_log(self, path, sector_size, records):
-        with path.open('wb') as f:
-            sb = struct.pack('<QQQI', 0x6a736677736872, 1, len(records), sector_size)
-            f.write(sb.ljust(sector_size, b'\0'))
-            for block, flags, payload, label in records:
-                if flags & MARK:
-                    raw_label = label.encode()
-                    hdr = struct.pack('<4Q', 0, 0, MARK, len(raw_label)) + raw_label
-                    f.write(hdr.ljust(sector_size, b'\0'))
-                else:
-                    sectors = len(payload) // sector_size if payload else 0
-                    hdr = struct.pack('<4Q', block, sectors, flags, 0)
-                    f.write(hdr.ljust(sector_size, b'\0'))
-                    if payload and not (flags & DISCARD):
-                        f.write(payload)
-
-    def test_parse_cases_and_replay(self):
-        sz = 512
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            log_path = root / 'writes'
-            base = root / 'base'
-            base.write_bytes(bytes(sz * 8))
-            recs = [
-                (0, 0, b'A' * sz, ''),
-                (0, MARK, b'', 'ack-floor'),
-                (1, 0, b'B' * sz + b'C' * sz, ''),
-                (3, 0, b'D' * sz, ''),
-                (0, FLUSH | FUA, b'', ''),
-                (0, MARK, b'', 'end-window'),
-            ]
-            self._build_log(log_path, sz, recs)
-            parsed_sz, parsed = entries(log_path)
-            self.assertEqual(parsed_sz, sz)
-            self.assertEqual(len(parsed), len(recs))
-            found = list(cases(parsed))
-            variants = [c['variant'] for c in found]
-            self.assertEqual(variants, ['barrier', 'omit-sector', 'later-sector-first'])
-
-            img = root / 'img-barrier'
-            img.write_bytes(base.read_bytes())
-            replay(img, log_path, parsed_sz, parsed, found[0])
-            data = img.read_bytes()
-            self.assertEqual(data[0:sz], b'A' * sz)
-            self.assertEqual(data[sz:2 * sz], b'B' * sz)
-            self.assertEqual(data[2 * sz:3 * sz], b'C' * sz)
-            self.assertEqual(data[3 * sz:4 * sz], b'D' * sz)
-
-            img2 = root / 'img-later'
-            img2.write_bytes(base.read_bytes())
-            replay(img2, log_path, parsed_sz, parsed, found[2])
-            data2 = img2.read_bytes()
-            self.assertEqual(data2[0:sz], b'A' * sz)
-            self.assertEqual(data2[sz:3 * sz], bytes(2 * sz))
-            self.assertEqual(data2[3 * sz:4 * sz], b'D' * sz)
-
-
-    def test_recovery_replay_excludes_later_writes_and_unmount(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'log'
-            def mark(name):
-                return (0, MARK, b'', name)
-            def write(data):
-                return (0, FUA, data * 512, '')
-            self._build_log(path, 512, [
-                write(b'S'), mark('open-start'), write(b'A'), write(b'B'), mark('open-ready'), mark('open-reply'),
-                write(b'C'), mark('continued'), write(b'D'), mark('end-window'), write(b'E'),
-            ])
-            size, records = entries(path)
-            seen = []
-            for cut in recovery_cases(records):
-                image = Path(tmp) / 'replay'
-                image.write_bytes(bytes(size))
-                replay(image, path, size, records, cut)
-                seen.append((cut['phase'], image.read_bytes()[:1]))
-            self.assertEqual(seen, [('during', b'A'), ('during', b'B'), ('replied', b'B'), ('continued', b'C')])
-            with self.assertRaisesRegex(ValueError, 'no writes or barriers'):
-                list(recovery_cases(records[:6] + records[7:]))
-            with self.assertRaisesRegex(ValueError, 'open-reply marker'):
-                list(recovery_cases(records[:5] + records[6:]))
 
 
 class RecoverTests(unittest.TestCase):
@@ -423,8 +228,6 @@ class LinuxControllerTests(unittest.TestCase):
     def _run_controller(self, guest_code, *, filesystems='delalloc', faults='flakey-drop'):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            guest = root / 'stub_guest.py'
-            guest.write_text(guest_code)
             receipts = root / 'receipts'
             env = os.environ | {
                 'HIRSEL_CHAOS_RECEIPTS': str(receipts),
@@ -433,7 +236,7 @@ class LinuxControllerTests(unittest.TestCase):
                 'HIRSEL_CHAOS_FAULTS': faults,
             }
             proc = subprocess.run(
-                [sys.executable, str(HERE / 'linux.py'), sys.executable, str(guest)],
+                [sys.executable, str(HERE / 'linux.py'), sys.executable, '-c', guest_code],
                 env=env, capture_output=True, text=True,
             )
             ndjson = receipts / 'linux.ndjson'

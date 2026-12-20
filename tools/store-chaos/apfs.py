@@ -17,7 +17,7 @@ import tempfile
 import time
 
 import fault_disk as disk
-from history import History, require
+from recover import History, require
 
 SLOTS = ('MANIFEST.a', 'MANIFEST.b')
 CUTS = ('1-before', '1-after', '2-before', '2-after')
@@ -340,7 +340,7 @@ def recovery_case(executable, root, case, op):
         expect_exit(reply, 0)
         base = reply[1].split()
         require(len(base) == 2 and base[0] == 'BASE', f'incorrect initial response: {reply[1]}')
-        history = History(root / 'history.ndjson', int(base[1]))
+        history = History(root / 'history.ndjson', int(base[1]), tool=executable.with_name('store-chaos'))
         journal_syncs = []
         traces = []
         disk_receipts = []

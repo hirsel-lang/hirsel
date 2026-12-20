@@ -1,6 +1,7 @@
 """Build the native chaos fixtures from this checkout, including the real Store under test."""
 import argparse
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +20,17 @@ BUCKET_NET = (
 )
 
 
+def build_oracle(compiler, output, target=None):
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        binary = Path(temp) / 'store-chaos'
+        cmd = [compiler, 'build', 'tools/store-chaos', '--frozen', '--backend', 'direct',
+               '--no-debug-bundle', '-o', binary.relative_to(ROOT)]
+        if target:
+            cmd.extend(['--target', target])
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        shutil.move(binary, output / 'store-chaos')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('hirsel', type=Path)
@@ -30,6 +42,8 @@ def main():
     mode.add_argument('--retention', action='store_true')
     mode.add_argument('--bucket', action='store_true')
     args = p.parse_args()
+    if args.bucket:
+        build_oracle(args.hirsel, args.output.resolve().parent, args.target)
     corpus = inputs(ROOT, tests=args.retention)
     if args.retention:
         source, entry = 'retention', 'chaos_retention'

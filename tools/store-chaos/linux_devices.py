@@ -6,7 +6,9 @@ import subprocess
 import tempfile
 import uuid
 
-from log_writes import cases, entries, replay
+from recover import chaos
+
+ORACLE = Path(__file__).resolve().with_name('store-chaos')
 
 
 def run(*argv, **kwargs):
@@ -103,12 +105,13 @@ class Volume:
             raise ValueError('drop_writes failed to drop the sentinel')
         return dict(dm='flakey', feature='drop_writes', completed_bytes=len(sample), underlying_changed=False)
 
-    def finish_log(self, select=cases):
+    def finish_log(self, window='checkpoint'):
         self.mark('end-window')
         self.unmount()
         self.remove()
-        self.size, self.records = entries(self.log)
-        return list(select(self.records))
+        self.window = window
+        self.cuts = chaos(ORACLE, self.root, 'cuts', window)
+        return self.cuts
 
     def close_replay(self):
         self.unmount()
@@ -118,5 +121,5 @@ class Volume:
         self.close_replay()
         image = self.root / 'replay'
         copy(self.root / 'base', image)
-        replay(image, self.log, self.size, self.records, case)
+        chaos(ORACLE, self.root, 'replay', self.window, self.cuts.index(case))
         self.cold_mount(self.attach(image, self.replay_stack))

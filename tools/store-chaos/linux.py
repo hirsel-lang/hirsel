@@ -6,8 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from history import History, require
-from recover import verify_copy
+from recover import History, require, verify_copy
 import linux_recovery as recovery
 
 FAULTS = ('log-writes', 'flakey-drop', 'flakey-eio', 'space-journal', 'space-pack',

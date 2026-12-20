@@ -12,8 +12,11 @@ import tempfile
 
 sys.path.insert(0, 'core/tools')
 from store_tests import ROOT, inputs, native_fixture
+sys.path.insert(0, 'tools/store-chaos')
+from build import build_oracle
 
 output, target, compiler, runtime = sys.argv[1:]
+build_oracle(compiler, Path(output), target)
 corpus = inputs(ROOT, compiler=compiler)
 corpus['packages'][-1]['sources'].append(dict(
     file=str(ROOT / 'tools/store-chaos/fixture.hirsel'), modules=['store'], signatures=False))
@@ -45,5 +48,5 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   mkdir "$output/verifier"
   cp -L "$compiler" "$output/verifier/hirsel"
   cp -RL "$kit"/{toolchain,lib,libexec,runtime} "$output/verifier/"
-  cp tools/store-chaos/{fault_disk,linux_guest,linux_devices,log_writes,ring}.py "$output/"
+  cp tools/store-chaos/{fault_disk,linux_guest,linux_devices,recover,ring}.py "$output/"
 fi

@@ -229,7 +229,7 @@ def python_gates(out, reads, root):
         ("test-recovery-fuzz", "tools/tests/test_recovery_fuzz.py",
          ["tools/recovery_fuzz.py"]),
         ("test-store-chaos", "tools/store-chaos/test_harness.py",
-         ["tools/store-chaos/history.py", "tools/store-chaos/linux.py", "tools/store-chaos/log_writes.py",
+         ["tools/store-chaos/linux.py",
           "tools/store-chaos/recover.py", "tools/store-chaos/relay.py", "tools/store-chaos/linux_recovery.py",
           "tools/store-chaos/fault_disk.py", "tools/store-chaos/linux_devices.py", "tools/store-chaos/linux_guest.py"]),
         ("test-mac-aggregate", "tools/ci/test_mac_aggregate.py",

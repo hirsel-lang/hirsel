@@ -3,8 +3,7 @@ import json
 import struct
 
 import fault_disk as disk
-from history import require
-from recover import verify_copy
+from recover import require, verify_copy
 
 SLOTS = ('MANIFEST.a', 'MANIFEST.b')
 CONTINUATION = (10, 17)  # Both read and replace the same keys as the timed-out op 3.
