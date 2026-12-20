@@ -199,19 +199,6 @@ impl PeerEvidence {
     }
 }
 
-pub fn owned_client(
-    profile: OwnedKex,
-    roots: Arc<rustls::RootCertStore>,
-) -> Result<rustls::ClientConfig, rustls::Error> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(profile.provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.resumption = rustls::client::Resumption::disabled();
-    tls.enable_early_data = false;
-    Ok(tls)
-}
-
 #[cfg(test)]
 hirsel_guard::install!();
 

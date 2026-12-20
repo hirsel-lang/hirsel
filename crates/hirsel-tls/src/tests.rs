@@ -14,7 +14,14 @@ fn connect(profile: OwnedKex) -> rustls::ClientConfig {
     roots
         .add(CertificateDer::from_pem_slice(CA).unwrap())
         .unwrap();
-    owned_client(profile, roots.into()).unwrap()
+    let mut tls = rustls::ClientConfig::builder_with_provider(profile.provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.resumption = rustls::client::Resumption::disabled();
+    tls.enable_early_data = false;
+    tls
 }
 
 fn serve(provider: Arc<CryptoProvider>) -> rustls::ServerConfig {
