@@ -1,0 +1,905 @@
+// Source invariants over the native tree: core reservations, silent bug classes,
+// test-only code in production sources and the ban on new Python and shell files.
+
+const BUG_BASELINE: String = "tools/bug_class_baseline.tsv"
+
+const CORE_NAMES: String = "compiler/hirsel-compiler/check_core.hirsel"
+
+fn word_byte(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+fn ident_start(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn space_byte(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r'
+}
+
+fn text_lines(text: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        list.push(mut out, clone(line))
+        at = next
+    }
+    out
+}
+
+// Whitespace runs collapse to one space; leading and trailing runs vanish.
+fn collapsed(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out = string.new()
+    let mut gap = false
+    for i in 0u64 .. list.len(b) {
+        if space_byte(b[i]) {
+            gap = true
+            continue
+        }
+        if gap && !string.is_empty(out) {
+            string.push(mut out, " ")
+        }
+        gap = false
+        string.push(mut out, string.slice(s, i, i + 1))
+    }
+    out
+}
+
+// The line up to a `//` comment outside a double-quoted literal.
+fn code_part(line: String) -> String {
+    let b = string.as_bytes(line)
+    let mut quoted = false
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+            quoted = !quoted
+        } else if !quoted && b[i] == b'/' && i + 1 < list.len(b) && b[i + 1] == b'/' {
+            return clone(string.slice(line, 0, i))
+        }
+    }
+    clone(line)
+}
+
+// Index just past the bracket that closes the one before `start`.
+fn closing(b: Bytes, start: u64) -> u64 {
+    let mut depth = 1u64
+    for i in start .. list.len(b) {
+        let c = b[i]
+        if c == b'(' || c == b'[' || c == b'{' {
+            depth += 1
+        } else if c == b')' || c == b']' || c == b'}' {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+    }
+    list.len(b)
+}
+
+fn line_of(b: Bytes, at: u64) -> u64 {
+    list.count_byte(b, 0, at, b'\n')
+}
+
+fn remove_one(mut xs: List[String], x: String) -> bool {
+    for k in 0u64 .. list.len(xs) {
+        if xs[k] == x {
+            let _ = list.remove(mut xs, k)
+            return true
+        }
+    }
+    false
+}
+
+fn report(h: Host, mut count: u64, line: String) -> Result[(), String] waits {
+    count += 1
+    show(h, line)
+}
+
+// core-names: compiler/hirsel-compiler/check_core.hirsel reserves exactly the
+// top-level items of each core/core module (LANG-7).
+
+fn declared_item(line: String) -> Option[String] {
+    let mut at = 0u64
+    let b = string.as_bytes(line)
+    let mut keyword = false
+    while at < list.len(b) {
+        let start = at
+        while at < list.len(b) && word_byte(b[at]) {
+            at += 1
+        }
+        if at == start {
+            return None
+        }
+        let w = string.slice(line, start, at)
+        if keyword {
+            if !ident_start(b[start]) {
+                return None
+            }
+            return Some(clone(w))
+        }
+        if w == "fn" || w == "type" || w == "const" {
+            keyword = true
+        } else if !list.contains(
+            ["pub", "pkg", "opaque", "scoped", "cold", "secret", "resource"],
+            clone(w),
+        ) {
+            return None
+        }
+        let gap = at
+        while at < list.len(b) && (b[at] == b' ' || b[at] == b'\t') {
+            at += 1
+        }
+        if at == gap {
+            return None
+        }
+    }
+    None
+}
+
+fn declared_items(text: String) -> List[String] {
+    let mut names: List[String] = []
+    for line in text_lines(text) {
+        if let Some(name) = declared_item(line) {
+            add(mut names, name)
+        }
+    }
+    names
+}
+
+fn quoted_after(s: String, prefix: String) -> Option[String] {
+    let rest = string.strip_prefix(s, prefix)?
+    let (value, _) = string.split_once(rest, "\"")?
+    Some(clone(value))
+}
+
+// (module, names) rows of the reserved lists, grouped by initial byte.
+fn reserved_lists(text: String) -> Result[List[(String, List[String])], String] {
+    let rows = text_lines(text)
+    let mut out: List[(String, List[String])] = []
+    let mut seen: List[String] = []
+    let mut group = string.new()
+    let mut close = string.new()
+    let mut i = 0u64
+    while i < list.len(rows) {
+        let line = rows[i]
+        i += 1
+        let trimmed = string.trim(line)
+        if string.is_empty(group) {
+            if string.starts_with(trimmed, "b'")
+                && string.ends_with(trimmed, "' => {")
+                && string.byte_len(trimmed) == 9 {
+                group = clone(string.slice(trimmed, 2, 3))
+                close = string.new()
+                let indent = string.byte_len(line) - string.byte_len(trimmed)
+                string.push(mut close, string.slice(line, 0, indent))
+                string.push(mut close, "}")
+            }
+            continue
+        }
+        if string.starts_with(line, close) {
+            group = string.new()
+            continue
+        }
+        let Some(module) = quoted_after(trimmed, "if module == b\"") else {
+            continue
+        }
+        let mut j = i
+        while j < list.len(rows) && string.is_empty(string.trim(rows[j])) {
+            j += 1
+        }
+        let Some(names) = if j < list.len(rows) {
+            quoted_after(string.trim(rows[j]), "return \"")
+        } else {
+            None
+        } else {
+            continue
+        }
+        if !string.starts_with(module, group) {
+            return Error("\(module) is unreachable under initial \(group)")
+        }
+        if list.contains(seen, module) {
+            return Error("duplicate reserved name list for \(module)")
+        }
+        let mut words: List[String] = []
+        let mut at = 0u64
+        while let Some((w, next)) = string.next_split(names, at, " ") {
+            if w != "" {
+                list.push(mut words, clone(w))
+            }
+            at = next
+        }
+        let mut canonical = " "
+        for w in words {
+            string.push(mut canonical, w)
+            string.push(mut canonical, " ")
+        }
+        if names != canonical {
+            return Error("\(module) needs spaces around its reserved names")
+        }
+        list.push(mut seen, clone(module))
+        list.push(mut out, (clone(module), take words))
+    }
+    Ok(take out)
+}
+
+fn missing_names(have: List[String], want: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for name in want {
+        if !list.contains(have, name) {
+            list.push(mut out, clone(name))
+        }
+    }
+    list.sort(
+        mut out,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    out
+}
+
+fn core_names(h: Host, files: List[String]) -> Result[(), String] waits {
+    let lists = reserved_lists(read_text(h.root, CORE_NAMES)?) ?=> |why| "\(CORE_NAMES): \(why)"
+    let mut problems = 0u64
+    let mut modules: List[String] = []
+    for path in files {
+        if parent(path) != "core/core" || !string.ends_with(path, ".hirsel") {
+            continue
+        }
+        let name = clone(string.slice(path, 10, string.byte_len(path) - 7))
+        list.push(mut modules, clone(name))
+        let declared = declared_items(read_text(h.root, path)?)
+        let mut reserved: Option[List[String]] = None
+        for (module, names) in lists {
+            if module == name {
+                reserved = Some(clone(names))
+            }
+        }
+        let Some(names) = reserved else {
+            report(h, mut problems, "\(CORE_NAMES): core module \(name) has no reserved name list")?
+            continue
+        }
+        let missing = missing_names(names, declared)
+        if !list.is_empty(missing) {
+            report(h, mut problems, "\(CORE_NAMES): \(name) does not reserve \(joined(missing))")?
+        }
+        let extra = missing_names(declared, names)
+        if !list.is_empty(extra) {
+            report(h, mut problems, "\(CORE_NAMES): \(name) reserves undeclared \(joined(extra))")?
+        }
+    }
+    for (module, _) in lists {
+        if !list.contains(modules, module) {
+            report(h, mut problems, "\(CORE_NAMES): \(module) is not a core module in core/core")?
+        }
+    }
+    if problems != 0 {
+        return Error("\(problems) core reservation problems")
+    }
+    Ok(())
+}
+
+// bug-classes: a discarded try_send in production Hirsel needs a marker, and the
+// Place loop never sends to a child inbox (RUNNER-SPEC invariant A).
+
+fn place_loop_paths() -> List[String] {
+    [
+        "core/programs/runner/runner-place-loop.hirsel",
+        "core/programs/runner/runner-place-setup.hirsel",
+        "core/programs/runner/runner-serve.hirsel",
+    ]
+}
+
+fn try_send_excluded(path: String) -> bool {
+    for dir in [
+        "core/programs/m1/",
+        "core/twins/",
+        "core/langarena/",
+        "core/front/",
+        "core/tools/",
+        "core/std/tests/",
+        "core/programs/store-crash/",
+    ] {
+        if string.starts_with(path, dir) {
+            return true
+        }
+    }
+    false
+}
+
+fn marked(text: String, markers: List[String]) -> bool {
+    let Some(at) = string.find(text, 0, "//") else {
+        return false
+    }
+    let comment = string.slice(text, at, string.byte_len(text))
+    let cb = string.as_bytes(comment)
+    for m in markers {
+        let mut from = 0u64
+        while let Some(i) = string.find(comment, from, "\(m):") {
+            from = i + 1
+            if i > 0 && word_byte(cb[i - 1]) {
+                continue
+            }
+            let rest = string
+                .trim(string.slice(comment, i + string.byte_len(m) + 1, string.byte_len(comment)))
+            if !string.is_empty(rest) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn has_marker(lines: List[String], line: u64, markers: List[String]) -> bool {
+    if marked(lines[line], markers) {
+        return true
+    }
+    let mut above = line
+    while above > 0 {
+        above -= 1
+        if !string.starts_with(string.trim(lines[above]), "//") {
+            return false
+        }
+        if marked(lines[above], markers) {
+            return true
+        }
+    }
+    false
+}
+
+// (line index, key) for each `let _ = ...try_send(...)` whose line has no
+// comment before it; the key is the whitespace-collapsed call.
+fn try_send_sites(text: String) -> Result[List[(u64, String)], String] {
+    let drop = re_compile(r"\blet\s+_\s*=\s*([^;=\n]*?\btry_send\s*)\(", 0)?
+    let b = string.as_bytes(text)
+    let mut out: List[(u64, String)] = []
+    for m in re_all(drop, text) {
+        let line_start = match string.rfind(string.slice(text, 0, m[0]), "\n") {
+            Some(k) => k + 1,
+            None => 0,
+        }
+        if string.contains(string.slice(text, line_start, m[0]), "//") {
+            continue
+        }
+        let end = closing(b, m[1])
+        let call = "\(re_group(text, m, 1))\(string.slice(text, m[1] - 1, end))"
+        list.push(mut out, (list.count_byte(b, 0, m[0], b'\n'), collapsed(call)))
+    }
+    Ok(take out)
+}
+
+// (line number, target) for each `channel.send(... head_to|serve_to` in code,
+// across line breaks inside the call.
+fn child_sends(text: String) -> Result[List[(u64, String)], String] {
+    let send = re_compile(
+        r"\bchannel\s*\.\s*send\s*\(\s*(?:[\w.]+\.)?(head_to|serve_to)\s*[,)]",
+        0,
+    )?
+    let mut rows: List[String] = []
+    for row in text_lines(text) {
+        list.push(mut rows, code_part(row))
+    }
+    let code = join_with(rows, "\n")
+    let b = string.as_bytes(code)
+    let mut out: List[(u64, String)] = []
+    for m in re_all(send, code) {
+        list.push(mut out, (list.count_byte(b, 0, m[0], b'\n') + 1, re_group(code, m, 1)))
+    }
+    Ok(take out)
+}
+
+fn production_sources(h: Host, files: List[String]) -> Result[List[String], String] waits {
+    let mut sources: List[String] = []
+    for path in files {
+        if std.path.name(path) != "hirsel.hcfg" {
+            continue
+        }
+        let dir = parent(path)
+        let top = parent(dir)
+        if top != "core/programs" && top != "deploy" {
+            continue
+        }
+        for (_, file) in package_sources(document(h.root, path)?)? {
+            add(mut sources, relative(dir, file)?)
+        }
+    }
+    Ok(take sources)
+}
+
+fn bug_baseline(text: String) -> Result[List[String], String] {
+    let mut rows: List[String] = []
+    for row in text_lines(text) {
+        if string.is_empty(string.trim(row)) || string.starts_with(row, "#") {
+            continue
+        }
+        let Some((key, _)) = string.rsplit_once(row, "\t") else {
+            return Error("\(BUG_BASELINE): malformed row \(row)")
+        }
+        list.push(mut rows, clone(key))
+    }
+    Ok(take rows)
+}
+
+fn bug_classes(h: Host, files: List[String]) -> Result[(), String] waits {
+    let mut known = bug_baseline(read_text(h.root, BUG_BASELINE)?)?
+    let sources = production_sources(h, files)?
+    let mut problems = 0u64
+    for path in files {
+        if !string.ends_with(path, ".hirsel") || try_send_excluded(path) {
+            continue
+        }
+        if !list.contains(sources, path) && !(under(path, "core/std")) {
+            continue
+        }
+        let text = read_text(h.root, path)?
+        if !string.contains(text, "try_send") {
+            continue
+        }
+        let rows = text_lines(text)
+        for (line, key) in try_send_sites(text)? {
+            if has_marker(rows, line, ["wake-only", "try_send-drop-ok"]) {
+                continue
+            }
+            let id = "try-send-drop\t\(path)\t\(key)"
+            if remove_one(mut known, id) {
+                continue
+            }
+            report(
+                h,
+                mut problems, "\(path):\(line + 1): try-send-drop: \(key). Handle the failure, or justify it with `// wake-only: <why>` or `// try_send-drop-ok: <why>`.",
+            )?
+        }
+    }
+    for path in place_loop_paths() {
+        for (line, target) in child_sends(read_text(h.root, path)?)? {
+            report(
+                h,
+                mut problems, "\(path):\(line): place-child-send: channel.send(\(target). The Place never waits on a child inbox (RUNNER-SPEC invariant A): raise the order cell and wake with try_send.",
+            )?
+        }
+    }
+    for stale in known {
+        report(h, mut problems, "\(BUG_BASELINE): baselined \(stale) no longer found; delete it")?
+    }
+    if problems != 0 {
+        return Error("\(problems) bug class findings")
+    }
+    Ok(())
+}
+
+// boundaries: tests and references to test-only modules stay out of the
+// [sources] of core/programs packages.
+
+fn test_only_modules() -> List[String] {
+    ["store.fixture", "store.signup", "runner.fixture"]
+}
+
+fn boundary_allowed() -> List[String] {
+    [
+        "core/programs/runner/triggers.hirsel\ttest-function\tlaw_options",
+        "core/programs/store/store.hirsel\ttest-function\tlaw_call_reserve",
+        "core/programs/store/store.hirsel\ttest-function\ttest_db",
+    ]
+}
+
+// Comments become spaces and literal bodies NUL bytes, keeping offsets.
+fn opaque_literals(text: String) -> Bytes {
+    let src = string.as_bytes(text)
+    let n = list.len(src)
+    let mut out: Bytes = clone(src)
+    let mut i = 0u64
+    while i < n {
+        let c = src[i]
+        if c == b'/' && i + 1 < n && src[i + 1] == b'/' {
+            while i < n && src[i] != b'\n' {
+                out[i] = b' '
+                i += 1
+            }
+            continue
+        }
+        let mut quote = 0u8
+        let mut hashes = 0u64
+        let mut raw = false
+        let mut j = i
+        if (c == b'r' || (c == b'b' && i + 1 < n && src[i + 1] == b'r'))
+            && (i == 0 || !word_byte(src[i - 1])) {
+            j = if c == b'b' {
+                i + 2
+            } else {
+                i + 1
+            }
+            while j < n && src[j] == b'#' {
+                hashes += 1
+                j += 1
+            }
+            if j < n && src[j] == b'"' {
+                raw = true
+                quote = b'"'
+            }
+        }
+        if !raw && (c == b'"' || c == b'\'') {
+            quote = c
+            j = i
+        }
+        if quote == 0 {
+            i += 1
+            continue
+        }
+        let mut k = j + 1
+        let mut closed = false
+        while k < n && src[k] != b'\n' {
+            if raw {
+                if src[k] == b'"' {
+                    let mut m = 0u64
+                    while m < hashes && k + 1 + m < n && src[k + 1 + m] == b'#' {
+                        m += 1
+                    }
+                    if m == hashes {
+                        k += 1 + hashes
+                        closed = true
+                        break
+                    }
+                }
+            } else if src[k] == b'\\' && k + 1 < n && src[k + 1] != b'\n' {
+                k += 1
+            } else if src[k] == quote {
+                k += 1
+                closed = true
+                break
+            }
+            k += 1
+        }
+        if !closed {
+            i += 1
+            continue
+        }
+        for m in i .. k {
+            out[m] = 0
+        }
+        i = k
+    }
+    out
+}
+
+fn ident_end(b: Bytes, at: u64) -> u64 {
+    let mut i = at
+    while i < list.len(b) && word_byte(b[i]) {
+        i += 1
+    }
+    i
+}
+
+fn skip_space(b: Bytes, at: u64) -> u64 {
+    let mut i = at
+    while i < list.len(b) && space_byte(b[i]) {
+        i += 1
+    }
+    i
+}
+
+fn word_at(b: Bytes, at: u64, w: String) -> bool {
+    let wb = string.as_bytes(w)
+    if at + list.len(wb) > list.len(b) || (at > 0 && word_byte(b[at - 1])) {
+        return false
+    }
+    for k in 0u64 .. list.len(wb) {
+        if b[at + k] != wb[k] {
+            return false
+        }
+    }
+    at + list.len(wb) == list.len(b) || !word_byte(b[at + list.len(wb)])
+}
+
+fn text_of(b: Bytes, lo: u64, hi: u64) -> String {
+    string.lossy_utf8_range(b, lo, hi)
+}
+
+// (line, rule, symbol) for each boundary violation; `modules` maps a dotted
+// module path to whether it is test-only.
+fn source_violations(text: String, modules: List[(String, bool)]) -> List[(u64, String, String)] {
+    let b = opaque_literals(text)
+    let n = list.len(b)
+    let mut out: List[(u64, String, String)] = []
+    let mut i = 0u64
+    while i < n {
+        if word_at(b, i, "fn") {
+            let at = skip_space(b, i + 2)
+            if at > i + 2 {
+                let end = ident_end(b, at)
+                let name = text_of(b, at, end)
+                if string.starts_with(name, "test_") || string.starts_with(name, "law_") {
+                    list.push(mut out, (line_of(b, i) + 1, "test-function", take name))
+                }
+            }
+        }
+        if b[i] == b'@' {
+            let at = skip_space(b, i + 1)
+            if word_at(b, at, "test") {
+                let mut symbol = "@test"
+                let mut k = skip_space(b, at + 4)
+                if k > at + 4 && word_at(b, k, "pub") {
+                    let p = skip_space(b, k + 3)
+                    if p > k + 3 {
+                        k = p
+                    }
+                }
+                if k > at + 4 && word_at(b, k, "fn") {
+                    let p = skip_space(b, k + 2)
+                    if p > k + 2 && p < n && ident_start(b[p]) {
+                        symbol = text_of(b, p, ident_end(b, p))
+                    }
+                }
+                list.push(mut out, (line_of(b, i) + 1, "test-attribute", take symbol))
+            }
+        }
+        i += 1
+    }
+    // Dotted references, leftmost and non-overlapping; a leading lone `.` marks a field.
+    i = 0
+    while i < n {
+        let c = b[i]
+        let mut field = false
+        let mut at = i
+        if c == b'.' && (i == 0 || b[i - 1] != b'.') && (i + 1 >= n || b[i + 1] != b'.') {
+            field = true
+            at = skip_space(b, i + 1)
+        }
+        if at >= n || !ident_start(b[at]) || (at > 0 && word_byte(b[at - 1]) && !field) {
+            i += 1
+            continue
+        }
+        let mut parts: List[String] = []
+        let mut end = ident_end(b, at)
+        list.push(mut parts, text_of(b, at, end))
+        loop {
+            let dot = skip_space(b, end)
+            if dot >= n || b[dot] != b'.' {
+                break
+            }
+            let next = skip_space(b, dot + 1)
+            if next >= n || !ident_start(b[next]) {
+                break
+            }
+            end = ident_end(b, next)
+            list.push(mut parts, text_of(b, next, end))
+        }
+        if list.len(parts) < 2 {
+            i = if field {
+                i + 1
+            } else {
+                end
+            }
+            continue
+        }
+        if !field {
+            let mut size = list.len(parts)
+            while size > 0 {
+                let mut module = string.new()
+                string.join(mut module, list.slice(parts, 0, size), ".")
+                let mut hit: Option[bool] = None
+                for (m, test_only) in modules {
+                    if m == module {
+                        hit = Some(test_only)
+                    }
+                }
+                if let Some(test_only) = hit {
+                    if test_only {
+                        list.push(mut out, (line_of(b, at) + 1, "test-only-module", take module))
+                    }
+                    break
+                }
+                size -= 1
+            }
+        }
+        i = end
+    }
+    out
+}
+
+fn put_module(mut modules: List[(String, bool)], name: String, test_only: bool) {
+    for k in 0u64 .. list.len(modules) {
+        let (m, _) = clone(modules[k])
+        if m == name {
+            modules[k] = (take m, test_only)
+            return
+        }
+    }
+    list.push(mut modules, (clone(name), test_only))
+}
+
+fn module_rows(doc: Doc, root: Id, key: String) -> Result[List[(String, String)], String] {
+    let mut rows: List[(String, String)] = []
+    let Ok(Some(items)) = source.hcfg.field(doc, root, key) else {
+        return Ok(take rows)
+    }
+    for i in 0u32 .. source.hcfg.node(doc, items).count {
+        let row = source.hcfg.child(doc, items, i)
+        if source.hcfg.node(doc, row).count != 2 {
+            return Error("invalid \(key) row")
+        }
+        let file = text_value(doc, source.hcfg.child(doc, row, 0))?
+        let module = text_value(doc, source.hcfg.child(doc, row, 1))?
+        list.push(mut rows, (take file, take module))
+    }
+    Ok(take rows)
+}
+
+type Boundary {
+    package: String,
+    paths: List[String],
+    local: List[(String, bool)]
+}
+
+fn boundaries(h: Host, files: List[String]) -> Result[(), String] waits {
+    let mut qualified: List[(String, bool)] = []
+    let mut packages: List[Boundary] = []
+    for path in files {
+        if std.path.name(path) != "hirsel.hcfg" || parent(parent(path)) != "core/programs" {
+            continue
+        }
+        let dir = parent(path)
+        let doc = document(h.root, path)?
+        let mut root = source.hcfg.root()
+        if named(doc, source.hcfg.node(doc, root), "pkg_v1.Workspace") {
+            let Ok(Some(option)) = source.hcfg.field(doc, root, "root_package") else {
+                continue
+            }
+            if source.hcfg.node(doc, option).count != 1 {
+                continue
+            }
+            root = source.hcfg.child(doc, option, 0)
+        }
+        let package = field_text(doc, root, "name")?
+        let sources = module_rows(doc, root, "sources")?
+        let mut tests: List[(String, String)] = []
+        if let Ok(Some(option)) = source.hcfg.field(doc, root, "tests") {
+            if source.hcfg.node(doc, option).count == 1 {
+                tests = module_rows(doc, source.hcfg.child(doc, option, 0), "sources")?
+            }
+        }
+        let mut local: List[(String, bool)] = []
+        for (_, module) in tests {
+            put_module(mut local, module, true)
+        }
+        for (_, module) in sources {
+            put_module(mut local, module, false)
+        }
+        let crash = std.path.name(dir) == "store-crash"
+        if crash {
+            put_module(mut qualified, package, true)
+        }
+        for (module, test_only) in local {
+            let external = if module == package {
+                clone(module)
+            } else {
+                "\(package).\(module)"
+            }
+            put_module(mut qualified, external, test_only || crash)
+        }
+        if list.contains(
+            ["source", "unicode_text", "hcompiler", "workspace_analysis"],
+            std.path.name(dir),
+        ) {
+            continue
+        }
+        let mut paths: List[String] = []
+        for (file, _) in sources {
+            list.push(mut paths, relative(dir, file)?)
+        }
+        list.push(
+            mut packages,
+            Boundary(package: take package, paths: take paths, local: take local),
+        )
+    }
+    for m in test_only_modules() {
+        put_module(mut qualified, m, true)
+    }
+    let mut allowed = boundary_allowed()
+    let mut problems = 0u64
+    for p in packages {
+        let mut modules = clone(qualified)
+        put_module(mut modules, p.package, false)
+        for (m, t) in p.local {
+            put_module(mut modules, m, t)
+        }
+        for m in test_only_modules() {
+            if let Some(rest) = string.strip_prefix(m, "\(p.package).") {
+                put_module(mut modules, clone(rest), true)
+            }
+        }
+        for path in p.paths {
+            let text = read_text(h.root, path) ?=> |_| "\(path): missing [sources] file"
+            for (line, rule, symbol) in source_violations(text, modules) {
+                let key = "\(path)\t\(rule)\t\(symbol)"
+                if remove_one(mut allowed, key) {
+                    continue
+                }
+                report(
+                    h,
+                    mut problems, "\(path):\(line): \(rule): \(symbol) in [sources]. Move to [tests.sources].",
+                )?
+            }
+        }
+    }
+    for stale in allowed {
+        report(
+            h,
+            mut problems, "\(stale) no longer violates the boundary; remove it from boundary_allowed",
+        )?
+    }
+    if problems != 0 {
+        return Error("\(problems) boundary findings")
+    }
+    Ok(())
+}
+
+// no-new-scripts: no change adds a Python or shell file, by name or by shebang.
+// Existing scripts may be edited, moved or deleted while they are burned down.
+
+fn script_name(path: String) -> bool {
+    string.ends_with(path, ".py") || string.ends_with(path, ".sh")
+}
+
+fn script_shebang(head: Bytes) -> bool {
+    let Some(text) = string.view_utf8(head) else {
+        return false
+    }
+    let Some(rest) = string.strip_prefix(text, "#!") else {
+        return false
+    }
+    let first = match string.split_once(rest, "\n") {
+        Some((line, _)) => clone(line),
+        None => clone(rest),
+    }
+    let mut words: List[String] = []
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(first, at, " ") {
+        if w != "" {
+            list.push(mut words, clone(w))
+        }
+        at = next
+    }
+    for w in words {
+        let name = std.path.name(w)
+        if name == "sh"
+            || name == "bash"
+            || name == "dash"
+            || name == "zsh"
+            || string.starts_with(name, "python") {
+            return true
+        }
+    }
+    false
+}
+
+fn new_scripts(h: Host, base: String) -> Result[(), String] waits {
+    // Files the change adds since its merge base with BASE, so commits that landed
+    // on BASE after the fork do not count.
+    let range = if base == "HEAD" {
+        "HEAD^...HEAD"
+    } else {
+        "\(base)...HEAD"
+    }
+    let added = paths(
+        h,
+        ["diff", "--find-renames", "--diff-filter=A", "--name-only", "-z", take range, "--"],
+    )?
+    let mut problems = 0u64
+    for path in added {
+        let mut flagged = script_name(path)
+        if !flagged {
+            let mut head: Bytes = []
+            if let Ok(_) = std.file.read_bounded(h.root, mut head, path, 67108864) {
+                flagged = script_shebang(head)
+            }
+        }
+        if flagged {
+            report(h, mut problems, "new script \(path): write it in Hirsel")?
+        }
+    }
+    if problems != 0 {
+        return Error("\(problems) new Python or shell files")
+    }
+    Ok(())
+}

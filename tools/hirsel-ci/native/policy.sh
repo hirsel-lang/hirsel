@@ -63,7 +63,7 @@ profile() {
 }
 : >"$d/profiles"
 profile git git "$git_image" git ls-files ls-tree diff log cat-file
-profile hirsel hirsel "$hirsel_image" "$hirsel_image" check test fmt lock
+profile hirsel hirsel "$hirsel_image" "$hirsel_image" check test fmt lock help
 profile builder rt-build "$builder" "$builder" --runtime-build
 echo '])' >>"$policy"
 constant policy <"$policy"

@@ -176,13 +176,16 @@ hirsel_ci lint
 hirsel_ci gate --all --dry-run
 hirsel_ci gate --changed HEAD^
 hirsel_ci gate manifest-pin
+hirsel_ci gate doc-refs,agent-docs
+hirsel_ci gate no-new-scripts --base origin/main
 hirsel_ci gate darwin-archive --darwin-source runtime/hirsel-rt-host-darwin
 hirsel_ci gate --all
 ```
 
 A dry run counts plans only. A real run attempts every selected gate and
-returns failure if any failed. Changed mode takes one base commit, default
-HEAD. Workflow and runner edits select every gate.
+returns failure if any failed. Names may be comma-separated. Changed mode
+takes one base commit, default HEAD; `--base REV` sets the comparison point
+for named gates. Workflow and runner edits select every gate.
 
 | Gate | Check |
 |---|---|
@@ -195,6 +198,14 @@ HEAD. Workflow and runner edits select every gate.
 | metadata | Parse tracked locks, disallow duplicate keys and dangling edges |
 | perf-smoke | Execute the native performance verdict laws uncached and require complete JSON verdicts. Measured performance budgets remain separate. |
 | darwin-archive | Build the host archive, inspect the BSD member and arm64 object, require unwind and exported runtime names, and check undefined symbols against libSystem. The host imports supplement the base symbols only for the runtime. Native linking and execution remain separate. |
+| no-new-scripts | No file the change adds since its merge base with the base is Python or shell, by `.py`/`.sh` name or by a `sh`, `bash`, `dash`, `zsh` or `python` shebang. Existing scripts may be edited, moved or deleted. |
+| core-names | `compiler/hirsel-compiler/check_core.hirsel` reserves exactly the top-level items of each `core/core` module (LANG-7) |
+| bug-classes | A discarded `try_send` in production Hirsel needs a `// wake-only:` or `// try_send-drop-ok:` reason or a `tools/bug_class_baseline.tsv` row. The Runner Place loop never blocks on `channel.send` to a child inbox. |
+| boundaries | Tests and test-only modules stay out of the `[sources]` of `core/programs` packages |
+| spec-narration | Files in `tools/spec_narration_clean.txt` carry no history narration, version stamps, commit hashes, dated notes or lane references |
+| doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
+| doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
+| agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |
 
 ## Runtime archive and bootstrap seed
 

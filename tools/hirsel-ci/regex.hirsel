@@ -1,0 +1,926 @@
+// A backtracking matcher for the documentation gates. It reads Python `re` syntax
+// over UTF-8 text: classes, groups, alternation, greedy and lazy counts, anchors,
+// word edges, lookaround, backreferences and scoped `(?i:...)` flags. Positions are
+// byte offsets; `.`, `\w`, `\s` and negated classes step over whole scalars.
+
+const NO: u64 = 0xffffffffffffffffu64
+
+const RE_I: u64 = 1
+
+const RE_S: u64 = 2
+
+const RE_M: u64 = 4
+
+type CharSet {
+    bits: List[bool],
+    word: bool,
+    space: bool,
+    not_word: bool,
+    not_space: bool,
+    not_digit: bool
+}
+
+type Op =
+    Lit(u8, bool)
+    | Dot(bool)
+    | Set(u64, bool, bool)
+    | Fork(u64, u64)
+    | Jump(u64)
+    | Save(u64)
+    | Progress(u64)
+    | Start(bool)
+    | Stop(bool)
+    | Edge(bool)
+    | Look(u64, bool, bool)
+    | Back(u64, bool)
+    | Done
+
+type Regex {
+    code: List[Op],
+    sets: List[CharSet],
+    slots: u64,
+    names: List[String]
+}
+
+type Node =
+    NLit(u8, bool)
+    | NDot(bool)
+    | NSet(u64, bool, bool)
+    | NStart(bool)
+    | NStop(bool)
+    | NEdge(bool)
+    | NCat(u64, u64)
+    | NAlt(u64, u64)
+    | NGroup(u64, u64)
+    | NRepeat(u64, u64, u64, bool)
+    | NLook(u64, bool, bool)
+    | NBack(u64, bool)
+
+type Parser {
+    at: u64,
+    nodes: List[Node],
+    kids: List[u64],
+    sets: List[CharSet],
+    names: List[String],
+    icase: bool,
+    dotall: bool,
+    multi: bool
+}
+
+type Frame {
+    pc: u64,
+    pos: u64,
+    slot: u64,
+    old: u64
+}
+
+fn re_word(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+fn re_space(c: u8) -> bool {
+    c == b' ' || (c >= 9 && c <= 13)
+}
+
+fn re_lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn re_swap(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        c + 32
+    } else if c >= b'a' && c <= b'z' {
+        c - 32
+    } else {
+        c
+    }
+}
+
+// The scalar at `at` and its byte length; a malformed sequence reads as one byte.
+fn re_scalar(b: Bytes, at: u64) -> (u32, u64) {
+    let c = b[at]
+    if c < 0x80 {
+        return (int.widen(c), 1)
+    }
+    let (n, init) = if c >= 0xf0 {
+        (4u64, c & 7)
+    } else if c >= 0xe0 {
+        (3u64, c & 15)
+    } else if c >= 0xc0 {
+        (2u64, c & 31)
+    } else {
+        return (0xfffd, 1)
+    }
+    if at + n > list.len(b) {
+        return (0xfffd, 1)
+    }
+    let mut v: u32 = int.widen(init)
+    for k in 1u64 .. n {
+        v = (v << 6) | int.widen(b[at + k] & 63)
+    }
+    (v, n)
+}
+
+fn re_word_scalar(code: u32) -> bool {
+    match char.from_u32(code) {
+        Some(c) => std.char.is_alphanumeric(c) || code == 0x5f,
+        None => false,
+    }
+}
+
+fn re_space_scalar(code: u32) -> bool {
+    match char.from_u32(code) {
+        Some(c) => std.char.is_whitespace(c),
+        None => false,
+    }
+}
+
+fn re_word_at(b: Bytes, at: u64) -> bool {
+    if b[at] < 0x80 {
+        return re_word(b[at])
+    }
+    let (code, _) = re_scalar(b, at)
+    re_word_scalar(code)
+}
+
+fn re_word_before(b: Bytes, at: u64) -> bool {
+    let mut k = at - 1
+    while k > 0 && at - k < 4 && b[k] >= 0x80 && b[k] < 0xc0 {
+        k -= 1
+    }
+    re_word_at(b, k)
+}
+
+fn re_empty_set() -> CharSet {
+    CharSet(
+        bits: list.filled(256, false),
+        word: false,
+        space: false,
+        not_word: false,
+        not_space: false,
+        not_digit: false,
+    )
+}
+
+fn re_add_range(mut s: CharSet, lo: u8, hi: u8) {
+    let mut c = lo
+    while c <= hi {
+        s.bits[int.widen(c)] = true
+        if c == 255 {
+            return
+        }
+        c += 1
+    }
+}
+
+// A `\d`, `\w`, `\s` class or its complement; false when `e` names none.
+fn re_add_class(mut s: CharSet, e: u8) -> bool {
+    let lower = re_lower(e)
+    if lower != b'd' && lower != b'w' && lower != b's' {
+        return false
+    }
+    let negate = e != lower
+    for k in 0u64 .. 128 {
+        let c: u8 = int.truncate(k)
+        let hit = if lower == b'd' {
+            c >= b'0' && c <= b'9'
+        } else if lower == b'w' {
+            re_word(c)
+        } else {
+            re_space(c)
+        }
+        if hit != negate {
+            s.bits[k] = true
+        }
+    }
+    if lower == b'w' {
+        if negate {
+            s.not_word = true
+        } else {
+            s.word = true
+        }
+    } else if lower == b's' {
+        if negate {
+            s.not_space = true
+        } else {
+            s.space = true
+        }
+    } else if negate {
+        s.not_digit = true
+    }
+    true
+}
+
+fn re_member(s: CharSet, code: u32) -> bool {
+    (s.word && re_word_scalar(code))
+        || (s.space && re_space_scalar(code))
+        || (s.not_word && !re_word_scalar(code))
+        || (s.not_space && !re_space_scalar(code))
+        || s.not_digit
+}
+
+fn re_escaped(e: u8) -> u8 {
+    if e == b'n' {
+        b'\n'
+    } else if e == b't' {
+        b'\t'
+    } else if e == b'r' {
+        b'\r'
+    } else if e == b'f' {
+        12
+    } else if e == b'v' {
+        11
+    } else if e == b'0' {
+        0
+    } else {
+        e
+    }
+}
+
+fn re_node(mut p: Parser, n: Node) -> u64 {
+    list.push(mut p.nodes, n)
+    list.len(p.nodes) - 1
+}
+
+fn re_group_of(mut p: Parser, kids: List[u64], alt: bool) -> u64 {
+    if list.len(kids) == 1 {
+        return kids[0]
+    }
+    let lo = list.len(p.kids)
+    for k in kids {
+        list.push(mut p.kids, k)
+    }
+    let hi = list.len(p.kids)
+    if alt {
+        re_node(mut p, NAlt(lo, hi))
+    } else {
+        re_node(mut p, NCat(lo, hi))
+    }
+}
+
+fn re_parse_alt(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    let mut alts: List[u64] = list.new()
+    loop {
+        let c = re_parse_cat(b, mut p)?
+        list.push(mut alts, c)
+        if p.at < list.len(b) && b[p.at] == b'|' {
+            p.at += 1
+            continue
+        }
+        break
+    }
+    Ok(re_group_of(mut p, alts, true))
+}
+
+fn re_parse_cat(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    let mut items: List[u64] = list.new()
+    while p.at < list.len(b) && b[p.at] != b'|' && b[p.at] != b')' {
+        let atom = re_parse_atom(b, mut p)?
+        let item = re_parse_count(b, mut p, atom)?
+        list.push(mut items, item)
+    }
+    Ok(re_group_of(mut p, items, false))
+}
+
+fn re_digits(b: Bytes, start: u64) -> (u64, u64) {
+    let mut at = start
+    let mut v = 0u64
+    while at < list.len(b) && b[at] >= b'0' && b[at] <= b'9' {
+        v = v * 10 + int.widen(b[at] - b'0')
+        at += 1
+    }
+    (
+        if at == start {
+            NO
+        } else {
+            v
+        },
+        at,
+    )
+}
+
+fn re_parse_count(b: Bytes, mut p: Parser, atom: u64) -> Result[u64, String] {
+    if p.at >= list.len(b) {
+        return Ok(atom)
+    }
+    let c = b[p.at]
+    let (lo, hi, next) = if c == b'*' {
+        (0u64, NO, p.at + 1)
+    } else if c == b'+' {
+        (1u64, NO, p.at + 1)
+    } else if c == b'?' {
+        (0u64, 1u64, p.at + 1)
+    } else if c == b'{' {
+        let (m, after) = re_digits(b, p.at + 1)
+        if m == NO || after >= list.len(b) {
+            return Ok(atom)
+        }
+        if b[after] == b'}' {
+            (m, m, after + 1)
+        } else if b[after] == b',' {
+            let (top, end) = re_digits(b, after + 1)
+            if end >= list.len(b) || b[end] != b'}' {
+                return Ok(atom)
+            }
+            (m, top, end + 1)
+        } else {
+            return Ok(atom)
+        }
+    } else {
+        return Ok(atom)
+    }
+    p.at = next
+    let lazy = p.at < list.len(b) && b[p.at] == b'?'
+    if lazy {
+        p.at += 1
+    }
+    Ok(re_node(mut p, NRepeat(atom, lo, hi, lazy)))
+}
+
+fn re_close(b: Bytes, mut p: Parser) -> Result[(), String] {
+    if p.at >= list.len(b) || b[p.at] != b')' {
+        return Error("regex: missing ) at \(p.at)")
+    }
+    p.at += 1
+    Ok(())
+}
+
+fn re_parse_group(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    p.at += 1
+    if p.at < list.len(b) && b[p.at] == b'?' {
+        p.at += 1
+        let c = if p.at < list.len(b) {
+            b[p.at]
+        } else {
+            0
+        }
+        if c == b':' {
+            p.at += 1
+            let inner = re_parse_alt(b, mut p)?
+            re_close(b, mut p)?
+            return Ok(inner)
+        }
+        if c == b'=' || c == b'!' {
+            p.at += 1
+            let inner = re_parse_alt(b, mut p)?
+            re_close(b, mut p)?
+            return Ok(re_node(mut p, NLook(inner, false, c == b'!')))
+        }
+        if c == b'<' && p.at + 1 < list.len(b) && (b[p.at + 1] == b'=' || b[p.at + 1] == b'!') {
+            let negate = b[p.at + 1] == b'!'
+            p.at += 2
+            let inner = re_parse_alt(b, mut p)?
+            re_close(b, mut p)?
+            return Ok(re_node(mut p, NLook(inner, true, negate)))
+        }
+        if c == b'P' && p.at + 1 < list.len(b) && b[p.at + 1] == b'<' {
+            let start = p.at + 2
+            let Some(end) = list.find_byte(b, start, list.len(b), b'>') else {
+                return Error("regex: unterminated group name")
+            }
+            p.at = end + 1
+            return re_capture(b, mut p, string.lossy_utf8(list.slice(b, start, end)))
+        }
+        let saved = (p.icase, p.dotall, p.multi)
+        let mut on = true
+        while p.at < list.len(b) && b[p.at] != b':' {
+            let f = b[p.at]
+            if f == b'-' {
+                on = false
+            } else if f == b'i' {
+                p.icase = on
+            } else if f == b's' {
+                p.dotall = on
+            } else if f == b'm' {
+                p.multi = on
+            } else {
+                return Error("regex: unsupported group flag at \(p.at)")
+            }
+            p.at += 1
+        }
+        p.at += 1
+        let inner = re_parse_alt(b, mut p)?
+        re_close(b, mut p)?
+        let (icase, dotall, multi) = saved
+        p.icase = icase
+        p.dotall = dotall
+        p.multi = multi
+        return Ok(inner)
+    }
+    re_capture(b, mut p, "")
+}
+
+fn re_capture(b: Bytes, mut p: Parser, take name: String) -> Result[u64, String] {
+    list.push(mut p.names, take name)
+    let n = list.len(p.names)
+    let inner = re_parse_alt(b, mut p)?
+    re_close(b, mut p)?
+    Ok(re_node(mut p, NGroup(n, inner)))
+}
+
+fn re_class_item(b: Bytes, mut p: Parser, mut s: CharSet) -> Result[Option[u8], String] {
+    let c = b[p.at]
+    p.at += 1
+    if c != b'\\' {
+        return Ok(Some(c))
+    }
+    if p.at >= list.len(b) {
+        return Error("regex: trailing backslash")
+    }
+    let e = b[p.at]
+    p.at += 1
+    if re_add_class(mut s, e) {
+        return Ok(None)
+    }
+    Ok(Some(re_escaped(e)))
+}
+
+fn re_parse_class(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    p.at += 1
+    let negate = p.at < list.len(b) && b[p.at] == b'^'
+    if negate {
+        p.at += 1
+    }
+    let mut s = re_empty_set()
+    let mut first = true
+    loop {
+        if p.at >= list.len(b) {
+            return Error("regex: unterminated class")
+        }
+        if b[p.at] == b']' && !first {
+            p.at += 1
+            break
+        }
+        first = false
+        let Some(lo) = re_class_item(b, mut p, mut s)? else {
+            continue
+        }
+        if p.at + 1 < list.len(b) && b[p.at] == b'-' && b[p.at + 1] != b']' {
+            p.at += 1
+            let Some(hi) = re_class_item(b, mut p, mut s)? else {
+                return Error("regex: class range ends in a class")
+            }
+            re_add_range(mut s, lo, hi)
+        } else {
+            re_add_range(mut s, lo, lo)
+        }
+    }
+    list.push(mut p.sets, take s)
+    let set = NSet(list.len(p.sets) - 1, negate, p.icase)
+    Ok(re_node(mut p, set))
+}
+
+fn re_parse_escape(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    p.at += 1
+    if p.at >= list.len(b) {
+        return Error("regex: trailing backslash")
+    }
+    let e = b[p.at]
+    p.at += 1
+    if e == b'b' || e == b'B' {
+        return Ok(re_node(mut p, NEdge(e == b'b')))
+    }
+    if e == b'A' {
+        return Ok(re_node(mut p, NStart(false)))
+    }
+    if e == b'Z' || e == b'z' {
+        return Ok(re_node(mut p, NStop(false)))
+    }
+    if e >= b'1' && e <= b'9' {
+        let back = NBack(int.widen(e - b'0'), p.icase)
+        return Ok(re_node(mut p, back))
+    }
+    let mut s = re_empty_set()
+    if re_add_class(mut s, e) {
+        list.push(mut p.sets, take s)
+        let set = NSet(list.len(p.sets) - 1, false, false)
+        return Ok(re_node(mut p, set))
+    }
+    let icase = p.icase
+    Ok(re_node(mut p, NLit(re_escaped(e), icase)))
+}
+
+fn re_parse_atom(b: Bytes, mut p: Parser) -> Result[u64, String] {
+    let c = b[p.at]
+    if c == b'(' {
+        return re_parse_group(b, mut p)
+    }
+    if c == b'[' {
+        return re_parse_class(b, mut p)
+    }
+    if c == b'\\' {
+        return re_parse_escape(b, mut p)
+    }
+    p.at += 1
+    let icase = p.icase
+    if c == b'.' {
+        let dotall = p.dotall
+        return Ok(re_node(mut p, NDot(dotall)))
+    }
+    if c == b'^' {
+        let multi = p.multi
+        return Ok(re_node(mut p, NStart(multi)))
+    }
+    if c == b'$' {
+        let multi = p.multi
+        return Ok(re_node(mut p, NStop(multi)))
+    }
+    if c < 0xc0 {
+        return Ok(re_node(mut p, NLit(c, icase)))
+    }
+    // A multi-byte literal counts as one atom.
+    let mut parts: List[u64] = list.new()
+    list.push(mut parts, re_node(mut p, NLit(c, false)))
+    while p.at < list.len(b) && b[p.at] >= 0x80 && b[p.at] < 0xc0 {
+        let k = b[p.at]
+        p.at += 1
+        list.push(mut parts, re_node(mut p, NLit(k, false)))
+    }
+    Ok(re_group_of(mut p, parts, false))
+}
+
+fn re_patch(mut code: List[Op], at: u64, out: u64, lazy: bool) {
+    code[at] = if lazy {
+        Fork(out, at + 1)
+    } else {
+        Fork(at + 1, out)
+    }
+}
+
+fn re_emit(p: Parser, i: u64, mut code: List[Op], mut slots: u64) {
+    match p.nodes[i] {
+        NLit(c, icase) => list.push(mut code, Lit(c, icase)),
+        NDot(all) => list.push(mut code, Dot(all)),
+        NSet(s, negate, icase) => list.push(mut code, Set(s, negate, icase)),
+        NStart(multi) => list.push(mut code, Start(multi)),
+        NStop(multi) => list.push(mut code, Stop(multi)),
+        NEdge(want) => list.push(mut code, Edge(want)),
+        NBack(g, icase) => list.push(mut code, Back(g, icase)),
+        NCat(lo, hi) => {
+            for k in lo .. hi {
+                re_emit(p, p.kids[k], mut code, mut slots)
+            }
+        },
+        NAlt(lo, hi) => {
+            let mut jumps: List[u64] = list.new()
+            for k in lo .. hi {
+                if k + 1 < hi {
+                    let fork = list.len(code)
+                    list.push(mut code, Fork(0, 0))
+                    re_emit(p, p.kids[k], mut code, mut slots)
+                    list.push(mut jumps, list.len(code))
+                    list.push(mut code, Jump(0))
+                    code[fork] = Fork(fork + 1, list.len(code))
+                } else {
+                    re_emit(p, p.kids[k], mut code, mut slots)
+                }
+            }
+            let end = list.len(code)
+            for j in jumps {
+                code[j] = Jump(end)
+            }
+        },
+        NGroup(n, inner) => {
+            list.push(mut code, Save(2 * n))
+            re_emit(p, inner, mut code, mut slots)
+            list.push(mut code, Save(2 * n + 1))
+        },
+        NRepeat(inner, lo, hi, lazy) => {
+            for _ in 0u64 .. lo {
+                re_emit(p, inner, mut code, mut slots)
+            }
+            if hi == NO {
+                let mark = slots
+                slots += 1
+                let top = list.len(code)
+                list.push(mut code, Fork(0, 0))
+                list.push(mut code, Save(mark))
+                re_emit(p, inner, mut code, mut slots)
+                list.push(mut code, Progress(mark))
+                list.push(mut code, Jump(top))
+                re_patch(mut code, top, list.len(code), lazy)
+            } else {
+                let mut forks: List[u64] = list.new()
+                for _ in lo .. hi {
+                    list.push(mut forks, list.len(code))
+                    list.push(mut code, Fork(0, 0))
+                    re_emit(p, inner, mut code, mut slots)
+                }
+                let out = list.len(code)
+                for f in forks {
+                    re_patch(mut code, f, out, lazy)
+                }
+            }
+        },
+        NLook(inner, behind, negate) => {
+            let at = list.len(code)
+            list.push(mut code, Look(0, behind, negate))
+            re_emit(p, inner, mut code, mut slots)
+            list.push(mut code, Done)
+            code[at] = Look(list.len(code), behind, negate)
+        },
+    }
+}
+
+fn re_compile(pattern: String, flags: u64) -> Result[Regex, String] {
+    let b = string.as_bytes(pattern)
+    let mut p = Parser(
+        at: 0,
+        nodes: list.new(),
+        kids: list.new(),
+        sets: list.new(),
+        names: list.new(),
+        icase: flags & RE_I != 0,
+        dotall: flags & RE_S != 0,
+        multi: flags & RE_M != 0,
+    )
+    let root = re_parse_alt(b, mut p)?
+    if p.at != list.len(b) {
+        return Error("regex: unbalanced ) at \(p.at) in \(pattern)")
+    }
+    let mut code: List[Op] = list.new()
+    let mut slots = 2 * (list.len(p.names) + 1)
+    re_emit(p, root, mut code, mut slots)
+    list.push(mut code, Done)
+    Ok(Regex(code: take code, sets: clone(p.sets), slots: slots, names: clone(p.names)))
+}
+
+fn re_look(re: Regex, b: Bytes, start: u64, pos: u64, caps: List[u64], behind: bool) -> bool {
+    let mut scratch = clone(caps)
+    if !behind {
+        return re_run(re, b, start, pos, mut scratch, NO) != NO
+    }
+    let lo = if pos > 8 {
+        pos - 8
+    } else {
+        0
+    }
+    let mut k = pos
+    loop {
+        if re_run(re, b, start, k, mut scratch, pos) != NO {
+            return true
+        }
+        if k == lo {
+            return false
+        }
+        k -= 1
+    }
+}
+
+fn re_set_hit(re: Regex, b: Bytes, pos: u64, s: u64, icase: bool) -> u64 {
+    let c = b[pos]
+    if c < 0x80 {
+        let bits = re.sets[s].bits
+        if bits[int.widen(c)] || (icase && bits[int.widen(re_swap(c))]) {
+            return 1
+        }
+        return 0
+    }
+    let (code, n) = re_scalar(b, pos)
+    if re_member(re.sets[s], code) {
+        n
+    } else {
+        0
+    }
+}
+
+// The end of a match of code[pc..] at pos, or NO. `end` pins the end when not NO.
+fn re_run(re: Regex, b: Bytes, pc0: u64, pos0: u64, mut caps: List[u64], end: u64) -> u64 {
+    let mut stack: List[Frame] = list.new()
+    let mut pc = pc0
+    let mut pos = pos0
+    let n = list.len(b)
+    loop {
+        let ok = match re.code[pc] {
+            Lit(c, icase) => {
+                if pos < n && (b[pos] == c || (icase && re_lower(b[pos]) == re_lower(c))) {
+                    pos += 1
+                    pc += 1
+                    true
+                } else {
+                    false
+                }
+            },
+            Dot(all) => {
+                if pos < n && (all || b[pos] != b'\n') {
+                    let (_, k) = re_scalar(b, pos)
+                    pos += k
+                    pc += 1
+                    true
+                } else {
+                    false
+                }
+            },
+            Set(s, negate, icase) => {
+                if pos >= n {
+                    false
+                } else {
+                    let k = re_set_hit(re, b, pos, s, icase)
+                    if (k != 0) != negate {
+                        pos += if k != 0 {
+                            k
+                        } else {
+                            let (_, w) = re_scalar(b, pos)
+                            w
+                        }
+                        pc += 1
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+            Fork(x, y) => {
+                list.push(mut stack, Frame(pc: y, pos: pos, slot: NO, old: 0))
+                pc = x
+                true
+            },
+            Jump(x) => {
+                pc = x
+                true
+            },
+            Save(s) => {
+                list.push(mut stack, Frame(pc: 0, pos: 0, slot: s, old: caps[s]))
+                caps[s] = pos
+                pc += 1
+                true
+            },
+            Progress(s) => {
+                if caps[s] == pos {
+                    false
+                } else {
+                    pc += 1
+                    true
+                }
+            },
+            Start(multi) => {
+                if pos == 0 || (multi && b[pos - 1] == b'\n') {
+                    pc += 1
+                    true
+                } else {
+                    false
+                }
+            },
+            Stop(multi) => {
+                if pos == n || (pos + 1 == n && b[pos] == b'\n') || (multi && b[pos] == b'\n') {
+                    pc += 1
+                    true
+                } else {
+                    false
+                }
+            },
+            Edge(want) => {
+                let before = pos > 0 && re_word_before(b, pos)
+                let after = pos < n && re_word_at(b, pos)
+                if (before != after) == want {
+                    pc += 1
+                    true
+                } else {
+                    false
+                }
+            },
+            Look(after, behind, negate) => {
+                if re_look(re, b, pc + 1, pos, caps, behind) != negate {
+                    pc = after
+                    true
+                } else {
+                    false
+                }
+            },
+            Back(g, icase) => {
+                let s = caps[2 * g]
+                let e = caps[2 * g + 1]
+                if s == NO || e == NO || pos + (e - s) > n {
+                    false
+                } else {
+                    let mut same = true
+                    for k in 0u64 .. e - s {
+                        let x = b[s + k]
+                        let y = b[pos + k]
+                        if x != y && !(icase && re_lower(x) == re_lower(y)) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        pos += e - s
+                        pc += 1
+                    }
+                    same
+                }
+            },
+            Done => {
+                if end == NO || pos == end {
+                    return pos
+                }
+                false
+            },
+        }
+        if !ok {
+            let mut resumed = false
+            while let Some(f) = list.pop(mut stack) {
+                if f.slot == NO {
+                    pc = f.pc
+                    pos = f.pos
+                    resumed = true
+                    break
+                }
+                caps[f.slot] = f.old
+            }
+            if !resumed {
+                return NO
+            }
+        }
+    }
+}
+
+fn re_attempt(re: Regex, b: Bytes, pos: u64, end: u64) -> Option[List[u64]] {
+    let mut caps = list.filled(re.slots, NO)
+    let e = re_run(re, b, 0, pos, mut caps, end)
+    if e == NO {
+        return None
+    }
+    caps[0] = pos
+    caps[1] = e
+    Some(caps)
+}
+
+// Python `re.match`: anchored at pos.
+fn re_match(re: Regex, text: String, pos: u64) -> Option[List[u64]] {
+    re_attempt(re, string.as_bytes(text), pos, NO)
+}
+
+// Python `re.fullmatch`.
+fn re_full(re: Regex, text: String) -> Option[List[u64]] {
+    re_attempt(re, string.as_bytes(text), 0, string.byte_len(text))
+}
+
+// Python `re.search` from byte offset `from`.
+fn re_search(re: Regex, text: String, from: u64) -> Option[List[u64]] {
+    let b = string.as_bytes(text)
+    let mut at = from
+    while at <= list.len(b) {
+        if at == list.len(b) || b[at] < 0x80 || b[at] >= 0xc0 {
+            if let Some(caps) = re_attempt(re, b, at, NO) {
+                return Some(caps)
+            }
+        }
+        at += 1
+    }
+    None
+}
+
+// Python `re.finditer`: every non-overlapping match, left to right.
+fn re_all(re: Regex, text: String) -> List[List[u64]] {
+    let mut out: List[List[u64]] = list.new()
+    let mut at = 0u64
+    while let Some(caps) = re_search(re, text, at) {
+        at = if caps[1] > caps[0] {
+            caps[1]
+        } else {
+            caps[1] + 1
+        }
+        list.push(mut out, take caps)
+        if at > string.byte_len(text) {
+            break
+        }
+    }
+    out
+}
+
+fn re_has(caps: List[u64], g: u64) -> bool {
+    caps[2 * g] != NO && caps[2 * g + 1] != NO
+}
+
+fn re_group(text: String, caps: List[u64], g: u64) -> String {
+    if !re_has(caps, g) {
+        return string.new()
+    }
+    clone(string.slice(text, caps[2 * g], caps[2 * g + 1]))
+}
+
+fn re_named(re: Regex, caps: List[u64], name: String) -> bool {
+    for k in 0u64 .. list.len(re.names) {
+        if re.names[k] == name {
+            return re_has(caps, k + 1)
+        }
+    }
+    false
+}
+
+// Python `re.sub` with a fixed replacement.
+fn re_sub(re: Regex, text: String, with: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    for caps in re_all(re, text) {
+        string.push(mut out, string.slice(text, at, caps[0]))
+        string.push(mut out, with)
+        at = caps[1]
+    }
+    string.push(mut out, string.slice(text, at, string.byte_len(text)))
+    out
+}

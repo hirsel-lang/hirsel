@@ -4,7 +4,7 @@ Run with --hirsel PATH or HIRSEL_BIN to use a staged native kit. The resolver
 laws still require the local development binding. Darwin requires the pinned
 downloads in native-kit/downloads. The fresh checkout law needs git.
 
-tools/check_test_runners.py reads SUITE as the runner of these files. Each file
+SUITE lists the files this runner owns. Each file
 runs in its own process. The run fails closed on a missing development state, a
 file with no test bodies, any skip, failure, error or unexpected success.
 """
