@@ -163,7 +163,7 @@ for arch in x86_64 arm64; do
 done
 "$runner/host" "$runner/driver" parity "$out"
 "$runner/host" "$runner/driver" arm64-qemu "$rt" "$out"
-bash runtime/hirsel-rt-tls/tests/pq.sh "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
+"$runner/host" "$runner/driver" pq "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
 "$runner/host" "$runner/driver" mldsa "$rt" "$out"
 ```
 
