@@ -30,19 +30,25 @@ def run_driver():
         env['HIRSEL_BIN'] = str(Path(compiler).resolve())
         if cache := os.environ.get('HIRSEL_CACHE_DIR'):
             env['HIRSEL_CACHE_DIR'] = cache
+        if git := os.environ.get('HIRSEL_TEST_GIT'):
+            tree = Path(git).resolve()
+            env.update(PATH=str(tree / 'bin') + os.pathsep + os.defpath,
+                       GIT_EXEC_PATH=str(tree / 'libexec/git-core'),
+                       GIT_TEMPLATE_DIR=str(tree / 'share/git-core/templates'))
         for role in ('AUTHOR', 'COMMITTER'):
             env[f'GIT_{role}_NAME'] = 'Fixture'
             env[f'GIT_{role}_EMAIL'] = 'fixture@example.invalid'
         bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
         commands = {
             'fixture': f'[[Lit("-I"),Lit("-B"),Lit({json.dumps(str(SCRIPT))}),Rest]]',
-            'git': '[[Lit("-C"),Lit("origin"),Rest]]',
+            'git': '[[Lit("-C"),Lit("origin"),Rest],'
+                   '[Lit("-C"),Lit(".local/share/hirsel-canary/checkout"),Lit("rev-parse"),Lit("HEAD")]]',
             'tar': '[[Lit("-xzf"),Lit("three"),Lit("-C"),Lit("unsealed")]]',
-            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any]]',
+            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any],[Lit("700"),Any]]',
             'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")]]',
         }
         for name, arguments in commands.items():
-            tool = sys.executable if name == 'fixture' else shutil.which(name)
+            tool = sys.executable if name == 'fixture' else shutil.which(name, path=env['PATH'])
             path = Path(tool).resolve(strict=True)
             with path.open('rb') as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -188,6 +194,105 @@ def controller(op, args):
     raise ValueError(op)
 
 
+def canary(op, args):
+    import os
+    import shutil
+    from threading import Barrier
+    import linux_cut
+
+    root = Path.cwd()
+    os.environ.update(HOME=str(root), TMPDIR=str(root / 'tmp'), HIRSEL_CANARY_PUBLISH='0',
+                      HIRSEL_CANARY_REPOSITORY=str(root / 'origin'), HIRSEL_RELEASE_STATE=str(root / 'state'))
+    main = runpy.run_path(str(DIST / 'canary'))['main']
+    api = main.__globals__
+    settings = api['read_json'](root / 'services.json', {})
+    time.time = lambda: 1700000020
+    barrier = Barrier(len(linux_cut.TARGETS), timeout=5)
+
+    def log(*words, path='calls', **kwargs):
+        with open(path, 'a') as calls:
+            print(*(str(w).replace(str(root) + '/', '') for w in words), file=calls)
+
+    def invoke(*command, **kwargs):
+        tool = str(command[0])
+        compiler = kwargs.get('env', {}).get('HIRSEL')
+        log(*command, *([compiler] if compiler else []), path='commands')
+        if tool == 'python3' and command[1] == 'tools/toolchain-dist/release-gates':
+            log('gate', command[command.index('--tag') + 1], command[command.index('--work') + 1].is_dir())
+            if 'failure' in settings:
+                api['write_json'](command[command.index('--failure') + 1], settings['failure'])
+            if 'exit' in settings:
+                raise subprocess.CalledProcessError(settings['exit'], command)
+        elif tool == 'tools/toolchain-dist/build' and '--output' in command:
+            log('bundle', command[command.index('--linux-target') + 1])
+            if 'report' in settings:
+                api['write_json'](command[command.index('--buck-report') + 1], settings['report'])
+                raise subprocess.CalledProcessError(1, command)
+            command[command.index('--output') + 1].mkdir()
+        elif command[1] == 'uquery':
+            return subprocess.CompletedProcess(command, 0, json.dumps(settings['inputs']))
+        elif tool == linux_cut.BUCK:
+            outputs = {'sysroot': 'sysroot'} if '--target-platforms' not in command else {
+                'root' + label: str(root / 'helper') for label in linux_cut.HELPERS}
+            return subprocess.CompletedProcess(command, 0, json.dumps(outputs))
+        elif tool == 'tools/toolchain-dist/candidate':
+            directory = command[6]
+            directory.mkdir()
+            shutil.copyfile('sealed.json', directory / 'candidate.json')
+        elif not (tool.endswith('llvm-strip') or '--check-glibc' in command or
+                  tool in ('tools/toolchain-dist/pack-release', 'tools/sdk-dist/build.sh')):
+            raise RuntimeError(command)
+
+    def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
+        log(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
+        barrier.wait()
+        if target == settings.get('reject'):
+            raise subprocess.CalledProcessError(1, [target + '-smoke'])
+
+    def qualify(*words, **kwargs):
+        try:
+            linux_cut.qualify(*words, invoke=invoke, **kwargs)
+        finally:
+            log('qualified', (api['WORK'] / 'qualified.json').exists())
+
+    def host(checkout, target, tag, work, release, **kwargs):
+        log('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), work.exists())
+        linux_cut.build_host(checkout, target, tag, work, release, **kwargs)
+
+    def build(tag, commit, work, timings):
+        log('build', commit)
+        if 'stop' in settings:
+            raise api['Red'](settings['stop'])
+        shutil.copytree(root / commit, work)
+        return work / api['HOST']
+
+    def publish(tag, source, verifier, published):
+        log('publish', tag, sorted(p.name for p in (source / 'release').iterdir()), verifier.read_text())
+
+    def refuse(*words):
+        raise RuntimeError('unexpected signing request')
+
+    if op == 'host':
+        return linux_cut.build_host(root, *args, root / 'work', root / 'release', invoke=invoke,
+                                    docs_signing_key=root / 'signing.der')
+    run = api['run']
+
+    def local(*words, **kwargs):
+        if words[0] != 'git':
+            raise RuntimeError(words)
+        return run(*words, stdout=subprocess.DEVNULL, **kwargs)
+
+    api['run'] = log if op == 'install' else local
+    if 'stop' in settings or settings.get('prepared'):
+        api['build'] = build
+    linux_cut.qualify_host = smoke
+    api.update(mem_available=lambda: 10**12, in_checkout=invoke, build_host=host, qualify=qualify,
+               sign_record=refuse, sign_pointers=refuse, publish=publish, maintain=lambda *_: None,
+               nightly_age=lambda _: 0)
+    sys.argv = ['canary', op, *args]
+    return main()
+
+
 def archive(op, args):
     import gzip
     import tarfile
@@ -250,7 +355,7 @@ if __name__ == '__main__':
         group, op, *args = sys.argv[1:]
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
-            result = {'archive': archive, 'controller': controller}[group](op, args)
+            result = {'archive': archive, 'controller': controller, 'canary': canary}[group](op, args)
         if result is not None:
             print(json.dumps(result, separators=(',', ':')))
     except KeyboardInterrupt:
