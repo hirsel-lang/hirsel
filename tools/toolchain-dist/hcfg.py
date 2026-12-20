@@ -97,7 +97,9 @@ def inventory_at(product, target, prefix):
     files = {path.relative_to(prefix).as_posix(): path.stat().st_mode
              for path in prefix.rglob('*') if path.is_file() and not path.is_symlink()}
     registration = json.loads((prefix / 'hirsel-core-toolchain.json').read_bytes())
-    recipe = json.loads((prefix / 'link' / f'{target}.json').read_bytes())
+    recipe = None
+    if target == 'aarch64-apple-darwin':
+        recipe = json.loads((prefix / 'link' / f'{target}.json').read_bytes())
     return host_inventory(product, target, files, registration, recipe)
 
 

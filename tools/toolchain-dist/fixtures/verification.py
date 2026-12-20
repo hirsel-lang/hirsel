@@ -492,8 +492,7 @@ def build(op, args):
                build=lambda out, *a, **kw: shutil.copytree('input', out),
                builder_compiler=lambda _: trace('builder') or root / 'host-hirsel',
                release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
-               relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None,
-               compute_smoke=lambda *a: probe('compute', *a))
+               relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
     if op == 'witness':
         return api['witness'](root / 'input', args[0])
     if op != 'main':

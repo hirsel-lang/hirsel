@@ -14,10 +14,10 @@ exercise the same install and launch paths under that root. The [release product
 the checkout's config, resolve roles and check inventory. Set `HIRSEL_BIN` to
 the host compiler and run `python3 tools/toolchain-dist/hcfg.py test` for its laws.
 
-### Installed compute checks
+### Compute kit checks
 
-The Hirsel package in [programs](programs) checks a complete installation, including
-its Wasm32 kit and toolchain packages. Set `HIRSEL_BIN` to the host compiler used
+The Hirsel package in [programs](programs) checks an installation with the separate
+Wasm32 kit and toolchain packages. Set `HIRSEL_BIN` to the host compiler used
 to build the check. The launcher pins the compiler under test and Node by digest
 and runs each check in a fresh directory with an empty child PATH.
 
@@ -267,22 +267,18 @@ The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
 Regenerate both with `python3 tools/toolchain-dist/hcfg.py notices --write`.
 Add `--bundle DIR` to check a local installation before writing its record.
 
-`notice-sources.json` assigns each shipped file to one class. Linux ships the
-static linker from `tools/native-toolchain/llvm-23.lock`. macOS uses the Darwin
-tools pin for the linker, shared library and archive tools.
-The generator checks the LLVM source archive against `source_sha256` and retains
-the upstream license and copyright-bearing files selected by `native_text_rule`.
-Set `HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
-the download under `$XDG_CACHE_HOME/hirsel/llvm-source`. Linux checks the
-installed linker directly against its host pin.
-The C and C++ runtime notices for the host and link kit live in `licenses/`.
+`notice-sources.json` classifies each shipped file. Linux notices use the
+vendored runtime texts in `licenses/` and need no LLVM archive. For a macOS
+bundle the generator verifies the linker, archive tools and shared library
+against the Darwin tools pin. It checks the source archive against `source_sha256`
+and retains the upstream texts selected by `native_text_rule`. Set
+`HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
+it under `$XDG_CACHE_HOME/hirsel/llvm-source`.
 
 Run `python3 tools/toolchain-dist/hcfg.py notices --check` to check the declared
-files, pins and vendored texts offline. Use `--check-native` to compare
-both records with the verified LLVM sources. Packaging checks every installed
-file and refuses a stale record, an unclassified file or a mismatched native
-binary. Distribute the whole prefix, including `notices/manifest.json`,
-`notices/native/`, `notices/adapted-source/` and `notices/NOTICES.md`.
+files and vendored texts offline. Packaging refuses a stale record, an
+unclassified file or a mismatched native binary. Distribute the whole prefix
+including the `notices/` directory.
 
 The manifest records the pinned archive provenance,
 upstream text paths and hashes, source/build-input hashes, and every bundled
@@ -295,8 +291,8 @@ share `tools/sdk-dist/host-inventory-v1.hcfg`, which fixes the
 minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
 It lists the platform and catalog, ingress, serving pack host, certificates, Fleet,
-storage, and assembly inputs. The assembly role owns the compiler, linker, kit and
-host runtime archives. The serving pack role names only `libexec/hirsel/pack_host`.
+storage, and assembly inputs. The assembly role owns the compiler and host runtime archives.
+On macOS it also owns the linker, link kit, archive tool and shared LLVM library. The serving pack role names only `libexec/hirsel/pack_host`.
 The launcher starts it on a private order stream with no inherited compiler environment.
 
 Linux x86-64 and arm64 use glibc 2.28 and the system
@@ -306,7 +302,7 @@ The x86-64 loader is `/lib64/ld-linux-x86-64.so.2`. The arm64 loader is
 `/lib/ld-linux-aarch64.so.1`. These paths and SONAMEs are part of the signed inventory.
 
 Every packaged build renames the prefix and uses the compiler there to create
-a project, compile a std-using program with both native backends, and check
+a project, compile a std-using program in two modes (development and release on Linux), and check
 both executables' stdout. It restores the prefix after both runs pass and
 removes the bundle on failure.
 
@@ -316,8 +312,7 @@ library names against the declared floor. It then mounts the bundle read-only in
 Linux root with just the loader and runtime libraries. From that root it runs
 `hirsel new demo && cd demo && hirsel test --all && hirsel run && hirsel build`, then
 executes `./program` and checks the package. It also opens a host operator socket from an
-empty state directory in that network-isolated root. The installation's link kit provides
-the CRT and link-time libraries.
+empty state directory in that network-isolated root. Linux builds use the prepared Direct shell.
 
 ## The macOS bundle
 
@@ -392,5 +387,5 @@ against the shipped archive, and compares the scratch build stores by their visi
 keys and exact payload bytes.
 `check-repro --output DIR --std-jobs PREFIX` runs this jobs comparison with an
 installed bundle and the checkout's pinned LLVM tools. Linux CI passes its
-build-tree compiler and supplies the shipped kit with `--compute-kit`.
+build-tree compiler and supplies the separate kit with `--compute-kit`.
 Pass `--llvm-source` to reuse a local copy of the pinned source archive.

@@ -25,11 +25,11 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
 
 ## LLVM dependencies by consumer
 
-Linux rows cover x86-64 and AArch64 unless specified. The Linux release
-inventory requires `bin/ld.lld` even for a program that never starts it.
-The compiler installs the linker's digest from `installed_tools` for a
-cross-built host or `tools` for a local one. No Linux assembly role, link
-recipe or product cache key requires an engine library or archive tools.
+Linux rows cover x86-64 and AArch64 unless specified. Ordinary Linux kits
+contain the Direct compiler, prepared shells and their descriptors. They
+ship without LLVM tools, shared libraries, link recipes, link kits or a
+Compute runtime. Darwin hosts install their own signed tools and text stubs.
+The bootstrap, cross-link and foreign archive builders use separate inputs.
 
 | Consumer and target | LLVM tools and shared libraries | Inputs and outputs |
 |---|---|---|
@@ -39,19 +39,19 @@ recipe or product cache key requires an engine library or archive tools.
 | Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
 | Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
 | macOS arm64 host | `ld.lld`, `llvm-ar` and `llvm-objcopy` load `@rpath/libLLVM.23.1.dylib`. System `codesign` checks signatures. | The host kit retains the signed tools and dylib, runtime archives and text stubs. |
-| Linux link kit producer | Bootstrap Clang, `llvm-ar` and `llvm-readelf` load stock libLLVM. Static LLD loads none. | Produces the ABI stubs, CRT objects, unwind archives and link manifest. Only the linker ships as a tool. |
-| Linux link recipes including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
+| Linux link kit producer | Bootstrap Clang, `llvm-ar` and `llvm-readelf` load stock libLLVM. Static LLD loads none. | Produces the ABI stubs, CRT objects, unwind archives and link manifest. The producer keeps these inputs separate from the ordinary kit. |
+| Specialist Linux links including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
 | Darwin foreign archive producer, Linux and macOS | Private pinned Clang, `llvm-ar`, `llvm-objcopy` and LLD with the host's tool libraries | `darwin/prepare-inputs.py` stages headers and tools separately. `foreign-archive.sh` links, limits exports and archives the object. |
 | Empty shell bootstrap, Linux x86-64 | Bootstrap Clang and `llvm-readelf` with stock libLLVM, static `ld.lld` | Builds and checks libc stubs, then links the CRT and empty shell. |
 | Fresh compiler driver rebuild, Linux x86-64 | No LLVM tool or shared library | The installed compiler and shell rebuild the driver from Hirsel sources. |
 | SDK and runtime archive producers, desktop targets | `llvm-ar`, `llvm-nm`, `llvm-objdump`, Clang and `llvm-objcopy` where required. The Linux SDK uses GNU objcopy. | Package objects and ABI sections, inspect members, check imports and exports. |
 | Pack host, precompiler and profiler producers | Clang, LLD, `llvm-nm`, `llvm-ar` and objcopy variants by target | Build helper images, rewrite entry symbols and inspect native sections. |
-| Wasm32 compute kit producer | Pinned Clang, `ld.lld -flavor wasm -r` and `llvm-ar` | Builds `compute-rt.a` from bitcode and checks it against its surface. Module links use the installed linker. |
+| Wasm32 compute kit producer | Pinned Clang, `ld.lld -flavor wasm -r` and `llvm-ar` | Builds `compute-rt.a` from bitcode and checks it against its surface. Module links use the Compute toolchain’s linker. |
 | Engine profiling and qualification, Linux | Instrumented, reference and optimized libLLVM, `llvm-profdata`, plus BOLT on x86-64 | Measures a historical compiler against the training and held-out programs. These assets stay with the producer. |
 
 ## Freestanding compute compiler tools
 
-The distribution build installs the compute runtime archive `compute-rt.a` and
+The Compute kit installs the runtime archive `compute-rt.a` and
 its surface `compute-rt.json` under `PREFIX/compute`. Module links use
 `bin/ld.lld -flavor wasm`. To stage the inputs in a prefix that already has
 the linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WORK`.
@@ -59,7 +59,7 @@ the linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WOR
 
 ## Static ld.lld
 
-The distributed `static_lld` pin contains the ELF, Mach-O and Wasm ports.
+The `static_lld` pin contains the ELF, Mach-O and Wasm ports.
 The current `build-static-lld` recipe builds the ELF, Mach-O and Wasm ports
 from the locked source archive with `lld-ports.patch`. It enables the X86,
 AArch64 and WebAssembly targets and builds Release without assertions,
@@ -223,9 +223,8 @@ for older commits.
 
 ## Link kit
 
-`native.lock.json`'s `link_kit` pins the inputs of the link kit
-(`link_kit.py`),
-used for links from an installed compiler:
+The `link_kit` section of `native.lock.json` pins the inputs used by
+`link_kit.py` for specialist links.
 
 - Debian's glibc 2.28-10+deb10u1 `libc6` and `libc6-dev` and Linux 4.19
   `linux-libc-dev` for amd64 and arm64, plus the amd64 glibc 2.36 static archives,
@@ -233,7 +232,7 @@ used for links from an installed compiler:
 - LLVM 23.1.5's `libunwind` and `compiler-rt` from its combined source archive;
 - Zig's `lib/libc/glibc/abilists` and `lib/libc/darwin/libSystem.tbd` at `bff490a2`.
 
-The installed compiler links ordinary Linux images as static PIE. The static
+The static PIE recipe uses the following Linux inputs. The static
 startup objects (`rcrt1.o`, `crti.o`, `crtn.o`) and libc archives come from
 Debian 2.36-9+deb12u14 on x86-64 and the Arm GNU Toolchain 14.3.rel1 sysroot
 on arm64. The link uses PIC inputs and the static LLVM unwinder. It roots
@@ -250,7 +249,7 @@ from compiler-rt's `crtbegin.c`/`crtend.c`; and a static `libunwind.a` built wit
 LLVM's own static configuration against the 2.28 headers. `manifest.json`
 records each file's SHA-256, source and flags, the clang and lld versions and
 the SHA-256 of `ld.lld`; `digest` (the manifest's SHA-256) is the
-kit's identity and enters every build ID. The runtime archive's own
+kit's identity for links that use it. The runtime archive's own
 `compiler_builtins` provides every compiler builtin, and the kit supplies the C unwind personality for static glibc.
 
 Each desktop list names its install name or soname, floor and audited symbols.

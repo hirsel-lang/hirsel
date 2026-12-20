@@ -73,8 +73,7 @@ function release(version) {
         writeFileSync(path, contents, {mode})
     }
     const roles = {
-        assembly: ['bin/ld.lld', 'hirsel', 'hirsel-core-toolchain.json',
-            'link.json', `link/kit/${host}/stub`, 'runtime/helper', 'runtime/runtime.a'],
+        assembly: ['hirsel', 'hirsel-core-toolchain.json', 'runtime/helper', 'runtime/runtime.a'],
         certificates: ['libexec/hirsel/certs_host'],
         platform: ['core-packages/platform-1.hpkg', 'hirsel', 'libexec/hirsel/pin_reader'],
         fleet: ['core-packages/claim_rule-1.hpkg', 'core-packages/fleet_kernel-1.hpkg',
@@ -89,9 +88,10 @@ function release(version) {
         file(name, name, /^(bin\/|libexec\/|runtime\/helper|hirsel$)/.test(name) ? 0o700 : 0o600)
     }
     file('hirsel', compiler)
+    mkdirSync(join(source, 'bin'))
     symlinkSync('../hirsel', join(source, 'bin/alias'))
     file('hirsel-build.json', JSON.stringify({commit, hirsel_sha256: digest(compiler), generation_lease: 1}))
-    file('hirsel-core-toolchain.json', JSON.stringify({version: 1, links: {[host]: 'link.json'},
+    file('hirsel-core-toolchain.json', JSON.stringify({version: 1, links: {},
         exec_helpers: {[host]: 'runtime/helper'}, runtimes: [{target: host, path: 'runtime/runtime.a'}]}))
     file('hirsel-host.json', JSON.stringify({version: 1, target: host, roles,
         linux_floor: {glibc: '2.28', interpreter: '/lib64/ld-linux-x86-64.so.2',

@@ -103,9 +103,9 @@ its own registered host resources.
 A standalone certificate host needs no certificate packages. A v1 archive that carries
 any of the bundled certificate packages lists the full set under the certificates role.
 The roles cover the platform and catalog, ingress, the serving pack host, certificates, Fleet,
-storage, and assembly. Assembly includes the compiler, linker, host link recipe and kit,
-registered host runtime archives and Exec helper. On macOS it also includes `bin/llvm-ar`
-and the versioned `lib/libLLVM.<version>.dylib` used by the tools. The serving
+storage, and assembly. Assembly includes the compiler, registered host runtime archives
+and Exec helper. On macOS it also includes the host link recipe and kit, `bin/ld.lld`,
+`bin/llvm-ar` and the versioned `lib/libLLVM.<version>.dylib` used by the tools. The serving
 pack role contains only `libexec/hirsel/pack_host`, a dedicated executable. Its entry accepts
 launcher orders on a private stream. Packed execution refuses Compiler, Exec, and Foreign
 authority.

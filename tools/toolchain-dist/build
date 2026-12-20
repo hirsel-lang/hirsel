@@ -30,14 +30,12 @@ import subprocess
 import tempfile
 import time
 
-from fixture_dist import compute_smoke
 from hcfg import host_target, inventory_at, notices, release_product
 
 HOST_INVENTORY = 'hirsel-host.json'
 ROOT = Path(__file__).resolve().parents[2]
 BUCK = ROOT / '.buck2/bin/buck2'
 COMPILER_TARGET = '//:hirsel-native'
-COMPUTE_KIT_TARGET = '//:wasm32-compute-kit'
 PRODUCT = release_product()
 HOST_TARGET = host_target(PRODUCT['hosts'])
 RUNTIME_TARGET = f"//:desktop-runtime-archives[{HOST_TARGET.split('-')[0]}]"
@@ -61,7 +59,7 @@ def floor_link_host():
 
 
 def check_glibc(prefix, workers=(), *, target=HOST_TARGET):
-    required = {'hirsel', 'bin/ld.lld', 'libexec/hirsel/pack_host'}
+    required = {'hirsel', 'libexec/hirsel/pack_host'}
     elfs = []
     machines = {'x86_64': 62, 'aarch64': 183}
     host_machine = machines[target.split('-')[0]]
@@ -308,13 +306,9 @@ def build_targets(options, *targets):
 
 
 def build(output, options, *, linux_only=False):
-    # //:hirsel-toolchain-dist already builds //:wasm32-compute-kit through
-    # //:hirsel-toolchain-base; install that verified kit directly instead of
-    # downloading and unpacking LLVM source a second time.
     label = '//:hirsel-toolchain-linux-dist' if linux_only else '//:hirsel-toolchain-dist'
-    bundle, compute_kit = build_targets(options, label, COMPUTE_KIT_TARGET)
+    bundle, = build_targets(options, label)
     shutil.copytree(bundle, output, dirs_exist_ok=True)
-    shutil.copytree(compute_kit, output / 'compute')
 
 
 def sha256(path):
@@ -334,21 +328,34 @@ RELOCATION_PROGRAM = r'''pub fn main(out: Stdout) -> Result[(), Exit] waits {
 
 
 def relocation_witness(compiler, work, env):
-    """Build a program on each backend with `compiler` and run it; return the executables."""
+    """Build and execute a program after moving the installation."""
     project = work / 'app'
-    subprocess.run([compiler, 'new', project], cwd=work, env=env, check=True)
+    if HOST_TARGET == 'aarch64-apple-darwin':
+        subprocess.run([compiler, 'new', project], cwd=work, env=env, check=True)
+    else:
+        project.mkdir()
+        (project / 'hirsel.hcfg').write_text(
+            'pkg_v1.Package(name: "local/relocate", version: "0.1.0", min_hirsel: "0.6.0", '
+            'charge: ChargeV1, sources: [("main.hirsel", "main")], '
+            'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], '
+            'program: Some(Program(module: Some("main"), grants: Some([Stdout]))))\n')
     (project / 'main.hirsel').write_text(RELOCATION_PROGRAM)
     # Hexadecimal 2a is 2 * 16 + 10 = 42. The program writes it in decimal with a newline.
     expected = b'42\n'
     executables = []
-    for backend in ('cranelift', 'llvm'):
-        executable = work / backend
-        command = [compiler, 'build', project, '--backend', backend, '-o', executable]
+    modes = [('dev', ['--frozen']), ('release', ['--frozen', '--release'])]
+    if HOST_TARGET == 'aarch64-apple-darwin':
+        modes = [(backend, ['--backend', backend]) for backend in ('cranelift', 'llvm')]
+    else:
+        subprocess.run([compiler, 'lock', project.name, '--offline'], cwd=work, env=env, check=True)
+    for mode, flags in modes:
+        executable = work / mode
+        command = [compiler, 'build', project.name, *flags, '-o', mode]
         subprocess.run(command, cwd=work, env=env, check=True)
         actual = subprocess.check_output([executable], cwd=work, env=env)
         if actual != expected:
-            raise ValueError(f'{backend} relocation witness wrote {actual!r}, expected {expected!r}')
-        print(f'dist: {backend} relocation witness passed', flush=True)
+            raise ValueError(f'{mode} relocation witness wrote {actual!r}, expected {expected!r}')
+        print(f'dist: {mode} relocation witness passed', flush=True)
         executables.append(executable)
     return executables
 
@@ -370,14 +377,12 @@ def witness(output, target):
             env = dict(PATH=os.defpath, HOME=scratch, TMPDIR=scratch, HIRSEL_JOBS='1')
             images = relocation_witness(moved / 'hirsel', work, env)
             if cpu := baseline_cpu(target):
-                # The images link the shipped runtime, std and link kit: they run on the baseline too.
                 for image in images:
                     ran = run_on_baseline(cpu, f'{image.name} image', [image], cwd=work, env=env)
                     if ran.stdout != b'42\n':
                         raise ValueError(f'{image.name} image on x86-64-v2 wrote {ran.stdout!r} '
                                          f'(exit {ran.returncode}), expected 42')
                     print(f'dist: {image.name} image passed on x86-64-v2', flush=True)
-            compute_smoke(moved / 'hirsel', work)
             shutil.rmtree(packages)
             shipped.rename(packages)
             moved.rename(output)
@@ -632,9 +637,10 @@ def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGE
                   patch_sha256=hashlib.sha256(command('git', 'diff', 'HEAD').encode()).hexdigest(),
                   generation_lease=1,
                   hirsel_sha256=files['hirsel'],
-                  compute_kit=subtree('compute/'),
                   core_packages_sha256=hashlib.sha256(json.dumps(subtree('core-packages/'), sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                   notices_sha256=sha256(output / 'notices/manifest.json'))
+    if darwin_llvm is not None:
+        record['compute_kit'] = subtree('compute/')
     if docs_manifest is not None:
         record['docs_manifest_sha256'] = sha256(docs_manifest)
     if linux_only:

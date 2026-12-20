@@ -17,6 +17,7 @@ example a resource-capped scope. The host runs as its own process so a crash in 
 fails the test instead of passing as a guest failure.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -616,16 +617,33 @@ class LinkDigestFirst(Laws, unittest.TestCase):
     exe_name = 'host-digest-first'
 
 
+def install_compute_linker(kit, root):
+    manifest = (kit / 'manifest.json').read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != (kit / 'digest').read_text().strip():
+        raise ValueError('link kit digest mismatch')
+    expected = json.loads(manifest)['installed_tools']['ld.lld']
+    (root / 'bin').mkdir(exist_ok=True)
+    linker = root / 'bin/ld.lld'
+    shutil.copy2(kit / 'ld.lld', linker)
+    with linker.open('rb') as binary:
+        if hashlib.file_digest(binary, 'sha256').hexdigest() != expected:
+            raise ValueError('link kit hash mismatch: ld.lld')
+
+
 class Build:
     def __init__(self, args, scratch):
         self.dir = scratch
         if args.hirsel is None:
             root = scratch / 'toolchain'
+            kit = Path(os.environ['HIRSEL_NATIVE_LINK_KIT']).resolve()
+            apple = '-apple-' in args.target
             subprocess.run([Path(os.environ['HIRSEL_COMPUTE_COMPILER']).resolve(),
                             'core-product', '--install', root, '--target', args.target,
                             '--runtime', Path(os.environ['HIRSEL_NATIVE_RUNTIME']).resolve(),
-                            '--link-kit', Path(os.environ['HIRSEL_NATIVE_LINK_KIT']).resolve()],
+                            *(['--link-kit', kit] if apple else [])],
                            env={**os.environ, 'HOME': str(scratch), 'TMPDIR': str(scratch)}, check=True)
+            if not apple:
+                install_compute_linker(kit, root)
             shutil.copytree(os.environ['HIRSEL_COMPUTE_KIT'], root / 'compute')
             args.hirsel = root
         hirsel = Path(args.hirsel).resolve()

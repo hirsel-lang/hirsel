@@ -575,6 +575,7 @@ def main():
     output.mkdir(parents=True)
     installed_lld = (args.install_tools or llvm) / "bin/ld.lld"
     shutil.copy2(installed_lld, output / "ld.lld")
+    linker_hash = sha256(lld)
     pins = json.loads(args.pins.read_text())
     manifest = {
         "schema": 1,
@@ -582,13 +583,12 @@ def main():
         "tools": {
             "clang": subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0],
             "ld.lld": subprocess.check_output([str(lld), "--version"], text=True).strip(),
-            "ld.lld.sha256": sha256(lld),
+            "ld.lld.sha256": linker_hash,
         },
+        "installed_tools": {"ld.lld": linker_hash if installed_lld == lld else sha256(installed_lld)},
         "sources": pins,
         "targets": {},
     }
-    if args.install_tools:
-        manifest["installed_tools"] = {"ld.lld": sha256(installed_lld)}
     abilists = Abilists(args.abilists.read_bytes())
     with tempfile.TemporaryDirectory(prefix="hirsel-link-kit-") as scratch:
         scratch = Path(scratch)

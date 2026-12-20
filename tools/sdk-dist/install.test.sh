@@ -47,6 +47,7 @@ assemble() {
     else printf %s "$target" >runtime.a; fi
     ./fixture "$target" "$tag" "$commit" "libhirsel_rt_$suffix.a"
     while IFS= read -r path; do chmod 700 "$base/$path"; done <programs
+    mkdir -p "$base/bin"
     ln -s ../hirsel "$base/bin/alias"
     if [[ $i == 1 && $target == "$host" ]]; then
         mv "$base/hirsel-host.json" inventory
