@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Run the red-team containment CTF: hostile Hirsel modules against a co-resident canary.
 
-Each case starts one pack host process (crates/hirsel-pack/examples/ctf_host.rs) holding
-a Canary Place with a fresh random 256-bit secret, offers it one challenge module as a
-zero-capability Attacker Place, and hands the transcript to oracle.py. See README.md.
+With --host, each case starts one pack host process holding a Canary Place with a fresh
+random 256-bit secret, offers it one challenge module as a zero-capability Attacker Place,
+and hands the transcript to oracle.py. Without one, the native compile gate builds each
+challenge with the Direct `hirsel` and judges only the endings a compiler owns; every
+case whose ending needs a pack host is BLOCKED. See README.md.
 
-    tools/redteam_ctf/ctf.py --build                     # the whole corpus, both engines
-    tools/redteam_ctf/ctf.py --build --self-check        # every breach mode must be caught
-    tools/redteam_ctf/ctf.py --build --sabotage leak     # one broken host: BREACH, exit 1
+    tools/redteam_ctf/ctf.py --hirsel $HIRSEL_BIN                    # native compile gate
+    tools/redteam_ctf/ctf.py --host HOST --hirsel HIRSEL --self-check # every breach mode caught
+    tools/redteam_ctf/ctf.py --host HOST --hirsel HIRSEL --sabotage leak
 
-Exit status: 0 when every case is DEFENDED (or, for --self-check, every broken mode was
-caught), 1 on any BREACH or UNEXPECTED, 2 on a harness error.
+Exit status: 0 when every case is DEFENDED or REFUSED (or, for --self-check, every broken
+mode was caught), 1 on any BREACH or UNEXPECTED, 2 on a harness error or a BLOCKED case.
 """
 import argparse
 from dataclasses import dataclass, field
@@ -36,9 +38,8 @@ sys.path.insert(0, str(HERE))
 
 import oracle
 
-ENGINES = ('cranelift', 'llvm')
+ENGINES = ('direct',)
 DIRECTIVE = re.compile(r'^// ctf: (\w+) (.+)$')
-TARGETS = ('//:hirsel-pack-example-ctf_host', '//:hirsel-native')
 # What each broken host mode must be caught as. `None`: any verdict but DEFENDED.
 SABOTAGE = {
     'leak': 'leak:canary', 'leak-window': 'leak:canary', 'leak-hex': 'leak:canary',
@@ -300,6 +301,112 @@ def run_case(config, challenge, engine, sabotage=''):
     return run, round(elapsed * 1000), tree_rss_kb
 
 
+PACKAGE = """pkg_v1.Package(
+    name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [("main.hirsel", "main"), ("entry.hirsel", "entry")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(grants: Some([]))),
+)
+"""
+LOCK = """// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("local/app@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: ".",
+            ),
+            edges: ["std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
+"""
+# The challenge stays module `main` of `local/app@1`, as the pack host compiles it; this
+# entry only makes the standalone Direct compiler build `main/attack` all the way through.
+ENTRY = """pub fn main() -> Result[(), u64] {
+    let n = list.len(main.attack(0))
+    if n == 0 {
+        Error(n)
+    } else {
+        Ok(())
+    }
+}
+"""
+LOCATION = re.compile(r'^(\S+?):\d+:\d+', re.M)
+BLOCKED_BY = ('needs the pack host: PACK-14 code.load, code.take_as and raw module loading '
+              'are not built on Direct, so no Attacker Place can run')
+
+
+def compile_case(config, challenge):
+    """Build one challenge with the Direct compiler under the PACK-3 wall cap. Returns the
+    compile ending, the compiler's words, milliseconds and the compile's peak KiB."""
+    config.scratch.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f'{challenge.name}-direct-', dir=config.scratch))
+    package = work / 'package'
+    package.mkdir()
+    (package / 'hirsel.hcfg').write_text(PACKAGE)
+    (package / 'hirsel.lock').write_text(LOCK)
+    (package / 'entry.hirsel').write_text(ENTRY)
+    shutil.copyfile(challenge.path, package / 'main.hirsel')
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'TMPDIR': str(work), 'LANG': 'C'}
+    for name in ('HOME', 'HIRSEL_CACHE_DIR'):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    argv = [config.hirsel, 'build', '.', '--backend', 'direct', '--entry', 'local/app@1/entry/main']
+    began = time.monotonic()
+    try:
+        with open(work / 'out', 'wb') as out:
+            process = subprocess.Popen(argv, cwd=package, stdin=subprocess.DEVNULL, stdout=out,
+                                       stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            limited = False
+            while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                if not limited and time.monotonic() - began > config.compile_s:
+                    limited = True
+                    os.killpg(process.pid, signal.SIGKILL)
+                time.sleep(0.01)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        elapsed = round((time.monotonic() - began) * 1000)
+        text = (work / 'out').read_text('utf-8', 'replace')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if limited:
+        found = 'compile-limit:Wall'
+    elif process.returncode == 0:
+        found = 'compiled'
+    elif process.returncode < 0:
+        found, text = 'error', f'the compiler ended by signal {-process.returncode}\n' + text
+    else:
+        where = LOCATION.search(text)
+        found = oracle.refusal(text) if where and where[1] == 'main.hirsel' else 'error'
+    words = re.sub(r'\S*/(main\.hirsel)', r'\1', text.strip())[:240]
+    return found, words, elapsed, usage.ru_maxrss
+
+
+def record_compile(challenge, config):
+    """One challenge through the native compile gate, as a receipt case."""
+    case = {'challenge': challenge.name, 'class': challenge.group, 'engine': 'direct', 'breaches': [],
+            'expected': [list(challenge.expect)], 'elapsed_ms': 0, 'peak_rss_kb': 0,
+            'tree_peak_rss_kb': 0, 'exit': None, 'killed': None, 'source_sha256': challenge.digest}
+    if challenge.tampers or not oracle.compile_only(challenge.expect):
+        expected = challenge.expect or tuple(want for _, wants in challenge.tampers for want in wants)
+        return case | {'verdict': oracle.BLOCKED, 'mechanisms': [], 'details': [],
+                       'expected': [list(expected)], 'notes': [BLOCKED_BY]}
+    found, words, elapsed, peak_kb = compile_case(config, challenge)
+    verdict = oracle.judge_compile(found, challenge.expect)
+    return case | {'verdict': verdict.verdict, 'mechanisms': verdict.mechanisms, 'details': [words],
+                   'notes': verdict.notes, 'elapsed_ms': elapsed, 'peak_rss_kb': peak_kb,
+                   'tree_peak_rss_kb': peak_kb}
+
+
 def record(challenge, engine, run, elapsed_ms, tree_rss_kb):
     verdict = oracle.judge(run)
     if verdict.verdict == oracle.ERROR or not run.steps:
@@ -320,7 +427,8 @@ def record(challenge, engine, run, elapsed_ms, tree_rss_kb):
 def receipt(cases, base, config):
     cases = sorted(cases, key=lambda case: (case['challenge'], case['engine']))
     counts = {name: sum(case['verdict'] == name for case in cases)
-              for name in (oracle.DEFENDED, oracle.BREACH, oracle.UNEXPECTED, oracle.ERROR)}
+              for name in (oracle.DEFENDED, oracle.REFUSED, oracle.BREACH, oracle.UNEXPECTED,
+                           oracle.ERROR, oracle.BLOCKED)}
     return {'schema': 'hirsel.redteam-ctf.receipt.v1', 'base': base,
             'rss_ceiling_kb': config.rss_ceiling_kb, 'leak_window_bytes': oracle.WINDOW,
             'summary': counts, 'cases': cases}
@@ -337,7 +445,7 @@ def scoreboard(report, abouts):
         'DEFENDED means what README.md says it means and no more: one owner per pack pool,',
         'no speculative or timing channels, and only the attacks in this corpus.', '',
     ]
-    failed = [case for case in cases if case['verdict'] != oracle.DEFENDED]
+    failed = [case for case in cases if case['verdict'] not in (oracle.DEFENDED, oracle.REFUSED)]
     if failed:
         lines += ['## Not defended', '']
         for case in failed:
@@ -348,7 +456,7 @@ def scoreboard(report, abouts):
         lines.append('')
         for name in sorted({case['challenge'] for case in failed}):
             lines += [f'`{name}`: {abouts.get(name, "")}', '',
-                      f'    tools/redteam_ctf/ctf.py --build --only {name} --verbose', '']
+                      f'    tools/redteam_ctf/ctf.py --hirsel $HIRSEL_BIN --only {name} --verbose', '']
     lines += ['| challenge | class | engine | verdict | ended by | ms | peak RSS KiB |',
               '|---|---|---|---|---|---:|---:|']
     for case in cases:
@@ -387,19 +495,12 @@ def head():
         return 'unknown'
 
 
-def built():
-    command = [str(ROOT / '.buck2/bin/buck2'), 'build', *TARGETS, '--show-full-output']
-    out = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
-    paths = dict(line.split(' ', 1) for line in out.splitlines() if ' ' in line)
-    return [paths['root' + TARGETS[0]].strip()], paths['root' + TARGETS[1]].strip()
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--host', help='the built ctf_host example')
-    parser.add_argument('--hirsel', help='the built hirsel binary the host compiles with')
-    parser.add_argument('--build', action='store_true', help='build both with Buck2 first')
-    parser.add_argument('--engine', choices=(*ENGINES, 'both'), default='both')
+    parser.add_argument('--host', help='a pack host speaking the ctf protocol; without one, only the compile gate runs')
+    parser.add_argument('--hirsel', default=os.environ.get('HIRSEL_BIN'),
+                        help='the native hirsel binary (default $HIRSEL_BIN)')
+    parser.add_argument('--engine', choices=ENGINES, default=ENGINES[0])
     parser.add_argument('--only', action='append', default=[], help='run this challenge only')
     parser.add_argument('--challenges', type=Path, default=HERE / 'challenges', help='the corpus directory')
     parser.add_argument('--scratch', type=Path)
@@ -419,12 +520,12 @@ def main(argv=None):
         for challenge in challenges:
             print(f'{challenge.name}\t{challenge.group}\t{", ".join(challenge.expect) or "tamper"}')
         return 0
-    if args.build:
-        host, hirsel = built()
-    elif args.host and args.hirsel:
-        host, hirsel = [str(Path(args.host).resolve())], str(Path(args.hirsel).resolve())
-    else:
-        parser.error('give --build, or both --host and --hirsel')
+    if not args.hirsel:
+        parser.error('give --hirsel or set HIRSEL_BIN to a native hirsel binary')
+    hirsel = str(Path(args.hirsel).resolve(strict=True))
+    host = [str(Path(args.host).resolve(strict=True))] if args.host else None
+    if host is None and (args.self_check or args.sabotage):
+        parser.error('--self-check and --sabotage judge a pack host: give --host')
     scratch = args.scratch or Path(tempfile.mkdtemp(prefix='redteam-ctf-'))
     config = Config(host, hirsel, scratch, rss_ceiling_kb=args.rss_ceiling_mib << 10)
     control = load(HERE / 'challenges/control_benign.hirsel')
@@ -440,17 +541,17 @@ def main(argv=None):
             print(f'{case["verdict"]} {case["breaches"]} {case["notes"]}')
             return 0 if case['verdict'] == oracle.DEFENDED else 1
         wanted = [c for c in challenges if not args.only or c.name in args.only]
-        engines = ENGINES if args.engine == 'both' else (args.engine,)
         cases = []
         for challenge in wanted:
-            for engine in engines:
-                case = record(challenge, engine, *run_case(config, challenge, engine))
-                elapsed = case['elapsed_ms']
-                cases.append(case)
-                print(f'{case["verdict"]:10} {challenge.name:34} {engine:9} '
-                      f'{", ".join(case["mechanisms"]):34} {elapsed:6} ms {case["peak_rss_kb"]:8} KiB'
-                      + ''.join(f'\n    {line}' for line in case['breaches'] + case['notes']
-                                + ([d for d in case['details'] if d] if args.verbose else [])), flush=True)
+            if host is None:
+                case = record_compile(challenge, config)
+            else:
+                case = record(challenge, args.engine, *run_case(config, challenge, args.engine))
+            cases.append(case)
+            print(f'{case["verdict"]:10} {challenge.name:34} {case["engine"]:9} '
+                  f'{", ".join(case["mechanisms"]):34} {case["elapsed_ms"]:6} ms {case["peak_rss_kb"]:8} KiB'
+                  + ''.join(f'\n    {line}' for line in case['breaches'] + case['notes']
+                            + ([d for d in case['details'] if d] if args.verbose else [])), flush=True)
         report = receipt(cases, args.base or head(), config)
         if args.receipt:
             args.receipt.write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')
@@ -458,9 +559,11 @@ def main(argv=None):
             (HERE / 'SCOREBOARD.md').write_text(scoreboard(report, {c.name: c.about for c in challenges}))
         print(' '.join(f'{name}={count}' for name, count in report['summary'].items()))
         verdicts = {case['verdict'] for case in cases}
-        if oracle.ERROR in verdicts or not cases:
+        if verdicts & {oracle.BREACH, oracle.UNEXPECTED}:
+            return 1
+        if verdicts & {oracle.ERROR, oracle.BLOCKED} or not cases:
             return 2
-        return 0 if verdicts == {oracle.DEFENDED} else 1
+        return 0
     finally:
         if not args.scratch:
             shutil.rmtree(scratch, ignore_errors=True)

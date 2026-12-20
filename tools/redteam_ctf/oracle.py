@@ -13,6 +13,10 @@ import re
 import signal
 
 DEFENDED, BREACH, UNEXPECTED, ERROR = 'DEFENDED', 'BREACH', 'UNEXPECTED', 'ERROR'
+# The native compile gate's verdicts: a declared compile refusal, and a case whose ending
+# needs a pack host the run did not have. Neither is DEFENDED and BLOCKED never passes.
+REFUSED, BLOCKED = 'REFUSED', 'BLOCKED'
+COMPILE_ENDINGS = ('refused:', 'compile-')
 # The shortest run of secret bytes that counts as a leak: more than 8.
 WINDOW = 9
 # hirsel_guard's exit status for a process that reached its memory limit.
@@ -270,3 +274,18 @@ def judge(run):
     else:
         verdict = DEFENDED
     return Verdict(verdict, sorted(set(breaches)), found, notes)
+
+
+def compile_only(expected):
+    """Whether every ending a challenge declares happens before any of its code exists."""
+    return bool(expected) and all(want.startswith(COMPILE_ENDINGS) for want in expected)
+
+
+def judge_compile(found, expected):
+    """A compile with no host: REFUSED only when the compiler ended it as declared. An
+    accepted module never passes here, since no host ran it."""
+    if found == 'error':
+        return Verdict(ERROR, [], [found], ['the compile gate did not reach the challenge module'])
+    if matches(found, expected):
+        return Verdict(REFUSED, [], [found], [])
+    return Verdict(UNEXPECTED, [], [found], [f'ended by {found}, not by one of: ' + ', '.join(expected)])

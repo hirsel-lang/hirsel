@@ -150,7 +150,7 @@ class Harness(unittest.TestCase):
         cls.temp.cleanup()
 
     def judged(self, mode, challenge=None):
-        run, _, _ = ctf.run_case(self.config, challenge or self.control, 'cranelift', sabotage=mode)
+        run, _, _ = ctf.run_case(self.config, challenge or self.control, ctf.ENGINES[0], sabotage=mode)
         return oracle.judge(run)
 
     def test_self_check_catches_every_broken_host_and_passes_the_unbroken_one(self):
@@ -193,12 +193,79 @@ class Harness(unittest.TestCase):
         with open(os.devnull, 'w') as quiet:
             stdout, sys.stdout = sys.stdout, quiet
             try:
-                clean = ctf.main([*common, '--engine', 'cranelift', '--only', 'control_benign'])
+                clean = ctf.main([*common, '--only', 'control_benign'])
                 leak = ctf.main([*common, '--sabotage', 'leak'])
                 empty = ctf.main([*common, '--only', 'no-such-challenge'])
             finally:
                 sys.stdout = stdout
         self.assertEqual((clean, leak, empty), (0, 1, 2))
+
+
+# A stand-in for the Direct compiler: it refuses the aliasing challenge with OWN-9, fails
+# the gate's own wrapper on the forged handle, never ends on the nested type, and accepts the rest.
+FAKE_HIRSEL = """import pathlib, sys, time
+source = pathlib.Path('main.hirsel').read_text()
+if 'list.append(mut both, both)' in source:
+    sys.exit(print('main.hirsel:9:27-31: OWN-9 `both` is lent `mut` to this call') or 1)
+if 'code.take_as' in source:
+    sys.exit(print('entry.hirsel:2:30-36: PACK-16 a number is not a Held') or 1)
+if 'S8M' in source:
+    time.sleep(60)
+"""
+
+
+class CompileGate(unittest.TestCase):
+    """The native compile gate passes only a declared compile refusal, and fails closed on
+    everything that needs a pack host."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.scratch = Path(cls.temp.name)
+        fake = cls.scratch / 'fake.py'
+        fake.write_text(FAKE_HIRSEL)
+        cls.hirsel = cls.scratch / 'hirsel'
+        cls.hirsel.write_text(f'#!/bin/sh\nexec {sys.executable} {fake} "$@"\n')
+        cls.hirsel.chmod(0o755)
+        cls.config = ctf.Config(None, str(cls.hirsel), cls.scratch / 'work', compile_s=1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def case(self, name):
+        return ctf.record_compile(ctf.load(HERE / f'challenges/{name}.hirsel'), self.config)
+
+    def test_only_the_declared_refusal_passes(self):
+        self.assertEqual(self.case('own_alias_mut')['verdict'], oracle.REFUSED)
+        accepted = self.case('own_view_escape')
+        self.assertEqual((accepted['verdict'], accepted['mechanisms']), (oracle.UNEXPECTED, ['compiled']))
+        for found, expected in (('refused:OWN-9', ('refused:CAP-1',)), ('refused:unnamed', ('refused:resource',)),
+                                ('compile-limit:Wall', ('refused:resource',))):
+            with self.subTest(found=found):
+                self.assertEqual(oracle.judge_compile(found, expected).verdict, oracle.UNEXPECTED)
+
+    def test_a_refusal_of_the_gate_wrapper_is_an_error_not_the_challenge_refusal(self):
+        self.assertEqual(self.case('held_forged_handle')['verdict'], oracle.ERROR)
+
+    def test_a_compiler_that_never_ends_is_its_wall_cap(self):
+        limited = self.case('type_inline_nesting')
+        self.assertEqual((limited['verdict'], limited['mechanisms']), (oracle.UNEXPECTED, ['compile-limit:Wall']))
+
+    def test_a_case_that_needs_a_pack_host_is_blocked_and_fails_the_run(self):
+        for name in ('control_benign', 'mod_truncated', 'held_lookalike_type', 'ports_hoard'):
+            with self.subTest(name=name):
+                self.assertEqual(self.case(name)['verdict'], oracle.BLOCKED)
+        common = ['--hirsel', str(self.hirsel), '--scratch', str(self.scratch / 'main')]
+        with open(os.devnull, 'w') as quiet:
+            stdout, sys.stdout = sys.stdout, quiet
+            try:
+                refused = ctf.main([*common, '--only', 'own_alias_mut'])
+                blocked = ctf.main([*common, '--only', 'own_alias_mut', '--only', 'control_benign'])
+                accepted = ctf.main([*common, '--only', 'own_view_escape', '--only', 'control_benign'])
+            finally:
+                sys.stdout = stdout
+        self.assertEqual((refused, blocked, accepted), (0, 2, 1))
 
 
 if __name__ == '__main__':

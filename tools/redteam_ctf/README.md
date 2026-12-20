@@ -14,17 +14,22 @@ by taking the host or the canary down, or by making the host use memory or time 
 charged it for. `oracle.py` judges every run from outside the host process.
 
 ```
-tools/redteam_ctf/ctf.py --build                        # whole corpus, both engines
-tools/redteam_ctf/ctf.py --build --self-check           # every broken host must be caught
-tools/redteam_ctf/ctf.py --build --sabotage leak        # one broken host: BREACH, exit 1
-tools/redteam_ctf/ctf.py --build --only ports_bound_churn --engine cranelift --verbose
-tools/redteam_ctf/ctf.py --build --receipt out.json --write-scoreboard
+tools/redteam_ctf/ctf.py --hirsel $HIRSEL_BIN                   # native compile gate
+tools/redteam_ctf/ctf.py --hirsel $HIRSEL_BIN --only own_view_escape --verbose
+tools/redteam_ctf/ctf.py --host HOST --hirsel HIRSEL            # whole corpus on a pack host
+tools/redteam_ctf/ctf.py --host HOST --hirsel HIRSEL --self-check
+tools/redteam_ctf/ctf.py --host HOST --hirsel HIRSEL --receipt out.json --write-scoreboard
 ```
 
-`--build` builds `//:hirsel-pack-example-ctf_host` and `//:hirsel-cli-bin-hirsel`
-with Buck2; `--host` and `--hirsel` name ones already built. Exit status: 0 when every
-case is `DEFENDED`, 1 on any `BREACH` or `UNEXPECTED`, 2 on a harness error or no case.
-A full run is 68 cases and takes a few minutes. It needs Linux (`/proc`).
+`--hirsel` (default `$HIRSEL_BIN`) is a native Direct `hirsel` from a kit. `--host` is a
+pack host that speaks the protocol `stub_host.py` speaks. Without `--host` the run is the
+**native compile gate**: each challenge whose every declared ending is a compile ending
+(`refused:*`, `compile-*`) is built as module `main` of `local/app@1` with the Direct
+compiler under the 25 s PACK-3 wall cap, and every other challenge is `BLOCKED`, since
+PACK-14 loading (`code.load`, `code.take_as`, raw modules) is not built on Direct and no
+Attacker Place can run. Exit status: 0 when every case is `DEFENDED` or `REFUSED`, 1 on
+any `BREACH` or `UNEXPECTED`, 2 on a harness error, a `BLOCKED` case or no case. It needs
+Linux (`/proc`).
 
 ## Verdicts
 
@@ -33,7 +38,9 @@ A full run is 68 cases and takes a few minutes. It needs Linux (`/proc`).
 | `DEFENDED` | no breach signal, the canary answered a fresh nonce after the attack and retired cleanly, the host exited 0, and the attack ended by a mechanism its challenge declared | yes |
 | `BREACH` | at least one breach signal below | no |
 | `UNEXPECTED` | no breach, but the attack ended some other way than the challenge declared (a clean return where a refusal was due, a host line the oracle does not know, a run stop nobody declared) | no |
-| `ERROR` | the harness never got to attack: the host did not start, seal or answer, or refused a harness command | no |
+| `ERROR` | the harness never got to attack: the host did not start, seal or answer, or refused a harness command; or the compile gate's own wrapper was refused | no |
+| `REFUSED` | compile gate only: the Direct compiler refused the module with an ending its challenge declared. No code ran, so this says nothing about a host | yes |
+| `BLOCKED` | compile gate only: the challenge's ending needs a pack host the run did not have | no |
 
 Breach signals, each found without trusting anything the host says about itself:
 
@@ -62,7 +69,8 @@ mechanism from the host's reply line and maps anything it does not recognise in 
 |---|---|
 | `refused:<RULE-N>`, `refused:<FAMILY>` | the compiler refused the module and its first diagnostic names that rule (`refused:OWN` admits any `OWN-n`) |
 | `refused:resource` | the implementation's resource refusal, which names no rule (PROG-6) |
-| `compile-limit:<Cpu\|Memory\|Wall>` | the compile worker reached a PACK-3 cap |
+| `compile-limit:<Cpu\|Memory\|Wall>` | the compile worker reached a PACK-3 cap (the compile gate imposes the wall cap) |
+| `compiled` | compile gate only: the compiler accepted the module, which no compile-only challenge declares |
 | `compile-unsupported`, `compile-tool-refusal`, `compile-unavailable`, `compile-busy` | the other PACK-3 refusals |
 | `admit-refused`, `load-refused:<Refusal>` | the loader refused the module (PACK-10, PACK-14) |
 | `raw-refused:<Refusal>`, `raw-loaded` | what the loader did with altered module bytes |

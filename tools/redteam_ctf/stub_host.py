@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for ctf_host that speaks its line protocol and builds nothing.
+"""A stand-in for a pack host that speaks its line protocol and builds nothing.
 
 test_oracle.py runs the harness against it, so the oracle's laws are checked without a
 compiler or a pack host. It keeps the secret, as only a sabotaged host does, answers
