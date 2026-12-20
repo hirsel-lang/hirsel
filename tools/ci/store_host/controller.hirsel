@@ -1,0 +1,388 @@
+type Session {
+    relay: Option[Relay],
+    writers: List[Option[Pipe]],
+    state: Exchange,
+}
+
+fn request_words(line: String) -> Result[List[String], String] {
+    let mut a: List[String] = []
+    region r {
+        let Arr(items) = std.json.parse(r, line) ?=> |_| "invalid controller request" else {
+            return Error("expected controller request")
+        }
+        for item in items {
+            if let Some(word) = std.json.as_text(item) {
+                list.push(mut a, clone(word))
+            } else {
+                let mut raw = ""
+                std.json.push_json(mut raw, item)
+                list.push(mut a, take raw)
+            }
+        }
+    }
+    if list.is_empty(a) {
+        return Error("missing action")
+    }
+    Ok(take a)
+}
+
+fn row(o: Origin, log: Stdout, status: String, fields: String) -> Result[(), String] waits {
+    let mut extra = ""
+    region r {
+        let v = std.json.parse(r, fields) ?=> |_| "invalid row"
+        let name = std.json.text_field(v, "row") ?=> |_| "missing row"
+        let law = option.unwrap_or(result.ok(std.json.text_field(v, "law")), "N2")
+        if law == "N2" {
+            extra = "\"law\":\"N2\","
+        }
+        if name == "signed-control" || name == "conditional-put" || name == "bucket-tigris-clean" {
+            let prefix = match name {
+                "conditional-put" => path_for(o, "n6"),
+                "bucket-tigris-clean" => path_for(o, "tigris"),
+                _ => clone(o.prefix),
+            }
+            string.push(
+                mut extra, "\"origin\":\(std.json.quote(o.bucket)),\"prefix\":\(std.json.quote(prefix)),",
+            )
+        }
+    }
+    let Some(rest) = string.strip_prefix(fields, "{") else {
+        return Error("invalid fields")
+    }
+    stdout.write(log, "{\(extra)\"status\":\(std.json.quote(status)),\(rest)\n")
+        ?=> |_| "cannot write row"
+    Ok(())
+}
+
+fn destination(o: Origin, s: Session, via: String) -> Result[u16, String] {
+    if via == "false" {
+        return Ok(o.port)
+    }
+    if via == "true" {
+        if let Some(r) = s.relay {
+            return Ok(r.port)
+        }
+    }
+    Error("missing relay")
+}
+
+fn bucket_cmd(
+    o: Origin,
+    port: u16,
+    mode: String,
+    name: String,
+    extra: String,
+) -> tool.command.Command {
+    let endpoint = if o.port == 0 {
+        "https://fly.storage.tigris.dev"
+    } else {
+        "https://localhost:\(port)"
+    }
+    let region_name = if o.port == 0 {
+        "auto"
+    } else {
+        "us-east-1"
+    }
+    let mut words: List[
+        String,
+    ] = [
+        clone(mode),
+        take endpoint,
+        take region_name,
+        clone(o.bucket),
+        path_for(o, name),
+        clone(o.user),
+        clone(o.trust),
+    ]
+    if extra != "" {
+        list.push(mut words, clone(extra))
+    }
+    let mut cmd = tool.command.new("bucket", "repo", words)
+    cmd.path = clone(o.work)
+    cmd.env = [("HIRSEL_NETWORK_SETTINGS", "network.hdata")]
+    take cmd
+}
+
+fn writer(c: Clock, o: Origin, mut s: Session, a: List[String]) -> Result[String, String] waits {
+    let open = a[0] == "open"
+    let id: u64 = int.parse(
+        if open {
+            a[2]
+        } else {
+            a[1]
+        },
+    )
+        ?=> |_| "invalid writer"
+    if id >= list.len(s.writers) {
+        return Error("unknown writer")
+    }
+    let until = At(c, host.mono_ns(c) + 30000000000)
+    if open {
+        let cmd = bucket_cmd(o, destination(o, s, a[3])?, "serve", a[1], "")
+        s.writers[id] = Some(spawn_pipe(o.h, cmd)?)
+    }
+    if a[0] == "close" {
+        let Some(take p) = replace(mut s.writers[id], None) else {
+            return Error("missing writer")
+        }
+        let _ = stop(c, take p)?
+        return Ok("null")
+    }
+    if let Some(mut p) = s.writers[id] {
+        if !open {
+            let op: u8 = int.parse(a[2]) ?=> |_| "invalid writer operation"
+            if result.is_err(send_bytes(mut p, [op], until)) {
+                return Ok("\"\"")
+            }
+        }
+        return Ok(std.json.quote(receive_line(mut p, until)?))
+    }
+    Error("writer unavailable")
+}
+
+fn dispatch(
+    o: Origin,
+    c: Clock,
+    start_proxy: scoped fn(List[String]) -> Result[Relay, String] waits,
+    mut s: Session,
+    a: List[String],
+) -> Result[String, String] waits {
+    match a[0] {
+        "signed" => {
+            let port = destination(o, s, a[2])?
+            let slow = if let Some(r) = s.relay {
+                value_of(r.active) == "slow-get"
+            } else {
+                false
+            }
+            exchange(o, mut s.state, port, a[1], a[3], slow)
+        },
+        "relay" => {
+            s.relay = Some(start_proxy(a)?)
+            Ok("null")
+        },
+        "arm" | "observe" | "transport" => {
+            let Some(r) = s.relay else {
+                return Error("relay unavailable")
+            }
+            if a[0] == "arm" {
+                publish(r.active, a[1])
+                return Ok("null")
+            }
+            if a[0] == "observe" {
+                return Ok(observe_relay(c, r, 2))
+            }
+            let t = s3(o, r.port, "GET", "/\(o.prefix)head", [], b"", "0.8")?
+            if t.code != 0 {
+                return Ok("\"curl-\(t.code)\"")
+            }
+            if t.response.status != 200 || t.response.body != o.data {
+                return Error("incorrect TCP payload")
+            }
+            Ok("\"complete\"")
+        },
+        "finish" => {
+            let Some(take r) = replace(mut s.relay, None) else {
+                return Error("missing relay")
+            }
+            finish_relay(c, take r)
+        },
+        "head" => {
+            let m = checked(s3(o, o.port, "HEAD", "/\(path_for(o,a[1]))head", [], b"", "")?)?
+            Ok(std.json.quote(etag(m)?))
+        },
+        "fixture" => {
+            let cmd = bucket_cmd(o, destination(o, s, a[3])?, a[1], a[2], a[4])
+            let result1 = tool.command.run(
+                o.h.tasks,
+                o.h.tools,
+                cmd,
+                tool.command.Limits(stdout: 16777216, stderr: 1048576),
+                At(c, host.mono_ns(c) + 30000000000),
+            )?
+            let code: i64 = int.parse("\(result1.code)") ?=> |_| "invalid fixture status"
+            Ok(reply(code, result1.out))
+        },
+        "open" | "send" | "close" => writer(c, o, mut s, a),
+        _ => Error("unknown Bucket operation"),
+    }
+}
+
+fn drive(
+    o: Origin,
+    c: Clock,
+    start_proxy: scoped fn(List[String]) -> Result[Relay, String] waits,
+    log: Stdout,
+    mut s: Session,
+    mut p: Pipe,
+) -> Result[(), String] waits {
+    loop {
+        let line = receive_line(mut p, Never)?
+        if line == "" {
+            if let Some(mut errors) = p.errors {
+                let mut raw: Bytes = list.with_capacity(4096)
+                if let Ok(
+                    count,
+                ) = host.recv_bounded(
+                    mut errors,
+                    mut raw,
+                    4096,
+                    At(c, host.mono_ns(c) + 1000000000),
+                ) {
+                    if count > 0 {
+                        return Error(string.lossy_utf8(raw))
+                    }
+                }
+            }
+            return Error("Bucket controller stopped before done")
+        }
+        let a = request_words(line)?
+        if a[0] == "done" {
+            return Ok(())
+        }
+        if a[0] == "row" {
+            row(o, log, a[1], a[2])?
+            continue
+        }
+        let response = dispatch(o, c, start_proxy, mut s, a)?
+        send_bytes(mut p, string.as_bytes("\(response)\n"), Never)?
+    }
+}
+
+fn control(
+    o: Origin,
+    c: Clock,
+    start_proxy: scoped fn(List[String]) -> Result[Relay, String] waits,
+    log: Stdout,
+    case: String,
+    fixture: bool,
+) -> Result[(), String] waits {
+    if fixture {
+        std.file.write(o.h.repo, "\(o.work)/bucket.key", string.as_bytes(o.password))
+            ?=> |_| "cannot stage private Bucket key"
+        std.file.write(
+            o.h.repo, "\(o.work)/network.hdata",
+            b"host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))",
+        )
+            ?=> |_| "cannot stage network settings"
+    }
+    let provider = if o.port == 0 {
+        "tigris"
+    } else {
+        "minio"
+    }
+    let mode = if fixture {
+        "fixture"
+    } else {
+        "controls"
+    }
+    let mut p = start(o.h, o.work, "controller", ["bucket", take provider, clone(case), take mode])?
+    let mut s = Session(
+        relay: None,
+        writers: [None, None],
+        state: Exchange(partial: [], pending: ""),
+    )
+    let outcome = drive(o, c, start_proxy, log, mut s, mut p)
+    let status = stop(c, take p)
+    for i in 0u64 .. list.len(s.writers) {
+        if let Some(take child) = replace(mut s.writers[i], None) {
+            let _ = stop(c, take child)
+        }
+    }
+    if let Some(take r) = replace(mut s.relay, None) {
+        if let Error(why) = finish_relay(c, take r) {
+            if let Error(detail) = outcome {
+                return Error("\(detail)\n\(why)")
+            }
+            return Error(clone(why))
+        }
+    }
+    outcome?
+    if status? != 0 {
+        return Error("Bucket qualification failed")
+    }
+    Ok(())
+}
+
+fn qualify(
+    h: Host,
+    c: Clock,
+    start_proxy: scoped fn(List[String]) -> Result[Relay, String] waits,
+    log: Stdout,
+    r: Random,
+    work: String,
+    port: u16,
+    bucket: String,
+    user: String,
+    password: String,
+    options: List[String],
+) -> Result[(), String] waits {
+    let opts = tool.flags.parse(options, ["--case"], ["--bucket-fixture"])?
+    let case = option.unwrap_or(tool.flags.value(opts, "--case"), "all")
+    let fixture = tool.flags.on(opts, "--bucket-fixture")
+    if !list.is_empty(opts.positional)
+        || !(
+            case == "all"
+                || (case == "lincheck" && fixture)
+                || (case == "put_lost_reply" && port != 0)
+        ) {
+        return Error("invalid Bucket selection")
+    }
+    if !credential(user)
+        || !credential(password)
+        || !credential(bucket)
+        || string.contains(bucket, "/")
+        || string.contains(bucket, "?")
+        || string.contains(bucket, "#") {
+        return Error("invalid Bucket settings")
+    }
+    let mut entropy: Bytes = list.with_capacity(16)
+    list.fill(mut entropy, 16, 0u8)
+    host.random(r, mut entropy)
+    let lane = if case == "lincheck" {
+        "fleet-n6"
+    } else {
+        "store-pitr-phase6"
+    }
+    let mut data: Bytes = list.with_capacity(65536)
+    for _i in 0u64 .. 4096 {
+        list.append(mut data, b"0123456789abcdef")
+    }
+    let o = Origin(
+        h: Host(repo: h.repo, tasks: h.tasks, tools: h.tools, base: clone(h.base), compiler: ""),
+        work: clone(work),
+        port,
+        bucket: clone(bucket),
+        prefix: "\(lane)/\(std.hex.encode(entropy))/",
+        trust: if fixture && port != 0 {
+            string.from_utf8(read_file(h.repo, "\(work)/ca.crt")?) ?=> |_| "invalid CA"
+        } else {
+            "system"
+        },
+        user: clone(user),
+        password: clone(password),
+        data: take data,
+    )
+    if port != 0 {
+        let _ = checked(s3(o, port, "PUT", "", [], b"", "")?)?
+    }
+    let outcome = control(o, c, start_proxy, log, case, fixture)
+    let uploads = cleanup(o, true)
+    let objects = cleanup(o, false)
+    uploads?
+    objects?
+    let law = if case == "lincheck" {
+        "N6"
+    } else {
+        "N2"
+    }
+    stdout.write(
+        log, "{\"law\":\"\(law)\",\"row\":\"cleanup\",\"status\":\"pass\",\"origin\":\(std.json.quote(bucket)),\"prefix\":\"\(o.prefix)\",\"objects\":0,\"uploads\":0}\n",
+    )
+        ?=> |_| "cannot emit cleanup"
+    if result.is_err(outcome) {
+        stdout.write(log, "{\"law\":\"\(law)\",\"row\":\"qualification\",\"status\":\"fail\"}\n")
+            ?=> |_| "cannot report failure"
+    }
+    take outcome
+}

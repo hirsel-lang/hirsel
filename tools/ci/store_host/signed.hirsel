@@ -1,0 +1,314 @@
+type Origin {
+    h: Host,
+    work: String,
+    port: u16,
+    bucket: String,
+    prefix: String,
+    trust: String,
+    user: String,
+    password: String,
+    data: Bytes,
+}
+
+type Exchange {
+    partial: Bytes,
+    pending: String,
+}
+
+fn path_for(o: Origin, name: String) -> String {
+    if name == "n6" {
+        "\(o.prefix)n6/"
+    } else {
+        "\(o.prefix)b-\(name)/"
+    }
+}
+
+fn encode_query(raw: String) -> String {
+    let mut out = ""
+    std.uri.encode(mut out, string.as_bytes(raw), Unreserved)
+    take out
+}
+
+fn element(xml: String, tag: String) -> Result[String, String] {
+    let Some((_, tail)) = string.split_once(xml, "<\(tag)>") else {
+        return Error("missing S3 \(tag)")
+    }
+    let Some((field, _)) = string.split_once(tail, "</\(tag)>") else {
+        return Error("invalid S3 \(tag)")
+    }
+    if string.contains(field, "<") {
+        return Error("invalid S3 \(tag)")
+    }
+    Ok(string.from(field))
+}
+
+fn credential(s: String) -> bool {
+    if s == "" {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        if b < 33 || b > 126 || b == 34 || b == 92 || b == 58 {
+            return false
+        }
+    }
+    true
+}
+
+fn s3(
+    o: Origin,
+    port: u16,
+    method: String,
+    suffix: String,
+    headers: List[String],
+    data: Bytes,
+    timeout: String,
+) -> Result[Transfer, String] waits {
+    let region_name = if o.port == 0 {
+        "auto"
+    } else {
+        "us-east-1"
+    }
+    let endpoint = if o.port == 0 {
+        "fly.storage.tigris.dev"
+    } else {
+        "127.0.0.1:\(port)"
+    }
+    let mut opts: List[
+        String,
+    ] = [
+        "--aws-sigv4", "aws:amz:\(region_name):s3",
+        "--request",
+        clone(method), "https://\(endpoint)/\(o.bucket)\(suffix)",
+    ]
+    if o.port != 0 {
+        list.push(mut opts, "--cacert")
+        list.push(mut opts, "ca.crt")
+    }
+    if method == "HEAD" {
+        list.push(mut opts, "--head")
+    }
+    for field in headers {
+        list.push(mut opts, "-H")
+        list.push(mut opts, clone(field))
+    }
+    if timeout != "" {
+        list.push(mut opts, "--max-time")
+        list.push(mut opts, clone(timeout))
+        if timeout == "0.8" {
+            list.push(mut opts, "--tls-max")
+            list.push(mut opts, "1.2")
+        }
+    }
+    let config = "user = \"\(o.user):\(o.password)\"\n"
+    transfer(o.h, o.work, false, opts, data, string.as_bytes(config))
+}
+
+fn checked(take t: Transfer) -> Result[Message, String] {
+    let Transfer(code, take response) = take t
+    if code != 0 || response.status < 200 || response.status >= 300 {
+        return Error("S3 request failed (curl \(code), HTTP \(response.status))")
+    }
+    Ok(take response)
+}
+
+fn etag(m: Message) -> Result[String, String] {
+    let value = header(m, "ETag")
+    if value == "" {
+        return Error("missing ETag")
+    }
+    Ok(take value)
+}
+
+fn reply(status: i64, data: String) -> String {
+    "{\"status\":\(status),\"output\":\(std.json.quote(data))}"
+}
+
+fn answer(t: Transfer, output: String) -> Result[String, String] {
+    if t.code != 0 {
+        if t.code != 52 && t.code != 56 {
+            return Error("signed request failed (curl \(t.code))")
+        }
+        return Ok(reply(-1, ""))
+    }
+    let xml = string.lossy_utf8(t.response.body)
+    if t.response.status >= 300 || string.contains(xml, "<Error>") {
+        return Ok(reply(
+            int.widen(t.response.status),
+            option.unwrap_or(result.ok(element(xml, "Code")), ""),
+        ))
+    }
+    if t.response.status < 200 {
+        return Error("missing S3 status")
+    }
+    Ok(reply(0, output))
+}
+
+fn multipart(
+    o: Origin,
+    mut state: Exchange,
+    port: u16,
+    key: String,
+    op: String,
+) -> Result[String, String] waits {
+    let via = port != o.port
+    let path = if via {
+        "\(key)-fault"
+    } else {
+        "\(key)-mpu"
+    }
+    if op == "parts" {
+        return answer(s3(o, port, "GET", "\(path)?uploadId=\(state.pending)", [], b"", "")?, "")
+    }
+    if op == "multipart" {
+        let t = checked(s3(o, port, "GET", path, [], b"", "")?)?
+        if t.body != o.data {
+            return Error("multipart data mismatch")
+        }
+        return Ok(reply(0, "data"))
+    }
+    if op != "complete" && op != "abort" {
+        return Error("unknown multipart operation")
+    }
+    let created = checked(s3(o, o.port, "POST", "\(path)?uploads=", [], b"", "")?)?
+    let id = encode_query(element(string.lossy_utf8(created.body), "UploadId")?)
+    let part = checked(
+        s3(o, o.port, "PUT", "\(path)?partNumber=1&uploadId=\(id)", [], o.data, "")?,
+    )?
+    let target1 = "\(path)?uploadId=\(id)"
+    if op == "abort" {
+        state.pending = clone(id)
+        return answer(s3(o, port, "DELETE", target1, [], b"", "")?, "")
+    }
+    let tag = etag(part)?
+    let xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\(tag)</ETag></Part></CompleteMultipartUpload>"
+    let result1 = s3(
+        o,
+        port,
+        "POST",
+        target1,
+        ["Content-Type: application/xml"],
+        string.as_bytes(xml),
+        "",
+    )
+    if via {
+        let _ = checked(s3(o, o.port, "DELETE", target1, [], b"", "")?)?
+    }
+    answer(result1?, "")
+}
+
+fn exchange(
+    o: Origin,
+    mut state: Exchange,
+    port: u16,
+    op: String,
+    tag: String,
+    slow: bool,
+) -> Result[String, String] waits {
+    let key = if list.contains(["before", "replace", "lost"], op) {
+        "/\(o.prefix)head-lost-reply"
+    } else {
+        "/\(o.prefix)head"
+    }
+    if list.contains(["get", "lost", "partial", "resume"], op) {
+        let mut fields: List[String] = []
+        if op == "resume" {
+            fields = ["Range: bytes=\(list.len(state.partial))-", "If-Match: \(tag)"]
+        }
+        let t = s3(
+            o,
+            port,
+            "GET",
+            key,
+            fields,
+            b"",
+            if slow {
+                "1"
+            } else {
+                ""
+            },
+        )?
+        if op == "partial"
+            && t.response.status == 200
+            && (t.code == 18 || t.code == 28 || t.code == 56) {
+            state.partial = clone(t.response.body)
+            return Ok(reply(0, "\(list.len(state.partial))"))
+        }
+        let mut data: Bytes = []
+        if op == "resume" {
+            data = replace(mut state.partial, [])
+        }
+        list.append(mut data, t.response.body)
+        return answer(
+            t,
+            if data == o.data {
+                "data"
+            } else if data == b"claimed" {
+                "claimed"
+            } else {
+                "mismatch"
+            },
+        )
+    }
+    let fields: List[String] = match op {
+        "before" | "genesis" | "duplicate" => ["If-None-Match: *"],
+        "update" | "replace" | "stale" | "claimed" | "loser" => ["If-Match: \(tag)"],
+        "reset" => [],
+        _ => return multipart(o, mut state, port, key, op),
+    }
+    let t = if list.contains(["reset", "replace", "update"], op) {
+        s3(o, port, "PUT", key, fields, o.data, "")?
+    } else {
+        s3(o, port, "PUT", key, fields, string.as_bytes(op), "")?
+    }
+    if t.code == 0 && t.response.status == 200 {
+        return Ok(reply(0, etag(t.response)?))
+    }
+    answer(t, "")
+}
+
+fn deletion(prefix: String, entry: String, uploads: bool) -> Result[String, String] {
+    let key = element(entry, "Key")?
+    if prefix == ""
+        || !string.starts_with(key, prefix)
+        || string.contains(key, "..")
+        || string.contains(key, "&") {
+        return Error("unsafe cleanup key")
+    }
+    let mut path = ""
+    std.uri.encode(mut path, string.as_bytes(key), Path)
+    if uploads {
+        string.push(mut path, "?uploadId=\(encode_query(element(entry,"UploadId")?))")
+    }
+    Ok("/\(path)")
+}
+
+fn cleanup(o: Origin, uploads: bool) -> Result[(), String] waits {
+    let (query, name) = if uploads {
+        ("max-uploads=1000&uploads=", "Upload")
+    } else {
+        ("list-type=2&max-keys=1000", "Contents")
+    }
+    let prefix = encode_query(o.prefix)
+    loop {
+        let page = checked(s3(o, o.port, "GET", "/?\(query)&prefix=\(prefix)", [], b"", "")?)?
+        let xml = string.lossy_utf8(page.body)
+        let mut rest = clone(xml)
+        let mut removed = false
+        while let Some((_, tail)) = string.split_once(rest, "<\(name)>") {
+            let Some((entry, after)) = string.split_once(tail, "</\(name)>") else {
+                return Error("incomplete cleanup listing")
+            }
+            let path = deletion(o.prefix, entry, uploads)?
+            let _ = checked(s3(o, o.port, "DELETE", path, [], b"", "")?)?
+            removed = true
+            rest = string.from(after)
+        }
+        if !removed {
+            if element(xml, "IsTruncated")? != "false"
+                || (!uploads && element(xml, "KeyCount")? != "0") {
+                return Error("incomplete cleanup")
+            }
+            return Ok(())
+        }
+    }
+}

@@ -3,8 +3,37 @@ const IMAGE: String =
 
 const SERVER: String = "/opt/bitnami/minio/bin/minio"
 
-fn tls_files(h: Host, work: String) -> Result[(), String] waits {
+fn tls_files(h: Host, work: String, pinned: bool) -> Result[(), String] waits {
     command(h, "mkdir", ["-p", "\(work)/certs/CAs"])?
+    if pinned {
+        command(h, "cp", ["target/bucket-ca/ca.key", "target/bucket-ca/ca.crt", clone(work)])?
+    } else {
+        let _ = run(
+            h,
+            work,
+            "openssl",
+            [
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-x509",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=hirsel-chaos-ca",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.crt",
+            ],
+        )?
+    }
     let _ = run(
         h,
         work,
@@ -13,30 +42,9 @@ fn tls_files(h: Host, work: String) -> Result[(), String] waits {
             "req",
             "-new",
             "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-x509",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=hirsel-chaos-ca",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.crt",
-        ],
-    )?
-    let _ = run(
-        h,
-        work,
-        "openssl",
-        [
-            "req",
-            "-new",
-            "-newkey",
-            "rsa:2048",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
             "-nodes",
             "-subj",
             "/CN=localhost",
@@ -93,6 +101,9 @@ fn loopback(raw: String) -> Result[String, String] {
 
 fn local_client(
     h: Host,
+    c: Clock,
+    n: Net,
+    r: Random,
     log: Stdout,
     work: String,
     id: String,
@@ -105,6 +116,9 @@ fn local_client(
         h,
         "curl",
         [
+            "-q",
+            "--noproxy",
+            "*",
             "-fsS",
             "--retry",
             "19",
@@ -117,47 +131,41 @@ fn local_client(
             clone(ca), "https://127.0.0.1:\(port)/minio/health/live",
         ],
     )?
-    let mut args1: List[
-        String,
-    ] = [
-        "--",
-        "python3",
-        "-B",
-        "tools/store-chaos/relay.py",
-        "--port",
-        take port,
-        "--ca",
-        take ca,
-        "--cert", "\(work)/certs/public.crt",
-        "--key", "\(work)/certs/private.key",
-    ]
-    for word in options {
-        list.push(mut args1, clone(word))
-    }
-    let mut cmd = tool.command.new("env", "repo", args1)
-    cmd.env = [("AWS_ACCESS_KEY_ID", "pitr-probe"), ("AWS_SECRET_ACCESS_KEY", clone(password))]
-    let reply = tool.command.run(
-        h.tasks,
-        h.tools,
-        cmd,
-        tool.command.Limits(stdout: 16777216, stderr: 1048576),
-        Never,
-    )?
-    stdout.write(log, reply.out) ?=> |_| "cannot report Bucket rows"
-    if reply.code != 0 {
-        return Error("Bucket qualification failed: \(reply.err)")
-    }
-    Ok(())
+    let origin: u16 = int.parse(port) ?=> |_| "invalid port"
+    qualify(
+        h,
+        c,
+        scoped fn(a: List[String]) -> Result[Relay, String] waits {
+            begin_relay(h, c, n, work, origin, a[1] == "tcp", a[2], a[3] == "true", a[4])
+        },
+        log,
+        r,
+        work,
+        origin,
+        "store-chaos",
+        "pitr-probe",
+        password,
+        options,
+    )
 }
 
 fn serve(
     h: Host,
+    c: Clock,
+    n: Net,
+    r: Random,
     log: Stdout,
     work: String,
     password: String,
     options: List[String],
 ) -> Result[(), String] waits {
-    tls_files(h, work)?
+    tls_files(h, work, list.contains(options, "--bucket-fixture"))?
+    if options == ["--case", "relay"] {
+        relay_check(h, c, n, work)?
+        stdout.write(log, "relay one-shot PUT and corrupt TLS passed\n")
+            ?=> |_| "cannot print relay outcome"
+        return Ok(())
+    }
     command(h, "docker", ["run", "--rm", "--entrypoint", SERVER, IMAGE, "--version"])?
     let mut cmd = tool.command.new(
         "docker",
@@ -197,13 +205,20 @@ fn serve(
     let raw = tool.command.success("docker", take reply)?
     let id = string.trim_ascii(raw)
     let _ = std.hex.decode_fixed32(id) ?=> |_| "malformed container id"
-    let outcome = local_client(h, log, work, id, password, options)
+    let outcome = local_client(h, c, n, r, log, work, id, password, options)
     command(h, "docker", ["rm", "-f", clone(id)])?
     take outcome
 }
 
-fn start_minio(h: Host, log: Stdout, r: Random, a: List[String]) -> Result[(), String] waits {
-    let opts = tool.flags.parse(a, ["--case", "--bucket-fixture"], [])?
+fn start_minio(
+    h: Host,
+    c: Clock,
+    n: Net,
+    log: Stdout,
+    r: Random,
+    a: List[String],
+) -> Result[(), String] waits {
+    let opts = tool.flags.parse(a, ["--case"], ["--bucket-fixture"])?
     if list.len(opts.positional) != 0 {
         return Error("expected --case or --bucket-fixture")
     }
@@ -216,13 +231,15 @@ fn start_minio(h: Host, log: Stdout, r: Random, a: List[String]) -> Result[(), S
         target1,
         "minio-",
         scoped fn(_dir: Dir, name: String) -> Result[(), String] waits {
-            serve(h, log, "target/\(name)", password, a)
+            serve(h, c, n, r, log, "target/\(name)", password, a)
         },
     )
 }
 
 pub fn minio(
     argv: Args,
+    c: Clock,
+    n: Net,
     repo: Dir,
     tasks: Tasks,
     tools: Exec,
@@ -238,5 +255,5 @@ pub fn minio(
         list.push(mut options, clone(option.unwrap(args.get(argv, i))))
     }
     let h = Host(repo: repo, tasks: tasks, tools: tools, base: clone(base), compiler: "")
-    report(err, start_minio(h, log, r, options))
+    report(err, start_minio(h, c, n, log, r, options))
 }

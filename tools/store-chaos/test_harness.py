@@ -1,26 +1,14 @@
 #!/usr/bin/env python3
-"""Offline unit/self-checks for the Phase 6 chaos harness (zero external infra)."""
+"""Offline checks for the macOS APFS launcher."""
 from contextlib import redirect_stderr
 import io
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import http.client
 from pathlib import Path
 import plistlib
-import ssl
 import subprocess
-import sys
-import tempfile
-import threading
 import unittest
 from unittest.mock import call, patch
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
-
-from _support.harness import identity
-
 from recover import attach, create_image, detach
-from relay import running
 
 
 class ApfsImageCommands(unittest.TestCase):
@@ -159,76 +147,6 @@ class ApfsImageCommands(unittest.TestCase):
                 self.assertEqual(ejects, attempts)
                 self.assertEqual(command.call_args_list.count(self.force), int(attempts == 5))
                 self.assertEqual(sleep.call_count, attempts - 1)
-
-
-class RelayTests(unittest.TestCase):
-    def test_http_oneshot_and_tcp_faults(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cert, key = root / "pub.crt", root / "priv.key"
-            identity("cert", cert, key, "localhost", 1, "-", "-", "DNS:localhost", "IP:127.0.0.1")
-
-            body = b'H' * 4096
-
-            class Origin(BaseHTTPRequestHandler):
-                def log_message(self, *args):
-                    pass
-
-                def do_GET(self):
-                    self.send_response(200)
-                    self.send_header('Content-Length', str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_PUT(self):
-                    _ = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-                    self.send_response(200)
-                    self.send_header('Content-Length', '0')
-                    self.end_headers()
-
-            class QuietHTTPServer(HTTPServer):
-                def handle_error(self, *args):
-                    pass
-
-            origin = QuietHTTPServer(('127.0.0.1', 0), Origin)
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(cert, key)
-            origin.socket = ctx.wrap_socket(origin.socket, server_side=True)
-            t = threading.Thread(target=origin.serve_forever, daemon=True)
-            t.start()
-            client_ctx = ssl.create_default_context(cafile=cert)
-            try:
-                with running(origin.server_address[1], str(cert), str(key), 'http', 'slowdown',
-                             oneshot=True, match='put') as r:
-                    c = http.client.HTTPSConnection('127.0.0.1', r.server_address[1], context=client_ctx)
-                    c.request('PUT', '/obj', body=b'abc')
-                    resp1 = c.getresponse()
-                    raw1 = resp1.read()
-                    c.close()
-                    self.assertEqual(resp1.status, 503)
-                    self.assertIn(b'SlowDown', raw1)
-                    self.assertTrue(r.observed.wait(2))
-                    self.assertEqual(r.outcome['code'], 'SlowDown')
-
-                    c2 = http.client.HTTPSConnection('127.0.0.1', r.server_address[1], context=client_ctx)
-                    c2.request('PUT', '/obj', body=b'abc')
-                    resp2 = c2.getresponse()
-                    resp2.read()
-                    c2.close()
-                    self.assertEqual(resp2.status, 200)
-
-                with running(origin.server_address[1], str(cert), str(key), 'tcp', 'corrupt', oneshot=True) as r:
-                    c = http.client.HTTPSConnection('127.0.0.1', r.server_address[1], context=client_ctx, timeout=2)
-                    with self.assertRaises((ssl.SSLError, OSError, http.client.HTTPException)):
-                        c.request('GET', '/obj')
-                        c.getresponse().read()
-                    c.close()
-                    self.assertTrue(r.observed.wait(2))
-                    self.assertEqual(r.outcome['action'], 'corrupt')
-            finally:
-                origin.shutdown()
-                origin.server_close()
-                t.join()
 
 
 if __name__ == '__main__':

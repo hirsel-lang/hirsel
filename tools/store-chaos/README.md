@@ -11,40 +11,53 @@ mkdir -p target
 python3 -B tools/store-chaos/test_harness.py
 ```
 
-The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. Signed Bucket controls without a fixture use `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
+Keep the host controller separate from cross-compiled guest artifacts. The APFS builder puts a target-native copy beside the fixture. Transfer both executables together. The Python checks cover only the macOS image launcher.
 
 ## Bucket qualification
 
-After building the controller, run the disposable MinIO host with Docker, OpenSSL, curl and boto3. It generates a local CA and fresh credentials, binds only to loopback, and removes its container by ID. The relay checks that both the run prefix and multipart upload list are empty after cleanup.
+On Linux x86-64, build the private loopback reset proxy and pin the controller and proxy alongside the host tools. For another target use the [reset proxy build instructions](../../runtime/private-faults/README.md#loopback-reset-proxy). Regenerate the policy whenever an executable changes.
 
 ```bash
 set -e
+"$HIRSEL" build compiler/hirsel-runtime-build --frozen -o target/rt-build
+f=runtime/private-faults
+target/rt-build --runtime-build --emit=obj "$f/rst" "$f/rst/linux.hirsel" >target/rst.o
+cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_fault_rst target/rst.o -o target/rst-proxy
+chmod 500 target/store-chaos target/rst-proxy
 "$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL")" --dir . --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL" minio
 grant=$(<target/minio.grant)
-"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/minio --grant Tasks --grant Stderr --grant Stdout --grant Random --grant "Exec=$grant" --dir . -o target/minio
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/minio --grant Tasks --grant Stderr --grant Stdout --grant Random --grant Clock --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' --grant "Exec=$grant" --dir . -o target/minio
+target/minio "--hirsel-exec=$grant" "$PWD" --case relay
 target/minio "--hirsel-exec=$grant" "$PWD" --case put_lost_reply
 ```
 
-Omit `--case put_lost_reply` for the whole suite. To use a different launcher, pass its absolute path as the third argument to `target/store-policy`.
+The offline relay check exercises a one-shot HTTP refusal, a retry, and a corrupt TLS record. The lost reply check starts disposable MinIO with Docker, OpenSSL and curl with SigV4 support. The host generates a local CA and fresh credentials, binds only to loopback, and removes its container by ID. Omit `--case` for all signed controls, HTTP faults and TCP faults. The controller checks each relay observation. The host aborts multipart uploads, deletes objects and lists both sets again to prove the run prefix is empty.
 
-Stage the signed fixture and the two-client provider check in one private Store workspace. Use a Store driver supporting the environment-backed KDF Secret grant. For a cross-build pass the same `--target` to both builds and supply the matching `--runtime` and `--cc` to the fixture build.
+To include Store histories, build the fixture with a compiler that accepts two workers and the file-backed KDF Secret grant. Build it before generating the policy so the policy pins `target/bucket`. The fixture's network grant pins the local CA. The host supplies `bucket.key` in a private working directory and removes it with the other scratch files.
 
 ```bash
 set -e
-mkdir -p target "$BIN"
+mkdir -m 700 target/bucket-ca
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -x509 -days 1 -subj /CN=hirsel-chaos-ca -addext basicConstraints=critical,CA:TRUE -keyout target/bucket-ca/ca.key -out target/bucket-ca/ca.crt
 work=$(mktemp -d target/bucket-fixture.XXXXXXXX)
 "$HIRSEL" run tools/store-chaos/stage --frozen -- bucket "$work" >"$work/args"
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
-"$DRIVER" build "$work/src/store" --frozen --package-store core/vendor "${args[@]}" -o "$work/bucket"
-"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --backend direct --no-debug-bundle -o "$work/store-chaos"
-mv "$work/bucket" "$work/store-chaos" "$BIN/"
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor "${args[@]}" -o target/bucket
+chmod 500 target/bucket
 ```
 
-To include Store histories, add `--bucket-fixture PATH` to the MinIO command. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
+Add `--bucket-fixture` to the MinIO command. Select `--case lincheck` for the two-client conditional write sample. The native controller compares recovered transactions with its synced history. Remove the private `target/bucket-ca` directory when finished.
 
-The native controller selects the operations, checks each relay observation and compares recovered transactions with its synced history. The host runs the independent signed client, handles the loopback HTTP and TCP relay, and starts the fixture through `hirsel launcher run`.
+For clean Tigris controls, explicitly choose the development bucket and provide its credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. This samples one endpoint and prefix. It makes no claim across regions. To include Store histories, skip local CA creation, stage with `bucket-tigris` in place of `bucket` to use only system roots and the Tigris endpoint, then pin the fixture and pass `--bucket-fixture` after the bucket name.
+
+```bash
+target/store-policy "$PWD" "$HOME" "$HIRSEL" tigris
+tg=$(<target/tigris.grant)
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/tigris --grant Tasks --grant Stderr --grant Stdout --grant Random --grant Clock --grant 'Env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY' --grant "Exec=$tg" --dir . -o target/tigris
+target/tigris "--hirsel-exec=$tg" "$BUCKET"
+```
 
 ## Recovery history
 

@@ -1,0 +1,227 @@
+type Message {
+    status: u16,
+    method: String,
+    target1: String,
+    fields: List[(String, String)],
+    body: Bytes
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn span(raw: Bytes, part: std.http1.Span) -> String {
+    string.lossy_utf8(list.slice(raw, part.start, part.end))
+}
+
+fn message(raw: Bytes, head: std.http1.Head, take body: Bytes) -> Message {
+    let mut fields: List[(String, String)] = []
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        list.push(mut fields, (span(raw, f.name), span(raw, f.value)))
+    }
+    Message(
+        status: head.status,
+        method: span(raw, head.method),
+        target1: span(raw, head.target),
+        fields: take fields,
+        body: take body,
+    )
+}
+
+fn same(a: String, b: String) -> bool {
+    std.http1.equal_ascii(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn header(m: Message, key: String) -> String {
+    for (name, value) in m.fields {
+        if same(name, key) {
+            return clone(value)
+        }
+    }
+    ""
+}
+
+fn send_http(mut w: WriteHalf, m: Message, size: u64, until: Until) -> Result[(), String] waits {
+    let mut raw = "HTTP/1.1 \(m.status) Response\r\n"
+    for (name, value) in m.fields {
+        if !same(name, "content-length")
+            && !same(name, "transfer-encoding")
+            && !same(name, "connection") {
+            string.push(mut raw, "\(name): \(value)\r\n")
+        }
+    }
+    let length = if m.method == "HEAD" {
+        header(m, "Content-Length")
+    } else {
+        "\(list.len(m.body))"
+    }
+    string.push(mut raw, "Content-Length: \(length)\r\nConnection: close\r\n\r\n")
+    std.net.send_all(mut w, string.as_bytes(raw), list.slice(m.body, 0, size), until)
+        ?=> |_| "relay reply failed"
+    Ok(())
+}
+
+fn read_request(mut r: ReadHalf, mut w: WriteHalf, until: Until) -> Result[Message, String] waits {
+    let mut raw: Bytes = []
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        list.reserve(mut raw, 16384)
+        if (host.recv_bounded(mut r, mut raw, 16384, until) ?=> |_| "relay read failed") == 0 {
+            return Error("missing request")
+        }
+        match std.http1.resume(raw, mut head, mut cursor) {
+            Partial => {},
+            Complete => break,
+            _ => return Error("bad relay request"),
+        }
+    }
+    let mut m = message(raw, head, clone(list.slice(raw, head.end, list.len(raw))))
+    if !string.starts_with(m.target1, "/")
+        || !list.contains(["GET", "HEAD", "PUT", "DELETE", "POST"], m.method)
+        || header(m, "Transfer-Encoding") != "" {
+        return Error("unsupported relay request")
+    }
+    let length = header(m, "content-length")
+    let n: u64 = if length == "" {
+        0
+    } else {
+        int.parse(length) ?=> |_| "invalid body length"
+    }
+    if n < list.len(m.body) || n > 134217728 {
+        return Error("invalid request size")
+    }
+    if same(header(m, "expect"), "100-continue") {
+        std.net.send_all(mut w, b"HTTP/1.1 100 Continue\r\n\r\n", b"", until)
+            ?=> |_| "cannot continue request"
+    }
+    let Complete = std.net.read_exact_to(mut r, mut m.body, n, until)
+        ?=> |_| "cannot read request" else {
+        return Error("short relay request")
+    }
+    Ok(take m)
+}
+
+type Transfer {
+    code: u64,
+    response: Message
+}
+
+fn transfer(
+    h: Host,
+    work: String,
+    relay: bool,
+    options: List[String],
+    body: Bytes,
+    config: Bytes,
+) -> Result[Transfer, String] waits {
+    let stem = if relay {
+        "relay"
+    } else {
+        "client"
+    }
+    let output = "\(stem).body"
+    let headers = "\(stem).headers"
+    let mut args1: List[
+        String,
+    ] = [
+        "-q",
+        "--silent",
+        "--http1.1",
+        "--path-as-is",
+        "--noproxy",
+        "*",
+        "--globoff",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "12",
+        "--dump-header",
+        clone(headers),
+        "--output",
+        clone(output),
+        "-H",
+        "Expect:",
+    ]
+    std.file.write(h.repo, "\(work)/\(output)", b"") ?=> |_| "cannot reset response"
+    std.file.write(h.repo, "\(work)/\(headers)", b"") ?=> |_| "cannot reset response headers"
+    if !list.is_empty(body) {
+        std.file.write(h.repo, "\(work)/\(stem).data", body) ?=> |_| "cannot stage request"
+        list.push(mut args1, "--data-binary")
+        list.push(mut args1, "@\(stem).data")
+    }
+    if !list.is_empty(config) {
+        list.push(mut args1, "--config")
+        list.push(mut args1, "-")
+    }
+    for arg in options {
+        list.push(mut args1, clone(arg))
+    }
+    let mut cmd = tool.command.new("curl", "repo", args1)
+    cmd.path = clone(work)
+    cmd.input = clone(config)
+    let reply = tool.command.run(
+        h.tasks,
+        h.tools,
+        cmd,
+        tool.command.Limits(stdout: 16384, stderr: 16384),
+        Never,
+    )?
+    let mut raw = read_file(h.repo, "\(work)/\(headers)")?
+    let data = read_file(h.repo, "\(work)/\(output)")?
+    let mut head = std.http1.head()
+    while !list.is_empty(raw) {
+        let Complete = std.http1.response(raw, mut head) else {
+            return Error("malformed origin response")
+        }
+        if head.status >= 200 {
+            break
+        }
+        raw = clone(list.slice(raw, head.end, list.len(raw)))
+        head = std.http1.head()
+    }
+    Ok(Transfer(code: reply.code, response: message(raw, head, take data)))
+}
+
+fn forward(h: Host, work: String, origin: u16, m: Message) -> Result[Message, String] waits {
+    let mut headers = ""
+    for (name, value) in m.fields {
+        if !same(name, "expect") && !same(name, "connection") {
+            string.push(mut headers, "\(name): \(value)\n")
+        }
+    }
+    std.file.write(h.repo, "\(work)/forward.headers", string.as_bytes(headers))
+        ?=> |_| "cannot stage relay headers"
+    let mut args1: List[
+        String,
+    ] = [
+        "--cacert",
+        "ca.crt",
+        "--header",
+        "@forward.headers",
+        "--request",
+        clone(m.method),
+        "--request-target",
+        clone(m.target1), "https://127.0.0.1:\(origin)/",
+    ]
+    if m.method == "HEAD" {
+        list.push(mut args1, "--head")
+    }
+    let response1 = transfer(h, work, true, args1, m.body, b"")?
+    if response1.code != 0 {
+        return Error("MinIO relay upstream failed (\(response1.code))")
+    }
+    let Transfer(response: take received, ..) = take response1
+    let mut response = take received
+    if m.method == "HEAD" {
+        response.method = "HEAD"
+        response.body = []
+        if header(response, "Content-Length") == "" {
+            list.push(mut response.fields, ("Content-Length", "0"))
+        }
+    }
+    Ok(take response)
+}

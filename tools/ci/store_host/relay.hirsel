@@ -1,0 +1,335 @@
+type Observation: shareable + send {
+    value: String
+}
+
+type RelayJob: send {
+    h: Host,
+    work: String,
+    clock: Clock,
+    net1: Net,
+    origin: u16,
+    tcp: bool,
+    rule: String,
+    once: bool,
+    listener: Listener,
+    active: Latest[Observation],
+    outcome: Latest[Observation],
+    reset: Option[Pipe]
+}
+
+type Relay {
+    port: u16,
+    active: Latest[Observation],
+    outcome: Latest[Observation],
+    task1: Task[Result[(), String]]
+}
+
+fn publish(slot: Latest[Observation], value: String) {
+    latest.publish(slot, arc.new(Observation(value: clone(value))))
+}
+
+fn value_of(slot: Latest[Observation]) -> String {
+    let v = latest.read(slot)
+    clone(v.value)
+}
+
+fn selected(job: RelayJob) -> String {
+    if job.once && value_of(job.outcome) != "" {
+        return ""
+    }
+    value_of(job.active)
+}
+
+fn matches_rule(m: Message, rule: String) -> bool {
+    match rule {
+        "" => true,
+        "put" => m.method == "PUT",
+        "get" => m.method == "GET",
+        "cas" => m.method == "PUT" && header(m, "If-Match") != "",
+        "complete" => m.method == "POST" && string.contains(m.target1, "uploadId="),
+        _ => false,
+    }
+}
+
+fn handshake_error(step: String, e: NetError) -> String {
+    let mut why = "relay \(step): "
+    match e {
+        Tls(Protocol(code)) => string.push(mut why, "TLS protocol \(code)"),
+        Tls(Closed) => string.push(mut why, "TLS closed"),
+        _ => std.net.push_error(mut why, e, Listen, std.net.localhost(0)),
+    }
+    take why
+}
+
+fn relay_http(
+    job: RelayJob,
+    take socket: Socket,
+    cert: List[Bytes],
+    key: Secret[Bytes],
+) -> Result[(), String] waits {
+    let until = At(job.clock, host.mono_ns(job.clock) + 12000000000)
+    let hello = tls.hello(take socket, until) ?=> |e| handshake_error("hello", e)
+    let (
+        take input,
+        take output,
+        _,
+    ) = tls.accept(take hello, cert, key, ["http/1.1"], until) ?=> |e| handshake_error("accept", e)
+    let mut r = take input
+    let mut w = take output
+    let request1 = read_request(mut r, mut w, until)?
+    let matched = matches_rule(request1, job.rule)
+    let fault = if matched {
+        selected(job)
+    } else {
+        ""
+    }
+    let (code, name) = match fault {
+        "slowdown" => (503u16, "SlowDown"),
+        "multipart-error" => (200u16, "InternalError"),
+        "conflict" => (409u16, "ConditionalRequestConflict"),
+        "no-upload" => (404u16, "NoSuchUpload"),
+        _ => (0u16, ""),
+    }
+    if code != 0 {
+        let data = string.into_bytes("<Error><Code>\(name)</Code></Error>")
+        let response = Message(
+            status: code,
+            method: "",
+            target1: "",
+            fields: [("Content-Type", "application/xml")],
+            body: take data,
+        )
+        send_http(mut w, response, list.len(response.body), until)?
+        publish(job.outcome, "{\"status\":\(code),\"code\":\"\(name)\",\"forwarded\":false}")
+        return Ok(())
+    }
+    let response = forward(job.h, job.work, job.origin, request1)?
+    let status = response.status
+    let cas = header(request1, "If-Match") != ""
+    let size = list.len(response.body)
+    if fault == "drop-cas" {
+        publish(job.outcome, "{\"status\":\(status),\"cas\":\(cas),\"dropped\":true}")
+        return Ok(())
+    }
+    if (fault == "truncate" || fault == "slow-get") && size >= 2 {
+        send_http(mut w, response, size / 2, until)?
+        publish(job.outcome, "{\"status\":\(status),\"sent\":\(size/2),\"origin_bytes\":\(size)}")
+        if fault == "slow-get" {
+            host.sleep_until(job.clock, host.mono_ns(job.clock) + 2000000000)
+        }
+        return Ok(())
+    }
+    send_http(mut w, response, size, until)?
+    if matched && (!job.once || (fault == "claim" && status == 412 && cas)) {
+        let range = header(request1, "Range")
+        let requested = if range == "" {
+            "null"
+        } else {
+            std.json.quote(range)
+        }
+        publish(job.outcome, "{\"status\":\(status),\"range\":\(requested),\"if_match\":\(cas)}")
+    }
+    Ok(())
+}
+
+fn record_header(c: Clock, mut r: ReadHalf, mut buf: Bytes) -> Result[bool, String] waits {
+    list.clear(mut buf)
+    list.reserve(mut buf, 5)
+    let n = match host.recv_bounded(mut r, mut buf, 5, At(c, host.mono_ns(c) + 2000000)) {
+        Ok(n) => n,
+        Error(TimedOut) => return Ok(false),
+        Error(_) => return Error("relay peer reset"),
+    }
+    if n == 0 {
+        return Error("relay EOF")
+    }
+    let until = At(c, host.mono_ns(c) + 4000000000)
+    let Complete = std.net.read_exact_to(mut r, mut buf, 5, until)
+        ?=> |_| "cannot read TLS header" else {
+        return Error("short TLS header")
+    }
+    let size = (int.widen(buf[3]) : u64) * 256 + int.widen(buf[4])
+    if size == 0
+        || size > 18432
+        || !(std.net.read_exact(mut r, mut buf, size, until) ?=> |_| "TLS record read failed") {
+        return Error("invalid TLS record")
+    }
+    Ok(true)
+}
+
+fn close_writer(take w: WriteHalf) {}
+
+fn relay_tcp(mut job: RelayJob, take socket: Socket) -> Result[(), String] waits {
+    let c = job.clock
+    let server = host.connect(
+        job.net1,
+        std.net.localhost(job.origin),
+        At(c, host.mono_ns(c) + 4000000000),
+    )
+        ?=> |_| "MinIO unavailable"
+    let (take a, take b) = net.split(take socket)
+    let (take x, take y) = net.split(take server)
+    let mut client = take a
+    let mut downstream = take b
+    let mut origin = take x
+    let mut upstream = take y
+    let mut buf: Bytes = []
+    let mut requested = false
+    while value_of(job.active) != "stop" {
+        let fault = selected(job)
+        if record_header(c, mut client, mut buf)? {
+            if buf[0] == 22 && fault == "handshake-stall" {
+                publish(job.outcome, "{\"client_hello\":\(buf[5]==1)}")
+                host.sleep_until(c, host.mono_ns(c) + 2000000000)
+                return Ok(())
+            }
+            if buf[0] == 23 {
+                requested = true
+            }
+            std.net.send_all(mut upstream, buf, b"", At(c, host.mono_ns(c) + 4000000000))
+                ?=> |_| "relay upstream closed"
+        }
+        if record_header(c, mut origin, mut buf)? {
+            let until = At(c, host.mono_ns(c) + 4000000000)
+            if requested && buf[0] == 23 && fault != "" {
+                let size = list.len(buf) - 5
+                if fault == "corrupt" {
+                    buf[size + 4] = buf[size + 4] ^ 1u8
+                } else {
+                    if fault == "rst" {
+                        if let Some(mut proxy) = job.reset {
+                            send_bytes(mut proxy, b"R", until)?
+                            if receive_line(mut proxy, until)? != "ARMED\n" {
+                                return Error("reset proxy refused")
+                            }
+                        } else {
+                            return Error("reset proxy absent")
+                        }
+                    }
+                    list.truncate(mut buf, 5 + size / 2)
+                }
+                std.net.send_all(mut downstream, buf, b"", until) ?=> |_| "relay downstream closed"
+                close_writer(take downstream)
+                if fault == "half-close" {
+                    publish(job.outcome, "{\"record_bytes\":\(size),\"shutdown\":\"SHUT_WR\"}")
+                    host.sleep_until(c, host.mono_ns(c) + 2000000000)
+                } else {
+                    publish(job.outcome, "{\"record_bytes\":\(size),\"action\":\"\(fault)\"}")
+                }
+                return Ok(())
+            }
+            std.net.send_all(mut downstream, buf, b"", until) ?=> |_| "relay downstream closed"
+        }
+    }
+    Ok(())
+}
+
+fn der(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let Some(
+        std.pem.AnyBlock(der: take der, ..),
+    ) = std.pem.parse_any(read_file(d, path)?, 65536) ?=> |_| "bad relay PEM" else {
+        return Error("missing PEM")
+    }
+    Ok(take der)
+}
+
+fn relay_worker(take work: RelayJob) -> Result[(), String] waits {
+    let mut job = take work
+    let cert: List[Bytes] = [der(job.h.repo, "\(job.work)/certs/public.crt")?]
+    let key = secret.seal(der(job.h.repo, "\(job.work)/certs/private.key")?, "tls_serve sign(p256)")
+        ?=> |_| "cannot seal TLS key"
+    while value_of(job.active) != "stop" {
+        let until = At(job.clock, host.mono_ns(job.clock) + 20000000)
+        let client = match host.accept(mut job.listener, until) {
+            Ok((take socket, _)) => take socket,
+            Error(TimedOut) => continue,
+            Error(_) => return Error("relay accept failed"),
+        }
+        if job.tcp {
+            let _ = relay_tcp(mut job, take client)
+        } else {
+            relay_http(job, take client, cert, key)?
+        }
+    }
+    if let Some(take p) = replace(mut job.reset, None) {
+        if stop(job.clock, take p)? != 0 {
+            return Error("reset proxy failed")
+        }
+    }
+    Ok(())
+}
+
+fn begin_relay(
+    h: Host,
+    c: Clock,
+    n: Net,
+    work: String,
+    origin: u16,
+    tcp: bool,
+    fault: String,
+    once: bool,
+    rule: String,
+) -> Result[Relay, String] waits {
+    let (
+        take listener,
+        addr,
+    ) = host.listen(n, std.net.localhost(0), 16) ?=> |_| "cannot bind loopback"
+    let mut port = addr.port
+    let mut reset: Option[Pipe] = None
+    if fault == "rst" {
+        let mut p = start(h, work, "rst", ["\(port)", "manual"])?
+        let ready = receive_line(mut p, At(c, host.mono_ns(c) + 4000000000))?
+        let Some(value) = string.strip_prefix(string.trim_ascii(ready), "READY ") else {
+            return Error("reset proxy startup failed")
+        }
+        port = int.parse(value) ?=> |_| "invalid proxy port"
+        reset = Some(take p)
+    }
+    let active = latest.new(arc.new(Observation(value: clone(fault))))
+    let outcome = latest.new(arc.new(Observation(value: "")))
+    let job = RelayJob(
+        h: Host(repo: h.repo, tasks: h.tasks, tools: h.tools, base: clone(h.base), compiler: ""),
+        clock: c,
+        net1: n,
+        work: clone(work),
+        origin,
+        tcp,
+        rule: clone(rule),
+        once,
+        listener: take listener,
+        active: latest.handle(active),
+        outcome: latest.handle(outcome),
+        reset: take reset,
+    )
+    let task1 = task.spawn(h.tasks, bytes 100663296, take job, relay_worker)
+    Ok(Relay(port, active: take active, outcome: take outcome, task1: take task1))
+}
+
+fn observe_relay(c: Clock, r: Relay, seconds: u64) -> String waits {
+    let end = host.mono_ns(c) + seconds * 1000000000
+    while value_of(r.outcome) == "" && host.mono_ns(c) < end {
+        host.sleep_until(c, host.mono_ns(c) + 10000000)
+    }
+    let raw = value_of(r.outcome)
+    if raw == "" {
+        "null"
+    } else {
+        take raw
+    }
+}
+
+fn finish_relay(c: Clock, take r: Relay) -> Result[String, String] waits {
+    let hit = observe_relay(
+        c,
+        r,
+        if value_of(r.active) == "" {
+            0
+        } else {
+            3
+        },
+    )
+    publish(r.active, "stop")
+    let Relay(task1: take t, ..) = take r
+    (task.join(take t) ?=> |_| "relay worker failed")?
+    Ok(take hit)
+}
