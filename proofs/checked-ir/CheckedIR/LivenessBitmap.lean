@@ -4,6 +4,7 @@ import CheckedIR.Validate
 import CheckedIR.Eval
 import CheckedIR.Spec
 import CheckedIR.EvidenceData
+import CheckedIR.SymArith
 
 namespace CheckedIR
 namespace LivenessBitmap
@@ -104,176 +105,75 @@ private theorem words_for_decided : decidedShape wordsForBody 64 wordsForDecoded
 private theorem tail_mask_decided : decidedShape tailMaskBody 64 tailMaskDecoded = true := by
   decide +kernel
 
-private theorem uint64_ofNat_beq_zero {k : Nat} (hk : k < 2 ^ 64) :
-    (UInt64.ofNat k == 0) = decide (k = 0) := by
-  by_cases h0 : k = 0
-  · subst h0; rfl
-  · simp only [h0, decide_false, beq_eq_false_iff_ne]
-    intro heq
-    have := congrArg UInt64.toNat heq
-    rw [UInt64.toNat_ofNat_of_lt' hk] at this
-    exact h0 this
+/-! The two bodies are proved equal to these references by `sym_eval`, which computes each
+body's decision tree and closes every branch by arithmetic. Nothing below depends on the
+shape of the compiled code, only on what it computes. -/
+
+/-- The least word count for `n` names: `⌈n / 64⌉`, and one word for no names. -/
+def wordsRef (n : Nat) : Nat := if n = 0 then 1 else (n + 63) / 64
+
+/-- The names used in the last word, `n - 64 * (w - 1)`, as a mask of low bits. -/
+def tailRef (n w : Nat) : Nat := 2 ^ (n - 64 * (w - 1)) - 1
 
 private theorem words_for_eval (n : UInt64) :
-    evalBody wordsForBody 64 [n] =
-      .returned [
-        let w0 := n.toNat / 64
-        let w1 := if n.toNat % 64 = 0 then w0 else w0 + 1
-        UInt64.ofNat (if w1 = 0 then 1 else w1)
-      ] := by
-  have hn := n.toNat_lt
-  change n.toNat < 2 ^ 64 at hn
-  have hsafe : n.toNat / 64 + 1 ≤ 2 ^ 64 - 1 := by omega
-  have hwlt0 : n.toNat / 64 < 2 ^ 64 := by omega
-  have hwlt1 : n.toNat / 64 + 1 < 2 ^ 64 := by omega
-  have hrem_lt : n.toNat % 64 < 2 ^ 64 := by omega
-  have hnot0 : n.toNat / 64 + 1 ≠ 0 := by omega
-  have hrem_beq : (UInt64.ofNat (n.toNat % 64) == 0) = decide (n.toNat % 64 = 0) :=
-    uint64_ofNat_beq_zero hrem_lt
-  have hdiv_beq : (UInt64.ofNat (n.toNat / 64) == 0) = decide (n.toNat / 64 = 0) :=
-    uint64_ofNat_beq_zero hwlt0
-  have hinc_ne : UInt64.ofNat (n.toNat / 64) + 1 ≠ 0 := by
-    intro h
-    have hto : (UInt64.ofNat (n.toNat / 64) + 1).toNat = 0 := congrArg UInt64.toNat h
-    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' hwlt0] at hto
-    have h1 : (1 : UInt64).toNat = 1 := rfl
-    rw [h1, Nat.mod_eq_of_lt hwlt1] at hto
+    evalBody wordsForBody 64 [n] = .returned [UInt64.ofNat (wordsRef n.toNat)] := by
+  unfold wordsRef
+  sym_eval
+
+private theorem tail_mask_eval (n w : UInt64) (h1 : 1 ≤ w.toNat)
+    (hlo : 64 * (w.toNat - 1) ≤ n.toNat) (hhi : n.toNat ≤ 64 * w.toNat) :
+    evalBody tailMaskBody 64 [n, w] = .returned [UInt64.ofNat (tailRef n.toNat w.toNat)] := by
+  unfold tailRef
+  sym_eval
+
+private theorem minimumWords_wordsRef {n : Nat} (hn : n < 2 ^ 64) :
+    minimumWords n (UInt64.ofNat (wordsRef n)).toNat := by
+  have hlt : wordsRef n < 2 ^ 64 := by unfold wordsRef; split <;> omega
+  rw [UInt64.toNat_ofNat_of_lt' hlt]
+  unfold minimumWords wordsRef
+  split <;> refine ⟨by omega, by omega, by omega, fun k hk hk2 => by omega⟩
+
+private theorem minimumWords_bounds {n w : Nat} (hw : minimumWords n w) :
+    1 ≤ w ∧ 64 * (w - 1) ≤ n ∧ n ≤ 64 * w := by
+  rcases hw with ⟨hw_pos, -, hw_ge, hw_min⟩
+  refine ⟨hw_pos, ?_, hw_ge⟩
+  by_cases hle : 64 * (w - 1) ≤ n
+  · exact hle
+  · have := hw_min (w - 1) (by omega) (by omega)
     omega
-  by_cases hrem : n.toNat % 64 = 0
-  · by_cases hz : n.toNat / 64 = 0
-    · simp only [hrem, hz, ↓reduceIte]
-      have hrb : (UInt64.ofNat (n.toNat % 64) == 0) = true := by rw [hrem_beq]; simp [hrem]
-      have hdb : (UInt64.ofNat (n.toNat / 64) == 0) = true := by rw [hdiv_beq]; simp [hz]
-      simp [wordsForBody, lookupBody, EvidenceData.bundle, evalBody, evalBlock,
-        stepInsts, stepInst, evalUnsignedBinary, evalUnsignedCompare, takeEdge,
-        evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned, hrb, hdb]
-    · simp only [hrem, hz, ↓reduceIte]
-      have hrb : (UInt64.ofNat (n.toNat % 64) == 0) = true := by rw [hrem_beq]; simp [hrem]
-      have hdb : (UInt64.ofNat (n.toNat / 64) == 0) = false := by rw [hdiv_beq]; simp [hz]
-      simp [wordsForBody, lookupBody, EvidenceData.bundle, evalBody, evalBlock,
-        stepInsts, stepInst, evalUnsignedBinary, evalUnsignedCompare, takeEdge,
-        evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned, hrb, hdb]
-  · simp only [hrem, hnot0, ↓reduceIte]
-    have hrb : (UInt64.ofNat (n.toNat % 64) == 0) = false := by rw [hrem_beq]; simp [hrem]
-    simp [wordsForBody, lookupBody, EvidenceData.bundle, evalBody, evalBlock,
-      stepInsts, stepInst, evalUnsignedBinary, evalUnsignedCompare, takeEdge,
-      evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned,
-      IntTy.width, IntTy.unsignedMax,
-      UInt64.toNat_ofNat_of_lt' hwlt0, hrb, hsafe, hinc_ne]
+
+private theorem exactTailMask_tailRef {n w : Nat} (hlo : 64 * (w - 1) ≤ n) (hhi : n ≤ 64 * w) :
+    exactTailMask n w (UInt64.ofNat (tailRef n w)) := by
+  have hused : n - 64 * (w - 1) ≤ 64 := by omega
+  have hlt : tailRef n w < 2 ^ 64 := by
+    unfold tailRef
+    have := Nat.pow_le_pow_right (n := 2) (by omega) hused
+    have := Nat.two_pow_pos (n - 64 * (w - 1))
+    omega
+  intro i hi
+  rw [UInt64.toNat_ofNat_of_lt' hlt]
+  unfold tailRef
+  rw [pow2_sub_one_bit]
+  omega
 
 theorem words_for_spec (n : UInt64) :
     ∃ vb w, wordsForDecoded = .ok vb ∧
       evalValid vb [n] = .returned [w] ∧
       minimumWords n.toNat w.toNat := by
   obtain ⟨vb, hvb⟩ := words_for_valid
-  let w0 := n.toNat / 64
-  let w1 := if n.toNat % 64 = 0 then w0 else w0 + 1
-  let w := UInt64.ofNat (if w1 = 0 then 1 else w1)
-  refine ⟨vb, w, hvb, ?_, ?_⟩
-  · rw [evalValid_of_decided wordsForBody 64 words_for_decided hvb]
-    exact words_for_eval n
-  · have hn := n.toNat_lt
-    change n.toNat < 2 ^ 64 at hn
-    have h1_toNat : (UInt64.ofNat 1).toNat = 1 := rfl
-    unfold minimumWords
-    by_cases hrem : n.toNat % 64 = 0
-    · by_cases hz : n.toNat / 64 = 0
-      · simp only [w, w1, w0, hrem, hz, ↓reduceIte, h1_toNat]
-        refine ⟨by omega, by omega, by omega, ?_⟩
-        intro k hk _; omega
-      · simp only [w, w1, w0, hrem, hz, ↓reduceIte]
-        have hwlt : n.toNat / 64 < 2 ^ 64 := by omega
-        rw [UInt64.toNat_ofNat_of_lt' hwlt]
-        refine ⟨by omega, by omega, by omega, ?_⟩
-        intro k hk hk2; omega
-    · simp only [w, w1, w0, hrem, ↓reduceIte]
-      have hnz : n.toNat / 64 + 1 ≠ 0 := by omega
-      simp only [hnz, ↓reduceIte]
-      have hwlt : n.toNat / 64 + 1 < 2 ^ 64 := by omega
-      rw [UInt64.toNat_ofNat_of_lt' hwlt]
-      refine ⟨by omega, by omega, by omega, ?_⟩
-      intro k hk hk2; omega
+  refine ⟨vb, UInt64.ofNat (wordsRef n.toNat), hvb, ?_, minimumWords_wordsRef n.toNat_lt⟩
+  rw [evalValid_of_decided wordsForBody 64 words_for_decided hvb]
+  exact words_for_eval n
 
 theorem tail_mask_spec (n w : UInt64) (hw : minimumWords n.toNat w.toNat) :
     ∃ vb mask, tailMaskDecoded = .ok vb ∧
       evalValid vb [n, w] = .returned [mask] ∧
       exactTailMask n.toNat w.toNat mask := by
   obtain ⟨vb, hvb⟩ := tail_mask_valid
-  rcases hw with ⟨hw_pos, hw_lt, hw_ge, hw_min⟩
-  have hn := n.toNat_lt
-  change n.toNat < 2 ^ 64 at hn
-  have hlower : (w.toNat - 1) * 64 ≤ n.toNat := by
-    by_cases hn0 : n.toNat = 0
-    · have : w.toNat ≤ 1 := hw_min 1 (by omega) (by omega)
-      omega
-    · by_cases hle : (w.toNat - 1) * 64 ≤ n.toNat
-      · exact hle
-      · have hpos' : 0 < w.toNat - 1 := by omega
-        have hge' : n.toNat ≤ 64 * (w.toNat - 1) := by omega
-        have := hw_min (w.toNat - 1) hpos' hge'
-        omega
-  have h1_le_w : 1 ≤ w.toNat := by omega
-  have hw1_lt : w.toNat - 1 < 2 ^ 64 := by omega
-  have hmul_safe : (w.toNat - 1) * 64 ≤ 2 ^ 64 - 1 := by omega
-  have hmul_lt : (w.toNat - 1) * 64 < 2 ^ 64 := by omega
-  let used := n.toNat - (w.toNat - 1) * 64
-  have hused_le : used ≤ 64 := by omega
-  have hused_lt_size : used < 2 ^ 64 := by omega
-  let mask : UInt64 :=
-    if used ≥ 64 then UInt64.ofNat (2 ^ 64 - 1)
-    else UInt64.ofNat (2 ^ used - 1)
-  refine ⟨vb, mask, hvb, ?_, ?_⟩
-  · rw [evalValid_of_decided tailMaskBody 64 tail_mask_decided hvb]
-    have hmul_mod : (w.toNat - 1) * 64 % 18446744073709551616 = (w.toNat - 1) * 64 :=
-      Nat.mod_eq_of_lt (by omega)
-    have hused_mod : (n.toNat - (w.toNat - 1) * 64) % 18446744073709551616 = n.toNat - (w.toNat - 1) * 64 :=
-      Nat.mod_eq_of_lt (by omega)
-    have hused_lt_size' : n.toNat - (w.toNat - 1) * 64 < 2 ^ 64 := hused_lt_size
-    have hcmp_iff : (64 ≤ UInt64.ofNat (n.toNat - (w.toNat - 1) * 64)) ↔ 64 ≤ used := by
-      simp only [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' hused_lt_size']
-      rfl
-    by_cases hfull : 64 ≤ used
-    · have hfull_u : 64 ≤ UInt64.ofNat (n.toNat - (w.toNat - 1) * 64) := hcmp_iff.mpr hfull
-      simp only [mask, hfull, ↓reduceIte]
-      simp [tailMaskBody, lookupBody, EvidenceData.bundle, evalBody, evalBlock,
-        stepInsts, stepInst, evalUnsignedBinary, evalUnsignedCompare, takeEdge,
-        evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned,
-        IntTy.width, IntTy.unsignedMax,
-        h1_le_w, UInt64.toNat_ofNat_of_lt' hw1_lt, hmul_safe, hmul_mod, hlower, hfull_u]
-    · have hfull_u : ¬ (64 ≤ UInt64.ofNat (n.toNat - (w.toNat - 1) * 64)) := mt hcmp_iff.mp hfull
-      have hused_lt : n.toNat - (w.toNat - 1) * 64 < 64 := by omega
-      have hnot_ge64 : ¬ (64 ≤ n.toNat - (w.toNat - 1) * 64) := by omega
-      have hpow_lt : 2 ^ (n.toNat - (w.toNat - 1) * 64) < 2 ^ 64 :=
-        Nat.pow_lt_pow_right (by omega) hused_lt
-      have hshl_eq : (1 <<< (n.toNat - (w.toNat - 1) * 64)) % 18446744073709551616 =
-          2 ^ (n.toNat - (w.toNat - 1) * 64) := by
-        rw [Nat.shiftLeft_eq, Nat.one_mul]
-        exact Nat.mod_eq_of_lt (by simpa using hpow_lt)
-      have hshl_pos : 1 ≤ 2 ^ (n.toNat - (w.toNat - 1) * 64) :=
-        Nat.one_le_pow _ 2 (by omega)
-      simp only [mask, hfull, ↓reduceIte]
-      simp [tailMaskBody, lookupBody, EvidenceData.bundle, evalBody, evalBlock,
-        stepInsts, stepInst, evalUnsignedBinary, evalUnsignedCompare, takeEdge,
-        evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned,
-        IntTy.width, IntTy.unsignedMax,
-        h1_le_w, UInt64.toNat_ofNat_of_lt' hw1_lt, hmul_safe, hmul_mod, hlower, hfull_u,
-        hused_mod, hnot_ge64, hshl_eq, UInt64.toNat_ofNat_of_lt' hpow_lt, hshl_pos, used]
-  · intro i hi
-    by_cases hfull : used ≥ 64
-    · simp only [mask, hfull, ↓reduceIte]
-      have hmask_nat : (UInt64.ofNat (2 ^ 64 - 1)).toNat = 2 ^ 64 - 1 := rfl
-      rw [hmask_nat, pow2_sub_one_bit 64 i]
-      have h64 : n.toNat - (w.toNat - 1) * 64 = 64 := by omega
-      omega
-    · simp only [mask, hfull, ↓reduceIte]
-      have hused_lt : used < 64 := by omega
-      have hpow_lt : 2 ^ used - 1 < 2 ^ 64 := by
-        have := Nat.pow_lt_pow_right (a := 2) (by omega) hused_lt
-        omega
-      have hmask_nat : (UInt64.ofNat (2 ^ used - 1)).toNat = 2 ^ used - 1 :=
-        UInt64.toNat_ofNat_of_lt' hpow_lt
-      rw [hmask_nat, pow2_sub_one_bit used i]
-      omega
+  obtain ⟨h1, hlo, hhi⟩ := minimumWords_bounds hw
+  refine ⟨vb, UInt64.ofNat (tailRef n.toNat w.toNat), hvb, ?_, exactTailMask_tailRef hlo hhi⟩
+  rw [evalValid_of_decided tailMaskBody 64 tail_mask_decided hvb]
+  exact tail_mask_eval n w h1 hlo hhi
 
 theorem liveness_bitmap_composed (n : UInt64) :
     ∃ vbW vbT w mask,
