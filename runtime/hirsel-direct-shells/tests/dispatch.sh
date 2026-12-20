@@ -18,9 +18,9 @@ cat "$here"/{abi,imports,crypto,host}.inc "$here"/{shared,host,crypto,hkdf,dispa
 grep -Fq 'runtime.a(runtime.o)' dispatch.map
 "${runner[@]}" ./dispatch
 echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
-"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/grants.c" runtime.a -pthread -Wl,-z,noexecstack -o grants
-"${runner[@]}" ./grants
-"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/directory.c" runtime.a -pthread -Wl,-z,noexecstack -o directory
-"${runner[@]}" ./directory
+for probe in grants directory sign; do
+    "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
+    "${runner[@]}" "./$probe"
+done
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/resolve.c" runtime.a -pthread -ldl -Wl,-z,noexecstack,--wrap=dlopen -o resolve
 "${runner[@]}" ./resolve
