@@ -95,6 +95,89 @@ _TASK_FUNCTIONS = {
     "work_steps": "u8(ctx,u64,u64,u64,u64)",
 }
 
+_NETWORK_LAYOUT = [
+    "hirsel-direct-network-v1 linux-lp64 live",
+    "AddressOutcome=(u64,IoError,u64,u8,u8,u64,u64,u16) StatOutcome=(Outcome,u64)",
+    "View=(ptr,u64) Requirement=(u8,u64) SecretGrant=(View,View,View) UdpOptions=(u64,u64,u64,u64)",
+    "NetRule=(u8,u8,u64,u64,u8,u8,u16,u16,ptr,u64,u8,[u8;32])",
+    "OsConfig(312,8) root_limit@0,args@8,args_len@16,directories@24,directories_len@32,grant_mask@40,stdout_fd@48,stderr_fd@52",
+    "parameters@56,parameters_len@64,net_rules@72,net_rules_len@80,target@88,secret_grants@128,secret_grants_len@136,workers@280",
+    "ProcessConfig(grants@24,grants_len@32) Random=host_io/18",
+] + _TASK_LAYOUT[1:]
+
+_NETWORK_FUNCTIONS = {
+    "args_get": "ptr(ctx,u64,u64)",
+    "args_len": "u64(ctx,u64)",
+    "entry_grant": "u64(ptr,u8,u64)",
+    "host_accept": "AddressOutcome(ctx,u64,u8,u64,u64,u64)",
+    "host_at": "Outcome(ctx,u8,u64,u64,ptr,u64)",
+    "host_connect": "Outcome(ctx,u64,u8,u64,u64,u16,u8,u64,u64,u64)",
+    "host_io": "Outcome(ctx,u8,u64,ptr,u8,u64)",
+    "host_listen": "AddressOutcome(ctx,u64,u8,u64,u64,u16,u16,u64)",
+    "host_op": "Outcome(ctx,u8,u64,ptr,u8,u64)",
+    "host_recv_ready": "Outcome(ctx,u64,u8,u64,u64,u64)",
+    "host_send_pair": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
+    "host_sleep_until": "Outcome(ctx,u64,u64,u64)",
+    "host_stat": "StatOutcome(ctx,u8,u64,ptr,u8,u64)",
+    "host_udp_bind": "AddressOutcome(ctx,u64,u8,u64,u64,u16,ptr,u64)",
+    "host_udp_bind_group": "AddressOutcome(ctx,u64,u8,u64,u64,u16,ptr,u16,u32,ptr,u64)",
+    "host_udp_local_addr": "AddressOutcome(ctx,u64,u64)",
+    "host_udp_open": "Outcome(ctx,u64,bool,ptr,u64)",
+    "host_udp_recv": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
+    "host_udp_send": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
+    "host_udp_try_recv": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "hostfile_drop": "void(ctx,u64)",
+    "media_drop": "void(ctx,u64)",
+    "net_join": "Outcome(ctx,u64,u64,u64)",
+    "net_local_addr": "AddressOutcome(ctx,u64,u64)",
+    "net_peer_addr": "AddressOutcome(ctx,u64,u64)",
+    "net_split": "Outcome(ctx,u64,u64)",
+    "os_run": "u8(ptr,ptr,Entry)",
+    "packet_mask": "Outcome(ctx,u64,ptr,u64,ptr,u64)",
+    "packet_open": "Outcome(ctx,u64,u64,u64,ptr,u64,u64,ptr,u64)",
+    "packet_open_into": "Outcome(ctx,u64,u64,u64,ptr,u64,u64,ptr,ptr,u64)",
+    "packet_seal": "Outcome(ctx,u64,u64,ptr,u64,u64,ptr,u64)",
+    "protected_invoke": "Outcome(ctx,ptr,ptr,u64,u64,ptr,ptr,u64,ptr,ptr,ptr,u64)",
+    "schedule_application": "Outcome(ctx,u64,ptr,u64)",
+    "schedule_finished": "Outcome(ctx,u64,u64,ptr,ptr,u64)",
+    "schedule_header_mask": "Outcome(ctx,u64,u64,bool,u64)",
+    "schedule_import_traffic": "Outcome(ctx,u64,u64,u64,u64)",
+    "schedule_key_update": "Outcome(ctx,u64,bool,u64)",
+    "schedule_next_opener": "Outcome(ctx,u64,u64)",
+    "schedule_opener": "Outcome(ctx,u64,u64,u64)",
+    "schedule_quic_initial": "Outcome(ctx,u64,ptr,u64)",
+    "schedule_sealer": "Outcome(ctx,u64,u64,u64,u64,u64)",
+    "schedule_space_info": "Outcome(ctx,u64,u64,u64)",
+    "schedule_tls13": "Outcome(ctx,u64,u64,u64,u64,ptr,ptr,u64)",
+    "schedule_tls13_pq": "Outcome(ctx,u64,u64,u64,u64,ptr,u64)",
+    "schedule_verify_finished": "Outcome(ctx,u64,u64,ptr,ptr,u64)",
+    "secret_aead_open": "Outcome(ctx,u64,u64,u8,ptr,u64,u64,ptr,ptr,ptr,u64)",
+    "secret_aead_seal": "Outcome(ctx,u64,u64,u8,ptr,u64,u64,ptr,ptr,ptr,u64)",
+    "secret_answer_server": "Outcome(ctx,u64,ptr,u64,ptr,u64)",
+    "secret_drop": "void(ctx,u64)",
+    "secret_finish_client": "Outcome(ctx,u64,ptr,u64)",
+    "secret_hmac_sha256": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "secret_hmac_sha384": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "secret_key_share": "Outcome(ctx,u64,u64,ptr,u64)",
+    "secret_narrow": "Outcome(ctx,u64,ptr,u64)",
+    "secret_offer_client": "Outcome(ctx,u64,u64,ptr,u64)",
+    "secret_seal": "Outcome(ctx,ptr,ptr,u64)",
+    "secret_share": "u64(ctx,u64)",
+    "secret_sign": "Outcome(ctx,u64,u64,u64,ptr,ptr,u64)",
+    "secret_sign_key": "Outcome(ctx,u64,u64,ptr,ptr,u64)",
+    "secret_sign_tls_server_verify": "Outcome(ctx,u64,u64,u64,ptr,ptr,u64)",
+    "secret_ticket_key": "Outcome(ctx,u64,u64)",
+    "secret_ticket_open": "Outcome(ctx,u64,ptr,ptr,ptr,u64)",
+    "secret_ticket_seal": "Outcome(ctx,u64,u64,ptr,ptr,ptr,u64)",
+    "secret_unwrap": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "secret_verify_hmac_sha256": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "secret_verify_hmac_sha384": "Outcome(ctx,u64,ptr,ptr,u64)",
+    "secret_wrap": "Outcome(ctx,u64,u64,ptr,u64)",
+    "tls_derive": "Outcome(ctx,u64,u64,u64,ptr,ptr,u64)",
+    "tls_handshake_psk": "Outcome(ctx,u64,u64,u64,u64,ptr,ptr,u64,u64)",
+    "tls_resumption_master": "Outcome(ctx,u64,ptr,u64)",
+}
+
 _ARC_FUNCTIONS = {
     "arc_decrement_for_replay": "bool(ptr)",
     "counted_init": "void(ptr,bool)",
@@ -105,6 +188,9 @@ def _import_startup(ctx, triple, source):
     arc = ctx.attrs.variant == "arc"
     signatures = _ARC_FUNCTIONS if arc else _TASK_FUNCTIONS
     layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
+    if ctx.attrs.variant == "network":
+        signatures = dict(_TASK_FUNCTIONS, **_NETWORK_FUNCTIONS)
+        layout = _NETWORK_LAYOUT
     functions = sorted(signatures)
     names = ["hirsel_core_" + name for name in functions]
     abi = layout + [name + " " + signatures[name] for name in functions]
@@ -158,7 +244,7 @@ def _target_shells_impl(ctx):
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
-        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec") else []
+        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "network") else []
         ctx.actions.run(
             cmd_args("python3", ctx.attrs._link, link_flags, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
             category = "target_shell_link",
@@ -171,7 +257,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "variant": attrs.enum(["base", "live", "exec", "arc"]),
+        "variant": attrs.enum(["base", "live", "exec", "network", "arc"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),

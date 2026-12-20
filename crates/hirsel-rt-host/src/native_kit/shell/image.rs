@@ -1,13 +1,5 @@
-//! The independent reader of a linked target shell image.
-//!
-//! [`read_shell_image`] derives a [`ShellImage`] from the shell's
-//! own bytes and refuses any image that is not an unfilled shell: the entry
-//! field must still hold its refusing stub, the data reservation must be
-//! zero, callable exports must relocate into code and the optional Exec
-//! slot must relocate to the exact protected operations object.
-//! It shares no code with any ELF writer. [`verify_shell_image`] repeats the
-//! derivation on every use, so substituted bytes never pass for a bound
-//! descriptor.
+//! Derive a descriptor from an unfilled ELF shell and verify its loader writes.
+//! Every use rechecks the image against the bound descriptor.
 
 use super::{
     ByteRange, ExecBinding, ShellGeometry, ShellImage, TargetShellDescriptor, put_len, put_symbols,
@@ -55,12 +47,15 @@ const TASK_ABI: &str = ".hirsel_task_abi";
 const BASE_NAMES: &[u8] =
     b"hirsel_core_main_error\0hirsel_core_os_run_output_streams\0hirsel_core_os_run_without_digest";
 /// SHA-256 of .hirsel_host_names, a NUL and .hirsel_task_abi, in that order.
-/// Both Linux psABIs share the v2 declarations in tools/target-shell/shell.bzl.
-/// The existing ABI digest distinguishes the two surfaces and targets. The
-/// image digest also pins every signature, layout, offset and relocation.
+/// Both Linux psABIs share the declarations in tools/target-shell/shell.bzl.
 const LIVE_TASKS_V2: Digest = [
     0x11, 0x5a, 0x71, 0x37, 0x80, 0x3f, 0xf3, 0xc9, 0x7a, 0x98, 0xbc, 0x01, 0x82, 0x65, 0x35, 0x08,
     0x91, 0x1d, 0x15, 0xce, 0xb8, 0xac, 0xb2, 0x75, 0x4e, 0xd2, 0xd5, 0x33, 0xe8, 0xc5, 0x47, 0x09,
+];
+
+const NETWORK_V1: Digest = [
+    0xd1, 0x71, 0x3c, 0xc4, 0x41, 0xc7, 0xbc, 0x9e, 0xc7, 0x83, 0x10, 0xca, 0x9e, 0x6e, 0xec, 0xf8,
+    0xe3, 0xf7, 0xe0, 0xba, 0xc8, 0xd2, 0x6a, 0xaa, 0xc2, 0x8d, 0x16, 0x59, 0xda, 0x60, 0x91, 0x78,
 ];
 
 const PT_LOAD: u32 = 1;
@@ -901,7 +896,8 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
         let mut inventory = surface.to_vec();
         inventory.push(0);
         inventory.extend(r.bytes(abi.offset, abi.size, TASK_ABI)?);
-        if digest(&inventory) != LIVE_TASKS_V2 {
+        let hash = digest(&inventory);
+        if hash != LIVE_TASKS_V2 && (has_exec || hash != NETWORK_V1) {
             return Err(ShellImageRefusal::Section(TASK_ABI));
         }
     }
