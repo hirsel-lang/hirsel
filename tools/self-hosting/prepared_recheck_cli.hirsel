@@ -1,7 +1,3 @@
-// `hirsel verify --recheck DIR --only CLAIM --image FILE [--json]`, served by main `hirsel` only.
-// The engine checks the evidence, image and proof structure in process; the pinned
-// `libexec/hirsel/con-leche` helper then checks the proof term in verified mode.
-
 pub fn command() -> table.Command {
     table.Command(
         name: "verify",
@@ -10,14 +6,25 @@ pub fn command() -> table.Command {
         invocation: table.Verify(),
         exits: table.Exits(registry: false, more: [table.Refused()], forwards: false),
         operands: table.Bare(),
-        usage: "verify --recheck DIR --only CLAIM --image FILE [--json]",
+        usage: "verify (--recheck DIR [--explain] | --explain --evidence FILE) --only CLAIM --image FILE [--json]",
         description: "Recheck a checked claim's proof offline against its evidence and image.",
         options: [
             table.help(),
+            table.Arg(
+                names: ["--explain"],
+                kind: table.Switch(),
+                count: table.Once(),
+                description: "Explain the evidence for each obligation as JSON.",
+            ),
             value(
                 "--recheck",
                 "DIR",
                 "Read evidence.json and proof.zst from this proof directory.",
+            ),
+            value(
+                "--evidence",
+                "FILE",
+                "Replay scalar evidence without a proof. Requires --explain and never proves a claim.",
             ),
             value("--only", "CLAIM", "Select the claim to recheck."),
             value("--image", "FILE", "Read the placed image the evidence names."),
@@ -95,6 +102,23 @@ fn verdict(json: bool, claim: String, status: u8, reason: String) -> render.Outp
     render.Output(status: status, out: "", err: "hirsel: verify: \(word) \(claim): \(reason)\n")
 }
 
+fn refusal(json: bool, explain: bool, claim: String, status: u8, reason: String) -> render.Output {
+    if !explain {
+        return verdict(json, claim, status, reason)
+    }
+    let kind = if status == 2 {
+        "input_refused"
+    } else {
+        "checker_refused"
+    }
+    let mut out = "{\"format\":\"hirsel.verify.explain.v1\",\"claim\":"
+    std.json.push_quoted(mut out, claim)
+    string.push(mut out, ",\"verdict\":\"\(kind)\",\"obligations\":[],\"reason\":")
+    std.json.push_quoted(mut out, reason)
+    string.push(mut out, "}\n")
+    render.Output(status: status, out: take out, err: "")
+}
+
 pub fn serve(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -105,104 +129,55 @@ pub fn serve(
     let mut dir: Option[String] = None
     let mut only: Option[String] = None
     let mut image: Option[String] = None
+    let mut evidence: Option[String] = None
     let mut json = false
+    let mut explain = false
     for opt in request.options {
         if named(cmd, opt, "--recheck") {
             dir = clone(opt.value)
+        } else if named(cmd, opt, "--evidence") {
+            evidence = clone(opt.value)
         } else if named(cmd, opt, "--only") {
             only = clone(opt.value)
         } else if named(cmd, opt, "--image") {
             image = clone(opt.value)
+        } else if named(cmd, opt, "--explain") {
+            explain = true
+            json = true
         } else if named(cmd, opt, "--json") {
             json = true
         }
     }
-    let usage = "verify requires --recheck DIR, --only CLAIM and --image FILE"
+    let usage =
+        "verify requires --only CLAIM, --image FILE and either --recheck DIR or --explain --evidence FILE"
     let Some(only) = only else {
-        return verdict(json, "", 2, usage)
+        return refusal(json, explain, "", 2, usage)
     }
-    let Some(dir) = dir else {
-        return verdict(json, only, 2, usage)
+    let (path, replay) = match (take dir, take evidence) {
+        (Some(take p), None) => (take p, false),
+        (None, Some(take p)) => if explain {
+            (take p, true)
+        } else {
+            return refusal(json, explain, only, 2, usage)
+        },
+        _ => return refusal(json, explain, only, 2, usage),
     }
     let Some(image) = image else {
-        return verdict(json, only, 2, usage)
+        return refusal(json, explain, only, 2, usage)
     }
-    let mut rows = recheck_claims()
-    let mut selected: Option[(String, Claim)] = None
-    while let Some((take row_id, take row_name, take row_claim)) = list.pop(mut rows) {
-        if only == row_id || only == row_name {
-            selected = Some((take row_id, take row_claim))
-        }
-    }
-    let Some((take id, take claim)) = selected else {
-        return verdict(json, only, 2, "no installed claim is named `\(only)`")
-    }
-    match recheck(d, launcher, claim, plain(dir), plain(image)) {
-        Ok(()) => verdict(json, id, 0, "\(claim.theorem) checked by con-leche --verified"),
-        Error(f) => verdict(json, id, f.status, f.reason),
-    }
+    installed_verify(d, launcher, only, plain(path), plain(image), json, explain, replay)
 }
 
-fn recheck(
-    d: Dir,
-    launcher: prepared_run.Launcher,
-    claim: Claim,
-    dir: String,
-    image_path: String,
-) -> Result[(), Failure] waits {
-    let evidence = load(d, "\(dir)/evidence.json", MAX_EVIDENCE_BYTES, "evidence")?
-    let suffix = load(d, "\(dir)/proof.zst", MAX_FRAME_BYTES, "proof")?
-    let image = load(d, image_path, MAX_IMAGE_BYTES, "image")?
-    let base = match prepared_run.read_installed(
-        launcher,
-        "verify/checked-ir/base.zst",
-        MAX_FRAME_BYTES,
-    ) {
-        Ok(take data) => take data,
-        Error(
-            _,
-        ) => return Error(Failure(
-            status: 3,
-            reason: "the installed shared proof base is missing or unreadable",
-        )),
-    }
-    let export = assemble(base, suffix, claim)?
-    check(export, claim, evidence, image)?
-    let into = match host.open_dir(d, dir) {
-        Ok(take sub) => take sub,
-        Error(
-            _,
-        ) => return Error(Failure(status: 3, reason: "cannot open the proof directory `\(dir)`")),
-    }
-    let mut name = string.with_capacity(64)
-    string.push(mut name, ".hirsel-recheck-")
-    let mut file = match host.mkstemp(into, mut name) {
-        Ok(take f) => take f,
-        Error(
-            _,
-        ) => return Error(Failure(status: 3, reason: "cannot create the proof export in `\(dir)`")),
-    }
-    let written = host.write(mut file, export)
-    let closed = host.close(take file)
-    if result.is_err(written) || result.is_err(closed) {
-        let _ = host.remove(into, name)
-        return Error(Failure(status: 3, reason: "cannot write the proof export in `\(dir)`"))
-    }
-    let ran = prepared_run.run_proof_checker(launcher, checker_pin(), "\(dir)/\(name)")
-    let _ = host.remove(into, name)
-    match ran {
-        Ok(0u8) => Ok(()),
-        Ok(
-            2u8,
-        ) => Error(failed(
-            "con-leche --verified declined the proof (sorry, unpinned axiom or prelude mismatch)",
-        )),
-        Ok(code) => Error(failed("con-leche --verified rejected the proof (exit \(code))")),
-        Error(
-            _,
-        ) => Error(Failure(
-            status: 3,
-            reason: "the installed con-leche checker is missing or does not match its pin",
-        )),
-    }
+// Bootstrap seed without the installed registries must refuse verification.
+fn installed_verify(
+    _d: Dir,
+    _launcher: prepared_run.Launcher,
+    only: String,
+    _dir: String,
+    _image: String,
+    json: bool,
+    _explain: bool,
+    _replay: bool,
+) -> render.Output waits {
+    verdict(json, only, 3, "missing installed verification registries")
 }

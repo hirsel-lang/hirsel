@@ -1,0 +1,271 @@
+fn recheck(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    claim: Claim,
+    checker: Bytes,
+    mut detail: verification.Assessment,
+    explain: bool,
+    dir: String,
+    image_path: String,
+) -> Result[(), Failure] waits {
+    let evidence = load(d, "\(dir)/evidence.json", MAX_EVIDENCE_BYTES, "evidence")?
+    let suffix = load(d, "\(dir)/proof.zst", MAX_FRAME_BYTES, "proof")?
+    let image = load(d, image_path, MAX_IMAGE_BYTES, "image")?
+    let base = match prepared_run.read_installed(
+        launcher,
+        "verify/checked-ir/base.zst",
+        MAX_FRAME_BYTES,
+    ) {
+        Ok(take data) => take data,
+        Error(
+            _,
+        ) => return Error(Failure(
+            status: 3,
+            reason: "the installed shared proof base is missing or unreadable",
+        )),
+    }
+    let export = assemble(base, suffix, claim)?
+    check(export, claim, evidence, image)?
+    if explain {
+        list.push(mut detail.checks, Str("base sha256: \(hex(claim.base_sha256))"))
+        list.push(mut detail.checks, Str("typed bundle: \(claim.bundle)"))
+        list.push(mut detail.checks, Str("image sha256: \(hex(standalone.sha256_bytes(image)))"))
+    }
+    let into = match host.open_dir(d, dir) {
+        Ok(take sub) => take sub,
+        Error(
+            _,
+        ) => return Error(Failure(status: 3, reason: "cannot open the proof directory `\(dir)`")),
+    }
+    let mut name = string.with_capacity(64)
+    string.push(mut name, ".hirsel-recheck-")
+    let mut file = match host.mkstemp(into, mut name) {
+        Ok(take f) => take f,
+        Error(
+            _,
+        ) => return Error(Failure(status: 3, reason: "cannot create the proof export in `\(dir)`")),
+    }
+    let written = host.write(mut file, export)
+    let closed = host.close(take file)
+    if result.is_err(written) || result.is_err(closed) {
+        let _ = host.remove(into, name)
+        return Error(Failure(status: 3, reason: "cannot write the proof export in `\(dir)`"))
+    }
+    let ran = prepared_run.run_proof_checker(launcher, checker, "\(dir)/\(name)")
+    let _ = host.remove(into, name)
+    detail.verdict = CheckerRefused
+    match ran {
+        Ok(0u8) => Ok(()),
+        Ok(
+            2u8,
+        ) => Error(failed(
+            "con-leche --verified declined the proof (sorry, unpinned axiom or prelude mismatch)",
+        )),
+        Ok(code) => Error(failed("con-leche --verified rejected the proof (exit \(code))")),
+        Error(
+            _,
+        ) => Error(Failure(
+            status: 3,
+            reason: "the installed con-leche checker is missing or does not match its pin",
+        )),
+    }
+}
+
+fn installed_registry() -> Result[verification.Registry, String] {
+    verification.registry(
+        verification.strict_doc(package_claims())?,
+        verification.strict_doc(contract_pins())?,
+    )
+}
+
+fn installed_verify(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    only: String,
+    path: String,
+    image: String,
+    json: bool,
+    explain: bool,
+    replay: bool,
+) -> render.Output waits {
+    let registry = match installed_registry() {
+        Error(e) => return refusal(json, explain, only, 3, e),
+        Ok(take r) => take r,
+    }
+    let c = match verification.select_claim(registry, only) {
+        Error(e) => return refusal(json, explain, only, 2, e),
+        Ok(take c) => take c,
+    }
+    let mut assessment = verification.assessment(InputRefused, "")
+    let mut status = 0u8
+    if replay {
+        match replay_file(d, c, path, image) {
+            Error(e) => {
+                assessment.reason = clone(e)
+                status = 2
+            },
+            Ok(take detail) => {
+                assessment = take detail
+                status = match assessment.verdict {
+                    Counterexample => 1,
+                    _ => 3,
+                }
+            },
+        }
+    } else {
+        let claim = Claim(
+            subjects: verification.selectors(c),
+            theorem: clone(c.theorem),
+            predicate: clone(c.predicate),
+            bundle: "CheckedIR.EvidenceData.bundle",
+            axioms: clone(registry.axioms),
+            base_bytes: registry.bytes,
+            base_sha256: result.unwrap(std.hex.decode_string(registry.digest)),
+        )
+        let checker = result.unwrap(std.hex.decode_string(registry.checker))
+        match recheck(d, launcher, claim, checker, mut assessment, explain, path, image) {
+            Ok(()) => {
+                assessment.verdict = Proved
+                assessment.reason = "\(c.theorem) checked by con-leche --verified"
+                if explain {
+                    list.push(
+                        mut assessment.checks,
+                        Str("con-leche --verified sha256: \(registry.checker)"),
+                    )
+                    list.push(mut assessment.checks, Str(clone(c.theorem)))
+                }
+            },
+            Error(f) => {
+                if f.status == 3 {
+                    assessment.verdict = CheckerRefused
+                }
+                status = f.status
+                assessment.reason = clone(f.reason)
+            },
+        }
+    }
+    if explain {
+        let doc = verification.explain(c, registry, assessment)
+        return render.Output(status: status, out: "\(verification.render(doc))\n", err: "")
+    }
+    verdict(json, c.id, status, assessment.reason)
+}
+
+fn required_nat(j: verification.J, key: String) -> Result[u64, String] {
+    let Some(n) = verification.num_at(j, key) else {
+        return Error("missing or invalid \(key)")
+    }
+    Ok(n)
+}
+
+fn replay_member(row: verification.J) -> Result[Placed, String] {
+    let Some(member) = verification.get(row, "member") else {
+        return Error("missing member")
+    }
+    let Some(Arr(slices)) = verification.get(member, "sections") else {
+        return Error("missing sections")
+    }
+    let mut sections: List[Section] = []
+    for s in slices {
+        list.push(
+            mut sections,
+            Section(start: required_nat(s, "start")?, len: required_nat(s, "len")?),
+        )
+    }
+    let size = required_nat(member, "code_bytes")?
+    if size == 0 {
+        return Error("empty member")
+    }
+    Ok(Placed(
+        selector: verification.text(row, "selector"),
+        link_offset: required_nat(member, "link_offset")?,
+        code_bytes: size,
+        code_sha256: verification.text(member, "code_sha256"),
+        sections: take sections,
+    ))
+}
+
+// Canonical JSON checks duplicate keys, but its floating-point number
+// spelling cannot be used for the literal UInt64s in the evidence.
+fn replay_document(raw: String) -> Result[verification.J, String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid evidence"
+        let mut canonical = string.new()
+        std.json.push_canonical(mut canonical, doc) ?=> |_| "duplicate key or invalid number"
+        let defs = std.json.array_field(doc, "definitions") ?=> |_| "missing definitions"
+        let n = option.unwrap(std.json.array_len(defs))
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(defs, i) else {
+                return Error("missing definition")
+            }
+            let mut body = string.new()
+            string.push(mut body, "{")
+            for key in ["signature", "dependencies", "body"] {
+                if key != "signature" {
+                    string.push(mut body, ",")
+                }
+                string.push(mut body, "\"\(key)\":")
+                let value = std.json.object_field(row, key) ?=> |_| "missing \(key)"
+                std.json.push_json(mut body, value)
+            }
+            string.push(mut body, "}")
+            let digest = std.json.text_field(row, "body_sha256") ?=> |_| "missing body digest"
+            if digest != hex(standalone.sha256_bytes(string.as_bytes(body))) {
+                return Error("the signature, dependencies and body do not match body_sha256")
+            }
+        }
+    }
+    verification.parse_json(raw)
+}
+
+fn replay_file(
+    d: Dir,
+    c: verification.Requirement,
+    path: String,
+    image_path: String,
+) -> Result[verification.Assessment, String] waits {
+    let evidence = load(d, path, MAX_EVIDENCE_BYTES, "evidence") ?=> |f| clone(f.reason)
+    let image = load(d, image_path, MAX_IMAGE_BYTES, "image") ?=> |f| clone(f.reason)
+    let doc = replay_document(string.from_utf8(take evidence) ?=> |_| "invalid evidence text")?
+    let Some(build) = verification.get(doc, "build") else {
+        return Error("missing build")
+    }
+    if verification.text(doc, "format") != c.format
+        || verification.text(doc, "backend") != "direct"
+        || verification.text(build, "mode") != "standalone" {
+        return Error("invalid evidence format or build mode")
+    }
+    let defs = verification.items(doc, "definitions")
+    let names = verification.selectors(c)
+    if list.len(defs) != list.len(names) {
+        return Error("wrong number of definitions")
+    }
+    let mut placed: List[Placed] = []
+    for i in 0u64 .. list.len(defs) {
+        let member = replay_member(defs[i])?
+        if names[i] != member.selector {
+            return Error("wrong subject")
+        }
+        list.push(mut placed, take member)
+    }
+    let binding = Facts(
+        format: clone(c.format),
+        backend: "direct",
+        mode: "standalone",
+        image_bytes: required_nat(build, "image_bytes")?,
+        image_sha256: verification.text(build, "image_sha256"),
+        text_offset: required_nat(build, "text_offset")?,
+        text_bytes: required_nat(build, "text_bytes")?,
+        prefix_bytes: required_nat(build, "prefix_bytes")?,
+        defs: take placed,
+    )
+    check_image(binding, image)?
+    let mut detail = verification.replay(c, defs)?
+    list.push(mut detail.checks, Str("image sha256: \(binding.image_sha256)"))
+    for def in defs {
+        let digest = verification.text(def, "body_sha256")
+        let selector = verification.text(def, "selector")
+        list.push(mut detail.checks, Str("\(selector) body sha256: \(digest)"))
+    }
+    Ok(take detail)
+}

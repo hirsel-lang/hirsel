@@ -104,6 +104,36 @@ the landing review process. Approval cannot override a failed proof.
 Exit 2 refuses invalid inputs or execution errors. A local build, a list
 of selected claims or a previous recheck cannot confer admission.
 
+### Explain a claim offline
+
+The staged verifier and the admission gate read the same complete package
+and contract registries before selecting a claim. Only admission compares
+the candidate with the protected base. To inspect one candidate offline,
+run either command from the directory containing the evidence and image.
+
+```bash
+hirsel verify --recheck proof --only liveness.bitmap --image image --explain
+hirsel verify --evidence proof/evidence.json --only liveness.bitmap --image image --explain
+```
+
+The first command checks the proof with the installed base and kernel.
+Without `--explain`, `--json` returns the compact admission reply.
+The second command is for a resident build that has no proof yet. It
+checks the body digests and image placement, then replays a bounded
+unsigned scalar subset of the IR at the witness inputs. It never runs
+the image. It exits 1 for a replayed mismatch, 2 for invalid input, and
+3 for unsupported or inconclusive replay. It cannot grant admission.
+
+Both explanations use the same `hirsel.verify.explain.v1` object returned
+by `explain` in the verification library. Each row names an obligation
+and its subjects, reports the combined goal when bound, and separates
+checked dependencies and assumptions from facts used by the proof.
+A null field means the verifier lacks that information. A returned
+value carries its producing instruction's source site when available.
+Matching samples remain observations. Only a kernel-checked theorem
+establishes its combined goal. Neither a failed tactic nor a refused
+proof identifies a failing conjunct.
+
 ### Run the comparison tests
 
 From the repository root with the pinned Lean toolchain installed, run
