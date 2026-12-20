@@ -46,10 +46,10 @@ pub enum Derivation {
 /// The longest parent `derive_base64` encodes.
 pub const BASE64_PARENT_MAX: usize = 2048;
 /// The longest prefix and suffix together.
-pub const BASE64_AFFIX_MAX: usize = 1024;
+pub(crate) const BASE64_AFFIX_MAX: usize = 1024;
 /// The longest child, which every child is charged as: a charge by the real
 /// length would tell the parent's.
-pub const BASE64_CHILD_MAX: usize = (BASE64_AFFIX_MAX + BASE64_PARENT_MAX) / 3 * 4;
+pub(crate) const BASE64_CHILD_MAX: usize = (BASE64_AFFIX_MAX + BASE64_PARENT_MAX) / 3 * 4;
 
 impl Derivation {
     pub fn tls13(length: u64, step: u64, context: &[u8]) -> Option<Self> {
@@ -155,7 +155,7 @@ impl Derivation {
                 .map_err(|_| Error::Params)?;
                 Ok(out)
             }
-            Self::Hmac => Ok(crate::derive_hmac_sha256(
+            Self::Hmac => Ok(crate::secret_grant::derive_hmac_sha256(
                 parent,
                 salt_or_prefix,
                 info_or_data,

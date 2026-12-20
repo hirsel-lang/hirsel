@@ -131,7 +131,7 @@ pub enum SendRefusal {
     Oversize(u32),
 }
 
-pub const fn max_payload(v6: bool) -> u32 {
+pub(crate) const fn max_payload(v6: bool) -> u32 {
     if v6 { 65_527 } else { 65_507 }
 }
 

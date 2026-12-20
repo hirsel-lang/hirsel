@@ -17,10 +17,8 @@ use ring::{
 use sec1::{EcParameters, EcPrivateKey};
 use zeroize::Zeroizing;
 
-mod certificate;
-
 pub const PUBLIC_LEN: usize = 65;
-pub const DOCUMENT_LEN: usize = 138;
+pub(crate) const DOCUMENT_LEN: usize = 138;
 const CURVE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 
 // ring 0.17.14's PKCS#8 v1 template, split at the private scalar and public point.
@@ -91,7 +89,7 @@ pub fn public(document: &[u8]) -> Result<[u8; PUBLIC_LEN], KeyFailure> {
     Ok(point.as_bytes().try_into().unwrap())
 }
 
-pub fn sign_virtual(document: &[u8], msg: &[u8]) -> Result<[u8; 64], KeyFailure> {
+pub(crate) fn sign_virtual(document: &[u8], msg: &[u8]) -> Result<[u8; 64], KeyFailure> {
     let key = parse(document)?;
     let signer = SigningKey::from(key);
     let signature: Signature = signer.sign(msg);

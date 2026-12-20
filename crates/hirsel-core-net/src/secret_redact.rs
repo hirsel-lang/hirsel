@@ -11,9 +11,9 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 /// The longest piece of a line a needle is built from. A longer line is cut
 /// into pieces that overlap by [`OVERLAP`] bytes.
-pub const PIECE: usize = 4096;
+pub(crate) const PIECE: usize = 4096;
 /// A shorter needle is dropped: it would match ordinary text.
-pub const NEEDLE_MIN: usize = 6;
+pub(crate) const NEEDLE_MIN: usize = 6;
 /// Bytes two neighbouring pieces share. The spellings of a whole occurrence's
 /// pieces then overlap, so they become one `***`, and a last piece is never
 /// shorter than a needle.
@@ -24,7 +24,7 @@ const STRIDE: usize = PIECE - OVERLAP;
 pub const WINDOW: usize = 6 * PIECE;
 /// Bytes held back. A needle ending at a later byte starts no earlier than
 /// `WINDOW - 1` bytes before the last byte read, so every earlier byte is settled.
-pub const HOLD: usize = WINDOW - 1;
+pub(crate) const HOLD: usize = WINDOW - 1;
 /// Needle bytes one piece can produce, per byte: raw 1, three Base64
 /// alignments 4, JSON 6, URI 3, XML 6, shell 4, quote-trimmed 1.
 const EXPANSION: u64 = 25;

@@ -23,7 +23,8 @@ pub enum CredSource {
 
 impl CredSource {
     /// The default IMDSv2 endpoint, spelled `imds`.
-    pub const DEFAULT_IMDS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 80);
+    pub(crate) const DEFAULT_IMDS: SocketAddrV4 =
+        SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 80);
 
     /// An STS endpoint named by DNS, which only the launcher's resolver answers.
     pub fn needs_resolver(&self) -> bool {

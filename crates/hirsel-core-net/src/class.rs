@@ -6,7 +6,7 @@ mod tests;
 /// The class of an address under NET-18.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AddressClass {
+pub(crate) enum AddressClass {
     Public,
     Unspecified,
     ThisNetwork,
@@ -118,7 +118,7 @@ fn v6_class(ip: u128) -> AddressClass {
 /// The IPv4 addresses embedded in `ip` by the table's embedding rows (NET-18
 /// part 2 also refuses a public-only connect to one the host holds): none, one,
 /// or for Teredo the server and the client.
-pub fn embedded_v4(ip: u128) -> impl Iterator<Item = u32> {
+pub(crate) fn embedded_v4(ip: u128) -> impl Iterator<Item = u32> {
     let (first, second) = if within(ip, MAPPED) || within(ip, NAT64) {
         (Some(ip as u32), None)
     } else if within(ip, SIX_TO_FOUR) {
@@ -194,7 +194,7 @@ fn meet(prefix: u128, bits: u8, (form, form_bits): (u128, u8)) -> Option<(u128, 
 /// Whether the prefix holds an address the table calls public, computed over
 /// the table's intervals. IPv4-mapped addresses never count: NET-6 denies every
 /// connect to one before the table is read.
-pub fn covers_public(family: u8, prefix: u128, bits: u8) -> bool {
+pub(crate) fn covers_public(family: u8, prefix: u128, bits: u8) -> bool {
     if family == 0 {
         return v4_public(prefix as u32, bits);
     }

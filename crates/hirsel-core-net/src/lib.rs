@@ -15,13 +15,10 @@ pub mod own_address;
 pub mod pq_exchange;
 pub mod tcp_options;
 pub mod udp;
-pub use env::{
-    EnvPatterns, EnvSnapshot, ReservedEnv, ReservedEnvRefusal, TEST_SIM_SEED, toolchain_name,
-};
+pub use env::{EnvPatterns, EnvSnapshot, ReservedEnv, toolchain_name};
 pub use hirsel_resolver as resolver;
 pub use hirsel_resolver::{Name, Pattern, ResolveRule, StsSource, pool};
 pub use host::darwin_spawn;
-pub use host::external_wire;
 pub use host::ingress;
 pub use host::prepare_pipe_write;
 pub use host::unix;
@@ -431,7 +428,7 @@ pub use launch_plan::{
     LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, bound_cred_grants,
     bound_secret_grants, launch_rule_rows,
 };
-pub mod mldsa65;
+pub(crate) mod mldsa65;
 pub use mldsa65::verify_mldsa65;
 mod signature;
 pub use signature::verify_p256_fixed;
@@ -470,9 +467,8 @@ pub mod srtp_cipher;
 pub mod tls_kdf;
 pub mod tls_ticket;
 pub use secret_grant::{
-    DotenvField, HmacAlgorithm, ImportKind, ImportRefusal, ImportSpend, ImportUse, Parameter,
-    SecretGrant, SecretGrantError, SecretPolicy, SecretSource, SecretUse, SframeDirection,
-    Spending, derive_hmac_sha256,
+    HmacAlgorithm, ImportKind, ImportRefusal, ImportSpend, ImportUse, Parameter, SecretGrant,
+    SecretGrantError, SecretPolicy, SecretSource, SecretUse, SframeDirection, Spending,
 };
 
 #[cfg(test)]

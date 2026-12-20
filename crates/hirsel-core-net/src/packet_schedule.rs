@@ -424,18 +424,6 @@ impl<C> Schedule<C> {
         }
     }
 
-    pub fn into_ledger(self) -> impl Iterator<Item = C> {
-        let sframe = match self.kind {
-            Kind::Sframe(sframe) => Some(sframe.into_ledger()),
-            _ => None,
-        };
-        self.spaces
-            .into_iter()
-            .flatten()
-            .flat_map(|epoch| epoch.into_ledger())
-            .chain(sframe.into_iter().flatten())
-    }
-
     /// The SFrame state of an `import_sframe` schedule; `Invalid` for any other.
     pub fn sframe(&self) -> Result<&Sframe<C>, IssueError> {
         match &self.kind {

@@ -85,7 +85,7 @@ impl UdpRules {
         index
     }
 
-    pub fn permits_send(&self, addr: SocketAddr) -> bool {
+    pub(crate) fn permits_send(&self, addr: SocketAddr) -> bool {
         self.send_denial(addr).is_none()
     }
 
@@ -110,7 +110,7 @@ impl UdpRules {
         false
     }
 
-    pub fn permits_dscp(&self, code: u8) -> bool {
+    pub(crate) fn permits_dscp(&self, code: u8) -> bool {
         code < 64 && self.dscp >> code & 1 != 0
     }
 

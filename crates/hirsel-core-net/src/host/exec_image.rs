@@ -97,7 +97,7 @@ pub struct ImagePin {
 }
 
 impl ImagePin {
-    pub const ENCODED: usize = 7 * 8 + 32;
+    pub(crate) const ENCODED: usize = 7 * 8 + 32;
 
     /// The pin's bytes, for the embedded supervisor helper that checks it
     /// before each spawn in its own process.

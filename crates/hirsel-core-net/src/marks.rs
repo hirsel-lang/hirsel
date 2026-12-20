@@ -10,7 +10,7 @@ pub const RAW: u64 = 0;
 /// Inserts `secrets[a]` form-urlencoded (WHATWG URL 5.2).
 pub const FORM: u64 = 1;
 /// Inserts the decimal length of the range `a..b`.
-pub const DECIMAL: u64 = 2;
+pub(crate) const DECIMAL: u64 = 2;
 /// Inserts the lowercase hexadecimal length of the range `a..b`.
 pub const HEX: u64 = 3;
 /// Inserts a run of `b` secrets starting at `a` as one padded standard base64 string.

@@ -371,7 +371,7 @@ impl RuleView {
         Self::unix_text(Self::UNIX, rule.direction as u8, split, text)
     }
 
-    pub fn unix_root(label_len: usize, text: &str) -> Self {
+    pub(crate) fn unix_root(label_len: usize, text: &str) -> Self {
         Self::unix_text(Self::UNIX_ROOT, 0, label_len, text)
     }
 

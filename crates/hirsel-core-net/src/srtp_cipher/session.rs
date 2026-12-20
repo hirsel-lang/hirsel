@@ -137,7 +137,7 @@ impl SrtpSessionKey {
         Some(cm_nonce(format, self.salt(), ssrc, index))
     }
 
-    pub fn aead_material(&self) -> Option<(AeadAlg, &[u8], [u8; 12])> {
+    pub(crate) fn aead_material(&self) -> Option<(AeadAlg, &[u8], [u8; 12])> {
         let algorithm = self.algorithm?;
         let len = algorithm.algorithm().key_len();
         Some((

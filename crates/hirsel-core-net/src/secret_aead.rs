@@ -90,7 +90,7 @@ pub enum AeadNonce<'a, S> {
 }
 
 /// What preflight reads of a sealed nonce: its policy and whether it is opaque.
-pub type NonceFacts<'a> = AeadNonce<'a, (&'a SecretPolicy, bool)>;
+pub(crate) type NonceFacts<'a> = AeadNonce<'a, (&'a SecretPolicy, bool)>;
 
 pub struct AeadInput<'a> {
     pub alg: AeadAlg,

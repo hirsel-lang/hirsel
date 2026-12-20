@@ -75,7 +75,7 @@ impl TlsRule {
 
     /// A `TlsClient` rule (TLS-9): which clients `accept_verified` may
     /// verify. Its trust is always a pinned bundle; `System` is refused.
-    pub fn parse_client_checked(text: &str) -> Result<Self, String> {
+    pub(crate) fn parse_client_checked(text: &str) -> Result<Self, String> {
         let rule = Self::parse_kind_checked(text, "TlsClient")?;
         if !matches!(rule.trust, TlsTrust::Roots(_)) {
             return Err(

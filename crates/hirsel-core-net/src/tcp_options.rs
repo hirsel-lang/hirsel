@@ -11,26 +11,26 @@ pub const RECORDING_UNSUPPORTED: u32 = 0x4000_0003;
 pub const MAX_BUSY_POLL_US: u32 = 50_000;
 
 /// Number of `u64` words in `TcpOptionsAbi` (`[u64; 6]`, 48 bytes).
-pub const TCP_OPTIONS_ABI_WORDS: usize = 6;
+pub(crate) const TCP_OPTIONS_ABI_WORDS: usize = 6;
 
 /// Number of `u64` words in `UdpOptionsAbi` (`[u64; 4]`, 32 bytes).
-pub const UDP_OPTIONS_ABI_WORDS: usize = 4;
+pub(crate) const UDP_OPTIONS_ABI_WORDS: usize = 4;
 
 /// Number of `u64` words in `TcpEffectiveOptionsAbi` (`[u64; 6]`, 48 bytes).
-pub const TCP_EFFECTIVE_OPTIONS_ABI_WORDS: usize = 6;
+pub(crate) const TCP_EFFECTIVE_OPTIONS_ABI_WORDS: usize = 6;
 /// Fixed wire size (in bytes) of a staged `TcpEffectiveOptions` payload for `provide.fill`.
 pub const TCP_EFFECTIVE_OPTIONS_WIRE_BYTES: usize = TCP_EFFECTIVE_OPTIONS_ABI_WORDS * 8;
 
 /// Number of `u64` words in `TcpInfoAbi` (`[u64; 13]`, 104 bytes).
-pub const TCP_INFO_ABI_WORDS: usize = 13;
+pub(crate) const TCP_INFO_ABI_WORDS: usize = 13;
 /// Fixed wire size (in bytes) of a staged `TcpInfo` payload for `provide.fill`.
 pub const TCP_INFO_WIRE_BYTES: usize = TCP_INFO_ABI_WORDS * 8;
 
 /// Number of `u64` words in `RxStampAbi` (`[u64; 2]`, 16 bytes).
-pub const RX_STAMP_ABI_WORDS: usize = 2;
+pub(crate) const RX_STAMP_ABI_WORDS: usize = 2;
 
 /// Number of `u64` words in `TxStampAbi` (`[u64; 3]`, 24 bytes).
-pub const TX_STAMP_ABI_WORDS: usize = 3;
+pub(crate) const TX_STAMP_ABI_WORDS: usize = 3;
 
 const FLAG_NODELAY: u64 = 1 << 0;
 const FLAG_QUICK_ACK: u64 = 1 << 1;
@@ -450,7 +450,7 @@ impl SocketCeiling {
         acc
     }
 
-    pub const fn permits_stamps(&self, stamps: Option<TimestampConfig>) -> bool {
+    pub(crate) const fn permits_stamps(&self, stamps: Option<TimestampConfig>) -> bool {
         match stamps {
             None => true,
             Some(cfg) => match cfg.domain {
@@ -502,7 +502,7 @@ impl SocketCeiling {
     }
 }
 
-pub const fn validate_keepalive(k: TcpKeepalive) -> bool {
+pub(crate) const fn validate_keepalive(k: TcpKeepalive) -> bool {
     let max = i32::MAX as u32;
     k.idle_s >= 1
         && k.idle_s <= max
@@ -512,7 +512,7 @@ pub const fn validate_keepalive(k: TcpKeepalive) -> bool {
         && k.count <= max
 }
 
-pub const fn validate_timestamp_config(cfg: TimestampConfig, is_udp: bool) -> bool {
+pub(crate) const fn validate_timestamp_config(cfg: TimestampConfig, is_udp: bool) -> bool {
     if !cfg.mask.any() {
         return false;
     }
@@ -562,7 +562,7 @@ pub const fn validate_tcp_option_update(update: TcpOptionUpdate) -> bool {
 }
 
 /// Pure pre-issue validator for symmetric `UdpOptions` (`NET-1a`: invalid => `Other(22)`).
-pub const fn validate_udp_options(
+pub(crate) const fn validate_udp_options(
     slots: u32,
     slot_bytes: u32,
     recv_bytes: u32,
@@ -600,7 +600,7 @@ pub const fn encode_udp_stamps_flags(stamps: Option<TimestampConfig>) -> u32 {
 }
 
 /// Decodes the compact `u32` UDP stamps word; returns `None` if malformed bits are set.
-pub const fn decode_udp_stamps_flags(flags: u32) -> Option<Option<TimestampConfig>> {
+pub(crate) const fn decode_udp_stamps_flags(flags: u32) -> Option<Option<TimestampConfig>> {
     if flags == 0 {
         return Some(None);
     }

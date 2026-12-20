@@ -170,36 +170,6 @@ impl Channel {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn external_body(&mut self, end: Instant) -> io::Result<(&[u8], Option<OwnedFd>)> {
-        loop {
-            match self.read_body(64, &mut Self::deadline(end)) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(libc::POLLIN)?,
-                Err(e) => return Err(e),
-                Ok(()) => return Ok((&self.body, self.right.take())),
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn finish_write(&self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Write)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn expect_eof(&self, end: Instant) -> io::Result<()> {
-        use std::io::Read;
-        loop {
-            Self::deadline(end)()?;
-            match (&self.stream).read(&mut [0]) {
-                Ok(0) => return Ok(()),
-                Ok(_) => return Err(invalid()),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(libc::POLLIN)?,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     fn read_body(
         &mut self,
         min: usize,

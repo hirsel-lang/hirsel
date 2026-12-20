@@ -133,7 +133,7 @@ pub fn peer_words(digest: [u8; 32]) -> [u64; 4] {
 /// its unbuffered rustls client joins a handshake body of at most 0xffff
 /// bytes. rustls's buffered connection, which `tls.connect` does not use,
 /// caps its join buffer at 0xffff record bytes and so reads less.
-pub const CHAIN_MESSAGE_MAX: usize = 65_535;
+pub(crate) const CHAIN_MESSAGE_MAX: usize = 65_535;
 
 /// TLS-9 check 2: 1 to 8 entries, each exactly one DER `Certificate`
 /// SEQUENCE with no trailing bytes, and a TLS 1.3 Certificate message body of

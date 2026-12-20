@@ -68,7 +68,13 @@ pub fn hkdf(
 }
 
 /// RFC 5246 P_hash, with a split seed so randoms need no concatenation.
-pub fn tls12_prf(hash: TlsHash, secret: &[u8], label: &[u8], seed: &[&[u8]], out: &mut [u8]) {
+pub(crate) fn tls12_prf(
+    hash: TlsHash,
+    secret: &[u8],
+    label: &[u8],
+    seed: &[&[u8]],
+    out: &mut [u8],
+) {
     if out.is_empty() {
         return;
     }
@@ -282,7 +288,7 @@ impl Tls13Traffic {
         Some(Self { labels, secrets })
     }
 
-    pub fn packet_keys(&self, sending: Side, alg: AeadAlg) -> Tls13PacketKeys {
+    pub(crate) fn packet_keys(&self, sending: Side, alg: AeadAlg) -> Tls13PacketKeys {
         self.secrets[sending as usize].packet_keys(self.labels, alg, false)
     }
 
@@ -291,7 +297,7 @@ impl Tls13Traffic {
         *secret = secret.updated(self.labels);
     }
 
-    pub fn update_packet_keys(&mut self, side: Side, algorithm: AeadAlg) -> Tls13PacketKeys {
+    pub(crate) fn update_packet_keys(&mut self, side: Side, algorithm: AeadAlg) -> Tls13PacketKeys {
         self.key_update(side);
         self.secrets[side as usize].packet_keys(self.labels, algorithm, true)
     }
@@ -378,7 +384,11 @@ impl Tls13Handshake {
 
     /// TLS 1.3 without a PSK, for the 32-byte ML-KEM-1024 or 64-byte
     /// X25519MLKEM768 contribution from the host provider.
-    pub fn from_pq_exchange(labels: Tls13Labels, shared: &[u8], hello_hash: &[u8]) -> Option<Self> {
+    pub(crate) fn from_pq_exchange(
+        labels: Tls13Labels,
+        shared: &[u8],
+        hello_hash: &[u8],
+    ) -> Option<Self> {
         if !matches!(shared.len(), 32 | 64) || labels == Tls13Labels::Dtls {
             return None;
         }

@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 use zeroize::Zeroizing;
 
 /// The most ratchet steps one call takes (TLS-8, step counts).
-pub const MAX_STEPS: u64 = 1 << 16;
+pub(crate) const MAX_STEPS: u64 = 1 << 16;
 /// A send import's entry in the run's send-key registry.
 pub const REGISTRY_CHARGE: u64 = 48;
 const MIN_BASE: usize = 16;
@@ -249,10 +249,6 @@ impl<C> Sframe<C> {
         self.check_sealer(0, kid)?;
         self.ledger.insert(kid, entry);
         Ok(())
-    }
-
-    pub(crate) fn into_ledger(self) -> impl Iterator<Item = C> {
-        self.ledger.into_values()
     }
 }
 

@@ -18,9 +18,9 @@ fn force_portable() -> bool {
 }
 
 /// A public key: `ρ` (32 bytes) then `t1` (1920 bytes).
-pub const KEY_LEN: usize = 1952;
+pub(crate) const KEY_LEN: usize = 1952;
 /// A signature: `c̃` (48 bytes), `z` (3200 bytes), then the hint (61 bytes).
-pub const SIG_LEN: usize = 3309;
+pub(crate) const SIG_LEN: usize = 3309;
 /// FIPS 204's expanded private key, which only lives inside one call.
 const EXPANDED_LEN: usize = 4032;
 
@@ -31,7 +31,7 @@ const SEED_PREFIX: [u8; 22] = [
     0x03, 0x12, 0x04, 0x22, 0x80, 0x20,
 ];
 /// The seed-form document: the prefix then the 32 bytes of `ξ`.
-pub const DOCUMENT_LEN: usize = SEED_PREFIX.len() + 32;
+pub(crate) const DOCUMENT_LEN: usize = SEED_PREFIX.len() + 32;
 
 /// The seed-form document of `ξ`.
 pub fn document(seed: &[u8; 32]) -> Zeroizing<Vec<u8>> {

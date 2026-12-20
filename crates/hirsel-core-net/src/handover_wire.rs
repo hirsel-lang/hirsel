@@ -10,7 +10,7 @@ pub use channel::{Channel, fd_headroom};
 
 pub const HANDOVER_WIRE_V1: u16 = 1;
 pub const TCP_OPTION_LAYOUT_V1: u16 = 1;
-pub const MAX_HANDOVER_FRAME: usize = 128 * 1024;
+pub(crate) const MAX_HANDOVER_FRAME: usize = 128 * 1024;
 pub const MAX_SOCKETS: u32 = 4096;
 pub const MAX_SOCKET_STATE: u32 = 64 * 1024;
 pub const MAX_TOTAL_STATE: u64 = 16 * 1024 * 1024;

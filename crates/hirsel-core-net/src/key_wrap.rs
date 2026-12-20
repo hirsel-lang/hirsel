@@ -6,7 +6,7 @@ use crate::{SecretPolicy, secret_kdf::Wiped};
 use ring::{aead, hkdf, rand, signature};
 
 /// The shortest key-encryption key `wrap` and `unwrap` accept.
-pub const KEK_MIN: usize = 32;
+pub(crate) const KEK_MIN: usize = 32;
 const KNOWN_PAYLOAD: u8 = 2;
 const OPAQUE_PAYLOAD: u8 = 3;
 const SALT: usize = 32;

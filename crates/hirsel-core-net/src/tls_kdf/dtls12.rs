@@ -123,7 +123,7 @@ impl Dtls12Keys {
         Some(child)
     }
 
-    pub fn srtp_export(&self, out: &mut [u8]) {
+    pub(crate) fn srtp_export(&self, out: &mut [u8]) {
         tls12_prf(
             self.hash,
             self.master.as_ref(),

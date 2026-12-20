@@ -159,7 +159,7 @@ impl AesCtr {
 }
 
 /// One master key expansion for a direction's six SRTP and SRTCP labels.
-pub struct SrtpKdf {
+pub(crate) struct SrtpKdf {
     aes: AesCtr,
     salt: Zeroizing<[u8; BLOCK]>,
 }

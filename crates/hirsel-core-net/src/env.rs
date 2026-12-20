@@ -88,7 +88,7 @@ const TOOLCHAIN_PREFIXES: [&str; 2] = ["HIRSEL_", "LISTEN_"];
 const LOADER_PREFIXES: [&str; 2] = ["LD_", "DYLD_"];
 
 /// The seed `hirsel test --sim` hands a program through `Env`.
-pub const TEST_SIM_SEED: &str = "HIRSEL_TEST_SIM_SEED";
+pub(crate) const TEST_SIM_SEED: &str = "HIRSEL_TEST_SIM_SEED";
 /// The replay record `hirsel test --property-corpus` hands a property through `Env`.
 const TEST_PROPERTY_CORPUS: &str = "HIRSEL_TEST_PROPERTY_CORPUS";
 

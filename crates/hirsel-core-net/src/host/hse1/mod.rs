@@ -24,10 +24,10 @@ pub use seal::{Draws, Sealer};
 
 /// EnvelopeLevel5_1. Every recipient uses ML-KEM-1024 HPKE Base with
 /// HKDF-SHA384 and AES-256-GCM. This is the only supported HSE1 suite.
-pub const SUITE: u8 = 2;
+pub(crate) const SUITE: u8 = 2;
 
 pub type Digest = [u8; 48];
-pub type RecipientId = Digest;
+pub(crate) type RecipientId = Digest;
 
 const PUBLIC_KEY_LEN: usize = 1568;
 const ENC_LEN: usize = 1568;
@@ -96,7 +96,7 @@ pub struct Recipient {
 impl Recipient {
     /// Import the fixed-width suite-2 key. HPKE checks the FIPS 203 modulus
     /// encoding at sender setup, before any envelope can be published.
-    pub fn from_public_bytes(public: &[u8]) -> Result<Self, KeyFailure> {
+    pub(crate) fn from_public_bytes(public: &[u8]) -> Result<Self, KeyFailure> {
         let public: [u8; PUBLIC_KEY_LEN] = public.try_into().map_err(|_| KeyFailure::Invalid)?;
         let id = wire::sha384(&[
             b"hirsel recipient v1",

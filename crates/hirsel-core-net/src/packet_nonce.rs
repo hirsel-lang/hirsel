@@ -23,7 +23,7 @@ pub enum CounterError {
 }
 
 impl NonceFormat {
-    pub fn valid_domain(self, domain: u64) -> bool {
+    pub(crate) fn valid_domain(self, domain: u64) -> bool {
         match self {
             Self::QuicMultipath | Self::SrtpRtp | Self::SrtpRtcp => u32::try_from(domain).is_ok(),
             _ => domain == 0,

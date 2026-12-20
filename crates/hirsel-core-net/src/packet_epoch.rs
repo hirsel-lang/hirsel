@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 pub const SCHEDULE_CHARGE: u64 = 512;
 pub const CIPHER_CHARGE: u64 = 1024;
 pub const DOMAIN_CHARGE: u64 = 16;
-pub const MASK_CHARGE: u64 = 512;
+pub(crate) const MASK_CHARGE: u64 = 512;
 
 pub enum DirectionKeys {
     Missing,
@@ -180,11 +180,6 @@ impl<C> Epoch<C> {
         self.check_sealer(domain)?;
         self.domains.as_mut().unwrap().insert(domain, entry);
         Ok(())
-    }
-
-    /// The evaluator applies refunds through its task scheduler.
-    pub fn into_ledger(self) -> impl Iterator<Item = C> {
-        self.domains.into_iter().flat_map(BTreeMap::into_values)
     }
 
     pub fn new(

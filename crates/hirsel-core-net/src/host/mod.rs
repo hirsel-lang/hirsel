@@ -50,7 +50,7 @@ pub mod ingress;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod exec_image;
-pub mod exec_api {
+pub(crate) mod exec_api {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub use super::exec_image::{ImagePin, PinnedImage, PinnedProfile};
 }
@@ -185,4 +185,3 @@ mod pipe_laws {
         }
     }
 }
-pub mod external_wire;

@@ -125,9 +125,9 @@ impl SframeDirection {
 impl SecretUse {
     pub const VERIFY: Self = Self(1);
     pub const MAC: Self = Self(2 | 1);
-    pub const SIGN_ED25519: Self = Self(4);
-    pub const SIGN_P256: Self = Self(8);
-    pub const SIGN_RS256: Self = Self(16);
+    pub(crate) const SIGN_ED25519: Self = Self(4);
+    pub(crate) const SIGN_P256: Self = Self(8);
+    pub(crate) const SIGN_RS256: Self = Self(16);
     pub const WRAP: Self = Self(32);
     pub const KDF: Self = Self(128);
     pub const DIGEST: Self = Self(1 << 18);
@@ -136,14 +136,14 @@ impl SecretUse {
     /// `secret.redactor` over the secret: an equality oracle for each of its
     /// lines (TLS-5, redaction). A policy that holds it holds its length
     /// class too, the `<max bytes>` of `redact(<max bytes>)`.
-    pub const REDACT: Self = Self(1 << 20);
-    pub const SIGN_MLDSA65: Self = Self(1 << 21);
+    pub(crate) const REDACT: Self = Self(1 << 20);
+    pub(crate) const SIGN_MLDSA65: Self = Self(1 << 21);
     /// `secret.sign_key_from_seed` with the secret as the seed of a key
     /// (TLS-5, signing keys). A seed use stands alone in its policy.
-    pub const SEED_ED25519: Self = Self(1 << 22);
-    pub const SEED_MLDSA65: Self = Self(1 << 23);
-    pub const TLS_PSK_SHA256: Self = Self(1 << 24);
-    pub const TLS_PSK_SHA384: Self = Self(1 << 25);
+    pub(crate) const SEED_ED25519: Self = Self(1 << 22);
+    pub(crate) const SEED_MLDSA65: Self = Self(1 << 23);
+    pub(crate) const TLS_PSK_SHA256: Self = Self(1 << 24);
+    pub(crate) const TLS_PSK_SHA384: Self = Self(1 << 25);
     pub const TLS_TICKET: Self = Self(1 << 26);
     /// `hse1.open` and `hse1.recipient` with the secret as the 64-byte
     /// ML-KEM-1024 seed of one HSE1 recipient (TLS-5).
@@ -810,19 +810,6 @@ impl SecretGrant {
         &self.policy
     }
 
-    /// Replace a `file:` source's path with a validated non-empty, NUL-free path.
-    pub fn set_file_path(&mut self, path: String) -> bool {
-        if path.is_empty() || path.contains('\0') {
-            return false;
-        }
-        if let SecretSource::File(current) = &mut self.source {
-            *current = path;
-            true
-        } else {
-            false
-        }
-    }
-
     /// `round_up_8(pattern_bytes + len + 32)` (TLS-5).
     pub fn logical_size(pattern_bytes: u64, len: u64) -> Option<u64> {
         pattern_bytes
@@ -929,7 +916,11 @@ impl HmacAlgorithm {
     }
 }
 
-pub fn derive_hmac_sha256(key: &[u8], prefix: &[u8], data: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+pub(crate) fn derive_hmac_sha256(
+    key: &[u8],
+    prefix: &[u8],
+    data: &[u8],
+) -> zeroize::Zeroizing<Vec<u8>> {
     // RFC 2104 hashes a key longer than one block before using it in HMAC.
     // Hash the two slices separately so the full prefixed key needs no allocation.
     const BLOCK: usize = 64;
