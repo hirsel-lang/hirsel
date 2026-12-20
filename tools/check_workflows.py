@@ -82,6 +82,8 @@ def workflow_problems(path, text):
             stripped = cmd.lstrip()
             if stripped.startswith('#'):
                 continue
+            if 'sh.rustup.rs' in cmd:
+                found.append(f'{path}:{line_no}: unverified `sh.rustup.rs` download')
             if CURL_PIPE.search(cmd):
                 found.append(f'{path}:{line_no}: unverified `curl | ...` pipe; download, verify sha256, then extract/run')
             if PIP_INSTALL.search(cmd) and '--require-hashes' not in cmd:
@@ -144,15 +146,6 @@ def workflow_problems(path, text):
 def supply_chain_problems(root):
     """Check release scripts for unverified curl|sh and mutable base images."""
     found = []
-    setup = root / 'tools/toolchain-dist/linux-release-setup.sh'
-    if setup.is_file():
-        numbered = list(enumerate(setup.read_text().splitlines(), 1))
-        for idx, cmd in _join_shell_continuations(numbered):
-            if cmd.lstrip().startswith('#'):
-                continue
-            if CURL_PIPE.search(cmd) or 'sh.rustup.rs' in cmd:
-                found.append(f'tools/toolchain-dist/linux-release-setup.sh:{idx}: unverified `curl | sh` / `sh.rustup.rs`')
-
     canary = root / 'tools/toolchain-dist/canary'
     if canary.is_file():
         canary_lines = canary.read_text().splitlines()

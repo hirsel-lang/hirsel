@@ -95,8 +95,8 @@ GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
 secret.
 
 A `--local` Linux bundle builds inside the pinned manylinux_2_28 image, where
-the system glibc is 2.28. Source `linux-release-setup.sh` inside that image
-first. Without `--local` it links on Kiln against the pinned glibc 2.28 sysroot.
+the system glibc is 2.28. The `Manylinux` workflow action installs the host tools
+and exports the compiler and config exporter inside the container. Without `--local` it links on Kiln against the pinned glibc 2.28 sysroot.
 
 ### Release decision
 
