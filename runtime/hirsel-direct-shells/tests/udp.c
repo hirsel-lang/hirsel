@@ -21,7 +21,7 @@ extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 extern Outcome hirsel_core_provide_net(Word, Word, Word);
-extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
 extern Address hirsel_core_host_udp_bind(Word, Word, uint8_t, Word, Word, uint16_t, Word *, Word);
 extern Address hirsel_core_host_udp_local_addr(Word, Word, Word);
 extern Outcome hirsel_core_host_udp_open(Word, Word, bool, Word *, Word);
@@ -151,6 +151,9 @@ static void exercise(Word ctx, Body body) {
     Buffer rules = {rows, 2, 2};
     Word child = ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
     assert(hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000002, 4000, opts, 0).error == 1);
+    Word denials[9];
+    assert(!ok(hirsel_core_host_io(ctx, 241, net, denials, 0, 0)));
+    assert(!memcmp(denials, (Word[9]){0,0,1,1,2,0,0,0x0a000002,4000}, sizeof denials));
     Address a = hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000001, 4000, opts, 0);
     assert(!a.status && !a.error && a.value && a.value != 81 && a.lo == 0x0a000001 && a.port == 4000);
     char bytes[4] = "!";
@@ -179,6 +182,9 @@ static void exercise(Word ctx, Body body) {
     assert(!ok(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0)));
     assert(!ok(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0)));
     assert(buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
+    // The filtered inbound packet is not a second refused send.
+    assert(!ok(hirsel_core_host_io(ctx, 241, child, denials, 0, 0)));
+    assert(!memcmp(denials, (Word[9]){0,0,2,1,3,0,0,0x0a000003,4000}, sizeof denials));
     Outcome expired = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 1, clock_hand, 20, 0);
     assert(expired.error == 6 && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
     Outcome failed = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);

@@ -206,8 +206,8 @@ query (cell 1 in region `UINT64_MAX`).
 
 ## Direct host I/O operations
 
-Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 mode 4 and ops 232, 234, 236 and 239 require handle zero.
+Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Ops 220 and 241
+take a Net handle. Op 224 mode 4 and ops 232, 234, 236 and 239 require handle zero.
 Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Op 240 takes a direct buffer pointer in modes 0 and 1 and a
@@ -248,6 +248,17 @@ pointers. TLS keys are borrowed Secret designations.
 | 240 | 2 | places.link_close | mask (1 in, 2 out, 3 both) | link status | 0 |
 | 240 | 3 | places.link_accept | room, out* | link status | 0 |
 | 240 | 4 | places.link_open | net, target*, base*, room, out* | link status | 0 |
+| 241 | 0 | net.denials | nine writable u64 words | 0 | 0 |
+
+The global ELF function `hirsel_core_net_denials_io` marks op 241. It snapshots
+the underlying provider's counters across all its narrowed Nets without
+allocation or a scheduling point. The output is `not_public, own_address,
+missing_rule, has_last, direction, family, hi, lo, port`. Before the first
+missing rule the last six words are zero. Otherwise `has_last` is 1 and
+directions 0–3 mean Connect, Listen, UdpBind and UdpSend. Family 0 stores
+IPv4 in the low 32 bits of `lo` with zero `hi`. Family 1 stores IPv6 as two
+network-order numeric halves. An invalid Net, mode or null operand returns
+error 1 without writing the output.
 
 The global ELF function `hirsel_core_place_link_io` marks op 240. Modes
 0–2 take the run's link ordinal. Closing each half is idempotent and
