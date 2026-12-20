@@ -139,9 +139,34 @@ def file_inventory(bundle):
             and p.name != 'hirsel-build.json'}
 
 
-def notices(action, bundle=None, target='', llvm=None):
-    import darwin_foreign
+def install_foreign(output, kit, target):
+    from tools.lib.hashutil import sha256_file
 
+    native = ROOT / 'tools/native-toolchain'
+    source = native / 'darwin'
+    row = json.loads((kit / 'manifest.json').read_bytes())['targets'][target]
+    plan = verify('foreign-kit', row=row, target=target, lock=(native / 'llvm-23.lock').read_text(),
+                  zig=json.loads((source / 'zig-headers.lock.json').read_bytes()))
+    output.mkdir(parents=True)
+    (output / 'lib').mkdir()
+    for name, digest in plan['metadata']['link_stubs'].items():
+        stub = output / 'lib' / name
+        shutil.copyfile(kit / target / name, stub)
+        if sha256_file(stub) != digest:
+            raise ValueError(f'Darwin link stub differs from the manifest: {name}')
+    for name in plan['sources']:
+        shutil.copyfile(source / name, output / name)
+    shutil.copyfile(source / 'foreign-cc.sh', output / 'darwin-cc')
+    (output / 'darwin-cxx').symlink_to('darwin-cc')
+    for name in ('darwin-cc', 'foreign-archive.sh'):
+        (output / name).chmod(0o755)
+    (output / 'target.sh').write_text(plan['script'])
+    (output / 'inputs.json').write_text(json.dumps(plan['metadata'], indent=2, sort_keys=True) + '\n')
+    if sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir()) != plan['files']:
+        raise ValueError('unexpected Darwin foreign kit inventory')
+
+
+def notices(action, bundle=None, target='', llvm=None):
     data = release_product()
     if bundle is not None and not target:
         target = host_target(data['hosts'])
@@ -155,7 +180,7 @@ def notices(action, bundle=None, target='', llvm=None):
             dirs.update(g['fields'][0] for g in program.get('grants') or [] if g['case'] == 'InstalledDir')
         registry = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
         request.update(libraries=libraries(sorted(dirs)),
-                       foreign=darwin_foreign.installed([f'{name}.tbd' for name in registry['apple_runtime']]))
+                       foreign=verify('foreign-files', libraries=[f'{name}.tbd' for name in registry['apple_runtime']]))
     if bundle is not None:
         request.update(entries=[p.name for p in bundle.iterdir()], bundle=file_inventory(bundle))
         if llvm is not None:

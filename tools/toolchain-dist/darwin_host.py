@@ -28,7 +28,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import darwin_foreign
 import hcfg
 from fixture_dist import compute_smoke, programs
 import urllib.request
@@ -158,8 +157,7 @@ def build(output, work, archives, images):
     native_tools = ROOT / 'tools/native-toolchain'
     run([native_tools / 'build-compute-kit', llvm, output, work / 'compute-kit',
          '--jobs', str(jobs)], cwd=ROOT)
-    darwin_foreign.install(output / 'libexec/hirsel/darwin-foreign', kit,
-                           native_tools / 'llvm-23.lock', native_tools / 'darwin', TARGET)
+    hcfg.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     # Register the final signed executable. Neither tool holds Compiler.
     reader = output / 'libexec/hirsel/hirsel-read-source'
