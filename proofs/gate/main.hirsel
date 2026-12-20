@@ -1,0 +1,167 @@
+// The hosted proofs-tla matrix (.github/workflows/formal-proofs.yml), run from the checkout root.
+//
+//   proofs-gate plan --tier M|N INPUTS     the cells to run, as a JSON list
+//   proofs-gate gates PLAN REPORTS         `{"tla-<cell>": outcome}` for ci/main and ci/nightly
+//   proofs-gate summary PLAN REPORTS       the run summary table
+//
+// INPUTS holds each area's `check_proofs.py --list` as `<area>.list`. With a base it also holds
+// `changed`, the NUL-separated `git diff --no-renames --name-only -z BASE HEAD`, and
+// `store.mutants` and `runner.mutants`, each `git diff --unified=0 BASE HEAD` of that area's
+// mutants.txt. REPORTS holds each cell job's `<cell>.status` and `<cell>.log`.
+
+const USAGE: String =
+    "usage: proofs-gate plan --tier M|N INPUTS | gates PLAN REPORTS | summary PLAN REPORTS"
+
+fn read(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    let text = string.from_utf8(take raw) ?=> |_| "\(path) is not UTF-8"
+    Ok(text)
+}
+
+fn exists(d: Dir, path: String) -> bool waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(d, mut raw, path) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn repo(d: Dir, inputs: String) -> Result[matrix.Repo, String] waits {
+    let mut checks: List[matrix.Check] = list.new()
+    let mut tla: List[(String, List[String])] = list.new()
+    let mut fleet_files: List[String] = list.new()
+    for area in matrix.AREAS {
+        for c in matrix.listing(area, read(d, "\(inputs)/\(area).list")?) {
+            list.push(mut checks, clone(c))
+        }
+        let dir = "proofs/\(area)"
+        let mut found: List[std.dir.Entry] = list.new()
+        std.dir.list(d, mut found, Some(clone(dir))) ?=> |_| "cannot list \(dir)"
+        for e in found {
+            let File = e.kind else {
+                continue
+            }
+            if string.ends_with(e.name, ".tla") {
+                let path = "\(dir)/\(e.name)"
+                let names = matrix.imports(read(d, path)?)
+                list.push(mut tla, (take path, names))
+            } else if area == "fleet"
+                && (string.ends_with(e.name, ".cfg") || string.ends_with(e.name, ".lean")) {
+                list.push(mut fleet_files, clone(e.name))
+            }
+        }
+    }
+    Ok(matrix.Repo(checks: take checks, tla: take tla, fleet_files: take fleet_files))
+}
+
+fn changes(d: Dir, inputs: String) -> Result[Option[matrix.Changes], String] waits {
+    let path = "\(inputs)/changed"
+    if !exists(d, path) {
+        return Ok(None)
+    }
+    let text = read(d, path)?
+    let mut paths: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((p, next)) = string.next_split(text, at, "\u{0}") {
+        at = next
+        if p != "" {
+            list.push(mut paths, string.from(p))
+        }
+    }
+    Ok(Some(matrix.Changes(
+        paths: take paths,
+        store_mutants: read(d, "\(inputs)/store.mutants")?,
+        runner_mutants: read(d, "\(inputs)/runner.mutants")?,
+    )))
+}
+
+fn planned(d: Dir, path: String) -> Result[List[String], String] waits {
+    let raw = read(d, path)?
+    let mut out: List[String] = list.new()
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "\(path) is not JSON"
+        let Some(n) = std.json.array_len(doc) else {
+            return Error("\(path) is not a list")
+        }
+        for i in 0u64 .. n {
+            let Some(item) = std.json.array_get(doc, i) else {
+                return Error("\(path) is not a list")
+            }
+            let cell = std.json.text_field(item, "cell") ?=> |_| "\(path): a cell has no name"
+            list.push(mut out, take cell)
+        }
+    }
+    Ok(out)
+}
+
+fn reports(d: Dir, dir: String, cells: List[String]) -> List[Option[verdict.Report]] waits {
+    let mut out: List[Option[verdict.Report]] = list.new()
+    for cell in cells {
+        let found = match read(d, "\(dir)/\(cell).status") {
+            Ok(status) => {
+                let log = match read(d, "\(dir)/\(cell).log") {
+                    Ok(log) => log,
+                    Error(_) => string.new(),
+                }
+                verdict.report(status, log)
+            },
+            Error(_) => None,
+        }
+        list.push(mut out, take found)
+    }
+    out
+}
+
+fn run(d: Dir, out: Stdout, err: Stderr, words: List[String]) -> Result[bool, String] waits {
+    let n = list.len(words)
+    if n == 4
+        && words[0] == "plan"
+        && words[1] == "--tier"
+        && (words[2] == "M" || words[2] == "N") {
+        let r = repo(d, words[3])?
+        let c = changes(d, words[3])?
+        match matrix.plan(r, words[2], c) {
+            Ok(cells) => {
+                stdout.write(out, "\(matrix.plan_json(cells))\n") ?=> |_| "cannot write stdout"
+                return Ok(true)
+            },
+            Error(problems) => {
+                for p in problems {
+                    stderr.write(err, "proofs-gate: \(p)\n") ?=> |_| "cannot write stderr"
+                }
+                return Ok(false)
+            },
+        }
+    }
+    if n == 3 && (words[0] == "gates" || words[0] == "summary") {
+        let cells = planned(d, words[1])?
+        let found = reports(d, words[2], cells)
+        let text = if words[0] == "gates" {
+            "\(verdict.gates(cells, found))\n"
+        } else {
+            verdict.summary(cells, found)
+        }
+        stdout.write(out, text) ?=> |_| "cannot write stdout"
+        return Ok(true)
+    }
+    Error(USAGE)
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut words, clone(w))
+    }
+    match run(d, out, err, words) {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Exit(status: 1)),
+        Error(msg) => {
+            stderr.write(err, "proofs-gate: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 1))
+        },
+    }
+}

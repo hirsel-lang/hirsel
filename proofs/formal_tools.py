@@ -40,7 +40,7 @@ VEIL_REPO = "https://github.com/verse-lab/veil"
 
 
 class Checks:
-    """Which of a runner's checks run: every one, one module's (--module, a cell of proofs/cells.py), or
+    """Which of a runner's checks run: every one, one module's (--module, a proofs/gate cell), or
     none while --list prints each as `check<TAB>module<TAB>name`. A selection that runs nothing fails."""
 
     def __init__(self):
@@ -48,7 +48,7 @@ class Checks:
 
     @classmethod
     def from_args(cls, parser):
-        parser.add_argument("--module", help="run only this module's checks (a proofs/cells.py cell)")
+        parser.add_argument("--module", help="run only this module's checks (a proofs/gate cell)")
         parser.add_argument("--list", action="store_true", help="print every check and its module; run none")
         return cls()
 

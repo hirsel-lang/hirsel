@@ -1,0 +1,682 @@
+// The proofs-tla matrix: one cell per module of the Store, Runner and Fleet models.
+//
+// The cells are not a hand list. Each area's runner (`proofs/<area>/check_proofs.py --list`) names
+// every check it has and the module it belongs to, and a cell is one module's checks
+// (`check_proofs.py --module M`). So the cells partition the unsliced run: every baseline, known
+// hole, mutant, witness, trace replay and model lands in exactly one cell.
+//
+// A plan has problems when a `.tla` under an area is neither a cell module, a module a cell module
+// EXTENDS or INSTANCEs, nor that cell's trace wrapper `Trace<Module>`; when a Fleet `.cfg` is no
+// Fleet check's config; or when a Fleet `.lean` is no Veil cell's proof. A new model cannot escape
+// the matrix that way.
+//
+// Tier N plans every cell. Tier M drops the nightly cells and, given the changes since a base,
+// keeps only cells with changed verification inputs, including transitive TLA+ imports.
+
+pub const AREAS: Inline[String, 3] = ["store", "runner", "fleet"]
+
+// Files whose change reruns every cell; the gate package itself counts too.
+const SHARED: Inline[
+    String,
+    3,
+] = ["proofs/formal_tools.py", "tools/lib/verdict.py", ".github/workflows/formal-proofs.yml"]
+
+const TIMEOUT: u64 = 120
+
+// One line of an area's `--list`: `check<TAB>module<TAB>name`.
+pub type Check: key {
+    area: String,
+    module: String,
+    check: String
+}
+
+pub type Cell: key {
+    cell: String,
+    area: String,
+    module: String,
+    tools: String,
+    timeout: u64
+}
+
+// What the planner reads from the checkout.
+pub type Repo {
+    // Every area's checks, in `--list` order.
+    checks: List[Check],
+    // Each `proofs/<area>/<Name>.tla` and the names it EXTENDS or INSTANCEs.
+    tla: List[(String, List[String])],
+    // The `.cfg` and `.lean` file names directly under proofs/fleet.
+    fleet_files: List[String]
+}
+
+// The changes since a base: repo paths, and the area mutant lists' `git diff --unified=0`.
+pub type Changes {
+    paths: List[String],
+    store_mutants: String,
+    runner_mutants: String
+}
+
+// Cells only tier N runs, and their job timeout in minutes. The timeout grows rather than
+// shrinking model bounds.
+fn nightly(cell: String) -> Option[u64] {
+    match cell {
+        "store-StoreRetention-deep" => Some(360),
+        "store-StoreStreamPark-deep" => Some(240),
+        _ => None,
+    }
+}
+
+fn has(xs: List[String], x: String) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+fn shared(path: String) -> bool {
+    for s in SHARED {
+        if s == path {
+            return true
+        }
+    }
+    string.starts_with(path, "proofs/gate/")
+}
+
+fn add(mut xs: List[String], x: String) {
+    if !has(xs, x) {
+        list.push(mut xs, clone(x))
+    }
+}
+
+fn first_part(module: String) -> String {
+    match string.split_once(module, "-") {
+        Some((head, _)) => string.from(head),
+        None => clone(module),
+    }
+}
+
+fn stem(path: String) -> String {
+    let base = match string.rsplit_once(path, "/") {
+        Some((_, b)) => string.from(b),
+        None => clone(path),
+    }
+    match string.rsplit_once(base, ".") {
+        Some((s, _)) => string.from(s),
+        None => string.from(base),
+    }
+}
+
+fn parent(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((p, _)) => string.from(p),
+        None => "",
+    }
+}
+
+fn after(s: String, prefix: String) -> String {
+    match string.strip_prefix(s, prefix) {
+        Some(rest) => string.from(rest),
+        None => clone(s),
+    }
+}
+
+fn imports_of(repo: Repo, path: String) -> Option[List[String]] {
+    for (p, names) in repo.tla {
+        if p == path {
+            return Some(clone(names))
+        }
+    }
+    None
+}
+
+fn is_tla(repo: Repo, path: String) -> bool {
+    option.is_some(imports_of(repo, path))
+}
+
+/// Parses `--list` output; lines other than `check<TAB>module<TAB>name` are progress.
+pub fn listing(area: String, text: String) -> List[Check] {
+    let mut out: List[Check] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "check\t") {
+            if let Some((module, check)) = string.split_once(rest, "\t") {
+                let name = match string.split_once(check, "\t") {
+                    Some((n, _)) => string.from(n),
+                    None => string.from(check),
+                }
+                list.push(
+                    mut out,
+                    Check(area: clone(area), module: string.from(module), check: name),
+                )
+            }
+        }
+    }
+    out
+}
+
+/// The Veil proof files a Fleet module owns.
+pub fn fleet_lean(repo: Repo, module: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for c in repo.checks {
+        if c.area == "fleet" && c.module == module {
+            if let Some(file) = string.strip_prefix(c.check, "veil/") {
+                list.push(mut out, string.from(file))
+            }
+        }
+    }
+    out
+}
+
+/// Fleet lists `tlc/MODEL/CONFIG.cfg` with an optional `/traces/FILE.ndjson`: each check's
+/// [MODEL, CONFIG.cfg] or [MODEL, CONFIG.cfg, traces/FILE.ndjson].
+fn fleet_inputs(repo: Repo, module: String) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    for c in repo.checks {
+        if c.area != "fleet" || c.module != module {
+            continue
+        }
+        let Some(rest) = string.strip_prefix(c.check, "tlc/") else {
+            continue
+        }
+        let mut parts: List[String] = list.new()
+        let mut tail = string.from(rest)
+        for _ in 0u64 .. 2u64 {
+            match string.split_once(tail, "/") {
+                Some((head, more)) => {
+                    list.push(mut parts, string.from(head))
+                    let next = string.from(more)
+                    tail = next
+                },
+                None => break,
+            }
+        }
+        list.push(mut parts, take tail)
+        list.push(mut out, take parts)
+    }
+    out
+}
+
+/// Every cell, in a stable order.
+pub fn cells(repo: Repo) -> Result[List[Cell], String] {
+    let mut out: List[Cell] = list.new()
+    for area in AREAS {
+        let mut modules: List[String] = list.new()
+        for c in repo.checks {
+            if c.area == area {
+                add(mut modules, c.module)
+            }
+        }
+        if list.len(modules) == 0 {
+            return Error("proofs/\(area)/check_proofs.py --list names no check")
+        }
+        for module in modules {
+            let cell = "\(area)-\(module)"
+            let tools = if area == "fleet" && list.len(fleet_lean(repo, module)) > 0 {
+                "veil"
+            } else {
+                "tlc"
+            }
+            let timeout = match nightly(cell) {
+                Some(t) => t,
+                None => TIMEOUT,
+            }
+            list.push(
+                mut out,
+                Cell(
+                    cell: take cell,
+                    area: clone(area),
+                    module: clone(module),
+                    tools: string.from(tools),
+                    timeout: timeout,
+                ),
+            )
+        }
+    }
+    Ok(out)
+}
+
+/// A model and all its local EXTENDS/INSTANCE imports; the pinned jars supply the rest. `changed`
+/// `.tla` paths count as modules even when the checkout no longer has them.
+fn closure(repo: Repo, root: String, changed: List[String]) -> List[String] {
+    let dir = parent(root)
+    let mut names: List[(String, String)] = list.new()
+    for (path, _) in repo.tla {
+        if parent(path) == dir {
+            list.push(mut names, (stem(path), clone(path)))
+        }
+    }
+    for path in changed {
+        if parent(path) == dir {
+            list.push(mut names, (stem(path), clone(path)))
+        }
+    }
+    let mut reached: List[String] = list.new()
+    let mut frontier: List[String] = [clone(root)]
+    while let Some(path) = list.pop(mut frontier) {
+        if has(reached, path) {
+            continue
+        }
+        list.push(mut reached, clone(path))
+        if let Some(imports) = imports_of(repo, path) {
+            for (name, file) in names {
+                if has(imports, name) {
+                    list.push(mut frontier, clone(file))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut reached)
+    reached
+}
+
+/// The cell's model files and its root models.
+fn model_files(repo: Repo, cell: Cell, changed: List[String]) -> (List[String], List[String]) {
+    let dir = "proofs/\(cell.area)"
+    let name = first_part(cell.module)
+    let mut roots: List[String] = ["\(dir)/\(name).tla"]
+    if cell.area == "fleet" {
+        let mut models: List[String] = list.new()
+        for input in fleet_inputs(repo, cell.module) {
+            if input[0] != name {
+                add(mut models, input[0])
+            }
+        }
+        list.sort_ordered(mut models)
+        for model in models {
+            list.push(mut roots, "\(dir)/\(model).tla")
+        }
+    }
+    if name == cell.module && !string.starts_with(name, "Trace") {
+        list.push(mut roots, "\(dir)/Trace\(name).tla")
+    }
+    let mut files: List[String] = list.new()
+    for root in roots {
+        if is_tla(repo, root) || has(changed, root) {
+            for path in closure(repo, root, changed) {
+                add(mut files, path)
+            }
+        }
+    }
+    (files, roots)
+}
+
+/// Each way a model, config or proof escapes the matrix.
+pub fn uncovered(repo: Repo, all: List[Cell]) -> List[String] {
+    let none: List[String] = list.new()
+    let mut reached: List[String] = list.new()
+    for cell in all {
+        let (files, _) = model_files(repo, cell, none)
+        for path in files {
+            add(mut reached, path)
+        }
+    }
+    let mut out: List[String] = list.new()
+    for area in AREAS {
+        let mut paths: List[String] = list.new()
+        for (path, _) in repo.tla {
+            if parent(path) == "proofs/\(area)" {
+                list.push(mut paths, clone(path))
+            }
+        }
+        list.sort_ordered(mut paths)
+        for path in paths {
+            if !has(reached, path) {
+                list.push(mut out, "\(path) is run by no cell; give its checks to check_proofs.py")
+            }
+        }
+    }
+    let mut configs: List[String] = list.new()
+    let mut proofs: List[String] = ["FleetAudit.lean"]
+    for cell in all {
+        if cell.area == "fleet" {
+            for input in fleet_inputs(repo, cell.module) {
+                add(mut configs, input[1])
+            }
+            for file in fleet_lean(repo, cell.module) {
+                add(mut proofs, file)
+            }
+        }
+    }
+    let mut files = clone(repo.fleet_files)
+    list.sort_ordered(mut files)
+    for file in files {
+        if string.ends_with(file, ".cfg") && !has(configs, file) {
+            list.push(
+                mut out, "proofs/fleet/\(file) is no Fleet check's config; give it a check in check_proofs.py",
+            )
+        } else if string.ends_with(file, ".lean") && !has(proofs, file) {
+            list.push(
+                mut out, "proofs/fleet/\(file) is no Veil cell's proof; give it a check in check_proofs.py",
+            )
+        }
+    }
+    out
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0Bu8 || c == 0x0Cu8
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= b'a' && c <= b'z')
+        || (c >= b'A' && c <= b'Z')
+        || (c >= b'0' && c <= b'9')
+        || c == b'_'
+        || c >= 0x80u8
+}
+
+/// The names a TLA+ module EXTENDS or INSTANCEs, skipping strings and both comment forms,
+/// including nested block comments.
+pub fn imports(text: String) -> List[String] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut tokens: List[String] = list.new()
+    let mut nesting = 0u64
+    let mut i = 0u64
+    while i < n {
+        let c = b[i]
+        let opens = c == b'(' && i + 1 < n && b[i + 1] == b'*'
+        if nesting > 0 {
+            if opens {
+                nesting = nesting + 1
+                i = i + 2
+            } else if c == b'*' && i + 1 < n && b[i + 1] == b')' {
+                nesting = nesting - 1
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            continue
+        }
+        if is_space(c) {
+            i = i + 1
+        } else if opens {
+            nesting = 1
+            i = i + 2
+        } else if c == b'\\' && i + 1 < n && b[i + 1] == b'*' {
+            while i < n && b[i] != b'\n' {
+                i = i + 1
+            }
+        } else if c == b'"' {
+            // A string runs to its closing quote; an escape never takes a newline. Unclosed, the
+            // quote is a token of its own.
+            let mut j = i + 1
+            let mut closed = false
+            while j < n {
+                if b[j] == b'"' {
+                    closed = true
+                    break
+                }
+                if b[j] == b'\\' {
+                    if j + 1 >= n || b[j + 1] == b'\n' {
+                        break
+                    }
+                    j = j + 2
+                } else {
+                    j = j + 1
+                }
+            }
+            if closed {
+                i = j + 1
+            } else {
+                list.push(mut tokens, "\"")
+                i = i + 1
+            }
+        } else if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' {
+            let start = i
+            while i < n && is_word(b[i]) {
+                i = i + 1
+            }
+            list.push(mut tokens, clone(string.slice(text, start, i)))
+        } else if c >= 0x80u8 {
+            while i < n && b[i] >= 0x80u8 {
+                i = i + 1
+            }
+            list.push(mut tokens, "?")
+        } else {
+            list.push(mut tokens, clone(string.slice(text, i, i + 1)))
+            i = i + 1
+        }
+    }
+    let mut out: List[String] = list.new()
+    let count = list.len(tokens)
+    for k in 0u64 .. count {
+        if k + 1 >= count {
+            break
+        }
+        let token = tokens[k]
+        if token == "EXTENDS" || token == "INSTANCE" {
+            list.push(mut out, clone(tokens[k + 1]))
+            if token == "EXTENDS" {
+                let mut index = k
+                while index + 3 < count && tokens[index + 2] == "," {
+                    list.push(mut out, clone(tokens[index + 3]))
+                    index = index + 2
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The (area, module) pairs on either side of each edited line of an area's mutant list.
+pub fn mutated(area: String, diff: String) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(diff, at) {
+        at = next
+        let edited = (string.starts_with(line, "+") || string.starts_with(line, "-"))
+            && !string.starts_with(line, "+++")
+            && !string.starts_with(line, "---")
+        if !edited {
+            continue
+        }
+        let b = string.as_bytes(line)
+        let mut i = 1u64
+        while i < list.len(b) && is_space(b[i]) {
+            i = i + 1
+        }
+        let start = i
+        while i < list.len(b) && !is_space(b[i]) {
+            i = i + 1
+        }
+        if i == start {
+            continue
+        }
+        let field = string.slice(line, start, i)
+        if !string.starts_with(field, "#") {
+            list.push(mut out, (clone(area), after(field, "Trace")))
+        }
+    }
+    out
+}
+
+fn any_in(inputs: List[String], wanted: List[String]) -> bool {
+    for w in wanted {
+        if has(inputs, w) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a change touches the cell's verification inputs.
+pub fn selected(
+    repo: Repo,
+    cell: Cell,
+    changed: List[String],
+    mutants: List[(String, String)],
+) -> bool {
+    let area = clone(cell.area)
+    let name = first_part(cell.module)
+    let prefix = "proofs/\(area)/"
+    for path in changed {
+        if shared(path) {
+            return true
+        }
+    }
+    if has(changed, "\(prefix)check_proofs.py") {
+        return true
+    }
+    for (a, m) in mutants {
+        if a == area && m == name {
+            return true
+        }
+    }
+    let mut inputs: List[String] = list.new()
+    let mut changed_tla: List[String] = list.new()
+    for path in changed {
+        if let Some(rest) = string.strip_prefix(path, prefix) {
+            list.push(mut inputs, string.from(rest))
+            if string.ends_with(rest, ".tla") {
+                list.push(mut changed_tla, clone(path))
+            }
+        }
+    }
+    if area == "fleet" {
+        let lean = fleet_lean(repo, name)
+        if list.len(lean) > 0 {
+            return has(changed, "proofs/lean_check.py")
+                || any_in(inputs, lean)
+                || (name != "Veil" && has(inputs, "FleetAudit.lean"))
+        }
+    }
+    if has(changed, "proofs/tlc.py") {
+        return true
+    }
+    let (models, roots) = model_files(repo, cell, changed_tla)
+    if any_in(changed, models) {
+        return true
+    }
+    if area == "fleet" {
+        for input in fleet_inputs(repo, cell.module) {
+            for k in 1u64 .. list.len(input) {
+                if has(inputs, input[k]) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for path in inputs {
+        if string.ends_with(path, ".cfg") {
+            for root in roots {
+                if string.starts_with(path, stem(root)) {
+                    return true
+                }
+            }
+        }
+    }
+    if area == "store" {
+        let mut traces = false
+        for path in inputs {
+            if string.ends_with(path, ".ndjson") {
+                traces = true
+            }
+        }
+        if traces {
+            for c in repo.checks {
+                if c.area == "store" && c.module == cell.module && has(inputs, c.check) {
+                    return true
+                }
+            }
+            return cell.module == "StoreRetention"
+                && has(inputs, "traces/retention-trace-f1.ndjson")
+        }
+    }
+    let mut wrapped = false
+    for root in roots {
+        if string.starts_with(stem(root), "Trace") && is_tla(repo, root) {
+            wrapped = true
+        }
+    }
+    if !wrapped {
+        return false
+    }
+    for path in inputs {
+        if string.starts_with(path, "traces/") && string.ends_with(path, ".ndjson") {
+            return true
+        }
+    }
+    false
+}
+
+/// The cells a tier runs, or every problem that stops the plan.
+pub fn plan(
+    repo: Repo,
+    tier: String,
+    changes: Option[Changes],
+) -> Result[List[Cell], List[String]] {
+    let all = match cells(repo) {
+        Ok(all) => all,
+        Error(problem) => return Error([problem]),
+    }
+    let problems = uncovered(repo, all)
+    if list.len(problems) > 0 {
+        return Error(problems)
+    }
+    if tier != "M" {
+        return Ok(all)
+    }
+    let mut mutants: List[(String, String)] = list.new()
+    let mut changed: List[String] = list.new()
+    if let Some(c) = changes {
+        for pair in mutated("store", c.store_mutants) {
+            list.push(mut mutants, clone(pair))
+        }
+        for pair in mutated("runner", c.runner_mutants) {
+            list.push(mut mutants, clone(pair))
+        }
+        changed = clone(c.paths)
+    }
+    let mut out: List[Cell] = list.new()
+    for cell in all {
+        if option.is_some(nightly(cell.cell)) {
+            continue
+        }
+        if option.is_none(changes) || selected(repo, cell, changed, mutants) {
+            list.push(mut out, clone(cell))
+        }
+    }
+    Ok(out)
+}
+
+pub fn quote(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out = string.from("\"")
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        if c == b'"' || c == b'\\' || c < 0x20u8 {
+            string.push(mut out, string.slice(s, start, i))
+            start = i + 1
+            if c == b'"' {
+                string.push(mut out, "\\\"")
+            } else if c == b'\\' {
+                string.push(mut out, "\\\\")
+            } else {
+                string.push(mut out, "\\u00")
+                string.push_uint(mut out, int.widen(c), 16, 2, '0')
+            }
+        }
+    }
+    string.push(mut out, string.slice(s, start, list.len(b)))
+    string.push(mut out, "\"")
+    out
+}
+
+/// The plan as the workflow matrix reads it.
+pub fn plan_json(all: List[Cell]) -> String {
+    let mut parts: List[String] = list.new()
+    for c in all {
+        list.push(
+            mut parts, "{\"cell\": \(quote(c.cell)), \"area\": \(quote(c.area)), \"module\": \(quote(c.module)), \"tools\": \(quote(c.tools)), \"timeout\": \(c.timeout)}",
+        )
+    }
+    let mut out = string.from("[")
+    string.join(mut out, parts, ", ")
+    string.push(mut out, "]")
+    out
+}

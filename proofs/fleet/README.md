@@ -162,8 +162,8 @@ and `/tmp/ref-veil` or `$VEIL_DIR` for Veil). `proofs/formal_tools.py` pins each
 CommunityModules jars by SHA-256 and Veil by commit. `--fetch tlc veil` installs them.
 Building Veil from source on Linux
 also needs Clang and libc++ headers. Set `HIRSEL_VERDICT_CLI` to a verdict-capable
-Hirsel executable to reuse matching TLC and Lean verdicts; `proofs/cells.py run`
-also accepts `--hirsel`. Without a configured CLI, the checks run normally. Do
+Hirsel executable to reuse matching TLC and Lean verdicts.
+Without a configured CLI, the checks run normally. Do
 not share a local verdict store across CI trust tiers. Linux CI runs each module
 as its own `proofs-tla` cell when its verification inputs change since the
 tested base; Linux full runs every cell nightly.

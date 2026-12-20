@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone runner for Fleet T1/T2 formal specs and proofs (opt-in, not pre-push).
 
-Checks, by module (--module, a proofs/cells.py cell; --list prints them):
+Checks, by module (--module, a proofs/gate cell; --list prints them):
   1. TLC bounded FleetControl checks, with an Adopt witness and a pair-only claim control, plus a
      crash check and a witness that a dead leader's beat is decided after its successor's Adopt.
   2. Closed topology, admission, evidence and issuer worlds with witnesses and progress controls.

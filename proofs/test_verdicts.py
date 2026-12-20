@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import cells
 import lean_check
 from tlc import Expect, local_closure, run_tlc
 
@@ -188,51 +187,6 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
             self.assertNotIn('verdict hit', sample().stderr)
             self.assertNotIn('verdict hit', sample().stderr)
         self.assertCountEqual(self.work.glob('host:*'), records)
-
-    def test_planner_selects_dependencies_not_areas(self):
-        plan = {cell['cell']: cell for cell in cells.cells()}
-        select = lambda name, path: cells.selected(plan[name], {path}, set())
-        inductions = {'fleet-FleetAuthority', 'fleet-FleetCapacity', 'fleet-FleetEvidenceVeil',
-                      'fleet-FleetProjection', 'fleet-FleetReceipts'}
-        self.assertEqual({name for name in plan if name.startswith('fleet-')},
-                         {'fleet-FleetControl', 'fleet-Veil', 'fleet-FleetTopology', 'fleet-FleetEvidence',
-                          'fleet-FleetAdmission', 'fleet-FleetIssuer'} | inductions)
-
-        def affected(path):
-            return {name for name in plan if select(name, f'proofs/fleet/{path}')}
-
-        self.assertEqual(affected('FleetControl.tla'), {'fleet-FleetControl', 'fleet-FleetIssuer'})
-        self.assertEqual(affected('FleetProgress.tla'), {'fleet-FleetTopology', 'fleet-FleetEvidence',
-                                                        'fleet-FleetAdmission', 'fleet-FleetIssuer'})
-        self.assertEqual(affected('FleetIssuerCachedNegative.cfg'), {'fleet-FleetIssuer'})
-        self.assertEqual(affected('FleetTopologyUnfair.cfg'), {'fleet-FleetTopology'})
-        self.assertFalse(affected('FleetTopologyUnlisted.cfg'))
-        registered = [config for cell in plan.values() if cell['area'] == 'fleet'
-                      for _, config in cells.fleet_checks(cell)]
-        self.assertCountEqual(registered, [path.name for path in (ROOT / 'proofs/fleet').glob('*.cfg')])
-        self.assertTrue(select('fleet-FleetControl', 'proofs/fleet/FleetControlWitness.cfg'))
-        traces = subprocess.check_output([sys.executable, cells.checker('fleet'), '--trace-only', '--list'],
-                                         text=True).splitlines()
-        self.assertTrue(traces)
-        self.assertTrue(all('/traces/' in line for line in traces))
-        self.assertEqual(affected('FleetAudit.lean'), inductions)
-        for name in inductions | {'fleet-Veil'}:
-            self.assertEqual(plan[name]['tools'], 'veil')
-            self.assertTrue(select(name, 'proofs/lean_check.py'))
-            self.assertEqual(affected(cells.fleet_lean(plan[name]['module'])[0]), {name})
-        self.assertCountEqual([file for name in inductions | {'fleet-Veil'}
-                               for file in cells.fleet_lean(plan[name]['module'])] + ['FleetAudit.lean'],
-                              [p.name for p in (ROOT / 'proofs/fleet').glob('*.lean')])
-        self.assertTrue(select('fleet-Veil', 'proofs/fleet/FleetMoveVeil.lean'))
-        self.assertFalse(select('fleet-Veil', 'proofs/fleet/FleetControl.tla'))
-        self.assertFalse(select('fleet-FleetControl', 'proofs/fleet/FleetMoveVeil.lean'))
-        self.assertFalse(select('store-StoreRetention', 'core/programs/store/store.hirsel'))
-        self.assertTrue(select('store-StoreRetention', 'proofs/store/traces/retention-trace-green.ndjson'))
-        self.assertFalse(select('store-StoreRetention-build', 'proofs/store/traces/retention-trace-green.ndjson'))
-        for trace, module in (('catchup-trace-green', 'StoreCatchUp'), ('retention-trace-f1', 'StoreRetention')):
-            self.assertEqual({name for name in plan if select(name, f'proofs/store/traces/{trace}.ndjson')},
-                             {f'store-{module}'})
-        self.assertFalse(cells.uncovered(plan.values()))
 
 
 if __name__ == '__main__':

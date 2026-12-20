@@ -32,7 +32,7 @@ jobs:
   plan:
     name: Plan the proof cells
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -43,15 +43,35 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld zstd
+      # The pinned seed builds this checkout's native compiler, which runs the proof gate.
+      - name: Stage the native Hirsel compiler
+        run: echo "HIRSEL_BIN=$(tools/compiler-cycle native)" >> "$GITHUB_ENV"
       - name: Check verification verdict boundaries
-        run: python3 proofs/test_verdicts.py
+        run: |
+          python3 proofs/test_verdicts.py
+          "$HIRSEL_BIN" test proofs/gate --all
       - name: Plan cells with changed inputs
         id: plan
         env:
           BASE: ${{ inputs.base }}
           TIER: ${{ inputs.tier }}
         run: |
-          cells=$(python3 proofs/cells.py plan --tier "$TIER" --base "$BASE")
+          inputs=target/proofs-gate
+          mkdir -p "$inputs"
+          for area in store runner fleet; do
+            python3 "proofs/$area/check_proofs.py" --list > "$inputs/$area.list"
+          done
+          if [[ "$TIER" == M && -n "$BASE" ]]; then
+            git diff --no-renames --name-only -z "$BASE" HEAD > "$inputs/changed"
+            for area in store runner; do
+              git diff --no-ext-diff --unified=0 "$BASE" HEAD -- "proofs/$area/mutants.txt" > "$inputs/$area.mutants"
+            done
+          fi
+          cells=$("$HIRSEL_BIN" run proofs/gate -- plan --tier "$TIER" "$inputs")
           echo "cells=$cells" >> "$GITHUB_OUTPUT"
           jq -r '"Planned \(length) cell(s): \(map(.cell) | join(", "))"' <<< "$cells" >> "$GITHUB_STEP_SUMMARY"
 
@@ -108,18 +128,26 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           python3 proofs/formal_tools.py --fetch veil
+      # The checker's merged output and `EXIT SECONDS` are the cell's report for the verdict job.
       - name: Run the ${{ matrix.cell }} checks
         env:
+          AREA: ${{ matrix.area }}
+          MODULE: ${{ matrix.module }}
           CELL: ${{ matrix.cell }}
         run: |
-          mkdir -p "$RUNNER_TEMP/report"
-          python3 proofs/cells.py run "$CELL" --report "$RUNNER_TEMP/report/$CELL.json"
+          report=target/proofs-gate/report
+          mkdir -p "$report"
+          started=$SECONDS
+          code=0
+          python3 "proofs/$AREA/check_proofs.py" --module "$MODULE" 2>&1 | tee "$report/$CELL.log" || code=$?
+          echo "$code $((SECONDS - started))" > "$report/$CELL.status"
+          exit "$code"
       - name: Keep the cell's report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: proofs-tla-${{ matrix.cell }}
-          path: ${{ runner.temp }}/report/${{ matrix.cell }}.json
+          path: target/proofs-gate/report/
           if-no-files-found: ignore
           retention-days: 30
 
@@ -128,7 +156,7 @@ jobs:
     needs: [plan, tla]
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -138,12 +166,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Install host dependencies
+        if: ${{ needs.plan.result == 'success' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld zstd
+      # The pinned seed builds this checkout's native compiler, which runs the proof gate.
+      - name: Stage the native Hirsel compiler
+        if: ${{ needs.plan.result == 'success' }}
+        run: echo "HIRSEL_BIN=$(tools/compiler-cycle native)" >> "$GITHUB_ENV"
       - name: Fetch the cell reports
         if: ${{ needs.plan.outputs.cells != '[]' && needs.plan.outputs.cells != '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: proofs-tla-*
-          path: ${{ runner.temp }}/reports
+          path: target/proofs-gate/reports
+          merge-multiple: true
       - name: Record each cell's outcome
         id: gates
         env:
@@ -155,10 +193,11 @@ jobs:
             echo "The proof plan failed; see the plan job." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          mkdir -p "$RUNNER_TEMP/reports"
-          printf '%s' "$CELLS" > "$RUNNER_TEMP/plan.json"
-          python3 proofs/cells.py verdict "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/reports" "$RUNNER_TEMP/gates.json" >> "$GITHUB_STEP_SUMMARY"
-          echo "gates=$(jq -c . "$RUNNER_TEMP/gates.json")" >> "$GITHUB_OUTPUT"
+          reports=target/proofs-gate/reports
+          mkdir -p "$reports"
+          printf '%s' "$CELLS" > target/proofs-gate/plan.json
+          "$HIRSEL_BIN" run proofs/gate -- summary target/proofs-gate/plan.json "$reports" >> "$GITHUB_STEP_SUMMARY"
+          echo "gates=$("$HIRSEL_BIN" run proofs/gate -- gates target/proofs-gate/plan.json "$reports")" >> "$GITHUB_OUTPUT"
       - name: Fail on any red cell
         env:
           GATES: ${{ steps.gates.outputs.gates }}

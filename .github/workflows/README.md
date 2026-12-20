@@ -37,7 +37,7 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
 - `tree-sitter.yml`: daily at 04:05Z (and on grammar, spec, or README SVG pull requests).
 - `darwin-antirot.yml`: dispatched by the host cadence timer (`tools/ci/cadence.py`) when a landing touches a Darwin path, and daily at 04:15Z.
 - `release-validate.yml`: daily at 05:17Z (and via `release.yml`).
-- `formal-proofs.yml`: `proofs-tla`, one matrix cell per Store, Runner and Fleet model module (`proofs/cells.py`): real TLC with its mutants, holes, witnesses and traces, the Store Python models and Veil. Called by Linux CI (`proofs-tla`, cells with inputs changed since TESTED) and by Linux full (every cell, nightly); dispatchable with an optional `base`. It reports `gate:tla-<cell>`.
+- `formal-proofs.yml`: `proofs-tla`, one matrix cell per Store, Runner and Fleet model module (`proofs/gate`): real TLC with its mutants, holes, witnesses and traces, the Store Python models and Veil. Called by Linux CI (`proofs-tla`, cells with inputs changed since TESTED) and by Linux full (every cell, nightly); dispatchable with an optional `base`. It reports `gate:tla-<cell>`.
 - `rust-advisories.yml`: weekly on Mondays at 05:17Z.
 - `qns-http3.yml`: weekly on Mondays at 03:37Z. Dispatch on the target ref with
   `peer=both`, `peer=quiche`, or `peer=quinn` for changes to QUIC or HTTP/3.

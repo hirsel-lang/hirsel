@@ -16,7 +16,7 @@ TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModul
 both by sha256 and the runner refuses any other jar; `python3 proofs/formal_tools.py --fetch`
 downloads them from their releases. `--module M` runs one module's checks and `--list` names them
 all. Set `HIRSEL_VERDICT_CLI` to reuse trusted verdicts for identical TLC inputs.
-Linux CI runs each `proofs-tla` cell (`proofs/cells.py`) when its verification inputs
+Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification inputs
 change since the tested base; Linux full runs all cells nightly. The four largest
 StoreRetention baselines are cells of their own
 (`StoreRetention-count3157`, `-v2164`, `-build`, `-tail`, `OWN_CELL` in `check_proofs.py`), so no

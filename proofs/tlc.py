@@ -48,9 +48,9 @@ def imports(text):
                     index += 2
 
 
-def local_closure(model, removed=()):
+def local_closure(model):
     """All local EXTENDS/INSTANCE imports; the pinned jars supply the rest."""
-    modules = {path.stem: path for path in (*model.parent.glob('*.tla'), *removed) if path.parent == model.parent}
+    modules = {path.stem: path for path in model.parent.glob('*.tla')}
     reached, frontier = set(), [model]
     while frontier:
         path = frontier.pop()

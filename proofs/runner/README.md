@@ -12,7 +12,7 @@ TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModul
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/formal_tools.py` pins
 both by sha256 (`--fetch` downloads them). `--module RunnerGate` or `--module RunnerCredit` runs one
 module's checks. Set `HIRSEL_VERDICT_CLI` to reuse trusted verdicts for identical TLC
-inputs. Linux CI runs each `proofs-tla` cell (`proofs/cells.py`) when its verification
+inputs. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
 inputs change since the tested base; Linux full runs all cells nightly.
 
 **Standing rule.** A RUNNER-SPEC revision that touches the head's groups, the seal, the release of
