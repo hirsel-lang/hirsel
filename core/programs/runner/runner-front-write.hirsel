@@ -33,6 +33,14 @@ type FrontWriteReport = ReportNone | ReportWritten(u64, u64) | BrowserUntil(u64)
 
 type FrontGuardState = GuardNone | GuardNeedProbe | GuardWaiting(u64) | GuardApproved(u64)
 
+// One writer turn's decision, copied out of the active task: (session, boundary, auth lapsed,
+// stop, close ms, guard) for a unit.
+type FrontWriteStep =
+    StepExpired
+    | StepTimed(u64)
+    | StepUnit(u64, bool, bool, u64, u64, FrontGuardState)
+    | StepIdle
+
 type FrontWriteNode {
     order: ClientWriteOrder,
     next: u64,
@@ -1007,16 +1015,32 @@ fn front_writer_turn_slot(
     if keep_open && healthy && option.is_some(act.current) {
         front_writer_coalesce_active(mut group, mut w, mut act)
         let now = host.mono_ns(group.clock)
-        match view act.current {
+        // Copy the decision out of act.current so its view ends before the arms lend act.
+        let step = match view act.current {
             Some(
                 TaskRaw(_, _, _, BrowserUntil(at), ..),
-            ) if !edge_browser_write(group, id) || host.wall_ms(group.clock) >= at => {
-                keep_open = false
-            },
+            ) if !edge_browser_write(group, id) || host.wall_ms(group.clock) >= at => StepExpired,
             Some(TaskRaw(_, _, deadline, ..))
                 | Some(TaskRawBatch(_, _, _, _, deadline, _))
                 | Some(TaskUnitBatch(_, _, _, _, deadline))
-                | Some(TaskClose(_, _, deadline, _)) => {
+                | Some(TaskClose(_, _, deadline, _)) => StepTimed(deadline),
+            Some(
+                TaskUnit(session, release, _, at, deadline, close_ms, gstate),
+            ) => StepUnit(
+                session,
+                release.starts_frame && at == 0u64 && front_frame_boundary(w.seen),
+                std.stream.auth_lapsed(group.clock, release.auth_end),
+                std.stream.release_deadline(group.clock, release.auth_end, deadline),
+                close_ms,
+                gstate,
+            ),
+            None => StepIdle,
+        }
+        match step {
+            StepExpired => {
+                keep_open = false
+            },
+            StepTimed(deadline) => {
                 if now >= deadline {
                     front_writer_notify_leg_gone(mut group, act)
                     keep_open = false
@@ -1027,10 +1051,8 @@ fn front_writer_turn_slot(
                     more_work = m
                 }
             },
-            Some(TaskUnit(session, release, _, at, deadline, close_ms, gstate)) => {
-                let boundary = release.starts_frame && at == 0u64 && front_frame_boundary(w.seen)
-                let stop = std.stream.release_deadline(group.clock, release.auth_end, deadline)
-                if std.stream.auth_lapsed(group.clock, release.auth_end) {
+            StepUnit(session, boundary, lapsed, stop, close_ms, gstate) => {
+                if lapsed {
                     match front_writer_binding_close(
                         mut group,
                         id,
@@ -1191,7 +1213,7 @@ fn front_writer_turn_slot(
                     }
                 }
             },
-            None => {},
+            StepIdle => {},
         }
     }
     let closed = act.closed
