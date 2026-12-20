@@ -1,0 +1,383 @@
+// RUNNER-SPEC v2 section 4 subscription and output-gate model (K1-K5).
+//
+// Every interleaving of six commits in any order, journal flushes, the head's push to
+// the publisher, publisher rounds, one Subscribe and at most one crash. Store keys are
+// perm, ptr, row0 and row1. The query reads perm and, when allowed, ptr, and covers
+// row[ptr]. The call commit (row1 = 2) carries this session's Outcome.
+//
+//   G1 the head pushes a version to the publisher only after it is durable;
+//   G2 a round diffs its base snapshot against the newest one, re-runs the query when a
+//      changed key is in its read set (sending the difference of the results), else sends
+//      the changed keys inside its Cover, and puts the round's outcomes in its batch;
+//   G3 Subscribe runs the query at the publisher's base and sends the full result.
+// Checks:
+//   K1 after every batch at version u the client cache equals the query re-run at u;
+//   K2 batch versions never decrease;
+//   K3 at a crash no sent version exceeds the durable version;
+//   K4 an Outcome is in the first batch at a version >= its commit, never earlier;
+//   K5 with no crash every terminal state has the Outcome delivered and the cache equal
+//      to the query at the final version.
+
+pub type Mutant: key =
+    Rules
+    | SavedCover
+    | PartialReadSet
+    | PublishOnCommit
+    | OutcomeLate
+    | RerunWithoutRetract
+
+pub type Law: key = Clear | K1 | K2 | K3 | K4 | K5
+
+const PERM: u64 = 0
+
+const PTR: u64 = 1
+
+const ROW0: u64 = 2
+
+const ROW1: u64 = 3
+
+const CALL: u64 = 5
+
+type Sub: key {
+    result: List[(u64, u64)],
+    reads_ptr: bool,
+    cover: List[u64]
+}
+
+pub type State: key {
+    mutant: Mutant,
+    order: List[u64],
+    durable: u64,
+    pushed: u64,
+    base: u64,
+    sub: Option[Sub],
+    cache: List[(u64, u64)],
+    last: u64,
+    outv: Option[u64],
+    held: bool,
+    crashed: bool,
+    maxsent: u64,
+    broke: Law
+}
+
+pub type Action: key = Commit(u64) | Flush | Push | Round | Subscribe | Crash
+
+fn op(c: u64) -> (u64, u64) {
+    match c {
+        0 => (PERM, 0),
+        1 => (PERM, 1),
+        2 => (PTR, 1),
+        3 => (ROW0, 1),
+        4 => (ROW1, 1),
+        _ => (ROW1, 2),
+    }
+}
+
+fn snap(order: List[u64], k: u64) -> List[u64] {
+    let mut s: List[u64] = [1, 0, 0, 0]
+    for i in 0 .. k {
+        let (key, value) = op(order[i])
+        s[key] = value
+    }
+    take s
+}
+
+fn query(s: List[u64]) -> Sub {
+    if s[PERM] == 0 {
+        return Sub(result: list.new(), reads_ptr: false, cover: list.new())
+    }
+    let key = ROW0 + s[PTR]
+    Sub(result: [(key, s[key])], reads_ptr: true, cover: [key])
+}
+
+fn has(xs: List[u64], x: u64) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+fn lookup(rows: List[(u64, u64)], k: u64) -> Option[u64] {
+    for (key, value) in rows {
+        if key == k {
+            return Some(value)
+        }
+    }
+    None
+}
+
+// Sets k to v, or removes k for None, keeping the rows sorted by key.
+fn put(mut rows: List[(u64, u64)], k: u64, v: Option[u64]) {
+    let mut out: List[(u64, u64)] = list.new()
+    let mut placed = false
+    for (key, value) in rows {
+        if key == k {
+            continue
+        }
+        if !placed && key > k {
+            if let Some(x) = v {
+                list.push(mut out, (k, x))
+            }
+            placed = true
+        }
+        list.push(mut out, (key, value))
+    }
+    if !placed {
+        if let Some(x) = v {
+            list.push(mut out, (k, x))
+        }
+    }
+    rows = take out
+}
+
+fn call_version(order: List[u64]) -> Option[u64] {
+    for i in 0 .. list.len(order) {
+        if order[i] == CALL {
+            return Some(i + 1)
+        }
+    }
+    None
+}
+
+fn start(mutant: Mutant) -> State {
+    State(
+        mutant: mutant,
+        order: list.new(),
+        durable: 0,
+        pushed: 0,
+        base: 0,
+        sub: None,
+        cache: list.new(),
+        last: 0,
+        outv: None,
+        held: false,
+        crashed: false,
+        maxsent: 0,
+        broke: Clear,
+    )
+}
+
+fn real_actions(s: State, mut out: List[Action]) {
+    for c in 0u64 .. 6 {
+        if !has(s.order, c) {
+            list.push(mut out, Commit(c))
+        }
+    }
+    if s.durable < list.len(s.order) {
+        list.push(mut out, Flush)
+    }
+    let limit = if s.mutant == PublishOnCommit {
+        list.len(s.order)
+    } else {
+        s.durable
+    }
+    if limit > s.pushed {
+        list.push(mut out, Push)
+    }
+    if s.pushed > s.base || s.held {
+        list.push(mut out, Round)
+    }
+    if s.sub == None {
+        list.push(mut out, Subscribe)
+    }
+}
+
+// One batch at version u. Records the first law it breaks in `broke`.
+fn batch(mut n: State, u: u64, rows: List[(u64, Option[u64])], outs: bool) {
+    if u < n.last {
+        n.broke = K2
+        return
+    }
+    for (k, v) in rows {
+        put(mut n.cache, k, v)
+    }
+    if n.sub != None && n.cache != query(snap(n.order, u)).result {
+        n.broke = K1
+        return
+    }
+    let vc = call_version(n.order)
+    if outs {
+        if let Some(c) = vc {
+            if u < c {
+                n.broke = K4
+                return
+            }
+        }
+        n.outv = Some(u)
+    } else if let Some(c) = vc {
+        if n.outv == None && u >= c && c <= n.pushed {
+            n.broke = K4
+            return
+        }
+    }
+    n.last = u
+    if u > n.maxsent {
+        n.maxsent = u
+    }
+}
+
+fn round(mut n: State) {
+    let u = n.pushed
+    let mut outs = match call_version(n.order) {
+        Some(c) => n.outv == None && n.base < c && c <= u,
+        None => false,
+    }
+    let held = n.held
+    n.held = false
+    if n.mutant == OutcomeLate && outs && !held {
+        outs = false
+        n.held = true
+    } else if held {
+        outs = true
+    }
+    let mut rows: List[(u64, Option[u64])] = list.new()
+    if let Some(sub) = clone(n.sub) {
+        let old = snap(n.order, n.base)
+        let new = snap(n.order, u)
+        let mut changed: List[u64] = list.new()
+        for k in 0u64 .. 4 {
+            if new[k] != old[k] {
+                list.push(mut changed, k)
+            }
+        }
+        let watched = if n.mutant == PartialReadSet {
+            has(changed, PERM)
+        } else {
+            has(changed, PERM) || (sub.reads_ptr && has(changed, PTR))
+        }
+        if watched && n.mutant != SavedCover {
+            let fresh = query(new)
+            if n.mutant != RerunWithoutRetract {
+                for (k, _) in sub.result {
+                    if lookup(fresh.result, k) == None {
+                        list.push(mut rows, (k, None))
+                    }
+                }
+            }
+            for (k, v) in fresh.result {
+                if lookup(sub.result, k) != Some(v) {
+                    list.push(mut rows, (k, Some(v)))
+                }
+            }
+            n.sub = Some(fresh)
+        } else {
+            let mut result = clone(sub.result)
+            for k in changed {
+                if has(sub.cover, k) {
+                    list.push(mut rows, (k, Some(new[k])))
+                    put(mut result, k, Some(new[k]))
+                }
+            }
+            n
+                .sub = Some(Sub(
+                result: take result,
+                reads_ptr: sub.reads_ptr,
+                cover: clone(sub.cover),
+            ))
+        }
+    }
+    n.base = u
+    if !list.is_empty(rows) || outs {
+        batch(mut n, u, rows, outs)
+    }
+}
+
+fn step(s: State, a: Action) -> State {
+    let mut n = clone(s)
+    match a {
+        Commit(c) => {
+            list.push(mut n.order, c)
+        },
+        Flush => {
+            n.durable += 1
+        },
+        Push => {
+            n.pushed = if n.mutant == PublishOnCommit {
+                list.len(n.order)
+            } else {
+                n.durable
+            }
+        },
+        Round => {
+            round(mut n)
+        },
+        Subscribe => {
+            let fresh = query(snap(n.order, n.base))
+            let mut rows: List[(u64, Option[u64])] = list.new()
+            for (k, v) in fresh.result {
+                list.push(mut rows, (k, Some(v)))
+            }
+            n.sub = Some(fresh)
+            batch(mut n, n.base, rows, false)
+        },
+        Crash => {
+            if n.maxsent > n.durable {
+                n.broke = K3
+            }
+            n.crashed = true
+        },
+    }
+    take n
+}
+
+fn terminal_ok(n: State) -> bool {
+    if n.crashed || n.broke != Clear {
+        return true
+    }
+    let mut next: List[Action] = list.new()
+    real_actions(n, mut next)
+    if !list.is_empty(next) {
+        return true
+    }
+    if n.outv == None {
+        return false
+    }
+    n.sub == None || n.cache == query(snap(n.order, list.len(n.order))).result
+}
+
+// A state names the first law it breaks before its successors are expanded.
+fn expand(s: State, mut out: List[(Action, State)]) -> Option[Law] {
+    if s.broke != Clear {
+        return Some(s.broke)
+    }
+    if !terminal_ok(s) {
+        return Some(K5)
+    }
+    if s.crashed {
+        return None
+    }
+    let mut acts: List[Action] = list.new()
+    real_actions(s, mut acts)
+    list.push(mut acts, Crash)
+    for a in acts {
+        list.push(mut out, (clone(a), step(s, a)))
+    }
+    None
+}
+
+pub const DELIVERED: u64 = 1
+
+fn marks(_: State, _: Action, n: State) -> u64 {
+    if n.outv != None && !n.crashed {
+        DELIVERED
+    } else {
+        0
+    }
+}
+
+fn show(a: Action, mut out: String) {
+    match a {
+        Commit(c) => string.push(mut out, ["revoke", "grant", "move", "w0", "w1", "call"][c]),
+        Flush => string.push(mut out, "flush"),
+        Push => string.push(mut out, "push"),
+        Round => string.push(mut out, "round"),
+        Subscribe => string.push(mut out, "subscribe"),
+        Crash => string.push(mut out, "crash"),
+    }
+}
+
+pub fn machine(mutant: Mutant) -> explore.Machine[State, Action, Law] {
+    explore.Machine(init: start(mutant), expand: expand, marks: marks, show: show)
+}

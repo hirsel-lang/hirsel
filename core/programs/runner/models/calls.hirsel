@@ -1,0 +1,1021 @@
+// RUNNER-SPEC v2.5 calls model: sessions, head, gate, Release FIFO and publisher.
+//
+// Every interleaving of client sends, session steps (validation, slots, the session's own
+// deadline timer per owed send), head steps (H1-H4), journal flushes (group commit, prefix
+// order), journal poison, the head's Release pushes, publisher steps and process crashes
+// (lose volatile store ops, head, channels and sessions; clients re-send every unanswered
+// request). The session keeps its own owed sends and emits wire rows; the client only
+// counts, per (session, stream, p), the sends it made, the rows it received and the sends
+// it lost when its session ended.
+//
+// Each scenario bounds the dimensions: streams A and B, positions 0 and 1, two sessions,
+// run plans ok, err (Aborted with reply), fault (Failed, then a reply-only commit), refuse
+// (store Refused after admit) and hang (the head task stops), malformed arguments, the slot
+// limit 1+q, deadlines, one re-send after Abandoned or Refused(Overloaded), upgrade with
+// every entry gone after a restart, and poison.
+//
+//   V1 the session answers Malformed, Overloaded for a full slot table and Abandoned at the
+//      deadline itself, at once, at its last sent version;
+//   V2 the session forwards a position at most once while the head holds it, and a
+//      forwarded position keeps its slot until the head answers it, even after Abandoned;
+//   V3 the head pushes a commitless outcome (Duplicate, HistoryUnavailable below latest,
+//      Overloaded) at once in a snapshot-less Release behind every earlier Release;
+//   V4 a committed outcome is pushed only after durable (H3); on poison the head answers
+//      nothing and the process exits;
+//   V5 a gone key after upgrade is admitted and replied Failed(Gone) in a reply-only commit.
+// Checks:
+//   C1 durable effects per position <= 1;
+//   C3 a delivered reply-bearing outcome equals the position's durable reply;
+//      HistoryUnavailable only below a durably replied position;
+//   C5 an outcome for the commit at version c arrives in a frame at version >= c, and the
+//      versions a session sends and the publisher releases never decrease;
+//   C6 the head holds at most 1+q requests from one session;
+//   C6b a session's owed sends plus its held positions with none owed stay within 1+q;
+//   C7 a malformed request's position is never admitted;
+//   C8 (gone) no stream is left admitted-unreplied at p when p+1 was sent and p's request
+//      was answered with something other than Abandoned;
+//   C9 per (session, stream, p), rows + lost <= sends always, and == sends when terminal;
+//   C10 a body run never starts at a position whose reply the store holds;
+//   C4 in a terminal state every request has an answer.
+
+pub type Mutant: key =
+    Rules
+    | DeadlineRidesRelease
+    | DirectCommitless
+    | AnswerBeforeDurable
+    | QueueOutsideAccount
+    | PoisonAnswers
+    | GoneRefusedAtSession
+    | DecodeAfterAdmit
+    | StoreV22Admit
+    | DropJoiner
+    | ReleaseAtCommitVersion
+    | LateCompletionResent
+    | OneForJoined
+    | JoinOutsideAccount
+    | RerunOnDuplicate
+
+pub type Scenario: key =
+    ReviewDeadline
+    | TwoSessionsTwoStreams
+    | CrossSessionCrash
+    | OutOfOrderTwoSessions
+    | Refusals
+    | SlotsAndDeadline
+    | UpgradeGone
+    | Joiners
+    | Poison
+    | AbandonedNoResend
+    | SameSessionDoubleSend
+    | SameSessionJoinNodeadline
+    | JoinOverflow
+    | FailedResent
+
+pub type Law: key = C1 | C3 | C4 | C5 | C6 | C6b | C7 | C8 | C9 | C10
+
+const STREAMS: u64 = 2
+
+// Run plans; the first three are also reply kinds, with GONE.
+const OK: u64 = 0
+
+const ERR: u64 = 1
+
+const FAULT: u64 = 2
+
+const REFUSE: u64 = 3
+
+const HANG: u64 = 4
+
+const GONE: u64 = 3
+
+pub type Status: key =
+    Unsent
+    | Inflight
+    | Malformed
+    | NoEntry
+    | Overloaded
+    | Abandoned
+    | Unavailable
+    | Replied(u64)
+
+// (session, stream, p, malformed, sent only once this request is answered)
+type Req = (u64, u64, u64, bool, Option[u64])
+
+type Config {
+    reqs: List[Req],
+    plans: List[u64],
+    limit: u64,
+    crashes: u64,
+    poisons: u64,
+    gone: bool,
+    deadlines: bool,
+    sessions: u64,
+    groups: List[(u64, u64)],
+    group_of: List[u64]
+}
+
+fn key(s: u64, p: u64) -> u64 {
+    s * 2 + p
+}
+
+fn req(se: u64, s: u64, p: u64, dep: Option[u64]) -> Req {
+    (se, s, p, false, dep)
+}
+
+fn config(sc: Scenario) -> Config {
+    let (reqs, plans, q, crashes, poisons): (List[Req], List[u64], u64, u64, u64) = match sc {
+        ReviewDeadline => ([req(0, 0, 0, None), req(0, 0, 1, None)], [OK, HANG], 1, 0, 0),
+        TwoSessionsTwoStreams => (
+            [req(0, 0, 0, None), req(0, 0, 1, Some(0)), req(1, 1, 0, None)],
+            [OK],
+            1,
+            0,
+            0,
+        ),
+        CrossSessionCrash => (
+            [req(0, 0, 0, None), req(1, 0, 0, None), req(1, 1, 0, None)],
+            [OK, ERR],
+            1,
+            1,
+            0,
+        ),
+        OutOfOrderTwoSessions => ([req(0, 0, 0, None), req(1, 0, 1, None)], [OK, FAULT], 1, 2, 0),
+        Refusals => (
+            [req(0, 0, 0, None), req(0, 0, 1, None), (0, 1, 0, true, None)],
+            [OK, REFUSE, FAULT],
+            0,
+            1,
+            0,
+        ),
+        SlotsAndDeadline => ([req(0, 0, 0, None), req(0, 1, 0, None)], [OK], 0, 0, 0),
+        UpgradeGone => ([req(0, 0, 0, None), req(0, 0, 1, Some(0))], [OK], 1, 1, 0),
+        Joiners => ([req(0, 0, 0, None), req(1, 0, 0, None)], [OK], 1, 0, 0),
+        Poison => ([req(0, 0, 0, None), req(1, 1, 0, None)], [OK], 1, 1, 1),
+        AbandonedNoResend => (
+            [req(0, 0, 1, None), req(0, 0, 0, Some(0)), req(0, 0, 2, Some(1))],
+            [OK],
+            1,
+            0,
+            0,
+        ),
+        SameSessionDoubleSend => ([req(0, 0, 0, None), req(0, 0, 0, None)], [OK, FAULT], 1, 1, 0),
+        SameSessionJoinNodeadline => ([req(0, 0, 0, None), req(0, 0, 0, None)], [OK], 1, 0, 0),
+        JoinOverflow => ([req(0, 0, 0, None), req(0, 0, 0, None)], [OK], 0, 0, 0),
+        FailedResent => ([req(0, 0, 0, None), req(0, 0, 0, Some(0))], [FAULT], 1, 1, 0),
+    }
+    let mut sessions = 0u64
+    let mut groups: List[(u64, u64)] = list.new()
+    for (se, s, p, _, _) in reqs {
+        if se + 1 > sessions {
+            sessions = se + 1
+        }
+        let g = (se, key(s, p))
+        if !list.contains(groups, g) {
+            let mut i = 0u64
+            while i < list.len(groups)
+                && (groups[i].0 < g.0 || (groups[i].0 == g.0 && groups[i].1 < g.1)) {
+                i += 1
+            }
+            list.insert(mut groups, i, g)
+        }
+    }
+    let mut group_of: List[u64] = list.new()
+    for (se, s, p, _, _) in reqs {
+        list.push(mut group_of, group(groups, se, key(s, p)))
+    }
+    Config(
+        reqs: take reqs,
+        plans: take plans,
+        limit: 1 + q,
+        crashes: crashes,
+        poisons: poisons,
+        gone: sc == UpgradeGone,
+        deadlines: sc != Joiners && sc != SameSessionJoinNodeadline,
+        sessions: sessions,
+        groups: take groups,
+        group_of: take group_of,
+    )
+}
+
+fn group(groups: List[(u64, u64)], se: u64, k: u64) -> u64 {
+    for g in 0 .. list.len(groups) {
+        if groups[g] == (se, k) {
+            return g
+        }
+    }
+    fail("no request group for session \(se) key \(k)")
+}
+
+const NONE: u64 = 0
+
+const ADMITTED: u64 = 1
+
+const REPLIED: u64 = 2
+
+// A stream's latest position as (latest + 1, state, reply, version).
+type Slot = (u64, u64, Option[u64], Option[u64])
+
+type Op: key {
+    reply: bool,
+    s: u64,
+    p: u64,
+    rep: Option[u64],
+    ver: u64,
+    effect: bool
+}
+
+pub type Phase: key = Start | Run | Hung | ReplyOnly | Await
+
+type Worker: key {
+    p: u64,
+    ph: Phase,
+    waiters: List[u64],
+    g: bool,
+    rep: Option[u64],
+    cv: Option[u64],
+    bad: bool
+}
+
+// (session, stream, p, outcome, commit version)
+type Entry = (u64, u64, u64, Status, Option[u64])
+
+// (frame version, or the session's last version when None; stream, p, outcome, commit version)
+type Frame = (Option[u64], u64, u64, Status, Option[u64])
+
+pub type State: key {
+    mutant: Mutant,
+    scenario: Scenario,
+    dur: List[Slot],
+    durrep: List[(Option[u64], Option[u64])],
+    eff: List[u64],
+    vol: List[Op],
+    ver: u64,
+    dver: u64,
+    poisoned: bool,
+    inbox: List[(u64, u64, u64, bool, bool)],
+    workers: List[Option[Worker]],
+    queues: List[List[(u64, u64, bool, bool)]],
+    lastrel: u64,
+    relq: List[(Option[u64], List[Entry])],
+    base: u64,
+    sessq: List[List[Frame]],
+    fwd: List[u64],
+    lastv: List[u64],
+    client: List[Status],
+    resends: List[u64],
+    crashes: u64,
+    poisons: u64,
+    epoch: u64,
+    admitted: u64,
+    owed: List[u64],
+    sent: List[u64],
+    rows: List[u64],
+    lost: List[u64]
+}
+
+pub type Act: key =
+    Send(u64)
+    | Resend(u64)
+    | Deadline(u64)
+    | Deliver(u64)
+    | Publish
+    | Head
+    | Take(u64)
+    | Step(u64)
+    | Flush
+    | Poisoned
+    | PoisonExit
+    | Crash
+
+fn bit(i: u64) -> u64 {
+    1 << i
+}
+
+fn store_view(dur: List[Slot], vol: List[Op]) -> List[Slot] {
+    let mut d = clone(dur)
+    for op in vol {
+        d[op.s] = if op.reply {
+            (op.p + 1, REPLIED, op.rep, Some(op.ver))
+        } else {
+            (op.p + 1, ADMITTED, None, None)
+        }
+    }
+    take d
+}
+
+type Decision = Admit | Duplicate(u64, Option[u64]) | Abandon | Reject
+
+fn admit(mutant: Mutant, sv: Slot, p: u64) -> Decision {
+    let (top, st, rep, rv) = sv
+    if p == top {
+        return if st == ADMITTED && mutant != StoreV22Admit {
+            Reject
+        } else {
+            Admit
+        }
+    }
+    if p + 1 == top && st == REPLIED {
+        let Some(r) = rep else {
+            fail("replied slot without a reply")
+        }
+        return Duplicate(r, rv)
+    }
+    if p + 1 == top && st == ADMITTED {
+        return Abandon
+    }
+    Reject
+}
+
+fn owed_of(cfg: Config, owed: u64, k: u64) -> u64 {
+    let mut out = 0u64
+    for i in 0 .. list.len(cfg.reqs) {
+        if owed & bit(i) != 0 && key(cfg.reqs[i].1, cfg.reqs[i].2) == k {
+            out = out | bit(i)
+        }
+    }
+    out
+}
+
+fn count(bits: u64) -> u64 {
+    let mut n = 0u64
+    let mut b = bits
+    while b != 0 {
+        n += b & 1
+        b = b >> 1
+    }
+    n
+}
+
+fn used(cfg: Config, fwd: u64, owed: u64) -> u64 {
+    let mut n = 0u64
+    for k in 0u64 .. 4 {
+        if fwd & bit(k) != 0 {
+            let o = count(owed_of(cfg, owed, k))
+            n += if o > 1 {
+                o
+            } else {
+                1
+            }
+        }
+    }
+    n
+}
+
+// One Outcome row reaches session se's client for key k. The client matches it to the send
+// it names, or to its oldest open send of the position; with none open it only counts it.
+fn deliver_row(cfg: Config, mut st: State, se: u64, k: u64, o: Status, target: Option[u64]) {
+    let g = group(cfg.groups, se, k)
+    let mut pick: Option[u64] = None
+    for i in 0 .. list.len(cfg.reqs) {
+        if cfg.group_of[i] == g && st.client[i] == Inflight {
+            if pick == None || target == Some(i) {
+                pick = Some(i)
+            }
+        }
+    }
+    if let Some(i) = pick {
+        st.client[i] = o
+    }
+    st.rows[g] += 1
+}
+
+fn push_release(mut st: State, ver: Option[u64], take entries: List[Entry]) {
+    if let Some(v) = ver {
+        if v > st.lastrel {
+            st.lastrel = v
+        }
+    }
+    list.push(mut st.relq, (ver, take entries))
+}
+
+fn commitless(mut st: State, take entries: List[Entry]) {
+    if st.mutant == DirectCommitless {
+        for (se, s, p, o, c) in entries {
+            list.push(mut st.sessq[se], (None, s, p, o, c))
+        }
+    } else {
+        push_release(mut st, None, take entries)
+    }
+}
+
+fn unpark(mut st: State, s: u64) {
+    for i in 0 .. list.len(st.queues[s]) {
+        st.queues[s][i].3 = false
+    }
+}
+
+fn end_worker(mut st: State, s: u64) {
+    st.workers[s] = None
+    unpark(mut st, s)
+}
+
+fn entries(waiters: List[u64], s: u64, p: u64, o: Status, cv: Option[u64]) -> List[Entry] {
+    let mut out: List[Entry] = list.new()
+    for se in waiters {
+        list.push(mut out, (se, s, p, o, cv))
+    }
+    take out
+}
+
+fn restart(cfg: Config, st: State, crash: bool) -> State {
+    let mut n = clone(st)
+    for i in 0 .. list.len(cfg.reqs) {
+        if st.client[i] == Inflight {
+            n.lost[cfg.group_of[i]] += 1
+            n.client[i] = Unsent
+        }
+    }
+    n.vol = list.new()
+    n.ver = st.dver
+    n.poisoned = false
+    n.inbox = list.new()
+    n.workers = [None, None]
+    n.queues = [list.new(), list.new()]
+    n.lastrel = st.dver
+    n.relq = list.new()
+    n.base = st.dver
+    for se in 0 .. cfg.sessions {
+        n.sessq[se] = list.new()
+        n.fwd[se] = 0
+        n.lastv[se] = st.dver
+        n.owed[se] = 0
+    }
+    n.epoch += 1
+    if crash {
+        n.crashes += 1
+    }
+    take n
+}
+
+fn sends(cfg: Config, st: State, mut out: List[(Act, State)]) {
+    let mutant = st.mutant
+    for i in 0 .. list.len(cfg.reqs) {
+        let (se, s, p, bad, dep) = cfg.reqs[i]
+        let k = key(s, p)
+        let c = clone(st.client[i])
+        let ready = match dep {
+            Some(d) => st.client[d] != Unsent && st.client[d] != Inflight,
+            None => true,
+        }
+        if c == Unsent && ready {
+            let mut n = clone(st)
+            n.client[i] = Inflight
+            n.sent[cfg.group_of[i]] += 1
+            if bad && mutant != DecodeAfterAdmit {
+                deliver_row(cfg, mut n, se, k, Malformed, Some(i))
+                list.push(mut out, (Send(i), take n))
+                continue
+            }
+            let g = cfg.gone && st.epoch >= 1
+            if g && mutant == GoneRefusedAtSession {
+                deliver_row(cfg, mut n, se, k, NoEntry, Some(i))
+                list.push(mut out, (Send(i), take n))
+                continue
+            }
+            let u = used(cfg, st.fwd[se], st.owed[se])
+            if st.fwd[se] & bit(k) != 0 {
+                let joined = owed_of(cfg, st.owed[se], k) != 0 && mutant != JoinOutsideAccount
+                if u
+                    + (
+                        if joined {
+                            1
+                        } else {
+                            0
+                        }
+                    )
+                    > cfg.limit {
+                    deliver_row(cfg, mut n, se, k, Overloaded, Some(i))
+                } else {
+                    n.owed[se] = n.owed[se] | bit(i)
+                }
+            } else if u + 1 > cfg.limit {
+                deliver_row(cfg, mut n, se, k, Overloaded, Some(i))
+            } else {
+                n.owed[se] = n.owed[se] | bit(i)
+                n.fwd[se] = n.fwd[se] | bit(k)
+                list.push(mut n.inbox, (se, s, p, g, bad))
+            }
+            list.push(mut out, (Send(i), take n))
+        }
+        if (c == Abandoned || c == Overloaded) && st.resends[i] < 1 {
+            let mut n = clone(st)
+            n.client[i] = Unsent
+            n.resends[i] += 1
+            list.push(mut out, (Resend(i), take n))
+        }
+        if st.owed[se] & bit(i) != 0 && mutant != DeadlineRidesRelease && cfg.deadlines {
+            let mut n = clone(st)
+            n.owed[se] = n.owed[se] & ~bit(i)
+            if mutant == QueueOutsideAccount {
+                n.fwd[se] = n.fwd[se] & ~bit(k)
+            }
+            deliver_row(cfg, mut n, se, k, Abandoned, Some(i))
+            list.push(mut out, (Deadline(i), take n))
+        }
+    }
+}
+
+fn session_and_publisher(cfg: Config, st: State, mut out: List[(Act, State)]) -> Option[Law] {
+    for se in 0 .. cfg.sessions {
+        if list.is_empty(st.sessq[se]) {
+            continue
+        }
+        let (fv, s, p, o, cv) = clone(st.sessq[se][0])
+        let v = match fv {
+            Some(x) => x,
+            None => st.lastv[se],
+        }
+        if v < st.lastv[se] {
+            return Some(C5)
+        }
+        let k = key(s, p)
+        let ow = owed_of(cfg, st.owed[se], k)
+        let mut rows = count(ow)
+        if st.mutant == LateCompletionResent && rows == 0 {
+            rows = 1
+        }
+        if st.mutant == OneForJoined && rows > 1 {
+            rows = 1
+        }
+        if let Some(c) = cv {
+            if rows > 0 && v < c {
+                return Some(C5)
+            }
+        }
+        let mut n = clone(st)
+        let _ = list.remove(mut n.sessq[se], 0)
+        n.lastv[se] = v
+        n.fwd[se] = n.fwd[se] & ~bit(k)
+        n.owed[se] = n.owed[se] & ~ow
+        for _ in 0 .. rows {
+            deliver_row(cfg, mut n, se, k, clone(o), None)
+        }
+        list.push(mut out, (Deliver(se), take n))
+    }
+    if !list.is_empty(st.relq) {
+        let (rv, released) = clone(st.relq[0])
+        let nb = match rv {
+            Some(v) => {
+                if v < st.base {
+                    return Some(C5)
+                }
+                v
+            },
+            None => st.base,
+        }
+        let mut n = clone(st)
+        let _ = list.remove(mut n.relq, 0)
+        n.base = nb
+        for (se, s, p, o, c) in released {
+            list.push(mut n.sessq[se], (Some(nb), s, p, o, c))
+        }
+        list.push(mut out, (Publish, take n))
+    }
+    None
+}
+
+fn head(cfg: Config, st: State, sv: List[Slot], mut out: List[(Act, State)]) {
+    let mutant = st.mutant
+    if !list.is_empty(st.inbox) {
+        let (se, s, p, g, bad) = st.inbox[0]
+        let mut n = clone(st)
+        let _ = list.remove(mut n.inbox, 0)
+        match clone(st.workers[s]) {
+            Some(w) => {
+                if w.p == p {
+                    if mutant == DropJoiner && !list.contains(w.waiters, se) {
+                        list.push(mut out, (Head, take n))
+                    } else {
+                        unpark(mut n, s)
+                        let mut nw = clone(w)
+                        if !list.contains(w.waiters, se) {
+                            list.push(mut nw.waiters, se)
+                        }
+                        n.workers[s] = Some(take nw)
+                        list.push(mut out, (Head, take n))
+                    }
+                } else {
+                    unpark(mut n, s)
+                    list.push(mut n.queues[s], (se, p, g, false))
+                    list.push(mut out, (Head, take n))
+                }
+            },
+            None => {
+                unpark(mut n, s)
+                n.workers[
+                    s
+                ] = Some(Worker(
+                    p: p,
+                    ph: Start,
+                    waiters: [se],
+                    g: g,
+                    rep: None,
+                    cv: None,
+                    bad: bad,
+                ))
+                list.push(mut out, (Head, take n))
+            },
+        }
+    }
+    for s in 0 .. STREAMS {
+        if st.workers[s] != None {
+            continue
+        }
+        for qi in 0 .. list.len(st.queues[s]) {
+            let (se, p, g, parked) = st.queues[s][qi]
+            if !parked {
+                let mut n = clone(st)
+                let _ = list.remove(mut n.queues[s], qi)
+                n.workers[
+                    s
+                ] = Some(Worker(
+                    p: p,
+                    ph: Start,
+                    waiters: [se],
+                    g: g,
+                    rep: None,
+                    cv: None,
+                    bad: false,
+                ))
+                list.push(mut out, (Take(s), take n))
+                break
+            }
+        }
+    }
+    for s in 0 .. STREAMS {
+        let Some(w) = clone(st.workers[s]) else {
+            continue
+        }
+        let p = w.p
+        let k = key(s, p)
+        if st.poisoned && w.ph != Await {
+            continue
+        }
+        let mut phase = clone(w)
+        match w.ph {
+            Start => {
+                match admit(mutant, sv[s], p) {
+                    Admit => {
+                        let mut n = clone(st)
+                        n.ver += 1
+                        list.push(
+                            mut n.vol,
+                            Op(reply: false, s: s, p: p, rep: None, ver: n.ver, effect: false),
+                        )
+                        n.admitted = n.admitted | bit(k)
+                        phase.ph = Run
+                        n.workers[s] = Some(take phase)
+                        list.push(mut out, (Step(s), take n))
+                    },
+                    Abandon => {
+                        let mut n = clone(st)
+                        phase.ph = Run
+                        n.workers[s] = Some(take phase)
+                        list.push(mut out, (Step(s), take n))
+                    },
+                    Duplicate(rep, rv) => {
+                        let mut n = clone(st)
+                        if mutant == RerunOnDuplicate && rep == FAULT {
+                            phase.ph = Run
+                            n.workers[s] = Some(take phase)
+                        } else {
+                            commitless(mut n, entries(w.waiters, s, p, Replied(rep), rv))
+                            end_worker(mut n, s)
+                        }
+                        list.push(mut out, (Step(s), take n))
+                    },
+                    Reject => {
+                        let mut n = clone(st)
+                        if p + 1 < sv[s].0 {
+                            commitless(mut n, entries(w.waiters, s, p, Unavailable, st.durrep[k].1))
+                            end_worker(mut n, s)
+                        } else {
+                            n.workers[s] = None
+                            for se in w.waiters {
+                                list.push(mut n.queues[s], (se, p, w.g, true))
+                            }
+                        }
+                        list.push(mut out, (Step(s), take n))
+                    },
+                }
+            },
+            Run => {
+                if w.g {
+                    let mut n = clone(st)
+                    phase.ph = ReplyOnly
+                    phase.rep = Some(GONE)
+                    n.workers[s] = Some(take phase)
+                    list.push(mut out, (Step(s), take n))
+                    continue
+                }
+                for plan in cfg.plans {
+                    let mut n = clone(st)
+                    let mut next = clone(w)
+                    if plan == OK || plan == ERR {
+                        n.ver += 1
+                        list.push(
+                            mut n.vol,
+                            Op(
+                                reply: true,
+                                s: s,
+                                p: p,
+                                rep: Some(plan),
+                                ver: n.ver,
+                                effect: plan == OK,
+                            ),
+                        )
+                        next.ph = Await
+                        next.rep = Some(plan)
+                        next.cv = Some(n.ver)
+                        n.workers[s] = Some(take next)
+                    } else if plan == FAULT {
+                        next.ph = ReplyOnly
+                        next.rep = Some(FAULT)
+                        n.workers[s] = Some(take next)
+                    } else if plan == REFUSE {
+                        commitless(mut n, entries(w.waiters, s, p, Overloaded, None))
+                        end_worker(mut n, s)
+                    } else {
+                        next.ph = Hung
+                        n.workers[s] = Some(take next)
+                    }
+                    list.push(mut out, (Step(s), take n))
+                }
+            },
+            ReplyOnly => {
+                let mut n = clone(st)
+                n.ver += 1
+                list.push(
+                    mut n.vol,
+                    Op(reply: true, s: s, p: p, rep: w.rep, ver: n.ver, effect: false),
+                )
+                phase.ph = Await
+                phase.cv = Some(n.ver)
+                n.workers[s] = Some(take phase)
+                list.push(mut out, (Step(s), take n))
+            },
+            Await => {
+                let Some(rep) = w.rep else {
+                    fail("awaiting worker without a reply")
+                }
+                let Some(cv) = w.cv else {
+                    fail("awaiting worker without a version")
+                }
+                let ok = st.dver >= cv
+                if ok || mutant == AnswerBeforeDurable || (st.poisoned && mutant == PoisonAnswers) {
+                    let rv = if !ok {
+                        if cv > st.lastrel {
+                            cv
+                        } else {
+                            st.lastrel
+                        }
+                    } else if mutant == ReleaseAtCommitVersion {
+                        cv
+                    } else {
+                        st.dver
+                    }
+                    let mut n = clone(st)
+                    push_release(mut n, Some(rv), entries(w.waiters, s, p, Replied(rep), Some(cv)))
+                    end_worker(mut n, s)
+                    list.push(mut out, (Step(s), take n))
+                }
+            },
+            Hung => {},
+        }
+    }
+}
+
+fn check(cfg: Config, st: State, sv: List[Slot]) -> Option[Law] {
+    for e in st.eff {
+        if e > 1 {
+            return Some(C1)
+        }
+    }
+    for g in 0 .. list.len(cfg.groups) {
+        if st.rows[g] + st.lost[g] > st.sent[g] {
+            return Some(C9)
+        }
+    }
+    for se in 0 .. cfg.sessions {
+        if used(cfg, st.fwd[se], st.owed[se]) > cfg.limit || count(st.owed[se]) > cfg.limit {
+            return Some(C6b)
+        }
+    }
+    for s in 0 .. STREAMS {
+        if let Some(w) = st.workers[s] {
+            if w.ph == Run && sv[s].0 == w.p + 1 && sv[s].1 == REPLIED {
+                return Some(C10)
+            }
+        }
+    }
+    for i in 0 .. list.len(cfg.reqs) {
+        let (_, s, p, bad, _) = cfg.reqs[i]
+        let k = key(s, p)
+        match st.client[i] {
+            Replied(r) => if st.durrep[k].0 != Some(r) {
+                return Some(C3)
+            },
+            Unavailable => if st.durrep[k].0 == None {
+                return Some(C3)
+            },
+            _ => {},
+        }
+        if bad && st.admitted & bit(k) != 0 {
+            return Some(C7)
+        }
+    }
+    let mut held: List[u64] = [0, 0]
+    for (se, _, _, _, _) in st.inbox {
+        held[se] += 1
+    }
+    for s in 0 .. STREAMS {
+        for (se, _, _, _) in st.queues[s] {
+            held[se] += 1
+        }
+        if let Some(w) = st.workers[s] {
+            for se in w.waiters {
+                held[se] += 1
+            }
+        }
+    }
+    for h in held {
+        if h > cfg.limit {
+            return Some(C6)
+        }
+    }
+    None
+}
+
+fn terminal(cfg: Config, st: State) -> Option[Law] {
+    for g in 0 .. list.len(cfg.groups) {
+        if st.rows[g] + st.lost[g] != st.sent[g] {
+            return Some(C9)
+        }
+    }
+    for c in st.client {
+        if c == Unsent || c == Inflight {
+            return Some(C4)
+        }
+    }
+    if cfg.gone {
+        for s in 0 .. STREAMS {
+            let (top, state, _, _) = st.dur[s]
+            if state != ADMITTED {
+                continue
+            }
+            let mut sent_next = false
+            let mut asked = false
+            let mut abandoned = false
+            for i in 0 .. list.len(cfg.reqs) {
+                let (_, rs, rp, _, _) = cfg.reqs[i]
+                if rs == s && rp == top {
+                    sent_next = true
+                }
+                if rs == s && rp + 1 == top {
+                    asked = true
+                    if st.client[i] == Abandoned {
+                        abandoned = true
+                    }
+                }
+            }
+            if sent_next && asked && !abandoned {
+                return Some(C8)
+            }
+        }
+    }
+    None
+}
+
+fn expand(st: State, mut out: List[(Act, State)]) -> Option[Law] {
+    let cfg = config(st.scenario)
+    let sv = store_view(st.dur, st.vol)
+    if let Some(law) = check(cfg, st, sv) {
+        return Some(law)
+    }
+    sends(cfg, st, mut out)
+    if let Some(law) = session_and_publisher(cfg, st, mut out) {
+        return Some(law)
+    }
+    let mut hung = false
+    for w in st.workers {
+        if let Some(x) = w {
+            if x.ph == Hung {
+                hung = true
+            }
+        }
+    }
+    if !hung {
+        head(cfg, st, sv, mut out)
+    }
+    if !list.is_empty(st.vol) && !st.poisoned {
+        let op = clone(st.vol[0])
+        let mut n = clone(st)
+        let k = key(op.s, op.p)
+        n.dur[op.s] = if op.reply {
+            (op.p + 1, REPLIED, op.rep, Some(op.ver))
+        } else {
+            (op.p + 1, ADMITTED, None, None)
+        }
+        if op.reply {
+            n.durrep[k] = (op.rep, Some(op.ver))
+            if op.effect {
+                n.eff[k] += 1
+            }
+        }
+        let _ = list.remove(mut n.vol, 0)
+        n.dver = op.ver
+        list.push(mut out, (Flush, take n))
+    }
+    if list.is_empty(out) && !st.poisoned {
+        if let Some(law) = terminal(cfg, st) {
+            return Some(law)
+        }
+    }
+    if !list.is_empty(st.vol) && !st.poisoned && st.poisons < cfg.poisons {
+        let mut n = clone(st)
+        n.poisoned = true
+        n.poisons += 1
+        list.push(mut out, (Poisoned, take n))
+    }
+    if st.poisoned && st.mutant != PoisonAnswers {
+        list.push(mut out, (PoisonExit, restart(cfg, st, false)))
+    }
+    if st.crashes < cfg.crashes {
+        list.push(mut out, (Crash, restart(cfg, st, true)))
+    }
+    None
+}
+
+fn marks(_: State, _: Act, _: State) -> u64 {
+    0
+}
+
+fn show(a: Act, mut out: String) {
+    match a {
+        Send(i) => string.push(mut out, "send\(i)"),
+        Resend(i) => string.push(mut out, "resend\(i)"),
+        Deadline(i) => string.push(mut out, "deadline\(i)"),
+        Deliver(se) => string.push(mut out, "deliver_s\(se)"),
+        Publish => string.push(mut out, "publish"),
+        Head => string.push(mut out, "head"),
+        Take(s) => string.push(mut out, "head_take\(s)"),
+        Step(s) => string.push(mut out, "step\(s)"),
+        Flush => string.push(mut out, "flush"),
+        Poisoned => string.push(mut out, "poison"),
+        PoisonExit => string.push(mut out, "poison_exit"),
+        Crash => string.push(mut out, "crash"),
+    }
+}
+
+pub fn machine(mutant: Mutant, scenario: Scenario) -> explore.Machine[State, Act, Law] {
+    let cfg = config(scenario)
+    let n = list.len(cfg.reqs)
+    let ng = list.len(cfg.groups)
+    let mut per_req: List[u64] = list.new()
+    let mut client: List[Status] = list.new()
+    for _ in 0 .. n {
+        list.push(mut per_req, 0)
+        list.push(mut client, Unsent)
+    }
+    let mut per_group: List[u64] = list.new()
+    for _ in 0 .. ng {
+        list.push(mut per_group, 0)
+    }
+    let mut per_session: List[u64] = list.new()
+    let mut sessq: List[List[Frame]] = list.new()
+    for _ in 0 .. cfg.sessions {
+        list.push(mut per_session, 0)
+        list.push(mut sessq, list.new())
+    }
+    let init = State(
+        mutant: mutant,
+        scenario: scenario,
+        dur: [(0, NONE, None, None), (0, NONE, None, None)],
+        durrep: [(None, None), (None, None), (None, None), (None, None)],
+        eff: [0, 0, 0, 0],
+        vol: list.new(),
+        ver: 0,
+        dver: 0,
+        poisoned: false,
+        inbox: list.new(),
+        workers: [None, None],
+        queues: [list.new(), list.new()],
+        lastrel: 0,
+        relq: list.new(),
+        base: 0,
+        sessq: take sessq,
+        fwd: clone(per_session),
+        lastv: clone(per_session),
+        client: take client,
+        resends: per_req,
+        crashes: 0,
+        poisons: 0,
+        epoch: 0,
+        admitted: 0,
+        owed: per_session,
+        sent: clone(per_group),
+        rows: clone(per_group),
+        lost: per_group,
+    )
+    explore.Machine(init: init, expand: expand, marks: marks, show: show)
+}

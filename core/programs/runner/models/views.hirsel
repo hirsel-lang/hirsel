@@ -1,0 +1,400 @@
+// RUNNER-SPEC L55-L57 shared views and publisher order.
+//
+// A view is keyed by (entry, args, caller); sessions of one caller share its image and
+// its re-runs. A re-run that changes rows or value sends the new image to every session
+// still in budget, ends sessions whose budget the new image exceeds, and marks bounced
+// sessions due for a repair. A round stages every view, fences each writer that read old
+// content once, advances R once, then offers. Writers hold a version-1 unit and check it
+// against their fence at every cut of the round.
+//
+//   L55 a session never receives a view computed for another caller;
+//   L56 at every cut a writer accepts exactly when R is 1 or it was never fenced, no
+//       session is fenced twice, R advances once after every view is staged, and offers
+//       follow R;
+//   L57 a view whose value did not change still fences its writers.
+
+pub type Mutant: key =
+    Rules
+    | PerViewRoundAdvance
+    | FenceTwice
+    | SkipFenceWhenEqual
+    | SharedAcrossCallers
+
+pub type Law: key = L55 | L56 | L57
+
+pub type Fault: key = CrossCaller | Stale | FencedTwice | OfferedEarly | EarlyAdvance
+
+type Image: key {
+    rows: List[String],
+    value: String,
+    reads: u64
+}
+
+type Session {
+    name: String,
+    budget: u64,
+    due: bool,
+    image: Image,
+    ended: bool
+}
+
+type Shared {
+    key: (String, String, String),
+    image: Image,
+    sessions: List[Session],
+    ended: bool
+}
+
+type Store {
+    mutant: Mutant,
+    live: List[Shared],
+    runs: u64,
+    encodes: u64
+}
+
+type Sent = List[(String, (List[String], String))]
+
+fn image(take rows: List[String], take value: String, reads: u64) -> Image {
+    Image(rows: take rows, value: take value, reads: reads)
+}
+
+fn subscribe(
+    mut m: Store,
+    entry: String,
+    args: String,
+    caller: String,
+    session: String,
+    budget: u64,
+    compute: Image,
+) -> u64 {
+    let key = (
+        clone(entry),
+        clone(args),
+        if m.mutant == SharedAcrossCallers {
+            ""
+        } else {
+            clone(caller)
+        },
+    )
+    let mut at = list.len(m.live)
+    for i in 0 .. list.len(m.live) {
+        if m.live[i].key == key {
+            at = i
+        }
+    }
+    if at == list.len(m.live) || m.live[at].ended {
+        let fresh = Shared(
+            key: clone(key),
+            image: clone(compute),
+            sessions: list.new(),
+            ended: false,
+        )
+        if at == list.len(m.live) {
+            list.push(mut m.live, take fresh)
+        } else {
+            m.live[at] = take fresh
+        }
+        m.runs += 1
+    }
+    let entry = Session(
+        name: clone(session),
+        budget: budget,
+        due: false,
+        image: clone(m.live[at].image),
+        ended: false,
+    )
+    list.push(mut m.live[at].sessions, take entry)
+    at
+}
+
+fn rerun(mut m: Store, at: u64, new: Image, bounced: List[String]) -> Sent {
+    let old = clone(m.live[at].image)
+    m.runs += 1
+    m.live[at].image = clone(new)
+    let payload = if new.value != old.value {
+        clone(new.value)
+    } else {
+        ""
+    }
+    let changed = old.rows != new.rows || payload != ""
+    if changed {
+        m.encodes += 1
+    }
+    let mut sent: Sent = list.new()
+    for i in 0 .. list.len(m.live[at].sessions) {
+        let s = clone(m.live[at].sessions[i])
+        if new.reads > s.budget {
+            m.live[at].sessions[i].ended = true
+            continue
+        }
+        if s.due || !changed {
+            continue
+        }
+        if names_has(bounced, s.name) {
+            m.live[at].sessions[i].due = true
+            continue
+        }
+        m.live[at].sessions[i].image = clone(new)
+        list.push(mut sent, (clone(s.name), (clone(new.rows), clone(payload))))
+    }
+    take sent
+}
+
+fn repair(mut m: Store, at: u64, session: String) -> Option[Image] {
+    let i = find(m.live[at], session)
+    let s = clone(m.live[at].sessions[i])
+    if !s.due || s.ended {
+        return None
+    }
+    m.live[at].sessions[i].due = false
+    m.live[at].sessions[i].image = clone(m.live[at].image)
+    Some(clone(m.live[at].image))
+}
+
+fn find(v: Shared, session: String) -> u64 {
+    for i in 0 .. list.len(v.sessions) {
+        if v.sessions[i].name == session {
+            return i
+        }
+    }
+    fail("no session \(session)")
+}
+
+fn names_has(names: List[String], name: String) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+fn views(mutant: Mutant) -> Store {
+    Store(mutant: mutant, live: list.new(), runs: 0, encodes: 0)
+}
+
+fn shared_view_once(mutant: Mutant) -> Option[(Law, Fault)] {
+    let mut m = views(mutant)
+    let one = image(["alice row"], "one", 100)
+    let other = image(["bob row"], "one", 100)
+    let next = image(["alice next"], "next", 140)
+    let v = subscribe(mut m, "query_as", "7", "alice", "alice", 120, clone(one))
+    let b = subscribe(mut m, "query_as", "7", "bob", "bob", 150, clone(other))
+    if m.live[b].sessions[find(m.live[b], "bob")].image != other {
+        return Some((L55, CrossCaller))
+    }
+    let same = subscribe(mut m, "query_as", "7", "alice", "carol", 150, clone(one))
+    let roomy = subscribe(mut m, "query_as", "7", "alice", "dana", 150, clone(one))
+    assert(v == same && same == roomy && m.runs == 2)
+    let sent = rerun(mut m, v, clone(next), list.new())
+    assert(m.runs == 3 && m.encodes == 1)
+    assert(sent == [("carol", (["alice next"], "next")), ("dana", (["alice next"], "next"))])
+    let alice = clone(m.live[v].sessions[find(m.live[v], "alice")])
+    assert(alice.ended && alice.image == one)
+
+    let mut m = views(mutant)
+    let v = subscribe(mut m, "query", "7", "", "alice", 150, clone(one))
+    let _ = rerun(mut m, v, image(["second row"], "two", 100), ["alice"])
+    assert(m.live[v].sessions[find(m.live[v], "alice")].due)
+    let empty = image(list.new(), "zero", 100)
+    assert(list.is_empty(rerun(mut m, v, clone(empty), list.new())))
+    let joined = subscribe(mut m, "query", "7", "", "dana", 150, clone(one))
+    assert(joined == v && m.live[v].sessions[find(m.live[v], "dana")].image == empty && m.runs == 3)
+    assert(repair(mut m, v, "alice") == Some(clone(empty)))
+    assert(repair(mut m, v, "alice") == None)
+    m.live[v].ended = true
+    let runs = m.runs
+    let _ = subscribe(mut m, "query", "7", "", "eve", 150, clone(empty))
+    assert(m.runs == runs + 1)
+    None
+}
+
+type Hit {
+    name: String,
+    sessions: List[String],
+    read_hit: bool,
+    equal: bool,
+    offer: bool
+}
+
+type Step = Stage(String) | Fence(String) | Publish | Offer(String)
+
+fn hit(take name: String, take sessions: List[String]) -> Hit {
+    Hit(name: take name, sessions: take sessions, read_hit: true, equal: false, offer: true)
+}
+
+fn fence(h: Hit, mut visited: List[String], mutant: Mutant, mut out: List[Step]) {
+    if !h.read_hit || (h.equal && mutant == SkipFenceWhenEqual) {
+        return
+    }
+    for s in h.sessions {
+        let seen = names_has(visited, s)
+        if !seen || mutant == FenceTwice {
+            if !seen {
+                list.push(mut visited, clone(s))
+            }
+            list.push(mut out, Fence(clone(s)))
+        }
+    }
+}
+
+fn steps(hits: List[Hit], mutant: Mutant) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    let mut visited: List[String] = list.new()
+    for h in hits {
+        list.push(mut out, Stage(clone(h.name)))
+        if mutant == PerViewRoundAdvance {
+            fence(h, mut visited, mutant, mut out)
+            list.push(mut out, Publish)
+        }
+    }
+    if mutant != PerViewRoundAdvance {
+        for h in hits {
+            fence(h, mut visited, mutant, mut out)
+        }
+        list.push(mut out, Publish)
+    }
+    for h in hits {
+        if h.offer {
+            list.push(mut out, Offer(clone(h.name)))
+        }
+    }
+    take out
+}
+
+// Writer loads do not change the round, so checking every writer at every cut covers
+// every product of writer cuts.
+fn schedules(
+    hits: List[Hit],
+    mutant: Mutant,
+    fenced: List[String],
+    law: Law,
+) -> Option[(Law, Fault)] {
+    let plan = steps(hits, mutant)
+    let mut sessions: List[String] = list.new()
+    for h in hits {
+        for s in h.sessions {
+            if !names_has(sessions, s) {
+                list.push(mut sessions, clone(s))
+            }
+        }
+    }
+    let mut fences: List[(u64, u64)] = list.new()
+    let mut count: List[u64] = list.new()
+    for _ in sessions {
+        list.push(mut fences, (1, 1))
+        list.push(mut count, 0)
+    }
+    let mut r = 1u64
+    let mut staged = 0u64
+    let mut publishes = 0u64
+    let mut early = false
+    let mut offers: List[String] = list.new()
+    for index in 0 .. list.len(plan) + 1 {
+        for i in 0 .. list.len(sessions) {
+            let (prior, latest) = fences[i]
+            let passed = 1
+                >= (
+                    if latest <= r {
+                        latest
+                    } else {
+                        prior
+                    }
+                )
+            if passed != (r == 1 || !names_has(fenced, sessions[i])) {
+                return Some((law, Stale))
+            }
+        }
+        if index == list.len(plan) {
+            break
+        }
+        match plan[index] {
+            Stage(_) => {
+                staged += 1
+            },
+            Fence(s) => {
+                let mut i = 0u64
+                while sessions[i] != s {
+                    i += 1
+                }
+                count[i] += 1
+                if count[i] > 1 {
+                    return Some((law, FencedTwice))
+                }
+                fences[i] = (fences[i].1, 2)
+            },
+            Publish => {
+                if publishes > 0 || staged != list.len(hits) {
+                    early = true
+                }
+                r = 2
+                publishes += 1
+            },
+            Offer(n) => {
+                if r != 2 {
+                    return Some((law, OfferedEarly))
+                }
+                list.push(mut offers, clone(n))
+            },
+        }
+    }
+    let mut offered: List[String] = list.new()
+    for h in hits {
+        if h.offer {
+            list.push(mut offered, clone(h.name))
+        }
+    }
+    assert(offers == offered)
+    if early {
+        return Some((law, EarlyAdvance))
+    }
+    assert(publishes == 1)
+    for i in 0 .. list.len(sessions) {
+        assert((count[i] > 0) == names_has(fenced, sessions[i]))
+    }
+    None
+}
+
+fn value_elided(mutant: Mutant) -> Option[(Law, Fault)] {
+    let mut m = views(mutant)
+    let v = subscribe(mut m, "count", "7", "", "alice", 100, image(list.new(), "2", 100))
+    let _ = subscribe(mut m, "count", "7", "", "bob", 100, image(list.new(), "2", 100))
+    assert(list.is_empty(rerun(mut m, v, image(list.new(), "2", 100), list.new())))
+    assert(rerun(mut m, v, image(list.new(), "3", 100), ["bob"]) == [("alice", (list.new(), "3"))])
+    assert(list.is_empty(rerun(mut m, v, image(list.new(), "3", 100), list.new())))
+    assert(repair(mut m, v, "bob") == Some(image(list.new(), "3", 100)))
+    let u = subscribe(mut m, "unit", "", "", "alice", 100, image(["old"], "", 100))
+    assert(rerun(mut m, u, image(["new"], "", 100), list.new()) == [("alice", (["new"], ""))])
+    let equal = Hit(
+        name: "count",
+        sessions: ["alice", "bob"],
+        read_hit: true,
+        equal: true,
+        offer: false,
+    )
+    schedules([equal], mutant, ["alice", "bob"], L57)
+}
+
+// The first law the views break under `mutant`, with what broke it.
+pub fn check(mutant: Mutant) -> Option[(Law, Fault)] {
+    if let Some(f) = shared_view_once(mutant) {
+        return Some(f)
+    }
+    let cover = Hit(name: "Cover", sessions: ["s4"], read_hit: false, equal: false, offer: true)
+    let round: List[Hit] = [hit("V", ["s1", "s2"]), hit("W", ["s1", "s3"]), cover]
+    if let Some(f) = schedules(round, mutant, ["s1", "s2", "s3"], L56) {
+        return Some(f)
+    }
+    if let Some(f) = value_elided(mutant) {
+        return Some(f)
+    }
+    // A failed read fences its writer like a successful one; an unaffected view does not.
+    let unaffected = Hit(
+        name: "unaffected",
+        sessions: ["s2"],
+        read_hit: false,
+        equal: false,
+        offer: true,
+    )
+    schedules([hit("changes", ["s1"]), unaffected], mutant, ["s1"], L56)
+}

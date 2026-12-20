@@ -1,0 +1,645 @@
+// RUNNER-SPEC v2.5 subscription model: two sessions, queue budgets, Reset, Ended, restart
+// and branches.
+//
+// Every interleaving of main commits in any order, a commit on a fork and its adopt into
+// main, journal flushes, the head's pushes of durable versions, publisher rounds, Subscribe
+// from either session at any time, the wire delivering each session's queued frames (a slow
+// reader is a session whose frames are not delivered), Reset handling, and at most one
+// crash followed by reopen and resume.
+//
+// Store keys are perm, row0 and row1. Q1 reads perm and, when allowed, covers row0 and
+// row1. Qf reads row1 and faults when row1 is 2. Main commits are revoke, grant, w0
+// (row0 = 1), call (row1 = 2, session 0's call with its Outcome) and adopt (row0 = 3 from
+// the fork's fw). A session's queue holds at most B rows; past that it is Reset, which
+// carries the dropped frames' outcomes, and the client re-subscribes. A restarted publisher
+// starts at the durable version; a resume token from the earlier open is Foreign, so the
+// session gets Reset.
+//
+//   K1 after every frame at version u each live client cache equals its query run from
+//      scratch over main at u;
+//   K2 frame versions a client receives never decrease within one connection;
+//   K3 at a crash no sent version exceeds the durable version;
+//   K4 the Outcome is in the first frame to session 0 at a version >= its commit, never
+//      earlier;
+//   K5 in a terminal state a durable call's Outcome was delivered and every live cache
+//      equals its query at the final version;
+//   K6 a session's queue never holds more than B rows;
+//   K7 a fault in Qf ends only Qf;
+//   K8 at most one Outcome per send.
+
+pub type Mutant: key =
+    Rules
+    | SubscribeAtLatest
+    | SharedCache
+    | FaultEndsSession
+    | UnboundedQueue
+    | ResetDropsOutcomes
+    | ResumeForeignAsEmpty
+    | ReleaseForkCommits
+    | OutcomeNever
+    | RerunWithoutRetract
+    | OutcomeRepeated
+
+pub type Scenario: key = MainTwoSessions | RestartResume | BranchAdopt | OutcomeOnly
+
+pub type Law: key = K1 | K2 | K3 | K4 | K5 | K6 | K7 | K8
+
+const REVOKE: u64 = 0
+
+const GRANT: u64 = 1
+
+const W0: u64 = 2
+
+const CALL: u64 = 3
+
+const ADOPT: u64 = 4
+
+const FW: u64 = 5
+
+const PERM: u64 = 0
+
+const ROW0: u64 = 1
+
+const ROW1: u64 = 2
+
+const Q1: u64 = 0
+
+const QF: u64 = 1
+
+const B: u64 = 2
+
+type Rows = List[(u64, u64)]
+
+pub type Slot: key = Unsubscribed | Gone | Live(Rows, u64, u64)
+
+pub type Cache: key = Want | Asked | Ended | Cached(Rows)
+
+// A batch (or a Reset when `reset`) at version u with ((subscription, key), value) rows,
+// whether it carries the Outcome, and the subscriptions it ends.
+type Frame: key {
+    reset: bool,
+    u: u64,
+    rows: List[((u64, u64), Option[u64])],
+    outs: bool,
+    ended: List[u64]
+}
+
+pub type State: key {
+    mutant: Mutant,
+    scenario: Scenario,
+    order: List[u64],
+    fork: bool,
+    durable: u64,
+    pushed: u64,
+    base: u64,
+    subs: List[Slot],
+    queues: List[List[Frame]],
+    caches: List[Cache],
+    clast: List[u64],
+    outv: Option[u64],
+    crashed: bool,
+    conn: u64,
+    pend_out: bool
+}
+
+pub type Act: key = Commit(u64) | Fork | Flush | Push | Round | Subscribe(u64) | Wire(u64) | Crash
+
+fn main_commits(s: Scenario) -> List[u64] {
+    match s {
+        MainTwoSessions => [REVOKE, GRANT, W0, CALL],
+        RestartResume => [REVOKE, W0, CALL],
+        BranchAdopt => [W0, CALL, ADOPT],
+        OutcomeOnly => [W0, CALL],
+    }
+}
+
+// (session, query) of each subscription.
+fn subscriptions(s: Scenario) -> List[(u64, u64)] {
+    match s {
+        MainTwoSessions | RestartResume => [(0, Q1), (0, QF), (1, Q1)],
+        BranchAdopt => [(0, Q1), (1, Q1)],
+        OutcomeOnly => [(1, Q1)],
+    }
+}
+
+fn op(c: u64) -> (u64, u64) {
+    match c {
+        0 => (PERM, 0),
+        1 => (PERM, 1),
+        2 => (ROW0, 1),
+        3 => (ROW1, 2),
+        _ => (ROW0, 3),
+    }
+}
+
+// Main's store after the first k commits; the reference skips a fork's write.
+fn snap(order: List[u64], k: u64, reference: bool) -> List[u64] {
+    let mut s: List[u64] = [1, 0, 0]
+    for i in 0 .. k {
+        if !(reference && order[i] == FW) {
+            let (key, value) = op(order[i])
+            s[key] = value
+        }
+    }
+    take s
+}
+
+// (result, read set, cover) as key bitmasks, or None for a fault.
+fn query(q: u64, s: List[u64]) -> Option[(Rows, u64, u64)] {
+    if q == Q1 {
+        if s[PERM] == 0 {
+            return Some((list.new(), 1 << PERM, 0))
+        }
+        return Some(([(ROW0, s[ROW0]), (ROW1, s[ROW1])], 1 << PERM, (1 << ROW0) | (1 << ROW1)))
+    }
+    if s[ROW1] == 2 {
+        return None
+    }
+    Some(([(ROW1, s[ROW1])], 1 << ROW1, 0))
+}
+
+fn vcall(order: List[u64]) -> Option[u64] {
+    for i in 0 .. list.len(order) {
+        if order[i] == CALL {
+            return Some(i + 1)
+        }
+    }
+    None
+}
+
+fn lookup(rows: Rows, k: u64) -> Option[u64] {
+    for (key, value) in rows {
+        if key == k {
+            return Some(value)
+        }
+    }
+    None
+}
+
+// Sets k to v, or removes k for None, keeping the rows sorted by key.
+fn put(mut rows: Rows, k: u64, v: Option[u64]) {
+    let mut out: Rows = list.new()
+    let mut placed = false
+    for (key, value) in rows {
+        if key == k {
+            continue
+        }
+        if !placed && key > k {
+            if let Some(x) = v {
+                list.push(mut out, (k, x))
+            }
+            placed = true
+        }
+        list.push(mut out, (key, value))
+    }
+    if !placed {
+        if let Some(x) = v {
+            list.push(mut out, (k, x))
+        }
+    }
+    rows = take out
+}
+
+fn sort_rows(mut rows: List[((u64, u64), Option[u64])]) {
+    let mut out: List[((u64, u64), Option[u64])] = list.new()
+    for row in rows {
+        let mut i = 0u64
+        while i < list.len(out)
+            && (out[i].0.0 < row.0.0 || (out[i].0.0 == row.0.0 && out[i].0.1 < row.0.1)) {
+            i += 1
+        }
+        list.insert(mut out, i, clone(row))
+    }
+    rows = take out
+}
+
+fn queued(q: List[Frame]) -> u64 {
+    let mut n = 0u64
+    for f in q {
+        if !f.reset {
+            n += list.len(f.rows)
+        }
+    }
+    n
+}
+
+fn any_outs(q: List[Frame]) -> bool {
+    for f in q {
+        if f.outs {
+            return true
+        }
+    }
+    false
+}
+
+fn live(s: Slot) -> bool {
+    match s {
+        Live(_, _, _) => true,
+        _ => false,
+    }
+}
+
+fn start(mutant: Mutant, scenario: Scenario) -> State {
+    let n = list.len(subscriptions(scenario))
+    let mut subs: List[Slot] = list.new()
+    let mut caches: List[Cache] = list.new()
+    for _ in 0 .. n {
+        list.push(mut subs, Unsubscribed)
+        list.push(mut caches, Want)
+    }
+    State(
+        mutant: mutant,
+        scenario: scenario,
+        order: list.new(),
+        fork: scenario != BranchAdopt,
+        durable: 0,
+        pushed: 0,
+        base: 0,
+        subs: take subs,
+        queues: [list.new(), list.new()],
+        caches: take caches,
+        clast: [0, 0],
+        outv: None,
+        crashed: scenario == MainTwoSessions || scenario == OutcomeOnly,
+        conn: 0,
+        pend_out: false,
+    )
+}
+
+fn round(st: State, subs_of: List[(u64, u64)], vc: Option[u64]) -> State {
+    let mutant = st.mutant
+    let u = st.pushed
+    let old = snap(st.order, st.base, false)
+    let new = snap(st.order, u, false)
+    let mut changed = 0u64
+    for k in 0u64 .. 3 {
+        if new[k] != old[k] {
+            changed = changed | (1 << k)
+        }
+    }
+    let mut n = clone(st)
+    let mut rows: List[List[((u64, u64), Option[u64])]] = [list.new(), list.new()]
+    let mut outs = [false, false]
+    let mut ended: List[List[u64]] = [list.new(), list.new()]
+    for idx in 0 .. list.len(subs_of) {
+        let (se, q) = subs_of[idx]
+        let Live(result, rs, cover) = clone(st.subs[idx]) else {
+            continue
+        }
+        if changed & rs != 0 {
+            let Some((fresh, frs, fcover)) = query(q, new) else {
+                n.subs[idx] = Gone
+                list.push(mut ended[se], idx)
+                if mutant == FaultEndsSession {
+                    for j in 0 .. list.len(subs_of) {
+                        if subs_of[j].0 == se && live(n.subs[j]) {
+                            n.subs[j] = Gone
+                            list.push(mut ended[se], j)
+                        }
+                    }
+                }
+                continue
+            }
+            for (k, _) in result {
+                if lookup(fresh, k) == None && mutant != RerunWithoutRetract {
+                    list.push(mut rows[se], ((idx, k), None))
+                }
+            }
+            for (k, v) in fresh {
+                if lookup(result, k) != Some(v) {
+                    list.push(mut rows[se], ((idx, k), Some(v)))
+                }
+            }
+            n.subs[idx] = Live(take fresh, frs, fcover)
+        } else {
+            let hit = changed & cover
+            let mut kept = clone(result)
+            for k in 0u64 .. 3 {
+                if hit & (1 << k) != 0 {
+                    list.push(mut rows[se], ((idx, k), Some(new[k])))
+                    put(mut kept, k, Some(new[k]))
+                }
+            }
+            if mutant != SharedCache {
+                n.subs[idx] = Live(take kept, rs, cover)
+            }
+        }
+    }
+    if let Some(c) = vc {
+        if mutant == OutcomeRepeated && c <= u {
+            outs[0] = true
+        }
+        if mutant != OutcomeNever && st.base < c && c <= u {
+            outs[0] = true
+        }
+    }
+    if mutant != OutcomeNever && st.pend_out {
+        outs[0] = true
+    }
+    for se in 0u64 .. 2 {
+        if list.is_empty(rows[se]) && !outs[se] && list.is_empty(ended[se]) {
+            continue
+        }
+        if queued(n.queues[se]) + list.len(rows[se]) > B && mutant != UnboundedQueue {
+            let keep = outs[se] || (mutant != ResetDropsOutcomes && any_outs(n.queues[se]))
+            n.queues[
+                se
+            ] = [Frame(reset: true, u: u, rows: list.new(), outs: keep, ended: list.new())]
+            for j in 0 .. list.len(subs_of) {
+                if subs_of[j].0 == se && live(n.subs[j]) {
+                    n.subs[j] = Unsubscribed
+                }
+            }
+        } else {
+            sort_rows(mut rows[se])
+            let f = Frame(
+                reset: false,
+                u: u,
+                rows: clone(rows[se]),
+                outs: outs[se],
+                ended: clone(ended[se]),
+            )
+            list.push(mut n.queues[se], take f)
+        }
+    }
+    n.base = u
+    n.pend_out = false
+    take n
+}
+
+fn subscribe(st: State, subs_of: List[(u64, u64)], idx: u64) -> State {
+    let (se, q) = subs_of[idx]
+    let at = if st.mutant == SubscribeAtLatest {
+        st.pushed
+    } else {
+        st.base
+    }
+    let mut r = query(q, snap(st.order, at, false))
+    if st.mutant == SharedCache {
+        for j in 0 .. list.len(subs_of) {
+            if j != idx && subs_of[j].1 == q {
+                if let Live(result, rs, cover) = st.subs[j] {
+                    r = Some((clone(result), rs, cover))
+                    break
+                }
+            }
+        }
+    }
+    let mut n = clone(st)
+    match r {
+        None => {
+            n.subs[idx] = Gone
+            let mut ended: List[u64] = list.new()
+            list.push(mut ended, idx)
+            list.push(
+                mut n.queues[se],
+                Frame(reset: false, u: st.base, rows: list.new(), outs: false, ended: take ended),
+            )
+        },
+        Some((result, rs, cover)) => {
+            let mut rows: List[((u64, u64), Option[u64])] = list.new()
+            for (k, v) in result {
+                list.push(mut rows, ((idx, k), Some(v)))
+            }
+            n.subs[idx] = Live(clone(result), rs, cover)
+            if queued(n.queues[se]) + list.len(rows) > B && st.mutant != UnboundedQueue {
+                let keep = any_outs(n.queues[se])
+                n.queues[
+                    se
+                ] = [
+                    Frame(reset: true, u: st.base, rows: list.new(), outs: keep, ended: list.new()),
+                ]
+                for j in 0 .. list.len(subs_of) {
+                    if subs_of[j].0 == se && live(n.subs[j]) {
+                        n.subs[j] = Unsubscribed
+                    }
+                }
+            } else {
+                list.push(
+                    mut n.queues[se],
+                    Frame(
+                        reset: false,
+                        u: st.base,
+                        rows: take rows,
+                        outs: false,
+                        ended: list.new(),
+                    ),
+                )
+            }
+        },
+    }
+    n.caches[idx] = Asked
+    take n
+}
+
+// Delivers session se's first frame, or names the law it breaks.
+fn wire(st: State, subs_of: List[(u64, u64)], vc: Option[u64], se: u64) -> Result[State, Law] {
+    let f = clone(st.queues[se][0])
+    if f.u < st.clast[se] {
+        return Error(K2)
+    }
+    let mut n = clone(st)
+    if f.outs && se == 0 {
+        if let Some(c) = vc {
+            if f.u < c {
+                return Error(K4)
+            }
+        }
+        if st.outv != None {
+            return Error(K8)
+        }
+        n.outv = Some(f.u)
+    }
+    if f.reset {
+        for idx in 0 .. list.len(subs_of) {
+            if subs_of[idx].0 == se && n.caches[idx] != Ended {
+                n.caches[idx] = Want
+            }
+        }
+    } else {
+        for idx in f.ended {
+            n.caches[idx] = Ended
+        }
+        for ((idx, k), v) in f.rows {
+            if n.caches[idx] != Ended {
+                let mut d = match clone(n.caches[idx]) {
+                    Cached(rows) => clone(rows),
+                    _ => list.new(),
+                }
+                put(mut d, k, v)
+                n.caches[idx] = Cached(take d)
+            }
+        }
+    }
+    if let Some(c) = vc {
+        if se == 0 && n.outv == None && f.u >= c && c <= st.pushed && !f.reset && st.conn == 0 {
+            return Error(K4)
+        }
+    }
+    let main = snap(st.order, f.u, true)
+    for idx in 0 .. list.len(subs_of) {
+        let (s, q) = subs_of[idx]
+        if s != se {
+            continue
+        }
+        if let Cached(c) = n.caches[idx] {
+            let Some((want, _, _)) = query(q, main) else {
+                return Error(K1)
+            }
+            if c != want {
+                return Error(K1)
+            }
+        }
+    }
+    let _ = list.remove(mut n.queues[se], 0)
+    n.clast[se] = f.u
+    Ok(take n)
+}
+
+fn crash(st: State, subs_of: List[(u64, u64)]) -> State {
+    let mut n = clone(st)
+    let mut order: List[u64] = list.new()
+    for i in 0 .. st.durable {
+        list.push(mut order, st.order[i])
+    }
+    n.pend_out = vcall(order) != None && st.outv == None && st.mutant != OutcomeNever
+    let s = snap(order, st.durable, false)
+    for idx in 0 .. list.len(subs_of) {
+        let c = clone(st.caches[idx])
+        if st.mutant == ResumeForeignAsEmpty {
+            n.subs[idx] = match c {
+                Cached(rows) => match query(subs_of[idx].1, s) {
+                    Some((_, rs, cover)) => Live(clone(rows), rs, cover),
+                    None => Live(clone(rows), 0, 0),
+                },
+                Ended => Gone,
+                _ => Unsubscribed,
+            }
+        } else if c == Ended {
+            n.subs[idx] = Gone
+        } else {
+            n.subs[idx] = Unsubscribed
+            n.caches[idx] = Want
+        }
+    }
+    n.order = take order
+    n.pushed = st.durable
+    n.base = st.durable
+    n.queues = [list.new(), list.new()]
+    n.clast = [st.durable, st.durable]
+    n.crashed = true
+    n.conn += 1
+    take n
+}
+
+fn terminal(st: State, subs_of: List[(u64, u64)], vc: Option[u64]) -> Option[Law] {
+    if vc != None && st.outv == None {
+        return Some(K5)
+    }
+    let fin = snap(st.order, list.len(st.order), true)
+    for idx in 0 .. list.len(subs_of) {
+        let q = subs_of[idx].1
+        match st.caches[idx] {
+            Cached(c) => {
+                let Some((want, _, _)) = query(q, fin) else {
+                    return Some(K5)
+                }
+                if c != want {
+                    return Some(K5)
+                }
+            },
+            Ended => if q == Q1 && query(q, fin) != None {
+                return Some(K7)
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+fn expand(st: State, mut out: List[(Act, State)]) -> Option[Law] {
+    for se in 0u64 .. 2 {
+        if queued(st.queues[se]) > B {
+            return Some(K6)
+        }
+    }
+    let main = main_commits(st.scenario)
+    let subs_of = subscriptions(st.scenario)
+    for c in main {
+        if list.contains(st.order, c) || (c == ADOPT && !st.fork) {
+            continue
+        }
+        let mut n = clone(st)
+        list.push(mut n.order, c)
+        list.push(mut out, (Commit(c), take n))
+    }
+    if !st.fork && list.contains(main, ADOPT) {
+        let mut n = clone(st)
+        if st.mutant == ReleaseForkCommits && !list.contains(st.order, FW) {
+            list.push(mut n.order, FW)
+        }
+        n.fork = true
+        list.push(mut out, (Fork, take n))
+    }
+    if st.durable < list.len(st.order) {
+        let mut n = clone(st)
+        n.durable += 1
+        list.push(mut out, (Flush, take n))
+    }
+    if st.durable > st.pushed {
+        let mut n = clone(st)
+        n.pushed = st.durable
+        list.push(mut out, (Push, take n))
+    }
+    let vc = vcall(st.order)
+    if st.pushed > st.base || st.pend_out {
+        list.push(mut out, (Round, round(st, subs_of, vc)))
+    }
+    for idx in 0 .. list.len(subs_of) {
+        if st.caches[idx] == Want && st.subs[idx] == Unsubscribed {
+            list.push(mut out, (Subscribe(idx), subscribe(st, subs_of, idx)))
+        }
+    }
+    for se in 0u64 .. 2 {
+        if list.is_empty(st.queues[se]) {
+            continue
+        }
+        match wire(st, subs_of, vc, se) {
+            Ok(n) => list.push(mut out, (Wire(se), n)),
+            Error(law) => return Some(law),
+        }
+    }
+    if list.is_empty(out) {
+        if let Some(law) = terminal(st, subs_of, vc) {
+            return Some(law)
+        }
+    }
+    if !st.crashed {
+        if st.clast[0] > st.durable || st.clast[1] > st.durable {
+            return Some(K3)
+        }
+        list.push(mut out, (Crash, crash(st, subs_of)))
+    }
+    None
+}
+
+fn marks(_: State, _: Act, _: State) -> u64 {
+    0
+}
+
+fn show(a: Act, mut out: String) {
+    match a {
+        Commit(c) => string.push(mut out, ["revoke", "grant", "w0", "call", "adopt", "fw"][c]),
+        Fork => string.push(mut out, "fw"),
+        Flush => string.push(mut out, "flush"),
+        Push => string.push(mut out, "push"),
+        Round => string.push(mut out, "round"),
+        Subscribe(i) => string.push(mut out, "subscribe\(i)"),
+        Wire(s) => string.push(mut out, "wire\(s)"),
+        Crash => string.push(mut out, "crash"),
+    }
+}
+
+pub fn machine(mutant: Mutant, scenario: Scenario) -> explore.Machine[State, Act, Law] {
+    explore.Machine(init: start(mutant, scenario), expand: expand, marks: marks, show: show)
+}

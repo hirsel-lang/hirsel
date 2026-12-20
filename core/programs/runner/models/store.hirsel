@@ -1,0 +1,1083 @@
+// RUNNER-SPEC S7 stream recovery against the store's request admission (v22.4 client).
+//
+// Admission answers a request at position p from the latest bound position, the trimmed
+// history, the retained (digest, reply) of untrimmed positions and the live reservation.
+//
+// Raw clients retain p, one request number r and its sends. The store retains one latest
+// answer with its digest. Up to R requests, S sends each, one crash and one store reopen;
+// the network may refuse, reorder or lose sends and responses.
+//   H a raw client never sends past latest + 1;
+//   I a client accepts only its own request's reply, or Superseded for a position its
+//     request ran at;
+//   M a request never mismatches its own binding;
+//   Q the correct client never sees RequestMismatch or HistoryUnavailable;
+//   B a commit keeps its request digest and a bound position is never re-bound;
+//   S7 a reopen drops volatile reservations.
+//
+// The ordered window lets the client allocate and send a suffix while the journal is
+// empty. Only publication adds a position, H3 releases durable replies in order, and a
+// reopen keeps the durable prefix. The fence writer and mixed queue cover a writer's
+// credit across an ownership fence and a queue's fates across process cuts.
+
+pub type Mutant: key =
+    Rules
+    | CompareAfterDuplicate
+    | UncheckedJoin
+    | DigestIncludesDeadline
+    | DigestDroppedOnReply
+    | MismatchMutates
+    | ReservationSurvivesReopen
+    | SupersededBelowLatest
+    | ReleaseBeforeSync
+
+pub type Decision[
+    Y: key,
+]: key =
+    Rejected(Option[u64])
+    | HistoryUnavailable
+    | Duplicate(Y)
+    | RequestMismatch
+    | Joined
+    | Admitted
+
+const R: u64 = 3
+
+const S: u64 = 2
+
+const CRASHES: u64 = 1
+
+const REOPENS: u64 = 1
+
+// Positions below `trimmed` have no history. `retained` holds (p, stored digest, reply)
+// and `worker` the live reservation's digest.
+pub fn admission[D: key, Y: key](
+    mutant: Mutant,
+    latest: Option[u64],
+    trimmed: u64,
+    retained: List[(u64, Option[D], Y)],
+    worker: Option[D],
+    p: u64,
+    digest: D,
+    bound: bool,
+) -> Decision[Y] {
+    if p < trimmed {
+        return if mutant == SupersededBelowLatest {
+            Rejected(latest)
+        } else {
+            HistoryUnavailable
+        }
+    }
+    for (q, expected, reply) in retained {
+        if q == p {
+            let same = match expected {
+                Some(e) => e == digest,
+                None => mutant == DigestDroppedOnReply,
+            }
+            return if same || mutant == CompareAfterDuplicate {
+                Duplicate(clone(reply))
+            } else {
+                RequestMismatch
+            }
+        }
+    }
+    let next = match latest {
+        Some(l) => l + 1,
+        None => 0,
+    }
+    if p != next {
+        return if bound {
+            Rejected(latest)
+        } else {
+            HistoryUnavailable
+        }
+    }
+    if let Some(w) = worker {
+        return if w != digest && mutant != UncheckedJoin {
+            RequestMismatch
+        } else {
+            Joined
+        }
+    }
+    Admitted
+}
+
+pub type Client: key = Correct | ReuseWhileLive | RecoverNewBytes | NoDirectory | AdvanceOnRefusal
+
+pub type Law: key = H | I | M | Q | B | S7
+
+const REFUSED: u64 = 0
+
+const RETURNED: u64 = 1
+
+const MISMATCHED: u64 = 2
+
+const UNAVAILABLE: u64 = 3
+
+const SUPERSEDED: u64 = 4
+
+const REJECTED: u64 = 5
+
+const NO_DEADLINE: u64 = 9
+
+const LIVE: u64 = 0
+
+const LOST: u64 = 1
+
+const RESTART: u64 = 2
+
+// A digest is (request, deadline); the deadline is NO_DEADLINE unless the mutant hashes it.
+pub type Raw: key {
+    store: Mutant,
+    client: Client,
+    latest: Option[u64],
+    digest: Option[(u64, u64)],
+    bound_r: Option[u64],
+    open: u64,
+    net: List[(u64, u64, u64)],
+    worker: Option[(u64, (u64, u64), u64)],
+    waiters: List[u64],
+    resp: List[(u64, u64, u64, u64)],
+    p: u64,
+    i: u64,
+    sends: u64,
+    crashes: u64,
+    done: List[u64],
+    hist: List[(u64, u64)],
+    lost: u64
+}
+
+pub type Act: key =
+    Send
+    | Refuse(u64, u64)
+    | Reserve(u64, u64, bool)
+    | Answer(u64, u64, u64)
+    | Run(u64, u64)
+    | Release
+    | Recv(u64, u64, u64)
+    | Stale
+    | Lose
+    | Crash
+    | LoseState
+    | Reopen
+
+fn before(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> bool {
+    a.0 < b.0
+        || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && a.3 < b.3)))))
+}
+
+// Responses are a multiset kept sorted, so reordered arrivals are one state.
+fn answer(mut n: Raw, e: (u64, u64, u64, u64)) {
+    let mut i = 0u64
+    while i < list.len(n.resp) && before(n.resp[i], e) {
+        i += 1
+    }
+    list.insert(mut n.resp, i, e)
+}
+
+fn without[T](xs: List[T], k: u64) -> List[T] {
+    let mut out = clone(xs)
+    let _ = list.remove(mut out, k)
+    take out
+}
+
+fn advance(mut n: Raw, p: u64, r: u64) {
+    n.p = p + 1
+    n.i = r + 1
+    n.sends = 0
+}
+
+fn ran(hist: List[(u64, u64)], p: u64) -> Option[u64] {
+    for (q, r) in hist {
+        if q == p {
+            return Some(r)
+        }
+    }
+    None
+}
+
+fn raw_expand(s: Raw, mut out: List[(Act, Raw)]) -> Option[Law] {
+    if s.i < R && s.sends < S && s.lost != LOST {
+        let next = match s.latest {
+            Some(l) => l + 1,
+            None => 0,
+        }
+        if s.p > next {
+            return Some(H)
+        }
+        let mut n = clone(s)
+        list.push(mut n.net, (s.p, s.i, s.sends))
+        n.sends += 1
+        list.push(mut out, (Send, take n))
+    }
+    let trimmed = match s.latest {
+        Some(l) => l,
+        None => 0,
+    }
+    let mut retained: List[(u64, Option[(u64, u64)], u64)] = list.new()
+    if let Some(l) = s.latest {
+        let Some(r) = ran(s.hist, l) else {
+            fail("latest has no history")
+        }
+        list.push(mut retained, (l, clone(s.digest), r))
+    }
+    let worker = match s.worker {
+        Some(w) => Some(w.1),
+        None => None,
+    }
+    for k in 0 .. list.len(s.net) {
+        let (p, r, dl) = s.net[k]
+        let mut refused = clone(s)
+        refused.net = without(s.net, k)
+        answer(mut refused, (p, r, REFUSED, 0))
+        list.push(mut out, (Refuse(p, r), take refused))
+        let d = (
+            r,
+            if s.store == DigestIncludesDeadline {
+                dl
+            } else {
+                NO_DEADLINE
+            },
+        )
+        let a = admission(s.store, s.latest, trimmed, retained, worker, p, d, s.latest != None)
+        let mut n = clone(s)
+        n.net = without(s.net, k)
+        match a {
+            Admitted | Joined => {
+                if s.worker == None {
+                    n.worker = Some((p, d, r))
+                }
+                list.push(mut n.waiters, r)
+                list.push(mut out, (Reserve(p, r, a == Joined), take n))
+            },
+            Duplicate(reply) => {
+                answer(mut n, (p, r, RETURNED, reply))
+                list.push(mut out, (Answer(p, r, RETURNED), take n))
+            },
+            RequestMismatch => {
+                if s.latest == Some(p) && s.bound_r == Some(r) {
+                    return Some(M)
+                }
+                answer(mut n, (p, r, MISMATCHED, 0))
+                if s.store == MismatchMutates && s.latest == Some(p) {
+                    n.digest = Some(d)
+                    n.bound_r = Some(r)
+                    if n.digest != s.digest {
+                        return Some(B)
+                    }
+                }
+                list.push(mut out, (Answer(p, r, MISMATCHED), take n))
+            },
+            HistoryUnavailable => {
+                answer(mut n, (p, r, UNAVAILABLE, 0))
+                list.push(mut out, (Answer(p, r, UNAVAILABLE), take n))
+            },
+            Rejected(latest) => {
+                let Some(l) = latest else {
+                    fail("rejected without a latest position")
+                }
+                answer(
+                    mut n,
+                    (
+                        p,
+                        r,
+                        if p < l {
+                            SUPERSEDED
+                        } else {
+                            REJECTED
+                        },
+                        l,
+                    ),
+                )
+                list.push(mut out, (Answer(p, r, REJECTED), take n))
+            },
+        }
+    }
+    if let Some((p, d, r)) = s.worker {
+        if s.store == DigestDroppedOnReply {
+            return Some(B)
+        }
+        let mut n = clone(s)
+        n.latest = Some(p)
+        n.worker = None
+        n.waiters = list.new()
+        n.digest = Some(d)
+        n.bound_r = Some(r)
+        list.push(mut n.hist, (p, r))
+        for w in s.waiters {
+            answer(mut n, (p, w, RETURNED, r))
+        }
+        list.push(mut out, (Run(p, r), take n))
+        let mut released = clone(s)
+        released.worker = None
+        released.waiters = list.new()
+        list.push(mut out, (Release, take released))
+    }
+    for k in 0 .. list.len(s.resp) {
+        let (p, r, tag, value) = s.resp[k]
+        let mut n = clone(s)
+        n.resp = without(s.resp, k)
+        if p != s.p || r != s.i || s.lost == LOST {
+            list.push(mut out, (Stale, take n))
+            continue
+        }
+        if tag == REFUSED {
+            if s.client == AdvanceOnRefusal {
+                advance(mut n, p, r)
+            } else if s.sends == 1 || s.client == ReuseWhileLive {
+                n.i = r + 1
+                n.sends = 0
+            }
+        } else if tag == MISMATCHED || tag == UNAVAILABLE {
+            if s.client == Correct {
+                return Some(Q)
+            }
+            if tag == MISMATCHED {
+                n.i = r + 1
+                n.sends = 0
+            } else {
+                n.i = R
+                n.lost = LOST
+            }
+        } else if tag == RETURNED || tag == SUPERSEDED {
+            let own = if tag == RETURNED {
+                value == r
+            } else {
+                ran(s.hist, p) == Some(r)
+            }
+            if !own {
+                return Some(I)
+            }
+            advance(mut n, p, r)
+            list.push(mut n.done, r)
+        }
+        list.push(mut out, (Recv(tag, p, r), take n))
+    }
+    for k in 0 .. list.len(s.resp) {
+        let mut n = clone(s)
+        n.resp = without(s.resp, k)
+        list.push(mut out, (Lose, take n))
+    }
+    if s.crashes < CRASHES && s.i < R && s.lost == LIVE {
+        let mut n = clone(s)
+        n.resp = list.new()
+        n.crashes += 1
+        if s.client == RecoverNewBytes {
+            n.i += 1
+            n.sends = 0
+        }
+        list.push(mut out, (Crash, take n))
+    }
+    if s.lost == LIVE && s.i < R && !list.is_empty(s.done) {
+        let mut n = clone(s)
+        n.resp = list.new()
+        if s.client == NoDirectory {
+            n.lost = RESTART
+            n.p = 0
+            if s.i + 1 < R {
+                n.i += 1
+            }
+            n.sends = 0
+        } else {
+            n.lost = LOST
+            n.i = R
+        }
+        list.push(mut out, (LoseState, take n))
+    }
+    if s.open < REOPENS {
+        if s.worker != None && s.store == ReservationSurvivesReopen {
+            return Some(S7)
+        }
+        let mut n = clone(s)
+        n.worker = None
+        n.waiters = list.new()
+        n.open += 1
+        list.push(mut out, (Reopen, take n))
+    }
+    None
+}
+
+pub const ADMITTED: u64 = 1
+
+pub const JOINED: u64 = 2
+
+pub const DUPLICATE: u64 = 4
+
+pub const MISMATCH: u64 = 8
+
+pub const UNAVAILABLE_SEEN: u64 = 16
+
+pub const COMMITTED: u64 = 32
+
+pub const ACCEPTED: u64 = 64
+
+fn raw_marks(_: Raw, a: Act, _: Raw) -> u64 {
+    match a {
+        Reserve(_, _, joined) => if joined {
+            JOINED
+        } else {
+            ADMITTED
+        },
+        Answer(_, _, tag) => if tag == RETURNED {
+            DUPLICATE
+        } else if tag == MISMATCHED {
+            MISMATCH
+        } else if tag == UNAVAILABLE {
+            UNAVAILABLE_SEEN
+        } else {
+            0
+        },
+        Run(_, _) => COMMITTED,
+        Recv(tag, _, _) => if tag == RETURNED {
+            ACCEPTED
+        } else {
+            0
+        },
+        _ => 0,
+    }
+}
+
+fn raw_show(a: Act, mut out: String) {
+    match a {
+        Send => string.push(mut out, "send"),
+        Refuse(p, r) => string.push(mut out, "refuse p\(p) r\(r)"),
+        Reserve(p, r, _) => string.push(mut out, "reserve p\(p) r\(r)"),
+        Answer(p, r, tag) => string.push(mut out, "answer\(tag) p\(p) r\(r)"),
+        Run(p, r) => string.push(mut out, "run p\(p) r\(r)"),
+        Release => string.push(mut out, "release"),
+        Recv(tag, p, r) => string.push(mut out, "recv\(tag) p\(p) r\(r)"),
+        Stale => string.push(mut out, "stale"),
+        Lose => string.push(mut out, "lose"),
+        Crash => string.push(mut out, "crash"),
+        LoseState => string.push(mut out, "lose state"),
+        Reopen => string.push(mut out, "reopen"),
+    }
+}
+
+pub fn raw(store: Mutant, client: Client) -> explore.Machine[Raw, Act, Law] {
+    let init = Raw(
+        store: store,
+        client: client,
+        latest: None,
+        digest: None,
+        bound_r: None,
+        open: 0,
+        net: list.new(),
+        worker: None,
+        waiters: list.new(),
+        resp: list.new(),
+        p: 0,
+        i: 0,
+        sends: 0,
+        crashes: 0,
+        done: list.new(),
+        hist: list.new(),
+        lost: LIVE,
+    )
+    explore.Machine(init: init, expand: raw_expand, marks: raw_marks, show: raw_show)
+}
+
+// A row is a position and its request (entry, args). Its reply and effect follow from both.
+type Row = (u64, (u64, u64))
+
+fn identity(p: u64) -> (u64, u64) {
+    (2 * p, 2 * p)
+}
+
+fn reply(row: Row) -> (u64, u64) {
+    (row.0, row.1.1)
+}
+
+fn serial(n: u64) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    for p in 0 .. n {
+        list.push(mut out, (p, identity(p)))
+    }
+    take out
+}
+
+fn prefix(rows: List[Row], n: u64) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    for k in 0 .. n {
+        list.push(mut out, rows[k])
+    }
+    take out
+}
+
+// Journal tickets carry their trim as one past the last trimmed position.
+pub type Prefix: key {
+    mutant: Mutant,
+    allocated: u64,
+    sent: u64,
+    worker: Option[Row],
+    journal: List[(Row, u64)],
+    durable: u64,
+    released: List[Row],
+    settled: List[Row],
+    published: List[Row],
+    staged_trim: u64
+}
+
+pub type Fault: key =
+    NotSerial
+    | Reordered
+    | SkippedSettlement
+    | NondurableRelease
+    | Bounds
+    | TrimAhead
+    | TrimRange
+    | TrimOrder
+    | TrimmedServed
+    | WrongRetained
+    | WrongJoin
+    | GapNotWaiting
+    | CreditLeak
+    | CompletionOrder
+    | FateCount
+    | Stranded
+    | BodyBeforeMark
+    | ReceiptOrder
+    | ObservedOrder
+    | ZMissedEffect
+    | WrongUAnswer
+    | Redelivered
+
+fn ordered_expand(st: Prefix, mut out: List[(String, Prefix)]) -> Option[Fault] {
+    let q1 = list.len(st.journal)
+    let mut rows: List[Row] = list.new()
+    for (row, _) in st.journal {
+        list.push(mut rows, row)
+    }
+    let c = if q1 == 0 {
+        0
+    } else {
+        st.journal[q1 - 1].1
+    }
+    if rows != serial(q1) {
+        return Some(NotSerial)
+    }
+    if st.settled != serial(list.len(st.settled)) {
+        return Some(Reordered)
+    }
+    if st.published != prefix(st.settled, list.len(st.published)) {
+        return Some(SkippedSettlement)
+    }
+    let issued = list.len(st.released)
+    if issued > st.durable || st.released != prefix(rows, issued) {
+        return Some(NondurableRelease)
+    }
+    if list.len(st.settled) > issued || st.durable > q1 || q1 > st.allocated {
+        return Some(Bounds)
+    }
+    if c > list.len(st.settled) {
+        return Some(TrimAhead)
+    }
+    for p in 0 .. q1 {
+        if st.journal[p].1 > p {
+            return Some(TrimRange)
+        }
+        if p > 0 && st.journal[p - 1].1 > st.journal[p].1 {
+            return Some(TrimOrder)
+        }
+    }
+
+    let mut retained: List[(u64, Option[(u64, u64)], (u64, u64))] = list.new()
+    for p in c .. q1 {
+        list.push(mut retained, (p, Some(rows[p].1), reply(rows[p])))
+    }
+    let latest = if q1 == 0 {
+        None
+    } else {
+        Some(q1 - 1)
+    }
+    let worker = match st.worker {
+        Some(w) => Some(w.1),
+        None => None,
+    }
+    for p in 0 .. q1 + 1 {
+        let (e, g) = identity(p)
+        for request in [(e, g), (e + 1, g), (e, g + 1)] {
+            let decision = admission(st.mutant, latest, c, retained, worker, p, request, true)
+            if p < c {
+                if decision != HistoryUnavailable {
+                    return Some(TrimmedServed)
+                }
+            } else if p < q1 {
+                let want = if request == identity(p) {
+                    Duplicate(reply((p, identity(p))))
+                } else {
+                    RequestMismatch
+                }
+                if decision != want {
+                    return Some(WrongRetained)
+                }
+            } else if let Some(w) = worker {
+                if decision
+                    != (
+                        if request == w {
+                            Joined
+                        } else {
+                            RequestMismatch
+                        }
+                    ) {
+                    return Some(WrongJoin)
+                }
+            }
+        }
+    }
+
+    if st.allocated < R {
+        let mut n = clone(st)
+        n.allocated += 1
+        list.push(mut out, ("allocate", take n))
+    }
+    if st.sent < st.allocated {
+        let mut n = clone(st)
+        n.sent += 1
+        list.push(mut out, ("send", take n))
+    }
+    for p in q1 .. st.sent {
+        let decision = admission(st.mutant, latest, c, retained, worker, p, identity(p), true)
+        if p > q1 && decision != Rejected(latest) {
+            return Some(GapNotWaiting)
+        }
+        if decision == Admitted {
+            let mut n = clone(st)
+            n.worker = Some((p, identity(p)))
+            list.push(mut out, ("reserve \(p)", take n))
+        }
+    }
+    if let Some(w) = st.worker {
+        let mut n = clone(st)
+        n.worker = None
+        list.push(mut out, ("release reservation", clone(n)))
+        list.push(
+            mut n.journal,
+            (
+                w,
+                if c > st.staged_trim {
+                    c
+                } else {
+                    st.staged_trim
+                },
+            ),
+        )
+        list.push(mut out, ("commit \(w.0)", take n))
+    }
+    if st.durable < q1 {
+        let mut n = clone(st)
+        n.durable += 1
+        list.push(mut out, ("sync ticket", take n))
+    }
+    let limit = if st.mutant == ReleaseBeforeSync {
+        q1
+    } else {
+        st.durable
+    }
+    if issued < limit && issued < st.sent {
+        let mut n = clone(st)
+        list.push(mut n.released, rows[issued])
+        list.push(mut out, ("H3", take n))
+    }
+    let settled = list.len(st.settled)
+    if settled < issued {
+        let mut n = clone(st)
+        list.push(mut n.settled, st.released[settled])
+        list.push(mut out, ("settle", take n))
+    }
+    if list.len(st.published) < settled {
+        let mut n = clone(st)
+        list.push(mut n.published, st.settled[list.len(st.published)])
+        list.push(mut out, ("host handoff", take n))
+    }
+    if st.staged_trim < settled {
+        let mut n = clone(st)
+        n.staged_trim = settled
+        list.push(mut out, ("cursor", take n))
+    }
+    let mut crashed = clone(st)
+    crashed.sent = settled
+    crashed.released = clone(st.settled)
+    list.push(mut out, ("client crash", take crashed))
+    let mut reopened = clone(st)
+    let mut surviving: List[(Row, u64)] = list.new()
+    for k in 0 .. st.durable {
+        list.push(mut surviving, st.journal[k])
+    }
+    reopened.staged_trim = if st.durable == 0 {
+        0
+    } else {
+        st.journal[st.durable - 1].1
+    }
+    reopened.journal = take surviving
+    reopened.worker = None
+    reopened.released = clone(st.settled)
+    list.push(mut out, ("reopen", take reopened))
+    None
+}
+
+pub const PIPELINED: u64 = 1
+
+pub const PUBLISHED_ALL: u64 = 2
+
+pub const FOLDED_TRIM: u64 = 4
+
+const CRASH_CUT: u64 = 8
+
+// Every crash cut of a full journal, from no ticket durable to all R durable.
+pub const ORDERED_COVERAGE: u64 = PIPELINED | PUBLISHED_ALL | FOLDED_TRIM | (CRASH_CUT * 15)
+
+fn ordered_marks(_: Prefix, _: String, n: Prefix) -> u64 {
+    let q1 = list.len(n.journal)
+    let mut m = 0u64
+    if n.sent >= 2 && q1 == 0 {
+        m = m | PIPELINED
+    }
+    if n.published == serial(R) {
+        m = m | PUBLISHED_ALL
+    }
+    if q1 == R {
+        m = m | (CRASH_CUT << n.durable)
+        if n.journal[q1 - 1].1 >= 1 {
+            m = m | FOLDED_TRIM
+        }
+    }
+    m
+}
+
+fn label(a: String, mut out: String) {
+    string.push(mut out, a)
+}
+
+pub fn ordered(mutant: Mutant) -> explore.Machine[Prefix, String, Fault] {
+    let init = Prefix(
+        mutant: mutant,
+        allocated: 0,
+        sent: 0,
+        worker: None,
+        journal: list.new(),
+        durable: 0,
+        released: list.new(),
+        settled: list.new(),
+        published: list.new(),
+        staged_trim: 0,
+    )
+    explore.Machine(init: init, expand: ordered_expand, marks: ordered_marks, show: label)
+}
+
+pub type Slot: key = Head | Staged | Writing | Revoked | Bounced | Idle
+
+// One writer's slot across a fence that moves ownership from 1 to 2 at `cut`.
+pub type Writer: key {
+    cut: Slot,
+    owner: u64,
+    slot: Slot,
+    issued: u64,
+    send_owner: u64,
+    completed: List[u64],
+    credit: u64,
+    reset: bool,
+    fates: List[u64]
+}
+
+fn writer_next(st: Writer, mut out: List[(String, Writer)]) {
+    if st.slot == Head {
+        let mut n = clone(st)
+        n.slot = Staged
+        list.push(mut out, ("stage", take n))
+    }
+    if st.owner == 1 && st.slot == st.cut {
+        let mut n = clone(st)
+        n.owner = 2
+        list.push(mut out, ("fence", take n))
+    }
+    if st.slot == Staged && !(st.cut == Staged && st.owner == 1) {
+        let mut n = clone(st)
+        n.slot = if st.send_owner == st.owner {
+            Writing
+        } else {
+            Revoked
+        }
+        list.push(mut out, ("send", take n))
+    }
+    if st.slot == Writing && st.cut == Bounced && st.owner == 1 {
+        let mut n = clone(st)
+        n.slot = Bounced
+        n.reset = true
+        list.push(mut out, ("bounce", take n))
+    }
+    if st.reset && st.owner == 2 {
+        let mut n = clone(st)
+        n.slot = Staged
+        n.reset = false
+        list.push(mut out, ("restage", take n))
+    }
+    if (st.slot == Writing || st.slot == Revoked) && st.owner == 2 {
+        let mut n = clone(st)
+        if st.slot == Writing && st.send_owner == st.owner {
+            list.push(mut n.fates, 1)
+        }
+        n.slot = Idle
+        list.push(mut n.completed, st.issued)
+        n.credit += 1
+        list.push(mut out, ("complete", take n))
+    }
+    if st.slot == Idle && st.issued == 1 && st.credit > 0 {
+        let mut n = clone(st)
+        n.slot = Head
+        n.issued = 2
+        n.send_owner = st.owner
+        n.credit -= 1
+        list.push(mut out, ("issue", take n))
+    }
+}
+
+fn writer_expand(st: Writer, mut out: List[(String, Writer)]) -> Option[Fault] {
+    let done = list.len(st.completed)
+    if st.credit + st.issued != 1 + done {
+        return Some(CreditLeak)
+    }
+    for k in 0 .. done {
+        if st.completed[k] != k + 1 {
+            return Some(CompletionOrder)
+        }
+    }
+    let fates: List[u64] = if list.contains(st.completed, 2) {
+        [0, 1]
+    } else {
+        [0]
+    }
+    if st.fates != fates {
+        return Some(FateCount)
+    }
+    writer_next(st, mut out)
+    if list.is_empty(out) && !(st.issued == 2 && st.completed == [1, 2] && st.credit == 1) {
+        return Some(Stranded)
+    }
+    None
+}
+
+pub const TERMINAL: u64 = 1
+
+fn writer_marks(_: Writer, _: String, n: Writer) -> u64 {
+    let mut next: List[(String, Writer)] = list.new()
+    writer_next(n, mut next)
+    if list.is_empty(next) {
+        TERMINAL
+    } else {
+        0
+    }
+}
+
+pub fn fence(cut: Slot) -> explore.Machine[Writer, String, Fault] {
+    let init = Writer(
+        cut: cut,
+        owner: 1,
+        slot: Head,
+        issued: 1,
+        send_owner: 1,
+        completed: list.new(),
+        credit: 0,
+        reset: false,
+        fates: [0],
+    )
+    explore.Machine(init: init, expand: writer_expand, marks: writer_marks, show: label)
+}
+
+pub type Stage: key = A | WaitU | U | WaitZ | Z
+
+pub type Reply: key = Blank | Done | Deadline | Unknown
+
+// A queue of calls A, U, Z (0, 1, 2) whose fates are handed over and then receipted,
+// with a process cut possible between the two.
+pub type Mixed: key {
+    stage: Stage,
+    epoch: u64,
+    marked: bool,
+    body_sends: u64,
+    worker: u64,
+    applied: bool,
+    live_answer: Reply,
+    fence_needed: bool,
+    owed: List[(u64, Reply)],
+    receipts: List[(u64, Reply)],
+    observed: List[(u64, Reply)],
+    handed: bool,
+    redelivered: bool,
+    z_saw_effect: Option[bool]
+}
+
+fn mixed_next(st: Mixed, mut out: List[(String, Mixed)]) -> Option[Fault] {
+    if st.stage == A {
+        let mut n = clone(st)
+        n.stage = WaitU
+        n.owed = [(0, Done)]
+        list.push(mut out, ("A", take n))
+    }
+    if st.stage == WaitU && st.receipts == [(0, Done)] {
+        let mut n = clone(st)
+        n.stage = U
+        n.marked = true
+        list.push(mut out, ("mark U", take n))
+    }
+    if st.stage == U {
+        if st.body_sends == 0 && !st.fence_needed {
+            let mut n = clone(st)
+            n.body_sends = 1
+            n.worker = st.epoch
+            list.push(mut out, ("send U", clone(n)))
+            n.worker = st.worker
+            n.live_answer = Deadline
+            list.push(mut out, ("U deadline", take n))
+        }
+        if st.worker == st.epoch {
+            let mut n = clone(st)
+            n.applied = true
+            n.worker = 0
+            n.live_answer = Done
+            list.push(mut out, ("apply U", take n))
+        }
+        if st.live_answer != Blank && !st.fence_needed {
+            let mut n = clone(st)
+            n.stage = WaitZ
+            n.owed = [(1, st.live_answer)]
+            list.push(mut out, ("answer U", take n))
+        }
+        let mut n = clone(st)
+        if !st.fence_needed {
+            n.fence_needed = true
+            n.live_answer = Blank
+            list.push(mut out, ("need fence", take n))
+        } else {
+            n.epoch += 1
+            n.worker = 0
+            n.stage = WaitZ
+            n.owed = [(1, Unknown)]
+            list.push(mut out, ("fence U", take n))
+        }
+    }
+    if !list.is_empty(st.owed) {
+        let fate = st.owed[0]
+        if !st.handed {
+            let mut n = clone(st)
+            n.handed = true
+            if list.len(st.observed) == list.len(st.receipts) {
+                list.push(mut n.observed, fate)
+            } else {
+                if st.observed[list.len(st.observed) - 1] != fate {
+                    return Some(Redelivered)
+                }
+                n.redelivered = true
+            }
+            list.push(mut out, ("hand over", take n))
+        } else {
+            let mut n = clone(st)
+            n.handed = false
+            list.push(mut out, ("cut before receipt", clone(n)))
+            let _ = list.remove(mut n.owed, 0)
+            list.push(mut n.receipts, fate)
+            list.push(mut out, ("receipt", take n))
+        }
+    }
+    if st.stage == WaitZ && list.len(st.receipts) == 2 {
+        let mut n = clone(st)
+        n.stage = Z
+        n.owed = [(2, Done)]
+        n.z_saw_effect = Some(st.applied)
+        list.push(mut out, ("Z", take n))
+    }
+    None
+}
+
+fn mixed_expand(st: Mixed, mut out: List[(String, Mixed)]) -> Option[Fault] {
+    if st.body_sends
+        > (
+            if st.marked {
+                1
+            } else {
+                0
+            }
+        ) {
+        return Some(BodyBeforeMark)
+    }
+    let got = list.len(st.receipts)
+    if got > list.len(st.observed) {
+        return Some(ReceiptOrder)
+    }
+    for k in 0 .. list.len(st.observed) {
+        if (k < got && st.receipts[k] != st.observed[k]) || st.observed[k].0 != k {
+            return if k < got && st.receipts[k] != st.observed[k] {
+                Some(ReceiptOrder)
+            } else {
+                Some(ObservedOrder)
+            }
+        }
+    }
+    if st.stage == Z {
+        if st.worker != 0 || st.z_saw_effect != Some(st.applied) {
+            return Some(ZMissedEffect)
+        }
+        let u = st.receipts[1].1
+        if (u == Unknown && st.epoch <= 1) || (u != Unknown && (u == Done) != st.applied) {
+            return Some(WrongUAnswer)
+        }
+    }
+    if let Some(f) = mixed_next(st, mut out) {
+        return Some(f)
+    }
+    if list.is_empty(out) && got != 3 {
+        return Some(Stranded)
+    }
+    None
+}
+
+pub const DEADLINE_UNAPPLIED: u64 = 1
+
+pub const DONE_APPLIED: u64 = 2
+
+pub const UNKNOWN_UNAPPLIED: u64 = 4
+
+pub const UNKNOWN_APPLIED: u64 = 8
+
+pub const OTHER_TERMINAL: u64 = 16
+
+pub const REDELIVERED_COMPLETE: u64 = 32
+
+fn mixed_marks(_: Mixed, _: String, n: Mixed) -> u64 {
+    let mut m = 0u64
+    if n.redelivered && list.len(n.receipts) == 3 {
+        m = REDELIVERED_COMPLETE
+    }
+    let mut next: List[(String, Mixed)] = list.new()
+    let _ = mixed_next(n, mut next)
+    if !list.is_empty(next) || list.len(n.receipts) < 2 {
+        return m
+    }
+    m
+        | match (n.receipts[1].1, n.z_saw_effect) {
+            (Deadline, Some(false)) => DEADLINE_UNAPPLIED,
+            (Done, Some(true)) => DONE_APPLIED,
+            (Unknown, Some(false)) => UNKNOWN_UNAPPLIED,
+            (Unknown, Some(true)) => UNKNOWN_APPLIED,
+            _ => OTHER_TERMINAL,
+        }
+}
+
+pub fn mixed() -> explore.Machine[Mixed, String, Fault] {
+    let init = Mixed(
+        stage: A,
+        epoch: 1,
+        marked: false,
+        body_sends: 0,
+        worker: 0,
+        applied: false,
+        live_answer: Blank,
+        fence_needed: false,
+        owed: list.new(),
+        receipts: list.new(),
+        observed: list.new(),
+        handed: false,
+        redelivered: false,
+        z_saw_effect: None,
+    )
+    explore.Machine(init: init, expand: mixed_expand, marks: mixed_marks, show: label)
+}
