@@ -6,14 +6,13 @@ The matching source archive and manylinux_2_28 builds are retained at
 https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
 
 - `llvm-23.lock`: the source archive and compiled assets, with SHA-256 and size
-  checks, plus the llvm-sys 231.0.1 version and checksum.
+  checks.
 - `install --unpack DIR`: unpack the verified tree without root and print the
   `LLVM_SYS_231_PREFIX` and loader path that select it. `install --source` prints
   the build commands for the pinned source. `install --bolt-tools DIR` unpacks
   the verified post-link tools used to build the distribution.
 - `check [--prefix DIR]`: verify the LLVM version, shared library, headers,
-  X86, AArch64 and WebAssembly targets, clang and ld.lld versions, and the llvm-sys version
-  and checksum in Cargo.lock. Link and execute `fixtures/version.c` with the
+  X86, AArch64 and WebAssembly targets, and clang and ld.lld versions. Link and execute `fixtures/version.c` with the
   pinned tools.
 
 - `fixtures/`: `version.c` for `check`; `smoke.ll`, `smoke_harness.c` and `smoke.expected`,

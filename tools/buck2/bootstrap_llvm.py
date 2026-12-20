@@ -11,8 +11,8 @@ On a Mac, the `darwin_llvm` archive supplies libLLVM, the installed linker's
 ld.lld, the LLVM tools and headers. The upstream `darwin_clang` archive adds
 clang, its resource directory and ld64.lld for C-driver links.
 
-The static LLVM component archives are left out: llvm-sys links libLLVM
-dynamically (`force-dynamic`). Remote workers receive the tree as an action
+The static LLVM component archives are left out: binaries link libLLVM
+dynamically. Remote workers receive the tree as an action
 input, so they need no LLVM installed.
 
 Every file of the tree is this checkout's own inode (bootstrap_store `private`):

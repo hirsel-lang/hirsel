@@ -16,7 +16,7 @@ ASSETS = frozenset({
 def parse_lock(text: str) -> dict[str, list[str]]:
     assets = ASSETS
     scalars = {
-        "llvm_version", "llvm_sys_version", "llvm_sys_checksum", "prefix", "shared_library",
+        "llvm_version", "prefix", "shared_library",
         "release_tag", "release_commit", "source_url", "source_sha256", "asset_pool",
         "engine_llvm_guard", "engine_llvm_guard_aarch64", "engine_llvm_guard_source",
     }

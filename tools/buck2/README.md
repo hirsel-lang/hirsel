@@ -610,9 +610,6 @@ Target names follow Cargo's targets, all in the root package:
 - The driver's build script runs over the files it hashes, laid out at their
   repository paths (`hirsel_build_script` in `defs.bzl`); its output directory
   is the driver's `OUT_DIR`.
-- llvm-sys's build script is replaced by its fixup: `wrappers/target.c`
-  compiles against the pinned headers and binaries link the pinned libLLVM
-  (`toolchains//:libllvm`), as `force-dynamic` selects under Cargo.
 
 Workspace build scripts publish only their generated files in `OUT_DIR`.
 Their unused Cargo rerun directives are discarded: those directives contain

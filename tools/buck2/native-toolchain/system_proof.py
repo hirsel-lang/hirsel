@@ -105,18 +105,7 @@ def glibc_math_abi(clang, kit, work, targets):
         version_binding("readelf", image, imports, glibc_floor=(2, 28))
 
 
-def sqlite_floor(kit, work, sqlite, glibc):
-    libraries = kit / "x86_64-unknown-linux-gnu" / "lib"
-    image = work / "sqlite-floor.so"
-    # Link every member against the audited DSOs alone. libc_nonshared.a can
-    # satisfy fstat even though a host DSO only provides it at GLIBC_2.33.
-    run(kit / "ld.lld", "-shared", "-z", "defs", "--whole-archive", sqlite, "--no-whole-archive",
-        libraries / "libc.so.6", libraries / "libm.so.6", libraries / "libpthread.so.0", "-o", image)
-    version_binding("readelf", image, [("libc.so.6", glibc, {"__fxstat"})], glibc_floor=(2, 28))
-    print("ELF: every SQLite archive member links within the glibc 2.28 floor")
-
-
-def linux_image(llvm, kit, work, source, sqlite, glibc, xkb):
+def linux_image(llvm, kit, work, source, xkb):
     triple = "x86_64-unknown-linux-gnu"
     clang, ar = (llvm / "bin" / name for name in ("clang", "llvm-ar"))
     readelf = "readelf"
@@ -131,13 +120,10 @@ def linux_image(llvm, kit, work, source, sqlite, glibc, xkb):
     run(ar, "rcsD", archive, obj)
     image = work / "system-libraries"
     run(kit.parent / "ld.lld", "-dynamic-linker", "/lib64/ld-linux-x86-64.so.2",
-        kit / "Scrt1.o", kit / "crti.o", start, archive, "--whole-archive", sqlite, "--no-whole-archive",
+        kit / "Scrt1.o", kit / "crti.o", start, archive,
         kit / "lib/libwayland-client.so.0", kit / "lib/libxkbcommon.so.0", kit / "lib/libc.so.6",
         kit / "lib/libm.so.6", kit / "lib/libpthread.so.0", kit / "libc_nonshared.a", kit / "crtn.o", "-o", image)
-    version_binding(readelf, image, [
-        ("libc.so.6", glibc, {"malloc", "fcntl"}),
-        (xkb["soname"], xkb["symbols"], {"xkb_context_new", "xkb_context_unref"}),
-    ])
+    version_binding(readelf, image, [(xkb["soname"], xkb["symbols"], {"xkb_context_new", "xkb_context_unref"})])
     relocations = run(readelf, "--relocs", "--wide", image, capture_output=True).stdout
     copied = set(re.findall(r"\bR_X86_64_COPY\s+\w+\s+(wl_\w+_interface)\b", relocations))
     expected = {"wl_registry_interface", "wl_surface_interface"}
@@ -153,15 +139,12 @@ def linux_image(llvm, kit, work, source, sqlite, glibc, xkb):
 
 
 def main():
-    llvm, kit, work, source, sqlite, glibc, xkb = map(Path, sys.argv[1:])
+    llvm, kit, work, source, glibc, xkb = map(Path, sys.argv[1:])
     os.environ["LD_LIBRARY_PATH"] = str(llvm / "lib")
     os.environ["LC_ALL"] = "C"
     darwin_symbols(llvm / "bin/clang", kit / "ld.lld", kit, work)
-    glibc_targets = json.loads(glibc.read_text())["targets"]
-    glibc_math_abi(llvm / "bin/clang", kit, work, glibc_targets)
-    libc = glibc_targets["x86_64-unknown-linux-gnu"]["libc.so.6"]
-    sqlite_floor(kit, work, sqlite, libc)
-    linux_image(llvm, kit, work, source, sqlite, libc, json.loads(xkb.read_text()))
+    glibc_math_abi(llvm / "bin/clang", kit, work, json.loads(glibc.read_text())["targets"])
+    linux_image(llvm, kit, work, source, json.loads(xkb.read_text()))
 
 
 if __name__ == "__main__":
