@@ -8,12 +8,11 @@ import re
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
 import time
-
-from tls_fixture import serve
 
 HERE = Path(__file__).resolve().parent
 
@@ -181,14 +180,18 @@ def main():
         write_symbols(work)
         resources = work / "TLS"
         resources.mkdir()
-        certs = work / "certificates"
-        certs.mkdir()
-        with serve(certs, resources) as cert:
+        shutil.copytree(HERE / "tls_fixture", work / "tls_fixture")
+        run(os.environ.get("HIRSEL_BIN", "hirsel"), "build", "tls_fixture", "--frozen",
+            "--backend", "direct", "-o", "tls-fixture", cwd=work)
+        with subprocess.Popen([work / "tls-fixture"], cwd=resources, stdout=subprocess.PIPE) as peer, \
+                socket.create_connection(("127.0.0.1", int(peer.stdout.readline()))):
             run("xcodegen", "generate", cwd=work)
             asan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Address")
             tsan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Thread")
-            with simulator(cert) as udid:
+            with simulator(resources / "primary.pem") as udid:
                 ios = test(work, logs, "iOS", f"platform=iOS Simulator,id={udid}")
+        if peer.returncode != 0:
+            raise RuntimeError(f"TLS fixture exited {peer.returncode}")
         record_test_results(logs)
     return 0 if asan and tsan and ios else 1
 
