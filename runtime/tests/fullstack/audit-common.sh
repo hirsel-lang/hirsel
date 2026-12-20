@@ -16,8 +16,16 @@ audit_file() {
     if grep -E "$bad" "$log".{elf,nm,strings}; then exit 1; fi
     if [[ $kind != stripped && $kind != emulator ]]; then test -s "$log.nm"; fi
     if [[ $kind == archive ]]; then
-        test "$(ar t "$f")" = runtime.o
         awk '$1 == "U" {print $2}' "$log.undef" >"$log.imports"
+        if [[ ${f##*/} == libhirsel_core_rt.a ]]; then
+            ar t "$f" | diff -u <(printf '%s\n' runtime.o slab.o pools.o hirsel_pack_open_pool.o entry.c.pic.o) -
+            nm -gj --defined-only "$f" | sort >"$log.globals"
+            comm -23 <(sort -u "$log.imports") "$log.globals" >"$log.external"
+            grep '^_*hirsel_' "$log.external" | diff -u <(echo hirsel_data_decode_component) -
+            if grep -Ev '^(__errno_location|bcmp|bzero|close|closedir|fdopendir|freeifaddrs|getenv|getifaddrs|getpagesize|getpid|hirsel_data_decode_component|memcmp|memcpy|memmove|memset|mprotect|open|personality|pthread_create|pthread_getspecific|pthread_join|pthread_key_create|pthread_setspecific|readdir_r|round|roundf|sched_yield|unsetenv|write)$' "$log.external"; then exit 1; fi
+            return
+        fi
+        test "$(ar t "$f")" = runtime.o
         if grep -Ev '^(__errno_location|calloc|close|closedir|fdopendir|free|freeifaddrs|getenv|getifaddrs|getpid|lseek|open|pthread_create|pthread_getspecific|pthread_join|pthread_key_create|pthread_setspecific|readdir_r|unsetenv|write)$' "$log.imports"; then exit 1; fi
         return
     fi
@@ -44,7 +52,7 @@ audit_slots() {
     local image=$1 symbols=$2 base=$3 log=$4 address offset
     local slots=35
     sed -nE '/^    let specs:/,/^    \]$/s/^        \([012], "([a-z_]+)", (true|false)\),$/hirsel_core_\1/p' \
-        "$here/../../../tools/self-hosting/prepared_link.hirsel" >"$log.order"
+        "${here:?}/../../../tools/self-hosting/prepared_link.hirsel" >"$log.order"
     test "$(wc -l <"$log.order")" = "$slots"
     address=$(awk '$3=="hirsel_launcher_abi" {print $1}' "$symbols")
     [[ $address =~ ^[0-9a-f]{16}$ ]]

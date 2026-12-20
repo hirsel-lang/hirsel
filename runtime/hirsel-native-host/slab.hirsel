@@ -1,0 +1,206 @@
+type SlabMapping {
+    base: u64, size: u64, text: u64, data: u64, entry: u64
+}
+type SlabEntry { run: fn(i32, u64) -> i32 }
+type HostSymbol { name: u64, size: u64, address: u64 }
+
+@private_kernel
+fn slab_lookup(symbols: u64, count: u64, name: u64, size: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut address = 0
+    while i < count && address == 0 {
+        let row = rt.borrow(HostSymbol, symbols + i * bytes[HostSymbol])
+        if size == row.size && code_matches(row.name, name, size) { address = row.address }
+        i = i + 1
+    }
+    address
+}
+
+@private_kernel
+fn slab_symbols(p: u64, end: u64, text: u64) -> bool noalloc {
+    let mut at = p
+    let mut free = 0
+    let mut valid = true
+    while valid && at + 8 <= end {
+        let offset = rt.load32(at)
+        let n = rt.load32(at + 4)
+        valid = offset >= free && n > 0 && offset + n <= text
+        free = offset + n
+        at = at + 8
+        let mut i = 0
+        while i < 2 {
+            let start = at
+            while at < end && rt.load8(at) != 0 { at = at + 1 }
+            valid = valid && at < end && core_utf8(start, at - start)
+            at = at + 1
+            i = i + 1
+        }
+    }
+    valid && at == end
+}
+
+@private_kernel
+fn slab_fill(raw: u64, imports: u64, words: u64, tf: u64, count: u64, symbols: u64,
+    rows: u64, out: MutPtr[SlabMapping]) -> bool noalloc {
+    let nt = rt.load32(raw + 24)
+    let nd = rt.load32(raw + 28) + count * 8
+    let df = tf + rt.load32(raw + 40)
+    let d = out.data
+    rt.copy(out.text, raw + 56, nt)
+    rt.copy(d + count * 8, raw + 56 + nt, nd - count * 8)
+    let mut i = 0
+    let mut p = imports
+    let mut ok = true
+    while ok && p < words {
+        let start = p
+        while p < words && rt.load8(p) != 0 { p = p + 1 }
+        let address = if p > start && core_utf8(start, p - start) { slab_lookup(symbols, rows, start, p - start) } else { 0 }
+        ok = address != 0
+        rt.store64(d + 8 * i, address)
+        i = i + 1
+        p = p + 1
+    }
+    let addresses = if count == 0 { 0 } else { pages(8 * count) }
+    if count != 0 {
+        ok = ok && addresses != 0
+        if ok { rt.copy(addresses, d, 8 * count) }
+    }
+    while ok && p < tf {
+        let site = rt.load32(p)
+        let index = rt.load32(p + 4)
+        ok = site + 8 <= nd && index < count
+        if ok { rt.store64(d + site, rt.load64(addresses + 8 * index) + rt.load64(p + 8)) }
+        p = p + 16
+    }
+    if addresses != 0 { unmap(addresses, 8 * count) }
+    ok && slab_fix_sections(out.text, nt, d, nd, tf, df, df + rt.load32(raw + 44))
+}
+
+@private_kernel
+pub fn hirsel_core_slab_install(raw: u64, n: u64, symbols: u64, rows: u64, result: u64) -> u64 noalloc {
+    let mut rc = 0 - 22
+    if raw != 0 && result != 0 && (rows == 0 || symbols != 0) && n >= 56 && n <= 0x7fffffffffffffff && raw + n >= raw && rt.load64(raw) == 0x0242414c53524948 && rt.load32(raw + 8) == native_target()
+        && safe_mapping() {
+        let ta = rt.load32(raw + 12)
+        let da = rt.load32(raw + 16)
+        let offset = rt.load32(raw + 20)
+        let nt = rt.load32(raw + 24)
+        let nd = rt.load32(raw + 28)
+        let imports = raw + 56 + nt + nd
+        let words = imports + rt.load32(raw + 32)
+        let tf = words + rt.load32(raw + 36)
+        let syms = tf + rt.load32(raw + 40) + rt.load32(raw + 44) + rt.load32(raw + 48)
+        if syms + rt.load32(raw + 52) == raw + n && offset < nt && (native_target() == 0 || (offset & 3) == 0) && power_of_two(ta)
+            && power_of_two(da) && ((tf - words) & 15) == 0
+            && (words == imports || rt.load8(words - 1) == 0) && slab_symbols(syms, raw + n, nt) {
+            let mut p = imports
+            let mut count = 0
+            while p < words {
+                if rt.load8(p) == 0 { count = count + 1 }
+                p = p + 1
+            }
+            let size = ta + align_page(nt, 1) + da + align_page(nd + 8 * count + 1, 1)
+            let base = pages(size)
+            rc = 0 - 12
+            if base != 0 {
+                let out = rt.borrow_mut(SlabMapping, result)
+                out.base = base
+                out.size = size
+                out.text = align_page(base, ta)
+                out.data = align_page(out.text + nt, da)
+                out.entry = out.text + offset
+                rc = 0 - 22
+                if slab_fill(raw, imports, words, tf, count, symbols, rows, out) {
+                    if publish_text(out.text, nt) { rc = 0 }
+                }
+                if rc != 0 {
+                    unmap(base, size)
+                    rt.zero(result, bytes[SlabMapping])
+                }
+            }
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn script_start(raw: u64, n: u64) -> u64 noalloc {
+    let mut offset = 0
+    if n >= 33 && rt.load64(raw) == 0x732f6e69622f2123 && rt.load64(raw + 8) == 0x7372696820230a68
+        && rt.load64(raw + 16) == 0x2062616c73206c65 && rt.load8(raw + 32) == 10 {
+        let mut i = 24
+        while i < 32 {
+            let ch = rt.load8(raw + i)
+            let mut digit = ch - 48
+            if digit > 9 { digit = (ch | 32) - 87
+                if digit < 10 || digit > 15 { i = 32
+                    digit = 0
+                    offset = 0
+                }
+            }
+            offset = offset * 16 + digit
+            i = i + 1
+        }
+    }
+    offset
+}
+
+extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
+
+const running_slab: u64 = 0
+
+@private_kernel
+pub fn hirsel_core_slab_identity() -> u64 noalloc { rt.atomic_load64(rt.global(running_slab), Acquire) }
+
+@private_kernel
+fn slab_launch(fd: u64, argc: i32, argv: u64, symbols: u64, count: u64) -> i32 noalloc {
+    let held = rt.stack_alloc(4152, 8)
+    let after = rt.stack_alloc(56, 8)
+    let mut code = 103i32
+    if file_identity(fd, held) && file_path(fd, held + 56) {
+        let n = rt.load64(held + 16)
+        let raw = if n >= 89 && n < 0x8000000000000000 { pages(n) } else { 0 }
+        if raw != 0 {
+            let mut at = 0
+            while at < n {
+                let got = c.hirsel_core_host_read(fd, raw + at, n - at)
+                if got > 0 && got <= n - at { at = at + got }
+                else if rt.sys_errno(got) != 4 { at = n + 1 }
+            }
+            let start = script_start(raw, n)
+            let out = rt.stack_alloc(bytes[SlabMapping], 8)
+            if at == n && file_identity(fd, after) && code_matches(held, after, 56) && start >= 33 && start < n &&
+                hirsel_core_slab_install(raw + start, n - start, symbols, count, out) == 0 {
+                let image = rt.borrow(SlabMapping, out)
+                if rt.atomic_cas64(rt.global(running_slab), 0, held, AcqRel) == 0 {
+                    let entry = rt.borrow(SlabEntry, out + rt.offset_of(SlabMapping, entry))
+                    let mut name = rt.load64(argv)
+                    let mut pos = name
+                    while rt.load8(pos) != 0 {
+                        if rt.load8(pos) == 47 { name = pos + 1 }
+                        pos = pos + 1
+                    }
+                    name_image(name)
+                    code = entry.run(argc, argv)
+                    rt.atomic_store64(rt.global(running_slab), 0, Release)
+                }
+                unmap(image.base, image.size)
+            }
+            unmap(raw, n)
+        }
+    }
+    code
+}
+
+@private_kernel
+pub fn hirsel_core_slab_main(argc: i32, argv: u64, symbols: u64, count: u64) -> i32 noalloc {
+    let mut code = 103i32
+    if argc >= 2i32 && argv != 0 && rt.load64(argv + 8) != 0 {
+        let fd = open_image(rt.load64(argv + 8))
+        if rt.sys_errno(fd) == 0 {
+            code = slab_launch(fd, argc - 1i32, argv + 8, symbols, count)
+            let closed = c.hirsel_core_host_close(fd)
+        }
+    }
+    code
+}

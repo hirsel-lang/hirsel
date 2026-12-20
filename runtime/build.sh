@@ -119,4 +119,8 @@ for target; do
     "$names" -u "$pq" | awk '$1=="U" {print; exit 1}'
     echo "$target $(wc -l <"$work/$base.exports") unique exports, 306/306 kernel and core ABI names, 0 duplicates, 0 internal imports"
 done
+for target; do
+    base=libhirsel_rt_${target//-/_}
+    bash hirsel-native-host/build.sh "$tool" "$target" "$work/$base.a" "$work/$base.exports"
+done
 mv "$work"/*.a "$work"/*.exports "$out/"

@@ -2,6 +2,7 @@
 set -euo pipefail
 export LC_ALL=C
 here=$(dirname "$(realpath "$0")")
+: "${out:?}" "${cli:?}" "${kits:?}" "${build:?}" "${direct:?}" "${builder:?}" "${qemu:?}"
 . "$here/audit-common.sh"
 cd "$out"
 mkdir audit
@@ -18,14 +19,14 @@ for arch in x86_64 arm64; do
     nm -g --defined-only -j "$lib" | sort >"audit/$arch-rt.exports"
     sort -cu "audit/$arch-rt.exports"
     cmp "$build/libhirsel_rt_linux_$arch.exports" "audit/$arch-rt.exports"
-    test "$(wc -l <"audit/$arch-rt.exports")" = 587
+    test "$(wc -l <"audit/$arch-rt.exports")" = 599
     pq=$target/lib/libhirsel_pq_linux_$arch.a
     audit_file "$pq" archive "audit/$arch-pq"
     test ! -s "audit/$arch-pq.imports"
     nm -g --defined-only -j "$pq" | sort >"audit/$arch-pq.exports"
     test "$(wc -l <"audit/$arch-pq.exports")" = 10
     sort -m "audit/$arch-"{rt,pq}.exports | sort -cu
-    echo "$arch 587 runtime exports, 10 PQ exports"
+    echo "$arch 599 runtime exports, 10 PQ exports"
     helper=helper
     if [[ $arch == arm64 ]]; then helper=subject; fi
     cmp "$target"/runtime/*/*/hirsel-exec-helper "$arch/$helper"

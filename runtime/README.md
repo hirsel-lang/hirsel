@@ -1,21 +1,52 @@
 # Native runtime assembly
 
-[build.sh](build.sh) compiles each runtime, including the [kernel](hirsel-rt-kernel),
-in one invocation of [rt-build](../compiler/hirsel-runtime-build/README.md).
-Each runtime archive contains one Hirsel-emitted `runtime.o` with CFI.
-Linux imports libc and pthread functions. Darwin uses libSystem. Both
-arm64 targets require LSE. The Linux ring and profiler assume 4 KiB pages.
+[build.sh](build.sh) compiles the [kernel](hirsel-rt-kernel) and its
+runtime services in one invocation of [rt-build](../compiler/hirsel-runtime-build/README.md).
+Desktop archives also contain [native host members](hirsel-native-host).
+Linux uses libc, pthread and libm. Darwin uses libSystem. Both arm64 targets
+require LSE. The Linux ring and profiler assume 4 KiB pages.
 
 | Archive | Unique global definitions |
 |---|---:|
-| `libhirsel_rt_linux_x86_64.a` | 580 |
-| `libhirsel_rt_linux_arm64.a` | 580 |
-| `libhirsel_rt_darwin_arm64.a` | 578 |
+| `libhirsel_rt_linux_x86_64.a` | 599 |
+| `libhirsel_rt_linux_arm64.a` | 599 |
+| `libhirsel_rt_darwin_arm64.a` | 597 |
 
-The build compares each sorted export list with the source declarations,
-archive index, C header and [kernel inventory](hirsel-rt-kernel/symbols.tsv).
-It checks the two Linux lists for equality, rejects duplicates and internal
-imports, and inspects the target format and unwind sections.
+The build checks the kernel against the source declarations, C header and
+[kernel inventory](hirsel-rt-kernel/symbols.tsv). It checks the archive
+index, rejects duplicate definitions, compares Linux exports and inspects
+the target format and unwind sections.
+
+## Desktop native host
+
+* `runtime.o` owns the kernel and receives Loader parameters (kind 16)
+  through the launcher's table of name views, count and opener. Only live
+  runs accept Loader. Apple embed profiles keep their separate build.
+* `slab.o` supplies `hirsel_core_slab_main(argc, argv, symbols, count)`.
+  It loads the script at `argv[1]`, keeps its file identity through the call,
+  invokes its entry with the host argument removed and returns 103 for a
+  refused launch. The host supplies live name, length and address rows.
+* `hirsel_pack_open_pool.o` references the FORM entry and the two private
+  pool functions in `pools.o`. An ordinary program has no reference to the
+  opener. Each distinct byte name selects a process-lifetime pool registered
+  with this image's kernel. Only available Pure, Metered and Task rows from
+  the [compiler table](../compiler/hirsel-packed-place/rows.hirsel) resolve.
+* `entry.c.pic.o` contains the Hirsel data-decode and settings entries.
+  Packaging must bind its `HDWseal1` slot and supply the matching
+  `libhirsel_data_decode_component.a` when linking FORM or Loader.
+
+Only a trusted issuer may call `hirsel_core_pool_admit`. It supplies a
+pool handle, packed HIRMOD bytes and length, the trusted 32-byte module
+digest and writable space for the 32-byte key. Success returns zero.
+The host checks target, ABI, zero policy, authenticated blocks, imported
+rows and relocations before publishing the entry. A pool limits installed
+images to 64 MiB and retired images to 256 MiB. Eviction removes key lookup
+while outstanding handles, dispatches and PC pins keep their image live.
+
+Run [archive.sh](hirsel-native-host/tests/archive.sh) with the output
+directory and an arm64 macOS libSystem.tbd. Set `HIRSEL` to a compiler
+that can build the packed module fixture. Linux runs both native and
+QEMU probes. Darwin checks member selection, visibility and cross-linking.
 
 Each kit also includes `libhirsel_pq_<target>.a`. Link it for the ten
 [SHA-3, SHAKE, ML-KEM-768 and hybrid functions](hirsel-rt-tls/native/pq.h).
@@ -257,6 +288,6 @@ Installed and embedded builds require the verified data-decode component.
 The current binding reads `HDWseal1` from `entry.c.pic.o` and verifies the
 operation table, object and archive digests. Move the seal producer and reader
 together to the new member or retain that verified entry in the packaging
-step. The bare object alone lacks the seal and complete program entry ABI.
+step. The desktop build leaves the seal unbound for packaging.
 Retire the Rust producer only after installed build, execution, recording,
 embedding and native target tests exercise the replacements.
