@@ -4,9 +4,10 @@ on:
     paths:
       - "core/**"
       - "crates/**"
+      - "compiler/**"
       - "bench/core-std/**"
+      - "bench/awfy/hirsel/**"
       - "tools/perf/**"
-      - "core/programs/elf_census/**"
       - "deploy/perf-board/install.sh"
       - ".github/workflows/perf-budget.yml"
   push:
@@ -14,9 +15,10 @@ on:
     paths:
       - "core/**"
       - "crates/**"
+      - "compiler/**"
       - "bench/core-std/**"
+      - "bench/awfy/hirsel/**"
       - "tools/perf/**"
-      - "core/programs/elf_census/**"
       - "deploy/perf-board/install.sh"
       - ".github/workflows/perf-budget.yml"
   workflow_dispatch:
@@ -33,9 +35,10 @@ permissions:
   contents: read
 
 # Counted budgets of a change against its base, built and run on one runner by the native
-# hirsel-perf: each side's own toolchain installs hirsel-perf and builds the core-std kit, then
-# `hirsel-perf budget` fails on .text growth past 2% and Callgrind Ir of the core-std utf8, zstd,
-# flate and http1 cases past 1.5%.
+# hirsel-perf: each side's own toolchain installs hirsel-perf and builds the core-std and AWFY
+# kits, then `hirsel-perf budget` fails on .text growth past 2% in either image and Callgrind Ir
+# of the core-std utf8, zstd, flate and http1 cases past 1.5%. Both sides run head's generated
+# corpora, so a corpus change is never read as a code change.
 jobs:
   budget:
     if: ${{ !github.event.deleted }}
@@ -92,7 +95,10 @@ jobs:
             rustup toolchain install --no-self-update
             cargo fetch --locked
             python3 tools/buck2/prepare.py --local
-            install -D -m 0755 "$(.buck2/bin/buck2 build --show-simple-output //:hirsel-repro)/hirsel" "$out/$side/hirsel"
+            # The repro install finds its pinned LLVM engine beside it, so it is linked where it
+            # was built (a content-addressed path the other side's build does not overwrite).
+            mkdir -p "$out/$side"
+            ln -sfn "$(realpath "$(.buck2/bin/buck2 build --show-simple-output //:hirsel-repro)")/hirsel" "$out/$side/hirsel"
           done
           git checkout --quiet --detach --force "$HEAD_SHA"
           for side in base head; do
@@ -100,32 +106,37 @@ jobs:
             root="$out/$side/root"
             sh "$out/install.sh" "$out/$side/hirsel" "$root" "$root/site" "$out/briefs" "$out/sentinel"
             git worktree add --quiet --detach "$root/source" "$sha"
-            (cd "$root" && bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
-              kit core-std --source source --out kit)
+            for family in core-std awfy; do
+              (cd "$root" && bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
+                kit "$family" --source source --out kit)
+            done
           done
-          cp -a "$out/base/root/kit" "$out/head/root/base-kit"
+          # Each side's images are copied the same way onto head's corpora: a build-written
+          # image and a copied one sit differently in the page cache, which moves peak RSS.
+          for side in base head; do
+            cp -a "$out/head/root/kit" "$out/head/root/$side-kit"
+            cp "$out/$side/root/kit/core-std-hirsel" "$out/$side/root/kit/awfy-harness" "$out/head/root/$side-kit/"
+          done
       - name: Gate ELF size
         id: gate-elf
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/budget/head/root"
           bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
-            budget --base base-kit --head kit
+            budget --base base-kit --head head-kit
       - name: Gate Callgrind instructions
         id: gate-ir
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/budget/head/root"
-          ln -sfn "$RUNNER_TEMP/budget/head/root/base-kit" base
-          ln -sfn "$RUNNER_TEMP/budget/head/root/kit" head
           digest=$(sha256sum /usr/bin/time | cut -d' ' -f1)
           cat > exec.hcfg <<EOF
           exec_v1.Policy(profiles: [
-              ("time", Profile(image: "/usr/bin/time", sha256: "$digest", argv0: "time", args: [[Lit("-f"), Lit("%M"), Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("LC_ALL", Fixed("C"))], dirs: [("base", "$PWD/base-kit"), ("head", "$PWD/kit")])),
+              ("time", Profile(image: "/usr/bin/time", sha256: "$digest", argv0: "time", args: [[Lit("-f"), Lit("%M"), Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("LC_ALL", Fixed("C"))], dirs: [("base", "$PWD/base-kit"), ("head", "$PWD/head-kit")])),
           ])
           EOF
           "$RUNNER_TEMP/budget/head/hirsel" run "$GITHUB_WORKSPACE/core/programs/core_std_bench" --libraries "$GITHUB_WORKSPACE/core" \
             --dir . --grant Stdout --grant Stderr --grant Tasks --grant "Exec=$PWD/exec.hcfg time" -- \
-            compare base head --counter callgrind --samples 3 --instructions-budget-pct 1.5 \
+            compare base-kit head-kit --counter callgrind --samples 3 --instructions-budget-pct 1.5 \
             --only utf8-validate,zstd-decode,zstd-encode-l3,gzip-inflate,gzip-deflate-l6,http1-request,http1-response

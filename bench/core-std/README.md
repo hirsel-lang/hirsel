@@ -11,8 +11,10 @@ same corpus and the same fold over the outputs:
   WebSocket mask are short inline Rust, as the audit specifies.
 - `cases.json`: lists each case with its baseline, starting `iters`, target ratio, tradeoff tag
   and parity oracle.
-- The kit carries the corpus files; `hirsel-perf kit core-std` does not generate them yet. `fixtures/crypto.json` holds the signature
-  and key fixtures.
+- The kit carries the corpus files, which `hirsel-perf kit core-std` generates deterministically
+  (`tools/perf/cli/corpora.hirsel`) beside `cases.json`, with the signature and key fixtures read
+  from `fixtures/crypto.json`. The `unicode/` groups belong to a separate runner and are not
+  generated.
 - Regime rows (`case` and `fixture` keys) rerun an existing checksum case from their own
   `regimes/<name>` directory: gzip inflate at 1 KiB, 1 MB and incompressible 64 KiB, and HTTP/1
   heads with one or 48 fields. The gzip and zstd decode rows report the compressed size as
@@ -26,8 +28,9 @@ region, print all four RESULT fields, and run the configured `iters`, and both a
 same RESULT bytes. A pair that fails invalidates its own row only.
 
 The kit's runner is `core-std-bench`, the native `core/programs/core_std_bench` package, built
-into the kit beside an installed `exec.hcfg` that pins both arms. `hirsel-perf kit core-std --source CHECKOUT --out KIT` builds the Hirsel arm; a complete
-kit runs its `check` and refuses a kit whose arms disagree. Checksum cases must match exactly. A case whose output bytes differ by design is
+into the kit beside an installed `exec.hcfg` that pins both arms. `hirsel-perf kit core-std --source CHECKOUT --out KIT` builds the Hirsel arm against the
+checkout's own `core/` and writes the corpora; the SOTA arm is not built natively, so a complete
+kit (both arms) runs its `check` and refuses a kit whose arms disagree. Checksum cases must match exactly. A case whose output bytes differ by design is
 checked against an independent decoder:
 
 - zstd and gzip output must decode with `std.zstd` or `std.flate` back to the corpus.

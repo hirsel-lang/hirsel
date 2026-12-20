@@ -35,8 +35,9 @@ hirsel-perf "--hirsel-exec=exec.policy PROFILES" run awfy
 hirsel-perf "--hirsel-exec=exec.policy PROFILES" run awfy --rows awfy/Mandelbrot
 ```
 
-The native kit builder assembles only the core-std arm so far; until it builds the AWFY
-harnesses from the pinned AWFY, Resid and Goose revisions, these rows report unavailable.
+`hirsel-perf kit awfy --source CHECKOUT --out KIT` builds the Hirsel harness (`awfy-harness`),
+which the perf-budget workflow gates on `.text` growth. The AWFY, Resid and Goose comparison
+harnesses at their pinned revisions are not built natively, so these rows report unavailable.
 
 Each AWFY execution selects one benchmark by name and takes an outer iteration
 count and an inner size. A sample runs one outer iteration at the size in

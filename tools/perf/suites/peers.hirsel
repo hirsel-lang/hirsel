@@ -276,6 +276,177 @@ fn speedtest_verdict(run: SpeedTest, group: String) -> Result[String, String] {
     geomean(log_sum, list.len(names))
 }
 
+/// The SpeedTest runner's results file, as `hirsel-perf ingest speedtest` reads it.
+pub const SPEEDTEST_SCHEMA: String = "hirsel-speedtest/results/1"
+
+/// The Hirsel subject scored against the controls: the release backend.
+pub const SPEEDTEST_SUBJECT: String = "hirsel-llvm"
+
+/// The leaf at `path` below x, read by `leaf`.
+fn walk[T](
+    x: std.json.Json,
+    path: List[String],
+    i: u64,
+    leaf: scoped fn(std.json.Json) -> Option[T],
+) -> Option[T] {
+    if i == list.len(path) {
+        return leaf(x)
+    }
+    match std.json.field(x, path[i]) {
+        Some(v) => walk(v, path, i + 1u64, leaf),
+        None => None,
+    }
+}
+
+fn text_leaf(x: std.json.Json) -> Option[String] {
+    match std.json.as_text(x) {
+        Some(s) => Some(string.from(s)),
+        None => None,
+    }
+}
+
+fn bool_leaf(x: std.json.Json) -> Option[bool] {
+    std.json.as_bool(x)
+}
+
+fn f64_leaf(x: std.json.Json) -> Option[f64] {
+    std.json.as_f64(x)
+}
+
+fn u64_leaf(x: std.json.Json) -> Option[u64] {
+    std.json.as_u64(x)
+}
+
+fn len_leaf(x: std.json.Json) -> Option[u64] {
+    std.json.array_len(x)
+}
+
+fn text_in(doc: std.json.Json, path: List[String]) -> Option[String] {
+    walk(doc, path, 0u64, text_leaf)
+}
+
+fn bool_in(doc: std.json.Json, path: List[String]) -> Option[bool] {
+    walk(doc, path, 0u64, bool_leaf)
+}
+
+fn ms_in(doc: std.json.Json, path: List[String]) -> Option[f64] {
+    walk(doc, path, 0u64, f64_leaf)
+}
+
+/// Milliseconds as whole nanoseconds, rounded to nearest.
+fn ns_of(ms: f64) -> Option[i64] {
+    match (float.to_int(float.round(ms * 1000000.0)) : Result[i64, FloatError]) {
+        Ok(ns) => Some(ns),
+        Error(_) => None,
+    }
+}
+
+fn fewest(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// A subject's median over one task, in nanoseconds, and its sample count; zero when the
+/// subject did not pass with verified output, so `speedtest` refuses the group.
+fn subject(results: std.json.Json, sid: String) -> (u64, u64) {
+    match std.json.field(results, sid) {
+        Some(r) => subject_of(r),
+        None => (0u64, 0u64),
+    }
+}
+
+fn subject_of(r: std.json.Json) -> (u64, u64) {
+    let passed = text_in(r, ["status"]) == Some(string.from("pass"))
+        && bool_in(r, ["output_verified"]) == Some(true)
+        && text_in(r, ["refusal_reason"]) == None
+    let rounds = match walk(r, ["samples_ms"], 0u64, len_leaf) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let ns = match ms_in(r, ["median_ms"]) {
+        Some(ms) => match ns_of(ms) {
+            Some(n) => if n > 0i64 {
+                int.unsigned_abs(n)
+            } else {
+                0u64
+            },
+            None => 0u64,
+        },
+        None => 0u64,
+    }
+    if passed {
+        (ns, rounds)
+    } else {
+        (0u64, rounds)
+    }
+}
+
+fn task_of(row: std.json.Json, host: String) -> Result[Task, String] {
+    let (Some(group), Some(task)) = (text_in(row, ["group"]), text_in(row, ["id"])) else {
+        return Error(string.from("a task lacks group or id"))
+    }
+    match std.json.field(row, "results") {
+        Some(results) => {
+            let (h, hr) = subject(results, SPEEDTEST_SUBJECT)
+            let (rust, rr) = subject(results, "rust")
+            let (vx, vr) = subject(results, "vx")
+            Ok(Task(
+                group: group,
+                task: task,
+                host: clone(host),
+                rounds: fewest(fewest(hr, rr), vr),
+                hirsel_ns: h,
+                rust_ns: rust,
+                vx_ns: vx,
+            ))
+        },
+        None => Error("task \(task) has no results"),
+    }
+}
+
+fn tasks_of(rows: std.json.Json, host: String) -> Result[List[Task], String] {
+    let Some(n) = std.json.array_len(rows) else {
+        return Error(string.from("tasks is not an array"))
+    }
+    let mut out: List[Task] = list.new()
+    for i in 0u64 .. n {
+        match std.json.array_get(rows, i) {
+            Some(row) => list.push(mut out, task_of(row, host)?),
+            None => return Error(string.from("tasks is not an array")),
+        }
+    }
+    Ok(take out)
+}
+
+/// Reads a SpeedTest results file into the typed run `speedtest` scores. A file the runner did
+/// not qualify is refused whole; each task carries the fewest rounds of its three subjects.
+pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return Error(string.from("the results file is not JSON"))
+        }
+        if text_in(doc, ["schema"]) != Some(string.from(SPEEDTEST_SCHEMA)) {
+            return Error("the results file is not \(SPEEDTEST_SCHEMA)")
+        }
+        if bool_in(doc, ["qualified"]) != Some(true) {
+            return Error(string.from("the runner did not qualify the run"))
+        }
+        let (
+            Some(upstream),
+            Some(host),
+        ) = (text_in(doc, ["upstream", "commit"]), text_in(doc, ["host", "hostname"])) else {
+            return Error(string.from("the results file lacks upstream.commit or host.hostname"))
+        }
+        match std.json.field(doc, "tasks") {
+            Some(rows) => Ok(SpeedTest(upstream: upstream, tasks: tasks_of(rows, host)?)),
+            None => Error(string.from("the results file has no tasks")),
+        }
+    }
+}
+
 /// e^(sum / n) spelled with six decimals, rounded to the nearest millionth.
 fn geomean(log_sum: f64, n: u64) -> Result[String, String] {
     let count: f64 = float.from_int(n)
@@ -348,4 +519,93 @@ fn kyber_verdict(c: Case) -> Result[List[model.wire.Metric], String] {
         runners.decl.whole("p50_ns", int.unsigned_abs(c.p50_ns)),
         runners.decl.whole("p99_ns", int.unsigned_abs(c.p99_ns)),
     ])
+}
+
+/// The Kyber runner's results file, one per evidence tier, as `hirsel-perf ingest kyber` reads it.
+pub const KYBER_SCHEMA: String = "hirsel-kyber/results/1"
+
+/// The workload whose latency the board reports: delivery across upstream's 1,000 rooms.
+pub const KYBER_WORKLOAD: String = "rooms"
+
+fn tier_of(s: String) -> Option[Tier] {
+    if s == "hosted" {
+        Some(Hosted)
+    } else if s == "self_hosted_paired" {
+        Some(SelfHostedPaired)
+    } else if s == "local_functional" {
+        Some(LocalFunctional)
+    } else {
+        None
+    }
+}
+
+/// Reads a Kyber results file into the typed case `kyber` judges. Refuses a file the runner
+/// did not verify, or whose public_reportable disagrees with its tier.
+pub fn kyber_file(raw: String) -> Result[Case, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return Error(string.from("the results file is not JSON"))
+        }
+        if text_in(doc, ["schema"]) != Some(string.from(KYBER_SCHEMA))
+            || text_in(doc, ["suite"]) != Some(string.from("kyber")) {
+            return Error("the results file is not \(KYBER_SCHEMA) with suite kyber")
+        }
+        let Some(named) = text_in(doc, ["evidence_tier"]) else {
+            return Error(string.from("the results file has no evidence_tier"))
+        }
+        let Some(tier) = tier_of(named) else {
+            return Error("evidence_tier \(named) is unknown")
+        }
+        if bool_in(doc, ["public_reportable"]) != Some(public(tier)) {
+            return Error("public_reportable disagrees with the \(tier_name(tier)) tier")
+        }
+        if bool_in(doc, ["output_verified"]) != Some(true)
+            || bool_in(doc, ["validation_passed"]) != Some(true)
+            || text_in(doc, ["refusal_reason"]) != None {
+            return Error(string.from("the runner did not verify and validate the run"))
+        }
+        let (
+            Some(upstream),
+            Some(topology),
+            Some(client),
+            Some(server),
+            Some(tls),
+        ) = (
+            text_in(doc, ["upstream_commit"]),
+            text_in(doc, ["environment", "topology"]),
+            text_in(doc, ["environment", "client_host", "hostname"]),
+            text_in(doc, ["environment", "server_host", "hostname"]),
+            bool_in(doc, ["environment", "network", "tls"]),
+        ) else {
+            return Error(string.from(
+                "the results file lacks upstream_commit, topology, client and server hostnames or tls",
+            ))
+        }
+        let (
+            Some(rounds),
+            Some(p50),
+            Some(p99),
+        ) = (
+            walk(doc, ["workloads", KYBER_WORKLOAD, "rounds"], 0u64, u64_leaf),
+            ms_in(doc, ["workloads", KYBER_WORKLOAD, "from_send_ms", "p50"]),
+            ms_in(doc, ["workloads", KYBER_WORKLOAD, "from_send_ms", "p99"]),
+        ) else {
+            return Error("the \(KYBER_WORKLOAD) workload lacks rounds or from_send_ms p50 and p99")
+        }
+        let (Some(p50_ns), Some(p99_ns)) = (ns_of(p50), ns_of(p99)) else {
+            return Error(string.from("a latency is out of range"))
+        }
+        Ok(Case(
+            upstream: upstream,
+            tier: tier,
+            workload: KYBER_WORKLOAD,
+            rounds: rounds,
+            client_host: client,
+            server_host: server,
+            loopback: topology == "single-host-loopback",
+            tls: tls,
+            p50_ns: p50_ns,
+            p99_ns: p99_ns,
+        ))
+    }
 }

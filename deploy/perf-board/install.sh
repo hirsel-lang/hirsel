@@ -32,11 +32,19 @@ stage="$data/build/elf-census"
 rm -rf "$stage" && mkdir -p "$stage"
 for p in bench_stats elf64 elf_census; do cp -R "$repo/core/programs/$p" "$stage/$p"; done
 echo 'pkg_v1.Workspace(members: ["bench_stats", "elf64", "elf_census"])' > "$stage/hirsel.hcfg"
-# HIRSEL_BUILD_FLAGS carries host-local cache flags such as --core-product, never grants.
-# shellcheck disable=SC2086
-# Its grants (stdout, stderr, the launch directory read-only) are declared by the package;
-# hirsel-perf launches it in DATA.
-"$hirsel" build "$stage/elf_census" --release ${HIRSEL_BUILD_FLAGS:-} -o "$data/bin/elf-census"
+# A package builds from inside its workspace, against that workspace's lock, into a path inside
+# it; the binary is then installed out. HIRSEL_BUILD_FLAGS carries host-local cache flags such
+# as --core-product, never grants. elf-census declares its own grants (stdout, stderr, the
+# launch directory read-only); hirsel-perf launches it in DATA.
+build() { # WORKSPACE PACKAGE OUT [FLAG...]
+    ws=$1 pkg=$2 out=$3
+    shift 3
+    # shellcheck disable=SC2086
+    (cd "$ws" && "$hirsel" lock && "$hirsel" build "$pkg" --release ${HIRSEL_BUILD_FLAGS:-} "$@" -o "$pkg.out")
+    install -m 0755 "$ws/$pkg.out" "$out"
+    rm -f "$ws/$pkg.out"
+}
+build "$stage" elf_census "$data/bin/elf-census"
 
 pin() { sha256sum "$(realpath "$1")" | cut -d' ' -f1; }
 profile() { # NAME IMAGE FORMS ENV
@@ -56,18 +64,26 @@ policy="$data/exec.policy.new"
     profile ssh "$(command -v ssh)" '[[Lit("-T"), Rest]]' "$home"
     profile boat "$(command -v boat)" '[[Rest]]' "$home"
     profile tar "$(command -v tar)" '[[Lit("-czf"), Any, Lit("-C"), Any, Lit(".")]]' '[("LC_ALL", Fixed("C"))]'
-    profile hirsel "$hirsel" '[[Lit("build"), Any, Lit("--release"), Lit("-o"), Any]]' "$home"
+    # The two kit recipes in tools/perf/cli/registry.hirsel, exactly.
+    profile hirsel "$hirsel" \
+        '[[Lit("build"), Any, Lit("--release"), Lit("--libraries"), Any, Lit("-o"), Any], [Lit("build"), Any, Lit("--release"), Lit("--libraries"), Any, Lit("--entry"), Lit("local/app@1/harness/main"), Lit("--set"), Lit("build.root_limit=67108864"), Lit("--grant"), Lit("Stdout"), Lit("-o"), Any]]' "$home"
     profile elf-census "$data/bin/elf-census" \
         '[[Lit("census"), Any], [Lit("diff"), Any, Any], [Lit("diff"), Any, Any, Lit("--text-budget-pct"), Lit("2")]]' '[]'
     echo '])'
 } > "$policy"
 mv "$policy" "$data/exec.policy"
 
-cd "$data"
-# shellcheck disable=SC2086
-"$hirsel" build "$repo/tools/perf/cli" --release ${HIRSEL_BUILD_FLAGS:-} \
+# The tools/perf workspace is staged too, so the operator's checkout is never written. The
+# build reads the Exec grant's policy beside it; each launch reads the same bytes from DATA.
+stage="$data/build/perf"
+rm -rf "$stage" && cp -R "$repo/tools/perf" "$stage" && cp "$data/exec.policy" "$stage/exec.policy"
+build "$stage" cli "$data/bin/hirsel-perf" \
     --dir "$data" --dir "$site" --dir "$briefs" --dir "$sentinel" \
-    --grant Stdin --grant Stdout --grant Stderr --grant Clock --grant Tasks \
-    --grant "Exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
-    -o "$data/bin/hirsel-perf"
-echo "installed $data/bin/hirsel-perf; it starts with --hirsel-exec=exec.policy PROFILES from $data, as the units in deploy/perf-board do"
+    --grant Stdout --grant Stderr --grant Clock --grant Tasks \
+    --grant "Exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census"
+# The measurement host's SSH entry holds only stdio, so it runs from any user-owned path: copy it
+# there (for example /home/alice/.local/bin/hirsel-perf-entry) and name that path as the host's
+# remote.entry in deployment.json.
+build "$stage" cli "$data/bin/hirsel-perf-entry" --entry local/perf_cli@1/entry/main \
+    --grant Stdin --grant Stdout --grant Stderr
+echo "installed $data/bin/hirsel-perf and $data/bin/hirsel-perf-entry; hirsel-perf starts with --hirsel-exec=exec.policy PROFILES from $data, as the units in deploy/perf-board do"
