@@ -1,4 +1,4 @@
-use super::{Bare, Entry, Store, checksum, decode_bare, encode_bare, kind, wrote};
+use super::{Bare, Entry, Store, checksum, decode_bare, encode_bare, kind};
 use hirsel_core_ids::ContentHash;
 use sha2::{Digest, Sha256};
 use std::io;
@@ -21,9 +21,7 @@ impl Store {
         Ok(bare)
     }
     pub fn write_blob(&self, bare: Bare, bytes: &[u8]) -> io::Result<()> {
-        self.put_entry(kind::BLOB, bare.address, bytes.into())?;
-        wrote("bare");
-        Ok(())
+        self.put_entry(kind::BLOB, bare.address, bytes.into())
     }
     pub fn put_keyed_blob(&self, key: ContentHash, bytes: &[u8]) -> io::Result<Bare> {
         let bare = self.put_blob(bytes)?;
@@ -41,7 +39,6 @@ impl Store {
         let bytes = super::hpack::Bytes::map_file(&file, len)?;
         let bare = Bare::of(bytes.as_ref());
         self.put_file(kind::BLOB, bare.address, path)?;
-        wrote("bare");
         self.put_keyed(key, &encode_bare(bare))?;
         Ok((bare, Entry::Packed(bytes)))
     }

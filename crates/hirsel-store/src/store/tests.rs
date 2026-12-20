@@ -11,7 +11,7 @@ fn product_pack_paths_and_bytes_are_reproducible() {
         .collect();
     let pack_tree = |run: &str, order: Vec<usize>| {
         let root = dir.path().join(run);
-        let store = Store::new(&root).unwrap();
+        let store = Store::cas_artifact(&root).unwrap();
         for &index in &order {
             let origin = store.side(keys[index % 3]);
             origin.put_keyed(keys[index], &[index as u8; 19]).unwrap();
@@ -70,25 +70,6 @@ fn product_pack_paths_and_bytes_are_reproducible() {
 }
 
 #[test]
-fn failed_archive_write_keeps_previous_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path()).unwrap();
-    let old = store.put(b"previous complete result").unwrap();
-    store.select("check-index", old).unwrap();
-    let failure = store.archive(|writer| {
-        use std::io::Write;
-        writer.write_all(b"unfinished next result")?;
-        Err(std::io::Error::other("injected publication failure"))
-    });
-    assert!(failure.is_err());
-    assert_eq!(store.selection("check-index").unwrap(), Some(old));
-    assert_eq!(
-        store.get(old).unwrap().unwrap(),
-        b"previous complete result"
-    );
-}
-
-#[test]
 fn bounded_writes_deliver_the_parts_in_order() {
     struct Short {
         bytes: Vec<u8>,
@@ -137,13 +118,13 @@ fn opening_removes_leftover_temporaries_and_keeps_live_ones() {
         names.sort();
         names
     };
-    let store = Store::new(dir.path()).unwrap();
+    let store = Store::cas_artifact(dir.path()).unwrap();
     let scratch = store.scratch().unwrap();
     std::fs::write(scratch.path().join("program"), b"linking").unwrap();
     std::fs::write(tmp.join("1-0"), b"torn").unwrap();
     std::fs::create_dir(tmp.join("1-1")).unwrap();
     std::fs::write(tmp.join("1-1/entry.o"), b"").unwrap();
-    Store::new(dir.path()).unwrap();
+    Store::cas_artifact(dir.path()).unwrap();
     let name = |p: &std::path::Path| p.file_name().unwrap().to_str().unwrap().to_owned();
     assert_eq!(
         left(),
@@ -152,7 +133,7 @@ fn opening_removes_leftover_temporaries_and_keeps_live_ones() {
     );
     assert!(scratch.path().join("program").exists());
     drop(scratch);
-    Store::new(dir.path()).unwrap();
+    Store::cas_artifact(dir.path()).unwrap();
     assert_eq!(left(), Vec::<String>::new());
 }
 
@@ -160,10 +141,10 @@ fn opening_removes_leftover_temporaries_and_keeps_live_ones() {
 fn a_sweep_before_the_lock_leaves_the_writer_a_live_temporary() {
     for window in [super::Window::BeforeOpen, super::Window::BeforeLock] {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path()).unwrap();
+        let store = Store::cas_artifact(dir.path()).unwrap();
         super::SWEEP_BEFORE_LOCK.set(Some(window));
         let scratch = store.scratch().unwrap();
-        Store::new(dir.path()).unwrap();
+        Store::cas_artifact(dir.path()).unwrap();
         assert!(
             scratch.path().is_dir(),
             "{window:?}: the scratch directory is live"

@@ -3,7 +3,7 @@ use std::io;
 
 pub(super) const MAC: u8 = 1;
 const ED25519: u8 = 2;
-#[cfg_attr(not(test), expect(dead_code, reason = "reserved for G-23"))]
+#[cfg(test)]
 pub(crate) const ML_DSA_87: u8 = 3;
 pub(super) const AUTH_ENTRY: usize = 48;
 const SIGNED: &[u8] = b"hirsel.pack.v2\0";

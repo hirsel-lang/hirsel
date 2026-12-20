@@ -23,8 +23,10 @@ fn encoded_keyed_records_match_and_failed_writes_keep_the_previous_record() {
     encoding::write_fixed_vec(&mut payload, &value).unwrap();
     store.put_keyed_value(key, &value).unwrap();
     assert_eq!(store.get(key).unwrap().unwrap(), payload);
+    store.select("check-index", key).unwrap();
     assert!(store.put_keyed_value(key, &Interrupted).is_err());
     store.commit().unwrap();
+    assert_eq!(store.selection("check-index").unwrap(), Some(key));
     assert_eq!(store.get(key).unwrap().unwrap(), payload);
     assert!(
         store

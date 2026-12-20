@@ -17,15 +17,6 @@ impl Store {
                 .is_some_and(|records| records.damaged())
     }
 
-    #[cfg(any(test, feature = "test-internals"))]
-    pub fn pack_listings(&self) -> usize {
-        self.own
-            .as_ref()
-            .unwrap()
-            .with(|packs| Ok(packs.listings()))
-            .unwrap()
-    }
-
     /// Start a batch of reproducible, immutable record probes. Refresh once
     /// on the next lookup even when another handle already holds the packs.
     /// Local commits invalidate the listing and pending writes remain visible.

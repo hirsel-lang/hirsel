@@ -81,7 +81,11 @@ enum Vouch<'a> {
 }
 
 impl Pack {
-    pub fn open(file: &File, path: &Path, key: &Key) -> io::Result<Result<Self, Refusal>> {
+    pub(in crate::store) fn open(
+        file: &File,
+        path: &Path,
+        key: &Key,
+    ) -> io::Result<Result<Self, Refusal>> {
         let metadata = file.metadata()?;
         let id = verified::FileId::of(&metadata);
         let index = match key.verified().reuse(path, id) {

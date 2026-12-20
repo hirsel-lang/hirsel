@@ -20,11 +20,12 @@ use format::{
 pub use passes::Passes;
 pub use trim::usage;
 use trim::{allocated, bytes};
-pub use trim::{commit_entry, hold_slab_dir, lock_gc, pack_capacity, record_bytes, sweep_slab};
+pub use trim::{commit_entry, hold_slab_dir, pack_capacity};
+pub(super) use trim::{lock_gc, record_bytes, sweep_slab};
 
 pub const LINKS: &str = "links";
-pub const DEFAULT_CAPACITY: u64 = packs::CAPACITY * 2;
-pub const IMAGE_CAPACITY: u64 = 10 << 30;
+pub(super) const DEFAULT_CAPACITY: u64 = packs::CAPACITY * 2;
+const IMAGE_CAPACITY: u64 = 10 << 30;
 pub fn image_capacity() -> io::Result<u64> {
     Ok(hirsel_config_schema::user_config::load()
         .map_err(io::Error::other)?
@@ -603,7 +604,8 @@ fn owned(root: &Path) -> io::Result<Owned> {
     }
 }
 
-pub fn clean(root: &Path) -> io::Result<()> {
+#[cfg(test)]
+pub(super) fn clean(root: &Path) -> io::Result<()> {
     match retire(root)? {
         Some(lock) => finish(root, &lock),
         None => Ok(()),

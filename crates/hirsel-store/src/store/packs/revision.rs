@@ -1,6 +1,4 @@
 use super::super::hpack::{self, Pack, Put};
-#[cfg(any(test, feature = "native-test-fixtures"))]
-use super::TMP;
 use super::{Entry, Keyed, Listed, MERGE, Name, Packs, present, put, stamp, tier};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::{self, File};
@@ -208,7 +206,7 @@ impl Packs {
         let current = if read == buf.len() {
             let rev = u64::from_le_bytes(buf[..8].try_into().unwrap());
             let check = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-            if rev > 0 && hpack::xxh3(&buf[..8]) == check {
+            if rev > 0 && crate::checksum(&buf[..8]) == check {
                 Some(rev)
             } else {
                 None
@@ -224,7 +222,7 @@ impl Packs {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("write revision overflow"))?;
         let rev_bytes = next.to_le_bytes();
-        let check_bytes = hpack::xxh3(&rev_bytes).to_le_bytes();
+        let check_bytes = crate::checksum(&rev_bytes).to_le_bytes();
         buf[..8].copy_from_slice(&rev_bytes);
         buf[8..16].copy_from_slice(&check_bytes);
         file.seek(SeekFrom::Start(0))?;
@@ -468,124 +466,6 @@ impl Packs {
                     Err(error) => return Err(error),
                 }
             }
-        }
-    }
-}
-
-#[cfg(any(test, feature = "native-test-fixtures"))]
-pub(crate) type Restale = fn(&mut Vec<u8>, &hpack::Key, Name, [u8; 32], u64);
-
-#[cfg(any(test, feature = "native-test-fixtures"))]
-impl Packs {
-    pub(crate) fn rewrite(
-        &mut self,
-        name: Name,
-        origin: [u8; 32],
-        stale: bool,
-        restale: Option<Restale>,
-        change: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-    ) -> io::Result<bool> {
-        self.commit()?;
-        self.list()?;
-        let Some((listed, at)) = self.packs.iter().find_map(|listed| {
-            let at = listed.pack.find(name.0, &name.1, |id| *id == origin)?;
-            Some((listed, at))
-        }) else {
-            return Ok(false);
-        };
-        let path = self.path(listed.generation, &listed.stamp);
-        // Rows whose bytes already fail their check keep it: a rewrite
-        // would otherwise re-check earlier damage into a valid entry.
-        let mut stale_rows: Vec<(Name, [u8; 32], u64)> = (0..listed.pack.rows())
-            .filter(|&row| row != at && listed.pack.entry(row).is_none())
-            .map(|row| {
-                let found = listed.pack.row(row);
-                (
-                    (found.kind, found.name),
-                    listed.pack.origin(row),
-                    found.check,
-                )
-            })
-            .collect();
-        if stale {
-            stale_rows.push((name, origin, listed.pack.row(at).check));
-        }
-        let mut change = Some(change);
-        let mut entries = Vec::new();
-        for row in 0..listed.pack.rows() {
-            let (revision, bytes) = listed.pack.raw_revised(row);
-            let bytes = match row == at {
-                true => match (change.take().unwrap())(&bytes) {
-                    Some(bytes) => bytes,
-                    None => continue,
-                },
-                false => bytes,
-            };
-            entries.push(Put {
-                kind: listed.pack.row(row).kind,
-                name: listed.pack.row(row).name,
-                origin: listed.pack.origin(row),
-                revision,
-                bytes,
-            });
-        }
-        let mut written = Vec::new();
-        let staged = self.root.join(TMP).join("rewritten");
-        let mut file = File::create(&staged)?;
-        hpack::write(&mut file, &self.key, entries)?;
-        if let Some(restale) = restale.filter(|_| !stale_rows.is_empty()) {
-            written = fs::read(&staged)?;
-            for (name, origin, check) in stale_rows {
-                restale(&mut written, &self.key, name, origin, check);
-            }
-        }
-        if !written.is_empty() {
-            fs::write(&staged, written)?;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "cache pack: readers check each entry's checksum, so a torn pack is a miss"
-        )]
-        fs::rename(&staged, path)?;
-        self.packs.clear();
-        self.index = Default::default();
-        self.refused.clear();
-        self.sizes.clear();
-        self.listed = false;
-        Ok(true)
-    }
-
-    pub(super) fn publish_rendezvous(&self) {
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
-
-        static ARMED: AtomicBool = AtomicBool::new(true);
-        let (Some(store), Some(ready), Some(release)) = (
-            std::env::var_os("HIRSEL_TEST_PACK_PUBLISH_STORE").map(PathBuf::from),
-            std::env::var_os("HIRSEL_TEST_PACK_PUBLISH_READY").map(PathBuf::from),
-            std::env::var_os("HIRSEL_TEST_PACK_PUBLISH_RELEASE").map(PathBuf::from),
-        ) else {
-            return;
-        };
-        if !self.root.starts_with(&store) || !ARMED.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let staged_ready = ready.with_extension("tmp");
-        let _ = fs::write(&staged_ready, format!("{}\n", std::process::id()));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test rendezvous signal; publishes nothing a reader trusts after a crash"
-        )]
-        let _ = fs::rename(&staged_ready, &ready);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !release.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "pack publication rendezvous timed out waiting for {}",
-                release.display()
-            );
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

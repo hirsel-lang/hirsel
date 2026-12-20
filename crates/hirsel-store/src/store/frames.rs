@@ -341,7 +341,7 @@ mod tests {
             keys.push(key);
         }
         let dir = tempfile::tempdir()?;
-        let output = Store::new(dir.path())?;
+        let output = Store::cas_artifact(dir.path())?;
         output.adopt_package(
             &scratch,
             keys.iter().copied().chain([small]),
@@ -371,8 +371,30 @@ mod tests {
                 scratch.get_body(key)?.unwrap().ir()
             );
         }
+        drop(image);
+        for entry in std::fs::read_dir(dir.path().join("packs/g0"))? {
+            use std::os::unix::fs::FileExt;
+            let path = entry?.path();
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            let pack = hpack::Pack::open(&file, &path, &hpack::Key::product())?.unwrap();
+            let offsets: Vec<_> = (0..pack.rows())
+                .map(|at| pack.row(at))
+                .filter(|row| row.kind == kind::FRAME)
+                .map(|row| row.offset)
+                .collect();
+            drop(pack);
+            for offset in offsets {
+                let mut byte = [0];
+                file.read_exact_at(&mut byte, offset)?;
+                file.write_all_at(&[byte[0] ^ 1], offset)?;
+            }
+        }
+        let image = Store::package_image(dir.path(), decode)?;
         for frame in frames {
-            assert!(image.damage(kind::FRAME, frame, |b| b[0] ^= 1));
+            assert!(image.entry(kind::FRAME, frame)?.is_none());
         }
         assert!(image.get_body_head(keys[0])?.is_some());
         assert!(image.get_body(keys[0])?.is_none());

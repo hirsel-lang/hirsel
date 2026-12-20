@@ -46,10 +46,6 @@ const ALIGN: u64 = 8;
 
 pub const LOCAL: [u8; 32] = [0; 32];
 
-pub fn xxh3(bytes: &[u8]) -> u64 {
-    XxHash3_64::oneshot(bytes)
-}
-
 struct Map {
     at: *const u8,
     len: usize,
@@ -328,7 +324,7 @@ impl Pack {
         Arc::strong_count(&self.map) > 1
     }
 
-    pub fn well_formed(&self) -> bool {
+    pub(super) fn well_formed(&self) -> bool {
         if self.origins.first() != Some(&LOCAL)
             || self.origins.windows(2).any(|pair| pair[0] >= pair[1])
         {
@@ -426,19 +422,6 @@ impl Pack {
             .find(|&at| admit(&self.origin(at)))
     }
 
-    #[cfg(any(test, feature = "native-test-fixtures"))]
-    pub fn raw_revised(&self, at: usize) -> (Option<u64>, Vec<u8>) {
-        let row = self.row(at);
-        let start = row.offset as usize;
-        let stored = &self.map.bytes()[start..start + row.stored as usize];
-        if row.encoding == REVISED && stored.len() >= REVISION_BYTES {
-            let rev = u64::from_le_bytes(stored[..REVISION_BYTES].try_into().unwrap());
-            (Some(rev), stored[REVISION_BYTES..].to_vec())
-        } else {
-            (None, stored.to_vec())
-        }
-    }
-
     pub(crate) fn has_revised(&self) -> bool {
         self.has_revised
     }
@@ -514,7 +497,7 @@ impl Pack {
                 bytes.len() == self.row(at).stored as usize
                     && <[u8; 32]>::from(Sha256::digest(bytes)) == hash
             }
-            None => xxh3(bytes) == self.row(at).check,
+            None => crate::checksum(bytes) == self.row(at).check,
         }
     }
 }
@@ -551,7 +534,11 @@ pub struct Put<B> {
 }
 
 /// Sorts entries; duplicate `(name, kind, origin)` keeps the highest revision (ties keep first).
-pub fn write<B: AsRef<[u8]>>(file: &mut File, key: &Key, entries: Vec<Put<B>>) -> io::Result<u64> {
+pub(super) fn write<B: AsRef<[u8]>>(
+    file: &mut File,
+    key: &Key,
+    entries: Vec<Put<B>>,
+) -> io::Result<u64> {
     write_sealed(file, Seal::Mac(key), entries)
 }
 
@@ -631,7 +618,7 @@ fn write_sealed_observed<B: AsRef<[u8]>>(
                 hasher.write(bytes);
                 (REVISED, stored, hasher.finish())
             }
-            None => (RAW, raw, xxh3(bytes)),
+            None => (RAW, raw, crate::checksum(bytes)),
         };
         Row {
             kind: entry.kind,
@@ -707,6 +694,6 @@ pub fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(any(test, feature = "test-internals"))]
+#[cfg(test)]
 #[path = "hpack_tests.rs"]
-pub mod tests;
+mod tests;

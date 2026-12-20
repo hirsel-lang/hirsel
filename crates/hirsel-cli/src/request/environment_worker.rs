@@ -56,7 +56,7 @@ pub(super) fn store(
             let path = path.join(sub.expect("product store subpath"));
             Ok((path.clone(), cas.product_within(&path)?))
         }
-        1 => Ok((path.clone(), Store::new(&path)?)),
+        1 => Ok((path.clone(), Store::cas_artifact(&path)?)),
         _ => Ok((path.clone(), Store::cas(&path)?)),
     }
 }

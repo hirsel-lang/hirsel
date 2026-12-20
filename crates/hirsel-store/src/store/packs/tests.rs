@@ -738,7 +738,7 @@ fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let _initial = crate::store::Store::new(root).unwrap();
+    let _initial = crate::store::Store::cas_artifact(root).unwrap();
 
     let packs_tmp = root.join("packs").join(TMP);
     fs::create_dir_all(&packs_tmp).unwrap();
@@ -753,18 +753,18 @@ fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
     let live_lock = File::open(&live).unwrap();
     live_lock.try_lock().unwrap();
 
-    let _sweeper = crate::store::Store::new(root).unwrap();
+    let _sweeper = crate::store::Store::cas_artifact(root).unwrap();
     assert!(
         !abandoned.exists(),
-        "abandoned product staging dir must be swept on Store::new"
+        "abandoned product staging dir must be swept on Store::cas_artifact"
     );
     assert!(
         live.join("active.hpack").is_file(),
-        "live locked product staging dir must survive concurrent Store::new sweep"
+        "live locked product staging dir must survive concurrent Store::cas_artifact sweep"
     );
 
     drop(live_lock);
-    let _sweeper2 = crate::store::Store::new(root).unwrap();
+    let _sweeper2 = crate::store::Store::cas_artifact(root).unwrap();
     assert!(
         !live.exists(),
         "unlocked staging dir must be swept once its writer exits"
@@ -778,7 +778,7 @@ fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
         threads.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8usize {
-                let store = crate::store::Store::new(&root).unwrap();
+                let store = crate::store::Store::cas_artifact(&root).unwrap();
                 let payload = vec![(worker * 31 + round) as u8; 1024];
                 let _ = store.put(&payload).unwrap();
                 store.commit().unwrap();

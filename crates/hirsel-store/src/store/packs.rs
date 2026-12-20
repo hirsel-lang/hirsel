@@ -19,7 +19,7 @@ use revision::REV;
 use revision::{CheckedCarry, QueuedWrite};
 use sizes::tier;
 
-pub const CAPACITY: u64 = 10 << 30;
+pub(super) const CAPACITY: u64 = 10 << 30;
 const TIER: u64 = 1 << 20;
 const RATIO: u64 = 4;
 const MERGE: usize = 4;
@@ -79,7 +79,7 @@ pub struct Packs {
     capacity: Option<u64>,
     listed: bool,
     index: index::Index,
-    #[cfg(any(test, feature = "test-internals"))]
+    #[cfg(test)]
     listings: usize,
     epoch: u64,
     active: Option<u64>,
@@ -114,7 +114,7 @@ impl Packs {
             capacity,
             listed: false,
             index: index::Index::default(),
-            #[cfg(any(test, feature = "test-internals"))]
+            #[cfg(test)]
             listings: 0,
             epoch: 0,
             active: None,
@@ -193,7 +193,7 @@ impl Packs {
 
     fn list_packs(&mut self, current: bool) -> io::Result<usize> {
         self.listed = false;
-        #[cfg(any(test, feature = "test-internals"))]
+        #[cfg(test)]
         {
             self.listings += 1;
         }
@@ -393,11 +393,6 @@ impl Packs {
         }
         self.list()?;
         Ok(self.lookup(name, origin, forward)?.map(Entry::Packed))
-    }
-
-    #[cfg(any(test, feature = "test-internals"))]
-    pub(super) fn listings(&self) -> usize {
-        self.listings
     }
 
     pub(super) fn get_derived(
@@ -699,8 +694,6 @@ impl Packs {
         let Some(capacity) = self.capacity else {
             return self.commit_product(|_| false);
         };
-        #[cfg(any(test, feature = "native-test-fixtures"))]
-        self.publish_rendezvous();
         let limit = max_pack_bytes()?;
         self.max_pack_bytes = limit;
         self.listed = false;
@@ -902,7 +895,7 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub fn into_shared(self) -> Arc<[u8]> {
+    pub(super) fn into_shared(self) -> Arc<[u8]> {
         match self {
             Self::Pending(bytes) => bytes,
             Self::Packed(bytes) => Arc::from(bytes.as_ref()),
@@ -961,9 +954,6 @@ fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) => Err(error),
     }
 }
-
-#[cfg(any(test, feature = "native-test-fixtures"))]
-pub(crate) use revision::Restale;
 
 #[path = "pack_usage.rs"]
 mod usage;

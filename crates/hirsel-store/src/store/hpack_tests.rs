@@ -14,7 +14,7 @@ fn sections(bytes: &[u8]) -> [usize; 5] {
     [rows_at, fano_at, orig_at, auth_at, tail_at]
 }
 
-pub fn authenticators(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+fn authenticators(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
     let [.., auth_at, tail_at] = sections(bytes);
     super::auth::authenticators(&bytes[auth_at..tail_at])
         .unwrap()
@@ -24,70 +24,6 @@ pub fn authenticators(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
             start..start + entry.bytes.len()
         })
         .collect()
-}
-
-pub fn boundaries(bytes: &[u8]) -> Vec<usize> {
-    let [rows_at, fano_at, orig_at, auth_at, tail_at] = sections(bytes);
-    let mut cuts = vec![0, HEAD, fano_at, orig_at, auth_at, tail_at, bytes.len()];
-    for entry in authenticators(bytes) {
-        cuts.extend([entry.start - AUTH_ENTRY, entry.start, entry.end]);
-    }
-    for at in (rows_at..fano_at).step_by(ROW) {
-        let row = Row::decode(&bytes[at..at + ROW]);
-        cuts.extend([
-            at,
-            row.offset as usize,
-            (row.offset + u64::from(row.stored)) as usize,
-        ]);
-    }
-    cuts.extend([TAIL_FIELDS, TAIL_CHECK, TAIL - 8].map(|at| tail_at + at));
-    cuts.sort_unstable();
-    cuts.dedup();
-    cuts
-}
-
-fn rows_of(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
-    let [rows_at, fano_at, ..] = sections(bytes);
-    (rows_at..fano_at)
-        .step_by(ROW)
-        .map(|at| at..at + ROW)
-        .collect()
-}
-
-pub fn forge(bytes: &mut Vec<u8>, start: usize, forged: &[u8]) {
-    let row = rows_of(bytes)
-        .into_iter()
-        .find(|row| Row::decode(&bytes[row.clone()]).offset == start as u64)
-        .unwrap();
-    bytes[start..start + forged.len()].copy_from_slice(forged);
-    bytes[row.start + 56..row.end].copy_from_slice(&xxh3(forged).to_le_bytes());
-    reseal_keeping_mac(bytes);
-}
-
-pub(crate) fn stale(
-    bytes: &mut Vec<u8>,
-    key: &Key,
-    (kind, name): (u8, [u8; 32]),
-    origin: [u8; 32],
-    check: u64,
-) {
-    let [_, _, orig_at, ..] = sections(bytes);
-    let row = rows_of(bytes)
-        .into_iter()
-        .find(|range| {
-            let row = Row::decode(&bytes[range.clone()]);
-            let at = orig_at + 32 * usize::from(row.origin);
-            row.kind == kind && row.name == name && bytes[at..at + 32] == origin
-        })
-        .unwrap();
-    bytes[row.start + 56..row.end].copy_from_slice(&check.to_le_bytes());
-    reseal(bytes, |root| Seal::Mac(key).auth(root));
-}
-
-pub fn reseal_keeping_mac(bytes: &mut Vec<u8>) {
-    let [.., auth_at, tail_at] = sections(bytes);
-    let kept = bytes[auth_at..tail_at].to_vec();
-    reseal(bytes, |_| Ok(kept));
 }
 
 fn reseal(bytes: &mut Vec<u8>, auth: impl FnOnce(&[u8; 32]) -> io::Result<Vec<u8>>) {

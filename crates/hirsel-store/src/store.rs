@@ -1,6 +1,6 @@
 use hirsel_core_ids::{ContentHash, encoding};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -70,24 +70,6 @@ pub mod kind {
 }
 const TMP: &str = "tmp";
 static NEXT: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(test, feature = "test-internals"))]
-thread_local! {
-    pub static WRITES: std::cell::RefCell<Vec<Durable>> = const { std::cell::RefCell::new(vec![]) };
-}
-#[cfg(any(test, feature = "test-internals"))]
-pub static CRASH: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(vec![]);
-#[cfg(any(test, feature = "test-internals"))]
-fn crashed(root: &Path) -> bool {
-    let mut crash = CRASH.lock().unwrap();
-    match crash.iter_mut().find(|(r, _)| r == root) {
-        Some((_, 0)) => true,
-        Some((_, n)) => {
-            *n -= 1;
-            false
-        }
-        None => false,
-    }
-}
 #[cfg(test)]
 thread_local! {
     static SWEEP_BEFORE_LOCK: std::cell::Cell<Option<Window>> = const { std::cell::Cell::new(None) };
@@ -97,23 +79,6 @@ thread_local! {
 enum Window {
     BeforeOpen,
     BeforeLock,
-}
-#[cfg(any(test, feature = "test-internals"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum Durable {
-    Record,
-    Bare,
-    Selection,
-}
-fn wrote(_what: &str) {
-    #[cfg(any(test, feature = "test-internals"))]
-    WRITES.with_borrow_mut(|w| {
-        w.push(match _what {
-            "record" => Durable::Record,
-            "bare" => Durable::Bare,
-            _ => Durable::Selection,
-        })
-    });
 }
 pub fn checksum(bytes: &[u8]) -> u64 {
     XxHash3_64::oneshot(bytes)
@@ -139,18 +104,6 @@ pub struct Bare {
     pub check: u64,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Record {
-    pub start: u64,
-    pub len: u64,
-}
-impl Record {
-    pub fn bytes(self, archive: &[u8]) -> Option<&[u8]> {
-        let start = usize::try_from(self.start).ok()?;
-        let len = usize::try_from(self.len).ok()?;
-        archive.get(start..start.checked_add(len)?)
-    }
-}
 pub type Entry = packs::Entry;
 
 pub struct Body {
@@ -181,29 +134,6 @@ pub enum Framed {
     Record(Vec<u8>),
     Body { head: Arc<[u8]>, ir: Arc<[u8]> },
 }
-pub struct ArchiveWriter {
-    buffer: Vec<u8>,
-}
-impl Write for ArchiveWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.buffer.write(bytes)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl ArchiveWriter {
-    pub fn record<T: serde::Serialize>(&mut self, row: &T) -> io::Result<Record> {
-        hirsel_core_ids::cost_scope!("non-check", "archive binary encoding");
-        let start = self.buffer.len() as u64;
-        encoding::write_fixed(&mut self.buffer, row)?;
-        Ok(Record {
-            start,
-            len: self.buffer.len() as u64 - start,
-        })
-    }
-}
-
 #[derive(Clone)]
 enum Image {
     Toolchain,
@@ -329,15 +259,6 @@ impl Scratch {
     pub fn path(&self) -> &Path {
         &self.path
     }
-    pub fn lock_fd(&self) -> std::os::fd::RawFd {
-        self._lock.as_raw_fd()
-    }
-    pub fn inherited(path: PathBuf, lock: std::os::fd::OwnedFd) -> Self {
-        Self {
-            path,
-            _lock: File::from(lock),
-        }
-    }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -345,10 +266,6 @@ impl Drop for Scratch {
     }
 }
 impl Store {
-    pub fn new(root: &Path) -> io::Result<Self> {
-        Self::cas_artifact(root)
-    }
-
     fn open(root: &Path, trust: Trust) -> io::Result<Self> {
         let mut store = Self::flat(root, Some(Shared::of(root.join(PACKS), trust)));
         let mut directories = fs::DirBuilder::new();
@@ -391,7 +308,7 @@ impl Store {
     }
 
     pub fn product_within(&self, path: &Path) -> io::Result<Self> {
-        let mut product = Self::new(path)?;
+        let mut product = Self::cas_artifact(path)?;
         product.lock = self.lock.clone();
         Ok(product)
     }
@@ -436,7 +353,7 @@ impl Store {
         store.lock = Some(Arc::new(pin));
         Ok(store)
     }
-    pub fn failed(&self, path: &Path, error: io::Error) -> io::Error {
+    fn failed(&self, path: &Path, error: io::Error) -> io::Error {
         store_io::failed(&self.root, path, error)
     }
     fn sweep(&self) -> io::Result<()> {
@@ -573,10 +490,6 @@ impl Store {
         if let Some(records) = &self.records {
             return records.write((of, key.0), bytes);
         }
-        #[cfg(any(test, feature = "test-internals"))]
-        if crashed(&self.root) {
-            return Err(io::Error::other("the test writer crashed"));
-        }
         let own = self.own.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -595,26 +508,15 @@ impl Store {
             crate::meter::cache::CacheCount::LocalBytesWritten,
             written_bytes,
         );
-        match of {
-            kind::SELECTION => wrote("selection"),
-            kind::IR | kind::BLOB => {}
-            _ => wrote("record"),
-        }
         Ok(())
     }
     pub fn put_keyed_file(&self, key: ContentHash, path: &Path) -> io::Result<()> {
-        self.put_file(kind::RECORD, key, path)?;
-        wrote("record");
-        Ok(())
+        self.put_file(kind::RECORD, key, path)
     }
     fn put_file(&self, of: u8, key: ContentHash, path: &Path) -> io::Result<()> {
         let _timing = crate::meter::law_report::store_write();
         if let Some(records) = &self.records {
             return records.write((of, key.0), Arc::from(fs::read(path)?));
-        }
-        #[cfg(any(test, feature = "test-internals"))]
-        if crashed(&self.root) {
-            return Err(io::Error::other("the test writer crashed"));
         }
         let own = self.own.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -669,22 +571,9 @@ impl Store {
         Ok(())
     }
     pub fn put(&self, bytes: &[u8]) -> io::Result<ContentHash> {
-        let (hash, framed) = Self::frame(bytes);
+        let (hash, framed) = Self::frame_owned(bytes.to_vec());
         self.write_framed(hash, framed)?;
         Ok(hash)
-    }
-    pub fn archive(
-        &self,
-        emit: impl FnOnce(&mut ArchiveWriter) -> io::Result<()>,
-    ) -> io::Result<ContentHash> {
-        let mut writer = ArchiveWriter { buffer: Vec::new() };
-        emit(&mut writer)?;
-        let (hash, framed) = Self::frame_owned(writer.buffer);
-        self.write_framed(hash, framed)?;
-        Ok(hash)
-    }
-    pub fn frame(payload: &[u8]) -> (ContentHash, Framed) {
-        Self::frame_owned(payload.to_vec())
     }
     pub fn frame_owned(payload: Vec<u8>) -> (ContentHash, Framed) {
         hirsel_core_ids::cost_scope!("non-check", "archive write and digest");
@@ -717,8 +606,8 @@ impl Store {
             },
         )
     }
-    #[cfg(any(test, feature = "test-internals"))]
-    pub fn frame_body(head: &[u8], ir: &[u8], rows: &[u8]) -> (ContentHash, ContentHash, Framed) {
+    #[cfg(test)]
+    fn frame_body(head: &[u8], ir: &[u8], rows: &[u8]) -> (ContentHash, ContentHash, Framed) {
         let mut head_buf = Vec::with_capacity(head.len() + 32);
         head_buf.extend_from_slice(head);
         let mut ir_buf = Vec::with_capacity(ir.len() + rows.len());
@@ -783,10 +672,6 @@ impl Store {
                     records.write((kind::IR, hash.0), ir)?;
                     return records.write((kind::HEAD, hash.0), head);
                 }
-                #[cfg(any(test, feature = "test-internals"))]
-                if crashed(&self.root) {
-                    return Err(io::Error::other("the test writer crashed"));
-                }
                 let own = self.own.as_ref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -805,7 +690,6 @@ impl Store {
                     crate::meter::cache::CacheCount::LocalBytesWritten,
                     written_bytes,
                 );
-                wrote("record");
                 Ok(())
             }
         }
@@ -861,10 +745,6 @@ pub fn commit_all() -> io::Result<()> {
     }
     result
 }
-
-#[cfg(any(test, feature = "native-test-fixtures"))]
-#[path = "store/store_test_ops.rs"]
-mod test_ops;
 
 #[cfg(test)]
 mod tests;

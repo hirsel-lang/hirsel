@@ -18,7 +18,7 @@ struct Inner {
 
 impl Key {
     /// Only key creation is synced.
-    pub fn at(path: &Path) -> io::Result<Self> {
+    pub(in crate::store) fn at(path: &Path) -> io::Result<Self> {
         static KEYS: LazyLock<Mutex<rustc_hash::FxHashMap<PathBuf, Key>>> =
             LazyLock::new(Default::default);
         let mut keys = KEYS.lock().unwrap();
@@ -47,7 +47,7 @@ impl Key {
         PRODUCT.clone()
     }
 
-    pub fn of(bytes: &[u8; 32]) -> Self {
+    pub(in crate::store) fn of(bytes: &[u8; 32]) -> Self {
         Self(Arc::new(Inner {
             mac: hmac::Key::new(hmac::HMAC_SHA256, bytes),
             verified: Default::default(),

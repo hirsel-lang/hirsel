@@ -62,10 +62,8 @@ pub(crate) fn get(
         .map(|(module, facts)| facts.consumed(module))
         .collect();
     let result = ProgramFacts { facts, consumed };
-    let identity = store.archive(|writer| {
-        writer.record(&(key, &result.consumed))?;
-        Ok(())
-    })?;
+    let (identity, framed) = Store::frame_owned(crate::encode(&(key, &result.consumed))?);
+    store.write_framed(identity, framed)?;
     store.select(&selection, identity)?;
     Ok(result)
 }
