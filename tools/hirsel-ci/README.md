@@ -76,7 +76,9 @@ tools/hirsel-ci/workspace.sh target/ci-laws
   non-Markdown inputs select all packages. Unowned Markdown selects none.
 * `fmt`, `check`, `lint` and `test` accept `--changed BASE` or repeated
   `--package DIR` and an optional `--dry-run`. Without a selector they cover
-  all packages. Commands run sequentially and stop at first failure.
+  all packages. Commands run sequentially. Test reports each failed package,
+  continues through the selection and exits unsuccessfully if any package
+  failed. The other commands stop at the first failure.
   Formatting checks HCFG data, package sources and, for full selections,
   core signatures. Lint checks graph resolution and verifies each distinct
   selected workspace lock with `hirsel lock --frozen`. Check and test also
