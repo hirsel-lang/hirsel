@@ -250,7 +250,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     kit_files["HIRSEL_KIT_LLVM"] = "//:kit-llvm"
     for arch in ("x86_64", "aarch64"):
         kit_files["HIRSEL_KIT_PROVIDER_" + arch.upper()] = f"//:kit-provider-{arch}[static_pic]"
-        kit_files["HIRSEL_TARGET_SHELL_" + arch.upper()] = f"//tools/target-shell:shells[{arch}-unknown-linux-gnu]"
+        kit_files["HIRSEL_TARGET_SHELL_" + arch.upper()] = f"//tools/target-shell:sim-shells[{arch}-unknown-linux-gnu]"
     shell_files = {name: kit_files[name] for name in (
         "HIRSEL_KIT_KERNEL", "HIRSEL_KIT_PROVIDER", "HIRSEL_KIT_SUPERVISOR", "HIRSEL_KIT_LOADER",
         "HIRSEL_KIT_PROVIDER_X86_64", "HIRSEL_TARGET_SHELL_X86_64")}
