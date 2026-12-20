@@ -227,6 +227,7 @@ pub(super) fn write_codecs<T: Wire>(
     }
 }
 
+#[cfg(test)]
 pub(in crate::normal) fn encode_closure(
     rows: &[ClosureRow],
     signatures: &[Signature],
@@ -252,6 +253,7 @@ pub(in crate::normal) fn encode_closure(
     }
 }
 
+#[cfg(test)]
 record!(ClosureHook {
     definition,
     dictionaries,

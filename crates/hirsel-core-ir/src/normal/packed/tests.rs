@@ -148,12 +148,6 @@ fn packed_closure_round_trips_cyclic_hooks_and_dedups_shared_type_graph() {
             .unwrap()
             .unwrap();
         assert_eq!(&rebuilt, orig_body, "HIRBODY must round-trip bit-for-bit");
-        let direct = unpacked.unpack_module(idx).unwrap();
-        let parsed = assembly_module(&rebuilt);
-        assert_eq!(direct.types, parsed.types);
-        assert_eq!(direct.signatures, parsed.signatures);
-        assert_eq!(direct.instances, parsed.instances);
-        assert_eq!(direct.functions.len(), parsed.functions.len());
         assert_eq!(
             ContentHash::of_parts(BODY_HASH_DOMAIN, [&rebuilt[..]]),
             *hash

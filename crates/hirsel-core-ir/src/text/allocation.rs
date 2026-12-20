@@ -67,25 +67,3 @@ pub(super) fn parse(l: &mut Line<'_>, defs: &[ValueId]) -> R<Inst> {
         align,
     })
 }
-
-pub(super) fn format_size(size: AllocSize) -> String {
-    match size {
-        AllocSize::Bytes(b) => format!("v{}", b.0),
-        AllocSize::Capacity(c) => format!("capacity v{}", c.0),
-    }
-}
-
-pub(super) fn format_place(place: AllocPlace) -> String {
-    match place {
-        AllocPlace::Current => String::new(),
-        AllocPlace::ConstantCharge => " constant_charge".into(),
-        AllocPlace::Like(b) => format!(" like v{}", b.0),
-        AllocPlace::Region(r) => format!(" in v{}", r.0),
-        AllocPlace::LentFrame(r) => format!(" lent_frame a{}", r.0),
-        AllocPlace::FileBuffer => " file_buffer".into(),
-        AllocPlace::FilePartner(r) => format!(" file_partner v{}", r.0),
-        AllocPlace::PrivateBytes => " private_bytes".into(),
-        AllocPlace::ByteHead => " byte_head".into(),
-        AllocPlace::ByteTail(r) => format!(" byte_tail v{}", r.0),
-    }
-}

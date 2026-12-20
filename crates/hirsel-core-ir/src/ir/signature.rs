@@ -131,15 +131,6 @@ impl KeptFrom {
             Self::Place(k) | Self::Region(k) | Self::RegionOf(k) => k,
         }
     }
-
-    pub fn remap(self, map: impl FnOnce(u32) -> Option<u32>) -> Option<Self> {
-        let parameter = map(self.parameter())?;
-        Some(match self {
-            Self::Place(_) => Self::Place(parameter),
-            Self::Region(_) => Self::Region(parameter),
-            Self::RegionOf(_) => Self::RegionOf(parameter),
-        })
-    }
 }
 
 #[derive(
@@ -178,37 +169,10 @@ impl Signature {
             never,
         }
     }
-    pub fn result_keeps(&self, j: usize) -> bool {
-        u32::try_from(j).is_ok_and(|from| {
-            self.anchors.contains(&Kept {
-                fields: vec![],
-                into: Held::Result,
-                from: KeptFrom::Place(from),
-            })
-        })
-    }
     pub fn result_anchors(&self) -> impl Iterator<Item = u32> + '_ {
         self.anchors.iter().filter_map(|k| match (k.into, k.from) {
             (Held::Result, KeptFrom::Place(j)) => Some(j),
             _ => None,
         })
-    }
-    pub fn returns_pointer(&self) -> bool {
-        self.results.iter().any(|r| r.pt().is_some())
-    }
-    pub fn has_vectors(&self) -> bool {
-        self.results
-            .iter()
-            .any(|r| matches!(r, Result_::Value(Ty::Vector(_))))
-            || self.params.iter().any(|p| {
-                matches!(
-                    p,
-                    Param::Value(Ty::Vector(_))
-                        | Param::Address {
-                            place: PlaceTy::Value(Ty::Vector(_)),
-                            ..
-                        },
-                )
-            })
     }
 }

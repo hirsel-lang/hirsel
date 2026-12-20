@@ -1,5 +1,5 @@
 use super::*;
-use crate::residue::loops::relations::{Relations, Word};
+use crate::wf::facts::bounds::{Relations, Word};
 
 fn word(t: Term) -> Word {
     match t {
@@ -162,71 +162,6 @@ impl<'a> Available<'a> {
         derived_spans(&mut r, facts);
         Ok(r)
     }
-
-    pub(super) fn proves(
-        &self,
-        b: &Body,
-        facts: &ValueFacts,
-        at: (usize, usize),
-        edit: Removal,
-        debit: &Debit<'_>,
-    ) -> Result<bool, Error> {
-        let inst = |(bi, k): (usize, usize)| &b.insts[b.blocks[bi].insts.start as usize + k];
-        let (left, right) = match *inst(at) {
-            Inst::Binary { left, right, .. }
-            | Inst::IntArith { left, right, .. }
-            | Inst::Compare { left, right, .. } => (left, right),
-            _ => return Ok(false),
-        };
-        if b.values[left.index()] != Ty::Scalar(Scalar::U64) {
-            return Ok(false);
-        }
-        let r = self.replay(b, facts, at, debit)?;
-        let term = |v: ValueId| word(facts.canon(Term::Val(v.0)));
-        let (x, y) = (term(left), term(right));
-        Ok(match (edit, inst(at)) {
-            (
-                Removal::Arithmetic,
-                Inst::Binary {
-                    op: BinaryOp::Add, ..
-                }
-                | Inst::IntArith {
-                    op: ArithOp::Add,
-                    mode: ArithMode::Checked,
-                    flag: Some(_),
-                    ..
-                },
-            ) => r.add_fits(x, y),
-            (
-                Removal::Arithmetic,
-                Inst::Binary {
-                    op: BinaryOp::Mul, ..
-                }
-                | Inst::IntArith {
-                    op: ArithOp::Mul,
-                    mode: ArithMode::Checked,
-                    flag: Some(_),
-                    ..
-                },
-            ) => r.mul_fits(x, y),
-            (
-                Removal::Arithmetic,
-                Inst::Binary {
-                    op: BinaryOp::Sub, ..
-                }
-                | Inst::IntArith {
-                    op: ArithOp::Sub,
-                    mode: ArithMode::Checked,
-                    flag: Some(_),
-                    ..
-                },
-            ) => r.implies(y, CompareOp::Le, x),
-            (Removal::Compare(truth), &Inst::Compare { op, .. }) => {
-                r.implies(x, if truth { op } else { negate_cmp(op) }, y)
-            }
-            _ => false,
-        })
-    }
 }
 
 impl Analysis<'_> {
@@ -342,4 +277,30 @@ pub(in crate::wf::facts) fn verify_accesses(
         return Err(Error::Invalid("unverified storage access".into()));
     }
     Ok(())
+}
+
+fn prepare(analysis: &mut Analysis<'_>) {
+    let b = analysis.b;
+    analysis.adds.clear();
+    analysis.subs.clear();
+    analysis.preop = true;
+    for inst in &b.insts {
+        if let Inst::IntArith {
+            mode: ArithMode::Checked,
+            op: ArithOp::Mul,
+            left,
+            right,
+            result,
+            flag: Some(flag),
+        } = *inst
+            && b.values[result.index()] == Ty::Scalar(Scalar::U64)
+        {
+            analysis.bool_exprs[flag.index()] = Some(BoolExpr::CheckedOverflow {
+                op: ArithOp::Mul,
+                left,
+                right,
+                result,
+            });
+        }
+    }
 }

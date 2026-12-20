@@ -9,14 +9,15 @@ use hirsel_core_layout::{Body as RowBody, FieldTy, Layout, RecipeRow, Repr};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod analysis;
+mod bounds;
 mod check;
 mod closure;
 mod helpers;
 mod kill;
 mod lemmas;
 mod live;
-mod preop;
 mod readonly;
+mod relations;
 mod sizes;
 mod sorted;
 #[cfg(test)]
@@ -28,7 +29,7 @@ pub(super) use helpers::Part;
 use helpers::*;
 use lemmas::*;
 use live::EntryUse;
-pub(crate) use preop::{Removal, try_removals};
+
 use sizes::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -614,27 +615,9 @@ pub(super) fn check(
     };
     visit_entry_states(&analysis, b, &scratch, |_, _| Ok(()), verify_block)?;
     if !pending.is_empty() {
-        preop::verify_accesses(analysis, pending, &scratch)?;
+        relations::verify_accesses(analysis, pending, &scratch)?;
     }
     Ok(ledger)
-}
-
-pub(crate) fn check_body_facts(
-    m: &Module,
-    sig: &Signature,
-    b: &Body,
-    recipes: &[RecipeRow],
-) -> Result<(), String> {
-    let mut ats = Vec::with_capacity(b.addresses.len());
-    for (i, a) in b.addresses.iter().enumerate() {
-        places::address(m, b, &mut ats, i, a, |_, _, _| {})?;
-    }
-    let budget = crate::decode::DecodeBudget::built();
-    let debit = budget.debit();
-    let roots = Roots::new(b, &ats, &debit).map_err(|e| format!("{e:?}"))?;
-    check(m, sig, b, &ats, &roots, recipes, &debit)
-        .map(drop)
-        .map_err(|e| format!("{e:?}"))
 }
 
 fn apply_edge_params(b: &Body, edge: &Edge, st: &mut State) {

@@ -12,7 +12,6 @@ pub(super) fn check_signatures(
     m: &Module,
     recipes: &[hirsel_core_layout::RecipeRow],
     scratch: &Debit<'_>,
-    specialized: bool,
 ) -> Result<(), Error> {
     scratch.allocation::<(&Pointee, usize)>(m.pointees.len().saturating_mul(2))?;
     let mut seen_pts = std::collections::HashMap::new();
@@ -65,14 +64,8 @@ pub(super) fn check_signatures(
             Pointee::Writer(f) => {
                 field_wf(&m.types, m.signatures.len(), &m.pointees, false, f, scratch)?;
                 for width in hirsel_core_layout::Width::ALL {
-                    crate::stream::StreamLayout::check_frame(
-                        &m.types,
-                        recipes,
-                        f,
-                        width,
-                        &scratch.scratch(),
-                    )
-                    .map_err(|e| Error::from(e).within(format_args!("p{i}")))?;
+                    crate::stream::check_frame(&m.types, recipes, f, width, &scratch.scratch())
+                        .map_err(|e| Error::from(e).within(format_args!("p{i}")))?;
                 }
             }
             Pointee::Storage(f) => {
@@ -241,7 +234,7 @@ pub(super) fn check_signatures(
             || format!("g{i}: a never signature has results"),
         )
         .map_err(Error::Invalid)?;
-        own::anchors(m, s, specialized).map_err(|e| Error::Own(e.within(format_args!("g{i}"))))?;
+        own::anchors(m, s).map_err(|e| Error::Own(e.within(format_args!("g{i}"))))?;
     }
 
     let sig_count = m.signatures.len();

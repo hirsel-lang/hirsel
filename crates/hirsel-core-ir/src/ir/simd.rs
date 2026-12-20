@@ -1,5 +1,3 @@
-use super::*;
-
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LaneMap {
     Two([u8; 2]),

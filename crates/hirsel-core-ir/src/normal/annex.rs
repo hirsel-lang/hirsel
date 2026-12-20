@@ -277,7 +277,7 @@ pub(super) fn annex_in_order(
     edges: impl Iterator<Item = usize>,
     sources: &SourcePositions<'_>,
 ) -> FunctionAnnex {
-    let site = |anchor| retained::resolve_site(&module.items, sources, anchor);
+    let site = |anchor| resolve_site(&module.items, sources, anchor);
     let mut callable_parameters: Vec<_> = body
         .callable_parameters
         .iter()
@@ -286,7 +286,7 @@ pub(super) fn annex_in_order(
     callable_parameters.sort_unstable();
     callable_parameters.dedup();
     let blocks = blocks.map(|row| &body.blocks[row]);
-    retained::decided(FunctionAnnex {
+    decided(FunctionAnnex {
         instructions: blocks
             .clone()
             .flat_map(|block| {
@@ -304,4 +304,20 @@ pub(super) fn annex_in_order(
         cold_edges: edges.map(|row| body.edges[row].cold).collect(),
         callable_parameters,
     })
+}
+fn resolve_site(
+    items: &[DefPath],
+    sources: &SourcePositions<'_>,
+    anchor: Option<Anchor>,
+) -> Option<Site> {
+    let anchor = anchor?;
+    let (file, line, column) = sources.annex_position(&items[anchor.item.index()], anchor.start)?;
+    Some(Site { file, line, column })
+}
+
+fn decided(mut annex: FunctionAnnex) -> FunctionAnnex {
+    for (decision, site) in annex.decisions.iter_mut().zip(&annex.terminators) {
+        *decision &= site.is_some();
+    }
+    annex
 }

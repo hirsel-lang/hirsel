@@ -1,5 +1,5 @@
-use crate::{BinaryOp, Body, Callee, Inst, Module, RtOp, Terminator, Ty, TypeId};
-use hirsel_core_layout::{FieldTy, Handle, RecipeRow, Repr};
+use crate::{BinaryOp, Body, Callee, Inst, Module, Terminator, Ty, TypeId};
+use hirsel_core_layout::{FieldTy, Handle};
 
 pub fn field_drop_can_fail(ty: &FieldTy, row: &mut impl FnMut(TypeId)) -> bool {
     match ty {
@@ -60,55 +60,9 @@ pub fn field_drop_can_fail(ty: &FieldTy, row: &mut impl FnMut(TypeId)) -> bool {
 
 pub struct Failures {
     pub may_fail: Vec<bool>,
-    pub constants: Vec<Vec<Option<u64>>>,
-    pub mechanical_drops: Vec<bool>,
 }
 impl Failures {
     pub fn new(module: &Module) -> Self {
-        Self::analyze(module, Vec::new(), |_| false, false)
-    }
-
-    pub fn with_recipes(
-        module: &Module,
-        recipes: &[RecipeRow],
-        extra_runtime_failure: impl Fn(RtOp) -> bool,
-    ) -> Self {
-        Self::analyze(
-            module,
-            mechanical_drops(module, recipes),
-            extra_runtime_failure,
-            false,
-        )
-    }
-
-    /// A guest null walk never returns. A component instead propagates a
-    /// fault through the same status edges as other failures.
-    pub fn native(module: &Module, recipes: &[RecipeRow], component: bool) -> Self {
-        Self::analyze(
-            module,
-            mechanical_drops(module, recipes),
-            |_| false,
-            component,
-        )
-    }
-
-    pub fn call_is_infallible(&self, callee: Callee) -> bool {
-        matches!(callee, Callee::Direct(f) if self.may_fail.get(f.index()) == Some(&false))
-    }
-
-    pub fn drop_is_mechanical(&self, ty: TypeId) -> bool {
-        self.mechanical_drops
-            .get(ty.index())
-            .copied()
-            .unwrap_or(false)
-    }
-
-    fn analyze(
-        module: &Module,
-        mechanical_drops: Vec<bool>,
-        extra_runtime_failure: impl Fn(RtOp) -> bool,
-        component: bool,
-    ) -> Self {
         let constants: Vec<_> = module
             .functions
             .iter()
@@ -123,21 +77,10 @@ impl Failures {
                 pending.push(i);
                 continue;
             };
-            let injected_failure = module.store_teardown
-                && crate::law::is_store_teardown_hook(
-                    &module.instances[function.instance.index()].definition,
-                );
-            let mut fails = injected_failure
-                || (component
-                    && crate::null_guard::NullGuard::may_stop(
-                        module,
-                        body,
-                        &module.signatures[function.signature.index()],
-                    ))
-                || body
-                    .terminators
-                    .iter()
-                    .any(|t| matches!(t, Terminator::Raise { .. } | Terminator::Propagate));
+            let mut fails = body
+                .terminators
+                .iter()
+                .any(|t| matches!(t, Terminator::Raise { .. } | Terminator::Propagate));
             for inst in &body.insts {
                 match *inst {
                     Inst::Call { call } => match body.calls[call.index()].callee {
@@ -145,7 +88,7 @@ impl Failures {
                         Callee::Indirect(_) | Callee::PackExport(_) | Callee::Closure(_) => {
                             fails = true
                         }
-                        Callee::Runtime(op) => fails |= op.fails() || extra_runtime_failure(op),
+                        Callee::Runtime(op) => fails |= op.fails(),
                     },
                     Inst::Binary {
                         op, left, right, ..
@@ -170,73 +113,8 @@ impl Failures {
                 }
             }
         }
-        Self {
-            may_fail,
-            constants,
-            mechanical_drops,
-        }
+        Self { may_fail }
     }
-}
-
-fn mechanical_drops(module: &Module, recipes: &[RecipeRow]) -> Vec<bool> {
-    let count = module.types.len();
-    let mut mechanical = vec![false; count];
-    let mut remaining = vec![0; count];
-    let mut parents = vec![Vec::new(); count];
-    let mut ready = Vec::new();
-    for (index, (row, recipe)) in module.types.iter().zip(recipes).enumerate() {
-        if row.repr == Repr::Resource
-            || row.finalizer.is_some()
-            || module.store_teardown && row.name == crate::law::STORE_DB_TYPE
-        {
-            continue;
-        }
-        let Some(drop) = &recipe.drop else {
-            ready.push(index);
-            continue;
-        };
-        if drop.finalizer.is_some() {
-            continue;
-        }
-        let mut inline = Vec::new();
-        let closed = drop.fields.iter().flatten().all(|field| {
-            let mut ty = &field.ty;
-            while let FieldTy::Array(elem, _) = ty {
-                ty = elem;
-            }
-            match ty {
-                FieldTy::Inline(child) => {
-                    inline.push(child.index());
-                    true
-                }
-                FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => {
-                    hirsel_core_layout::terminal(&module.types, recipes, ty)
-                }
-                FieldTy::FrozenBytes => true,
-                _ => false,
-            }
-        });
-        if !closed {
-            continue;
-        }
-        remaining[index] = inline.len();
-        if inline.is_empty() {
-            ready.push(index);
-        }
-        for child in inline {
-            parents[child].push(index);
-        }
-    }
-    while let Some(index) = ready.pop() {
-        mechanical[index] = true;
-        for &parent in &parents[index] {
-            remaining[parent] -= 1;
-            if remaining[parent] == 0 {
-                ready.push(parent);
-            }
-        }
-    }
-    mechanical
 }
 
 pub fn constants(body: &Body) -> Vec<Option<u64>> {

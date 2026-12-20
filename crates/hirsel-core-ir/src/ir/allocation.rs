@@ -1,6 +1,5 @@
-use super::{AddressId, Body, Inst, PlaceTy, TypeId, ValueId};
-use hirsel_core_ids::native_import;
-use hirsel_core_layout::{Cleanup, FieldTy, RecipeRow, Repr, Row, Ty, TypeRef, cleanup_class};
+use super::{AddressId, LayoutQuery, PlaceTy, TypeId, ValueId};
+use hirsel_core_layout::{FieldTy, Layout, RecipeRow, Repr, Row, TypeRef};
 use std::sync::Arc;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
@@ -23,11 +22,6 @@ impl AllocSize {
             Self::Bytes(v) | Self::Capacity(v) => v,
         }
     }
-    pub fn value_mut(&mut self) -> &mut ValueId {
-        match self {
-            Self::Bytes(v) | Self::Capacity(v) => v,
-        }
-    }
 }
 
 impl AllocKind {
@@ -36,67 +30,6 @@ impl AllocKind {
             edge: Arc::new(edge),
         }
     }
-
-    pub fn private_resource(&self, shapes: &[Row]) -> bool {
-        matches!(self, Self::Resource { ty, .. } if private_storage(shapes, ty.index()))
-    }
-
-    pub fn resource_allocator(&self, shapes: &[Row]) -> Option<(native_import::Symbol, u64)> {
-        let Self::Resource { grant, .. } = self else {
-            return None;
-        };
-        let alloc = if self.private_resource(shapes) {
-            native_import::hirsel_core_private_resource_alloc
-        } else {
-            native_import::hirsel_core_resource_alloc
-        };
-        Some((alloc, *grant))
-    }
-
-    pub fn counted(&self) -> Option<Counted> {
-        let Self::Own { edge } = self else {
-            return None;
-        };
-        match edge.as_ref() {
-            FieldTy::Rc(_) => Some(Counted::Rc),
-            FieldTy::Arc(_) => Some(Counted::Arc),
-            _ => None,
-        }
-    }
-    pub fn cleanup(&self, shapes: &[Row], recipes: &[RecipeRow]) -> Option<Cleanup> {
-        match self {
-            AllocKind::Own { edge } => cleanup_class(shapes, recipes, edge),
-            AllocKind::Environment { .. } => Some(Cleanup::Fixed),
-            AllocKind::Region => None,
-            AllocKind::Resource { .. } => Some(Cleanup::Resource),
-        }
-    }
-    pub fn terminal(&self, shapes: &[Row], recipes: &[RecipeRow]) -> bool {
-        self.cleanup(shapes, recipes) == Some(Cleanup::Terminal)
-    }
-}
-
-fn integer_array(ty: &FieldTy) -> bool {
-    matches!(ty, FieldTy::Array(elem, _)
-        if matches!(**elem, FieldTy::Scalar(s) if Ty::Scalar(s).int().is_some()))
-}
-
-pub fn word_record(shapes: &[Row], row: usize) -> bool {
-    let shape = &shapes[row];
-    shape.repr == Repr::Own
-        && shape.finalizer.is_none()
-        && shape.clone.is_none()
-        && matches!(&shape.body, hirsel_core_layout::Body::Record(fields)
-            if !fields.is_empty() && fields.iter().all(|f| integer_array(&f.ty)))
-}
-
-pub fn private_storage(shapes: &[Row], row: usize) -> bool {
-    let shape = &shapes[row];
-    shape.repr == Repr::Resource
-        && shape.name.starts_with("core@1/")
-        && matches!(&shape.body, hirsel_core_layout::Body::Record(fields)
-            if !fields.is_empty() && fields.iter().all(|f| integer_array(&f.ty)
-                || matches!(f.ty, FieldTy::Inline(t) if word_record(shapes, t.index()))))
 }
 
 pub fn sequence_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
@@ -128,13 +61,6 @@ pub fn closed_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
             _ => None,
         },
         hirsel_core_layout::Body::Variant(_) => None,
-    }
-}
-
-pub fn cut_row(inst: &Inst) -> Option<TypeId> {
-    match *inst {
-        Inst::SeqTruncate { ty, .. } => Some(ty),
-        _ => None,
     }
 }
 
@@ -174,31 +100,53 @@ pub enum AllocPlace {
     FilePartner(ValueId),
     /// A zero-sized receipt for an elided allocation's current-limit charge
     /// during computed-constant evaluation, with `available` 0. Other runs
-    /// return `CONSTANT_CHARGE_SKIPPED` with `available` 1: the body frees the
+    /// return a non-null placeholder with `available` 1: the body frees the
     /// result only when `available` is 0.
     ConstantCharge,
     PrivateBytes,
-}
-
-/// The non-null result of a successful constant-only admission outside computed-constant
-/// evaluation. It is never a pointer to storage and must not be freed.
-pub const CONSTANT_CHARGE_SKIPPED: u64 = 1;
-
-impl AllocPlace {
-    pub fn byte_allocator(self) -> Option<(native_import::Symbol, Option<ValueId>)> {
-        Some(match self {
-            Self::PrivateBytes => (native_import::hirsel_core_alloc_private_bytes, None),
-            Self::ByteHead => (native_import::hirsel_core_alloc_byte_head, None),
-            Self::ByteTail(head) => (native_import::hirsel_core_alloc_byte_tail, Some(head)),
-            Self::FileBuffer => (native_import::hirsel_core_alloc_file_buffer, None),
-            Self::FilePartner(head) => (native_import::hirsel_core_alloc_file_partner, Some(head)),
-            _ => return None,
-        })
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Counted {
     Rc,
     Arc,
+}
+
+impl LayoutQuery {
+    pub fn map_refs(&mut self, map: &mut impl hirsel_core_layout::RefMap) {
+        match self {
+            Self::FieldSize(field) | Self::FrameCapacity(field) => field.map_refs(map),
+            Self::HeldSize(ty) | Self::BlockSize { ty, .. } => ty.0 = map.ty(TypeRef(ty.0)).0,
+            Self::Target => {}
+        }
+    }
+
+    pub fn native(&self, shapes: &[Row], recipes: &[RecipeRow]) -> u64 {
+        let physical = hirsel_core_layout::PhysicalLayout::Native64;
+        let stride = |f: &FieldTy| physical.held_size(shapes, recipes, Repr::Own, f).0;
+        match self {
+            Self::FieldSize(field) => stride(field),
+            Self::HeldSize(ty) if shapes[ty.index()].repr == hirsel_core_layout::Repr::Region => {
+                physical.pointer_bytes()
+            }
+            Self::HeldSize(ty) => stride(&FieldTy::Inline(TypeRef(ty.0))),
+            Self::BlockSize { ty, prefix } => {
+                let Layout::Fixed(layout) = &recipes[ty.index()].layout else {
+                    unreachable!("block size of a compact type");
+                };
+                let size = layout.size.saturating_add(*prefix);
+                if *prefix == 0 {
+                    size
+                } else {
+                    size.saturating_add(7) & !7
+                }
+            }
+            Self::FrameCapacity(field) => {
+                let stride = stride(field).max(1);
+                let capacity = hirsel_core_layout::FRAME_LIST_BYTES / stride;
+                if capacity >= 4 { capacity } else { 0 }
+            }
+            Self::Target => unreachable!("a targeted selection is retained before layout"),
+        }
+    }
 }

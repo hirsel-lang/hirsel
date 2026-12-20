@@ -1,37 +1,5 @@
 use super::*;
 
-pub struct RetainedReach<'m>(ModuleOrder<'m>);
-
-impl<'m> RetainedReach<'m> {
-    pub fn visit(
-        module: &'m Module,
-        root: FuncId,
-        mut body: impl FnMut(FuncId, &Body, &[usize]),
-    ) -> Self {
-        Self(plan_metered(module, root, None, |id, order| {
-            if let Some(order) = order {
-                body(id, order.body, &order.blocks.order);
-            }
-        }))
-    }
-
-    pub fn external_functions(&self) -> impl Iterator<Item = FuncId> + '_ {
-        self.0.external_functions()
-    }
-
-    pub fn layouts(&self) -> impl Iterator<Item = TypeId> + '_ {
-        self.0.layouts.order.iter().map(|&ty| TypeId(ty as u32))
-    }
-
-    pub fn finalizers(&self) -> impl Iterator<Item = FuncId> + '_ {
-        self.0
-            .types
-            .order
-            .iter()
-            .filter_map(|&ty| self.0.module.types[ty].finalizer.map(|f| FuncId(f.0)))
-    }
-}
-
 impl ModuleOrder<'_> {
     pub(super) fn external_functions(&self) -> impl Iterator<Item = FuncId> + '_ {
         self.functions.order.iter().filter_map(|&row| {
@@ -127,7 +95,3 @@ pub(super) fn plan_metered<'m>(
     order.planning = false;
     order
 }
-
-#[path = "fast_reach.rs"]
-mod fast_reach;
-pub use fast_reach::{FastReach, FastReachView};

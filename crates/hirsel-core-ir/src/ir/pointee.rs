@@ -36,18 +36,6 @@ impl Pointee {
         matches!(self, Self::Static(_))
     }
 
-    pub const fn is_guarded_origin(&self) -> bool {
-        matches!(
-            self,
-            Self::Place(_)
-                | Self::Node(_)
-                | Self::Env(_)
-                | Self::Static(_)
-                | Self::Descriptor(_)
-                | Self::Pack(_)
-        )
-    }
-
     pub fn for_each_ref(&self, f: &mut impl RefVisit) {
         match self {
             Self::Place(PlaceTy::Declared(t)) | Self::Env(t) => f.ty(TypeRef(t.0)),

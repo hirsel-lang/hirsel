@@ -18,14 +18,4 @@ impl Wait {
             Wait::ConnReceive { item } => RtOp::ConnReceive { item },
         }
     }
-
-    pub fn of(row: RtOp) -> Option<Wait> {
-        Some(match row {
-            RtOp::Host(op) if op.returnable_symbol().is_some() => Wait::Host(op),
-            RtOp::Join { r } => Wait::Join { r },
-            RtOp::ConnSend { item } => Wait::ConnSend { item },
-            RtOp::ConnReceive { item } => Wait::ConnReceive { item },
-            _ => return None,
-        })
-    }
 }

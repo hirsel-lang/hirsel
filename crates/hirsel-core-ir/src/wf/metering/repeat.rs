@@ -327,32 +327,3 @@ fn repeat_shape(
         work,
     }))
 }
-
-pub(crate) fn fixed_fill(m: &Module, b: &Body, pre: usize) -> Option<(usize, u64)> {
-    let built = crate::decode::DecodeBudget::built();
-    let budget = built.debit();
-    let facts = bulk::Facts::new(b, &budget).ok()?;
-    let mut layouts = Layouts::new(&budget);
-    let Terminator::Jump(e) = b.terminators[pre] else {
-        return None;
-    };
-    let Repeat {
-        latch,
-        needed: Bytes::Fixed(bytes),
-        after: None,
-        work: table::COPY,
-    } = repeat_shape(
-        m,
-        b,
-        &facts,
-        &mut layouts,
-        pre,
-        &b.edges[e.index()],
-        &budget,
-    )
-    .ok()??
-    else {
-        return None;
-    };
-    Some((latch, bytes))
-}

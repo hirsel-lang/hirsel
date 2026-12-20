@@ -1,12 +1,5 @@
 use super::*;
 impl RtOp {
-    pub fn is_profile_marker(self) -> bool {
-        matches!(
-            self,
-            Self::ProfMark | Self::ProfLink | Self::ProfUnitState | Self::ProfCount
-        )
-    }
-
     pub fn descriptor(self) -> RtSig {
         let w = RtParam::word;
         let take = |ty| RtParam::Address {

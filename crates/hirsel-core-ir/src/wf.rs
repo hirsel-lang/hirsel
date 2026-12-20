@@ -1,17 +1,18 @@
-use crate::decode::{Debit, DecodeBudget, DecodeLimit};
+use crate::decode::Debit;
+#[cfg(test)]
+use crate::decode::DecodeBudget;
 use crate::*;
-
-mod carrier;
 
 mod alloc_size;
 mod available;
+mod carrier;
 mod closed;
 mod columns;
 use columns::field_wf;
 mod constant;
 mod descriptor;
 mod entry;
-pub use entry::{entry_params, entry_params_mut};
+use entry::entry_params;
 mod error;
 use error::refuse;
 pub use error::{Error, Refusal, RefusalKind};
@@ -27,7 +28,6 @@ pub(crate) mod own_flow;
 mod own_names;
 mod permission;
 pub(crate) mod places;
-pub mod private_kernel;
 pub(crate) mod protected;
 mod raised;
 mod roots;
@@ -45,10 +45,13 @@ fn need(ok: bool, msg: impl FnOnce() -> String) -> R {
     if ok { Ok(()) } else { Err(msg()) }
 }
 
-pub use metering::{metering_strict_with_budget, metering_with_budget, module, specialized_unit};
-pub use metering::{metering_with_budget as module_with_budget, specialized_module};
+#[cfg(test)]
+pub use metering::metering_with_budget as module_with_budget;
+#[cfg(test)]
+pub use metering::module;
+pub use metering::{metering_strict_with_budget, metering_with_budget};
 
-fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), Error> {
+pub(crate) fn structural(m: &Module, budget: &Debit<'_>) -> Result<(), Error> {
     let scratch = budget.scratch();
     scratch.check()?;
     scratch.allocation::<(&String, usize)>(m.types.len().saturating_mul(2))?;
@@ -183,7 +186,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
     }
     let layout_scratch = scratch.scratch();
     let mut layouts = own_names::Layouts::new(m, &layout_scratch);
-    signatures::check_signatures(m, layouts.recipes()?, &scratch, specialized)?;
+    signatures::check_signatures(m, layouts.recipes()?, &scratch)?;
     for (i, f) in m.functions.iter().enumerate() {
         scratch.check()?;
         need(f.instance.index() < m.instances.len(), || {
@@ -385,19 +388,13 @@ impl Ctx<'_> {
     }
 }
 
+#[cfg(test)]
 pub fn body(m: &Module, sig: &Signature, b: &Body) -> R {
-    body_with_budget(m, sig, b, &DecodeBudget::built().debit()).map_err(|e| e.to_string())
-}
-
-pub fn body_with_budget(
-    m: &Module,
-    sig: &Signature,
-    b: &Body,
-    budget: &Debit<'_>,
-) -> Result<(), Error> {
-    let layout_scratch = budget.scratch();
+    let budget = DecodeBudget::built();
+    let debit = budget.debit();
+    let layout_scratch = debit.scratch();
     let mut layouts = own_names::Layouts::new(m, &layout_scratch);
-    body_with_layouts(m, sig, b, &mut layouts, budget)
+    body_with_layouts(m, sig, b, &mut layouts, &debit).map_err(|e| e.to_string())
 }
 
 fn body_with_layouts(

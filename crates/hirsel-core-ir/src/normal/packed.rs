@@ -1,12 +1,17 @@
 use super::*;
+#[cfg(any(test, feature = "test-fixtures"))]
 use crate::ir::tarjan_sccs;
-use hirsel_core_layout::{FuncRef, PtRef, RefMap, RefVisit, Shape, SigRef, TypeRef};
+#[cfg(any(test, feature = "test-fixtures"))]
+use hirsel_core_layout::RefMap;
+use hirsel_core_layout::{FuncRef, PtRef, RefVisit, Shape, SigRef, TypeRef};
+#[cfg(any(test, feature = "test-fixtures"))]
 use std::collections::{HashMap, HashSet};
 
 pub const PACK_MAGIC: &[u8] = b"HIRPACK\0\x03\x00";
 
 type TypeHooks = [Option<FuncRef>; 4];
 
+#[cfg(any(test, feature = "test-fixtures"))]
 struct PackedBody {
     hash: ContentHash,
     type_indices: Vec<u32>,
@@ -19,6 +24,7 @@ struct PackedBody {
     annex_bytes: Vec<u8>,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[derive(Default)]
 pub struct PackedClosureBuilder {
     types: Vec<Shape>,
@@ -33,15 +39,8 @@ pub struct PackedClosureBuilder {
     bodies: Vec<PackedBody>,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 impl PackedClosureBuilder {
-    pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.bodies.len()
-    }
-
     pub fn add_body(
         &mut self,
         hash: ContentHash,
@@ -631,6 +630,7 @@ pub struct PackedClosure {
 }
 
 impl PackedClosure {
+    #[cfg(test)]
     pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> DecodeResult<Self> {
         let mut raw = Vec::new();
         budget.reserve(&mut raw, bytes.len())?;
@@ -899,6 +899,7 @@ impl PackedClosure {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 fn remap_signature_with(
     sig: &mut Signature,
     mut map_ty: impl FnMut(u32) -> u32,

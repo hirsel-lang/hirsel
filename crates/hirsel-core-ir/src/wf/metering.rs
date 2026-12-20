@@ -3,7 +3,7 @@ use super::*;
 mod bulk;
 mod cursor;
 mod repeat;
-pub(crate) use repeat::fixed_fill;
+
 mod scopes;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -63,6 +63,7 @@ impl Checks {
     };
 }
 
+#[cfg(test)]
 pub fn module(m: &Module) -> R {
     module_with_budget(m, &crate::decode::DecodeBudget::built().debit()).map_err(|e| e.to_string())
 }
@@ -81,8 +82,8 @@ pub fn metering_checks_with_budget(
     checks: Checks,
 ) -> Result<(), Error> {
     #[cfg(test)]
-    super::guard_kill::record(m, Some(checks));
-    structural(m, budget, false)?;
+    super::guard_kill::record(m, checks);
+    structural(m, budget)?;
     for f in &m.functions {
         if let Some(b) = &f.body {
             for call in &b.calls {
@@ -99,40 +100,6 @@ pub fn metering_checks_with_budget(
         }
     }
     check(m, budget, checks)
-}
-
-pub fn specialized_module(m: &Module) -> R {
-    specialized_unit(m, &crate::extent::ViewImports::new())
-}
-
-pub(crate) fn check_bodies<'a>(
-    m: &Module,
-    bodies: impl IntoIterator<Item = (SigId, &'a Body)>,
-) -> Vec<usize> {
-    let budget = DecodeBudget::built();
-    let debit = budget.debit();
-    let layout_scratch = debit.scratch();
-    let mut layouts = own_names::Layouts::new(m, &layout_scratch);
-    let mut failed = Vec::new();
-    for (idx, (sig, body)) in bodies.into_iter().enumerate() {
-        if body_with_layouts(m, &m.signatures[sig.index()], body, &mut layouts, &debit).is_err() {
-            failed.push(idx);
-        }
-    }
-    failed
-}
-
-pub fn specialized_unit(m: &Module, imported: &crate::extent::ViewImports) -> R {
-    #[cfg(test)]
-    super::guard_kill::record(m, None);
-    structural(m, &crate::decode::DecodeBudget::built().debit(), true)
-        .map_err(|e| e.to_string())?;
-    for b in m.functions.iter().filter_map(|f| f.body.as_ref()) {
-        if residue::loops::has_window(b) {
-            residue::loops::verify(m, b)?;
-        }
-    }
-    crate::extent::check_view_returns(m, imported)
 }
 
 fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Error> {
@@ -334,7 +301,7 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::{DecodeBudget, DecodeLimits};
+    use crate::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
 
     #[test]
     fn graph_storage_is_charged_to_the_callers_debit() {

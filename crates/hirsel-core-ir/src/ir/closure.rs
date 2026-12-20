@@ -5,7 +5,8 @@ thread_local! {
     pub(crate) static OWNED_CLOSURE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ClosureHook {
     pub definition: DefPath,
     pub dictionaries: Vec<String>,
@@ -13,19 +14,22 @@ pub struct ClosureHook {
     pub signature: Signature,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ClosureRow {
     pub shape: Shape,
     pub hooks: [Option<Box<ClosureHook>>; 4],
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Closure {
     pub rows: Vec<ClosureRow>,
     pub signatures: Vec<Signature>,
     pub pointees: Vec<Pointee>,
     pub hash: ContentHash,
 }
+#[cfg(test)]
 impl Closure {
     pub fn new(rows: Vec<ClosureRow>, signatures: Vec<Signature>, pointees: Vec<Pointee>) -> Self {
         let hash = crate::normal::closure_hash(&rows, &signatures, &pointees);
@@ -415,6 +419,7 @@ impl ClosureOrder {
     }
 }
 
+#[cfg(test)]
 fn remap_signature_closure(signature: &mut Signature, order: &ClosureOrder) {
     for param in &mut signature.params {
         if let Some(pt) = param.pointee_mut() {
@@ -435,10 +440,12 @@ fn remap_signature_closure(signature: &mut Signature, order: &ClosureOrder) {
 }
 
 impl Module {
+    #[cfg(test)]
     pub fn closure(&self, root: TypeId) -> Closure {
         self.closure_with_kind(root, ClosureKind::Full)
     }
 
+    #[cfg(test)]
     pub fn abi_closure(&self, root: TypeId) -> Closure {
         self.closure_with_kind(root, ClosureKind::Abi)
     }
@@ -490,7 +497,8 @@ impl Module {
         ClosureKind::from_flags(want_codec, want_key_codec)
     }
 
-    pub fn closure_with_kind(&self, root: TypeId, kind: ClosureKind) -> Closure {
+    #[cfg(test)]
+    fn closure_with_kind(&self, root: TypeId, kind: ClosureKind) -> Closure {
         let order = ClosureOrder::build(
             self,
             root,
@@ -498,7 +506,6 @@ impl Module {
             &crate::decode::DecodeBudget::built().debit(),
         )
         .expect("a walk over a built module is never refused");
-        #[cfg(test)]
         OWNED_CLOSURE_ROWS.update(|n| n + order.rows.len());
         let hook = |f: FuncRef| {
             let f = &self.functions[f.0 as usize];

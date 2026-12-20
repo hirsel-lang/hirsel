@@ -1,4 +1,3 @@
-mod capture;
 mod frame;
 mod guard_kill;
 mod hostile;
@@ -13,10 +12,9 @@ mod own_stale;
 mod own_view;
 mod own_windows;
 mod provenance;
-mod shared_slots;
 mod writer_region;
 
-use crate::text::{parse, print};
+use crate::text::parse;
 use crate::*;
 
 mod samples;
@@ -38,124 +36,6 @@ fn load(name: &str, text: &str) -> Module {
 }
 
 #[test]
-fn slot_markers_follow_liveness_round_loops_joins_and_failure_edges() {
-    let begin = |v: u32| {
-        format!("  live s0\n  address a0\n  store a0, v0\n  v{v}: ptr(place i32) = pointer a0\n")
-    };
-    type Case = (
-        &'static str,
-        String,
-        bool,
-        &'static [(usize, Option<usize>)],
-    );
-    let cases: [Case; 10] = [
-        (
-            "straight",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n{}  dead s0\n  return v0\n",
-                begin(2)
-            ),
-            true,
-            &[],
-        ),
-        (
-            "loop with an end",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n  jump b1\nb1:\n  v2: bool = lt v0, v1\n  branch v2, b2, b3\nb2:\n{}  dead s0\n  jump b1\nb3:\n  return v0\n",
-                begin(3)
-            ),
-            true,
-            &[(2, Some(3))],
-        ),
-        (
-            "begun again round a loop",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n  jump b1\nb1:\n  v2: bool = lt v0, v1\n  branch v2, b2, b3\nb2:\n{}  jump b1\nb3:\n  return v0\n",
-                begin(3)
-            ),
-            true,
-            &[(2, Some(3))],
-        ),
-        (
-            "begun round a loop whose failure edge reaches a use",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n  jump b1\nb1:\n  v2: bool = lt v0, v1\n  branch v2, b2, b3\nb2:\n{}  v4: i32 = add v0, v1 fail b4\n  jump b1\nb3:\n  return v0\nb4:\n  address a0\n  v5: ptr(place i32) = pointer a0\n  propagate\n",
-                begin(3)
-            ),
-            true,
-            &[(2, Some(4))],
-        ),
-        (
-            "used after a join with one unbegun path",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n  v2: bool = lt v0, v1\n  branch v2, b1, b2\nb1:\n{}  jump b3\nb2:\n  jump b3\nb3:\n  address a0\n  v4: ptr(place i32) = pointer a0\n  return v0\n",
-                begin(3)
-            ),
-            false,
-            &[],
-        ),
-        (
-            "used where a failure before the begin lands",
-            format!(
-                "fn f0 = n0 g0 {{\nb0(v0: i32, v1: i32):\n  v2: i32 = add v0, v1 fail b1\n{}  return v2\nb1:\n  address a0\n  v4: ptr(place i32) = pointer a0\n  propagate\n",
-                begin(3)
-            ),
-            false,
-            &[],
-        ),
-        (
-            "received into",
-            "fn f0 = n0 g3 {\nb0(v0: i32, v1: i32, v2: ptr(token receiver)):\n  live s0\n  address a0\n  v3: bool = call rt.receive[t0] g2 (v2, &a0)\n  address a0\n  v4: ptr(place i32) = pointer a0\n  return v0\n".into(),
-            true,
-            &[],
-        ),
-        (
-            "lent mut to a direct call with a result",
-            "fn f0 = n0 g0 {\nb0(v0: i32, v1: i32):\n  live s0\n  address a0\n  v2: i32 = call f1 g1 (v0, &a0)\n  address a0\n  v3: ptr(place i32) = pointer a0\n  return v0\n".into(),
-            false,
-            &[],
-        ),
-        (
-            "needed on one arm only, begun again after the join",
-            "fn f0 = n0 g0 {\nb0(v0: i32, v1: i32):\n  live s0\n  address a0\n  store a0, v0\n  v2: bool = lt v0, v1\n  branch v2, b1, b2\nb1:\n  v3: ptr(place i32) = pointer a0\n  dead s0\n  jump b3\nb2:\n  jump b3\nb3:\n  live s0\n  dead s0\n  return v0\n".into(),
-            true,
-            &[(1, Some(0)), (2, None)],
-        ),
-        (
-            "lent view to a call with a pointer result",
-            "fn f0 = n0 g0 {\nb0(v0: i32, v1: i32):\n  live s0\n  address a0\n  store a0, v0\n  v2: ptr(place i32) = call f2 g4 (&a0)\n  v3: i32 = add v0, v1\n  dead s0\n  return v0\n".into(),
-            true,
-            &[],
-        ),
-    ];
-    for (case, body, scoped, ends) in cases {
-        let text = format!(
-            "core v1\nsig g0 = (i32, i32) -> (i32)\nsig g1 = (i32, &mut i32) -> (i32)\nsig g2 = (borrow mut(token receiver), &mut i32) -> (bool)\nsig g3 = (i32, i32, borrow mut(token receiver)) -> (i32)\nsig g4 = (&view i32) -> (own(place i32))\ninst n0 = p@0/m/f [] []\n{}}}\nfn f1 = n0 g1 {{\nb0(v0: i32, v1: ptr(place i32)):\n  return v0\n}}\nfn f2 = n0 g4 {{\nb0(v0: ptr(place i32)):\n  return v0\n}}\n",
-            body.replacen("{\n", "{\n  slot s0 = i32\n  addr a0 = s0 : i32\n", 1)
-        );
-        let m = parse(&text).unwrap_or_else(|e| panic!("{case}: {e:?}"));
-        let b = m.functions[0].body.as_ref().unwrap();
-        let answer = crate::extent::scoped_slots(b, &m.signatures);
-        assert_eq!(answer.slots[0], scoped, "{case}");
-        let mut placed = vec![];
-        for (bi, blk) in b.blocks.iter().enumerate() {
-            if answer.ends_at_entry(bi)[0] & 1 != 0 {
-                placed.push((bi, None));
-            }
-            for j in 0..blk.insts.get(&b.insts).unwrap_or_default().len() {
-                if answer
-                    .ends_after(blk.insts.start as usize + j)
-                    .any(|s| s == 0)
-                {
-                    placed.push((bi, Some(j)));
-                }
-            }
-        }
-        assert_eq!(placed, ends, "{case}");
-    }
-}
-
-#[test]
 fn closed_type_identity_has_one_row_and_keeps_its_package() {
     let mut m = load(
         "types",
@@ -170,25 +50,6 @@ fn closed_type_identity_has_one_row_and_keeps_its_package() {
     );
     std::sync::Arc::make_mut(&mut m.types[1]).name = "b@1/m/Value".into();
     wf::module(&m).unwrap();
-}
-
-#[test]
-fn text_round_trips_every_sample() {
-    for (name, text) in SAMPLES {
-        let m = load(name, text);
-        let printed = print(&m);
-        let canonical: String = text
-            .lines()
-            .map(|l| l.split(';').next().unwrap().trim_end())
-            .filter(|l| !l.is_empty())
-            .map(|l| format!("{l}\n"))
-            .collect();
-        assert_eq!(
-            printed, canonical,
-            "{name}: print(parse(text)) differs from the text"
-        );
-        assert_eq!(load(name, &printed), m, "{name}: parse(print(m)) != m");
-    }
 }
 
 #[test]
@@ -679,58 +540,6 @@ fn an_own_rows_finalizer_may_not_fail() {
 }
 
 #[test]
-fn residue_joins_private_inputs_and_keeps_open_entries_unrestricted() {
-    let m = load(
-        "signed calls",
-        "core v1
-sig g0 = (i32) -> (u64)
-inst n0 = app@1/range/root [] []
-inst n1 = app@1/range/guarded [] []
-inst n2 = app@1/range/either [] []
-fn f0 = n0 g0 {
-b0(v0: i32):
-  v1: i32 = const 0
-  v2: bool = ge v0, v1
-  branch v2, b1, b2
-b1:
-  v3: u64 = call f1 g0 (v0)
-  v4: u64 = call f2 g0 (v0)
-  return v3
-b2:
-  v5: u64 = call f2 g0 (v0)
-  return v5
-}
-fn f1 = n1 g0 {
-b0(v0: i32):
-  v1: u64, v2: bool = try_narrow v0
-  return v1
-}
-fn f2 = n2 g0 {
-b0(v0: i32):
-  v1: u64, v2: bool = try_narrow v0
-  return v1
-}
-",
-    );
-    wf::module(&m).unwrap();
-    let implied = |roots: &[FuncId]| {
-        let mut implied = std::collections::BTreeMap::new();
-        residue::report(&m, roots, |row| {
-            if row.kind == "narrow" {
-                implied.insert(row.function, row.proven);
-            }
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .unwrap();
-        implied
-    };
-    let private = implied(&[FuncId(0)]);
-    assert!(private[&FuncId(1)]);
-    assert!(!private[&FuncId(2)]);
-    assert!(!implied(&[FuncId(0), FuncId(1)])[&FuncId(1)]);
-}
-
-#[test]
 fn wf_pointer_root_refuses_cycles_and_charges_depth_budget() {
     use crate::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
     use std::time::{Duration, Instant};
@@ -833,97 +642,11 @@ b0(v0: u64):
     );
 }
 
-#[test]
-fn injected_native_entry_failure_reaches_direct_callers() {
-    let mut module = text::parse(
-        "core v1
-sig g0 = (borrow view(token env)) -> ()
-inst n0 = store@1/store/teardown_hook [] []
-inst n1 = test@0/status/call_hook [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(token env)):
-  return
-}
-fn f1 = n1 g0 {
-b0(v0: ptr(token env)):
-  call f0 g0 (v0)
-  return
-}
-",
+fn check_entry_body(module: &Module) -> Result<(), String> {
+    let entry = &module.functions[0];
+    wf::body(
+        module,
+        &module.signatures[entry.signature.index()],
+        entry.body.as_ref().unwrap(),
     )
-    .unwrap();
-    assert_eq!(
-        crate::failure::Failures::new(&module).may_fail,
-        [false, false]
-    );
-    module.store_teardown = true;
-    assert_eq!(
-        crate::failure::Failures::new(&module).may_fail,
-        [true, true]
-    );
-}
-
-#[test]
-fn mechanical_drop_proof_stops_at_handles_and_finalizers() {
-    let mut module = text::parse(
-        r#"core v1
-type t0 = own "List" { items: seq u64 }
-type t1 = own "Aggregate" { list: t0, more: array 2 t0 }
-type t2 = resource "Finalized" drop f0 { id: u64 }
-type t3 = own "FinalizedSequence" { items: seq t2 }
-type t4 = own "HeldValue" { handle: held }
-type t5 = own "UnknownClosure" { callback: ownfn g1 }
-type t6 = own "store@1/store/Db" { items: seq u8 }
-sig g0 = (borrow mut(node t2)) -> ()
-sig g1 = (borrow view(token env)) -> ()
-inst n0 = test@0/status/finalize [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(node t2)):
-  step
-  return
-}
-"#,
-    )
-    .unwrap();
-    let recipes = hirsel_core_layout::compute(&module.types).unwrap();
-    let proof = crate::failure::Failures::with_recipes(&module, &recipes, |_| false);
-    assert_eq!(
-        proof.mechanical_drops,
-        [true, true, false, false, false, false, true]
-    );
-    assert!(proof.may_fail[0]);
-    assert!(!proof.drop_is_mechanical(TypeId(7)));
-    module.store_teardown = true;
-    let proof = crate::failure::Failures::with_recipes(&module, &recipes, |_| false);
-    assert!(!proof.drop_is_mechanical(TypeId(6)));
-}
-
-#[test]
-fn residue_admits_byte_step_into_vector_places() {
-    let imports = crate::extent::ViewImports::new();
-    for v in Vector::ALL {
-        let vec_ty = format!("v{}x{}", v.lanes(), v.lane().name());
-        let lane_ty = v.lane().name();
-        let last_offset = (v.lanes() - 1) * v.lane().size();
-        let loan = format!(
-            "core v1\nsig g0 = (&view {vec_ty}) -> ({lane_ty})\ninst n0 = sample@1/vec/lane [] []\nfn f0 = n0 g0 {{\n  addr a0 = v0 : {vec_ty}\n  addr a1 = a0 byte v1 : {lane_ty}\nb0(v0: ptr(place {vec_ty})):\n  address a0\n  v1: u64 = const {last_offset}\n  address a1\n  v2: {lane_ty} = read a1\n  return v2\n}}\n"
-        );
-        let mut unit = load("vector loan byte step", &loan);
-        residue::specialize_unit(&mut unit, &imports);
-        let mut closed = load("vector loan byte step", &loan);
-        residue::specialize(&mut closed, None);
-        let slot = format!(
-            "core v1\nsig g0 = (&view {vec_ty}) -> ({lane_ty})\ninst n0 = sample@1/vec/slot_lane [] []\nfn f0 = n0 g0 {{\n  slot s0 = {vec_ty}\n  addr a0 = v0 : {vec_ty}\n  addr a1 = s0 : {vec_ty}\n  addr a2 = s0 byte v2 : {lane_ty}\nb0(v0: ptr(place {vec_ty})):\n  live s0\n  address a0\n  address a1\n  v1: {vec_ty} = read a0\n  store a1, v1\n  v2: u64 = const {last_offset}\n  address a2\n  v3: {lane_ty} = read a2\n  dead s0\n  return v3\n}}\n"
-        );
-        let mut unit = load("vector slot byte step", &slot);
-        residue::specialize_unit(&mut unit, &imports);
-        let mut closed = load("vector slot byte step", &slot);
-        residue::specialize(&mut closed, None);
-    }
-    let nested = load(
-        "nested scalar byte step",
-        "core v1\nsig g0 = (&view v4xf32) -> (u8)\ninst n0 = sample@1/vec/bad [] []\nfn f0 = n0 g0 {\n  addr a0 = v0 : v4xf32\n  addr a1 = a0 byte v1 : f32\n  addr a2 = a1 byte v1 : u8\nb0(v0: ptr(place v4xf32)):\n  address a0\n  v1: u64 = const 0\n  address a1\n  address a2\n  v2: u8 = read a2\n  return v2\n}\n",
-    );
-    let err = wf::module(&nested).expect_err("byte step into scalar lane must be refused");
-    assert!(err.contains("a2: byte step into a word"), "{err}");
 }

@@ -1,85 +1,11 @@
 use super::*;
 
-pub struct RowPool<'b> {
-    rows: std::collections::HashSet<hirsel_core_layout::Row>,
-    debit: Debit<'b>,
-}
-
-impl<'b> RowPool<'b> {
-    pub fn new(budget: &Debit<'b>) -> Self {
-        Self {
-            rows: std::collections::HashSet::new(),
-            debit: budget.scratch(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    pub fn held_bytes(&self) -> usize {
-        self.debit.held_bytes()
-    }
-
-    pub(super) fn intern(
-        &mut self,
-        row: hirsel_core_layout::Row,
-        row_debit: Debit<'b>,
-    ) -> DecodeResult<hirsel_core_layout::Row> {
-        if let Some(shared) = self.rows.get(&row) {
-            let shared = std::sync::Arc::clone(shared);
-            drop((row, row_debit));
-            return Ok(shared);
-        }
-        self.debit
-            .charge_bytes(std::mem::size_of::<(hirsel_core_layout::Row, u8)>().saturating_mul(4))?;
-        self.debit.absorb(row_debit);
-        self.rows.insert(std::sync::Arc::clone(&row));
-        Ok(row)
-    }
-}
-
-pub fn decode_with_rows<'b>(
-    bytes: &[u8],
-    budget: &Debit<'b>,
-    rows: &mut RowPool<'b>,
-) -> DecodeResult<DecodedBody> {
-    super::decode_impl(bytes, budget, Some(rows))
-}
-
-pub(super) fn read_types<'a, 'b, 'c>(
-    input: &mut Read<'a, 'c>,
-    budget: &Debit<'b>,
-    rows: Option<&mut RowPool<'b>>,
-) -> DecodeResult<Vec<hirsel_core_layout::Row>> {
-    let Some(pool) = rows else {
-        return Wire::read(input);
-    };
-    let len = input.count()?;
-    input.nested(|input| {
-        let mut types = Vec::new();
-        for _ in 0..len {
-            let row_debit = budget.scratch();
-            let row = input.with_budget(&row_debit, Wire::read)?;
-            let shared = pool.intern(row, row_debit)?;
-            input.budget.reserve(&mut types, 1)?;
-            types.push(shared);
-        }
-        Ok(types)
-    })
-}
-
 pub(super) fn decode_payload<'b>(
     bytes: &[u8],
     budget: &Debit<'b>,
-    rows: Option<&mut RowPool<'b>>,
 ) -> DecodeResult<(Module, Vec<Vec<ContentHash>>)> {
     let mut input = Read::new(bytes, BODY_MAGIC, budget)?;
-    let types = read_types(&mut input, budget, rows)?;
+    let types = Wire::read(&mut input)?;
     let signatures = Wire::read(&mut input)?;
     let pointees = Wire::read(&mut input)?;
     let static_count = input.count()?;

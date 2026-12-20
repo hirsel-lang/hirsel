@@ -18,9 +18,9 @@ use rows::{
     is_byte_carrier_row, is_cause_row, is_flow_record, is_static_strings_row, latest_arc_target,
     plain_place_size,
 };
-pub(crate) use rows::{is_plain_field, is_plain_place, is_plain_row};
+pub(crate) use rows::{is_plain_field, is_plain_place};
 pub use wait::Wait;
-pub use writer_callback::{WriterBuild, WriterCallback, writer_build, writer_callback};
+use writer_callback::{writer_build, writer_callback};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RtPtr {
@@ -113,13 +113,6 @@ impl RtParam {
         match t {
             RtTy::Ptr(ptr) => Self::Own(ptr),
             _ => panic!("an owned operand is a pointer"),
-        }
-    }
-    pub const fn value(self) -> Option<RtTy> {
-        match self {
-            Self::Value(t) => Some(t),
-            Self::Own(ptr) | Self::Borrow { ptr, .. } => Some(RtTy::Ptr(ptr)),
-            Self::Address { .. } => None,
         }
     }
 }

@@ -1,42 +1,33 @@
-#[cfg(unix)]
-pub mod body_frame;
-pub mod dominance;
+pub(crate) mod dominance;
 mod flow;
-pub mod paired_work;
-pub mod residue;
 pub use crate::static_data::StaticValue;
-pub(crate) use flow::scc::{BodyComponents, tarjan_sccs, walk_sccs};
+pub(crate) use flow::scc::BodyComponents;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) use flow::scc::tarjan_sccs;
 pub(crate) use flow::{for_each_successor, successors, terminator_successors};
 mod allocation;
 mod body;
 mod closed;
 mod closure;
+pub use closure::ClosureKind;
+pub(crate) use closure::ClosureOrder;
 #[cfg(test)]
 pub(crate) use closure::OWNED_CLOSURE_ROWS;
-mod compact_encode;
-pub(crate) use closure::ClosureOrder;
-pub use closure::{Closure, ClosureHook, ClosureKind, ClosureRow};
-pub use compact_encode::{write_compact_debug_rows, write_compact_module};
+#[cfg(test)]
+pub(crate) use closure::{ClosureHook, ClosureRow};
 mod host_op;
+#[cfg(test)]
 mod intern;
 mod pointee;
-mod stack;
-pub use stack::{
-    STACK_LEAF_SLOT_BYTES, bound_rows, frame_slot_bytes, native_frame_bytes,
-    specialize_stack_leaves,
-};
 pub(crate) mod runtime_types;
 mod simd;
 pub use allocation::*;
 pub use body::{Body, Pools};
 pub use closed::CLOSED;
-pub use host_op::{HostOp, host_drop_symbol};
+pub use host_op::HostOp;
 mod signature;
 pub use pointee::{CarrierKind, Pointee, PtId, TokenKind};
-pub use runtime_types::{
-    GuestOp, RtOp, RtParam, RtPtr, RtSig, RtTy, Wait, WriterBuild, WriterCallback, writer_build,
-    writer_callback,
-};
+pub use runtime_types::{GuestOp, RtOp, RtParam, RtPtr, RtSig, RtTy, Wait};
 pub use signature::{Held, Kept, KeptFrom, Loan, Param, Result_, Signature};
 pub use simd::{LaneMap, SimdOp, SimdTernaryOp};
 
@@ -135,6 +126,12 @@ impl CopyLen {
             Self::Elements(v) | Self::Bytes(v) => Some(v),
         }
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SpawnTypes {
+    pub x: TypeId,
+    pub r: TypeId,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
@@ -434,8 +431,6 @@ pub enum LayoutQuery {
     Target,
 }
 
-pub const ZERO_FILL_MIN: u64 = 1 << 16;
-
 mod raise;
 pub use raise::*;
 
@@ -593,23 +588,15 @@ impl Identity {
             .chain(self.closures.iter().map(|c| &c.0[..]));
         ContentHash::of_parts("hirsel.core-symbol.v1", parts)
     }
-    pub fn symbol(&self) -> String {
-        symbol(self.digest())
-    }
 }
-pub mod called;
-mod revision;
-pub use revision::*;
 
-#[derive(serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Function {
     pub instance: InstanceId,
     pub signature: SigId,
     pub body: Option<Body>,
     pub versioned: bool,
-    #[serde(default)]
     pub cold: bool,
-    #[serde(default)]
     pub pack_export: bool,
 }
 
@@ -620,14 +607,6 @@ pub struct DataWitness {
     pub plan: Vec<u8>,
     pub result_slot: (u64, u64),
     pub entries: Vec<(DefPath, DefPath)>,
-}
-
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash,
-)]
-pub enum Deferred {
-    Constant(DefPath),
-    Witness(std::sync::Arc<DataWitness>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
@@ -650,9 +629,8 @@ pub enum Static {
     },
 }
 
-#[derive(serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Module {
-    pub format: ModuleFormat,
     pub items: Vec<DefPath>,
     pub types: Vec<Row>,
     pub statics: Vec<Static>,
@@ -660,39 +638,8 @@ pub struct Module {
     pub pointees: Vec<Pointee>,
     pub instances: Vec<InstanceKey>,
     pub functions: Vec<Function>,
-    pub placement_targets: std::collections::BTreeMap<FuncId, Vec<FuncId>>,
-    #[serde(skip)]
-    pub external_call_sites: bool,
-    /// Granted only while emitting checked toolchain code. Never transferred
-    /// by a CoreIR module, including a module submitted for remote emission.
-    #[serde(skip)]
-    pub toolchain_cursors: bool,
-    #[serde(skip)]
-    pub descriptor_revisions: std::collections::BTreeMap<FuncId, RevisionRoot>,
-    #[serde(skip)]
-    pub law_observation: bool,
-    /// Native emission policy. Never selected by a serialized module.
-    #[serde(skip)]
-    pub profiling: bool,
-    #[serde(skip)]
-    pub law_reach: Option<std::sync::Arc<crate::law::Tripwires>>,
-    #[serde(skip)]
-    pub store_teardown: bool,
-    #[serde(skip)]
-    pub pack_module: bool,
-    #[serde(skip)]
-    pub track_pack_owners: bool,
-    #[serde(skip)]
-    pub coverage: Option<crate::coverage::Scope>,
-    #[serde(skip)]
-    pub coverage_rebound: Option<std::sync::Arc<crate::coverage::Rebound>>,
-    #[serde(skip)]
-    pub coverage_moved: crate::coverage::Moved,
     pub code_variants: std::collections::BTreeMap<FuncId, ContentHash>,
 }
-
-mod serialization;
-pub use serialization::ModuleFormat;
 
 pub fn writer_lookup_anchors() -> [Kept; 2] {
     [

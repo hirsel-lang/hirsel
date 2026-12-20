@@ -847,16 +847,6 @@ impl Rel {
         }
         self.flipped.run(&b, |(x, _)| x)
     }
-
-    #[inline]
-    pub(super) fn right_of(&self, a: Term) -> impl Iterator<Item = Term> + '_ {
-        self.right_slice(a).iter().map(|&(_, b)| b)
-    }
-
-    #[inline]
-    pub(super) fn left_of(&self, b: Term) -> impl Iterator<Item = Term> + '_ {
-        self.left_slice(b).iter().map(|&(_, a)| a)
-    }
 }
 
 pub(super) struct Row {

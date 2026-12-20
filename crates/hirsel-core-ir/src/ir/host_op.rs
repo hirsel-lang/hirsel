@@ -1,4 +1,3 @@
-use hirsel_core_ids::native_import;
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HostOp {
     Open,
@@ -272,13 +271,9 @@ pub enum HostOp {
     CredUseChecked = 294,
 }
 
-mod authority;
 mod name;
 mod operands;
-mod secret_class;
 mod symbol;
-mod waits;
-pub use symbol::host_drop_symbol;
 
 impl HostOp {
     pub fn admits_intake_site(self, path: &hirsel_core_ids::DefPath) -> bool {
@@ -298,49 +293,6 @@ impl HostOp {
             Self::CredBegin | Self::CredCommit | Self::CredReference | Self::CredUseChecked
         )
     }
-    pub const fn address_outcome(self) -> bool {
-        matches!(
-            self,
-            Self::NetDenials
-                | Self::Listen
-                | Self::ListenWith
-                | Self::Accept
-                | Self::LocalAddr
-                | Self::PeerAddr
-                | Self::UdpBind
-                | Self::UdpBindGroup
-                | Self::UdpLocalAddr
-        )
-    }
-
-    pub fn udp_operation(self) -> bool {
-        self.provider_code()
-            .is_some_and(hirsel_core_ids::host_op::udp_operation)
-    }
-
-    pub const fn dir_entry(self) -> bool {
-        matches!(
-            self,
-            Self::OpenRegular
-                | Self::ClassifyExecutable
-                | Self::ReadLink
-                | Self::CreateExecutable
-                | Self::CreateLink
-        )
-    }
-
-    pub fn io_symbol(self) -> native_import::Symbol {
-        match self {
-            Self::WallMs | Self::MonoNs | Self::BootNs => native_import::hirsel_core_host_clock,
-            op if op.dir_entry() => native_import::hirsel_core_host_dir_entry,
-            Self::Stat | Self::StatFile => native_import::hirsel_core_host_stat,
-            Self::Random | Self::Stdout | Self::Stderr | Self::Stopped => {
-                native_import::hirsel_core_host_io
-            }
-            _ => native_import::hirsel_core_host_op,
-        }
-    }
-
     pub const ALL: &[HostOp] = &[
         HostOp::Open,
         HostOp::Read,
@@ -610,64 +562,4 @@ impl HostOp {
         HostOp::CredReference,
         HostOp::CredUseChecked,
     ];
-    pub const fn terminal_stream(self) -> Option<u8> {
-        match self {
-            Self::StdinTerminal => Some(0),
-            Self::StdoutTerminal | Self::StdoutSize => Some(1),
-            Self::StderrTerminal | Self::StderrSize => Some(2),
-            _ => None,
-        }
-    }
-    pub const fn is_media(self) -> bool {
-        matches!(
-            self,
-            HostOp::ScheduleQuicInitial
-                | HostOp::ScheduleImportTraffic
-                | HostOp::SecretOfferClient
-                | HostOp::SecretAnswerServer
-                | HostOp::SecretFinishClient
-                | HostOp::ScheduleTls13Pq
-                | HostOp::ScheduleTls13
-                | HostOp::TlsHandshakePsk
-                | HostOp::TlsResumptionMaster
-                | HostOp::ScheduleApplication
-                | HostOp::ScheduleKeyUpdate
-                | HostOp::ScheduleRetire
-                | HostOp::ScheduleFinished
-                | HostOp::ScheduleVerifyFinished
-                | HostOp::ScheduleDtls12
-                | HostOp::ScheduleImportSrtp
-                | HostOp::ScheduleSrtp
-                | HostOp::ScheduleSpaceInfo
-                | HostOp::ScheduleSealerPair
-                | HostOp::ScheduleImportSframe
-                | HostOp::ScheduleSframeSealer
-                | HostOp::ScheduleSframeOpener
-                | HostOp::ScheduleSframeSendOverlaps
-                | HostOp::ScheduleSframeRatchet
-                | HostOp::ScheduleSealer
-                | HostOp::ScheduleOpener
-                | HostOp::ScheduleNextOpener
-                | HostOp::ScheduleHeaderMask
-                | HostOp::PacketSeal
-                | HostOp::PacketSealInto
-                | HostOp::PacketOpen
-                | HostOp::PacketOpenInto
-                | HostOp::PacketMask
-        )
-    }
-
-    pub const fn tls_view(self) -> bool {
-        matches!(
-            self,
-            Self::TlsServerName | Self::TlsAlpnOffers | Self::TlsVerifiedName
-        )
-    }
-
-    pub const fn handshake_outcome(self) -> bool {
-        matches!(
-            self,
-            Self::TlsConnect | Self::TlsConnectPresenting | Self::TlsAcceptVerified
-        )
-    }
 }

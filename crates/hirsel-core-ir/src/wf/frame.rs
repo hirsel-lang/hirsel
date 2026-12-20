@@ -245,7 +245,6 @@ pub(super) fn drop_can_fail(m: &Module, ty: TypeId) -> bool {
         let mut calls =
             |f: &hirsel_core_layout::Field| field_drop_can_fail(&f.ty, &mut |r| work.push(r));
         if row.finalizer.is_some()
-            || (m.store_teardown && row.name == crate::law::STORE_DB_TYPE)
             || match &row.body {
                 Body::Record(fields) => fields.iter().any(calls),
                 Body::Variant(cases) => cases.iter().any(|case| case.fields.iter().any(&mut calls)),

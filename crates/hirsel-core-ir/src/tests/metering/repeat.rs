@@ -124,7 +124,7 @@ b4:
         .replace("le v1, v9", "le v12, v9")
         .replace("lt v6, v1", "lt v6, v12");
     let fixture = load("locally read count", &loaded);
-    wf::specialized_module(&fixture).unwrap();
+    wf::structural(&fixture, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
     wf::metering_strict_with_budget(&fixture, &crate::decode::DecodeBudget::fixture().debit())
         .unwrap();
     for (forged, why) in [
@@ -140,7 +140,7 @@ b4:
         (loaded.replace("(v12, v4, v3)", "(v1, v4, v3)"), "stored"),
     ] {
         let fixture = load(why, &forged);
-        wf::specialized_module(&fixture).unwrap();
+        wf::structural(&fixture, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
             assert!(
                 matches!(verify(&fixture, &crate::decode::DecodeBudget::fixture().debit()), Err(wf::Error::Invalid(ref e)) if e.contains("precharge")),
@@ -187,7 +187,7 @@ b3:
 "#;
     let strict = |s: &str| {
         let module = load("aggregate repeat", s);
-        wf::specialized_module(&module).unwrap();
+        wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         wf::metering_strict_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
     };
     strict(source).unwrap();
@@ -238,7 +238,7 @@ b4:
 "#;
     let strict = |s: &str| {
         let module = load("dynamic fill", s);
-        wf::specialized_module(&module).unwrap();
+        wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         wf::metering_strict_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
     };
     strict(source).unwrap();
@@ -294,7 +294,7 @@ b4:
         .replace("jump b2(v1)", "jump b2(v17)");
     for (why, paid) in [("variable start", source.to_owned()), ("zero start", zero)] {
         let module = load(why, &paid);
-        wf::specialized_module(&module).unwrap();
+        wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         for verify in [wf::metering_with_budget, wf::metering_strict_with_budget] {
             verify(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         }

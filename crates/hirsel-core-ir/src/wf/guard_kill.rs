@@ -1,4 +1,4 @@
-use super::metering::{Checks, metering_checks_with_budget, specialized_unit};
+use super::metering::{Checks, metering_checks_with_budget};
 use crate::Module;
 use crate::decode::{DecodeBudget, DecodeLimits};
 use std::cell::{Cell, RefCell};
@@ -6,7 +6,7 @@ use std::panic::Location;
 
 pub(crate) type Site = &'static Location<'static>;
 
-pub(crate) type Recorded = (Module, Option<Checks>);
+pub(crate) type Recorded = (Module, Checks);
 
 thread_local! {
     static SILENCED: Cell<Option<Site>> = const { Cell::new(None) };
@@ -23,7 +23,7 @@ pub(super) fn silenced(at: Site) -> bool {
     SILENCED.get() == Some(at)
 }
 
-pub(super) fn record(m: &Module, checks: Option<Checks>) {
+pub(super) fn record(m: &Module, checks: Checks) {
     RECORDED.with_borrow_mut(|recorded| {
         if let Some(recorded) = recorded {
             recorded.push((m.clone(), checks));
@@ -40,24 +40,18 @@ pub(crate) fn recording(run: impl FnOnce()) -> Vec<Recorded> {
 pub(crate) fn replay((module, checks): &Recorded, silence: Option<Site>) -> (String, Vec<Site>) {
     SILENCED.set(silence);
     FIRED.set(Some(Vec::new()));
-    let run = std::panic::catch_unwind(|| match checks {
-        Some(checks) => {
-            let budget = DecodeBudget::new(DecodeLimits {
-                bytes: 4 << 30,
-                members: 1 << 26,
-                slots: 1 << 26,
-                depth: crate::decode::NESTING,
-                deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
-            });
-            format!(
-                "{:?}",
-                metering_checks_with_budget(module, &budget.debit(), *checks)
-            )
-        }
-        None => format!(
+    let run = std::panic::catch_unwind(|| {
+        let budget = DecodeBudget::new(DecodeLimits {
+            bytes: 4 << 30,
+            members: 1 << 26,
+            slots: 1 << 26,
+            depth: crate::decode::NESTING,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+        });
+        format!(
             "{:?}",
-            specialized_unit(module, &crate::extent::ViewImports::new())
-        ),
+            metering_checks_with_budget(module, &budget.debit(), *checks)
+        )
     });
     SILENCED.set(None);
     let outcome = run.unwrap_or_else(|panic| {

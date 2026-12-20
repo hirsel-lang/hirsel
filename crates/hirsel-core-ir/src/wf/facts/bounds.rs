@@ -29,27 +29,6 @@ fn base(x: Word) -> (Word, i128) {
 }
 
 impl Relations {
-    pub(crate) fn forget(&mut self, v: ValueId) {
-        let v = Value(v);
-        self.edges.retain(|&(x, y, _)| x != v && y != v);
-        self.spans
-            .retain(|&(x, y, z, _)| x != v && y != v && z != v);
-        for rows in [&mut self.products, &mut self.differences] {
-            rows.retain(|&(x, y, z)| x != v && y != v && z != v);
-        }
-    }
-
-    pub(crate) fn intersect(&mut self, other: &Self) -> bool {
-        let size =
-            |s: &Self| s.edges.len() + s.spans.len() + s.products.len() + s.differences.len();
-        let before = size(self);
-        self.edges.retain(|e| other.edges.contains(e));
-        self.spans.retain(|e| other.spans.contains(e));
-        self.differences.retain(|e| other.differences.contains(e));
-        self.products.retain(|e| other.products.contains(e));
-        before != size(self)
-    }
-
     pub(crate) fn edge(&mut self, x: Word, y: Word, d: i128) {
         let (x, a) = base(x);
         let (y, b) = base(y);

@@ -1,14 +1,6 @@
 use super::RtOp;
 
 impl RtOp {
-    /// An isolate row (FAIL-16), ordinary or a prepared step's reserve form (PACK-14).
-    pub fn isolates(self) -> bool {
-        matches!(
-            self,
-            RtOp::IsolateEnter { .. } | RtOp::IsolateLeave { .. } | RtOp::IsolateCatch { .. }
-        )
-    }
-
     pub fn fails(self) -> bool {
         self.binding_operation().is_some()
             || matches!(

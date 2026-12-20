@@ -874,35 +874,6 @@ pub(super) fn read(c: &mut Ctx, result: ValueId, address: AddressId, mode: ReadM
     }
 }
 
-pub(crate) struct ElementBound {
-    pub index: ValueId,
-    pub length: u64,
-    pub scalar: Option<Scalar>,
-}
-
-pub(crate) fn inline_bounds(m: &Module, b: &Body) -> Vec<Vec<ElementBound>> {
-    let mut ats = Vec::new();
-    b.addresses
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let mut bounds = Vec::new();
-            address(m, b, &mut ats, i, a, |index, length, element| {
-                bounds.push(ElementBound {
-                    index,
-                    length,
-                    scalar: match element {
-                        FieldTy::Scalar(scalar) => Some(*scalar),
-                        _ => None,
-                    },
-                });
-            })
-            .expect("checked address");
-            bounds
-        })
-        .collect()
-}
-
 pub(super) fn check_allocation_place(c: &mut Ctx, place: AllocPlace) -> R {
     match place {
         AllocPlace::Region(v) => need(

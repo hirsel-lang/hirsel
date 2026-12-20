@@ -71,9 +71,6 @@ const PERMUTED: &str = "core v1
         }
     ";
 
-mod retained_reach;
-use retained_reach::{NESTED_FINALIZERS, assert_retained_reach};
-
 fn round_trip(encoded: &EncodedBody) -> Module {
     let decoded = decode(&encoded.bytes).unwrap();
     wf::module(&decoded).unwrap();
@@ -103,9 +100,6 @@ fn row_numbering_ignores_producer_order_and_keeps_failure_targets() {
         edge.args.start += 1;
     }
     wf::module(&b).unwrap();
-    assert_retained_reach(&a, FuncId(0));
-    assert_retained_reach(&b, FuncId(2));
-    assert_retained_reach(&checked(NESTED_FINALIZERS), FuncId(0));
     let a = encode(&a, FuncId(0));
     let b = encode(&b, FuncId(2));
     assert_eq!(a.bytes, b.bytes, "A5 canonical body bytes");
@@ -292,23 +286,6 @@ fn cleanup_only_edit_changes_body_and_failure() {
         b.hash(),
         "D7 the cleanup-only edit changes the body"
     );
-    let root = Identity::plain(DefPath::from_full("app@1/main/f").unwrap());
-    let address = |body: &EncodedBody| {
-        assert!(body.slots.is_empty());
-        crate::code_addresses([root.clone()], |_| {
-            Some(crate::CodeRow {
-                body: body.hash(),
-                slots: Vec::new(),
-                values: Vec::new(),
-            })
-        })
-        .unwrap()[&root]
-    };
-    assert_ne!(
-        address(&a),
-        address(&b),
-        "D7 the overflow observer changes the address"
-    );
     round_trip(&a);
     round_trip(&b);
 }
@@ -321,7 +298,7 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn body_group_member_revision_and_builtin_have_fixed_bytes() {
+fn body_group_and_member_have_fixed_bytes() {
     let module = checked(
         "core v1
 sig g0 = () -> (u64)
@@ -348,37 +325,21 @@ fn f0 = n0 g0 {
         hash.0.as_slice(),
         hex("058667f1c688474644d5e9679e008a20c52666d0ab75ada84167895ddcf197ce")
     );
-    let identity = module.identity(module.functions[0].instance);
-    let addresses = crate::address::code_groups(
-        [identity.clone()],
-        |_| {
-            Some(crate::CodeRow {
-                body: hash,
-                slots: vec![],
-                values: vec![],
-            })
-        },
-        |group, _| {
-            assert_eq!(
-                group.0.as_slice(),
-                hex("4016e974c3c7b2d7084b37fedfb6ac6f76b58f505db3feb012b3cda36217e81b"),
-            )
-        },
-    )
-    .unwrap();
-    let address = addresses[&identity];
+    let group = crate::address::Group {
+        members: vec![crate::address::Member {
+            body: hash,
+            slots: vec![],
+        }],
+    };
+    let hash = crate::address::Group::hash(&group.encode());
+    assert_eq!(
+        hash.0.as_slice(),
+        hex("4016e974c3c7b2d7084b37fedfb6ac6f76b58f505db3feb012b3cda36217e81b")
+    );
+    let address = crate::address::Group::member_address(hash, 0);
     assert_eq!(
         address.0.as_slice(),
         hex("75de573eda6e88c217c206405088305dc5faf26d0c200a93a7686e7c5bf2674c")
-    );
-    assert_eq!(
-        crate::code_revision(address).0.as_slice(),
-        hex("c87e5e961e00913d425be959d26476d31bf311aee62595381ba5ac40e01e55e2")
-    );
-    let widen = Identity::plain(DefPath::core("float.widen"));
-    assert_eq!(
-        crate::builtin_address(&widen).unwrap().0.as_slice(),
-        hex("bb63c4ef24b5d261f66965edd632ade0cf2ff8d99540fd2be8bef1111448a41e")
     );
     round_trip(&encoded);
 }
@@ -434,7 +395,34 @@ fn explicit_closure_tuples_preserve_published_identity() {
 
 #[test]
 fn retained_layouts_bind_finalizers_but_codec_metadata_does_not() {
-    let original = NESTED_FINALIZERS;
+    let original = r#"core v1
+            type t0 = resource "Alpha" drop f1 { x: u64 }
+            type t1 = resource "Beta" drop f2 { x: u64 }
+            type t2 = own "Pair" codec f3 { a: t0, b: t1 }
+            type t3 = own "Codec[Pair]" { x: u64 }
+            sig g0 = (&take t2) -> ()
+            sig g1 = (borrow mut(node t0)) -> ()
+            sig g2 = (borrow mut(node t1)) -> ()
+            sig g3 = () -> () dest t3
+            inst n0 = app@1/main/dispose [] []
+            inst n1 = app@1/main/Alpha [] []
+            inst n2 = app@1/main/Beta [] []
+            inst n3 = app@1/main/maker [] []
+            fn f0 = n0 g0 {
+                addr a0 = v0 : t2
+            b0(v0: ptr(place t2)):
+                address a0
+                drop a0 t2
+                return
+            }
+            fn f1 = n1 g1 extern
+            fn f2 = n2 g2 extern
+            fn f3 = n3 g3 {
+            b0(v0: ptr(place t3)):
+                v1: u64 = const 7
+                return
+            }
+        "#;
     let a = checked(original);
     for index in 0..a.types.len() {
         let row = TypeId(index as u32);
@@ -496,32 +484,6 @@ fn retained_layouts_bind_finalizers_but_codec_metadata_does_not() {
     assert!(
         decoded.functions.last().unwrap().body.is_none(),
         "D8 codec maker is a declaration"
-    );
-    let dispose = decoded.identity(decoded.functions[0].instance);
-    let caller_address = |alpha| {
-        crate::code_addresses([dispose.clone()], |id| {
-            let (body, slots) = if *id == dispose {
-                (a.hash(), slots_a.clone())
-            } else {
-                let byte = if id.definition.0.name == "Alpha" {
-                    alpha
-                } else {
-                    7
-                };
-                (ContentHash([byte; 32]), Vec::new())
-            };
-            Some(crate::CodeRow {
-                body,
-                slots,
-                values: Vec::new(),
-            })
-        })
-        .unwrap()[&dispose]
-    };
-    assert_ne!(
-        caller_address(7),
-        caller_address(8),
-        "D8 edits to a nested drop-only finalizer propagate"
     );
 }
 
@@ -639,14 +601,9 @@ fn every_written_annex_decodes_with_or_without_its_sources() {
             SourceMap::default()
         };
         let sources = map.positions();
-        let (body, written) = encode_with_annex(&module, FuncId(0), &sources);
-        let (_, retained) = retain(&module, FuncId(0));
+        let (body, annex) = encode_with_annex(&module, FuncId(0), &sources);
         let decoded = round_trip(&body);
-        for annex in [
-            written,
-            retained_annex(&retained, &sources),
-            RetainedSites::take(retained).annex(&sources),
-        ] {
+        {
             let read = Annex::decode(
                 &annex.encode(),
                 &decoded,
@@ -747,61 +704,6 @@ const ROWS: &str = r#"core v1
             }
             fn f1 = n1 g1 extern
         "#;
-
-#[test]
-fn retained_assembly_is_the_original_assembly() {
-    let mut module = checked(ROWS);
-    let root = DefPath::from_full("app@1/main/run").unwrap();
-    module.items = vec![root.clone()];
-    let body = module.functions[0].body.as_mut().unwrap();
-    let anchor = |line: usize| {
-        Some(Anchor {
-            item: ItemId(0),
-            start: 2 * line as u32,
-            end: 2 * line as u32 + 1,
-        })
-    };
-    for (line, site) in body.inst_anchors.iter_mut().enumerate() {
-        *site = anchor(line);
-    }
-    let first = body.inst_anchors.len();
-    for (line, block) in body.blocks.iter_mut().enumerate() {
-        block.anchor = anchor(first + line);
-    }
-    body.calls[1].cold = true;
-    let last = body.edges.len() - 1;
-    body.edges[last].cold = true;
-    body.callable_parameters = vec![ValueId(6), ValueId(1)];
-    let sources = SourceMap {
-        points: Default::default(),
-        files: vec![crate::source::SourceFile {
-            path: "main.hirsel".into(),
-            digest: hirsel_core_ids::ContentHash([0; 32]),
-            text: "x\n".repeat(64),
-        }],
-        items: [(
-            root,
-            crate::source::ItemSource {
-                file: 0,
-                file_offset: 0,
-            },
-        )]
-        .into(),
-    };
-    let sources = sources.positions();
-    let (code, retained) = retain(&module, FuncId(0));
-    let (_, annex, decoded) = prepare_assembly(&module, FuncId(0), &sources);
-    assert_eq!(
-        prepare_retained_assembly(&retained, &sources),
-        (annex, decoded),
-        "a retained module's annex is read off in canonical order"
-    );
-    let named = crate::source::anchored_items(&retained);
-    let sites = RetainedSites::take(retained.clone());
-    assert_eq!(sites.anchored_items(), named);
-    assert_eq!(sites.annex(&sources), retained_annex(&retained, &sources));
-    assert_eq!(sites.restore(&code.bytes), retained);
-}
 
 fn local_row_permutation() {
     let module = checked(ROWS);

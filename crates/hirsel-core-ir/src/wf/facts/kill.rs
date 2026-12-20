@@ -201,8 +201,6 @@ impl Analysis<'_> {
         f.signature == call.signature
             && !f.pack_export
             && !f.versioned
-            && !self.m.external_call_sites
-            && !self.m.pack_module
             && sig.dest.is_none()
             && sig.params.len() <= 32
             && sig.params.iter().all(|p| {

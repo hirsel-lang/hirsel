@@ -185,7 +185,7 @@ fn f4 = n1 g1 extern
             into: Held::Result,
             from: crate::KeptFrom::Place(0),
         }];
-        let checked = wf::specialized_module(&native);
+        let checked = check_entry_body(&native);
         if drop_owner {
             assert!(
                 checked

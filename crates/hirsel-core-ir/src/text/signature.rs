@@ -1,58 +1,5 @@
-use super::{Line, R, list, loan_word, place, ty};
+use super::{Line, R};
 use crate::ir::*;
-
-pub(super) fn print(s: &Signature) -> (String, String, String) {
-    let params = list(&s.params, |p| match p {
-        Param::Value(t) => ty(*t).into(),
-        Param::Address { place: p, loan } => format!("&{} {}", loan_word(*loan), place(*p)),
-        Param::Own(pt) => format!("own p{}", pt.0),
-        Param::Borrow { pt, loan } => format!("borrow {} p{}", loan_word(*loan), pt.0),
-    });
-    let results = if s.never {
-        "never".into()
-    } else {
-        format!(
-            "({})",
-            list(&s.results, |r| match r {
-                Result_::Value(t) => ty(*t).into(),
-                Result_::Own(pt) => format!("own p{}", pt.0),
-                Result_::Borrow(pt) => format!("borrow p{}", pt.0),
-            })
-        )
-    };
-    let from: Vec<_> = s.result_anchors().collect();
-    let held = list(&from, |k| k.to_string());
-    let mut dest = match (s.dest, from.is_empty()) {
-        (None, true) => String::new(),
-        (None, false) => format!(" in ({held})"),
-        (Some(t), true) => format!(" dest t{}", t.0),
-        (Some(t), false) => format!(" dest view t{} in ({held})", t.0),
-    };
-    let keeps: Vec<_> = s
-        .anchors
-        .iter()
-        .filter_map(|a| {
-            let mut into = match a.into {
-                Held::Param(k) => k.to_string(),
-                Held::Input(k) => format!("input {k}"),
-                Held::Result if matches!(a.from, KeptFrom::Place(_)) => return None,
-                Held::Result => "result".into(),
-            };
-            for f in &a.fields {
-                into.push_str(&format!(" field {f}"));
-            }
-            Some(match a.from {
-                KeptFrom::Place(j) => format!("{into} from {j}"),
-                KeptFrom::Region(j) => format!("{into} from region {j}"),
-                KeptFrom::RegionOf(j) => format!("{into} from regions {j}"),
-            })
-        })
-        .collect();
-    if !keeps.is_empty() {
-        dest += &format!(" keep ({})", keeps.join(", "));
-    }
-    (params, results, dest)
-}
 
 impl Line<'_> {
     pub(super) fn signature(&mut self) -> R<Signature> {

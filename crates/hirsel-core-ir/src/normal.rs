@@ -15,6 +15,7 @@ pub(crate) fn uleb(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
+#[cfg(test)]
 pub(crate) fn closure_hash(
     rows: &[ClosureRow],
     signatures: &[Signature],
@@ -34,16 +35,10 @@ const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0d\x00";
 const SIGNATURE_DOMAIN: &str = "hirsel.code-signature.v4";
 
 mod plan;
-pub use plan::{FastReach, RetainedReach};
 mod results;
 use results::results;
-mod charge;
-pub(crate) mod retained;
-pub use retained::{
-    RetainedSites, encode_shared_callable, encode_with_root_annex, hash_shared_callable,
-};
-pub use retained::{assembly_module, prepare_retained_assembly, retain, retained_annex};
 mod annex;
+mod charge;
 mod member_abi;
 pub use member_abi::{MemberAbi, SlotContract, encode_identity};
 pub(crate) mod wire;
@@ -51,7 +46,7 @@ use annex::annex_in_order;
 pub use annex::{Annex, EntryParameter, ExportDeclaration, HubSchemas, Site};
 use charge::{PlanMeter, reserve};
 pub(crate) use charge::{charge_identity, charge_shape};
-use wire::{Read, StreamSink, Tagged, Wire, Write};
+use wire::{Read, Tagged, Wire, Write};
 
 const BODY_MAGIC: &[u8] = &{
     let mut header = *b"HIRBODY\0\0\0";
@@ -111,9 +106,6 @@ pub fn signature(module: &Module, function: FuncId) -> ContentHash {
 pub struct EncodedBody {
     pub bytes: Vec<u8>,
     pub slots: Vec<Slot>,
-    pub described: Vec<Identity>,
-    pub constants: Vec<DefPath>,
-    original_functions: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -215,7 +207,6 @@ struct ModuleOrder<'m> {
     slots: Vec<Slot>,
     constant_slots: Vec<&'m DefPath>,
     seen_slots: BTreeSet<Slot>,
-    described: BTreeSet<Identity>,
     closure_hashes: BTreeMap<(TypeId, u8), ContentHash>,
     canonical_locals: bool,
 }
@@ -253,7 +244,6 @@ impl<'m> ModuleOrder<'m> {
             slots: Vec::new(),
             constant_slots: Vec::new(),
             seen_slots: BTreeSet::new(),
-            described: BTreeSet::new(),
             closure_hashes: BTreeMap::new(),
             canonical_locals: true,
         }
@@ -492,16 +482,6 @@ pub fn encode_with_annex(
     (body, Annex(annex, None, None, None))
 }
 
-pub fn prepare_assembly(
-    module: &Module,
-    root: FuncId,
-    sources: &SourcePositions<'_>,
-) -> (EncodedBody, Annex, Module) {
-    let (body, annex) = encode_with_annex(module, root, sources);
-    let module = assembly_module(&body.bytes);
-    (body, annex, module)
-}
-
 fn write_global_row(out: &mut Write<'_, '_, '_>, kind: GlobalRow, row: usize) {
     let module = out.module.module;
     match kind {
@@ -557,36 +537,7 @@ fn encode_with_orders<'m>(
     };
     let mut slots: Vec<_> = order.external_functions().map(Slot::External).collect();
     slots.append(&mut order.slots);
-    EncodedBody {
-        bytes,
-        slots,
-        described: order.described.into_iter().collect(),
-        constants: order.constant_slots.into_iter().cloned().collect(),
-        original_functions: order.functions.order,
-    }
-}
-
-fn stream_body_hash(module: &Module, root: FuncId) -> (ContentHash, Vec<Slot>) {
-    let mut bodies = Vec::new();
-    let mut order = plan::plan_metered(module, root, None, |_, body| bodies.push(body));
-    bodies.resize_with(order.functions.order.len(), || None);
-    let len = {
-        let mut out = Write::with_sink(&mut order, StreamSink::Count(0));
-        write_body_into(&mut out, &mut bodies, |slot, body| *slot = body);
-        match out.sink {
-            Some(StreamSink::Count(len)) => len,
-            _ => unreachable!("count sink"),
-        }
-    };
-    let hash = ContentHash::of_stream(BODY_HASH_DOMAIN, len, |writer| {
-        let mut out = Write::with_sink(&mut order, StreamSink::Writer(writer));
-        write_body_into(&mut out, &mut bodies, |_, _| {});
-        Ok(())
-    })
-    .expect("counted normal body stream length matches");
-    let mut slots: Vec<_> = order.external_functions().map(Slot::External).collect();
-    slots.append(&mut order.slots);
-    (hash, slots)
+    EncodedBody { bytes, slots }
 }
 
 fn planned_closure(
@@ -600,8 +551,6 @@ fn planned_closure(
     }
 }
 
-mod abi_cache;
-pub use abi_cache::AbiClosureCache;
 mod closure_hash;
 use closure_hash::metered_closure_hash;
 
@@ -647,19 +596,10 @@ fn write_function_into<'m>(
         let insts = block_row.insts.get(&body.insts).unwrap();
         out.count(insts.len());
         for inst in insts {
-            match *inst {
-                Inst::BuiltinUse { ref definition }
-                    if !out.module.planning || out.module.meter.is_some() =>
-                {
-                    out.module.builtin_slot(definition);
-                }
-                Inst::DescriptorRef { function, .. }
-                    if !out.module.planning
-                        && let RevisionRoot::Item(identity) = module.revision_root(function) =>
-                {
-                    out.module.described.insert(identity);
-                }
-                _ => {}
+            if let Inst::BuiltinUse { definition } = inst
+                && (!out.module.planning || out.module.meter.is_some())
+            {
+                out.module.builtin_slot(definition);
             }
             if out
                 .module
@@ -866,21 +806,13 @@ fn cached_closure_hash(
 }
 
 mod packed;
-pub use packed::{PACK_MAGIC, PackedClosure, PackedClosureBuilder};
-mod row_pool;
-use row_pool::decode_payload;
-pub use row_pool::{RowPool, decode_with_rows};
+mod payload;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use packed::PackedClosureBuilder;
+pub use packed::{PACK_MAGIC, PackedClosure};
 
 pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> DecodeResult<DecodedBody> {
-    decode_impl(bytes, budget, None)
-}
-
-fn decode_impl<'b>(
-    bytes: &[u8],
-    budget: &Debit<'b>,
-    rows: Option<&mut RowPool<'b>>,
-) -> DecodeResult<DecodedBody> {
-    let (module, closures) = decode_payload(bytes, budget, rows)?;
+    let (module, closures) = payload::decode_payload(bytes, budget)?;
     let malformed = || DecodeError::Malformed("noncanonical body");
     results::validate_definitions(&module, budget)?;
     let meter = PlanMeter::new(budget);

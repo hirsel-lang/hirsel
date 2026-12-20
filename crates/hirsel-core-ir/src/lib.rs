@@ -1,6 +1,4 @@
-//! CoreIR: the lowered form the one-pass front end emits and both native emitters
-//! read. A [`Module`] is the whole emitter input apart from layout recipes
-//! (`hirsel-core-layout`, FORM v1), the target and the optimisation policy.
+//! CoreIR data, canonical wire formats and admission checks.
 //!
 //! # Versions
 //!
@@ -924,17 +922,7 @@
 //! No use of a slot follows its `StorageDead` on any path unless a `StorageLive`
 //! begins it again (wf, [`extent`]); a `StorageLive` after a
 //! `StorageDead` begins the slot unwritten again. Engines give each slot its own
-//! home. Before an engine sees a body the driver runs [`extent::share_slots`] on a
-//! copy: slots of one type that are never needed at the same point, and whose
-//! address never leaves the body, become one slot, so a frame holds what is needed
-//! at once rather than every slot a body names. A shared slot keeps its members'
-//! `StorageLive`s and drops their `StorageDead`s; no write is removed, so every
-//! read still follows a write of its own place. Stored bodies, instance records and
-//! object keys are the unshared IR. An engine may also end a slot's storage
-//! early, where no path reaches a use of it before its next `StorageLive` or
-//! `StorageDead`, when its address leaves the body only on a loan that lasts the
-//! call ([`extent::scoped_slots`]), so slots of any types that are never needed
-//! at once share frame bytes.
+//! home.
 //!
 //! # Calling convention (FORM v0)
 //!
@@ -1026,72 +1014,6 @@
 //! entries with no host arguments (front corpus cases, evaluator-backend laws).
 //! Natively, running programs with loan-derived facts on and off is the net.
 //!
-//! # Roles
-//!
-//! [`roles::Facts`] gives some addresses of a body a storage role, and some
-//! parameters facts. It derives them from the form itself, over the whole module
-//! as the greatest fixpoint of its direct calls; nothing stores them. Two accesses (`read`, `store`,
-//! either side of a `copy`) through addresses of different roles touch disjoint
-//! bytes, or static bytes, which nothing writes, throughout one activation; other
-//! roles may also read `ViewBuffers` bytes ([`roles`]). An emitter may rely on
-//! that, and may ignore it. An address without a role makes no claim.
-//! - A **carrier type** is an own record whose one field is a `seq` or `columns` of
-//!   a plain element (a scalar, an array of plain elements, or an own record or
-//!   variant of plain fields with no finalizer or clone body): `String`, `Bytes`,
-//!   `List` or `Columns` of one. Its buffer holds plain bytes, never a carrier or a pointer.
-//! - `Carrier(root)`: bytes of the carrier held in a slot of a carrier type, or
-//!   lent by a `mut` or `take` parameter of one (Loans). The address reaches it
-//!   through `pointer` values, `field 0` and constant `byte` steps, and stays
-//!   within its 24 bytes. A parameter's entry value has its role only while no
-//!   edge targets the entry block. `view` parameters get none, because two views
-//!   of one place may be passed together.
-//! - A buffer is storage reached through a carrier's data pointer by `index` or `byte`.
-//!   Moves transfer buffers between carriers, so they share `Buffers` unless the body
-//!   seals or views their carrier ([`roles`]). A view gives its buffer `ViewBuffers`.
-//!   The verifier checks writes to that storage in every body.
-//! - `Buffer(root)`: the buffers of a **sealed** `mut` or `take` parameter, whose
-//!   buffer never changes hands within the body. Every address that reaches the
-//!   carrier is a carrier-role word access, a `pointer` of one, or a `view` lend
-//!   to a call, or a `mut` or `take` lend of the whole carrier to a direct callee
-//!   with a known body (below) whose parameter there is itself sealed (so a
-//!   recursion that lends its carriers on to itself keeps them sealed): it is
-//!   never copied, lent otherwise, dropped or marked. A
-//!   store to its data word stores a block this body allocated, and that block
-//!   goes into no other data word. A pointer to the carrier or to its buffer is
-//!   used only as an address base or in a comparison, and a buffer pointer also as
-//!   a `free` or `alloc … like` operand. So no value carries a buffer in or out.
-//! - A **place-blind** `mut`, `take` or `view` carrier parameter ([`roles::Facts::place_blind`]):
-//!   its place's address is never a value. It is only an address base for reads,
-//!   stores, copies, drops and case tests of its bytes, or lent whole to a direct
-//!   callee with a known body that is blind at that position. It is never
-//!   stored, compared, converted, returned, passed on an edge, passed as a value
-//!   or to a runtime operation, an unknown or indirect callee, or marked. A caller may
-//!   then lend a stand-in copy of the 24 bytes and copy it back on every exit,
-//!   failure included (a `view` needs no copy back), and nothing can tell (Loans:
-//!   no other path reaches the original meanwhile, and a frozen place does not
-//!   change). In particular no anchored result (OWN-20) points into the stand-in. Sealed and blind are different facts: a body that
-//!   moves its buffer through local carriers is blind but not sealed.
-//! - A callee's body is **known** when it is in the module, or, for a function
-//!   without a body, when another module linked into the same program holds the
-//!   body with its code identity, the link name the call binds to
-//!   ([`roles::Facts::program`], one greatest fixpoint over all their bodies).
-//!   Facts are a function of those bodies alone: an emitter uses program facts
-//!   only in an object whose key names every module it derived them from (the
-//!   release unit names all its modules). An object keyed by one module uses that
-//!   module's facts ([`roles::Facts::new`]). A declaration no module holds has
-//!   no facts.
-//!
-//! This is what the language already guarantees. Slots are distinct. A `mut` or
-//! `take` place overlaps no other argument (Loans) and lies outside the callee's
-//! frame. A buffer is separately owned storage (OWN-3), static bytes or a view of
-//! either, and it holds plain bytes. So two sealed parameters' buffers are disjoint at
-//! entry, and no other carrier's buffer overlaps theirs except where both hold
-//! the same static bytes. Counted headers, map storage, queues, region
-//! records and provider handles have no role. LLVM can take one alias domain per
-//! function and one scope per role; its inliner clones them. The test evaluator
-//! derives the same roles on every call, and it stops the run when two roles of
-//! one activation touch the same byte that is not static, save `ViewBuffers` reads.
-//!
 //! # Instances
 //!
 //! A module has one row for each closed layout identity, named by its
@@ -1150,37 +1072,21 @@
 hirsel_guard::install!();
 
 pub mod address;
-pub mod byte_scopes;
-pub mod capture;
-pub mod contain;
-pub mod coverage;
-pub mod debug_bundle;
 pub mod decode;
-pub mod extent;
-pub mod failure;
-pub mod fills;
+mod extent;
+mod failure;
 mod ir;
-pub mod law;
-pub mod liveness;
-pub mod native_layout;
 pub mod normal;
-pub mod null_guard;
 pub mod release_recipe;
-pub mod renumber;
-pub mod result_cases;
-pub mod returnable;
-pub mod roles;
 pub mod source;
 pub mod static_data;
 pub mod step_contexts;
-pub mod stream;
-mod target;
+mod stream;
 pub mod text;
 pub mod wf;
-pub use address::{CodeRow, builtin_address, code_addresses, code_revision, is_versioned_builtin};
+use address::is_versioned_builtin;
 pub use hirsel_core_layout::{FuncRef, TypeRef, intern_shape};
 pub use ir::*;
-pub use target::{select as select_target, unsupported as unsupported_reason};
 
 #[cfg(test)]
 mod tests;

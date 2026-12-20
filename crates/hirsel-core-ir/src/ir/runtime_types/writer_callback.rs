@@ -2,15 +2,12 @@ use super::*;
 use crate::{Held, Kept, KeptFrom};
 use hirsel_core_layout::{Encoding, Layout, RecipeRow};
 
-pub struct WriterCallback<'a> {
+pub(super) struct WriterCallback<'a> {
     pub element: &'a FieldTy,
     pub signature: SigId,
-    pub tag: u64,
-    pub receipt: u64,
-    pub size: u64,
 }
 
-pub fn writer_callback<'a>(
+pub(super) fn writer_callback<'a>(
     module: &'a Module,
     recipes: &[RecipeRow],
     callback: TypeId,
@@ -92,21 +89,7 @@ pub fn writer_callback<'a>(
     Some(WriterCallback {
         element,
         signature: g,
-        tag: tag.offset,
-        receipt,
-        size: layout.size,
     })
-}
-
-impl WriterCallback<'_> {
-    pub fn plan(&self) -> u64 {
-        let header = match self.element {
-            FieldTy::Text => 1,
-            FieldTy::SeqSpan(_) | FieldTy::IndexedSpan(_) => 2,
-            _ => 0,
-        };
-        header | self.tag << 8 | self.receipt << 16
-    }
 }
 
 fn scoped_writer_signature(module: &Module, callback: TypeId) -> Option<SigId> {
@@ -123,41 +106,18 @@ fn scoped_writer_signature(module: &Module, callback: TypeId) -> Option<SigId> {
     Some(SigId(g.0))
 }
 
-impl crate::CallSite {
-    pub fn indirect_signature(&self, module: &Module) -> Option<SigId> {
-        match self.callee {
-            crate::Callee::Indirect(_) | crate::Callee::Closure(_) => Some(self.signature),
-            crate::Callee::Runtime(
-                RtOp::WriterAppend { callback }
-                | RtOp::WriterField { callback, .. }
-                | RtOp::BuildStream { callback, .. },
-            ) => scoped_writer_signature(module, callback),
-            _ => None,
-        }
-    }
-}
-
-pub struct WriterBuild {
-    pub callback: u64,
-    pub result: u64,
-    pub signature: SigId,
-}
-
-pub fn writer_build(
+pub(super) fn writer_build(
     module: &Module,
     recipes: &[RecipeRow],
     callback: TypeId,
     output: TypeId,
-) -> Option<WriterBuild> {
+) -> Option<()> {
     let child = writer_callback(module, recipes, callback)?;
-    let width = match child.element {
-        FieldTy::Inline(t) => match module.types.get(t.index())?.repr {
-            Repr::Compact(width) => width.bytes(),
-            _ => return None,
-        },
-        FieldTy::Text | FieldTy::SeqSpan(_) | FieldTy::IndexedSpan(_) => 8,
+    match child.element {
+        FieldTy::Inline(t) if matches!(module.types.get(t.index())?.repr, Repr::Compact(_)) => {}
+        FieldTy::Text | FieldTy::SeqSpan(_) | FieldTy::IndexedSpan(_) => {}
         _ => return None,
-    };
+    }
     let shape = module.types.get(output.index())?;
     if !matches!(shape.repr, Repr::Own | Repr::Scoped) || shape.finalizer.is_some() {
         return None;
@@ -215,9 +175,5 @@ pub fn writer_build(
     {
         return None;
     }
-    Some(WriterBuild {
-        callback: child.plan(),
-        result: width | tag.offset << 8 | payload << 16 | overflow_at << 24,
-        signature: child.signature,
-    })
+    Some(())
 }

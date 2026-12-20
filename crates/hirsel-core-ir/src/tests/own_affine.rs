@@ -264,7 +264,7 @@ fn f2 = n2 g2 extern
 "#
         )
     };
-    let err = wf::specialized_module(&load(
+    let err = check_entry_body(&load(
         "projected_local",
         &module("s0", "  call f2 g2 (&a1)\n"),
     ))
@@ -273,7 +273,7 @@ fn f2 = n2 g2 extern
         err.contains("a borrow of a local slot kept in a place the caller lent"),
         "{err}"
     );
-    wf::specialized_module(&load("projected_kept", &module("v0", "")))
+    check_entry_body(&load("projected_kept", &module("v0", "")))
         .expect("the anchor argument is the kept parameter");
 }
 

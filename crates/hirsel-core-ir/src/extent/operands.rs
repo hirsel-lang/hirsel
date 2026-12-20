@@ -1,12 +1,5 @@
 use super::*;
 
-pub fn operands(b: &Body, i: &Inst) -> (Vec<usize>, Vec<usize>) {
-    let mut uses = Vec::new();
-    let mut defs = Vec::new();
-    visit_operands(b, i, |u| uses.push(u), |d| defs.push(d));
-    (uses, defs)
-}
-
 struct OperandVisitor<F>(F);
 
 impl<F: FnMut(usize)> OperandVisitor<F> {
@@ -306,12 +299,6 @@ pub(crate) fn visit_operands(
             }
         }
     }
-}
-
-pub fn terminator_uses(b: &Body, bi: usize) -> Vec<usize> {
-    let mut result = Vec::new();
-    visit_terminator_uses(b, bi, |value| result.push(value));
-    result
 }
 
 pub(crate) fn visit_terminator_uses(b: &Body, bi: usize, mut visit: impl FnMut(usize)) {

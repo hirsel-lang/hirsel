@@ -30,23 +30,6 @@ fn float_simd_normal_form() {
     }
     let revised = encode(&checked(&source.replace("[7, 0", "[6, 0")), FuncId(0));
     assert_ne!(encoded.hash(), revised.hash());
-    let revision = |m: &Module| {
-        let root = m.identity(m.functions[0].instance);
-        let body = encode(m, FuncId(0)).hash();
-        let addresses = crate::code_addresses([root.clone()], |_| {
-            Some(crate::CodeRow {
-                body,
-                slots: vec![],
-                values: vec![],
-            })
-        })
-        .unwrap();
-        crate::code_revision(addresses[&root])
-    };
-    assert_ne!(
-        revision(&module),
-        revision(&checked(&source.replace("[7, 0", "[6, 0")))
-    );
     for (before, after) in [
         ("[7, 0, 1, 1]", "[7, 0, 1]"),
         ("[7, 0, 1, 1]", "[7, 0, 1, 1, 1]"),
@@ -77,8 +60,8 @@ fn float_simd_normal_form() {
         ))
     };
     assert_ne!(
-        revision(&signature("v4xf32")),
-        revision(&signature("v4xu32"))
+        encode(&signature("v4xf32"), FuncId(0)).hash(),
+        encode(&signature("v4xu32"), FuncId(0)).hash()
     );
     assert_ne!(
         super::super::signature(&signature("v4xf32"), FuncId(0)),

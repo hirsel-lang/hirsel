@@ -68,138 +68,6 @@ pub(super) fn sum_to_requires_its_user_loop_charge() {
     let unpaid = load("sum_to", &sample.replace("  step\n", ""));
     let result = wf::module_with_budget(&unpaid, &crate::decode::DecodeBudget::fixture().debit());
     assert!(matches!(result, Err(wf::Error::Invalid(_))), "{result:?}");
-
-    let mut counted = load("count", include_str!("../../samples/steps.core"));
-    residue::version(&mut counted);
-    assert!(matches!(
-        wf::module_with_budget(&counted, &crate::decode::DecodeBudget::fixture().debit()),
-        Err(wf::Error::Invalid(ref why)) if why.contains("step window operation")
-    ));
-    let refused = |m: &Module| wf::specialized_module(m).unwrap_err().contains("step room");
-    let swap = |b: &mut Body, block: usize| {
-        let Terminator::Branch { yes, no, .. } = &mut b.terminators[block] else {
-            panic!("a guard branches on its grant")
-        };
-        std::mem::swap(yes, no);
-    };
-    let mut unguarded = counted.clone();
-    let b = unguarded.functions[0].body.as_mut().unwrap();
-    let (_, fast) = residue::guarded_loops(b).next().expect("count guard");
-    swap(b, fast - 1);
-    assert!(refused(&unguarded));
-    let mut cheap = counted.clone();
-    let early = cheap.functions[7].body.as_mut().unwrap();
-    let paid = early
-        .calls
-        .iter()
-        .find(|c| c.callee == Callee::Runtime(RtOp::StepPaid))
-        .expect("the early-exit loop pays each step where it runs");
-    early.pools.args[paid.args.start as usize] = Arg::Value(ValueId(0));
-    assert!(refused(&cheap));
-    let mut widened = counted.clone();
-    let b = widened.functions[8].body.as_mut().unwrap();
-    let (_, fast) = residue::guarded_loops(b).next().expect("offset guard");
-    let rows = b.blocks[fast - 1].insts;
-    let cap = rows
-        .get(&b.insts)
-        .unwrap()
-        .iter()
-        .find_map(|i| match i {
-            Inst::Compare {
-                op: CompareOp::Le,
-                left: ValueId(0),
-                right,
-                ..
-            } => Some(*right),
-            _ => None,
-        })
-        .unwrap();
-    let inst = b
-        .insts
-        .iter_mut()
-        .find(|i| matches!(i, Inst::Const { result, .. } if *result == cap))
-        .unwrap();
-    *inst = Inst::Const {
-        result: cap,
-        bits: 3,
-    };
-    assert!(refused(&widened));
-    let mut underpaid = counted.clone();
-    let b = underpaid.functions[9].body.as_mut().unwrap();
-    let (_, fast) = residue::guarded_loops(b)
-        .find(|(slow, _)| *slow == 1)
-        .expect("outer loop pays for its child");
-    let rows = b.blocks[fast - 1].insts;
-    let cost = rows
-        .get(&b.insts)
-        .unwrap()
-        .iter()
-        .find_map(|i| match *i {
-            Inst::IntArith {
-                op: ArithOp::Mul,
-                mode: ArithMode::Saturating,
-                right,
-                ..
-            } => Some(right),
-            _ => None,
-        })
-        .unwrap();
-    let inst = b
-        .insts
-        .iter_mut()
-        .find(|i| matches!(i, Inst::Const {result, ..} if *result == cost))
-        .unwrap();
-    *inst = Inst::Const {
-        result: cost,
-        bits: 1,
-    };
-    assert!(refused(&underpaid));
-    let mut wrapped = counted.clone();
-    let b = wrapped.functions[9].body.as_mut().unwrap();
-    let (_, fast) = residue::guarded_loops(b)
-        .find(|(slow, _)| *slow == 1)
-        .expect("outer loop pays for its child");
-    let rows = b.blocks[fast - 1].insts;
-    let mode = b.insts[rows.start as usize..(rows.start + rows.len) as usize]
-        .iter_mut()
-        .find_map(|i| match i {
-            Inst::IntArith {
-                op: ArithOp::Mul,
-                mode: mode @ ArithMode::Saturating,
-                ..
-            } => Some(mode),
-            _ => None,
-        })
-        .unwrap();
-    *mode = ArithMode::Wrapping;
-    assert!(refused(&wrapped));
-
-    let mut widened = counted.clone();
-    let b = widened.functions[11].body.as_mut().unwrap();
-    let (_, fast) = residue::guarded_loops(b).next().expect("nest guard");
-    let rows = b.blocks[fast - 1].insts;
-    let cap = b.insts[rows.start as usize..(rows.start + rows.len) as usize]
-        .iter_mut()
-        .find_map(|i| match i {
-            Inst::Const { bits: bits @ 3, .. } => Some(bits),
-            _ => None,
-        })
-        .expect("the nest is admitted only up to its three cells");
-    *cap = 4;
-    let err = wf::specialized_module(&widened).unwrap_err();
-    assert!(
-        err.contains("step room") || err.contains("not proven below inline array length"),
-        "{err}"
-    );
-
-    let b = counted.functions[0].body.as_mut().unwrap();
-    let room = b
-        .calls
-        .iter()
-        .find(|c| c.callee == Callee::Runtime(RtOp::StepRoom))
-        .expect("count asks its caller's step window for room");
-    b.pools.args[room.args.start as usize] = Arg::Value(ValueId(1));
-    assert!(refused(&counted));
 }
 
 #[test]
@@ -350,7 +218,7 @@ b3:
 "#;
     let verify = |s: &str| {
         let m = load("slot cursor", s);
-        wf::specialized_module(&m).unwrap();
+        wf::structural(&m, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         wf::metering_strict_with_budget(&m, &crate::decode::DecodeBudget::fixture().debit())
     };
     verify(source).unwrap();
@@ -492,7 +360,7 @@ b8:
     let verify = |s: &str, check_wf: bool| {
         let m = load("allocation-paid drain", s);
         if check_wf {
-            wf::specialized_module(&m).unwrap();
+            wf::structural(&m, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         }
         wf::metering::metering_checks_with_budget(
             &m,
@@ -586,7 +454,7 @@ b6:
 "#;
     let strict = |source: &str| {
         let module = load("prepaid phases", source);
-        wf::specialized_module(&module).unwrap();
+        wf::structural(&module, &crate::decode::DecodeBudget::fixture().debit()).unwrap();
         wf::metering_strict_with_budget(&module, &crate::decode::DecodeBudget::fixture().debit())
     };
     strict(source).unwrap();
@@ -644,118 +512,6 @@ b6:
             "{why}"
         );
     }
-}
-
-#[test]
-pub(super) fn fused_room_binds_the_copy_to_one_fill() {
-    let mut module = load("fill", include_str!("../../samples/steps.core"));
-    residue::specialize(&mut module, None);
-    residue::version(&mut module);
-    let refused = |m: &Module| wf::specialized_module(m).unwrap_err().contains("step room");
-    let b = module.functions[10].body.as_ref().unwrap();
-    let call = b
-        .calls
-        .iter()
-        .position(|site| site.callee == Callee::Runtime(RtOp::StepRoom))
-        .unwrap();
-    let Arg::Value(count) = b.calls[call].args.get(&b.pools.args).unwrap()[0] else {
-        panic!()
-    };
-    let mut missing = module.clone();
-    let b = missing.functions[10].body.as_mut().unwrap();
-    let total = b
-        .insts
-        .iter_mut()
-        .find_map(|i| match i {
-            Inst::Const { result, bits } if *result == count => Some(bits),
-            _ => None,
-        })
-        .expect("the fixed fill and the counted loop use one room test");
-    *total = 6;
-    assert!(refused(&missing));
-    let mut stale = module.clone();
-    let b = stale.functions[10].body.as_mut().unwrap();
-    let room = Inst::Call {
-        call: CallId(call as u32),
-    };
-    let admission = b
-        .blocks
-        .iter()
-        .position(|block| block.insts.get(&b.insts).unwrap().contains(&room))
-        .unwrap();
-    let Terminator::Branch { yes, no, .. } = &mut b.terminators[admission] else {
-        panic!("the admission branches on its grant")
-    };
-    std::mem::swap(yes, no);
-    assert!(refused(&stale));
-    let b = module.functions[10].body.as_mut().unwrap();
-    let index = b.blocks[3].insts.start as usize;
-    b.insts.insert(index + 2, b.insts[index + 1].clone());
-    b.inst_anchors.insert(index + 2, None);
-    b.blocks[3].insts.len += 1;
-    for block in &mut b.blocks[4..] {
-        block.insts.start += 1;
-    }
-    assert!(refused(&module));
-}
-
-#[test]
-pub(super) fn residue_projects_the_native_row_of_an_option_view() {
-    let source = r#"core v1
-item i0 = sample@1/m/second
-type t0 = own "Row" { cells: array 2 u64 }
-type t1 = scoped "OptionView" | None { } | Some { value: view t0 }
-sig g0 = (&view t1) -> (u64)
-inst n0 = sample@1/m/second [] []
-fn f0 = n0 g0 {
-  addr a0 = v0 : t1
-  addr a1 = a0 case 1 0 : t0
-  addr a2 = a1 field 0 element v1 : u64
-b0(v0: ptr(place t1)):
-  address a0
-  v3: u32 = case a0
-  v4: u32 = const 1
-  v5: bool = eq v3, v4
-  branch v5, b1, b2
-b1:
-  address a1
-  v1: u64 = const 1
-  address a2 at i0 1..2
-  v2: u64 = read a2
-  return v2
-b2:
-  v6: u64 = const 0
-  return v6
-}
-"#;
-    let mut m = load("option view", source);
-    residue::specialize(&mut m, None);
-    let b = m.functions[0].body.as_ref().unwrap();
-    assert_eq!(
-        b.addresses[2].steps.get(&b.pools.steps).unwrap(),
-        &[Step::Field(0), Step::Index(ValueId(1))]
-    );
-    let compact = source
-        .replace("own \"Row\"", "compact u16 \"Row\"")
-        .replace("array 2 u64", "u64");
-    let locator = load("compact view", &compact);
-    let error = wf::module(&locator).unwrap_err();
-    assert!(
-        error.contains("a locator has no projectable fields"),
-        "{error}"
-    );
-    let metadata = compact
-        .replace(
-            "sig g0",
-            "type t2 = own \"RowView\" { at: locator t0 }\nsig g0",
-        )
-        .replace("case 1 0 : t0", "case 1 0 : t2")
-        .replace("  addr a2 = a1 field 0 element v1 : u64\n", "")
-        .replace(
-            "  address a2 at i0 1..2\n  v2: u64 = read a2",
-            "  v2: u64 = locator_width a1",
-        );
-    wf::module(&load("compact locator width", &metadata)).unwrap();
 }
 
 #[test]

@@ -1,9 +1,6 @@
 use crate::Static;
 use hirsel_core_ids::ContentHash;
-use hirsel_core_layout::{
-    FieldTy, Layout, PhysicalLayout, RecipeRow, Repr, Row, TypeRef, case_word, field_size,
-};
-use std::borrow::Cow;
+use hirsel_core_layout::{FieldTy, Layout, RecipeRow, Row, field_size};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StaticValue {
@@ -35,40 +32,6 @@ impl Static {
             return None;
         }
         Some((data.get(..usize::try_from(used).ok()?)?, width))
-    }
-
-    pub fn native<'a>(&'a self, shapes: &[Row], recipes: &[RecipeRow]) -> (u32, Cow<'a, [u8]>) {
-        self.physical(PhysicalLayout::Native64, shapes, recipes)
-    }
-
-    pub fn physical<'a>(
-        &'a self,
-        physical: PhysicalLayout,
-        shapes: &[Row],
-        recipes: &[RecipeRow],
-    ) -> (u32, Cow<'a, [u8]>) {
-        match self {
-            Self::Bytes { align, bytes } => (*align, Cow::Borrowed(bytes)),
-            Self::Aggregate { ty, value } => {
-                let Layout::Fixed(layout) = &recipes[ty.index()].layout else {
-                    unreachable!("an aggregate constant has a fixed layout");
-                };
-                let mut bytes = vec![0; layout.size as usize];
-                write(
-                    physical,
-                    value,
-                    &FieldTy::Inline(TypeRef(ty.0)),
-                    &mut bytes,
-                    shapes,
-                    recipes,
-                );
-                (layout.align as u32, Cow::Owned(bytes))
-            }
-            Self::DataWitness { .. } => unreachable!("materialization binds each data witness"),
-            Self::Computed { constant, .. } => {
-                unreachable!("computed constant {constant} reached emission unbound")
-            }
-        }
     }
 }
 
@@ -104,87 +67,6 @@ pub fn bound_static(ty: &FieldTy, value: StaticValue) -> Static {
             }
         }
         _ => unreachable!("a computed constant is a scalar, vector or declared row"),
-    }
-}
-
-impl crate::Module {
-    pub fn bind_constants(
-        &mut self,
-        mut value: impl FnMut(&hirsel_core_ids::DefPath) -> Option<StaticValue>,
-    ) -> Result<(), hirsel_core_ids::DefPath> {
-        for data in &mut self.statics {
-            if let Static::Computed { ty, constant } = data {
-                let Some(v) = value(constant) else {
-                    return Err(constant.clone());
-                };
-                *data = bound_static(ty, v);
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn read_value(
-    ty: &FieldTy,
-    bytes: &[u8],
-    shapes: &[Row],
-    recipes: &[RecipeRow],
-) -> StaticValue {
-    match ty {
-        FieldTy::Inline(t) => {
-            let shape = &shapes[t.index()];
-            if let Some(array @ FieldTy::Array(..)) = &shape.held {
-                return read_value(array, bytes, shapes, recipes);
-            }
-            let Layout::Fixed(layout) = &recipes[t.index()].layout else {
-                unreachable!("a computed constant has a fixed layout");
-            };
-            let case = match &layout.tag {
-                Some(tag) => {
-                    let at = tag.offset as usize;
-                    let mut word = [0u8; 8];
-                    word[..tag.width as usize].copy_from_slice(&bytes[at..at + tag.width as usize]);
-                    Some(hirsel_core_layout::case_of(tag, u64::from_le_bytes(word)))
-                }
-                None => matches!(shape.body, hirsel_core_layout::Body::Variant(_)).then_some(0),
-            };
-            let offsets = &layout.offsets[case.unwrap_or(0) as usize];
-            let fields = shape
-                .fields(case)
-                .unwrap()
-                .iter()
-                .zip(offsets)
-                .map(|(field, &offset)| {
-                    read_value(&field.ty, &bytes[offset as usize..], shapes, recipes)
-                })
-                .collect();
-            StaticValue::Fields { case, fields }
-        }
-        FieldTy::Array(item, n) => {
-            let stride = field_size(shapes, recipes, item).0 as usize;
-            StaticValue::Fields {
-                case: None,
-                fields: (0..*n as usize)
-                    .map(|i| read_value(item, &bytes[i * stride..], shapes, recipes))
-                    .collect(),
-            }
-        }
-        FieldTy::Vector(v) => {
-            let lane = FieldTy::Scalar(v.lane());
-            let stride = v.lane().size() as usize;
-            StaticValue::Fields {
-                case: None,
-                fields: (0..v.lanes() as usize)
-                    .map(|i| read_value(&lane, &bytes[i * stride..], shapes, recipes))
-                    .collect(),
-            }
-        }
-        _ => {
-            let size = field_size(shapes, recipes, ty).0 as usize;
-            let mut word = [0u8; 8];
-            word[..size].copy_from_slice(&bytes[..size]);
-            StaticValue::Bits(u64::from_le_bytes(word))
-        }
     }
 }
 
@@ -233,81 +115,6 @@ pub fn value_bytes(
             out.extend_from_slice(&bits.to_le_bytes()[..size]);
         }
         _ => unreachable!("a computed constant has its type's shape"),
-    }
-}
-
-pub fn write(
-    physical: PhysicalLayout,
-    value: &StaticValue,
-    ty: &FieldTy,
-    bytes: &mut [u8],
-    shapes: &[Row],
-    recipes: &[RecipeRow],
-) {
-    match (value, ty) {
-        (StaticValue::Bits(bits), _) => {
-            let size = physical.held_size(shapes, recipes, Repr::Own, ty).0 as usize;
-            bytes[..size].copy_from_slice(&bits.to_le_bytes()[..size]);
-        }
-        (StaticValue::Fields { case, fields }, FieldTy::Inline(t)) => {
-            let shape = &shapes[t.index()];
-            if let Some(array @ FieldTy::Array(..)) = &shape.held {
-                write(physical, value, array, bytes, shapes, recipes);
-                return;
-            }
-            let Layout::Fixed(layout) = &recipes[t.index()].layout else {
-                unreachable!("an aggregate constant has a fixed layout");
-            };
-            if let Some(case) = case {
-                let tag = layout.tag.unwrap();
-                if let Some(word) = case_word(&tag, *case) {
-                    let at = tag.offset as usize;
-                    let width = tag.width as usize;
-                    bytes[at..at + width].copy_from_slice(&word.to_le_bytes()[..width]);
-                }
-            }
-            let offsets = &layout.offsets[case.unwrap_or(0) as usize];
-            for ((value, field), &offset) in
-                fields.iter().zip(shape.fields(*case).unwrap()).zip(offsets)
-            {
-                write(
-                    physical,
-                    value,
-                    &field.ty,
-                    &mut bytes[offset as usize..],
-                    shapes,
-                    recipes,
-                );
-            }
-        }
-        (StaticValue::Fields { fields, .. }, FieldTy::Array(item, _)) => {
-            let stride = physical.held_size(shapes, recipes, Repr::Own, item).0 as usize;
-            for (i, value) in fields.iter().enumerate() {
-                write(
-                    physical,
-                    value,
-                    item,
-                    &mut bytes[i * stride..],
-                    shapes,
-                    recipes,
-                );
-            }
-        }
-        (StaticValue::Fields { fields, .. }, FieldTy::Vector(v)) => {
-            let lane = FieldTy::Scalar(v.lane());
-            let stride = v.lane().size() as usize;
-            for (i, value) in fields.iter().enumerate() {
-                write(
-                    physical,
-                    value,
-                    &lane,
-                    &mut bytes[i * stride..],
-                    shapes,
-                    recipes,
-                );
-            }
-        }
-        _ => unreachable!("a checked constant has its type's shape"),
     }
 }
 

@@ -1,5 +1,3 @@
-use hirsel_core_ids::DefPath;
-
 pub(super) fn tokens(line: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();
@@ -40,16 +38,4 @@ pub(super) fn tokens(line: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
-}
-
-pub(super) fn def_path(p: &DefPath) -> String {
-    let text = p.to_string();
-    if text
-        .chars()
-        .any(|c| c.is_whitespace() || "()[],:=&;\"".contains(c))
-    {
-        super::quote(&text)
-    } else {
-        text
-    }
 }

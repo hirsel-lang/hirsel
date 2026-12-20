@@ -1,13 +1,7 @@
 use super::*;
 
-pub(crate) enum StreamSink<'s> {
-    Count(u64),
-    Writer(&'s mut dyn std::io::Write),
-}
-
 pub(crate) struct Write<'order, 'm, 'b> {
     pub(super) bytes: Vec<u8>,
-    pub(super) sink: Option<StreamSink<'order>>,
     pub(super) module: &'order mut ModuleOrder<'m>,
     pub(super) local: Option<BodyOrder<'b>>,
     pub(super) closure: bool,
@@ -27,7 +21,6 @@ impl<'order, 'm, 'b> Write<'order, 'm, 'b> {
     pub(super) fn module(module: &'order mut ModuleOrder<'m>) -> Self {
         Self {
             bytes: Vec::new(),
-            sink: None,
             module,
             local: None,
             closure: false,
@@ -41,13 +34,6 @@ impl<'order, 'm, 'b> Write<'order, 'm, 'b> {
             raw_overflow: false,
             abi_closures: None,
             site_files: Default::default(),
-        }
-    }
-
-    pub(super) fn with_sink(module: &'order mut ModuleOrder<'m>, sink: StreamSink<'order>) -> Self {
-        Self {
-            sink: Some(sink),
-            ..Self::module(module)
         }
     }
 
@@ -71,19 +57,6 @@ impl<'order, 'm, 'b> Write<'order, 'm, 'b> {
     }
 
     pub(super) fn raw(&mut self, bytes: &[u8]) {
-        if let Some(sink) = &mut self.sink {
-            if !self.module.planning {
-                match sink {
-                    StreamSink::Count(len) => *len += bytes.len() as u64,
-                    StreamSink::Writer(writer) => {
-                        writer
-                            .write_all(bytes)
-                            .expect("streaming normal body hash writer");
-                    }
-                }
-            }
-            return;
-        }
         if self.raw_overflow
             || self
                 .raw_limit
@@ -306,33 +279,6 @@ impl<'a, 'b> Read<'a, 'b> {
         self.depth += 1;
         let result = decode(self);
         self.depth -= 1;
-        result
-    }
-
-    pub(crate) fn with_budget<'d, T>(
-        &mut self,
-        budget: &'d Debit<'d>,
-        decode: impl FnOnce(&mut Read<'a, 'd>) -> DecodeResult<T>,
-    ) -> DecodeResult<T> {
-        let mut sub = Read {
-            budget,
-            depth: self.depth,
-            bytes: self.bytes,
-            pools: std::mem::take(&mut self.pools),
-            last_file: self.last_file.take(),
-            site_files: std::mem::take(&mut self.site_files),
-            instance_closures: std::mem::take(&mut self.instance_closures),
-            global_refs: self.global_refs,
-            local_refs: self.local_refs,
-        };
-        let result = decode(&mut sub);
-        self.bytes = sub.bytes;
-        self.pools = sub.pools;
-        self.last_file = sub.last_file;
-        self.site_files = sub.site_files;
-        self.instance_closures = sub.instance_closures;
-        self.global_refs = sub.global_refs;
-        self.local_refs = sub.local_refs;
         result
     }
 
@@ -882,8 +828,8 @@ impl Wire for InstanceKey {
     }
 }
 
+#[cfg(test)]
 pub(super) use shape::encode_closure;
-use shape::write_codecs;
 pub(super) mod shape;
 
 mod tags {

@@ -1,23 +1,19 @@
 use super::*;
 
-pub(in crate::wf) fn anchors(m: &Module, s: &Signature, specialized: bool) -> Result<(), Refusal> {
+pub(in crate::wf) fn anchors(m: &Module, s: &Signature) -> Result<(), Refusal> {
     let borrows = s
         .results
         .iter()
         .filter(|r| matches!(r, Result_::Borrow(_)))
         .count();
     let held = s.anchors.iter().any(|a| a.into == Held::Result);
-    let lone = specialized && matches!(s.results.as_slice(), [Result_::Borrow(_)]);
-    refuse(
-        !held || s.dest.is_some() || lone,
-        Kind::AnchorsNoDest,
-        || "anchors a result with no dest".into(),
-    )?;
-    refuse(
-        borrows == 0 || lone && s.dest.is_none() && held,
-        Kind::AnchorsNoDest,
-        || "a borrowed result is not the anchored lone result of a specialized signature".into(),
-    )?;
+
+    refuse(!held || s.dest.is_some(), Kind::AnchorsNoDest, || {
+        "anchors a result with no dest".into()
+    })?;
+    refuse(borrows == 0, Kind::AnchorsNoDest, || {
+        "a borrowed result is not the anchored lone result of a specialized signature".into()
+    })?;
     refuse(
         s.anchors.windows(2).all(|w| w[0] < w[1]),
         Kind::AnchorsNotAscending,

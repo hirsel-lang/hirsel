@@ -1,22 +1,5 @@
 use super::*;
 
-pub(super) fn print(result: String, inst: &Inst) -> String {
-    let Inst::DescriptorRef {
-        function,
-        identity,
-        spawn,
-        ..
-    } = inst
-    else {
-        unreachable!("a descriptor")
-    };
-    let spawn = spawn.map_or_else(String::new, |s| format!(", spawn t{}, t{}", s.x.0, s.r.0));
-    format!(
-        "{result} = descriptor f{}, d{}{spawn}",
-        function.0, identity.0
-    )
-}
-
 pub(super) fn parse(l: &mut Line, result: ValueId) -> R<Inst> {
     let function = FuncId(l.id('f')?);
     l.expect(",")?;
