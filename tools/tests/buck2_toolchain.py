@@ -66,7 +66,7 @@ class ToolchainStdClosure(unittest.TestCase):
                 reached = closure(name)
                 self.assertEqual(reached & packages, expected)
                 self.assertIn('hirsel-native', reached)
-                self.assertEqual(ast.literal_eval(rules[name][1]['runtime']), '//:hirsel-core-rt-archives-host')
+                self.assertNotIn('hirsel-core-rt-archives-host', reached)
                 self.assertFalse(reached & {'hirsel-toolchain', 'place-test-install', 'toolchain-helpers',
                                             'toolchain-packages', 'hirsel-toolchain-base'})
                 self.assertEqual(release_std(name), set())
@@ -95,16 +95,16 @@ class ToolchainActions(unittest.TestCase):
             with self.subTest(name=name):
                 actions = self.actions('checked', f'deps("//:{name}", 1)')
                 self.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                                      ['repro_install', 'symlinked_dir', 'symlinked_dir', 'link_kit'] +
+                                      ['repro_install', 'symlinked_dir'] +
                                       ['toolchain_packages'] * len(archives))
                 command, = [row['cmd'] for row in actions.values() if row.get('category') == 'repro_install']
-                self.assertIn('core-product --install "$root" --runtime', command)
-                self.assertIn('--link-kit', command)
                 self.assertIn('/hirsel-native/hirsel-native', command)
                 self.assertTrue(any('toolchains//:hirsel-native (root//tools/buck2:checked#' in key for key in actions))
-                self.assertTrue(any('root//:hirsel-core-rt-archives-host ' in key for key in actions))
-                self.assertIn('std-product --install "$root"', command)
-                self.assertEqual(command.count('--runtime'), 1)
+                self.assertIn('cp -RL "$(dirname "$2")/toolchain" "$bin/toolchain"', command)
+                self.assertIn('ln -s libexec/hirsel/hirsel-native "$root/hirsel"', command)
+                self.assertNotIn('-product --install', command)
+                self.assertNotIn('--runtime', command)
+                self.assertNotIn('--link-kit', command)
                 self.assertNotIn('toolchain-images', command)
                 self.assertCountEqual([Path(arg).name for arg in command.strip('[]').split(', ') if arg.endswith('.hpkg')],
                                       [f'{package}-1.hpkg' for package in archives])

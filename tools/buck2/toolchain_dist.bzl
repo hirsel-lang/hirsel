@@ -109,31 +109,42 @@ def _toolchain_source_dest(package, short_path):
     return short_path.removeprefix("core/")
 
 def _toolchain_package_impl(ctx):
-    # One toolchain package other than std, packed alone from
-    # core/programs/<package> as <package>-<major>.hpkg by
-    # tools/toolchain-dist/toolchain_programs.py. Its toolchain dependencies
-    # come in as their own actions' archives, so each package is its own
-    # cached remote action and independent packages pack in parallel.
     sources = ctx.actions.symlinked_dir("library-sources", {
         _toolchain_source_dest(ctx.attrs.package, src.short_path): src
         for src in ctx.attrs.sources
     })
     archive = ctx.actions.declare_output(ctx.attrs.archive)
     installed = _package_archives(ctx.attrs.deps)
-    ctx.actions.run(
-        # e: a driver's closed example client under its package directory, which
-        # binds its Open client for the stage and pack checks and ships nowhere.
-        cmd_args("/bin/sh", "-c", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5 e=$6; shift 6; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" ${e:+--closed-example "$n=$s/$n/$e"} -- "$@"', "sh",
-                 ctx.attrs._programs, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
-                 cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
-                 ctx.attrs.closed_example or "",
-                 [installed[name] for name in sorted(installed)],
-                 hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
-        env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1",
-               "HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
-        category = "toolchain_packages",
-        identifier = ctx.attrs.package,
-    )
+    if ctx.attrs.package in _COMPILER_TOOLCHAIN_SOURCES:
+        compiler = ctx.attrs.hirsel[DefaultInfo]
+        ctx.actions.run(
+            cmd_args("/bin/sh", "-ec", SCRATCH_SH +
+                     'c="$PWD/$1"; s=$2; o="$PWD/$3"; n=$4; shift 4; ' +
+                     'cp -RL "$s/." "$scratch/"; chmod u+w "$scratch"; ' +
+                     'for dep in "$@"; do cp "$dep" "$scratch/"; done; ' +
+                     'cd "$scratch"; "$c" self-host pack-toolchain "$n"; cp "$n-1.hpkg" "$o"', "sh",
+                     compiler.default_outputs[0], cmd_args(sources, format = "{}/programs/" + ctx.attrs.package),
+                     archive.as_output(), ctx.attrs.package, [installed[name] for name in sorted(installed)],
+                     hidden = compiler.other_outputs),
+            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
+            category = "toolchain_packages",
+            identifier = ctx.attrs.package,
+        )
+    else:
+        ctx.actions.run(
+            # e: a driver's closed example client under its package directory, which
+            # binds its Open client for the stage and pack checks and ships nowhere.
+            cmd_args("/bin/sh", "-c", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5 e=$6; shift 6; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" ${e:+--closed-example "$n=$s/$n/$e"} -- "$@"', "sh",
+                     ctx.attrs._programs, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+                     cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
+                     ctx.attrs.closed_example or "",
+                     [installed[name] for name in sorted(installed)],
+                     hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
+            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1",
+                   "HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
+            category = "toolchain_packages",
+            identifier = ctx.attrs.package,
+        )
     installed[ctx.attrs.archive] = archive
     return [DefaultInfo(default_output = archive), ToolchainPackageInfo(archives = installed)]
 
@@ -159,7 +170,7 @@ def hirsel_toolchain_package(name, hirsel, package, archive, deps, closed_exampl
     compiler_prefix = _COMPILER_TOOLCHAIN_SOURCES.get(package)
     if compiler_prefix != None:
         exclude = ["{}tests/**".format(compiler_prefix)] + (["{}main.hirsel".format(compiler_prefix), "{}guest_*.hirsel".format(compiler_prefix), "{}prepared_app*.hirsel".format(compiler_prefix)] if package == "hcompiler" else [])
-        sources += native.glob(["{}*.hirsel".format(compiler_prefix)], exclude = exclude) + ["core/programs/{}/hirsel.hcfg".format(package)]
+        sources = native.glob(["{}*.hirsel".format(compiler_prefix)], exclude = exclude) + ["core/programs/{}/hirsel.hcfg".format(package)]
     else:
         sources += native.glob(["core/programs/{}/**/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
     if closed_example:
@@ -184,20 +195,15 @@ def _repro_install_impl(ctx):
     _check_release_inputs(ctx)
     install = ctx.actions.declare_output("install", dir = True)
     archives = _package_archives(ctx.attrs.packages)
-    # Publishing std with a runtime also lowers release std. Attach the
-    # runtime to core instead and let requests check package images lazily.
+    compiler = ctx.attrs.hirsel[DefaultInfo]
     ctx.actions.run(
-        cmd_args("/bin/sh", "-c", "set -eu; " + SCRATCH_SH +
-                 'export TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR" "$1"; root="$(cd "$1" && pwd)"; ' +
-                 '"$2" core-product --install "$root" --runtime "$3" --link-kit "$4" >/dev/null; ' +
-                 '"$2" std-product --install "$root" >/dev/null; shift 4; ' +
+        cmd_args("/bin/sh", "-ec",
+                 'root=$1; bin="$root/libexec/hirsel"; mkdir -p "$bin" "$root/core-packages"; ' +
+                 'cp "$2" "$bin/hirsel-native"; cp -RL "$(dirname "$2")/toolchain" "$bin/toolchain"; ' +
+                 'ln -s libexec/hirsel/hirsel-native "$root/hirsel"; shift 2; ' +
                  'for archive in "$@"; do cp "$archive" "$root/core-packages/"; done', "sh",
-                 install.as_output(), ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
-                 ctx.attrs.runtime[DefaultInfo].sub_targets[runtime_target_key(BUCK_HOST)][DefaultInfo].default_outputs[0],
-                 ctx.attrs.link_kit[DefaultInfo].default_outputs[0],
-                 [archives[name] for name in sorted(archives)],
-                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
-        env = _product_env(ctx),
+                 install.as_output(), compiler.default_outputs[0],
+                 [archives[name] for name in sorted(archives)], hidden = compiler.other_outputs),
         category = "repro_install",
     )
     return [DefaultInfo(default_output = install), RunInfo(args = cmd_args(install, format = "{}/hirsel"))]
@@ -205,21 +211,15 @@ def _repro_install_impl(ctx):
 _repro_install = rule(
     impl = _repro_install_impl,
     attrs = {
-        "product_jobs": attrs.int(),
         "hirsel": attrs.dep(),
-        "runtime": attrs.dep(),
-        "link_kit": attrs.dep(),
         "packages": attrs.list(attrs.dep(providers = [ToolchainPackageInfo])),
         "fault_inputs": attrs.query(),
-        "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
     },
 )
 
-def hirsel_repro_install(name, hirsel, runtime, packages):
-    kit = "root//tools/buck2/native-toolchain:kit"
-    _product_rule(_repro_install, "toolchain_base", name = name, hirsel = hirsel, runtime = runtime,
-                  link_kit = kit, packages = packages, fault_inputs = _fault_inputs([hirsel, runtime, kit] + packages),
-                  visibility = ["PUBLIC"])
+def hirsel_repro_install(name, hirsel, packages):
+    _repro_install(name = name, hirsel = hirsel, packages = packages,
+                   fault_inputs = _fault_inputs([hirsel] + packages), visibility = ["PUBLIC"])
 
 def _dev_fixture_cache_impl(ctx):
     libraries = ctx.actions.symlinked_dir("libraries", {
