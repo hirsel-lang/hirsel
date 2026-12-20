@@ -78,7 +78,7 @@ fn verified_file(
     params_of(l, join)[0]
 }
 
-fn verify_profiles(mut l: Lower, profiles: ir.ValueId, report: bool) -> ir.ValueId {
+fn verify_profiles(mut l: Lower, profiles: ir.ValueId, report: bool, paths: bool) -> ir.ValueId {
     let count = read_word(mut l, profiles, 1)
     let rows = read_word(mut l, profiles, 0)
     let head = block(mut l, 2)
@@ -102,7 +102,8 @@ fn verify_profiles(mut l: Lower, profiles: ir.ValueId, report: bool) -> ir.Value
     branch(mut l, armed, check_it, next)
     l.cur = Some(check_it)
     let profile = if report { Some(read_word(mut l, fields[0], 0)) } else { None }
-    let valid = verified_file(mut l, fd, pin, None, "exec_image", profile)
+    let operation = if paths { "exec_policy" } else { "exec_image" }
+    let valid = verified_file(mut l, fd, pin, None, operation, profile)
     branch(mut l, valid, next, invalid)
     l.cur = Some(next)
     let stride = constant(mut l, 56)
@@ -435,7 +436,7 @@ fn spawn_minimum_call(
     args: source.syntax.Range,
 ) -> Result[Values, String] {
     let start = check.low(args)
-    if c.served.exec { return Error("provided Exec requires registry-backed dispatch") }
+    if registry_exec(c) { return Error("provided Exec requires registry-backed dispatch") }
     let e_vs = sub(m, c, mut l, m.args[start].value)?
     if l.cur == None { return Ok(None) }
     let work_vs = sub(m, c, mut l, m.args[start + 1].value)?
@@ -647,16 +648,23 @@ fn bind_exec(
         let bind = block(mut l, 0)
         branch(mut l, valid, bind, invalid)
         l.cur = Some(bind)
-        one(runtime(mut l, "exec_bind", [binding], 1, false))
+        if option.is_some(c.exec_helper) { read_word(mut l, binding, 3) }
+        else { one(runtime(mut l, "exec_bind", [binding], 1, false)) }
     } else { binding }
-    let _ = runtime(mut l, "exec_init", [profile], 0, false)
-    let valid = verify_profiles(mut l, profile, g.3)
+    let paths = option.is_some(c.exec_helper)
+    if !paths { let _ = runtime(mut l, "exec_init", [profile], 0, false) }
+    let valid = verify_profiles(mut l, profile, g.3, paths)
     let allowed = block(mut l, 0)
     branch(mut l, valid, allowed, invalid)
     l.cur = Some(invalid)
-    let error = constant(mut l, 1)
-    let status = constant(mut l, 103)
-    ret(m, c, mut l, [error, status])
+    if paths {
+        let _ = runtime0(mut l, "task_exec_refused", 0, false)
+        close(mut l, ir.Unreachable)
+    } else {
+        let error = constant(mut l, 1)
+        let status = constant(mut l, 103)
+        ret(m, c, mut l, [error, status])
+    }
     l.cur = Some(allowed)
     profile
 }
@@ -765,4 +773,198 @@ fn process_provider(mut l: Lower, inputs: List[ir.ValueId], site: ir.ValueId) ->
     let admitted = compare(mut l, ir.Eq, types.U64, error, zero)
     provider_capacity(mut l, admitted, site, process, control)
     [process, control]
+}
+
+fn registry_exec(c: check.Checked) -> bool {
+    c.served.exec || option.is_some(c.exec_helper)
+}
+
+// The shell borrows consecutive buffer headers. Direct lists hold pointers
+// to the headers, two per environment row. Only the scratch backing is owned.
+fn exec_headers(mut l: Lower, src: ir.ValueId, pairs: bool) -> ir.ValueId {
+    let count = read_word(mut l, src, 1)
+    let n = if pairs {
+        wrap(mut l, ir.Add, count, count)
+    } else {
+        count
+    }
+    let buf = one(runtime0(mut l, "list_new", 1, true))
+    ir.push(mut l.scope, Backing(ptr: buf, header: true))
+    let dst = extend_list(mut l, buf, ListLayout(stride: 24, logical: 0), n, 0)
+    let data = read_word(mut l, src, 0)
+    let head = block(mut l, 3)
+    let copy_header = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [data, dst, n])
+    l.cur = Some(head)
+    let pos = params_of(l, head)
+    branch(mut l, pos[2], copy_header, done)
+    l.cur = Some(copy_header)
+    let header = read_word(mut l, pos[0], 0)
+    let triple = read_words(mut l, header, 0, 3)
+    store_words(mut l, pos[1], 0, triple)
+    let eight = constant(mut l, 8)
+    let width = constant(mut l, 24)
+    let step = constant(mut l, 1)
+    let source_next = wrap(mut l, ir.Add, pos[0], eight)
+    let target_next = wrap(mut l, ir.Add, pos[1], width)
+    let left = wrap(mut l, ir.Sub, pos[2], step)
+    jump(mut l, head, [source_next, target_next, left])
+    l.cur = Some(done)
+    store_word(mut l, buf, 1, count)
+    buf
+}
+
+fn registry_process_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    vs: List[ir.ValueId],
+    op: u32,
+    n: u64,
+) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let site = task_site(mut l)
+    // The registry accepts only Streams. EXEC-5 specifies Other(ENOTTY).
+    if op == check.RESIZE {
+        let other = constant(mut l, 3)
+        let enotty = constant(mut l, 25)
+        return [one_v, other, enotty]
+    }
+    if op == check.SHUTDOWN_WRITE {
+        let _ = runtime1(mut l, "task_socket_drop", vs[0], 0, false)
+        return [zero, zero, zero, zero]
+    }
+    if op == check.SEND || op == check.RECV {
+        let name = if op == check.SEND {
+            "host_send_pair"
+        } else {
+            "host_recv_bounded"
+        }
+        let out = provider_outcome(mut l, name, vs, site)
+        return live_net_result(mut l, out, n, false, true)
+    }
+    let out = if op == check.SPAWN {
+        let args = exec_headers(mut l, vs[2], false)
+        let env = exec_headers(mut l, vs[3], true)
+        let terminal = constant(mut l, 2)
+        let mode = select(mut l, vs[6], terminal, vs[7])
+        let result = live_outcome(
+            mut l,
+            "live_exec_spawn",
+            [vs[0], vs[1], args, env, vs[4], vs[5], mode, vs[8], vs[9]],
+        )
+        for buf in [env, args] {
+            let _ = pop_hold(m, c, mut l)
+            let _ = runtime1(mut l, "free_list", buf, 0, false)
+        }
+        result
+    } else {
+        let name = if op == check.WAIT {
+            "live_exec_wait"
+        } else {
+            "live_exec_signal"
+        }
+        live_outcome(mut l, name, ir.dup(vs))
+    }
+    let value = read_word(mut l, out, 0)
+    let error = read_word(mut l, out, 1)
+    let tag = live_bits(mut l, error, 0, 255)
+    if op == check.SPAWN {
+        let capacity = constant(mut l, 5)
+        let admitted = compare(mut l, ir.Ne, types.U64, tag, capacity)
+        let available = read_word(mut l, out, 2)
+        provider_capacity(mut l, admitted, site, value, available)
+    }
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let kind = wrap(mut l, ir.Sub, tag, one_v)
+    let detail = live_bits(mut l, error, 32, 0xffffffff)
+    if op == check.SPAWN {
+        let mut answer: List[
+            ir.ValueId,
+        ] = [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, value)]
+        for i in 4u32 .. 7 {
+            let handle = read_word(mut l, out, i)
+            ir.push(mut answer, compare(mut l, ir.Ne, types.U64, handle, zero))
+            ir.push(mut answer, handle)
+        }
+        return take answer
+    }
+    if op == check.SIGNAL {
+        return [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, zero)]
+    }
+    let signal = live_bits(mut l, value, 8, 1)
+    let status = live_bits(mut l, value, 0, 255)
+    [failed, select(mut l, failed, kind, signal), select(mut l, failed, detail, status)]
+}
+
+fn exec_call_words(mut l: Lower, call: ir.ValueId, site: ir.ValueId) -> List[ir.ValueId] {
+    let mut raw: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. 9 {
+        let index = constant(mut l, i)
+        let out = provider_outcome(mut l, "call_word", [call, index], site)
+        ir.push(mut raw, read_word(mut l, out, 0))
+    }
+    let zero = constant(mut l, 0)
+    let five = constant(mut l, 5)
+    let six = constant(mut l, 6)
+    let released = compare(mut l, ir.Eq, types.U64, raw[0], five)
+    let resize = compare(mut l, ir.Eq, types.U64, raw[0], six)
+    let tag = select(mut l, resize, five, raw[0])
+    raw[0] = select(mut l, released, six, tag)
+    let two = constant(mut l, 2)
+    let terminal = compare(mut l, ir.Eq, types.U64, raw[6], two)
+    let a = select(mut l, terminal, raw[7], raw[6])
+    let b = select(mut l, terminal, raw[8], raw[7])
+    let d = select(mut l, terminal, zero, raw[8])
+    [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], terminal, a, b, d]
+}
+
+fn exec_reply_words(mut l: Lower, v: List[ir.ValueId]) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let join = block(mut l, 7)
+    for (variant, wire) in [(0u64, 0u64), (1, 1), (2, 16), (3, 3), (4, 17), (5, 18)] {
+        let test_tag = constant(mut l, variant)
+        let same = compare(mut l, ir.Eq, types.U64, v[0], test_tag)
+        let encode = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, same, encode, next)
+        l.cur = Some(encode)
+        let tag = constant(mut l, wire)
+        let mut reply: List[ir.ValueId] = [tag, zero, zero, zero, zero, zero, zero]
+        if variant == 1 || variant == 2 {
+            let mut err = wrap(mut l, ir.Add, v[1], one_v)
+            let mut detail = v[2]
+            if variant == 2 {
+                let nine = constant(mut l, 9)
+                let tls = compare(mut l, ir.Eq, types.U64, err, nine)
+                let packed = live_pack(mut l, detail, v[3], 8)
+                detail = select(mut l, tls, packed, detail)
+                let ten = constant(mut l, 10)
+                let gap = compare(mut l, ir.Gt, types.U64, err, ten)
+                err = wrap(mut l, ir.Add, err, gap)
+            }
+            reply[1] = err
+            reply[2] = detail
+        } else if variant == 3 {
+            reply[1] = v[1]
+        } else if variant == 4 {
+            for i in 1u64 .. 5 {
+                reply[i] = v[i]
+            }
+        } else if variant == 5 {
+            reply[1] = live_pack(mut l, v[2], v[1], 8)
+        }
+        jump(mut l, join, take reply)
+        l.cur = Some(next)
+    }
+    close(mut l, ir.Unreachable)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+pub fn host_exec(c: check.Checked) -> bool {
+    entry_takes(c, types.EXEC)
 }
