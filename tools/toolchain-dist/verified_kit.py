@@ -70,7 +70,7 @@ def build_kit(source, kit, scratch, cache):
     for name in ('HIRSEL_CONFIG_PROJECTIONS', 'HIRSEL_CONFIG_EXPORTER', 'HIRSEL_DOCS_SIGNING_KEY',
                  'HIRSEL_DOCS_TRUST_ROOT', 'HIRSEL_DOCS_TRUST_KEYS'):
         env.pop(name, None)
-    command(PYTHON, source / 'tools/buck2/project_config.py', cwd=source, env=env)
+    command(PYTHON, source / 'tools/lib/hcfg.py', cwd=source, env=env)
     command(PYTHON, source / 'tools/toolchain-dist/notices.py', '--check', cwd=source, env=env)
     print('verified kit: notices passed', file=sys.stderr)
     # The dist assembler stamps an unpublished display version.

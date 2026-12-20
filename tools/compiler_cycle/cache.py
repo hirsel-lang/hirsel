@@ -157,15 +157,17 @@ def _bootstrap_recheck_layout(root: Path, source: Path, seed: Path, tasks_shell:
     return source / "bootstrap/hirsel"
 
 
-def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str, seed: Path, tasks_shell: bytes | None):
-    # Older seeds read the protocol from a Cargo member. Stage a compiler that
-    # understands this checkout in a private view, outside the crates/* glob.
-    for path in ("compiler", "core", "config/schema", "crates/hirsel-client/src",
+def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str | None, seed: Path, tasks_shell: bytes | None):
+    # Older seeds read the protocol from Cargo members. Stage a compiler that
+    # understands this checkout in a private view that also has those paths.
+    for path in ("compiler", "core", "config/schema", "tools/sdk-bindings/rust",
                  "docs", "proofs/checked-ir", "tools/self-hosting", "tools/native-toolchain",
                  "tools/compiler_cycle/hirsel-build-cache"):
         shutil.copytree(root / path, source / path, symlinks=True, copy_function=os.link,
                         ignore=shutil.ignore_patterns("target", "node_modules", "__pycache__"))
-    shutil.copytree(root / "tools/sdk-bindings/client/protocol", source / protocol, symlinks=True)
+    shutil.copytree(root / "tools/sdk-bindings/rust", source / "crates/hirsel-client/src", copy_function=os.link)
+    if protocol:
+        shutil.copytree(root / "tools/sdk-bindings/client/protocol", source / protocol, symlinks=True)
     stage_hirsel(source / "bootstrap", root=source, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
     return source / "bootstrap/hirsel"
 
@@ -200,8 +202,8 @@ def stage_hirsel(
         def run_stage() -> subprocess.CompletedProcess:
             # Older seeds refuse this layout: stage a compiler that reads it, then rerun the checked stage with it.
             proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-            if (proc.returncode and (root / "tools/sdk-bindings/client/protocol/codec.d.ts").is_file() and (missing := re.search(
-                    r"missing file: (crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts$", proc.stderr.strip()))):
+            if proc.returncode and (missing := re.search(r"missing file: (?:(crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts"
+                                                         r"|crates/hirsel-client/src/protocol\.rs)$", proc.stderr.strip())):
                 work = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".protocol-seed-")))
                 cmd[0] = str(_bootstrap_protocol_layout(root, work, missing[1], seed, tasks_shell))
                 proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)

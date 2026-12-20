@@ -1,4 +1,4 @@
-# Read the literal layout lists and signature dictionaries from shell.bzl.
+# Read the literal layout lists and signature dictionaries from shell-abi.txt.
 # Network extends Tasks, Sim extends Network. Each replaces the version line.
 /^_[A-Z]+_LAYOUT = \[/ { layout=$1; next }
 /^_[A-Z]+_FUNCTIONS = \{/ { functions=$1; next }

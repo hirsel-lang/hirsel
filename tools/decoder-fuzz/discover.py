@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Nightly decoder discovery (the board's "Decoder discovery" row).
 
-Two kinds of worker: a Rust cohort's libFuzzer host (HOSTS), one input per fresh
-child, and a native cohort's covered law image (NATIVES), which searches in one
-warm worker (native_worker.Warm). Each fresh run has its
+Each native cohort's covered law image (NATIVES) searches in one warm worker
+(native_worker.Warm). Each fresh run has its
 own raw coverage file, read against the map of the build that wrote it; a warm
 case reads back its target's flags. Only decoder sites count. The driver saves
 the case before it starts a worker or asks the warm one, replays a lost warm
@@ -11,28 +10,25 @@ case in a fresh child, saves a failure before it shrinks it, shrinks and
 confirms it in fresh children, and accounts search and reduction child CPU
 apart.
 
-    discover.py nightly --host H... --compiler C --runtime R --out DIR --alert FILE
+    discover.py nightly --compiler C --runtime R --out DIR --alert FILE
     discover.py qualify ...   # the same row, then its one-time qualification checks
 
 Exit status: 0 green, 1 a confirmed failure, 2 incomplete, 75 deferred (no spare CPU).
 """
 import argparse
-import bisect
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import resource
-import shutil
-import struct
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_worker
-from native_worker import ROOT, child_cpu, new_row, stopped, supervise
+from native_worker import new_row
 
 DEFERRED = 75
 QUEUE_LIMIT = 256
@@ -52,12 +48,6 @@ def commit(path, document):
         stream.flush()
         os.fsync(stream.fileno())
     pending.replace(path)
-
-
-def reviewed(bundle, target):
-    document = json.loads((ROOT / "tools/reviewed-corpus/fixtures" / bundle).read_text())
-    return {case["id"]: (bytes.fromhex(document["objects"][case["digest"]]), case)
-            for case in document["cases"] if case["target"] == target}
 
 
 # The native cohorts (native_worker.TARGETS has each one's law and build). `pair` are
@@ -205,235 +195,6 @@ class Native:
     def replay(self, image, case, payload):
         environment = native_worker.warm_variables(image, case)
         return " ".join(f"{key}={value}" for key, value in environment.items()) + " " + image["executable"]
-
-
-def production(path):
-    """The line of a source file's first test item: production code precedes it.
-    A gated one-line declaration (`mod laws;`) is not one."""
-    lines = path.read_text().splitlines()
-    for number, line in enumerate(lines, 1):
-        if line.startswith(("#[test]", "#[cfg(test)]", "#[cfg(fuzzing)]", "#[cfg(all(test")):
-            item = next((later for later in lines[number:] if not later.startswith("#[")), "")
-            if not item.endswith(";"):
-                return number
-    return len(lines) + 1
-
-
-# The Rust cohorts. Each is a libFuzzer host in its owner crate's test
-# configuration (`crate` is that executable's name; `test` its callback).
-# Decoder sites are the counters of `symbols` whose innermost line is production
-# code of `sources`, under `root`. A cohort of several `surfaces` takes one
-# selector byte before the surface's bytes, so an edited input keeps its parent's.
-HOSTS = {
-    "hcfg": {
-        "crate": "hirsel_data", "test": "tests::host_target::libfuzzer", "bundle": "hcfg.json",
-        "symbols": "11hirsel_data", "root": "crates/hirsel-data/src",
-        "sources": ("lib.rs", "read.rs", "scalar.rs", "decoded.rs", "guest.rs", "guest/wire.rs"),
-        "accepted": ("decoded",), "limit": 4608,
-        "tokens": (b"orders_v1.Site(", b"(", b")", b"[", b"]", b", ", b": ", b'"', b"\n", b"Sec(", b"Tiered(", b"banner",
-                   b"timeout", b"residency", b"cache", b"0", b"18446744073709551616", b"\\", b"//", b"\x00", b"\xff"),
-        "pair": ("accepted-site", "budget-collection"), "mismatch": ("accepted-site", "invalid"),
-    },
-    "module": {
-        "crate": "hirsel_mod", "test": "tests::host_target::libfuzzer", "bundle": "module.json",
-        "symbols": "10hirsel_mod", "root": "crates/hirsel-mod/src", "sources": ("lib.rs", "read.rs", "geometry.rs", "rows.rs"),
-        "accepted": ("parsed",), "limit": 32768,
-        "tokens": (b"HIRMOD\x00\x03", b"\x00", b"\xff", b"\x00\x00\x00\x00", b"\xff\xff\xff\xff", b"\x01\x00\x00\x00",
-                   b"\x08\x00\x00\x00", b"\x40\x00\x00\x00", b"\x00\x10\x00\x00", b"\x80"),
-        "pair": ("cranelift-product", "refused-short-header"), "mismatch": ("cranelift-product", "malformed"),
-    },
-    "net": {
-        "crate": "hirsel_core_net", "test": "ip::host_target::libfuzzer", "bundle": "net.json",
-        "symbols": "15hirsel_core_net", "root": "crates/hirsel-core-net/src",
-        "sources": ("ip.rs", "tls.rs", "tls_rule.rs", "scram.rs"),
-        "surfaces": ("address-records", "tls-name", "tls-policy", "scram"),
-        "accepted": ("accepted",), "limit": 512,
-        "tokens": (b"\x00", b"\x01", b"\xff", b".", b"*.", b":", b"::", b",", b" ", b"\t", b"-", b"\n", b"=", b"Tls ",
-                   b"System", b"Roots=sha256:", b"example.com", b"n,,", b"p=tls-server-end-point,,", b"n=user", b"r=",
-                   b"s=", b"i=4096", b"i=1", b"v=", b"c=biws", b"p=", b"e="),
-        "pair": ("records-v4-then-v6", "scram-rfc7677"), "mismatch": ("records-v4-then-v6", "refused"),
-    },
-}
-
-
-def llvm_tools(directory):
-    names = ("llvm-nm", "llvm-symbolizer")
-    if directory:
-        paths = [directory]
-    else:
-        paths = ["/usr/lib/llvm-21/bin", *os.get_exec_path()]
-        if prefix := os.environ.get("LLVM_SYS_231_PREFIX"):
-            paths.append(Path(prefix) / "bin")
-    for path in paths:
-        if all(shutil.which(name, path=str(path)) for name in names):
-            return Path(path).resolve()
-    raise ValueError(f"expected llvm-nm and llvm-symbolizer in {directory or 'LLVM 21 or PATH'}; "
-                     "set HIRSEL_LLVM_BIN or --llvm")
-
-
-class Host:
-    """A Rust decoder cohort: the libFuzzer host in its owner crate's test configuration."""
-    warm = False
-    surfaces = ()
-    reach_floors = {}
-
-    def structured_cases(self):
-        return []
-
-    def band_witness(self, case, row):
-        return False
-
-    def __init__(self, name, args):
-        self.name = name
-        vars(self).update(HOSTS[name])
-        self.executable = next((host for host in args.host if host.name == self.crate), None)
-        self.llvm = args.llvm
-
-    def cases(self):
-        cases = {}
-        for name, (raw, case) in reviewed(self.bundle, self.name).items():
-            if (password := case["setup"].get("password")) is not None:
-                secret = password.encode()
-                raw = len(secret).to_bytes(2, "little") + secret + raw
-            if self.surfaces:
-                raw = bytes([self.surfaces.index(case["setup"]["surface"])]) + raw
-            cases[name] = {"input": raw, "schedule": 0}
-        return cases
-
-    def controls(self):
-        return self.pair
-
-    def schedule(self, raw, seed):
-        return 0
-
-    def command(self):
-        return [str(self.executable), "--exact", self.test, "--nocapture", "--test-threads", "1"]
-
-    def prepare(self, work):
-        """Name each decoder counter of this build once: its innermost source line in the decoder."""
-        if self.executable is None:
-            raise ValueError(f"no --host is the {self.crate} harness")
-        llvm = llvm_tools(self.llvm)
-        work.mkdir(parents=True, exist_ok=True)
-        started = child_cpu()
-        described = work / "pcs"
-        described.unlink(missing_ok=True)
-        ran = subprocess.run(self.command(), env={"HIRSEL_DECODER_DESCRIBE": str(described)}, capture_output=True,
-                             text=True, cwd=work)
-        if ran.returncode or not described.is_file():
-            raise ValueError(f"host did not describe its counters: {ran.stdout[-1000:]} {ran.stderr[-1000:]}")
-        data = described.read_bytes()
-        header, _, table = data.partition(b"\n")
-        magic, version, build, count = header.decode().split()
-        if (magic, version) != ("hirsel-decoder-pcs", "1") or len(table) != 8 * int(count):
-            raise ValueError("unreadable counter description")
-        addresses = struct.unpack(f"<{count}Q", table)
-        # Decoder code is in symbols of the owner module or crate, or inlined into them.
-        symbols = subprocess.run([str(llvm / "llvm-nm"), "--defined-only", "-n", "-S", str(self.executable)],
-                                 capture_output=True, text=True, check=True).stdout
-        ranges = sorted((int(start, 16), int(start, 16) + int(size, 16)) for start, size, kind, name in
-                        (line.split() for line in symbols.splitlines() if line.count(" ") == 3)
-                        if kind in "tT" and self.symbols in name)
-        starts = [start for start, _ in ranges]
-        candidates = [index for index, address in enumerate(addresses) if address and (
-            at := bisect.bisect_right(starts, address) - 1) >= 0 and address < ranges[at][1]]
-        placed = subprocess.run(
-            [str(llvm / "llvm-symbolizer"), "--obj=" + str(self.executable), "--output-style=JSON"],
-            input="".join(f"{addresses[index]:#x}\n" for index in candidates), capture_output=True, text=True,
-            check=True).stdout
-        tests = {source: production(ROOT / self.root / source) for source in self.sources}
-        sites, names, seen = [], [], {}
-        for index, row in zip(candidates, map(json.loads, placed.splitlines())):
-            frame = (row.get("Symbol") or [{}])[0]
-            source = next((source for source in self.sources
-                           if frame.get("FileName", "").endswith(f"{self.root}/{source}")), None)
-            if source is None or not 0 < frame.get("Line", 0) < tests[source]:
-                continue
-            function = frame["FunctionName"].split("::<")[0].rsplit("::", 1)[-1]
-            key = f"{source}:{frame['Line']}:{frame['Column']} {function}"
-            ordinal = seen[key, frame["FunctionName"]] = seen.get((key, frame["FunctionName"]), -1) + 1
-            sites.append(index)
-            names.append(f"{key}#{ordinal}")
-        if not sites:
-            raise ValueError("no decoder counter found in the host")
-        (work / "sites.bin").write_bytes(struct.pack(f"<{len(sites)}I", *sites))
-        commit(work / "sites.json", {"build": build, "executable": str(self.executable), "sites": names})
-        return {"target": self.name, "executable": str(self.executable), "map": str(work / "sites.json"),
-                "listed": str(work / "sites.bin"), "build": build, "decoder_sites": len(set(names)),
-                "counters": int(count), "prepare_cpu": child_cpu() - started}
-
-    def sites(self, image):
-        document = json.loads(Path(image["map"]).read_text())
-        if document.get("executable") != image["executable"] or not document.get("sites"):
-            raise ValueError(f"{image['map']}: not the site map of {image['executable']}")
-        return document
-
-    def environment(self, image, case, payload, raw_file, timeout=20):
-        arguments = ["-rss_limit_mb=2048", f"-timeout={timeout}", str(payload)]
-        environment = {"HIRSEL_DECODER_FUZZ_ARGS": "\n".join(arguments), "HIRSEL_DECODER_RAW": str(raw_file),
-                       "HIRSEL_DECODER_SITES": image["listed"], "HIRSEL_DECODER_MAX_READ": str(case["schedule"])}
-        if case.get("expect"):
-            environment["HIRSEL_DECODER_EXPECT"] = case["expect"]
-        return environment
-
-    def run(self, image, sites, case, payload, raw_file, *, timeout=20, cwd=None, fault=None):
-        environment = self.environment(image, case, payload, raw_file, timeout)
-        if fault == "zero-bodies":
-            del environment["HIRSEL_DECODER_FUZZ_ARGS"]
-        row = new_row()
-        # libFuzzer's own alarm reports a slow input first. The driver's bound is the backstop.
-        row["started"], status, stdout, stderr, timed_out, row["cpu"] = supervise(
-            self.command(), environment, timeout + 10, cwd, fault)
-        if not row["started"]:
-            row["incomplete"] = "worker did not start: " + stderr.decode(errors="replace")
-            return row
-        text = stderr.decode(errors="replace")
-        stop = stopped(row, status, timed_out, timeout + 10)
-        if fault == "partial":
-            native_worker.truncate(Path(raw_file))
-        if (error := text.find("ERROR: libFuzzer: ")) >= 0 and "deadly signal" not in text[error:error + 40]:
-            row["failure"] = "resource: " + text[error + 18:].split("\n")[0].split(" (")[0].split(" after")[0]
-            row["detail"], stop = text[error:error + 400], True
-        try:
-            lines = Path(raw_file).read_text(errors="replace").splitlines()
-        except FileNotFoundError:
-            lines = []
-        header = lines[0].split() if lines else []
-        if not lines:
-            unobserved = "no raw file"
-        elif header[:2] != ["hirsel-decoder-raw", "1"] or len(header) != 4:
-            unobserved = "raw file has no header"
-        elif header[2] != sites["build"] or int(header[3]) != len(sites["sites"]):
-            unobserved = "raw file matches no record of the site map"
-        elif lines[-1] != "end" or len(lines) != 5 or len(lines[3]) != 6 + len(sites["sites"]):
-            unobserved = "raw file has no end mark"
-        else:
-            unobserved = None
-        row["entered"] = len(lines) > 1 and lines[1] == "entered" and unobserved in (None, "raw file has no end mark")
-        if unobserved:
-            if not stop:
-                row["incomplete"] = "zero bodies" if unobserved == "no raw file" and status == 0 else unobserved
-            return row
-        row["reached"] = sorted({name for name, flag in zip(sites["sites"], lines[3][6:]) if flag == "1"})
-        kind, _, rest = lines[2].partition(" ")
-        if kind == "failed":
-            # The assertion's site names it. Its message holds the values of this input.
-            site, _, message = rest.partition(" ")
-            row["failure"], row["detail"], stop = f"panic at {site}", message, False
-        if stop:
-            return row
-        row["completed"] = True
-        if kind == "observed":
-            row["status"], row["observation"] = rest.split(" ")[0], lines[2]
-            if status != 0:
-                row["failure"], row["detail"] = f"exit {status}", text[-400:]
-        row["comparable"] = True
-        return row
-
-    def replay(self, image, case, payload):
-        environment = self.environment(image, case, payload, "RAW")
-        del environment["HIRSEL_DECODER_RAW"], environment["HIRSEL_DECODER_SITES"]
-        return " ".join(f"{key}={value!r}" for key, value in environment.items()) + " " + " ".join(self.command())
 
 
 def mutate(data, rng, corpus, tokens, limit):
@@ -841,12 +602,8 @@ def qualify(target, image, out, args, row, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("mode", choices=("nightly", "qualify"))
-    parser.add_argument("--host", type=Path, action="append", default=[],
-                        help="a libFuzzer test executable, one per host crate")
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
-    parser.add_argument("--llvm", type=Path, default=os.environ.get("HIRSEL_LLVM_BIN"),
-                        help="host symbol tools directory (default: HIRSEL_LLVM_BIN, LLVM 21, PATH or LLVM_SYS_231_PREFIX)")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--alert", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
@@ -856,16 +613,14 @@ def main():
     parser.add_argument("--worker", choices=("warm", "fresh"), default="warm",
                         help="the native targets' search worker (fresh: one child per case)")
     parser.add_argument("--max-runs", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--targets", default=",".join((*HOSTS, *NATIVES)), help=argparse.SUPPRESS)
+    parser.add_argument("--targets", default=",".join(NATIVES), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    args.host = [host.resolve() for host in args.host]
     args.compiler, args.runtime = args.compiler.resolve(), args.runtime.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     args.out, args.alert = args.out.resolve(), args.alert.resolve()
     started = time.time()
     selected = args.targets.split(",")
-    targets = [kind(name, args) for kind, names in ((Host, HOSTS), (Native, NATIVES)) for name in names
-               if name in selected]
+    targets = [Native(name, args) for name in NATIVES if name in selected]
     # One worker runs at a time, so the row needs one idle CPU of its allocation.
     cpus = sorted(os.sched_getaffinity(0))
     idle = spare_cpus(cpus, args.capacity_window)

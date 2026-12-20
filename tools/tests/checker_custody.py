@@ -33,7 +33,7 @@ def law_image(variable: str) -> Path:
         work = Path(tempfile.mkdtemp(prefix="checker-law-"))
         atexit.register(shutil.rmtree, work, ignore_errors=True)
         (work / "receive_right.inc").write_bytes(
-            (ROOT / "crates/hirsel-core-layout/src/stack/receive_right.inc").read_bytes())
+            (ROOT / "runtime/layout/stack/receive_right.inc").read_bytes())
         sources, flags = _LAWS[variable]
         clang = os.path.join(os.environ.get("LLD_DIR", "/usr/lib/llvm-21/bin"), "clang")
         subprocess.run([clang, "-fuse-ld=lld", *(flag.format(include=work) for flag in flags), "-Wl,-z,noexecstack",

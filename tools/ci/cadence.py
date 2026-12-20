@@ -46,16 +46,13 @@ TIER_M = "linux-ci.yml"
 TIER_N = "linux-full.yml"
 DARWIN = "darwin-antirot.yml"
 VOPR = "vopr.yml"
-# tools/check_ci_reach.py counts these workflows' workflow_dispatch as a landed event.
 WORKFLOWS = (TIER_M, TIER_N, VOPR, DARWIN)
 # Paths darwin-antirot.yml's jobs depend on more than Linux CI does, as fnmatch patterns (`*` crosses
 # `/`, case-sensitive). The rest of its closure (the whole workspace) rides the nightly cron.
 DARWIN_PATHS = (
-    "*darwin*",                         # Darwin host modules, *_darwin.rs, the Darwin laws, this workflow
+    "*darwin*",                         # Darwin host modules, the Darwin laws, this workflow
     "*macho*",                          # Mach-O split, link, stubs and debug paths the corpus cross-links
-    "tools/buck2/native-toolchain/*",   # the link kit, its laws and the proof job's target
-    "tools/native-toolchain/*",         # pins.bzl and locks behind the kit and the toolchain proof
-    "tools/buck2/runtime_archives.bzl",  # defines the _darwin_sync_ban and _darwin_import_law rules
+    "tools/native-toolchain/*",         # the link kit, its pins and locks
     "core/tools/m1.py",                 # the corpus job's harness and DARWIN_HARVEST
 )
 # Each daily workflow's slot. The VOPR follows tier N so the two do not start together on the

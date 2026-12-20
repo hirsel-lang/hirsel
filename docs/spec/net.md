@@ -2271,7 +2271,6 @@ calls ([core](core.md#provide)), and only the note's publication is replayed.
 ### Shared receive laws
 
 - [Runtime law](../../core/std/tests/net.hirsel)
-- [Reactor laws](../../crates/hirsel-rt-reactor/src/reactor/shared_tests.rs)
 
 ### NET-21: Live TCP handover
 

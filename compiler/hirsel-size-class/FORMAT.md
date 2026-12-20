@@ -1,9 +1,8 @@
 # Small-class table format
 
 `hirsel run compiler/hirsel-size-class` writes the table to standard output. The
-runtime embeds the checked-in copy at
-`crates/hirsel-rt-kernel/src/size_class/small_classes.bin` and refuses to build
-unless it passes validation and matches the pinned SHA-256.
+checked-in copy at `runtime/size_class/small_classes.bin` must pass
+validation and match the pinned SHA-256.
 
 All integers are little-endian.
 

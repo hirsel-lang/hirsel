@@ -23,5 +23,5 @@ for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \
     grep -Fq "pass executed local/sdk_dist@1/$law " "$sdk/laws.log"
 done
 tools/sdk-dist/install.test.sh "$sdk/hirsel-sdk-dist"
-if [[ -z ${HIRSEL_CONFIG_PROJECTIONS:-} ]]; then python3 -B tools/buck2/project_config.py; fi
+if [[ -z ${HIRSEL_CONFIG_PROJECTIONS:-} ]]; then python3 -B tools/lib/hcfg.py; fi
 HIRSEL_RELEASE_TOOL="$sdk/hirsel-release" python3 -B -m unittest discover -s tools/toolchain-dist -p test_catalog.py

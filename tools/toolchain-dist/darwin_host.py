@@ -35,7 +35,7 @@ import toolchain_programs
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools/buck2/native-toolchain'))
+sys.path.insert(0, str(ROOT / 'tools/native-toolchain'))
 sys.path.insert(0, str(ROOT / 'tools/buck2'))
 from apple_records import AppleRecords, SOURCE  # noqa: E402
 import link_kit  # noqa: E402

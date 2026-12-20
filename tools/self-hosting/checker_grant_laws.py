@@ -48,7 +48,7 @@ def build(state, pin, compiler_root, work):
                  HERE / "checker-files-x86_64.s", HERE / "checker-grant-x86_64.s",
                  HERE.parent / "tests/checker-grant-probe-x86_64.s"):
         obj = work / (path.stem + ".o")
-        subprocess.run(["as", "--64", "-I", HERE.parents[1] / "crates/hirsel-core-layout/src/stack", "-o", obj, path], check=True)
+        subprocess.run(["as", "--64", "-I", HERE.parents[1] / "runtime/layout/stack", "-o", obj, path], check=True)
         objects.append(obj)
     subprocess.run(["as", "--64", "-o", "leaf.o"], cwd=work, check=True, input=b"""
 .section .text.hirsel,"ax",@progbits

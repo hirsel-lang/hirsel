@@ -892,7 +892,7 @@ def check_self_compiled(compiler, kit, work):
     generator = standalone(c2, kit, [("classes", (size / "classes.hirsel").read_bytes()),
                                      ("main", (size / "main.hirsel").read_bytes())], [], work / "size-classes")
     expect(subprocess.run([generator], capture_output=True), 0,
-           Path("crates/hirsel-rt-kernel/src/size_class/small_classes.bin").read_bytes())
+           Path("runtime/size_class/small_classes.bin").read_bytes())
     return c2
 
 

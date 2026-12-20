@@ -1,59 +1,49 @@
-"""ci/main and ci/nightly are green iff the failing labels are a subset of the known reds; tier M
-never runs more than the fixed set plus a small affected set; tier N's shards partition one universe."""
+"""ci/main and ci/nightly are green iff the failing labels are a subset of the known reds."""
 
 from contextlib import redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
-import re
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import tiers
 
-sys.path.insert(0, str(tiers.ROOT / "tools"))
-from check_ci_reach import parse_yaml  # noqa: E402
-
 BASELINE = {
-    "//:core-store-s1-direct-schedules": {"ticket": "FIG-1", "owner": "S&R", "first_red": "aaaa"},
+    "gate:store-s1": {"ticket": "FIG-1", "owner": "S&R", "first_red": "aaaa"},
     "gate:fmt-full-tree": {"ticket": "FIG-2", "owner": "Compiler", "first_red": "bbbb"},
 }
-AREAS = {"//:core-": "Compiler", "//:core-store-": "S&R", "gate:": "Verification"}
+AREAS = {"gate:": "Compiler", "gate:store-": "S&R", "job:": "Verification"}
 WINDOW = "1111111..2222222"
 
 
 class StatusRule(unittest.TestCase):
     def test_known_reds_only_is_green_and_counted(self):
         state, description, _ = tiers.evaluate(
-            {"//:core-store-s1-direct-schedules", "gate:fmt-full-tree"}, [], BASELINE, AREAS, WINDOW)
+            {"gate:store-s1", "gate:fmt-full-tree"}, BASELINE, AREAS, WINDOW)
         self.assertEqual((state, description), ("success", "green, 2 of 2 known failures observed"))
 
     def test_no_reds_is_green(self):
-        self.assertEqual(tiers.evaluate(set(), [], BASELINE, AREAS, WINDOW)[:2],
+        self.assertEqual(tiers.evaluate(set(), BASELINE, AREAS, WINDOW)[:2],
                          ("success", "green, 0 of 2 known failures observed"))
-        self.assertEqual(tiers.evaluate(set(), [], {}, AREAS, WINDOW)[:2], ("success", "green"))
+        self.assertEqual(tiers.evaluate(set(), {}, AREAS, WINDOW)[:2], ("success", "green"))
 
     def test_partial_run_separates_passes_from_missing_verdicts(self):
-        leaf = "//:core-store-s1-direct-schedules"
-        baseline = {**BASELINE, "//:absent": BASELINE[leaf], "gate:skipped": BASELINE[leaf]}
-        needs = {"core": {"result": "failure", "outputs": {
-            "gates": json.dumps({"fmt-full-tree": "failure", "skipped": "skipped"})}}}
-        env = {"NEEDS": json.dumps(needs), "WINDOW": WINDOW, "SHARDS": "1"}
+        baseline = {**BASELINE, "gate:skipped": BASELINE["gate:store-s1"]}
+        needs = {"core": {"result": "failure", "outputs": {"gates": json.dumps(
+            {"fmt-full-tree": "failure", "store-s1": "success", "skipped": "skipped"})}}}
+        env = {"NEEDS": json.dumps(needs), "WINDOW": WINDOW}
         with tempfile.TemporaryDirectory() as reports, patch.dict(os.environ, env, clear=True), \
                 patch.object(tiers, "load_baseline", return_value=(baseline, AREAS)):
-            shard = Path(reports) / "tier-m-verdicts-1"
-            shard.mkdir()
-            (shard / "verdicts.json").write_text(json.dumps({"verdicts": {"root" + leaf: "pass"}}))
             out = Path(reports) / "status.json"
             with redirect_stdout(io.StringIO()) as summary:
                 tiers.status("ci/main", reports, out)
             self.assertEqual(json.loads(out.read_text()),
-                             {"state": "success", "description": "green, 1 of 4 known failures observed"})
-            self.assertIn(f"Explicit passes (1)\n\n- `{leaf}`", summary.getvalue())
-            self.assertIn("No verdict (2)\n\n- `//:absent`\n- `gate:skipped`", summary.getvalue())
+                             {"state": "success", "description": "green, 1 of 3 known failures observed"})
+            self.assertIn("Explicit passes (1)\n\n- `gate:store-s1`", summary.getvalue())
+            self.assertIn("No verdict (1)\n\n- `gate:skipped`", summary.getvalue())
             os.environ["STRICT"] = "true"
             with redirect_stdout(io.StringIO()):
                 tiers.status("ci/main", reports, out)
@@ -61,33 +51,21 @@ class StatusRule(unittest.TestCase):
 
     def test_a_label_outside_the_baseline_is_red_with_window_and_owner(self):
         state, description, lines = tiers.evaluate(
-            {"//:core-store-s1-direct-schedules", "//:core-store-no-sync"}, [], BASELINE, AREAS, WINDOW)
+            {"gate:store-s1", "gate:store-no-sync"}, BASELINE, AREAS, WINDOW)
         self.assertEqual(state, "failure")
-        self.assertEqual(description, f"1 new red: //:core-store-no-sync (S&R) in {WINDOW}")
-        self.assertIn("| `//:core-store-no-sync` | S&R |", lines)
+        self.assertEqual(description, f"1 new red: gate:store-no-sync (S&R) in {WINDOW}")
+        self.assertIn("| `gate:store-no-sync` | S&R |", lines)
 
-    def test_a_shard_with_no_report_is_red(self):
-        state, description, _ = tiers.evaluate(set(), ["2/4"], BASELINE, AREAS, WINDOW)
-        self.assertEqual(state, "failure")
-        self.assertTrue(description.startswith("1 new red: shard:2/4"), description)
-
-    def test_failures_read_gates_jobs_and_every_non_pass_verdict(self):
+    def test_failures_read_gates_and_jobs(self):
         needs = {
             "plan": {"result": "success", "outputs": {}},
-            "shards": {"result": "failure", "outputs": {}},
             "core": {"result": "failure", "outputs": {"gates": json.dumps(
                 {"build": "success", "fmt-full-tree": "failure", "h2spec": "skipped"})}},
-            "cargo": {"result": "failure", "outputs": {}},
+            "native": {"result": "failure", "outputs": {}},
             "proofs": {"result": "success", "outputs": {}},
         }
-        with tempfile.TemporaryDirectory() as reports:
-            for index, verdicts in ((1, {"//:a": "pass", "//:b": "fail"}), (2, {"//:c": "unknown"})):
-                path = Path(reports) / f"tier-m-verdicts-{index}"
-                path.mkdir()
-                (path / "verdicts.json").write_text(json.dumps({"verdicts": verdicts}))
-            failing, missing, passed = tiers.outcomes(needs, tiers.read_reports(reports, "tier-m-verdicts", 3), 3)
-        self.assertEqual(failing, {"gate:fmt-full-tree", "job:cargo", "//:b", "//:c"})
-        self.assertEqual(missing, ["3/3"])
+        failing, passed = tiers.outcomes(needs)
+        self.assertEqual(failing, {"gate:fmt-full-tree", "job:native"})
         self.assertEqual(passed, {"job:plan", "job:proofs", "gate:build"})
 
     def test_an_entry_without_an_owner_is_refused(self):
@@ -96,31 +74,6 @@ class StatusRule(unittest.TestCase):
             baseline.flush()
             with self.assertRaises(ValueError):
                 tiers.load_baseline(baseline.name)
-
-
-class ClippyGate(unittest.TestCase):
-    def test_a_clippy_error_on_main_makes_ci_main_red(self):
-        """The real linux-ci.yml, with only its tools/buck2/clippy.py step failed, against the real
-        known reds: ci/main is red, naming that gate. Red when no job runs clippy.py, when the job's
-        gates output drops its step, when Post ci/main does not wait for the job, or when the gate is
-        baselined."""
-        workflow = parse_yaml((tiers.ROOT / ".github/workflows/linux-ci.yml").read_text())
-        jobs = workflow["jobs"]
-        runs = [(name, step["id"]) for name, job in jobs.items() for step in job.get("steps") or ()
-                if "tools/buck2/clippy.py" in str(step.get("run")) and step.get("id")]
-        self.assertEqual(len(runs), 1, "exactly one tier-M step with an id runs tools/buck2/clippy.py")
-        job, step = runs[0]
-        self.assertIn(job, jobs["status"]["needs"])
-        template = next(s["env"]["OUTCOMES"] for s in jobs[job]["steps"] if s.get("id") == "gates")
-        outcomes = re.sub(r"\$\{\{ steps\.([\w-]+)\.outcome \}\}",
-                          lambda m: "failure" if m.group(1) == step else "success", template)
-        needs = {name: {"result": "success", "outputs": {}} for name in jobs["status"]["needs"]}
-        needs[job] = {"result": "failure", "outputs": {"gates": outcomes}}
-        baseline, areas = tiers.load_baseline()
-        failing, missing, _ = tiers.outcomes(needs, {index: {"verdicts": {}} for index in range(1, 7)}, 6)
-        state, description, _ = tiers.evaluate(failing, missing, baseline, areas, WINDOW)
-        self.assertEqual((failing, state), ({f"gate:{step}"}, "failure"))
-        self.assertTrue(description.startswith(f"1 new red: gate:{step} "), description)
 
 
 class LawBoard(unittest.TestCase):
@@ -141,9 +94,9 @@ class LawBoard(unittest.TestCase):
                     (directory / tiers.LAW_LABELS).write_text(labels)
                 if bodies is not None:
                     (directory / tiers.LAW_BODIES).write_text(bodies)
-            failing, _, _ = tiers.outcomes({"law-board": {"result": result, "outputs": {}}}, {}, 0,
+            failing, _ = tiers.outcomes({"law-board": {"result": result, "outputs": {}}},
                                         tiers.read_law_board(reports, len(parts)))
-        return tiers.evaluate(failing, [], self.BASELINE, self.AREAS, WINDOW, "ci/nightly")[:2]
+        return tiers.evaluate(failing, self.BASELINE, self.AREAS, WINDOW, "ci/nightly")[:2]
 
     def test_a_red_law_outside_the_baseline_is_red_under_its_own_label(self):
         other = "law:runner@1/runner/test_wire_session"
@@ -199,95 +152,6 @@ class TestedBase(unittest.TestCase):
             self.assertEqual(tiers.completed("o/r", shas, tiers.TIER_M), {shas[2]})
         finally:
             tiers.run = real_run
-
-
-class TierMPlan(unittest.TestCase):
-    FIXED = {"//:f1", "//:f2"}
-
-    def test_plan_expands_nested_suites_and_refuses_incomplete_membership(self):
-        leaves = {"//:direct", "//:one", "//:two", "//:unused"}
-        suites = {"//:suite": ["//:one", "//:nested"], "//:nested": ["//:two"]}
-        with tempfile.TemporaryDirectory() as work, patch.object(tiers, "FIXED", ("//:direct", "//:suite")), \
-                patch("check_ci_reach.query_universe", return_value=(leaves, suites, {})), \
-                patch.object(tiers, "affected", return_value=set()), redirect_stdout(io.StringIO()):
-            plan = Path(work) / "plan.json"
-            tiers.plan("base", plan)
-            self.assertEqual(json.loads(plan.read_text())["targets"], ["//:direct", "//:one", "//:two"])
-            leaves.remove("//:two")
-            with self.assertRaisesRegex(SystemExit, "unknown leaves.*//:two"):
-                tiers.plan("base", plan)
-            suites["//:suite"] = []
-            with self.assertRaisesRegex(SystemExit, "no test leaf"):
-                tiers.plan("base", plan)
-
-    def test_an_oversized_affected_set_runs_the_fixed_set_only(self):
-        affected = {f"//:a{i}" for i in range(tiers.CAP + 1)} | self.FIXED
-        selected, source = tiers.select(self.FIXED, affected, "c0ffee" * 7)
-        self.assertEqual(selected, ["//:f1", "//:f2"])
-        self.assertIn(f"{tiers.CAP + 1} affected leaves exceed {tiers.CAP}", source)
-
-    def test_an_oversized_affected_set_keeps_its_past_cap_leaves(self):
-        saved = tiers.PAST_CAP
-        tiers.PAST_CAP = ("//:past-cap-leaf",)
-        try:
-            affected = {f"//:a{i}" for i in range(tiers.CAP + 1)} | {"//:past-cap-leaf"}
-            selected, _ = tiers.select(self.FIXED, affected, "c0ffee" * 7)
-            self.assertEqual(selected, ["//:f1", "//:f2", "//:past-cap-leaf"])
-        finally:
-            tiers.PAST_CAP = saved
-
-    def test_a_small_affected_set_runs_with_the_fixed_set(self):
-        affected = {f"//:a{i}" for i in range(tiers.CAP)} | {"//:f1"}
-        selected, _ = tiers.select(self.FIXED, affected, "c0ffee" * 7)
-        self.assertEqual(set(selected), affected | self.FIXED)
-
-    def test_an_unplannable_affected_set_never_runs_the_universe(self):
-        self.assertEqual(tiers.select(self.FIXED, None, "")[0], ["//:f1", "//:f2"])
-
-
-HEAD = "a" * 40
-
-
-def report(index, selected, verdict="pass", **overrides):
-    return {"sha": HEAD, "shard": f"{index}/2", "universe": ["//:a", "//:b", "//:c"],
-            "configured": {f"root{label}": "cfg" for label in selected},
-            "verdicts": {f"root{label}": verdict for label in selected}} | overrides
-
-
-class TierNUnion(unittest.TestCase):
-    def test_shards_that_partition_the_universe_pass(self):
-        found = {1: report(1, ["//:a", "//:c"]), 2: report(2, ["//:b"], "fail")}
-        self.assertEqual(tiers.union_problems(found, 2, HEAD), [])
-        self.assertEqual(tiers.passed_leaves(found), ["//:a", "//:c"])
-
-    def test_a_shard_union_other_than_the_universe_fails(self):
-        cases = {
-            "no shard ran //:b": {1: report(1, ["//:a", "//:c"]), 2: report(2, [])},
-            "//:a ran in shards 1 and 2": {1: report(1, ["//:a", "//:c"]), 2: report(2, ["//:a", "//:b"])},
-            "different or empty universes": {1: report(1, ["//:a", "//:c"]),
-                                             2: report(2, ["//:b"], universe=["//:b"])},
-            "not aaaaaaaaaaaa": {1: report(1, ["//:a", "//:c"]), 2: report(2, ["//:b"], sha="b" * 40)},
-        }
-        for expected, found in cases.items():
-            with self.subTest(expected):
-                problems = tiers.union_problems(found, 2, HEAD)
-                self.assertTrue(any(expected in problem for problem in problems), problems)
-
-
-class TierNRot(unittest.TestCase):
-    def test_a_known_red_that_passed_on_two_consecutive_nightlies_is_rot(self):
-        # History old -> previous -> now. s1 passed on both nightlies: rot. s2 passed only now
-        # (it failed on the previous nightly): one pass of an intermittent red keeps its entry.
-        order = ["old", "previous", "now"]
-        baseline = {label: {"ticket": "T", "owner": "S&R", "first_red": "old"}
-                    for label in ("//:core-store-s1", "//:core-store-s2")}
-        previous = {"sha": "previous", "passed": ["root//:core-store-s1"]}
-        rot = tiers.rotted(baseline, {"//:core-store-s1", "//:core-store-s2"}, previous,
-                           lambda a, b: order.index(a) <= order.index(b))
-        self.assertEqual(rot, ["//:core-store-s1"])
-        text = '[reds."//:core-store-s1"]\nticket = "T"\nowner = "S&R"\nfirst_red = "old"\n\n[reds."//:x"]\n'
-        self.assertEqual(tiers.entry_lines(text, "//:core-store-s1"),
-                         ['[reds."//:core-store-s1"]', 'ticket = "T"', 'owner = "S&R"', 'first_red = "old"'])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,0 @@
-pub(crate) const HOST: &str = if cfg!(target_arch = "aarch64") {
-    "aarch64-apple-darwin"
-} else {
-    "unsupported"
-};
-/// Terminal.app starts login shells, so bash on macOS reads `.bash_profile`.
-pub(crate) const BASH_STARTUP: &str = ".bash_profile";

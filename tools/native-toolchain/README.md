@@ -218,7 +218,7 @@ for older commits.
 ## Link kit
 
 `native.lock.json`'s `link_kit` pins the inputs of the link kit
-(`//tools/buck2/native-toolchain:kit`, `../buck2/native-toolchain/link_kit.py`),
+(`link_kit.py`),
 used for links from an installed compiler:
 
 - Debian's glibc 2.28-10+deb10u1 `libc6` and `libc6-dev` and Linux 4.19
@@ -282,30 +282,12 @@ symbols for operations excluded by EMB-7. The frameworks cover the iOS SecTrust 
 For each variant, generate the SDK-link fixture from a built kit:
 
 ```sh
-python3 tools/buck2/native-toolchain/link_kit.py symbol-fixture \
+python3 tools/native-toolchain/link_kit.py symbol-fixture \
   --llvm "$LLVM" --kit "$KIT" --target "$TRIPLE" --output "$OBJECT"
 ```
 
 The object has a retained reference to every export. Link it as a dylib with the
 variant's iOS SDK and both frameworks to check the lists against Apple (EMB-9).
-
-```sh
-.buck2/bin/buck2 test //tools/buck2/native-toolchain:proof
-```
-
-The proof runs clang's version command, links and runs C with the pinned lld,
-builds a static AArch64 executable and runs it directly with the input qemu
-(no binfmt), links an arm64 Mach-O against the kit's Darwin stubs and checks its
-floor, load commands, signature and imports (that an `fsync` import fails to link,
-and that only a Keychain read loads Security.framework), then checks the C executable with the input Valgrind and
-`VALGRIND_LIB`. It checks the pinned clang/lld versions, requires output markers from both
-executables and an explicit zero-error Valgrind summary, then requires
-Valgrind to refuse a planted 32-byte leak with exit 97. For iOS it reads the device
-verifier object's undefined symbols with `llvm-nm`, checks the EMB-7 removals, and
-links the reference object for each variant against the corresponding kit stubs.
-A skipped step fails.
-Run it after a pin or unpacking change, so the change exercises the tools on a
-worker.
 
 Valgrind's declared libc/debug dependency is included in its input tree.
 The proof's C executable selects that loader and library directory, and

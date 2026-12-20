@@ -1,34 +1,22 @@
 #!/usr/bin/env python3
-"""Plan Linux CI tiers M and N and post their `ci/main` and `ci/nightly` commit statuses.
+"""Post the Linux CI `ci/main`, `ci/nightly` and `ci/watchdog` commit statuses.
 
     tiers.py tested REPO HEAD            # newest first-parent ancestor with a completed ci/main
     tiers.py watchdog REPO HEAD          # post ci/watchdog on HEAD (RUN_URL from the environment)
-    tiers.py plan BASE OUT               # tier M: the fixed set, plus the affected set since BASE when small
-    tiers.py shard PLAN I/N              # the shard's leaf labels, one per line
-    tiers.py status CONTEXT REPORTS OUT  # read NEEDS/WINDOW/SHARDS (LAW_PARTS, STRICT, HEAD_SHA) from the environment
+    tiers.py status CONTEXT REPORTS OUT  # read NEEDS/WINDOW (LAW_PARTS, STRICT) from the environment
 
 `tested` searches the whole first-parent history; a HEAD with no tested ancestor at all fails the
-plan job, so its ci/main is red (job:plan) rather than a silently smaller run. Tier M never runs the whole universe: when `tools/affected` fails, or
-when more than CAP leaves beyond the fixed set are affected, it runs the fixed set (plus the affected
-PAST_CAP leaves) and leaves the rest to tier N, which runs every universe leaf nightly in 16 `full-tests --shard` jobs at one SHA.
+plan job, so its ci/main is red (job:plan).
 
 `ci/watchdog` is red when the newest `ci/nightly` on main is older than NIGHTLY_HOURS (or there is
 none), or when a first-parent main commit older than CADENCE_HOURS has no tested descendant-or-self,
 that is, it is newer than the newest commit carrying a completed `ci/main` or a successful
-`ci/sentinel` (the host sentinel's complete run of the primary universe, every leaf but those
-labelled `nightly`, at that one SHA, under this
-file's known-reds rule with that SHA's baseline). A commit's age
-is its committer date, which `land-main.sh`'s rebase sets at landing.
-It is posted by every tier-M main run and by watchdog.yml from GitHub's schedule, the one clock off
-the host whose timer (cadence.py) dispatches both tiers.
+`ci/sentinel`. A commit's age is its committer date, which `land-main.sh`'s rebase sets at landing.
+It is posted by every tier-M main run and by watchdog.yml from GitHub's schedule.
 
 A status is green iff every failing label is in `tools/ci/known-reds.toml`. The summary separates
 failures, explicit passes and baseline entries with no verdict. A new failure turns the status red
-and names the label, window and owner area. `ci/nightly` also requires exact shard coverage.
-Its summary reports `known-reds:rot`, without turning it red, when a test-target known red passed
-here and on the previous nightly (PREVIOUS, that run's results) after its first_red: two consecutive
-passes, so one lucky pass of an intermittent red does not drop it. It names each rotted entry's owner
-and TOML lines.
+and names the label, window and owner area.
 With STRICT (a release call) the baseline is empty: every red fails.
 
 Tier N's law-board job runs the workspace members in LAW_PARTS parts (one member per part would
@@ -59,8 +47,6 @@ LAW_PART = "tier-n-law-board"
 LAW_LABELS = "labels.json"
 LAW_BODIES = "bodies.json"
 BOARD_INFRA = "law:board:infra"
-# Artifact name prefix of each tier's shard verdict reports.
-REPORTS = {"ci/main": "tier-m-verdicts", "ci/nightly": "tier-n-verdicts"}
 COMPLETED = {"success", "failure", "error"}
 # The statuses that make a commit tested, with the states that count: tier M's base needs ci/main;
 # the watchdog also counts a successful ci/sentinel.
@@ -70,21 +56,7 @@ COVERED = {CONTEXT: COMPLETED, "ci/sentinel": {"success"}}
 BATCH = 100
 NIGHTLY_HOURS = 30
 CADENCE_HOURS = 2
-# Every tier-M run runs these suites' leaves, whatever changed.
-FIXED = (
-    "//:core-driver-comptime-direct", "//:core-m1-direct",
-    "//:store-restore-directory", "//:store-host-recovery",
-    "//:core-sdk-recovery", "//:hirsel-cli-launcher-unittest",
-    "//:hirsel-core-net-unittest", "//:hirsel-rt-reactor-unittest", "//:test-wasm32-compute-dx",
-    "//:test-native-compute",
-)
 DESCRIPTION = 140
-# More affected leaves than this beyond the fixed set make tier M run the fixed set only (B1 measured
-# about 178 leaves per shard at over 2h15m); tier N runs them that night.
-CAP = 120
-DEFERRED = "the rest is ci/nightly's"
-# Affected leaves tier M still runs past CAP.
-PAST_CAP = ()
 
 
 def run(*command):
@@ -167,52 +139,6 @@ def watchdog(repo, head):
         "-f", f"description={description}", "-f", f"target_url={os.environ['RUN_URL']}")
 
 
-def affected(base, leaves):
-    """Affected leaves since BASE, or None when they cannot be planned."""
-    found = subprocess.run([sys.executable, "tools/affected", "--dry-run", "--base", base],
-                           cwd=ROOT, stdout=subprocess.PIPE, text=True)
-    if found.returncode:
-        return None
-    labels = {line for line in found.stdout.split("\n") if line.startswith("//")}
-    return labels & set(leaves)
-
-
-def select(fixed, extra, base):
-    """(sorted leaves, source) for tier M: the fixed set, plus the affected set when it is small."""
-    if extra is None:
-        return sorted(fixed), f"fixed set only: tools/affected failed; {DEFERRED}"
-    added = extra - fixed
-    if len(added) > CAP:
-        kept = added & set(PAST_CAP)
-        return sorted(fixed | kept), f"fixed set{' and ' + ', '.join(sorted(kept)) if kept else ''} only: " \
-            f"{len(added)} affected leaves exceed {CAP}; {DEFERRED}"
-    return sorted(fixed | added), f"affected since {base[:12]}"
-
-
-def plan(base, out):
-    sys.path.insert(0, str(ROOT / "tools"))
-    from check_ci_reach import expand, query_universe
-
-    leaves, suites, _ = query_universe(ROOT)
-    fixed = set()
-    for suite in FIXED:
-        members = expand(suite, suites)
-        if not members:
-            raise SystemExit(f"tier-m: fixed suite {suite} has no test leaf in the universe")
-        if missing := members - leaves:
-            raise SystemExit(f"tier-m: fixed suite {suite} has unknown leaves: {sorted(missing)}")
-        fixed.update(members)
-    selected, source = select(fixed, affected(base, leaves), base)
-    Path(out).write_text(json.dumps({"source": source, "targets": selected}, indent=1) + "\n")
-    print(f"tier-m: {len(selected)} of {len(leaves)} leaves ({len(fixed)} fixed; {source})")
-
-
-def shard(plan_path, spec):
-    index, total = (int(part) for part in spec.split("/"))
-    for label in json.loads(Path(plan_path).read_text())["targets"][index - 1::total]:
-        print(label)
-
-
 def load_baseline(path=BASELINE):
     data = tomllib.loads(Path(path).read_text())
     reds = data["reds"]
@@ -228,9 +154,9 @@ def owner_area(label, areas):
     return areas[max(matches, key=len)] if matches else "unowned (Verification triage)"
 
 
-def evaluate(failing, missing, baseline, areas, window, context=CONTEXT):
-    """(state, description, summary lines) for the failing labels and the shards with no report."""
-    reds = sorted(failing | {f"shard:{name}" for name in missing})
+def evaluate(failing, baseline, areas, window, context=CONTEXT):
+    """(state, description, summary lines) for the failing labels."""
+    reds = sorted(failing)
     new = [label for label in reds if label not in baseline]
     known = [label for label in reds if label in baseline]
     if new:
@@ -249,23 +175,6 @@ def evaluate(failing, missing, baseline, areas, window, context=CONTEXT):
     lines += [f"| `{label}` | {baseline[label]['owner']} | {baseline[label]['ticket']} | `{baseline[label]['first_red'][:12]}` |"
               for label in known]
     return state, description[:DESCRIPTION], lines
-
-
-def canonical(label):
-    return label.removeprefix("root")
-
-
-def read_reports(reports, prefix, total):
-    """{shard index: verdict report} for the shards whose report parses; the others are absent."""
-    found = {}
-    for index in range(1, total + 1):
-        try:
-            report = json.loads((Path(reports) / f"{prefix}-{index}" / "verdicts.json").read_text())
-            report["verdicts"]
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        found[index] = report
-    return found
 
 
 def read_law_labels(path):
@@ -305,8 +214,8 @@ def read_law_board(reports, parts):
     return labels
 
 
-def outcomes(needs, found, total, laws=None):
-    """Failing labels, missing shards and explicit job/gate passes. The law board reports failures only."""
+def outcomes(needs, laws=None):
+    """Failing labels and explicit job/gate passes. The law board reports failures only."""
     failing, passed = set(), set()
     for job, need in needs.items():
         if job == LAW_BOARD:
@@ -314,8 +223,8 @@ def outcomes(needs, found, total, laws=None):
             continue
         if need["result"] == "success":
             passed.add(f"job:{job}")
-        if job in ("plan", "shards"):
-            if job == "plan" and need["result"] != "success":
+        if job == "plan":
+            if need["result"] != "success":
                 failing.add("job:plan")
             continue
         gates = json.loads(need.get("outputs", {}).get("gates") or "{}")
@@ -324,130 +233,25 @@ def outcomes(needs, found, total, laws=None):
         failing |= failed
         if need["result"] in ("failure", "cancelled") and not failed:
             failing.add(f"job:{job}")
-    missing = [f"{index}/{total}" for index in range(1, total + 1) if index not in found]
-    for report in found.values():
-        failing |= {canonical(label) for label, verdict in report["verdicts"].items() if verdict != "pass"}
-    return failing, missing, passed
-
-
-def union_problems(found, total, head):
-    """Why the shard reports do not partition one universe at HEAD exactly once; [] when they do.
-
-    Every shard I/N must report HEAD, its own shard, the same universe, and a
-    selection disjoint from the other shards'; together the selections must equal the universe.
-    """
-    if len(found) != total:
-        return []
-    problems, seen = [], {}
-    universes = {tuple(sorted(canonical(label) for label in report.get("universe") or ())) for report in found.values()}
-    if len(universes) != 1 or not next(iter(universes)):
-        return ["the shards report different or empty universes"]
-    universe = set(next(iter(universes)))
-    for index, report in sorted(found.items()):
-        if report.get("sha") != head:
-            problems.append(f"shard {index}/{total} tested {str(report.get('sha'))[:12]}, not {head[:12]}")
-        if report.get("shard") != f"{index}/{total}":
-            problems.append(f"shard {index}/{total} reports shard {report.get('shard')}")
-        selected = {canonical(label) for label in report.get("configured") or ()}
-        if {canonical(label) for label in report["verdicts"]} != selected:
-            problems.append(f"shard {index}/{total} has verdicts for other leaves than it selected")
-        for label in selected:
-            if label in seen:
-                problems.append(f"{label} ran in shards {seen[label]} and {index}")
-            seen[label] = index
-    if set(seen) != universe:
-        missed, extra = sorted(universe - set(seen)), sorted(set(seen) - universe)
-        problems += [f"no shard ran {label}" for label in missed] + [f"{label} is outside the universe" for label in extra]
-    return problems
-
-
-def passed_leaves(found):
-    """Labels with an explicit pass verdict; a leaf no shard selected is not a pass."""
-    return sorted({canonical(label) for report in found.values()
-                   for label, verdict in report["verdicts"].items() if verdict == "pass"})
-
-
-def rotted(baseline, passed, previous, is_ancestor):
-    """Test-target known reds that passed in this nightly and the previous one ({sha, passed}),
-    recorded red before the previous one ran: `is_ancestor(first_red, previous sha)`. Pure."""
-    if not previous:
-        return []
-    before = {canonical(label) for label in previous.get("passed") or ()}
-    return sorted(label for label, entry in baseline.items()
-                  if label.startswith("//") and label in passed and label in before
-                  and is_ancestor(entry["first_red"], previous["sha"]))
-
-
-def entry_lines(text, label):
-    """The exact lines of `[reds."LABEL"]` in known-reds.toml, through its last key."""
-    lines = text.split("\n")
-    start = lines.index(f'[reds."{label}"]')
-    end = start + 1
-    while end < len(lines) and lines[end].strip() and not lines[end].startswith("["):
-        end += 1
-    return lines[start:end]
-
-
-def git_is_ancestor(older, newer):
-    """A first_red this checkout cannot resolve counts as old."""
-    return subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], cwd=ROOT,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 1
-
-
-def previous_results(path):
-    """The previous nightly's {sha, passed}, or None when there is none to compare with."""
-    try:
-        results = json.loads(Path(path).read_text())
-    except (OSError, ValueError, TypeError):
-        return None
-    if isinstance(results, dict) and isinstance(results.get("sha"), str) and isinstance(results.get("passed"), list):
-        return results
-    return None
+    return failing, passed
 
 
 def status(context, reports, out):
     needs = json.loads(os.environ["NEEDS"])
-    total = int(os.environ["SHARDS"])
     baseline, areas = load_baseline()
     if os.environ.get("STRICT") == "true":
         baseline = {}
-    found = read_reports(reports, REPORTS[context], total)
     laws = read_law_board(reports, int(os.environ.get("LAW_PARTS") or 0))
-    failing, missing, passed_jobs = outcomes(needs, found, total, laws)
-    union = union_problems(found, total, os.environ["HEAD_SHA"]) if context == "ci/nightly" else []
-    if union:
-        failing.add("shard:union")
-    passing = passed_leaves(found)
-    rot = []
-    if context == "ci/nightly" and baseline:
-        previous = previous_results(os.environ.get("PREVIOUS", ""))
-        rot = rotted(baseline, set(passing), previous, git_is_ancestor)
+    failing, passed_jobs = outcomes(needs, laws)
     window = re.sub(r"\b([0-9a-f]{12})[0-9a-f]{28}\b", r"\1", os.environ["WINDOW"])
-    state, description, lines = evaluate(failing, missing, baseline, areas, window, context)
-    if union:
-        lines += ["", "### Shard union", ""] + [f"- {problem}" for problem in union]
-    if rot:
-        text = BASELINE.read_text()
-        lines += ["", f"### known-reds:rot ({len(rot)})", "",
-                  f"Passed here and on the previous nightly at {previous['sha'][:12]}. Delete these entries "
-                  "from tools/ci/known-reds.toml:", ""]
-        for label in rot:
-            lines += [f"- `{label}` (owner {baseline[label]['owner']}):", "", "  ```toml"]
-            lines += [f"  {line}" for line in entry_lines(text, label)] + ["  ```", ""]
-    source = needs.get("plan", {}).get("outputs", {}).get("source", "")
-    if source:
-        lines += ["", f"Target set: {source}."]
-    remaining = baseline.keys() - failing - {f"shard:{name}" for name in missing}
-    passed = remaining & passed_jobs.union(passing)
+    state, description, lines = evaluate(failing, baseline, areas, window, context)
+    remaining = baseline.keys() - failing
+    passed = remaining & passed_jobs
     for title, labels in (("Explicit passes", passed), ("No verdict", remaining - passed)):
         if labels:
             lines += ["", f"### Known reds · {title} ({len(labels)})", ""]
             lines += [f"- `{label}`" for label in sorted(labels)]
-    result = {"state": state, "description": description}
-    if context == "ci/nightly":
-        # The next nightly reads this as PREVIOUS to find known reds that passed twice.
-        result |= {"sha": os.environ["HEAD_SHA"], "passed": passing}
-    Path(out).write_text(json.dumps(result) + "\n")
+    Path(out).write_text(json.dumps({"state": state, "description": description}) + "\n")
     print("\n".join(lines))
 
 
@@ -460,10 +264,6 @@ def main(argv):
         print(base)
     elif command == "watchdog":
         watchdog(*rest)
-    elif command == "plan":
-        plan(*rest)
-    elif command == "shard":
-        shard(*rest)
     elif command == "status":
         status(*rest)
     else:

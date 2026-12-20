@@ -20,7 +20,7 @@ sys.path.insert(0, str(NATIVE))
 import engine_guard
 
 
-SPEC = importlib.util.spec_from_file_location('unpack_native', Path(__file__).resolve().parents[1] / 'buck2/native-toolchain/unpack.py')
+SPEC = importlib.util.spec_from_file_location('unpack_native', Path(__file__).resolve().parents[1] / 'native-toolchain/unpack.py')
 unpack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(unpack)
 

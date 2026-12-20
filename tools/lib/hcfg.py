@@ -11,7 +11,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = 'python3 tools/buck2/project_config.py'
+PROJECT = 'python3 tools/lib/hcfg.py'
 
 
 class ProjectionUnavailable(ValueError):
@@ -226,3 +226,13 @@ def package_fields(data):
     data['tests'] = tests
     data['program'] = {key: option(value) for key, value in (option(data['program']) or {}).items()}
     return data
+
+
+def main():
+    destination = projection_path()
+    refresh(destination)
+    print(destination)
+
+
+if __name__ == '__main__':
+    main()

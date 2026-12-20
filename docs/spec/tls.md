@@ -3189,7 +3189,6 @@ the fixture.
   *Oracle:* the bytes the test server received, read by its own parser.
 - **`mtls_client_id_patterns`.** It catches a bare use that authorizes every server, and a
   `narrow` or `unwrap` that widens. As cases in
-  [the secret grant tests](../../crates/hirsel-core-net/src/secret_grant/tests.rs) and
   [secret and SCRAM laws](../../core/std/tests/secret_kdf.hirsel): `mtls_client_id` and
   `mtls_client_id(*)` are `Invalid`; `mtls_client_id(*.a.test)` narrowed by
   `mtls_client_id(x.a.test,b.test)` is `mtls_client_id(x.a.test)`; and an `unwrap` asking

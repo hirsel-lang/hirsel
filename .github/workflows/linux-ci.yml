@@ -3,11 +3,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      deploy_golden_path:
-        description: Run the deploy golden path
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       release_cut:
@@ -26,7 +21,7 @@ env:
 
 jobs:
   plan:
-    name: Plan the tested window and target set
+    name: Find the tested window
     if: ${{ !inputs.release_cut }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -39,8 +34,6 @@ jobs:
     outputs:
       base: ${{ steps.base.outputs.base }}
       tested: ${{ steps.base.outputs.tested }}
-      source: ${{ steps.plan.outputs.source }}
-      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -61,98 +54,6 @@ jobs:
           tested=$(python3 tools/ci/tiers.py tested "$GITHUB_REPOSITORY" "$HEAD_SHA")
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
           echo "base=$tested" >> "$GITHUB_OUTPUT"
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lld python3-venv zstd
-      - name: Prepare pinned build tools
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-      - name: Plan the fixed and affected test leaves
-        id: plan
-        env:
-          BASE: ${{ steps.base.outputs.base }}
-        run: |
-          python3 tools/ci/tiers.py plan "$BASE" "$RUNNER_TEMP/plan.json" | tee -a "$GITHUB_STEP_SUMMARY"
-          {
-            echo "source=$(jq -r .source "$RUNNER_TEMP/plan.json")"
-            echo "plan=$(jq -c . "$RUNNER_TEMP/plan.json")"
-          } >> "$GITHUB_OUTPUT"
-
-  shards:
-    name: Laws shard ${{ matrix.shard }}/6
-    needs: plan
-    if: ${{ !inputs.release_cut }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap lld python3-venv strace zstd
-          # The Exec law pins this system tool with O_NOFOLLOW.
-          if [[ -L /bin/cat ]]; then
-            cp -L -- /bin/cat "$RUNNER_TEMP/hirsel-cat"
-            sudo install -m 0755 -- "$RUNNER_TEMP/hirsel-cat" /bin/cat
-          fi
-          [[ -f /bin/cat && -x /bin/cat && ! -L /bin/cat ]]
-          tools/ci/user_tree.sh provision
-      - name: Cache Cargo downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: linux-ci-cargo-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: linux-ci-cargo-v1-${{ runner.arch }}-
-      - name: Prepare pinned build tools
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          python3 tools/buck2/prepare.py --stage-sim
-      - name: Run the shard's test leaves
-        env:
-          HOSTED_RUNNER: ${{ runner.environment == 'github-hosted' }}
-          PLAN: ${{ needs.plan.outputs.plan }}
-          SHARD: ${{ matrix.shard }}
-          TOTAL: ${{ strategy.job-total }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/verdicts/$SHARD"
-          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
-          python3 tools/ci/tiers.py shard "$RUNNER_TEMP/plan.json" "$SHARD/$TOTAL" > "$RUNNER_TEMP/leaves.txt"
-          mapfile -t leaves < "$RUNNER_TEMP/leaves.txt"
-          echo "Shard $SHARD/$TOTAL: ${#leaves[@]} leaves" >> "$GITHUB_STEP_SUMMARY"
-          if (( ${#leaves[@]} == 0 )); then
-            echo '{"verdicts": {}}' > "$RUNNER_TEMP/verdicts/$SHARD/verdicts.json"
-            exit 0
-          fi
-          args=()
-          for leaf in "${leaves[@]}"; do args+=(--target "$leaf"); done
-          tools/ci/user_tree.sh run tools/toolchain-dist/full-tests -j 4 --keep-going \
-            --verdict-report "$RUNNER_TEMP/verdicts/$SHARD/verdicts.json" "${args[@]}"
-      - name: Keep the shard's verdicts
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tier-m-verdicts-${{ matrix.shard }}
-          path: ${{ runner.temp }}/verdicts/${{ matrix.shard }}/verdicts.json
-          if-no-files-found: ignore
-          retention-days: 14
 
   release-records:
     name: Release canary, cut and compute archive checks
@@ -210,7 +111,6 @@ jobs:
       - name: Test the direct Hirsel CI runner
         id: hirsel-ci-runner
         run: python3 tools/ci/test_hirsel_test.py
-      # The pinned seed builds this checkout's native compiler; no Buck2, Cargo or Rust toolchain runs.
       - name: Stage this checkout's native Hirsel compiler
         id: native-cli
         run: |
@@ -484,13 +384,12 @@ jobs:
             "checkbox-wire": "${{ steps.checkbox-wire-run.outcome }}"}
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
 
-  # fmt-full-tree runs Buck's rustfmt and ci_gates.py's Buck graph gates.
-  core:
-    name: Buck-bound gates
+  lint:
+    name: Source lints
     needs: plan
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -509,73 +408,18 @@ jobs:
           if [[ -n "$BASE" ]]; then
             git update-ref refs/remotes/origin/main "$BASE"
           fi
-      - name: Install host dependencies
+      - name: Check source lints and the editor corpus
+        id: lint
         run: |
-          sudo apt-get update
-          sudo apt-get install -y lld python3-venv zstd
-      - name: Cache Cargo downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: linux-ci-cargo-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: linux-ci-cargo-v1-${{ runner.arch }}-
-      - name: Prepare pinned build tools
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-      - name: Check formatting, source lints and Buck gates
-        id: fmt-full-tree
-        if: ${{ !cancelled() }}
-        run: |
-          python3 tools/buck2/fmt.py --check --full-tree
           python3 editors/tree-sitter-hirsel/check-local --prepare
-          python3 tools/buck2/lint.py --full-tree
-          python3 tools/buck2/ci_gates.py --full-tree
+          python3 tools/ci/lint.py --full-tree
       - name: Record each gate's outcome for ci/main
         id: gates
         if: ${{ always() && !inputs.release_cut }}
         env:
           OUTCOMES: >-
-            {"fmt-full-tree": "${{ steps.fmt-full-tree.outcome }}"}
+            {"lint": "${{ steps.lint.outcome }}"}
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
-
-  deploy-golden-path:
-    name: Deploy golden path
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy_golden_path
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap lld python3-venv strace zstd
-      - name: Cache Cargo downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: linux-ci-cargo-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: linux-ci-cargo-v1-${{ runner.arch }}-
-      - name: Prepare pinned build tools
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          python3 tools/buck2/prepare.py --stage-sim
-      - name: Run the stock deploy and child-to-Hub release laws
-        run: tools/toolchain-dist/full-tests -j4 --target //:core-deploy-e2e-golden-path --target //:core-hub-calls
 
   qns-quinn:
     name: quinn HTTP/3 interop with GOAWAY
@@ -663,70 +507,6 @@ jobs:
             {"qns-quinn": "${{ steps.qns-quinn.outcome }}"}
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
 
-  clippy:
-    name: Clippy
-    needs: plan
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    outputs:
-      gates: ${{ steps.gates.outputs.gates }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lld python3-venv zstd
-          # Building every Clippy twin fills buck-out past the runner's default inotify limit.
-          sudo sysctl -w fs.inotify.max_user_watches=524288
-      - name: Cache Cargo downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: linux-ci-cargo-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: linux-ci-cargo-v1-${{ runner.arch }}-
-      - name: Prepare pinned build tools
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-      - name: Run Clippy on every first-party Rust target
-        id: clippy
-        run: python3 tools/buck2/clippy.py > "$RUNNER_TEMP/clippy.txt"
-      - name: Show Clippy's diagnostics
-        if: ${{ always() }}
-        run: |
-          [[ -f "$RUNNER_TEMP/clippy.txt" ]] || exit 0
-          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/clippy.txt" | grep -E -A12 '^error' | head -400 || true
-      - name: Refuse fault-law artifacts in a release package
-        id: fault-packaging
-        if: ${{ always() }}
-        run: python3 tools/buck2/fault_packaging.py
-      - name: Check every Linux host's notice record and the Darwin crate notices
-        id: crate-notices
-        if: ${{ !cancelled() && !inputs.release_cut }}
-        run: |
-          tools/compiler-cycle native
-          HIRSEL_CONFIG_EXPORTER="$(tools/compiler-cycle config-exporter)"
-          export HIRSEL_CONFIG_EXPORTER
-          python3 tools/toolchain-dist/notices.py --check-crates
-      - name: Record each gate's outcome for ci/main
-        id: gates
-        if: ${{ always() && !inputs.release_cut }}
-        env:
-          OUTCOMES: >-
-            {"clippy": "${{ steps.clippy.outcome }}", "fault-packaging": "${{ steps.fault-packaging.outcome }}",
-            "crate-notices": "${{ steps.crate-notices.outcome }}"}
-        run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
-
   proofs:
     name: CoreIR ownership proof
     needs: plan
@@ -792,7 +572,7 @@ jobs:
 
   status:
     name: Post ci/main
-    needs: [plan, shards, release-records, native, core, qns-quinn, clippy, proofs, proofs-tla]
+    needs: [plan, release-records, native, lint, qns-quinn, proofs, proofs-tla]
     if: >-
       ${{ always() && !inputs.release_cut && github.event_name != 'pull_request'
       && github.ref == 'refs/heads/main' }}
@@ -811,17 +591,10 @@ jobs:
           persist-credentials: false
           # ci/watchdog walks main's first-parent history back to the newest ci/main.
           fetch-depth: 0
-      - name: Fetch the shard verdicts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: tier-m-verdicts-*
-          path: ${{ runner.temp }}/verdicts
       - name: Compare the failing labels with the known reds
         if: ${{ !cancelled() }}
         env:
           NEEDS: ${{ toJSON(needs) }}
-          SHARDS: '6'
-          HEAD_SHA: ${{ github.sha }}
           WINDOW: ${{ format('{0}..{1}', needs.plan.outputs.tested, github.sha) }}
         run: python3 tools/ci/tiers.py status ci/main "$RUNNER_TEMP/verdicts" "$RUNNER_TEMP/status.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Post ci/main on the tested commit

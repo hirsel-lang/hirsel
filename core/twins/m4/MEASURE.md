@@ -1,5 +1,7 @@
 # M4 W6: Rust twins for the durable one-key commit and bounds-panic isolation
 
+The Rust twin sources left this tree with the rest of the Rust code; read them at tag `archive/rust-reference`.
+
 Sources: `core/twins/m4/durable_commit.rs` (`m4-durable-commit`) and `core/twins/m4/isolate.rs` (`m4-isolate`).
 
 `store_im.rs` is the M4 store's persistent reference column from the R1 cost

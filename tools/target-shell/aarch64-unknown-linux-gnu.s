@@ -28,7 +28,7 @@ main:
 	.zero 65536
 
 # The base shell keeps its original surface when assembled on its own.
-# The live task build supplies both tables from shell.bzl instead.
+# The live task build supplies both tables from runtime/hirsel-direct-shells/shell-abi.txt instead.
 	.ifndef HIRSEL_TASKS
 # The runtime surface the shell exports: one pointer per name in
 # .hirsel_host_names, in the same sorted order.

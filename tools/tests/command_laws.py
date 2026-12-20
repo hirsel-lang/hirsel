@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Hirsel black-box command laws and panic-trace symbolization checks against the CLI."""
+"""Run Hirsel black-box command laws against the CLI."""
 import argparse
 import json
 import os
@@ -389,87 +389,8 @@ def run_registry(law_bytes, compiler: str, work: Path, base_env: dict[str, str],
     print("registry_admin_completes_without_stdin_or_a_terminal: PASS", flush=True)
 
 
-def tape_request(compiler: str, args: list[str], cwd: Path, base_env: dict[str, str]) -> tuple[int, str, str]:
-    env = dict(base_env)
-    for key in ("HIRSEL_PROF_HELPER", "HIRSEL_PROF_IMAGE_HELPER"):
-        if key in env:
-            resolved = Path(resolve_input(env[key]))
-            if key == "HIRSEL_PROF_IMAGE_HELPER" and resolved.is_dir():
-                resolved = resolved / "prof-image"
-            env[key] = str(resolved)
-    res = subprocess.run(
-        [compiler, *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
-    )
-    return res.returncode, res.stdout, res.stderr
-
-
-def run_panic_trace(law, law_bytes, compiler: str, work: Path, base_env: dict[str, str]) -> None:
-    base_env = dict(base_env)
-    for name in ("ordinary", "fixture", "no-id", "long-id"):
-        stem = "panic_" + name.replace("-", "_")
-        key = "HIRSEL_" + stem.upper()
-        if key in base_env:
-            continue
-        images = list((ROOT / "buck-out/v2/art/root").glob(f"*/__panic-{name}-bin__/{stem}_bin"))
-        if len(images) != 1 or not images[0].is_file() or not os.access(images[0], os.X_OK):
-            raise SystemExit(f"command_laws: set {key} to the //:panic-{name} executable")
-        base_env[key] = str(images[0])
-    cwd = work / "panic"
-    cwd.mkdir()
-
-    def capture(key: str) -> tuple[str, str]:
-        fixture = resolve_input(base_env[key])
-        env = dict(base_env)
-        env["RUST_BACKTRACE"] = "full"
-        res = subprocess.run([fixture], cwd=cwd, env=env, capture_output=True)
-        if res.returncode == 0:
-            raise AssertionError(f"{key} exited 0")
-        (cwd / "panic.txt").write_bytes(res.stderr)
-        return fixture, res.stderr.decode("utf-8")
-
-    def symbolize(log: str, image: str) -> tuple[int, str, str]:
-        return tape_request(compiler, ["prof", "symbolize", log, image], cwd, base_env)
-
-    for key in ("HIRSEL_PANIC_ORDINARY", "HIRSEL_PANIC_FIXTURE"):
-        fixture, _ = capture(key)
-        code, out, err = symbolize("panic.txt", fixture)
-        law_bytes("panic-check-matching", stdin=frame_strs(str(code), out, err))
-    fixture, _ = capture("HIRSEL_PANIC_FIXTURE")
-    # The Direct CLI need not carry a GNU build ID. Compare two identified images.
-    code, _, err = symbolize("panic.txt", resolve_input(base_env["HIRSEL_PANIC_ORDINARY"]))
-    law_bytes("panic-check-refusal", "mismatch", stdin=frame_strs(str(code), err))
-
-    for key in ("HIRSEL_PANIC_NO_ID", "HIRSEL_PANIC_LONG_ID"):
-        image, trace = capture(key)
-        law("panic-check-unidentified", stdin=trace)
-        code, _, err = symbolize("panic.txt", fixture)
-        law_bytes("panic-check-refusal", "missing-id-or-bias", stdin=frame_strs(str(code), err))
-        if key == "HIRSEL_PANIC_NO_ID":
-            code, _, err = symbolize("panic.txt", image)
-            law_bytes("panic-check-refusal", "no-build-id", stdin=frame_strs(str(code), err))
-
-    fixture, valid_trace = capture("HIRSEL_PANIC_FIXTURE")
-    other = work / "panic-other"
-    other.mkdir()
-    abs_log = other / "nested-panic.txt"
-    abs_log.write_text(valid_trace)
-    code, out, err = symbolize(str(abs_log), fixture)
-    law_bytes("panic-check-abs-log", stdin=frame_strs(str(code), out, err))
-
-    bad_bias_log = other / "bad-bias.txt"
-    bad_bias_log.write_text(law("panic-corrupt-bias", stdin=valid_trace))
-    code, _, err = symbolize(str(bad_bias_log), fixture)
-    law_bytes("panic-check-refusal", "bad-bias", stdin=frame_strs(str(code), err))
-
-    oversized = other / "oversized.txt"
-    oversized.write_bytes(b"x" * 65_537)
-    code, _, err = symbolize(str(oversized), fixture)
-    law_bytes("panic-check-refusal", "oversized", stdin=frame_strs(str(code), err))
-    print("panic_return_pc_resolves_the_inlined_call_site: PASS", flush=True)
-
-
 def main() -> int:
-    all_cases = ["models", "refusals", "libraries", "report_killed", "report_cached", "http_assets", "registry", "panic_trace"]
+    all_cases = ["models", "refusals", "libraries", "report_killed", "report_cached", "http_assets", "registry"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--tool", type=Path, default=os.environ.get("HIRSEL_COMMAND_LAWS_TOOL"))
@@ -512,8 +433,6 @@ def main() -> int:
             run_http_assets(law, make_host)
         if "registry" in selected:
             run_registry(law_bytes, compiler, work, base_env, law)
-        if "panic_trace" in selected:
-            run_panic_trace(law, law_bytes, compiler, work, base_env)
     return 0
 
 

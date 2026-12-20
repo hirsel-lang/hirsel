@@ -63,7 +63,7 @@ class DarwinGate(unittest.TestCase):
 
     def test_a_second_tick_while_a_run_is_in_flight_does_not(self):
         base = self.land("README.md")
-        head = self.land("tools/buck2/native-toolchain/link_kit.py")
+        head = self.land("tools/native-toolchain/link_kit.py")
         for status in ("queued", "in_progress"):
             self.assertFalse(self.due(head, [run(head, status, None), run(base)]))
             self.assertFalse(self.due(head, [run(base, status, None)]))

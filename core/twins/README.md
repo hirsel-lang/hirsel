@@ -1,5 +1,7 @@
 # Frozen Rust comparisons
 
+The Rust twin sources left this tree with the rest of the Rust code; read them at tag `archive/rust-reference`.
+
 The independent control includes the `core/twins` workspace and two JSON inputs from
 [hirsel-lang/hirsel at 1163d25e](https://github.com/hirsel-lang/hirsel/tree/1163d25ed7fd1151459fc48aa21dac0392a6eb7f/core/twins).
 [workspace.tsv](workspace.tsv) records paths relative to `core/`, Git blob IDs and

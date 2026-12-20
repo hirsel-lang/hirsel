@@ -22,7 +22,7 @@ SUFFIXES = ('.hirsel', '.rs', '.py', '.ts', '.js', '.c', '.h', '.bzl', '.sh')
 RATCHET = 'tools/file_length_ratchet.json'
 EXCLUDED_TREES = (
     'third_party/',  # Vendored third-party dependencies.
-    'third-party/',  # Vendored headers and generated dependency inputs.
+    'licenses/',  # Adapted-source license texts.
     'vendor/',  # Vendored dependencies.
     'editors/tree-sitter-hirsel/data/src/tree_sitter/',  # Tree-sitter's bundled headers.
     'editors/tree-sitter-hirsel/src/tree_sitter/',  # Tree-sitter's bundled headers.

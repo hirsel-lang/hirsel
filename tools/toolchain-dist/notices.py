@@ -372,7 +372,7 @@ def render(recorded, darwin_scope=None):
         '(`tools/toolchain-dist/build`) refuses an installation it does not cover. Packaging retains every '
         'text named here under the installation\'s `notices/`.')
     out = ['# Distribution notices', '', intro, '',
-           'Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](third-party/NOTICES.md). '
+           'Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licenses/NOTICES.md). '
            'Hirsel itself is under [LICENSE](LICENSE).', '',
            '## Shipped files', '', '| Path | Contents | Notices |', '|---|---|---|']
     for entry in recorded['files']:
@@ -438,11 +438,11 @@ def stale_diff(current, written, text):
         fromfile='committed ' + NOTICES, tofile='rendered ' + NOTICES))
 
 
-ADAPTED = 'third-party/NOTICES.md'
+ADAPTED = 'licenses/NOTICES.md'
 
 
 def citations(text):
-    """Each adapted-source row of third-party/NOTICES.md and the repository files it
+    """Each adapted-source row of licenses/NOTICES.md and the repository files it
     cites: every backticked span under "Where in this tree", and each backticked
     path under "License". `{a,b}` expands and a trailing `:lines` is dropped."""
     def expand(span):

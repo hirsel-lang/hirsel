@@ -1,7 +1,7 @@
 # Direct shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-startup table in `tools/target-shell/shell.bzl` selects 160 or 213 entries.
+startup table in `shell-abi.txt` selects 160 or 213 entries.
 The protected entry denies calls while the qualification list is empty.
 
 For an InstalledExec grant, `//tools/target-shell:sim-exec-shells` links the

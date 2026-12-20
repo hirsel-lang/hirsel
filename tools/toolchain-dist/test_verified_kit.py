@@ -104,8 +104,8 @@ class VerifiedKitTest(unittest.TestCase):
                 self.assertEqual(list(self.output.glob(f'.{self.sha[:12]}-*')), [])
 
     def test_stale_notices_stop_before_the_dist_build(self):
-        (self.root / 'tools/buck2').mkdir(parents=True)
-        (self.root / 'tools/buck2/project_config.py').touch()
+        (self.root / 'tools/lib').mkdir(parents=True)
+        (self.root / 'tools/lib/hcfg.py').touch()
         dist = self.root / 'tools/toolchain-dist'
         dist.mkdir()
         (dist / 'notices.py').write_text('import sys\nassert sys.argv[1:] == ["--check"]\nsys.exit(2)\n')

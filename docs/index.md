@@ -66,4 +66,4 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 - Specification: `spec/index`, command line `spec/cli`. Status and compatibility: `guide/status`. Design: `guide/why`. Store operations: [recovery runbook](ops/store-recovery-runbook.md).
 
-For contributors: [Way of working](agents/way-of-working.md) · [Concurrent registrations](hot-files.md).
+For contributors: [Way of working](agents/way-of-working.md) · [Concurrent lanes](hot-files.md).

@@ -2,7 +2,7 @@
 
 The reference is [Go ebe2feefc400f813aefdc8a036e66d2619da6649](https://github.com/golang/go/tree/ebe2feefc400f813aefdc8a036e66d2619da6649),
 cloned for this port. All line numbers below refer to that commit. The Go
-BSD license is reproduced in [third-party/NOTICES.md](../third-party/NOTICES.md).
+BSD license is reproduced in [licenses/NOTICES.md](../licenses/NOTICES.md).
 
 The former X.509 wrapper followed these implementation paths:
 

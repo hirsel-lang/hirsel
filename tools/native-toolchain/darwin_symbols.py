@@ -14,7 +14,7 @@ import yaml
 
 TOOLCHAIN = Path(__file__).resolve().parent
 # The link kit owns the Darwin ownership and refusal rules this generator applies.
-sys.path.insert(0, str(TOOLCHAIN.parent / 'buck2/native-toolchain'))
+sys.path.insert(0, str(TOOLCHAIN))
 from link_kit import check_darwin_owner, refused_darwin_symbol  # noqa: E402
 
 
