@@ -239,6 +239,7 @@ class Preparation(unittest.TestCase):
             tools.mkdir()
             (tools / 'shell').write_bytes(b'shell')
             (tools / 'shell').chmod(0o400)
+            (tools / 'tasks-shell').write_bytes(b'tasks')
             output.add(tools, 'toolchain')
         host = (sys.platform, os.uname().machine)
         pin = dict(url=archive.as_uri(), archive_sha256=prepare.bootstrap.digest(archive),
@@ -261,6 +262,9 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(seed.stat().st_mode & 0o777, 0o500)
                 self.assertEqual((seed.parent / 'toolchain').stat().st_mode & 0o777, 0o700)
                 self.assertEqual((seed.parent / 'toolchain/shell').stat().st_mode & 0o777, 0o400)
+                tasks_shell = command[command.index('--tasks-shell') + 1]
+                self.assertFalse(tasks_shell.is_absolute())
+                self.assertEqual((kwargs['cwd'] / tasks_shell).read_bytes(), b'tasks')
 
             run.side_effect = check_modes
             prepare.prepare_native_cli(root)

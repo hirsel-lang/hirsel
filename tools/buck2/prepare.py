@@ -52,9 +52,9 @@ LOCAL_CONFIG = ('# Every action runs on this host (tools/buck2/prepare.py --loca
 
 NATIVE_SEEDS = {
     ('linux', 'x86_64'): {
-        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-d4775715/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
-        'archive_sha256': '3f9660eb85a7bcbe76abf89ebe5e4224a30e491a800e0635762f5c222749f38e',
-        'executable_sha256': '29802e036361cfa4d070f4e346118582339c4848fab451d09f60547701e0da11',
+        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-bdb0cbd7/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
+        'archive_sha256': '155b8a5a8fb4da7312aa3ed58066b7d99ac353b7d0e6fd6cec49d9bf34e84dec',
+        'executable_sha256': '7841833c372fda945591018a9a0d465b00964c1c18e77fd589105c6207b3ee47',
     },
 }
 
@@ -93,9 +93,11 @@ def prepare_native_cli(state):
         if seed.is_symlink() or bootstrap.digest(seed) != pin['executable_sha256']:
             raise ValueError('native Hirsel executable checksum mismatch')
         destination = cc_cache.native_cli_dir(ROOT).relative_to(ROOT)
+        # Restaging without the seed's Tasks shell would drop it from the staged CLI.
+        tasks_shell = (Path(work) / 'toolchain/tasks-shell').resolve().relative_to(ROOT.resolve())
         subprocess.run([seed, 'self-host', 'stage', '--cache', 'target/hirsel-cache',
-                        '--out', destination, '--no-refresh-units'], cwd=ROOT, check=True,
-                       stdout=subprocess.DEVNULL)
+                        '--out', destination, '--no-refresh-units', '--tasks-shell', tasks_shell],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
 def remote_hook():
