@@ -1,0 +1,432 @@
+// Mutation campaign over an allowlisted .hirsel state-machine file, run from the checkout root:
+//
+//   hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--enforce]
+//
+// The run grants the checkout as a directory, Tasks, and an Exec policy whose profile `hirsel`
+// is the compiler under test with the checkout as its `repo` dir. The target's workspace is
+// copied once per worker under target/hirsel-mutants; each mutant rewrites the target file in
+// its worker's copy and runs the target's laws there with `hirsel test --json`, seeded from the
+// unmutated baseline's store. A mutant is killed when a law fails, survives when every law
+// passes and is unviable when the run fails otherwise (it does not build). Prints
+// `FILE: killed=K survived=S unviable=U total=T kill_rate=R%` and each survivor; `--enforce`
+// exits 1 when any mutant survives. `--list` prints the mutants and runs nothing.
+
+const USAGE: String =
+    "usage: hirsel-mutants --target NAME [--list] [-j N] [--timeout SECONDS] [--enforce]"
+
+const WORK: String = "target/hirsel-mutants"
+
+// A child's pipe keeps at least its last KEEP bytes (the classifier reads only the last lines);
+// the rest is read and dropped so the child never blocks.
+const KEEP: u64 = 16384
+
+const READ: u64 = 4096
+
+/// A file under mutation: its workspace (copied whole, so sibling packages resolve), the
+/// package within it, the file within the package, and the laws that must kill its mutants.
+type Target {
+    name: String,
+    workspace: String,
+    package: String,
+    file: String,
+    exact: List[String],
+    functions: List[String],
+}
+
+fn targets() -> List[Target] {
+    [
+        Target(
+            name: "store-tiered-cache",
+            workspace: "core/programs",
+            package: "store",
+            file: "store-tiered-cache.hirsel",
+            exact: ["store@1/store/test_l70_cache_overlap"],
+            functions: [],
+        ),
+        Target(
+            name: "store-s3fifo",
+            workspace: "core/programs",
+            package: "store",
+            file: "store-s3fifo.hirsel",
+            exact: [
+                "store@1/store/test_s3fifo_nvme_boundaries",
+                "store@1/store/test_s3fifo_nvme_differential_oracle",
+                "store@1/store/test_s3fifo_nvme_pins",
+            ],
+            functions: ["s3fifo_step"],
+        ),
+    ]
+}
+
+type Options {
+    target: String,
+    list: bool,
+    jobs: u64,
+    timeout: u64,
+    enforce: bool,
+}
+
+fn options(words: List[String]) -> Result[Options, String] {
+    let mut o = Options(target: string.new(), list: false, jobs: 2, timeout: 60, enforce: false)
+    let n = list.len(words)
+    let mut i = 0u64
+    while i < n {
+        let w = words[i]
+        if w == "--target" || w == "-j" || w == "--timeout" {
+            if i + 1 >= n {
+                return Error("\(w) needs a value")
+            }
+            let v = clone(words[i + 1])
+            if w == "--target" {
+                o.target = take v
+            } else {
+                let k: u64 = int.parse(v) ?=> |_| "\(w) is not a number: \(v)"
+                if k == 0 {
+                    return Error("\(w) must be positive")
+                }
+                if w == "-j" {
+                    o.jobs = k
+                } else {
+                    o.timeout = k
+                }
+            }
+            i = i + 2
+            continue
+        }
+        if w == "--list" {
+            o.list = true
+        } else if w == "--enforce" {
+            o.enforce = true
+        } else {
+            return Error(clone(USAGE))
+        }
+        i = i + 1
+    }
+    if o.target == "" {
+        return Error(clone(USAGE))
+    }
+    Ok(o)
+}
+
+type Host {
+    out: Stdout,
+    tasks: Tasks,
+    programs: Exec,
+    root: Dir,
+}
+
+fn say(h: Host, s: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(s)\n") ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+fn read_text(h: Host, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(h.root, mut raw, path) ?=> |_| "cannot read \(path)"
+    let text = string.from_utf8(take raw) ?=> |_| "\(path) is not UTF-8"
+    Ok(text)
+}
+
+// to as a fresh copy of every directory and regular file below from. (std.dir.copy_tree copies
+// through io.Input, which would make the program reach Stdin.)
+fn fresh_copy(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let _ = std.dir.remove_all(h.root, to)
+    let _ = std.dir.create_dir_all(h.root, to) ?=> |_| "cannot create \(to)"
+    let source = std.dir.narrow(h.root, from) ?=> |_| "cannot open \(from)"
+    let mut w = std.dir.walk(source, None)
+    let mut data: Bytes = list.new()
+    loop {
+        let found = match std.dir.next(mut w) {
+            Ok(Some(take e)) => take e,
+            Ok(None) => break,
+            Error(_) => return Error("cannot list \(from)"),
+        }
+        let Entry(name: take p, kind: kind) = take found
+        let path = "\(to)/\(p)"
+        match kind {
+            Directory => {
+                let _ = std.dir.create_dir_all(h.root, path) ?=> |_| "cannot create \(path)"
+            },
+            File => {
+                list.clear(mut data)
+                std.file.read(source, mut data, p) ?=> |_| "cannot read \(from)/\(p)"
+                std.file.write(h.root, path, data) ?=> |_| "cannot write \(path)"
+            },
+            _ => return Error("\(from)/\(p) is neither a directory nor a regular file"),
+        }
+    }
+    Ok(())
+}
+
+type PipeJob: send {
+    pipe: ReadHalf,
+}
+
+// The bytes after cut, starting at a UTF-8 scalar boundary.
+fn tail(data: Bytes, cut: u64) -> Bytes {
+    let mut at = cut
+    while at < list.len(data) && data[at] >= 0x80u8 && data[at] < 0xc0u8 {
+        at = at + 1
+    }
+    let mut kept: Bytes = list.with_capacity(2 * KEEP)
+    for k in at .. list.len(data) {
+        list.push(mut kept, data[k])
+    }
+    kept
+}
+
+// A pipe's last KEEP to 2 * KEEP bytes.
+fn drain_pipe(take job: PipeJob) -> Bytes waits {
+    let PipeJob(pipe: take half) = take job
+    let mut pipe = take half
+    let mut data: Bytes = list.with_capacity(2 * KEEP)
+    let mut scratch: Bytes = list.with_capacity(READ)
+    loop {
+        list.clear(mut scratch)
+        let got = match host.recv_bounded(mut pipe, mut scratch, READ, Never) {
+            Ok(n) => n,
+            Error(_) => 0,
+        }
+        if got == 0 {
+            return data
+        }
+        if list.len(data) + got > 2 * KEEP {
+            data = tail(data, list.len(data) - KEEP)
+        }
+        for b in scratch {
+            list.push(mut data, b)
+        }
+    }
+}
+
+fn pipe_reader(tasks: Tasks, take pipe: Option[ReadHalf]) -> Option[Task[Bytes]] {
+    match take pipe {
+        None => None,
+        Some(
+            take half,
+        ) => Some(task.spawn(
+            tasks,
+            bytes 4 * KEEP + 2 * READ,
+            PipeJob(pipe: take half),
+            drain_pipe,
+        )),
+    }
+}
+
+fn pipe_text(take job: Option[Task[Bytes]]) -> String waits {
+    let data = match take job {
+        None => list.new(),
+        Some(take t) => match task.join(take t) {
+            Ok(take b) => take b,
+            Error(_) => list.new(),
+        },
+    }
+    match string.from_utf8(take data) {
+        Ok(s) => s,
+        Error(_) => "output is not UTF-8",
+    }
+}
+
+/// One `hirsel test` in flight.
+type Running {
+    proc: Proc,
+    out: Option[Task[Bytes]],
+    err: Option[Task[Bytes]],
+}
+
+fn launch_test(h: Host, t: Target, o: Options, slot: String) -> Result[Running, String] waits {
+    let mut words: List[
+        String,
+    ] = [
+        "test",
+        "--all", "\(slot)/ws/\(t.package)",
+        "--libraries",
+        "core",
+        "--json",
+        "--rerun",
+        "--test-timeout", "\(o.timeout)",
+        "--store", "\(slot)/store",
+        "--package-store",
+        "core/vendor",
+    ]
+    for e in t.exact {
+        list.push(mut words, "--exact")
+        list.push(mut words, clone(e))
+    }
+    let mut args: List[Bytes] = list.new()
+    for w in words {
+        list.push(mut args, string.into_bytes(clone(w)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take args,
+        env: list.new(),
+        dir: "repo",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, launch) else {
+        return Error("cannot launch hirsel (is it in the Exec policy?)")
+    }
+    let out = pipe_reader(h.tasks, take o)
+    let err = pipe_reader(h.tasks, take e)
+    Ok(Running(proc: take child, out: take out, err: take err))
+}
+
+fn await_test(take r: Running) -> Result[(u64, String, String), String] waits {
+    let Running(proc: take child, out: take o, err: take e) = take r
+    let mut proc = take child
+    let t = exec.wait(mut proc, Never) ?=> |_| "cannot wait for hirsel"
+    let code: u64 = match t {
+        Exited(s) => int.widen(s),
+        Signalled(s) => {
+            let n: u64 = int.widen(s)
+            256 + n
+        },
+    }
+    drop(take proc)
+    let out = pipe_text(take o)
+    let err = pipe_text(take e)
+    Ok((code, take out, take err))
+}
+
+fn slot_dir(k: u64) -> String {
+    "\(WORK)/slot-\(k)"
+}
+
+fn campaign(
+    h: Host,
+    t: Target,
+    o: Options,
+    source: String,
+    ms: List[Mutant],
+) -> Result[bool, String] waits {
+    let jobs = if o.jobs < list.len(ms) {
+        o.jobs
+    } else {
+        list.len(ms)
+    }
+    let _ = std.dir.remove_all(h.root, WORK)
+    for k in 0u64 .. jobs {
+        fresh_copy(h, t.workspace, "\(slot_dir(k))/ws")?
+    }
+    // The baseline runs unmutated in slot 0 and must pass; its store seeds every mutant's.
+    let base = launch_test(h, t, o, slot_dir(0))?
+    let (code, out, err) = await_test(take base)?
+    if code != 0 {
+        return Error("baseline failed (exit \(code)):\n\(err)\(out)")
+    }
+    let baseline_store = "\(WORK)/baseline-store"
+    fresh_copy(h, "\(slot_dir(0))/store", baseline_store)?
+
+    let mut results: List[(Status, String)] = list.new()
+    let mut running: Deque[Running] = deque.with_capacity(jobs)
+    let mut next = 0u64
+    while list.len(results) < list.len(ms) {
+        while next < list.len(ms) && deque.len(running) < jobs {
+            let slot = slot_dir(next % jobs)
+            std.file.write(
+                h.root, "\(slot)/ws/\(t.package)/\(t.file)",
+                string.as_bytes(apply(source, ms[next])),
+            )
+                ?=> |_| "cannot write mutant \(ms[next].index)"
+            fresh_copy(h, baseline_store, "\(slot)/store")?
+            let r = launch_test(h, t, o, slot)?
+            deque.push_back(mut running, take r)
+            next = next + 1
+        }
+        let Some(take r) = deque.pop_front(mut running) else {
+            break
+        }
+        let (code, out, err) = await_test(take r)?
+        list.push(mut results, classify(code, out, err))
+    }
+    let _ = std.dir.remove_all(h.root, WORK)
+
+    let mut killed = 0u64
+    let mut survived = 0u64
+    let mut unviable = 0u64
+    for (s, _) in results {
+        match s {
+            Killed => {
+                killed = killed + 1
+            },
+            Survived => {
+                survived = survived + 1
+            },
+            Unviable => {
+                unviable = unviable + 1
+            },
+        }
+    }
+    let tested = killed + survived
+    let tenths = if tested == 0 {
+        0
+    } else {
+        (2000 * killed + tested) / (2 * tested)
+    }
+    say(
+        h, "\(t.file): killed=\(killed) survived=\(survived) unviable=\(unviable) total=\(list.len(results)) kill_rate=\(tenths / 10).\(tenths % 10)%",
+    )?
+    for i in 0u64 .. list.len(results) {
+        let (s, _) = results[i]
+        if status_name(s) == "survived" {
+            let m = ms[i]
+            say(h, "  SURVIVED #\(m.index:03d) [\(m.kind)] L\(m.line): \(m.description)")?
+        }
+    }
+    Ok(!o.enforce || survived == 0)
+}
+
+fn run(h: Host, words: List[String]) -> Result[bool, String] waits {
+    let o = options(words)?
+    let mut found: Option[Target] = None
+    for t in targets() {
+        if t.name == o.target {
+            found = Some(clone(t))
+        }
+    }
+    let Some(t) = found else {
+        return Error("unknown target \(o.target)")
+    }
+    let source = read_text(h, "\(t.workspace)/\(t.package)/\(t.file)")?
+    let ms = generate(source, t.functions)
+    if o.list {
+        for m in ms {
+            say(h, "#\(m.index:03d) [\(m.kind)] L\(m.line): \(m.description)")?
+        }
+        say(h, "total: \(list.len(ms)) mutants")?
+        return Ok(true)
+    }
+    if list.is_empty(ms) {
+        say(h, "\(t.file): no mutants")?
+        return Ok(true)
+    }
+    campaign(h, t, o, source, ms)
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut words, clone(w))
+    }
+    let h = Host(out: out, tasks: tasks, programs: x, root: root)
+    match run(h, words) {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Exit(status: 1)),
+        Error(msg) => {
+            stderr.write(err, "hirsel-mutants: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 2))
+        },
+    }
+}
