@@ -111,6 +111,10 @@ unsafe fn bytes(data: *const u8, len: usize) -> &'static [u8] {
 impl ModuleV4 {
     /// # Safety
     /// The image pins both admitted names.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the descriptor's export names are compiler-emitted static UTF-8 names"
+    )]
     pub(super) unsafe fn names(&self) -> (&'static str, &'static str) {
         // SAFETY: the compiler emits static UTF-8 names.
         unsafe {
