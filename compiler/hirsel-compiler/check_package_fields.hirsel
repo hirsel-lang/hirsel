@@ -681,7 +681,33 @@ fn test_policy(doc: source.hcfg.Document, grants: source.hcfg.NodeId) -> Result[
     Error("missing Exec declaration")
 }
 
-fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, List[DirGrant], String), String] {
+// Bindings are part of the launch policy. These contain designations and
+// manifest literals only. Never read a host file while listing test cases.
+pub type TestBindings: key {
+    pools: List[String],
+    secrets: List[(String, String)],
+    exec: Option[String],
+    seed: Option[(Bytes, Bytes)],
+    open_places: List[String],
+}
+
+pub fn no_bindings() -> TestBindings {
+    TestBindings(pools: [], secrets: [], exec: None, seed: None, open_places: [])
+}
+
+fn seed_literal(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[Bytes, String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL { return Error("expected PlaceSeed bytes") }
+    let token = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = []
+    if token.kind != source.lex.BYTES || !source.lex.decode(doc.source, token, mut data, list.len(doc.source)) {
+        return Error("invalid PlaceSeed bytes")
+    }
+    Ok(take data)
+}
+
+fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, List[DirGrant], String, TestBindings), String] {
+    let mut bindings = no_bindings()
     let n = source.hcfg.node(doc, id)
     if n.kind != source.hcfg.LIST { return Error("expected capability list") }
     let mut mask = 0u32
@@ -715,6 +741,7 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
                     || ch == b'_' || ch == b'-' || ch == b'.' { continue }
                 return Error("invalid Loader pool")
             }
+            if site == TestDeclaration { list.push(mut bindings.pools, take pool) }
             mask = mask | LOADER_USE
             continue
         }
@@ -775,13 +802,17 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
         if site == TestDeclaration {
             if cfg_is(doc, v, source.hcfg.CALL, "Exec") {
                 if mask & EXEC_USE != 0 { return Error("duplicate member capability") }
+                bindings.exec = Some(test_policy(doc, id)?)
                 mask = mask | EXEC_USE
                 continue
             }
             if cfg_is(doc, v, source.hcfg.CALL, "Secret") {
                 // Check the declaration only. No binding is read during selection.
-                let _ = cfg_text(doc, cfg_get(doc, v, "parameter")?)?
-                let _ = cfg_text(doc, cfg_get(doc, v, "policy")?)?
+                let parameter = cfg_text(doc, cfg_get(doc, v, "parameter")?)?
+                let policy = cfg_text(doc, cfg_get(doc, v, "policy")?)?
+                for (other, _) in bindings.secrets {
+                    if other == parameter { return Error("duplicate Secret parameter") }
+                }
                 let binding = cfg_get(doc, v, "source")?
                 if source.hcfg.node(doc, binding).count != 1
                     || !(cfg_is(doc, binding, source.hcfg.CALL, "File")
@@ -789,7 +820,13 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
                         || cfg_is(doc, binding, source.hcfg.CALL, "Sealed")) {
                     return Error("invalid Secret binding")
                 }
-                let _ = cfg_text(doc, source.hcfg.child(doc, binding, 0))?
+                let path = cfg_text(doc, source.hcfg.child(doc, binding, 0))?
+                let kind = if cfg_is(doc, binding, source.hcfg.CALL, "File") { "file" }
+                    else if cfg_is(doc, binding, source.hcfg.CALL, "Sealed") { "sealed" } else { "env" }
+                if !local_word(parameter) || string.contains(path, " ") || string.contains(path, "\0") {
+                    return Error("invalid Secret designation")
+                }
+                list.push(mut bindings.secrets, (take parameter, "\(kind):\(path) \(policy)"))
                 mask = mask | SECRET_USE
                 continue
             }
@@ -814,7 +851,7 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
         }
         return Error("unsupported member capability")
     }
-    Ok((if site == OtherProgram { 0u32 } else { mask }, take dirs, if supported_net { take net } else { "" }))
+    Ok((if site == OtherProgram { 0u32 } else { mask }, take dirs, if supported_net { take net } else { "" }, take bindings))
 }
 
 fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: bool, check_only: bool, mut net: String) -> Result[Option[(List[String], String, u32, List[DirGrant])], String] {
@@ -826,7 +863,7 @@ fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: b
     } else {
         OtherProgram
     }
-    let (grants, take dirs, take rules) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, list.new(), "") }
+    let (grants, take dirs, take rules, _) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, list.new(), "", no_bindings()) }
     if selected { net = take rules }
     let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
     let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
@@ -856,6 +893,7 @@ pub type TestOverride: key {
     non_dir: Option[u32],
     dirs: Option[List[DirGrant]],
     net: String,
+    bindings: TestBindings,
     unsupported: bool,
 }
 
@@ -866,10 +904,8 @@ fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: Strin
         if n < ENTRY_CHARGE { return Error("test root limit below entry charge") }
         limit = Some(n)
     }
-    let mut unsupported = false
-    for label in ["place_seed", "open_places", "sealed_creds"] {
-        if let Some(_) = cfg_option(doc, run, label)? { unsupported = true }
-    }
+    let mut bindings = no_bindings()
+    let mut unsupported = cfg_option(doc, run, "sealed_creds")? != None
     let mut net = string.new()
     let mut non_dir: Option[u32] = None
     let mut dirs: Option[List[DirGrant]] = None
@@ -878,11 +914,11 @@ fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: Strin
         let only_dirs = cfg_is(doc, change, source.hcfg.CALL, "ReplaceDirs")
         if all || only_dirs || cfg_is(doc, change, source.hcfg.CALL, "ReplaceNonDir") {
             if source.hcfg.node(doc, change).count != 1 { return Error("expected grant replacement list") }
-            let (mask, take paths, take rules) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
+            let (mask, take paths, take rules, take replaced) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
             if !all && !only_dirs && !list.is_empty(paths) { return Error("directory in ReplaceNonDir") }
             if only_dirs && (mask & ~16u32) != 0 { return Error("non-directory in ReplaceDirs") }
-            if (mask & (SECRET_USE | EXEC_USE)) != 0 { unsupported = true }
             if !only_dirs {
+                bindings = take replaced
                 non_dir = Some(mask & ~16u32)
                 net = take rules
             }
@@ -891,7 +927,21 @@ fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: Strin
             unsupported = true
         }
     }
-    Ok(TestOverride(name: clone(name), limit, non_dir, dirs: take dirs, net: take net, unsupported))
+    if let Some(id) = cfg_option(doc, run, "place_seed")? {
+        if !cfg_is(doc, id, source.hcfg.CALL, "PlaceSeed") { return Error("expected PlaceSeed") }
+        cfg_fields(doc, id, ["key", "body"])?
+        bindings.seed = Some((seed_literal(doc, cfg_get(doc, id, "key")?)?, seed_literal(doc, cfg_get(doc, id, "body")?)?))
+    }
+    if let Some(id) = cfg_option(doc, run, "open_places")? {
+        let n = source.hcfg.node(doc, id)
+        if n.kind != source.hcfg.LIST { return Error("expected open_places names") }
+        for i in 0u32 .. n.count {
+            let param = cfg_text(doc, source.hcfg.child(doc, id, i))?
+            if has_string(bindings.open_places, param) { return Error("duplicate open_places name") }
+            list.push(mut bindings.open_places, take param)
+        }
+    }
+    Ok(TestOverride(name: clone(name), limit, non_dir, dirs: take dirs, net: take net, bindings: take bindings, unsupported))
 }
 
 fn override_streams(base: u32, run: TestOverride) -> u32 {
@@ -916,7 +966,18 @@ pub fn test_network(input: MemberInput, name: String) -> String {
     clone(input.net)
 }
 
-fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], String, List[DirGrant]), (u8, String)] {
+fn test_bindings(base: TestBindings, runs: List[TestOverride], name: String) -> TestBindings {
+    let mut bindings = clone(base)
+    for run in runs {
+        if run.name != name { continue }
+        if run.non_dir != None { return clone(run.bindings) }
+        bindings.seed = clone(run.bindings.seed)
+        bindings.open_places = clone(run.bindings.open_places)
+    }
+    take bindings
+}
+
+fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], String, List[DirGrant], TestBindings), (u8, String)] {
     let mut streams = input.streams
     let mut limit = input.root_limit
     for run in input.runs {
@@ -929,15 +990,15 @@ fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], 
     let env = if streams & TEST_SEED_NAME != 0 { ENV_USE } else { 0u32 }
     let net = test_network(input, name)
     let live = if string.is_empty(net) { 0u32 } else { streams & (NET_USE | CLOCK_USE) }
-    Ok(((streams & (127 | EXEC_USE | CLOCK_USE | RANDOM_USE | TELEMETRY_USE)) | env | live, limit, take net, test_dirs(input, name)))
+    Ok(((streams & (127 | EXEC_USE | CLOCK_USE | RANDOM_USE | TELEMETRY_USE | SECRET_USE)) | env | live, limit, take net, test_dirs(input, name), test_bindings(input.bindings, input.runs, name)))
 }
 
 // A Direct image has one launch policy. Partition before emission, using
 // the same effective policy that the checker revalidates for every entry.
 pub fn test_groups(input: MemberInput, names: List[String]) -> Map[String, u64] {
     let mut groups: Map[String, u64] = map.new()
-    if list.is_empty(input.runs) { return take groups }
-    let mut policies: List[(u32, Option[u64], String, List[DirGrant])] = []
+    if list.is_empty(input.runs) && list.len(input.bindings.secrets) <= 1 { return take groups }
+    let mut policies: List[(u32, Option[u64], String, List[DirGrant], TestBindings)] = []
     for name in names {
         let Ok(take settings) = test_settings(input, name) else {
             // Unsupported overrides fail only if selected.
@@ -945,6 +1006,9 @@ pub fn test_groups(input: MemberInput, names: List[String]) -> Map[String, u64] 
             continue
         }
         let mut i = 0u64
+        // The shell passes one handle per kind. Different named secrets must
+        // never share that handle, even under the same declaration list.
+        if list.len(settings.4.secrets) > 1 { i = list.len(policies) }
         while i < list.len(policies) && policies[i] != settings { i += 1 }
         if i == list.len(policies) { list.push(mut policies, take settings) }
         index_name(mut groups, clone(name), i + 1)
@@ -1580,4 +1644,30 @@ fn select_exec(doc: source.hcfg.Document, names: String, installation: Option[Ex
         list.push(mut profiles, take p)
     }
     Ok(take profiles)
+}
+
+fn test_selection_entry(
+    input: MemberInput, picked: List[(String, u32)], fixtures: List[String],
+) -> Result[MemberEntry, (u8, String)] {
+    validate_fixture_names(fixtures) ?=> |why| (65u8, clone(why))
+    if list.is_empty(picked) { return Error((65, "no test selected")) }
+    if let Some(why) = view input.launch_error { return Error((65, clone(why))) }
+    let settings = test_settings(input, picked[0].0)?
+    let (streams, limit, _, dirs, bindings) = view settings
+    for (name, _) in picked {
+        if test_settings(input, name)? != settings {
+            return Error((65, "test suite requires different grants or root limits; select each run separately"))
+        }
+    }
+    let mut suite: List[u32] = list.new()
+    if list.len(picked) > 1 {
+        if list.len(bindings.secrets) > 1 { return Error((65, "select named Secret bindings separately")) }
+        for (_, row) in picked { list.push(mut suite, row) }
+    }
+    Ok(MemberEntry(
+        package: input.selected,
+        runs: [], bindings: clone(bindings),
+        suite: take suite, row: picked[0].1, library: false, streams: streams, dir_count: int.narrow(list.len(dirs)),
+        fixtures: clone(fixtures), root_limit: limit, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops), authority: clone(input.authority), ceilings: clone(input.ceilings),
+    ))
 }
