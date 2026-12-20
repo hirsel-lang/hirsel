@@ -663,12 +663,14 @@ pub const MODULE_RETIRED: Number = Number {
     omitted: "",
     effect: "Activation refuses before retiring more code than this budget. Live references keep their image callable.",
 };
+const MAX_SCHEMA_NODES: u64 = 65_536;
+const MAX_SCHEMA_DEPTH: u64 = 64;
 pub const SCHEMA_NODES: Number = Number {
     key: "host.data.schema_nodes",
     unit: "declaration work nodes",
     min: 1,
-    max: hirsel_data::SchemaLimits::MAX_NODES,
-    default: Some(hirsel_data::SchemaLimits::MAX_NODES),
+    max: MAX_SCHEMA_NODES,
+    default: Some(MAX_SCHEMA_NODES),
     omitted: "",
     effect: "The compiler charges declaration visits and copied generic arguments before constructing a data witness. Published witnesses keep their original representation.",
 };
@@ -676,8 +678,8 @@ pub const SCHEMA_DEPTH: Number = Number {
     key: "host.data.schema_depth",
     unit: "declaration traversal levels",
     min: 1,
-    max: hirsel_data::SchemaLimits::MAX_DEPTH,
-    default: Some(hirsel_data::SchemaLimits::MAX_DEPTH),
+    max: MAX_SCHEMA_DEPTH,
+    default: Some(MAX_SCHEMA_DEPTH),
     omitted: "",
     effect: "The source lowerer refuses a traversal beyond this depth before constructing the witness.",
 };

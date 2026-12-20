@@ -1,6 +1,4 @@
-use super::{
-    Collector, Edit, Field, Site, Stop, Walk, copy_name, host_memory, label_origin, spend,
-};
+use super::{Collector, Field, Site, Stop, Walk, host_memory, label_origin, spend};
 
 #[derive(Default)]
 pub(super) struct Unknowns<'a> {
@@ -73,7 +71,7 @@ impl<'a> Unknowns<'a> {
             let origin = label_origin(arg);
             collector.emit("data.unknown_field", "unknown field", origin, None)?;
             let (hint, nearest) = crate::report::unknown_field_advice(arg.token().unwrap(), fields);
-            let fix = if let Some(i) = nearest.filter(|&i| slots[i].is_empty()) {
+            if let Some(i) = nearest.filter(|&i| slots[i].is_empty()) {
                 let name = &fields[i].name;
                 spend(
                     &mut collector.decoded_bytes,
@@ -81,16 +79,9 @@ impl<'a> Unknowns<'a> {
                     "decoded bytes",
                     arg,
                 )?;
-                Some(Edit {
-                    span: origin.span,
-                    replacement: copy_name(name)?,
-                })
-            } else {
-                None
-            };
+            }
             let issue = collector.issues.last_mut().expect("emitted issue");
             issue.hint = hint;
-            issue.fix = fix;
         }
         if self.overflow {
             Err(Stop::Full)

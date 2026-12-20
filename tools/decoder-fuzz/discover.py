@@ -235,7 +235,7 @@ HOSTS = {
     "hcfg": {
         "crate": "hirsel_data", "test": "tests::host_target::libfuzzer", "bundle": "hcfg.json",
         "symbols": "11hirsel_data", "root": "crates/hirsel-data/src",
-        "sources": ("lib.rs", "read.rs", "scalar.rs", "decoded.rs", "declaration.rs", "guest.rs", "guest/wire.rs"),
+        "sources": ("lib.rs", "read.rs", "scalar.rs", "decoded.rs", "guest.rs", "guest/wire.rs"),
         "accepted": ("decoded",), "limit": 4608,
         "tokens": (b"orders_v1.Site(", b"(", b")", b"[", b"]", b", ", b": ", b'"', b"\n", b"Sec(", b"Tiered(", b"banner",
                    b"timeout", b"residency", b"cache", b"0", b"18446744073709551616", b"\\", b"//", b"\x00", b"\xff"),

@@ -10,16 +10,17 @@ fn record(module: &str, name: &str, fields: Vec<(&str, Shape, Option<Value>)>) -
             default,
         })
         .collect();
-    Descriptor::from_parts(
-        module.into(),
-        vec![Nominal {
+    Descriptor {
+        module: module.into(),
+        types: vec![Nominal {
             module: module.into(),
             name: name.into(),
             body: Body::Record(fields),
             validate: None,
         }],
-    )
-    .unwrap()
+        digest: String::new(),
+        validation: None,
+    }
 }
 
 fn site() -> Descriptor {
@@ -45,14 +46,6 @@ fn site() -> Descriptor {
 
 #[test]
 fn checked_data_laws() {
-    for (nodes, depth, key) in [
-        (0, 1, "host.data.schema_nodes"),
-        (65_537, 1, "host.data.schema_nodes"),
-        (1, 0, "host.data.schema_depth"),
-        (1, 65, "host.data.schema_depth"),
-    ] {
-        assert_eq!(SchemaLimits::new(nodes, depth), Err(key));
-    }
     let schema = site();
     let read = |text: &str| decode(text.as_bytes(), &[&schema], Limits::default());
     let doc = read(
@@ -100,9 +93,8 @@ fn checked_data_laws() {
 
 #[test]
 fn structural_discovery_cannot_admit_an_unwitnessed_hook() {
-    let mut types = site().types;
-    types[0].validate = Some("check_site".into());
-    let schema = Descriptor::from_parts("orders_v1".into(), types).unwrap();
+    let mut schema = site();
+    schema.types[0].validate = Some("check_site".into());
     let bytes = br#"orders_v1.Site(banner: "ready", labels: [])"#;
     let roots = [&schema];
     assert_eq!(
@@ -269,48 +261,16 @@ fn occurrence_reports_admit_only_complete_values() {
         ..Limits::default()
     };
     let doc = decode(valid.as_bytes(), &[&schema], limits).unwrap();
-    let location = |spelling: &str, role| {
-        let start = valid.find(spelling).unwrap() as u32;
-        Origin {
-            role,
-            span: Span {
-                start,
-                end: start + spelling.len() as u32,
-            },
-        }
-    };
+    assert_eq!(doc.literal(&[field("xs"), PathPart::Index(0)]), Some("2"));
     assert_eq!(
-        doc.key_origin(&[field("xs")]),
-        Some(location("xs", Role::Label))
+        doc.literal(&[field("xs"), PathPart::Index(1)]),
+        Some("0x02")
     );
     assert_eq!(
-        doc.origin(&[field("xs"), PathPart::Index(0)]),
-        Some(location("2", Role::Value))
+        doc.literal(&[field("m"), PathPart::Key("a".into())]),
+        Some("7")
     );
-    assert_eq!(
-        doc.origin(&[field("xs"), PathPart::Index(1)]),
-        Some(location("0x02", Role::Value))
-    );
-    assert_eq!(
-        doc.key_origin(&[field("m"), PathPart::Index(0)]),
-        Some(location("\"a\"", Role::MapKey))
-    );
-    assert_eq!(
-        doc.origin(&[field("m"), PathPart::Index(0)]),
-        Some(location("7", Role::Value))
-    );
-    let close = valid.rfind(')').unwrap() as u32;
-    for (name, role) in [("opt", Role::Omitted), ("retry", Role::DeclaredDefault)] {
-        assert_eq!(
-            doc.origin(&[field(name)]),
-            Some(Origin {
-                role,
-                span: Span {
-                    start: close,
-                    end: close
-                }
-            })
-        );
+    for name in ["opt", "retry"] {
         assert_eq!(doc.literal_span(&[field(name)]), None);
     }
     let bad = r#"app.R(z: 1, b: 9, a: 7, xs: [false, "x"], m: [("a", 2), ("\u{61}", 1)])"#;
@@ -419,35 +379,19 @@ fn human_readable_hcfg_errors_render_location_line_suggestion_and_legal_fields()
     assert!(!rendered.contains("Invalid("), "{rendered}");
     assert!(!report.to_string().contains("Invalid("), "{report}");
 
-    let fix = report.issues[0].fix.as_ref().expect("a near field");
-    assert_eq!(
-        &doc[fix.span.start as usize..fix.span.end as usize],
-        "baner"
-    );
-    assert_eq!(fix.replacement, "banner");
-    decode(fix.apply(doc).as_bytes(), &[&schema], Limits::default()).unwrap();
-
-    for doc in [
-        "orders_v1.Site(qqqqqqqq: \"hi\", banner: \"x\", labels: [])",
-        "orders_v1.Site(baner: \"hi\", banner: \"x\", labels: [])",
+    let budget = 152 + "banner".len();
+    for (decoded_bytes, outcome) in [
+        (budget - 1, Outcome::Limit("decoded bytes")),
+        (budget, Outcome::Invalid),
     ] {
-        let report = decode(doc.as_bytes(), &[&schema], Limits::default()).unwrap_err();
-        assert_eq!(report.issues[0].code, "data.unknown_field");
-        assert_eq!(report.issues[0].fix, None);
+        let limits = Limits {
+            decoded_bytes,
+            ..Limits::default()
+        };
+        let report =
+            decode(b"orders_v1.Site(baner: 0, labels: [])", &[&schema], limits).unwrap_err();
+        assert_eq!(report.outcome, outcome);
     }
-
-    let fault = ReadFault {
-        kind: ErrorKind::Invalid("wrong nominal root"),
-        span: Span { start: 0, end: 5 },
-    };
-    assert!(
-        fault
-            .render(Some(std::path::Path::new("site.hcfg")), doc.as_bytes())
-            .starts_with("site.hcfg:1:1: wrong nominal root\n  orders_v1.Site(")
-    );
-    let fault_text = fault.to_string();
-    assert!(!fault_text.contains("Invalid("), "{fault_text}");
-    assert!(fault_text.contains("wrong nominal root"), "{fault_text}");
 
     let text = Shape::Scalar(Scalar::String);
     let user_schema = record(

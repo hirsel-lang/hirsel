@@ -7,8 +7,7 @@ use unknown::Unknowns;
 
 #[derive(Debug)]
 pub(super) struct Index<'s> {
-    pub origin: Origin,
-    pub key: Option<Origin>,
+    pub span: Span,
     pub field: Option<&'s str>,
     pub children: Vec<Index<'s>>,
     pub map: bool,
@@ -17,10 +16,9 @@ pub(super) struct Index<'s> {
 }
 
 impl Index<'_> {
-    fn leaf(role: Role, span: Span) -> Self {
+    fn leaf(span: Span) -> Self {
         Self {
-            origin: Origin { role, span },
-            key: None,
+            span,
             field: None,
             children: Vec::new(),
             map: false,
@@ -29,7 +27,8 @@ impl Index<'_> {
         }
     }
     pub fn written(&self) -> bool {
-        !matches!(self.origin.role, Role::Omitted | Role::DeclaredDefault)
+        // Omitted fields have a zero-width anchor at the closing delimiter.
+        self.span.start != self.span.end
     }
 }
 
@@ -45,6 +44,9 @@ impl From<ReadFault> for Stop {
     }
 }
 type Walk<T> = Result<T, Stop>;
+
+// The decoded-byte charge must stay independent of the host diagnostic layout.
+const ISSUE_BYTES: u64 = 152;
 
 struct Collector<'s> {
     cap: usize,
@@ -78,9 +80,7 @@ impl<'s> Collector<'s> {
         let size = self
             .path
             .iter()
-            .try_fold(std::mem::size_of::<Issue>().max(128) as u64, |n, name| {
-                n.checked_add(24 + name.len() as u64)
-            })
+            .try_fold(ISSUE_BYTES, |n, name| n.checked_add(24 + name.len() as u64))
             .ok_or_else(host_memory)?;
         self.decoded_bytes = self
             .decoded_bytes
@@ -98,7 +98,6 @@ impl<'s> Collector<'s> {
             primary,
             related,
             hint: None,
-            fix: None,
         });
         Ok(())
     }
@@ -197,7 +196,7 @@ fn read_document<'s>(
         Ok(checked.map(|(schema, value, index)| (schema, syntax, value, index)))
     })();
     let (schema, syntax, value, index) = collector.finish(result)?;
-    if admit && let Some(report) = crate::validate::host(bytes, schema, &value, &index, limits)? {
+    if admit && let Some(report) = crate::validate::host(bytes, schema, limits)? {
         return Err(report);
     }
     Ok(Document {
@@ -496,10 +495,10 @@ impl<'s> Reader<'s, '_> {
             else {
                 return Ok(None);
             };
-            index.origin.span = at.span();
+            index.span = at.span();
             return Ok(Some((value, index)));
         }
-        let leaf = Index::leaf(Role::Value, at.span());
+        let leaf = Index::leaf(at.span());
         match shape {
             Shape::Unit if at.kind() == NodeKind::Unit => {
                 Ok(Some((Decoded::Scalar(Value::Null), leaf)))
@@ -598,7 +597,7 @@ impl<'s> Reader<'s, '_> {
         items: impl ExactSizeIterator<Item = (Site<'a>, &'t Shape)>,
         depth: usize,
     ) -> Walk<Option<Checked<'s>>> {
-        let mut index = Index::leaf(Role::Value, at.span());
+        let mut index = Index::leaf(at.span());
         index.children = self.children(at, items.len())?;
         let mut out = storage(items.len())?;
         let mut valid = true;
@@ -680,7 +679,7 @@ impl<'s> Reader<'s, '_> {
             )?;
         }
         let mut values = storage(fields.len())?;
-        let mut index = Index::leaf(Role::Value, at.span());
+        let mut index = Index::leaf(at.span());
         index.record = true;
         index.children = self.children(at, fields.len())?;
         for (field, args) in fields.iter().zip(slots) {
@@ -701,10 +700,6 @@ impl<'s> Reader<'s, '_> {
                     valid = false;
                 }
                 self.check(arg.kids().next().unwrap(), &field.shape, depth + 1)?
-                    .map(|(value, mut child)| {
-                        child.key = Some(key);
-                        (value, child)
-                    })
             } else {
                 let anchor = at.span().end - 1;
                 let span = Span {
@@ -716,7 +711,7 @@ impl<'s> Reader<'s, '_> {
                         spend(&mut self.collector.decoded_bytes, 4, "decoded bytes", at)?;
                         Some((
                             Decoded::Case("None", Members::Positional(Vec::new())),
-                            Index::leaf(Role::Omitted, span),
+                            Index::leaf(span),
                         ))
                     }
                     (Shape::List(_), Some(default))
@@ -724,7 +719,7 @@ impl<'s> Reader<'s, '_> {
                     {
                         Some((
                             Decoded::Members(Members::Positional(Vec::new())),
-                            Index::leaf(Role::DeclaredDefault, span),
+                            Index::leaf(span),
                         ))
                     }
                     (Shape::Scalar(s), Some(default)) => {
@@ -737,10 +732,7 @@ impl<'s> Reader<'s, '_> {
                             _ => 8,
                         };
                         spend(&mut self.collector.decoded_bytes, size, "decoded bytes", at)?;
-                        Some((
-                            Decoded::Default(default),
-                            Index::leaf(Role::DeclaredDefault, span),
-                        ))
+                        Some((Decoded::Default(default), Index::leaf(span)))
                     }
                     _ => {
                         self.collector.emit(
@@ -773,7 +765,7 @@ impl<'s> Reader<'s, '_> {
         let mut trie = storage(1)?;
         trie.push(Trie::default());
         let mut pairs = storage(at.kids().len())?;
-        let mut index = Index::leaf(Role::Value, at.span());
+        let mut index = Index::leaf(at.span());
         index.map = true;
         index.children = self.children(at, at.kids().len())?;
         let mut valid = true;
@@ -841,8 +833,7 @@ impl<'s> Reader<'s, '_> {
                 None
             };
             match (text, self.check(kids.next().unwrap(), shape, depth + 1)?) {
-                (Some(text), Some((value, mut child))) => {
-                    child.key = Some(origin);
+                (Some(text), Some((value, child))) => {
                     index.children.push(child);
                     pairs.push((text, value));
                 }

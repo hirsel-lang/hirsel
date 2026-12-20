@@ -1,5 +1,4 @@
 //! Closed data schemas, typed literal documents and source-preserving edits.
-mod declaration;
 mod decoded;
 use decoded::{Decoded, Members};
 mod edit;
@@ -13,7 +12,7 @@ mod scalar;
 mod syntax;
 
 use serde::{Deserialize, Serialize};
-pub use serde_json::Value;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use syntax::{Item, NodeId, NodeKind, SyntaxFile, TokenId};
 
@@ -23,10 +22,8 @@ pub struct Span {
     pub end: u32,
 }
 
-pub use declaration::SchemaLimits;
 pub use edit::{Edit, PathPart, quote};
 pub use read::{decode, decode_with_root, pre_read_strings, project_field, structure};
-pub use scalar::LiteralKind;
 pub use syntax::data_tokens;
 
 #[derive(Clone, Copy, Debug)]
@@ -87,38 +84,13 @@ pub struct ReadFault {
     pub kind: ErrorKind,
     pub span: Span,
 }
-impl std::fmt::Display for ReadFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.kind {
-            ErrorKind::HostMemory => write!(f, "host memory was refused"),
-            ErrorKind::Capacity {
-                requested,
-                available,
-            } => write!(
-                f,
-                "capacity exceeded ({requested} bytes requested, {available} available)"
-            ),
-            ErrorKind::Invalid(message) => write!(f, "{message}"),
-            ErrorKind::Limit(kind) => write!(f, "the {kind} limit was reached"),
-        }?;
-        if self.span.start != 0 || self.span.end != 0 {
-            write!(f, " (bytes {}..{})", self.span.start, self.span.end)?;
-        }
-        Ok(())
-    }
-}
-impl std::error::Error for ReadFault {}
 impl ReadFault {
-    pub fn render(&self, path: Option<&std::path::Path>, source: &[u8]) -> String {
-        Report::from(self.clone()).render(path, source)
-    }
-
     pub fn resource(kind: ErrorKind) -> Self {
         error(kind, Span::default())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shape {
     Scalar(Scalar),
     Unit,
@@ -128,7 +100,7 @@ pub enum Shape {
     Tuple(Vec<Shape>),
     Named(usize),
 }
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scalar {
     Bool,
     Char,
@@ -176,14 +148,12 @@ pub struct Nominal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validate: Option<String>,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug)]
 pub struct Descriptor {
     module: String,
     types: Vec<Nominal>,
-    #[serde(skip)]
     digest: String,
-    #[serde(skip)]
-    validation: Option<std::sync::Arc<validate::Validation>>,
+    validation: Option<validate::Validation>,
 }
 impl Descriptor {
     pub fn module(&self) -> &str {
@@ -209,6 +179,38 @@ impl Descriptor {
     pub fn bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(1u8, &self.module, &self.types)).unwrap()
     }
+
+    /// Reconstitute a descriptor emitted by the build-time lowerer. The bytes
+    /// and digest are pinned by the consumer together in its binary.
+    pub fn embedded(bytes: &'static [u8], digest: &'static str) -> Result<Self, ReadFault> {
+        let invalid = || {
+            error(
+                ErrorKind::Invalid("invalid embedded descriptor"),
+                Span::default(),
+            )
+        };
+        if digest_hex(bytes) != digest {
+            return Err(invalid());
+        }
+        let (version, module, types): (u8, String, Vec<Nominal>) =
+            serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if version != 1 || !matches!(types.first().map(|n| &n.body), Some(Body::Record(_))) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            module,
+            types,
+            digest: digest.into(),
+            validation: None,
+        })
+    }
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -218,13 +220,6 @@ pub struct Document<'s> {
     syntax: SyntaxFile,
     index: read::Index<'s>,
 }
-impl Document<'_> {
-    pub fn projection(&self) -> Value {
-        serde_json::json!({"version": 1, "root": format!("{}.{}", self.schema.module(),self.schema.root()),
-                            "schema_digest": self.schema.digest(), "value": self.value})
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Site<'a>(Item<'a>, NodeId);
 impl<'a> Site<'a> {

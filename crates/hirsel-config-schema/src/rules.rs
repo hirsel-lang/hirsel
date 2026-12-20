@@ -128,7 +128,7 @@ fn open_artifact<'a>(
     if actual.digest() != schema.digest() || actual.bytes() != schema.bytes() {
         return Err("witness describes a different schema".into());
     }
-    if !plan.hooks.iter().map(|h| h.nominal).eq(schema.hooks()) {
+    if !plan.hooks.into_iter().eq(schema.hooks()) {
         return Err("witness validation hooks differ from the schema".into());
     }
     Ok(witness)

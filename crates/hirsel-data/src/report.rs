@@ -1,4 +1,4 @@
-use super::{Edit, ErrorKind, Field, ReadFault, Span};
+use super::{ErrorKind, Field, ReadFault, Span};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +24,6 @@ pub struct Issue {
     pub primary: Origin,
     pub related: Option<Origin>,
     pub hint: Option<String>,
-    /// A spelling repair of the source label, where the candidate is unwritten.
-    pub fix: Option<Edit>,
 }
 
 impl fmt::Display for Issue {
@@ -250,7 +248,6 @@ impl From<ReadFault> for Report {
                 },
                 related: None,
                 hint: None,
-                fix: None,
             }],
             _ => Vec::new(),
         };

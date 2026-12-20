@@ -1,13 +1,12 @@
 //! Internal compiler-to-runtime representation. Counts precede lists so an
 //! engine can reserve each allocation fallibly. The carrier is static UTF-8.
-use super::{Construction, Field, Hook, Node, Plan};
+use super::{Construction, Field, Node, Plan};
 use crate::{
     self as data, Body, Case, Descriptor, Fields, Nominal, Scalar, Shape,
     decoded::{host_memory, storage},
 };
 use hirsel_core_layout::{Encoding, Tag};
 use serde_json::Value;
-use std::fmt::Write;
 
 type Result<T> = std::result::Result<T, data::ReadFault>;
 
@@ -52,32 +51,13 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 }
-struct Writer(String);
-impl Writer {
-    fn word(&mut self, n: u64) {
-        writeln!(self.0, "{n}").unwrap();
-    }
-    fn text(&mut self, s: &str) {
-        self.word(s.len() as u64);
-        self.0.push_str(s);
-    }
-    fn list<T>(&mut self, xs: &[T], write: impl Fn(&T, &mut Self)) {
-        self.word(xs.len() as u64);
-        for x in xs {
-            write(x, self);
-        }
-    }
-}
-
 trait Wire: Sized {
     fn read(r: &mut Reader<'_>) -> Result<Self>;
-    fn write(&self, w: &mut Writer);
 }
 macro_rules! record {
     ($ty:ty { $($field:ident),* }) => {
         impl Wire for $ty {
             fn read(r:&mut Reader<'_>)->Result<Self> { Ok(Self { $($field: Wire::read(r)?),* }) }
-            fn write(&self,w:&mut Writer) { $(self.$field.write(w);)* }
         }
     }
 }
@@ -91,18 +71,12 @@ macro_rules! variants {
                     _=>return Err(malformed()),
                 })
             }
-            fn write(&self,w:&mut Writer) {
-                match self { $(Self::$case $(($arg))? $({$($field),*})? => {
-                    w.word($i); $($arg.write(w);)? $($($field.write(w);)*)?
-                }),* }
-            }
         }
     }
 }
 macro_rules! number {
     ($($t:ty),*) => { $(impl Wire for $t {
         fn read(r:&mut Reader<'_>)->Result<Self> { Self::try_from(r.word()?).map_err(|_| malformed()) }
-        fn write(&self,w:&mut Writer) { w.word(*self as u64); }
     })* }
 }
 number!(u64, u32, usize);
@@ -114,24 +88,15 @@ impl Wire for bool {
             _ => Err(malformed()),
         }
     }
-    fn write(&self, w: &mut Writer) {
-        w.word(u64::from(*self));
-    }
 }
 impl Wire for String {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         r.string()
     }
-    fn write(&self, w: &mut Writer) {
-        w.text(self);
-    }
 }
 impl<T: Wire> Wire for Vec<T> {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         r.list(T::read)
-    }
-    fn write(&self, w: &mut Writer) {
-        w.list(self, T::write);
     }
 }
 impl<T: Wire> Wire for Box<T> {
@@ -142,36 +107,20 @@ impl<T: Wire> Wire for Box<T> {
         // SAFETY: [T; 1] has the size and alignment of its only element.
         Ok(unsafe { Box::from_raw(Box::into_raw(cell).cast::<T>()) })
     }
-    fn write(&self, w: &mut Writer) {
-        (**self).write(w);
-    }
 }
 impl<T: Wire> Wire for Option<T> {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         bool::read(r)?.then(|| T::read(r)).transpose()
-    }
-    fn write(&self, w: &mut Writer) {
-        self.is_some().write(w);
-        if let Some(x) = self {
-            x.write(w);
-        }
     }
 }
 impl<A: Wire, B: Wire> Wire for (A, B) {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         Ok((A::read(r)?, B::read(r)?))
     }
-    fn write(&self, w: &mut Writer) {
-        self.0.write(w);
-        self.1.write(w);
-    }
 }
 impl Wire for Scalar {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         Self::parse(r.text()?).ok_or_else(malformed)
-    }
-    fn write(&self, w: &mut Writer) {
-        w.text(self.name());
     }
 }
 impl Wire for Value {
@@ -183,27 +132,6 @@ impl Wire for Value {
             3 => Self::Array(r.list(Self::read)?),
             _ => return Err(malformed()),
         })
-    }
-    fn write(&self, w: &mut Writer) {
-        match self {
-            Self::Bool(b) => {
-                w.word(0);
-                b.write(w);
-            }
-            Self::Number(n) => {
-                w.word(1);
-                w.word(n.as_i64().unwrap() as u64);
-            }
-            Self::String(s) => {
-                w.word(2);
-                w.text(s);
-            }
-            Self::Array(a) => {
-                w.word(3);
-                a.write(w);
-            }
-            _ => unreachable!("schema admits scalar defaults only"),
-        }
     }
 }
 record!(Nominal {
@@ -221,22 +149,39 @@ record!(data::Field {
 variants!(Body {0=>Record(fields),1=>Sum(cases)});
 variants!(Fields {0=>Labelled(fields),1=>Positional(shapes)});
 variants!(Shape {0=>Scalar(scalar),1=>Unit,2=>List(item),3=>Map(item),4=>Option(item),5=>Tuple(fields),6=>Named(index)});
-record!(Plan {
-    nodes,
-    result,
-    hooks
-});
-record!(Hook {
-    nominal,
-    value,
-    check
-});
-record!(Node {
-    size,
-    logical,
-    align,
-    body
-});
+impl Wire for Node {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let size = r.word()?;
+        let _logical = r.word()?;
+        let align = r.word()?;
+        // Only report records, cases and lists need traversal on the host.
+        let body = match r.word()? {
+            0 | 2 => Construction::Leaf,
+            1 => {
+                Scalar::read(r)?;
+                Construction::Leaf
+            }
+            3 => {
+                let item = usize::read(r)?;
+                let _graph = bool::read(r)?;
+                Construction::List { item }
+            }
+            4 => {
+                let _item = usize::read(r)?;
+                let (_stride, _align, _meta, _key, _value) =
+                    (r.word()?, r.word()?, r.word()?, r.word()?, r.word()?);
+                Construction::Leaf
+            }
+            5 => Construction::Record(Vec::read(r)?),
+            6 => Construction::Sum {
+                tag: Option::read(r)?,
+                cases: Vec::read(r)?,
+            },
+            _ => return Err(malformed()),
+        };
+        Ok(Self { size, align, body })
+    }
+}
 record!(Field { offset, name, node });
 record!(Tag {
     offset,
@@ -244,20 +189,6 @@ record!(Tag {
     encoding
 });
 variants!(Encoding {0=>Direct,1=>Niche {dataful,first,last,start}});
-variants!(Construction {
-    0=>Unit,1=>Scalar(scalar),2=>Text,3=>List{item,graph},
-    4=>Map{item,stride,align,meta,key,value},5=>Record(fields),6=>Sum{tag,cases}
-});
-
-pub(super) fn encode(schema: &Descriptor, plan: &Plan) -> Vec<u8> {
-    let mut w = Writer(String::new());
-    w.text(std::str::from_utf8(&schema.bytes()).unwrap());
-    w.text(schema.digest());
-    w.text(schema.module());
-    schema.types.write(&mut w);
-    plan.write(&mut w);
-    w.0.into_bytes()
-}
 pub(super) fn open(bytes: &[u8]) -> Result<(Descriptor, Plan)> {
     let mut r = Reader(std::str::from_utf8(bytes).map_err(|_| malformed())?);
     let _canonical = r.text()?;
@@ -267,7 +198,16 @@ pub(super) fn open(bytes: &[u8]) -> Result<(Descriptor, Plan)> {
         types: Vec::read(&mut r)?,
         validation: None,
     };
-    let plan = Plan::read(&mut r)?;
+    let plan = Plan {
+        nodes: Vec::read(&mut r)?,
+        result: usize::read(&mut r)?,
+        hooks: r.list(|r| {
+            let nominal = usize::read(r)?;
+            let _value = usize::read(r)?;
+            let _check = usize::read(r)?;
+            Ok(nominal)
+        })?,
+    };
     if !r.0.is_empty() {
         return Err(malformed());
     }

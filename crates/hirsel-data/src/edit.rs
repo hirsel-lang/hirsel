@@ -61,81 +61,15 @@ impl Document<'_> {
     pub fn at(&self, path: &[PathPart]) -> Option<&Value> {
         lookup(&self.index, &self.value, path).map(|(_, v)| v)
     }
-    #[cfg(test)]
-    pub(crate) fn origin(&self, path: &[PathPart]) -> Option<Origin> {
-        Some(lookup(&self.index, &self.value, path)?.0.origin)
-    }
-    #[cfg(test)]
-    pub(crate) fn key_origin(&self, path: &[PathPart]) -> Option<Origin> {
-        lookup(&self.index, &self.value, path)?.0.key
-    }
     pub fn literal_span(&self, path: &[PathPart]) -> Option<Span> {
         let index = lookup(&self.index, &self.value, path)?.0;
-        index.written().then_some(index.origin.span)
+        index.written().then_some(index.span)
     }
     pub fn literal(&self, path: &[PathPart]) -> Option<&str> {
         let span = self.literal_span(path)?;
         self.syntax
             .source
             .get(span.start as usize..span.end as usize)
-    }
-
-    /// Remove one pair and its separator. Refuse when comments between the
-    /// adjacent pairs make ownership ambiguous.
-    pub fn remove_key(
-        &self,
-        path: &[PathPart],
-        key: &str,
-        limits: Limits,
-    ) -> Result<Option<Edit>, Report> {
-        let (index, values) = lookup(&self.index, &self.value, path)
-            .filter(|(i, _)| i.map)
-            .ok_or_else(|| error(ErrorKind::Invalid("expected map"), Span::default()))?;
-        let Some(pos) = values
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|pair| pair[0].as_str() == Some(key))
-        else {
-            return Ok(None);
-        };
-        let span = index.origin.span;
-        let item = self.syntax.item();
-        let array = (0..item.tree.nodes.len() as u32)
-            .map(|i| Site(item, NodeId(i)))
-            .find(|n| n.span() == span && n.kind() == NodeKind::Array)
-            .ok_or_else(|| error(ErrorKind::Invalid("expected map literal"), span))?;
-        let pairs: Vec<_> = array.kids().map(|n| n.span()).collect();
-        let current = pairs[pos];
-        let left = pos.checked_sub(1).map_or(span.start + 1, |i| pairs[i].end);
-        let right = pairs.get(pos + 1).map_or(span.end - 1, |s| s.start);
-        if self.has_comment(left, right) {
-            return Err(array.error("ambiguous comment attachment").into());
-        }
-        let source = &self.syntax.source;
-        let comma = source[current.end as usize..right as usize].find(',');
-        let removed = match comma {
-            Some(i) => Span {
-                start: current.start,
-                end: current.end + i as u32 + 1,
-            },
-            None if pos > 0 => Span {
-                start: left,
-                end: current.end,
-            },
-            None => current,
-        };
-        let edit = Edit {
-            span: removed,
-            replacement: String::new(),
-        };
-        let candidate = decode(edit.apply(source).as_bytes(), &[self.schema], limits)?;
-        let mut expected = values.clone();
-        expected.as_array_mut().unwrap().remove(pos);
-        if candidate.at(path) != Some(&expected) {
-            return Err(array.error("removal changed siblings").into());
-        }
-        Ok(Some(edit))
     }
 
     /// Parse the splice and check that only the selected value changed. Return
@@ -148,7 +82,7 @@ impl Document<'_> {
     ) -> Result<Option<Edit>, Report> {
         let (index, old) = lookup(&self.index, &self.value, path)
             .ok_or_else(|| error(ErrorKind::Invalid("unknown edit path"), Span::default()))?;
-        let span = index.origin.span;
+        let span = index.span;
         if !index.written() {
             return Err(error(ErrorKind::Invalid("expected written literal"), span).into());
         }
@@ -169,7 +103,7 @@ impl Document<'_> {
                 + u32::try_from(literal.len())
                     .map_err(|_| error(ErrorKind::Limit("input bytes"), span))?,
         };
-        if changed.origin.span != supplied {
+        if changed.span != supplied {
             return Err(error(
                 ErrorKind::Invalid("expected one complete replacement literal"),
                 span,
@@ -200,7 +134,7 @@ impl Document<'_> {
     ) -> Result<Option<Edit>, Report> {
         let (index, value) = lookup(&self.index, &self.value, path)
             .ok_or_else(|| error(ErrorKind::Invalid("unknown edit path"), Span::default()))?;
-        let span = index.origin.span;
+        let span = index.span;
         if lookup(index, value, std::slice::from_ref(&part))
             .is_some_and(|(child, _)| child.written())
         {
@@ -334,7 +268,7 @@ impl Document<'_> {
         }
         let (inserted, _) = lookup(parent, after, std::slice::from_ref(&part))
             .ok_or_else(|| node.error("invalid insertion"))?;
-        let inner = inserted.origin.span;
+        let inner = inserted.span;
         if &candidate.syntax.source[inner.start as usize..inner.end as usize] != literal {
             return Err(node.error("expected one complete inserted literal").into());
         }

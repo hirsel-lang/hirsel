@@ -6,7 +6,7 @@ mod vector;
 pub use vector::{compose as vector_package, compose_static as vector_static_package};
 
 pub use hirsel_core_layout::{COMPUTE_WIRE_BYTES_DEFAULT, COMPUTE_WIRE_BYTES_MAX};
-pub use hirsel_data::{Descriptor, Document, Edit, Limits, PathPart, SchemaLimits, decode, quote};
+pub use hirsel_data::{Descriptor, Document, Edit, Limits, PathPart, decode, quote};
 use serde_json::Value;
 #[cfg(test)]
 hirsel_guard::install!();
@@ -139,26 +139,6 @@ pub fn read_file<T: Config>(path: &std::path::Path) -> Result<T, Box<dyn std::er
     let bytes = read_bounded(std::fs::File::open(path)?)?;
     T::read(&bytes, Limits::default())
         .map_err(|report| std::io::Error::other(report.render(Some(path), &bytes)).into())
-}
-
-pub fn export(
-    path: &std::path::Path,
-    roots: &[&Descriptor],
-    out: impl std::io::Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = read_bounded(std::fs::File::open(path)?)?;
-    let document = hirsel_data::decode(&bytes, roots, Limits::default())
-        .map_err(|report| std::io::Error::other(report.render(Some(path), &bytes)))?;
-    write_projection(document, out)
-}
-
-fn write_projection(
-    document: Document<'_>,
-    mut out: impl std::io::Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    serde_json::to_writer(&mut out, &document.projection())?;
-    out.write_all(b"\n")?;
-    Ok(())
 }
 
 pub fn pre_read_min_hirsel(bytes: &[u8]) -> Option<(bool, [Option<String>; 3])> {

@@ -167,7 +167,7 @@ impl<'a> Place<'a> {
         cap: usize,
         read: fn(Self, &mut Children<'a>) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let Construction::List { item, .. } = self.row.body else {
+        let Construction::List { item } = self.row.body else {
             return Err(invalid());
         };
         let row = self.plan.nodes.get(item).ok_or_else(invalid)?;
@@ -234,7 +234,6 @@ impl<'a> Place<'a> {
                 _ => return Err(invalid()),
             },
             hint: None,
-            fix: None,
         })
     }
 }
