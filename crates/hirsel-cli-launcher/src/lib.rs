@@ -1,40 +1,60 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+#[cfg(test)]
 #[macro_use(println, eprintln)]
 extern crate hirsel_guard;
 
+#[cfg(test)]
 mod finite;
 
+#[cfg(test)]
 mod checked_file;
+#[cfg(test)]
 mod child_env;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
 mod packed_writer;
-#[doc(hidden)]
-pub use packed_writer::run_packed_writer;
+#[cfg(test)]
+use packed_writer::run_packed_writer;
+#[cfg(test)]
 pub mod describe;
+#[cfg(test)]
 pub mod dev_telemetry;
+#[cfg(test)]
 pub mod driver_release;
+#[cfg(test)]
 pub mod fd_message;
+#[cfg(test)]
 pub mod host;
+#[cfg(test)]
 mod launch_config;
+#[cfg(test)]
 pub mod launch_settings;
+#[cfg(test)]
 pub mod launcher;
 pub mod native_kit {
     pub mod installed;
     #[cfg(test)]
     pub mod operation;
 }
+#[cfg(test)]
 pub mod operator;
+#[cfg(test)]
 pub mod operator_cli;
+#[cfg(test)]
 pub mod sealed_store;
 #[cfg(test)]
 mod secret_cli;
+#[cfg(test)]
 pub mod tape_cli;
+#[cfg(test)]
 pub mod toolchain;
 
+#[cfg(test)]
 use hirsel_core_ids::encoding;
+#[cfg(test)]
 use std::io;
 
 #[cfg(test)]
@@ -46,7 +66,7 @@ pub(crate) fn install_settings_validator() {
     unsafe { __hirsel_settings_bind() };
 }
 
-#[cfg(any(test, feature = "host-test-fixtures"))]
+#[cfg(test)]
 fn dev_test_driver() -> Option<std::path::PathBuf> {
     let driver = std::env::var_os("HIRSEL_DEV_TEST_DRIVER")?;
     Some(
@@ -60,28 +80,27 @@ fn dev_test_driver() -> Option<std::path::PathBuf> {
     )
 }
 
-pub fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
-    #[cfg(any(test, feature = "host-test-fixtures"))]
-    {
-        static FIXTURE: std::sync::Once = std::sync::Once::new();
-        FIXTURE.call_once(|| {
-            if let Some(compiler) = dev_test_driver() {
-                hirsel_compiler::plans::install(
-                    hirsel_compiler::plans::Plans::installed(&compiler)
-                        .expect("plans beside HIRSEL_DEV_TEST_DRIVER"),
-                );
-            }
-        });
-    }
+#[cfg(test)]
+fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    static FIXTURE: std::sync::Once = std::sync::Once::new();
+    FIXTURE.call_once(|| {
+        if let Some(compiler) = dev_test_driver() {
+            hirsel_compiler::plans::install(
+                hirsel_compiler::plans::Plans::installed(&compiler)
+                    .expect("plans beside HIRSEL_DEV_TEST_DRIVER"),
+            );
+        }
+    });
     hirsel_compiler::plans::run(name, input)
 }
 
-pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+#[cfg(test)]
+fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
     packed_place_with(verb, &[], input)
 }
 
-/// [`packed_place`] with the arguments `extra` after `verb`.
-pub fn packed_place_with(
+#[cfg(test)]
+fn packed_place_with(
     verb: &'static str,
     extra: &[&str],
     input: Vec<u8>,
@@ -89,27 +108,25 @@ pub fn packed_place_with(
     packed_place_stream(verb, extra, move |out| out.write_all(&input))
 }
 
-/// Streaming variant of [`packed_place_with`] that writes directly to the child stdin pipe.
-pub fn packed_place_stream(
+#[cfg(test)]
+fn packed_place_stream(
     verb: &'static str,
     extra: &[&str],
     write: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send,
 ) -> Result<Vec<u8>, String> {
-    #[cfg(any(test, feature = "host-test-fixtures"))]
-    {
-        static FIXTURE: std::sync::Once = std::sync::Once::new();
-        FIXTURE.call_once(|| {
-            if let Some(compiler) = dev_test_driver() {
-                hirsel_compiler::plans::install_packed_place(
-                    hirsel_compiler::plans::Plans::packed_place(&compiler)
-                        .expect("hirsel-packed-place beside HIRSEL_DEV_TEST_DRIVER"),
-                );
-            }
-        });
-    }
+    static FIXTURE: std::sync::Once = std::sync::Once::new();
+    FIXTURE.call_once(|| {
+        if let Some(compiler) = dev_test_driver() {
+            hirsel_compiler::plans::install_packed_place(
+                hirsel_compiler::plans::Plans::packed_place(&compiler)
+                    .expect("hirsel-packed-place beside HIRSEL_DEV_TEST_DRIVER"),
+            );
+        }
+    });
     hirsel_compiler::plans::packed_place_stream(verb, extra, write)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AwsEndpointClass {
     Aws,
@@ -117,6 +134,7 @@ pub(crate) enum AwsEndpointClass {
     Refused,
 }
 
+#[cfg(test)]
 pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result<AwsEndpointClass> {
     let facts = encoding::encode_fixed(&(endpoint, aws_region))?;
     let bytes = crate::plan("aws-endpoint", facts).map_err(io::Error::other)?;
@@ -128,6 +146,7 @@ pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_child_network_settings(
     command: &mut std::process::Command,
     scratch: &std::path::Path,
@@ -149,6 +168,7 @@ pub(crate) fn apply_child_network_settings(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn write_child_network_settings(
     scratch: &std::path::Path,
     inherited: Option<&std::ffi::OsStr>,
@@ -213,6 +233,7 @@ pub(crate) fn write_child_network_settings(
     Ok(path)
 }
 
+#[cfg(test)]
 pub(crate) mod fleet_settings {
     use hirsel_core_ids::encoding;
     use std::env;
@@ -279,34 +300,18 @@ pub(crate) mod fleet_settings {
     }
 }
 
-pub mod sizing {
-    use hirsel_core_ids::encoding;
-    use serde_json::Value;
-
-    pub struct Evidence {
-        pub json: Value,
-        pub lines: Vec<String>,
-        pub root_limit: Option<u64>,
-    }
-
-    type Error = Box<dyn std::error::Error>;
-
-    pub fn read(raw: &[u8]) -> Result<Evidence, Error> {
-        let bytes = crate::plan("sizing-evidence", raw.to_vec())
-            .map_err(|error| -> Error { error.into() })?;
-        match bytes.split_first() {
-            Some((0, payload)) => {
-                let (json_text, lines, root_limit): (String, Vec<String>, Option<u64>) =
-                    encoding::read_fixed(payload)?;
-                Ok(Evidence {
-                    json: serde_json::from_str(&json_text)?,
-                    lines,
-                    root_limit,
-                })
-            }
-            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
-            _ => Err("invalid sizing evidence result".into()),
+#[cfg(test)]
+fn sizing_root_limit(raw: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let bytes = plan("sizing-evidence", raw.to_vec())?;
+    match bytes.split_first() {
+        Some((0, payload)) => {
+            let (json, _, root_limit): (String, Vec<String>, Option<u64>) =
+                encoding::read_fixed(payload)?;
+            serde_json::from_str::<serde_json::Value>(&json)?;
+            Ok(root_limit)
         }
+        Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
+        _ => Err("invalid sizing evidence result".into()),
     }
 }
 

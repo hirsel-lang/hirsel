@@ -147,7 +147,7 @@ fn declared_front_admission() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let store = fs::File::open(work).unwrap();
     let mut ingress = dev::DevIngress::start(Some(&host), work, None).unwrap();
-    let timing = crate::launch_settings::DevTiming::resolve(&mut Default::default(), None).unwrap();
+    let timing = crate::launch_settings::DevTiming::defaults().unwrap();
     let mut open = || {
         dev::open(
             Command::new(&child),
@@ -157,12 +157,10 @@ fn declared_front_admission() {
             store.as_raw_fd(),
             |_| Ok(()),
             timing,
-            None,
-            || false,
         )
         .unwrap()
     };
-    let Open::Ready(active, _) = open() else {
+    let Open::Ready(active) = open() else {
         panic!("Front attachment failed")
     };
     let request = |target: &str| {
@@ -203,7 +201,7 @@ fn declared_front_admission() {
     drop((held, active));
 
     declare(10_000);
-    let Open::Ready(_large, _) = open() else {
+    let Open::Ready(_large) = open() else {
         panic!("the 10,000-seat Front did not fit the host root")
     };
     expect_session(&mut request("/large"), 1);

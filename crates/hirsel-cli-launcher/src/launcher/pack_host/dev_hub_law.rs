@@ -121,7 +121,6 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
     .unwrap();
     let dir = artifacts.path();
     let sources = fixture_sources(dir);
-    let compiler = crate::fixtures::identity_for_test();
     // The local compiler store holds the checked cursor receipt for each
     // published recipe. The exchangeable code store never grants this right.
     let compiler_store = std::env::var_os("HIRSEL_CACHE_DIR")
@@ -221,7 +220,6 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
     }
     HostPool::scope(2, POOL_BYTES, move |pool| {
         let mut host = Host {
-            compiler,
             pool,
             workspace: WorkspacePool::new(WorkspaceSettings::DEFAULT),
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),

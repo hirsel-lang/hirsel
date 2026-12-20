@@ -663,7 +663,6 @@ impl HostPolicy {
         ]
     }
 }
-#[cfg(any(test, feature = "host-test-fixtures"))]
 impl Default for HostPolicy {
     fn default() -> Self {
         Self::resolve(&mut Assignments::default(), None).unwrap()
@@ -672,7 +671,6 @@ impl Default for HostPolicy {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DevTiming {
-    pub rescan: Duration,
     pub poll: Duration,
     pub stop_grace: Duration,
     pub ready: Duration,
@@ -680,28 +678,17 @@ pub struct DevTiming {
 }
 
 impl DevTiming {
-    pub fn resolve(
-        assignments: &mut Assignments,
-        file: Option<&hirsel_config_schema::host_v1::DevSettings>,
-    ) -> Result<Self, String> {
-        let timeline = merge(
-            DEV_DESK_TIMELINE_BYTES.key,
-            assignments.number(DEV_DESK_TIMELINE_BYTES)?,
-            file.and_then(|dev| dev.desk.as_ref())
-                .and_then(|desk| desk.timeline_bytes),
-        )?;
-        let desk_timeline_bytes =
-            DEV_DESK_TIMELINE_BYTES.check(timeline.or(DEV_DESK_TIMELINE_BYTES.default).unwrap())?;
-        let mut time = |field: Number, value| {
-            let explicit = merge(field.key, assignments.number(field)?, value)?;
-            duration(field, explicit.or(field.default).unwrap())
-        };
+    pub fn defaults() -> Result<Self, String> {
+        let time = |field: Number| duration(field, field.default.expect("dev timing default"));
         Ok(Self {
-            rescan: time(DEV_RESCAN, file.and_then(|dev| dev.rescan))?,
-            poll: time(DEV_POLL, file.and_then(|dev| dev.poll))?,
-            stop_grace: time(DEV_STOP_GRACE, file.and_then(|dev| dev.stop_grace))?,
-            ready: time(DEV_READY, file.and_then(|dev| dev.ready))?,
-            desk_timeline_bytes,
+            poll: time(DEV_POLL)?,
+            stop_grace: time(DEV_STOP_GRACE)?,
+            ready: time(DEV_READY)?,
+            desk_timeline_bytes: DEV_DESK_TIMELINE_BYTES.check(
+                DEV_DESK_TIMELINE_BYTES
+                    .default
+                    .expect("desk timeline default"),
+            )?,
         })
     }
 }

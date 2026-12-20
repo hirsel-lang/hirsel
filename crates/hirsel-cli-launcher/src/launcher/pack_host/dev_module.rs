@@ -6,7 +6,6 @@ use crate::launcher::{Artifact, Image, PackedRelease, sealed};
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::limits;
 
-use hirsel_core_ids::CompilerIdentity;
 use hirsel_core_layout::driver_abi::release::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use std::io::Read;
 use std::path::Path;
@@ -18,7 +17,7 @@ use std::path::Path;
 const DRIVER_RELEASE_HOLD: &str = "a driver release is admitted only with its installed provider's evidence and the operator's approval";
 
 /// The driver release recipe stored at `root`, if the recipe there is one.
-pub fn driver_release(
+fn driver_release(
     code: &Path,
     root: ContentHash,
 ) -> Option<Result<Box<DriverReleaseRecipe>, String>> {
@@ -49,15 +48,10 @@ pub struct DevAdmission {
     services: hirsel_host_tools::launch::Services,
     sealed: Vec<sealed::Entry>,
     recipe: hirsel_mod::ServingRecipe,
-    target: String,
 }
 
 impl DevAdmission {
-    pub fn check(
-        _identity: CompilerIdentity,
-        code: PathBuf,
-        hash: ContentHash,
-    ) -> Result<Self, String> {
+    pub fn check(code: PathBuf, hash: ContentHash) -> Result<Self, String> {
         let object = CodeStore::new(&code)
             .open(ObjectKind::Recipe, hash)
             .map_err(|e| format!("recipe: {e}"))?;
@@ -91,7 +85,6 @@ impl DevAdmission {
             services,
             sealed,
             recipe,
-            target: release.plan.target,
         })
     }
 }
@@ -131,10 +124,6 @@ impl DevDriverAdmission {
             recipe,
             vouched,
         })
-    }
-
-    pub fn recipe(&self) -> &DriverReleaseRecipe {
-        &self.recipe
     }
 }
 
@@ -200,7 +189,7 @@ impl DevModule {
     pub fn bind(
         self,
         admission: DevAdmission,
-    ) -> Result<(Image, hirsel_mod::ServingRecipe, String), String> {
+    ) -> Result<(Image, hirsel_mod::ServingRecipe), String> {
         if self.root != admission.root.hash {
             return Err("the module names another release".into());
         }
@@ -223,6 +212,6 @@ impl DevModule {
             edge: None,
             env: None,
         };
-        Ok((image, admission.recipe, admission.target))
+        Ok((image, admission.recipe))
     }
 }

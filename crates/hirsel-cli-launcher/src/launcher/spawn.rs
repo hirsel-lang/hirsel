@@ -851,11 +851,7 @@ pub(super) fn spawn_child(
     let null = File::options().read(true).write(true).open("/dev/null")?;
     let stdin = input.as_ref().unwrap_or(&null);
     let stdout = answer.as_ref().map_or(&null, |(out, _)| out);
-    #[cfg(test)]
-    let edge = stderr.is_some();
-    #[cfg(not(test))]
-    let edge = image.edge.is_some();
-    let (stderr_tail, stderr_write) = if edge {
+    let (stderr_tail, stderr_write) = if stderr.is_some() {
         (None, None)
     } else {
         let (tail, write) = super::stderr_tail::StderrTail::pipe(poll)?;
@@ -863,10 +859,7 @@ pub(super) fn spawn_child(
     };
     let stderr_fd = match &stderr_write {
         Some(write) => write.as_raw_fd(),
-        #[cfg(test)]
         None => stderr.unwrap_or(&null).as_raw_fd(),
-        #[cfg(not(test))]
-        None => libc::STDERR_FILENO,
     };
     for (source_fd, target) in [
         (stdin.as_raw_fd(), Application::Stdin),

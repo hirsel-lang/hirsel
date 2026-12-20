@@ -27,8 +27,8 @@ use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::driver_abi::inventory::GrantSlot;
 use hirsel_rt_host::driver_host::{
     Admitted, CustodyError, Designation, ExecutionId, HostTypes, InputClass, InstalledProvider,
-    LaunchCell, LaunchOutcome, NotStarted, Pins, ProviderTable, ReleaseId, RootControl, Seat,
-    SelectError, StoreOpener, StoreRefusal, StoreRequest, acquire, open_store, run_launch,
+    LaunchCell, LaunchOutcome, NotStarted, Pins, ProviderTable, ReleaseId, RootControl,
+    SelectError, acquire, run_launch,
 };
 
 /// The operator's approval of one driver release. It comes from the operator's
@@ -253,18 +253,6 @@ impl Session<'_> {
         self.table
             .attenuate(self.execution, word, input, keep)
             .map_err(CustodyError::at_guest)
-    }
-
-    /// Open the Store a selected operation requests through [`open_store`]:
-    /// Seat backing needs the inherited Seat for exactly that operation and
-    /// Store, and never falls back to the directory.
-    pub fn open_store<O: StoreOpener>(
-        &self,
-        request: StoreRequest<'_>,
-        seat: Option<Seat>,
-        opener: &mut O,
-    ) -> Result<O::Store, StoreRefusal> {
-        open_store(request, seat, opener)
     }
 }
 

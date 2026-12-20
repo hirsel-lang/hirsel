@@ -14,7 +14,7 @@ pub(super) fn spawn(
     image: &Image,
     packed: &super::super::PackedRelease,
     pack_host: Option<&Path>,
-    #[cfg(test)] stderr: Option<&File>,
+    stderr: Option<&File>,
 ) -> io::Result<(StartOutcome, PreparedChild)> {
     let Mode::Prepare(attempt, export, fates) = &launch.mode else {
         unreachable!("Packed Prepare is a Prepare launch");
@@ -50,11 +50,7 @@ pub(super) fn spawn(
     input.write_all(fates)?;
     input.rewind()?;
     let null = File::options().write(true).open("/dev/null")?;
-    #[cfg(test)]
-    let stderr_override = stderr;
-    #[cfg(not(test))]
-    let stderr_override: Option<&File> = None;
-    let (stderr_tail, stderr_write) = if stderr_override.is_some() {
+    let (stderr_tail, stderr_write) = if stderr.is_some() {
         (None, None)
     } else {
         let (tail, write) = super::super::stderr_tail::StderrTail::pipe(poll)?;
@@ -62,7 +58,7 @@ pub(super) fn spawn(
     };
     let stderr_fd = match &stderr_write {
         Some(write) => write.as_raw_fd(),
-        None => stderr_override.unwrap_or(&null).as_raw_fd(),
+        None => stderr.unwrap_or(&null).as_raw_fd(),
     };
     let mut slots = vec![
         (above_launch_slots(input.as_raw_fd())?, PackedPrepare::Stdin),

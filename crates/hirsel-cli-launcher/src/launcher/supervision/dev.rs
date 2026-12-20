@@ -1,9 +1,9 @@
 use super::{Child, ChildSupervisor, HostReply, Process, spawn};
 
 impl Process {
-    pub(super) fn drain_dev_trace(&mut self, ended: bool) {
+    pub(super) fn drain_dev_trace(&mut self) {
         if let Some(spawn::ChildTelemetry::Dev(reader)) = &mut self.telemetry
-            && let Err(error) = reader.drain(ended)
+            && let Err(error) = reader.drain()
         {
             self.telemetry = None;
             eprintln!("hirsel dev: telemetry reader stopped: {error}");
@@ -12,14 +12,6 @@ impl Process {
 }
 
 impl ChildSupervisor {
-    pub(in crate::launcher) fn drain_dev_trace(&mut self) {
-        for kept in self.children.values_mut() {
-            if let Some(process) = &mut kept.process {
-                process.drain_dev_trace(false);
-            }
-        }
-    }
-
     /// The directory of the Place `child` keeps its Store in, while it runs.
     pub(in crate::launcher) fn store_of(&self, child: &Child) -> Option<std::path::PathBuf> {
         let &(place, incarnation) = self.child_place.get(child)?;

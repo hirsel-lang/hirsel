@@ -15,7 +15,7 @@ pub(super) fn spawn_packed_inspection(
     n_place: u64,
     packed: &super::super::PackedRelease,
     pack_host: Option<&Path>,
-    #[cfg(test)] stderr: Option<&File>,
+    stderr: Option<&File>,
 ) -> io::Result<(StartOutcome, PreparedChild)> {
     let program = match pack_host {
         Some(path) => path.to_path_buf(),
@@ -42,11 +42,7 @@ pub(super) fn spawn_packed_inspection(
         .arg(&packed.module)
         .arg(n_place.to_string());
     let out = tempfile::tempfile()?;
-    #[cfg(test)]
-    let stderr_override = stderr;
-    #[cfg(not(test))]
-    let stderr_override: Option<&File> = None;
-    let (stderr_tail, stderr_write) = if stderr_override.is_some() {
+    let (stderr_tail, stderr_write) = if stderr.is_some() {
         (None, None)
     } else {
         let (tail, write) = super::super::stderr_tail::StderrTail::pipe(poll)?;
@@ -54,7 +50,7 @@ pub(super) fn spawn_packed_inspection(
     };
     let stderr_fd = match &stderr_write {
         Some(write) => write.as_raw_fd(),
-        None => stderr_override.unwrap_or(&null).as_raw_fd(),
+        None => stderr.unwrap_or(&null).as_raw_fd(),
     };
     let slots = vec![
         (

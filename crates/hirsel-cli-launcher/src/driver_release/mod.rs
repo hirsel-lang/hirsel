@@ -66,10 +66,7 @@ pub use boundary::{
     Approval, DriverBoundary, DriverGuest, Invocation, LaunchRefusal, Launched, Session, Start,
     Supply, Target,
 };
-pub use installed::{
-    AdmittedDriver, DriverAuthority, DriverRefusal, Installation, PROVIDER_EVIDENCE_DOMAIN,
-    provider_evidence,
-};
+pub use installed::{AdmittedDriver, DriverAuthority, DriverRefusal, Installation};
 pub use linked::{ImageRefusal, ServedRoots, image_inventory};
 
 #[cfg(test)]

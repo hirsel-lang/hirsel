@@ -5,10 +5,8 @@ pub mod front;
 #[cfg(test)]
 mod front_law;
 pub use admitted::dev_pack_service_refusal;
-mod describe;
 mod notices;
 pub(crate) mod packed_place;
-pub use describe::inspect_packed_place;
 use notices::Board;
 #[cfg(test)]
 use notices::NoticesStalled;
@@ -90,9 +88,7 @@ impl super::Image {
 }
 
 mod dev_module;
-pub use dev_module::{
-    DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule, driver_release,
-};
+pub use dev_module::{DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule};
 
 pub(super) const ORDER_FD: RawFd = 3;
 
@@ -212,7 +208,6 @@ struct AdmittedCache {
 }
 
 struct Host<'a> {
-    compiler: hirsel_core_ids::CompilerIdentity,
     pool: &'a HostPool,
     workspace: Arc<WorkspacePool>,
     installer: &'static hirsel_pack::ServingInstaller,
@@ -231,10 +226,10 @@ impl Host<'_> {
         module: &std::path::Path,
         digest: ContentHash,
     ) -> Result<Installed<'code>, Error> {
-        let (admitted, source) =
-            self.admitted
-                .releases
-                .get_or_load(self.compiler, code, root, decoded_bytes)?;
+        let (admitted, source) = self
+            .admitted
+            .releases
+            .get_or_load(code, root, decoded_bytes)?;
         let install = |refusal| format!("install: {refusal:?}");
         let (image, live) =
             match PackedImage::live(self.installer, &admitted.recipe, digest).map_err(install)? {

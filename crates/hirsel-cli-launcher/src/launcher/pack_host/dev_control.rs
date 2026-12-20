@@ -1,6 +1,5 @@
 //! Host end of the development issuer control socketpair (`HUB_PLACES_RIGHT` side 2).
 //! Per handle: one-slot desired-state mailbox and one-slot ack over fixed LE u64 tuples.
-#![cfg_attr(not(test), allow(dead_code))]
 
 mod relay;
 pub(super) use relay::Relay;

@@ -80,7 +80,6 @@ fn unread_notices_close_the_host_instead_of_hanging() {
     };
     let closed = HostPool::scope(2, POOL_BYTES, |pool| {
         let mut host = Host {
-            compiler: crate::fixtures::identity_for_test(),
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
@@ -243,7 +242,6 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             .coreir
     };
     let root = build_module(&code, &module);
-    let compiler = crate::fixtures::identity_for_test();
     let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let n_place = admit_packed(&code, listed(&code, root), decoded_limit)
         .unwrap()
@@ -274,7 +272,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         let root = build_module(&broken, &product);
         fs::write(sources.join("main.hirsel"), original).unwrap();
         let original = DevModule::open(module.clone()).unwrap();
-        let admit = || DevAdmission::check(compiler, code.clone(), original.root()).unwrap();
+        let admit = || DevAdmission::check(code.clone(), original.root()).unwrap();
         let other = DevModule::open(product.clone()).unwrap();
         assert_ne!(other.root(), original.root());
         assert_eq!(
@@ -282,7 +280,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             "the module names another release"
         );
         let checked = admit();
-        let (image, serving, _) = original.bind(checked).unwrap();
+        let (image, serving) = original.bind(checked).unwrap();
         assert_eq!(image.recipe, Some(serving.root.0));
         assert_eq!(
             image.digest,
@@ -397,7 +395,6 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         let installer = start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES)
         .unwrap();
         let mut host = Host {
-            compiler,
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer,

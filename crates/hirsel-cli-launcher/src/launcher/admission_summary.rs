@@ -25,8 +25,9 @@ pub(super) fn summary(
         ..Summary::default()
     };
     if let Some(raw) = &recipe.launch.sizing {
-        let evidence = crate::sizing::read(raw).map_err(|e| Failure::Invalid(e.to_string()))?;
-        if let Some(root) = evidence.root_limit
+        let root_limit =
+            crate::sizing_root_limit(raw).map_err(|e| Failure::Invalid(e.to_string()))?;
+        if let Some(root) = root_limit
             && root != recipe.launch.root_limit
         {
             return Err(Failure::Invalid(format!(

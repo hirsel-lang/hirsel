@@ -147,12 +147,12 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                     let mut wrong = digest;
                     wrong.0[0] ^= 1;
                     assert!(
-                        s.describe(&module_bytes, wrong, N_PLACE, None)
+                        s.describe(&module_bytes, wrong, N_PLACE)
                             .unwrap_err()
                             .contains("does not match")
                     );
                     assert_eq!(
-                        s.describe(&module_bytes, digest, N_PLACE, None)?.stdout,
+                        s.describe(&module_bytes, digest, N_PLACE)?.stdout,
                         describe_bytes
                     );
                     Ok(())

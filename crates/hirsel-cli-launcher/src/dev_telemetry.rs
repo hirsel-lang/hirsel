@@ -1,6 +1,6 @@
 use hirsel_core_ids::{hex, launch::TELEMETRY_SINK_ENV};
 use hirsel_rt_kernel::telemetry::{self, Config, Mapping, Record};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const CONFIG: Config = Config {
@@ -51,7 +50,7 @@ const ADMISSION_REASONS: [&str; 6] = [
 ];
 type AdmissionCounts = [u64; ADMISSION_TRANSPORTS.len() * ADMISSION_REASONS.len()];
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Row {
     pub source: u64,
     pub kind: String,
@@ -109,20 +108,9 @@ impl Row {
         }
         line
     }
-
-    pub fn json(&self) -> Value {
-        json!({
-            "source":self.source.to_string(), "kind":self.kind, "name":self.name,
-            "failed":self.failed, "stamp_ns":self.stamp_ns.to_string(),
-            "start_ns":self.start_ns.map(|n| n.to_string()),
-            "duration_ns":self.duration().map(|n| n.to_string()),
-            "span":self.span.map(|n| format!("{n:016x}")), "trace":self.trace,
-            "parent":self.parent.map(|n| format!("{n:016x}")), "fields":self.fields,
-        })
-    }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct Snapshot {
     session: String,
     through: u64,
@@ -136,16 +124,14 @@ pub struct Session(Arc<SessionState>);
 struct SessionState {
     file: PathBuf,
     place: String,
-    json: bool,
     snapshot: Mutex<Snapshot>,
 }
 
 impl Session {
-    pub fn start(root: &Path, id: String, place: String, json: bool) -> io::Result<Self> {
+    pub fn start(root: &Path, id: String, place: String) -> io::Result<Self> {
         let session = Self(Arc::new(SessionState {
             file: root.join(FILE),
             place,
-            json,
             snapshot: Mutex::new(Snapshot {
                 session: id,
                 through: 0,
@@ -171,27 +157,6 @@ impl Session {
         Ok(())
     }
 
-    fn write_event(&self, payload: Value) -> io::Result<()> {
-        use hirsel_host_tools::envelope::{SCHEMA_VERSION, StreamKind, StreamRecord};
-
-        let mut stdout = hirsel_guard::output::stdout().lock();
-        let record = StreamRecord {
-            v: SCHEMA_VERSION,
-            kind: StreamKind::Event,
-            subject: json!({"kind":"dev","place":self.0.place}),
-            operation: None,
-            cursor: None,
-            observed_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|v| v.as_millis().to_string()),
-            payload,
-        };
-        serde_json::to_writer(&mut stdout, &record)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()
-    }
-
     fn publish(&self, rows: Vec<Row>, delta: AdmissionCounts) -> io::Result<()> {
         if rows.is_empty() && delta == AdmissionCounts::default() {
             return Ok(());
@@ -212,13 +177,7 @@ impl Session {
                     "place.wake" | "place.end" | "place.idle_stop" | "wire.call" | "trigger.fire"
                 ) && row.kind != "mark"
             {
-                if self.0.json {
-                    let mut payload = row.json();
-                    payload["event"] = json!("telemetry");
-                    self.write_event(payload)?;
-                } else {
-                    writeln!(people, "hirsel dev {}: {}", self.0.place, row.summary())?;
-                }
+                writeln!(people, "hirsel dev {}: {}", self.0.place, row.summary())?;
             }
             snapshot.through += 1;
             if snapshot.rows.len() == RETAINED {
@@ -266,7 +225,7 @@ impl Reader {
         ))
     }
 
-    pub fn drain(&mut self, ended: bool) -> io::Result<()> {
+    pub fn drain(&mut self) -> io::Result<()> {
         let region = self.mapping.region();
         let mut rows = VecDeque::new();
         let mut spilled = 0;
@@ -291,15 +250,13 @@ impl Reader {
             if corrupt || !raw.is_empty() {
                 return Err(io::Error::other("invalid dev telemetry ring record"));
             }
-            if ended {
-                let loss = sink.unreported();
-                if loss.dropped != [0, 0] {
-                    if rows.len() == RETAINED {
-                        rows.pop_front();
-                        spilled += 1;
-                    }
-                    rows.push_back(self.row(Record::Loss(loss)));
+            let loss = sink.unreported();
+            if loss.dropped != [0, 0] {
+                if rows.len() == RETAINED {
+                    rows.pop_front();
+                    spilled += 1;
                 }
+                rows.push_back(self.row(Record::Loss(loss)));
             }
         }
         let mut rows = Vec::from(rows);

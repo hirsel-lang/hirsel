@@ -23,7 +23,6 @@ pub mod receipt;
 #[cfg(test)]
 mod store_desk;
 pub mod store_process;
-#[cfg(any(test, feature = "host-test-fixtures"))]
 pub mod test_root;
 pub mod transport;
 

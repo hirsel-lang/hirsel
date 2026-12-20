@@ -37,7 +37,7 @@ fn timing() -> DevTiming {
     DevTiming {
         desk_timeline_bytes: 8192,
         poll: Duration::ZERO,
-        ..DevTiming::resolve(&mut Default::default(), None).unwrap()
+        ..DevTiming::defaults().unwrap()
     }
 }
 
@@ -171,14 +171,9 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
         },
         role: Role::Serving(5),
     };
-    let approval = approval::ClassApproval::default();
     let mut packed = Packed {
         launcher,
         members: BTreeMap::new(),
-        ended: BTreeMap::new(),
-        timing: timing(),
-        history: BTreeMap::from([("g".into(), history.clone())]),
-        approval,
     };
     let send = |packed: &mut Packed, reply| {
         packed
@@ -198,7 +193,6 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
             "g".into(),
             Serving {
                 child: Some(child.clone()),
-                desk: None,
                 history: history.catalogued("g", &ready(), timing()),
             },
         );
@@ -343,8 +337,6 @@ os._exit(23)
                 store.as_raw_fd(),
                 |_| Ok(()),
                 timing,
-                None,
-                || false,
             )
         };
         if cap > 0 {
@@ -360,7 +352,7 @@ os._exit(23)
         }
         let mut cmd = Command::new(&place);
         cmd.arg(cap.to_string());
-        let Open::Ready(Some(mut child), _) = open(&mut ingress, cmd).unwrap() else {
+        let Open::Ready(mut child) = open(&mut ingress, cmd).unwrap() else {
             panic!("dedicated open failed")
         };
         assert_eq!(history.budget().used() > base, cap != 0);

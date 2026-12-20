@@ -70,7 +70,6 @@ pub mod up;
 pub(crate) use cgroup::Lifecycle;
 #[cfg(test)]
 use cli::bind_control;
-pub use cli::run;
 
 pub fn place_key(name: &str) -> Option<&str> {
     let routable = (1..=128).contains(&name.len())
@@ -105,7 +104,6 @@ use std::time::Duration;
 use supervision::Collection;
 use supervision::{ChildNotice, ChildSupervisor, GroupAdmitState};
 
-pub use admit::deploy_foreign_lines;
 pub use admit::{Admission, Compiler};
 #[cfg(test)]
 use hirsel_code_admission::limits::control_limits as limits;

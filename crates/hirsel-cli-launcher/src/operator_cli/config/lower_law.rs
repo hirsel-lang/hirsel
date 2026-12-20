@@ -1,7 +1,7 @@
 //! Lowering a checked release onto host registrations: the desired state depends only on the
 //! release, and operator settings must name what the release declares.
 use super::{Declaration, open_release, settle};
-use std::{fs, path::Path, sync::OnceLock};
+use std::{fs, path::Path};
 
 fn write(root: &Path, file: &str, text: &str) {
     let path = root.join(file);
@@ -48,17 +48,9 @@ fn project(memory: u64) -> tempfile::TempDir {
 }
 
 fn lower(root: &Path, settings: &[&str]) -> Result<Declaration, String> {
-    static STORE: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let store = STORE.get_or_init(|| tempfile::tempdir().unwrap());
-    let (evaluator, mut plan) = open_release(
-        crate::fixtures::identity_for_test(),
-        store.path(),
-        root,
-        false,
-        None,
-    )
-    .map_err(|d| d.to_string())?
-    .ok_or("no composition")?;
+    let (evaluator, mut plan) = open_release(root, false, None)
+        .map_err(|d| d.to_string())?
+        .ok_or("no composition")?;
     settle(&mut plan)?;
     let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
     let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -78,15 +70,9 @@ fn release_checks_the_selected_store_before_standalone_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let open = |packages| {
-        open_release(
-            crate::fixtures::identity_for_test(),
-            root,
-            root,
-            true,
-            packages,
-        )
-        .err()
-        .expect("invalid store or standalone --package-store")
+        open_release(root, true, packages)
+            .err()
+            .expect("invalid store or standalone --package-store")
     };
     assert_eq!(
         open(None).to_string(),
@@ -154,16 +140,7 @@ fn manifest_only_ceiling_uses_the_revalidated_bytes() {
         .unwrap()
         .replace(r#"[("main.hirsel", "main")]"#, "[]");
     fs::write(&path, &reviewed).unwrap();
-    let store = tempfile::tempdir().unwrap();
-    let (evaluator, mut plan) = open_release(
-        crate::fixtures::identity_for_test(),
-        store.path(),
-        root,
-        true,
-        None,
-    )
-    .unwrap()
-    .unwrap();
+    let (evaluator, mut plan) = open_release(root, true, None).unwrap().unwrap();
     settle(&mut plan).unwrap();
     let capture = evaluator.revalidate(&plan).unwrap();
     let ceiling = |capture| {
@@ -255,10 +232,9 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
 
 fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
     crate::install_settings_validator();
-    let (inputs, plan) =
-        super::open_release(crate::fixtures::identity_for_test(), root, root, true, None)
-            .map_err(|why| why.to_string())?
-            .ok_or("no composition")?;
+    let (inputs, plan) = super::open_release(root, true, None)
+        .map_err(|why| why.to_string())?
+        .ok_or("no composition")?;
     let capture = inputs.revalidate(&plan).map_err(|why| why.to_string())?;
     super::dev_class_lines(&plan, &capture, "hub", &Default::default()).map_err(|e| e.to_string())
 }
@@ -336,16 +312,7 @@ fn dev_class_lines_are_the_release_lines() {
         extra[0].ceiling.lines().collect::<Vec<_>>(),
         ["Clock", "ReadOnlyDir=assets", "Dir=extra"]
     );
-    let store = tempfile::tempdir().unwrap();
-    let (_, review) = open_release(
-        crate::fixtures::identity_for_test(),
-        store.path(),
-        p.path(),
-        true,
-        None,
-    )
-    .unwrap()
-    .unwrap();
+    let (_, review) = open_release(p.path(), true, None).unwrap().unwrap();
     assert_eq!(review.class_ceilings["site"], ["Clock"]);
     assert_eq!(
         review.class_ceilings["room"],

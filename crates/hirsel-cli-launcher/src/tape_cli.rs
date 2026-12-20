@@ -83,7 +83,6 @@ pub fn verify_file(path: &Path) -> Result<format::verify::VerifyReport, VerifyCl
     })
 }
 
-#[cfg(any(test, feature = "host-test-fixtures"))]
 pub fn minimal_valid_tape_for_test() -> Vec<u8> {
     let tape_id = [0x11u8; 16];
     let revision = [0x34u8; 32];

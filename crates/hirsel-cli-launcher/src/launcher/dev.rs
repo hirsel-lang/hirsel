@@ -4,7 +4,6 @@ use ingress::{Ingress, Notice, WAKE_WAITERS};
 use session::{HostCommand, PlaceReady, write_frame};
 use std::time::Instant;
 
-use crate::dev_telemetry;
 use crate::launch_settings::DevTiming;
 
 use super::store_open::StoreId;
@@ -27,7 +26,7 @@ use images::DevImages;
 pub use super::assets::DevAssets;
 
 pub enum Open {
-    Ready(Option<DevChild>, Option<PlaceReady>),
+    Ready(DevChild),
     Refused(HostReply),
     Unproved(String),
     FrontRefused(AttachFailure),
@@ -101,13 +100,12 @@ pub struct DevChild {
     timing: DevTiming,
     child: RunningChild,
     endpoint: Option<DevEndpoint>,
-    telemetry: Option<dev_telemetry::Reader>,
     front: Option<UnixStream>,
 }
 
 enum Role<'a> {
     Plain(&'a TcpListener),
-    Serving(&'a Path, RawFd, Option<dev_telemetry::Session>),
+    Serving(&'a Path, RawFd),
 }
 
 pub struct DevIngress {
@@ -167,10 +165,9 @@ impl DevIngress {
         sockets_max: u64,
         deadline: Instant,
         poll: Duration,
-        stopped: &impl Fn() -> bool,
     ) -> io::Result<Result<(), AttachFailure>> {
         let (mut sent, mut withdrawing) = (None, false);
-        while !stopped() && Instant::now() < deadline {
+        while Instant::now() < deadline {
             let (lost, notices) =
                 self.turn(poll.min(deadline.saturating_duration_since(Instant::now())))?;
             if lost {
@@ -227,19 +224,6 @@ impl DevIngress {
 }
 
 impl DevChild {
-    fn drain_telemetry(&mut self) {
-        let ended = self.child.status.is_some();
-        let result = if ended {
-            self.telemetry.take().map(|mut reader| reader.drain(true))
-        } else {
-            self.telemetry.as_mut().map(|reader| reader.drain(false))
-        };
-        if let Some(Err(error)) = result {
-            self.telemetry = None;
-            eprintln!("hirsel dev: telemetry reader stopped: {error}");
-        }
-    }
-
     pub fn exited(&mut self) -> io::Result<Option<Status>> {
         if let Some(endpoint) = &mut self.endpoint {
             endpoint.fill();
@@ -249,7 +233,6 @@ impl DevChild {
             self.child.reap_leader()?;
             self.end_history();
         }
-        self.drain_telemetry();
         Ok(self.child.status)
     }
 
@@ -299,7 +282,6 @@ impl Drop for DevChild {
         if self.child.reap_leader().is_ok() {
             self.end_history();
         }
-        self.drain_telemetry();
     }
 }
 
@@ -327,11 +309,11 @@ fn spawn_child(
             slots.push((above_launch_slots(listener.as_raw_fd())?, Dev::Listener));
             command.env("LISTEN_FDS", "1");
         }
-        Role::Serving(_, store, _) => {
+        Role::Serving(_, store) => {
             slots.push((above_launch_slots(store)?, Dev::Store));
         }
     }
-    let endpoint = if let Role::Serving(scratch, _, _) = &role {
+    let endpoint = if let Role::Serving(scratch, _) = &role {
         let (ours, theirs) = UnixStream::pair()?;
         let control = if ceiling.needed() {
             ceiling.start(&mut command, Some(&theirs))?
@@ -352,17 +334,6 @@ fn spawn_child(
         None
     };
     let listening = matches!(role, Role::Plain(_));
-    let telemetry = if let Role::Serving(_, _, Some(session)) = role {
-        dev_telemetry::Reader::attach(session, &mut command, Dev::Telemetry as RawFd)
-            .map(|(reader, fd)| {
-                slots.push((fd, Dev::Telemetry));
-                reader
-            })
-            .inspect_err(|error| eprintln!("hirsel dev: cannot attach telemetry: {error}"))
-            .ok()
-    } else {
-        None
-    };
     let process = spawn::start(&command, workdir, slots, None, listening)?;
     Ok(DevChild {
         timing,
@@ -374,32 +345,20 @@ fn spawn_child(
         },
         endpoint,
         front,
-        telemetry,
     })
 }
 
 pub fn command(
     executable: &Path,
     n_place: u64,
-    store: Option<StoreId>,
-    generation: Option<u64>,
-    predecessor: Option<[u8; 32]>,
+    (hi, lo): StoreId,
+    generation: u64,
     arguments: &[String],
 ) -> Command {
     let mut command = session(executable);
     command.arg(format!("--hirsel-n-place={n_place}"));
-    if let Some(generation) = generation {
-        command.arg(format!("--hirsel-generation={generation}"));
-    }
-    if let Some((hi, lo)) = store {
-        command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
-    }
-    if let Some(predecessor) = predecessor {
-        command.arg(format!(
-            "--hirsel-install-predecessor={}",
-            hirsel_core_ids::hex::encode(&predecessor)
-        ));
-    }
+    command.arg(format!("--hirsel-generation={generation}"));
+    command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
     spawn::launch_arguments(&mut command, "--hirsel-dev-store", arguments);
     command
 }
@@ -463,8 +422,6 @@ pub fn open(
     store_fd: RawFd,
     validate: impl FnOnce(&PlaceReady) -> Result<(), Box<dyn std::error::Error>>,
     timing: DevTiming,
-    telemetry: Option<dev_telemetry::Session>,
-    stopped: impl Fn() -> bool,
 ) -> io::Result<Open> {
     if timing.desk_timeline_bytes != 0 {
         history::allowed(
@@ -481,12 +438,12 @@ pub fn open(
     let mut child = spawn_child(
         command,
         workdir,
-        Role::Serving(scratch, store_fd, telemetry),
+        Role::Serving(scratch, store_fd),
         libc::STDERR_FILENO,
         timing,
     )?;
     let deadline = Instant::now() + timing.ready;
-    while !stopped() && Instant::now() < deadline {
+    while Instant::now() < deadline {
         let (frame, closed) = {
             let endpoint = child.endpoint.as_mut().expect("serving endpoint");
             endpoint.fill();
@@ -535,14 +492,13 @@ pub fn open(
                         ready.ingress_sockets,
                         deadline,
                         poll,
-                        &stopped,
                     )? {
                         return Ok(Open::FrontRefused(why));
                     }
                     if child.exited()?.is_some() {
                         return Ok(Open::Unproved("place exited after its open reply".into()));
                     }
-                    Ok(Open::Ready(Some(child), Some(ready)))
+                    Ok(Open::Ready(child))
                 }
                 reply @ (HostReply::Current(..)
                 | HostReply::Refused(_)

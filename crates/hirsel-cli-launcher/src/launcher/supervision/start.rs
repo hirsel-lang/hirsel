@@ -868,7 +868,7 @@ impl ChildSupervisor {
             self.tokens.remove(&conn.watch.token());
             drop(conn);
         }
-        process.drain_dev_trace(true);
+        process.drain_dev_trace();
         self.end_stderr(child, process.stderr.take(), status);
         let report = process.report.ended(status);
         let (saved_install, output_events) = read_child_outputs(

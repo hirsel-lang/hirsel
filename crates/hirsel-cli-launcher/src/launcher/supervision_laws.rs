@@ -106,7 +106,7 @@ exec sleep 30",
     let mut bytes = Vec::new();
     write_frame(&mut bytes, &HostReply::Opened(ready)).unwrap();
     fs::write(work.join("opened"), bytes).unwrap();
-    let timing = crate::launch_settings::DevTiming::resolve(&mut Default::default(), None).unwrap();
+    let timing = crate::launch_settings::DevTiming::defaults().unwrap();
     let program = work.join("ingress-host");
     fs::write(&program, super::laws::INGRESS).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
@@ -126,12 +126,10 @@ exec sleep 30",
             store.as_raw_fd(),
             |report| report.check_registration(Some(version), Some(id), allowance, binding),
             timing,
-            None,
-            || false,
         )
         .unwrap();
         if valid {
-            let Open::Ready(_child, _) = result else {
+            let Open::Ready(_child) = result else {
                 panic!("matching Store evidence refused")
             };
             let mut expected = Vec::new();

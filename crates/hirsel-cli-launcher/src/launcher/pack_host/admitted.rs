@@ -1,7 +1,7 @@
 use super::Error;
 use super::packed_place::projection::Projection;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_ids::{CompilerIdentity, ContentHash};
+use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_net::LaunchPlan;
 use std::collections::BTreeMap;
@@ -46,7 +46,6 @@ pub(super) struct AdmittedCache {
 impl AdmittedCache {
     pub(super) fn get_or_load<'a>(
         &mut self,
-        _compiler: CompilerIdentity,
         code: &'a Path,
         root: ObjectRef,
         decoded_bytes: u64,
@@ -350,15 +349,6 @@ pub(crate) fn packed_serving<R>(
     decoded_bytes: u64,
     serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
 ) -> Result<R, Error> {
-    serving(code, root, decoded_bytes, true, serve)
-}
-pub(super) fn serving<R>(
-    code: &Path,
-    root: ObjectRef,
-    decoded_bytes: u64,
-    packed: bool,
-    serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
-) -> Result<R, Error> {
     let limits = admission_limits(root, decoded_bytes)?;
 
     let store = CodeStore::new(code);
@@ -370,7 +360,7 @@ pub(super) fn serving<R>(
         frame,
         root.hash,
         &limits,
-        packed,
+        true,
         installation.as_ref().map(|i| i.root.as_path()),
     );
     Ok(serve(&mut serving)?)

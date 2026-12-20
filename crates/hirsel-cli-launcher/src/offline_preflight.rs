@@ -80,7 +80,7 @@ impl OfflinePreflight {
         limits: &AdmissionLimits,
     ) -> Result<bool, String> {
         trace::count("exact template preflights", 1);
-        template_pack7(self.identity, &mut self.exact, store, root, launch, limits)
+        template_pack7(&mut self.exact, store, root, launch, limits)
     }
 
     fn check(

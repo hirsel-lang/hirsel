@@ -11,7 +11,7 @@ use super::{Launcher, private_dir};
 
 use crate::launch_settings as settings;
 
-pub fn run(
+pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: hirsel_cli_args::Request<hirsel_cli_args::LauncherOption>,
 ) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {

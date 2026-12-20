@@ -103,7 +103,6 @@ pub(super) struct Lease {
 }
 
 impl AdmittedCache {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn with_dev_open(open: Box<Open>) -> Self {
         Self {
             dev: Some(open),

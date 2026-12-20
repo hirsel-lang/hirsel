@@ -48,8 +48,7 @@ layout!(StoreControl {
     JournalControl = 11,
     JournalObject = 14,
 });
-layout!(Dev { Listener = 3, Control = resolver::SLOT, Store = 5, Front = FRONT_SESSION_FD,
-    Telemetry = INGRESS_TELEMETRY_SINK_FD });
+layout!(Dev { Listener = 3, Control = resolver::SLOT, Store = 5, Front = FRONT_SESSION_FD });
 layout!(Catalog { Operator = crate::launcher::bootstrap::OPERATOR_FD, Telemetry = TELEMETRY_SINK_FD });
 layout!(Pack { Orders = crate::launcher::pack_host::ORDER_FD, Telemetry = TELEMETRY_SINK_FD });
 layout!(PackedPrepare { Control = resolver::SLOT, Places = FIRST_INHERITED_FD, Entries = FIRST_INHERITED_FD + 1 });

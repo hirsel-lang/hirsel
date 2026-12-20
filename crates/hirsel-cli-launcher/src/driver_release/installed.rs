@@ -18,7 +18,7 @@ use hirsel_rt_host::driver_host::{AdmitError, HostTypes, InstalledProvider};
 
 /// The domain of [`provider_evidence`]. Evidence under any other domain is
 /// another provider's and never reinterpreted.
-pub const PROVIDER_EVIDENCE_DOMAIN: &str = "hirsel.driver-provider-evidence.v3";
+const PROVIDER_EVIDENCE_DOMAIN: &str = "hirsel.driver-provider-evidence.v3";
 
 /// The evidence digest of an installed provider: its name, its package content
 /// root, the revision of the
@@ -26,7 +26,7 @@ pub const PROVIDER_EVIDENCE_DOMAIN: &str = "hirsel.driver-provider-evidence.v3";
 /// and resource class names, each operation's input and operation
 /// declarations with the names it cites), input types, and the phases and
 /// resource classes the host serves and permits.
-pub fn provider_evidence(provider: &InstalledProvider) -> ContentHash {
+fn provider_evidence(provider: &InstalledProvider) -> ContentHash {
     let names = |names: &[String]| {
         let mut out = (names.len() as u64).to_le_bytes().to_vec();
         for name in names {

@@ -1,5 +1,5 @@
 use hirsel_code_admission::installation::{
-    self, Installed, Link, MissingInstalledLinkInput, registration_paths,
+    Installed, MissingInstalledLinkInput, registration_paths,
 };
 #[path = "installed_link.rs"]
 mod installed_link_kit;
@@ -40,7 +40,7 @@ impl From<hirsel_code_admission::AdmissionError> for NativeStop {
         Self::Entry(e.to_string())
     }
 }
-use hirsel_core_ids::{encoding, launch::TestSweep};
+use hirsel_core_ids::encoding;
 use hirsel_core_layout::Target;
 use hirsel_pkg::installed::registration::{Flavour, Observation, check_runtime_slot};
 use hirsel_pkg::installed::{PackageRefusal, version as installed_version};
@@ -61,22 +61,19 @@ enum Refusal<'a> {
     MissingInstalledInput(&'a str, String),
     MissingLinkInput(String),
     NoInstalledLink(&'a str, String),
-    NoLinkDriver(&'a str),
-    MissingLinkDriver(String),
+    _Reserved5,
+    _Reserved6,
     NoRuntime {
         archive: RuntimeArchive,
         target: &'a str,
         shipped: bool,
         allow_override: bool,
     },
-    MissingExplicitRuntime(RuntimeArchive, String),
+    _Reserved8,
     MissingInstalledRuntime(RuntimeArchive, &'a str, String),
     UnsupportedTarget(&'a str),
     MissingArchive(String),
     MissingTempDir(String, String),
-    MissingSweepProbes(&'a str, String),
-    WrongProfilingMode(bool, String),
-    MissingChargeProbe(String),
 }
 
 #[derive(Serialize)]
@@ -207,15 +204,6 @@ fn error_path(text: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
-pub fn require_installation(
-    executable: &Path,
-    request: &str,
-    alternative: &str,
-) -> io::Result<Installed> {
-    Installed::discover(executable)?
-        .ok_or_else(|| io::Error::other(no_registration(request, Some(executable), alternative)))
-}
-
 pub(crate) fn require_target_installation(
     request: &str,
     target: &str,
@@ -223,10 +211,15 @@ pub(crate) fn require_target_installation(
 ) -> Result<Installed, String> {
     let text = |e: io::Error| e.to_string();
     let executable = hirsel_host_tools::compiler_executable().map_err(text)?;
-    native_target(target)?;
-    let installed = require_installation(&executable, request, "").map_err(text)?;
+    Target::from_triple(target).ok_or_else(|| Refusal::UnsupportedTarget(target).render())?;
+    let installed = Installed::discover(&executable)
+        .map_err(text)?
+        .ok_or_else(|| no_registration(request, Some(&executable), ""))?;
     installed_runtime(&installed, target, flavour).map_err(text)?;
-    installed_link(&installed, target).map_err(text)?;
+    let recipe = installed.link(target).ok_or_else(|| {
+        Refusal::NoInstalledLink(target, installed.root.display().to_string()).render()
+    })?;
+    installed_input(recipe, &format!("link recipe for {target}")).map_err(text)?;
     installed_link_kit::check_runtime(&installed, target, flavour).map_err(text)?;
     Ok(installed)
 }
@@ -238,21 +231,13 @@ pub use offline_preflight::OfflinePreflight;
 /// The PACK-7 preflight of every pooled template one deployment plan proposes.
 /// A plan audits each distinct recipe once, and every audit shares one compiler,
 /// so templates built on the same libraries compile those units once.
+#[derive(Default)]
 pub struct TemplatePreflight {
-    identity: hirsel_core_ids::CompilerIdentity,
     session: crate::packed_writer::Session,
     verdicts: std::collections::HashMap<hirsel_core_ids::ContentHash, Result<bool, String>>,
 }
 
 impl TemplatePreflight {
-    pub fn new(identity: hirsel_core_ids::CompilerIdentity) -> Self {
-        Self {
-            identity,
-            session: Default::default(),
-            verdicts: Default::default(),
-        }
-    }
-
     /// `Err` carries the host's PACK-7 refusal. `Ok(false)` means this host
     /// could not build the template, so only the serving host checks it.
     pub fn pack7(
@@ -266,21 +251,13 @@ impl TemplatePreflight {
             return verdict.clone();
         }
         hirsel_code_admission::trace::count("exact template preflights", 1);
-        let verdict = template_pack7(
-            self.identity,
-            &mut self.session,
-            store,
-            recipe,
-            launch,
-            limits,
-        );
+        let verdict = template_pack7(&mut self.session, store, recipe, launch, limits);
         self.verdicts.insert(recipe, verdict.clone());
         verdict
     }
 }
 
 fn template_pack7(
-    _identity: hirsel_core_ids::CompilerIdentity,
     session: &mut crate::packed_writer::Session,
     store: &hirsel_code_admission::code_store::CodeStore,
     recipe: hirsel_core_ids::ContentHash,
@@ -361,10 +338,6 @@ pub(crate) fn check_serving_pack7(module: &hirsel_mod::Module<'_>) -> Result<(),
     Ok(())
 }
 
-pub fn native_target(target: &str) -> Result<Target, String> {
-    Target::from_triple(target).ok_or_else(|| Refusal::UnsupportedTarget(target).render())
-}
-
 pub fn installed_input(path: PathBuf, input: &str) -> io::Result<PathBuf> {
     present(&path, || {
         Refusal::MissingInstalledInput(input, path.display().to_string()).render()
@@ -381,44 +354,6 @@ fn present(path: &Path, missing: impl FnOnce() -> String) -> io::Result<()> {
         )),
         _ => Err(io::Error::new(io::ErrorKind::NotFound, missing())),
     }
-}
-
-pub fn installed_link(installed: &Installed, target: &str) -> io::Result<Link> {
-    let recipe = installed.link(target).ok_or_else(|| {
-        io::Error::other(
-            Refusal::NoInstalledLink(target, installed.root.display().to_string()).render(),
-        )
-    })?;
-    installed_input(recipe, &format!("link recipe for {target}")).map(Link::Installed)
-}
-
-pub fn link(cc: Option<PathBuf>, installed: Option<&Installed>, target: &str) -> io::Result<Link> {
-    match (cc, installed) {
-        (Some(cc), _) => link_driver(&cc),
-        (None, Some(installed)) => installed_link(installed, target),
-        (None, None) => {
-            let pinned = std::env::var_os("LLVM_SYS_231_PREFIX")
-                .map(|prefix| PathBuf::from(prefix).join("bin/clang"))
-                .ok_or_else(|| io::Error::other(Refusal::NoLinkDriver(target).render()))?;
-            link_driver(&pinned)
-        }
-    }
-}
-
-fn link_driver(path: &Path) -> io::Result<Link> {
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    hirsel_host_tools::find_program(path, &search)
-        .map(Link::Driver)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    error.kind(),
-                    Refusal::MissingLinkDriver(path.display().to_string()).render(),
-                )
-            } else {
-                error
-            }
-        })
 }
 
 pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
@@ -441,83 +376,28 @@ pub fn installed_runtime(
     target: &str,
     flavour: Flavour,
 ) -> io::Result<PathBuf> {
-    runtime(
-        installed.runtime(target, flavour).as_deref(),
-        target,
-        flavour,
-        false,
-        None,
-        false,
-        false,
-    )
-}
-
-pub fn runtime(
-    runtime: Option<&Path>,
-    target: &str,
-    flavour: Flavour,
-    charge_observation: bool,
-    test_sweep: Option<TestSweep>,
-    explicit_runtime: bool,
-    allow_override: bool,
-) -> io::Result<PathBuf> {
-    let observe = flavour.observation == Observation::Prof;
     let archive = || RuntimeArchive {
-        sweep: test_sweep.map_or("", TestSweep::name),
-        prof: observe,
-        charge: charge_observation,
+        sweep: "",
+        prof: flavour.observation == Observation::Prof,
+        charge: false,
         record: flavour.record,
         embedded: flavour.embedded,
     };
-    let runtime = runtime.ok_or_else(|| {
+    let runtime = installed.runtime(target, flavour).ok_or_else(|| {
         io::Error::other(
             Refusal::NoRuntime {
                 archive: archive(),
                 target,
-                shipped: !(observe && charge_observation)
-                    && check_runtime_slot(target, flavour).is_ok(),
-                allow_override,
+                shipped: check_runtime_slot(target, flavour).is_ok(),
+                allow_override: false,
             }
             .render(),
         )
     })?;
-    if explicit_runtime {
-        present(runtime, || {
-            Refusal::MissingExplicitRuntime(archive(), runtime.display().to_string()).render()
-        })?;
-        let bytes = installation::read_runtime_archive(runtime)?;
-        installation::check_runtime(runtime, &bytes, flavour.record)?;
-        if let Some(sweep) = test_sweep {
-            let symbol: &[u8] = match sweep {
-                TestSweep::Admission => b"hirsel_core_test_inline_admission",
-                TestSweep::Io => b"hirsel_core_test_io_sweep",
-            };
-            if !installation::archive_defines_symbol(&bytes, symbol) {
-                return Err(io::Error::other(
-                    Refusal::MissingSweepProbes(sweep.name(), runtime.display().to_string())
-                        .render(),
-                ));
-            }
-        }
-        if observe != installation::archive_defines_symbol(&bytes, b"hirsel_core_prof_runtime") {
-            return Err(io::Error::other(
-                Refusal::WrongProfilingMode(observe, runtime.display().to_string()).render(),
-            ));
-        }
-        if charge_observation
-            && !installation::archive_defines_symbol(&bytes, b"hirsel_core_observe_charge")
-        {
-            return Err(io::Error::other(
-                Refusal::MissingChargeProbe(runtime.display().to_string()).render(),
-            ));
-        }
-    } else {
-        present(runtime, || {
-            Refusal::MissingInstalledRuntime(archive(), target, runtime.display().to_string())
-                .render()
-        })?;
-    }
-    Ok(runtime.to_owned())
+    present(&runtime, || {
+        Refusal::MissingInstalledRuntime(archive(), target, runtime.display().to_string()).render()
+    })?;
+    Ok(runtime)
 }
 
 #[cfg(test)]

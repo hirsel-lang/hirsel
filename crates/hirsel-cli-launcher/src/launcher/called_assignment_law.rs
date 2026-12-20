@@ -101,9 +101,8 @@ exec dd bs=1 count=8 <&4 >/dev/null 2>&1"#]);
                 assets: None,
             },
         );
-        launcher.supervisor.dev_trace = Some(
-            crate::dev_telemetry::Session::start(work, "test".into(), "g".into(), false).unwrap(),
-        );
+        launcher.supervisor.dev_trace =
+            Some(crate::dev_telemetry::Session::start(work, "test".into(), "g".into()).unwrap());
         let plan = LaunchPlan {
             parameters: vec![
                 LaunchParameter {

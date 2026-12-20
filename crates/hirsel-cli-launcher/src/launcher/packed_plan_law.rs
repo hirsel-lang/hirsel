@@ -335,7 +335,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     if fast == 1 {
         assert_eq!(trace::work(trace::APP_OBJECTS_COMPILED), 0);
     }
-    let mut submit = crate::toolchain::TemplatePreflight::new(compiler);
+    let mut submit = crate::toolchain::TemplatePreflight::default();
     assert_eq!(submit.pack7(&store, clean.0, &clean.1, &limits), Ok(true));
     assert_eq!(trace::work("exact template preflights"), 2 - fast);
     let row = hirsel_mod::row("hirsel_core_ingress_right").unwrap();

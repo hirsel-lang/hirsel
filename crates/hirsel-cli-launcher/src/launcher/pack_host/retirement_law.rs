@@ -366,7 +366,6 @@ fn switch(work: &Path) {
     HostPool::scope(2, POOL_BYTES, move |pool| {
         let installer = start_installer(limit).unwrap();
         let mut host = Host {
-            compiler: crate::fixtures::identity_for_test(),
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer,

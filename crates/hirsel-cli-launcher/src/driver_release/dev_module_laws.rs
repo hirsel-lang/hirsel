@@ -77,11 +77,7 @@ fn a_dev_driver_release_is_refused_without_its_installed_provider_and_independen
     let dir = tempfile::tempdir().unwrap();
     let code = dir.path();
     let client = stored(code, 21, None);
-    let as_place = |hash| {
-        DevAdmission::check(crate::fixtures::identity_for_test(), code.to_owned(), hash)
-            .err()
-            .unwrap()
-    };
+    let as_place = |hash| DevAdmission::check(code.to_owned(), hash).err().unwrap();
     assert!(as_place(client.0).contains("operator's approval"));
     let mut broken = DriverReleaseRecipe {
         inventory: inventory(21),

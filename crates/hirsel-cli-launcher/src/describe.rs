@@ -160,7 +160,13 @@ pub(crate) fn preview_child(
     timeout: Duration,
     old: &[u8],
 ) -> Result<Vec<u8>, DescribeError> {
-    preview_child_at(executable, n_place, timeout, old, None, &[])
+    if old.len() as u64 > n_place {
+        return Err(DescribeError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preview input exceeds n_place",
+        )));
+    }
+    child(executable, n_place, timeout, Some(old), None, &[])
 }
 
 /// No previous exports and an empty Store catalog at the current Describe layout.
@@ -176,23 +182,6 @@ pub fn empty_preview_input() -> Vec<u8> {
     input.extend((snapshot.len() as u32).to_le_bytes());
     input.extend(snapshot);
     input
-}
-
-pub fn preview_child_at(
-    executable: &Path,
-    n_place: u64,
-    timeout: Duration,
-    old: &[u8],
-    workdir: Option<&Path>,
-    exec: &[String],
-) -> Result<Vec<u8>, DescribeError> {
-    if old.len() as u64 > n_place {
-        return Err(DescribeError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "preview input exceeds n_place",
-        )));
-    }
-    child(executable, n_place, timeout, Some(old), workdir, exec)
 }
 
 fn child(

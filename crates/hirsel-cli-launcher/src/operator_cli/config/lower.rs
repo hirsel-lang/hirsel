@@ -35,7 +35,6 @@ pub fn native_cli() -> io::Result<Native> {
         });
     }
     let path = std::env::var_os("HIRSEL_NATIVE_CLI").map(std::path::PathBuf::from);
-    #[cfg(any(test, feature = "host-test-fixtures"))]
     let path = path.or_else(|| {
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         let dir = root.join(std::env::var_os("HIRSEL_NATIVE_CLI_DIR")?);
@@ -58,8 +57,6 @@ pub fn native_cli() -> io::Result<Native> {
 /// Check the composition a deploy target names. `None` when it names no `app.hirsel`:
 /// a `*.hcfg` file, or a directory without one, deploys as a standalone package.
 pub fn open_release(
-    _compiler: hirsel_core_ids::CompilerIdentity,
-    _store: &Path,
     target: &Path,
     offline: bool,
     package_store: Option<&Path>,

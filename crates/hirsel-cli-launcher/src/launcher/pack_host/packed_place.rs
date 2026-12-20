@@ -418,52 +418,22 @@ impl<'a> Serving<'a> {
         })
     }
 
-    /// The Describe output of the packed release run from its installed
-    /// assembly `image` (`describe-packed`), or its Preview of `preview`
-    /// (`describe-packed --preview`).
     pub(crate) fn describe(
         &mut self,
         image: &[u8],
         digest: ContentHash,
         n_place: u64,
-        preview: Option<&[u8]>,
     ) -> Result<Evaluated, String> {
-        self.inspect("describe-packed", image, digest, n_place, preview)
-    }
-    pub(super) fn describe_executable(
-        &mut self,
-        digest: ContentHash,
-        n_place: u64,
-    ) -> Result<Evaluated, String> {
-        self.inspect("describe-executable", &[], digest, n_place, None)
-    }
-    fn inspect(
-        &mut self,
-        verb: &'static str,
-        image: &[u8],
-        digest: ContentHash,
-        n_place: u64,
-        preview: Option<&[u8]>,
-    ) -> Result<Evaluated, String> {
-        let args: &[&str] = if preview.is_some() {
-            &["--preview"]
-        } else {
-            &[]
-        };
         self.exchange(
-            verb,
-            args,
+            "describe-packed",
+            &[],
             |serving| {
-                let mut input = encode(&DescribeRequest {
+                encode(&DescribeRequest {
                     release: serving.request.clone(),
                     image: image.to_vec(),
                     digest: digest.into(),
                     n_place,
-                })?;
-                if let Some(preview) = preview {
-                    input.extend(encode(&preview.to_vec())?);
-                }
-                Ok(input)
+                })
             },
             |bytes| {
                 Ok(match decode(bytes)? {

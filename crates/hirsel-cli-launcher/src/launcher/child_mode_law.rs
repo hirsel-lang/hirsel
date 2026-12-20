@@ -299,7 +299,7 @@ fn dev_start_drops_inherited_recording_and_launch_rights() {
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let timing = crate::launch_settings::DevTiming::resolve(&mut Default::default(), None).unwrap();
+    let timing = crate::launch_settings::DevTiming::defaults().unwrap();
     let mut command = super::dev::plain(&program, &[]);
     command
         .env("HIRSEL_RECORD", work.join("inherited.tape"))
@@ -365,7 +365,7 @@ print $out "$ENV{PWD} $ENV{'A.B'}";
         .env("PWD", &elsewhere)
         .env("A.B", "1");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let timing = crate::launch_settings::DevTiming::resolve(&mut Default::default(), None).unwrap();
+    let timing = crate::launch_settings::DevTiming::defaults().unwrap();
     let mut child = super::dev::start_plain(command, &work, &listener, timing).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
     while child.exited().unwrap().is_none() {

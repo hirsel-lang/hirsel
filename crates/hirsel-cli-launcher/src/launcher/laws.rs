@@ -671,9 +671,8 @@ fn dev_host_options_precede_the_store_boundary() {
     let command = super::dev::command(
         Path::new("place"),
         65536,
-        Some((1, 2)),
-        Some(9),
-        None,
+        (1, 2),
+        9,
         &arguments.map(String::from),
     );
     assert_eq!(

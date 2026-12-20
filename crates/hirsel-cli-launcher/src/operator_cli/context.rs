@@ -72,7 +72,6 @@ pub(super) fn trusted_path(path: &Path, uid: u32) -> Result<(), Failure> {
                 parent.display()
             )));
         }
-        #[cfg(any(test, feature = "host-test-fixtures"))]
         if super::test_root::is_ceiling(parent) {
             break;
         }
