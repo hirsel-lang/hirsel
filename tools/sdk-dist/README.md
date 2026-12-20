@@ -154,8 +154,7 @@ Copy the whole parent directory to a consumer.
 
 ## Live checks
 
-Use Node with TypeScript stripping, TypeScript 5.9, Node types, Python 3.11+
-and a standalone Rust 2024 compiler. Set `TSC` to the TypeScript executable.
+Use Node with TypeScript stripping, TypeScript 5.9 and Node types. Set `TSC` to the TypeScript executable.
 Set `TYPE_ROOTS` if the Node typings do not sit next to TypeScript. Set
 `HIRSEL_CONFIG_EXPORTER` to the native config exporter for this compiler.
 
@@ -189,7 +188,7 @@ the digest fixture's `apple/` static library output, `digest.wasm` and the
 Darwin arm64 runtime archive `runtime.a`. The [native consumer checks](../toolchain-dist/ready/consumers.hirsel)
 assemble and exercise the same bundles in both cases.
 The Compute library is freestanding. Its archive, matching header, descriptor,
-Mach-O export and plist are checked on Linux. Running Swift requires a Mac.
+Mach-O export and [expected plist](DigestCore.plist) are checked on Linux. Running Swift requires a Mac.
 
 The frame check generates bindings from Runner's shared Describe fixture.
 It runs the frame vectors and client laws against the generated modules,

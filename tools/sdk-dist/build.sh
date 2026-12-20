@@ -105,7 +105,7 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     tsc=$(realpath "$(command -v "${TSC:-tsc}")")
     node "$sdk/release.test.mjs" "$(dirname "$cli")/hirsel-release"
     install_test
-    cp -R "$sdk/http" "$sdk/bundles.test.mjs" "$bootstrap"
+    cp -R "$sdk/http" "$sdk/bundles.test.mjs" "$sdk/DigestCore.plist" "$bootstrap"
     install -m500 "$(command -v node)" "$bootstrap/node"
     if [[ -n ${3:-} ]]; then
         cp -RL "$3/apple" "$3/digest.wasm" "$3/runtime.a" "$bootstrap"
@@ -122,14 +122,6 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     chmod u+w apple/compute.json
     ready_check consumer "$tsc" "$PWD/node" /usr/bin/diff
     ./check "--hirsel-exec=$grant" bundles
-    python3 - <<'PY'
-import plistlib
-from pathlib import Path
-doc = plistlib.loads(Path('swift/DigestCore.xcframework/Info.plist').read_bytes())
-assert doc['CFBundlePackageType'] == 'XFWK'
-assert doc['AvailableLibraries'] == [dict(HeadersPath='Headers', LibraryIdentifier='macos-arm64',
-    LibraryPath='libdigest.a', SupportedArchitectures=['arm64'], SupportedPlatform='macos')]
-PY
     for name in place changed; do
         if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
         "$HIRSEL" build http --set place.n_place=16777216 -o "$name"
