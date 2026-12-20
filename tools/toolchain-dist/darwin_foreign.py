@@ -60,7 +60,6 @@ def install(output, link_kit, llvm_lock, source, triple):
         'zig': json.loads((source / 'zig-headers.lock.json').read_bytes()),
     }
     (output / 'inputs.json').write_text(json.dumps(metadata, indent=2, sort_keys=True) + '\n')
-    # notices.py classifies the shipped kit from `installed` without building it.
     written = sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir())
     if written != installed(row['libraries']):
         raise ValueError(f'darwin_foreign.installed does not name what install wrote: {written}')

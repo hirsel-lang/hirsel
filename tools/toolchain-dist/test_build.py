@@ -128,15 +128,15 @@ class BuildRecordTest(unittest.TestCase):
 
                 def collect(*_args):
                     self.assertTrue(pack.is_file())
-                    self.assertNotIn(record_path.name, build.notices.file_inventory(output))
+                    self.assertNotIn(record_path.name, hcfg.file_inventory(output))
                     notices.parent.mkdir()
                     notices.write_bytes(b'notices')
-                    return {'files': build.notices.file_inventory(output)}
+                    return {name: info['sha256'] for name, info in hcfg.file_inventory(output).items()}
 
                 with (patch.object(build.subprocess, 'run', side_effect=run),
                       patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '']),
                       patch.object(build, 'inventory_at', return_value={}),
-                      patch.object(build.notices, 'collect', side_effect=collect)):
+                      patch.object(build, 'notices', side_effect=collect)):
                     build.manifest(output, 'v0.0.0-local', images=self.images, linux_only=True,
                                    target=target,
                                    builder=builder,

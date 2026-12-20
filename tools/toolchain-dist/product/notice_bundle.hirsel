@@ -1,0 +1,314 @@
+const DEBUG_DIR: String = "libexec/hirsel/.hirsel-debug/"
+
+fn declared(req: J) -> Result[List[String], String] {
+    let product = need(req, "product")?
+    let mut paths: List[String] = []
+    for (name, _) in fields(need(need(product, "host_payload")?, "serving-pack")?)? {
+        list.push(mut paths, clone(name))
+    }
+    let mut debug = false
+    for (name, helper) in fields(need(product, "helpers")?)? {
+        if doc.json.is_true(helper, "embedded") {
+            continue
+        }
+        list.push(mut paths, "\(BIN)/\(name)")
+        if name != "store_retain" {
+            debug = true
+        }
+    }
+    if debug {
+        list.push(mut paths, "\(DEBUG_DIR)\(std.sha256.hex(b"")).debug")
+    }
+    for path in installed(need(req, "libraries")?, BIN)? {
+        list.push(mut paths, clone(path))
+    }
+    for name in strings(items(req, "foreign")?)? {
+        list.push(mut paths, "\(BIN)/darwin-foreign/\(name)")
+    }
+    Ok(take paths)
+}
+
+fn debug_file(path: String) -> bool {
+    let Some(name) = std.string.strip_prefix(path, DEBUG_DIR) else {
+        return false
+    }
+    let Some(id) = std.string.strip_suffix(name, ".debug") else {
+        return false
+    }
+    if string.byte_len(id) != 64 {
+        return false
+    }
+    for b in string.as_bytes(id) {
+        if !(int.is_ascii_digit(b) || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn classify(path: String, files: List[(String, J)]) -> Result[(), String] {
+    if std.path.name(path) == ".budget" {
+        return Error("\(path): cache-size estimate is runtime state, not shipped content")
+    }
+    let mut covered = false
+    for (pattern, _) in files {
+        if !tool.text.glob(pattern, path) {
+            continue
+        }
+        if covered {
+            return Error("refused: \(path): classified twice")
+        }
+        covered = true
+    }
+    if !covered {
+        return Error("refused: \(path): no notice covers this shipped file")
+    }
+    Ok(())
+}
+
+fn pin_matches(path: String, actual: J, expected: J) -> Result[(), String] {
+    let Some(size) = doc.json.int_at(expected, "size") else {
+        return Error("invalid pin for \(path)")
+    }
+    if doc.json.int_at(actual, "size") != Some(size)
+        || text(actual, "sha256")? != text(expected, "sha256")? {
+        return Error("\(path) is not the llvm-23.lock pin its notices cover")
+    }
+    Ok(())
+}
+
+fn check_bundle(
+    stage: Dir,
+    req: J,
+    src: J,
+    rules: Coverage,
+    record: J,
+    required: List[String],
+) -> Result[J, String] waits {
+    let entries = strings(items(req, "entries")?)?
+    let expected = strings(items(src, "bundle_entries")?)?
+    for path in entries {
+        if !list.contains(expected, path) {
+            match path {
+                "notices" | "hirsel-build.json" | "hirsel-host.json" | "compute" | "share" => {},
+                _ => return Error("uninventoried bundle entry \(path)"),
+            }
+        }
+    }
+    for path in expected {
+        if path != "share" && !list.contains(entries, path) {
+            return Error("missing bundle entry \(path)")
+        }
+    }
+    let input = need(req, "bundle")?
+    let mut hashes: List[(String, J)] = []
+    let mut debug = false
+    for (name, info) in fields(input)? {
+        classify(name, rules.files)?
+        if debug_file(name) {
+            debug = true
+        }
+        list.push(mut hashes, (clone(name), need(info, "sha256")?))
+    }
+    for (pattern, rule) in rules.files {
+        if doc.json.is_true(rule, "required") {
+            let mut found = false
+            for (name, _) in hashes {
+                if tool.text.glob(pattern, name) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return Error("no shipped file matches \(pattern)")
+            }
+        }
+    }
+    for name in required {
+        if !(
+            if debug_file(name) {
+                debug
+            } else {
+                doc.json.has(input, name)
+            }
+        ) {
+            return Error("declared file the bundle does not ship: \(name)")
+        }
+    }
+    for row in items(record, "native")? {
+        let path = text(row, "path")?
+        let key = text(row, "lock")?
+        let pin = if rules.darwin {
+            need(need(req, "tools")?, path)?
+        } else if key == "bootstrap_llvm" || key == "bootstrap_llvm_aarch64" {
+            let file = artifact(stage, "tools/\(path)")?
+            Obj([
+                ("size", doc.json.num(file.size)),
+                ("sha256", Str(std.sha256.hex_of(file.sha256))),
+            ])
+        } else {
+            clone(row)
+        }
+        pin_matches(path, need(input, path)?, pin)?
+    }
+    if !doc.json.has(input, "hirsel") {
+        return Error("bundle has no compiler")
+    }
+    Ok(Obj(take hashes))
+}
+
+fn retain(
+    stage: Dir,
+    mut hashes: List[(String, J)],
+    name: String,
+    data: Bytes,
+) -> Result[String, String] waits {
+    if !std.path.is_valid(name) {
+        return Error("invalid notice path \(name)")
+    }
+    let digest = std.sha256.hex(data)
+    for (path, hash) in hashes {
+        if path == name {
+            let Str(old) = hash else {
+                return Error("invalid notice hash")
+            }
+            if old != digest {
+                return Error("conflicting notice \(name)")
+            }
+            return Ok(take digest)
+        }
+    }
+    let path = "notices/\(name)"
+    let Some(dir) = std.path.parent(path) else {
+        return Error("invalid path")
+    }
+    let _ = std.dir.create_dir_all(stage, dir) ?=> |_| "cannot create \(dir)"
+    std.file.write(stage, path, data) ?=> |_| "cannot retain \(name)"
+    list.push(mut hashes, (clone(name), Str(clone(digest))))
+    Ok(take digest)
+}
+
+fn copy_notice(
+    root: Dir,
+    stage: Dir,
+    mut hashes: List[(String, J)],
+    src: String,
+    name: String,
+) -> Result[String, String] waits {
+    let mut data: Bytes = []
+    std.file.read(root, mut data, src) ?=> |_| "cannot read \(src)"
+    retain(stage, mut hashes, name, data)
+}
+
+fn notice_manifest(
+    root: Dir,
+    stage: Dir,
+    rules: Coverage,
+    src: J,
+    record: J,
+    markdown: String,
+    files: J,
+) -> Result[(), String] waits {
+    let mut hashes: List[(String, J)] = []
+    let mut components: List[J] = []
+    let mut rows: List[(String, J)] = []
+    for row in items(record, "native")? {
+        list.push(mut rows, (text(row, "path")?, clone(row)))
+    }
+    for row in fields(need(record, "host_runtimes")?)? {
+        list.push(mut rows, clone(row))
+    }
+    for (name, row) in rows {
+        let native = doc.json.has(row, "lock")
+        let mut texts: List[J] = []
+        for t in items(row, "texts")? {
+            let path = text(t, "path")?
+            let dest = if native {
+                "native/llvm-project/\(path)"
+            } else {
+                "native/\(name)/\(std.path.name(path))"
+            }
+            let upstream = if native {
+                clone(path)
+            } else {
+                text(t, "upstream")?
+            }
+            let digest = if native {
+                copy_notice(stage, stage, mut hashes, "source/\(path)", dest)?
+            } else {
+                copy_notice(root, stage, mut hashes, path, dest)?
+            }
+            if digest != text(t, "sha256")? {
+                return Error("notice changed while collecting \(path)")
+            }
+            list.push(
+                mut texts,
+                Obj([
+                    ("upstream", Str(take upstream)),
+                    ("path", Str(take dest)),
+                    ("sha256", Str(take digest)),
+                ]),
+            )
+        }
+        let mut part: List[
+            (String, J),
+        ] = [
+            ("name", Str(clone(name))),
+            ("source", need(row, "source")?),
+            ("texts", Arr(take texts)),
+        ]
+        if native {
+            for key in ["lock", "sha256", "static"] {
+                list.push(mut part, (clone(key), need(row, key)?))
+            }
+            list.push(mut part, ("selection", need(src, "native_text_rule")?))
+        } else {
+            for key in ["package", "version"] {
+                list.push(mut part, (clone(key), need(row, key)?))
+            }
+        }
+        list.push(mut components, Obj(take part))
+    }
+    for path in strings(items(src, "adapted_source_notices")?)? {
+        let _ = copy_notice(root, stage, mut hashes, path, "adapted-source/\(path)")?
+    }
+    let _ = copy_notice(root, stage, mut hashes, "LICENSE", "HIRSEL-LICENSE")?
+    let _ = retain(stage, mut hashes, "NOTICES.md", string.as_bytes(markdown))?
+    let mut inputs: List[(String, J)] = []
+    let mut paths: List[
+        String,
+    ] = [
+        text(src, "llvm_lock")?,
+        SOURCES,
+        "tools/toolchain-dist/hcfg.py",
+        "tools/toolchain-dist/product/notices.hirsel",
+        "tools/toolchain-dist/product/notice_record.hirsel",
+        "tools/toolchain-dist/product/notice_bundle.hirsel",
+    ]
+    for entry in items(record, "external")? {
+        if let Some(pins) = doc.json.items(entry, "pins") {
+            for path in strings(pins)? {
+                list.push(mut paths, clone(path))
+            }
+        }
+    }
+    for path in paths {
+        list.push(mut inputs, (clone(path), Str(digest_file(root, path)?)))
+    }
+    let manifest: J = Obj([
+        ("schema", Num("1")),
+        ("scope", Str(clone(rules.scope))),
+        ("components", Arr(take components)),
+        ("external", clone(rules.external)),
+        ("files", clone(files)),
+        ("inputs", Obj(take inputs)),
+        ("notice_files", Obj(take hashes)),
+    ])
+    std.file.write(
+        stage,
+        "notices/manifest.json",
+        string.as_bytes("\(doc.json.pretty(manifest,2))\n"),
+    )
+        ?=> |_| "cannot write notice manifest"
+    Ok(())
+}

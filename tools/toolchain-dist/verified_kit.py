@@ -71,7 +71,7 @@ def build_kit(source, kit, scratch, cache):
                  'HIRSEL_DOCS_TRUST_ROOT', 'HIRSEL_DOCS_TRUST_KEYS'):
         env.pop(name, None)
     command(PYTHON, source / 'tools/lib/hcfg.py', cwd=source, env=env)
-    command(PYTHON, source / 'tools/toolchain-dist/notices.py', '--check', cwd=source, env=env)
+    command(PYTHON, source / 'tools/toolchain-dist/hcfg.py', 'notices', '--check', cwd=source, env=env)
     print('verified kit: notices passed', file=sys.stderr)
     # The dist assembler stamps an unpublished display version.
     env['RELEASE_TAG'] = 'v0.0.0-local'

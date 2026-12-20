@@ -108,7 +108,7 @@ class VerifiedKitTest(unittest.TestCase):
         (self.root / 'tools/lib/hcfg.py').touch()
         dist = self.root / 'tools/toolchain-dist'
         dist.mkdir()
-        (dist / 'notices.py').write_text('import sys\nassert sys.argv[1:] == ["--check"]\nsys.exit(2)\n')
+        (dist / 'hcfg.py').write_text('import sys\nassert sys.argv[1:] == ["notices", "--check"]\nsys.exit(2)\n')
         marker = self.root / 'built'
         (dist / 'build').write_text(f'from pathlib import Path\nPath({str(marker)!r}).touch()\n')
         with self.assertRaises(subprocess.CalledProcessError) as failed:

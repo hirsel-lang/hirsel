@@ -86,11 +86,118 @@ def installer(hosts, tag, release):
                  template=(DIST / 'install.sh.in').read_text())
 
 
+def stage_archive(spec, stage, supplied):
+    import tarfile
+    from tools.lib.hashutil import fetch_verified, sha256_file
+
+    digest = spec['sha256']
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'hirsel/llvm-source'
+    archive = Path(supplied) if supplied else cache / (digest + '.tar.xz')
+    if not supplied and not archive.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as raw:
+            partial = fetch_verified(spec['url'], Path(raw) / 'archive', sha256=digest, size=spec.get('size'))
+            partial.replace(archive)
+    if sha256_file(archive) != digest or ('size' in spec and archive.stat().st_size != spec['size']):
+        raise ValueError(f'{archive} differs from its LLVM pin')
+    names, prefixes = set(spec['files']), tuple(spec['prefixes'])
+    with tarfile.open(archive, 'r|*') as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            parts = Path(member.name).parts[spec['strip']:]
+            if not parts or '..' in parts or '/' in parts:
+                continue
+            name = '/'.join(parts)
+            if name in names or name.startswith(prefixes):
+                dest = stage / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, dest.open('xb') as out:
+                    shutil.copyfileobj(source, out)
+
+
+def file_inventory(bundle):
+    from tools.lib.hashutil import sha256_file
+
+    return {p.relative_to(bundle).as_posix(): dict(sha256=sha256_file(p), size=p.stat().st_size)
+            for p in bundle.rglob('*') if p.is_file() and 'notices' not in p.relative_to(bundle).parts
+            and p.name != 'hirsel-build.json'}
+
+
+def notices(action, bundle=None, target='', llvm=None):
+    import darwin_foreign
+
+    data = release_product()
+    if bundle is not None and not target:
+        target = host_target(data['hosts'])
+    request = dict(product=data, action=action, target=target)
+    if action in ('check', 'collect') and llvm is None:
+        dirs = set()
+        for name, helper in data['helpers'].items():
+            if helper.get('embedded') or name == 'store_retain' or not helper.get('source_package'):
+                continue
+            program = package(ROOT / 'core' / helper['source_package'], compiler())['program']
+            dirs.update(g['fields'][0] for g in program.get('grants') or [] if g['case'] == 'InstalledDir')
+        registry = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
+        request.update(libraries=libraries(sorted(dirs)),
+                       foreign=darwin_foreign.installed([f'{name}.tbd' for name in registry['apple_runtime']]))
+    if bundle is not None:
+        request.update(entries=[p.name for p in bundle.iterdir()], bundle=file_inventory(bundle))
+        if llvm is not None:
+            request['tools'] = file_inventory(llvm)
+    if action == 'check':
+        return query('notices', directory=ROOT, **request)
+    with tempfile.TemporaryDirectory(prefix='.notices-', dir=bundle.parent if bundle else None) as raw:
+        stage = Path(raw).resolve()
+        request['plan'] = query('notice-plan', directory=ROOT, target=target)
+        for name, spec in request['plan'].items():
+            supplied = os.environ.get('HIRSEL_LLVM_SOURCE_ARCHIVE') if name == 'source' else None
+            stage_archive(spec, stage / name, supplied)
+        result = query('notices', directory=ROOT, destination=stage, **request)
+        if action == 'collect':
+            if file_inventory(bundle) != request['bundle']:
+                raise ValueError('bundle changed while collecting notices')
+            destination = bundle / 'notices'
+            if destination.exists() or destination.is_symlink():
+                raise ValueError('notices already exists; use a fresh bundle')
+            (stage / 'notices').rename(destination)
+        return result
+
+
+def notice_command(args):
+    import difflib
+
+    if args.bundle and args.action != 'write':
+        raise ValueError('--bundle requires --write')
+    try:
+        changes = notices(args.action, args.bundle)
+    except ValueError as error:
+        if not str(error).startswith('refused: '):
+            raise
+        print(error, file=sys.stderr)
+        return 2
+    for name, markdown in changes.items():
+        path = ROOT / name
+        if args.action == 'write':
+            path.write_text(markdown)
+        else:
+            sys.stdout.writelines(difflib.unified_diff(path.read_text().splitlines(True), markdown.splitlines(True),
+                                                       fromfile='committed ' + name, tofile='rendered ' + name))
+    if changes and args.action != 'write':
+        print('Stale distribution notices. Run python3 tools/toolchain-dist/hcfg.py notices --write', file=sys.stderr)
+        return 2
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('test')
+    notice = sub.add_parser('notices')
+    action = notice.add_mutually_exclusive_group(required=True)
+    for mode in ('check', 'write', 'check-native'):
+        action.add_argument('--' + mode, dest='action', action='store_const', const=mode)
+    notice.add_argument('--bundle', type=Path)
     for op in ('matrix', 'linux-matrix', 'target'):
         sub.add_parser(op)
     for op in ('asset', 'fixture-asset', 'llvm-path', 'llvm-engine', 'assets', 'installer'):
@@ -112,6 +219,8 @@ def main():
         cmd.add_argument('archives', type=Path)
     args = parser.parse_args()
     op = args.command
+    if op == 'notices':
+        return notice_command(args)
     if op == 'test':
         return subprocess.run([compiler(), 'test', 'toolchain-dist/product', '--all', '--frozen', '--rerun',
                                '--filter', 'local/release_product@1/main/'], cwd=workspace().name).returncode

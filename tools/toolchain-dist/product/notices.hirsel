@@ -1,0 +1,395 @@
+const SOURCES: String = "tools/toolchain-dist/notice-sources.json"
+
+const WRITE_NOTICES: String = "python3 tools/toolchain-dist/hcfg.py notices --write"
+
+fn load_text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(string.from_utf8(take raw) ?=> |_| "invalid text \(path)")
+}
+
+fn digest_file(d: Dir, path: String) -> Result[String, String] waits {
+    let pin = artifact(d, path)?
+    Ok(std.sha256.hex_of(pin.sha256))
+}
+
+fn ordered(obj: J) -> Result[List[(String, J)], String] {
+    let mut rows = fields(obj)?
+    list.sort_stable(
+        mut rows,
+        fn(a: (String, J), b: (String, J)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    Ok(take rows)
+}
+
+fn overlay(base: J, extra: J) -> Result[J, String] {
+    let mut rows: List[(String, J)] = []
+    for (name, value) in fields(base)? {
+        if !doc.json.has(extra, name) {
+            list.push(mut rows, (clone(name), clone(value)))
+        }
+    }
+    for row in fields(extra)? {
+        list.push(mut rows, clone(row))
+    }
+    Ok(Obj(take rows))
+}
+
+fn optional(obj: J, key: String) -> J {
+    option.unwrap_or(doc.json.get(obj, key), Obj([]))
+}
+
+fn pin_fields(lock: String, key: String, n: u64) -> Result[List[String], String] {
+    let mut at = 0u64
+    let mut result: List[String] = []
+    while let Some((line, next)) = string.next_line(lock, at) {
+        at = next
+        let end = option.unwrap_or(std.string.find(line, 0, "#"), string.byte_len(line))
+        let words = tool.text.words(string.slice(line, 0, end))
+        if list.is_empty(words) || words[0] != key {
+            continue
+        }
+        if list.len(words) != n + 1 || !list.is_empty(result) {
+            return Error("invalid or duplicate LLVM pin \(key)")
+        }
+        result = clone(list.slice(words, 1, n + 1))
+    }
+    if list.is_empty(result) {
+        return Error("missing LLVM pin \(key)")
+    }
+    Ok(take result)
+}
+
+fn source_pin(lock: String) -> Result[J, String] {
+    let url = pin_fields(lock, "source_url", 1)?
+    let hash = pin_fields(lock, "source_sha256", 1)?
+    Ok(Obj([("url", Str(clone(url[0]))), ("sha256", Str(clone(hash[0])))]))
+}
+
+fn native_pin(lock: String, key: String) -> Result[J, String] {
+    let p = pin_fields(lock, key, 3)?
+    let size: u64 = int.parse(p[1]) ?=> |_| "bad size for \(key)"
+    Ok(Obj([
+        ("lock", Str(clone(key))),
+        ("sha256", Str(clone(p[0]))),
+        ("size", doc.json.num(size)),
+        ("asset", Str(clone(p[2]))),
+    ]))
+}
+
+fn archive_plan(src: J, lock: String, target: String) -> Result[J, String] {
+    let mut named: List[String] = []
+    let mut dirs: List[String] = []
+    for (_, component) in fields(need(src, "native")?)? {
+        for name in strings(items(component, "licenses")?)? {
+            if !list.contains(named, name) {
+                list.push(mut named, clone(name))
+            }
+        }
+        for dir in strings(items(component, "source_dirs")?)? {
+            let prefix = "\(dir)/"
+            if !list.contains(dirs, prefix) {
+                list.push(mut dirs, take prefix)
+            }
+        }
+    }
+    let source = overlay(
+        source_pin(lock)?,
+        Obj([
+            ("files", doc.json.strs(named)),
+            ("prefixes", doc.json.strs(dirs)),
+            ("strip", Num("1")),
+        ]),
+    )?
+    let mut plan: List[(String, J)] = [("source", take source)]
+    if target != "" && target != "aarch64-apple-darwin" {
+        let over = optional(need(src, "host_overrides")?, target)
+        let suffix = option.unwrap_or(doc.json.str_at(over, "native_suffix"), "")
+        let pin = native_pin(lock, "bootstrap_llvm\(suffix)")?
+        let pool = pin_fields(lock, "asset_pool", 1)?
+        let asset = text(pin, "asset")?
+        let tools = overlay(
+            pin,
+            Obj([
+                ("url", Str("\(pool[0])/\(asset)")),
+                ("files", doc.json.strs(["bin/llvm-ar", "bin/llvm-objcopy"])),
+                ("prefixes", Arr([])),
+                ("strip", Num("0")),
+            ]),
+        )?
+        list.push(mut plan, ("tools", take tools))
+    }
+    Ok(Obj(take plan))
+}
+
+fn license_name(name: String) -> bool {
+    let mut lower = ""
+    std.string.push_lower(mut lower, name)
+    for base in ["license", "licence", "copying", "copyright", "notice"] {
+        if lower == base {
+            return true
+        }
+        for sep in [".", "-", "_"] {
+            if string.starts_with(lower, "\(base)\(sep)") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn copyright(data: Bytes) -> bool {
+    let mut found = false
+    let mut n = 0u64
+    for b in data {
+        if b == 0 {
+            return false
+        }
+        if found {
+            continue
+        }
+        let c = int.to_ascii_lower(b)
+        if c == b"copyright"[n] {
+            n += 1
+            if n == 9 {
+                found = true
+            }
+        } else {
+            n = if c == b'c' {
+                1u64
+            } else {
+                0u64
+            }
+        }
+    }
+    found
+}
+
+fn excluded(path: String) -> bool {
+    let mut pos = 0u64
+    while let Some((part, next)) = std.string.next_split(path, pos, "/") {
+        if next <= string.byte_len(path)
+            && (
+                part == "test"
+                    || part == "tests"
+                    || part == "unittests"
+                    || part == "docs"
+                    || part == "utils"
+            ) {
+            return true
+        }
+        pos = next
+    }
+    false
+}
+
+fn native_texts(stage: Dir, plan: J) -> Result[J, String] waits {
+    let named = strings(items(need(plan, "source")?, "files")?)?
+    let mut rows: List[(String, J)] = []
+    let mut walk = std.dir.walk(stage, Some("source"))
+    while let Some(entry) = (std.dir.next(mut walk) ?=> |e| "cannot inspect \(e.path)") {
+        if let Directory = entry.kind {
+            continue
+        }
+        let Some(path) = std.string.strip_prefix(entry.name, "source/") else {
+            return Error("invalid LLVM path")
+        }
+        let required = list.contains(named, path)
+        if !required && excluded(path) {
+            continue
+        }
+        let mut data: Bytes = []
+        std.file.read(stage, mut data, entry.name) ?=> |_| "cannot read \(path)"
+        if required || license_name(std.path.name(path)) || copyright(data) {
+            list.push(mut rows, (clone(path), Str(std.sha256.hex(data))))
+        }
+    }
+    let texts: J = Obj(take rows)
+    for name in named {
+        if !doc.json.has(texts, name) {
+            return Error("source archive lacks license text \(name)")
+        }
+    }
+    Ok(take texts)
+}
+
+type Coverage {
+    name: String,
+    scope: String,
+    files: List[(String, J)],
+    components: J,
+    runtimes: J,
+    external: J,
+    darwin: bool,
+}
+
+fn coverage(src: J, target: String, library: String, tools: J) -> Result[Coverage, String] {
+    let darwin = target == "aarch64-apple-darwin"
+    let over = optional(need(src, "host_overrides")?, target)
+    let suffix = option.unwrap_or(doc.json.str_at(over, "native_suffix"), "")
+    let mut files: List[(String, J)] = []
+    let mut components = need(src, "native")?
+    let mut entries = fields(need(src, "files")?)?
+    list.push(mut entries, (clone(library), need(need(src, "files")?, "@llvm_library@")?))
+    for (name, row) in entries {
+        if name == "@llvm_library@" {
+            continue
+        }
+        let mut entry = clone(row)
+        if darwin {
+            match name {
+                "libexec/hirsel/.hirsel-debug/*.debug"
+                    | "link/kit/*-linux-gnu/*"
+                    | "link/kit/aarch64-apple-ios*/*.tbd" => continue,
+                "bin/llvm-ar" | "bin/llvm-objcopy" => if !doc.json.has(tools, name) {
+                    continue
+                },
+                "bin/ld.lld" => {
+                    entry = Obj([("contents", Str("the Mach-O linker"))])
+                },
+                _ => if name == library {
+                    entry = Obj([("contents", Str("the compiler's LLVM library"))])
+                },
+            }
+            if doc.json.has(row, "native") {
+                entry = overlay(entry, Obj([("native", Str("darwin_llvm"))]))?
+            }
+        } else if suffix != "" {
+            if let Some(base) = doc.json.str_at(row, "native") {
+                let key = "\(base)\(suffix)"
+                let component = overlay(
+                    need(components, base)?,
+                    optional(optional(over, "components"), base),
+                )?
+                components = overlay(components, Obj([(clone(key), take component)]))?
+                entry = overlay(entry, Obj([("native", Str(take key))]))?
+            }
+        }
+        list.push(mut files, (clone(name), take entry))
+    }
+    if darwin {
+        list.push(
+            mut files,
+            (
+                "libexec/hirsel/*.dSYM/*",
+                Obj([("contents", Str("detached debug information for the platform executables"))]),
+            ),
+        )
+    }
+    Ok(Coverage(
+        name: option.unwrap_or(doc.json.str_at(over, "notice_record"), "NOTICES.md"),
+        scope: if darwin {
+            "Apple Silicon macOS installation prefix. The runtime and Exec helper are built from Hirsel sources."
+        } else {
+            text(src, "scope")?
+        },
+        files: take files,
+        components: take components,
+        runtimes: if darwin {
+            Obj([])
+        } else {
+            overlay(need(src, "host_runtimes")?, optional(over, "host_runtimes"))?
+        },
+        external: if darwin {
+            Arr([
+                Obj([
+                    (
+                        "component",
+                        Str("macOS libSystem, CoreFoundation, Security, libiconv, libc++ and libz"),
+                    ),
+                    (
+                        "status",
+                        Str(
+                            "System dependencies. The bundle supplies Hirsel-generated link stubs for programs.",
+                        ),
+                    ),
+                ]),
+            ])
+        } else {
+            need(src, "external")?
+        },
+        darwin: darwin,
+    ))
+}
+
+fn notices(root: Dir, stage: Dir, op: String, req: J) -> Result[J, String] waits {
+    let src = doc.json.parse(load_text(root, SOURCES)?)?
+    let lock = load_text(root, text(src, "llvm_lock")?)?
+    let target = text(req, "target")?
+    let plan = archive_plan(src, lock, target)?
+    if op == "notice-plan" {
+        return Ok(take plan)
+    }
+    let action = text(req, "action")?
+    let checking = action == "check"
+    let collect = action == "collect"
+    let found = if checking {
+        None
+    } else {
+        if doc.json.compact(plan) != doc.json.compact(need(req, "plan")?) {
+            return Error("LLVM pins changed while collecting notices")
+        }
+        Some(native_texts(stage, plan)?)
+    }
+    let hosts = need(need(req, "product")?, "hosts")?
+    let mut result: List[(String, J)] = []
+    for (name, host) in fields(hosts)? {
+        if collect {
+            if target != name {
+                continue
+            }
+        } else if !string.starts_with(text(host, "platform")?, "Linux-") {
+            continue
+        }
+        let rules = coverage(src, name, text(host, "llvm_library")?, optional(req, "tools"))?
+        let required = if (collect || checking) && !rules.darwin {
+            declared(req)?
+        } else {
+            []
+        }
+        if checking {
+            for path in required {
+                classify(path, rules.files)?
+            }
+        }
+        let compare = action != "write" && !rules.darwin
+        let previous = if compare {
+            load_text(root, rules.name)?
+        } else {
+            ""
+        }
+        let written = if checking {
+            recorded(previous)?
+        } else {
+            Null
+        }
+        let record = notice_inventory(root, rules, lock, written, found)?
+        let markdown = render_notices(
+            record,
+            if rules.darwin {
+                clone(rules.scope)
+            } else {
+                ""
+            },
+        )?
+        if target == name {
+            let files = check_bundle(stage, req, src, rules, record, required)?
+            if collect {
+                if compare && previous != markdown {
+                    return Error("refused: \(rules.name) is stale, run \(WRITE_NOTICES)")
+                }
+                notice_manifest(root, stage, rules, src, record, markdown, files)?
+                return Ok(take files)
+            }
+        }
+        if !compare || previous != markdown {
+            list.push(mut result, (clone(rules.name), Str(take markdown)))
+        }
+    }
+    if collect {
+        return Error("unsupported notice target \(target)")
+    }
+    Ok(Obj(take result))
+}

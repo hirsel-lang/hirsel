@@ -264,7 +264,7 @@ its sums. Scheduled validation also compares the served bytes with the published
 asset named by the site's `X-Hirsel-Bootstrap-Tag` response header.
 
 The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
-Regenerate both with `python3 tools/toolchain-dist/notices.py --write`.
+Regenerate both with `python3 tools/toolchain-dist/hcfg.py notices --write`.
 Add `--bundle DIR` to check a local installation before writing its record.
 
 `notice-sources.json` assigns each shipped file to one class. It names the
@@ -276,7 +276,7 @@ the download under `$XDG_CACHE_HOME/hirsel/llvm-source`. The same cache
 holds the pinned archives used to check the installed LLVM tools.
 The C and C++ runtime notices for the host and link kit live in `licenses/`.
 
-Run `python3 tools/toolchain-dist/notices.py --check` to check the declared
+Run `python3 tools/toolchain-dist/hcfg.py notices --check` to check the declared
 files, pins and vendored texts offline. Use `--check-native` to compare
 both records with the verified LLVM sources. Packaging checks every installed
 file and refuses a stale record, an unclassified file or a mismatched native
