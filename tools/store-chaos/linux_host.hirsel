@@ -1,0 +1,236 @@
+type GuestLink {
+    tools: Exec,
+    tasks: Tasks,
+    input: WriteHalf,
+    output: ReadHalf
+}
+
+fn exchange_guest(mut link: GuestLink, args: String) -> Result[String, String] waits {
+    let line = "[\(args)]\n"
+    std.net.send_all(mut link.input, string.as_bytes(line), b"", Never)
+        ?=> |_| "cannot send guest request"
+    let mut raw: Bytes = []
+    loop {
+        let start = list.len(raw)
+        list.reserve(mut raw, 65536)
+        if (
+            host.recv_bounded(mut link.output, mut raw, 65536, Never)
+                ?=> |_| "cannot read guest reply"
+        )
+            == 0 {
+            return Error("Linux guest disconnected")
+        }
+        if let Some(i) = list.find_byte(raw, start, list.len(raw), 10) {
+            if i + 1 != list.len(raw) {
+                return Error("unexpected additional guest reply")
+            }
+            list.truncate(mut raw, i)
+            return Ok(string.from_utf8(take raw) ?=> |_| "invalid guest reply")
+        }
+    }
+}
+
+fn save_image(root: Dir, name: String, image: std.json.Json) -> Result[(), String] waits {
+    if !std.path.is_name(name) {
+        return Error("invalid image name")
+    }
+    let Obj(files) = image else {
+        return Error("invalid Store image")
+    }
+    for item in files {
+        if !std.path.is_name(text.as_string(item.key)) {
+            return Error("invalid Store filename")
+        }
+    }
+    std.dir.create_dir(root, name) ?=> |_| "cannot create fresh Store image"
+    for item in files {
+        let Some(encoded) = std.json.as_text(item.value) else {
+            return Error("invalid packed Store file")
+        }
+        let packed = std.base64.decode_to_bytes(encoded) ?=> |_| "invalid base64 Store file"
+        let mut data: Bytes = []
+        std.flate.decode(mut data, Gzip, packed, 402653184) ?=> |_| "invalid gzip Store file"
+        let mut f = host.open(root, "\(name)/\(text.as_string(item.key))", CreateNew)
+            ?=> |_| "duplicate or invalid Store file"
+        host.write(mut f, data) ?=> |_| "cannot write Store image"
+        host.close(take f) ?=> |_| "cannot close Store image"
+    }
+    Ok(())
+}
+
+fn verify_image(d: Dir, link: GuestLink, name: String) -> Result[(), String] waits {
+    let cmd = Launch(
+        program: "verifier",
+        dir: "guest",
+        path: clone(name),
+        args: [b"verify"],
+        env: [],
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let reply = std.exec.output(link.tasks, link.tools, cmd, bytes 4194304, bytes 1048576, Never)
+        ?=> |e| "offline verification: \(process_error(e))"
+    let mut receipt = clone(reply.stdout.data)
+    list.append(mut receipt, reply.stderr.data)
+    std.file.write(d, "\(name).verify", receipt) ?=> |_| "cannot record verification"
+    if reply.stdout.truncated || reply.stderr.truncated {
+        return Error("verification report truncated")
+    }
+    if status_code(reply.termination) != 0 {
+        return Error("offline verification failed (\(status_code(reply.termination))) at \(name)")
+    }
+    Ok(())
+}
+
+fn linux_exchange(d: Dir, mut link: GuestLink, args: String) -> Result[String, String] waits {
+    if !string.starts_with(args, "\"seed\",") && !string.starts_with(args, "\"image\",") {
+        return guest_result(exchange_guest(mut link, args)?)
+    }
+    let parts = guest_words("[\(args)]")?
+    if list.len(parts) != 3 || !std.path.is_name(parts[1]) {
+        return Error("invalid image request")
+    }
+    let raw = guest_result(exchange_guest(mut link, "\"\(parts[0])\",\(parts[2])")?)?
+    let mut result1 = "null"
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid image reply"
+        if parts[0] == "seed" {
+            let Some(image) = std.json.field(doc, "image") else {
+                return Error("missing seed image")
+            }
+            let Some(native) = std.json.field(doc, "native") else {
+                return Error("missing seed receipt")
+            }
+            save_image(d, parts[1], image)?
+            result1 = json(native)
+        } else {
+            save_image(d, parts[1], doc)?
+        }
+    }
+    verify_image(d, link, parts[1])?
+    Ok(take result1)
+}
+
+fn prepare_linux(argv: Args, exe: Dir, kit: Dir, d: Dir) -> Result[(), String] waits {
+    let Some(base) = args.get(argv, 0) else {
+        return Error("expected evidence directory")
+    }
+    let Some(guest) = args.get(argv, 1) else {
+        return Error("expected guest command executable")
+    }
+    let Some(driver) = args.get(argv, 2) else {
+        return Error("expected verifier")
+    }
+    for path in [clone(base), clone(guest), clone(driver)] {
+        if !string.starts_with(path, "/") {
+            return Error("expected absolute paths")
+        }
+    }
+    let worker = machine_profile(
+        "worker",
+        guest,
+        std.sha256.hex(contents(exe, std.path.name(guest))?),
+        "[Rest]",
+        base,
+    )
+    let verify = machine_profile(
+        "verifier",
+        driver,
+        std.sha256.hex(contents(kit, std.path.name(driver))?),
+        "[Lit(\"verify\")]",
+        base,
+    )
+    let policy = "exec_v1.Policy(profiles:[\(worker),\(verify)])\n"
+    std.file.replace(d, "linux.hdata", string.as_bytes(policy)) ?=> |_| "cannot save Linux policy"
+    Ok(())
+}
+
+pub fn linux_policy(argv: Args, exe: Dir, kit: Dir, d: Dir, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = prepare_linux(argv, exe, kit, d) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn run_linux_host(
+    argv: Args,
+    d: Dir,
+    clock: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(u8, String), String] waits {
+    let Some(systems) = args.get(argv, 0) else {
+        return Error("expected filesystem selection")
+    }
+    let Some(faults) = args.get(argv, 1) else {
+        return Error("expected fault selection")
+    }
+    let mut words: List[Bytes] = []
+    for i in 2u64 .. args.len(argv) {
+        list.push(mut words, clone(string.as_bytes(option.unwrap(args.get(argv, i)))))
+    }
+    let log = host.open(d, "guest.stderr", CreateNew) ?=> |_| "expected fresh evidence directory"
+    let cmd = Launch(
+        program: "worker",
+        dir: "guest",
+        path: "",
+        args: take words,
+        env: [],
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), Some(take errors)),
+    ) = exec.spawn(tools, cmd) else {
+        return Error("cannot start guest command")
+    }
+    let mut proc1 = take child
+    let drain = task.spawn(tasks, bytes 65536, Drain(pipe: take errors, file: take log), log_stream)
+    let result1 = {
+        let mut c = Controller(
+            d,
+            clock,
+            input: Remote(GuestLink(tools, tasks, input: take input, output: take output)),
+            out,
+        )
+        linux_matrix(
+            mut c,
+            scoped fn(mut control: Controller, args: String) -> Result[String, String] waits {
+                if let Remote(mut link) = control.input {
+                    return linux_exchange(control.d, mut link, args)
+                }
+                Error("missing guest link")
+            },
+            systems,
+            faults,
+        )
+    }
+    let status = exec.wait(mut proc1, Never) ?=> |_| "cannot reap Linux worker"
+    let Ok(Ok(())) = task.join(take drain) else {
+        return Error("cannot save guest diagnostics")
+    }
+    if status_code(status) != 0 {
+        return Error("guest command failed; see guest.stderr")
+    }
+    Ok(take result1)
+}
+
+pub fn linux_host(
+    argv: Args,
+    d: Dir,
+    clock: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (code, why) = match run_linux_host(argv, d, clock, tools, tasks, out) {
+        Ok(take verdict) => take verdict,
+        Error(take why) => (1u8, take why),
+    }
+    if code != 0 {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: code))
+    }
+    Ok(())
+}

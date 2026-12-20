@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """Offline unit/self-checks for the Phase 6 chaos harness (zero external infra)."""
-import base64
 from contextlib import redirect_stderr
-import gzip
 import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import http.client
-import json
-import os
 from pathlib import Path
 import plistlib
 import ssl
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,7 +19,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
 
 from _support.harness import identity
 
-from recover import attach, create_image, detach, run_linux, verify_copy
+from recover import attach, create_image, detach
 from relay import running
 
 
@@ -166,15 +161,6 @@ class ApfsImageCommands(unittest.TestCase):
                 self.assertEqual(sleep.call_count, attempts - 1)
 
 
-class RecoverTests(unittest.TestCase):
-    def test_rejects_traversal_filenames(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            packed = base64.b64encode(gzip.compress(b'x')).decode()
-            for bad in ('../escape', 'sub/file', '.', '..'):
-                with self.assertRaisesRegex(ValueError, 'invalid Store filename'):
-                    verify_copy({bad: packed}, Path(tmp) / f'target-{abs(hash(bad))}', Path('/bin/true'))
-
-
 class RelayTests(unittest.TestCase):
     def test_http_oneshot_and_tcp_faults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,145 +230,6 @@ class RelayTests(unittest.TestCase):
                 origin.server_close()
                 t.join()
 
-
-class RecoveryControllerTests(unittest.TestCase):
-    def run_cell(self, root, fault=None):
-        def manifest(generation):
-            return bytes(16) + b'HIRSTORE' + bytes(4) + b'\x01' + bytes(27) + struct.pack('<QQ', generation, 0)
-
-        def image(split, published=False):
-            winner = manifest(3 if split else 2)
-            files = {'MANIFEST.a': winner if published else manifest(2), 'MANIFEST.b': winner,
-                     'j-2': bytes(160) + struct.pack('<HHIQ', 17, 1, 4, 0) + b'dat',
-                     'j-2.end': bytes(88) + struct.pack('<Q', 160)}
-            if published:
-                files.update({'j-3': bytes(64) + struct.pack('<Q', 160), 'j-3.end': bytes(96)})
-                if split and fault == 'omit mirror':
-                    files['MANIFEST.a'] = manifest(2)
-            return {k: base64.b64encode(gzip.compress(v)).decode() for k, v in files.items()}
-
-        def completion(op, role, name):
-            return dict(operation=op, role=role, phase=2, action=0, ring=0, invocation=1, sequence=1,
-                        ordinal=1, device=1, inode=5, offset=0, offered=0, result=0, errno=0, name=name)
-
-        def capture(split):
-            WRITE, RENAME, DATA_SYNC, DIR_SYNC = 1, 3, 4, 5
-            ROOT, JOURNAL, MANIFEST, SLOT = 1, 2, 4, 5
-            directory = completion(DIR_SYNC, ROOT, '.')
-            events = [directory, completion(DATA_SYNC, JOURNAL, 'j-2')]
-            if split:
-                events.append(completion(WRITE, MANIFEST, 'MANIFEST.tmp'))
-                if fault != 'omit sync':
-                    events.append(completion(DATA_SYNC, MANIFEST, 'MANIFEST.tmp'))
-                events.extend([completion(RENAME, SLOT, 'MANIFEST.a'), directory])
-            events.extend([completion(WRITE, JOURNAL, 'j-3'), directory])
-            return dict(events=events, cases=[dict(phase='during', variant='barrier'),
-                                             dict(phase='replied'), dict(phase='continued')])
-
-        floor = 'TX 2 1 0 0\nTX 3 2 0 0\nKEY 1 1\nKEY 2 2\nKEY 4 2\nKEY 5 3\n'
-        short = floor + 'HEAD 3'
-        full = floor + 'TX 4 3 0 0\nKEY 3 3\nKEY 6 4\nHEAD 4'
-        split = True
-        phase = None
-
-        def call(action, *args):
-            nonlocal split, phase
-            if action == 'setup':
-                return dict(base=1)
-            if action == 'tx':
-                op = args[0]
-                return {0: 'CUT', 1: 'ACK 2 1 0 0', 2: 'ACK 3 2 0 0', 3: ''}[op]
-            if action == 'cold':
-                return dict(cases=[dict(variant='barrier')])
-            if action == 'seed':
-                split = bool(args[0])
-                return dict(image=image(split), native=args[0] or
-                            dict(segment=2, valid_end=160, covered=160, frame_end=180))
-            if action == 'recover':
-                return full if split else short
-            if action == 'continuation':
-                self.assertEqual(args, (10, 17))
-                if fault == 'timeout':
-                    return ['ACK 4 10 0 0', '']
-                return ['ACK 5 10 3 4', 'ACK 6 17 14 14'] if split else ['ACK 4 10 0 0', 'ACK 5 17 10 11']
-            if action == 'finish_recovery':
-                return capture(split)
-            if action == 'image':
-                phase = args[0].get('phase')
-                return image(split, phase in ('replied', 'continued'))
-            if action == 'dump':
-                if phase == 'during':
-                    return short if split else full
-                if phase == 'continued':
-                    if split:
-                        return floor + 'TX 4 3 0 0\nTX 5 10 3 4\nTX 6 17 14 14\nKEY 3 31\nKEY 6 32\nHEAD 6'
-                    return floor + 'TX 4 10 0 0\nTX 5 17 10 11\nKEY 3 28\nKEY 6 28\nHEAD 5'
-                if phase == 'replied' and fault == 'resurrection':
-                    return full
-                return full if split else short
-            self.assertIn(action, ('arm', 'observed', 'close'))
-            return {}
-
-        return run_linux(call, root, Path('/bin/true'), 'delalloc', 'log-writes')
-
-    def test_only_completed_opens_bind_later_replays(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.assertEqual(self.run_cell(root), (0, ''))
-            rows = [json.loads(s) for s in (root / 'linux.ndjson').read_text().splitlines()]
-            self.assertEqual([(r['native']['phase'], r['acked'], r['recovered']) for r in rows[1:]], [
-                ('during', 2, 3), ('replied', 2, 2), ('continued', 4, 4),
-                ('during', 2, 2), ('replied', 2, 3), ('continued', 4, 5)])
-            branch = root / rows[-1]['history']
-            opens = [json.loads(s) for s in branch.read_text().splitlines() if json.loads(s)['event'] == 'open']
-            self.assertEqual([(e['head'], e['ordered'], e['boundary']) for e in opens],
-                             [(4, [1, 2, 3], 3), (6, [1, 2, 3, 10, 17], 5)])
-
-    def test_rejects_repaired_on_reopen_and_skipped_sync_even_with_correct_dump(self):
-        for fault, reason in [('omit mirror', 'durable manifest mirror missing before reopen'),
-                              ('omit sync', 'missing recovery operation 4 on MANIFEST.tmp'),
-                              ('timeout', 'missing continuation ACK 17'),
-                              ('resurrection', 'absent transaction reappeared')]:
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
-                status, error = self.run_cell(Path(tmp), fault)
-                self.assertEqual(status, 1)
-                self.assertIn(reason, error)
-
-
-class LinuxControllerTests(unittest.TestCase):
-    def _run_controller(self, guest_code, *, filesystems='delalloc', faults='flakey-drop'):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            receipts = root / 'receipts'
-            env = os.environ | {
-                'HIRSEL_CHAOS_RECEIPTS': str(receipts),
-                'HIRSEL_CHAOS_DRIVER': '/bin/true',
-                'HIRSEL_CHAOS_FILESYSTEMS': filesystems,
-                'HIRSEL_CHAOS_FAULTS': faults,
-            }
-            proc = subprocess.run(
-                [sys.executable, str(HERE / 'recover.py'), 'linux', sys.executable, '-c', guest_code],
-                env=env, capture_output=True, text=True,
-            )
-            ndjson = receipts / 'linux.ndjson'
-            rows = [json.loads(line) for line in ndjson.read_text().splitlines()] if ndjson.is_file() else []
-            return proc.returncode, proc.stderr, rows
-
-    def test_all_incomplete_setup_rows_exit_nonzero(self):
-        guest = '''
-import json, sys
-for line in sys.stdin:
-    action, *args = json.loads(line)
-    if action == 'setup':
-        reply = {'ok': {'reason': f'unavailable dm-{args[1]}'}}
-    else:
-        reply = {'ok': {}}
-    print(json.dumps(reply), flush=True)
-'''
-        code, stderr, rows = self._run_controller(guest, filesystems='delalloc xfs', faults='flakey-drop dust-pack')
-        self.assertNotEqual(code, 0, stderr)
-        self.assertEqual(len(rows), 4)
-        self.assertTrue(all(row['status'] == 'incomplete' for row in rows))
 
 if __name__ == '__main__':
     unittest.main()

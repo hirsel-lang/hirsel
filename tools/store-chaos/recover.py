@@ -1,10 +1,8 @@
-"""Host operations for the native recovery, private disk and APFS controllers."""
-import base64
+"""macOS host operations for the native APFS controller."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
-import gzip
 import json
 import os
 from pathlib import Path
@@ -23,34 +21,13 @@ def require(condition, why):
         raise ValueError(why)
 
 
-def chaos(tool, directory, *args, data=''):
-    proc = subprocess.run([tool, *map(str, args)], cwd=directory, input=data, capture_output=True, text=True)
-    require(proc.returncode == 0, proc.stderr.strip() or f'Store oracle exited {proc.returncode}')
-    return json.loads(proc.stdout)
-
-
-def verify_copy(files, target, hirsel, release=None):
-    target.mkdir()
-    for name, packed in files.items():
-        if name in ('', '.', '..') or Path(name).name != name:
-            raise ValueError('invalid Store filename')
-        (target / name).write_bytes(gzip.decompress(base64.b64decode(packed, validate=True)))
-    cmd = [hirsel, 'store', 'verify', target]
-    if release:
-        cmd.extend(['--release', release])
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    (target.parent / (target.name + '.verify')).write_text(result.stdout + result.stderr)
-    if result.returncode:
-        raise ValueError(f'offline verification failed ({result.returncode}) at {target}')
-
-
 class DiskController:
     """Pass the private socket to the fixture and let the native checker read its receipts."""
 
-    def __init__(self, tool, image, mount, store, fs, fault):
-        self.mount, self.store, self.fs, self.fault = mount, store, fs, fault
+    def __init__(self, tool, image, mount, store, fault):
+        self.mount, self.store = mount, store
         identity = store.stat()
-        cmd = [tool.resolve(), 'disk-peer', image.name, fs, fault,
+        cmd = [tool.resolve(), 'disk-peer', image.name, 'apfs', fault,
                str(secrets.randbelow(2**64 - 1) + 1), str(identity.st_dev), str(identity.st_ino)]
         with ExitStack() as stack:
             link, peer = socket.socketpair()
@@ -75,10 +52,6 @@ class DiskController:
         self.peer.close()
         self.report = self.pool.submit(self.read)
 
-    def arm(self):
-        require(self.fs != 'apfs' and self.fault != 'observe', 'disk fault plan has no deferred action')
-        self.link.sendall(b'\x01')
-
     def disconnect(self):
         try:
             self.link.shutdown(socket.SHUT_RDWR)
@@ -94,14 +67,13 @@ class DiskController:
                     require(self.proc.wait() == 0, 'disk checker failed')
                     if fill:
                         row['fill'] = fill
-                        if self.fs == 'apfs':
-                            row['trace'][row['trace'].index('FILL')] = (
-                                'FILL {bytes} {errno} {rounds} {available}'.format(**fill))
+                        row['trace'][row['trace'].index('FILL')] = (
+                            'FILL {bytes} {errno} {rounds} {available}'.format(**fill))
                     return row
                 target = (self.store / row['source']).lstat()
                 require((target.st_dev, target.st_ino) == (row['device'], row['inode']),
                         'disk hold selected the wrong inode')
-                fill = fill_volume(self.mount, self.store, row, apfs=self.fs == 'apfs')
+                fill = fill_volume(self.mount, self.store, row)
                 self.link.sendall(b'\x02')
             raise ValueError(self.proc.stderr.read().decode().strip() or 'missing native disk report')
         finally:
@@ -117,7 +89,7 @@ class DiskController:
         self.stack.close()
 
 
-def fill_volume(mount, store, event, *, apfs):
+def fill_volume(mount, store, event):
     """Fill a new file opened relative to the disposable mount's pinned directory."""
     if store.parent != mount or not mount.is_mount():
         raise ValueError(f'refusing to fill outside a private mount at {mount}')
@@ -127,12 +99,11 @@ def fill_volume(mount, store, event, *, apfs):
             raise ValueError(f'wrong mounted volume for disk hold: {event}')
         fd = os.open('fill', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
         try:
-            leave = event['leave']
             total = 0
             for rounds in range(1, 33):
                 added = 0
                 for chunk in event['chunks']:
-                    block = b"\x01" + bytes(chunk - 1) if apfs else bytes(chunk)
+                    block = b"\x01" + bytes(chunk - 1)
                     while True:
                         try:
                             n = os.write(fd, block)
@@ -145,21 +116,15 @@ def fill_volume(mount, store, event, *, apfs):
                         added += n
                 total += added
                 try:
-                    if apfs:
-                        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-                    else:
-                        os.fsync(fd)
+                    fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
                 except OSError as error:
                     if error.errno != errno.ENOSPC:
                         raise
                     break
-                if not apfs or not added:
+                if not added:
                     break
             else:
                 raise ValueError(f'APFS filler did not converge after {total} bytes')
-            if leave:
-                os.ftruncate(fd, max(0, total - leave))
-                os.fsync(fd)
             if total <= 0:
                 raise ValueError('disposable volume had no space before filling')
             space = os.fstatvfs(fd)
@@ -350,7 +315,7 @@ def apfs_fixture(image, store, mode, fault, ops):
         proc = subprocess.run([image, mode], input=data, cwd=store, capture_output=True)
         return dict(status=proc.returncode, output=proc.stdout.decode(), error=proc.stderr.decode(errors='replace'),
                     trace=[], events=[])
-    with DiskController(image.with_name('store-chaos'), image, store.parent, store, 'apfs', fault) as controller:
+    with DiskController(image.with_name('store-chaos'), image, store.parent, store, fault) as controller:
         with subprocess.Popen([image, controller.argument(), mode], cwd=store, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               pass_fds=(controller.peer.fileno(),)) as proc:
@@ -415,62 +380,7 @@ def run_apfs(executable, output, mode, shard):
     (output / 'completed.json').write_text(json.dumps(done) + '\n')
 
 
-def run_linux(call, directory, hirsel, systems, faults):
-    tool = Path(os.environ.get('HIRSEL_CHAOS_TOOL', Path(__file__).resolve().parents[2] / 'target/store-chaos'))
-    with (tempfile.TemporaryFile(mode='w+') as errors,
-          subprocess.Popen([tool.resolve(), 'linux', systems, faults], cwd=directory, text=True,
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as checker):
-        done = False
-        for line in checker.stdout:
-            action, *args = json.loads(line)
-            if action == 'done':
-                done = True
-                break
-            try:
-                if action in ('seed', 'image'):
-                    target, cut = args
-                    require(target not in ('', '.', '..') and Path(target).name == target, 'invalid image name')
-                    result = call(action, cut)
-                    verify_copy(result['image'] if action == 'seed' else result, directory / target, hirsel)
-                    result = result['native'] if action == 'seed' else None
-                else:
-                    result = call(action, *args)
-                reply = json.dumps(dict(ok=result), allow_nan=False)
-            except Exception as exc:
-                reply = json.dumps(dict(error=str(exc)))
-            print(reply, file=checker.stdin, flush=True)
-        checker.stdin.close()
-        status = checker.wait()
-        require(status or done, 'Linux qualification stopped before completion')
-        errors.seek(0)
-        return status, errors.read().strip()
-
-
-def linux_host(argv):
-    directory = Path(os.environ['HIRSEL_CHAOS_RECEIPTS']).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    hirsel = Path(os.environ['HIRSEL_CHAOS_DRIVER']).resolve()
-    systems, faults = (' '.join(os.getenv('HIRSEL_CHAOS_' + key, '*').split()) for key in ('FILESYSTEMS', 'FAULTS'))
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as guest:
-        def call(*args):
-            print(json.dumps(args), file=guest.stdin, flush=True)
-            line = guest.stdout.readline()
-            require(line, 'Linux guest disconnected')
-            reply = json.loads(line)
-            if 'error' in reply:
-                raise ValueError(reply['error'])
-            return reply['ok']
-        status, errors = run_linux(call, directory, hirsel, systems, faults)
-        guest.stdin.close()
-        if errors:
-            print(errors, file=sys.stderr)
-        require(guest.wait() == 0, 'guest command failed')
-        return status
-
-
 if __name__ == '__main__':
-    if len(sys.argv) >= 3 and sys.argv[1] == 'linux':
-        sys.exit(linux_host(sys.argv[2:]))
     if len(sys.argv) != 6 or sys.argv[1] != 'apfs':
-        sys.exit('usage: recover.py linux GUEST_COMMAND ... | apfs FIXTURE OUTPUT MODE SHARD')
+        sys.exit('usage: recover.py apfs FIXTURE OUTPUT MODE SHARD')
     run_apfs(Path(sys.argv[2]).resolve(), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5]))

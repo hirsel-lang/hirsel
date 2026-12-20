@@ -45,11 +45,7 @@ fn plain_fixture(m: Machine, path: String, mode: String) -> Result[String, Strin
 }
 
 fn mount_stat(m: Machine, path: String, file: String) -> Result[(u64, u64), String] waits {
-    let raw = if target.os == (Macos : target.Os) {
-        utility(m, path, ["stat", "-f", "%d %i", clone(file)])?
-    } else {
-        utility(m, path, ["stat", "-c", "%d %i", clone(file)])?
-    }
+    let raw = utility(m, path, ["stat", "-c", "%d %i", clone(file)])?
     let Some((device, inode)) = string.split_once(string.trim_ascii(raw), " ") else {
         return Error("invalid inode identity")
     }
@@ -118,58 +114,36 @@ fn start_writer(
     Ok(take w)
 }
 
-fn fill_blocks(
-    mut file: HostFile,
-    chunks: List[u64],
-    apfs: bool,
-) -> Result[(u64, u64), String] waits {
+fn fill_blocks(mut file: HostFile, chunks: List[u64]) -> Result[u64, String] waits {
     let mut count = 0u64
-    for round in 1u64 .. 33 {
-        let start = count
-        for size in chunks {
-            let mut block: Bytes = list.with_capacity(size)
-            list.fill(mut block, size, 0u8)
-            if apfs {
-                block[0] = 1
+    for size in chunks {
+        let block = list.filled(size, 0u8)
+        loop {
+            match host.write(mut file, block) {
+                Ok(()) => {
+                    count += size
+                },
+                Error(WriteError(error: NoSpace, written: n)) => {
+                    count += n
+                    break
+                },
+                Error(_) => return Error("disposable fill failed before ENOSPC"),
             }
-            loop {
-                match host.write(mut file, block) {
-                    Ok(()) => {
-                        count += size
-                    },
-                    Error(WriteError(error: NoSpace, written: n)) => {
-                        count += n
-                        break
-                    },
-                    Error(_) => return Error("disposable fill failed before ENOSPC"),
-                }
-            }
-        }
-        match host.sync(mut file) {
-            Ok(()) => {},
-            Error(NoSpace) => return Ok((count, round)),
-            Error(_) => return Error("cannot sync volume filler"),
-        }
-        if !apfs || start == count {
-            return Ok((count, round))
         }
     }
-    Error("APFS fill did not converge")
+    match host.sync(mut file) {
+        Ok(()) | Error(NoSpace) => Ok(count),
+        Error(_) => Error("cannot sync volume filler"),
+    }
 }
 
-fn fill_mount(
-    m: Machine,
-    path: String,
-    store: String,
-    request1: FillRequest,
-    apfs: bool,
-) -> Result[(String, String), String] waits {
+fn fill_mount(m: Machine, path: String, request1: FillRequest) -> Result[String, String] waits {
     let (device, _) = mount_stat(m, path, ".")?
     let (parent, _) = mount_stat(m, path, "..")?
     if device != request1.device
         || device == parent
         || !std.path.is_name(request1.source)
-        || mount_stat(m, path, "\(store)/\(request1.source)")? != (device, request1.inode) {
+        || mount_stat(m, path, "s/\(request1.source)")? != (device, request1.inode) {
         return Error("wrong disk hold or mount identity")
     }
     let mut file = host.open(m.root, "\(path)/fill", CreateNew)
@@ -179,7 +153,7 @@ fn fill_mount(
         || mount_stat(m, path, ".")?.0 != device {
         return Error("wrong filler mount")
     }
-    let (count, rounds) = fill_blocks(mut file, request1.chunks, apfs)?
+    let count = fill_blocks(mut file, request1.chunks)?
     if count == 0 {
         return Error("empty pressure file")
     }
@@ -191,39 +165,16 @@ fn fill_mount(
         Ok(()) | Error(NoSpace) => (),
         Error(_) => return Error("cannot close filler")
     }
-    let raw = if apfs {
-        utility(m, path, ["df", "-kP", "."])?
-    } else {
-        utility(m, path, ["stat", "-f", "-c", "%a %S", "."])?
-    }
-    let available = available_bytes(raw, apfs)?
-    Ok((
-        "{\"bytes\":\(count),\"errno\":28,\"rounds\":\(rounds),\"available\":\(available)}", "FILL \(count) 28 \(rounds) \(available)",
-    ))
+    let raw = utility(m, path, ["stat", "-f", "-c", "%a %S", "."])?
+    let available = available_bytes(raw)?
+    Ok("{\"bytes\":\(count),\"errno\":28,\"rounds\":1,\"available\":\(available)}")
 }
 
-fn available_bytes(raw: String, apfs: bool) -> Result[u64, String] {
-    if !apfs {
-        let Some((blocks, size)) = string.split_once(string.trim_ascii(raw), " ") else {
-            return Error("invalid volume space")
-        }
-        return Ok(number(blocks)? * number(size)?)
+fn available_bytes(raw: String) -> Result[u64, String] {
+    let Some((blocks, size)) = string.split_once(string.trim_ascii(raw), " ") else {
+        return Error("invalid volume space")
     }
-    let Some((_, line)) = string.split_once(raw, "\n") else {
-        return Error("invalid APFS space")
-    }
-    let mut at = 0u64
-    let mut i = 0u64
-    while let Some((word, next)) = string.next_split(line, at, " ") {
-        at = next
-        if word != "" {
-            if i == 3 {
-                return Ok(number(word)? * 1024)
-            }
-            i += 1
-        }
-    }
-    Error("missing APFS available blocks")
+    Ok(number(blocks)? * number(size)?)
 }
 
 fn consume_receipts(m: Machine, mount: String, mut w: Writer) -> Result[(), String] waits {
@@ -246,23 +197,7 @@ fn consume_receipts(m: Machine, mount: String, mut w: Writer) -> Result[(), Stri
         let e = decode_receipt(list.slice(w.frames, at, end))?
         disk_event(mut w.state, e)?
         if e.action == 1 {
-            let apfs = w.state.plan.apfs
-            let (fill, trace) = fill_mount(
-                m,
-                mount,
-                if apfs {
-                    "store"
-                } else {
-                    "s"
-                },
-                fill_request(w.state.plan, e),
-                apfs,
-            )?
-            w.fill = take fill
-            if apfs {
-                let i = list.len(w.state.report.trace) - 1
-                w.state.report.trace[i] = take trace
-            }
+            w.fill = fill_mount(m, mount, fill_request(w.state.plan, e))?
             control_bytes(m.clock, mut w, b"\x02")?
         }
         at = end

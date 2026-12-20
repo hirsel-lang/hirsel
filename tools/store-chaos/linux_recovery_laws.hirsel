@@ -1,0 +1,209 @@
+@test
+fn linux_images_refuse_traversal_and_broken_transport(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let source = result.unwrap(std.dir.create_dir_all(d, "source"))
+    result.unwrap(std.file.write(source, "j-7", b"1234\0"))
+    let raw = result.unwrap(image_data(d, "source"))
+    region r {
+        let v = result.unwrap(std.json.parse(r, raw))
+        assert(save_image(d, "../escape", v) == Error("invalid image name"))
+        result.unwrap(save_image(d, "copy", v))
+        assert(contents(d, "copy/j-7") == Ok(b"1234\0"))
+        assert(result.is_err(save_image(d, "copy", v)))
+        for key in ["path/key", "../escape", ".", "..", ""] {
+            let item = result.unwrap(std.json.parse(r, "{\(std.json.quote(key)):\"QUJD\"}"))
+            assert(save_image(d, "broken", item) == Error("invalid Store filename"))
+        }
+        let bad = result.unwrap(std.json.parse(r, "{\"file\":\"QQ**\"}"))
+        assert(save_image(d, "bad", bad) == Error("invalid base64 Store file"))
+        let short = result.unwrap(std.json.parse(r, "{\"file\":\"QUJD\"}"))
+        assert(save_image(d, "short", short) == Error("invalid gzip Store file"))
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+fn cold_files(root: Dir, name: String, split: bool, published1: bool, missing: bool) waits {
+    let d = result.unwrap(std.dir.create_dir_all(root, name))
+    let gen = if split {
+        3u64
+    } else {
+        2u64
+    }
+    let first = if published1 && !missing {
+        gen
+    } else {
+        2u64
+    }
+    result.unwrap(std.file.write(d, "MANIFEST.a", manifest(1, first)))
+    result.unwrap(std.file.write(d, "MANIFEST.b", manifest(1, gen)))
+    let mut frame1 = list.filled(160, 0u8)
+    list.put_word_le(mut frame1, 17u16)
+    list.put_word_le(mut frame1, 1u16)
+    list.put_word_le(mut frame1, 4u32)
+    list.put_word_le(mut frame1, 0u64)
+    list.append(mut frame1, b"dat")
+    result.unwrap(std.file.write(d, "j-2", frame1))
+    write_end(d, 160)
+    if published1 {
+        let mut next = list.filled(72, 0u8)
+        list.set_word_le(mut next, 64, 160u64)
+        result.unwrap(std.file.write(d, "j-3", next))
+        result.unwrap(std.file.write(d, "j-3.end", list.filled(96, 0u8)))
+    }
+}
+
+fn capture_reply(split: bool, fault: String) -> String {
+    let mut ops: List[(u64, String)] = [(5u64, "."), (4u64, "j-2")]
+    if split {
+        list.push(mut ops, (1u64, "MANIFEST.tmp"))
+        if fault != "omit sync" {
+            list.push(mut ops, (4u64, "MANIFEST.tmp"))
+        }
+        list.push(mut ops, (3u64, "MANIFEST.a"))
+        list.push(mut ops, (5u64, "."))
+    }
+    list.push(mut ops, (1u64, "j-3"))
+    list.push(mut ops, (5u64, "."))
+    let mut events = ""
+    for (op, name) in ops {
+        if events != "" {
+            string.push(mut events, ",")
+        }
+        string.push(
+            mut events, "{\"phase\":2,\"errno\":0,\"result\":0,\"offered\":0,\"operation\":\(op),\"name\":\"\(name)\",\"offset\":0,\"inode\":5,\"role\":2,\"action\":0,\"ring\":0,\"invocation\":1,\"sequence\":1,\"ordinal\":1,\"device\":1}",
+        )
+    }
+    "{\"ok\":{\"events\":[\(events)],\"cases\":[{\"phase\":\"during\",\"variant\":\"barrier\"},{\"phase\":\"replied\"},{\"phase\":\"continued\"}]}}\n"
+}
+
+fn recovery_run(d: Dir, out: Stdout, fault: String) -> (u8, String) waits {
+    let prefix = "delalloc-log-writes"
+    let floor = "TX 2 1 0 0\nTX 3 2 0 0\nKEY 1 1\nKEY 2 2\nKEY 4 2\nKEY 5 3\n"
+    let short = "\(floor)HEAD 3"
+    let full = "\(floor)TX 4 3 0 0\nKEY 3 3\nKEY 6 4\nHEAD 4"
+    cold_files(d, "\(prefix)-0", true, false, false)
+    let mut answers = "{\"ok\":{\"base\":1}}\n{\"ok\":\"ACK 2 1 0 0\"}\n{\"ok\":\"ACK 3 2 0 0\"}\n\(OK_REPLY){\"ok\":\"\"}\n{\"ok\":\"CUT\"}\n{\"ok\":{\"cases\":[{\"variant\":\"barrier\"}]}}\n{\"ok\":null}\n{\"ok\":\(std.json.quote(full))}\n"
+    for split in [false, true] {
+        let seed = if split {
+            "split"
+        } else {
+            "torn"
+        }
+        let name = "\(prefix)-\(seed)"
+        cold_files(d, name, split, false, false)
+        for i in [1u64, 2u64] {
+            cold_files(d, "\(name)-\(i)", split, true, fault == "omit mirror")
+        }
+        let native = if split {
+            "{\"variant\":\"barrier\"}"
+        } else {
+            "{\"segment\":2,\"valid_end\":160,\"covered\":160,\"frame_end\":180}"
+        }
+        let initial = if split {
+            clone(full)
+        } else {
+            clone(short)
+        }
+        let early = if split {
+            clone(short)
+        } else {
+            clone(full)
+        }
+        let after = if fault == "resurrection" {
+            clone(full)
+        } else {
+            clone(initial)
+        }
+        let acks = if fault == "timeout" {
+            "[\"ACK 4 10 0 0\",\"\"]"
+        } else if split {
+            "[\"ACK 5 10 3 4\",\"ACK 6 17 14 14\"]"
+        } else {
+            "[\"ACK 4 10 0 0\",\"ACK 5 17 10 11\"]"
+        }
+        let late = if split {
+            "\(floor)TX 4 3 0 0\nTX 5 10 3 4\nTX 6 17 14 14\nKEY 3 31\nKEY 6 32\nHEAD 6"
+        } else {
+            "\(floor)TX 4 10 0 0\nTX 5 17 10 11\nKEY 3 28\nKEY 6 28\nHEAD 5"
+        }
+        string.push(
+            mut answers, "{\"ok\":\(native)}\n{\"ok\":\(std.json.quote(initial))}\n\(OK_REPLY){\"ok\":\(acks)}\n\(capture_reply(split,fault))",
+        )
+        for value in [take early, take after, take late] {
+            string.push(mut answers, "{\"ok\":null}\n{\"ok\":\(std.json.quote(value))}\n")
+        }
+    }
+    string.push(mut answers, OK_REPLY)
+    result.unwrap(std.file.write(d, "responses", string.as_bytes(answers)))
+    let f = result.unwrap(host.open(d, "responses", Read))
+    let (clock, _) = provide.clock(0, 0)
+    let mut c = Controller(d, clock, input: Console(std.io.buffered_input(File(take f), 128)), out)
+    linux_matrix(
+        mut c,
+        scoped fn(mut control: Controller, args: String) -> Result[String, String] waits {
+            guest_result(request(mut control, args)?)
+        },
+        "delalloc",
+        "log-writes",
+    )
+}
+
+@test
+fn linux_recovery_records_completed_opens_and_refuses_missing_guarantees(
+    root: Dir,
+    out: Stdout,
+) waits {
+    for (
+        fault,
+        reason,
+    ) in [
+        ("", ""),
+        ("omit mirror", "durable manifest mirror missing before reopen"),
+        ("omit sync", "missing recovery operation 4 on MANIFEST.tmp"),
+        ("timeout", "missing continuation ACK 17"),
+        ("resurrection", "absent transaction reappeared"),
+    ] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(root, mut name))
+        let (status, why) = recovery_run(d, out, fault)
+        if fault == "" {
+            if status != 0 {
+                fail(why)
+            }
+            let data = result.unwrap(load(d, "linux.ndjson"))
+            let (_, start) = option.unwrap(string.next_line(data, 0))
+            let mut at = start
+            for (
+                phase,
+                acked,
+                recovered1,
+            ) in [
+                ("during", 2u64, 3u64),
+                ("replied", 2, 2),
+                ("continued", 4, 4),
+                ("during", 2, 2),
+                ("replied", 2, 3),
+                ("continued", 4, 5),
+            ] {
+                let (line, next) = option.unwrap(string.next_line(data, at))
+                at = next
+                assert(string.contains(line, "\"phase\":\"\(phase)\""))
+                assert(string.contains(line, "\"acked\":\(acked),\"recovered\":\(recovered1)"))
+            }
+            assert(at == string.byte_len(data))
+            let branch = result.unwrap(load(d, "delalloc-log-writes-split-2.history"))
+            assert(string.contains(
+                branch,
+                "\"event\":\"open\",\"head\":4,\"ordered\":[1,2,3],\"boundary\":3",
+            ))
+            assert(string.contains(
+                branch,
+                "\"event\":\"open\",\"head\":6,\"ordered\":[1,2,3,10,17],\"boundary\":5",
+            ))
+        } else if status != 1 || !string.contains(why, reason) {
+            fail("\(fault): \(why)")
+        }
+        result.unwrap(std.dir.remove_all(root, name))
+    }
+}

@@ -1,7 +1,9 @@
+type ChannelInput = Console(std.io.BufferedInput) | Remote(GuestLink)
+
 type Controller {
     d: Dir,
     clock: Clock,
-    input: std.io.BufferedInput,
+    input: ChannelInput,
     out: Stdout
 }
 
@@ -14,7 +16,12 @@ fn json(v: std.json.Json) -> String {
 fn request(mut c: Controller, args: String) -> Result[String, String] waits {
     stdout.write(c.out, "[\(args)]\n") ?=> |_| "cannot send guest request"
     let mut raw: Bytes = []
-    let ok = std.io.read_until_lf(mut c.input, mut raw) ?=> |_| "cannot read guest reply"
+    let ok = match c.input {
+        Console(
+            mut stream,
+        ) => std.io.read_until_lf(mut stream, mut raw) ?=> |_| "cannot read guest reply",
+        Remote(_) => return Error("unexpected console request"),
+    }
     if !ok || raw[list.len(raw) - 1] != 10 {
         return Error("fixture host disconnected")
     }
@@ -52,7 +59,13 @@ fn record(
     history(c.d, host.mono_ns(c.clock), cmd, file, arg, body)
 }
 
-fn tx(mut c: Controller, file: String, id: u64, mode: String) -> Result[String, String] waits {
+fn tx(
+    mut c: Controller,
+    guest: scoped fn(mut Controller, String) -> Result[String, String] waits,
+    file: String,
+    id: u64,
+    mode: String,
+) -> Result[String, String] waits {
     let _ = record(c, "invoke", file, "\(id)", "")?
     let flags = if mode == "timeout" {
         "true,false"
@@ -61,7 +74,7 @@ fn tx(mut c: Controller, file: String, id: u64, mode: String) -> Result[String, 
     } else {
         "false,false"
     }
-    let raw = guest_text(mut c, "\"tx\",\(id),\(flags)")?
+    let raw = guest_text(mut c, guest, "\"tx\",\(id),\(flags)")?
     let _ = record(c, "reply", file, "\(id)", raw)?
     Ok(take raw)
 }
@@ -122,6 +135,7 @@ fn continuation(c: Controller, file: String, raw: String) -> Result[(), String] 
 
 fn observe_recovery(
     mut c: Controller,
+    guest: scoped fn(mut Controller, String) -> Result[String, String] waits,
     mut rows: LinuxRows,
     root: String,
     source: String,
@@ -132,7 +146,7 @@ fn observe_recovery(
     let seed = inspect_seed(dir, split != "null", native)?
     let replied = "\(root).history"
     let _ = record(c, "branch", replied, source, "")?
-    let dump = guest_text(mut c, "\"recover\"")?
+    let dump = guest_text(mut c, guest, "\"recover\"")?
     let first = record(c, "observe", replied, "", dump)?
     let expected = if split == "null" {
         2u64
@@ -176,7 +190,7 @@ fn observe_recovery(
             let cold = std.dir.narrow(c.d, target) ?=> |_| "cannot open cold recovery image"
             published(cold, seed)?
         }
-        let observed = guest_text(mut c, "\"dump\"")?
+        let observed = guest_text(mut c, guest, "\"dump\"")?
         let report = record(c, "observe", file, "", observed)?
         linux_row(
             c.d,
@@ -233,23 +247,24 @@ fn is_barrier(raw: String) -> Result[bool, String] {
 
 fn exercise(
     mut c: Controller,
+    guest: scoped fn(mut Controller, String) -> Result[String, String] waits,
     mut rows: LinuxRows,
     name: String,
     fault: String,
     file: String,
 ) -> Result[(), String] waits {
     for id in [1u64, 2u64] {
-        if !acknowledged(tx(mut c, file, id, "")?) {
+        if !acknowledged(tx(mut c, guest, file, id, "")?) {
             return Error("baseline transaction did not acknowledge")
         }
     }
     let mut witness = guest(mut c, "\"arm\"")?
     let prefix = "\(name).prefix"
     if fault == "log-writes" {
-        if tx(mut c, file, 3, "timeout")? != "" {
+        if tx(mut c, guest, file, 3, "timeout")? != "" {
             return Error("unexpected reply to timed-out transaction")
         }
-        let reply = guest_text(mut c, "\"tx\",0")?
+        let reply = guest_text(mut c, guest, "\"tx\",0")?
         if string.trim_ascii(reply) != "CUT" {
             return Error("checkpoint did not complete")
         }
@@ -260,13 +275,13 @@ fn exercise(
             255u64
         }
         for id in 3u64 .. limit {
-            if !acknowledged(tx(mut c, file, id, "")?) {
+            if !acknowledged(tx(mut c, guest, file, id, "")?) {
                 break
             }
         }
     } else if fault == "damage-D6" {
         let _ = record(c, "branch", prefix, file, "")?
-        let (segment, end) = frame(tx(mut c, file, 3, "crash")?)?
+        let (segment, end) = frame(tx(mut c, guest, file, 3, "crash")?)?
         witness = guest(mut c, "\"damage\",\(segment),\(end)")?
     } else if string.starts_with(fault, "space-") || string.starts_with(fault, "dust-") {
         let _ = guest(mut c, "\"tx\",0")?
@@ -299,7 +314,7 @@ fn exercise(
             linux_row(c.d, mut rows, status, "\"native\":\(proof)")?
             continue
         }
-        let dump = guest_text(mut c, "\"dump\"")?
+        let dump = guest_text(mut c, guest, "\"dump\"")?
         if fault == "damage-D6" && witnessed(witness)? {
             let report = record(c, "observe", prefix, "", dump)?
             linux_row(
@@ -343,17 +358,18 @@ fn exercise(
         )?
     }
     if continuing {
-        observe_recovery(mut c, mut rows, "\(name)-torn", file, "null")?
+        observe_recovery(mut c, guest, mut rows, "\(name)-torn", file, "null")?
         if split == "null" {
             return Error("no split manifest barrier in checkpoint log")
         }
-        observe_recovery(mut c, mut rows, "\(name)-split", file, split)?
+        observe_recovery(mut c, guest, mut rows, "\(name)-split", file, split)?
     }
     Ok(())
 }
 
 fn qualify(
     mut c: Controller,
+    guest: scoped fn(mut Controller, String) -> Result[String, String] waits,
     mut rows: LinuxRows,
     fs: String,
     fault: String,
@@ -376,6 +392,6 @@ fn qualify(
         }
         let _ = record(c, "base", file, "\(field(init,"base")?)", "")?
     }
-    exercise(mut c, mut rows, name, fault, file)?
+    exercise(mut c, guest, mut rows, name, fault, file)?
     Ok(())
 }

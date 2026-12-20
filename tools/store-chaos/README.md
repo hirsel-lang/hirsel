@@ -11,7 +11,7 @@ mkdir -p target
 python3 -B tools/store-chaos/test_harness.py
 ```
 
-The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. The Linux controller and signed Bucket controls without a fixture use `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The Linux guest, APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
+The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. Signed Bucket controls without a fixture use `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
 
 ## Bucket qualification
 
@@ -99,6 +99,7 @@ Use a disposable Linux guest with private mounts and loop devices. Transfer the 
 
 ```bash
 set -e
+chmod 500 fixture
 "$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/guest_policy --grant ReadOnlyDir=/usr/bin --dir . --grant Stderr -o guest-policy
 ./guest-policy "$PWD"
 grant="guest.hdata system,fixture"
@@ -106,9 +107,26 @@ grant="guest.hdata system,fixture"
 ./guest "--hirsel-exec=$grant" "$PWD"
 ```
 
-The last command runs as root inside the guest. It takes an optional reactor argument (`auto`, `epoll` or `io_uring`). Run `python3 -B tools/store-chaos/recover.py linux GUEST_COMMAND ...` on the host with a guest command that starts this worker and forwards its standard streams. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The host forwards guest calls and verifies preserved copies with `hirsel store verify`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
+The last command runs as root inside the guest. It takes an optional reactor argument (`auto`, `epoll` or `io_uring`).
 
-The guest runs `ring-probe PID FILESYSTEM` to generate the io_uring probe for the fixture. It launches bpftrace and saves the kernel events in `ring.log`. For space faults, `witness FAULT` matches that log or the `syscalls` trace against the held operation and disk completions on standard input. A ring witness requires a positive write followed by ENOSPC on the same journal. The exhausted journal may be a successor of the held segment.
+On the host, set `WORKER` to an absolute executable such as `/usr/bin/ssh`. Supply its arguments in the Bash array `WORKER_ARGS` so it starts the worker in its fixture directory and forwards its standard streams. Use a host-native build of the same disk fixture for `VERIFIER`. Pin both executables in a new evidence directory under the checkout.
+
+```bash
+set -e
+evidence=$(mktemp -d target/linux-chaos.XXXXXXXX)
+WORKER=$(realpath "$WORKER")
+VERIFIER=$(realpath "$VERIFIER")
+chmod 500 "$VERIFIER"
+"$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/linux_policy --grant "ReadOnlyDir=$(dirname "$WORKER")" --grant "ReadOnlyDir=$(dirname "$VERIFIER")" --dir . --grant Stderr -o target/linux-policy
+(cd "$evidence" && ../linux-policy "$PWD" "$WORKER" "$VERIFIER")
+grant="$evidence/linux.hdata worker,verifier"
+"$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/linux_host --dir "$evidence" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Stdout --grant Stderr -o "$evidence/linux-host"
+"$evidence/linux-host" "--hirsel-exec=$grant" "${HIRSEL_CHAOS_FILESYSTEMS:-*}" "${HIRSEL_CHAOS_FAULTS:-*}" "${WORKER_ARGS[@]}"
+```
+
+The host verifies each preserved copy with Store's offline `scrub_directory` before requesting a live dump. It saves the verification output beside the image and the worker diagnostics in `guest.stderr`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
+
+The guest generates the io_uring probe for the fixture. It launches bpftrace and saves the kernel events in `ring.log`. For space faults, the guest matches that log or the `syscalls` trace against the held operation and disk completions. A ring witness requires a positive write followed by ENOSPC on the same journal. The exhausted journal may be a successor of the held segment.
 
 For delayed allocation, the guest creates a torn journal from the last acknowledged frame and the interrupted frame. The checker exercises that seed and a checkpoint with split manifest generations. It records the first successful open before requesting the reply marker. Cuts during recovery inherit the original history. Later cuts must preserve the observed prefix and any acknowledged continuation. The checker inspects the cold manifest slots and successor journal before asking the guest to reopen the Store.
 
