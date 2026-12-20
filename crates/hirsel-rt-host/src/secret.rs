@@ -203,10 +203,6 @@ pub static hirsel_core_os_secret_ops: SecretOperations = SecretOperations {
 /// Reads one Secret grant record, or says why it has no usable bytes: the
 /// refusal names the environment variable or file that would satisfy it and
 /// whether that source is missing, unreadable or empty.
-pub fn read_grant(views: [&[u8]; 3], index: u64) -> Result<Granted, String> {
-    read_scoped_grant(views, index, None, None)
-}
-
 fn read_scoped_grant(
     [name, source, patterns]: [&[u8]; 3],
     index: u64,
@@ -226,10 +222,6 @@ fn read_scoped_grant(
 }
 
 /// Reads the material a Secret grant source designates, with the normal source diagnostics.
-pub fn source_material(source: &SecretSource) -> Result<Zeroizing<Vec<u8>>, String> {
-    scoped_material(source, None)
-}
-
 fn scoped_material(
     source: &SecretSource,
     workdir: Option<BorrowedFd<'_>>,

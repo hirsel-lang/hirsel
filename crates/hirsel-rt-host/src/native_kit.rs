@@ -29,11 +29,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Version 2 adds the Direct operations (tags 10 and 11).
 pub const OPERATION_ABI_VERSION: u16 = 2;
 
-/// Operation tags retired at the Direct cutover. A retired tag is never
-/// assigned to another operation; it decodes only to the operation it named
-/// while that operation still ships.
-pub const RETIRED_AT_CUTOVER: [u8; 1] = [5];
-
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];
 
@@ -249,8 +244,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    /// The explicit stable wire tag. Tags are never reindexed or recycled;
-    /// see [`RETIRED_AT_CUTOVER`].
+    /// The explicit stable wire tag. Tags are never reindexed or recycled.
     pub fn tag(self) -> u8 {
         match self {
             Operation::Launch => 1,

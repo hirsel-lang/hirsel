@@ -930,19 +930,3 @@ pub unsafe fn args<'a>(context: *const Context, args: u64) -> &'a [Buffer] {
         }
     }
 }
-
-#[cfg(feature = "testing")]
-#[expect(clippy::expect_used, reason = "a fixture runs in a task")]
-#[unsafe(no_mangle)]
-extern "C" fn hirsel_core_test_sweep_handles() -> u64 {
-    // SAFETY: the fixture owns the active Unit's turn and registry slot.
-    let files = unsafe {
-        hirsel_rt_kernel::tasks::current_context()
-            .as_ref()
-            .expect("admission sweep requires a running task")
-            .host_files
-            .existing()
-    };
-    unsafe { Files::from_handle(files).as_ref() }
-        .map_or(0, |files| files.registry.owned_count() as u64)
-}

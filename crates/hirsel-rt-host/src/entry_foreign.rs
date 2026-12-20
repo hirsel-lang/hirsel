@@ -12,42 +12,15 @@ unsafe extern "Rust" {
     ) -> u8;
 }
 
-/// The sourced OS entry for a foreign-reaching program.
-///
-/// # Safety
-/// As hirsel_core_os_run_with_sources. The checked reach determines whether
-/// any of its foreign calls, releases included, require helpers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_run_foreign_with_sources(
-    input: *const OsConfig,
-    parameter_names: *const View,
-    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
-    entry: hirsel_rt_kernel::process::Entry,
-    waits: bool,
-) -> u8 {
-    // SAFETY: the caller pins configuration and sources for the OS entry.
-    unsafe { run_os_foreign::<false>(&*input, parameter_names, sources, entry, waits) }
-}
-
 /// The sourced OS entry for a program that reaches foreign code and can spawn
 /// a helper unit.
 ///
 /// # Safety
-/// As hirsel_core_os_run_foreign_with_sources.
+/// As hirsel_core_os_run_with_sources. The checked reach determines whether
+/// any foreign calls, releases included, require helpers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_os_run_foreign_with_units(
     input: *const OsConfig,
-    parameter_names: *const View,
-    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
-    entry: hirsel_rt_kernel::process::Entry,
-    waits: bool,
-) -> u8 {
-    // SAFETY: the caller pins configuration and sources for the OS entry.
-    unsafe { run_os_foreign::<true>(&*input, parameter_names, sources, entry, waits) }
-}
-
-unsafe fn run_os_foreign<const UNITS: bool>(
-    input: &OsConfig,
     names: *const View,
     sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
     entry: Entry,
@@ -58,6 +31,7 @@ unsafe fn run_os_foreign<const UNITS: bool>(
     use hirsel_rt_kernel::{foreign, process, units};
     // SAFETY: the OS entry supplies the declared extent of each table.
     unsafe {
+        let input = &*input;
         let options = match launch_options::parse::<false>(input_views(input), input) {
             Ok(options) => options,
             Err(error) => {
@@ -74,7 +48,6 @@ unsafe fn run_os_foreign<const UNITS: bool>(
             Ok(plan) => plan,
             Err(error) => return foreign_refused(input.stderr_fd, error),
         };
-        let pooled = UNITS || plan.claims_initial();
         struct Tables<'a>(
             &'a OsConfig,
             *const View,
@@ -95,27 +68,20 @@ unsafe fn run_os_foreign<const UNITS: bool>(
                 |config, entry| hirsel_rt_process_run_foreign(config, entry, state),
             )
         };
-        if pooled {
-            let mut dedicated = input.dedicated_config();
-            let placement = match input.core_placement(&mut dedicated) {
-                Ok(plan) => plan,
-                Err(status) => return status,
-            };
-            units::launch::launch_foreign(
-                input.workers,
-                dedicated,
-                placement,
-                input.root_limit,
-                input.stderr_fd,
-                &plan,
-                run,
-            )
-        } else {
-            match plan.start() {
-                Ok(state) => run(&state),
-                Err(error) => foreign_refused(input.stderr_fd, error),
-            }
-        }
+        let mut dedicated = input.dedicated_config();
+        let placement = match input.core_placement(&mut dedicated) {
+            Ok(plan) => plan,
+            Err(status) => return status,
+        };
+        units::launch::launch_foreign(
+            input.workers,
+            dedicated,
+            placement,
+            input.root_limit,
+            input.stderr_fd,
+            &plan,
+            run,
+        )
     }
 }
 

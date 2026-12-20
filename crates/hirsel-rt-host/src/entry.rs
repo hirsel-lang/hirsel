@@ -26,7 +26,7 @@ pub use grants::{
 };
 #[path = "entry_foreign.rs"]
 mod foreign;
-pub use foreign::{hirsel_core_os_run_foreign_with_sources, hirsel_core_os_run_foreign_with_units};
+pub use foreign::hirsel_core_os_run_foreign_with_units;
 #[path = "entry_output.rs"]
 mod output;
 #[path = "entry_scope.rs"]

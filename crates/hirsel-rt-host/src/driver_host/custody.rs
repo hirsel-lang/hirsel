@@ -112,11 +112,6 @@ impl Designation {
     pub fn grant(&self) -> &ProviderGrant {
         &self.grant
     }
-
-    /// The operation bits this designation may be used with.
-    pub fn operations(&self) -> u64 {
-        self.operations
-    }
 }
 
 /// Why a provider custody step was refused.

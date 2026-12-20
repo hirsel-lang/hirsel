@@ -375,10 +375,6 @@ pub fn pin_secret_file(path: &Path) -> io::Result<(File, Vec<(u64, u64)>)> {
 /// The identities of a Secret's source file and of every directory above it,
 /// or `None` when the file cannot be resolved (its binding then refuses it).
 /// A Dir grant whose root is in this chain exposes the Secret's bytes (TLS-5).
-pub fn secret_source_chain(path: &Path) -> Option<Vec<(u64, u64)>> {
-    secret_source_chain_in(None, path)
-}
-
 pub(crate) fn secret_source_chain_in(
     base: Option<BorrowedFd<'_>>,
     path: &Path,

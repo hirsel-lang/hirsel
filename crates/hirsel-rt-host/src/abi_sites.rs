@@ -8,9 +8,6 @@ use hirsel_rt_kernel::cause::Cause;
 #[unsafe(export_name = "hirsel_core_logical_source_table_v1")]
 pub static LOGICAL_SOURCE_TABLE_V1: u8 = source_positions::TAG;
 
-#[unsafe(export_name = "hirsel_core_linked_source_table_v1")]
-pub static LINKED_SOURCE_TABLE_V1: u8 = source_positions::TAG;
-
 use hirsel_rt_kernel::abi_sites::{SourceFile, SourceTable, SourceView};
 
 // The offset is relative to the entire file directory's byte allocation.

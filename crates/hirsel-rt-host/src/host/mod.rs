@@ -10,9 +10,6 @@ pub mod directory_view;
 pub mod exec_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exec_supervisor;
-/// The direct Front entry reserves descriptor zero for its reload wake.
-#[cfg(target_os = "linux")]
-mod front_reload;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -143,20 +140,6 @@ pub(crate) fn terminal_size(fd: i32) -> u64 {
 /// Current process resident set in KiB, or zero if the host query failed.
 pub fn resident_kib() -> u64 {
     hirsel_rt_kernel::host::sys::resident_bytes().unwrap_or(0) / 1024
-}
-
-/// Extra process status for a memory refusal, where the host exposes it.
-pub fn memory_diagnostics() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        match std::fs::read_to_string("/proc/self/maps") {
-            Ok(maps) => format!("{} mappings\n{status}", maps.lines().count()),
-            Err(_) => status,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    String::new()
 }
 
 /// Mapping permission string (e.g. `"r--p"`) containing `addr` on Linux, or `None`.

@@ -1,36 +1,5 @@
 //! Process entry, grants and host provider ABI.
 
-pub use crate::entry::{
-    hirsel_core_capability_handle, hirsel_core_capability_provider, hirsel_core_entry_grant,
-    hirsel_core_entry_grants_present, hirsel_core_os_process_config, hirsel_core_os_process_free,
-    hirsel_core_os_process_new, hirsel_core_os_run,
-};
-/// Process/entry ABI (CAP-4, PROG-3).
-/// Every capability and Args is a plain u64 provider handle. Main receives one
-/// u64 per parameter directly from Config.grants[i], in declaration order.
-/// The program never cleans these values. The run closes its grants AFTER
-/// main's cleanup and diagnostics, without allocation, admission or failure.
-///
-/// os_process_new copies argv, pins explicit directory and stream grants, and
-/// fills Config.grants using OsConfig.parameters (kind + ordinal). A missing
-/// requirement refuses configuration before any task starts. Kinds: 0 Dir,
-/// 1 Net, 2 Clock, 3 Random, 4 Stdout, 5 Stderr, 6 Stdin, 7 Env, 8 Process,
-/// 9 Tasks, 10 Args. No capability is implicit; Args is present even when empty.
-///
-/// entry_grant(cfg,kind,index) returns a u64 handle, zero for a missing grant.
-/// capability_provider(ctx,handle)/capability_handle(ctx,handle) expose the
-/// selected provider and its local designation to core provider adapters.
-/// args_len/get take (context, Args handle [, index]); views remain run-owned.
-/// Stdin shares one input stream. Env reads a run-owned snapshot. Process supplies
-/// the first stop. Net has explicit rule lists and
-/// try-first socket operations over a per-run epoll driver. Tasks authorizes the
-/// source spawn, carrying that designation through its provider. No
-/// handle contains an address or reveals a descriptor to source code.
-///
-/// Config.close_grants is the run-owned teardown callback; os_process_free
-/// follows run and all borrowed views, freeing host argv/metadata. MainResult
-/// starts Ok; the generated entry writes Error/Exit only after its cleanup.
-/// C declarations: include/hirsel_core_rt_host.h.
 use hirsel_rt_kernel::cause;
 
 /// Closed provider rows resolve the capability or resource provider.
@@ -39,12 +8,9 @@ use hirsel_rt_kernel::cause;
 /// Stat uses value for size and written for signed modification nanoseconds.
 /// Its separate return layout also exposes the inode from the result carrier.
 pub use crate::host_ops::{
-    hirsel_core_host_at, hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict,
-    hirsel_core_host_op, hirsel_core_host_rename, hirsel_core_host_rename_dir,
-    hirsel_core_host_sleep_until, hirsel_core_host_sleep_until_wall, hirsel_core_host_stat,
-    hirsel_core_host_wait_until,
+    hirsel_core_host_dir_entry, hirsel_core_host_dir_restrict, hirsel_core_host_op,
+    hirsel_core_host_sleep_until, hirsel_core_host_stat,
 };
-pub use crate::provider::hirsel_core_host;
 
 /// HostFile is an opaque u64 provider handle, with no cell, grant or charge
 /// No field offsets are read inline. Open publishes
