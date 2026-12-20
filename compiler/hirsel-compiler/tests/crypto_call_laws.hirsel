@@ -1121,3 +1121,118 @@ fn direct_matched_secret_in_an_owned_tuple_retains_its_holder() -> Result[(), ()
     }
     fail("missing Secret holder retention")
 }
+
+fn rn_tls_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> bool {
+    if ir.spelled(b, r, "task_host_tls_connect_profiled") {
+        rn_profiled_connect(mut vm, args[0], args[1])
+        return true
+    }
+    if ir.spelled(b, r, "task_net_split") {
+        assert(rn_load(vm, args[0]) == 80)
+        list.push(mut vm.out, 2)
+        rn_store(mut vm, args[1], 81)
+        rn_store(mut vm, args[1] + 16, 82)
+        return true
+    }
+    if ir.spelled(b, r, "task_socket_drop") {
+        assert(args == [40u64])
+        list.push(mut vm.out, 3)
+        return true
+    }
+    false
+}
+
+fn rn_profiled_connect(mut vm: RnVm, input: u64, out: u64) {
+    assert(rn_load(vm, input) == 220 && rn_load(vm, input + 24) == 0)
+    let net = rn_load(vm, input + 8)
+    let data = rn_load(vm, input + 16)
+    list.push(mut vm.out, 1)
+    let request: List[u64] = if net == 1 {
+        [40, 100, 1, 200, 300, 1, 400, 500, 0x0102]
+    } else {
+        [40, 100, 0, 0, 300, 0, 0, 0, 0x0100]
+    }
+    for i in 0u64 .. list.len(request) { assert(rn_load(vm, data + 8 * i) == request[i]) }
+    if net == 1 {
+        rn_store(mut vm, data + 72, 0x0302130202020304)
+        for i in 0u64 .. 4 { rn_store(mut vm, data + 80 + 8 * i, 11 + i) }
+        rn_store(mut vm, out, 80)
+        rn_store(mut vm, out + 16, 2)
+    } else if net == 2 {
+        rn_store(mut vm, data + 72, 0x0001c02f00000303)
+        rn_store(mut vm, out, 80)
+    } else {
+        let code: u64 = if net == 3 { 11 } else { 0x0200 }
+        rn_store(mut vm, out + 8, 9 | (code << 32))
+    }
+}
+
+@test
+fn direct_profiled_tls_transfers_the_socket_and_decodes_the_receipt() -> Result[(), ()] {
+    let source =
+        #|type Options { name: String, trust: Trust, alpn: List[String], profile: tls.TlsProfile, until: Until }
+        #|fn dial(n: Net, take s: Socket, o: Options) -> Result[(ReadHalf, WriteHalf, tls.PeerEvidence), NetError] waits {
+        #|    tls.connect_profiled(n, take s, o.name, o.trust, o.alpn, o.profile, o.until)
+        #|}
+        #|@test
+        #|fn served(t: Tasks) waits {
+        #|    let (n, take port) = provide.net(bytes 4096)
+        #|    let s = result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never))
+        #|    let o = Options(name: "example.test", trust: System, alpn: ["http/1.1"], profile: PublicWeb1, until: Never)
+        #|    drop(dial(n, take s, o))
+        #|}
+        #|
+    let cap = cbp_fixture_ws_capture("Tasks", "", source)
+    let input = check.member_test_input(cap, "app", b"") ?=> |_| ()
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 1048576, check.source_reads(false), mut next) ?=> |_| ()
+    let entry = check.prepare_selected_tests(input, mut m, ["local/app@1/laws/served"], []) ?=> |_| ()
+    let c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, [], target, false) { fail(why) }
+        let Some(link) = native.checked_link(session) else { fail("missing served link") }
+        assert(native.needs_task_op(link, "task_host_tls_connect_profiled"))
+        assert(native.needs_task_op(link, "task_net_split"))
+        let imports = native.task_imports(link, false) ?=> |_| ()
+        let mut io = false
+        for (_, name) in imports {
+            if name == "hirsel_core_host_io" { io = true }
+        }
+        assert(io)
+    }
+    let graph = match native.bodies(m, c) {
+        Ok(take bodies) => take bodies,
+        Error(why) => fail(why),
+    }
+    let mut dial = list.len(m.functions)
+    for i in 0u64 .. list.len(m.functions) {
+        if check.spelled(m, m.functions[i].name, "dial") { dial = i }
+    }
+    for net in 1u64 .. 6 {
+        let mut vm = rn_vm()
+        let result = rn_alloc(mut vm, 18 * 8)
+        let opts = rn_alloc(mut vm, 8 * 8)
+        let fields: List[u64] = if net == 1 { [100, 1, 200, 300, 2, 1, 400, 500] }
+            else { [100, 0, 0, 300, 0, 0, 0, 0] }
+        for i in 0u64 .. list.len(fields) { rn_store(mut vm, opts + 8 * i, fields[i]) }
+        vm.cancel = net == 5
+        let ran = rn_body(mut vm, graph, dial, [result, opts, net, 40])
+        if net == 5 {
+            assert(ran == None && vm.out == [3u8])
+            continue
+        }
+        assert(ran == Some([]))
+        let expected: List[u64] = if net == 1 {
+            [0, 81, 82, 2, 0x0304, 1, 0x0202, 0x1302, 1, 1, 1, 1, 11, 12, 13, 14, 1, 1]
+        } else if net == 2 {
+            [0, 81, 82, 0, 0x0303, 0, 0, 0xc02f, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        } else if net == 3 { [1, 8, 11, 0] } else { [1, 8, 0, 2] }
+        for i in 0u64 .. list.len(expected) { assert(rn_load(vm, result + 8 * i) == expected[i]) }
+        if net <= 2 { assert(vm.out == [1u8, 2]) } else { assert(vm.out == [1u8]) }
+    }
+    Ok(())
+}
