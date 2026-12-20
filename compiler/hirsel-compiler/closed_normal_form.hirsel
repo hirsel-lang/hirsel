@@ -47,9 +47,11 @@ fn byte_layout_digest() -> Inline[u8, 32] {
 
 fn normal_signature(
     c: check.Checked,
+    ids: Indices,
     sig: check.Signature,
     mut p: Plan,
     expand: bool,
+    env: bool,
 ) -> Result[Bytes, String] {
     let mut out: Bytes = []
     let mut n = 0u64
@@ -58,13 +60,30 @@ fn normal_signature(
             n += 1
         }
     }
+    if env {
+        n += 1
+    }
     bytebuf.append_uleb(mut out, n)
+    if env {
+        list.push(mut out, 3u8)
+        normal_pointer_ref(c, ids, mut p, mut out, ENV, expand)?
+        list.push(mut out, 1u8)
+    }
     for i in 0u64 .. list.len(sig.params) {
         let t = sig.params[i]
         if t == types.UNIT {
             continue
         }
         let mode = sig.modes[i]
+        if let Some(row) = code_row(ids, t) {
+            if mode != source.syntax.PLAIN || environment_callable(c, t) {
+                return Error(normal_problem(Layout(t)))
+            }
+            list.push(mut out, 3u8)
+            normal_pointer_ref(c, ids, mut p, mut out, row, expand)?
+            list.push(mut out, 1u8)
+            continue
+        }
         if octets(c, t) {
             let loan: u8 = if mode == source.syntax.MUT {
                 0
@@ -193,7 +212,13 @@ fn normal_annex(
     take out
 }
 
-fn normal_locals(mut out: Bytes, w: Writer, ids: Indices, mut p: Plan) -> Result[Bytes, String] {
+fn normal_locals(
+    mut out: Bytes,
+    w: Writer,
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+) -> Result[Bytes, String] {
     let mut pointers: Map[u32, u8] = map.new()
     for t in [
         types.BOOL,
@@ -226,7 +251,6 @@ fn normal_locals(mut out: Bytes, w: Writer, ids: Indices, mut p: Plan) -> Result
             at += 2
         }
     }
-    let mut pointees = numbering()
     bytebuf.append_uleb(mut out, list.len(p.values.order))
     for v in p.values.order {
         at = offsets[int.widen(v)]
@@ -234,14 +258,28 @@ fn normal_locals(mut out: Bytes, w: Writer, ids: Indices, mut p: Plan) -> Result
         list.push(mut out, kind)
         if kind == 1 {
             let row = next_id(w.values, mut at)
-            index_v14(mut out, number_row(mut pointees, row))
+            index_v14(mut out, number_row(mut p.pointees, row))
         } else {
             list.push(mut out, w.values[at])
         }
     }
+    normal_addresses(mut out, w, mut p)?
     let mut table: Bytes = []
-    bytebuf.append_uleb(mut table, list.len(pointees.order))
-    for row in pointees.order {
+    let mut k = 0u64
+    while k < list.len(p.pointees.order) {
+        let row = p.pointees.order[k]
+        k += 1
+        if row == ENV && !list.is_empty(ids.callables) {
+            list.append(mut table, [10u8, 7])
+            continue
+        }
+        if let Some((kind, number)) = normal_code_type(ids, row) {
+            let sig = view ids.callables[int.widen(number - ids.direct)].1
+            let id = normal_intern(c, ids, sig, mut p, Callback(number), true)?
+            list.push(mut table, kind)
+            index_v14(mut table, id)
+            continue
+        }
         if row == 0 {
             p.bytes = true
             list.append(mut table, [0u8, 1, 0])
@@ -253,7 +291,6 @@ fn normal_locals(mut out: Bytes, w: Writer, ids: Indices, mut p: Plan) -> Result
             return Error(normal_problem(Layout(row)))
         }
     }
-    normal_addresses(mut out, w, mut p)?
     Ok(take table)
 }
 
@@ -265,15 +302,8 @@ fn normal_member(
     names: List[String],
     n: u32,
 ) -> Result[Normalized, String] {
-    let function = graph.members[int.widen(n)]
-    let i: u64 = int.widen(function)
-    let f = view m.functions[i]
-    if let Some(result) = f.result {
-        if result.anchor != source.syntax.NO_TOKEN {
-            return Error("unsupported anchored CoreIR result")
-        }
-    }
-    let w = match lower_body(m, c, ids, f.body, c.local_base[i], c.signatures[i], n, None, true) {
+    let function = normal_function(m, graph, n)
+    let w = match normal_writer(m, c, ids, graph, n) {
         Ok(take w) => take w,
         Error(e) => return Error(normal_problem(e)),
     }
@@ -283,6 +313,10 @@ fn normal_member(
         slots: numbering(),
         addresses: numbering(),
         functions: numbering(),
+        pointees: numbering(),
+        statics: numbering(),
+        seen: map.new(),
+        table: [],
         signatures: map.new(),
         bytes: false,
         calls: 0,
@@ -291,45 +325,29 @@ fn normal_member(
     )
     let blocks = plan_blocks(w, mut p)?
     let _ = number_row(mut p.functions, n)
-    let mut seen: Map[Bytes, u32] = map.new()
-    let mut table: Bytes = []
-    let first = normal_signature(c, c.signatures[i], mut p, false)?
-    let hash = normal_hash(
-        b"hirsel.code-signature.v4",
-        normal_signature(c, c.signatures[i], mut p, true)?,
-    )
-    intern_signature(mut p, mut seen, mut table, Signature(n), take first)
-    let mut slots: List[u32] = []
-    for b in blocks {
-        for row in b.calls {
-            for atom in row {
-                if option.is_some(map.get(p.signatures, atom)) {
-                    continue
-                }
-                let data = match atom {
-                    Signature(id) => {
-                        if int.widen(id) >= list.len(graph.members) {
-                            return Error("missing checked callee")
-                        }
-                        let _ = number_row(mut p.functions, id)
-                        let target = graph.members[int.widen(id)]
-                        list.push(mut slots, target)
-                        normal_signature(c, c.signatures[int.widen(target)], mut p, false)?
-                    },
-                    Runtime(op) => runtime_signature(op)?,
-                    _ => continue,
-                }
-                intern_signature(mut p, mut seen, mut table, atom, take data)
-            }
-        }
+    let _ = member_signature(c, ids, graph, mut p, n)?
+    let expanded = if n < ids.direct {
+        normal_signature(c, ids, c.signatures[int.widen(function)], mut p, true, false)?
+    } else {
+        let number = normal_callback(c, ids, graph, n)?
+        normal_signature(
+            c,
+            ids,
+            ids.callables[int.widen(number - ids.direct)].1,
+            mut p,
+            true,
+            true,
+        )?
     }
+    let hash = normal_hash(b"hirsel.code-signature.v4", expanded)
+    plan_signatures(c, ids, graph, blocks, mut p)?
     let mut local: Bytes = []
     bytebuf.append_uleb(mut local, list.len(blocks))
     for b in blocks {
         emit_fields(mut local, b.fields, mut p)?
     }
     list.push(mut local, 0u8)
-    let pointers = normal_locals(mut local, w, ids, mut p)?
+    let pointers = normal_locals(mut local, w, c, ids, mut p)?
     index_v14(mut local, p.calls)
     for b in blocks {
         for row in b.calls {
@@ -342,6 +360,14 @@ fn normal_member(
             emit_fields(mut local, row, mut p)?
         }
     }
+    let mut slots: List[u32] = []
+    let functions = clone(p.functions.order)
+    for k in functions {
+        if k != n {
+            let _ = member_signature(c, ids, graph, mut p, k)?
+            list.push(mut slots, normal_function(m, graph, k))
+        }
+    }
     let mut out = b"HIRBODY\x00\x0e\x00"
     if p.bytes {
         list.push(mut out, 1u8)
@@ -352,10 +378,24 @@ fn normal_member(
     } else {
         list.push(mut out, 0u8)
     }
-    bytebuf.append_uleb(mut out, map.len(seen))
-    list.append(mut out, table)
+    bytebuf.append_uleb(mut out, list.len(p.table))
+    for row in p.table {
+        list.append(mut out, row)
+    }
+    bytebuf.append_uleb(mut out, list.len(p.pointees.order))
     list.append(mut out, pointers)
-    list.push(mut out, 0u8)
+    bytebuf.append_uleb(mut out, list.len(p.statics.order))
+    for id in p.statics.order {
+        let (target, _) = graph.descriptors[int.widen(id)]
+        let data = match identity(m, c, [], target) {
+            Ok(take data) => take data,
+            Error(e) => return Error(normal_problem(e)),
+        }
+        list.push(mut out, 0u8)
+        list.put_word_le(mut out, 1u32)
+        bytebuf.append_uleb(mut out, list.len(data))
+        list.append(mut out, data)
+    }
     bytebuf.append_uleb(mut out, list.len(p.functions.order))
     for k in p.functions.order {
         normal_text(mut out, names[int.widen(k)])
@@ -397,16 +437,16 @@ fn member_groups(
 ) -> Result[List[List[Normalized]], String] {
     let mut rows: List[Option[Normalized]] = []
     let mut callers: List[List[u32]] = []
-    for _ in graph.members {
+    for _ in names {
         list.push(mut rows, None)
         list.push(mut callers, list.new())
     }
-    let mut order: List[u32] = []
+    let mut postorder: List[u32] = []
     let mut pending: List[(u32, bool)] = [(0u32, false)]
     while let Some((id, exit)) = list.pop(mut pending) {
         let i: u64 = int.widen(id)
         if exit {
-            list.push(mut order, id)
+            list.push(mut postorder, id)
             continue
         }
         if option.is_some(rows[i]) {
@@ -417,14 +457,14 @@ fn member_groups(
         let mut j = list.len(row.slots)
         while j > 0 {
             j -= 1
-            let child = ids.functions[int.widen(row.slots[j])]
+            let child = normal_number(ids, row.slots[j])
             list.push(mut callers[int.widen(child)], id)
             list.push(mut pending, (child, false))
         }
         rows[i] = Some(take row)
     }
     let mut groups: List[List[Normalized]] = []
-    while let Some(root) = list.pop(mut order) {
+    while let Some(root) = list.pop(mut postorder) {
         if option.is_none(rows[int.widen(root)]) {
             continue
         }
@@ -440,6 +480,10 @@ fn member_groups(
         list.sort_stable(
             mut members,
             scoped fn(a: Normalized, b: Normalized) -> Order {
+                if int.widen(a.function) >= list.len(m.functions)
+                    || int.widen(b.function) >= list.len(m.functions) {
+                    return order.compare(a.definition, b.definition)
+                }
                 check.by_definition(m, a.function, b.function)
             },
         )
@@ -467,11 +511,6 @@ pub fn normalized(
         Ok(take g) => take g,
         Error(take e) => return Error(normal_problem(Admission(take e))),
     }
-    if !list.is_empty(graph.adapters)
-        || !list.is_empty(graph.lifted)
-        || !list.is_empty(graph.descriptors) {
-        return Error("unsupported CoreIR callable environment")
-    }
     let ids = match indices(m, c, graph, paths, false, false) {
         Ok(take ids) => take ids,
         Error(e) => return Error(normal_problem(e)),
@@ -489,25 +528,23 @@ pub fn normalized(
         map.insert(mut seen, clone(name), true)
         list.push(mut names, take name)
     }
-    member_groups(m, c, graph, ids, names)
-}
-
-fn intern_signature(
-    mut p: Plan,
-    mut seen: Map[Bytes, u32],
-    mut table: Bytes,
-    key: Atom,
-    take data: Bytes,
-) {
-    let sig = if let Some(id) = map.get(seen, data) {
-        clone(id)
-    } else {
-        let id: u32 = int.narrow(map.len(seen))
-        list.append(mut table, data)
-        map.insert(mut seen, take data, id)
-        id
+    for (target, ty) in graph.adapters {
+        let base = check.normal_definition(m, target)?
+        let suffix = check.normal_suffix("$callable[\(types.type_text(m,c.tys,ty))]")?
+        list.push(mut names, "\(base)\(suffix)")
     }
-    map.insert(mut p.signatures, key, sig)
+    for (parent, enclosing, ordinal) in graph.literal_origins {
+        let base = if enclosing == check.NONE {
+            check.normal_definition(m, parent)?
+        } else {
+            let Some(number) = map.get(ids.lifted, enclosing) else {
+                return Error("missing closure parent")
+            }
+            clone(names[int.widen(number)])
+        }
+        list.push(mut names, "\(base)%24closure\(ordinal)")
+    }
+    member_groups(m, c, graph, ids, names)
 }
 
 fn runtime_signature(op: u8) -> Result[Bytes, String] {
