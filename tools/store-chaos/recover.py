@@ -29,25 +29,6 @@ def chaos(tool, directory, *args, data=''):
     return json.loads(proc.stdout)
 
 
-class History:
-    def __init__(self, path, base, *, tool):
-        self.tool = tool
-        self.path = path
-        self.command('base', base)
-
-    def command(self, name, *args, data=''):
-        return chaos(self.tool, self.path.parent, name, self.path.name, *args, data=data)
-
-    def invoke(self, op):
-        self.command('invoke', op)
-
-    def returned(self, op, lines):
-        self.command('reply', op, data=lines)
-
-    def verify(self, dump):
-        return self.command('verify', data=dump)
-
-
 def verify_copy(files, target, hirsel, release=None):
     target.mkdir()
     for name, packed in files.items():

@@ -1,0 +1,235 @@
+type BucketReply: codec {
+    status: i64,
+    output: String
+}
+
+fn bucket_reply(raw: String) -> Result[BucketReply, String] {
+    let format: std.json.Format[BucketReply] = result.unwrap(std.json.interop(RejectUnknown))
+    Ok(std.json.from_string_in_scope(format, raw) ?=> |_| "invalid bucket reply")
+}
+
+fn bucket_row(c: Controller, name: String, fields: String) -> Result[(), String] waits {
+    emit(c, "pass", "\"row\":\"\(name)\",\(fields)")
+}
+
+fn fixture_run(
+    mut c: Controller,
+    mode: String,
+    name: String,
+    via: bool,
+    extra: String,
+) -> Result[BucketReply, String] waits {
+    bucket_reply(request(mut c, "\"fixture\",\"\(mode)\",\"\(name)\",\(via),\"\(extra)\"")?)
+}
+
+fn bucket_init(mut c: Controller, name: String, via: bool) -> Result[(), String] waits {
+    let init = fixture_run(mut c, "init", name, via, "")?
+    let Some(base) = string.strip_prefix(string.trim_ascii(init.output), "BASE ") else {
+        return Error("missing bucket base for \(name)")
+    }
+    if init.status != 0 {
+        return Error("bucket init failed for \(name)")
+    }
+    let _ = record(c, "base", name, base, "")?
+    Ok(())
+}
+
+fn writer_open(mut c: Controller, name: String, id: u64, via: bool) -> Result[(), String] waits {
+    if response(mut c, "\"open\",\"\(name)\",\(id),\(via)")? != "READY\n" {
+        return Error("bucket writer failed to open for \(name)")
+    }
+    Ok(())
+}
+
+fn bucket_op(mut c: Controller, name: String, id: u64, op: u64) -> Result[(), String] waits {
+    if op != 0 {
+        let _ = record(c, "invoke", name, "\(op)", "")?
+    }
+    let raw = response(mut c, "\"send\",\(id),\(op)")?
+    if op == 0 {
+        if raw != "CUT\n" {
+            return Error("bucket checkpoint failed")
+        }
+        return Ok(())
+    }
+    let _ = record(c, "reply", name, "\(op)", raw)?
+    if name == "claim-412" && op == 3 {
+        if acknowledged(raw) {
+            return Error("fenced writer acknowledged")
+        }
+    } else if !(name == "drop-cas" && op == 2) && !acknowledged(raw) {
+        return Error("missing bucket ACK for \(name) op \(op)")
+    }
+    Ok(())
+}
+
+fn bucket_seed(mut c: Controller, name: String, via: bool) -> Result[(), String] waits {
+    bucket_init(mut c, name, via)?
+    writer_open(mut c, name, 0, via)?
+    for op in [1u64, 2u64, 0u64, 3u64] {
+        bucket_op(mut c, name, 0, op)?
+    }
+    let _ = request(mut c, "\"close\",0")?
+    Ok(())
+}
+
+fn bucket_dump(mut c: Controller, name: String) -> Result[String, String] waits {
+    let dump = fixture_run(mut c, "dump", name, false, "")?
+    if dump.status != 0 {
+        return Error("bucket dump failed for \(name)")
+    }
+    record(c, "verify", name, "", dump.output)
+}
+
+fn bucket_write_fault(
+    mut c: Controller,
+    name: String,
+    fault: String,
+    rule: String,
+) -> Result[(), String] waits {
+    bucket_init(mut c, name, false)?
+    start_relay(mut c, "http", "", true, rule)?
+    writer_open(mut c, name, 0, true)?
+    let mut before = ""
+    if fault != "slowdown" {
+        bucket_op(mut c, name, 0, 1)?
+        if fault == "claim" {
+            writer_open(mut c, name, 1, false)?
+            bucket_op(mut c, name, 1, 2)?
+            let _ = request(mut c, "\"close\",1")?
+        } else {
+            before = response(mut c, "\"head\",\"\(name)\"")?
+        }
+    }
+    let _ = request(mut c, "\"arm\",\"\(fault)\"")?
+    if fault == "slowdown" {
+        bucket_op(mut c, name, 0, 1)?
+    }
+    if fault == "claim" {
+        bucket_op(mut c, name, 0, 3)?
+    } else {
+        bucket_op(mut c, name, 0, 2)?
+    }
+    let _ = request(mut c, "\"close\",0")?
+    let native = finish_relay(mut c, fault)?
+    if fault == "drop-cas" && response(mut c, "\"head\",\"\(name)\"")? == before {
+        return Error("origin head did not advance")
+    }
+    let report = bucket_dump(mut c, name)?
+    if recovered(report)? != 2 {
+        return Error("expected two recovered transactions for \(name)")
+    }
+    let extra = if fault == "drop-cas" {
+        "\"q5_recovered\":true,"
+    } else {
+        ""
+    }
+    bucket_row(
+        c, "bucket-\(name)", "\"scheduled\":\"\(fault)\",\"native\":\(native),\(extra)\(members(report))",
+    )
+}
+
+fn bucket_read_fault(mut c: Controller, mode: String, fault: String) -> Result[(), String] waits {
+    let rule = if mode == "http" {
+        "get"
+    } else {
+        ""
+    }
+    let prefix = if mode == "http" {
+        "bucket-"
+    } else {
+        "bucket-tcp-"
+    }
+    start_relay(mut c, mode, fault, true, rule)?
+    let dump = fixture_run(mut c, "dump", "read", true, "")?
+    let native = finish_relay(mut c, fault)?
+    let (report, how) = if dump.status == 0 {
+        (record(c, "verify", "read", "", dump.output)?, "retry")
+    } else {
+        if string.contains(dump.output, "HEAD ") {
+            return Error("failed dump exposed a head for \(fault)")
+        }
+        (bucket_dump(mut c, "read")?, "reopen")
+    }
+    bucket_row(
+        c, "\(prefix)\(fault)", "\"scheduled\":\"\(fault)\",\"native\":\(native),\"recovered_on\":\"\(how)\",\(members(report))",
+    )
+}
+
+fn bucket_minio(mut c: Controller) -> Result[(), String] waits {
+    start_relay(mut c, "http", "", false, "")?
+    bucket_seed(mut c, "clean", true)?
+    let report = bucket_dump(mut c, "clean")?
+    let native = finish_relay(mut c, "clean")?
+    bucket_row(
+        c,
+        "bucket-clean", "\"scheduled\":\"clean\",\"native\":\(native),\(members(report))",
+    )?
+    bucket_write_fault(mut c, "slowdown", "slowdown", "put")?
+    bucket_write_fault(mut c, "drop-cas", "drop-cas", "cas")?
+    bucket_write_fault(mut c, "claim-412", "claim", "cas")?
+    bucket_seed(mut c, "read", false)?
+    for fault in ["truncate", "slow-get"] {
+        bucket_read_fault(mut c, "http", fault)?
+    }
+    for fault in ["multipart-error", "conflict", "no-upload"] {
+        start_relay(mut c, "http", fault, false, "complete")?
+        let reply = fixture_run(mut c, "multipart", "read", true, "mp-\(fault)")?
+        if reply.status != 8 || reply.output != "MP_COMPLETE_ERR\n" {
+            return Error("unexpected multipart result for \(fault)")
+        }
+        let hit = finish_relay(mut c, fault)?
+        bucket_row(
+            c, "bucket-\(fault)", "\"scheduled\":\"\(fault)\",\"native\":\(hit),\"client\":\"MP_COMPLETE_ERR\"",
+        )?
+    }
+    for fault in tcp_faults() {
+        bucket_read_fault(mut c, "tcp", fault)?
+    }
+    Ok(())
+}
+
+fn run_bucket(
+    mut c: Controller,
+    provider: String,
+    case: String,
+    target: String,
+) -> Result[String, String] waits {
+    let fixture = target == "fixture"
+    let local = provider == "minio"
+    if (!local && provider != "tigris")
+        || (!fixture && target != "controls")
+        || !(
+            case == "all" || (case == "lincheck" && fixture) || (case == "put_lost_reply" && local)
+        ) {
+        return Error("invalid bucket qualification selection")
+    }
+    if fixture && case != "put_lost_reply" {
+        let answer = fixture_run(mut c, "lincheck", "n6", false, "")?
+        if answer.status != 0 || answer.output != "LINEARIZABLE STALE_REJECTED\n" {
+            return Error("provider lincheck failed (exit \(answer.status))")
+        }
+        bucket_row(
+            c,
+            "conditional-put",
+            "\"law\":\"N6\",\"linearizable\":true,\"stale_rejected\":true",
+        )?
+    }
+    if local && case != "lincheck" {
+        lost_reply(mut c)?
+    }
+    if case == "all" {
+        let tag = signed_controls(mut c)?
+        if local {
+            relay_controls(mut c, tag)?
+            if fixture {
+                bucket_minio(mut c)?
+            }
+        } else if fixture {
+            bucket_seed(mut c, "tigris", false)?
+            let report = bucket_dump(mut c, "tigris")?
+            bucket_row(c, "bucket-tigris-clean", members(report))?
+        }
+    }
+    Ok("[\"done\"]")
+}

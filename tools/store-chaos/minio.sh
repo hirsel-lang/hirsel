@@ -30,13 +30,7 @@ docker run --detach --name "$pitr_name" -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWOR
     -v "$pitr_tmp/certs:/pitr-certs:ro" "$pitr_image" \
     server /pitr-data --certs-dir /pitr-certs --address :9000 >/dev/null
 endpoint="https://$(docker port "$pitr_name" 9000/tcp)"
-for ((attempt=0; attempt<20; attempt++)); do
-    if curl -fsS --cacert "$pitr_tmp/ca.crt" "$endpoint/minio/health/live" 2>/dev/null; then
-        python3 "$script_dir/s3.py" --port "${endpoint##*:}" --ca "$pitr_tmp/ca.crt" \
-            --cert "$pitr_tmp/certs/public.crt" --key "$pitr_tmp/certs/private.key" "$@"
-        exit
-    fi
-    sleep 1
-done
-printf '%s\n' 'MinIO health endpoint did not become ready.'
-exit 1
+curl -fsS --retry 19 --retry-delay 1 --retry-all-errors --retry-max-time 20 \
+    --cacert "$pitr_tmp/ca.crt" "$endpoint/minio/health/live"
+python3 "$script_dir/relay.py" --port "${endpoint##*:}" --ca "$pitr_tmp/ca.crt" \
+    --cert "$pitr_tmp/certs/public.crt" --key "$pitr_tmp/certs/private.key" "$@"

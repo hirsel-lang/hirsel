@@ -10,7 +10,15 @@ mkdir -p target
 python3 -B tools/store-chaos/test_harness.py
 ```
 
-The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. The Linux controller uses `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The Linux guest, APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
+The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. The Linux controller and signed Bucket controls without a fixture use `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The Linux guest, APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
+
+## Bucket qualification
+
+After building the controller, run `bash tools/store-chaos/minio.sh` for signed controls or add `--case put_lost_reply` to check only the dropped conditional PUT reply. The host needs Docker, Go, curl and boto3. It creates a disposable TLS endpoint on loopback, uses fresh local credentials and checks that the run prefix is empty after cleanup.
+
+To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
+
+The native controller selects the operations, checks each relay observation and compares recovered transactions with its synced history. The host runs the independent signed client, handles the loopback HTTP and TCP relay, and starts the fixture through `hirsel launcher run`.
 
 ## Recovery history
 

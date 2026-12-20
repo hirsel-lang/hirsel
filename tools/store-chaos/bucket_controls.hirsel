@@ -1,0 +1,204 @@
+fn tcp_faults() -> List[String] {
+    ["corrupt", "handshake-stall", "rst", "fin", "half-close"]
+}
+
+fn http_error(fault: String) -> Result[(i64, String), String] {
+    match fault {
+        "slowdown" => Ok((503, "SlowDown")),
+        "multipart-error" => Ok((200, "InternalError")),
+        "conflict" => Ok((409, "ConditionalRequestConflict")),
+        "no-upload" => Ok((404, "NoSuchUpload")),
+        _ => Error("unknown HTTP fault"),
+    }
+}
+
+fn relay_hit(fault: String, raw: String) -> Result[(), String] {
+    if fault == "" && raw == "null" {
+        return Ok(())
+    }
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid relay response"
+        let Obj(fields) = row else {
+            return Error("missing relay witness for \(fault)")
+        }
+        let count = seq.len(fields)
+        let valid = match fault {
+            "clean" => field(row, "status")? > 0,
+            "drop-cas" => count == 3
+                && field(row, "status")? == 200
+                && std.json.bool_field(row, "cas") == Ok(true)
+                && std.json.bool_field(row, "dropped") == Ok(true),
+            "claim" => field(row, "status")? == 412
+                && std.json.bool_field(row, "if_match") == Ok(true),
+            "truncate"
+                | "slow-get" => field(row, "sent")? > 0
+                && field(row, "sent")? < field(row, "origin_bytes")?,
+            "resume" => count == 3
+                && field(row, "status")? == 206
+                && std.json.text_field(row, "range") == Ok("bytes=32768-")
+                && std.json.bool_field(row, "if_match") == Ok(true),
+            "handshake-stall" => std.json.bool_field(row, "client_hello") == Ok(true),
+            "half-close" => field(row, "record_bytes")? > 0
+                && std.json.text_field(row, "shutdown") == Ok("SHUT_WR"),
+            "corrupt"
+                | "rst"
+                | "fin" => field(row, "record_bytes")? > 0
+                && std.json.text_field(row, "action") == Ok(clone(fault)),
+            _ => {
+                let (status, code) = http_error(fault)?
+                count == 3
+                    && std.json.i64_field(row, "status") == Ok(status)
+                    && std.json.text_field(row, "code") == Ok(clone(code))
+                    && std.json.bool_field(row, "forwarded") == Ok(false)
+            },
+        }
+        if !valid {
+            return Error("wrong relay witness for \(fault)")
+        }
+    }
+    Ok(())
+}
+
+fn start_relay(
+    mut c: Controller,
+    mode: String,
+    fault: String,
+    once: bool,
+    rule: String,
+) -> Result[(), String] waits {
+    let _ = request(mut c, "\"relay\",\"\(mode)\",\"\(fault)\",\(once),\"\(rule)\"")?
+    Ok(())
+}
+
+fn finish_relay(mut c: Controller, fault: String) -> Result[String, String] waits {
+    let raw = request(mut c, "\"finish\"")?
+    relay_hit(fault, raw)?
+    Ok(take raw)
+}
+
+fn signed_call(
+    mut c: Controller,
+    op: String,
+    via: bool,
+    tag: String,
+    status: i64,
+) -> Result[String, String] waits {
+    let raw = request(mut c, "\"signed\",\"\(op)\",\(via),\(std.json.quote(tag))")?
+    let answer = bucket_reply(raw)?
+    if answer.status != status {
+        return Error("signed \(op) expected \(status), got \(answer.status)")
+    }
+    Ok(clone(answer.output))
+}
+
+fn readback(
+    mut c: Controller,
+    op: String,
+    via: bool,
+    tag: String,
+    expected: String,
+) -> Result[(), String] waits {
+    if signed_call(mut c, op, via, tag, 0)? != expected {
+        return Error("signed \(op) readback failed")
+    }
+    Ok(())
+}
+
+fn lost_reply(mut c: Controller) -> Result[(), String] waits {
+    let tag = signed_call(mut c, "before", false, "", 0)?
+    start_relay(mut c, "http", "drop-cas", true, "cas")?
+    let _ = signed_call(mut c, "replace", true, tag, -1)?
+    relay_hit("drop-cas", request(mut c, "\"observe\"")?)?
+    let _ = signed_call(mut c, "replace", true, tag, 412)?
+    let native = finish_relay(mut c, "drop-cas")?
+    readback(mut c, "lost", false, "", "data")?
+    bucket_row(
+        c,
+        "put_lost_reply", "\"native\":\(native),\"retry_status\":412,\"head_bytes\":65536",
+    )
+}
+
+fn signed_controls(mut c: Controller) -> Result[String, String] waits {
+    let old = signed_call(mut c, "genesis", false, "", 0)?
+    let _ = signed_call(mut c, "duplicate", false, "", 412)?
+    let tag = signed_call(mut c, "update", false, old, 0)?
+    let _ = signed_call(mut c, "stale", false, old, 412)?
+    if tag == old {
+        return Error("conditional update reused ETag")
+    }
+    readback(mut c, "get", false, "", "data")?
+    let _ = signed_call(mut c, "complete", false, "", 0)?
+    readback(mut c, "multipart", false, "", "data")?
+    let _ = signed_call(mut c, "abort", false, "", 0)?
+    let _ = signed_call(mut c, "parts", false, "", 404)?
+    bucket_row(c, "signed-control", "\"http\":[200,412,200,412,200,204,404]")?
+    Ok(take tag)
+}
+
+fn relay_controls(mut c: Controller, initial: String) -> Result[(), String] waits {
+    let mut tag = clone(initial)
+    for fault in [
+        "clean",
+        "slowdown",
+        "drop-cas",
+        "claim",
+        "truncate",
+        "slow-get",
+        "multipart-error",
+        "conflict",
+        "no-upload",
+    ] {
+        start_relay(mut c, "http", fault, false, "")?
+        if fault == "clean" {
+            readback(mut c, "get", true, "", "data")?
+        } else if fault == "drop-cas" {
+            let _ = signed_call(mut c, "claimed", true, tag, -1)?
+            readback(mut c, "get", false, "", "claimed")?
+        } else if fault == "claim" {
+            let _ = signed_call(mut c, "loser", true, tag, 412)?
+            readback(mut c, "get", false, "", "claimed")?
+            tag = signed_call(mut c, "reset", false, "", 0)?
+        } else if fault == "truncate" || fault == "slow-get" {
+            readback(mut c, "partial", true, "", "32768")?
+        } else {
+            let (status, code) = http_error(fault)?
+            let op = if fault == "slowdown" {
+                "get"
+            } else {
+                "complete"
+            }
+            let reported = signed_call(mut c, op, true, "", status)?
+            if fault != "multipart-error" && reported != code {
+                return Error("wrong client error for \(fault)")
+            }
+        }
+        let native = finish_relay(mut c, fault)?
+        if fault == "truncate" || fault == "slow-get" {
+            start_relay(mut c, "http", "resume", false, "")?
+            readback(mut c, "resume", true, tag, "data")?
+            let _ = finish_relay(mut c, "resume")?
+        }
+        bucket_row(c, fault, "\"scheduled\":\"\(fault)\",\"native\":\(native)")?
+    }
+    let mut faults: List[String] = [""]
+    for fault in tcp_faults() {
+        list.push(mut faults, clone(fault))
+    }
+    for fault in faults {
+        start_relay(mut c, "tcp", fault, false, "")?
+        let outcome = response(mut c, "\"transport\"")?
+        if (fault == "") != (outcome == "complete") || outcome == "" {
+            return Error("unexpected TCP outcome for \(fault)")
+        }
+        let native = finish_relay(mut c, fault)?
+        let name = if fault == "" {
+            "clean"
+        } else {
+            clone(fault)
+        }
+        bucket_row(
+            c, "tcp-\(name)", "\"scheduled\":\"\(fault)\",\"native\":\(native),\"client\":\(std.json.quote(outcome))",
+        )?
+    }
+    Ok(())
+}
