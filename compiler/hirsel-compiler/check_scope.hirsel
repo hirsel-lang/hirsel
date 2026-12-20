@@ -344,6 +344,183 @@ pkg fn unexpected_mut(m: source.syntax.Module, e: source.syntax.ExprId) -> Refus
     r
 }
 
+/// OWN-10 at a write while a kept view reads the place. When the view is the guard
+/// `let Some(v) = list.get(p, i) else { .. }` and the write is `list.set(mut p, i, R(f: e, ..))`,
+/// suggest a length guard and writing the changed fields in place as `p[i].f = e`, reading
+/// `v.f` as `p[i].f`. `fix` keeps it only if the rewrite checks.
+pkg fn viewed_write(m: source.syntax.Module, n: u32, x: source.syntax.ExprId, take message: String) -> Refusal {
+    let mut r = refuse_rule(m, n, "OWN-10", take message)
+    if let Some(take edit) = indexed_rewrite(m, x) {
+        r.detail.rows[0].edits = [take edit]
+    }
+    r
+}
+
+fn source_text(m: source.syntax.Module, lo: u64, hi: u64) -> String {
+    match string.from_utf8(clone(list.slice(m.source, lo, hi))) {
+        Ok(take t) => take t,
+        Error(_) => "",
+    }
+}
+
+fn expr_text(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
+    let s = source.syntax.expr_span(m, e)
+    source_text(m, int.widen(s.start), source.lex.end(s))
+}
+
+fn word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+// `text` with each `from.` that starts a word read as `to.` instead.
+fn reread(text: String, from: String, to: String) -> String {
+    let t = string.as_bytes(text)
+    let f = string.as_bytes(from)
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < list.len(t) {
+        let end = i + list.len(f)
+        if end < list.len(t) && t[end] == b'.' && list.slice(t, i, end) == f && (i == 0 || !word_byte(t[i - 1])) {
+            list.append(mut out, string.as_bytes(to))
+            i = end
+        } else {
+            list.push(mut out, t[i])
+            i += 1
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take r) => take r,
+        Error(_) => clone(text),
+    }
+}
+
+// Whether `text` names `v` as a whole word.
+fn names_word(text: String, v: String) -> bool {
+    let t = string.as_bytes(text)
+    let w = string.as_bytes(v)
+    for i in 0u64 .. list.len(t) {
+        let end = i + list.len(w)
+        if end > list.len(t) { return false }
+        if list.slice(t, i, end) == w && (i == 0 || !word_byte(t[i - 1])) && (end == list.len(t) || !word_byte(t[end])) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `e` is `v.label`, or a one-argument call such as `clone(v.label)`.
+fn kept_field(m: source.syntax.Module, e: source.syntax.ExprId, v: String, label: String) -> bool {
+    match source.syntax.expr(m, e) {
+        Field(base: b, name: f) => match source.syntax.expr(m, b) {
+            Name(token: t) => token_text(m, f) == label && token_text(m, t) == v,
+            _ => false,
+        },
+        Call(args: a, ..) if a.len == 1 => kept_field(m, m.args[int.widen(a.start)].value, v, label),
+        _ => false,
+    }
+}
+
+fn simple_place(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Name(..) | Literal(..) => true,
+        Field(base: b, ..) => simple_place(m, b),
+        _ => false,
+    }
+}
+
+// Whether callee `f` is `list.<name>`.
+fn list_fn(m: source.syntax.Module, f: source.syntax.ExprId, name: String) -> bool {
+    match source.syntax.expr(m, f) {
+        Field(base: b, name: n) => token_text(m, n) == name && match source.syntax.expr(m, b) {
+            Name(token: t) => token_text(m, t) == "list",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// The call `list.<name>(p, i, ..)` with `n` arguments at expression `k`, as `(p, i)`.
+fn list_call_at(m: source.syntax.Module, k: u64, name: String, n: u32) -> Option[(source.syntax.ExprId, source.syntax.ExprId)] {
+    let Call(callee: f, args: a, ..) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(k))) else {
+        return None
+    }
+    if a.len != n || !list_fn(m, f, name) { return None }
+    let s: u64 = int.widen(a.start)
+    Some((m.args[s].value, m.args[s + 1].value))
+}
+
+// The guard `let Some(v) = list.get(p, i) else { .. }` around `at`, written `place` as
+// `p[i]`: its `let` token, the name `v`, the `else` block and where `v` goes out of scope.
+fn get_guard(m: source.syntax.Module, place: String, at: source.lex.Span) -> Option[(u32, String, source.syntax.ExprId, u64)] {
+    for k in 0u64 .. source.syntax.expr_count(m) {
+        let Match(subject: s, arms: a, token: t) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(k))) else {
+            continue
+        }
+        if a.len != 2 || !spelled(m, t, "let") { continue }
+        let Some((p, i)) = list_call_at(m, int.widen(s.index), "get", 2) else { continue }
+        if "\(expr_text(m, p))[\(expr_text(m, i))]" != place { continue }
+        let rest = m.arms[int.widen(a.start)]
+        let body = source.syntax.expr_span(m, rest.body)
+        if body.start > at.start || source.lex.end(body) < source.lex.end(at) { continue }
+        let Ctor(name: c, fields: f, ..) = source.syntax.pattern_of(m, rest.pattern) else { return None }
+        if f.len != 1 || token_text(m, c) != "Some" { return None }
+        let Bind(name: v, ..) = source.syntax.pattern_of(m, m.pat_fields[int.widen(f.start)].pattern) else {
+            return None
+        }
+        return Some((t, token_text(m, v), m.arms[int.widen(a.start) + 1].body, source.lex.end(body)))
+    }
+    None
+}
+
+fn indexed_rewrite(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[Repair] {
+    for k in 0u64 .. source.syntax.expr_count(m) {
+        let Some((p, index)) = list_call_at(m, k, "set", 3) else { continue }
+        if p.index != x.index { continue }
+        if !simple_place(m, x) || !simple_place(m, index) { return None }
+        let call = source.syntax.ExprId(index: int.narrow(k))
+        let Call(args: a, ..) = source.syntax.expr(m, call) else { return None }
+        let Call(args: fields, ..) = source.syntax.expr(m, m.args[int.widen(a.start) + 2].value) else { return None }
+        let place = "\(expr_text(m, x))[\(expr_text(m, index))]"
+        let span = source.syntax.expr_span(m, call)
+        let Some((guard, v, otherwise, get_end)) = get_guard(m, place, span) else { return None }
+        let mut changed: List[(String, String)] = list.new()
+        let first: u64 = int.widen(fields.start)
+        let count: u64 = int.widen(fields.len)
+        for j in first .. first + count {
+            let f = m.args[j]
+            if f.label == source.syntax.NO_TOKEN { return None }
+            let label = token_text(m, f.label)
+            if !kept_field(m, f.value, v, label) {
+                list.push(mut changed, (take label, reread(expr_text(m, f.value), v, place)))
+            }
+        }
+        if list.is_empty(changed) { return None }
+        let mut write: u64 = int.widen(span.start)
+        for st in m.stmts {
+            if let Let(name: name, value: e, ..) = st {
+                if e.index == call.index && name > 0 && spelled(m, name - 1, "let") {
+                    write = int.widen(source.syntax.token(m, name - 1).span.start)
+                }
+            }
+        }
+        let mut line = write
+        while line > 0 && m.source[line - 1] != b'\n' { line -= 1 }
+        let indent = source_text(m, line, write)
+        let between = reread(source_text(m, source.lex.end(source.syntax.expr_span(m, otherwise)), write), v, place)
+        let after = source_text(m, source.lex.end(span), get_end)
+        if names_word(between, v) || names_word(after, v) { return None }
+        let mut text = "if \(expr_text(m, index)) >= list.len(\(expr_text(m, x))) \(expr_text(m, otherwise))\(between)"
+        let mut lead = ""
+        for (label, value) in changed {
+            text = "\(text)\(lead)\(place).\(label) = \(value)"
+            lead = "\n\(indent)"
+        }
+        let start: u64 = int.widen(source.syntax.token(m, guard).span.start)
+        return Some(Repair(kind: SuggestedEdit, start: start, end: source.lex.end(span), text: take text))
+    }
+    None
+}
+
 pkg fn missing_waits(m: source.syntax.Module, t: u32) -> Refusal {
     let mut r = refuse_rule(m, t, "LANG-8", "a waiting call requires `waits`")
     for f in m.functions {
