@@ -40,6 +40,8 @@ def _archive_members(data):
             name = long_names[off:end].decode()
         else:
             name = raw_name.rstrip(b"/").decode()
+        if name in ("__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"):
+            continue
         yield name, body
 
 
