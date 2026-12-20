@@ -78,7 +78,7 @@ fn advance(mut w: Writer, mut j: Join, one: u32) -> Result[(), Issue] {
     leg(mut w, mut j, next)
 }
 
-fn sequence_element(
+fn sequence_place(
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
@@ -99,12 +99,27 @@ fn sequence_element(
         op(mut w, 11)
         id(mut w, dst)
         byte(mut w, 0)
-        return Ok(address_of(mut w, dst, layout.row))
+        return Ok(dst)
     }
     list.append(mut w.addresses, [0u8, 0, tag(item)?])
     op(mut w, 11)
     id(mut w, dst)
     byte(mut w, 0)
+    Ok(dst)
+}
+
+fn sequence_element(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    at: u32,
+    item: u32,
+) -> Result[u32, Issue] {
+    let dst = sequence_place(c, ids, mut w, base, at, item)?
+    if let Some(layout) = declared(c, ids, item) {
+        return Ok(address_of(mut w, dst, layout.row))
+    }
     read(mut w, dst, item)
 }
 
@@ -260,7 +275,8 @@ fn byte_index(
         let at = index_u64(m, c, ids, mut w, i)?
         return element_at(mut w, base, at, item)
     }
-    if !octets(c, c.types[int.widen(b.index)]) {
+    let t = c.types[int.widen(b.index)]
+    if !scalar_list(c, ids, t) {
         return Error(Expression(b.index))
     }
     let base = if mutable {
@@ -271,7 +287,10 @@ fn byte_index(
     let at = index_u64(m, c, ids, mut w, i)?
     // Indexing borrows the header. The length projection can reuse its
     // place, but the successful edge dereferences the header afresh.
-    let header = address_of(mut w, base, 0)
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let header = address_of(mut w, base, layout.row)
     let n = header_word(mut w, base, 1)?
     let valid = binary(mut w, source.syntax.LT, types.U64, at, n)?
     let yes = block(mut w)
@@ -282,7 +301,13 @@ fn byte_index(
     byte(mut w, 1)
     failure_edge(mut w)
     start(mut w, yes, 0)
-    let root = declared_place(mut w, 1, header, 0)
+    let root = declared_place(mut w, 1, header, layout.row)
+    if !octets(c, t) {
+        let types.ListOf(item) = c.tys[int.widen(t)] else {
+            return Error(Layout(t))
+        }
+        return sequence_place(c, ids, mut w, root, at, item)
+    }
     word_at(mut w, root, at, types.U8)
 }
 
@@ -330,6 +355,37 @@ fn work_steps(mut w: Writer, ids: Indices, count: u32, bits: u64) -> Result[(), 
     Ok(())
 }
 
+fn scalar_element_place(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    at: u32,
+    item: u32,
+) -> Result[u32, Issue] {
+    if item == types.U8 {
+        return word_at(mut w, base, at, types.U8)
+    }
+    sequence_place(c, ids, mut w, base, at, item)
+}
+
+// MEM-30 charges the logical size of the copy, saturating on overflow.
+fn charge_elements(mut w: Writer, ids: Indices, count: u32, unit: u64) -> Result[(), Issue] {
+    if unit == 1 {
+        return copy_steps(mut w, ids, count)
+    }
+    let stride = literal(mut w, types.U64, unit)?
+    let extent = register(mut w, types.U64)?
+    op(mut w, 8)
+    id(mut w, extent)
+    byte(mut w, 0)
+    byte(mut w, 2)
+    byte(mut w, 1)
+    id(mut w, count)
+    id(mut w, stride)
+    copy_steps(mut w, ids, extent)
+}
+
 fn extend(
     m: source.syntax.Module,
     c: check.Checked,
@@ -341,7 +397,8 @@ fn extend(
     let k = check.low(args)
     let first = m.args[k].value
     let second = m.args[k + 1].value
-    if !octets(c, c.types[int.widen(first.index)]) {
+    let t = c.types[int.widen(first.index)]
+    if !scalar_list(c, ids, t) {
         if ids.hook && kind == check.LIST_PUSH {
             return push_finding(m, c, ids, mut w, first, second)
         }
@@ -363,10 +420,21 @@ fn extend(
     } else {
         literal(mut w, types.U64, 1)?
     }
-    reserve_bytes(mut w, ids, ptr, count)?
-    let base = declared_place(mut w, 1, ptr, 0)
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(child) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let elem = sequence_item(ids, t)
+    reserve_sequence(mut w, ids, ptr, count, layout.row, elem)?
+    let base = declared_place(mut w, 1, ptr, layout.row)
     let old = header_word(mut w, base, 1)?
-    let cap = byte_capacity(mut w, ids, ptr)?
+    let cap = if layout.row == 0 {
+        byte_capacity(mut w, ids, ptr)?
+    } else {
+        header_word(mut w, base, 2)?
+    }
     let done = block(mut w)
     let mut zero = check.NONE
     if kind != check.LIST_PUSH {
@@ -378,26 +446,40 @@ fn extend(
     }
     let next = range_end(mut w, old, count, cap, false)?
     if kind == check.LIST_APPEND {
-        let from = word_at(mut w, v, zero, types.U8)?
-        let to = word_at(mut w, base, old, types.U8)?
-        copy_steps(mut w, ids, count)?
+        let from = scalar_element_place(c, ids, mut w, v, zero, child)?
+        let to = scalar_element_place(c, ids, mut w, base, old, child)?
+        charge_elements(mut w, ids, count, elem.logical)?
         op(mut w, 24)
         id(mut w, to)
         id(mut w, from)
-        byte(mut w, 1)
+        byte(
+            mut w,
+            if w.normal && layout.row == 0 {
+                2u8
+            } else {
+                1u8
+            },
+        )
         id(mut w, count)
-        byte(mut w, 1)
+        byte(
+            mut w,
+            if w.normal {
+                0u8
+            } else {
+                1u8
+            },
+        )
     } else if kind == check.LIST_FILL {
-        copy_steps(mut w, ids, count)?
+        charge_elements(mut w, ids, count, elem.logical)?
         let one = literal(mut w, types.U64, 1)?
         let commit = block(mut w)
         let mut j = range_head(mut w, old, next, commit)?
-        let to = word_at(mut w, base, j.result, types.U8)?
+        let to = scalar_element_place(c, ids, mut w, base, j.result, child)?
         write(mut w, to, item)
         advance(mut w, mut j, one)?
         start(mut w, commit, 0)
     } else {
-        let to = word_at(mut w, base, old, types.U8)?
+        let to = scalar_element_place(c, ids, mut w, base, old, child)?
         write(mut w, to, item)
     }
     let size = place(mut w, 2, base, Some(1), types.U64)?
