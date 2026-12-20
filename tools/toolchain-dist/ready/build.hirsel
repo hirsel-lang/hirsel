@@ -1,0 +1,137 @@
+fn compiler_image(version: String) -> Bytes {
+    let mut image: Bytes = []
+    list.fill(mut image, 320, 0)
+    list.copy_from_slice(mut image, 0, b"\x7fELF\x02\x01")
+    list.set_word_le(mut image, 40, 64u64)
+    list.set_word_le(mut image, 58, 64u16)
+    list.set_word_le(mut image, 60, 4u16)
+    list.set_word_le(mut image, 62, 3u16)
+    let names = b"\x00.rodata\x00.hirsel_host\x00.shstrtab\x00"
+    for (
+        at,
+        name,
+        offset,
+        size,
+    ) in [(128u64, 1u32, 320u64, 144u64), (192, 9, 464, 288), (256, 22, 752, list.len(names))] {
+        list.set_word_le(mut image, at, name)
+        list.set_word_le(mut image, at + 24, offset)
+        list.set_word_le(mut image, at + 32, size)
+    }
+    list.set_word_le(mut image, 136, 2u64)
+    for _i in 0u64 .. 3 {
+        list.append(mut image, b"HIRSEL-REL-TAG\x00\x01")
+        list.fill(mut image, 128, 0)
+    }
+    list.append(mut image, names)
+    list.copy_from_slice(mut image, 336, string.as_bytes(version))
+    take image
+}
+
+fn build_stamp(g: Gate) -> Result[(), String] waits {
+    let blank = compiler_image("")
+    write(g, "hirsel", blank)?
+    let _ = run(g, "chmod", ["555", "hirsel"], 0)?
+    let _ = run(g, "ln", ["hirsel", "original"], 0)?
+    for (version, why) in [("v1.2.3", ""), ("v1.2.4", "already stamped")] {
+        let _ = service(g, "build", ["stamp", clone(version)], why)?
+        check(read(g, "original")? == blank, "modified original inode")?
+        check(archive(g, ["mode", "hirsel"])? == "365", "lost read-only executable mode")?
+        check(read(g, "hirsel")? == compiler_image("1.2.3"), "changed unrelated image bytes")?
+    }
+    Ok(())
+}
+
+fn source_pin(target: String) -> Bytes {
+    let mut wire: Bytes = []
+    list.fill(mut wire, 32, 0)
+    list.set_word_le(mut wire, 0, 16u64)
+    list.copy_from_slice(mut wire, 8, b"hirsel.worker.v1")
+    list.set_word_le(mut wire, 24, string.byte_len(target))
+    list.append(mut wire, string.as_bytes(target))
+    let hash = std.sha256.hash(wire)
+    let mut pin: Bytes = []
+    for i in 0u64 .. 32 {
+        list.push(mut pin, hash[i])
+    }
+    take pin
+}
+
+fn build_bundle(g: Gate, target: String, docs: bool) -> Result[(), String] waits {
+    let reader = "input/libexec/hirsel/hirsel-read-source"
+    write(g, "input/hirsel", compiler_image(""))?
+    executable(g, reader, target)?
+    write(g, "\(reader).\(target).pin", source_pin(target))?
+    executable(g, "input/libexec/hirsel/hirsel-precompile", "precompile")?
+    let mut argv: List[
+        String,
+    ] = [
+        "main",
+        "v0.0.0-local",
+        "--linux-target",
+        clone(target),
+        "--linux-only",
+        "--output",
+        "dist",
+    ]
+    let mut events = "python3 tools/buck2/prepare.py\n"
+    let producer = if target == ARM {
+        string.push(mut events, "builder\n")
+        "host-hirsel"
+    } else {
+        "dist/hirsel"
+    }
+    if docs {
+        put(g, "key", "fixture")?
+        list.push(mut argv, "--docs-signing-key")
+        list.push(mut argv, "key")
+        string.push(mut events, "\(producer) toolchain-docs dist\n")
+    }
+    string.push(
+        mut events, "\(producer) platform-pack dist --target \(target)\ncollect \(target) True False\n",
+    )
+    if target == X86 {
+        string.push(mut events, "relocate hirsel True True False\ncompute hirsel True True False\n")
+    }
+    let _ = service(g, "build", argv, "")?
+    calls(g, events)?
+    let record = "dist/hirsel-build.json"
+    let stamped = compiler_image("0.0.0-local")
+    for command in ["toolchain-docs", "platform-pack"] {
+        if command == "toolchain-docs" && !docs {
+            continue
+        }
+        check(read(g, "\(command)-hirsel")? == stamped, "unstamped image at \(command)")?
+        expect(g, "\(command)-hirsel-build.json", "/version", "0.0.0-local")?
+    }
+    check(read(g, "dist/hirsel")? == stamped, "wrong final compiler")?
+    check(
+        archive(g, ["mode", "dist/libexec/hirsel/hirsel-precompile"])? == "365",
+        "precompile mode",
+    )?
+    expect(g, record, "/version", "0.0.0-local")?
+    expect(g, record, "/embedded_version", "0.0.0-local")?
+    expect(g, record, "/linux_only", "true")?
+    expect(g, record, "/hirsel_sha256", std.sha256.hex(stamped))?
+    expect(g, record, "/notices_sha256", std.sha256.hex(read(g, "dist/notices/manifest.json")?))?
+    let digest = std.sha256.hex(read(g, "dist/core-packages/platform/release.hpack")?)
+    let packages = "{\"platform/release.hpack\":\"\(digest)\"}"
+    expect(g, record, "/core_packages_sha256", std.sha256.hex(string.as_bytes(packages)))?
+    if docs {
+        expect(
+            g,
+            record,
+            "/docs_manifest_sha256",
+            std.sha256.hex(read(g, "dist/share/hirsel/docs/manifest.v1")?),
+        )?
+    } else {
+        check(!string.contains(text(g, record)?, "docs_manifest_sha256"), "unsigned docs recorded")?
+    }
+    Ok(())
+}
+
+fn build_foreign(g: Gate) -> Result[(), String] waits {
+    put(g, "input/hirsel", "aarch64 elf")?
+    let _ = service(g, "build", ["witness", ARM], "")?
+    absent(g, "calls")?
+    check(text(g, "input/hirsel")? == "aarch64 elf", "foreign witness modified compiler")
+}

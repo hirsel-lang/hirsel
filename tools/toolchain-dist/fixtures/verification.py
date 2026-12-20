@@ -37,14 +37,20 @@ def run_driver():
                 import hcfg
                 os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN']
                 env['FIXTURE_POLICY'] = str(hcfg.policy())
+        if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
+            os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN']
+            env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
         bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
         commands = {
             'fixture': f'[[Lit("-I"),Lit("-B"),Lit({json.dumps(str(SCRIPT))}),Rest]]',
             'git': '[[Lit("-C"),Lit("origin"),Rest],'
                    '[Lit("-C"),Lit(".local/share/hirsel-canary/checkout"),Lit("rev-parse"),Lit("HEAD")]]',
             'tar': '[[Lit("-xzf"),Lit("three"),Lit("-C"),Lit("unsealed")]]',
-            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any],[Lit("700"),Any]]',
-            'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")]]',
+            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any],[Lit("700"),Any],[Lit("555"),Any]]',
+            'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")],'
+                  '[Lit("hirsel"),Lit("original")],[Lit("other"),Lit("kit/file")],'
+                  '[Lit("-s"),Lit("../other"),Lit("kit/link")],'
+                  '[Lit("-s"),Lit("../hirsel"),Lit("input/bin/hirsel")]]',
         }
         if 'HIRSEL_RELEASE_TOOL' in env:
             commands['release'] = '[[Lit("authorize"),Rest],[Lit("check-core"),Rest],[Lit("sign-record"),Rest],' \
@@ -437,6 +443,117 @@ def catalog(op, args):
     raise ValueError(op)
 
 
+def trace(*words):
+    with open('calls', 'a') as calls:
+        print(*(str(w).replace(str(Path.cwd()) + '/', '') for w in words), file=calls)
+
+
+def kit(op, args):
+    from contextlib import nullcontext
+    import shutil
+    import verified_kit as api
+
+    root = Path.cwd()
+    if op == 'root':
+        return str(root)
+    if op == 'freeze':
+        return api.kit_tree(root / 'kit', freeze=True)
+    if op == 'definitions':
+        return api.test_definitions(json.loads(args[1]), args[0], expected=set(args[2:]) or None)
+    if op == 'smoke':
+        responses = iter(args)
+        api.command = lambda *a, **kw: next(responses) if kw.get('capture') else None
+        return api.kit_smoke(root / 'input', root, {})
+
+    rev, consumer = args
+    final = root / 'out' / rev
+
+    def stage(_, destination, *_args):
+        trace('build', final.exists())
+        shutil.copytree('input', destination, symlinks=True)
+
+    def verify(_, sha, staged, *_args):
+        trace('verify', final.exists(), staged.is_dir())
+        api.kit_tree(staged)
+        return {'checks': {'packages': api.installed_packages(staged)}}
+
+    def command(python, script, *words, **kwargs):
+        trace(script, *words)
+        if 'notices' in words:
+            raise subprocess.CalledProcessError(2, [script, *words])
+
+    api.source_at = lambda *_: nullcontext(root)
+    api.command = command
+    api.verify = verify
+    if op == 'publish':
+        api.build_kit = stage
+    elif op != 'stale':
+        raise ValueError(op)
+    return api.publish(root, rev, root, consumer, root / 'out', root / 'cache')
+
+
+def build_api():
+    import hcfg
+    from unittest.mock import patch
+    hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
+             'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'}}
+    with (patch.object(hcfg, 'release_product', return_value={'hosts': hosts}),
+          patch.object(hcfg, 'host_target', return_value=next(iter(hosts)))):
+        return runpy.run_path(str(DIST / 'build'))['main'].__globals__
+
+
+def build(op, args):
+    import hcfg
+    import os
+    import shutil
+    from types import SimpleNamespace
+    api = build_api()
+    root = Path.cwd()
+    images = Path(os.environ['FIXTURE_IMAGES'])
+    if op == 'stamp':
+        return api['stamp'](images, root / 'hirsel', args[0], darwin=False)
+
+    def run(argv, **kwargs):
+        if argv[0] == images:
+            return subprocess.run(argv, **kwargs)
+        if argv[0] == 'python3':
+            return trace(*argv)
+        producer, command, prefix, *rest = argv
+        trace(producer, command, prefix, *rest[1:3] if command == 'platform-pack' else [])
+        for name in ('hirsel', 'hirsel-build.json'):
+            shutil.copyfile(prefix / name, command + '-' + name)
+        dest = prefix / {'platform-pack': 'core-packages/platform/release.hpack',
+                         'toolchain-docs': 'share/hirsel/docs/manifest.v1'}[command]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(command)
+
+    def collect(action, prefix, target, _):
+        files = hcfg.file_inventory(prefix)
+        trace(action, target, 'core-packages/platform/release.hpack' in files, 'hirsel-build.json' in files)
+        (prefix / 'notices').mkdir()
+        (prefix / 'notices/manifest.json').write_text('notices')
+        return {name: info['sha256'] for name, info in files.items()}
+
+    def probe(name, compiler, work, env=None):
+        trace(name, compiler.name, compiler.is_file(), work.is_dir(), 'QEMU_LD_PREFIX' in (env or {}))
+        return []
+
+    api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: 'a' * 40 if argv[1] == 'rev-parse' else ''),
+               build=lambda out, *a, **kw: shutil.copytree('input', out),
+               builder_compiler=lambda _: trace('builder') or root / 'host-hirsel',
+               release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
+               relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None,
+               compute_smoke=lambda *a: probe('compute', *a))
+    if op == 'witness':
+        return api['witness'](root / 'input', args[0])
+    if op != 'main':
+        raise ValueError(op)
+    sys.modules['darwin_host'] = SimpleNamespace(TARGET='aarch64-apple-darwin')
+    os.environ['RELEASE_TAG'] = args[0]
+    sys.argv = ['build', *args[1:]]
+    return api['main']()
+
+
 def archive(op, args):
     import gzip
     import tarfile
@@ -501,7 +618,8 @@ if __name__ == '__main__':
         group, op, *args = sys.argv[1:]
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
-            result = {'archive': archive, 'controller': controller, 'canary': canary, 'catalog': catalog}[group](op, args)
+            result = {'archive': archive, 'controller': controller, 'canary': canary,
+                      'catalog': catalog, 'kit': kit, 'build': build}[group](op, args)
         if result is not None:
             print(json.dumps(result, separators=(',', ':')))
     except KeyboardInterrupt:
