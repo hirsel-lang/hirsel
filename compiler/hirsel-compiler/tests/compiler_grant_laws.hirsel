@@ -1175,3 +1175,312 @@ fn direct_test_net_refuses_rule_injection_and_lossy_unix_fields() {
         assert(string.is_empty(check.test_network(input, "local/app@1/laws/live")))
     }
 }
+
+// Each named Secret is a separate file binding, so the rows follow the entry
+// parameters in order and every grant names its own parameter.
+@test
+fn direct_secret_grants_bind_ordered_rows_and_refuse_mismatches() -> Result[(), ()] {
+    let source =
+        #|pub fn main(tls: Secret[Bytes], r: Random, bearer: Secret[Bytes], hmac: Secret[Bytes], signer: Secret[Bytes], kek: Secret[Bytes]) -> Result[(), Exit] {
+        #|    Ok(())
+        #|}
+        #|
+    let rows: List[
+        (String, String, String),
+    ] = [
+        ("tls", "file:/keys/tls.pem", "tls_serve"),
+        ("bearer", "file:/keys/bearer", "tls_send(api.example.test)"),
+        ("hmac", "file:/keys/hmac", "mac"),
+        ("signer", "file:/keys/ed", "sign(ed25519)"),
+        ("kek", "file:/keys/kek", "wrap"),
+    ]
+    let Ok(take input) = check.member_input(cbp_single_pkg_capture(source), ".", b"") else {
+        return Error(())
+    }
+    let mut next = check.source_reads(false)
+    let Ok(take raw) = check.read_member(input, 1048576, check.source_reads(false), mut next) else {
+        return Error(())
+    }
+    let Ok(take entry) = check.member_entry(input, raw, false) else {
+        return Error(())
+    }
+    let mut entry = take entry
+    let mut grants: List[native.Grant] = []
+    for spec in [
+        "Secret:tls",
+        "Random",
+        "Secret:bearer",
+        "Secret:hmac",
+        "Secret:signer",
+        "Secret:kek",
+    ] {
+        let mut full = clone(spec)
+        for (name, path, policy) in rows {
+            if spec == "Secret:\(name)" {
+                full = "Secret:\(name)=\(path) \(policy)"
+            }
+        }
+        let Some(take g) = native.grant(full) else {
+            fail(clone(spec))
+        }
+        entry.streams = entry.streams | check.program_capability(g.kind)
+        list.push(mut grants, take g)
+    }
+    let mut m = take raw
+    let Ok(take c) = check.check_entry(mut m, Some(take entry)) else {
+        fail("valid grants refused")
+    }
+    let mut swapped = clone(grants)
+    swapped[2] = clone(grants[3])
+    swapped[3] = clone(grants[2])
+    let mut session = native.session()
+    assert(
+        native.standalone_link(mut session, m, c, swapped)
+            == Error("Secret grant does not match the entry parameter"),
+    )
+    let None = native.checked_link(session) else {
+        fail("published with swapped secrets")
+    }
+    let Ok(data) = native.standalone_link(mut session, m, c, grants) else {
+        fail("multi-secret link failed")
+    }
+    let base = 8 + list.len(c.statics)
+    assert(list.word_le::[u64](data, base + 136) == 5)
+    let req = base + (list.word_le::[u64](data, base + 56) - check.STATIC)
+    let kinds: List[u8] = [11, 3, 11, 11, 11, 11]
+    for i in 0u64 .. 6 {
+        assert(data[req + 16 * i] == kinds[i])
+    }
+    let table = base + (list.word_le::[u64](data, base + 128) - check.STATIC)
+    for j in 0u64 .. 5 {
+        let (name, path, policy) = clone(rows[j])
+        let fields = [name, path, policy]
+        for k in 0u64 .. 3 {
+            let at = table + 48 * j + 16 * k
+            let want = string.as_bytes(fields[k])
+            let n = list.word_le::[u64](data, at + 8)
+            if n != list.len(want) {
+                fail("row \(j) field \(k) len \(n)")
+            }
+            let text = base + (list.word_le::[u64](data, at) - check.STATIC)
+            for b in 0u64 .. list.len(want) {
+                assert(data[text + b] == want[b])
+            }
+        }
+    }
+    for policy in ["mtls_client_id(peer.test)", "tls_send(*.example.test)"] {
+        assert(option.is_some(native.grant("Secret:k=file:/k \(policy)")))
+    }
+    for policy in [
+        "tls_send()",
+        "tls_send(a",
+        "tls_send(a(b))",
+        "mtls_client_id()",
+        "sign(rsa)",
+        "sign",
+        "kdf",
+        "tls_serve wrap",
+    ] {
+        if let Some(_) = native.grant("Secret:k=file:/k \(policy)") {
+            fail(clone(policy))
+        }
+    }
+    Ok(())
+}
+
+fn cg_runner(
+    name: String,
+    file: String,
+    hooks: String,
+    main: String,
+) -> Result[(source.syntax.Module, check.Checked), String] {
+    // Toolchain members such as the Runner carry no minimum.
+    let minimum = if name == "runner" {
+        ""
+    } else {
+        "min_hirsel: \"0.6.0\", "
+    }
+    let mut cap: Bytes = list.new()
+    capture_record(
+        mut cap,
+        "hirsel.hcfg", "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", \(minimum)charge: ChargeV1, sources: [(\"\(file)\", \"runner\"), (\"main.hirsel\", \"runner\")], dependencies: [], program: Some(Program(module: Some(\"runner\"), grants: Some([Tasks, Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535))]))))\n",
+    )
+    capture_record(
+        mut cap,
+        "hirsel.lock", "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"\(name)@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \".\",\n            ),\n            edges: [],\n        )),\n    ],\n)\n",
+    )
+    capture_record(mut cap, file, hooks)
+    capture_record(mut cap, "main.hirsel", main)
+    let input = match check.member_input(cap, ".", b"") {
+        Ok(take i) => i,
+        Error(why) => return Error(why),
+    }
+    let mut next = check.source_reads(false)
+    let Ok(take raw) = check.read_member(input, 1048576, check.source_reads(false), mut next) else {
+        return Error("member read")
+    }
+    let Ok(take entry) = check.member_entry(input, raw, false) else {
+        return Error("member entry")
+    }
+    let mut m = take raw
+    match check.check_entry(mut m, Some(take entry)) {
+        Ok(take c) => Ok((take m, take c)),
+        Error(r) => Error(clone(r.message)),
+    }
+}
+
+// The hooks as written in the Runner, with one part varied at a time.
+fn cg_hooks(role: String, listener: String, udp: String) -> String {
+    let stream = "fn launcher_take_stream(index: u64, role: \(role)) -> Option[Socket] noalloc { None }\n"
+    let take_listener = "fn launcher_take_listener(index: u64, role: u64) -> Option[Listener]\(listener) { None }\n"
+    let take_udp = "\(udp)fn launcher_take_udp(index: u64, role: u64) -> Option[UdpSocket] noalloc { None }\n"
+    let wrap_stream = "pub fn stream(index: u64, role: \(role)) -> Option[Socket] noalloc { launcher_take_stream(index, role) }\n"
+    let wrap_listener = "pub fn listener(index: u64, role: u64) -> Option[Listener]\(listener) { launcher_take_listener(index, role) }\n"
+    let wrap_udp =
+        "pub fn udp(index: u64, role: u64) -> Option[UdpSocket] noalloc { launcher_take_udp(index, role) }\n"
+    "\(stream)\(take_listener)\(take_udp)\(wrap_stream)\(wrap_listener)\(wrap_udp)"
+}
+
+const CG_MAIN: String =
+    #|pub fn main(n: Net, tasks: Tasks) -> Result[(), Exit] waits {
+    #|    let _ = stream(1, 2)
+    #|    let _ = listener(1, 1)
+    #|    let _ = udp(1, 4)
+    #|    Ok(())
+    #|}
+    #|
+
+fn cg_runner_grants() -> List[native.Grant] {
+    [
+        option.unwrap(native.grant("Net=Connect 127.0.0.1/32 1-65535")),
+        option.unwrap(native.grant("Tasks")),
+    ]
+}
+
+// The launcher answers by index: a clean outcome with a nonzero value is the
+// only right. Bytes above the status byte are not part of the status.
+fn cg_launcher_right(mut vm: RnVm, input: u64, out: u64) -> Option[List[u64]] {
+    assert(rn_load(vm, input) == 242)
+    let index = rn_load(vm, input + 8)
+    for i in 1u64 .. 4 {
+        list.push(mut vm.out, int.narrow(rn_load(vm, input + 8 * i)))
+    }
+    let row: List[u64] = match index {
+        1 => [77, 0, 0, 0],
+        2 => [77, 9, 0, 0],
+        3 => [77, 0, 1, 0],
+        4 => [77, 0, 0, 3],
+        5 => [0, 0, 0, 0],
+        6 => [77, 0x4400, 0, 0xab00],
+        _ => fail("unexpected launcher index"),
+    }
+    for i in 0u64 .. 4 {
+        rn_store(mut vm, out + 8 * i, row[i])
+    }
+    Some([])
+}
+
+@test
+fn direct_launcher_hooks_lower_to_host_io_only_in_the_trusted_runner() -> Result[(), ()] {
+    let file = "runner-front-supervised.hirsel"
+    let (m, c) = match cg_runner("runner", file, cg_hooks("u64", " noalloc", ""), CG_MAIN) {
+        Ok(take mc) => mc,
+        Error(why) => fail(why),
+    }
+    let graph = match native.bodies(m, c) {
+        Ok(take bs) => bs,
+        Error(why) => fail(why),
+    }
+    let mut vm = rn_vm()
+    for (wrapper, mode) in [("stream", 2u64), ("listener", 1u64), ("udp", 3u64)] {
+        let f = wf_fn_index(m, wrapper)
+        for (index, held) in [(1u64, 77u64), (2, 0), (3, 0), (4, 0), (5, 0), (6, 77)] {
+            vm.out = list.new()
+            let got = rn_body(mut vm, graph, f, [index, 9])
+            let tag: u64 = if held == 0 {
+                0
+            } else {
+                1
+            }
+            let want: List[u64] = if held == 0 {
+                [0, 0]
+            } else {
+                [tag, held]
+            }
+            assert(got == Some(want))
+            let seen: List[u8] = [int.narrow(index), 9, int.narrow(mode)]
+            assert(vm.out == seen)
+        }
+    }
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(
+            why,
+        ) = native.shell_target(mut session, m, c, cg_runner_grants(), target, true) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(session) else {
+            fail("missing launcher link")
+        }
+        assert(native.needs_task_op(link, "task_launcher_right_io"))
+        let Ok(mut shell) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else {
+            return Error(())
+        }
+        let Error(
+            standalone.CompileFailed(reason: why),
+        ) = standalone.check_host_operations(shell, link, false) else {
+            fail("accepted a shell without launcher rights")
+        }
+        assert(why == "requires a Direct shell with launcher rights")
+        shell.launcher_right_io = true
+        assert(standalone.check_host_operations(shell, link, false) == Ok(()))
+    }
+    // Another package with the same names gets ordinary functions.
+    let (m, c) = match cg_runner("local/demo", file, cg_hooks("u64", " noalloc", ""), CG_MAIN) {
+        Ok(take mc) => mc,
+        Error(why) => fail(why),
+    }
+    let mut session = native.session()
+    if let Error(
+        why,
+    ) = native.shell_target(mut session, m, c, cg_runner_grants(), member.X86_64Linux, true) {
+        fail(why)
+    }
+    let Some(link) = native.checked_link(session) else {
+        fail("missing demo link")
+    }
+    assert(!native.needs_task_op(link, "task_launcher_right_io"))
+    let outside = "private launcher hook outside the trusted Runner"
+    for (
+        hfile,
+        hooks,
+        main,
+        why,
+    ) in [
+        ("runner-front.hirsel", cg_hooks("u64", " noalloc", ""), CG_MAIN, clone(outside)),
+        (clone(file), cg_hooks("u32", " noalloc", ""), CG_MAIN, clone(outside)),
+        (clone(file), cg_hooks("u64", "", ""), CG_MAIN, clone(outside)),
+        (clone(file), cg_hooks("u64", " noalloc", "pub "), CG_MAIN, clone(outside)),
+        (
+            clone(file),
+            cg_hooks(
+                "u64",
+                " noalloc",
+                "",
+            ), "\(CG_MAIN)fn direct() -> Option[Socket] noalloc { launcher_take_stream(1, 2) }\n",
+            "private launcher hook called outside the trusted Runner",
+        ),
+    ] {
+        let (m, c) = match cg_runner("runner", hfile, hooks, main) {
+            Ok(take mc) => mc,
+            Error(why) => fail(why),
+        }
+        let Error(got) = native.bodies(m, c) else {
+            fail(clone(why))
+        }
+        if !string.contains(got, why) {
+            fail(got)
+        }
+    }
+    Ok(())
+}
