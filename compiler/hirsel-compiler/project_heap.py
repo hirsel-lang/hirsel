@@ -23,5 +23,5 @@ with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / name
         subprocess.run(["objcopy", "-O", "binary", "-j", ".text." + name, obj, raw], check=True)
         code = "".join(f"\\x{b:02x}" for b in raw.read_bytes())
-        lines.extend(["", f"fn heap_{name}() -> Bytes {{", f'    b"{code}"', "}"])
+        lines.extend(["", f"fn heap_{name}() -> Bytes {{", f'    ir.copy_bytes(b"{code}")', "}"])
 sys.exit(emit(HERE / "native_heap.hirsel", "\n".join(lines) + "\n", "project_heap.py"))

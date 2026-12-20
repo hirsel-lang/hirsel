@@ -24,7 +24,7 @@ for os in linux darwin; do
         sub emit {
             return unless defined $symbol;
             die "truncated $symbol" unless length $bytes;
-            print "        (\"$symbol\", b\"$bytes\", [", join(", ", @refs), "]),\n";
+            print "        (\"$symbol\", ir.copy_bytes(b\"$bytes\"), [", join(", ", @refs), "]),\n";
         }
         if (/^([a-f0-9]+) <(\w+)>:$/) {
             emit();
