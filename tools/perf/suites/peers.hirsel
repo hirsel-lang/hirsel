@@ -16,13 +16,13 @@ pub fn speedtest_groups() -> List[(String, List[String])] {
             "benchmarks_game",
             [
                 "binarytrees",
-                "fannkuch-redux",
+                "fannkuchredux",
                 "fasta",
                 "knucleotide",
                 "mandelbrot",
                 "nbody",
                 "pidigits",
-                "regex-redux",
+                "regexredux",
                 "revcomp",
                 "spectralnorm",
             ],
@@ -30,13 +30,13 @@ pub fn speedtest_groups() -> List[(String, List[String])] {
         (
             "benchlang",
             [
-                "coro-prime-sieve",
-                "edigits",
-                "helloworld",
-                "json-serde",
-                "lru",
-                "merkletrees",
-                "nsieve",
+                "binarytrees",
+                "dispatch",
+                "fib",
+                "knucleotide",
+                "mandelbrot",
+                "primes",
+                "text",
             ],
         ),
     ]
@@ -214,7 +214,8 @@ pub type Task: key {
     rounds: u64,
     hirsel_ns: u64,
     rust_ns: u64,
-    vx_ns: u64
+    vx_ns: u64,
+    vx_missing: bool
 }
 
 pub type SpeedTest: key {
@@ -262,7 +263,7 @@ fn speedtest_verdict(run: SpeedTest, group: String) -> Result[String, String] {
         if t.rounds < SPEEDTEST_ROUNDS {
             return Error("\(t.task) ran \(t.rounds) rounds")
         }
-        if t.hirsel_ns == 0u64 || t.rust_ns == 0u64 || t.vx_ns == 0u64 {
+        if t.hirsel_ns == 0u64 || t.rust_ns == 0u64 || (!t.vx_missing && t.vx_ns == 0u64) {
             return Error("\(t.task) lacks a control result")
         }
         let h: f64 = float.from_int(t.hirsel_ns)
@@ -278,6 +279,9 @@ fn speedtest_verdict(run: SpeedTest, group: String) -> Result[String, String] {
 
 /// The SpeedTest runner's results file, as `hirsel-perf ingest speedtest` reads it.
 pub const SPEEDTEST_SCHEMA: String = "hirsel-speedtest/results/1"
+
+/// Schema for a cached same-host external peer baseline referenced by Hirsel-only weekly runs.
+pub const SPEEDTEST_PEER_BASELINE_SCHEMA: String = "hirsel-speedtest/peer-baseline/1"
 
 /// The Hirsel subject scored against the controls: the release backend.
 pub const SPEEDTEST_SUBJECT: String = "hirsel-llvm"
@@ -384,6 +388,14 @@ fn subject_of(r: std.json.Json) -> (u64, u64) {
     }
 }
 
+/// True when a subject is explicitly marked missing_toolchain rather than failing verification.
+fn subject_missing(results: std.json.Json, sid: String) -> bool {
+    match std.json.field(results, sid) {
+        Some(r) => text_in(r, ["status"]) == Some(string.from("missing_toolchain")),
+        None => false,
+    }
+}
+
 fn task_of(row: std.json.Json, host: String) -> Result[Task, String] {
     let (Some(group), Some(task)) = (text_in(row, ["group"]), text_in(row, ["id"])) else {
         return Error(string.from("a task lacks group or id"))
@@ -392,18 +404,65 @@ fn task_of(row: std.json.Json, host: String) -> Result[Task, String] {
         Some(results) => {
             let (h, hr) = subject(results, SPEEDTEST_SUBJECT)
             let (rust, rr) = subject(results, "rust")
-            let (vx, vr) = subject(results, "vx")
+            let vx_missing = subject_missing(results, "vx")
+            let (vx, vr) = if vx_missing {
+                (0u64, 0u64)
+            } else {
+                subject(results, "vx")
+            }
+            let rounds = if vx_missing {
+                fewest(hr, rr)
+            } else {
+                fewest(fewest(hr, rr), vr)
+            }
             Ok(Task(
                 group: group,
                 task: task,
                 host: clone(host),
-                rounds: fewest(fewest(hr, rr), vr),
+                rounds: rounds,
                 hirsel_ns: h,
                 rust_ns: rust,
                 vx_ns: vx,
+                vx_missing: vx_missing,
             ))
         },
         None => Error("task \(task) has no results"),
+    }
+}
+
+fn non_empty_text(doc: std.json.Json, path: List[String]) -> bool {
+    match text_in(doc, path) {
+        Some(s) => string.byte_len(s) > 0u64,
+        None => false,
+    }
+}
+
+/// Validates optional `peer_baseline` metadata on Hirsel-only weekly runs that reuse cached
+/// external peer medians from the same host. Refuses mismatched hosts, arches or schemas.
+fn check_peer_baseline(doc: std.json.Json, host: String) -> Result[(), String] {
+    let Some(pb) = std.json.field(doc, "peer_baseline") else {
+        return Ok(())
+    }
+    match pb {
+        Null => Ok(()),
+        Obj(_) => {
+            if text_in(pb, ["schema"]) != Some(string.from(SPEEDTEST_PEER_BASELINE_SCHEMA)) {
+                return Error("peer_baseline is not \(SPEEDTEST_PEER_BASELINE_SCHEMA)")
+            }
+            if !non_empty_text(pb, ["sha256"]) || !non_empty_text(pb, ["measured_at"]) {
+                return Error(string.from("peer_baseline lacks sha256 or measured_at"))
+            }
+            if text_in(pb, ["host", "hostname"]) != Some(clone(host)) {
+                return Error(string.from("peer_baseline host does not match results host"))
+            }
+            if let Some(arch) = text_in(doc, ["host", "arch"]) {
+                if text_in(pb, ["host", "arch"]) != Some(arch) {
+                    return Error(string.from("peer_baseline arch does not match results host"))
+                }
+            }
+            Ok(())
+        },
+        _ => Error(string.from("peer_baseline must be null or an object")),
     }
 }
 
@@ -421,8 +480,37 @@ fn tasks_of(rows: std.json.Json, host: String) -> Result[List[Task], String] {
     Ok(take out)
 }
 
+/// True when an isolated run was only disqualified by explicit missing_toolchain peers.
+fn only_missing_toolchain_refusals(doc: std.json.Json) -> bool {
+    if bool_in(doc, ["host", "isolated"]) != Some(true) {
+        return false
+    }
+    let Some(refusals) = std.json.field(doc, "refusals") else {
+        return false
+    }
+    let Some(n) = std.json.array_len(refusals) else {
+        return false
+    }
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64 .. n {
+        let Some(item) = std.json.array_get(refusals, i) else {
+            return false
+        }
+        let Some(msg) = std.json.as_text(item) else {
+            return false
+        }
+        if !string.contains(string.from(msg), " missing_toolchain:") {
+            return false
+        }
+    }
+    true
+}
+
 /// Reads a SpeedTest results file into the typed run `speedtest` scores. A file the runner did
-/// not qualify is refused whole; each task carries the fewest rounds of its three subjects.
+/// not qualify is refused whole unless the isolated run only recorded explicit missing_toolchain
+/// peers; each task carries the fewest rounds of its scored controls.
 pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
     region r {
         let Ok(doc) = std.json.parse(r, raw) else {
@@ -431,7 +519,7 @@ pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
         if text_in(doc, ["schema"]) != Some(string.from(SPEEDTEST_SCHEMA)) {
             return Error("the results file is not \(SPEEDTEST_SCHEMA)")
         }
-        if bool_in(doc, ["qualified"]) != Some(true) {
+        if bool_in(doc, ["qualified"]) != Some(true) && !only_missing_toolchain_refusals(doc) {
             return Error(string.from("the runner did not qualify the run"))
         }
         let (
@@ -440,6 +528,7 @@ pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
         ) = (text_in(doc, ["upstream", "commit"]), text_in(doc, ["host", "hostname"])) else {
             return Error(string.from("the results file lacks upstream.commit or host.hostname"))
         }
+        check_peer_baseline(doc, clone(host))?
         match std.json.field(doc, "tasks") {
             Some(rows) => Ok(SpeedTest(upstream: upstream, tasks: tasks_of(rows, host)?)),
             None => Error(string.from("the results file has no tasks")),
