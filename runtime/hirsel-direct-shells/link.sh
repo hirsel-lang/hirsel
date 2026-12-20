@@ -57,6 +57,7 @@ for kind in network sim; do
     grep -Fxq hirsel_core_mldsa65_verify "$prefix.linked"
     grep -Fxq hirsel_core_terminal_query "$prefix.linked"
     grep -Fxq hirsel_core_mlkem_io "$prefix.linked"
+    readelf -Ws "$prefix.shell" | awk '$4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $8 == "hirsel_core_argon2id" { found = 1 } END { exit !found }'
     grep -Fxq hirsel_core_schedule_retire "$prefix.linked"
     grep -Fxq hirsel_core_telemetry_io "$prefix.linked"
     status=0

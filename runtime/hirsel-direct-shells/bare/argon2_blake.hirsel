@@ -1,0 +1,203 @@
+// RFC 7693 BLAKE2b for RFC 9106 H0 and H'. Direct runs on little-endian
+// targets. Each pair of words encodes one row of SIGMA in byte order.
+const argon_sigma: Inline[
+    u64,
+    20,
+] = [
+    0x0706050403020100,
+    0x0f0e0d0c0b0a0908,
+    0x060d0f0908040a0e,
+    0x0305070b02000c01,
+    0x0d0f0205000c080b,
+    0x0409010706030e0a,
+    0x0e0b0c0d01030907,
+    0x080f00040a050602,
+    0x0f0a040207050009,
+    0x0d0308060c0b010e,
+    0x03080b000a060c02,
+    0x09010e0f05070d04,
+    0x0a040d0e0f01050c,
+    0x0b08020903060700,
+    0x0903010c0e070b0d,
+    0x0a020608040f0005,
+    0x0800030b090e0f06,
+    0x050a0401070d020c,
+    0x050106070408020a,
+    0x000d0c030e090b0f,
+]
+
+@private_kernel
+fn argon_mix(pa: u64, pb: u64, pc: u64, pd: u64, msg: u64, order: u64) noalloc {
+    let x = rt.load64(msg + 8 * rt.load8(order))
+    let y = rt.load64(msg + 8 * rt.load8(order + 1))
+    let aa = rt.load64(pa) + rt.load64(pb) + x
+    let dd = ror64(rt.load64(pd) ^ aa, 32)
+    let cc = rt.load64(pc) + dd
+    let bb = ror64(rt.load64(pb) ^ cc, 24)
+    let ax = aa + bb + y
+    let dx = ror64(dd ^ ax, 16)
+    let cx = cc + dx
+    rt.store64(pa, ax)
+    rt.store64(pd, dx)
+    rt.store64(pc, cx)
+    rt.store64(pb, ror64(bb ^ cx, 63))
+}
+
+@private_kernel
+fn argon_compress(s: u64, last: bool) noalloc {
+    let v = rt.stack_alloc(128, 8)
+    rt.copy(v, s, 64)
+    rt.copy(v + 64, rt.global(sha512_iv), 64)
+    rt.store64(v + 96, rt.load64(v + 96) ^ rt.load64(s + 192))
+    if last {
+        rt.store64(v + 112, rt.load64(v + 112) ^ 0xffffffffffffffff)
+    }
+    let mut r = 0
+    while r < 12 {
+        let row = rt.global(argon_sigma)
+            + 16
+                * (
+                    if r < 10 {
+                        r
+                    } else {
+                        r - 10
+                    }
+                )
+        let mut i = 0
+        while i < 32 {
+            argon_mix(v + i, v + 32 + i, v + 64 + i, v + 96 + i, s + 64, row + (i >> 2))
+            i = i + 8
+        }
+        i = 0
+        while i < 32 {
+            argon_mix(
+                v + i,
+                v + 32 + ((i + 8) & 31),
+                v + 64 + ((i + 16) & 31),
+                v + 96 + ((i + 24) & 31),
+                s + 64,
+                row + 8 + (i >> 2),
+            )
+            i = i + 8
+        }
+        r = r + 1
+    }
+    let mut i = 0
+    while i < 64 {
+        rt.store64(s + i, rt.load64(s + i) ^ rt.load64(v + i) ^ rt.load64(v + 64 + i))
+        i = i + 8
+    }
+    rt.wipe(v, 128)
+}
+
+// Digest, pending block and total bytes including the pending block.
+// Keep a full final block until we know whether another byte follows.
+@private_kernel
+fn argon_start(s: u64, width: u64) noalloc {
+    rt.copy(s, rt.global(sha512_iv), 64)
+    rt.store64(s, rt.load64(s) ^ 0x01010000 ^ width)
+    rt.store64(s + 192, 0)
+}
+
+@private_kernel
+fn argon_used(s: u64) -> u64 noalloc {
+    let n = rt.load64(s + 192)
+    if n == 0 {
+        0
+    } else {
+        1 + ((n - 1) & 127)
+    }
+}
+
+@private_kernel
+fn argon_add(s: u64, src: u64, n: u64) noalloc {
+    let mut at = 0
+    while at < n {
+        let mut used = argon_used(s)
+        if used == 128 {
+            argon_compress(s, false)
+            used = 0
+        }
+        let count = if n - at < 128 - used {
+            n - at
+        } else {
+            128 - used
+        }
+        rt.copy(s + 64 + used, src + at, count)
+        rt.store64(s + 192, rt.load64(s + 192) + count)
+        at = at + count
+    }
+}
+
+@private_kernel
+fn argon_number(s: u64, n: u64) noalloc {
+    let word = rt.stack_alloc(4, 4)
+    rt.store32(word, n)
+    argon_add(s, word, 4)
+}
+
+@private_kernel
+fn argon_finish(s: u64) noalloc {
+    let used = argon_used(s)
+    rt.zero(s + 64 + used, 128 - used)
+    argon_compress(s, true)
+}
+
+@private_kernel
+fn argon_initial(args: u64, seed: u64) noalloc {
+    let s = rt.stack_alloc(200, 8)
+    argon_start(s, 64)
+    argon_number(s, rt.load64(args + 48))
+    argon_number(s, rt.load64(args + 56))
+    // H0 includes the original KiB request, before rounding to lane groups.
+    argon_number(s, rt.load64(args + 32))
+    argon_number(s, rt.load64(args + 40))
+    argon_number(s, 0x13)
+    argon_number(s, 2)
+    let mut i = 0
+    while i < 32 {
+        let buf = rt.load64(args + i)
+        argon_number(s, rt.load64(buf + 8))
+        argon_add(s, rt.load64(buf), rt.load64(buf + 8))
+        i = i + 8
+    }
+    argon_finish(s)
+    rt.copy(seed, s, 64)
+    rt.wipe(s, 200)
+}
+
+// Each nonfinal digest contributes 32 bytes. Hash its full 64 bytes
+// again, shortening only the final digest to the remaining width.
+@private_kernel
+fn argon_long(src: u64, n: u64, out: u64, width: u64) noalloc {
+    let s = rt.stack_alloc(200, 8)
+    argon_start(
+        s,
+        if width < 64 {
+            width
+        } else {
+            64
+        },
+    )
+    argon_number(s, width)
+    argon_add(s, src, n)
+    argon_finish(s)
+    let mut at = 0
+    while width - at > 64 {
+        rt.copy(out + at, s, 32)
+        at = at + 32
+        rt.copy(s + 64, s, 64)
+        argon_start(
+            s,
+            if width - at < 64 {
+                width - at
+            } else {
+                64
+            },
+        )
+        rt.store64(s + 192, 64)
+        argon_finish(s)
+    }
+    rt.copy(out + at, s, width - at)
+    rt.wipe(s, 200)
+}

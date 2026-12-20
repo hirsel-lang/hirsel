@@ -154,7 +154,7 @@ query (cell 1 in region `UINT64_MAX`).
 ## Direct host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 mode 4 and ops 232 and 234 require handle zero.
+takes a Net handle. Op 224 mode 4 and ops 232, 234 and 236 require handle zero.
 Other op 224 modes ignore the handle.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
@@ -178,6 +178,22 @@ pointers. TLS keys are borrowed Secret designations.
 | 234 | 3 | ML-KEM-1024 KeyGen | seed* (64), ek_out* (1568), dk_out* (3168) | 1 on success | 0 |
 | 234 | 4 | ML-KEM-1024 Encaps | ek* (1568), m* (32), ct_out* (1568), key_out* (32) | 1 on success | 0 |
 | 234 | 5 | ML-KEM-1024 Decaps | dk* (3168), ct* (1568), key_out* (32) | 1 on success | 0 |
+| 236 | 0 | argon2.id | password*, salt*, key*, data*, memory_kib, passes, lanes, len, out* | 0 or requested | 0 or available |
+
+The global ELF function `hirsel_core_argon2id` marks support for op 236.
+Only `out*` is mutable. Its spare space must be disjoint from the inputs.
+Success appends exactly `len` bytes of Argon2id v0x13, advances the output
+length and returns an all-zero outcome. Invalid parameters return
+`(value, error, written) = (0, 1, 0)` before checking spare capacity.
+Insufficient spare or working memory returns `(requested, 2, available)`
+in bytes. Cancellation or step exhaustion sets `status = 1`. All failures
+leave the output unchanged.
+
+The runtime charges one call step, including on refusal. It rounds
+`memory_kib` down to a multiple of `4 * lanes` for the working block count,
+admits `1024 * blocks` bytes, then charges `passes * blocks` additional steps.
+The initial hash uses the original memory request. The runtime wipes the
+workspace after hashing and refunds the allocation before returning.
 
 The global ELF function `hirsel_core_mlkem_io` marks support for op 234.
 The caller supplies the random inputs (seed = d followed by z, or m)

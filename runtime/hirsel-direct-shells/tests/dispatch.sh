@@ -29,7 +29,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_ticket_peer.c" -lssl -lcrypto -
 jq -er '.testGroups[0] | .privateSeed + .publicKey + .tests[0].sig' \
     "$here/../../../core/core/tests/vectors/mldsa65/mldsa_65_sign_seed_test.json" | xxd -r -p > mldsa.vector
 cp "$here/../../../core/core/tests/vectors/mlkem/keygen.bin" mlkem.vector
-for probe in grants telemetry terminal places directory shared udp sign mlkem hmac cred hse1 tls_connect tls_live; do
+for probe in grants telemetry terminal places directory shared udp sign mlkem argon2 hmac cred hse1 tls_connect tls_live; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
     "${runner[@]}" "./$probe"
 done
