@@ -1231,6 +1231,19 @@ with any of its units taken from the store. These records take no size bound
 or eviction rule of their own: they stay as long as the content store keeps
 them, and one it has removed is a miss, never an error.
 
+### Build reports
+
+`hirsel build --report-phases` reports how long a Direct build spent in each phase, in
+monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (Direct
+selection and encoding together, which parallel workers interleave) and `link`. A phase
+the build could not measure is left out: the build's clock is unbound, or a resident
+build interleaved lowering with codegen. `hirsel build --report-frames` reports each
+linked x86-64 function's static frame, the bytes its prologue reserves below the saved
+frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns` and
+`frame BYTES FUNCTION` lines after the build. With `--json`, `result.phases` is an array of
+`{"name", "ns"}` and `result.frames` an array of `{"function", "frame_bytes"}`. Neither
+report changes the executable: a build with them writes the same bytes as one without.
+
 ### Structured execution
 
 The entry runs in the same process group as `hirsel run`. A foreground SIGINT or
