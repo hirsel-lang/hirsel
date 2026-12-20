@@ -68,10 +68,7 @@ pub struct Packed {
     /// status, until [`Packed::reap`] takes it.
     ended: BTreeMap<String, ServingExit>,
     timing: DevTiming,
-    state: PathBuf,
     approval: approval::ClassApproval,
-    /// The session's member count and the headroom its Catalog started with.
-    started: (u64, approval::Headroom),
 }
 
 /// One member's serving state.
@@ -141,50 +138,14 @@ impl Packed {
             members: BTreeMap::new(),
             ended: BTreeMap::new(),
             timing,
-            state,
             approval,
-            started: (members, headroom),
         })
-    }
-
-    pub fn controller_ready(&self) -> io::Result<()> {
-        self.launcher
-            .controller
-            .as_ref()
-            .expect("package dev controller")
-            .available()
-    }
-
-    pub fn retain_first_failure(&mut self, first: FirstChildFailure) {
-        self.launcher
-            .dev
-            .as_mut()
-            .expect("package dev Catalog")
-            .first_failure = first;
     }
 
     pub fn set_history(&mut self, member: &str, history: history::History) {
         if self.timing.desk_timeline_bytes != 0 {
             self.history.entry(member.to_owned()).or_insert(history);
         }
-    }
-
-    /// Record the developer's explicit approval of `lines` as `member`'s class scope. Only
-    /// a developer's confirmation may call this. Returns whether the session must restart
-    /// before the Catalog admits the approved children's headroom.
-    pub fn approve_classes(
-        &mut self,
-        member: &str,
-        lines: Vec<crate::operator::ClassLine>,
-    ) -> io::Result<bool> {
-        let (members, started) = self.started;
-        let headroom = self.approval.approve(
-            &self.state,
-            member,
-            lines,
-            (members, crate::host::host_memory_capacity_bytes()),
-        )?;
-        Ok(headroom.max_places > started.max_places)
     }
 
     /// Hand `member`'s checked class lines for image `assembly`, each with its

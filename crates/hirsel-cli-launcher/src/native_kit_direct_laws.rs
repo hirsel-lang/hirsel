@@ -2,7 +2,7 @@
 //! `run_with_kits` with the provider's raw request bytes, call log and
 //! the output directory listing as independent observers.
 
-use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_with_kits};
+use crate::native_kit::operation::{NativeOutcome, NativeRun, NativeRunRefusal, run_with_kits};
 use crate::native_kit_laws::{
     ALL_OPERATIONS, EXECUTION, HOST, OUTPUT, Provider, edge, full, input_digest, kit, listing, pin,
     refused_kit, run, set,

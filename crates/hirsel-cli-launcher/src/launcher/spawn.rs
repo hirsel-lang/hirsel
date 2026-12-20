@@ -117,7 +117,7 @@ pub(crate) fn start<D: Destination>(
 ) -> io::Result<Spawned> {
     let mut prepared = prepare(command, FdTable::program(slots)?)?;
     let script = Path::new(OsStr::from_bytes(prepared.program.as_bytes()));
-    let host = hirsel_launch::command(script)?;
+    let host = hirsel_host_tools::launch::command(script)?;
     if host.get_program() != script.as_os_str() {
         prepared.program = cstring(host.get_program())?;
         prepared.argv.insert(0, prepared.program.clone());
@@ -291,7 +291,7 @@ pub(super) fn spawn_store_control(
     ];
     let mut command = crate::child_env::helper_command(program);
     command.arg(hex::encode(&selected.encode()));
-    let mut resolver = hirsel_launch::resolver::Ceiling::default();
+    let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
     let mut opener = None;
     let mut rights = super::seat::rights(
         launch,
@@ -519,10 +519,12 @@ pub(super) fn spawn_child(
     image.services.designate(&mut command)?;
     super::cores_settings::designate(&mut command, core_settings, image.services.cores);
     let class_child_called = image.services.places.as_ref().is_some_and(|places| {
-        places
-            .called
-            .iter()
-            .any(|slot| matches!(slot.source, hirsel_launch::CallSource::ClassChild))
+        places.called.iter().any(|slot| {
+            matches!(
+                slot.source,
+                hirsel_host_tools::launch::CallSource::ClassChild
+            )
+        })
     });
     if let Some(birth) = launch.caller_birth(class_child_called) {
         command.arg(format!("--hirsel-caller={birth}"));
@@ -785,7 +787,7 @@ pub(super) fn spawn_child(
             triggers = Some((path.join("TRIGGERS"), image.n_place));
         }
         Mode::Install(_, kind, _) => {
-            let mut resolver = hirsel_launch::resolver::Ceiling::default();
+            let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
             rights.extend(super::seat::rights(
                 launch,
                 bucket,

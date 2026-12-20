@@ -5,8 +5,10 @@ pub(super) fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|command| command.name == name)
 }
 
-pub fn default_contract(command: &str) -> hirsel_envelope::ContractMode {
-    find(command).map_or(hirsel_envelope::ContractMode::Read, |spec| spec.contract)
+pub fn default_contract(command: &str) -> hirsel_host_tools::envelope::ContractMode {
+    find(command).map_or(hirsel_host_tools::envelope::ContractMode::Read, |spec| {
+        spec.contract
+    })
 }
 
 pub(super) fn children(

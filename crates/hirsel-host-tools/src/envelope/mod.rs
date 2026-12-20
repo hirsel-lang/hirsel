@@ -4,15 +4,15 @@ use std::borrow::Cow;
 
 mod code;
 mod diagnostic;
-pub mod payload;
-pub mod schema;
+#[cfg(test)]
+mod schema;
 
 pub use code::RefusalCode;
 pub use diagnostic::{
     Applicability, AvailableMember, BudgetAmount, Call, CauseLink, CauseLinkKind, Comparison,
     ComparisonKind, ComparisonOrigin, ComparisonPath, ComparisonSide, Diagnostic, DiagnosticKind,
     DiagnosticSeverity, Edit, ExplainRef, Fix, Introduced, OriginKind, RepairFact, SecondaryRole,
-    SecondarySpan, SiteRef, SourceSite, Span, Verified, spelling_distance,
+    SecondarySpan, SiteRef, SourceSite, Span, Verified,
 };
 
 pub const SCHEMA_VERSION: u8 = 2;
@@ -108,17 +108,6 @@ impl ContractMode {
             Self::Wait => "wait",
         }
     }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "read" => Some(Self::Read),
-            "plan" => Some(Self::Plan),
-            "submit" => Some(Self::Submit),
-            "execute" => Some(Self::Execute),
-            "wait" => Some(Self::Wait),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,19 +135,6 @@ impl Effect {
             Self::AwaitingStore => "awaiting_store",
         }
     }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "possible" | "unknown" => Some(Self::Possible),
-            "partial" => Some(Self::Partial),
-            "committed" => Some(Self::Committed),
-            "retired" => Some(Self::Retired),
-            "retiring" => Some(Self::Retiring),
-            "awaiting_store" => Some(Self::AwaitingStore),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,11 +156,6 @@ impl Outcome {
 
     pub fn observed() -> Self {
         Self::new("Observed", Effect::None)
-    }
-
-    pub fn with_phase(mut self, phase: impl Into<String>) -> Self {
-        self.phase = Some(phase.into());
-        self
     }
 }
 
@@ -363,21 +334,6 @@ impl Refusal {
             field,
         }
     }
-
-    pub fn redacted(
-        code: RefusalCode,
-        exit_class: ExitClass,
-        generic_message: impl Into<String>,
-        retry: RetryPolicy,
-    ) -> Self {
-        Self {
-            code,
-            exit_class,
-            message: generic_message.into(),
-            retry,
-            field: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -518,7 +474,5 @@ impl StreamRecord {
     }
 }
 
-#[cfg(test)]
-hirsel_guard::install!();
 #[cfg(test)]
 mod tests;

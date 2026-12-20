@@ -1,7 +1,7 @@
 use super::*;
 use crate::launcher::session::{ClassBound, Recording, ServingRoom};
 use crate::launcher::supervision::ChildSupervisor;
-use hirsel_launch::{CallSource, CalledSlot, PlacesService};
+use hirsel_host_tools::launch::{CallSource, CalledSlot, PlacesService};
 
 fn runs_class(param: u32, owner: &str) -> ClassBound {
     ClassBound {

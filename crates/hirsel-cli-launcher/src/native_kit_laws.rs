@@ -2,7 +2,7 @@
 //! with an independent observer: the provider's call log and the output
 //! directory listing.
 
-use crate::native_kit::{
+use crate::native_kit::operation::{
     NativeOutcome, NativeProvider, NativeRun, NativeRunRefusal, run_with_kits,
 };
 use hirsel_core_layout::Target;

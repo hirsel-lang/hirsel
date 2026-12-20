@@ -3,13 +3,11 @@
 //! Field orders and variant tags match `compiler/hirsel-packed-place/cli.hirsel`,
 //! `assemble_dedicated.hirsel`, and `assemble_dedicated_key.hirsel`.
 use crate::{launcher::runtime_release::RuntimeRelease, toolchain::NativeStop};
-use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode, encode};
+use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode};
 use hirsel_code_admission::receive::ReleaseLease;
 use hirsel_code_admission::{
-    AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind,
-    code_store::{CodeStore, Object},
-    installation::Installed as AdmissionInstalled,
-    limits, listing, packed, packed_build_key,
+    AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind, code_store::Object,
+    installation::Installed as AdmissionInstalled, limits, listing, packed, packed_build_key,
     publication::bundle_key,
 };
 use hirsel_core_ids::{CompilerIdentity, ContentHash, sha256::Sha256Writer};
@@ -19,21 +17,6 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-
-/// `hirsel_mod::EntryRole::Callable` (`place_project.CALLABLE`)
-pub const ROLE_CALLABLE: u32 = hirsel_mod::EntryRole::Callable as u32;
-/// `hirsel_mod::EntryRole::Activation`
-pub const ROLE_ACTIVATION: u32 = hirsel_mod::EntryRole::Activation as u32;
-/// `hirsel_mod::EntryRole::LocalCallable`
-pub const ROLE_LOCAL_CALLABLE: u32 = hirsel_mod::EntryRole::LocalCallable as u32;
-/// `hirsel_mod::EntryRole::Program` (`place_project.PROGRAM`)
-pub const ROLE_PROGRAM: u32 = hirsel_mod::EntryRole::Program as u32;
-/// `hirsel_mod::EntryRole::ServingFactory`
-pub const ROLE_SERVING_FACTORY: u32 = hirsel_mod::EntryRole::ServingFactory as u32;
-/// `hirsel_mod::EntryRole::ClassInstall`
-pub const ROLE_CLASS_INSTALL: u32 = hirsel_mod::EntryRole::ClassInstall as u32;
-/// `hirsel_mod::EntryRole::Prepare`
-pub const ROLE_PREPARE: u32 = hirsel_mod::EntryRole::Prepare as u32;
 
 /// `Inline[u8, 32]` in `std.codec`: 32 raw bytes with no length prefix.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -209,16 +192,7 @@ hirsel_client::wire! {
     }
 }
 
-pub fn assemble_packed(request: &PackedRequest) -> Result<PackedReply, String> {
-    assemble_packed_with(request, crate::packed_place)
-}
-
-pub fn assemble_packed_offline(request: &PackedRequest) -> Result<PackedReply, String> {
-    assemble_packed_with(request, |verb, input| {
-        crate::packed_place_with(verb, &["--offline-pack7"], input)
-    })
-}
-
+#[cfg(test)]
 /// Encode a `PackedRequest` with an optional trailing `std.codec` `Bytes` payload carrying the
 /// canonical `HIRSCLOS` closure bundle for `request.recipe`.
 pub fn encode_packed_request_with_frame(
@@ -236,7 +210,8 @@ pub fn encode_packed_request_with_frame(
     Ok(writer.finish())
 }
 
-pub fn assemble_packed_with_frame(
+#[cfg(test)]
+fn assemble_packed_with_frame(
     request: &PackedRequest,
     frame: Option<&[u8]>,
     offline: bool,
@@ -303,25 +278,11 @@ fn stream_packed_request_header(
     out.write_all(&header.finish())
 }
 
-pub fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
-    assemble_dedicated_with(request, crate::packed_place)
-}
-
-pub fn assemble_packed_with(
-    request: &PackedRequest,
-    run: impl FnOnce(&'static str, Vec<u8>) -> Result<Vec<u8>, String>,
-) -> Result<PackedReply, String> {
-    let input = encode(request).map_err(|e| format!("encode assemble-packed request: {e}"))?;
-    let output = run("assemble-packed", input)?;
-    decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
-}
-
-pub fn assemble_dedicated_with(
-    request: &DedicatedRequest,
-    run: impl FnOnce(&'static str, Vec<u8>) -> Result<Vec<u8>, String>,
-) -> Result<DedicatedReply, String> {
-    let input = encode(request).map_err(|e| format!("encode assemble-dedicated request: {e}"))?;
-    let output = run("assemble-dedicated", input)?;
+#[cfg(test)]
+fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
+    let input = hirsel_client::codec::encode(request)
+        .map_err(|e| format!("encode assemble-dedicated request: {e}"))?;
+    let output = crate::packed_place("assemble-dedicated", input)?;
     decode(&output).map_err(|e| format!("decode assemble-dedicated reply: {e}"))
 }
 
@@ -433,48 +394,7 @@ pub(crate) fn closure_bundle_with(
     encode_closure_bundle(root, members)
 }
 
-/// Build a canonical `HIRSCLOS` closure bundle for an already-decoded recipe in `code`.
-pub fn closure_bundle_for_recipe(
-    code: &CodeStore,
-    root: ContentHash,
-    recipe_bytes: &[u8],
-    recipe: &Recipe,
-    limits: &AdmissionLimits,
-) -> io::Result<Vec<u8>> {
-    closure_bundle_with(&|k, h| code.open(k, h), root, recipe_bytes, recipe, limits)
-}
-
-/// Read `root` and its entire listed closure from `code` into a canonical `HIRSCLOS` bundle.
-pub fn closure_bundle_from_store(
-    code: &CodeStore,
-    root: ContentHash,
-    limits: &AdmissionLimits,
-) -> io::Result<(Recipe, u64, Vec<u8>)> {
-    let max = limits.recipe_bytes as u64;
-    let mut recipe_bytes = Vec::new();
-    code.open(ObjectKind::Recipe, root)?
-        .take(max.saturating_add(1))
-        .read_to_end(&mut recipe_bytes)?;
-    if recipe_bytes.len() as u64 > max {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "recipe exceeds recipe_bytes limit",
-        ));
-    }
-    if Recipe::hash(&recipe_bytes) != root {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recipe hash mismatch",
-        ));
-    }
-    let budget = limits::budget(limits, None);
-    let recipe = Recipe::decode(&recipe_bytes, &budget.debit())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let len = recipe_bytes.len() as u64;
-    let frame = closure_bundle_for_recipe(code, root, &recipe_bytes, &recipe, limits)?;
-    Ok((recipe, len, frame))
-}
-
+#[cfg(test)]
 fn bodies_with(
     open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     recipe: &Recipe,
@@ -524,15 +444,6 @@ fn bodies_with(
         bodies.push(raw);
     }
     Ok(bodies)
-}
-
-/// Read all encoded Core IR bodies referenced by `recipe` from `code`, unpacking any zstd packs.
-pub fn bodies_from_store(
-    code: &CodeStore,
-    recipe: &Recipe,
-    limits: &AdmissionLimits,
-) -> io::Result<Vec<Vec<u8>>> {
-    bodies_with(&|k, h| code.open(k, h), recipe, limits)
 }
 
 /// Stream a canonical `HIRSCLOS` closure bundle as a `std.codec` length-prefixed `Bytes`

@@ -1,6 +1,6 @@
 use hirsel_core_ids::{encoding, launch::GrantKind};
 use hirsel_core_net::{GrantRule, LaunchBinding, LaunchParameter, LaunchPlan};
-use hirsel_launch::{PlacesService, SealedGrant, SealedSlot, Services};
+use hirsel_host_tools::launch::{PlacesService, SealedGrant, SealedSlot, Services};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -122,7 +122,7 @@ pub fn services(plan: &LaunchPlan) -> Result<Services, String> {
     let reply: Result<Reply, String> =
         encoding::read_fixed(&crate::plan("launch-config", input)?).map_err(|e| e.to_string())?;
     let (_, compiler, cores, handover, places, _, _) = reply?;
-    let mut resolver = hirsel_launch::resolver::Ceiling::default();
+    let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
     for rule in &plan.net_rules {
         if let GrantRule::Resolve(r) = rule {
             resolver.resolve(r.pattern_text())

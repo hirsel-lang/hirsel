@@ -44,7 +44,6 @@ HOST_SEAMS = (
     'crates/hirsel-rt-reactor/src/',
     'crates/hirsel-core-net/src/own_address/',
     'crates/hirsel-prof/src/host/',
-    'crates/hirsel-launch/src/host/',
 )
 # Host-OS code that predates its seam. Each entry names the ticket that owns moving
 # it behind a seam; remove an entry when it no longer reads the host. A stale entry

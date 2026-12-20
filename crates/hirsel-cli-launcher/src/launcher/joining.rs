@@ -97,7 +97,7 @@ fn redeem(helper: &Path, state: &Path, arguments: &[&str], token: &str) -> Resul
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    hirsel_launch::services(helper)?.designate(&mut command)?;
+    hirsel_host_tools::launch::services(helper)?.designate(&mut command)?;
     crate::host::kill_with_parent(&mut command);
     let mut child = command.spawn()?;
     let sent = child.stdin.take().unwrap().write_all(token.as_bytes());

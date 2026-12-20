@@ -1,4 +1,4 @@
-use hirsel_envelope::{Envelope, StreamRecord};
+use hirsel_host_tools::envelope::{Envelope, StreamRecord};
 use serde::Serialize;
 use std::ffi::OsStr;
 

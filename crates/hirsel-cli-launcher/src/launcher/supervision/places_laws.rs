@@ -1,4 +1,9 @@
-use super::request_param;
+use super::{ChildNotice, Conn, Event, Minted, PlacesStream, UNAVAILABLE, request_param};
+use crate::launcher::{
+    ready::Readiness,
+    session::{Child, Group, Role},
+};
+use hirsel_host_tools::launch::{CallSource, CalledSlot, PlacesService};
 
 fn frame(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
@@ -6,9 +11,6 @@ fn frame(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn only_attributed_hub_grant_checks_reach_the_catalog() {
-    use super::{Child, ChildNotice, Conn, Event, PlacesStream};
-    use crate::launcher::ready::Readiness;
-    use crate::launcher::session::{Group, Role};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -24,7 +26,7 @@ fn only_attributed_hub_grant_checks_reach_the_catalog() {
     client.set_nonblocking(true).unwrap();
     let mut relay = PlacesStream::new(
         Conn::new(&poll, server).unwrap(),
-        hirsel_launch::PlacesService {
+        PlacesService {
             called: Vec::new(),
             params: vec![(3, "books".into())],
             seed: false,
@@ -105,9 +107,6 @@ fn only_attributed_hub_grant_checks_reach_the_catalog() {
 
 #[test]
 fn only_the_exact_hosted_frame_is_forwarded_under_the_sending_child() {
-    use super::{Child, ChildNotice, Conn, Event, PlacesStream};
-    use crate::launcher::ready::Readiness;
-    use crate::launcher::session::{Group, Role};
     use std::os::unix::net::UnixStream;
 
     let poll = Readiness::new().unwrap();
@@ -131,7 +130,7 @@ fn only_the_exact_hosted_frame_is_forwarded_under_the_sending_child() {
         let (_client, server) = UnixStream::pair().unwrap();
         let mut relay = PlacesStream::new(
             Conn::new(&poll, server).unwrap(),
-            hirsel_launch::PlacesService {
+            PlacesService {
                 called: Vec::new(),
                 params: vec![(3, "books".into())],
                 seed: false,
@@ -169,9 +168,6 @@ fn fixture(kind: &str) -> Vec<u8> {
 
 #[test]
 fn numbered_calls_reach_the_host_within_the_window_and_answer_by_id() {
-    use super::{ChildNotice, Conn, Event, PlacesStream};
-    use crate::launcher::ready::Readiness;
-    use crate::launcher::session::{Child, Group, Role};
     use hirsel_core_ids::launch::exchange::{Exchange, Message, SourceWindow, Target};
     use std::{
         io::{Read, Write},
@@ -189,18 +185,18 @@ fn numbered_calls_reach_the_host_within_the_window_and_answer_by_id() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let mut relay = PlacesStream::new(
         Conn::new(&poll, server).unwrap(),
-        hirsel_launch::PlacesService {
+        PlacesService {
             params: Vec::new(),
             called: vec![
-                hirsel_launch::CalledSlot {
+                CalledSlot {
                     position: 3,
                     name: "sessions".into(),
-                    source: hirsel_launch::CallSource::ClassChild,
+                    source: CallSource::ClassChild,
                 },
-                hirsel_launch::CalledSlot {
+                CalledSlot {
                     position: 4,
                     name: "owned".into(),
-                    source: hirsel_launch::CallSource::OwningHub {
+                    source: CallSource::OwningHub {
                         manager: "runs".into(),
                     },
                 },
@@ -464,9 +460,6 @@ fn heard_with_rights(
 
 #[test]
 fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
-    use super::{ChildNotice, Conn, Event, Minted, PlacesStream};
-    use crate::launcher::ready::Readiness;
-    use crate::launcher::session::{Child, Group, Role};
     use hirsel_core_ids::launch::exchange::{self, Exchange, LinkSource, Message};
     use std::{
         io::{Read, Write},
@@ -488,12 +481,12 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
             PlacesStream::new(Conn::new(&poll, server).unwrap(), grants),
         )
     };
-    let called = hirsel_launch::PlacesService {
+    let called = PlacesService {
         params: Vec::new(),
-        called: vec![hirsel_launch::CalledSlot {
+        called: vec![CalledSlot {
             position: 3,
             name: "sessions".into(),
-            source: hirsel_launch::CallSource::ClassChild,
+            source: CallSource::ClassChild,
         }],
         seed: false,
     };
@@ -659,7 +652,7 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
             .is_none()
     );
     assert_eq!(heard(&mut client), answer(fixture_id + 14, &[3]));
-    let (holder_client, mut holder) = stream(hirsel_launch::PlacesService {
+    let (holder_client, mut holder) = stream(PlacesService {
         params: Vec::new(),
         called: Vec::new(),
         seed: false,
@@ -782,11 +775,6 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
 #[test]
 fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
     use super::super::front::Fronts;
-    use super::{ChildNotice, Conn, Event, Minted, PlacesStream, UNAVAILABLE};
-    use crate::launcher::{
-        ready::Readiness,
-        session::{Child, Group, Role},
-    };
     use hirsel_core_ids::launch::exchange::{self, Exchange, LinkSource, Message};
     use std::{
         io::{Read, Write},
@@ -822,17 +810,17 @@ fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
         role: Role::Serving(2),
     };
 
-    let (mut caller_client, mut caller_stream) = stream(hirsel_launch::PlacesService {
+    let (mut caller_client, mut caller_stream) = stream(PlacesService {
         params: vec![(3, "items".into())],
         called: Vec::new(),
         seed: false,
     });
-    let (mut holder_old_client, mut holder_old_stream) = stream(hirsel_launch::PlacesService {
+    let (mut holder_old_client, mut holder_old_stream) = stream(PlacesService {
         params: Vec::new(),
         called: Vec::new(),
         seed: false,
     });
-    let (holder_new_client, mut holder_new_stream) = stream(hirsel_launch::PlacesService {
+    let (holder_new_client, mut holder_new_stream) = stream(PlacesService {
         params: Vec::new(),
         called: Vec::new(),
         seed: false,

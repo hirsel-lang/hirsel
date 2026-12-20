@@ -132,8 +132,8 @@ macro_rules! commands {
     };
     (@first_day first_day) => { true };
     (@first_day) => { false };
-    (@contract $name:ident) => { hirsel_envelope::ContractMode::$name };
-    (@contract) => { hirsel_envelope::ContractMode::Read };
+    (@contract $name:ident) => { hirsel_host_tools::envelope::ContractMode::$name };
+    (@contract) => { hirsel_host_tools::envelope::ContractMode::Read };
     (@exits) => { commands!(@exits Finite []) };
     (@exits $base:ident [$($exit:ident),*]) => {
         Exits { base: exits::Base::$base, more: &[$(Exit::$exit),*], forwards: false }

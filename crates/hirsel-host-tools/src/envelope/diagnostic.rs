@@ -1,4 +1,4 @@
-use crate::{Refusal, RefusalCode};
+use super::{Refusal, RefusalCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,12 +40,6 @@ pub struct Span {
     pub end: u32,
 }
 
-impl Span {
-    pub const fn is_empty(self) -> bool {
-        self.start >= self.end
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSite {
     pub module: String,
@@ -60,12 +54,6 @@ pub struct SourceSite {
     pub end_column: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_text: Option<String>,
-}
-
-impl SourceSite {
-    pub fn render_named(&self) -> String {
-        format!("{} {}..{}", self.module, self.span.start, self.span.end)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,30 +76,6 @@ pub enum SecondaryRole {
     OmittedField,
     DeclaredDefault,
     SchemaRule,
-}
-
-impl SecondaryRole {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::DeclaredHere => "declared here",
-            Self::ConflictsHere => "conflicts here",
-            Self::MovedHere => "moved here",
-            Self::ViewedHere => "viewed here",
-            Self::LentMutHere => "lent mut here",
-            Self::ReservedHere => "reserved here",
-            Self::OpenedHere => "opened here",
-            Self::DerivedHere => "derived here",
-            Self::AuthorityHop => "authority hop",
-            Self::ManifestEntry => "manifest entry",
-            Self::BudgetKnob => "budget knob",
-            Self::RelatedValue => "related value",
-            Self::RelatedField => "related field",
-            Self::RelatedKey => "related key",
-            Self::OmittedField => "omitted field",
-            Self::DeclaredDefault => "declared default",
-            Self::SchemaRule => "schema rule",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,12 +127,6 @@ pub enum CauseLinkKind {
 pub enum BudgetAmount {
     Number(u64),
     Decimal(String),
-}
-
-impl From<u128> for BudgetAmount {
-    fn from(amount: u128) -> Self {
-        u64::try_from(amount).map_or_else(|_| Self::Decimal(amount.to_string()), Self::Number)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,12 +271,6 @@ pub struct Verified {
     pub introduced: Vec<Introduced>,
 }
 
-impl Verified {
-    pub fn clean(&self) -> bool {
-        self.answered && self.introduced.is_empty()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Introduced {
     pub rule: Option<String>,
@@ -425,24 +377,6 @@ pub struct Comparison {
     pub partial: bool,
 }
 
-impl Comparison {
-    pub fn valid_sites(&self, primary: bool, secondary: usize) -> bool {
-        [
-            Some(self.call.site),
-            self.provided.site,
-            self.expected.site,
-            self.origin.call,
-            self.origin.site,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|site| match site {
-            SiteRef::Primary(value) => value && primary,
-            SiteRef::Secondary(index) => index < secondary,
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
@@ -512,12 +446,9 @@ impl Diagnostic {
         Self::new(DiagnosticSeverity::Error, kind, code, message)
     }
 
+    #[cfg(test)]
     pub fn warning(kind: DiagnosticKind, code: RefusalCode, message: impl Into<String>) -> Self {
         Self::new(DiagnosticSeverity::Warning, kind, code, message)
-    }
-
-    pub fn note(kind: DiagnosticKind, code: RefusalCode, message: impl Into<String>) -> Self {
-        Self::new(DiagnosticSeverity::Note, kind, code, message)
     }
 
     pub fn from_refusal(refusal: &Refusal) -> Self {
@@ -584,29 +515,4 @@ impl Diagnostic {
         diag.field = refusal.field.clone();
         diag
     }
-}
-
-/// Edit distance with a cost of one for an adjacent transposition.
-pub fn spelling_distance(written: &str, name: &str) -> usize {
-    let written: Vec<_> = written.chars().collect();
-    let mut previous: Vec<_> = (0..=written.len()).collect();
-    let mut before_previous = previous.clone();
-    let mut row = previous.clone();
-    let mut previous_ch = None;
-    for (i, ch) in name.chars().enumerate() {
-        row[0] = i + 1;
-        for (j, &other) in written.iter().enumerate() {
-            let edit =
-                (previous[j] + usize::from(ch != other)).min(1 + previous[j + 1].min(row[j]));
-            row[j + 1] = if j > 0 && previous_ch == Some(other) && ch == written[j - 1] {
-                edit.min(before_previous[j - 1] + 1)
-            } else {
-                edit
-            };
-        }
-        previous_ch = Some(ch);
-        std::mem::swap(&mut before_previous, &mut previous);
-        std::mem::swap(&mut previous, &mut row);
-    }
-    previous[written.len()]
 }

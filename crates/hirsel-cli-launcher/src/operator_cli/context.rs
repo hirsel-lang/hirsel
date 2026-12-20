@@ -405,10 +405,6 @@ impl Target {
             .ok_or_else(|| Failure::context("invalid catalog identity"))
     }
 
-    pub fn is_local(&self) -> bool {
-        matches!(self.pin.endpoint, Endpoint::Local { .. })
-    }
-
     pub fn state(&self) -> Result<&Path, Failure> {
         let Endpoint::Local { state } = &self.pin.endpoint else {
             return Err(Failure::context(

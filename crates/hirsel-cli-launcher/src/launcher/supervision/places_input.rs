@@ -129,7 +129,7 @@ mod tests {
             let conn = Conn::new(&poll, server).unwrap();
             (
                 client,
-                PlacesStream::new(conn, hirsel_launch::PlacesService::default()),
+                PlacesStream::new(conn, hirsel_host_tools::launch::PlacesService::default()),
             )
         };
         let mut notices = Vec::new();

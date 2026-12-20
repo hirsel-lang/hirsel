@@ -1,6 +1,3 @@
-#[cfg(test)]
-hirsel_guard::install!();
-
 use object::{Object as _, ObjectSection as _, read::ReadCache};
 use std::{
     ffi::OsString,
@@ -10,7 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
-#[path = "host/process_memory.rs"]
+#[path = "../host/process_memory.rs"]
 mod process_memory;
 pub use process_memory::process_resident_bytes;
 pub mod resolver;
@@ -95,9 +92,7 @@ impl Services {
     }
 
     fn compiler_worker(&self) -> io::Result<Option<std::path::PathBuf>> {
-        self.compiler
-            .then(hirsel_host_tools::compiler_executable)
-            .transpose()
+        self.compiler.then(crate::compiler_executable).transpose()
     }
 
     pub fn designate(&self, command: &mut Command) -> io::Result<()> {
@@ -108,10 +103,6 @@ impl Services {
             command.env_remove(key);
         }
         Ok(())
-    }
-
-    pub fn needs_places(&self) -> bool {
-        self.places.is_some()
     }
 
     pub fn has_places_grants(&self) -> bool {
@@ -249,11 +240,6 @@ pub fn guest_exit(status: ExitStatus) -> i32 {
 
 pub fn execute(command: &mut Command, image: &Path) -> io::Result<ExitStatus> {
     services(image)?.direct(command)?;
-    signals::status(command)
-}
-
-pub fn execute_file(command: &mut Command, image: &std::fs::File) -> io::Result<ExitStatus> {
-    read_services(image)?.direct(command)?;
     signals::status(command)
 }
 

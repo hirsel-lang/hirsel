@@ -197,7 +197,7 @@ pub(super) fn command(
     listen: &str,
     shared: Option<(&Bootstrap, bool)>,
     local: Option<&super::loopback::Bucket>,
-    resolver: &mut hirsel_launch::resolver::Ceiling,
+    resolver: &mut hirsel_host_tools::launch::resolver::Ceiling,
 ) -> Result<(Command, Vec<SecretRight>), Error> {
     command_with_move_limits(
         helper,
@@ -216,7 +216,7 @@ fn command_with_move_limits(
     listen: &str,
     shared: Option<(&Bootstrap, bool)>,
     local: Option<&super::loopback::Bucket>,
-    resolver: &mut hirsel_launch::resolver::Ceiling,
+    resolver: &mut hirsel_host_tools::launch::resolver::Ceiling,
     move_limits: [Option<u32>; 2],
 ) -> Result<(Command, Vec<SecretRight>), Error> {
     let mut cmd = crate::child_env::helper_command(helper);
@@ -321,7 +321,7 @@ impl Controller {
         routed: bool,
     ) -> Result<(Running, Option<UnixStream>), Error> {
         let helper = installed("fleet_control")?;
-        let mut services = hirsel_launch::services(&helper)?;
+        let mut services = hirsel_host_tools::launch::services(&helper)?;
         let (mut cmd, rights) = command(
             &helper,
             state,
@@ -558,33 +558,5 @@ impl Drop for Running {
             let _ = process.signal(libc::SIGKILL);
             let _ = wait_pid(process.pid());
         }
-    }
-}
-
-pub fn serve(state: &Path, listen: &str) -> Result<i32, Error> {
-    serve_with(state, listen, false)
-}
-
-pub fn serve_founder(state: &Path, listen: &str) -> Result<i32, Error> {
-    serve_with(state, listen, true)
-}
-
-fn serve_with(state: &Path, listen: &str, serves_founder: bool) -> Result<i32, Error> {
-    let poll = Readiness::new()?;
-    let mut controller = Controller::start(&poll, state, listen, serves_founder, None, false)?;
-    let mut events = [super::ready::ReadyEvent::EMPTY; 8];
-    loop {
-        let count = poll.wait(None, &mut events)?;
-        let events = &events[..count];
-        if controller.running.as_ref().unwrap().watch.fired(events) {
-            let status = controller.running.take().unwrap().reap()?;
-            drop(controller);
-            let _ = writeln!(
-                hirsel_guard::output::stderr().lock(),
-                "Fleet controller exited ({status})"
-            );
-            return Ok(status.code().filter(|&code| code != 0).unwrap_or(1));
-        }
-        controller.turn(&poll, events, None)?;
     }
 }

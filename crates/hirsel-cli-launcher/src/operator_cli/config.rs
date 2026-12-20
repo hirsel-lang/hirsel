@@ -482,28 +482,8 @@ impl Declaration {
         })
     }
 
-    pub fn saves_revision(&self) -> bool {
-        self.revision.is_some()
-    }
-
     pub fn members(&self) -> Vec<&str> {
         self.roots.iter().map(|r| r.name.as_str()).collect()
-    }
-
-    pub fn front_names(&self) -> Vec<String> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut names = Vec::new();
-        for publication in self.roots.iter().flat_map(|r| &r.publications) {
-            let name = publication.host();
-            if name.parse::<std::net::IpAddr>().is_ok() {
-                continue;
-            }
-            let canonical = name.trim_end_matches('.').to_ascii_lowercase();
-            if seen.insert(canonical.clone()) {
-                names.push(canonical);
-            }
-        }
-        names
     }
 
     pub(crate) fn sealed_bindings(&self) -> Result<Vec<SealedBinding>, Error> {

@@ -1,9 +1,8 @@
-use crate::finite::{ContractMode, Effect, Envelope, ExitClass, Failure, RefusalCode, RetryPolicy};
+use crate::finite::{Effect, Envelope, ExitClass, Failure, RefusalCode, RetryPolicy};
 use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read as _, Seek as _},
-    process::Command,
 };
 
 pub fn envelope(name: &'static str) -> Envelope {
@@ -28,55 +27,6 @@ pub(super) fn refusal(exit: i32, detail: &str) -> Failure {
         RetryPolicy::None
     };
     Failure::new(code, class, detail, retry, None).with_exit(exit)
-}
-
-pub fn capture(
-    name: &'static str,
-    contract: ContractMode,
-    command: Command,
-    image: &std::path::Path,
-) -> Result<i32, Box<dyn std::error::Error>> {
-    capture_with(name, contract, command, |command| {
-        hirsel_launch::execute(command, image)
-    })
-}
-
-pub fn capture_file(
-    name: &'static str,
-    contract: ContractMode,
-    command: Command,
-    image: &File,
-) -> Result<i32, Box<dyn std::error::Error>> {
-    capture_with(name, contract, command, |command| {
-        hirsel_launch::execute_file(command, image)
-    })
-}
-
-fn capture_with(
-    name: &'static str,
-    contract: ContractMode,
-    mut command: Command,
-    run: impl FnOnce(&mut Command) -> io::Result<std::process::ExitStatus>,
-) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut out = tempfile::tempfile()?;
-    let mut err = tempfile::tempfile()?;
-    command.stdout(out.try_clone()?).stderr(err.try_clone()?);
-    let status = run(&mut command)?;
-    let exit = hirsel_launch::guest_exit(status);
-    let mut env = envelope(name);
-    env.contract = contract;
-    if exit == 0 {
-        env.set_result(document(&mut out)?);
-    } else {
-        let detail = message(&mut err, &hirsel_launch::outcome_text(status))?;
-        env.fail(refusal(exit, &detail));
-        if out.metadata()?.len() != 0
-            && let Ok(receipt) = document(&mut out)
-        {
-            env.set_result(receipt);
-        }
-    }
-    Ok(env.render(true))
 }
 
 pub(super) fn document(file: &mut File) -> Result<Value, Failure> {

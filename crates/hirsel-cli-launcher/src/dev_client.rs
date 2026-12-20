@@ -1,6 +1,6 @@
 use crate::finite::{Envelope, Failure, RefusalCode};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
-use hirsel_envelope::StreamKind;
+use hirsel_host_tools::envelope::StreamKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -192,8 +192,8 @@ pub fn write_record(
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|v| v.as_millis().to_string());
-    let record = hirsel_envelope::StreamRecord {
-        v: hirsel_envelope::SCHEMA_VERSION,
+    let record = hirsel_host_tools::envelope::StreamRecord {
+        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
         kind,
         subject,
         operation: attempt.map(|v| Value::String(v.to_string())),

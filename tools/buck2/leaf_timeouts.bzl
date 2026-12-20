@@ -152,7 +152,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-distribution-unittest": 600,
     "hirsel-guard-unittest": 600,
     "hirsel-http-unittest": 600,
-    "hirsel-launch-unittest": 600,
     "hirsel-mod-unittest": 600,
     "hirsel-pack-test-pack_held": 600,
     "hirsel-pack-unittest": 600,

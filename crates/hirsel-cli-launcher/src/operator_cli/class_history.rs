@@ -131,10 +131,11 @@ fn submit(req: &Request<O>, env: &mut Envelope) -> Result<(), Failure> {
         .stdout(out.try_clone().map_err(Failure::io)?)
         .stderr(err.try_clone().map_err(Failure::io)?);
     env.outcome.effect = Effect::Possible;
-    let status = hirsel_launch::execute(&mut command, &image).map_err(Failure::io)?;
+    let status = hirsel_host_tools::launch::execute(&mut command, &image).map_err(Failure::io)?;
     if !status.success() {
-        let detail = helper_output::message(&mut err, &hirsel_launch::outcome_text(status))
-            .map_err(Failure::io)?;
+        let detail =
+            helper_output::message(&mut err, &hirsel_host_tools::launch::outcome_text(status))
+                .map_err(Failure::io)?;
         return Err(match status.code() {
             Some(1 | 64) => {
                 env.outcome.effect = Effect::None;
@@ -196,7 +197,10 @@ mod tests {
                 args.insert(0, "hirsel");
                 assert_eq!(req.rerun(), args);
                 let mut env = helper_output::envelope(req.command.name);
-                assert_eq!(env.contract, hirsel_envelope::ContractMode::Submit);
+                assert_eq!(
+                    env.contract,
+                    hirsel_host_tools::envelope::ContractMode::Submit
+                );
                 let error = submit(&req, &mut env).unwrap_err();
                 assert_eq!(error.field(), Some(&flag[2..]));
                 assert_eq!(error.exit_code(), 2);

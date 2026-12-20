@@ -218,7 +218,7 @@ impl Session {
                     payload["event"] = json!("telemetry");
                     dev_client::record(
                         Some(&self.0.place),
-                        hirsel_envelope::StreamKind::Event,
+                        hirsel_host_tools::envelope::StreamKind::Event,
                         None,
                         payload,
                     )?;
@@ -340,31 +340,6 @@ fn loss_row(source: u64, stamp_ns: u64, fields: Value) -> Row {
         trace: None,
         parent: None,
         fields,
-    }
-}
-
-pub fn decode_records(source: u64, mut raw: &[u8]) -> Result<Vec<Row>, &'static str> {
-    let mut rows = Vec::new();
-    while let Some((record, size)) = telemetry::decode(raw) {
-        raw = &raw[size..];
-        rows.push(decode_row(source, record));
-    }
-    if !raw.is_empty() {
-        return Err("invalid telemetry ring record");
-    }
-    rows.sort_by_key(|row| row.stamp_ns);
-    Ok(rows)
-}
-
-pub fn correlate_rows(recent: &mut VecDeque<Row>, rows: &mut [Row]) {
-    for row in rows {
-        if row.kind == "span" {
-            correlate(row, recent.iter().rev());
-        }
-        if recent.len() == RETAINED {
-            recent.pop_front();
-        }
-        recent.push_back(row.clone());
     }
 }
 
@@ -654,7 +629,7 @@ pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> 
         };
         let Some(snapshot) = read(project)? else {
             return Err(Failure::blocked(
-                hirsel_envelope::RefusalCode::Unavailable,
+                hirsel_host_tools::envelope::RefusalCode::Unavailable,
                 "no dev trace session for this package",
             ));
         };
@@ -675,9 +650,9 @@ pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> 
         let mut write = || -> io::Result<()> {
             if skipped > 0 {
                 if json {
-                    let gap = hirsel_envelope::StreamRecord {
-                        v: hirsel_envelope::SCHEMA_VERSION,
-                        kind: hirsel_envelope::StreamKind::Gap,
+                    let gap = hirsel_host_tools::envelope::StreamRecord {
+                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
+                        kind: hirsel_host_tools::envelope::StreamKind::Gap,
                         subject: subject.clone(),
                         operation: None,
                         cursor: Some(oldest.to_string()),
@@ -693,9 +668,9 @@ pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> 
             if json {
                 for (index, row) in rows.iter().enumerate() {
                     let seq = oldest + (offset + index + 1) as u64;
-                    let rec = hirsel_envelope::StreamRecord {
-                        v: hirsel_envelope::SCHEMA_VERSION,
-                        kind: hirsel_envelope::StreamKind::Event,
+                    let rec = hirsel_host_tools::envelope::StreamRecord {
+                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
+                        kind: hirsel_host_tools::envelope::StreamKind::Event,
                         subject: subject.clone(),
                         operation: None,
                         cursor: Some(seq.to_string()),
@@ -713,9 +688,9 @@ pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> 
                     let counters: Vec<_> = admission_counts(&snapshot.admission)
                         .map(|(transport, reason, count)| json!({"transport":transport, "reason":reason, "count":count.to_string()}))
                         .collect();
-                    let record = hirsel_envelope::StreamRecord {
-                        v: hirsel_envelope::SCHEMA_VERSION,
-                        kind: hirsel_envelope::StreamKind::Snapshot,
+                    let record = hirsel_host_tools::envelope::StreamRecord {
+                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
+                        kind: hirsel_host_tools::envelope::StreamKind::Snapshot,
                         subject: subject.clone(),
                         operation: None,
                         cursor: None,
@@ -761,7 +736,7 @@ fn write_trace_end(subject: Value, follow: bool, session: &str, through: u64) ->
     }
     env.set_result(json!({"session": session, "through": through.to_string()}));
     env.inner.normalize();
-    let end = hirsel_envelope::StreamRecord::end(subject, &env.inner);
+    let end = hirsel_host_tools::envelope::StreamRecord::end(subject, &env.inner);
     let mut output = hirsel_guard::output::stdout().lock();
     let written = serde_json::to_writer(&mut output, &end)
         .map_err(io::Error::from)

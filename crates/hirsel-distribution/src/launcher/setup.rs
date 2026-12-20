@@ -6,7 +6,7 @@ use crate::{
     selection::{self, Invocation, Release, Request, Resolution, Source, Winner},
 };
 use hirsel_cli_args::ToolchainOption as Opt;
-use hirsel_envelope::{ContractMode, Effect, Outcome};
+use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
 use std::{ffi::OsString, io::Read, path::Path};
 

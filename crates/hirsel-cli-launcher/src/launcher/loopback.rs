@@ -2,7 +2,7 @@ use std::{io, path::Path};
 
 use hirsel_core_net::host_envelope::PrivateBytes;
 use hirsel_core_net::secret_rights::{self, ENTRY_CRED, SecretRight};
-use hirsel_launch::resolver::Ceiling;
+use hirsel_host_tools::launch::resolver::Ceiling;
 
 use crate::launch_settings::Assignments;
 

@@ -367,7 +367,7 @@ impl DirectoryForks {
             let destination = ForkTarget::open(&self.groups, root, &target.name, &job[36..])?;
             (destination.writer()?, Some(destination))
         };
-        let services = hirsel_launch::services(helper)?;
+        let services = hirsel_host_tools::launch::services(helper)?;
         let command = super::seat_erasure::command(helper, &services)?;
         let mut input = tempfile::tempfile()?;
         input.write_all(job)?;

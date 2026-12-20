@@ -51,8 +51,10 @@ impl Entry {
     pub(crate) fn check_recipe(grants: &[GrantBinding]) -> io::Result<Vec<Self>> {
         Self::checked(Self::recipe(grants))
     }
-    pub(crate) fn executable(grants: Vec<hirsel_launch::SealedGrant>) -> io::Result<Vec<Self>> {
-        use hirsel_launch::SealedSlot;
+    pub(crate) fn executable(
+        grants: Vec<hirsel_host_tools::launch::SealedGrant>,
+    ) -> io::Result<Vec<Self>> {
+        use hirsel_host_tools::launch::SealedSlot;
         Self::checked(
             grants
                 .into_iter()

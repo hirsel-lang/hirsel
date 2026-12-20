@@ -4,12 +4,10 @@
 //! Nothing here is reachable from a command, flag or environment variable;
 //! public admission of native kits stays closed.
 
-pub mod installed;
-
 use hirsel_core_layout::Target;
 use hirsel_rt_host::native_kit::batch::{BatchRefusal, BatchRequest, ItemResult, decode_reply};
 use hirsel_rt_host::native_kit::{
-    AdmittedEdge, BuildEdge, Digest, Kit, KitInput, KitRefusal, Role, Side, admit_edge,
+    AdmittedEdge, BuildEdge, Digest, Kit, KitInput, KitRefusal, Role, admit_edge,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,7 +42,6 @@ pub enum NativeOutcome {
 #[derive(Debug)]
 pub enum NativeRunRefusal {
     Kit(KitRefusal),
-    Registration(io::Error),
     /// The compiler's standalone writer lays a program out over the target
     /// shell itself; the host never forwards that role to a provider.
     Standalone,
@@ -55,26 +52,6 @@ pub enum NativeRunRefusal {
         failure: Vec<u8>,
     },
     Publish(io::Error),
-}
-
-/// Reopen the authorized kits on each operation.
-pub fn run_native_operation(
-    run: NativeRun<'_>,
-    root: &Path,
-    provider: &mut dyn NativeProvider,
-    out: &Path,
-) -> Result<NativeOutcome, NativeRunRefusal> {
-    let kits = installed::read(
-        root,
-        installed::KitRequest {
-            role: run.role,
-            host: run.host,
-            output: run.output,
-            edge: run.edge,
-        },
-    )
-    .map_err(NativeRunRefusal::Registration)?;
-    run_with_kits(run, &kits.producer, kits.target.as_ref(), provider, out)
 }
 
 pub(crate) fn run_with_kits(

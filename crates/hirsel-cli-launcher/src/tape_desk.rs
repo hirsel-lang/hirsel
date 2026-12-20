@@ -204,7 +204,7 @@ fn compare(
         .map_err(Failure::io)?;
     io::Write::write_all(&mut hirsel_guard::output::stderr().lock(), &output.stderr)
         .map_err(Failure::io)?;
-    let parsed: hirsel_envelope::Envelope<Value> =
+    let parsed: hirsel_host_tools::envelope::Envelope<Value> =
         serde_json::from_slice(&output.stdout).map_err(|_| {
             Failure::negative(
                 RefusalCode::BuildRefused,

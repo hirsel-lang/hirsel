@@ -965,10 +965,3 @@ fn start_installer(
         retired_code_bytes,
     ))
 }
-
-#[doc(hidden)]
-pub fn parse_retired_code_bytes(arg: &std::ffi::OsStr) -> Option<u64> {
-    crate::launch_settings::MODULE_RETIRED
-        .parse(arg.to_str()?)
-        .ok()
-}

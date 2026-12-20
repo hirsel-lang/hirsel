@@ -6,7 +6,7 @@ use crate::sealed_store::{
 };
 use hirsel_core_ids::launch::FIRST_INHERITED_FD;
 use hirsel_core_net::secret_rights::{self, BUCKET_TOOL_CRED, ENTRY_SECRET, SecretRight};
-use hirsel_envelope::{
+use hirsel_host_tools::envelope::{
     ContractMode, DiagnosticKind, Effect, Envelope, ExitClass, Outcome, RetryPolicy,
 };
 use std::{
@@ -48,14 +48,6 @@ pub(crate) fn desk_command(source: &File) -> Result<Command, Box<dyn std::error:
 
 pub fn desk_command_for(helper: &Path, source: &File) -> io::Result<Command> {
     with_descriptors(helper, [source])
-}
-
-pub(crate) fn retain_command(helper: &Path, store: &File) -> io::Result<Command> {
-    let mut command = with_descriptors(helper, [store])?;
-    if crate::host::DIRECT_STORE_RETAIN {
-        command.arg("--hirsel-exec=store-precompile.hcfg hirsel-precompile");
-    }
-    Ok(command)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +272,7 @@ fn with_descriptors<const N: usize>(helper: &Path, directories: [&File; N]) -> i
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    hirsel_launch::services(helper)?.direct(&mut command)?;
+    hirsel_host_tools::launch::services(helper)?.direct(&mut command)?;
     // SAFETY: Only async-signal-safe descriptor operations run between fork and
     // exec. The closure owns the sources until Command has spawned its child.
     unsafe {
@@ -450,25 +442,6 @@ pub(crate) fn custody_scope(
         })
     })?;
     Ok(scope.filter(|scope| tenant.is_none_or(|tenant| scope.tenant == tenant)))
-}
-
-/// `hirsel store backup` into an existing target: store_tool reports a sealed backup the
-/// target already holds, or answers None for an empty target, which takes a fresh capture.
-pub fn repeat_backup(target: &File, custody: &Path) -> Result<Option<i32>, Error> {
-    let (root, _stand_in) = custody_reader(custody)?;
-    let output = command("store_tool", target, &root)?
-        .arg("repeat-backup")
-        .arg(shown(custody))
-        .output()?;
-    io::stderr().write_all(&output.stderr)?;
-    if !output.status.success() {
-        return Ok(Some(status_code(output.status)));
-    }
-    let Some(report) = answer(&output.stdout, |r| r.option(Reader::string))? else {
-        return Ok(None);
-    };
-    hirsel_guard::output::write(false, format_args!("{report}"));
-    Ok(Some(0))
 }
 
 /// Seals the export of `store_id` at `capture` into the empty `target`.
@@ -691,16 +664,4 @@ pub fn custody_init(
     let mut args = vec!["custody-init".into(), deployment.into(), tenant.into()];
     args.extend_from_slice(extra_recipients);
     custody_write("store custody-init", custody, &args, json_out)
-}
-
-pub fn custody_recipient(
-    custody: &Path,
-    requested_epoch: Option<u64>,
-    extra_recipients: &[String],
-    json_out: bool,
-) -> Result<i32, Error> {
-    let epoch = requested_epoch.map_or_else(|| "-".into(), |epoch| epoch.to_string());
-    let mut args = vec!["custody-recipient".into(), epoch];
-    args.extend_from_slice(extra_recipients);
-    custody_write("store custody-recipient", custody, &args, json_out)
 }

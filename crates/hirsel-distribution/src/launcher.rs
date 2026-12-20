@@ -21,6 +21,7 @@ use crate::{
     selection::{self, Invocation, LocalCompiler, Request, Resolution},
     startup::{startup_json_failure, state},
 };
+use hirsel_host_tools::{envelope as hirsel_envelope, launch as hirsel_launch};
 use rustix::{fd::OwnedFd, fs::Mode, io::Errno};
 use std::{
     env,

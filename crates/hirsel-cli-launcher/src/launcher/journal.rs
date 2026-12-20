@@ -223,7 +223,7 @@ pub(super) fn command(program: &std::path::Path) -> io::Result<Command> {
     // SAFETY: getpid has no failure.
     let parent = unsafe { libc::getpid() };
     command.env(JOURNAL_ENV, journal_designation(parent));
-    hirsel_launch::services(program)?.designate(&mut command)?;
+    hirsel_host_tools::launch::services(program)?.designate(&mut command)?;
     Ok(command)
 }
 
@@ -360,7 +360,7 @@ impl Journal {
             config.lanes.1.to_string(),
             config.janitor_share.to_string(),
         ]);
-        let mut resolver = hirsel_launch::resolver::Ceiling::default();
+        let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
         let mut seat_rights = bucket_rights(seat, bucket, &mut resolver, &self.cwd)?;
         seat_rights.extend(checkpoint_rights(&self.cwd, None)?);
         let null = File::options().read(true).open("/dev/null")?;

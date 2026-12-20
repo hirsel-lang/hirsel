@@ -61,7 +61,7 @@ fn directory_reply(reply: &[u8]) -> Option<Result<u64, &[u8]>> {
 pub(in crate::launcher) struct PlacesStream {
     conn: Conn,
     input: input::Input,
-    grants: hirsel_launch::PlacesService,
+    grants: hirsel_host_tools::launch::PlacesService,
     next: u64,
     asked: Option<u64>,
     flights: BTreeMap<u64, Flight>,
@@ -70,7 +70,10 @@ pub(in crate::launcher) struct PlacesStream {
 }
 
 impl PlacesStream {
-    pub(in crate::launcher) fn new(conn: Conn, grants: hirsel_launch::PlacesService) -> Self {
+    pub(in crate::launcher) fn new(
+        conn: Conn,
+        grants: hirsel_host_tools::launch::PlacesService,
+    ) -> Self {
         Self {
             conn,
             input: input::Input::default(),
@@ -923,7 +926,7 @@ fn management_uses_the_installed_outer_slot() {
             let conn = Conn::new(&poll, server).unwrap();
             let mut relay = PlacesStream::new(
                 conn,
-                hirsel_launch::PlacesService {
+                hirsel_host_tools::launch::PlacesService {
                     params: vec![(2, "approved".into())],
                     ..Default::default()
                 },

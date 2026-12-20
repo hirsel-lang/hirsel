@@ -332,8 +332,8 @@ impl ChildSupervisor {
             let class_child = matches!(serve.room, super::super::session::ServingRoom::Required(_));
             for slot in &places.called {
                 let assigned = match &slot.source {
-                    hirsel_launch::CallSource::ClassChild => class_child,
-                    hirsel_launch::CallSource::OwningHub { manager } => {
+                    hirsel_host_tools::launch::CallSource::ClassChild => class_child,
+                    hirsel_host_tools::launch::CallSource::OwningHub { manager } => {
                         !class_child
                             && serve.classes.iter().any(|class| {
                                 image.services.places_param(u64::from(class.param))

@@ -17,7 +17,7 @@ mod catalog;
 #[path = "dev_desk.rs"]
 mod desk;
 pub(super) use catalog::CatalogLink;
-pub use catalog::{FirstChildFailure, StartupCause};
+pub use catalog::StartupCause;
 use desk::PackedDesk;
 #[path = "dev_history.rs"]
 pub mod history;
@@ -290,7 +290,7 @@ fn spawn_child(
         (above_launch_slots(stdout)?, Dev::Stdout),
     ];
     let mut front = None;
-    let services = hirsel_launch::services(Path::new(command.get_program()))?;
+    let services = hirsel_host_tools::launch::services(Path::new(command.get_program()))?;
     services.require_unhosted_places()?;
     services.designate(&mut command)?;
     let ceiling = services.resolver;
@@ -535,19 +535,6 @@ pub fn open(
         );
     }
     Ok(Open::Unproved("place did not send an open reply".into()))
-}
-
-impl Image {
-    pub fn needs_places(&self) -> bool {
-        self.services.needs_places()
-    }
-
-    /// The admitted slot of the image's `Places` parameter `param`.
-    pub fn places_slot(&self, param: &str) -> Option<u32> {
-        let places = self.services.places.as_ref()?;
-        let (slot, _) = places.params.iter().find(|(_, name)| name == param)?;
-        u32::try_from(*slot).ok()
-    }
 }
 
 #[path = "dev_packed.rs"]

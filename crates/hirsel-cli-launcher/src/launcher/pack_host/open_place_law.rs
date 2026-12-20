@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[test]
 fn dev_pack_refuses_places_and_positive_core_grants() {
-    use hirsel_launch::{CallSource, CalledSlot, PlacesService, Services};
+    use hirsel_host_tools::launch::{CallSource, CalledSlot, PlacesService, Services};
 
     let services = |places| Services {
         places: Some(places),

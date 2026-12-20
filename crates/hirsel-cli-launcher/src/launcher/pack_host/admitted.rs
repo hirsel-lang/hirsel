@@ -315,7 +315,9 @@ mod tests {
     }
 }
 
-pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'static str> {
+pub fn dev_pack_service_refusal(
+    services: &hirsel_host_tools::launch::Services,
+) -> Option<&'static str> {
     use hirsel_core_ids::launch::GrantKind;
     if let Some(kind) = services.process_service() {
         return Some(match kind {

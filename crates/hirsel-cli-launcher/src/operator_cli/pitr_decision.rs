@@ -187,11 +187,6 @@ struct RestoreReply {
     held: serde_json::Value,
 }
 
-pub fn host_id(op: &str) -> Result<Vec<u8>, Failure> {
-    let id = hirsel_cli_args::store_request_id(op).map_err(|e| Failure::input("operation", e))?;
-    Ok(hex::decode(id).expect("validated restore operation ID"))
-}
-
 pub fn host_exchange(
     context: &str,
     ask: &Ask,

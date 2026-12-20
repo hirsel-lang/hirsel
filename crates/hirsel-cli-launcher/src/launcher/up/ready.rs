@@ -76,7 +76,7 @@ fn probe_fleet_status(
         .args(["status", "json"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    hirsel_launch::services(helper)?.designate(&mut cmd)?;
+    hirsel_host_tools::launch::services(helper)?.designate(&mut cmd)?;
     wait_for_fleet_status(cmd.spawn()?, main_process)
 }
 

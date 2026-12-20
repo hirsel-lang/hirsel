@@ -95,19 +95,10 @@ impl AdmittedPublication {
 }
 
 pub fn admit_publication(
+    compiler: hirsel_core_ids::CompilerIdentity,
     mut input: impl BufRead,
     root: Key,
     limits: &AdmissionLimits,
-    resolve_prepared: impl FnOnce(
-        &Recipe,
-        &Debit<'_>,
-    ) -> Result<Vec<prepared::PreparedIndex>, AdmissionError>,
-    compile_contained: impl FnMut(
-        &hirsel_core_ir::release_recipe::ForeignLeaf,
-        ContentHash,
-        &[u8],
-        &str,
-    ) -> Result<Vec<u8>, AdmissionError>,
 ) -> Result<AdmittedPublication, AdmissionError> {
     let rows = match root.kind {
         LIBRARY => {
@@ -178,10 +169,11 @@ pub fn admit_publication(
             let prepared = if recipe.prepared.is_empty() {
                 Vec::new()
             } else {
-                let result = resolve_prepared(&recipe, &held).and_then(|indexes| {
-                    prepared::check_used(&recipe, &indexes, &held)?;
-                    Ok(indexes)
-                });
+                let result =
+                    prepared::resolve_publication(compiler, &recipe, &held).and_then(|indexes| {
+                        prepared::check_used(&recipe, &indexes, &held)?;
+                        Ok(indexes)
+                    });
                 result.map_err(|error| error.with_limit_context(Some(hash), None, None))?
             };
             let listing = check_bundle_inventory(hash, &recipe, &admitted, limits, &held)?;
@@ -194,7 +186,15 @@ pub fn admit_publication(
                 VerifyCore::Admission,
                 (!prepared.is_empty()).then_some(PreparedEvidence(&prepared)),
                 |kind, object, _| load_member(&admitted, kind, object),
-                |budget, load| verify_archives(hash, &recipe, budget, compile_contained, load),
+                |budget, load| {
+                    verify_archives(
+                        hash,
+                        &recipe,
+                        budget,
+                        contained::compile_recipe_module,
+                        load,
+                    )
+                },
             )?;
             admitted.insert(root, recipe_bytes);
             charge_rows::<(Key, Range<usize>)>(&held, admitted.len())?;

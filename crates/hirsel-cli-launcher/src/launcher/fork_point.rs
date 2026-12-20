@@ -332,7 +332,7 @@ impl DirectoryForks {
         let scratch = private_child(&forks, &format!("bucket-{key}"))?;
         let program = crate::operator_cli::installed("found_fork_bucket")
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let services = hirsel_launch::services(&program)?;
+        let services = hirsel_host_tools::launch::services(&program)?;
         let parent = match &job.source {
             FounderSource::Place(place) => format!("{}place/{place}/", home.prefix),
             FounderSource::Cut(root) => root.clone(),
@@ -423,7 +423,7 @@ impl DirectoryForks {
         let (_, lease) = worker_lease(&self.state)?;
         let program = crate::operator_cli::installed("read_fork_point")
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let services = hirsel_launch::services(&program)?;
+        let services = hirsel_host_tools::launch::services(&program)?;
         let prefix = format!("{}place/{}/", home.prefix, job.place);
         let mut command = super::super::seat_erasure::command(&program, &services)?;
         let mut header = Writer::default();

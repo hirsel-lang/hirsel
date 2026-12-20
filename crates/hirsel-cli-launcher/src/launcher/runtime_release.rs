@@ -321,7 +321,7 @@ pub(crate) fn compile_contained(
     target: &str,
 ) -> Result<Vec<u8>, AdmissionError> {
     hirsel_rt_kernel::fiber::with_chained_fault_installer(|| {
-        hirsel_code_admission_host::compile_recipe_module(leaf, pin, bytes, target)
+        hirsel_code_admission::contained::compile_recipe_module(leaf, pin, bytes, target)
     })
     .map_err(|err| {
         AdmissionError::Refused(format!(

@@ -1,7 +1,7 @@
 use super::session::{Launch, Seat};
 use crate::sealed_store::{FLEET_WORKER, Vault};
 use hirsel_core_net::{CredSource, secret_rights::*};
-use hirsel_launch::resolver::Ceiling;
+use hirsel_host_tools::launch::resolver::Ceiling;
 use std::{io, path::Path};
 
 pub(super) enum Credentials {

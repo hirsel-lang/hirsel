@@ -4,7 +4,7 @@ use crate::{
     selection::{Invocation, Request, Resolution, Source, Winner},
 };
 use hirsel_cli_args::{Action, UpgradeOption as Opt};
-use hirsel_envelope::{ContractMode, Effect, Outcome};
+use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
 use std::{ffi::OsString, path::Path};
 

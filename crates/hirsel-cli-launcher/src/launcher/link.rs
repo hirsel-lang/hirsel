@@ -39,7 +39,7 @@ fn args(listen: &str, node: u64, incarnation: u64, roster: &[u8], place_batch: u
 pub(super) fn command(program: &std::path::Path) -> io::Result<Command> {
     let mut command = crate::child_env::helper_command(program);
     command.env(FLEET_UDP_ENV, std::process::id().to_string());
-    hirsel_launch::services(program)?.designate(&mut command)?;
+    hirsel_host_tools::launch::services(program)?.designate(&mut command)?;
     Ok(command)
 }
 

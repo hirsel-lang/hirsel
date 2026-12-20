@@ -1,6 +1,6 @@
 //! The editable grant lists of a `hirsel.hcfg`, located by their declaration and edited in place.
 use hirsel_data::Span;
-use hirsel_envelope::Edit;
+use hirsel_host_tools::envelope::Edit;
 
 /// The edit that appends `literal` to the grant list at `manifest_key` (`program.grants`,
 /// `tests.grants`) of a `hirsel.hcfg`, or `None` when that list is not written as an
@@ -18,7 +18,7 @@ pub fn grant_insertion(bytes: &[u8], manifest_key: &str, literal: &str) -> Optio
     };
     Some(Edit {
         module: String::new(),
-        span: hirsel_envelope::Span {
+        span: hirsel_host_tools::envelope::Span {
             start: insert_at,
             end: insert_at,
         },

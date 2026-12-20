@@ -27,7 +27,7 @@ impl<I: Images> Launcher<I> {
 #[derive(Default)]
 pub(super) struct Scripts {
     scripts: Vec<PathBuf>,
-    pub(super) dev_places: Option<hirsel_launch::PlacesService>,
+    pub(super) dev_places: Option<hirsel_host_tools::launch::PlacesService>,
     compiler: Option<u8>,
     handover_n_place: Option<u64>,
     objects: PathBuf,
@@ -61,7 +61,7 @@ impl Images for Scripts {
                 path,
                 file: super::ImageFile::Script,
             },
-            services: hirsel_launch::Services {
+            services: hirsel_host_tools::launch::Services {
                 compiler: self.compiler == Some(assembly[0]),
                 handover: self
                     .handover_n_place

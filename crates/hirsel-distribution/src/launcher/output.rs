@@ -3,7 +3,7 @@ use crate::{
     host::HOST,
     selection::{Request, Resolution, Source, Winner},
 };
-use hirsel_envelope::{
+use hirsel_host_tools::envelope::{
     ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, ExitClass, Outcome, Refusal,
     RefusalCode, RetryPolicy,
 };

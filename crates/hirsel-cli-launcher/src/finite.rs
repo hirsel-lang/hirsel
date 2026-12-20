@@ -1,5 +1,5 @@
 use hirsel_cli_args as cli;
-pub use hirsel_envelope::{
+pub use hirsel_host_tools::envelope::{
     ContractMode, Diagnostic, DiagnosticKind, DiagnosticSeverity, Effect, ExitClass, NextAction,
     Outcome, Refusal, RefusalCode, RetryPolicy,
 };
@@ -169,12 +169,12 @@ pub fn next_op_decide(operation: impl Into<String>, plan_digest: Option<String>)
 
 #[derive(Clone, Debug)]
 pub struct Envelope {
-    pub inner: hirsel_envelope::Envelope<Value>,
+    pub inner: hirsel_host_tools::envelope::Envelope<Value>,
     pub text: Vec<String>,
 }
 
 impl Deref for Envelope {
-    type Target = hirsel_envelope::Envelope<Value>;
+    type Target = hirsel_host_tools::envelope::Envelope<Value>;
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
@@ -189,7 +189,7 @@ impl DerefMut for Envelope {
 impl Envelope {
     pub fn read(command: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            inner: hirsel_envelope::Envelope::read(command),
+            inner: hirsel_host_tools::envelope::Envelope::read(command),
             text: Vec::new(),
         }
     }

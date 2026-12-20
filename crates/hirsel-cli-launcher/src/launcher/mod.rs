@@ -130,7 +130,7 @@ pub fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
 pub struct Image {
     sealed: Vec<sealed::Entry>,
     artifact: Artifact,
-    services: hirsel_launch::Services,
+    services: hirsel_host_tools::launch::Services,
     pub digest: [u8; 32],
     pub assembly: [u8; 32],
     pub recipe: Option<[u8; 32]>,

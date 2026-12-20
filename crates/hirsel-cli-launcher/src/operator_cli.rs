@@ -28,7 +28,6 @@ pub mod operators;
 pub(crate) mod pairing;
 pub mod pitr;
 pub mod pitr_decision;
-pub mod plan_render;
 pub mod receipt;
 pub mod store_desk;
 pub mod store_horizon;
@@ -93,9 +92,9 @@ pub fn host(
     )
 }
 
-impl From<Class> for hirsel_envelope::RefusalCode {
+impl From<Class> for hirsel_host_tools::envelope::RefusalCode {
     fn from(class: Class) -> Self {
-        use hirsel_envelope::RefusalCode as R;
+        use hirsel_host_tools::envelope::RefusalCode as R;
         match class {
             Class::Protocol => R::Protocol,
             Class::Denied => R::Denied,
@@ -125,23 +124,13 @@ impl From<Class> for hirsel_envelope::RefusalCode {
 }
 
 fn class_name(class: Class) -> &'static str {
-    hirsel_envelope::RefusalCode::from(class).as_str()
+    hirsel_host_tools::envelope::RefusalCode::from(class).as_str()
 }
 
 enum Pin {
     Found(ContentHash),
     Gone,
     Unavailable(String),
-}
-
-pub(crate) fn recording_assembly(state: &Path, id: [u8; 16]) -> Result<ContentHash, Error> {
-    match resolve_pin(state, id)? {
-        Pin::Found(assembly) => Ok(assembly),
-        Pin::Gone => {
-            Err(io::Error::new(io::ErrorKind::NotFound, "recording pin is unavailable").into())
-        }
-        Pin::Unavailable(reason) => Err(io::Error::other(reason).into()),
-    }
 }
 
 fn resolve_pin(state: &Path, id: [u8; 16]) -> Result<Pin, Error> {
@@ -201,7 +190,7 @@ fn resolve_pin(state: &Path, id: [u8; 16]) -> Result<Pin, Error> {
     };
     let reader = installed("pin_reader")?;
     let mut command = crate::child_env::command(&reader, crate::child_env::Kind::Helper);
-    hirsel_launch::services(&reader)?.direct(&mut command)?;
+    hirsel_host_tools::launch::services(&reader)?.direct(&mut command)?;
     let output = command.arg(hex::encode(&id)).current_dir(state).output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {

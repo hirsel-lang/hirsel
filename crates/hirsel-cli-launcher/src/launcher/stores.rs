@@ -4,7 +4,7 @@ use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::{ObjectKey, ObjectKind};
 use hirsel_core_ids::{ContentHash, launch::GrantKind};
 use hirsel_core_net::GrantRule;
-use hirsel_launch::resolver::Ceiling;
+use hirsel_host_tools::launch::resolver::Ceiling;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
@@ -56,11 +56,11 @@ impl Stores {
         let mut file = std::fs::File::open(&edge.program).map_err(failed)?;
         let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
         io::copy(&mut file, &mut hash).map_err(failed)?;
-        let n_place = hirsel_launch::allowance(&edge.program)
+        let n_place = hirsel_host_tools::launch::allowance(&edge.program)
             .ok_or_else(|| failed(io::Error::other("the helper states no Place allowance")))?;
         Ok(Image {
             sealed: Vec::new(),
-            services: hirsel_launch::read_services(&file).map_err(failed)?,
+            services: hirsel_host_tools::launch::read_services(&file).map_err(failed)?,
             artifact: Artifact::Executable {
                 path: edge.program.clone(),
                 file: ImageFile::Verified(file),
@@ -140,13 +140,13 @@ impl Stores {
             .records
             .open_image(record.digest)
             .map_err(|e| format!("image: {e}"))?;
-        let place = hirsel_launch::is_place(&verified);
-        let declared = hirsel_launch::read_services(&verified)
+        let place = hirsel_host_tools::launch::is_place(&verified);
+        let declared = hirsel_host_tools::launch::read_services(&verified)
             .map_err(|error| format!("image launch config: {error}"))?;
         Ok(Image {
             sealed: super::sealed::Entry::check_recipe(&recipe.launch.grants)
                 .map_err(|e| e.to_string())?,
-            services: hirsel_launch::Services {
+            services: hirsel_host_tools::launch::Services {
                 resolver: resolver_ceiling(&recipe),
                 ..declared
             },

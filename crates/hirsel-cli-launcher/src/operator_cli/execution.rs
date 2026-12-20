@@ -119,10 +119,11 @@ fn submit(req: &Request<O>, env: &mut Envelope) -> Result<(), Failure> {
         .stdout(out.try_clone().map_err(Failure::io)?)
         .stderr(err.try_clone().map_err(Failure::io)?);
     env.outcome.effect = Effect::Possible;
-    let status = hirsel_launch::execute(&mut command, &image).map_err(Failure::io)?;
+    let status = hirsel_host_tools::launch::execute(&mut command, &image).map_err(Failure::io)?;
     if !status.success() {
-        let detail = helper_output::message(&mut err, &hirsel_launch::outcome_text(status))
-            .map_err(Failure::io)?;
+        let detail =
+            helper_output::message(&mut err, &hirsel_host_tools::launch::outcome_text(status))
+                .map_err(Failure::io)?;
         return Err(match status.code() {
             Some(64) => {
                 env.outcome.effect = Effect::None;

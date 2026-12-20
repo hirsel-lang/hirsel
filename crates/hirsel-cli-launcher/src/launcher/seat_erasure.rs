@@ -46,7 +46,10 @@ pub(super) struct Erasures {
     failures: super::seat::BucketLog,
 }
 
-pub(super) fn command(program: &Path, services: &hirsel_launch::Services) -> io::Result<Command> {
+pub(super) fn command(
+    program: &Path,
+    services: &hirsel_host_tools::launch::Services,
+) -> io::Result<Command> {
     let mut command = crate::child_env::helper_command(program);
     services.designate(&mut command)?;
     Ok(command)
@@ -103,7 +106,7 @@ impl Erasures {
                 let _ = wait_pid(stale.process.pid());
             }
         }
-        let mut services = hirsel_launch::services(program)?;
+        let mut services = hirsel_host_tools::launch::services(program)?;
         let mut records =
             super::seat::bucket_rights(seat, credentials, &mut services.resolver, &self.state)?;
         records.push(SecretRight {

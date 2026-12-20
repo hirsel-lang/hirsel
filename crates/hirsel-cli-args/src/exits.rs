@@ -1,4 +1,4 @@
-pub use hirsel_envelope::ExitClass;
+pub use hirsel_host_tools::envelope::ExitClass;
 pub type Exit = ExitClass;
 
 #[derive(Clone, Copy, Debug)]

@@ -20,14 +20,16 @@ pub mod dev_telemetry;
 pub mod driver_release;
 pub mod fd_message;
 pub mod host;
-pub mod incident;
 mod launch_config;
 pub mod launch_settings;
 pub mod launcher;
-pub mod native_kit;
+pub mod native_kit {
+    pub mod installed;
+    #[cfg(test)]
+    pub mod operation;
+}
 pub mod operator;
 pub mod operator_cli;
-pub mod owner_publications;
 pub mod sealed_store;
 pub mod secret_cli;
 pub mod tape_cli;
@@ -107,10 +109,6 @@ pub fn packed_place_stream(
         });
     }
     hirsel_compiler::plans::packed_place_stream(verb, extra, write)
-}
-
-pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {
-    crate::plan("saved-plan", input)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

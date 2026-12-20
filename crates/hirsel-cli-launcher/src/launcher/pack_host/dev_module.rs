@@ -46,7 +46,7 @@ pub struct DevAdmission {
     root: ObjectRef,
     decoded_bytes: u64,
     n_place: u64,
-    services: hirsel_launch::Services,
+    services: hirsel_host_tools::launch::Services,
     sealed: Vec<sealed::Entry>,
     recipe: hirsel_mod::ServingRecipe,
     target: String,

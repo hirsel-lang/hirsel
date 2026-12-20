@@ -468,7 +468,9 @@ fn dns_wire_outputs_match_golden_and_refuse_invalid_inputs() {
 
     let bin = std::env::var_os("HIRSEL_FLEET_TEST_CONTROL")
         .map(|d| std::path::PathBuf::from(d).join("fleet_control"));
-    let services = bin.as_deref().map(|b| hirsel_launch::services(b).unwrap());
+    let services = bin
+        .as_deref()
+        .map(|b| hirsel_host_tools::launch::services(b).unwrap());
     let check_ctrl = |arg: &str, right: Option<sr::SecretRight>, code: i32, needle: &str| {
         let (Some(binary), Some(svc)) = (bin.as_deref(), services.as_ref()) else {
             return;

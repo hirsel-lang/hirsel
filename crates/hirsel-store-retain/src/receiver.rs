@@ -1,8 +1,9 @@
 #![doc(hidden)]
 // The host adapters reach the runtime through its link contracts.
 extern crate hirsel_core_rt as _;
-use hirsel_code_admission::publication::{AdmittedPublication, layout, protocol};
-use hirsel_code_admission_host::admit_publication;
+use hirsel_code_admission::publication::{
+    AdmittedPublication, admit_publication, layout, protocol,
+};
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_layout::{abi_layout::NATIVE_PLAIN, charge};
 use hirsel_pkg::publication_closure::Key;

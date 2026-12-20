@@ -316,7 +316,8 @@ impl ChildSupervisor {
     }
 
     fn resident_memory(running: &RunningChild) -> Option<(u64, u64)> {
-        let bytes = hirsel_launch::process_resident_bytes(running.process.pid() as u32)?;
+        let bytes =
+            hirsel_host_tools::launch::process_resident_bytes(running.process.pid() as u32)?;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;

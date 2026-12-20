@@ -4,6 +4,7 @@ use crate::{
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
 };
 use hirsel_config_schema::install_layout;
+use hirsel_host_tools::envelope as hirsel_envelope;
 use rustix::{
     fd::OwnedFd,
     fs::{FlockOperation, Mode, OFlags, flock, openat},

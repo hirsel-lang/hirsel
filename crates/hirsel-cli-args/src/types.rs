@@ -7,7 +7,7 @@ pub struct CommandSpec {
     pub(super) usage: &'static str,
     pub(super) first_day: bool,
     pub(super) description: &'static str,
-    pub(crate) contract: hirsel_envelope::ContractMode,
+    pub(crate) contract: hirsel_host_tools::envelope::ContractMode,
     pub exits: crate::Exits,
     pub(super) schema: &'static dyn CommandSchema,
 }

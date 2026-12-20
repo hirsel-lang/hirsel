@@ -1,5 +1,4 @@
 use crate::finite::Failure;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,8 +25,7 @@ impl Observer {
 }
 
 pub struct Wait {
-    observer: Cell<Observer>,
-    idle: Option<Duration>,
+    observer: Observer,
     previous: libc::sigaction,
 }
 
@@ -39,15 +37,6 @@ fn deadline(limit: Duration) -> Result<Instant, Failure> {
 
 impl Wait {
     pub fn start(limit: Option<Duration>) -> Result<Self, Failure> {
-        Self::install(limit, None)
-    }
-
-    pub fn start_deploy(limit: Option<Duration>) -> Result<Self, Failure> {
-        let idle = limit.unwrap_or(Duration::from_secs(10 * 60));
-        Self::install(Some(idle), Some(idle))
-    }
-
-    fn install(limit: Option<Duration>, idle: Option<Duration>) -> Result<Self, Failure> {
         let end = limit.map(deadline).transpose()?;
         // SAFETY: sigaction writes the previous action to an initialized slot. The
         // process has one CLI invocation, and its handler only sets an atomic flag.
@@ -61,40 +50,14 @@ impl Wait {
                 return Err(Failure::io(std::io::Error::last_os_error()));
             }
             Ok(Self {
-                observer: Cell::new(Observer(end)),
-                idle,
+                observer: Observer(end),
                 previous,
             })
         }
     }
 
     pub fn observer(&self) -> Observer {
-        self.observer.get()
-    }
-
-    pub fn progress(&self) -> Result<Option<Observer>, Failure> {
-        let Some(idle) = self.idle else {
-            return Ok(None);
-        };
-        self.remaining()?;
-        let observer = Observer(Some(deadline(idle)?));
-        self.observer.set(observer);
-        Ok(Some(observer))
-    }
-
-    /// Start the idle window again after local work. The window measures host silence,
-    /// so time spent checking inputs on this machine never uses it up.
-    pub fn restart(&self) -> Result<(), Failure> {
-        if INTERRUPTED.load(Ordering::Relaxed) {
-            return Err(Failure::blocked(
-                crate::finite::RefusalCode::Interrupted,
-                "observer detached",
-            ));
-        }
-        if let Some(idle) = self.idle {
-            self.observer.set(Observer(Some(deadline(idle)?)));
-        }
-        Ok(())
+        self.observer
     }
 
     pub fn remaining(&self) -> Result<Duration, Failure> {

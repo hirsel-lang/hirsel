@@ -28,8 +28,14 @@ fn boundaries(binding: &hirsel_core_ids::WasmBinding) -> Boundaries<'_> {
         }),
     }
 }
+use hirsel_core_contained::{compile, wasmtime::Engine};
+use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::{ContainedImports, ForeignLeaf, MemberBinding};
-use hirsel_core_layout::{Scalar, Target};
+use hirsel_core_layout::{Arch, Scalar, Target, isa::X86_64_BASE};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
 
 pub fn supported_target(target: &str) -> Result<Target, AdmissionError> {
     let target = Target::from_triple(target)
@@ -245,4 +251,34 @@ fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {
         Return::New(_) => vec![ValType::I32],
     };
     (params, results)
+}
+
+fn engine(target: Target) -> Result<&'static Engine, AdmissionError> {
+    static ENGINES: OnceLock<Mutex<BTreeMap<&'static str, &'static Engine>>> = OnceLock::new();
+    let mut engines = ENGINES.get_or_init(Default::default).lock().unwrap();
+    if let Some(engine) = engines.get(target.triple()) {
+        return Ok(engine);
+    }
+    // SAFETY: These flags select the native backend's baseline for each target.
+    let engine = unsafe {
+        match target.arch() {
+            Arch::X86_64 => compile::engine(target.triple(), X86_64_BASE.cranelift_features()),
+            Arch::Aarch64 => compile::engine(target.triple(), []),
+        }
+    }
+    .map_err(|error| AdmissionError::Refused(format!("FFI-15: {error}")))?;
+    let engine = &*Box::leak(Box::new(engine));
+    engines.insert(target.triple(), engine);
+    Ok(engine)
+}
+
+pub fn compile_recipe_module(
+    leaf: &ForeignLeaf,
+    pin: ContentHash,
+    bytes: &[u8],
+    target: &str,
+) -> Result<Vec<u8>, AdmissionError> {
+    let checked = admit_checked(leaf, pin.0, &pin.to_string(), bytes)?;
+    compile::precompile(engine(supported_target(target)?)?, &checked)
+        .map_err(|error| AdmissionError::Refused(format!("FFI-15: {error}")))
 }

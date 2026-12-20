@@ -271,12 +271,12 @@ fn spawn_with_rights(
     poll: &Readiness,
     job: &[u8],
     rights: impl FnOnce(
-        &mut hirsel_launch::resolver::Ceiling,
+        &mut hirsel_host_tools::launch::resolver::Ceiling,
     ) -> io::Result<Vec<hirsel_core_net::secret_rights::SecretRight>>,
 ) -> io::Result<(spawn::Spawned, Watch, SecretDelivery, File)> {
     let program = crate::operator_cli::installed("code_publish")
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut services = hirsel_launch::services(&program)?;
+    let mut services = hirsel_host_tools::launch::services(&program)?;
     let records = rights(&mut services.resolver)?;
     let mut command = super::seat_erasure::command(&program, &services)?;
     let mut input = tempfile::tempfile()?;

@@ -47,6 +47,7 @@ pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts};
 pub use transaction::{Barrier, Hooks, Locked};
 pub use transport::ReleaseSource;
 
+use hirsel_host_tools::envelope as hirsel_envelope;
 use serde::Serialize;
 use std::{fmt, io};
 

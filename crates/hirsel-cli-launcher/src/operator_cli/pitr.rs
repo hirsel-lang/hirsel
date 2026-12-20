@@ -700,19 +700,6 @@ impl Point {
     }
 }
 
-pub fn offline_retention_refusal(
-    group: &str,
-    registration: &crate::operator::Registration,
-) -> Result<(), Failure> {
-    if registration.pitr_days.is_some() {
-        return Err(Failure::authority(
-            crate::operator::Class::InvalidRetention,
-            format!("root `{group}`: pitr_days is not supported: a Store has no managed archive"),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

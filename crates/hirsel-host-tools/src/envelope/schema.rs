@@ -1,4 +1,4 @@
-use crate::{RefusalCode, SCHEMA_VERSION};
+use super::{RefusalCode, SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 pub fn shared_defs() -> Value {

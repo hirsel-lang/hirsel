@@ -467,7 +467,7 @@ impl Images for SeedModules {
                 decoded_bytes: hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
                 module: path.clone(),
             });
-            image.services.places = Some(hirsel_launch::PlacesService {
+            image.services.places = Some(hirsel_host_tools::launch::PlacesService {
                 called: Vec::new(),
                 params: Vec::new(),
                 seed: true,
