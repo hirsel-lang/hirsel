@@ -264,25 +264,25 @@ fn the_os_worker_pin_guards_dependency_planning() {
     let request = b"HIRSELDP\x00\x00";
     let (tag, reason) = grant::Designation::new(compiler.clone(), settings.clone()).check(request);
     assert_eq!(tag, 9);
-    assert!(
-        String::from_utf8_lossy(&reason).contains(os_worker::WORKER_NAME),
-        "{}",
-        String::from_utf8_lossy(&reason)
+    let reason = String::from_utf8_lossy(&reason);
+    assert!(reason.contains(os_worker::WORKER_NAME), "{reason}");
+    // Confined workers cannot fork cat. Drain the frame with shell builtins.
+    script(
+        &worker,
+        "while IFS= read -r line; do :; done; printf '\\001ok'",
     );
-    script(&worker, "cat >/dev/null; printf '\\001ok'");
     std::fs::write(&pin, worker_digest(&worker).unwrap().0).unwrap();
     let bound = grant::Designation::new(compiler, settings);
-    if super::host::missing_confinement().is_none() {
+    if super::host::missing_confinement().is_some() {
+        assert!(std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none());
+    } else {
         assert_eq!(bound.check(request), (1, b"ok".to_vec()));
     }
     let marker = root.path().join("os-worker-ran");
     script(&worker, &format!("touch '{}'", marker.display()));
     let (tag, reason) = bound.check(request);
     assert_eq!(tag, 9);
-    assert!(
-        String::from_utf8_lossy(&reason).contains("substituted"),
-        "{}",
-        String::from_utf8_lossy(&reason)
-    );
+    let reason = String::from_utf8_lossy(&reason);
+    assert!(reason.contains("substituted"), "{reason}");
     assert!(!marker.exists());
 }

@@ -289,11 +289,8 @@ pub(crate) fn confine(cpu: u64, file: u64) -> io::Result<()> {
     lower_limit(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1))?;
     limit(libc::RLIMIT_CORE, 0, 0)?;
     lower_limit(libc::RLIMIT_FSIZE, file, file)?;
-    // SAFETY: signal and prctl are async-signal-safe and read only their arguments.
-    unsafe {
-        libc::signal(libc::SIGXCPU, libc::SIG_DFL);
-        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
-    }
+    super::reset_limit_signals()?;
+    // SAFETY: prctl reads only its scalar arguments.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
         return Err(io::Error::last_os_error());
     }

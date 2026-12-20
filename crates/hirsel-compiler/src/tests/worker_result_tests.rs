@@ -109,12 +109,31 @@ pub(super) fn configured_caps() {
     );
 }
 
+fn run_guest(service: &Service) -> Result<worker::Reply, Refusal> {
+    use std::sync::atomic::AtomicBool;
+    worker::run_module(
+        service,
+        0,
+        &AtomicBool::new(false),
+        grant::module::EVALUATE_WORKER,
+        &[],
+        service.caps,
+        |_| Ok(()),
+    )
+}
+
 /// The producer keeps custody of its pinned copy and accepted images, and a
 /// worker's file limit is its output cap.
 #[test]
 fn guest_producer_keeps_custody_and_output_cap() {
-    use std::sync::atomic::AtomicBool;
-    if guest_evaluation_unconfined() {
+    use libc::{SIGXFSZ, pthread_sigmask, signal};
+    if super::host::CONFINES_GUEST
+        && let Some(reason) = super::host::missing_confinement()
+    {
+        assert!(
+            std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
+            "{reason}"
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -127,30 +146,25 @@ fn guest_producer_keeps_custody_and_output_cap() {
         ..caps()
     };
     worker::guest::check_custody(bounds);
-    // SAFETY: no SIGXFSZ handler; ignored as a CI runner may, restored below.
-    let inherited = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
-    let oversized = service(
-        dir.path(),
-        "exec /usr/bin/printf '%1000000s' '' > artifact",
-        bounds,
-        1,
-        0,
-    );
-    assert_eq!(
-        worker::run_module(
-            &oversized,
-            0,
-            &AtomicBool::new(false),
-            grant::module::EVALUATE_WORKER,
-            &[],
-            bounds,
-            |_| Ok(()),
-        )
-        .err(),
-        Some(Refusal::Limit(Limit::Output))
-    );
-    // SAFETY: as above.
-    unsafe { libc::signal(libc::SIGXFSZ, inherited) };
+    let oversized = service(dir.path(), "printf '%1000000s' '' > artifact", bounds, 1, 0);
+    // SAFETY: this isolated test restores the disposition and thread mask before asserting.
+    let result = unsafe {
+        let mut blocked = std::mem::zeroed();
+        let mut saved = std::mem::zeroed();
+        libc::sigemptyset(&mut blocked);
+        libc::sigaddset(&mut blocked, SIGXFSZ);
+        assert_eq!(pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut saved), 0);
+        let inherited = signal(SIGXFSZ, libc::SIG_IGN);
+        assert_ne!(inherited, libc::SIG_ERR);
+        let result = run_guest(&oversized);
+        signal(SIGXFSZ, inherited);
+        assert_eq!(
+            pthread_sigmask(libc::SIG_SETMASK, &saved, std::ptr::null_mut()),
+            0
+        );
+        result
+    };
+    assert_eq!(result.err(), Some(Refusal::Limit(Limit::Output)));
     assert_scratch_empty(&dir.path().join("scratch"));
 }
 
@@ -193,28 +207,11 @@ fn guest_reply_requires_complete_causes_and_bounded_debit() {
     }
 }
 
-/// Whether this host runs guest evaluation without OS confinement, which only a
-/// host that cannot confine may do: a delegated-cgroup run must confine it.
-fn guest_evaluation_unconfined() -> bool {
-    if !super::host::CONFINES_GUEST {
-        return false;
-    }
-    let Some(reason) = super::host::missing_confinement() else {
-        return false;
-    };
-    assert!(
-        std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
-        "{reason}"
-    );
-    true
-}
-
 /// A guest evaluate worker reads, writes and connects nothing outside the
 /// inputs its supervisor names, and refuses rather than run unconfined.
 #[test]
 fn guest_evaluate_worker_is_confined_to_its_inputs() {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicBool;
 
     if !super::host::CONFINES_GUEST {
         return;
@@ -263,23 +260,11 @@ sys.stderr.write('confined\\n')",
         ..caps()
     };
     let service = Service::new(worker, scratch.clone(), bounds, 1, 0, u64::MAX);
-    let evaluate = || {
-        worker::run_module(
-            &service,
-            0,
-            &AtomicBool::new(false),
-            grant::module::EVALUATE_WORKER,
-            &[],
-            bounds,
-            |_| Ok(()),
-        )
-    };
-
     if super::host::missing_confinement().is_some() {
         assert!(std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none());
-        assert!(matches!(evaluate(), Err(Refusal::Unavailable(_))));
+        assert!(matches!(run_guest(&service), Err(Refusal::Unavailable(_))));
     } else {
-        let reply = evaluate().unwrap();
+        let reply = run_guest(&service).unwrap();
         assert!(
             reply.status.success(),
             "{:?}: {}",
@@ -298,7 +283,7 @@ sys.stderr.write('confined\\n')",
         let _restore = RestoreCgroup;
         // Without a delegated cgroup the worker never starts.
         assert!(
-            matches!(evaluate(), Err(Refusal::Unavailable(ref why)) if why.contains("cgroup v2")),
+            matches!(run_guest(&service), Err(Refusal::Unavailable(ref why)) if why.contains("cgroup v2")),
         );
     }
     assert_scratch_empty(&scratch);

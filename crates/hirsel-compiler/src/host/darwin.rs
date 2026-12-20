@@ -67,11 +67,7 @@ fn limit(resource: libc::c_int, soft: u64, hard: u64) -> io::Result<()> {
 pub(crate) fn confine(cpu: u64, file: u64) -> io::Result<()> {
     limit(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1))?;
     limit(libc::RLIMIT_CORE, 0, 0)?;
-    // SAFETY: signal is async-signal-safe and reads only its arguments.
-    unsafe {
-        libc::signal(libc::SIGXCPU, libc::SIG_DFL);
-        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
-    }
+    super::reset_limit_signals()?;
     limit(libc::RLIMIT_FSIZE, file, file)
 }
 
