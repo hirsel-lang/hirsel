@@ -21,9 +21,9 @@ except ModuleNotFoundError:
     from tools.lib import hcfg
 from pinned_workspace import stage as external_workspace
 
-import runner_tests
 import scratch_owner
 import std_native
+from store_tests import runner_inputs as runner_package_inputs
 
 # The deliberate odd-seed failure and its clean replay; core/tools/vopr/groups.hirsel holds the
 # nightly's copy of this oracle.
@@ -46,6 +46,16 @@ SEED_TIMEOUT_SECONDS = 300
 STALL_SECONDS = 900
 STALL_POLL_SECONDS = 10
 GENERATED_KINDS = ('contracts', 'runner-adapters', 'canary')
+# The runner_calls laws the campaign adapts to the simulated network. Laws that need a
+# native engine, a persistent Place or exact event counts stay with their own tests.
+RUNNER_CALLS = (
+    'serve_bounded_and_settled', 'duplicate_own_reply', 'release_digest', 'drain_answers_once', 'calls_two_streams',
+    'calls_group_version', 'calls_joiners', 'calls_duplicate', 'anonymous_fresh', 'granted_copied', 'bind_granted',
+    'calls_refusals', 'calls_session_charge', 'calls_store_refusal', 'calls_one_outcome_per_send', 'calls_deadline_held',
+    'calls_held_head', 'calls_retired_head', 'calls_session_mismatch', 'subs_wired', 'query_as_caller',
+    'publisher_never_blocks', 'repair_delivered',
+)
+WIDE_WINDOW_LAWS = {'runner@1/runner_calls/law_calls_session_charge'}
 RUNNER_ARGUMENTS = {
     'Net': 'network',
     'Clock': 'time',
@@ -147,12 +157,10 @@ def selected_laws(skips=None, probes=None, external=None):
     if DIRECT - direct:
         raise ValueError('a direct simulation law is missing from the contract inventory')
 
-    sources = runner_tests.runner_inputs(ROOT)['packages'][-1]['sources']
+    sources = runner_package_inputs(ROOT)['packages'][-1]['sources']
     source = '\n'.join(Path(row['file']).read_text() for row in sources if row['modules'] == ['runner_calls'])
     runner = {}
-    for name in runner_tests.CALLS:
-        if name in runner_tests.NATIVE_ONLY_CALLS | runner_tests.PERSISTENT_PLACE_CALLS or name in runner_tests.COUNTS:
-            continue
+    for name in RUNNER_CALLS:
         law = f'runner@1/runner_calls/law_{name}'
         signature = re.search(rf'^pub fn law_{name}\(([^)]*)\)\s*->\s*bool(?:\s+waits)?\s*\{{', source, re.M)
         if signature is None:
@@ -277,7 +285,7 @@ def runner_batches(group):
 
 
 def runner_inputs(group, work, queue_bytes=None):
-    inputs = runner_tests.runner_inputs(ROOT)
+    inputs = runner_package_inputs(ROOT)
     sources = inputs['packages'][-1]['sources']
     rows = [
         row for row in sources
@@ -292,7 +300,7 @@ def runner_inputs(group, work, queue_bytes=None):
         name = law.rsplit('/', 1)[-1]
         call = f'{name}({", ".join(RUNNER_ARGUMENTS[ty] for ty in types)})'
         test = f'campaign_{name}'
-        window = 8192 if law in runner_tests.WIDE_WINDOW_LAWS else 8
+        window = 8192 if law in WIDE_WINDOW_LAWS else 8
         parameters = ('trace_sink: Telemetry',) if 'Telemetry' in types else ()
         source += network_adapter(test, 'std.sim', call, 'true', window, parameters)
         entries[law] = f'runner@1/runner_calls/{test}'

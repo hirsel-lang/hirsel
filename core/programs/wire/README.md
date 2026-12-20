@@ -60,9 +60,7 @@ Build with `wire_build.py --admission-only` and run `wire_admission.py --server
 inside the unchanged 2 GiB process ceiling, covering the 32-session admission
 law's reservations. The hand-written codec derives identities from PROG-9 and
 fingerprints from SEM-10 schema bytes; store versions and reply sizes are fixed
-by the spec. `--case` selects individual laws. The shared runner harness
-[`runner_tests.py`](../../tools/runner_tests.py) selects the state laws for
-the exact outcome reserve and Reset retention with `--part admission`.
+by the spec. `--case` selects individual laws.
 
 For the migration fixture, build with `wire_build.py --migration-only`, then
 run `wire_admission.py --case cli_dry_run_conflict --compiler <hirsel> --server
