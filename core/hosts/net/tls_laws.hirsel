@@ -34,10 +34,11 @@ fn client_finished_is_the_rfc8448_record() -> Result[(), ()] {
     Ok(())
 }
 
-type TlsCase: key + send = Success | WrongIdentity | WrongPort
+type TlsCase: key + send = Success | WrongIdentity | WrongPort | ClassicalPeer
 
 type TlsPeer: send {
     scenario: TlsCase,
+    profile: tls.TlsProfile,
     listener: Listener,
     clock: Clock,
     key: Secret[Bytes],
@@ -60,6 +61,42 @@ fn tls_oracle(take peer: TlsPeer) waits {
         assert(result.unwrap(host.recv_bounded(mut reader, mut data, 1, until)) == 0)
         return
     }
+    if server.scenario == ClassicalPeer {
+        let (take input, take output) = net.split(take socket)
+        let mut reader = take input
+        let mut writer = take output
+        let mut header: Bytes = list.new()
+        assert(result.unwrap(std.net.read_exact(mut reader, mut header, 5, until)))
+        assert(header[0] == 22)
+        let size: u64 = int.widen(list.word_be::[u16](header, 3))
+        let mut offer: Bytes = list.new()
+        assert(result.unwrap(std.net.read_exact(mut reader, mut offer, size, until)))
+        assert(offer[0] == 1)
+        let client = result
+            .unwrap(std.tls_handshake.decode_client_hello(list.slice(offer, 4, size)))
+        assert(client.suites == [0x1302u16] && client.groups == [0x11ecu16])
+        assert(list.len(client.key_shares) == 1 && client.key_shares[0].group == 0x11ec)
+        assert(list.len(client.key_shares[0].exchange) == 1216)
+        let mut point: Bytes = [0; 32]
+        point[0] = 9
+        let response = std.tls_handshake.ServerHello(
+            random: [42; 32],
+            legacy_session_id_echo: b"",
+            suite: 0x1302,
+            is_retry: false,
+            key_share: Some(std.tls_handshake.KeyShareEntry(group: 29, exchange: take point)),
+            retry_group: None,
+            cookie: None,
+        )
+        let mut msg: Bytes = list.new()
+        result.unwrap(std.tls_handshake.encode_server_hello(response, mut msg))
+        let mut record: Bytes = list.new()
+        result.unwrap(std.tls_record.encode_plaintext_record(22, msg, mut record))
+        result.unwrap(std.net.send_all(mut writer, record, b"", until))
+        list.clear(mut offer)
+        assert(result.unwrap(host.recv_bounded(mut reader, mut offer, 1, until)) == 0)
+        return
+    }
     let hello = result.unwrap(tls.hello(take socket, until))
     if server.scenario == WrongIdentity {
         let Error(_) = tls.accept(take hello, server.chain, server.key, ["http/1.1"], until) else {
@@ -70,8 +107,22 @@ fn tls_oracle(take peer: TlsPeer) waits {
     let (
         take rx,
         take tx,
-        _,
-    ) = result.unwrap(tls.accept(take hello, server.chain, server.key, ["http/1.1"], until))
+        evidence,
+    ) = result
+        .unwrap(tls.accept_profiled(
+        take hello,
+        server.chain,
+        server.key,
+        ["http/1.1"],
+        server.profile,
+        until,
+    ))
+    assert(evidence.version == 0x0304 && !evidence.resumed && !evidence.early_data)
+    if server.profile == BridgeHybrid1 {
+        assert(evidence.group == Some(0x11ec) && evidence.cipher == 0x1302)
+    } else if server.profile == BridgeMlKem1024 {
+        assert(evidence.group == Some(0x0202) && evidence.cipher == 0x1302)
+    }
     let mut reader = take rx
     let mut writer = take tx
     let mut request: Bytes = list.new()
@@ -146,6 +197,7 @@ fn tls_loopback(
     r: Random,
     tasks: Tasks,
     scenario: TlsCase,
+    profile: tls.TlsProfile,
 ) -> Result[(), ()] waits {
     let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
     let rng = provide.random(6455)
@@ -186,7 +238,14 @@ fn tls_loopback(
         end,
     ))
     let binding = sha256.hash(leaf)
-    let peer = TlsPeer(scenario, listener: take site, clock: c, key: take key, chain: [take leaf])
+    let peer = TlsPeer(
+        scenario,
+        profile,
+        listener: take site,
+        clock: c,
+        key: take key,
+        chain: [take leaf],
+    )
     let job = task.spawn(tasks, bytes 1048576, take peer, tls_oracle)
     let until = At(c, host.mono_ns(c) + 20000000000)
     let unit = tls_law_unit(addr, roots)
@@ -228,11 +287,16 @@ fn tls_loopback(
                 )
             },
         )
-        let opened = tls_start(wire, target, c, r)
+        let opened = tls_start(wire, target, c, r, profile)
         match scenario {
             WrongPort => {
                 let Error(Denied) = take opened else {
                     fail("cross-port TLS binding")
+                }
+            },
+            ClassicalPeer => {
+                let Error(Tls(Protocol(47))) = take opened else {
+                    fail("owned TLS admitted an unoffered classical group")
                 }
             },
             WrongIdentity => {
@@ -324,7 +388,19 @@ fn partial_tls_header_cancellation_uses_the_registered_watch() -> Result[(), ()]
 
 @test
 fn checked_tls_loopback_https(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
-    tls_loopback(n, c, r, tasks, Success)
+    tls_loopback(n, c, r, tasks, Success, PublicWeb1)
+}
+
+@test
+fn owned_tls_requires_the_selected_fresh_exchange(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    tls_loopback(n, c, r, tasks, Success, BridgeHybrid1)?
+    tls_loopback(n, c, r, tasks, Success, BridgeMlKem1024)?
+    tls_loopback(n, c, r, tasks, ClassicalPeer, BridgeHybrid1)
 }
 
 @test
@@ -334,7 +410,7 @@ fn tls_refuses_a_trusted_leaf_for_another_address(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
-    tls_loopback(n, c, r, tasks, WrongIdentity)
+    tls_loopback(n, c, r, tasks, WrongIdentity, PublicWeb1)
 }
 
 @test
@@ -344,7 +420,7 @@ fn tls_never_sends_a_hello_on_the_wrong_port(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
-    tls_loopback(n, c, r, tasks, WrongPort)
+    tls_loopback(n, c, r, tasks, WrongPort, PublicWeb1)
 }
 
 fn update_fixture(endpoint: TlsEndpoint) -> TlsChannel {
