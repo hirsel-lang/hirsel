@@ -242,12 +242,34 @@ pub fn shell_target(
     let room = check.STATIC_ROOM - check.static_size(list.len(c.statics), c.static_count)
     let mut pool: Bytes = list.new()
     let shift = if target == member.Aarch64Darwin { DARWIN_DYNAMIC } else { 0u64 }
-    let args = if lower.scoped_root(c) && target != member.Aarch64Darwin && has_scope(grants) {
-        scoped_data(mut pool, m, c, grants, room)?
+    let mut pointers: List[u64] = []
+    let darwin = target == member.Aarch64Darwin
+    let network = lower.scoped_root(c) && has_scope(grants)
+    let args = if network {
+        scoped_data(mut pool, m, c, grants, room, darwin, mut pointers)?
+    } else if darwin && lower.task_root(c) {
+        if room < 352 || list.len(grants) > 1 || (!list.is_empty(grants) && grants[0].kind != types.TASKS) {
+            return Error("unsupported Darwin task grants")
+        }
+        list.fill(mut pool, 352, 0u8)
+        list.set_word_le(mut pool, 0, option.unwrap_or(c.root_limit, 67108864u64))
+        list.set_word_le(mut pool, 40, 512u64)
+        list.set_word_le(mut pool, 48, 1u32)
+        list.set_word_le(mut pool, 52, 2u32)
+        list.set_word_le(mut pool, 56, check.STATIC + 336)
+        list.set_word_le(mut pool, 64, 1u64)
+        list.set_word_le(mut pool, 336, 9u64)
+        list.push(mut pointers, 56)
+        grant_data(mut pool, grants, room, shift)?
     } else {
         grant_data(mut pool, grants, room, shift)?
     }
-    linked(mut s, m, c, Some((list.len(pool), target, live)), args)?
+    let size = list.len(pool)
+    if darwin && !list.is_empty(pointers) {
+        list.put_word_le(mut pool, list.len(pointers))
+        for at in pointers { list.put_word_le(mut pool, at) }
+    }
+    linked(mut s, m, c, Some((size, target, live)), args)?
     Ok(rodata(c, pool))
 }
 
@@ -350,12 +372,13 @@ fn bytes_contains(haystack: Bytes, needle: Bytes) -> bool {
 }
 
 /// Emit a 16 KiB-aligned macOS 26 arm64 MH_OBJECT for the checked Darwin link
-/// in `s`, validating every imported symbol against the curated libSystem.tbd.
-pub fn darwin_object(s: Session, data: Bytes, tbd: Bytes) -> Result[Bytes, String] {
-    if !bytes_contains(tbd, b"--- !tapi-tbd\n")
+/// with the curated libSystem stub or an authenticated task surface.
+pkg fn darwin_object(s: Session, data: Bytes, tbd: Bytes, exports: List[String]) -> Result[Bytes, String] {
+    let tasks = !list.is_empty(exports)
+    if !tasks && (!bytes_contains(tbd, b"--- !tapi-tbd\n")
         || !bytes_contains(tbd, b"targets: [ arm64-macos ]")
         || !bytes_contains(tbd, b"install-name: '/usr/lib/libSystem.B.dylib'")
-        || bytes_contains(tbd, b"hirsel_core_") {
+        || bytes_contains(tbd, b"hirsel_core_")) {
         return Error("invalid Darwin libSystem.tbd stub")
     }
     let Some(link) = checked_link(s) else { return Error("missing native image") }
@@ -397,7 +420,7 @@ pub fn darwin_object(s: Session, data: Bytes, tbd: Bytes) -> Result[Bytes, Strin
             if idx >= list.len(allowed) { return Error("invalid Darwin import id \(id)") }
             let sym = clone(allowed[idx])
             let needle = string.into_bytes("\"_\(sym)\"")
-            if !bytes_contains(tbd, needle) {
+            if !tasks && !bytes_contains(tbd, needle) {
                 return Error("Darwin import _\(sym) absent from libSystem.tbd")
             }
             if at + 4 > list.len(code) || list.word_le::[u32](code, at) != 0x14000000u32 {
@@ -407,10 +430,11 @@ pub fn darwin_object(s: Session, data: Bytes, tbd: Bytes) -> Result[Bytes, Strin
             list.push(mut names, archive_object.Name(name: take sym, location: archive_object.Import))
             list.push(mut refs, archive_object.Fixup(at: at, kind: archive_object.Jump26, symbol: sym_index))
         } else {
-            for (off, tag) in darwin_region_sites(id) {
-                let pos = at + off
+            for r in link.members[i].refs {
+                if r.target != member.Runtime(DARWIN_REGION) { continue }
+                let pos = at + r.field
                 let word: u32 = list.word_le(code, pos)
-                if tag == "@region_page" {
+                if r.kind == member.Page21 {
                     list.set_word_le(mut code, pos, word & 0x9F00001Fu32)
                     list.push(mut refs, archive_object.Fixup(at: pos, kind: archive_object.Page21, symbol: region_sym))
                 } else {
@@ -419,6 +443,30 @@ pub fn darwin_object(s: Session, data: Bytes, tbd: Bytes) -> Result[Bytes, Strin
                 }
             }
         }
+    }
+    if tasks {
+        let mut slots: Map[String, u64] = map.new()
+        for (off, sym) in task_imports(link, true)? {
+            if !list.contains(exports, sym) { return Error("unauthorized import \(sym)") }
+            if list.word_le::[u32](code, off + 4) != 0xf9400210 || list.word_le::[u32](code, off + 8) != 0xd63f0200 {
+                return Error("invalid Darwin task call")
+            }
+            let index = if let Some(i) = map.get(slots, sym) {
+                i
+            } else {
+                let i = list.len(names)
+                list.push(mut names, archive_object.Name(name: "slot_\(sym)", location: archive_object.Import))
+                map.insert(mut slots, clone(sym), i)
+                i
+            }
+            list.set_word_le(mut code, off, 0xd503201fu32)
+            list.set_word_le(mut code, off + 4, 0xd503201fu32)
+            list.set_word_le(mut code, off + 8, 0x94000000u32)
+            list.push(mut refs, archive_object.Fixup(at: off + 8, kind: archive_object.Call26, symbol: index))
+        }
+        list.sort_stable(mut refs, fn(a: archive_object.Fixup, b: archive_object.Fixup) -> Order {
+            order.compare(a.at, b.at)
+        })
     }
     match archive_object.object_darwin(
         "aarch64-apple-darwin", take code, [], DARWIN_REGION_BYTES, take names, take refs, 14,

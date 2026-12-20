@@ -1,8 +1,10 @@
-# Linux Direct shells
+# Direct shells
 
 Network and Sim use the same bare Hirsel runtime. The startup table in
 `tools/target-shell/shell.bzl` selects 148 or 178 entries. The protected
 entry denies calls while the qualification list is empty.
+
+## Linux
 
 The native build takes a new output directory and a bootstrap Hirsel CLI.
 It requires Linux x86-64, GNU binutils, a C compiler and LLD. Set
@@ -30,3 +32,19 @@ the output directory in the three checks. The TLS check also takes the
 absolute path of the native peer executable as its last argument. The cross
 toolchain uses `aarch64-linux-gnu-gcc` and `qemu-aarch64-static` with
 `/usr/aarch64-linux-gnu` as its sysroot.
+
+## Darwin ARM64
+
+Use the native builder from the Linux build above, a current Hirsel compiler
+and an arm64 macOS 26 libSystem text stub. The cross-link needs LLVM tools
+and `ld64.lld-21`.
+
+```sh
+(cd compiler && "$cli" build hirsel-compiler -o shell-compiler)
+"$shells/darwin.sh" "$out/mac" "$out/rt-build" compiler/shell-compiler "$sdk"
+```
+
+The compiler emits one Mach-O branch and relocation per slot. Each archive
+contains those veneers and the four bare Hirsel objects. The cross-link
+checks the complete export list, resolves the scoped HKDF program and
+checks both images for libSystem-only imports. Execution requires macOS.

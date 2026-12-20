@@ -2119,3 +2119,117 @@
 .Lzero_denied:
     mov x0, #-13
     finish
+
+// The grant pool is followed by offsets of its pointer fields. Rebase
+// only those fields against this image's region before sealing it.
+.section .text.scoped_start,"ax"
+    brk #2
+    add x16, x16, #0
+    tbnz w0, #31, .Lscope_bad
+    cbz x1, .Lscope_bad
+    mov w0, w0
+    mov x19, x16
+    load_static x22
+    add x20, x22, #0x300, lsl #12
+    stp x0, x1, [x20]
+    sub x20, x20, #4096
+    ldr x9, [x19], #8
+    sub x21, x20, x9
+1:  cmp x20, x21
+    b.eq 2f
+    ldp w9, w10, [x19], #8
+    stp x9, x10, [x20, #-16]!
+    str x19, [x20, #-8]!
+    add x19, x19, x9
+    add x19, x19, #7
+    and x19, x19, #-8
+    b 1b
+2:  ldr x10, .Lscope_size
+    mov x11, x22
+3:  ldr x9, [x19], #8
+    str x9, [x11], #8
+    subs x10, x10, #8
+    b.ne 3b
+    ldr x10, [x19], #8
+    sub x11, x22, #0x100, lsl #12
+4:  cbz x10, 5f
+    ldr x12, [x19], #8
+    ldr x13, [x22, x12]
+    add x13, x13, x11
+    str x13, [x22, x12]
+    sub x10, x10, #1
+    b 4b
+5:  mov x0, x22
+    mov x1, #0x300000
+    mov w2, #1
+    bl mprotect
+    cbnz w0, .Lscope_bad
+    mov x0, x22
+    add x1, x22, #320
+    adr x2, .Lscope_root
+    brk #1
+    ldr x16, [x16]
+    blr x16
+    and w0, w0, #255
+    bl _exit
+.Lscope_bad:
+    mov w0, #103
+    bl _exit
+    brk #0
+.Lscope_root:
+    stp x29, x30, [sp, #-96]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    mov x28, x0
+    load_state x0
+    ldr x9, .Lscope_tasks
+    cbz x9, 6f
+    ldr x9, [x1, #24]
+    ldr x1, [x9]
+6:  str x2, [sp, #-16]!
+    bl __hirsel_entry
+    ldr x9, [sp], #16
+    cbnz x1, 7f
+    cbz x0, 7f
+    mov w10, #2
+    strb w10, [x9]
+    strb w2, [x9, #1]
+7:
+    mov w0, wzr
+    cbz x1, .Ldone_scope
+    lsr x2, x1, #8
+    and w9, w1, #255
+    cmp w9, #255
+    b.eq .Lfailed_scope
+    mov w1, #0
+    cmp w9, #1
+    b.eq .Lraise_scope
+    mov w1, #2
+    cmp w9, #8
+    b.eq .Lraise_scope
+    mov w1, #1
+    cmp w9, #3
+    b.eq .Lraise_scope
+    mov w1, #3
+.Lraise_scope:
+    mov x0, x28
+    brk #1
+    ldr x16, [x16]
+    blr x16
+.Lfailed_scope:
+    mov w0, #1
+.Ldone_scope:
+    ldp x27, x28, [sp, #80]
+    ldp x25, x26, [sp, #64]
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #96
+    ret
+.Lscope_size:
+    .quad 0
+.Lscope_tasks:
+    .quad 0
