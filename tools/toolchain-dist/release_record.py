@@ -176,11 +176,16 @@ def targets(archive, tag, commit, host):
     check(build.get("version") == tag.removeprefix("v"), "archive stamps a different version")
     runtimes = docs["hirsel-core-toolchain.json"]["runtimes"]
     check(all(row["path"] in files for row in runtimes), "registered runtime absent from archive")
-    check(docs["hirsel-core-toolchain.json"]["links"][host] == link, "invalid registered link path")
-    check(docs[HOST_INVENTORY] == host_inventory(product, host, files, docs["hirsel-core-toolchain.json"], docs[link]),
+    registration = docs["hirsel-core-toolchain.json"]
+    links = registration.get("links", {})
+    check(host in links or "linux_floor" in product["hosts"][host], "missing registered link path")
+    check(host not in links or (links[host] == link and link in docs), "invalid registered link path")
+    check(link not in files or host in links, "unregistered link recipe")
+    recipe = docs[link] if host in links else None
+    check(docs[HOST_INVENTORY] == host_inventory(product, host, files, registration, recipe),
           "archive differs from its declared host inventory")
     assembly = docs[HOST_INVENTORY]["roles"]["assembly"]
-    check(identities["hirsel"] != identities["bin/ld.lld"]
+    check(identities["hirsel"] != identities.get("bin/ld.lld")
           and all(identities[pack] != identities[path] for path in assembly if path in identities),
           "invalid or overlapping host assembly payload")
     query("docs", files=docs_sidecar, build=build, tag=tag, compiler=identities["hirsel"].hex(), manifest=manifest)
