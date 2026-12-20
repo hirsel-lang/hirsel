@@ -55,6 +55,7 @@ for kind in network sim; do
     grep -Fxq hirsel_core_places_within "$prefix.linked"
     grep -Fxq hirsel_core_mldsa65_verify "$prefix.linked"
     grep -Fxq hirsel_core_terminal_query "$prefix.linked"
+    grep -Fxq hirsel_core_mlkem_io "$prefix.linked"
     grep -Fxq hirsel_core_schedule_retire "$prefix.linked"
     status=0
     "${runner[@]}" "$prefix.shell" || status=$?
