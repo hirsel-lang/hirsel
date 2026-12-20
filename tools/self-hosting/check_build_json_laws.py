@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -699,6 +700,31 @@ def verify_live_check_watch() -> None:
     assert not count_errors, ("watch rechecked (expected, actual)", count_errors)
 
 
+def verify_library_root() -> None:
+    """A library root is usable only when it holds the toolchain's own core and std sources."""
+    with tempfile.TemporaryDirectory(prefix="check-build-libraries-") as tmp:
+        root = Path(tmp)
+        app = root / "app"
+        _write_pkg(app, "pub fn main() -> Result[(), Exit] { Ok(()) }\n")
+        same = str(ROOT / "core")
+        rc, out, err = _run(["build", ".", "--release", "--libraries", same, "-o", "app1"], app)
+        assert rc == 0 and err == "", (rc, out, err)
+        assert subprocess.run([str(app / "app1")], cwd=app, env={}).returncode == 0
+        rc, out, err = _run(["run", ".", "--libraries", same], app)
+        assert rc == 0, (rc, out, err)
+
+        libs = root / "libs"
+        for part in ("core", "std"):
+            shutil.copytree(ROOT / "core" / part, libs / part)
+        edited = sorted((libs / "std").glob("*.hirsel"))[0]
+        edited.write_bytes(edited.read_bytes() + b"\n")
+        needle = f"std/{edited.name} differs"
+        rc, out, err = _run(["build", ".", "--libraries", str(libs), "-o", "app2"], app)
+        assert rc == 1 and needle in err and not (app / "app2").exists(), (rc, out, err)
+        rc, out, err = _run(["run", ".", "--libraries", str(libs)], app)
+        assert rc == 1 and needle in err, (rc, out, err)
+
+
 def verify_all(
     workspace_member: str = "hirsel-source",
     *,
@@ -712,6 +738,7 @@ def verify_all(
     try:
         verify_compiler_workspace(workspace_member)
         verify_live_build_and_recipe()
+        verify_library_root()
         verify_live_test_fixtures_and_parallel(require_repo_wasm_laws=require_repo_wasm_laws)
         lsp_dev_laws.verify_lsp(resolved)
         verify_live_check_watch()

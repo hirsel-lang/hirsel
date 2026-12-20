@@ -15,7 +15,7 @@ type Goal =
     | Workspace(bool, Option[String])
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
     | InvalidTest(String, bool, bool)
-    | Main(List[String])
+    | Main(List[String], Option[String])
 
 pub type TestOptions {
     try_sends: Option[(String, u64)],
@@ -340,6 +340,43 @@ pub fn standard(_t: Dir, wanted: bool) -> Result[Bytes, render.Output] waits {
     Ok(take data)
 }
 
+// Core is compiled into this toolchain and std is pinned by digest, so a library root is
+// accepted only when it holds exactly the captured core and std sources.
+fn matching_libraries(path: String) -> Result[(), String] waits {
+    let Ok((root, _, _)) = driver_call.open_readonly_dir(clone(path)) else {
+        return Error("cannot open libraries directory \(path)")
+    }
+    let standard = prepared_run.embedded_standard()
+    if !driver_call.trusted_standard(standard) { return Error("untrusted standard library") }
+    let n = list.len(standard)
+    let mut at = 0u64
+    while at < n {
+        let Some((name, data, next)) = captured_file(standard, at) else {
+            return Error("malformed standard library")
+        }
+        at = next
+        if string.starts_with(name, "data@1/") { continue }
+        let file = if let Some(rest) = string.strip_prefix(name, "core@1/") { "core/\(rest)" } else { "std/\(name)" }
+        let mut raw: Bytes = []
+        let read = std.file.read_bounded(root, mut raw, clone(file), list.len(data))
+        if !result.is_ok(read) || raw != data {
+            return Error("--libraries \(path): \(file) differs from this toolchain's libraries")
+        }
+    }
+    Ok(())
+}
+
+fn captured_file(frames: Bytes, at: u64) -> Option[(String, Bytes, u64)] {
+    let n = list.len(frames)
+    if n - at < 4 { return None }
+    let name_end = at + 4 + int.widen::[u32, u64](list.word_le::[u32](frames, at))
+    if name_end > n || n - name_end < 4 { return None }
+    let data_end = name_end + 4 + int.widen::[u32, u64](list.word_le::[u32](frames, name_end))
+    if data_end > n { return None }
+    let Ok(name) = string.from_utf8(clone(list.slice(frames, at + 4, name_end))) else { return None }
+    Some((take name, clone(list.slice(frames, name_end + 4, data_end)), data_end))
+}
+
 fn is_root(given: String) -> bool {
     given == "." || given == "./"
 }
@@ -371,8 +408,13 @@ fn member(request: parse.Request) -> Option[String] {
 fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let name = view commands[request.command].name
     if name == "run" {
+        let mut libraries: Option[String] = None
         for option in request.options {
             let flag = view commands[request.command].options[option.option].names[0]
+            if flag == "--libraries" {
+                libraries = clone(option.value)
+                continue
+            }
             if flag == "--release"
                 || flag == "--target"
                 || flag == "--backend"
@@ -386,7 +428,7 @@ fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Opti
             }
             return None
         }
-        return Some(Main(clone(request.arguments)))
+        return Some(Main(clone(request.arguments), take libraries))
     }
     if !list.is_empty(request.arguments) { return None }
     if name == "check" {
@@ -1036,6 +1078,17 @@ fn compile(
         Build(..) => "execute",
         _ => "read",
     }
+    let libraries = match view goal {
+        Build(_, _, opts) => clone(opts.libraries),
+        Main(_, libraries) => clone(libraries),
+        _ => None,
+    }
+    if let Some(root) = libraries {
+        if let Error(why) = matching_libraries(root) {
+            let out = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+            return Shown(if pkg_json { json_from_output(pkg_cmd, pkg_contract, take out) } else { take out })
+        }
+    }
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
     let planned = match plan(d, e, name, purpose, pkg_store, mut diagnostic) {
         Ok(take p) => take p,
@@ -1044,7 +1097,7 @@ fn compile(
             return Shown(take o)
         },
     }
-    if let Main(arguments) = goal {
+    if let Main(arguments, _) = goal {
         return Handed(Entry(member: clone(name), capture: clone(planned.capture), arguments: clone(arguments)))
     }
     let library = match standard(t, planned.standard) {
