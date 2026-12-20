@@ -1,5 +1,5 @@
-// Host, CPU, boot and launch-environment identity. A window is valid only on the
-// identity it was planned for; any drift is refused before measuring.
+// Host, CPU, topology, clock policy, boot and launch-environment identity. A window is
+// valid only on the identity it was planned for; any drift is refused before measuring.
 
 pub const PROC_BYTES_MAX: u64 = 4194304
 
@@ -210,25 +210,136 @@ pub fn environment_digest(pins: List[model.wire.Pin]) -> Result[String, EnvError
     Ok(std.sha256.hex(string.as_bytes(text)))
 }
 
+/// The most CPUs a cpulist may name.
+pub const CPUS_MAX: u64 = 65536
+
+/// How the CPUs split between core types. A hybrid Intel host lists its P-cores under
+/// /sys/devices/cpu_core and its E-cores under /sys/devices/cpu_atom.
+pub type Topology: key = Uniform | Hybrid(List[u64], List[u64])
+
+fn dec(s: String) -> Option[u64] {
+    if string.byte_len(s) == 0 {
+        return None
+    }
+    for b in string.as_bytes(s) {
+        if !int.is_ascii_digit(b) {
+            return None
+        }
+    }
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// A kernel cpulist line (`0-7,16,18-19`) as its CPUs, ascending. Ranges must ascend
+/// without overlap and stay below CPUS_MAX.
+pub fn parse_cpulist(text: String) -> Option[List[u64]] {
+    let Some(body) = string.strip_suffix(text, "\n") else {
+        return None
+    }
+    if string.byte_len(body) == 0 {
+        return None
+    }
+    let mut out: List[u64] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(body, at, ",") {
+        at = next
+        let (a, b) = match string.split_once(part, "-") {
+            Some((x, y)) => (string.from(x), string.from(y)),
+            None => (string.from(part), string.from(part)),
+        }
+        let Some(lo) = dec(a) else {
+            return None
+        }
+        let Some(hi) = dec(b) else {
+            return None
+        }
+        if hi < lo || hi >= CPUS_MAX {
+            return None
+        }
+        if !list.is_empty(out) && lo <= out[list.len(out) - 1] {
+            return None
+        }
+        for c in lo .. hi + 1 {
+            list.push(mut out, c)
+        }
+    }
+    Some(out)
+}
+
+/// The frequency policy a window's clock depends on, as the cpufreq driver exposes it. A
+/// field is None where the driver has no such control. A per-CPU value that differs
+/// between CPUs is its distinct values in order, joined by commas. turbo is whether the
+/// CPUs may run above nominal; nominal_khz is the clock ref-cycles counts at.
+pub type Clocking: key {
+    governor: Option[String],
+    epp: Option[String],
+    turbo: Option[bool],
+    nominal_khz: Option[u64]
+}
+
+/// The distinct values, in order, joined by commas; None when there are none.
+pub fn agreed(values: List[String]) -> Option[String] {
+    let mut xs = clone(values)
+    list.sort_ordered(mut xs)
+    let mut out = string.new()
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 && xs[i] == xs[i - 1] {
+            continue
+        }
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, xs[i])
+    }
+    if list.is_empty(xs) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Everything a window's validity depends on that the host itself reports.
 pub type Identity: key {
     host: String,
     kernel: String,
     boot: String,
     cpu: Cpu,
+    topology: Topology,
+    clocking: Clocking,
     paranoid: i64,
     environment: String
 }
 
+/// The counters a host's PMU offers.
+pub fn pmu(id: Identity) -> counters.Pmu {
+    if id.cpu.vendor != "GenuineIntel" {
+        return Portable
+    }
+    match id.topology {
+        Uniform => Intel,
+        Hybrid(_, _) => IntelHybrid,
+    }
+}
+
 /// The first identity field that changed between plan and measurement, if any.
 pub fn drift(planned: Identity, now: Identity) -> Option[String] {
+    let a = clone(planned.clocking)
+    let b = clone(now.clocking)
     let fields: List[
         (String, bool),
     ] = [
         ("host", planned.host == now.host),
         ("kernel", planned.kernel == now.kernel),
         ("boot", planned.boot == now.boot),
+        ("microcode", planned.cpu.microcode == now.cpu.microcode),
         ("cpu", planned.cpu == now.cpu),
+        ("topology", planned.topology == now.topology),
+        ("governor", a.governor == b.governor),
+        ("epp", a.epp == b.epp),
+        ("turbo", a.turbo == b.turbo),
+        ("nominal_khz", a.nominal_khz == b.nominal_khz),
         ("paranoid", planned.paranoid == now.paranoid),
         ("environment", planned.environment == now.environment),
     ]
@@ -258,6 +369,16 @@ fn read(proc: Dir, p: String) -> Result[String, MachineError] waits {
     }
 }
 
+/// The file's text, or None when it does not exist.
+fn read_opt(d: Dir, p: String) -> Result[Option[String], MachineError] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(d, mut out, p, PROC_BYTES_MAX) {
+        Ok(()) => Ok(Some(take out)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error(Unreadable(clone(p))),
+    }
+}
+
 fn line_of(p: String, text: String) -> Result[String, MachineError] {
     let Some(v) = string.strip_suffix(text, "\n") else {
         return Error(Malformed(clone(p)))
@@ -268,8 +389,123 @@ fn line_of(p: String, text: String) -> Result[String, MachineError] {
     Ok(string.from(v))
 }
 
-/// Reads the host's identity from a read-only /proc grant and the declared environment.
-pub fn read_identity(proc: Dir, environment: String) -> Result[Identity, MachineError] waits {
+fn count_line(p: String, text: String) -> Result[u64, MachineError] {
+    match dec(line_of(p, text)?) {
+        Some(n) => Ok(n),
+        None => Error(Malformed(clone(p))),
+    }
+}
+
+fn cpulist_at(sys: Dir, p: String) -> Result[Option[List[u64]], MachineError] waits {
+    let Some(text) = read_opt(sys, p)? else {
+        return Ok(None)
+    }
+    match parse_cpulist(text) {
+        Some(cs) => Ok(Some(cs)),
+        None => Error(Malformed(clone(p))),
+    }
+}
+
+/// Reads the core-type split from a read-only /sys grant.
+pub fn read_topology(sys: Dir) -> Result[Topology, MachineError] waits {
+    let p = cpulist_at(sys, "devices/cpu_core/cpus")?
+    let e = cpulist_at(sys, "devices/cpu_atom/cpus")?
+    match (p, e) {
+        (None, None) => Ok(Uniform),
+        (Some(ps), Some(es)) => Ok(Hybrid(ps, es)),
+        (Some(_), None) => Error(Malformed(string.from("devices/cpu_atom/cpus"))),
+        (None, Some(_)) => Error(Malformed(string.from("devices/cpu_core/cpus"))),
+    }
+}
+
+fn cpu_dir(n: u64) -> String {
+    "devices/system/cpu/cpu\(n)"
+}
+
+fn per_cpu(sys: Dir, logical: u64, leaf: String) -> Result[Option[String], MachineError] waits {
+    let mut values: List[String] = list.new()
+    for n in 0u64 .. logical {
+        let p = "\(cpu_dir(n))/\(leaf)"
+        if let Some(text) = read_opt(sys, p)? {
+            list.push(mut values, line_of(p, text)?)
+        }
+    }
+    Ok(agreed(values))
+}
+
+fn flag_at(sys: Dir, p: String) -> Result[Option[bool], MachineError] waits {
+    let Some(text) = read_opt(sys, p)? else {
+        return Ok(None)
+    }
+    match count_line(p, text)? {
+        0u64 => Ok(Some(false)),
+        1u64 => Ok(Some(true)),
+        _ => Error(Malformed(clone(p))),
+    }
+}
+
+/// Reads the frequency policy of CPUs 0 to logical from a read-only /sys grant. The
+/// nominal clock is the first P-core's base frequency on a hybrid host.
+pub fn read_clocking(sys: Dir, logical: u64, t: Topology) -> Result[Clocking, MachineError] waits {
+    let turbo = match flag_at(sys, "devices/system/cpu/intel_pstate/no_turbo")? {
+        Some(no) => Some(!no),
+        None => flag_at(sys, "devices/system/cpu/cpufreq/boost")?,
+    }
+    let first = match t {
+        Hybrid(ps, _) => if list.is_empty(ps) {
+            0u64
+        } else {
+            ps[0]
+        },
+        Uniform => 0u64,
+    }
+    let base = "\(cpu_dir(first))/cpufreq/base_frequency"
+    let nominal_khz = match read_opt(sys, base)? {
+        Some(text) => Some(count_line(base, text)?),
+        None => None,
+    }
+    Ok(Clocking(
+        governor: per_cpu(sys, logical, "cpufreq/scaling_governor")?,
+        epp: per_cpu(sys, logical, "cpufreq/energy_performance_preference")?,
+        turbo: turbo,
+        nominal_khz: nominal_khz,
+    ))
+}
+
+/// The sum of CPUs 0 to logical's core and package thermal throttle counts, read before and
+/// after a window; their difference is the window's throttle delta. None where the host
+/// exposes no thermal_throttle counts (AMD). A host that exposes them for some CPUs only
+/// is malformed.
+pub fn read_throttle(sys: Dir, logical: u64) -> Result[Option[u64], MachineError] waits {
+    let mut total = 0u64
+    let mut seen = 0u64
+    let mut files = 0u64
+    for n in 0u64 .. logical {
+        for leaf in ["core_throttle_count", "package_throttle_count"] {
+            files += 1
+            let p = "\(cpu_dir(n))/thermal_throttle/\(leaf)"
+            if let Some(text) = read_opt(sys, p)? {
+                seen += 1
+                total = int.saturating_add(total, count_line(p, text)?)
+            }
+        }
+    }
+    if seen == 0 {
+        return Ok(None)
+    }
+    if seen != files {
+        return Error(Malformed(string.from("devices/system/cpu/*/thermal_throttle")))
+    }
+    Ok(Some(total))
+}
+
+/// Reads the host's identity from read-only /proc and /sys grants and the declared
+/// environment.
+pub fn read_identity(
+    proc: Dir,
+    sys: Dir,
+    environment: String,
+) -> Result[Identity, MachineError] waits {
     let host = line_of("sys/kernel/hostname", read(proc, "sys/kernel/hostname")?)?
     let kernel = line_of("sys/kernel/osrelease", read(proc, "sys/kernel/osrelease")?)?
     let Some(boot) = parse_boot_id(read(proc, "sys/kernel/random/boot_id")?) else {
@@ -284,11 +520,15 @@ pub fn read_identity(proc: Dir, environment: String) -> Result[Identity, Machine
         Refused(n) => n,
         Unreadable => return Error(Malformed(string.from("sys/kernel/perf_event_paranoid"))),
     }
+    let topology = read_topology(sys)?
+    let clocking = read_clocking(sys, cpu.logical, topology)?
     Ok(Identity(
         host: host,
         kernel: kernel,
         boot: boot,
         cpu: cpu,
+        topology: topology,
+        clocking: clocking,
         paranoid: paranoid,
         environment: clone(environment),
     ))
