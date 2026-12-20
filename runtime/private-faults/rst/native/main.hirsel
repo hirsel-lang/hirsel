@@ -1,0 +1,321 @@
+// Private test executable. The upstream relay chooses the byte boundary.
+const manual: Inline[u64, 1] = [0x6c61756e616d]
+
+const once: Inline[u64, 1] = [0x65636e6f]
+
+const always: Inline[u64, 1] = [0x737961776c61]
+
+const armed_line: Inline[u64, 1] = [0x0a44454d5241]
+
+type Platform {
+    family: u64,
+    nonblock: i32,
+    again: u64,
+    in_progress: u64,
+    level: i32,
+    linger: i32
+}
+
+@private_kernel
+fn port_number(p: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut port = 0
+    while i < 5 && rt.load8(p + i) - 48 < 10 {
+        port = port * 10 + rt.load8(p + i) - 48
+        i = i + 1
+    }
+    if rt.load8(p + i) == 0 && port <= 65535 {
+        port
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn loopback(addr: u64, port: u64) noalloc {
+    rt.zero(addr, 16)
+    let os = platform()
+    rt.store16(addr, os.family)
+    rt.store8(addr + 2, port >> 8)
+    rt.store8(addr + 3, port)
+    rt.store32(addr + 4, 0x0100007f)
+}
+
+@private_kernel
+fn ready(fd: i32, addr: u64) -> bool noalloc {
+    let line = rt.stack_alloc(16, 8)
+    rt.store32(line, 16)
+    let ok = c.getsockname(fd, addr, line) == 0i32
+    let mut port = rt.load8(addr + 2) * 256 + rt.load8(addr + 3)
+    rt.store64(line, 0x205944414552)
+    let places = [10000, 1000, 100, 10, 1]
+    let mut i = 0
+    let mut n = 6
+    while i < 5 {
+        let mut digit = 0
+        while port >= places[i] {
+            port = port - places[i]
+            digit = digit + 1
+        }
+        if n != 6 || digit != 0 {
+            rt.store8(line + n, 48 + digit)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    rt.store8(line + n, 10)
+    ok && n > 6 && c.write(1i32, line, n + 1) == rt.i64(n + 1)
+}
+
+@private_kernel
+fn nonblocking(fd: i32) -> bool noalloc {
+    let os = platform()
+    c.fcntl(fd, 4i32, os.nonblock) == 0i32
+}
+
+@private_kernel
+fn watch(row: u64, fd: i32, events: u64) noalloc {
+    rt.store32(
+        row,
+        if events == 0 {
+            -1i32
+        } else {
+            fd
+        },
+    )
+    rt.store32(row + 4, events)
+}
+
+@private_kernel
+fn retry() -> bool noalloc {
+    let code = rt.errno()
+    let os = platform()
+    code == 4 || code == os.again
+}
+
+@private_kernel
+fn start(up: i32, origin: u64) -> bool noalloc {
+    let addr = rt.stack_alloc(16, 8)
+    loopback(addr, origin)
+    let os = platform()
+    nonblocking(up) && (c.connect(up, addr, 16u32) == 0i32 || rt.errno() == os.in_progress)
+}
+
+// Each direction has one buffer. Never read past a partially sent chunk.
+// Consequently an upstream EOF is seen only after the last write succeeds.
+type Flow {
+    data: u64,
+    offset: u64,
+    count: u64,
+    eof: bool
+}
+
+@private_kernel
+fn interest(input: u64, output: u64) -> u64 noalloc {
+    let src = rt.borrow(Flow, input)
+    let dst = rt.borrow(Flow, output)
+    let read = if !src.eof && src.count == 0 {
+        1
+    } else {
+        0
+    }
+    if dst.count != 0 {
+        read | 4
+    } else {
+        read
+    }
+}
+
+@private_kernel
+fn pump(flow: u64, src: i32, dst: i32, readable: u64, writable: u64) -> bool noalloc {
+    let f = rt.borrow_mut(Flow, flow)
+    let mut ok = true
+    // Include POLLERR, POLLHUP and POLLNVAL so read/write can report the
+    // terminal condition. A hangup can still have buffered bytes to read.
+    let terminal = 8 | 16 | 32
+    if f.count != 0 && (writable & (4 | terminal)) != 0 {
+        let n = c.write(dst, f.data + f.offset, f.count)
+        if n > 0i64 {
+            f.offset = f.offset + rt.u64(n)
+            f.count = f.count - rt.u64(n)
+        } else {
+            ok = n < 0i64 && retry()
+        }
+    } else if !f.eof && f.count == 0 && (readable & (1 | terminal)) != 0 {
+        let n = c.read(src, f.data, 16384)
+        if n > 0i64 {
+            f.offset = 0
+            f.count = rt.u64(n)
+        } else if n == 0i64 {
+            f.eof = true
+        } else {
+            ok = retry()
+        }
+    }
+    ok
+}
+
+// A successful write can leave a tail pending in TCP. An abortive close
+// would discard it. Wait for the peer TCP stack, still honoring stdin EOF.
+@private_kernel
+fn reset(client: i32) -> i32 noalloc {
+    let row = rt.stack_alloc(8, 8)
+    let size = rt.stack_alloc(8, 8)
+    watch(row, 0i32, 1)
+    let mut ok = queued(client, size)
+    let mut control = 0i32
+    while ok && rt.load32(size) != 0 && control == 0i32 {
+        control = c.poll(row, 1u32, 1i32)
+        ok = queued(client, size)
+    }
+    let linger = [1i32, 0i32]
+    let os = platform()
+    if control > 0i32 && c.read(0i32, size, 1) == 0i64 {
+        0i32
+    } else if ok
+        && control == 0i32
+        && c.setsockopt(client, os.level, os.linger, rt.ptr(linger), 8u32) == 0i32 {
+        1i32
+    } else {
+        120i32
+    }
+}
+
+// Return 1 to accept another connection, 0 to stop, 120 on a protocol error.
+@private_kernel
+fn relay(client: i32, up: i32, origin: u64, auto: bool, commands: bool) -> i32 noalloc {
+    let mut request = Flow(data: rt.stack_alloc(16384, 8), offset: 0, count: 0, eof: false)
+    let mut reply = Flow(data: rt.stack_alloc(16384, 8), offset: 0, count: 0, eof: false)
+    let rows = rt.stack_alloc(24, 8)
+    let control = rt.stack_alloc(8, 8)
+    let mut armed = auto
+    let mut writing = true
+    let mut code = if nonblocking(client) && start(up, origin) {
+        1i32
+    } else {
+        120i32
+    }
+    while code == 1i32 && !reply.eof {
+        watch(rows, 0i32, 1)
+        watch(rows + 8, client, interest(rt.ptr(request), rt.ptr(reply)))
+        watch(rows + 16, up, interest(rt.ptr(reply), rt.ptr(request)))
+        if c.poll(rows, 3u32, -1i32) < 0i32 {
+            if rt.errno() != 4 {
+                code = 120i32
+            }
+        } else if rt.load16(rows + 6) != 0 {
+            let n = c.read(0i32, control, 1)
+            if n == 0i64 {
+                code = 0i32
+            } else if n == 1i64
+                && commands
+                && !armed
+                && rt.load8(control) == 82
+                && c.write(1i32, rt.global(armed_line), 6) == 6i64 {
+                armed = true
+            } else {
+                code = 120i32
+            }
+        } else {
+            let down = rt.load16(rows + 14)
+            let back = rt.load16(rows + 22)
+            if !pump(rt.ptr(reply), up, client, back, down)
+                || (!reply.eof && !pump(rt.ptr(request), client, up, down, back)) {
+                code = 120i32
+            }
+            if request.eof && writing && !reply.eof {
+                if c.shutdown(up, 1i32) != 0i32 {
+                    code = 120i32
+                }
+                writing = false
+            }
+        }
+    }
+    if code == 1i32 && armed {
+        reset(client)
+    } else {
+        code
+    }
+}
+
+@private_kernel
+fn serve(fd: i32, origin: u64, mode: u64) -> i32 noalloc {
+    let addr = rt.stack_alloc(16, 8)
+    let rows = rt.stack_alloc(16, 8)
+    loopback(addr, 0)
+    let mut code = if nonblocking(fd)
+        && c.bind(fd, addr, 16u32) == 0i32
+        && c.listen(fd, 16i32) == 0i32
+        && ready(fd, addr) {
+        1i32
+    } else {
+        120i32
+    }
+    let mut first = true
+    while code == 1i32 {
+        watch(rows, 0i32, 1)
+        watch(rows + 8, fd, 1)
+        if c.poll(rows, 2u32, -1i32) < 0i32 {
+            if rt.errno() != 4 {
+                code = 120i32
+            }
+        } else if rt.load16(rows + 6) != 0 {
+            code = if c.read(0i32, addr, 1) == 0i64 {
+                0i32
+            } else {
+                120i32
+            }
+        } else {
+            let client = c.accept(fd, 0, 0)
+            if client < 0i32 {
+                if !retry() {
+                    code = 120i32
+                }
+            } else {
+                let up = c.socket(2i32, 1i32, 0i32)
+                if up < 0i32 {
+                    code = 120i32
+                } else {
+                    code = relay(client, up, origin, mode == 2 || (first && mode == 1), mode == 0)
+                    first = false
+                }
+                let closed = c.close(client)
+                if up >= 0i32 {
+                    let finished = c.close(up)
+                }
+            }
+        }
+    }
+    code
+}
+
+@private_kernel
+pub fn hirsel_core_fault_rst(argc: i32, argv: u64) -> i32 noalloc {
+    let mut status = 64i32
+    if argc == 3i32 {
+        let port = port_number(rt.load64(argv + 8))
+        let arg = rt.load64(argv + 16)
+        let mode = if c.strcmp(arg, rt.global(manual)) == 0i32 {
+            0
+        } else if c.strcmp(arg, rt.global(once)) == 0i32 {
+            1
+        } else if c.strcmp(arg, rt.global(always)) == 0i32 {
+            2
+        } else {
+            3
+        }
+        if port > 0 && mode < 3 {
+            let ignored = c.signal(13i32, 1)
+            let fd = c.socket(2i32, 1i32, 0i32)
+            status = if fd < 0i32 {
+                120i32
+            } else {
+                serve(fd, port, mode)
+            }
+            if fd >= 0i32 {
+                let closed = c.close(fd)
+            }
+        }
+    }
+    status
+}

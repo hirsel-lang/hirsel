@@ -1,0 +1,116 @@
+// The same checked controller drives a native proxy or an ARM64 guest.
+fn read(mut rx: ReadHalf, size: u64) -> Bytes waits {
+    let mut data: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut rx, mut data, size, Never)))
+    take data
+}
+
+fn address(mut rx: ReadHalf) -> Addr waits {
+    assert(read(mut rx, 6) == b"READY ")
+    let mut port = 0u64
+    loop {
+        let digit = read(mut rx, 1)[0]
+        if digit == 10 {
+            break
+        }
+        assert(digit >= 48 && digit <= 57)
+        port = port * 10 + int.widen(digit) - 48
+        assert(port <= 65535)
+    }
+    assert(port != 0)
+    net.localhost(int.narrow(port))
+}
+
+fn exchange(
+    n: Net,
+    mut origin: Listener,
+    addr: Addr,
+    mut tx: WriteHalf,
+    mut rx: ReadHalf,
+    arm: bool,
+    reset: bool,
+) waits {
+    let (cr, cw) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut reader = take cr
+    let mut writer = take cw
+    let (conn, _) = result.unwrap(host.accept(mut origin, Never))
+    let (sr, sw) = net.split(take conn)
+    let mut request = take sr
+    let mut response = take sw
+    result.unwrap(std.net.send_all(mut writer, b"request", b"", Never))
+    assert(read(mut request, 7) == b"request")
+    // Cross several buffers, then truncate a declared eight-byte record at four.
+    let mut prefix: Bytes = []
+    for i in 0u64 .. 65539 {
+        list.push(mut prefix, int.truncate(i % 251))
+    }
+    list.append(mut prefix, b"\x17\x03\x03\x00\x08")
+    result.unwrap(std.net.send_all(mut response, prefix, b"tail", Never))
+    if arm {
+        result.unwrap(std.net.send_all(mut tx, b"R", b"", Never))
+        assert(read(mut rx, 6) == b"ARMED\n")
+    }
+    let _ = take response
+    let _ = take request
+    assert(read(mut reader, list.len(prefix)) == prefix)
+    assert(read(mut reader, 4) == b"tail")
+    let mut end: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut reader, mut end, 1, Never) {
+        Error(Reset) => assert(reset),
+        Ok(0) => assert(!reset),
+        _ => fail("expected reset or FIN after exact prefix"),
+    }
+}
+
+fn run(e: Exec, n: Net, arm64: bool, mode: String) waits {
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+    let mut origin = take listener
+    let mut words: List[Bytes] = []
+    if arm64 {
+        words = [b"-L", b"/usr/aarch64-linux-gnu", b"./rst-arm"]
+    }
+    list.push(mut words, string.into_bytes("\(addr.port)"))
+    list.push(mut words, clone(string.as_bytes(mode)))
+    let launch = Launch(
+        program: "rst",
+        args: take words,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), Some(take errors)),
+    ) = exec.spawn(e, launch) else {
+        fail("could not launch reset proxy")
+    }
+    let mut p = take child
+    let mut tx = take input
+    let mut rx = take output
+    let mut err = take errors
+    let proxy = address(mut rx)
+    for i in 0u64 .. 3 {
+        let arm = mode == "manual" && i == 1
+        let reset = arm || mode == "always" || (mode == "once" && i == 0)
+        exchange(n, mut origin, proxy, mut tx, mut rx, arm, reset)
+    }
+    // EOF must stop both idle and actively forwarding instances.
+    if mode == "manual" {
+        let client = result.unwrap(host.connect(n, proxy, Never))
+        let (peer, _) = result.unwrap(host.accept(mut origin, Never))
+        let _ = take tx
+        let Ok(Exited(0)) = exec.wait(mut p, Never) else {
+            fail("active EOF")
+        }
+        let _ = take peer
+        let _ = take client
+    } else {
+        let _ = take tx
+        let Ok(Exited(0)) = exec.wait(mut p, Never) else {
+            fail("idle EOF")
+        }
+    }
+    let mut end: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut rx, mut end, 1, Never)) == 0)
+    assert(result.unwrap(host.recv_bounded(mut err, mut end, 1, Never)) == 0)
+}

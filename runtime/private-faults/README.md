@@ -91,3 +91,63 @@ and close it. The first 19 stderr bytes are the existing acknowledgement
 (`00 01 07` followed by the first 16 plan bytes). Later stderr bytes are
 diagnostics. Stdout carries fixture output. The [test controller](tests/stdio.hirsel)
 exercises both protocols with bounded fixture output.
+
+## Loopback reset proxy
+
+Launch `rst-proxy <origin-port> manual|once|always` with all three streams
+`Piped`. The proxy prints `READY <port>\n` on stdout and handles one TCP
+connection at a time. Both the ephemeral listener and the upstream destination
+use IPv4 loopback. Point the client at the printed port and run the test
+relay on the origin port. The relay owns record parsing and truncation.
+
+* `manual` starts each connection unarmed. After accepting the upstream
+  connection, send one ASCII `R` on stdin and wait for `ARMED\n` on stdout
+  **before** ending the upstream write half. Omit the command for clean retries.
+* `once` arms the first connection only. `always` arms every connection.
+  Neither mode needs a command.
+
+On upstream EOF, the proxy forwards the entire prefix. Armed connections
+wait for the TCP send queue to empty before `SO_LINGER {1, 0}` and close.
+Unarmed connections close normally. Keep stdin open until the client sees
+the result. Closing stdin stops even an active proxy (exit 0). Invalid
+arguments exit 64. Invalid commands and transport failures exit 120.
+
+Build this private executable separately from the Sim archives. From the
+checkout root on Linux x86-64, use a relative output directory.
+
+```sh
+f=runtime/private-faults
+"$rt_build" --runtime-build --emit=obj "$f/rst" "$f/rst/linux.hirsel" > "$out/rst.o"
+cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_fault_rst "$out/rst.o" -o "$out/rst-proxy"
+chmod 500 "$out/rst-proxy"
+```
+
+For Linux ARM64 add `--target=linux-arm64` and link with `aarch64-linux-gnu-gcc`.
+For Darwin ARM64 use `--target=darwin-arm64` and `rst/darwin.hirsel`, then
+link with `-e _hirsel_core_fault_rst` and libSystem.
+
+The [Exec tests](tests/rst/laws.hirsel) distinguish a reset after the exact
+prefix from clean EOF and check shutdown with and without a live client.
+
+```sh
+mkdir -p "$out/laws"
+cp "$f"/tests/rst/*.hirsel "$out/laws/"
+cp "$f/tests/rst/hirsel.hdata.in" "$out/laws/hirsel.hdata"
+(
+    cd "$out"
+    "$H" lock laws --offline
+    digest=$(sha256sum rst-proxy | cut -c1-64)
+    cat > policy.hdata <<EOF_POLICY
+exec_v1.Policy(profiles: [("rst", Profile(image: "$PWD/rst-proxy", sha256: "$digest",
+    argv0: "rst", args: [[Any, Lit("once")], [Any, Lit("manual")], [Any, Lit("always")]],
+    env: [], dirs: [("work", "$PWD")]))])
+EOF_POLICY
+    "$H" test laws --all --exact local/fault_rst@0/main/native --frozen -j 2 \
+        --store "$store" --grant 'Exec=policy.hdata rst' \
+        --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535'
+)
+```
+
+For the `linux_arm64` selector, place the guest executable at `$out/rst-arm`,
+pin QEMU AArch64 instead and prefix each policy argument list with
+`Lit("-L"), Lit("/usr/aarch64-linux-gnu"), Lit("./rst-arm"),`.
