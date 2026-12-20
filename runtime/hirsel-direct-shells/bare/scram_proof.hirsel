@@ -1,0 +1,111 @@
+// RFC 7677, using the same SHA-256 and HMAC implementation as TLS.
+const scram_client_key: Inline[u64,2] = [0x4b20746e65696c43, 0x7965]
+const scram_server_key: Inline[u64,2] = [0x4b20726576726553, 0x7965]
+
+@private_kernel
+fn scram_xor(dst: u64, src: u64) noalloc {
+    let mut i = 0
+    while i < 32 {
+        rt.store64(dst + i, rt.load64(dst + i) ^ rt.load64(src + i))
+        i = i + 8
+    }
+}
+
+// PBKDF2-HMAC-SHA256 with a single 32-byte output block. Reduce a long
+// HMAC key once, before the peer-selected iteration loop.
+@private_kernel
+fn scram_hi(password: u64, len: u64, salt: u64, n: u64, rounds: u64, out: u64) -> bool noalloc {
+    let key = rt.stack_alloc(64, 8)
+    let u = key + 32
+    let mut ok = true
+    if len > 64 { ok = hash_bytes(32, password, len, key) }
+    let p = if len > 64 { key } else { password }
+    let size = if len > 64 { 32 } else { len }
+    big_endian(salt + n, 4, 1)
+    ok = ok && hmac(32, p, size, salt, n + 4, u)
+    rt.copy(out, u, 32)
+    let mut i = 1
+    while ok && i < rounds {
+        ok = hmac(32, p, size, u, 32, u)
+        scram_xor(out, u)
+        i = i + 1
+    }
+    rt.wipe(key, 64)
+    ok
+}
+
+@private_kernel
+fn scram_password(secret: u64, salt: u64, n: u64, rounds: u64, out: u64) -> bool noalloc {
+    let p = material(secret)
+    let len = rt.load64(secret + 24)
+    let mut i = 0
+    while i < len && rt.load8(p + i) < 128 { i = i + 1 }
+    let count = if i == len { 0 } else { prep_expand(p, len, 0) }
+    let scratch = if count == 0 { 0 } else { c.calloc(count, 8) }
+    let mut ok = count == 0 || scratch != 0
+    let text = scratch + 4 * count
+    let mut size = 0
+    if scratch != 0 {
+        ok = prep_expand(p, len, scratch) == count
+        if ok { size = prep_normalize(scratch, count, text) }
+    }
+    ok = ok && scram_hi(if size == 0 { p } else { text }, if size == 0 { len } else { size }, salt, n, rounds, out)
+    if scratch != 0 {
+        rt.wipe(scratch, count * 8)
+        c_void.free(scratch)
+    }
+    ok
+}
+
+// Reuse the authentication-message buffer for salt || INT(1) first.
+@private_kernel
+fn scram_derive(ptr: u64, secret: u64, msg: u64, auth: u64, signature: u64) -> bool noalloc {
+    let t = rt.borrow(ScramTranscript, ptr)
+    let salted = rt.stack_alloc(216, 8)
+    let client = salted + 32
+    let stored = client + 32
+    let server = stored + 32
+    let proof = server + 32
+    let gs2 = proof + 32
+    let n = scram_salt(t.salt, t.salt_len, auth)
+    let mut ok = scram_password(secret, auth, n, t.rounds, salted)
+        && hmac(32, salted, 32, rt.global(scram_client_key), 10, client)
+        && hash_bytes(32, client, 32, stored)
+        && hmac(32, salted, 32, rt.global(scram_server_key), 10, server)
+    rt.copy(gs2, t.client, t.header)
+    if t.binding != 0 { rt.copy(gs2 + t.header, t.binding, 32) }
+    rt.store16(msg, 0x3d63)
+    scram_base64(gs2, if t.binding == 0 { 3 } else { 56 }, msg + 2)
+    let end = msg + t.final_len - 47
+    let r = end - t.nonce_len
+    rt.store16(r - 3, 0x722c)
+    rt.store8(r - 1, 61)
+    rt.copy(r, t.server + 2, t.nonce_len)
+    rt.copy(auth, t.client + t.header, t.bare_len)
+    let q = auth + t.bare_len + 1
+    rt.store8(q - 1, 44)
+    rt.copy(q, t.server, t.server_len)
+    rt.store8(q + t.server_len, 44)
+    rt.copy(q + t.server_len + 1, msg, t.final_len - 47)
+    let len = t.bare_len + t.server_len + 2 + t.final_len - 47
+    ok = ok && hmac(32, stored, 32, auth, len, proof) && hmac(32, server, 32, auth, len, signature)
+    if ok {
+        scram_xor(proof, client)
+        rt.store16(end, 0x702c)
+        rt.store8(end + 2, 61)
+        scram_base64(proof, 32, end + 3)
+    }
+    rt.wipe(salted, 216)
+    ok
+}
+
+@private_kernel
+fn scram_verify(signature: u64, final: u64) -> bool noalloc {
+    let p = rt.load64(final)
+    let n = rt.load64(final + 8)
+    let decoded = rt.stack_alloc(40, 8)
+    let valid = n >= 46 && rt.load16(p) == 0x3d76 && scram_extensions(p + 46, p + n)
+        && scram_salt(p + 2, 44, decoded) == 32 && equal_tag(decoded, signature, 32)
+    rt.wipe(decoded, 40)
+    valid
+}

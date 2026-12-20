@@ -180,6 +180,26 @@ pointers. TLS keys are borrowed Secret designations.
 | 234 | 5 | ML-KEM-1024 Decaps | dk* (3168), ct* (1568), key_out* (32) | 1 on success | 0 |
 | 236 | 0 | argon2.id | password*, salt*, key*, data*, memory_kib, passes, lanes, len, out* | 0 or requested | 0 or available |
 | 237 | 0 | secret.agree | peer* (32), uses* | Secret handle or requested bytes | available bytes on Capacity |
+| 238 | 0 | scram_sha256 | key, secret, client_first*, server_first*, before*, after*, kind, clock, deadline | owning Scram | 0 |
+| 238 | 1 | scram_final_len | key, client_first*, server_first* | client-final byte length | 0 |
+| 238 | 2 | scram_verify | server_final* | 1 valid, 0 invalid | 0 |
+| 238 | 3 | scram_close | 0 | 0 | 0 |
+
+The global function `hirsel_core_scram_io` marks support for op 238 (TLS-6).
+Modes 0 and 1 require a zero handle and a verified TLS write half as
+`key`. Mode 0 checks the Secret's `tls_send` policy, charges the iteration
+count in steps, admits 32 bytes and sends the framed proof with the
+ordinary TLS deadline. Served streams allow only sealed secrets and
+offer each remaining suffix as a Send prefix with an empty tail. They
+have no channel binding. Live clients use the verified leaf's RFC 5929
+digest when available. Mode 1 excludes framing and needs no Secret.
+Modes 2 and 3 consume the Scram handle. The signature is wiped and
+refunded on either verdict, close, failed send or run exit.
+
+The error tags are 1 Denied, 2 Transcript, 3 Iterations, 4 Binding,
+5 Net and 6 Capacity. Net preserves the code in the high 32 bits and
+returns the network tag in `written`. Capacity returns requested bytes
+in `value` and available bytes in `written`. Cancellation uses `status`.
 
 The global ELF function `hirsel_core_argon2id` marks support for op 236.
 Only `out*` is mutable. Its spare space must be disjoint from the inputs.

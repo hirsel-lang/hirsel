@@ -1,0 +1,169 @@
+// TLS-6. All spans borrow the original messages, including extensions.
+struct ScramTranscript {
+    client: u64, header: u64, bare_len: u64, server: u64, server_len: u64,
+    nonce_len: u64, salt: u64, salt_len: u64, rounds: u64, binding: u64, final_len: u64
+}
+
+// p=tls-server-end-point,,
+const scram_bound: Inline[u64,3] = [0x65732d736c743d70, 0x646e652d72657672, 0x2c2c746e696f702d]
+
+@private_kernel
+fn scram_alpha(b: u64) -> bool noalloc {
+    (b | 32) >= 97 && (b | 32) <= 122
+}
+
+@private_kernel
+fn scram_comma(p: u64, end: u64) -> u64 noalloc {
+    let mut i = p
+    while i < end && rt.load8(i) != 44 { i = i + 1 }
+    i
+}
+
+@private_kernel
+fn scram_text(p: u64, end: u64, name: bool) -> bool noalloc {
+    let mut i = p
+    let mut ok = true
+    while ok && i < end {
+        let d = prep_decode(i, end - i)
+        ok = (d & 0xffffffff) != 0
+        if name && rt.load8(i) == 61 {
+            ok = end - i >= 3 && (rt.load16(i + 1) == 0x4332 || rt.load16(i + 1) == 0x4433)
+        }
+        i = i + (d >> 32)
+    }
+    ok
+}
+
+@private_kernel
+fn scram_extensions(p: u64, end: u64) -> bool noalloc {
+    let mut i = p
+    let mut ok = true
+    while ok && i < end {
+        let next = scram_comma(i + 1, end)
+        ok = rt.load8(i) == 44 && next - i >= 4 && scram_alpha(rt.load8(i + 1))
+            && rt.load8(i + 2) == 61 && scram_text(i + 3, next, false)
+        i = next
+    }
+    ok
+}
+
+@private_kernel
+fn scram_nonce(p: u64, end: u64) -> bool noalloc {
+    let mut i = p
+    while i < end && rt.load8(i) >= 33 && rt.load8(i) <= 126 && rt.load8(i) != 44 { i = i + 1 }
+    i == end && p < end
+}
+
+@private_kernel
+fn scram_header(p: u64, end: u64) -> bool noalloc {
+    let mut ok = end == p + 1 && (rt.load8(p) == 110 || rt.load8(p) == 121)
+    if end > p + 2 && rt.load16(p) == 0x3d70 {
+        let mut i = p + 2
+        ok = true
+        while ok && i < end {
+            let b = rt.load8(i)
+            ok = scram_alpha(b) || (b >= 48 && b <= 57) || b == 46 || b == 45
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn scram_base64(p: u64, n: u64, out: u64) noalloc {
+    let mut i = 0
+    let mut bits = 0
+    let mut carry = 0
+    let mut pos = 0
+    while i < n {
+        carry = (carry << 8) | rt.load8(p + i)
+        bits = bits + 8
+        while bits >= 6 {
+            bits = bits - 6
+            pos = tls_byte(out, pos, rt.load8(rt.global(tls_base64) + ((carry >> bits) & 63)))
+        }
+        i = i + 1
+    }
+    if bits > 0 {
+        pos = tls_byte(out, pos, rt.load8(rt.global(tls_base64) + ((carry << (6 - bits)) & 63)))
+        while (pos & 3) != 0 { pos = tls_byte(out, pos, 61) }
+    }
+}
+
+// Decode only canonical padded standard base64. Zero also rejects empty salts.
+@private_kernel
+fn scram_salt(p: u64, n: u64, out: u64) -> u64 noalloc {
+    let mut ok = n >= 4 && (n & 3) == 0
+    let mut i = 0
+    let mut bits = 0
+    let mut carry = 0
+    let mut pos = 0
+    while ok && i < n && rt.load8(p + i) != 61 {
+        let b = rt.load8(p + i)
+        let v = if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 { b - 71 }
+            else if b >= 48 && b <= 57 { b + 4 } else if b == 43 { 62 } else if b == 47 { 63 } else { 64 }
+        ok = v < 64
+        carry = (carry << 6) | v
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            pos = tls_byte(out, pos, carry >> bits)
+        }
+        i = i + 1
+    }
+    if ok && n - i <= 2 && (n - i != 2 || rt.load8(p + i + 1) == 61)
+        && (carry & ((1 << bits) - 1)) == 0 { pos } else { 0 }
+}
+
+@private_kernel
+fn scram_parse(ptr: u64, client: u64, server: u64, binding: u64) -> u64 noalloc {
+    let t = rt.borrow_mut(ScramTranscript, ptr)
+    let p = rt.load64(client)
+    let end = p + rt.load64(client + 8)
+    let flag = scram_comma(p, end)
+    let bare = flag + 2
+    let name = scram_comma(bare + 2, end)
+    let nonce = name + 3
+    let q = rt.load64(server)
+    let last = q + rt.load64(server + 8)
+    let r = scram_comma(q + 2, last)
+    let salt = r + 3
+    let s = scram_comma(salt, last)
+    let count = s + 3
+    let ext = scram_comma(count, last)
+    let mut ok = scram_header(p, flag) && bare + 2 <= end && rt.load8(flag + 1) == 44
+        && rt.load16(bare) == 0x3d6e && nonce < end && scram_text(bare + 2, name, true)
+        && rt.load16(name + 1) == 0x3d72 && scram_nonce(nonce, end)
+        && count < last && rt.load16(q) == 0x3d72 && scram_nonce(q + 2, r)
+        && r - (q + 2) > end - nonce && same(q + 2, nonce, end - nonce)
+        && rt.load16(r + 1) == 0x3d73 && scram_salt(salt, s - salt, 0) != 0
+        && rt.load16(s + 1) == 0x3d69 && ext > count && ext - count <= 10
+        && (ext == count + 1 || rt.load8(count) != 48) && scram_extensions(ext, last)
+    let mut rounds = 0
+    let mut i = count
+    while ok && i < ext {
+        let digit = rt.load8(i)
+        ok = digit >= 48 && digit <= 57
+        if ok { rounds = rounds * 10 + (digit - 48) }
+        i = i + 1
+    }
+    let bound = flag != p + 1
+    if !ok { 2 }
+    else if rounds < 4096 || rounds > 1000000 { 3 }
+    else if bound && (binding == 0 || bare - p != 24 || !same(p, rt.global(scram_bound), 24)) { 4 }
+    else {
+        t.client = p
+        t.header = bare - p
+        t.bare_len = end - bare
+        t.server = q
+        t.server_len = last - q
+        t.nonce_len = r - (q + 2)
+        t.salt = salt
+        t.salt_len = s - salt
+        t.rounds = rounds
+        t.binding = if bound { binding } else { 0 }
+        // c=, base64(3 or 24+32), ,r=, nonce, ,p=, base64(32).
+        t.final_len = 52 + (if bound { 76 } else { 4 }) + t.nonce_len
+        0
+    }
+}

@@ -40,7 +40,7 @@ static void send_text(Word ctx, Word w, char *msg) {
 }
 
 static void receive(Word ctx, Word r, char *msg) {
-    char data[100];
+    char data[160];
     Buffer b = {data, 0, sizeof data};
     while (b.len < strlen(msg)) assert(ok(hirsel_core_host_recv_bounded(ctx, r, &b, 3, 0,0,0,0)));
     assert(b.len == strlen(msg) && !memcmp(data, msg, b.len));
@@ -80,6 +80,23 @@ static Word profile(int test) {
 static Buffer chain, roots, private_key;
 static int scenario;
 
+// RFC 5929 binding to SHA-256(server/alpha.der), password "pencil".
+#define BOUND_FINAL "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsizERz8gcYzxR5CAADP5l+VZaXoSZazlL/BQOyhmbxlI=" \
+                    ",r=AB,p=7m3oXsHyiqKXoHGMqX8nw4IyB6LjJutvXw2ogPvwIZk="
+
+static void bound_scram(Word ctx, Word w) {
+    Buffer a = text("p=tls-server-end-point,,n=,r=A"), b = text("r=AB,s=c2FsdA==,i=4096");
+    Word lengths[] = {w, (Word)&a, (Word)&b};
+    assert(ok(hirsel_core_host_io(ctx, 238, 0, lengths, 1, 0)) == strlen(BOUND_FINAL));
+    Word secret = seal(ctx, text("pencil"), "tls_send(alpha.test)");
+    Buffer empty = {0}, final = text("v=ez190Wxnpg83knwAZV4+wk2CS3ZFsktnrK1pGZaSL7o=");
+    Word args[] = {w, secret, (Word)&a, (Word)&b, (Word)&empty, (Word)&empty, 0,0,0};
+    Word handle = ok(hirsel_core_host_io(ctx, 238, 0, args, 0, 0));
+    hirsel_core_secret_drop(ctx, secret);
+    Word verify[] = {(Word)&final};
+    assert(ok(hirsel_core_host_io(ctx, 238, handle, verify, 2, 0)) == 1);
+}
+
 static uint8_t serve(Word ctx, Word *result, Word *arg) {
     Address a = hirsel_core_host_accept(ctx, *arg, 0,0,0,0);
     assert(!a.status && !a.error);
@@ -114,6 +131,7 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
     receive(ctx, ok(halves), "ping");
     receive(ctx, halves.value, "20:14:a b|a+b|YSBiXAo=\\\\\\n");
+    if (scenario == PLAIN) receive(ctx, halves.value, BOUND_FINAL);
     send_text(ctx, halves.written, "reply");
     hirsel_core_socket_drop(ctx, halves.written);
     hirsel_core_socket_drop(ctx, halves.value);
@@ -142,6 +160,7 @@ static void client(Word ctx, uint16_t port) {
     Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
     send_text(ctx, halves.written, "ping");
     if (scenario != PRESENT) send_secret(ctx, halves.written);
+    if (scenario == PLAIN) bound_scram(ctx, halves.written);
     receive(ctx, ok(halves), "reply");
     if (scenario == PRESENT) send_text(ctx, halves.written, "done");
     hirsel_core_socket_drop(ctx, halves.written);

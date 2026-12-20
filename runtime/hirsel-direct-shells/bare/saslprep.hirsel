@@ -1,0 +1,187 @@
+// RFC 4013 and PostgreSQL fallback. The scratch area holds a decomposed
+// scalar sequence and a second half for ordering, then for UTF-8 output.
+@private_kernel
+fn prep_lookup(table: u64, n: u64, key: u64, ranges: bool) -> u64 noalloc {
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if rt.load64(table + 8 * mid) >> 21 <= key { lo = mid + 1 }
+        else { hi = mid }
+    }
+    let row = if lo == 0 { 0 } else { rt.load64(table + 8 * (lo - 1)) }
+    if ranges || row >> 21 == key { row & 0x1fffff } else { 0 }
+}
+
+// Return width in the high word and scalar in the low word. Zero is invalid.
+@private_kernel
+fn prep_decode(p: u64, n: u64) -> u64 noalloc {
+    let b = rt.load8(p)
+    let width = if b < 128 { 1 } else if b < 194 || b > 244 { 0 }
+        else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    let mut cp = if width <= 1 { b } else { b & (63 >> (width - 1)) }
+    let mut i = 1
+    let mut ok = width != 0 && width <= n
+    while ok && i < width {
+        let next = rt.load8(p + i)
+        ok = (next & 192) == 128
+        cp = (cp << 6) | (next & 63)
+        i = i + 1
+    }
+    if ok && (width != 3 || cp >= 2048) && (width != 4 || cp >= 65536)
+        && (cp < 0xd800 || cp > 0xdfff) && cp <= 0x10ffff {
+        (width << 32) | cp
+    } else { 0 }
+}
+
+@private_kernel
+fn prep_encode(p: u64, cp: u64) -> u64 noalloc {
+    let n = if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+    let mut i = n - 1
+    let mut v = cp
+    while i != 0 {
+        rt.store8(p + i, 128 | (v & 63))
+        v = v >> 6
+        i = i - 1
+    }
+    rt.store8(p, v | (if n == 1 { 0 } else if n == 2 { 192 } else if n == 3 { 224 } else { 240 }))
+    n
+}
+
+@private_kernel
+fn prep_expand(p: u64, n: u64, out: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut size = 0
+    let mut ok = true
+    while ok && i < n {
+        let d = prep_decode(p + i, n - i)
+        let x = d & 0xffffffff
+        let flags = prep_properties_at(x)
+        ok = d != 0 && (flags & 1) == 0
+        if (flags & 2) == 0 || (flags & 4) != 0 {
+            let cp = if (flags & 4) != 0 { 32 } else { x }
+            let at = out + size * 4
+            if cp >= 0xac00 && cp < 0xd7a4 {
+                let s = cp - 0xac00
+                // Exact quotients by 588 and 28 for the 11172 Hangul syllables.
+                let l = (s * 28533) >> 24
+                let lv = (s * 599187) >> 24
+                let t = s - lv * 28
+                if out != 0 {
+                    rt.store32(at, 0x1100 + l)
+                    rt.store32(at + 4, 0x1161 + (lv - l * 21))
+                    if t != 0 { rt.store32(at + 8, 0x11a7 + t) }
+                }
+                size = size + (if t == 0 { 2 } else { 3 })
+            } else {
+                let map = prep_decompositions_at(cp)
+                let len = if map == 0 { 1 } else { map >> 16 }
+                if out != 0 {
+                    let mut j = 0
+                    while j < len {
+                        let item = rt.global(prep_scalars) + 4 * ((map & 65535) + j)
+                        rt.store32(at + 4 * j, if map == 0 { cp } else { rt.load32(item) })
+                        j = j + 1
+                    }
+                }
+                size = size + len
+            }
+        }
+        i = i + (d >> 32)
+    }
+    if ok { size } else { 0 }
+}
+
+@private_kernel
+fn prep_pair(a: u64, b: u64) -> u64 noalloc {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+    } else if a >= 0xac00 && a < 0xd7a4 && (((a - 0xac00) * 599187) >> 24) * 28 == a - 0xac00 && b > 0x11a7 && b < 0x11c3 {
+        a + b - 0x11a7
+    } else { prep_pairs_at((a << 21) | b) }
+}
+
+// Stable counting sort within each run of combining marks.
+@private_kernel
+fn prep_order(p: u64, n: u64, tmp: u64) noalloc {
+    let bins = rt.stack_alloc(2048, 8)
+    let mut i = 0
+    while i < n {
+        if prep_properties_at(rt.load32(p + i * 4)) >> 8 == 0 { i = i + 1 }
+        else {
+            rt.zero(bins, 2048)
+            let start = i
+            let mut cc = 1
+            while i < n && cc != 0 {
+                cc = prep_properties_at(rt.load32(p + i * 4)) >> 8
+                if cc != 0 {
+                    let bin = bins + cc * 8
+                    rt.store64(bin, rt.load64(bin) + 1)
+                    i = i + 1
+                }
+            }
+            let mut total = 0
+            let mut j = 1
+            while j < 256 {
+                let bin = bins + j * 8
+                let count = rt.load64(bin)
+                rt.store64(bin, total)
+                total = total + count
+                j = j + 1
+            }
+            j = start
+            while j < i {
+                let x = rt.load32(p + j * 4)
+                let bin = bins + (prep_properties_at(x) >> 8) * 8
+                rt.store32(tmp + rt.load64(bin) * 4, x)
+                rt.store64(bin, rt.load64(bin) + 1)
+                j = j + 1
+            }
+            rt.copy(p + start * 4, tmp, total * 4)
+        }
+    }
+    rt.wipe(bins, 2048)
+}
+
+@private_kernel
+fn prep_compose(p: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut start = 0
+    let mut prev = 0
+    let mut size = 0
+    while i < n {
+        let cp = rt.load32(p + i * 4)
+        let cc = prep_properties_at(cp) >> 8
+        let pair = if start != 0 && (prev == 0 || prev < cc) {
+            prep_pair(rt.load32(start), cp)
+        } else { 0 }
+        if pair != 0 { rt.store32(start, pair) }
+        else {
+            if cc == 0 { start = p + size * 4 }
+            rt.store32(p + size * 4, cp)
+            size = size + 1
+            prev = cc
+        }
+        i = i + 1
+    }
+    size
+}
+
+@private_kernel
+fn prep_normalize(p: u64, n: u64, out: u64) -> u64 noalloc {
+    prep_order(p, n, out)
+    let count = prep_compose(p, n)
+    let mut i = 0
+    let mut flags = 0
+    let mut size = 0
+    while i < count {
+        let cp = rt.load32(p + i * 4)
+        flags = flags | prep_properties_at(cp)
+        size = size + prep_encode(out + size, cp)
+        i = i + 1
+    }
+    if (flags & 9) != 0 || ((flags & 16) != 0 && ((flags & 32) != 0
+        || (prep_properties_at(rt.load32(p)) & prep_properties_at(rt.load32(p + 4 * (count - 1))) & 16) == 0)) {
+        0
+    } else { size }
+}

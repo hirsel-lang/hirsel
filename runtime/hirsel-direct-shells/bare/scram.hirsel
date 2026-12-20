@@ -1,0 +1,165 @@
+// TLS-6 uses the ordinary TLS writer and the run's affine registry. Only
+// a verified client write half may receive a proof. Its borrow and the
+// caller's Secret borrow last through issue, including any suspension.
+struct ScramSink {
+    stream: u64, writer: u64, secret: u64, binding: u64, spent: u64
+}
+
+@private_kernel
+fn scram_sink(ctx: u64, key: u64, id: u64, send: bool, sink: u64) -> bool noalloc {
+    let dst = rt.borrow_mut(ScramSink, sink)
+    let cfg = config_of(ctx)
+    let stream = tls_slot(ctx, key, 2)
+    let served = (key & 3) == 2 && key >> 63 != 0 && virtual_row(ctx, key, 2, 2, 0) != 0
+    let mut name = 0
+    let mut size = 0
+    dst.stream = stream
+    dst.binding = 0
+    acquire(cfg)
+    if stream != 0 {
+        let s = rt.borrow(TlsStream, stream)
+        if s.server == 0 {
+            name = stream + rt.offset_of(TlsStream, name)
+            size = s.name_len
+            dst.spent = s.spent
+            if s.bound != 0 { dst.binding = stream + rt.offset_of(TlsStream, binding) }
+        }
+    } else if served {
+        let w = tls_writer(cfg, key - 2)
+        if w != 0 {
+            name = rt.stack_alloc(256, 8)
+            size = resolve_name(w + 72, rt.load64(w + 24) - 16, name)
+            dst.writer = w
+            dst.spent = rt.load64(w + 64)
+        }
+    }
+    let mut ok = size != 0
+    if ok && send {
+        let h = secret_at(cfg, id)
+        ok = h != 0 && (!served || rt.load64(h + 40) == 0)
+            && tls_send_scope(h + 56, rt.load64(h + 48), name, size)
+        dst.secret = h
+    }
+    release(cfg)
+    ok
+}
+
+@private_kernel
+fn scram_send(ctx: u64, args: u64, sink: u64, data: u64, n: u64, site: u64) -> Outcome noalloc {
+    let dst = rt.borrow(ScramSink, sink)
+    let kind = rt.load64(args + 48)
+    let clock = rt.load64(args + 56)
+    let deadline = rt.load64(args + 64)
+    let empty = [0, 0, 0]
+    let mut answer = result(0, 0, 0)
+    if dst.stream != 0 {
+        let io = [ctx, dst.stream, kind, clock, deadline, site, 0, 0]
+        let wire = [data, n, n]
+        answer = tls_secret(rt.ptr(io), rt.ptr(wire), rt.ptr(empty), rt.ptr(empty))
+    } else {
+        let mut i = 0
+        while i < n && answer.status == 0u8 && answer.error == 0 {
+            let head = [data + i, n - i, n - i]
+            answer = hirsel_core_host_send_pair(
+                ctx, rt.load64(args), rt.ptr(head), rt.ptr(empty), rt.u8(kind), clock, deadline, site,
+            )
+            if answer.status == 0u8 && answer.error == 0 {
+                if answer.value == 0 { answer = result(0, 5, 0) }
+                else { i = i + answer.value }
+            }
+        }
+        // A failed served call gives no committed count.
+        if answer.status != 0u8 || answer.error != 0 { rt.store64(dst.writer + 64, 1) }
+    }
+    answer
+}
+
+@private_kernel
+fn scram_issue(ctx: u64, args: u64, sink: u64, ptr: u64, signature: u64, site: u64) -> Outcome noalloc {
+    let dst = rt.borrow(ScramSink, sink)
+    let t = rt.borrow(ScramTranscript, ptr)
+    let before = rt.load64(args + 32)
+    let after = rt.load64(args + 40)
+    let prefix = rt.load64(before + 8)
+    let tail = rt.load64(after + 8)
+    let n = prefix + t.final_len + tail
+    let size = n + t.bare_len + t.server_len + t.final_len + 2
+    let data = c.calloc(1, size)
+    let mut answer = result(0, 13, 0)
+    if data != 0 {
+        if scram_derive(ptr, dst.secret, data + prefix, data + n, signature) {
+            if prefix != 0 { rt.copy(data, rt.load64(before), prefix) }
+            if tail != 0 { rt.copy(data + prefix + t.final_len, rt.load64(after), tail) }
+            answer = scram_send(ctx, args, sink, data, n, site)
+        }
+        rt.wipe(data, size)
+        c_void.free(data)
+    }
+    answer
+}
+
+@private_kernel
+fn scram_start(ctx: u64, args: u64, sink: u64, ptr: u64, site: u64) -> Outcome noalloc {
+    let dst = rt.borrow(ScramSink, sink)
+    let t = rt.borrow(ScramTranscript, ptr)
+    let status = c.hirsel_core_work_steps(ctx, t.rounds, 0, 0, site)
+    if status != 0u8 {
+        Outcome(value: 0, error: 0, written: 0, status: status, kind: 0u8)
+    } else {
+        let a = c.hirsel_core_alloc(ctx, 0, 88, 8, 32, false, 0u8)
+        let p = a.ptr
+        if p == 0 { result(a.requested, 6, a.available) }
+        else {
+            rt.zero(p, 56)
+            rt.store64(p + 16, 22)
+            rt.store64(p + 24, 32)
+            let sent = if dst.spent != 0 { result(0, 5, 0) }
+                else { scram_issue(ctx, args, sink, ptr, p + 56, site) }
+            if sent.status == 0u8 && sent.error == 0 { result(insert(config_of(ctx), p), 0, 0) }
+            else {
+                destroy(p)
+                if sent.status != 0u8 { sent }
+                else { result(0, (sent.error & 0xffffffff00000000) | 5, sent.error & 255) }
+            }
+        }
+    }
+}
+
+@private_kernel
+fn scram_buffer(b: u64) -> bool noalloc {
+    b != 0 && rt.load64(b + 8) <= 0x1fffffffffffffff && (rt.load64(b + 8) == 0 || rt.load64(b) != 0)
+}
+
+@private_kernel
+pub fn hirsel_core_scram_io(ctx: u64, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc {
+    if mode <= 1u8 && handle == 0 && operand != 0 {
+        let send = mode == 0u8
+        let key = rt.load64(operand)
+        let id = if send { rt.load64(operand + 8) } else { 0 }
+        let fields = operand + (if send { 16 } else { 8 })
+        let client = rt.load64(fields)
+        let server = rt.load64(fields + 8)
+        let sink = rt.stack_alloc(bytes[ScramSink], 8)
+        let ptr = rt.stack_alloc(bytes[ScramTranscript], 8)
+        if !scram_sink(ctx, key, id, send, sink) || !scram_buffer(client) || !scram_buffer(server)
+            || (send && (!scram_buffer(rt.load64(operand + 32)) || !scram_buffer(rt.load64(operand + 40))
+                || rt.load64(operand + 48) > 1)) { denied() }
+        else {
+            let dst = rt.borrow(ScramSink, sink)
+            let t = rt.borrow(ScramTranscript, ptr)
+            let error = scram_parse(ptr, client, server, dst.binding)
+            if error != 0 { result(0, error, 0) }
+            else if !send { result(t.final_len, 0, 0) }
+            else { scram_start(ctx, operand, sink, ptr, site) }
+        }
+    } else if mode == 2u8 || (mode == 3u8 && operand == 0) {
+        let p = detach(config_of(ctx), handle, 22)
+        if p == 0 { denied() }
+        else {
+            let valid = mode == 2u8 && operand != 0 && scram_buffer(rt.load64(operand))
+                && scram_verify(p + 56, rt.load64(operand))
+            destroy(p)
+            result(if valid { 1 } else { 0 }, 0, 0)
+        }
+    } else { denied() }
+}
