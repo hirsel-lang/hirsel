@@ -58,9 +58,9 @@ LOCAL_CONFIG = ('# Every action runs on this host (tools/buck2/prepare.py --loca
 NATIVE_HELPERS = ('pack_host', 'hirsel-fault-laws')
 NATIVE_SEEDS = {
     ('linux', 'x86_64'): {
-        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-22e1f2f2/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
-        'archive_sha256': 'd7799502aa38cf92df50cda8c1a94be6c7a1aba6e94146b4d8270ef8656556d1',
-        'executable_sha256': 'a4043883cdd665dc0a3c8024ffffe7099ca1e64961c21c5df58c019dd9f6b3bb',
+        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-6cf9eba5/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
+        'archive_sha256': '0167d9a46d72696096819ae6ab96e6e68882646d94abd1a70c0dc9e4ba65cac6',
+        'executable_sha256': 'de1757f12bca69cfdaa496fbccd5cb1f5f3ed0888beaf28ba940f2bf8a62baa4',
     },
 }
 
