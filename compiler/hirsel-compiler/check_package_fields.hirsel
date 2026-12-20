@@ -482,11 +482,13 @@ const TEST_SEED_NAME: u32 = 2147483648
 
 type CapabilitySite: key = SelectedProgram | CheckProgram | OtherProgram | TestDeclaration
 
-fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, List[DirGrant]), String] {
+fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, List[DirGrant], String), String] {
     let n = source.hcfg.node(doc, id)
     if n.kind != source.hcfg.LIST { return Error("expected capability list") }
     let mut mask = 0u32
     let mut dirs: List[DirGrant] = list.new()
+    let mut net = string.new()
+    let mut supported_net = true
     let mut seen_compiler = false
     let mut seen_tasks = false
     let mut seen_dirs: Map[String, bool] = map.new()
@@ -571,7 +573,12 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
             }
             if cfg_is(doc, v, source.hcfg.CALL, "Net") {
                 if source.hcfg.node(doc, v).count != 1 { return Error("expected Net rule") }
-                check_net_rule(doc, source.hcfg.child(doc, v, 0))?
+                if let Some(rule) = check_net_rule(doc, source.hcfg.child(doc, v, 0))? {
+                    if !string.is_empty(net) { string.push(mut net, ";") }
+                    string.push(mut net, rule)
+                } else {
+                    supported_net = false
+                }
                 mask = mask | NET_USE
                 continue
             }
@@ -592,7 +599,7 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
         if mask & bit != 0 { return Error("duplicate member capability") }
         mask = mask | bit
     }
-    Ok((mask, take dirs))
+    Ok((mask, take dirs, if supported_net { take net } else { "" }))
 }
 
 fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: bool, check_only: bool) -> Result[Option[(List[String], String, u32, List[DirGrant])], String] {
@@ -604,7 +611,7 @@ fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: b
     } else {
         OtherProgram
     }
-    let (grants, take dirs) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, list.new()) }
+    let (grants, take dirs, _) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, list.new(), "") }
     let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
     let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
     Ok(Some((member_module(name)?, take function, grants, take dirs)))
@@ -631,6 +638,7 @@ pub type TestOverride: key {
     name: String,
     limit: Option[u64],
     non_dir: Option[u32],
+    net: String,
     unsupported: bool,
 }
 
@@ -645,22 +653,31 @@ fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: Strin
     for label in ["place_seed", "open_places", "sealed_creds"] {
         if let Some(_) = cfg_option(doc, run, label)? { unsupported = true }
     }
+    let mut net = string.new()
     let mut non_dir: Option[u32] = None
     if let Some(change) = cfg_option(doc, run, "grant_change")? {
         if cfg_is(doc, change, source.hcfg.CALL, "ReplaceNonDir") {
             if source.hcfg.node(doc, change).count != 1 { return Error("expected ReplaceNonDir list") }
-            let (mask, dirs) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
+            let (mask, dirs, take rules) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
             if !list.is_empty(dirs) { return Error("directory in ReplaceNonDir") }
             if (mask & SECRET_USE) != 0 { unsupported = true }
             non_dir = Some(mask)
+            net = take rules
         } else {
             unsupported = true
         }
     }
-    Ok(TestOverride(name: clone(name), limit: limit, non_dir: non_dir, unsupported: unsupported))
+    Ok(TestOverride(name: clone(name), limit: limit, non_dir: non_dir, net: take net, unsupported: unsupported))
 }
 
-fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64]), (u8, String)] {
+pub fn test_network(input: MemberInput, name: String) -> String {
+    for run in input.runs {
+        if run.name == name && run.non_dir != None { return clone(run.net) }
+    }
+    clone(input.test_net)
+}
+
+fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64], String), (u8, String)] {
     let mut streams = input.streams
     let mut limit = input.root_limit
     for run in input.runs {
@@ -671,7 +688,9 @@ fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64]),
     }
     // A check-only declaration cannot supply a live host handle to Direct.
     let env = if streams & TEST_SEED_NAME != 0 { ENV_USE } else { 0u32 }
-    Ok(((streams & 127) | env, limit))
+    let net = test_network(input, name)
+    let live = if string.is_empty(net) { 0u32 } else { streams & (NET_USE | CLOCK_USE) }
+    Ok(((streams & 127) | env | live, limit, take net))
 }
 
 pub type ManifestKind: key = UnknownLabel | RepeatedLabel | MissingLabel | UnsupportedSetting | InvalidValue(String)
@@ -833,17 +852,25 @@ pub fn manifest_issue(data: Bytes, path: String) -> Option[ManifestIssue] {
     take issue
 }
 
-fn check_net_rule(doc: source.hcfg.Document, rule: source.hcfg.NodeId) -> Result[(), String] {
-    if cfg_is(doc, rule, source.hcfg.NAME, "Loopback") { return Ok(()) }
+// Only unqualified address rules have an exact Direct RuleView encoding.
+// Keep all other declarations checkable without turning them into live grants.
+fn check_net_rule(doc: source.hcfg.Document, rule: source.hcfg.NodeId) -> Result[Option[String], String] {
+    if cfg_is(doc, rule, source.hcfg.NAME, "Loopback") { return Ok(None) }
     let node = source.hcfg.node(doc, rule)
     if node.kind != source.hcfg.CALL { return Error("expected Net rule") }
-    match label_text(doc, source.hcfg.token(doc, node.token).span) {
+    let kind = label_text(doc, source.hcfg.token(doc, node.token).span)
+    match kind {
         "Connect" | "Listen" | "UdpBind" | "UdpSend" => {
             let cidr = cfg_text(doc, cfg_get(doc, rule, "cidr")?)?
             let first = cfg_uint(doc, cfg_get(doc, rule, "first_port")?, source.number.U16)?
             let last = cfg_uint(doc, cfg_get(doc, rule, "last_port")?, source.number.U16)?
             if first > last || string.is_empty(cidr) { return Error("invalid Net rule") }
-            if let Some(flag) = cfg_option(doc, rule, "public_only")? { let _ = cfg_bool(doc, flag)? }
+            if let Some(flag) = cfg_option(doc, rule, "public_only")? {
+                if cfg_bool(doc, flag)? { return Ok(None) }
+            }
+            // Never let one manifest rule introduce a second grant.
+            if string.contains(cidr, ";") { return Error("invalid Net rule") }
+            return Ok(Some("\(kind) \(cidr) \(first)-\(last)"))
         },
         "UnixRoot" | "UnixConnect" | "UnixListen" | "UnixBind" | "UnixSend" => {
             let label = cfg_text(doc, cfg_get(doc, rule, "label")?)?
@@ -857,7 +884,7 @@ fn check_net_rule(doc: source.hcfg.Document, rule: source.hcfg.NodeId) -> Result
         },
         _ => return Error("unsupported Net rule"),
     }
-    Ok(())
+    Ok(None)
 }
 
 // The bindings `pairs` of `field` declares. Sibling manifests outside the selected closure

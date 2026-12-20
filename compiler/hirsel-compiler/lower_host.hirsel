@@ -214,15 +214,26 @@ pub fn test_entry(
     m: source.syntax.Module,
     c: check.Checked,
     entry: u32,
+    grants: List[(u32, u64, bool, bool)],
 ) -> Result[ir.Body, String] {
-    let tasks = task_root(c)
+    let network_run = scoped_root(c)
+    let tasks = network_run || task_root(c)
     let mut l = fresh(c, types.UNIT, blank())
     let first = block(mut l, if tasks { 2 } else { 1 })
     l.cur = Some(first)
-    let tasks_grant = if tasks { Some(params_of(l, first)[1]) } else { None }
+    let mut handles: List[(u32, ir.ValueId)] = []
+    if network_run {
+        let config = params_of(l, first)[1]
+        let ptr = checked_grants(m, c, mut l, config, list.len(grants))
+        for i in 0u64 .. list.len(grants) {
+            list.push(mut handles, (grants[i].0, read_word(mut l, ptr, int.narrow(i))))
+        }
+    } else if tasks {
+        list.push(mut handles, (types.TASKS, params_of(l, first)[1]))
+    }
     let suite = !list.is_empty(c.test_dispatch)
     if !suite && !c.seeded_test {
-        call_test(m, c, mut l, entry, tasks_grant, None)?
+        call_test(m, c, mut l, entry, handles, None)?
     } else {
         // Borrow argv[1] directly so selecting a test does not spend its root budget.
         let stack = params_of(l, first)[0]
@@ -237,7 +248,7 @@ pub fn test_entry(
         l.cur = Some(choose)
         let seed = if c.seeded_test { Some(read_word(mut l, stack, last + 1)) } else { None }
         if !suite {
-            call_test(m, c, mut l, entry, tasks_grant, seed)?
+            call_test(m, c, mut l, entry, handles, seed)?
         } else {
             let ptr = read_word(mut l, stack, 2)
             let name = c_string(mut l, ptr)
@@ -248,7 +259,7 @@ pub fn test_entry(
                 let next = block(mut l, 0)
                 branch(mut l, equal, run, next)
                 l.cur = Some(run)
-                call_test(m, c, mut l, row, tasks_grant, seed)?
+                call_test(m, c, mut l, row, handles, seed)?
                 l.cur = Some(next)
             }
             jump(mut l, invalid, [])
@@ -282,12 +293,11 @@ fn c_string(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
     local_slice(mut l, ptr, n)
 }
 
-fn call_test(m: source.syntax.Module, c: check.Checked, mut l: Lower, entry: u32, tasks_grant: Option[ir.ValueId], seed: Option[ir.ValueId]) -> Result[(), String] {
+fn call_test(m: source.syntax.Module, c: check.Checked, mut l: Lower, entry: u32, handles: List[(u32, ir.ValueId)], seed: Option[ir.ValueId]) -> Result[(), String] {
     let sig = view c.signatures[int.widen(entry)]
     let mut values: List[List[ir.ValueId]] = []
     let mut muts: List[bool] = []
     let mut has_dir = false
-    let mut has_tasks = false
     for i in 0u64 .. list.len(sig.params) {
         if types.is_stream(sig.params[i]) {
             if c.served.streams && sig.params[i] != types.STDIN {
@@ -298,10 +308,13 @@ fn call_test(m: source.syntax.Module, c: check.Checked, mut l: Lower, entry: u32
         if sig.modes[i] != source.syntax.PLAIN {
             return Error("unsupported test entry capability")
         }
-        if sig.params[i] == types.TASKS && !has_tasks {
-            let Some(tg) = tasks_grant else { return Error("unsupported test entry capability") }
-            has_tasks = true
-            list.push(mut values, [tg])
+        if sig.params[i] == types.TASKS || sig.params[i] == types.NET || sig.params[i] == types.CLOCK {
+            let mut handle: Option[ir.ValueId] = None
+            for (ty, value) in handles {
+                if ty == sig.params[i] { handle = Some(value) }
+            }
+            let Some(value) = handle else { return Error("unsupported test entry capability") }
+            list.push(mut values, [value])
             list.push(mut muts, false)
             continue
         }
@@ -381,7 +394,7 @@ pub fn native_helper(
     let (action, ty) = p.helpers[k]
     if action == TASK_BODY { return task_body(m, c, ty, mut p) }
     if action == TASK_CLEAN { return task_clean_body(m, c, ty, mut p) }
-    if action == RELEASE && p.tasks && c.served.net
+    if action == RELEASE && p.tasks && (c.served.net || p.network_run)
         && (ty == types.SOCKET || ty == types.LISTENER || ty == types.UNIX_LISTENER
             || ty == types.READ_HALF || ty == types.WRITE_HALF) {
         return release_handle(m, c, "task_socket_drop", mut p)
@@ -392,7 +405,7 @@ pub fn native_helper(
         }
     }
     if action == RELEASE && p.network_run {
-        if ty == types.UDP_SOCKET || ty == types.SOCKET || ty == types.LISTENER {
+        if ty == types.UDP_SOCKET {
             return release_handle(m, c, "live_socket_drop", mut p)
         }
         if let types.SecretOf(_) = c.tys[int.widen(ty)] {

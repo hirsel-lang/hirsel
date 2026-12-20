@@ -406,7 +406,11 @@ fn lockless_tasks_and_test_run_authority_stay_local_to_their_entry() -> Result[(
     let mut next = check.source_reads(false)
     let Ok(take parsed) = check.read_member(input, 1048576, check.source_reads(false), mut next) else { fail("test parse") }
     let Ok(pure) = check.member_test_entry(input, parsed, ["pure"], []) else { fail("pure filter") }
-    assert(pure.streams == 48 && pure.root_limit == None)
+    let network = check.program_capability(types.NET) | check.program_capability(types.CLOCK)
+    assert(pure.streams == (48 | network) && pure.root_limit == None)
+    let mut pure_module = clone(parsed)
+    let Ok(checked) = check.check_entry(mut pure_module, Some(pure)) else { fail("pure") }
+    assert(!lower.scoped_root(checked))
     let Ok(print) = check.member_test_entry(input, parsed, [], ["local/demo@1/laws/print"]) else { fail("exact print") }
     assert(print.streams == 18 && print.dir_count == 1 && print.root_limit == Some(4096))
     let Ok(live) = check.member_test_entry(input, parsed, ["live"], []) else { fail("live filter") }
@@ -483,6 +487,82 @@ fn net_declarations_in_other_runs_do_not_supply_a_live_handle() -> Result[(), ()
     let mut parsed = take m
     assert(!result.is_ok(check.check_entry(mut parsed, Some(live))))
     Ok(())
+}
+
+@test
+fn direct_live_net_tests_bind_selected_parameters_and_exact_scopes() {
+    let ports = "cidr: \"127.0.0.0/8\", first_port: 1, last_port: 65535"
+    let rules = "Net(Connect(\(ports))), Net(Listen(\(ports))), Clock, Tasks"
+    let laws =
+        #|@test
+        #|fn a_pure() {}
+        #|@test
+        #|fn live(n: Net, c: Clock, t: Tasks) waits {
+        #|    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+        #|    let socket = result.unwrap(host.connect(n, addr, At(c, host.mono_ns(c) + 1000000000)))
+        #|    let (take input, take output) = net.split(take socket)
+        #|    let mut reader = take input
+        #|    let _ = host.recv_ready(mut reader, Never)
+        #|}
+        #|@test
+        #|fn other(t: Tasks, n: Net) {}
+        #|
+    let raw = cbp_fixture_ws_capture(rules, "", laws)
+    let Ok(input) = check.member_test_input(raw, "app", b"") else { fail("test grants") }
+    let mut next = check.source_reads(false)
+    let Ok(take parsed) = check.read_member(input, 1048576, check.source_reads(false), mut next) else { fail("parse") }
+    let mut m = take parsed
+    let names: List[String] = ["local/app@1/laws/a_pure", "local/app@1/laws/live", "local/app@1/laws/other"]
+    let Ok(entry) = check.prepare_selected_tests(input, mut m, names, []) else { fail("select") }
+    let c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    assert(lower.scoped_root(c))
+    let net = check.test_network(input, names[0])
+    assert(net == "Connect 127.0.0.0/8 1-65535;Listen 127.0.0.0/8 1-65535")
+    let grants = result.unwrap(native.test_network_grants(m, c, net))
+    assert(list.len(grants) == 3 && grants[0].kind == types.NET && grants[1].kind == types.CLOCK && grants[2].kind == types.TASKS)
+    let mut session = native.session()
+    assert(!result.is_ok(native.standalone_link(mut session, m, c, [])))
+    let data = match native.standalone_link(mut session, m, c, grants) {
+        Ok(take bytes_out) => take bytes_out,
+        Error(reason) => fail(reason),
+    }
+    let base = 8 + list.len(c.statics)
+    assert(list.word_le::[u64](data, base + 64) == 3)
+    assert(list.word_le::[u64](data, base + 80) == 2)
+    let start = base + (list.word_le::[u64](data, base + 72) - check.STATIC)
+    assert(data[start] == 0 && data[start + 88] == 1)
+    for at in [start, start + 88] {
+        assert(data[at + 24] == 8 && list.word_le::[u64](data, at + 16) == 0x7f000000)
+        assert(list.word_le::[u16](data, at + 26) == 1 && list.word_le::[u16](data, at + 28) == 65535)
+    }
+}
+
+@test
+fn direct_live_net_scopes_cannot_cross_runs() {
+    let mut raw: Bytes = []
+    let rule = "Net(Connect(cidr: \"127.0.0.0/8\", first_port: 1, last_port: 65535))"
+    let other = "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 443, last_port: 443))"
+    let run = "(\"local/demo@1/laws/b\", TestRun(grant_change: Some(ReplaceNonDir([\(other)]))))"
+    capture_record(mut raw, "hirsel.hcfg", "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [\(rule)], runs: [\(run)])))")
+    capture_record(mut raw, "main.hirsel", "pub fn answer() -> u32 { 42 }")
+    capture_record(mut raw, "laws.hirsel", "@test\nfn a(n: Net) {}\n@test\nfn b(n: Net) {}\n")
+    let Ok(input) = check.member_test_input(raw, ".", b"") else { fail("test grants") }
+    let mut next = check.source_reads(false)
+    let Ok(m) = check.read_member(input, 1048576, check.source_reads(false), mut next) else { fail("parse") }
+    assert(check.test_network(input, "local/demo@1/laws/b") == "Connect 127.0.0.1/32 443-443")
+    assert(!result.is_ok(check.member_test_entry(input, m, [], [])))
+    for grants in ["Tasks", "Net(Connect(cidr: \"127.0.0.0/8\", first_port: 1, last_port: 65535, public_only: Some(true)))"] {
+        let cap = cbp_fixture_ws_capture(grants, "", "@test\nfn live(n: Net) {}\n")
+        let Ok(test_input) = check.member_test_input(cap, "app", b"") else { fail("declaration") }
+        let mut reads = check.source_reads(false)
+        let Ok(take parsed) = check.read_member(test_input, 1048576, check.source_reads(false), mut reads) else { fail("parse") }
+        let Ok(entry) = check.member_test_entry(test_input, parsed, [], []) else { fail("select") }
+        let mut selected = take parsed
+        assert(!result.is_ok(check.check_entry(mut selected, Some(entry))))
+    }
 }
 
 @test
