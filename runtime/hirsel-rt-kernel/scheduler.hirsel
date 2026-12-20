@@ -1,0 +1,369 @@
+const SLICE: u64 = 65536
+
+pub type ExitState[T] = Returned(T) | Failed(failures.Chain) | CancelledTask
+
+pub type Join[T] = Running | Parked | Interrupted | Joined(ExitState[T])
+
+type Phase: plain + key =
+    Ready
+    | Executing
+    | Sleeping
+    | Waiting(u64)
+    | Joining(u64)
+    | Ended
+    | Retired
+
+pub opaque type Wait: plain {
+    domain: funding.Payer,
+    task: u64,
+    ticket: u64
+}
+
+type Bound: plain {
+    parent: u64,
+    left: u64,
+    users: u64,
+    exhausted: bool
+}
+
+type Node[T] {
+    parent: u64,
+    payer: funding.Payer,
+    phase: Phase,
+    cancelled: bool,
+    children: u64,
+    outcome: Option[ExitState[T]],
+    tail: u64,
+    paid: u64,
+    base: u64,
+    bound: u64
+}
+
+pub opaque type Run[T] {
+    ledger: funding.Ledger,
+    nodes: List[Node[T]],
+    ready: Deque[u64],
+    active: Option[u64],
+    clock: timers.Wheel,
+    bounds: List[Bound],
+    issued: u64
+}
+
+fn node[T](parent: u64, p: funding.Payer, bound: u64) -> Node[T] {
+    Node(
+        parent: parent,
+        payer: p,
+        phase: Ready,
+        cancelled: false,
+        children: 0,
+        outcome: None,
+        tail: SLICE,
+        paid: 0,
+        base: bound,
+        bound: bound,
+    )
+}
+
+pub fn new[T](domain: u64, capacity: u64, steps: u64) -> Run[T] {
+    let l = funding.new(domain, capacity)
+    let root: Node[T] = node(0, funding.root(l), 0)
+    let mut clock = timers.new()
+    let _ = timers.register(mut clock)
+    let mut ready: Deque[u64] = deque.new()
+    deque.push_back(mut ready, 0)
+    Run(
+        ledger: take l,
+        nodes: [take root],
+        ready: take ready,
+        active: None,
+        clock: take clock,
+        bounds: [Bound(parent: 0, left: steps, users: 1, exhausted: false)],
+        issued: 0,
+    )
+}
+
+fn current[T](r: Run[T]) -> u64 {
+    option.unwrap(r.active)
+}
+
+pub fn room[T](r: Run[T]) -> u64 {
+    funding.room(r.ledger, r.nodes[current(r)].payer)
+}
+
+pub fn spawn[T](mut r: Run[T], n: u64) -> Result[u64, Capacity] {
+    let parent = current(r)
+    let id = list.len(r.nodes)
+    let p = funding.enter(mut r.ledger, r.nodes[parent].payer, id, n)?
+    assert(timers.register(mut r.clock) == id)
+    let bound = r.nodes[parent].bound
+    r.bounds[bound].users += 1
+    list.push(mut r.nodes, node(parent, p, bound))
+    r.nodes[parent].children += 1
+    deque.push_back(mut r.ready, id)
+    Ok(id)
+}
+
+fn child_of[T](r: Run[T], child: u64) -> u64 {
+    let id = current(r)
+    assert(child != 0 && r.nodes[child].parent == id && r.nodes[child].phase != Retired)
+    id
+}
+
+pub fn widen[T](mut r: Run[T], child: u64, n: u64) -> Result[(), Capacity] {
+    let id = child_of(r, child)
+    if r.nodes[child].phase == Ended {
+        return Ok(())
+    }
+    funding.widen(mut r.ledger, r.nodes[id].payer, r.nodes[child].payer, n)
+}
+
+pub fn give_back[T](mut r: Run[T], n: u64) -> Result[(), Capacity] {
+    let id = current(r)
+    funding.give_back(mut r.ledger, r.nodes[id].payer, n)
+}
+
+pub fn dispatch[T](mut r: Run[T]) -> Option[u64] {
+    assert(option.is_none(r.active))
+    let Some(id) = deque.pop_front(mut r.ready) else {
+        return None
+    }
+    r.nodes[id].phase = Executing
+    r.active = Some(id)
+    funding.drain(mut r.ledger, r.nodes[id].payer, id)
+    Some(id)
+}
+
+fn enqueue[T](mut r: Run[T], id: u64) {
+    r.nodes[id].phase = Ready
+    deque.push_back(mut r.ready, id)
+}
+
+pub fn yield_now[T](mut r: Run[T]) {
+    let id = current(r)
+    r.active = None
+    enqueue(mut r, id)
+}
+
+pub fn check_cancel[T](r: Run[T]) -> bool {
+    r.nodes[current(r)].cancelled
+}
+
+pub fn sleep_until[T](mut r: Run[T], deadline: u64) -> bool {
+    if check_cancel(r) {
+        return false
+    }
+    let id = current(r)
+    timers.arm(mut r.clock, id, deadline)
+    r.nodes[id].phase = Sleeping
+    r.active = None
+    true
+}
+
+pub fn advance[T](mut r: Run[T], now: u64) {
+    while let Some(id) = timers.due(mut r.clock, now) {
+        enqueue(mut r, id)
+    }
+}
+
+pub fn wait_until[T](mut r: Run[T], deadline: Option[u64]) -> Option[Wait] {
+    if check_cancel(r) {
+        return None
+    }
+    let id = current(r)
+    if let Some(at) = deadline {
+        timers.arm(mut r.clock, id, at)
+    }
+    r.issued += 1
+    r.nodes[id].phase = Waiting(r.issued)
+    r.active = None
+    Some(Wait(domain: funding.root(r.ledger), task: id, ticket: r.issued))
+}
+
+pub fn wake[T](mut r: Run[T], w: Wait) -> bool {
+    if w.domain != funding.root(r.ledger) || r.nodes[w.task].phase != Waiting(w.ticket) {
+        return false
+    }
+    let _ = timers.disarm(mut r.clock, w.task)
+    enqueue(mut r, w.task)
+    true
+}
+
+pub fn cancel[T](mut r: Run[T], child: u64) {
+    let _ = child_of(r, child)
+    if r.nodes[child].phase == Ended {
+        return
+    }
+    r.nodes[child].cancelled = true
+    match r.nodes[child].phase {
+        Sleeping | Waiting(_) => {
+            let _ = timers.disarm(mut r.clock, child)
+            enqueue(mut r, child)
+        },
+        Joining(_) => enqueue(mut r, child),
+        _ => (),
+    }
+}
+
+pub fn finish[T](mut r: Run[T], take outcome: ExitState[T]) {
+    let id = current(r)
+    assert(r.nodes[id].children == 0 && r.nodes[id].bound == r.nodes[id].base)
+    release_bound(mut r.bounds, r.nodes[id].bound)
+    r.active = None
+    r.nodes[id].phase = Ended
+    r.nodes[id].outcome = Some(take outcome)
+    if id != 0 {
+        let parent = r.nodes[id].parent
+        let _ = funding.leave(mut r.ledger, r.nodes[id].payer, id)
+        if r.nodes[parent].phase == Joining(id) {
+            enqueue(mut r, parent)
+        }
+    }
+}
+
+pub fn outcome[T](take r: Run[T]) -> ExitState[T] {
+    assert(r.nodes[0].phase == Ended)
+    let mut run = take r
+    option.unwrap(replace(mut run.nodes[0].outcome, None))
+}
+
+pub fn try_join[T](mut r: Run[T], child: u64) -> Join[T] {
+    let parent = child_of(r, child)
+    if r.nodes[child].phase != Ended {
+        return Running
+    }
+    r.nodes[child].phase = Retired
+    r.nodes[parent].children -= 1
+    Joined(option.unwrap(replace(mut r.nodes[child].outcome, None)))
+}
+
+pub fn join[T](mut r: Run[T], child: u64) -> Join[T] {
+    let parent = child_of(r, child)
+    if check_cancel(r) {
+        return Interrupted
+    }
+    if r.nodes[child].phase == Ended {
+        return try_join(mut r, child)
+    }
+    r.nodes[parent].phase = Joining(child)
+    r.active = None
+    Parked
+}
+
+pub fn remaining[T](r: Run[T]) -> u64 {
+    let b = r.bounds[r.nodes[current(r)].bound]
+    if b.exhausted {
+        0
+    } else {
+        b.left
+    }
+}
+
+pub fn step_enter[T](mut r: Run[T], n: u64) -> bool {
+    if n > remaining(r) {
+        return false
+    }
+    let id = current(r)
+    let parent = r.nodes[id].bound
+    r.bounds[parent].left -= n
+    r.bounds[parent].users += 1
+    r.nodes[id].bound = list.len(r.bounds)
+    list.push(mut r.bounds, Bound(parent: parent, left: n, users: 1, exhausted: false))
+    true
+}
+
+pub fn step_enter_clamped[T](mut r: Run[T], limit: u64) -> u64 {
+    let available = remaining(r)
+    let n = if limit < available {
+        limit
+    } else {
+        available
+    }
+    assert(step_enter(mut r, n))
+    n
+}
+
+// Each open child account keeps one interest in its parent until its last user leaves.
+fn release_bound(mut bounds: List[Bound], start: u64) {
+    let mut i = start
+    loop {
+        bounds[i].users -= 1
+        if i == 0 || bounds[i].users != 0 {
+            return
+        }
+        let b = bounds[i]
+        bounds[b.parent].left += b.left
+        i = b.parent
+    }
+}
+
+pub fn step_leave[T](mut r: Run[T]) {
+    let id = current(r)
+    let b = r.nodes[id].bound
+    assert(b != r.nodes[id].base && r.nodes[id].paid == 0)
+    r.nodes[id].bound = r.bounds[b].parent
+    release_bound(mut r.bounds, b)
+}
+
+pub fn work_begin[T](mut r: Run[T], count: u64) -> bool {
+    let id = current(r)
+    assert(r.nodes[id].paid == 0)
+    let b = r.nodes[id].bound
+    if count > remaining(r) {
+        r.bounds[b].exhausted = true
+        return false
+    }
+    r.bounds[b].left -= count
+    r.nodes[id].paid = count
+    true
+}
+
+// A row is debited once, even if a peer spends the last step during a yield.
+pub fn work_next[T](mut r: Run[T]) -> u64 {
+    let id = current(r)
+    let tail = r.nodes[id].tail
+    let paid = r.nodes[id].paid
+    let count = if paid < tail {
+        paid
+    } else {
+        tail
+    }
+    r.nodes[id].paid -= count
+    r.nodes[id].tail -= count
+    if count == tail {
+        r.nodes[id].tail = SLICE
+        yield_now(mut r)
+    }
+    count
+}
+
+pub opaque type Pool[T] {
+    queues: List[Deque[Run[T]]]
+}
+
+pub fn pool[T](workers: u64) -> Pool[T] {
+    assert(workers > 0)
+    let mut queues: List[Deque[Run[T]]] = list.with_capacity(workers)
+    for _ in 0u64 .. workers {
+        list.push(mut queues, deque.new())
+    }
+    Pool(queues: take queues)
+}
+
+pub fn submit[T](mut p: Pool[T], worker: u64, take r: Run[T]) {
+    assert(option.is_none(r.active))
+    deque.push_back(mut p.queues[worker], take r)
+}
+
+pub fn acquire[T](mut p: Pool[T], worker: u64) -> Option[Run[T]] {
+    if let Some(take local) = deque.pop_back(mut p.queues[worker]) {
+        return Some(take local)
+    }
+    let n = list.len(p.queues)
+    for i in 1u64 .. n {
+        let victim = (worker + i) % n
+        if let Some(take stolen) = deque.pop_front(mut p.queues[victim]) {
+            return Some(take stolen)
+        }
+    }
+    None
+}
