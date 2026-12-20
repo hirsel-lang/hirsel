@@ -11,6 +11,11 @@ extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_send_secret(Word, Word, Buffer *, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
+extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_secret_hmac_sha256(Word, Word, Buffer *, unsigned char *, Word);
+extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_secret_sign_tls_server_verify(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 
 #define TLS(code) (9 | ((Word)(code) << 32))
 static Word ok(Outcome r) {
@@ -20,6 +25,62 @@ static Word ok(Outcome r) {
 }
 
 static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
+
+enum { SERVER, BEARER, MAC, SIGNER, SECRET_COUNT };
+static Word handles[SECRET_COUNT];
+
+static void denied(Outcome r) {
+    assert(!r.status && r.error == 1 && !r.value && !r.written);
+}
+
+static void hex(unsigned char *dst, const char *src) {
+    while (*src) {
+        assert(sscanf(src, "%2hhx", dst++) == 1);
+        src += 2;
+    }
+}
+
+static void check_bindings(Word ctx, Word cfg) {
+    unsigned char untouched[64], bytes[64], digest[32] = {0};
+    memset(untouched, 0xa5, sizeof untouched);
+    memcpy(bytes, untouched, sizeof bytes);
+    Buffer out = {bytes, 0, sizeof bytes}, hash = {digest, sizeof digest, 0};
+    Buffer data = text("Hi There"), empty = {0};
+    Word rng = hirsel_core_entry_grant(cfg, 3, 0);
+    assert(rng && !hirsel_core_entry_grant(cfg, 11, SECRET_COUNT));
+    for (int i = 0; i < SECRET_COUNT; ++i) {
+        Word id = handles[i] = hirsel_core_entry_grant(cfg, 11, i);
+        assert(id);
+        for (int j = 0; j < i; ++j) assert(id != handles[j]);
+        Outcome raw = hirsel_core_host_op(ctx, 1, id, &out, 0, 0);
+        assert(!raw.status && raw.error == 4 && !raw.value && !raw.written);
+        if (i != MAC) denied(hirsel_core_secret_hmac_sha256(ctx, id, &data, bytes, 0));
+        if (i != SIGNER) denied(hirsel_core_secret_sign(ctx, id, 0, rng, &empty, &out, 0));
+        if (i != SERVER) denied(hirsel_core_secret_sign_tls_server_verify(ctx, id, 0, rng, &hash, &out, 0));
+        assert(!out.len && !memcmp(bytes, untouched, sizeof bytes));
+    }
+    // RFC 4231 case 1 and RFC 8032 section 7.1 test 1 use different files.
+    unsigned char expected[64];
+    hex(expected, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    ok(hirsel_core_secret_hmac_sha256(ctx, handles[MAC], &data, bytes, 0));
+    assert(!memcmp(bytes, expected, 32));
+    hex(expected, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                  "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert(ok(hirsel_core_secret_sign(ctx, handles[SIGNER], 0, rng, &empty, &out, 0)) == 64);
+    assert(out.len == 64 && !memcmp(bytes, expected, 64));
+}
+
+static void send_bearer(Word ctx, Word w) {
+    Buffer wire = text("Bearer ");
+    Word group[] = {wire.len, 0, 0, 0};
+    Buffer marks = {group, 4, 0};
+    for (int i = 0; i < SECRET_COUNT; ++i) {
+        Buffer secret = {&handles[i], 1, 0};
+        Outcome r = hirsel_core_host_send_secret(ctx, w, &wire, &secret, &marks, 0,0,0,0);
+        if (i == BEARER) assert(!ok(r) && !r.written);
+        else denied(r);
+    }
+}
 
 static Buffer file(char *path, void *p) {
     FILE *f = fopen(path, "rb");
@@ -118,10 +179,10 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
         return 0;
     }
     Buffer http = text("http/1.1"), *items[] = {&http}, list = {items, 1, 0};
-    Word key = seal(ctx, private_key, "tls_serve");
+    Word key = scenario == ED25519 ? handles[SERVER] : seal(ctx, private_key, "tls_serve");
     Word req[] = {h, (Word)&chain, key, (Word)&list, 0,0,0,profile(scenario),0};
     Outcome r = hirsel_core_host_io(ctx, 224, 0, req, 3, 0);
-    hirsel_core_secret_drop(ctx, key);
+    if (scenario != ED25519) hirsel_core_secret_drop(ctx, key);
     assert(hirsel_core_host_io(ctx, 224, 0, view, 1, 0).error == 1);
     if (scenario == NAME || scenario == BAD_SIGNATURE || scenario == UNREQUESTED) {
         assert(r.error && !r.value);
@@ -132,6 +193,7 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     receive(ctx, ok(halves), "ping");
     receive(ctx, halves.value, "20:14:a b|a+b|YSBiXAo=\\\\\\n");
     if (scenario == PLAIN) receive(ctx, halves.value, BOUND_FINAL);
+    if (scenario == ED25519) receive(ctx, halves.value, "Bearer fixture-token");
     send_text(ctx, halves.written, "reply");
     hirsel_core_socket_drop(ctx, halves.written);
     hirsel_core_socket_drop(ctx, halves.value);
@@ -161,6 +223,7 @@ static void client(Word ctx, uint16_t port) {
     send_text(ctx, halves.written, "ping");
     if (scenario != PRESENT) send_secret(ctx, halves.written);
     if (scenario == PLAIN) bound_scram(ctx, halves.written);
+    if (scenario == ED25519) send_bearer(ctx, halves.written);
     receive(ctx, ok(halves), "reply");
     if (scenario == PRESENT) send_text(ctx, halves.written, "done");
     hirsel_core_socket_drop(ctx, halves.written);
@@ -168,7 +231,8 @@ static void client(Word ctx, uint16_t port) {
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
-    (void)cfg; (void)out;
+    (void)out;
+    check_bindings(ctx, cfg);
     char pem[4096], leaf[4096], doc[4096];
     roots = file("server/ca.pem", pem);
     Buffer cert = file("server/alpha.der", leaf), *items[] = {&cert};
@@ -218,8 +282,64 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef struct { const char *ptr; Word len; } View;
+typedef struct { View name, source, policy; } Binding;
+_Static_assert(sizeof(Binding) == 48, "Secret launch ABI");
+#define VIEW(s) {s, sizeof(s) - 1}
+
+static void fixture(const char *path, const void *bytes, size_t n) {
+    FILE *f = fopen(path, "wbx");
+    assert(f && fwrite(bytes, 1, n, f) == n && !fclose(f));
+}
+
+static uint8_t unreachable(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    assert(0 && "malformed bindings reached the entry");
+    return 0;
+}
+
+static void bad_bindings(Word *input, View *names, Binding *rows) {
+    Word counts[] = {0, SECRET_COUNT - 1, SECRET_COUNT + 1, UINTPTR_MAX};
+    for (size_t i = 0; i < sizeof counts / sizeof *counts; ++i) {
+        input[17] = counts[i];
+        assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    }
+    input[17] = SECRET_COUNT;
+    input[16] = 0;
+    assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    input[16] = UINTPTR_MAX - 47;
+    assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    input[16] = (Word)rows;
+    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    Binding saved = rows[SIGNER];
+    rows[SIGNER] = rows[MAC];
+    rows[MAC] = saved;
+    assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    rows[MAC] = rows[SIGNER];
+    names[6] = names[5];
+    assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    names[6] = saved.name;
+    Binding invalid[] = {
+        {{NULL, 6}, saved.source, saved.policy},
+        {saved.name, {NULL, 12}, saved.policy},
+        {saved.name, VIEW("file:"), saved.policy},
+        {saved.name, VIEW("file:signer.key\0extra"), saved.policy},
+        {saved.name, VIEW("file:missing.key"), saved.policy},
+        {saved.name, saved.source, {NULL, 3}},
+        {saved.name, saved.source, VIEW("")},
+        {saved.name, saved.source, VIEW("tls_send")},
+        {saved.name, saved.source, VIEW("tls_send(*)")},
+        {saved.name, saved.source, VIEW("tls_serve sign(ed25519)")}
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        rows[SIGNER] = invalid[i];
+        assert(hirsel_core_os_run(input, (Word)names, unreachable) == 103);
+    }
+    rows[SIGNER] = saved;
+}
+
 int main(void) {
-    Word grants[] = {9,0,1,0}, rules[3][11] = {
+    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0}, rules[3][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1}
@@ -227,7 +347,26 @@ int main(void) {
     unsigned char pin[] = {0x92,0x4e,0xd5,0x61,0x7f,0x2b,0x56,0x74,0x9a,0x7b,0x1f,0x21,0x74,0xd9,0x51,0x09,
                            0xb7,0xd9,0xbd,0xde,0xa1,0x71,0x12,0x05,0x55,0x71,0xe7,0x14,0xf6,0xdc,0x7b,0x4e};
     memcpy((char *)rules[2]+49, pin, sizeof pin);
-    Word input[40] = {4194304, [5]=514, [7]=(Word)grants, [8]=2, [9]=(Word)rules, [10]=3};
-    assert(!hirsel_core_os_run(input, 0, exercise));
-    puts("Direct TLS client, Hello views, server, profiles, plaintext, refusals and drop passed");
+    View names[] = {VIEW("tasks"), VIEW("server"), VIEW("net"), VIEW("bearer"),
+                    VIEW("rng"), VIEW("mac"), VIEW("signer")};
+    Binding rows[] = {
+        {VIEW("server"), VIEW("file:server/alpha-ed25519.p8"), VIEW("tls_serve")},
+        {VIEW("bearer"), VIEW("file:bearer.key"), VIEW("tls_send(alpha.test)")},
+        {VIEW("mac"), VIEW("file:mac.key"), VIEW("mac")},
+        {VIEW("signer"), VIEW("file:signer.key"), VIEW("sign(ed25519)")}
+    };
+    unsigned char mac[20], signer[48];
+    memset(mac, 0x0b, sizeof mac);
+    hex(signer, "302e020100300506032b657004220420"
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    fixture("bearer.key", "fixture-token", sizeof "fixture-token" - 1);
+    fixture("mac.key", mac, sizeof mac);
+    fixture("signer.key", signer, sizeof signer);
+    Word input[40] = {4194304, [5]=(1 << 9) | (1 << 1) | (1 << 3),
+                      [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=3,
+                      [16]=(Word)rows, [17]=SECRET_COUNT};
+    bad_bindings(input, names, rows);
+    assert(!hirsel_core_os_run(input, (Word)names, exercise));
+    assert(!unlink("bearer.key") && !unlink("mac.key") && !unlink("signer.key"));
+    puts("Direct TLS client, Hello views, server, profiles, plaintext, ordered file secrets, refusals and drop passed");
 }
