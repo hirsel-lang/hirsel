@@ -180,7 +180,7 @@ def evaluator_packages(scratch_sh):
         ]
     ]
     for name, source in workers.items():
-        inputs = common + [source] + (lock_guest if name == "release_manifest" else []) + (std if name in ["ci_oidc", "package_consent", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "compute_descriptor", "interface_view", "request_envelope", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (lock_guest if name == "release_manifest" else []) + (std if name in ["ci_oidc", "package_consent", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "compute_descriptor", "interface_view", "request_envelope", "remote_test_client_plan", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,
