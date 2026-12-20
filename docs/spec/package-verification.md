@@ -606,7 +606,7 @@ listed under **Known roots** at the top of the tree. Its `hirsel.hcfg` is:
 pkg_v1.Package(
     name: "fixture.test/demo",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("api.hirsel", "api"), ("aa.hirsel", "aa"), ("b.hirsel", "b")],
     dependencies: [],
