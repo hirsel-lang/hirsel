@@ -23,7 +23,7 @@ from tools.lib.hashutil import sha256_bytes
 CORE = Path(__file__).resolve().parents[2] / "core"
 STD = ("char", "int", "list", "net", "sha256", "string-find", "string-unicode", "string", "utf8")
 SOURCES = ("broker", "worker", "client", "ceiling", "stream")
-LAWS = {"resolver_laws": 12, "stream_laws": 4}
+LAWS = {"resolver_laws": 12, "stream_laws": 5}
 WORKSPACE = ("hirsel.hcfg", "hirsel.lock")
 RESOLVER_ROW = b'''        ("local/resolver_host@1", LockRow(
             kind: Member(

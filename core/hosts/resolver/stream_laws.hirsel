@@ -201,3 +201,81 @@ fn only_a_complete_send_returns_the_private_call_stream() -> Result[(), ()] wait
     }
     Ok(())
 }
+
+type CallStream {
+    body: Bytes,
+    at: u64,
+}
+
+fn read_call(mut stream: CallStream, mut data: Bytes, count: u64) -> Result[(), i32] waits {
+    assert(list.is_empty(data) && (count == 1 || count == 4 || count == 16))
+    if stream.at + count > list.len(stream.body) {
+        return Error(104)
+    }
+    list.append(mut data, list.slice(stream.body, stream.at, stream.at + count))
+    stream.at += count
+    Ok(())
+}
+
+type ResolverProbe {
+    ceiling: Ceiling,
+    writes: u64,
+    lookups: u64,
+}
+
+fn call_probe(
+    mut probe: ResolverProbe,
+    query: BrokerQuery,
+    body: Bytes,
+) -> Result[List[Ip], Failure] waits {
+    let instance = probe.ceiling.instance
+    broker_lookup(
+        instance,
+        query,
+        scoped fn(tag: u8, payload: Bytes) -> Result[CallStream, Failure] waits {
+            probe.writes += 1
+            let lookup = request(probe.ceiling, tag, payload) ?=> |_| Refused
+            probe.lookups += 1
+            if tag == NET {
+                assert(lookup == Lookup(name: "Host.A.TEST.", capacity: 1))
+            } else {
+                assert(tag == STS && lookup == Lookup(name: "sts.test", capacity: int.U64_MAX))
+            }
+            Ok(CallStream(body: clone(body), at: 0))
+        },
+        read_call,
+        71,
+    )
+}
+
+@test
+fn broker_calls_keep_authority_and_answers_on_their_own_stream() -> Result[(), ()] waits {
+    let instance: Inline[u8, 16] = [9; 16]
+    let source = "sts:arn:role at:sts.test:444 roots:trust file:token"
+    let rules = option.unwrap(patterns("*.a.test,127.0.0.1"))
+    let mut ceiling = Ceiling(instance, patterns: clone(rules), endpoints: map.new())
+    credential(mut ceiling, source)
+    let mut probe = ResolverProbe(ceiling: take ceiling, writes: 0, lookups: 0)
+    let refused = ResolveName(clone(rules), "other.test", 1)
+    let local = ResolveName(clone(rules), "127.0.0.1", 1)
+    let literal = ResolveCredential("sts:arn:role at:127.0.0.1:443 file:token")
+    assert(call_probe(mut probe, refused, b"") == Error(Refused))
+    assert(call_probe(mut probe, local, b"") == Ok([V4(127, 0, 0, 1)]))
+    assert(call_probe(mut probe, literal, b"") == Error(Refused))
+    assert(probe.writes == 0 && probe.lookups == 0)
+    let wrong = ResolveCredential("sts:arn:role at:sts.test:444 roots:trust file:other")
+    assert(call_probe(mut probe, wrong, b"") == Error(Refused))
+    assert(probe.writes == 1 && probe.lookups == 0)
+    let body = b"\x00\x04\xc0\x00\x02\x11\x00"
+    let sts = ResolveCredential(source)
+    assert(call_probe(mut probe, sts, body) == Ok([V4(192, 0, 2, 17)]))
+    let net = ResolveName(clone(rules), "Host.A.TEST.", 1)
+    assert(call_probe(mut probe, net, body) == Ok([V4(192, 0, 2, 17)]))
+    let excess = b"\x00\x04\xc0\x00\x02\x11\x06"
+    assert(call_probe(mut probe, net, excess) == Error(Transport(71)))
+    let partial = b"\x00\x04\xc0\x00\x02\x11"
+    assert(call_probe(mut probe, net, partial) == Error(Transport(104)))
+    assert(call_probe(mut probe, net, b"\x01\xfd\xff\xff\xff") == Error(Resolver(-3)))
+    assert(probe.writes == 6 && probe.lookups == 5)
+    Ok(())
+}
