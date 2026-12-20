@@ -1,0 +1,560 @@
+// Baseline evidence: turns what a build or a workload run left behind into the build and
+// runtime rows of model.baseline, and those rows to and from one JSON line each. Every
+// number comes from evidence: the build response, GNU time, perf counts and the ELF image.
+
+type Baseline = model.baseline.Attribution
+
+// ---- pins ---------------------------------------------------------------------------------
+
+/// The operator's pins: source, target, inputs, cpu, machine, cache ("cold", "warm" or
+/// "hit") and the requested engine, plus `reproduced` for an archived row. The producer and
+/// the artifact are refused here: they come only from the build's own evidence.
+pub fn pins(text: String) -> Result[Baseline, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error(string.from("pins are not JSON"))
+        }
+        for k in ["producer", "artifact"] {
+            if let Some(_) = std.json.field(doc, k) {
+                return Error("pins may not claim \(k); it comes from evidence")
+            }
+        }
+        let cache = cache_of(field(doc, "cache")?)?
+        let origin = match std.json.opt_text_field(doc, "reproduced") {
+            Ok(None) => model.baseline.Live,
+            Ok(Some(d)) => model.baseline.Archived(Some(d)),
+            Error(_) => return Error(string.from("pins field reproduced is not text")),
+        }
+        Ok(model.baseline.Attribution(
+            source: field(doc, "source")?,
+            target: field(doc, "target")?,
+            inputs: field(doc, "inputs")?,
+            cpu: field(doc, "cpu")?,
+            machine: field(doc, "machine")?,
+            cache: cache,
+            requested: field(doc, "requested")?,
+            producer: None,
+            artifact: string.new(),
+            origin: origin,
+        ))
+    }
+}
+
+fn field(doc: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.text_field(doc, k) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("field \(k) is missing or not text"),
+    }
+}
+
+fn count(doc: std.json.Json, k: String) -> Result[u64, String] {
+    match std.json.u64_field(doc, k) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("field \(k) is missing or not a count"),
+    }
+}
+
+pub fn cache_name(c: model.baseline.Cache) -> String {
+    match c {
+        Cold => string.from("cold"),
+        Warm => string.from("warm"),
+        Hit => string.from("hit"),
+    }
+}
+
+pub fn cache_of(s: String) -> Result[model.baseline.Cache, String] {
+    if s == "cold" {
+        Ok(Cold)
+    } else if s == "warm" {
+        Ok(Warm)
+    } else if s == "hit" {
+        Ok(Hit)
+    } else {
+        Error("unknown cache state \(s)")
+    }
+}
+
+pub fn step_name(s: model.baseline.Step) -> String {
+    match s {
+        SelfBuild => string.from("self-build"),
+        ColdApp => string.from("cold-app"),
+        WarmEdit => string.from("warm-edit"),
+        CacheHit => string.from("cache-hit"),
+    }
+}
+
+pub fn step_of(s: String) -> Result[model.baseline.Step, String] {
+    let steps: List[model.baseline.Step] = [SelfBuild, ColdApp, WarmEdit, CacheHit]
+    for st in steps {
+        if step_name(st) == s {
+            return Ok(st)
+        }
+    }
+    Error("unknown build step \(s)")
+}
+
+// ---- build evidence -----------------------------------------------------------------------
+
+/// What a `hirsel build --json` response proves: units compiled and reused, the executable's
+/// sha256 identity, and the engine it names, if it names one.
+pub type Built: key {
+    compiled: u64,
+    reused: u64,
+    artifact: String,
+    producer: Option[String]
+}
+
+pub fn built(response: String) -> Result[Built, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, response) else {
+            return Error(string.from("the build response is not JSON"))
+        }
+        if count(doc, "exit")? != 0u64 {
+            return Error(string.from("the build did not succeed"))
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error(string.from("the build response has no result"))
+        }
+        let Some(native) = std.json.field(result, "native") else {
+            return Error(string.from("the build produced no native executable"))
+        }
+        let identity = field(native, "identity")?
+        let producer = match std.json.opt_text_field(native, "backend") {
+            Ok(p) => p,
+            Error(_) => return Error(string.from("field backend is not text")),
+        }
+        Ok(Built(
+            compiled: count(native, "compiled")?,
+            reused: count(native, "reused")?,
+            artifact: "sha256:\(identity)",
+            producer: producer,
+        ))
+    }
+}
+
+/// GNU time's `-f "%M %e"` line: peak RSS in KiB and elapsed seconds to the hundredth. A
+/// status line means the command failed, which no baseline records.
+pub fn time(text: String) -> Result[(u64, u64), String] {
+    let line = string.trim(text)
+    let Some((kib, rest)) = string.next_split(line, 0u64, " ") else {
+        return Error(string.from("time output is not \"%M %e\""))
+    }
+    let Some((whole, after)) = string.next_split(line, rest, ".") else {
+        return Error(string.from("time output is not \"%M %e\""))
+    }
+    let frac = string.slice(line, after, string.byte_len(line))
+    if string.byte_len(frac) != 2u64 {
+        return Error(string.from("elapsed seconds need two decimals"))
+    }
+    match (digits(kib), digits(whole), digits(frac)) {
+        (
+            Some(k),
+            Some(s),
+            Some(c),
+        ) => match (
+            int.checked_mul(k, 1024u64),
+            int.checked_add(int.saturating_mul(s, 1000000000u64), c * 10000000u64),
+        ) {
+            (Some(b), Some(ns)) => Ok((b, ns)),
+            _ => Error(string.from("time output overflows")),
+        },
+        _ => Error(string.from("time output is not \"%M %e\"")),
+    }
+}
+
+fn digits(s: String) -> Option[u64] {
+    if string.is_empty(s) {
+        return None
+    }
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn word(raw: Bytes, at: u64, width: u64) -> Option[u64] {
+    let end = int.checked_add(at, width)?
+    if end > list.len(raw) {
+        return None
+    }
+    let mut value = 0u64
+    let mut i = width
+    while i > 0u64 {
+        i -= 1u64
+        value = (value << 8u64) | int.widen(raw[at + i])
+    }
+    Some(value)
+}
+
+/// The bytes a little-endian ELF64 executable maps from its file: the sum of its PT_LOAD
+/// segments' file sizes.
+pub fn load_bytes(raw: Bytes) -> Result[u64, String] {
+    if list.len(raw) < 64u64
+        || raw[0u64] != 0x7fu8
+        || raw[1u64] != 0x45u8
+        || raw[2u64] != 0x4cu8
+        || raw[3u64] != 0x46u8 {
+        return Error(string.from("not an ELF image"))
+    }
+    if raw[4u64] != 2u8 || raw[5u64] != 1u8 {
+        return Error(string.from("not a little-endian ELF64 image"))
+    }
+    let (
+        Some(phoff),
+        Some(size),
+        Some(n),
+    ) = (word(raw, 0x20u64, 8u64), word(raw, 0x36u64, 2u64), word(raw, 0x38u64, 2u64)) else {
+        return Error(string.from("truncated ELF header"))
+    }
+    let mut total = 0u64
+    for i in 0u64 .. n {
+        let at = phoff + i * size
+        let (
+            Some(kind),
+            Some(offset),
+            Some(filesz),
+        ) = (word(raw, at, 4u64), word(raw, at + 8u64, 8u64), word(raw, at + 0x20u64, 8u64)) else {
+            return Error(string.from("truncated ELF program header"))
+        }
+        match int.checked_add(offset, filesz) {
+            Some(end) => if end > list.len(raw) {
+                return Error(string.from("ELF segment extends past the file"))
+            },
+            None => return Error(string.from("ELF segment extends past the file")),
+        }
+        if kind == 1u64 {
+            total += filesz
+        }
+    }
+    if total == 0u64 {
+        return Error(string.from("ELF image maps nothing"))
+    }
+    Ok(total)
+}
+
+/// One validated build row from its evidence: pins, step, response, time line and the
+/// executable's bytes on disk.
+pub fn build_row(
+    at: Baseline,
+    step: model.baseline.Step,
+    response: String,
+    timed: String,
+    image: Bytes,
+) -> Result[model.baseline.BuildRow, String] {
+    let b = built(response)?
+    let (rss, wall) = time(timed)?
+    let mut a = clone(at)
+    a.artifact = clone(b.artifact)
+    a.producer = clone(b.producer)
+    let row = model.baseline.BuildRow(
+        at: a,
+        step: step,
+        wall_ns: wall,
+        peak_rss_bytes: rss,
+        installed_bytes: list.len(image),
+        executable_bytes: load_bytes(image)?,
+        compiled: b.compiled,
+        reused: b.reused,
+    )
+    match model.baseline.check_build(row) {
+        Ok(()) => Ok(row),
+        Error(e) => Error("build row refused: \(build_error_text(e))"),
+    }
+}
+
+// ---- runtime evidence ---------------------------------------------------------------------
+
+/// The answer a workload printed. `store/...` prints `DONE <answer> <ns>`; `check/...` is a
+/// `hirsel check` whose answer is its `accepted:` line.
+pub fn answer_of(workload: String, stdout: String) -> Result[String, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(stdout, at) {
+        at = next
+        if string.starts_with(workload, "store/") {
+            if let Some(rest) = string.strip_prefix(line, "DONE ") {
+                if let Some((sum, _)) = string.next_split(rest, 0u64, " ") {
+                    return Ok(string.from(sum))
+                }
+            }
+        } else if string.starts_with(workload, "check/") {
+            if string.starts_with(line, "accepted: ") {
+                return Ok(string.from(line))
+            }
+        } else {
+            return Error("unknown workload \(workload)")
+        }
+    }
+    Error("\(workload) printed no answer")
+}
+
+/// One timed run's evidence: its stdout, GNU time line and perf counts.
+pub type RunEvidence: key {
+    stdout: String,
+    timed: String,
+    counts: String
+}
+
+/// A runtime row: the check run's answer is admitted first, then each timed run, which must
+/// print the same answer again.
+pub fn runtime_row(
+    at: Baseline,
+    artifact: String,
+    workload: String,
+    want: String,
+    check: String,
+    runs: List[RunEvidence],
+) -> Result[model.baseline.RuntimeRow, String] {
+    let mut a = clone(at)
+    a.artifact = clone(artifact)
+    let got = answer_of(workload, check)?
+    let mut c = match model.baseline.answer(model.baseline.start(want), got) {
+        Ok(c) => c,
+        Error(_) => return Error(string.from("unreachable: a fresh capture took no answer")),
+    }
+    let mut i = 0u64
+    for r in runs {
+        i += 1u64
+        let again = answer_of(workload, r.stdout)?
+        if again != want {
+            return Error("timed run \(i) answered \(again), not \(want)")
+        }
+        let (_, wall) = time(r.timed)?
+        let cs = match host.counters.parse_counts(r.counts, ["instructions:u", "cycles:u"]) {
+            Ok(cs) => cs,
+            Error(e) => return Error("run \(i) counts: \(host.counters.count_error_text(e))"),
+        }
+        let (
+            Some(ins),
+            Some(cyc),
+        ) = (
+            host.counters.value_of(cs, "instructions"),
+            host.counters.value_of(cs, "cycles"),
+        ) else {
+            return Error("run \(i) counts lack instructions or cycles")
+        }
+        c = match model.baseline.timed(
+            c,
+            model.baseline.Run(wall_ns: wall, cycles: cyc, instructions: ins),
+        ) {
+            Ok(n) => n,
+            Error(
+                TimedAfterWrongAnswer,
+            ) => return Error("\(workload) answered \(got), not \(want); nothing is timed"),
+            Error(_) => return Error(string.from("a run was timed out of order")),
+        }
+    }
+    match model.baseline.runtime_row(a, workload, want, c) {
+        Ok(row) => Ok(row),
+        Error(NotChecked) => Error("\(workload) answered \(got), not \(want); nothing is timed"),
+        Error(
+            Runs(TooFewRuns(n)),
+        ) => Error("\(n) timed runs; a runtime row needs an odd count of at least three"),
+        Error(
+            Runs(EvenRuns(n)),
+        ) => Error("\(n) timed runs; a runtime row needs an odd count of at least three"),
+        Error(RunPins(e)) => Error("runtime row refused: \(attribution_text(e))"),
+    }
+}
+
+// ---- refusal text -------------------------------------------------------------------------
+
+pub fn attribution_text(e: model.baseline.AttributionError) -> String {
+    match e {
+        BadSource => string.from("source is not a 40-digit commit"),
+        BadInputs => string.from("inputs is not a sha256 digest"),
+        BadArtifact => string.from("artifact is not a sha256 digest"),
+        Missing(k) => "\(k) is empty",
+        ProducerDiffers(want, got) => "requested \(want) but the evidence names \(got)",
+    }
+}
+
+pub fn build_error_text(e: model.baseline.BuildError) -> String {
+    match e {
+        Pins(a) => attribution_text(a),
+        CacheDiffers(s, c) => "\(step_name(s)) does not start \(cache_name(c))",
+        Zero(k) => "\(k) is zero",
+        ExecutableOverInstalled(x, i) => "executable bytes \(x) exceed installed bytes \(i)",
+        CacheUnproven(
+            c,
+            compiled,
+            reused,
+        ) => "a \(cache_name(c)) build compiled \(compiled) and reused \(reused) units",
+    }
+}
+
+pub fn compare_text(e: model.baseline.CompareError) -> String {
+    match e {
+        MixedBaselines => string.from("a build row and a runtime row are not comparable"),
+        Unattributed(r) => "the \(r) row names no producer in its evidence",
+        SameProducer(p) => "both rows were produced by \(p)",
+        Differs(k) => "the rows differ in \(k)",
+        ArchivedUnreproduced(p) => "the archived \(p) row's artifact was not reproduced",
+        Retired(p) => "\(p) is a retired toolchain; only reproduced archived rows count",
+        StepDiffers => string.from("the rows measure different build steps"),
+        WorkloadDiffers => string.from("the rows measure different workloads or answers"),
+    }
+}
+
+// ---- row lines ----------------------------------------------------------------------------
+
+fn put_at(mut b: std.json.Builder, a: Baseline) {
+    std.json.builder_field_str(mut b, "source", a.source)
+    std.json.builder_field_str(mut b, "target", a.target)
+    std.json.builder_field_str(mut b, "inputs", a.inputs)
+    std.json.builder_field_str(mut b, "cpu", a.cpu)
+    std.json.builder_field_str(mut b, "machine", a.machine)
+    std.json.builder_field_str(mut b, "cache", cache_name(a.cache))
+    std.json.builder_field_str(mut b, "requested", a.requested)
+    std.json.builder_field_opt_str(mut b, "producer", clone(a.producer))
+    std.json.builder_field_str(mut b, "artifact", a.artifact)
+    match a.origin {
+        Live => std.json.builder_field_str(mut b, "origin", "live"),
+        Archived(r) => {
+            std.json.builder_field_str(mut b, "origin", "archived")
+            std.json.builder_field_opt_str(mut b, "reproduced", clone(r))
+        },
+    }
+}
+
+fn put_spread(mut b: std.json.Builder, k: String, s: model.baseline.Spread) {
+    std.json.builder_field_object(mut b, k)
+    std.json.builder_field_u64(mut b, "median", s.median)
+    std.json.builder_field_u64(mut b, "mad", s.mad)
+    std.json.builder_field_u64(mut b, "ppm", s.ppm)
+    std.json.builder_field_array(mut b, "outliers")
+    for o in s.outliers {
+        std.json.builder_u64(mut b, o)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+}
+
+/// One row as a JSON line; `row` reads it back.
+pub fn line(r: model.baseline.Row) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    match r {
+        Build(x) => {
+            std.json.builder_field_str(mut b, "baseline", "build")
+            put_at(mut b, x.at)
+            std.json.builder_field_str(mut b, "step", step_name(x.step))
+            std.json.builder_field_u64(mut b, "wall_ns", x.wall_ns)
+            std.json.builder_field_u64(mut b, "peak_rss_bytes", x.peak_rss_bytes)
+            std.json.builder_field_u64(mut b, "installed_bytes", x.installed_bytes)
+            std.json.builder_field_u64(mut b, "executable_bytes", x.executable_bytes)
+            std.json.builder_field_u64(mut b, "compiled", x.compiled)
+            std.json.builder_field_u64(mut b, "reused", x.reused)
+        },
+        Runtime(x) => {
+            std.json.builder_field_str(mut b, "baseline", "runtime")
+            put_at(mut b, x.at)
+            std.json.builder_field_str(mut b, "workload", x.workload)
+            std.json.builder_field_str(mut b, "answer", x.answer)
+            put_spread(mut b, "wall_ns", x.wall)
+            put_spread(mut b, "cycles", x.cycles)
+            put_spread(mut b, "instructions", x.instructions)
+        },
+    }
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn read_at(doc: std.json.Json) -> Result[Baseline, String] {
+    let producer = match std.json.opt_text_field(doc, "producer") {
+        Ok(p) => p,
+        Error(_) => return Error(string.from("field producer is not text")),
+    }
+    let origin_name = field(doc, "origin")?
+    let origin = if origin_name == "live" {
+        model.baseline.Live
+    } else if origin_name == "archived" {
+        match std.json.opt_text_field(doc, "reproduced") {
+            Ok(r) => model.baseline.Archived(r),
+            Error(_) => return Error(string.from("field reproduced is not text")),
+        }
+    } else {
+        return Error("unknown origin \(origin_name)")
+    }
+    Ok(model.baseline.Attribution(
+        source: field(doc, "source")?,
+        target: field(doc, "target")?,
+        inputs: field(doc, "inputs")?,
+        cpu: field(doc, "cpu")?,
+        machine: field(doc, "machine")?,
+        cache: cache_of(field(doc, "cache")?)?,
+        requested: field(doc, "requested")?,
+        producer: producer,
+        artifact: field(doc, "artifact")?,
+        origin: origin,
+    ))
+}
+
+fn read_spread(doc: std.json.Json, k: String) -> Result[model.baseline.Spread, String] {
+    let Some(s) = std.json.field(doc, k) else {
+        return Error("field \(k) is missing")
+    }
+    let Some(os) = std.json.field(s, "outliers") else {
+        return Error("\(k) has no outliers")
+    }
+    let Some(n) = std.json.array_len(os) else {
+        return Error("\(k) outliers are not an array")
+    }
+    let mut outliers: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let Some(v) = std.json.array_get(os, i) else {
+            return Error("\(k) outliers are not an array")
+        }
+        let Some(x) = std.json.as_u64(v) else {
+            return Error("\(k) outliers are not counts")
+        }
+        list.push(mut outliers, x)
+    }
+    Ok(model.baseline.Spread(
+        median: count(s, "median")?,
+        mad: count(s, "mad")?,
+        ppm: count(s, "ppm")?,
+        outliers: outliers,
+    ))
+}
+
+/// Reads a row line and checks it as its baseline requires.
+pub fn row(text: String) -> Result[model.baseline.Row, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error(string.from("a row is not JSON"))
+        }
+        let kind = field(doc, "baseline")?
+        let at = read_at(doc)?
+        if kind == "build" {
+            let x = model.baseline.BuildRow(
+                at: at,
+                step: step_of(field(doc, "step")?)?,
+                wall_ns: count(doc, "wall_ns")?,
+                peak_rss_bytes: count(doc, "peak_rss_bytes")?,
+                installed_bytes: count(doc, "installed_bytes")?,
+                executable_bytes: count(doc, "executable_bytes")?,
+                compiled: count(doc, "compiled")?,
+                reused: count(doc, "reused")?,
+            )
+            return match model.baseline.check_build(x) {
+                Ok(()) => Ok(Build(x)),
+                Error(e) => Error("build row refused: \(build_error_text(e))"),
+            }
+        }
+        if kind == "runtime" {
+            match model.baseline.check_attribution(at) {
+                Ok(()) => (),
+                Error(e) => return Error("runtime row refused: \(attribution_text(e))"),
+            }
+            return Ok(Runtime(model.baseline.RuntimeRow(
+                at: at,
+                workload: field(doc, "workload")?,
+                answer: field(doc, "answer")?,
+                wall: read_spread(doc, "wall_ns")?,
+                cycles: read_spread(doc, "cycles")?,
+                instructions: read_spread(doc, "instructions")?,
+            )))
+        }
+        Error("unknown baseline \(kind)")
+    }
+}
