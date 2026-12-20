@@ -211,3 +211,41 @@ Success has zero status, kind and error. KeyError refusals have zero
 status and kind. The error word is 1 Denied, 2 Invalid, 3 Tampered or
 4 Capacity. Only Capacity sets value to requested bytes and written to
 available bytes. Refusals leave output unchanged. Cancellation has status 1.
+
+## Sealed credential fetch (TLS-7)
+
+Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
+kind-14 entry parameter must match the name in the OsConfig row at byte
+200 (count at 208). Before opening other grants the host consumes
+`HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
+descriptor must contain exactly one entry Cred (set 5, ordinal 0) with
+policy `kdf`. Missing or mismatched rights refuse launch with status 103.
+There is no served Cred or live IMDS/STS exchange in this path.
+
+The global ELF function `hirsel_core_cred_fetch` marks support for op 223
+without adding an import slot. It takes the host C arguments
+`(ctx, cred, key_id*, token*, until_kind, clock, deadline_ns, site)`.
+
+Call `hirsel_core_host_io(ctx, 223, cred, operand, 0, site)`. The operand
+points to five native u64 words, in order, `[key_id*, token*, until_kind,
+clock, deadline_ns]`. Each star points to a mutable String header
+`[data, len, capacity]`. Until kind 0 is Never. Kind 1 is At with a granted
+Clock and a monotonic deadline in nanoseconds.
+
+| Outcome error tag | Meaning | value | written |
+|---:|---|---|---|
+| 0 | Success | fresh opaque Secret handle | Unix expiry in ns, or u64::MAX for never |
+| 1 | Room | required key ID bytes | required token bytes |
+| 2 | Net | 0 | NetError tag (6 for TimedOut) |
+| 3 | Token | 0 | IoError tag |
+| 4 | Status | HTTP status | 0 |
+| 5 | Malformed | 0 | 0 |
+| 6 | Invalid, including wrong authority | 0 | 0 |
+| 7 | Admission refused | requested bytes | available bytes |
+
+The low 32 bits of error hold the tag, the high 32 bits the nested error
+code when present. Token and Status are reserved for live transports.
+Status and kind are zero except for cancellation at issue (status 1).
+Only success appends both public fields, without growing either buffer.
+The fetched `kdf` Secret charges 32 bytes independent of key length.
+Release it with `hirsel_core_secret_drop`.
