@@ -1,0 +1,168 @@
+/// Bound by the installed Compiler grant. The index operation receives the recipe
+/// target, lowercase digest, live debit and ceiling under the bound compiler pin.
+pub opaque scoped type PublicationReceiver {
+    prepared_index: scoped fn(
+        String,
+        String,
+        u64,
+        u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits,
+    binding: PublicationBinding,
+    precompile: scoped fn(TargetPlan, Bytes) -> Result[(), TargetError] waits,
+}
+
+type PublicationBinding {
+    compiler_pin: Inline[u8, 32],
+    checker_pin: Inline[u8, 32],
+    running: reader.content.Release,
+}
+
+type CanonicalRows = RecipeRows(Bytes, List[MemberRange]) | LibraryRows(List[LibraryRow])
+
+/// The original closure ranges or expanded canonical library rows, in key order.
+pub opaque type AdmittedPublication {
+    root: Key,
+    rows: CanonicalRows,
+}
+
+pub fn publication_root(p: AdmittedPublication) -> Key {
+    clone(p.root)
+}
+
+pub fn publication_len(p: AdmittedPublication) -> u64 {
+    match p.rows {
+        RecipeRows(_, rows) => list.len(rows),
+        LibraryRows(rows) => list.len(rows),
+    }
+}
+
+pub fn publication_key(p: AdmittedPublication, i: u64) -> Key {
+    match p.rows {
+        RecipeRows(_, rows) => clone(rows[i].key),
+        LibraryRows(rows) => Key(kind: 6, digest: rows[i].pin),
+    }
+}
+
+pub fn publication_bytes(p: AdmittedPublication, i: u64) -> View[Bytes] in p {
+    match p.rows {
+        RecipeRows(frame, rows) => list.slice(frame, rows[i].start, rows[i].end),
+        LibraryRows(rows) => view rows[i].encoded,
+    }
+}
+
+/// Authenticate the launch operands before reading stdin. The receiver owns the
+/// installation, including the release policy for non-toolchain libraries.
+pub fn admit_publication(
+    receiver: PublicationReceiver,
+    compiler_id: String,
+    checker_id: String,
+    input: Stdin,
+    expected: Key,
+    limits: Limits,
+) -> Result[AdmittedPublication, AdmissionError] waits {
+    let read = scoped fn(mut chunk: Bytes) -> Result[u64, stdin.StdinError] waits {
+        stdin.read(input, mut chunk, Never)
+    }
+    admit_stream(receiver, compiler_id, checker_id, read, expected, limits)
+}
+
+fn admit_stream(
+    receiver: PublicationReceiver,
+    compiler_id: String,
+    checker_id: String,
+    read: scoped fn(mut Bytes) -> Result[u64, stdin.StdinError] waits,
+    expected: Key,
+    limits: Limits,
+) -> Result[AdmittedPublication, AdmissionError] waits {
+    let binding = view receiver.binding
+    if compiler_id != hex_pin(binding.compiler_pin) || checker_id != hex_pin(binding.checker_pin) {
+        return Error(Binding("installed compiler or checker identity"))
+    }
+    let mut d = debit(limits, expected.digest)
+    let rows = match expected.kind {
+        6 => {
+            let frame = read_frame(read, 536870912, true, d)?
+            LibraryRows(library_rows(frame, expected.digest, binding.running, limits)?)
+        },
+        3 => {
+            let frame = read_frame(read, frame_limit(d)?, false, d)?
+            let candidate = decode_recipe_bundle(take frame, mut d)?
+            let libs = installed_indexes(candidate.recipe, receiver.prepared_index, mut d)?
+            let _ = exact_listing(candidate, mut d)?
+            let mut reuse = PackHandoff(room: 0, rows: [])
+            let _ = verify_before_link(candidate, libs, mut reuse, archive_inventory, mut d)?
+            let target = TargetService(
+                precompile: scoped fn(
+                    plan: TargetPlan,
+                    checked: Bytes,
+                ) -> Result[(), TargetError] waits {
+                    (receiver.precompile)(plan, checked)
+                },
+            )
+            publication_links(candidate, target, mut d)?
+            let Candidate(frame: take envelope, rows: take ranges, ..) = take candidate
+            // The final (Key, Range) debit has no object or recipe context.
+            let cost = int.saturating_mul(list.len(ranges), 56)
+            if cost > limits.decoded_bytes - d.decoded {
+                return Error(Limit(
+                    which: DecodeBytes,
+                    recipe: None,
+                    kind: None,
+                    hash: None,
+                    used: Some(int.saturating_add(d.decoded, cost)),
+                    cap: Some(limits.decoded_bytes),
+                ))
+            }
+            RecipeRows(take envelope, take ranges)
+        },
+        _ => return Error(Unsupported("Store retain root kind")),
+    }
+    Ok(AdmittedPublication(root: clone(expected), rows: take rows))
+}
+
+fn publication_links(
+    c: Candidate,
+    service: TargetService,
+    mut d: Debit,
+) -> Result[(), AdmissionError] waits {
+    let r = view c.recipe
+    if list.is_empty(r.foreign_modules) {
+        return Ok(())
+    }
+    let origins = int.saturating_mul(list.len(r.foreign_modules), 64)
+    if origins > d.limits.decoded_bytes - d.decoded {
+        return Error(Limit(
+            which: DecodeBytes,
+            recipe: Some(digest_key(d.root)),
+            kind: Some(4),
+            hash: None,
+            used: Some(int.saturating_add(d.decoded, origins)),
+            cap: Some(d.limits.decoded_bytes),
+        ))
+    }
+    d.decoded += origins
+    let mut pins = NativePins(by_hash: map.new(), rows: list.new())
+    let mut compiled: Map[Inline[u8, 32], bool] = map.new()
+    for leaf in r.foreign_modules {
+        match leaf.code {
+            Native(thread: _, targets: targets) => native_leaf(c, leaf, targets, mut pins, mut d)?,
+            Wasm(module: obj, imports: _) => {
+                d.object = Some(Key(kind: 4, digest: obj.hash))
+                let raw = member(c, 4, obj)?
+                compile_contained(service, r.launch.target, leaf, raw, mut d)?
+                d.object = None
+                map.insert(mut compiled, obj.hash, true)
+            },
+        }
+    }
+    let held = d.decoded
+    let _ = link_archives(pins.rows, apple_platform(r.launch.target) != 0, mut d)?
+    d.decoded = held
+    for obj in r.archives {
+        if !option.is_some(map.get(pins.by_hash, obj.hash))
+            && !option.is_some(map.get(compiled, obj.hash)) {
+            let _ = member(c, 4, obj)?
+        }
+    }
+    Ok(())
+}

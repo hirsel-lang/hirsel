@@ -1,0 +1,576 @@
+fn no_index(
+    _: String,
+    _: String,
+    _: u64,
+    _: u64,
+) -> Result[Bytes, compiler.PreparedIndexError] waits {
+    fail("unexpected prepared lookup")
+}
+
+fn no_engine(_: TargetPlan, _: Bytes) -> Result[(), TargetError] waits {
+    fail("unexpected precompile")
+}
+
+fn receive_fixture(
+    wire: Bytes,
+    root: Key,
+    limits: Limits,
+    installed: scoped fn(
+        String,
+        String,
+        u64,
+        u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits,
+) -> Result[AdmittedPublication, AdmissionError] waits {
+    let mut at = 0u64
+    let read = scoped fn(mut chunk: Bytes) -> Result[u64, stdin.StdinError] waits {
+        let n = if list.len(wire) - at > 19 {
+            19u64
+        } else {
+            list.len(wire) - at
+        }
+        list.append(mut chunk, list.slice(wire, at, at + n))
+        at += n
+        Ok(n)
+    }
+    let binding = PublicationBinding(
+        compiler_pin: [1; 32],
+        checker_pin: [2; 32],
+        running: reader.content.Release(major: 0, minor: 6, patch: 0),
+    )
+    let receiver = PublicationReceiver(
+        binding: take binding,
+        precompile: no_engine,
+        prepared_index: scoped fn(
+            target: String,
+            pin: String,
+            used: u64,
+            cap: u64,
+        ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+            installed(target, pin, used, cap)
+        },
+    )
+    admit_stream(receiver, hex_pin([1; 32]), hex_pin([2; 32]), read, root, limits)
+}
+
+fn publication_fixture(f: ChainFixture) -> (Key, Bytes) {
+    let mut objects = clone(f.objects)
+    let root = sc_put_object(mut objects, 3, sc_encode_recipe(f.recipe))
+    let frame = result.unwrap(sc_bundle_from_store(objects, root.hash, sc_control_limits()))
+    (Key(kind: 3, digest: root.hash), take frame)
+}
+
+@test
+fn publication_preserves_original_members() -> Result[(), String] waits {
+    let mut f = sc_leaf_fixture()
+    for packed in [false, true] {
+        if packed {
+            let compressed = sc_build_pack(clone(f.items))
+            let pack = sc_put_object(mut f.objects, 0, compressed)
+            list.push(mut f.recipe.packs, take pack)
+            f.recipe.bodies[0].pack = 1
+        }
+        let (root, frame) = publication_fixture(f)
+        let admitted = receive_fixture(frame, root, sc_control_limits(), no_index)
+            ?=> |e| publication_error(e)
+        assert(publication_root(admitted) == root)
+        assert(
+            publication_len(admitted)
+                == if packed {
+                    3u64
+                } else {
+                    4u64
+                },
+        )
+        let mut recipe_seen = false
+        for i in 0u64 .. publication_len(admitted) {
+            let key = publication_key(admitted, i)
+            let payload = publication_bytes(admitted, i)
+            if i != 0 {
+                assert(compare_key(publication_key(admitted, i - 1), key) == Less)
+            }
+            if key == root {
+                assert(payload == sc_encode_recipe(f.recipe))
+                recipe_seen = true
+            } else {
+                let Some(original) = map.get(f.objects, key) else {
+                    return Error("unexpected member")
+                }
+                assert(payload == original)
+                if packed && key.kind == 0 {
+                    assert(key.digest == f.recipe.packs[0].hash)
+                }
+            }
+        }
+        assert(recipe_seen)
+        let mut damaged = clone(frame)
+        // The first row follows the header, one-byte count and 33-byte key.
+        let mut start = 76u64
+        let len = result.unwrap(number(frame, mut start))
+        assert(list.slice(frame, start, start + len) == publication_bytes(admitted, 0))
+        damaged[start] = damaged[start] ^ 1
+        let Error(
+            Hash(wanted),
+        ) = receive_fixture(damaged, root, sc_control_limits(), no_index) else {
+            return Error("a previous admission supplied a damaged member")
+        }
+        assert(digest_bytes(wanted) == publication_key(admitted, 0).digest)
+    }
+    Ok(())
+}
+
+@test
+fn publication_authority_precedes_input() -> Result[(), String] waits {
+    let binding = PublicationBinding(
+        compiler_pin: [1; 32],
+        checker_pin: [2; 32],
+        running: reader.content.Release(major: 0, minor: 6, patch: 0),
+    )
+    let receiver = PublicationReceiver(
+        binding: take binding,
+        precompile: no_engine,
+        prepared_index: no_index,
+    )
+    let mut reads = 0u64
+    let root = Key(kind: 3, digest: [3; 32])
+    {
+        let read = scoped fn(mut _chunk: Bytes) -> Result[u64, stdin.StdinError] waits {
+            reads += 1
+            Error(Other(5))
+        }
+        for (c, k) in [(1u8, 1u8), (2u8, 2u8)] {
+            let Error(
+                Binding(why),
+            ) = admit_stream(
+                receiver,
+                hex_pin([c; 32]),
+                hex_pin([k; 32]),
+                read,
+                root,
+                sc_control_limits(),
+            ) else {
+                return Error("wrong installation accepted")
+            }
+            assert(why == "installed compiler or checker identity")
+        }
+        let other = Key(kind: 7, digest: root.digest)
+        let Error(
+            Unsupported(why),
+        ) = admit_stream(
+            receiver,
+            hex_pin([1; 32]),
+            hex_pin([2; 32]),
+            read,
+            other,
+            sc_control_limits(),
+        ) else {
+            return Error("unsupported retain root")
+        }
+        assert(why == "Store retain root kind")
+        let Error(
+            Io(Other(5)),
+        ) = admit_stream(
+            receiver,
+            hex_pin([1; 32]),
+            hex_pin([2; 32]),
+            read,
+            root,
+            sc_control_limits(),
+        ) else {
+            return Error("read failure lost")
+        }
+    }
+    assert(reads == 1)
+    Ok(())
+}
+
+@test
+fn publication_refuses_surplus_missing_and_bad_frames() -> Result[(), String] waits {
+    let f = sc_leaf_fixture()
+    let (root, frame) = publication_fixture(f)
+    let limits = sc_control_limits()
+    let recipe = sc_encode_recipe(f.recipe)
+    let empty = sc_encode_bundle(root.digest, recipe, [])
+    let Error(Missing(pin)) = receive_fixture(empty, root, limits, no_index) else {
+        return Error("missing body")
+    }
+    assert(digest_bytes(pin) == f.entry)
+    let extra = sc_encode_bundle(root.digest, recipe, [(5u8, [9; 32], b"x")])
+    let Error(Extra(unwanted)) = receive_fixture(extra, root, limits, no_index) else {
+        return Error("extra before missing")
+    }
+    assert(digest_bytes(unwanted) == [9u8; 32])
+    let mut trailing = clone(frame)
+    list.push(mut trailing, 0)
+    let Error(Malformed(reason)) = receive_fixture(trailing, root, limits, no_index) else {
+        return Error("trailing data")
+    }
+    assert(reason == "closure bundle framing")
+    let Error(
+        Unsupported(version),
+    ) = receive_fixture(b"HIRSCLOS\x02", root, limits, no_index) else {
+        return Error("bad version")
+    }
+    assert(version == "closure bundle framing")
+    let wrong = Key(kind: 3, digest: [8; 32])
+    let Error(Hash(expected)) = receive_fixture(frame, wrong, limits, no_index) else {
+        return Error("wrong root")
+    }
+    assert(digest_bytes(expected) == wrong.digest)
+    Ok(())
+}
+
+@test
+fn publication_budgets_include_the_recipe_and_members() -> Result[(), String] waits {
+    let f = sc_leaf_fixture()
+    let (root, frame) = publication_fixture(f)
+    for i in 0u64 .. 7 {
+        let mut lim = sc_control_limits()
+        let which = match i {
+            0 => {
+                lim.recipe_bytes = 0
+                "RecipeBytes"
+            },
+            1 => {
+                lim.closure_objects = 2
+                "ClosureObjects"
+            },
+            2 => {
+                lim.object_bytes = 0
+                "ObjectBytes"
+            },
+            3 => {
+                lim.decoded_bytes = 895
+                "DecodeBytes"
+            },
+            4 => {
+                lim.members = 0
+                "Members"
+            },
+            5 => {
+                lim.nesting = 1
+                "Nesting"
+            },
+            _ => {
+                lim.closure_objects = 0xffffffffffffffff
+                "ObjectBytes"
+            },
+        }
+        let Error(take err) = receive_fixture(frame, root, lim, no_index) else {
+            return Error("ignored \(which)")
+        }
+        let Limit(which: got, ..) = view err else {
+            return Error(publication_error(err))
+        }
+        assert(publication_ceiling(got) == which)
+        if i == 3 {
+            assert(publication_error(err) == "Limit(DecodeBytes, used=896, limit=895)")
+        }
+        if i == 4 {
+            let pin = hex_pin(root.digest)
+            assert(
+                publication_error(err)
+                    == "Limit(Members, recipe=\(pin), object_kind=Recipe, hash=\(pin), used=1, limit=0)",
+            )
+        }
+    }
+    let chain = sc_chain_fixture(0)
+    let (chain_root, chain_frame) = publication_fixture(chain)
+    let mut lim = sc_control_limits()
+    lim.edges = 0
+    let Error(
+        Limit(which: Edges, cap: Some(0), ..),
+    ) = receive_fixture(chain_frame, chain_root, lim, no_index) else {
+        return Error("ignored slot budget")
+    }
+    Ok(())
+}
+
+@test
+fn publication_checks_bindings_and_body_before_handoff() -> Result[(), String] waits {
+    let mut f = sc_leaf_fixture()
+    let limits = sc_control_limits()
+    let mut body = clone(f.items[0].body_bytes)
+    body[16] = 1
+    let obj = sc_put_object(mut f.objects, 0, body)
+    let group = sc_encode_group([GroupMember(body: obj.hash, slots: [])])
+    f.recipe.groups[0] = sc_put_object(mut f.objects, 2, group)
+    f.recipe.bodies[0].body = take obj
+    f.recipe.exports[0].target.address = member_address(f.recipe.groups[0].hash, 0)
+    f.recipe.exports[0].signature = sc_entry_contract(body).signature
+    let (root, frame) = publication_fixture(f)
+    let Error(take why) = receive_fixture(frame, root, limits, no_index) else {
+        return Error("return in never function")
+    }
+    if publication_error(why) != "InvalidCoreIr(f0: b0: a never function returns)" {
+        return Error(publication_error(why))
+    }
+    f.recipe.exports[0].signature = [0; 32]
+    let (other, changed) = publication_fixture(f)
+    let Error(Binding(reason)) = receive_fixture(changed, other, limits, no_index) else {
+        return Error("wrong member ABI")
+    }
+    assert(reason == "export differs from its member")
+    f.recipe.exports[0].target.address = [7; 32]
+    let (absent, conflict) = publication_fixture(f)
+    let Error(Conflict(id)) = receive_fixture(conflict, absent, limits, no_index) else {
+        return Error("unknown export")
+    }
+    assert(id.definition == "app@1/main/entry")
+    Ok(())
+}
+
+@test
+fn publication_checks_entry_contract() -> Result[(), String] waits {
+    let mut f = sc_leaf_fixture()
+    let limits = sc_control_limits()
+    let mut recipe = sc_encode_recipe(f.recipe)
+    let end = list.len(recipe) - 2
+    list.truncate(mut recipe, end)
+    // Grant a Compiler to an entry without parameters.
+    list.append(mut recipe, b"\x01\x00\x0f\x00\x00")
+    let key = sc_put_object(mut f.objects, 3, recipe)
+    let root = Key(kind: 3, digest: key.hash)
+    let frame = result.unwrap(sc_bundle_from_store(f.objects, key.hash, limits))
+    let Error(Binding(grant)) = receive_fixture(frame, root, limits, no_index) else {
+        return Error("surplus launch capability")
+    }
+    assert(grant == "launch grant ordinals differ from entry parameters")
+    let mut desc = clone(f.items[0].annex_bytes)
+    let scalar_at = list.len(desc) - 2
+    desc[scalar_at] = 255
+    f.recipe.bodies[0].annex = sc_put_object(mut f.objects, 1, desc)
+    let (other, changed) = publication_fixture(f)
+    let Error(Binding(reason)) = receive_fixture(changed, other, limits, no_index) else {
+        return Error("invalid error descriptor")
+    }
+    assert(reason == "entry error description differs from its result shape")
+    let raw = view f.items[0].annex_bytes
+    let at = list.len(raw) - 10
+    let mut hub = clone(list.slice(raw, 0, at))
+    list.push(mut hub, 1)
+    sc_push_text(mut hub, "core@1/places/Hub")
+    sc_push_text(mut hub, "hub")
+    list.push(mut hub, 0)
+    list.append(mut hub, list.slice(raw, at + 1, list.len(raw)))
+    f.recipe.bodies[0].annex = sc_put_object(mut f.objects, 1, hub)
+    let (last, missing) = publication_fixture(f)
+    let Error(Malformed(schema)) = receive_fixture(missing, last, limits, no_index) else {
+        return Error("Hub without schema pair")
+    }
+    assert(schema == "Hub parameter schema pair")
+    Ok(())
+}
+
+@test
+fn publication_resolves_installed_evidence_before_inventory() -> Result[(), String] waits {
+    let mut f = sc_leaf_fixture()
+    f.recipe.prepared = [[7u8; 32]]
+    let recipe = sc_encode_recipe(f.recipe)
+    let root = Key(kind: 3, digest: sc_recipe_root(recipe))
+    let incomplete = sc_encode_bundle(root.digest, recipe, [])
+    let limits = sc_control_limits()
+    for i in 0u64 .. 8 {
+        let installed = scoped fn(
+            target: String,
+            pin: String,
+            used: u64,
+            cap: u64,
+        ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+            assert(target == "x86_64-unknown-linux-gnu" && pin == hex_pin([7; 32]))
+            assert(used > 344 && cap == limits.decoded_bytes)
+            match i {
+                0 => Error(PreparedDigest),
+                1 => Error(PreparedVersion),
+                2 => Error(PreparedBytes(used: cap + 1, limit: cap)),
+                3 => Error(PreparedIo("index read failed")),
+                4 => Error(PreparedProvider(Busy)),
+                5 => Ok(b"\x09\x00\x00\x00"),
+                6 => Ok(b"\x08\x00\x00\x00"),
+                _ => {
+                    let mut empty_index = filled(118, 0)
+                    empty_index[0] = 9
+                    Ok(take empty_index)
+                },
+            }
+        }
+        let Error(take why) = receive_fixture(incomplete, root, limits, installed) else {
+            return Error("unverified evidence")
+        }
+        match (i, take why) {
+            (0, Binding(s)) => assert(s == "prepared library digest"),
+            (1, Unsupported(s)) => assert(s == "prepared library version"),
+            (
+                2,
+                Limit(which: DecodeBytes, recipe: Some(h), used: Some(n), ..)
+            ) => assert(digest_bytes(h) == root.digest && n == limits.decoded_bytes + 1),
+            (3, IndexIo(s)) => assert(s == "index read failed"),
+            (4, Provider(Busy)) => (),
+            (5, Binding(s)) => assert(s == "prepared library layout"),
+            (6, Unsupported(s)) => assert(s == "prepared library version"),
+            (7, Binding(s)) => assert(s == "unused prepared library"),
+            (_, other) => return Error("evidence case \(i) returned \(publication_error(other))"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn publication_library_retains_only_expanded_content() -> Result[(), String] waits {
+    let frame =
+        b"\x48\x49\x52\x53\x43\x4c\x4f\x53\x01\x06\x27\x69\x13\xbb\xe0\x62\x6f\xf3\x05\xa7\x9a\xaf\xef\x9a\x6d\x4e\xc1\x33\x43\xdf\xce\x37\x2d\xb1\xcb\xa1\xdc\x27\xff\x0b\x3e\xf0\x02\x06\x27\x69\x13\xbb\xe0\x62\x6f\xf3\x05\xa7\x9a\xaf\xef\x9a\x6d\x4e\xc1\x33\x43\xdf\xce\x37\x2d\xb1\xcb\xa1\xdc\x27\xff\x0b\x3e\xf0\x3a\x28\xb5\x2f\xfd\x20\x31\x89\x01\x00\x07\x00\x06\x00\x09\x66\x6f\x6f\x2e\x62\x61\x72\x2f\x61\x01\x00\x00\x00\x09\x63\x68\x61\x72\x67\x65\x2d\x76\x31\x00\x00\x00\x00\x00\x01\x08\x61\x2e\x68\x69\x72\x73\x65\x6c\x01\x01\x61\x00\x00\x00\x0c\x55\x8e\x51\x43\x2f\x94\x3d\x84\xf1\x13\x52\xef\x21\x70\x59\x70\x59\xbc\x25\xd1\x59\x8f\x96\x55\x3a\xc8\x99\x50\x6c\xe8\x12\x2d\x25\x27\x69\x13\xbb\xe0\x62\x6f\xf3\x05\xa7\x9a\xaf\xef\x9a\x6d\x4e\xc1\x33\x43\xdf\xce\x37\x2d\xb1\xcb\xa1\xdc\x27\xff\x0b\x3e\xf0\x01\x02\x68\x69\x00"
+    let expected: Inline[
+        u8,
+        32,
+    ] = [
+        39,
+        105,
+        19,
+        187,
+        224,
+        98,
+        111,
+        243,
+        5,
+        167,
+        154,
+        175,
+        239,
+        154,
+        109,
+        78,
+        193,
+        51,
+        67,
+        223,
+        206,
+        55,
+        45,
+        177,
+        203,
+        161,
+        220,
+        39,
+        255,
+        11,
+        62,
+        240,
+    ]
+    let canonical =
+        b"\x07\x00\x06\x00\x09\x66\x6f\x6f\x2e\x62\x61\x72\x2f\x61\x01\x00\x00\x00\x09\x63\x68\x61\x72\x67\x65\x2d\x76\x31\x00\x00\x00\x00\x00\x01\x08\x61\x2e\x68\x69\x72\x73\x65\x6c\x01\x01\x61\x00\x00\x00"
+    let mut limits = sc_control_limits()
+    limits.object_bytes = list.len(canonical)
+    limits.closure_objects = 0
+    let root = Key(kind: 6, digest: expected)
+    let accepted = receive_fixture(frame, root, limits, no_index) ?=> |e| publication_error(e)
+    assert(publication_root(accepted) == root && publication_len(accepted) == 1)
+    assert(publication_key(accepted, 0) == root && publication_bytes(accepted, 0) == canonical)
+    let wrong = Key(kind: 6, digest: [3; 32])
+    let Error(Hash(pin)) = receive_fixture(frame, wrong, limits, no_index) else {
+        return Error("wrong head")
+    }
+    assert(digest_bytes(pin) == wrong.digest)
+    let short = list.slice(frame, 0, list.len(frame) - 1)
+    let Error(Refused(why)) = receive_fixture(short, wrong, limits, no_index) else {
+        return Error("short docs")
+    }
+    assert(why == "docs entry ends after 36 of 37 bytes")
+    limits.object_bytes -= 1
+    let Error(Refused(_)) = receive_fixture(frame, root, limits, no_index) else {
+        return Error("expanded limit")
+    }
+    Ok(())
+}
+
+fn private_module_candidate() -> Candidate {
+    let raw =
+        b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x02\x0b\x01\x01m\x03mem\x02\x01\x01\x04\x03\x02\x01\x00\x07\x07\x01\x03run\x00\x00\x0a\x06\x01\x04\x00\x41\x07\x0b"
+    let hash = std.sha256.hash(raw)
+    let obj = ObjectRef(hash, len: list.len(raw))
+    let table = Imports(
+        state: None,
+        rows: [],
+        instances: 0,
+        memory: "",
+        initialize: "",
+        loans: "",
+        exports: [],
+        results: [],
+        imported: Some(("m", "mem", 2, 3)),
+        allocator: None,
+    )
+    let id = Identity(definition: "app@1/guest/run", dictionaries: [], closures: [])
+    let header =
+        "(core@1/core/Foreign[app@1/guest/I])->core@1/core/Result[u32,core@1/foreign/GuestStop]"
+    let code = Wasm(module: clone(obj), imports: take table)
+    let leaf = ForeignLeaf(
+        addresses: [],
+        module: "app@1/guest",
+        symbols: "",
+        code: take code,
+        functions: [(take id, header)],
+    )
+    let mut f = sc_leaf_fixture()
+    f.recipe.archives = [take obj]
+    f.recipe.foreign_modules = [take leaf]
+    let row = MemberRange(key: Key(kind: 4, digest: hash), start: 0, end: list.len(raw))
+    let ChainFixture(recipe: take recipe, ..) = take f
+    Candidate(frame: take raw, rows: [take row], recipe: take recipe)
+}
+
+@test
+fn publication_target_gets_only_checked_engine_bytes() -> Result[(), String] waits {
+    let mut c = private_module_candidate()
+    let original = clone(c.frame)
+    let lowered =
+        b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x02\x01\x00\x03\x02\x01\x00\x05\x04\x01\x01\x02\x03\x07\x10\x02\x03run\x00\x00\x06memory\x02\x00\x0a\x06\x01\x04\x00\x41\x07\x0b"
+    let mut calls = 0u64
+    {
+        let service = TargetService(
+            precompile: scoped fn(
+                plan: TargetPlan,
+                checked: Bytes,
+            ) -> Result[(), TargetError] waits {
+                assert(checked == lowered)
+                calls += 1
+                match plan {
+                    X86LinuxV2 => {
+                        assert(calls == 1)
+                        Ok(())
+                    },
+                    ArmLinux => {
+                        assert(calls == 2)
+                        Ok(())
+                    },
+                    ArmDarwin => Error(EngineError("target compile failed")),
+                }
+            },
+        )
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            c.recipe.launch.target = string.from(triple)
+            let mut d = box_debit()
+            publication_links(c, service, mut d) ?=> |e| publication_error(e)
+            assert(c.frame == original)
+        }
+        let mut d = box_debit()
+        c.recipe.launch.target = "aarch64-apple-darwin"
+        let Error(take why) = publication_links(c, service, mut d) else {
+            return Error("engine failure ignored")
+        }
+        assert(publication_error(why) == "FFI-15: target compile failed")
+        for ios in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
+            c.recipe.launch.target = string.from(ios)
+            let Error(Refused(msg)) = publication_links(c, service, mut d) else {
+                return Error("iOS accepted")
+            }
+            assert(msg == "FFI-10: no contained foreign code for \(ios)")
+        }
+        c.frame[0] = 1
+        let Error(Hash(expected)) = publication_links(c, service, mut d) else {
+            return Error("digest must precede target")
+        }
+        assert(digest_bytes(expected) == std.sha256.hash(original))
+    }
+    assert(calls == 3)
+    Ok(())
+}
