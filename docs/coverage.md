@@ -85,8 +85,7 @@ reason to keep or drop a checked-in test.
 
 ## The switch
 
-Coverage is a build switch, off by default and independent of every other build choice:
-engine, target, optimisation level, recording, and `--debug-lines`. A **coverage build** is
+Coverage is a build switch, off by default. A **coverage build** is
 the build without it plus a table of reached flags and one byte store at each site. It is
 the same build in SEM-8's sense: a run of it makes the same observations as a run of the
 build without the switch, with the program given the same values at the replay point. That
@@ -131,9 +130,8 @@ ask whether coverage is on. The runtime removes `HIRSEL_COVERAGE` from the envir
 before user code runs, as it does `HIRSEL_LAWS`. A child process the test starts does not
 inherit it.
 
-Coverage is separate from the recording build. A `--laws` run has no flags unless
-`--coverage` is also given, and a `--coverage` run is not a recording build unless `--laws`
-or `--replay` also asks for one. Both switches may be on together.
+Coverage and law observation are independent of tape capture. Direct
+refuses `--replay` even with coverage enabled.
 
 ## Sites
 
@@ -276,17 +274,17 @@ build. A profile counts how many runs reached each site.
 | `hirsel coverage diff PROFILE --test DEFINITION [--json]` | lists the sites only the other tests reached, and only DEFINITION reached | C7 |
 
 **`--coverage`** composes with `--release`, `--backend`, `--target`, `--sim`, `--seed`,
-`--seeds`, `--filter`, `--exact`, `--laws`, `--replay`, `--property-corpus`, `--rerun`,
+`--seeds`, `--filter`, `--exact`, `--laws`, `--property-corpus`, `--rerun`,
 `--test-timeout` and `-j`. A narrowed run is allowed, because coverage is not a verdict.
 The profile records what was selected. `--coverage-out`, `--coverage-base`, `--coverage-targets` and `--coverage-runs`
 each imply `--coverage`.
 
-**`--laws --coverage`** builds the recording build with coverage. Each test prints its law
+**`--laws --coverage`** observes laws and coverage. Each test prints its law
 rows and its coverage row, and `--json` carries both. The two observations are separate.
 Coverage never enters a law row or `law_strength`, and never creates a `sometimes`.
 
-**`--replay --coverage`.** The profile is taken from the recorded run. The replay writes
-none.
+**`--replay --coverage`** requires a recording-capable runtime. It takes the
+profile from the recorded run. Replay writes none.
 
 **`--coverage-targets FILE`** reads one JSON object on each line:
 `{"file": "tiered.hirsel", "begin_line": 200, "end_line": 260}`. Lines are 1-based and both

@@ -8,10 +8,10 @@ Hirsel is a vertically integrated programming system: one compiled, GC-free lang
 
 [Install](#install) · [Why Hirsel](docs/WHY.md) · [Status](docs/STATUS.md) · [Primer](docs/PRIMER.md) · [Cookbook](docs/COOKBOOK.md) · [Docs](docs/index.md) · [Spec](docs/spec/index.md)
 
-- Rust-class runtime speed, fast compiles and low memory use. Development builds compile with Cranelift, and `hirsel check` reuses every body check whose inputs did not change. Release builds use LLVM, and compute entries also target Wasm32. Values are freed at a known point with no garbage collector or lifetime annotations. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
+- Rust-class runtime speed, fast compiles and low memory use. Direct serves both native profiles with optimization set to `none`. Compute kits can also target Wasm32. Values are freed at a known point with no garbage collector or lifetime annotations. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
 - Capabilities enter through parameters and grants. Byte and step budgets bound execution. Run `hirsel audit` to see which authority your dependencies can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli.md#auditing-dependencies)
 - A Place pairs an actor with an embedded B+tree database. Store keeps typed tables with secondary indexes, including spatial keys the application defines, and supports S3-backed archival and point-in-time restore. Search and Vector add BM25 and vector indexes. Runner serves live query diffs, Rooms and scheduled jobs. [Store](core/programs/store/STORE-SPEC.md) · [Search](https://github.com/hirsel-lang/search) · [Vector](https://github.com/hirsel-lang/vector) · [Runner](core/programs/runner/RUNNER-SPEC.md)
-- Test under deterministic simulation and replay recorded runs. Lean 4 proves properties of the CoreIR ownership model. TLA+ models check Store, Runner and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
+- Test under deterministic simulation. Lean 4 proves properties of the CoreIR ownership model. TLA+ models check Store, Runner and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
 - Deploy Places across hosts and cut over to new builds with Fleet. Generate self-contained TypeScript and Swift SDKs for clients. Find versioned packages at [pkg.hirsel.ai](https://pkg.hirsel.ai). [Fleet](docs/spec/fleet.md) · [SDKs](docs/spec/sdk.md)
 - Hirsel is for humans and coding agents. Complete signatures let both read a function on its own. Run `hirsel explain primer` for the rules your installed compiler uses. [Signatures](docs/spec/language.md#lang-8-signatures) · [Agent tools](#for-agents)
 
@@ -41,9 +41,9 @@ pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] waits {
 }
 ```
 
-`hirsel build --release` makes this a 1.9 MB (1,897,488 byte) static-pie executable with no garbage collector. It can reach only what `hirsel.hdata` grants: standard output and the current directory.
+`hirsel build --release` produces a native Direct executable. Both development and release use the same code generation policy. This program can reach only the standard output and directory granted in `hirsel.hdata`.
 
-Record a run of a program like this, edit one of its input files, and replay the tape offline: the replay reproduces the recorded standard output byte for byte and leaves the edited file as it is. [Record, edit, replay](docs/recording.md#example-replay-keeps-the-recorded-inputs)
+For repeatable tests, use [deterministic simulation](docs/testing-and-simulation.md). Offline [tape replay](docs/recording.md#recording-builds) requires a recording-capable runtime and is unavailable with Direct.
 
 ### Durable Place
 

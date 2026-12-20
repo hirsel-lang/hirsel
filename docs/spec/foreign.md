@@ -839,6 +839,9 @@ neighbors record everything it emits in full. Replay never runs opaque helper un
 emits an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) rather than
 reporting an unqualified `Sealed`.
 
+These capture and replay outcomes apply on recording-capable runtimes.
+Direct refuses such requests [before tape execution](../recording.md#recording-builds).
+
 | command | outcome |
 |---|---|
 | `hirsel build --set build.recording=true` and `hirsel run --record PATH` when the root reaches native code | the build is refused: `FFI-8: a recording build cannot reach foreign code: E reaches G` |

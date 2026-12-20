@@ -3,6 +3,11 @@
 Use `hirsel prof` to sample a running Hirsel program and attribute samples to definitions.
 This chapter specifies the sampler, the profile file and the queries it supports.
 
+The standalone compiler uses Direct for development and release. Native
+optimization is `none`. The LLVM and Cranelift unwind, symbol and remark
+descriptions below apply to images produced by those engines. Direct
+accepts neither engine and refuses `--debug-lines`.
+
 ## Native unwind information
 
 LLVM emits asynchronous `.eh_frame` unwind information for defined Hirsel
@@ -38,17 +43,16 @@ Both compilers extract source-relative debug rows when they emit native code.
 The LLVM release cache identifies locations by emitted instruction order, so
 source-coordinate edits can reuse code while rebinding its debug rows.
 The link step resolves these rows to file, line and column, with the inlined
-call chain and Hirsel definition path where available. `hirsel build -o PATH`
-writes the detached ELF DWARF under the directory containing `PATH`. A GNU
+call chain and Hirsel definition path where available. In a kit that emits
+detached ELF DWARF, the output directory contains the symbols. A GNU
 build ID selects `.build-id/XX/REST.debug`, where `XX` is the first byte in
 hex. With no GNU build ID, the file is `.hirsel-debug/DIGEST.debug`, where
 `DIGEST` is the exact image byte digest. `hirsel prof` looks for that path
 relative to the executable's directory, regardless of its working directory.
 The detached ELF file also holds function names from the linked image,
 including the statically linked runtime.
-`--debug-lines on` also embeds the DWARF on ELF. On macOS, keep the
-UUID-matched `.dSYM`. Both settings emit identical native objects and preserve
-failure positions.
+For images with embedded DWARF, symbols travel with the ELF executable.
+On macOS, keep the UUID-matched `.dSYM`.
 
 With cold native caches, always-on extraction and binding increased combined
 release build time for the x86-64 corpus from 268.18 s to 270.50 s (+0.87%).
@@ -141,24 +145,19 @@ membership rule. Line summaries attribute self totals only.
 
 ### Run
 
-`hirsel prof run` takes [native build options](cli.md#native-build-options)
-and passes arguments after `--` to the executable. Use `--opt-goal speed` or
-`--opt-goal size` to select the same code generation goal as `hirsel build`.
-An explicit goal defaults to LLVM and also works with `--backend cranelift`.
-With `--release`, the default goal is `speed` and the release root requirements
-apply to both goals. Recording and logical charge reports refuse explicit goals.
-
-The executable must run natively on the profiling host. Use `-o PATH` to keep
-it and `--out FILE.hprof` to choose the profile path.
+`hirsel prof run PACKAGE` builds a package and forwards arguments after
+`--` to the executable. Use `--out FILE.hprof` for the profile. The native
+profiler takes capture options. It rejects `--release`, `--backend`,
+`--debug-lines` and `--record`. An explicit `--opt-goal speed` or
+`--opt-goal size` exits 2 with `unknown capture option --opt-goal`.
+The executable must run natively on the profiling host.
 The guest inherits standard streams by default.
 `prof run --json` uses [structured execution](cli.md#structured-execution).
 An unsuccessful guest exit gives command status 1. The command writes the
 profile after the guest exits.
 
-`hirsel prof run` builds a native executable and opens the perf events before
-releasing the child to exec. Linux enables the events at exec. With `--tasks`,
-capture continues if CPU sampling is unavailable and reports the perf
-diagnostic in `fallback_reason`.
+The profiler opens perf events before releasing the child to exec.
+Linux enables the events at exec.
 
 ### Sampling and unwinding
 
@@ -666,7 +665,7 @@ The join reports each CPU sample period once even when the line has several
 remarks or kinds of allocation. Lines with no CPU observations have an empty
 `cpu` array.
 
-LLVM release builds record source remarks when `CounterRangePass` folds a
+For historical LLVM release images, stored source remarks can show where `CounterRangePass` folds a
 proven overflow flag or a branch to a known Bounds cause, or when the cold
 step-sync pass coalesces a flush, refill and reload. LLVM's loop vectorizer
 and SLP vectorizer supply source-positioned `llvm_vectorization` remarks
@@ -1049,6 +1048,7 @@ Keep this representation out of persistent data and external interfaces.
 
 ## Tape replay
 
+Direct cannot replay tapes. On a recording-capable kit,
 `hirsel prof replay --tape TAPE` executes the tape serially with the combined
 profiling and recording runtime. `--tasks` captures runtime task observations.
 For an executable built with `--inputs MANIFEST --entry DEFINITION`, pass the

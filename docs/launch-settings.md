@@ -70,7 +70,7 @@ The source lowerer refuses a traversal beyond this depth before constructing the
 
 ## `build.root_limit`
 
-Accepts a `u64` in bytes from 288 through 18446744073709551615. Development Place builds and the local dev Place profile default to 1610612736 bytes. Other development builds default to 67108864 bytes. Required for release builds.
+Accepts a `u64` in bytes from 288 through 18446744073709551615. Development Place builds and the local dev Place profile default to 1610612736 bytes. Other development builds default to 67108864 bytes. Direct accepts an omitted root limit in either profile.
 
 Sets the executable's root allowance. The limit contributes to its identity. A managed Store writer funds its archive worker from this allowance.
 
@@ -638,7 +638,7 @@ Bounds the wait for the next byte of a registry response.
 
 ## `build.recording`
 
-Accepts a boolean and defaults to false. Binds when building an executable from source or from a recipe. True requires a recording runtime and does not activate a tape. Emitting a recipe or static library refuses true.
+Defaults to false. Direct accepts `--set build.recording=false` for a local source build or run. True fails with `build.recording=true requires a recording-capable Direct target shell`. Omit the manifest field in Direct packages.
 
 <a id="host-control-listen"></a>
 

@@ -1,7 +1,7 @@
 # Building and running Hirsel programs
 
-Install a toolchain, build a program or target another platform. Development builds
-use Cranelift and release builds use LLVM. See the [language specification](spec/index.md)
+The standalone compiler uses Direct for development and release. Both profiles
+set optimization to `none`. See the [language specification](spec/index.md)
 for language and capability rules.
 
 ## The installation
@@ -22,16 +22,10 @@ prefix. Use your package manager for an installation that it owns. The shipped
 macOS binaries carry ad-hoc signatures. macOS may enforce quarantine and
 Gatekeeper policy on files acquired through a browser.
 
-An installation is a relocatable prefix containing `hirsel`, the published `core` and `std`
-images (including prebuilt release standard-library objects), the toolchain packages, target
-runtime archives, the bundled native link kit (`link/kit/`), `bin/ld.lld`, `libexec/hirsel/`,
-and the LLVM libraries shipped with the compiler. Installed toolchains use the bundled link
-kit and do **not** require host C development packages (`libc6-dev` / `libgcc-N-dev`), while
-relying on standard system runtime libraries (`libc`, `libstdc++`, `libz`) on glibc 2.28+
-Linux (`x86-64-v2` on x86-64; musl is unsupported). Host
-C development packages are only needed when linking with a custom `--cc` driver outside the
-bundled link kit. If any link input is missing, Hirsel names the first missing input before
-invoking the linker.
+A native installation pairs the compiler with its toolchain packages and
+target shells. Keep the installation together when moving it. Linux builds
+use the Direct linker. Apple Silicon builds use `ld.lld-darwin`. A custom
+C driver cannot replace the selected linker.
 
 Each signed target archive carries the host payload in the same versioned prefix. It
 includes the platform catalog, ingress, the dedicated serving pack host, the certificate
@@ -103,7 +97,7 @@ Follow the [PowerShell and Ubuntu steps](FAQ.md#ubuntu-on-wsl2).
 
 The native compiler stages its launcher and companion toolchain together.
 The self-host stage records the source and shell digests in `record.json`.
-Runtime archives and the LLVM engine have separate identities.
+The native plan identifies the target, runtime policy, linker and tools.
 
 A Mach-O's `LC_UUID` is ld64.lld's digest of the linked image and the ad-hoc code
 signature hashes its pages, so both follow from the bytes.
@@ -201,25 +195,25 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 
 ## Build and run
 
-`hirsel build DIR -o OUT` builds a native executable from the definitions `main`
-reaches; `hirsel run DIR [-- arguments...]` builds it and runs it. Development builds
-default to Cranelift and `--release` to LLVM; `--backend cranelift|llvm` selects the
-engine explicitly. On source executables, `--opt-goal speed|size` selects optimized
-code independently of release policy and defaults the backend to LLVM. An explicit
-Cranelift backend supports both goals. Release builds require a logical root limit in bytes from
-`--set build.root_limit=BYTES` or the manifest's `build.root_limit`; without one the build is
-refused with both spellings and the development default as a starting value. The limit is an
-operator choice that is part of the executable's identity, so a release build never picks one.
-Native executable builds emit debug rows and write detached DWARF. On ELF,
-`--debug-lines on` also embeds DWARF. On macOS, keep the UUID-matched `.dSYM`.
-Failure positions are available in either mode.
+`hirsel build DIR -o OUT` builds a native executable from the definitions that
+`main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it.
+Use `--release` for a separate cache identity. It leaves code generation
+unchanged. You can omit the root limit in either profile. To set a budget
+on a source build, pass `--set build.root_limit=BYTES` or specify it in the
+manifest. A limit below the entry charge fails with `build root limit below entry charge`.
+
+The only native backend is `--backend direct`. Direct rejects `--opt-goal`
+in both profiles. For example, `--opt-goal speed` exits 2 with
+`--opt-goal speed is unavailable with Direct`. See the
+[output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
 ```sh
 hirsel build app --release --set build.root_limit=1048576 -o hello
 hirsel run app --dir . --grant Stdout -- input.txt normal
 ```
 
-For a remote release, configure [one trusted builder](spec/cli.md#remote-compilation)
+Remote builds require `--release` and one grant-free x86-64 Linux executable
+without foreign code. Configure [one trusted builder](spec/cli.md#remote-compilation)
 and its HTTPS Depot. Supply the runner token through `HIRSEL_BUILD_REMOTE_TOKEN`.
 The builder can see the checked program, including literals and names. Keep the
 [builder and Depot](remote-build-runner.md) private to the people who may read it.
@@ -228,9 +222,8 @@ The builder can see the checked program, including literals and names. Keep the
 hirsel build app --release --set build.root_limit=1048576 --remote https://builder.example -o hello
 ```
 
-Checking and linking stay local. The runner compiles missing release partitions.
-A complete cache hit needs no runner. If the builder is unavailable, the command
-exits 75. Omit `--remote` to compile misses locally.
+The client sends a checked recipe closure to the builder. Omit `--remote`
+to build locally.
 
 `main` receives its authority as parameters ([entry grants](spec/capabilities.md#cap-4-entry-grants)).
 `--dir PATH` grants a confined directory, one per Dir parameter in order, and
@@ -266,14 +259,15 @@ opened stops the program before `main` with guest status 103 and
 ``not started: directory grant `PATH` (RESOLVED): ERROR``, where the resolved path
 appears for a relative grant.
 
-The installation invokes its own `bin/ld.lld` using the link recipe captured at
-packaging. `--cc PROGRAM` selects a C driver to supply another recipe.
-`--target aarch64-unknown-linux-gnu` builds for AArch64; `run` and `test` then need
-`--emulator QEMU` and `--sysroot DIR` for the AArch64 runtime libraries.
+`--target` defaults to the host. Cross-build with `hirsel build` and run the
+result on its target. Local `run` and `test` require the host target.
+Direct refuses `--cc`, `--emulator`, `--sysroot` and `--debug-lines`.
 
 ## Call compute from a native host
 
-Use `hirsel build DIR --product compute --emit staticlib -o OUT` to build
+Static libraries require an embedding kit. The standalone Direct compiler
+refuses `--emit staticlib`. With a compatible kit, use
+`hirsel build DIR --product compute --emit staticlib -o OUT` to build
 a [native library](spec/sdk.md#native-compute-library) and C header for the
 host. Use `hirsel sdk swift DIR --product compute -o OUT` to generate an Apple
 package. The compiler needs an installed Compute kit. Hosting the library
@@ -285,27 +279,11 @@ particular target).
 
 ## Record and replay
 
-`hirsel run app --record session.tape [grants] [-- arguments...]` runs the
-recording build of `app` with recording on, into a new, owner-only file. The
-file may hold bearer tokens and other credentials, so choose a path that does
-not exist yet.
-
-```sh
-hirsel run app --record session.tape --dir inputs --grant Stdout -- input.json
-hirsel tape replay app --tape session.tape
-HIRSEL_TAPE_KEY_FILE=/private/tape.key hirsel tape export session.tape --out session.sealed
-hirsel tape replay app --tape session.tape --diagnose
-hirsel build app --set build.recording=true -o app-rec
-hirsel test --all app --replay
-```
-
-Recording is an optional switch, off by default, independent of `--release`
-and `--backend`. A build without it has no recording machinery; `build.recording`,
-`--record`, `replay` and `test --replay` use a recording build of the same program.
-Recording and replay, what a recording holds and the replay verdicts are in
-[Recording and replay](recording.md). A recording is for diagnosis and testing.
-Work that must survive a crash goes through the store and its step library
-([recording is outside the program](spec/capabilities.md#cap-9-recording-is-outside-the-program)).
+Direct accepts `--set build.recording=false` on local source builds and runs.
+It cannot capture or replay tapes. Neither `--release` nor a runtime path
+enables recording. See the [recording refusals](recording.md#recording-builds)
+for exit codes and diagnostics. Use `hirsel test --all app --laws` to
+observe law outcomes without a tape.
 
 ## Symbolize a runtime panic
 
@@ -329,9 +307,8 @@ only the bias and raw PCs. This includes Direct images without an ID.
 `prof symbolize` refuses these logs and any executable with a missing or
 mismatched ID.
 
-For symbolization, keep the detached DWARF alongside the executable
-(`.build-id/` on Linux, `.dSYM` on macOS). On ELF, `--debug-lines on` also
-stores the DWARF in the executable for use by the symbolizer.
+For binaries with detached symbols, keep the matching DWARF alongside the
+executable (`.build-id/` on Linux, `.dSYM` on macOS).
 
 ## Run tests
 
@@ -361,10 +338,8 @@ A failing row names the outcome (`returned an error, exit status N`, `failed`,
 the lines below it repeat the test's stdout and give a `repro:` command that reruns
 that test alone at its seed with the same settings. `--failed` reruns what failed last
 time and `--list` prints the selection without running it
-([selection and scheduling](spec/cli.md#test-selection-and-scheduling)). `--debug` runs
-the tests on the recording build and keeps the tape of each failing determined test under
-the test cache, with a `replay:` and a `debug:` command below its `repro:` line
-([test debugging](spec/cli.md#test-debugging)).
+([selection and scheduling](spec/cli-tools.md#test-selection-and-scheduling)).
+Direct refuses `--debug` because failure tapes require a recording runtime.
 Each row says `cached` or `executed`. See [test rounds and explanation](spec/cli.md#test-rounds-and-explanation)
 for pass lookup, forced execution and seed options. Use `-j N` to run tests in parallel.
 
@@ -413,7 +388,7 @@ When a program exceeds an implementation ceiling — parser or resolver nesting 
 default) — `hirsel check` and `hirsel build` report a resource refusal ([program limits](spec/programs.md))
 and exit **2** (rule refusals exit **1**). In `--json` mode the document lists them in
 `diagnostics` with kind `resource`. Set `--set build.native.instance_limit=N` to
-choose the count for a source-native entry walk in build, run, test, tape replay,
-or `hirsel debug bundle`. Recursive type growth keeps its separate bound. See
+choose the count for a source-native entry walk in build, run or test.
+Recursive type growth keeps its separate bound. See
 [internal compiler limits](implementation/compiler-limits.md) for parser guard and stack-budget
 details.

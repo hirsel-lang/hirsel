@@ -18,7 +18,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 - Command flags: `hirsel help run`; the schema with `hirsel help run --json`.
 - Signatures: `hirsel inspect --std --module http --interface --filter response`, `hirsel inspect --core --interface --module list`. In a Place, inspect a dependency by alias with `hirsel inspect store --interface` or `hirsel inspect runner --interface`. `guide/capabilities`, `guide/std-api`
 - Errors: `hirsel check --json` gives rule IDs; `hirsel explain OWN-7` explains one, `hirsel explain --list` lists all, `hirsel fix` applies safe fixes.
-- Packages to add (the registry, not installed docs): `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add` and `hirsel audit`. `guide/packages`, `spec/cli#finding-libraries`
+- Packages to add (the registry, not installed docs): `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add` and `hirsel audit`. `guide/packages`, `spec/cli-tools#finding-libraries`
 
 ## Capabilities, grants and permissions (abilities)
 
@@ -52,9 +52,9 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 ## Hot reload, debugging and profiling
 
 - Hot reload: `hirsel dev` rebuilds on save and keeps the Store. Check the latest edit with `hirsel dev wait`. A failed build leaves the last working version live. `spec/cli#dev-loop`
-- Debugging: failing tests `spec/cli#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
-- CPU profile: `hirsel prof run --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot`, `spec/cli#cpu-profiles`
-- Sample memory: `hirsel prof run --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
+- Debugging: failing tests `spec/cli-tools#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
+- CPU profile: `hirsel prof run . --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot`, `spec/cli-tools#cpu-profiles`
+- Sample memory: `hirsel prof run . --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
 
 ## Deploy and publish
 

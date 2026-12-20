@@ -981,10 +981,9 @@ fn simd_and_step_budget() -> Result[(), ()] {
 
 ### Find the hot spot
 
-Profile before tuning, and never tune from `objdump` output. `prof run` builds the package,
-runs it with the same grants, flags, and `--` arguments that `hirsel run` takes, and samples
-it into a `.hprof` file. On a fresh package whose `main.hirsel` defines `work` and takes
-`out: Stdout` (with `tests.hirsel` cleared):
+`prof run` builds the package and samples it into a `.hprof` file. Put grants
+in the package manifest and pass program arguments after `--`. Try this in
+a fresh package with a `Stdout` grant and an empty `tests.hirsel`.
 
 ```hirsel
 fn work(n: u64) -> u64 {
@@ -1009,8 +1008,8 @@ pub fn main(out: Stdout) -> Result[(), WriteError] waits {
 Capture two runs and query them:
 
 ```sh
-hirsel prof run . --release --set build.root_limit=67108864 --grant Stdout --pmu cycles,branch-misses --out run1.hprof
-hirsel prof run . --release --set build.root_limit=67108864 --grant Stdout --pmu cycles,branch-misses --out run2.hprof
+hirsel prof run . --pmu cycles,branch-misses --out run1.hprof
+hirsel prof run . --pmu cycles,branch-misses --out run2.hprof
 hirsel prof top run1.hprof --limit 10
 hirsel prof annotate run1.hprof local/app@1/main/work
 hirsel prof callers run1.hprof local/app@1/main/work

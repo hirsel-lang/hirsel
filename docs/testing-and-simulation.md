@@ -36,7 +36,7 @@ Pass explicit `Bounds { depth, states, step_steps, step_bytes }` so exploration 
 
 ## Law strength and anti-vacuity (`hirsel test --all --laws`)
 
-A property test that rejects every input or a model check whose `Bounds` truncate before reaching interesting transitions can still return `Ok(())`. Running `hirsel test --all --laws` uses the recording runtime to observe every outermost `std.prop` and `std.model` call and prints a law verdict beside pass or fail:
+A property test that rejects every input or a model check whose `Bounds` truncate before reaching interesting transitions can still return `Ok(())`. Running `hirsel test --all --laws` observes every outermost `std.prop` and `std.model` call and prints a law verdict beside pass or fail:
 
 | Verdict | Meaning |
 | --- | --- |
@@ -152,22 +152,12 @@ The runner replays the exact encoded candidate on the same executable before off
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 
-When a bug happens against real host I/O instead of `std.sim`, record the run at the capability boundary and replay it offline with zero host grants:
+Direct refuses local tape capture and replay. Use `--sim-replay` for a
+simulation token and `--laws` to observe law outcomes. Neither option
+records host I/O. See [Recording and replay](recording.md#recording-builds)
+for the exact Direct refusals and the contract for recording-capable runtimes.
 
-```sh
-hirsel run app --record run.hrt
-hirsel tape replay app --tape run.hrt
-hirsel tape replay app --tape run.hrt --diagnose
-```
-
-`hirsel run --record` links the optional recording runtime (ordinary builds link none of it and pay zero overhead) and logs every provider issue, delivery, and non-FIFO scheduler choice into `run.hrt`. `hirsel tape replay` feeds those recorded answers back into the program without opening a file or socket on your machine. `--diagnose` allows a changed build to consume the same tape and reports divergence, and `hirsel test --all --replay` checks determinism across your test suite automatically.
-
-### Honest limits of recording and replay
-
-Three boundaries keep tapes honest rather than silently approximate:
-
-1. Native `Foreign` code is refused (`FFI-8`). Any program whose checked call graph reaches a native foreign function cannot be recorded or replayed (`hirsel tape replay` exits 2; `hirsel test --all --replay` fails that test). Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain recordable.
-2. New runtime surfaces fail closed until settled. Some launch and runtime operations are unavailable under recording. See the [recording contract](/docs/recording/) for the supported operations and refusal rules.
-3. Tapes are for debugging, not durability. A tape is never synced as a commit log and nothing resumes from it after a crash. Durable state and crash-safe side effects belong in [Place Store](/docs/place-store/) commits and triggers.
-
-For the full tape format and operator capture rules, read [Recording and replay](/docs/recording/).
+On those runtimes, a root that reaches native foreign code cannot be
+recorded. Spawned helpers that reach native code are opaque during
+replay ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
+Keep durable state and crash-safe side effects in [Place Store](/docs/place-store/).

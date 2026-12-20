@@ -2,8 +2,9 @@
 
 A debug bundle is one file that holds what a debugger needs to read a build of one entry:
 the CoreIR the entry's code revision hashes, a debug map from that CoreIR to source, and the
-source text. `hirsel build` writes it beside the executable, and `hirsel debug bundle`
-writes it alone.
+source text. The standalone Direct compiler writes no automatic bundle, and
+`hirsel debug bundle` exits 70. This page describes the format and the contract
+for a compiler with bundle export.
 
 Version note (2026-12-01, tape-debugger-c1-6281): first text. Format word 1.
 
@@ -36,7 +37,7 @@ The revision law harness holds the first two as a law
 
 ## Where it is written
 
-`hirsel build` of a package given as source, with an executable as its output, writes the
+With bundle export support, a source executable build writes the
 bundle to the output path with `.hirsel-debug` added: `hirsel build -o out/app` writes
 `out/app` and `out/app.hirsel-debug` by default. The bundle write is atomic. Pass
 `--no-debug-bundle` to request the executable alone. Any existing sibling bundle

@@ -303,8 +303,8 @@ toward the input cap. The worker checks the source and links the union
 of the selected functions' reachable units. A callable export has a PACK-15 adapter.
 A selected Place registration has the activation role and a private activator. Reordering
 the selection preserves the module bytes and key. An empty selection builds the
-program entry. Policy bit 0 selects the same recording instrumentation as
-`hirsel build --emit module --set build.recording=true`. It participates in the module key for both
+program entry. Policy bit 0 selects recording instrumentation on capable
+module builders. Direct refuses module emission. The bit participates in the module key for both
 program roots and typed exports. A reply is a module (its bytes, digest and key) or one refusal.
 A reply that is a function of the request is cached by request digest. A reply that
 reports a cap, the queue or the host is never cached:

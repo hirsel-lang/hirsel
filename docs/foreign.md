@@ -17,7 +17,7 @@ A fifth layer, OS-sandboxed `worker` containment (a separate helper process with
 
 ## Pure Hirsel first (`std`, Store, and protocol stacks)
 
-Because LLVM release builds match safe Rust on data structures and compute kernels (see [Benchmarks](/docs/benchmarks/)), Hirsel keeps its entire standard library, embedded B+tree database (`store@1`), and reactive `runner@1` in pure Hirsel with zero `Foreign` grants. The same holds for [`hirsel.ai/h2`](/blog/http2/), [`hirsel.ai/datastar`](/blog/datastar-over-sse/), and all 14 packages of the [`realtime`](/blog/realtime-media/) media stack (RTP, SRTP, DTLS 1.2, ICE, TURN, QUIC, WebTransport, MoQ, and the WebRTC SFU).
+Hirsel keeps its entire standard library, embedded B+tree database (`store@1`), and reactive `runner@1` in pure Hirsel with zero `Foreign` grants. The same holds for [`hirsel.ai/h2`](/blog/http2/), [`hirsel.ai/datastar`](/blog/datastar-over-sse/), and all 14 packages of the [`realtime`](/blog/realtime-media/) media stack (RTP, SRTP, DTLS 1.2, ICE, TURN, QUIC, WebTransport, MoQ, and the WebRTC SFU).
 
 Writing a library in pure Hirsel gives every consumer deterministic simulation (`std.sim`), capability auditing (`authority: []`), bounded memory, and Wasm32 portability out of the box. Reserve `Foreign` for existing C, C++, or Rust codecs, parsers, and system SDKs that are impractical to port.
 
@@ -87,7 +87,7 @@ Second, under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per int
 
 Third, `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU baseline and embeds the compiled artifact in the binary. The runtime loads it without creating writable executable pages.
 
-Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules keep full recording and replay.
+Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules remain eligible for recording on recording-capable runtimes.
 
 > Timing side channels are outside the containment guarantee (`FFI-10`). A contained module shares the host process with your program's memory and `Secret[T]` values, even though it cannot address them directly and Cranelift's heap Spectre mitigations remain on. Do not load untrusted contained modules into the same process as sensitive secrets.
 
@@ -103,7 +103,7 @@ Three enforcement gates keep native FFI visible from manifest to launch:
 
 ### Recording refusal (`FFI-8`)
 
-Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. Because of that, any program whose checked call graph reaches a native foreign function is **refused by recording and replay**:
+Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. Direct refuses [tape capture and replay](recording.md#recording-builds). On recording-capable runtimes the following rules apply when the root reaches native code.
 
 - `hirsel tape replay` exits 2 before building or executing native code.
 - `hirsel test --all --replay` fails each native-foreign test individually.
