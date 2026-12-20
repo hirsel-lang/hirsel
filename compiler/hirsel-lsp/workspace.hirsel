@@ -478,6 +478,55 @@ fn apply_byte_edits(raw: Bytes, edits: List[(u64, u64, Bytes)]) -> Option[Bytes]
     Some(take out)
 }
 
+fn trial_workspace(p: Provider) -> Provider {
+    let mut trial = new()
+    trial.workspace = clone(p.workspace)
+    trial.root_manifest = clone(p.root_manifest)
+    trial.root_lock = clone(p.root_lock)
+    trial.root_test_lock = clone(p.root_test_lock)
+    trial.std_capture = clone(p.std_capture)
+    trial.std_sources = clone(p.std_sources)
+    trial.published = clone(p.published)
+    take trial
+}
+
+fn fix_issues(p: Provider, root: String) -> Option[List[evaluator.request_fix.Issue]] {
+    let mut issues: List[evaluator.request_fix.Issue] = []
+    for item in p.cached {
+        let rows = view item.result.diagnostics.rows
+        if list.is_empty(rows) && !option.is_some(item.checked) { return None }
+        for i in 0u64 .. list.len(rows) {
+            if i >= list.len(item.result.facts) { return None }
+            let Some(orig) = view item.result.facts[i].primary else { return None }
+            if orig.end > 4294967295u64 || orig.start > orig.end { return None }
+            let path = resolve_abs_origin(root, item.directory, item.is_single_root, orig.path)
+            list.push(mut issues, evaluator.request_fix.Issue(rule: clone(rows[i].rule), module: take path,
+                start: int.narrow(orig.start), end: int.narrow(orig.end), message: clone(rows[i].message)))
+        }
+    }
+    Some(take issues)
+}
+
+pub fn validates_fixes(p: Provider, root: String, plan: evaluator.request_fix.Batch, sources: Map[String, Bytes]) -> bool {
+    if list.is_empty(plan.paths) { return false }
+    let mut changes: List[compiler.WorkspaceEdit] = []
+    for path in plan.paths {
+        let Some((dir, inner)) = abs_to_member_rel(p, root, path) else { return false }
+        let Some(raw) = map.get(sources, path) else { return false }
+        let Some(original) = source_bytes(p, root, path) else { return false }
+        if raw != original { return false }
+        let Some(edits) = map.get(plan.files, path) else { return false }
+        let candidate = evaluator.request_fix.splice_file(raw, edits)
+        list.push(mut changes, Put(directory: clone(dir), file: compiler.WorkspaceFile(path: clone(inner), content: take candidate)))
+    }
+    let mut trial = trial_workspace(p)
+    edit(mut trial, changes)
+    if list.len(trial.cached) != list.len(p.cached) { return false }
+    let Some(before) = fix_issues(p, root) else { return false }
+    let Some(after) = fix_issues(trial, root) else { return false }
+    list.len(after) < list.len(before) && !option.is_some(evaluator.request_fix.first_introduced(before, after, plan.edits))
+}
+
 pub fn validates_rename(
     p: Provider,
     root_path: String,
@@ -495,14 +544,7 @@ pub fn validates_rename(
         list.push(mut bucket, (s.selection_start, s.selection_end, clone(rep)))
         map.insert(mut by_path, clone(s.path), take bucket)
     }
-    let mut trial = new()
-    trial.workspace = clone(p.workspace)
-    trial.root_manifest = clone(p.root_manifest)
-    trial.root_lock = clone(p.root_lock)
-    trial.root_test_lock = clone(p.root_test_lock)
-    trial.std_capture = clone(p.std_capture)
-    trial.std_sources = clone(p.std_sources)
-    trial.published = clone(p.published)
+    let mut trial = trial_workspace(p)
     let mut ws_edits: List[compiler.WorkspaceEdit] = list.new()
     let mut seen_paths: Map[String, bool] = map.new()
     for s in sites {
@@ -699,24 +741,6 @@ fn lang7_qualified_candidates(
     Some(take out)
 }
 
-fn untyped_let_insert_at(
-    m: source.syntax.Module, is_single_root: bool, orig_path: String, orig_start: u64, orig_end: u64,
-) -> Option[u64] {
-    let Some(uid) = unit_for_origin(m, is_single_root, orig_path) else { return None }
-    let u_start = m.units[uid].start
-    let want_start = u_start + orig_start
-    let want_end = u_start + orig_end
-    for st in m.stmts {
-        let source.syntax.Let(name: name, ty: None, value: v, ..) = st else { continue }
-        let vsp = source.syntax.expr_span(m, v)
-        if int.widen(vsp.start) == want_start && source.lex.end(vsp) == want_end {
-            let nend = source.lex.end(source.syntax.token(m, name).span)
-            if nend >= u_start { return Some(nend - u_start) }
-        }
-    }
-    None
-}
-
 pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.Fix] {
     fixes_in_opts(p, root_path, abs_path, true)
 }
@@ -734,7 +758,6 @@ pub fn fixes_in_opts(p: Provider, root_path: String, abs_path: String, verify: b
             let Some(orig) = view rf.primary else { continue }
             let target_abs = resolve_abs_origin(root_path, item.directory, item.is_single_root, orig.path)
             if target_abs != abs_path { continue }
-            // Existing structured fixes (b31f6bfe shape).
             for j in 0u64 .. list.len(row.fixes) {
                 let fx = view row.fixes[j]
                 if j >= list.len(rf.fixes) { continue }
@@ -772,7 +795,9 @@ pub fn fixes_in_opts(p: Provider, root_path: String, abs_path: String, verify: b
                     facts.Fix(
                         start: orig.start,
                         end: orig.end,
-                        title: "Apply fix (\(row.rule))",
+                        title: if list.len(edits) == 1 && edits[0].start == edits[0].end && applicability != "placeholder" {
+                            "Insert \"\(edits[0].new_text)\" (\(row.rule))"
+                        } else { "Apply fix (\(row.rule))" },
                         code: clone(row.rule),
                         applicability: take applicability,
                         edits: take edits,
@@ -780,78 +805,6 @@ pub fn fixes_in_opts(p: Provider, root_path: String, abs_path: String, verify: b
                         verified: verified,
                     ),
                 )
-            }
-            // Synthesize OWN-7 missing `mut ` argument fix when no explicit fix exists.
-            if row.rule == "OWN-7" && row.message == "expected a `mut` argument" && list.is_empty(row.fixes) {
-                let mut dup = false
-                for prev in out {
-                    if prev.code == "OWN-7" && prev.start == orig.start && prev.end == orig.end {
-                        dup = true
-                        break
-                    }
-                }
-                if !dup {
-                    let mut edits: List[facts.FixEdit] = list.new()
-                    list.push(
-                        mut edits,
-                        facts.FixEdit(path: clone(abs_path), start: orig.start, end: orig.start, new_text: "mut "),
-                    )
-                    list.push(
-                        mut out,
-                        facts.Fix(
-                            start: orig.start,
-                            end: orig.end,
-                            title: "Insert \"mut \" (OWN-7)",
-                            code: "OWN-7",
-                            applicability: "safe",
-                            edits: take edits,
-                            preferred: true,
-                            verified: None,
-                        ),
-                    )
-                }
-            }
-            // Synthesize LANG-11 Maybe fixes for untyped numeric/float literals.
-            if row.rule == "LANG-11"
-                && (row.message == "an unsuffixed number needs an expected type"
-                    || row.message == "an unsuffixed float literal needs an expected float type")
-                && list.is_empty(row.fixes) {
-                let mut dup = false
-                for prev in out {
-                    if prev.code == "LANG-11" && prev.start == orig.start && prev.end == orig.end {
-                        dup = true
-                        break
-                    }
-                }
-                if !dup {
-                    let is_float = row.message == "an unsuffixed float literal needs an expected float type"
-                    let types: List[String] = if is_float { ["f64", "f32"] } else { ["u64", "i64"] }
-                    let let_at = match view item.module {
-                        Some(m) => untyped_let_insert_at(m, item.is_single_root, orig.path, orig.start, orig.end),
-                        None => None,
-                    }
-                    for ty in types {
-                        let (at, ins) = match let_at {
-                            Some(pos) => (pos, ": \(ty)"),
-                            None => (orig.end, clone(ty)),
-                        }
-                        let mut edits: List[facts.FixEdit] = list.new()
-                        list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: at, end: at, new_text: clone(ins)))
-                        list.push(
-                            mut out,
-                            facts.Fix(
-                                start: orig.start,
-                                end: orig.end,
-                                title: "Insert \"\(ins)\" (LANG-11)",
-                                code: "LANG-11",
-                                applicability: "maybe",
-                                edits: take edits,
-                                preferred: false,
-                                verified: None,
-                            ),
-                        )
-                    }
-                }
             }
             // Synthesize LANG-7 typo-replacement fixes when no explicit fix exists.
             if row.rule == "LANG-7" && list.is_empty(row.fixes) {
@@ -884,12 +837,7 @@ pub fn fixes_in_opts(p: Provider, root_path: String, abs_path: String, verify: b
                                 let verified_opt: Option[bool] = if verify {
                                     let mut is_clean = false
                                     if let Some(take updated) = apply_byte_edits(file_bytes, [(orig.start, orig.end, clone(string.as_bytes(cand)))]) {
-                                        let mut trial = new()
-                                        trial.workspace = clone(p.workspace)
-                                        trial.root_manifest = clone(p.root_manifest)
-                                        trial.root_lock = clone(p.root_lock)
-                                        trial.root_test_lock = clone(p.root_test_lock)
-                                        trial.std_capture = clone(p.std_capture)
+                                        let mut trial = trial_workspace(p)
                                         edit(mut trial, [Put(directory: clone(dir), file: compiler.WorkspaceFile(path: clone(inner), content: take updated))])
                                         is_clean = true
                                         for ti in trial.cached {

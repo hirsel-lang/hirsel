@@ -61,14 +61,18 @@ direct calls and the installed commands.
 
 The launcher and editor now prepare expressions with `pure_eval.prepare`
 and share the bounded guest evaluator and value decoder. Pure evaluation
-refuses Store options before reading the operand. Use the same combined-edit
-planner and recheck for `fix` and `source.fixAll` with unsaved overlays,
-manifest and minimum-version checks. Exercise installed docs lookup and
-startup fallback separately. Produce typed test reports, diagnostics,
-explanations, inspect and dev-control results at their sources. Remove
-English summary parsing from tape verdicts and byte round trips in launcher
-reporting. Derive human and machine views from the same refusal, cap and
-incomplete-run data. Keep wire codecs at process boundaries.
+refuses Store options before reading the operand. The compiler supplies repair spans and applicability directly.
+`fix` and `source.fixAll` use the same edit batch, overlap checks, byte
+splicing and diagnostic comparison. The editor rechecks unsaved buffers and
+returns versioned edits. Native tests render typed evidence directly.
+Tape replay accepts process output at the worker boundary and renders a
+typed verdict.
+
+Share manifest and minimum-version checks. Exercise installed docs lookup
+and startup fallback separately. Produce typed diagnostics, explanations,
+inspect and dev-control results at their sources. Derive human and machine
+views from the same refusal, cap and incomplete-run data. Keep wire codecs
+at process boundaries.
 
 ## Execution and consumer acceptance
 

@@ -1,8 +1,84 @@
-type Summary {
+pub type Summary: key {
     sealed: u64,
     total: u64,
     hidden: u64,
     pruned: u64,
+}
+
+pub type Failure: key =
+    Refused(String)
+    | Damaged(u64)
+    | Corrupt(u64, String)
+    | Truncated(u64, String)
+    | Different(String, u64, String)
+
+pub type Verdict: key =
+    BuildMismatch
+    | Missing
+    | Sealed(bool, Option[Summary])
+    | Failed(Failure, List[Failure], Option[Summary])
+
+pub type Replay {
+    success: bool,
+    require_same: bool,
+    different_build: bool,
+    counts: Option[Summary],
+    failures: List[Failure],
+}
+
+pub fn conclude(take replay: Replay) -> Verdict {
+    let Replay(success, require_same, different_build, counts: take counts, failures: take failures) = take replay
+    if require_same && different_build { return BuildMismatch }
+    if success { return Sealed(require_same, take counts) }
+    if list.is_empty(failures) { return Missing }
+    let mut rest = take failures
+    Failed(list.remove(mut rest, 0), take rest, take counts)
+}
+
+fn failure_fields(failure: Failure) -> (String, String) {
+    let (kind, record, unit, reason) = match view failure {
+        Refused(why) => return ("Refused", ",\"reason\":\(std.json.quote(why))"),
+        Damaged(block) => return ("Damaged", ",\"block\":\"\(block)\""),
+        Corrupt(at, name) => ("Corrupt", at, clone(name), ""),
+        Truncated(at, name) => ("Truncated", at, clone(name), ""),
+        Different(why, at, name) => ("Different", at, clone(name), ",\"reason\":\(std.json.quote(why))"),
+    }
+    (take kind, "\(reason),\"record\":\"\(record)\",\"unit\":\(std.json.quote(unit))")
+}
+
+fn detail(failure: Failure) -> String {
+    let (kind, fields) = failure_fields(failure)
+    "{\"kind\":\"\(kind)\"\(fields)}"
+}
+
+fn count_fields(counts: Option[Summary]) -> String {
+    let Some(s) = view counts else { return "" }
+    if s.hidden == 0 && s.pruned == 0 { return "" }
+    "\"sealed\":\(s.sealed),\"total\":\(s.total),\"opaque\":\(s.hidden),\"pruned\":\(s.pruned)"
+}
+
+pub fn render(result: Verdict) -> Bytes {
+    match view result {
+        BuildMismatch => b"[\"Build\",false,{\"verdict\":{\"kind\":\"Refused\",\"reason\":\"build\"}}]",
+        Missing => b"[\"Missing\",false,{}]",
+        Sealed(require_same, counts) => {
+            let fields = count_fields(counts)
+            let skipped = !string.is_empty(fields)
+            let extra = if skipped { ",\(fields)" } else { "" }
+            let build = if require_same { ",\"build\":\"Same\"" } else { "" }
+            string.into_bytes("[\"Sealed\",\(skipped),{\"verdict\":{\"kind\":\"Sealed\"\(extra)}\(build)}]")
+        },
+        Failed(first, rest, counts) => {
+            let (kind, _) = failure_fields(first)
+            let primary = detail(first)
+            let mut units = clone(primary)
+            for row in rest { string.push(mut units, ",\(detail(row))") }
+            let fields = count_fields(counts)
+            let skipped = !string.is_empty(fields)
+            let extra = if skipped { ",\"summary\":{\(fields)}" } else { "" }
+            string.into_bytes("[{\"Failed\":\"\(kind)\"},\(skipped),{\"verdict\":\(primary),\"units\":[\(units)]\(extra)}]")
+        },
+    }
 }
 
 fn number(text: String) -> Result[u64, ParseError] {
@@ -24,13 +100,13 @@ fn summary(text: String) -> Option[Summary] {
     Some(Summary(sealed: sealed, total: total, hidden: hidden, pruned: 0))
 }
 
-fn verdict(detail: String) -> Option[(String, String)] {
+fn failure(detail: String) -> Option[Failure] {
     if let Some(reason) = string.strip_prefix(detail, "refused: ") {
-        return Some(("Refused", "{\"kind\":\"Refused\",\"reason\":\(std.json.quote(reason))}"))
+        return Some(Refused(clone(reason)))
     }
     if let Some(block) = string.strip_prefix(detail, "Damaged at block ") {
         let Ok(n) = number(block) else { return None }
-        return Some(("Damaged", "{\"kind\":\"Damaged\",\"block\":\"\(n)\"}"))
+        return Some(Damaged(n))
     }
     let Some((kind, tail)) = string.split_once(detail, " at ") else { return None }
     let Some((digits, rest)) = string.split_once(tail, " in ") else { return None }
@@ -42,59 +118,31 @@ fn verdict(detail: String) -> Option[(String, String)] {
         end = next
     }
     if end == 0 { return None }
-    let unit = std.json.quote(string.slice(words, 0, end))
-    let fields = "\"record\":\"\(record)\",\"unit\":\(unit)"
-    if kind == "Truncated" || kind == "Corrupt" {
-        return Some((clone(kind), "{\"kind\":\"\(kind)\",\(fields)}"))
-    }
+    let unit = clone(string.slice(words, 0, end))
+    if kind == "Truncated" { return Some(Truncated(record, take unit)) }
+    if kind == "Corrupt" { return Some(Corrupt(record, take unit)) }
     let Some(inner) = string.strip_prefix(kind, "Diverged(") else { return None }
     let Some(why) = string.strip_suffix(inner, ")") else { return None }
-    Some(("Different", "{\"kind\":\"Different\",\"reason\":\(std.json.quote(why)),\(fields)}"))
+    Some(Different(clone(why), record, take unit))
 }
 
-pub fn worker(input: Bytes) -> Bytes {
-    let success = input[0] != 0
-    let require_same = input[1] != 0
-    let Some(log) = string.view_utf8(list.slice(input, 2, list.len(input))) else {
-        fail("invalid replay text")
-    }
-    let mut counts = ""
-    let mut kind = ""
-    let mut first = ""
-    let mut units = ""
+fn decode_replay(input: Bytes) -> Option[Replay] {
+    if list.len(input) < 2 || input[0] > 1 || input[1] > 1 { return None }
+    let log = string.view_utf8(list.slice(input, 2, list.len(input)))?
+    let mut replay = Replay(success: input[0] == 1, require_same: input[1] == 1,
+        different_build: false, counts: None, failures: [])
     let mut at = 0u64
     while let Some((line, next)) = string.next_split(log, at, "\n") {
         at = next
-        if require_same && line == "build differs" {
-            return b"[\"Build\",false,{\"verdict\":{\"kind\":\"Refused\",\"reason\":\"build\"}}]"
-        }
-        if let Some(text) = string.strip_prefix(line, "sealed: ") {
-            if let Some(s) = summary(text) {
-                counts = if s.hidden == 0 && s.pruned == 0 {
-                    ""
-                } else {
-                    "\"sealed\":\(s.sealed),\"total\":\(s.total),\"opaque\":\(s.hidden),\"pruned\":\(s.pruned)"
-                }
-            }
-        } else if !success {
-            if let Some((name, row)) = verdict(line) {
-                if first == "" {
-                    kind = clone(name)
-                    first = clone(row)
-                } else {
-                    string.push(mut units, ",")
-                }
-                string.push(mut units, row)
-            }
-        }
+        if line == "build differs" { replay.different_build = true }
+        else if let Some(raw) = string.strip_prefix(line, "sealed: ") {
+            if let Some(s) = summary(raw) { replay.counts = Some(s) }
+        } else if let Some(take item) = failure(line) { list.push(mut replay.failures, take item) }
     }
-    let skipped = counts != ""
-    if success {
-        let extra = if skipped { ",\(counts)" } else { "" }
-        let build = if require_same { ",\"build\":\"Same\"" } else { "" }
-        return string.into_bytes("[\"Sealed\",\(skipped),{\"verdict\":{\"kind\":\"Sealed\"\(extra)}\(build)}]")
-    }
-    if first == "" { return b"[\"Missing\",false,{}]" }
-    let extra = if skipped { ",\"summary\":{\(counts)}" } else { "" }
-    string.into_bytes("[{\"Failed\":\"\(kind)\"},\(skipped),{\"verdict\":\(first),\"units\":[\(units)]\(extra)}]")
+    Some(take replay)
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    let Some(take replay) = decode_replay(input) else { return render(Missing) }
+    render(conclude(take replay))
 }
