@@ -183,7 +183,7 @@ fn lowered(
 
 fn admission(m: source.syntax.Module, c: check.Checked) -> Result[(), String] {
     for i in 0u64 .. list.len(m.staged) {
-        if !m.staged[i] || check.bound_cell(m, i) || check.bound_handover(m, i) { continue }
+        if !m.staged[i] || check.bound_cell(m, i) || check.bound_handover(m, i) || check.foreign_unit(m, int.narrow(i)) { continue }
         let unit: u32 = int.narrow(i)
         if !bound_target(m, unit) {
             return check_minimum_staging(m, c)
@@ -260,7 +260,8 @@ fn build(
     let sig = view c.signatures[index]
     let declaration = index < nf && check.signature_only(m.functions[index])
     let cell_op = declaration && check.bound_cell(m, int.widen(m.functions[index].unit))
-    if declaration && !cell_op && !is_minimum_spawn(m, index) {
+    let foreign_op = declaration && check.foreign_unit(m, m.functions[index].unit)
+    if declaration && !cell_op && !foreign_op && !is_minimum_spawn(m, index) {
         return Error("a staged module is outside the native subset")
     }
     if index < nf && (m.functions[index].generics.len > 0 || is_minimum_spawn(m, index)) {
@@ -311,6 +312,9 @@ fn build(
     }
     let mut env = ir.ValueId(id: 0)
     l.cur = Some(entry)
+    if foreign_op {
+        return foreign_body(m, c, mut l, index, all, regs, fixed)
+    }
     if let Some(root) = l.program.clock_root {
         if int.widen(root) == index || (index < nf && m.functions[index].test) {
             enter_clocks(mut l, true)
@@ -437,6 +441,224 @@ fn build(
         None => list.new(),
     }
     ret(m, c, mut l, r)
+    close_to(m, c, mut l, 0)
+    Ok(())
+}
+
+// FFI-3: the rank of foreign function `index` among the read's foreign functions, which
+// is the slot of its call descriptor in the image's descriptor table.
+pub fn foreign_rank(m: source.syntax.Module, index: u64) -> u64 {
+    let mut k = 0u64
+    for i in 0u64 .. index {
+        if check.signature_only(m.functions[i]) && check.foreign_unit(m, m.functions[i].unit) { k += 1 }
+    }
+    k
+}
+
+// The packed width of a loaned list element that Direct stores in a whole word, or 0 when
+// the list's own storage is the C layout.
+fn loan_width(e: u32) -> u64 {
+    if e == types.U16 || e == types.I16 { return 2 }
+    if e == types.U32 || e == types.I32 || e == types.F32 { return 4 }
+    if e == types.I8 { return 1 }
+    0
+}
+
+// Opens `for i in 0 .. n`; the caller emits the body and closes it with `loop_close`.
+fn loop_open(mut l: Lower, n: ir.ValueId) -> (u32, u32, ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let exit = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, n)
+    branch(mut l, more, body, exit)
+    l.cur = Some(body)
+    (head, exit, i)
+}
+
+fn loop_close(mut l: Lower, head: u32, exit: u32, i: ir.ValueId) {
+    let one_v = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, i, one_v)
+    jump(mut l, head, [next])
+    l.cur = Some(exit)
+}
+
+fn word_at(mut l: Lower, base: ir.ValueId, i: ir.ValueId) -> ir.ValueId {
+    let three = constant(mut l, 3)
+    let offset = binary_op(mut l, ir.Shl, types.U64, i, three)
+    wrap(mut l, ir.Add, base, offset)
+}
+
+fn log2_small(n: u64) -> u64 {
+    if n == 8 { 3 } else if n == 4 { 2 } else if n == 2 { 1 } else { 0 }
+}
+
+// A zeroed buffer holding the `len` elements at `data` packed `width` bytes each.
+fn loan_pack(mut l: Lower, data: ir.ValueId, len: ir.ValueId, width: u64) -> ir.ValueId {
+    let per_log = constant(mut l, log2_small(8 / width))
+    let rounding = constant(mut l, 8 / width)
+    let up = wrap(mut l, ir.Add, len, rounding)
+    let words = binary_op(mut l, ir.Shr, types.U64, up, per_log)
+    let three = constant(mut l, 3)
+    let size = binary_op(mut l, ir.Shl, types.U64, words, three)
+    let buf = one(runtime(mut l, "map_alloc", [size, size], 1, true))
+    let zero = constant(mut l, 0)
+    let (head, exit, i) = loop_open(mut l, words)
+    let at = word_at(mut l, buf, i)
+    store_word(mut l, at, 0, zero)
+    loop_close(mut l, head, exit, i)
+    let mask = constant(mut l, if width == 4 { 4294967295u64 } else if width == 2 { 65535u64 } else { 255u64 })
+    let lane = constant(mut l, 8 / width - 1)
+    let bits = constant(mut l, log2_small(width) + 3)
+    let (head2, exit2, j) = loop_open(mut l, len)
+    let from = word_at(mut l, data, j)
+    let raw = read_word(mut l, from, 0)
+    let v = wrap(mut l, ir.BitAnd, raw, mask)
+    let slot = binary_op(mut l, ir.Shr, types.U64, j, per_log)
+    let low = wrap(mut l, ir.BitAnd, j, lane)
+    let shift = binary_op(mut l, ir.Shl, types.U64, low, bits)
+    let placed = binary_op(mut l, ir.Shl, types.U64, v, shift)
+    let to = word_at(mut l, buf, slot)
+    let old = read_word(mut l, to, 0)
+    let merged = wrap(mut l, ir.BitOr, old, placed)
+    store_word(mut l, to, 0, merged)
+    loop_close(mut l, head2, exit2, j)
+    buf
+}
+
+// FFI-5: SEM-2's one NaN in place of any NaN bit pattern `v` of an f32 (`wide` false) or f64.
+fn one_nan(mut l: Lower, v: ir.ValueId, wide: bool) -> ir.ValueId {
+    let magnitude = constant(mut l, if wide { 0x7fffffffffffffffu64 } else { 0x7fffffffu64 })
+    let infinity = constant(mut l, if wide { 0x7ff0000000000000u64 } else { 0x7f800000u64 })
+    let nan = constant(mut l, if wide { 0x7ff8000000000000u64 } else { 0x7fc00000u64 })
+    let bits = wrap(mut l, ir.BitAnd, v, magnitude)
+    let is_nan = compare(mut l, ir.Gt, types.U64, bits, infinity)
+    select(mut l, is_nan, nan, v)
+}
+
+// FFI-5: each NaN the callee left in an exclusive f64 loan of `len` words at `data`.
+fn loan_nans(mut l: Lower, data: ir.ValueId, len: ir.ValueId) {
+    let (head, exit, j) = loop_open(mut l, len)
+    let at = word_at(mut l, data, j)
+    let word = read_word(mut l, at, 0)
+    let v = one_nan(mut l, word, true)
+    store_word(mut l, at, 0, v)
+    loop_close(mut l, head, exit, j)
+}
+
+// Writes the packed elements of `buf` back to the `len` words at `data`; f32 NaNs become
+// SEM-2's one NaN.
+fn loan_unpack(mut l: Lower, buf: ir.ValueId, data: ir.ValueId, len: ir.ValueId, width: u64, signed: bool, float: bool) {
+    let per_log = constant(mut l, log2_small(8 / width))
+    let mask = constant(mut l, if width == 4 { 4294967295u64 } else if width == 2 { 65535u64 } else { 255u64 })
+    let sign = constant(mut l, 1u64 << (width * 8 - 1))
+    let lane = constant(mut l, 8 / width - 1)
+    let bits = constant(mut l, log2_small(width) + 3)
+    let (head, exit, j) = loop_open(mut l, len)
+    let slot = binary_op(mut l, ir.Shr, types.U64, j, per_log)
+    let low = wrap(mut l, ir.BitAnd, j, lane)
+    let shift = binary_op(mut l, ir.Shl, types.U64, low, bits)
+    let from = word_at(mut l, buf, slot)
+    let word = read_word(mut l, from, 0)
+    let moved = binary_op(mut l, ir.Shr, types.U64, word, shift)
+    let mut v = wrap(mut l, ir.BitAnd, moved, mask)
+    if float { v = one_nan(mut l, v, false) }
+    if signed {
+        let flipped = wrap(mut l, ir.BitXor, v, sign)
+        v = wrap(mut l, ir.Sub, flipped, sign)
+    }
+    let to = word_at(mut l, data, j)
+    store_word(mut l, to, 0, v)
+    loop_close(mut l, head, exit, j)
+}
+
+// FFI-3: the body of a foreign function header. It fills one 16-byte row per argument
+// after the erased grant and calls the kernel's foreign_call with the function's slot
+// in the descriptor table. Handles pass their owner ordinal; loans pass pointer and
+// length, packed into a temporary buffer when Direct widens the element.
+fn foreign_body(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, index: u64, all: List[ir.ValueId], regs: u64, fixed: u64,
+) -> Result[(), String] {
+    if !l.program.tasks { return Error("FFI-3: a foreign call needs a task-mode Direct image") }
+    let sig = view c.signatures[index]
+    let n = list.len(sig.params)
+    l.program.task_base = task_base(index)
+    let span = source.syntax.token(m, m.functions[index].name).span
+    l.program.task_start = span.start
+    l.program.task_end = span.start + span.len
+    l.site = 1
+    let rows = scratch_words(mut l, if n > 1 { 2 * (n - 1) } else { 2 })
+    // (buffer, list data, length, width, signed, writable, f32)
+    let mut packed: List[(ir.ValueId, ir.ValueId, ir.ValueId, u64, bool, bool, bool)] = []
+    // Exclusive f64 loans, in place: (list data, length)
+    let mut wide: List[(ir.ValueId, ir.ValueId)] = []
+    let mut next = 0u64
+    let mut word = fixed
+    for k in 0u64 .. n {
+        let t = sig.params[k]
+        let w = words(m, c, t)
+        let mut x: List[ir.ValueId] = []
+        if by_address(m, c, sig, k) {
+            let at = unit(mut l, all, regs, next)
+            next += 1
+            if sig.modes[k] == source.syntax.MUT {
+                list.push(mut x, read_word(mut l, at, 0))
+            } else {
+                for j in 0u64 .. w { list.push(mut x, read_word(mut l, at, int.narrow(j))) }
+            }
+        } else {
+            for _ in 0u64 .. w {
+                list.push(mut x, unit(mut l, all, regs, word))
+                word += 1
+            }
+        }
+        if k == 0 { continue }
+        let row: u32 = int.narrow(2 * (k - 1))
+        if let Some(e) = types.element(c.tys, t) {
+            let data = read_word(mut l, x[0], 0)
+            let len = read_word(mut l, x[0], 1)
+            let width = loan_width(e)
+            if width == 0 {
+                // An empty list has no data; C still gets an aligned non-null pointer.
+                let zero = constant(mut l, 0)
+                let present = compare(mut l, ir.Ne, types.U64, data, zero)
+                let pointer = select(mut l, present, data, rows)
+                store_word(mut l, rows, row, pointer)
+                if e == types.F64 && sig.modes[k] == source.syntax.MUT { list.push(mut wide, (data, len)) }
+            } else {
+                let buf = loan_pack(mut l, data, len, width)
+                store_word(mut l, rows, row, buf)
+                list.push(mut packed, (buf, data, len, width, types.is_signed(e), sig.modes[k] == source.syntax.MUT, e == types.F32))
+            }
+            store_word(mut l, rows, row + 1, len)
+        } else {
+            store_word(mut l, rows, row, x[0])
+        }
+    }
+    let out = scratch_words(mut l, 1)
+    let slot = constant(mut l, 8 * foreign_rank(m, index))
+    let site = task_site(mut l)
+    let _ = runtime(mut l, "task_foreign_call", [slot, rows, out, site], 0, true)
+    for (buf, data, len, width, signed, writable, float) in packed {
+        if writable { loan_unpack(mut l, buf, data, len, width, signed, float) }
+        let _ = runtime(mut l, "free", [buf], 0, false)
+    }
+    for (data, len) in wide { loan_nans(mut l, data, len) }
+    let r = sig.result
+    let result: List[ir.ValueId] = if r == types.UNIT {
+        []
+    } else if let types.OptionOf(_) = c.tys[int.widen(r)] {
+        let id = read_word(mut l, out, 0)
+        let zero = constant(mut l, 0)
+        let some = compare(mut l, ir.Ne, types.U64, id, zero)
+        [some, id]
+    } else {
+        [read_word(mut l, out, 0)]
+    }
+    ret(m, c, mut l, result)
     close_to(m, c, mut l, 0)
     Ok(())
 }

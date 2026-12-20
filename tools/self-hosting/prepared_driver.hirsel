@@ -272,6 +272,10 @@ fn test_grants(
     for row in rows {
         for ty in checked.signatures[int.widen(row)].params {
             if ty == types.DIR { need_dir = true }
+            if let Some(iface) = check.foreign_designation(m, checked, ty) {
+                if !list.contains(allowed, "Foreign=\(iface)") { return Error(CheckFailed("missing --grant Foreign=\(iface)")) }
+                continue
+            }
             if !types.is_stream(ty) && ty != types.TASKS { continue }
             let kind = if ty == types.STDIN { "Stdin" } else if ty == types.STDOUT { "Stdout" }
                 else if ty == types.STDERR { "Stderr" } else { "Tasks" }
@@ -338,6 +342,119 @@ fn test_grants(
         list.push(mut grants, native.Grant(kind: types.DIR, value: clone(dir.path), read_only: dir.read_only, installed: false, policy: None))
     }
     Ok(take grants)
+}
+
+fn pin_of(hex: String) -> Option[Inline[u8, 32]] {
+    let b = string.as_bytes(hex)
+    if list.len(b) != 64 { return None }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 64 {
+        let c = b[i]
+        let v = if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { 10u8 + (c - b'a') } else { return None }
+        out[i / 2] = if i % 2 == 0 { v << 4 } else { out[i / 2] | v }
+    }
+    Some(out)
+}
+
+fn spot(t: native_archive.archive.Target) -> standalone.ForeignSpot {
+    match t {
+        native_archive.archive.InText(o) => standalone.AtText(o),
+        native_archive.archive.InData(o) => standalone.AtData(o),
+    }
+}
+
+fn archive_failure(e: native_archive.archive.ArchiveError) -> PrepareError {
+    match e {
+        native_archive.archive.Refusal(why) => Compile(clone(why)),
+        native_archive.archive.DecodeOver(_) => Compile("FFI-3: foreign archives exceed the decode budget"),
+        native_archive.archive.EdgesOver(_) => Compile("FFI-3: foreign archives exceed the edge budget"),
+    }
+}
+
+// How a foreign parameter or result of type `t` crosses: a list loans its storage, a
+// scalar is one word, and a foreign.Ptr is a handle of the kind its type names.
+fn native_arg(c: check.Checked, t: u32, mode: u8) -> native_archive.archive.NativeArg {
+    if option.is_some(types.element(c.tys, t)) { return native_archive.archive.Loan }
+    if t == types.F32 { return native_archive.archive.Word(float: 1) }
+    if t == types.F64 { return native_archive.archive.Word(float: 2) }
+    if types.is_integer(t) || t == types.BOOL { return native_archive.archive.Word(float: 0) }
+    native_archive.archive.Handle(kind: "\(t)", release: mode == source.syntax.TAKE)
+}
+
+fn native_result(c: check.Checked, t: u32) -> native_archive.archive.NativeResult {
+    if t == types.UNIT { return native_archive.archive.NoResult }
+    if t == types.F32 || t == types.F64 { return native_archive.archive.Float(wide: t == types.F64) }
+    if t == types.BOOL { return native_archive.archive.Integer(width: 1, signed: false) }
+    if types.is_integer(t) { return native_archive.archive.Integer(width: int.narrow(types.width(t) / 8), signed: types.is_signed(t)) }
+    if let types.OptionOf(inner) = c.tys[int.widen(t)] { return native_archive.archive.NewHandle(kind: "\(inner)") }
+    native_archive.archive.NewHandle(kind: "\(t)")
+}
+
+// FFI-3: place each foreign module's pinned x86_64 Linux archive and add one thunk and
+// call descriptor per foreign function, in declaration order.
+fn foreign_image(
+    launcher: Launcher, m: source.syntax.Module, c: check.Checked, input: check.MemberInput,
+) -> Result[Option[standalone.ForeignImage], PrepareError] waits {
+    if list.is_empty(input.foreign) { return Ok(None) }
+    let target = "x86_64-unknown-linux-gnu"
+    let mut l = native_archive.archive.ledger(0, 268435456, 0, 16777216)
+    let mut raws: List[(Bytes, String)] = []
+    let mut functions: List[native_archive.archive.NativeFunction] = []
+    let mut context = ""
+    for (u, symbols) in input.foreign {
+        let unit = view m.units[u]
+        let module_name = unit.name
+        let mut reached: List[native_archive.archive.Reached] = []
+        for f in m.functions {
+            if int.widen(f.unit) != u || !check.signature_only(f) { continue }
+            let name = check.token_text(m, f.name)
+            list.push(mut reached, native_archive.archive.Reached(symbol: "\(symbols.prefix)\(name)", site: clone(name)))
+        }
+        let mut targets: List[String] = []
+        for (t, _, _) in symbols.archives { list.push(mut targets, clone(t)) }
+        let row = native_archive.archive.target_row(module_name, target, targets) ?=> |e| archive_failure(e)
+        let (_, file, digest) = view symbols.archives[row]
+        let Some(pin) = pin_of(digest) else { return Error(Compile("FFI-3: invalid archive pin \(digest)")) }
+        let mut raw: Bytes = []
+        std.file.read(launcher.workspace, mut raw, clone(file)) ?=> |_| Compile("FFI-3: cannot read foreign archive \(file)")
+        native_archive.archive.check_pin(file, module_name, target, pin, raw) ?=> |e| archive_failure(e)
+        let _ = native_archive.archive.native_objects(raw, module_name, symbols.prefix, reached, target, pin, mut l)
+            ?=> |e| archive_failure(e)
+        context = native_archive.archive.archive_context(pin, module_name, target)
+        list.push(mut raws, (take raw, clone(context)))
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if !check.signature_only(f) || !check.foreign_unit(m, f.unit) { continue }
+        let mut prefix = ""
+        for (u, symbols) in input.foreign {
+            if u == int.widen(f.unit) { prefix = clone(symbols.prefix) }
+        }
+        let sig = view c.signatures[i]
+        let mut args: List[native_archive.archive.NativeArg] = []
+        for k in 1u64 .. list.len(sig.params) { list.push(mut args, native_arg(c, sig.params[k], sig.modes[k])) }
+        let symbol = "\(prefix)\(check.token_text(m, f.name))"
+        list.push(mut functions, native_archive.archive.NativeFunction(
+            symbol: clone(string.as_bytes(symbol)), waits: f.waits, args: take args, result: native_result(c, sig.result),
+        ))
+    }
+    let mut p = native_archive.archive.place_elf(raws, mut l) ?=> |e| archive_failure(e)
+    let calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l) ?=> |e| archive_failure(e)
+    let mut fixups: List[standalone.ForeignFixup] = []
+    for x in p.fixups {
+        match x {
+            native_archive.archive.Pc32(site: site, target: t, addend: a) => {
+                list.push(mut fixups, standalone.ForeignPc32(site: site, target: spot(t), addend: a))
+            }
+            native_archive.archive.Abs64(site: site, target: t) => {
+                list.push(mut fixups, standalone.ForeignAbs64(site: site, target: spot(t)))
+            }
+        }
+    }
+    Ok(Some(standalone.ForeignImage(
+        text: clone(p.text), text_align: p.text_align, data: clone(p.data), data_align: p.data_align,
+        fixups: take fixups, imports: clone(p.imports), calls: take calls,
+    )))
 }
 
 fn emit_run(
@@ -433,8 +550,9 @@ fn emit_run(
     } else {
         grants = native.manifest_grants(m, checked, input.dirs, input.net) ?=> |why| Compile(clone(why))
     }
+    let foreign = foreign_image(launcher, m, checked, input)?
     let mut code = native.one_shot()
-    let image = match standalone.compile_standalone(mut code, m, checked, grants, active_shell, pin) {
+    let image = match standalone.compile_standalone_with(mut code, m, checked, grants, active_shell, pin, take foreign) {
         Ok(take image) => take image,
         Error(standalone.CompileFailed(reason: why)) => {
             return Error(Compile(clone(string.trim(driver_call.place(m.source, m.units, why)))))
