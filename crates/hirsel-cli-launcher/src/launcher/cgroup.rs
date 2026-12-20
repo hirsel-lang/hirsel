@@ -118,17 +118,9 @@ pub(super) fn retired(root: &Path, name: &str) -> io::Result<bool> {
 }
 
 fn child_name(child: &Child) -> String {
-    let (role, key) = match child.role {
-        Role::Install(generation) => ("install", u128::from(generation)),
-        Role::Reader(generation) => ("reader", u128::from(generation)),
-        Role::Serving(generation) => ("serving", u128::from(generation)),
-        Role::Describe(attempt) => ("describe", u128::from_le_bytes(attempt.bytes())),
-        Role::Preview(attempt) => ("preview", u128::from_le_bytes(attempt.bytes())),
-        Role::StoreControl(generation) => ("control", u128::from(generation)),
-        Role::Prepare(attempt) => ("prepare", u128::from_le_bytes(attempt.bytes())),
-    };
+    let Role::Serving(generation) = child.role;
     let group = hex::encode(child.group.name.as_bytes());
-    format!("c-{group}-{}-{key}-{role}", child.group.incarnation)
+    format!("c-{group}-{}-{generation}-serving", child.group.incarnation)
 }
 
 fn is_child_name(name: &str) -> bool {
@@ -143,21 +135,18 @@ fn is_child_name(name: &str) -> bool {
     ) else {
         return false;
     };
-    if !matches!(
-        role,
-        "install" | "serving" | "reader" | "describe" | "preview" | "prepare" | "control"
-    ) {
+    if role != "serving" {
         return false;
     }
     let (Some(bytes), Ok(incarnation), Ok(key)) = (
         hex::decode(group),
         incarnation.parse::<u64>(),
-        key.parse::<u128>(),
+        key.parse::<u64>(),
     ) else {
         return false;
     };
     std::str::from_utf8(&bytes).is_ok()
-        && format!("c-{}-{incarnation}-{key}-{role}", hex::encode(&bytes)) == name
+        && format!("c-{}-{incarnation}-{key}-serving", hex::encode(&bytes)) == name
 }
 
 fn oom_kill_count(file: &File) -> Option<u64> {
@@ -232,15 +221,6 @@ impl Group {
 
     pub(super) fn kill(&self) -> io::Result<()> {
         fs::write(self.path.join("cgroup.kill"), b"1")
-    }
-
-    pub(super) fn holds(&self, root: &Path, child: &Child, pid: libc::pid_t) -> io::Result<bool> {
-        let path = root.join(child_name(child));
-        let info = path.metadata()?;
-        Ok(self.path == path
-            && self.identity == (info.dev(), info.ino())
-            && !self.empty()?
-            && membership(Some(pid))? == path)
     }
 
     pub(super) fn empty(&self) -> io::Result<bool> {
@@ -425,19 +405,15 @@ mod laws {
 
     #[test]
     fn law_managed_lifecycle_fails_without_delegation() {
-        use super::super::{Image, Images, Launcher, Lifecycle};
+        use super::super::{Images, Launcher, Lifecycle};
         use super::delegated_from;
-        use std::collections::BTreeSet;
         use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
 
         struct NoImages;
         impl Images for NoImages {
-            fn resolve(&self, _: [u8; 32]) -> Result<Image, String> {
+            fn resolve(&self, _: [u8; 32]) -> Result<PathBuf, String> {
                 Err("unused".into())
-            }
-
-            fn collect(&self, _: &BTreeSet<[u8; 32]>, _: &mut dyn FnMut()) -> io::Result<u64> {
-                Ok(0)
             }
         }
 
@@ -449,7 +425,6 @@ mod laws {
             let mut opened = false;
             let error = Launcher::new_with(
                 &state,
-                None,
                 Lifecycle::Managed,
                 || {
                     opened = true;
@@ -492,7 +467,6 @@ mod laws {
 
         let leader = Launcher::new_with(
             &state,
-            None,
             Lifecycle::Leader,
             || Ok(NoImages),
             |_| panic!("leader lifecycle must not probe cgroups"),

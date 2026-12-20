@@ -1,48 +1,41 @@
 use super::group_dir::GroupDirs;
-use super::ready::Readiness;
-use super::secret_rights::SecretDelivery;
-use super::session::{InstallKind, Launch, Mode, Status, Wire};
-use super::{
-    Artifact, Conn, Image, ImageFile, above_launch_slots, cgroup, wait_pid, wait_pid_until,
-};
-use hirsel_core_ids::{hex, launch::LAUNCH_IMAGE_ENV};
+use super::session::{Launch, Mode, Status};
+use super::{above_launch_slots, cgroup, wait_pid, wait_pid_until};
+use hirsel_core_ids::launch::SupervisionEvidence;
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{self, Seek, Write};
-
-static NO_RESERVED_ENV: hirsel_core_net::ReservedEnv = hirsel_core_net::ReservedEnv::EMPTY;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 use crate::host::spawn as platform;
 pub(super) use crate::host::spawn::{ExecPoll, PendingSpawn, Spawned, StartOutcome};
 
-pub(crate) const IMAGE_FD: RawFd = Application::Image as RawFd;
-
-mod journal;
 pub mod layout;
-use journal::{APPLICATION_JOURNAL, push_journal};
-use layout::{Application, Destination, FdTable, StoreControl};
+use layout::{Application, Destination, FdTable};
 
-pub(super) use layout::move_envelope;
+/// The environment a child inherits from the launcher: runtime settings and
+/// the temporary directory, nothing else.
+const INHERITED: [&str; 3] = ["HIRSEL_NETWORK_SETTINGS", "HIRSEL_UNTIED", "TMPDIR"];
 
-pub fn check_program_arguments(arguments: &[String]) -> Result<(), String> {
-    if arguments
-        .iter()
-        .take_while(|arg| arg.starts_with("--hirsel-"))
-        .any(|arg| {
-            arg.starts_with("--hirsel-compiler-set=")
-                || arg.starts_with("--hirsel-compiler-settings=")
-        })
-    {
-        return Err("Compiler grant settings must come from operator --settings or --set".into());
+pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one constructor of a child's command, which clears the environment next"
+    )]
+    let mut command = Command::new(program);
+    command.env_clear();
+    for (name, value) in std::env::vars_os() {
+        if INHERITED.iter().any(|listed| name == *listed) {
+            command.env(name, value);
+        }
     }
-    Ok(())
+    command
 }
 
 pub(super) fn launch_arguments(
@@ -79,7 +72,7 @@ fn cstring(word: &OsStr) -> io::Result<CString> {
     CString::new(word.as_encoded_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
-fn prepare(command: &Command, layout: layout::FdTable) -> io::Result<Prepared> {
+fn prepare(command: &Command, layout: FdTable) -> io::Result<Prepared> {
     let path = std::path::absolute(command.get_program())?;
     let program = cstring(path.as_os_str())?;
     let argv: Vec<_> = std::iter::once(Ok(program.clone()))
@@ -105,26 +98,29 @@ fn prepare(command: &Command, layout: layout::FdTable) -> io::Result<Prepared> {
     })
 }
 
-pub(crate) fn start<D: Destination>(
+/// Prepares `command` with its interpreter resolved, so scripts start like binaries.
+fn prepare_program<D: Destination>(
     command: &Command,
-    workdir: &Path,
-    slots: Vec<(OwnedFd, D)>,
-    cgroup: Option<&std::fs::File>,
-    serving: bool,
-) -> io::Result<Spawned> {
-    let mut prepared = prepare(command, FdTable::program(slots)?)?;
+    slots: impl IntoIterator<Item = (OwnedFd, D)>,
+) -> io::Result<Prepared> {
+    let mut prepared = prepare(command, FdTable::new(slots)?)?;
     let script = Path::new(OsStr::from_bytes(prepared.program.as_bytes()));
     let host = hirsel_host_tools::launch::command(script)?;
     if host.get_program() != script.as_os_str() {
         prepared.program = cstring(host.get_program())?;
         prepared.argv.insert(0, prepared.program.clone());
     }
-    platform::start(
-        &prepared,
-        platform::open_cwd(workdir)?.as_fd(),
-        cgroup,
-        serving,
-    )
+    Ok(prepared)
+}
+
+pub(crate) fn start<D: Destination>(
+    command: &Command,
+    workdir: &Path,
+    slots: Vec<(OwnedFd, D)>,
+    cgroup: Option<&File>,
+) -> io::Result<Spawned> {
+    let prepared = prepare_program(command, slots)?;
+    platform::start(&prepared, platform::open_cwd(workdir)?.as_fd(), cgroup)
 }
 
 pub fn pointers(words: &[CString]) -> Vec<*const libc::c_char> {
@@ -206,646 +202,73 @@ pub(super) fn cleanup_cgroup(group: cgroup::Group) -> io::Result<()> {
     group.reap_and_remove(Some(deadline))
 }
 
-pub(super) use layout::front_session_pair;
-
+/// The launcher's ends of a child's control and Front sessions, held open for
+/// the child's life, and the cgroup it runs in.
 pub(super) struct PreparedChild {
-    pub(super) handover: Option<super::handover::Endpoint>,
-    pub(super) opener: Option<super::local_opener::Lease>,
-    pub(super) secret_delivery: Option<SecretDelivery>,
-    pub(super) opening: Option<super::store_open::ServingOpen>,
-    pub(super) reattach_front: bool,
-    pub(super) endpoint: Option<Conn>,
-    pub(super) front: Option<UnixStream>,
-    pub(super) answer: Option<(File, u64)>,
-    pub(super) install_target: Option<u64>,
-    pub(super) triggers: Option<(PathBuf, u64)>,
+    pub(super) _control: UnixStream,
+    pub(super) _front: UnixStream,
     pub(super) cgroup: Option<cgroup::Group>,
-    pub(super) places: Option<super::supervision::PlacesStream>,
-    pub(super) telemetry: Option<super::telemetry::Lease>,
-    pub(super) stderr: Option<super::stderr_tail::StderrTail>,
 }
 
-#[expect(clippy::too_many_arguments, reason = "Store control launch context")]
-pub(super) fn spawn_store_control(
-    poll: &Readiness,
-    cgroup_root: Option<&Path>,
-    state: &Path,
-    groups: &GroupDirs,
-    open_place: impl FnOnce(u64, u64) -> io::Result<(OwnedFd, PathBuf)>,
-    scratch: &Path,
-    launch: &Launch,
-    bucket: Option<&super::seat::Credentials>,
-    journal: Option<super::journal::SlotStreams>,
-    program: &Path,
-) -> io::Result<(StartOutcome, PreparedChild)> {
-    let Mode::StoreControl(_, selected) = &launch.mode else {
-        unreachable!("Store control launch")
-    };
-    std::fs::create_dir_all(scratch)?;
-    let store = File::from(match launch.place {
-        Some((place, incarnation)) => open_place(place, incarnation)?.0,
-        None if launch.seat.is_some() => groups.create(&launch.group.name)?,
-        None => groups.existing(&launch.group.name)?,
-    });
-    let scratch = File::open(scratch)?;
-    let (ours, theirs) = UnixStream::pair()?;
-    let (stderr_tail, stderr_write) = super::stderr_tail::StderrTail::pipe(poll)?;
-    let mut slots = vec![
-        (above_launch_slots(theirs.as_raw_fd())?, StoreControl::Stdin),
-        (
-            above_launch_slots(theirs.as_raw_fd())?,
-            StoreControl::Stdout,
-        ),
-        (
-            above_launch_slots(stderr_write.as_raw_fd())?,
-            StoreControl::Stderr,
-        ),
-        (above_launch_slots(store.as_raw_fd())?, StoreControl::Store),
-        (
-            above_launch_slots(scratch.as_raw_fd())?,
-            StoreControl::Scratch,
-        ),
-    ];
-    let mut command = crate::child_env::helper_command(program);
-    command.arg(hex::encode(&selected.encode()));
-    let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
-    let mut opener = None;
-    let mut rights = super::seat::rights(
-        launch,
-        bucket,
-        &mut resolver,
-        state,
-        journal.is_some(),
-        &mut opener,
-    )?;
-    if let Some(slot) = &journal {
-        push_journal(
-            slot,
-            [
-                StoreControl::JournalData,
-                StoreControl::JournalControl,
-                StoreControl::JournalObject,
-            ],
-            launch.memory.unwrap_or(u64::MAX),
-            &mut slots,
-            &mut rights,
-        )?;
-    }
-    if resolver.needed() {
-        let channel = resolver.start(&mut command, None)?;
-        slots.push((
-            above_launch_slots(channel.as_raw_fd())?,
-            StoreControl::Resolver,
-        ));
-    }
-    let secret_delivery = (!rights.is_empty())
-        .then(|| {
-            SecretDelivery::prepare(
-                poll,
-                &mut command,
-                &mut slots,
-                StoreControl::Rights,
-                &rights,
-            )
-        })
-        .transpose()?;
-    let prepared = prepare(&command, FdTable::program(slots)?)?;
-    drop(stderr_write);
-    let endpoint = Conn::new(poll, ours)?;
-    let group = cgroup_root
-        .map(|root| cgroup::Group::create(root, &launch.child()))
-        .transpose()?;
-    let started = (|| {
-        let directory = group.as_ref().map(cgroup::Group::directory).transpose()?;
-        platform::begin(&prepared, store.as_fd(), directory.as_ref(), false)
-    })();
-    match started {
-        Ok(outcome) => Ok((
-            outcome,
-            PreparedChild {
-                handover: None,
-                opener,
-                secret_delivery,
-                reattach_front: false,
-                opening: Some(super::store_open::ServingOpen {
-                    version: Some(selected.activation),
-                    store: Some(selected.store),
-                    n_place: selected.n_place,
-                }),
-                endpoint: Some(endpoint),
-                front: None,
-                answer: None,
-                install_target: None,
-                triggers: None,
-                cgroup: group,
-                places: None,
-                telemetry: None,
-                stderr: Some(stderr_tail),
-            },
-        )),
-        Err(error) => {
-            if let Some(group) = group {
-                cleanup_cgroup(group)?;
-            }
-            Err(error)
-        }
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "child launch context")]
 pub(super) fn spawn_child(
-    protected: &hirsel_rt_host::os::launcher_paths::LauncherPaths,
-    core_settings: Option<&Path>,
-    claimant: bool,
-    poll: &Readiness,
     cgroup_root: Option<&Path>,
-    state: &Path,
     groups: &GroupDirs,
-    open_place: impl FnOnce(u64, u64) -> io::Result<(OwnedFd, PathBuf)>,
     scratch: &Path,
     launch: &Launch,
-    image: &Image,
+    program: &Path,
     stream_listener: Option<OwnedFd>,
-    supervision: Option<&hirsel_core_ids::launch::SupervisionEvidence>,
-    before_spawn: impl FnOnce(BorrowedFd<'_>, bool),
-    sinks: Option<&super::telemetry::Sinks>,
-    bucket: Option<&super::seat::Credentials>,
-    journal: Option<super::journal::SlotStreams>,
-    assets: Option<OwnedFd>,
-    #[cfg(test)] stderr: Option<&File>,
+    supervision: Option<&SupervisionEvidence>,
 ) -> io::Result<(StartOutcome, PreparedChild)> {
-    let name = &launch.group.name;
-    let place_store = image.place
-        && image.edge.is_none()
-        && matches!(&launch.mode, Mode::Install(..) | Mode::Serving(..));
-    let holds_store = place_store && launch.seat.is_none();
-    let mut created = false;
-    let (workdir, shown) = match (&image.edge, launch.place) {
-        _ if matches!(launch.mode, Mode::Reader(..)) => {
-            std::fs::create_dir_all(scratch)?;
-            (platform::open_cwd(scratch)?, scratch.to_owned())
-        }
-        (Some(edge), _) => {
-            std::fs::create_dir_all(&edge.state)?;
-            (platform::open_cwd(&edge.state)?, edge.state.clone())
-        }
-        (None, Some((place, incarnation))) => open_place(place, incarnation)?,
-        (None, None) if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) => {
-            std::fs::create_dir_all(scratch)?;
-            (platform::open_cwd(scratch)?, scratch.to_path_buf())
-        }
-        (None, None) if holds_store => {
-            let (store, fresh) = groups.create_store(name)?;
-            created = fresh;
-            (store, groups.path(name)?)
-        }
-        (None, None) => (groups.create(name)?, groups.path(name)?),
-    };
-    let Artifact::Executable { path, file } = &image.artifact;
-    let n_place = format!("--hirsel-n-place={}", image.n_place);
-    let shown = std::path::absolute(&shown)?;
-    let kind = if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) {
-        crate::child_env::Kind::Inspection
-    } else if image.edge.is_some() {
-        crate::child_env::Kind::Helper
-    } else {
-        crate::child_env::application(
-            image.env.as_ref(),
-            &NO_RESERVED_ENV,
-            workdir.as_fd(),
-            &shown,
-            (image.place && launch.seat.is_none() && launch.place.is_none()).then_some(scratch),
-        )?
-    };
-    let mut command = crate::child_env::command(path, kind);
-    if image.edge.is_none() {
-        protected.designate(&mut command);
-    }
-    let mut slots = Vec::new();
-    let mut endpoint = None;
-    let mut front = None;
-    let mut answer = None;
-    let mut install_target = None;
-    let mut input = None;
-    let mut triggers = None;
-    let mut opener = None;
-    let mut places = None;
-    let mut secret_delivery = None;
-    let host_pid = std::process::id();
-    use hirsel_core_net::resolver::FRONT_REATTACH_ENV;
-    let reattach_front = matches!(&launch.mode, Mode::Serving(..))
-        && launch.assembly == super::CERTS_ASSEMBLY
-        && launch.recording.is_none();
-    let handover = layout::handover(
+    let Mode::Serving(generation, serve) = &launch.mode;
+    let workdir = groups.create(&launch.group.name)?;
+    let mut command = command(program);
+    command
+        .arg("--hirsel-wake")
+        .arg(format!("--hirsel-generation={generation}"));
+    launch_arguments(
         &mut command,
-        &mut slots,
-        launch,
-        image.services.handover,
-        claimant,
-    )?;
-    image.services.designate(&mut command)?;
-    super::cores_settings::designate(&mut command, core_settings, image.services.cores);
-    let class_child_called = image.services.places.as_ref().is_some_and(|places| {
-        places.called.iter().any(|slot| {
-            matches!(
-                slot.source,
-                hirsel_host_tools::launch::CallSource::ClassChild
-            )
-        })
-    });
-    if let Some(birth) = launch.caller_birth(class_child_called) {
-        command.arg(format!("--hirsel-caller={birth}"));
-    }
-    move_envelope(&mut command, launch.mode.move_envelope());
-    layout::launch_files(
-        &mut command,
-        &mut slots,
-        launch,
-        stream_listener,
-        supervision,
-    )?;
-    if !matches!(
-        launch.mode,
-        Mode::Describe(_) | Mode::Preview(..) | Mode::Reader(..)
-    ) && let Some(params) = &image.services.places
-    {
-        let (ours, theirs) = UnixStream::pair()?;
-        let slot = Application::Places;
-        slots.push((above_launch_slots(theirs.as_raw_fd())?, slot));
-        command.env(
-            hirsel_core_ids::launch::PLACES_ENV,
-            slot.number().to_string(),
-        );
-        places = Some(super::supervision::PlacesStream::new(
-            Conn::new(poll, ours)?,
-            params.clone(),
-        ));
-    }
-    if holds_store {
-        let store_fd = workdir.try_clone()?;
-        let slot = Application::Store;
-        slots.push((store_fd, slot));
-        command.env(
-            hirsel_core_ids::launch::STORE_ENV,
-            slot.number().to_string(),
-        );
-    }
-    if let Some(tree) = assets {
-        // A dev session supplies a directory without a deployed AssetSet identity.
-        if launch.generation != [0; 32] {
-            command.arg(format!(
-                "--hirsel-asset-generation={}",
-                hex::encode(&launch.generation)
-            ));
-        }
-        let slot = Application::Assets;
-        slots.push((tree, slot));
-        command.env(
-            hirsel_core_ids::launch::ASSETS_ENV,
-            slot.number().to_string(),
-        );
-    }
-    let mut rights = Vec::new();
-    if !image.sealed.is_empty()
-        && !matches!(
-            launch.mode,
-            Mode::Describe(_) | Mode::Preview(..) | Mode::Reader(..)
+        format!("--hirsel-activation={}", serve.activation),
+        &launch.args,
+    );
+    std::fs::create_dir_all(scratch)?;
+    command
+        .env(
+            "HIRSEL_CONTROL_FD",
+            Application::Control.number().to_string(),
         )
-    {
-        if launch.recording.is_some() {
-            return Err(io::Error::other(
-                "recorded starts cannot receive secret rights",
-            ));
-        }
-        rights = super::sealed::rights(&image.sealed, state)?;
-    }
-    match &launch.mode {
-        Mode::StoreControl(..) => unreachable!("a Store control launch has no app image"),
-        Mode::Reader(generation, activation) => {
-            let (place, _) = launch.place.expect("validated reader Place");
-            let (seat, _) = launch.seat.as_ref().expect("validated reader seat");
-            let mut resolver = image.services.resolver.clone();
-            crate::apply_child_network_settings(
-                &mut command,
-                scratch,
-                launch.net_allowances.as_ref(),
-            )?;
-            let source = super::seat::Credentials::Sealed(format!("fleet_reader_{place}"));
-            rights.extend(super::seat::bucket_rights(
-                seat,
-                Some(&source),
-                &mut resolver,
-                state,
-            )?);
-            command.arg(format!("--hirsel-generation={generation}"));
-            command.args(&image.prefix).arg(&n_place);
-            launch_arguments(
-                &mut command,
-                format!("--hirsel-activation={activation}"),
-                &launch.args,
-            );
-            command
-                .env("HIRSEL_CONTROL_FD", "4")
-                .env("HIRSEL_SCRATCH", scratch)
-                .env("HIRSEL_HOST_PID", host_pid.to_string());
-            let (ours, theirs) = UnixStream::pair()?;
-            let control = if resolver.needed() {
-                resolver.start(&mut command, Some(&theirs))?
-            } else {
-                theirs
-            };
-            slots.push((
-                above_launch_slots(control.as_raw_fd())?,
-                Application::Control,
-            ));
-            front = Some(front_session_pair(&mut slots, Application::Front)?);
-            endpoint = Some(Conn::new(poll, ours)?);
-        }
-        Mode::Serving(generation, serve) => {
-            if reattach_front {
-                command.env(FRONT_REATTACH_ENV, host_pid.to_string());
-            }
-            command.arg("--hirsel-wake");
-            if hirsel_rt_kernel::wake_phases::enabled() {
-                command.arg(hirsel_rt_kernel::wake_phases::FLAG);
-                if let Some(value) = hirsel_rt_kernel::wake_phases::sink_env_value() {
-                    command.env(hirsel_rt_kernel::wake_phases::ENV, value);
-                }
-            }
-            command.arg(format!("--hirsel-generation={generation}"));
-            if serve.idle != 0 {
-                command.arg(format!("--hirsel-idle={}", serve.idle));
-            }
-            if let Some((hi, lo)) = serve.store_id {
-                command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
-            }
-            if let Some(version) = serve.witness {
-                command.arg(format!("--hirsel-witness={version}"));
-            }
-            for bound in &serve.classes {
-                if bound.tag.len() == 5 {
-                    command.arg(format!(
-                        "--hirsel-class={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                        bound.param,
-                        hex::encode(&bound.tag),
-                        bound.bound,
-                        hex::encode(&bound.fence),
-                        bound.key_bytes,
-                        bound.seed_bytes,
-                        hex::encode(bound.front_origin.as_bytes()),
-                        hex::encode(bound.name.as_bytes()),
-                        bound.incarnation,
-                        bound.room.argument(),
-                        hex::encode(bound.tenant.as_bytes()),
-                        hex::encode(bound.hub.0.as_bytes()),
-                        bound.hub.1,
-                    ));
-                }
-            }
-            command.args(&image.prefix).arg(&n_place);
-            launch_arguments(
-                &mut command,
-                format!("--hirsel-activation={}", serve.activation),
-                &launch.args,
-            );
-            std::fs::create_dir_all(scratch)?;
-            crate::apply_child_network_settings(
-                &mut command,
-                scratch,
-                launch.net_allowances.as_ref(),
-            )?;
-            command
-                .env("HIRSEL_CONTROL_FD", "4")
-                .env("HIRSEL_SCRATCH", scratch)
-                .env("HIRSEL_HOST_PID", host_pid.to_string());
-            if let Some(recording) = &launch.recording {
-                let tape = match &recording.capture {
-                    Some(tape) => tape.clone(),
-                    None => groups
-                        .recordings(name)?
-                        .join(format!("{}.tape", hex::encode(&recording.id))),
-                };
-                command
-                    .env("HIRSEL_RECORD", tape)
-                    .env("HIRSEL_RECORD_ID", hex::encode(&recording.id));
-            }
-            let (ours, theirs) = UnixStream::pair()?;
-            let mut resolver = image.services.resolver.clone();
-            rights.extend(super::seat::rights(
-                launch,
-                bucket,
-                &mut resolver,
-                state,
-                journal.is_some(),
-                &mut opener,
-            )?);
-            if let Some(slot) = &journal {
-                push_journal(
-                    slot,
-                    APPLICATION_JOURNAL,
-                    launch.memory.unwrap_or(u64::MAX),
-                    &mut slots,
-                    &mut rights,
-                )?;
-            }
-            let control = if resolver.needed() {
-                resolver.start(&mut command, Some(&theirs))?
-            } else {
-                theirs
-            };
-            slots.push((
-                above_launch_slots(control.as_raw_fd())?,
-                Application::Control,
-            ));
-            front = Some(front_session_pair(&mut slots, Application::Front)?);
-            endpoint = Some(Conn::new(poll, ours)?);
-            if let Some(edge) = &image.edge {
-                let (edge_rights, words) = crate::launch_settings::edge_start(
-                    &edge.settings,
-                    edge.certs.as_ref(),
-                    &edge.state,
-                )?;
-                command.args(words);
-                rights.extend(edge_rights);
-            }
-        }
-        Mode::Describe(_) | Mode::Preview(_, _) => {
-            let flag = if let Mode::Preview(..) = launch.mode {
-                "--hirsel-preview"
-            } else {
-                "--hirsel-describe"
-            };
-            command.args(&image.prefix).arg(&n_place).arg(flag);
-            let out = tempfile::tempfile()?;
-            answer = Some((out, image.n_place));
-            if let Mode::Preview(_, old) = &launch.mode {
-                let mut old_entries = tempfile::tempfile()?;
-                old_entries.write_all(old)?;
-                old_entries.rewind()?;
-                input = Some(old_entries);
-            }
-        }
-        Mode::Prepare(attempt, export, fates) => {
-            let path = prepare_export(scratch, export)?;
-            let (ours, theirs) = UnixStream::pair()?;
-            slots.push((
-                above_launch_slots(theirs.as_raw_fd())?,
-                Application::Control,
-            ));
-            command
-                .env("HIRSEL_CONTROL_FD", "4")
-                .env("HIRSEL_SCRATCH", &path)
-                .env("HIRSEL_HOST_PID", host_pid.to_string());
-            endpoint = Some(Conn::new(poll, ours)?);
-            command
-                .args(&image.prefix)
-                .arg(&n_place)
-                .arg("--hirsel-prepare")
-                .arg(&path)
-                .args([
-                    hex::encode(&attempt.bytes()),
-                    hex::encode(&image.digest),
-                    hex::encode(fates),
-                ]);
-            triggers = Some((path.join("TRIGGERS"), image.n_place));
-        }
-        Mode::Install(_, kind, _) => {
-            let mut resolver = hirsel_host_tools::launch::resolver::Ceiling::default();
-            rights.extend(super::seat::rights(
-                launch,
-                bucket,
-                &mut resolver,
-                state,
-                journal.is_some(),
-                &mut opener,
-            )?);
-            if let Some(slot) = &journal {
-                push_journal(
-                    slot,
-                    APPLICATION_JOURNAL,
-                    launch.memory.unwrap_or(u64::MAX),
-                    &mut slots,
-                    &mut rights,
-                )?;
-            }
-            if resolver.needed() {
-                let channel = resolver.start(&mut command, None)?;
-                slots.push((
-                    above_launch_slots(channel.as_raw_fd())?,
-                    Application::Control,
-                ));
-            }
-            let selection = layout::install_fields(&mut command, kind);
-            let class_install = matches!(kind, InstallKind::Class { .. });
-            install_target = Some(if class_install { 0 } else { selection.max(1) });
-            let limit = if class_install {
-                super::places::CLASS_INSTALL_REPLY_MAX
-            } else {
-                16
-            };
-            answer = Some((tempfile::tempfile()?, limit));
-            command.args(&image.prefix).arg(&n_place);
-            launch_arguments(
-                &mut command,
-                format!("--hirsel-install-child={selection}"),
-                &launch.args,
-            );
-            command.env("HIRSEL_HOST_PID", host_pid.to_string());
-        }
-    }
-    if !rights.is_empty() {
-        let slot = if image.edge.is_some() {
-            Application::EdgeRights
-        } else {
-            Application::Rights
-        };
-        secret_delivery = Some(SecretDelivery::prepare(
-            poll,
-            &mut command,
-            &mut slots,
-            slot,
-            &rights,
-        )?);
-    }
+        .env("HIRSEL_SCRATCH", scratch)
+        .env("HIRSEL_HOST_PID", std::process::id().to_string());
+    let mut slots = Vec::new();
+    layout::launch_files(&mut command, &mut slots, stream_listener, supervision)?;
+    let (control, theirs) = UnixStream::pair()?;
+    slots.push((
+        above_launch_slots(theirs.as_raw_fd())?,
+        Application::Control,
+    ));
+    let front = layout::front_session_pair(&mut slots, Application::Front)?;
     let null = File::options().read(true).write(true).open("/dev/null")?;
-    let stdin = input.as_ref().unwrap_or(&null);
-    let stdout = answer.as_ref().map_or(&null, |(out, _)| out);
-    let (stderr_tail, stderr_write) = if stderr.is_some() {
-        (None, None)
-    } else {
-        let (tail, write) = super::stderr_tail::StderrTail::pipe(poll)?;
-        (Some(tail), Some(write))
-    };
-    let stderr_fd = match &stderr_write {
-        Some(write) => write.as_raw_fd(),
-        None => stderr.unwrap_or(&null).as_raw_fd(),
-    };
-    for (source_fd, target) in [
-        (stdin.as_raw_fd(), Application::Stdin),
-        (stdout.as_raw_fd(), Application::Stdout),
-        (stderr_fd, Application::Stderr),
+    for (source, target) in [
+        (&null, Application::Stdin),
+        (&null, Application::Stdout),
+        (&null, Application::Stderr),
     ] {
-        slots.push((above_launch_slots(source_fd)?, target));
+        slots.push((above_launch_slots(source.as_raw_fd())?, target));
     }
-    let serving = matches!(launch.mode, Mode::Serving(..));
-    let telemetry = super::telemetry::inherit(
-        sinks.filter(|_| serving),
-        super::telemetry::Kind::Dedicated,
-        Application::Telemetry,
-        &launch.group.name,
-        &mut command,
-        &mut slots,
-    )?;
-    let verified_image = match file {
-        ImageFile::Verified(file) => {
-            let parent = std::process::id();
-            let digest = hex::encode(&image.digest);
-            command.env(LAUNCH_IMAGE_ENV, format!("{parent}:{IMAGE_FD}:{digest}"));
-            Some(file)
-        }
-        #[cfg(test)]
-        ImageFile::Script => None,
-    };
-    let prepared = prepare(&command, FdTable::application(slots, verified_image)?)?;
-    drop(stderr_write);
+    let prepared = prepare(&command, FdTable::new(slots)?)?;
     let group = cgroup_root
         .map(|root| cgroup::Group::create(root, &launch.child()))
         .transpose()?;
     let outcome = (|| {
         let directory = group.as_ref().map(cgroup::Group::directory).transpose()?;
-        before_spawn(workdir.as_fd(), created);
-        platform::begin(&prepared, workdir.as_fd(), directory.as_ref(), false)
+        platform::begin(&prepared, workdir.as_fd(), directory.as_ref())
     })();
     match outcome {
         Ok(outcome) => Ok((
             outcome,
             PreparedChild {
-                handover,
-                opener,
-                secret_delivery,
-                reattach_front,
-                opening: match &launch.mode {
-                    Mode::Reader(_, activation) => Some(super::store_open::ServingOpen {
-                        version: (*activation != 0).then_some(*activation),
-                        store: None,
-                        n_place: image.n_place,
-                    }),
-                    Mode::Serving(_, serve) => Some(super::store_open::ServingOpen {
-                        version: (serve.activation != 0).then_some(serve.activation),
-                        store: serve.store_id,
-                        n_place: image.n_place,
-                    }),
-                    _ => None,
-                },
-                endpoint,
-                front,
-                answer,
-                install_target,
-                triggers,
+                _control: control,
+                _front: front,
                 cgroup: group,
-                places,
-                telemetry,
-                stderr: stderr_tail,
             },
         )),
         Err(error) => {
@@ -855,17 +278,6 @@ pub(super) fn spawn_child(
             Err(error)
         }
     }
-}
-
-fn prepare_export(scratch: &Path, export: &str) -> io::Result<PathBuf> {
-    if export.is_empty()
-        || !export
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "export name"));
-    }
-    Ok(scratch.join(export))
 }
 
 #[cfg(test)]

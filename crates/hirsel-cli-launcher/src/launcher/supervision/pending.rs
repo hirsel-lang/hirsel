@@ -1,8 +1,8 @@
 use super::{
-    CHANGE, Child, ChildNotice, ChildSupervisor, End, Event, Kept, PendingChild, PreparedChild,
-    READ, Readiness, Refusal, Role, RunningChild, Status, Unconfirmed, WatchTarget, cgroup,
-    control, io, spawn,
+    CHANGE, Child, ChildNotice, ChildSupervisor, Event, PendingChild, PreparedChild, READ,
+    Readiness, Refusal, RunningChild, Unconfirmed, WatchTarget, cgroup, control, spawn,
 };
+use std::io;
 
 use std::time::{Duration, Instant};
 
@@ -50,9 +50,6 @@ impl Cleanup {
 impl ChildSupervisor {
     pub(in crate::launcher) fn cleanup_timeout(&self) -> Option<Duration> {
         self.cleanup_at
-            .into_iter()
-            .chain(self.broker.next_expiry())
-            .min()
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
@@ -61,7 +58,6 @@ impl ChildSupervisor {
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
         let now = Instant::now();
-        self.broker.expire(now);
         if self.cleanup_at.is_none_or(|at| now < at) {
             return Ok(());
         }
@@ -73,8 +69,7 @@ impl ChildSupervisor {
         self.cleanup_at = (!self.failed_cleanup.is_empty()).then(|| Instant::now() + CLEANUP_RETRY);
         for child in finished {
             self.dec_active(&child)?;
-            notices.push(ChildNotice::ClaimReleased(child.clone()));
-            self.check_retired(&child.group, notices);
+            notices.push(ChildNotice::ClaimReleased(child));
         }
         Ok(())
     }
@@ -91,7 +86,6 @@ impl ChildSupervisor {
             self.failed_cleanup.insert(child.clone(), cleanup);
             self.cleanup_at
                 .get_or_insert_with(|| Instant::now() + CLEANUP_RETRY);
-            Self::log_certs_refusal(child, &refusal);
             notices.push(ChildNotice::Event(Event::Refused(child.clone(), refusal)));
         } else {
             self.fail_active_start(child, refusal, notices);
@@ -133,8 +127,8 @@ impl ChildSupervisor {
     ) {
         let watches = (|| {
             let error_watch = poll.watch(pending_spawn.error_fd(), READ)?;
-            let (source, fd) = pending_spawn.exit_source();
-            let exit_watch = poll.watch_exit_source(source, fd)?;
+            let source = pending_spawn.exit_source();
+            let exit_watch = poll.watch_exit_source(source)?;
             Ok::<_, io::Error>((error_watch, exit_watch))
         })();
         let (error_watch, pidfd_watch) = match watches {
@@ -247,21 +241,14 @@ impl ChildSupervisor {
                             .unwrap_or_else(|| io::Error::other("unexpected EOF disposition")));
                     }
                 }
-                if let Err(error) = self.promote_started(
+                self.promote_started(
                     child.clone(),
-                    Some((running, pidfd_watch)),
+                    running,
+                    pidfd_watch,
                     entry.prepared,
-                    None,
-                    false,
                     exits,
                     notices,
-                ) {
-                    let refusal = Refusal::Spawn(error.to_string());
-                    Self::log_certs_refusal(child, &refusal);
-                    notices.push(ChildNotice::ClaimReleased(child.clone()));
-                    notices.push(ChildNotice::Event(Event::Refused(child.clone(), refusal)));
-                    self.check_retired(&child.group, notices);
-                }
+                );
                 Ok(())
             }
             spawn::ExecPoll::Failed(error) => {
@@ -328,34 +315,6 @@ impl ChildSupervisor {
         drop(entry.watch);
         let oom_kills = entry.running.oom_kills;
         entry.running.finish()?;
-        let readable = matches!(child.role, Role::Serving(_) | Role::StoreControl(_))
-            && self.listener_mut(&child.group).is_some_and(|listener| {
-                listener.reported = listener.readable();
-                listener.reported
-            });
-        let end = End {
-            status: Status::Unconfirmed,
-            oom_kills,
-            report: None,
-            readable,
-            ordered_stop: self.ordered_stops.contains(child),
-        };
-        self.children.insert(
-            child.clone(),
-            Kept {
-                end_reason: None,
-                process: None,
-                install_reply: None,
-                owed: None,
-                mailbox_depth: None,
-            },
-        );
-        self.control.record(control::Change::Ended(child, &end));
-        self.dec_active(child)?;
-        notices.push(ChildNotice::Exited(child.clone()));
-        notices.push(ChildNotice::ClaimReleased(child.clone()));
-        notices.push(ChildNotice::Event(Event::Ended(child.clone(), end)));
-        self.check_retired(&child.group, notices);
-        Ok(())
+        self.ended_unconfirmed(child, oom_kills, notices)
     }
 }

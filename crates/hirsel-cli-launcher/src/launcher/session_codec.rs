@@ -33,9 +33,6 @@ impl<'a> Reader<'a> {
     pub fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("exact width"))
     }
-    pub fn u8(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
-    }
     pub fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -57,9 +54,6 @@ impl<'a> Reader<'a> {
     }
     pub fn string(&mut self) -> io::Result<String> {
         String::from_utf8(self.bytes()?).map_err(|_| malformed("session string"))
-    }
-    pub fn strings(&mut self) -> io::Result<Vec<String>> {
-        (0..self.count(4)?).map(|_| self.string()).collect()
     }
     pub fn count(&mut self, least: usize) -> io::Result<usize> {
         let n = self.u32()? as usize;
@@ -103,12 +97,6 @@ impl Writer {
         self.len(x.len());
         self.0.extend_from_slice(x);
     }
-    pub fn strings(&mut self, strings: &[String]) {
-        self.len(strings.len());
-        for text in strings {
-            self.bytes(text.as_bytes());
-        }
-    }
     pub fn option<T>(&mut self, x: &Option<T>, f: impl FnOnce(&mut Self, &T)) {
         match x {
             None => self.u32(0),
@@ -123,18 +111,4 @@ impl Writer {
 pub trait Wire: Sized {
     fn put(&self, w: &mut Writer);
     fn get(r: &mut Reader<'_>) -> io::Result<Self>;
-
-    fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        self.put(&mut w);
-        w.0
-    }
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let mut r = Reader { bytes, at: 0 };
-        let value = Self::get(&mut r)?;
-        if r.at != bytes.len() {
-            return Err(malformed("trailing session bytes"));
-        }
-        Ok(value)
-    }
 }

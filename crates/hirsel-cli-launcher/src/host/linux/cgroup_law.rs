@@ -1,9 +1,7 @@
-#[cfg(target_os = "linux")]
 mod serving_ownership {
     include!("serving_ownership.rs");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a delegated cgroup v2 scope"]
 fn cgroup_lifecycle() {
@@ -113,9 +111,11 @@ fn cgroup_lifecycle() {
         [ChildState {
             child: serving(2),
             phase: Phase::Started,
-            selection: Some(Selection::new(2, vec![0; 32], [0; 32])),
-            store_accepted: false,
-            answer: None,
+            selection: Some(Selection {
+                generation: [0; 32],
+                activation: 2,
+                assembly: vec![0; 32],
+            }),
         }]
     );
     assert_eq!(directories(), BTreeSet::from(["c-67-1-2-serving".into()]));
@@ -145,7 +145,6 @@ fn cgroup_lifecycle() {
     serving_ownership::check();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires systemd delegation with the memory controller"]
 fn workload_exit_counters_survive_group_removal() {
@@ -267,7 +266,6 @@ fn workload_exit_counters_survive_group_removal() {
         }
         let end = End {
             status: expected,
-            report: None,
             readable: false,
             oom_kills: Some(kills),
             ordered_stop: false,

@@ -1,7 +1,3 @@
-use std::os::fd::RawFd;
-
-pub(crate) const FD_REPORT: &str = "[ -e /dev/fd/$n ] && stat -L -f '%HT %i' /dev/fd/$n | { read k i; k=$(echo \"$k\" | tr A-Z a-z); [ \"$k\" = fifo ] && k=pipe; echo \"$n $k:[$i]\" >> \"$out\"; }";
-
 pub(crate) fn zombie(pid: libc::pid_t) -> Option<bool> {
     // kill(pid, 0) finds a zombie too; proc_pidinfo gives its BSD status (SZOMB 5),
     // and refuses a zombie on some releases, which reads as a zombie here.
@@ -17,16 +13,4 @@ pub(crate) fn zombie(pid: libc::pid_t) -> Option<bool> {
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     Some(read != size || info.pbi_status == SZOMB)
-}
-
-pub(crate) fn fd_report(fd: RawFd) -> String {
-    // SAFETY: an all-zero stat is a valid output record; fstat writes one.
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::fstat(fd, &mut status) }, 0);
-    let kind = match status.st_mode & libc::S_IFMT {
-        libc::S_IFSOCK => "socket",
-        libc::S_IFIFO => "pipe",
-        _ => "file",
-    };
-    format!("{kind}:[{}]", status.st_ino)
 }

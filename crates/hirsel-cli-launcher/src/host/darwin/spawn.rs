@@ -1,19 +1,60 @@
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-use crate::launcher::spawn::{IMAGE_FD, Prepared, pointers};
-use hirsel_core_net::darwin_spawn::{self, Actions, Attributes};
+use crate::launcher::spawn::{Prepared, pointers};
+
+/// A child's pid, watched through a private kqueue carrying NOTE_EXIT.
+pub(crate) struct ExitSource(libc::pid_t);
+
+impl ExitSource {
+    pub(crate) fn descriptor(self) -> io::Result<(RawFd, Option<OwnedFd>)> {
+        // SAFETY: kqueue takes no arguments and returns a fresh descriptor.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful kqueue returns a descriptor nobody else owns.
+        let queue = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: fcntl on the owned queue.
+        if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let change = libc::kevent {
+            ident: self.0 as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: kevent reads one initialized change and writes no events.
+        let rc = unsafe {
+            libc::kevent(
+                raw,
+                &raw const change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((raw, Some(queue)))
+    }
+}
 
 #[cfg(test)]
 pub(crate) const PENDING_EXEC: bool = false;
 
 pub struct Spawned {
     pid: libc::pid_t,
-    _image: Option<PrivateImage>,
 }
 
 impl Spawned {
@@ -52,62 +93,8 @@ impl Spawned {
         rc == 0 && info.si_pid == self.pid
     }
 
-    pub(crate) fn exit_source(&self) -> (hirsel_rt_reactor::ready::Child<'_>, Option<RawFd>) {
-        (hirsel_rt_reactor::ready::Child::new(self.pid), None)
-    }
-}
-
-struct PrivateImage {
-    directory: PathBuf,
-    path: PathBuf,
-}
-
-impl PrivateImage {
-    fn of(image: RawFd) -> io::Result<(Self, File)> {
-        let mut template = std::env::temp_dir()
-            .join("hirsel-image-XXXXXX")
-            .into_os_string()
-            .into_vec();
-        template.push(0);
-        // SAFETY: the template is NUL-terminated and writable.
-        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        template.pop();
-        let directory = PathBuf::from(OsString::from_vec(template));
-        let private = Self {
-            path: directory.join("image"),
-            directory,
-        };
-        let parent = File::open(&private.directory)?;
-        // SAFETY: both descriptors and the name are live for the call.
-        let cloned =
-            unsafe { libc::fclonefileat(image, parent.as_raw_fd(), c"image".as_ptr(), 0) } == 0;
-        if !cloned {
-            // SAFETY: dup returns a fresh descriptor or fails.
-            let duplicate = unsafe { libc::dup(image) };
-            if duplicate < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the duplicate is owned here and read from its start.
-            let mut source = unsafe { File::from_raw_fd(duplicate) };
-            std::io::Seek::rewind(&mut source)?;
-            let mut copy = File::create_new(&private.path)?;
-            io::copy(&mut source, &mut copy)?;
-        }
-        std::fs::set_permissions(
-            &private.path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o500),
-        )?;
-        let file = File::open(&private.path)?;
-        Ok((private, file))
-    }
-}
-
-impl Drop for PrivateImage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.directory);
+    pub(crate) fn exit_source(&self) -> ExitSource {
+        ExitSource(self.pid)
     }
 }
 
@@ -130,7 +117,7 @@ impl PendingSpawn {
         match self.0 {}
     }
 
-    pub(crate) fn exit_source(&self) -> (hirsel_rt_reactor::ready::Child<'_>, Option<RawFd>) {
+    pub(crate) fn exit_source(&self) -> ExitSource {
         match self.0 {}
     }
 
@@ -156,104 +143,128 @@ impl PendingSpawn {
 }
 
 pub(crate) fn open_cwd(path: &Path) -> io::Result<OwnedFd> {
-    Ok(hirsel_pkg::package_files::open_directory(path)?.into())
+    Ok(File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)?
+        .into())
 }
 
-pub fn begin(
+pub(crate) fn begin(
     prepared: &Prepared,
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
-    serving: bool,
 ) -> io::Result<StartOutcome> {
-    start(prepared, cwd, cgroup, serving).map(StartOutcome::Started)
+    start(prepared, cwd, cgroup).map(StartOutcome::Started)
 }
 
-pub fn start(
+/// `posix_spawn*` calls return their errno rather than setting it.
+fn spawned(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
+}
+
+/// Owned `posix_spawn_file_actions_t`, destroyed on drop.
+struct Actions(libc::posix_spawn_file_actions_t);
+
+impl Actions {
+    fn new() -> io::Result<Self> {
+        let mut actions = std::ptr::null_mut();
+        // SAFETY: init allocates the opaque actions object.
+        spawned(unsafe { libc::posix_spawn_file_actions_init(&mut actions) })?;
+        Ok(Self(actions))
+    }
+
+    fn add_dup2(&mut self, source: RawFd, target: RawFd) -> io::Result<()> {
+        // SAFETY: the actions object is initialized; recording the action does not read the fd.
+        spawned(unsafe { libc::posix_spawn_file_actions_adddup2(&mut self.0, source, target) })
+    }
+
+    fn add_fchdir(&mut self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: the actions object is initialized; recording the action does not read the fd.
+        spawned(unsafe { libc::posix_spawn_file_actions_addfchdir(&mut self.0, fd) })
+    }
+}
+
+impl Drop for Actions {
+    fn drop(&mut self) {
+        // SAFETY: initialized in `new` and destroyed once.
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
+    }
+}
+
+/// Owned `posix_spawnattr_t`: close every descriptor not named by an action,
+/// start a new session, default every signal and clear the mask.
+struct Attributes(libc::posix_spawnattr_t);
+
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut attributes = std::ptr::null_mut();
+        // SAFETY: init allocates the opaque attributes object.
+        spawned(unsafe { libc::posix_spawnattr_init(&mut attributes) })?;
+        let mut this = Self(attributes);
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+            | hirsel_core_ids::darwin_abi::POSIX_SPAWN_SETSID
+            | libc::POSIX_SPAWN_SETSIGDEF
+            | libc::POSIX_SPAWN_SETSIGMASK;
+        // SAFETY: the sets are initialized before the attributes copy them.
+        unsafe {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigemptyset(&mut none);
+            spawned(libc::posix_spawnattr_setflags(
+                &mut this.0,
+                flags as libc::c_short,
+            ))?;
+            spawned(libc::posix_spawnattr_setsigdefault(&mut this.0, &all))?;
+            spawned(libc::posix_spawnattr_setsigmask(&mut this.0, &none))?;
+        }
+        Ok(this)
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: initialized in `new` and destroyed once.
+        unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+    }
+}
+
+pub(crate) fn start(
     prepared: &Prepared,
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
-    serving: bool,
 ) -> io::Result<Spawned> {
     if cgroup.is_some() {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let image = prepared.layout.image().map(PrivateImage::of).transpose()?;
-    let program = match &image {
-        Some((private, _)) => CString::new(private.path.as_os_str().as_bytes())?,
-        None => prepared.program.clone(),
-    };
     let argv = pointers(&prepared.argv);
-    let activation = serving
-        .then(|| CString::new(format!("LISTEN_PID={}", std::process::id())))
-        .transpose()?;
-    let mut envp = pointers(&prepared.env);
-    if let Some(activation) = &activation {
-        envp.insert(envp.len() - 1, activation.as_ptr());
-    }
+    let envp = pointers(&prepared.env);
     let mut actions = Actions::new()?;
-    // Change directory and install the clone before any target can overwrite their sources.
+    // Change directory before any target can overwrite its source.
     actions.add_fchdir(cwd.as_raw_fd())?;
-    if let Some((_, file)) = &image {
-        actions.add_dup2(file.as_raw_fd(), IMAGE_FD)?;
-    }
     for (source, target) in prepared.layout.mappings() {
-        if image.is_some() && target == IMAGE_FD {
-            continue;
-        }
         actions.add_dup2(source, target)?;
     }
-    let attributes = Attributes::new(false)?;
+    let attributes = Attributes::new()?;
+    let mut pid: libc::pid_t = 0;
     // SAFETY: the program, argv and envp are NUL-terminated and pinned through
     // the call; the referenced descriptors stay live through the spawn.
-    let pid = unsafe { darwin_spawn::spawn(&program, &actions, &attributes, &argv, &envp) }?;
-    Ok(Spawned {
-        pid,
-        _image: image.map(|(private, _)| private),
-    })
-}
-
-fn lower_rlimit(resource: libc::c_int, soft: u64, hard: u64) -> io::Result<()> {
-    let mut current = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes one initialized record.
-    if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let next = libc::rlimit {
-        rlim_cur: soft.min(current.rlim_cur),
-        rlim_max: hard.min(current.rlim_max),
-    };
-    // SAFETY: setrlimit reads one initialized record.
-    if unsafe { libc::setrlimit(resource, &next) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-pub(crate) fn confine_publish_child(cpu_seconds: u64) -> io::Result<()> {
-    lower_rlimit(libc::RLIMIT_CPU, cpu_seconds, cpu_seconds.saturating_add(1))?;
-    lower_rlimit(libc::RLIMIT_CORE, 0, 0)
-}
-
-pub(crate) fn child_exited(pid: libc::pid_t) -> io::Result<bool> {
-    // SAFETY: an all-zero siginfo is valid output storage for waitid.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: waitid inspects our own child without reaping it.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+    spawned(unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            prepared.program.as_ptr(),
+            &actions.0,
+            &attributes.0,
+            argv.as_ptr().cast(),
+            envp.as_ptr().cast(),
         )
-    };
-    if rc == 0 {
-        Ok(info.si_pid != 0)
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    })?;
+    Ok(Spawned { pid })
 }
 
 pub(crate) fn open_beneath(

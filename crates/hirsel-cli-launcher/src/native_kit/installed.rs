@@ -1,8 +1,13 @@
 //! Private distribution of native kits. The registration supplies artifacts,
 //! never the authority to use them.
 
+use hirsel_config_schema::install_layout::{
+    REGISTRATION,
+    registration::{
+        NativeKitRow, NativeKitSide, RegistrationFile, VERSION, check_native_kits, source_targets,
+    },
+};
 use hirsel_core_layout::Target;
-use hirsel_pkg::installed::registration::{NativeKitRow, NativeKitSide, Registration};
 use hirsel_rt_host::native_kit::{
     BuildEdge, Grant, GrantSet, Kit, KitInput, KitPin, Role, Side, admit_edge,
     inventory::{InventoryTag, KitFiles},
@@ -11,7 +16,7 @@ use rustix::fs::{Mode, OFlags, open, openat};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -75,6 +80,35 @@ impl KitRequest<'_> {
     }
 }
 
+fn empty_registration() -> RegistrationFile {
+    RegistrationFile {
+        version: VERSION,
+        source_targets: source_targets(),
+        products: BTreeMap::new(),
+        platform: BTreeMap::new(),
+        prepared: BTreeMap::new(),
+        runtimes: Vec::new(),
+        native_kits: Vec::new(),
+        exec_helpers: BTreeMap::new(),
+        links: BTreeMap::new(),
+    }
+}
+
+fn registration(root: &Path) -> io::Result<RegistrationFile> {
+    RegistrationFile::read(root)?.ok_or_else(|| io::Error::other("missing toolchain registration"))
+}
+
+fn publish(root: &Path, file: &RegistrationFile) -> io::Result<()> {
+    check_native_kits(&file.native_kits)?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut temp, file).map_err(io::Error::other)?;
+    temp.write_all(b"\n")?;
+    let (_, staged) = temp.into_parts();
+    hirsel_host_tools::durable_publish(&staged, &root.join(REGISTRATION))?;
+    staged.keep()?;
+    Ok(())
+}
+
 fn grants(set: &GrantSet) -> Vec<u8> {
     set.iter().map(InventoryTag::inventory_tag).collect()
 }
@@ -132,7 +166,7 @@ pub fn compose(
     let stage = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    Registration::default().write(stage.path())?;
+    publish(stage.path(), &empty_registration())?;
     write(stage.path(), request, producer, target)?;
     read(stage.path(), request)?;
     hirsel_host_tools::durable_publish_new(stage.path(), root)
@@ -144,8 +178,7 @@ fn write(
     producer: KitSource<'_>,
     target: Option<KitSource<'_>>,
 ) -> io::Result<()> {
-    let mut registration = Registration::read(root)?
-        .ok_or_else(|| io::Error::other("missing toolchain registration"))?;
+    let mut registration = registration(root)?;
     if registration
         .native_kits
         .iter()
@@ -173,7 +206,7 @@ fn write(
     present(staged.path(), request, &row)?;
     registration.native_kits.push(row);
     hirsel_host_tools::durable_publish(staged.path(), &request.directory(root))?;
-    registration.write(root)
+    publish(root, &registration)
 }
 
 fn tagged<T: InventoryTag>(values: &[T], tag: u8) -> io::Result<T> {
@@ -290,8 +323,7 @@ fn present(path: &Path, request: KitRequest<'_>, row: &NativeKitRow) -> io::Resu
 }
 
 pub fn read(root: &Path, request: KitRequest<'_>) -> io::Result<InstalledKits> {
-    let registration = Registration::read(root)?
-        .ok_or_else(|| io::Error::other("missing toolchain registration"))?;
+    let registration = registration(root)?;
     let row = registration
         .native_kits
         .iter()

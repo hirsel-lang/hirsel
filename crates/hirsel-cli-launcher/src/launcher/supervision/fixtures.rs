@@ -1,4 +1,4 @@
-use super::{Child, ChildSupervisor};
+use super::ChildSupervisor;
 
 impl ChildSupervisor {
     pub(in crate::launcher) fn has_pending_starts(&self) -> bool {
@@ -7,15 +7,5 @@ impl ChildSupervisor {
 
     pub(in crate::launcher) fn has_cgroup_root(&self) -> bool {
         self.cgroup_root.is_some()
-    }
-
-    pub(in crate::launcher) fn is_child_live(&self, child: &Child) -> bool {
-        self.children
-            .get(child)
-            .is_some_and(|kept| kept.process.is_some())
-            || self.draining.contains_key(child)
-            || self.failed_cleanup.contains_key(child)
-            || self.pending.contains_key(child)
-            || self.start_queue.contains_key(child)
     }
 }

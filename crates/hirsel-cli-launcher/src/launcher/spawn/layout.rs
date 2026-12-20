@@ -1,23 +1,25 @@
 use std::collections::BTreeMap;
 use std::io::{self, Seek, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 
-use hirsel_core_ids::launch::*;
-use hirsel_core_net::{ingress, resolver};
+use hirsel_core_ids::launch::{
+    FRONT_SESSION_FD, RETENTION_ENV, RETENTION_FD, STREAM_LISTENER_ENV, STREAM_LISTENER_FD,
+    SupervisionEvidence,
+};
 
 pub(crate) trait Destination: Copy {
     fn number(self) -> RawFd;
 }
 
 macro_rules! layout {
-    ($role:ident { $($(#[$attr:meta])* $name:ident = $fd:expr),* $(,)? }) => {
+    ($role:ident { $($name:ident = $fd:expr),* $(,)? }) => {
         #[derive(Clone, Copy)]
         #[repr(i32)]
         pub enum $role {
             Stdin = 0, Stdout = 1, Stderr = 2,
-            $($(#[$attr])* $name = $fd,)*
+            $($name = $fd,)*
         }
 
         impl Destination for $role {
@@ -28,65 +30,11 @@ macro_rules! layout {
 
 layout!(Stdio {});
 layout!(Application {
-    Rights = 3, Control = resolver::SLOT, Telemetry = TELEMETRY_SINK_FD,
-    Image = 6, Front = FRONT_SESSION_FD, Places = FIRST_INHERITED_FD,
-    EdgeRights = FIRST_INHERITED_FD + 1, JournalData = 10, JournalControl = 11, Assets = 12, Store = 13,
-    Handover = HANDOVER_FD, StreamListener = STREAM_LISTENER_FD,
-    JournalObject = 14, Retention = RETENTION_FD, HubBindings = HUB_BINDINGS_FD,
+    Control = 4,
+    Front = FRONT_SESSION_FD,
+    Retention = RETENTION_FD,
+    StreamListener = STREAM_LISTENER_FD,
 });
-layout!(Ingress {
-    Rights = ingress::RIGHTS_FD, Control = ingress::CONTROL_FD,
-    Https = ingress::EDGE_HTTPS_FD, Http = ingress::EDGE_HTTP_FD, Quic = ingress::EDGE_QUIC_FD,
-    Secrets = FIRST_INHERITED_FD, Telemetry = INGRESS_TELEMETRY_SINK_FD,
-});
-layout!(StoreControl {
-    Rights = 3,
-    Resolver = resolver::SLOT,
-    Store = FIRST_INHERITED_FD,
-    Scratch = FIRST_INHERITED_FD + 1,
-    JournalData = 10,
-    JournalControl = 11,
-    JournalObject = 14,
-});
-layout!(Catalog { Operator = crate::launcher::bootstrap::OPERATOR_FD, Telemetry = TELEMETRY_SINK_FD });
-layout!(PackedPrepare { Control = resolver::SLOT, Places = FIRST_INHERITED_FD, Entries = FIRST_INHERITED_FD + 1 });
-layout!(Link { Udp = ingress::FLEET_UDP_FD, Route = ingress::FLEET_STREAM_FD });
-layout!(Journal { Rights = ingress::RIGHTS_FD, Resolver = resolver::SLOT, Secrets = 5, Control = ingress::JOURNAL_CONTROL_FD });
-layout!(DirectoryFounder { Capture = FIRST_INHERITED_FD, Target = FIRST_INHERITED_FD + 1, Lease = FIRST_INHERITED_FD + 2 });
-layout!(ForkReader {
-    Secrets = 5, Lease = FIRST_INHERITED_FD, Place = FIRST_INHERITED_FD + 1, Code = FIRST_INHERITED_FD + 2,
-});
-layout!(BucketFounder {
-    Secrets = 5, Scratch = FIRST_INHERITED_FD, Lease = FIRST_INHERITED_FD + 1, Place = FIRST_INHERITED_FD + 2,
-    Code = FIRST_INHERITED_FD + 3,
-});
-layout!(Eraser { Resolver = resolver::SLOT, Secrets = 5 });
-layout!(Publisher { Resolver = resolver::SLOT, Secrets = 5, Code = FIRST_INHERITED_FD });
-layout!(Telemetry { Rights = ingress::RIGHTS_FD, Control = ingress::CONTROL_FD, Secrets = 5 });
-
-pub(super) fn install_fields(
-    command: &mut Command,
-    kind: &crate::launcher::session::InstallKind,
-) -> u64 {
-    use crate::launcher::session::InstallKind;
-    match kind {
-        InstallKind::Genesis => 0,
-        InstallKind::Standalone(activation) => *activation,
-        InstallKind::Class {
-            activation,
-            store: (hi, lo),
-            binding,
-            ..
-        } => {
-            command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
-            command.arg(format!(
-                "--hirsel-install-predecessor={}",
-                hirsel_core_ids::hex::encode(binding)
-            ));
-            *activation
-        }
-    }
-}
 
 #[cfg(test)]
 impl Destination for RawFd {
@@ -98,88 +46,41 @@ impl Destination for RawFd {
 pub(super) fn launch_files(
     command: &mut Command,
     slots: &mut Vec<(OwnedFd, Application)>,
-    launch: &crate::launcher::session::Launch,
     stream_listener: Option<OwnedFd>,
     supervision: Option<&SupervisionEvidence>,
 ) -> io::Result<()> {
-    let mode = &launch.mode;
     command.env_remove(STREAM_LISTENER_ENV);
-    let retention = mode.retention_delivery(&launch.generation);
-    let mut delivery = Vec::new();
-    if matches!(mode, crate::launcher::session::Mode::Serving(..))
-        && (supervision.is_some() || !retention.is_empty())
-    {
+    if supervision.is_some() {
+        let mut delivery = Vec::new();
         SupervisionEvidence::encode(&mut delivery, supervision);
-    }
-    delivery.extend(retention);
-    designate_file(
-        command,
-        slots,
-        &delivery,
-        Application::Retention,
-        hirsel_core_ids::launch::RETENTION_ENV,
-    )?;
-    if let crate::launcher::session::Mode::Serving(_, serve) = mode {
-        if let Some(listener) = stream_listener {
-            slots.push((listener, Application::StreamListener));
-            command.env(
-                STREAM_LISTENER_ENV,
-                format!("{}:{STREAM_LISTENER_FD}", std::process::id()),
-            );
-        }
-        designate_file(
-            command,
-            slots,
-            &serve.hub_bindings,
-            Application::HubBindings,
-            hirsel_core_ids::launch::HUB_BINDINGS_ENV,
-        )?;
-    }
-    Ok(())
-}
-
-fn designate_file(
-    command: &mut Command,
-    slots: &mut Vec<(OwnedFd, Application)>,
-    delivery: &[u8],
-    slot: Application,
-    name: &str,
-) -> io::Result<()> {
-    if !delivery.is_empty() {
         let mut file = tempfile::tempfile()?;
-        file.write_all(delivery)?;
+        file.write_all(&delivery)?;
         file.rewind()?;
-        slots.push((crate::launcher::above_launch_slots(file.as_raw_fd())?, slot));
-        command.env(name, slot.number().to_string());
+        slots.push((
+            crate::launcher::above_launch_slots(file.as_raw_fd())?,
+            Application::Retention,
+        ));
+        command.env(RETENTION_ENV, RETENTION_FD.to_string());
+    }
+    if let Some(listener) = stream_listener {
+        slots.push((listener, Application::StreamListener));
+        command.env(
+            STREAM_LISTENER_ENV,
+            format!("{}:{STREAM_LISTENER_FD}", std::process::id()),
+        );
     }
     Ok(())
 }
 
+/// A child's descriptors, each held above every target so installing one
+/// cannot clobber the source of another.
 pub(crate) struct FdTable {
     slots: BTreeMap<RawFd, OwnedFd>,
-    image: Option<RawFd>,
 }
 
 impl FdTable {
-    pub(super) fn program<D: Destination>(
+    pub(super) fn new<D: Destination>(
         slots: impl IntoIterator<Item = (OwnedFd, D)>,
-    ) -> io::Result<Self> {
-        Self::new(slots, None)
-    }
-
-    pub(super) fn application(
-        mut slots: Vec<(OwnedFd, Application)>,
-        image: Option<&std::fs::File>,
-    ) -> io::Result<Self> {
-        if let Some(file) = image {
-            slots.push((file.as_fd().try_clone_to_owned()?, Application::Image));
-        }
-        Self::new(slots, image.map(|_| Application::Image.number()))
-    }
-
-    fn new<D: Destination>(
-        slots: impl IntoIterator<Item = (OwnedFd, D)>,
-        image: Option<RawFd>,
     ) -> io::Result<Self> {
         let mut table = BTreeMap::new();
         for (source, slot) in slots {
@@ -198,10 +99,7 @@ impl FdTable {
                 *source = crate::launcher::duplicate_from(source.as_raw_fd(), floor)?;
             }
         }
-        Ok(Self {
-            slots: table,
-            image,
-        })
+        Ok(Self { slots: table })
     }
 
     pub(crate) fn mappings(&self) -> impl Iterator<Item = (RawFd, RawFd)> + '_ {
@@ -209,43 +107,6 @@ impl FdTable {
             .iter()
             .map(|(&target, source)| (source.as_raw_fd(), target))
     }
-
-    pub fn image(&self) -> Option<RawFd> {
-        self.image.map(|target| self.slots[&target].as_raw_fd())
-    }
-}
-
-pub(super) fn handover(
-    command: &mut Command,
-    slots: &mut Vec<(OwnedFd, Application)>,
-    launch: &crate::launcher::session::Launch,
-    service: Option<(u16, u16, bool)>,
-    claimant: bool,
-) -> io::Result<Option<crate::launcher::handover::Endpoint>> {
-    let host_pid = std::process::id();
-    command.env_remove(hirsel_core_ids::launch::HANDOVER_ENV);
-    let handover = if let Some((_, _, foreign)) = service
-        && crate::launcher::handover::allowed(launch)
-    {
-        let wire = hirsel_core_net::handover_wire::Channel::new(front_session_pair(
-            slots,
-            Application::Handover,
-        )?)?;
-        let mode = if claimant { "claim" } else { "cold" };
-        command.env(
-            hirsel_core_ids::launch::HANDOVER_ENV,
-            format!("{host_pid}:{}:{mode}", hirsel_core_ids::launch::HANDOVER_FD),
-        );
-        Some(crate::launcher::handover::Endpoint {
-            wire,
-            foreign,
-            claimant,
-            hello: false,
-        })
-    } else {
-        None
-    };
-    Ok(handover)
 }
 
 pub(in crate::launcher) fn front_session_pair<D: Destination>(
@@ -258,13 +119,4 @@ pub(in crate::launcher) fn front_session_pair<D: Destination>(
         slot,
     ));
     Ok(front)
-}
-
-pub(in crate::launcher) fn move_envelope(command: &mut Command, envelope: &[u8]) {
-    if !envelope.is_empty() {
-        command.arg(format!(
-            "--hirsel-move-envelope={}",
-            hirsel_core_ids::hex::encode(envelope)
-        ));
-    }
 }

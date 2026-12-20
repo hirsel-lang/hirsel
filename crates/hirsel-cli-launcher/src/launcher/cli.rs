@@ -18,7 +18,7 @@ pub(super) fn preflight_child(state: &Path, root: &Path) -> io::Result<()> {
             reason = "spawn::start passes only the names set on a command, so this probe has none"
         )]
         let command = std::process::Command::new("/usr/bin/true");
-        let child = super::spawn::start(&command, state, Vec::<(_, super::spawn::layout::Stdio)>::new(), Some(&directory), false)
+        let child = super::spawn::start(&command, state, Vec::<(_, super::spawn::layout::Stdio)>::new(), Some(&directory))
             .map_err(|error| {
                 let path = leaf.display();
                 let message = format!(
@@ -68,15 +68,14 @@ mod tests {
 
     fn identify(state: &Path, timeout: Duration) -> io::Result<(UnixStream, u64, u64)> {
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let operator = unsafe { libc::geteuid() };
         let meta = std::fs::metadata(state)?;
-        if !meta.is_dir()
-            || meta.uid() != crate::operator::operator_uid()
-            || meta.mode() & 0o077 != 0
-        {
+        if !meta.is_dir() || meta.uid() != operator || meta.mode() & 0o077 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut socket = crate::host::connect_socket(state, hirsel_pkg::bundled::OPERATOR_SOCKET)?;
-        if hirsel_host_tools::peer_uid(&socket)? != crate::operator::operator_uid() {
+        let mut socket = UnixStream::connect(state.join("operator.sock"))?;
+        if hirsel_host_tools::peer_uid(&socket)? != operator {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         socket.set_read_timeout(Some(timeout))?;

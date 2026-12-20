@@ -1,4 +1,3 @@
-pub mod store_process;
 pub mod test_root;
 
 pub fn installed(name: &str) -> std::io::Result<std::path::PathBuf> {

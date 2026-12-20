@@ -7,11 +7,9 @@ use std::os::fd::AsRawFd;
 
 pub(super) struct Listening {
     pub(super) incarnation: u64,
-    pub(super) key: Option<Box<str>>,
     pub(super) http: Option<Box<Socket>>,
     pub(super) stream: Option<Box<Socket>>,
     pub(super) reported: bool,
-    pub(super) retiring: bool,
 }
 
 pub(super) struct Socket {
@@ -54,7 +52,7 @@ impl Listening {
     }
 
     pub(super) fn arm_if_cold(&mut self, serving: bool) -> io::Result<()> {
-        let cold = !self.reported && !self.retiring && !serving;
+        let cold = !self.reported && !serving;
         for socket in self.http.iter_mut().chain(&mut self.stream) {
             socket.watch.set(if cold { READ } else { NONE })?;
         }
@@ -101,13 +99,7 @@ impl ChildSupervisor {
         address: &str,
         stream: &str,
     ) -> Event {
-        let key = if group.name == "certs@1" {
-            Some(group.name.as_str())
-        } else {
-            super::super::place_key(&group.name)
-        };
-        let key = key.map(Box::from);
-        self.bind_with(poll, group, key, address, stream, || {
+        self.bind_with(poll, group, address, stream, || {
             (!address.is_empty())
                 .then(|| TcpListener::bind(address))
                 .transpose()
@@ -118,7 +110,6 @@ impl ChildSupervisor {
         &mut self,
         poll: &Readiness,
         group: Group,
-        key: Option<Box<str>>,
         address: &str,
         stream: &str,
         listener: impl FnOnce() -> io::Result<Option<TcpListener>>,
@@ -127,15 +118,10 @@ impl ChildSupervisor {
             return if held.incarnation != group.incarnation {
                 let held = held.incarnation;
                 Event::BindFailed(group, format!("the name is bound at incarnation {held}"))
-            } else if held.retiring
-                || held.key != key
-                || !Socket::matches(held.http.as_deref(), address)
+            } else if !Socket::matches(held.http.as_deref(), address)
                 || !Socket::matches(held.stream.as_deref(), stream)
             {
-                Event::BindFailed(
-                    group,
-                    "the group already owns a different or retiring binding".into(),
-                )
+                Event::BindFailed(group, "the group already owns a different binding".into())
             } else {
                 held.bound(group)
             };
@@ -164,11 +150,9 @@ impl ChildSupervisor {
             };
             Ok(Listening {
                 incarnation: group.incarnation,
-                key,
                 http,
                 stream,
                 reported: false,
-                retiring: false,
             })
         };
         let binding = match bind() {

@@ -1,35 +1,23 @@
 use super::{
-    Child, ChildNotice, ChildProgram, ChildReport, ChildSupervisor, End, Event, Kept, Mode,
-    PreparedChild, Process, Readiness, Refusal, Role, RunningChild, Status, Watch, WatchTarget,
-    cgroup, control, front, pending, read_child_outputs, spawn, spawn_child,
+    Child, ChildNotice, ChildSupervisor, End, Event, Mode, PreparedChild, Process, Refusal,
+    RunningChild, Status, Watch, WatchTarget, cgroup, control, pending, spawn, spawn_child,
 };
 use crate::launcher::{
     Images,
-    ready::WRITE,
-    session::{HostCommand, HostReply, InstallKind, Launch, Phase},
+    ready::Readiness,
+    session::{Launch, Phase, Selection},
 };
-use hirsel_core_ids::ContentHash;
-use std::{io, os::fd::AsFd, path::PathBuf};
+use std::io;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 
 mod ownership;
 
-type StartResult = io::Result<(spawn::StartOutcome, PreparedChild)>;
-
 pub(in crate::launcher) enum StartCheck {
-    Existing(Phase, Option<HostReply>),
+    Existing(Phase),
     Pending,
     Refused(Refusal),
-    Ready(ChildProgram),
-}
-
-// The Catalog assigns a Place to every published child. Only the modes that
-// open its Store receive a seat, including during an explicit upgrade.
-fn valid_child_backing(launch: &Launch) -> bool {
-    let opens_store = match launch.mode {
-        Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => false,
-        Mode::Serving(..) | Mode::Install(..) | Mode::StoreControl(..) | Mode::Reader(..) => true,
-    };
-    launch.place.is_some() && launch.seat.is_some() == opens_store
+    Ready(PathBuf),
 }
 
 impl ChildSupervisor {
@@ -37,228 +25,67 @@ impl ChildSupervisor {
         &mut self,
         poll: &Readiness,
         launch: Launch,
-        program: ChildProgram,
-        journal: Option<crate::launcher::journal::SlotStreams>,
-        pending_signal: Option<i32>,
+        program: PathBuf,
         notices: &mut Vec<ChildNotice>,
     ) {
         let child = launch.child();
-        if let Err(error) = self.inc_active(&child, launch.place) {
-            let refusal = Refusal::Spawn(error.to_string());
-            Self::log_certs_refusal(&child, &refusal);
+        if let Err(error) = self.inc_active(&child) {
             notices.push(ChildNotice::ClaimReleased(child.clone()));
-            notices.push(ChildNotice::Event(Event::Refused(child, refusal)));
+            notices.push(ChildNotice::Event(Event::Refused(
+                child,
+                Refusal::Spawn(error.to_string()),
+            )));
             return;
         }
-        if pending_signal == Some(libc::SIGTERM) {
-            self.note_ordered_stop(&child);
-        }
-        if let Mode::Serving(_, serve) = &launch.mode
-            && !serve.hub_bindings.is_empty()
-        {
-            self.hub_bindings.insert(
-                child.clone(),
-                super::InstalledCalls {
-                    bytes: serve.hub_bindings.clone(),
-                    opening_genesis: serve.activation == 0,
-                },
-            );
-        }
-        let activation = match &launch.mode {
-            Mode::Serving(_, serve) => Some(serve.activation),
-            Mode::StoreControl(_, selected) => Some(selected.activation),
-            _ => None,
+        let Mode::Serving(_, serve) = &launch.mode;
+        let selection = Selection {
+            generation: launch.generation,
+            activation: serve.activation,
+            assembly: launch.assembly.clone(),
         };
-        let selection = activation.map(|a| {
-            crate::launcher::session::Selection::new(a, launch.assembly.clone(), launch.generation)
-        });
         self.control
-            .record(control::Change::Reserved(&child, selection));
-        let signal = pending_signal.map_or(control::Signal::None, control::Signal::requested);
-        self.start_queue.insert(
-            child.clone(),
-            super::QueuedStart {
-                launch,
-                program,
-                journal,
-            },
-        );
+            .record(control::Change::Reserved(&child, Some(selection)));
+        self.start_queue
+            .insert(child.clone(), super::QueuedStart { launch, program });
         let next = self
             .control
-            .dispatch(0, control::Input::Schedule(&child, signal));
+            .dispatch(0, control::Input::Schedule(&child, control::Signal::None));
         self.spawn_scheduled(poll, next, notices);
-    }
-
-    pub(in crate::launcher) fn is_place_live(&self, place: u64, incarnation: u64) -> bool {
-        self.place_live.contains_key(&(place, incarnation))
-    }
-
-    pub(super) fn inc_place(&mut self, child: &Child, place: Option<(u64, u64)>) {
-        if let Some(key) = place {
-            self.child_place.insert(child.clone(), key);
-            *self.place_live.entry(key).or_insert(0) += 1;
-        }
-    }
-
-    pub(super) fn dec_place(&mut self, child: &Child) {
-        if let Some(key) = self.child_place.remove(child) {
-            if let Some(count) = self.place_live.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
-                    self.place_live.remove(&key);
-                    if self.deferred_reap.remove(&key) {
-                        let _ = self.places.remove(key.0, key.1);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(in crate::launcher) fn linked_generations(&mut self) -> Vec<[u8; 32]> {
-        let held = |child: &Child| {
-            self.children
-                .get(child)
-                .is_some_and(|kept| kept.process.is_some())
-                || self.pending.contains_key(child)
-                || self.draining.contains_key(child)
-                || self.failed_cleanup.contains_key(child)
-                || self.start_queue.contains_key(child)
-        };
-        let gone: Vec<Child> = self.linked.keys().filter(|c| !held(c)).cloned().collect();
-        for child in gone {
-            self.linked.remove(&child);
-        }
-        self.linked.values().copied().collect()
     }
 
     pub(in crate::launcher) fn check_start(
         &mut self,
         launch: &Launch,
-        images: &mut impl Images,
+        images: &impl Images,
     ) -> StartCheck {
         let child = launch.child();
         if self.failed_cleanup.contains_key(&child) {
             return StartCheck::Refused(Refusal::Held);
         }
         match self.control.child_phase(&child) {
-            None => return StartCheck::Pending,
-            Some(Some(phase)) => {
-                if phase == Phase::Pending {
-                    return StartCheck::Pending;
-                }
-                let reply = self
-                    .children
-                    .get(&child)
-                    .and_then(|kept| kept.install_reply.clone());
-                return StartCheck::Existing(phase, reply);
-            }
+            None | Some(Some(Phase::Pending)) => return StartCheck::Pending,
+            Some(Some(phase)) => return StartCheck::Existing(phase),
             Some(None) => {}
         }
-        if self
-            .destinations
-            .get(&child.group)
-            .is_some_and(|bound| bound.owners.contains(&child.role))
-        {
-            return StartCheck::Pending;
-        }
-        if self.dev_members.is_some()
-            && let Err(why) = spawn::check_program_arguments(&launch.args)
-        {
-            return StartCheck::Refused(Refusal::Image(why));
-        }
-        let member = self.dev_dirs(&launch.group.name).is_some();
         let refusal = match self.listener(&launch.group) {
             None => Some(Refusal::UnknownGroup),
-            Some(listener) if listener.retiring => Some(Refusal::Retiring),
             Some(listener)
-                if listener.stream.is_some()
-                    && matches!(launch.mode, Mode::Serving(..))
-                    && self.group_serving_count(&launch.group) != 0 =>
+                if listener.stream.is_some() && self.group_live_count(&launch.group) != 0 =>
             {
                 Some(Refusal::Held)
-            }
-            Some(_) if launch.assembly.len() != 32 => Some(Refusal::Mismatch),
-            Some(_) if self.dev_members.is_some() && !member && !valid_child_backing(launch) => {
-                Some(Refusal::Mismatch)
-            }
-            Some(_)
-                if launch.recording.as_ref().is_some_and(|r| {
-                    r.id.len() != 16 || !matches!(launch.mode, Mode::Serving(..))
-                }) =>
-            {
-                Some(Refusal::Mismatch)
-            }
-            Some(_)
-                if launch.recording.is_some()
-                    && matches!(&launch.mode, Mode::Serving(_, serve) if !serve.hub_bindings.is_empty()) =>
-            {
-                Some(Refusal::Image(
-                    "recording a Hub with installed calls is unsupported".into(),
-                ))
-            }
-            Some(_) if matches!(launch.mode, Mode::Install(_, InstallKind::Standalone(0), _)) => {
-                Some(Refusal::Mismatch)
-            }
-            Some(_)
-                if launch
-                    .place
-                    .is_some_and(|(place, incarnation)| place == 0 || incarnation == 0) =>
-            {
-                Some(Refusal::Mismatch)
-            }
-            Some(_)
-                if launch.place.is_some()
-                    && launch.seat.is_none()
-                    && matches!(
-                        launch.mode,
-                        Mode::Serving(..) | Mode::Install(..) | Mode::StoreControl(..)
-                    ) =>
-            {
-                Some(Refusal::Mismatch)
             }
             Some(_) => None,
         };
         if let Some(why) = refusal {
             return StartCheck::Refused(why);
         }
-        if let Mode::StoreControl(_, selected) = &launch.mode {
-            if selected.activation == 0 || !launch.args.is_empty() {
-                return StartCheck::Refused(Refusal::Mismatch);
-            }
-        }
-        if let Mode::Reader(generation, _) = launch.mode {
-            let Some((place, _)) = launch.place else {
-                return StartCheck::Refused(Refusal::Mismatch);
-            };
-            if generation == 0
-                || launch.memory.unwrap_or_default() == 0
-                || !launch.seat.as_ref().is_some_and(|(seat, _)| {
-                    let suffix = format!("place/{place}/");
-                    seat.prefix == suffix || seat.prefix.ends_with(&format!("/{suffix}"))
-                })
-            {
-                return StartCheck::Refused(Refusal::Mismatch);
-            }
-            return match images.resolve(launch.assembly.as_slice().try_into().unwrap()) {
-                Ok(image)
-                    if image.place
-                        && !image.recording
-                        && image.edge.is_none()
-                        && image.services.handover.is_none() =>
-                {
-                    StartCheck::Ready(ChildProgram::Application(image, false))
-                }
-                Ok(_) => StartCheck::Refused(Refusal::Mismatch),
-                Err(why) => StartCheck::Refused(Refusal::Image(why)),
-            };
-        }
-        let candidate = match &launch.mode {
-            Mode::Serving(_, serve) => serve.candidate,
-            _ => None,
+        let Ok(assembly) = <[u8; 32]>::try_from(launch.assembly.as_slice()) else {
+            return StartCheck::Refused(Refusal::Image("assembly must be 32 bytes".into()));
         };
+        let Mode::Serving(_, serve) = &launch.mode;
         match self
             .control
-            .dispatch(0, control::Input::Claim(&child, candidate))
+            .dispatch(0, control::Input::Claim(&child, serve.candidate))
         {
             Some(control::Effect::Claimed(true)) => {}
             Some(control::Effect::Claimed(false)) => return StartCheck::Refused(Refusal::Held),
@@ -268,114 +95,12 @@ impl ChildSupervisor {
                 return StartCheck::Pending;
             }
         }
-        if matches!(launch.mode, Mode::StoreControl(..)) {
-            if !self.bind_destination(launch) {
-                self.release_claim(&child);
-                return StartCheck::Refused(Refusal::Held);
-            }
-            return StartCheck::Ready(ChildProgram::StoreControl);
-        }
-        let assembly_bytes: [u8; 32] = launch.assembly.as_slice().try_into().unwrap();
-        let resolved = if member {
-            images.dev_image(&launch.group.name, assembly_bytes)
-        } else {
-            images.resolve(assembly_bytes)
-        };
-        match resolved {
-            Ok(image)
-                if matches!(launch.mode, Mode::Serving(..))
-                    && image.recording != launch.recording.is_some() =>
-            {
-                self.release_claim(&child);
-                let assembly = ContentHash(assembly_bytes);
-                let why = if image.recording {
-                    "a recording image serves only while recording"
-                } else {
-                    "serving capture requires a recording image"
-                };
-                StartCheck::Refused(Refusal::Image(format!("assembly {assembly}: {why}")))
-            }
-            Ok(image) => {
-                if !member
-                    && let Err(why) = Self::check_launched_recipe(launch, assembly_bytes, &image)
-                {
-                    self.release_claim(&child);
-                    return StartCheck::Refused(Refusal::Image(why));
-                }
-                if !self.bind_destination(launch) {
-                    self.release_claim(&child);
-                    return StartCheck::Refused(Refusal::Held);
-                }
-                StartCheck::Ready(ChildProgram::Application(image, false))
-            }
+        match images.resolve(assembly) {
+            Ok(program) => StartCheck::Ready(program),
             Err(why) => {
                 self.release_claim(&child);
                 StartCheck::Refused(Refusal::Image(why))
             }
-        }
-    }
-
-    pub(in crate::launcher) fn check_launched_recipe(
-        launch: &Launch,
-        assembly_bytes: [u8; 32],
-        image: &super::Image,
-    ) -> Result<(), String> {
-        if let Mode::Serving(_, serve) = &launch.mode
-            && let Some(places) = &image.services.places
-        {
-            let class_child = matches!(serve.room, super::super::session::ServingRoom::Required(_));
-            for slot in &places.called {
-                let assigned = match &slot.source {
-                    hirsel_host_tools::launch::CallSource::ClassChild => class_child,
-                    hirsel_host_tools::launch::CallSource::OwningHub { manager } => {
-                        !class_child
-                            && serve.classes.iter().any(|class| {
-                                image.services.places_param(u64::from(class.param))
-                                    == Some(manager.as_str())
-                            })
-                    }
-                };
-                if !assigned || launch.recording.is_some() {
-                    return Err(format!(
-                        "called slot `{}` has no matching unrecorded serving assignment",
-                        slot.name
-                    ));
-                }
-            }
-        }
-        let supplied = match &launch.mode {
-            Mode::Serving(_, serve) if assembly_bytes != crate::launcher::CERTS_ASSEMBLY => {
-                serve.recipe
-            }
-            Mode::Install(_, InstallKind::Class { recipe, .. }, _) => *recipe,
-            Mode::Install(_, InstallKind::Genesis | InstallKind::Standalone(_), _) => None,
-            _ => return Ok(()),
-        };
-        let Some(resolved) = image.recipe else {
-            let assembly = ContentHash(assembly_bytes);
-            return Err(format!(
-                "assembly {assembly}: assembly record has no recipe"
-            ));
-        };
-        if let Some(given) = supplied
-            && given != resolved
-        {
-            let assembly = ContentHash(assembly_bytes);
-            return Err(format!(
-                "assembly {assembly}: launch recipe does not match assembly record"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(in crate::launcher) fn apply_launched_recipe(launch: &mut Launch, image: &super::Image) {
-        let Some(resolved) = image.recipe else {
-            return;
-        };
-        match &mut launch.mode {
-            Mode::Serving(_, serve) => serve.recipe = Some(resolved),
-            Mode::Install(_, InstallKind::Class { recipe, .. }, _) => *recipe = Some(resolved),
-            _ => {}
         }
     }
 
@@ -384,372 +109,91 @@ impl ChildSupervisor {
     }
 
     pub(in crate::launcher) fn acknowledge(&mut self, child: &Child) {
-        if self
-            .children
-            .get(child)
-            .is_some_and(|kept| kept.process.is_none())
-        {
+        if matches!(self.children.get(child), Some(None)) {
             self.control.record(control::Change::Acknowledged(child));
             self.children.remove(child);
         }
     }
 
     pub(in crate::launcher) fn release_claim(&mut self, child: &Child) {
-        self.unbind_destination(child);
         self.control
             .dispatch(0, control::Input::ReleaseClaim(child));
     }
 
     pub(super) fn start_program(
         &mut self,
-        poll: &Readiness,
-        mut launch: Launch,
-        program: ChildProgram,
-        journal: Option<super::super::journal::SlotStreams>,
+        launch: Launch,
+        program: &Path,
         pending_signal: Option<i32>,
-    ) -> StartResult {
-        let child = launch.child();
-        if !self
-            .fronts
-            .dispatch_allowed(&child, launch.recording.is_some())
+    ) -> io::Result<(spawn::StartOutcome, PreparedChild)> {
+        let Some(binding) = self.listener(&launch.group) else {
+            return Err(io::Error::other("serving binding is no longer live"));
+        };
+        if binding.stream.is_some()
+            && (self.group_live_count(&launch.group) != 1 || pending_signal.is_some())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Front wake withdrawn",
+            return Err(io::Error::other(
+                "stream listener requires an exclusive live child",
             ));
         }
-        if launch.recording.is_some() {
-            self.fronts.recorded.insert(child.clone());
-        } else {
-            self.fronts.recorded.remove(&child);
-        }
-        let mut scratch = self.scratch_of(&launch.group);
-        if let Mode::Reader(generation, _) = launch.mode {
-            scratch.push(format!("reader-{generation}"));
-        }
-        match program {
-            ChildProgram::Application(image, claimant) => {
-                let stream = if matches!(launch.mode, Mode::Serving(..)) {
-                    let Some(binding) = self.listener(&launch.group).filter(|b| !b.retiring) else {
-                        return Err(io::Error::other("serving binding is no longer live"));
-                    };
-                    if binding.stream.is_some()
-                        && (self.group_serving_count(&launch.group) != 1
-                            || !image.place
-                            || image.edge.is_some()
-                            || image.recording
-                            || pending_signal.is_some())
-                    {
-                        return Err(io::Error::other(
-                            "stream listener requires an exclusive live dedicated Place",
-                        ));
-                    }
-                    binding
-                        .stream
-                        .as_ref()
-                        .map(|s| s.listener.as_fd().try_clone_to_owned())
-                        .transpose()?
-                } else {
-                    None
-                };
-                Self::apply_launched_recipe(&mut launch, &image);
-                let assets = match &launch.mode {
-                    Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => None,
-                    _ if launch.generation == [0; 32] => {
-                        let tree = self
-                            .dev_dirs(&launch.group.name)
-                            .and_then(|d| d.assets.as_ref());
-                        tree.map(|t| t.root.as_fd().try_clone_to_owned())
-                            .transpose()?
-                    }
-                    _ => {
-                        let state = self.scratch.parent().expect("host state contains scratch");
-                        match crate::launcher::assets::open_tree(state, &launch.generation) {
-                            Ok(tree) => {
-                                self.linked.insert(launch.child(), launch.generation);
-                                Some(tree)
-                            }
-                            Err(why) => return Err(io::Error::other(why)),
-                        }
-                    }
-                };
-                let state = self.scratch.parent().expect("host state contains scratch");
-                let settings = self
-                    .cores
-                    .reserve(state, &launch, image.services.cores.unwrap_or(0))?
-                    .map(std::path::Path::to_owned);
-                let supervision = self.serving_evidence(&launch, &image, stream.is_some())?;
-                let state = self.scratch.parent().expect("host state contains scratch");
-                let places = &self.places;
-                let place_live = &self.place_live;
-                let deferred_reap = &mut self.deferred_reap;
-                spawn_child(
-                    &self.protected,
-                    settings.as_deref(),
-                    claimant,
-                    poll,
-                    self.cgroup_root.as_deref(),
-                    state,
-                    &self.groups,
-                    |place, incarnation| {
-                        let (fd, deferred) = places
-                            .create(place, incarnation, |p, i| place_live.contains_key(&(p, i)))?;
-                        for old in deferred {
-                            deferred_reap.insert((place, old));
-                        }
-                        Ok((fd, places.path(place, incarnation)?))
-                    },
-                    &scratch,
-                    &launch,
-                    &image,
-                    stream,
-                    supervision.as_ref(),
-                    |dir, created| self.custody.spawning(&child, dir, created),
-                    self.sinks.as_ref(),
-                    self.bucket.as_ref(),
-                    journal,
-                    assets,
-                    #[cfg(test)]
-                    self.stderr.as_ref(),
-                )
-            }
-            ChildProgram::StoreControl => {
-                self.custody.forget(&child.group.name);
-                let program = self.store_control_program();
-                let state = self.scratch.parent().expect("host state contains scratch");
-                let places = &self.places;
-                let place_live = &self.place_live;
-                let deferred_reap = &mut self.deferred_reap;
-                program.and_then(|program| {
-                    spawn::spawn_store_control(
-                        poll,
-                        self.cgroup_root.as_deref(),
-                        state,
-                        &self.groups,
-                        |place, incarnation| {
-                            let (fd, deferred) = places.create(place, incarnation, |p, i| {
-                                place_live.contains_key(&(p, i))
-                            })?;
-                            for old in deferred {
-                                deferred_reap.insert((place, old));
-                            }
-                            Ok((fd, places.path(place, incarnation)?))
-                        },
-                        &scratch,
-                        &launch,
-                        self.bucket.as_ref(),
-                        journal,
-                        &program,
-                    )
-                })
-            }
-        }
+        let stream = binding
+            .stream
+            .as_ref()
+            .map(|s| s.listener.as_fd().try_clone_to_owned())
+            .transpose()?;
+        let supervision = self.serving_evidence(&launch, stream.is_some())?;
+        let scratch = self.scratch_of(&launch.group);
+        spawn_child(
+            self.cgroup_root.as_deref(),
+            &self.groups,
+            &scratch,
+            &launch,
+            program,
+            stream,
+            supervision.as_ref(),
+        )
     }
 
-    fn store_control_program(&self) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(program) = &self.store_control {
-            return Ok(program.clone());
-        }
-        crate::operator_cli::installed("store_control")
-            .map_err(|why| io::Error::other(format!("Store control helper: {why}")))
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "child promotion state transfer")]
     pub(super) fn promote_started(
         &mut self,
         child: Child,
-        running: Option<(RunningChild, Watch)>,
-        mut prepared: PreparedChild,
-        pending_signal: Option<i32>,
-        exited_now: bool,
+        running: RunningChild,
+        watch: Watch,
+        prepared: PreparedChild,
         exits: &mut Vec<Child>,
         notices: &mut Vec<ChildNotice>,
-    ) -> io::Result<()> {
-        let (running, watch) = running.unzip();
-        if let (Some(sig), Some(running)) = (pending_signal, &running) {
-            let _ = running.signal(sig);
+    ) {
+        if watch.is_exited() {
+            exits.push(child.clone());
         }
-        let ready = (|| {
-            if let Some(delivery) = &mut prepared.secret_delivery {
-                delivery.watch.set(WRITE)?;
-            }
-            if let Some(conn) = &mut prepared.endpoint {
-                conn.watch()?;
-            }
-            if let Some(stream) = &mut prepared.places
-                && !self.tokens.contains_key(&stream.token())
-            {
-                self.watch_places(&child, stream)?;
-            }
-            if let Some(tail) = &mut prepared.stderr
-                && tail.token().is_none_or(|t| !self.tokens.contains_key(&t))
-                && let Some(token) = tail.arm()?
-            {
-                self.tokens
-                    .insert(token, WatchTarget::Stderr(child.clone()));
-            }
-            Ok(())
-        })();
-        if let Err(error) = ready {
-            if let Some(running) = running {
-                self.refuse_started(&child, error, running, notices);
-                return Ok(());
-            }
-            let _ = self.dec_active(&child);
-            return Err(error);
-        }
-        if let Some(conn) = &prepared.endpoint {
-            self.tokens
-                .insert(conn.watch.token(), WatchTarget::Endpoint(child.clone()));
-        }
-        let places = prepared.places.take();
-        let exit_immediately = exited_now || watch.as_ref().is_some_and(Watch::is_exited);
-        if let Some(watch) = &watch {
-            self.tokens
-                .insert(watch.token(), WatchTarget::ChildExit(child.clone()));
-        }
-        if let Some(delivery) = &prepared.secret_delivery {
-            self.tokens.insert(
-                delivery.watch.token(),
-                WatchTarget::SecretDelivery(child.clone()),
-            );
-        }
-        if matches!(child.role, Role::Serving(_) | Role::StoreControl(_))
-            && let Some(listener) = self.listener_mut(&child.group)
-        {
+        self.tokens
+            .insert(watch.token(), WatchTarget::ChildExit(child.clone()));
+        if let Some(listener) = self.listener_mut(&child.group) {
             listener.reported = false;
         }
-        if let Some(expected) = &prepared.opening {
-            self.control
-                .opening(control::Open::Expect(&child, expected));
-        }
-        let process = Process {
-            handover: prepared.handover.take(),
-            _opener: prepared.opener.take(),
-            secret_delivery: prepared.secret_delivery.take(),
-            watch,
-            child: running,
-            endpoint: prepared.endpoint.take(),
-            reattach_front: prepared.reattach_front,
-            front: match prepared.front.take() {
-                Some(stream) => front::FrontEnd::Held(stream),
-                None => front::FrontEnd::Absent,
-            },
-            report: ChildReport::default(),
-            answer: prepared.answer.take(),
-            install_target: prepared.install_target.take(),
-            triggers: prepared.triggers.take(),
-            places,
-            telemetry: prepared.telemetry.take(),
-            stderr: prepared.stderr.take(),
-        };
         self.children.insert(
             child.clone(),
-            Kept {
-                end_reason: None,
-                process: Some(process),
-                install_reply: None,
-                owed: None,
-                mailbox_depth: None,
-            },
+            Some(Process {
+                watch: Some(watch),
+                child: Some(running),
+                _prepared: prepared,
+            }),
         );
         self.control.record(control::Change::Started(&child));
-        notices.push(ChildNotice::Event(Event::Launched(
-            child.clone(),
-            Phase::Started,
-        )));
-        if exit_immediately {
-            exits.push(child);
-        }
-        Ok(())
-    }
-
-    pub(super) fn deliver_secrets(&mut self, child: &Child) {
-        let slot = if let Some(process) = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.as_mut())
-        {
-            &mut process.secret_delivery
-        } else {
-            return;
-        };
-        let Some(delivery) = slot.as_mut() else {
-            return;
-        };
-        let outcome = delivery.send();
-        if matches!(outcome, Ok(false)) {
-            return;
-        }
-        self.tokens.remove(&delivery.watch.token());
-        *slot = None;
-        if let Err(error) = outcome {
-            eprintln!(
-                "hirsel launcher: cannot deliver secret rights to {}: {error}",
-                child.group.name
-            );
-            self.signal(child, libc::SIGKILL);
-        }
-    }
-
-    pub(super) fn log_certs_refusal(child: &Child, refusal: &Refusal) {
-        if child.group.name == "certs@1" {
-            eprintln!(
-                "hirsel launcher: certs@1 ({:?}) start refused: {refusal:?}",
-                child.role
-            );
-        }
-    }
-
-    pub(super) fn log_certs_exit(&self, child: &Child, end: &End) {
-        if child.group.name != "certs@1" {
-            return;
-        }
-        let store_accepted = self.control.store_accepted(child);
-        if !store_accepted || !matches!(end.status, Status::Code(0)) {
-            eprintln!(
-                "hirsel launcher: certs@1 ({:?}) ended ({:?}, report={:?}, store_accepted={store_accepted}){}",
-                child.role,
-                end.status,
-                end.report,
-                if !store_accepted {
-                    " — failed before PlaceOpened (check certs_host stderr or stale Store schema across toolchain upgrade)"
-                } else {
-                    ""
-                }
-            );
-        }
+        notices.push(ChildNotice::Event(Event::Launched(child, Phase::Started)));
     }
 
     pub(in crate::launcher) fn signal(&mut self, child: &Child, signal: i32) {
-        if matches!(child.role, Role::Reader(_)) {
-            self.front_ended(child);
-        }
-        self.custody.withdraw(child);
         if self.deliver_signal(child, signal) && signal == libc::SIGTERM {
-            self.note_ordered_stop(child);
-        }
-    }
-
-    fn note_ordered_stop(&mut self, child: &Child) {
-        if matches!(child.role, Role::Serving(_)) {
             self.ordered_stops.insert(child.clone());
         }
     }
 
-    pub(in crate::launcher) fn drain(&mut self, child: &Child) {
-        if self.send_command(child, &HostCommand::Drain)
-            || self.deliver_signal(child, libc::SIGKILL)
-        {
-            self.note_ordered_stop(child);
-        }
-    }
-
     fn deliver_signal(&mut self, child: &Child, signal: i32) -> bool {
-        if let Some(kept) = self.children.get(child)
-            && let Some(process) = &kept.process
-            && let Some(running) = &process.child
+        if let Some(Some(Process {
+            child: Some(running),
+            ..
+        })) = self.children.get(child)
         {
             return running.signal(signal).is_ok() && running.status.is_none();
         }
@@ -785,6 +229,28 @@ impl ChildSupervisor {
         false
     }
 
+    /// Whether a connection waits on the group's listeners, marking the
+    /// arrival as reported so the cold watch does not announce it again.
+    fn sample_listener(&mut self, child: &Child) -> bool {
+        self.listener_mut(&child.group).is_some_and(|listener| {
+            listener.reported = listener.readable();
+            listener.reported
+        })
+    }
+
+    fn finish_end(
+        &mut self,
+        child: &Child,
+        end: End,
+        notices: &mut Vec<ChildNotice>,
+    ) -> io::Result<()> {
+        self.control.record(control::Change::Ended(child, &end));
+        self.dec_active(child)?;
+        notices.push(ChildNotice::ClaimReleased(child.clone()));
+        notices.push(ChildNotice::Event(Event::Ended(child.clone(), end)));
+        Ok(())
+    }
+
     pub(super) fn ended(
         &mut self,
         child: &Child,
@@ -792,61 +258,31 @@ impl ChildSupervisor {
         oom_kills: Option<u64>,
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
-        self.custody.withdraw(child);
         self.retire_exclusive(child)?;
-        self.drain_endpoint(child, notices);
-        self.drop_places(child);
-        let mut process = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.take())
-            .expect("a live child");
-        if let Some(conn) = process.endpoint.take() {
-            self.tokens.remove(&conn.watch.token());
-            drop(conn);
-        }
-        self.end_stderr(child, process.stderr.take(), status);
-        let report = process.report.ended(status);
-        let (saved_install, output_events) = read_child_outputs(
-            child,
-            status,
-            process.answer.take(),
-            process.install_target,
-            process.triggers.take(),
-        )?;
-        if let Some(reply) = saved_install
-            && let Some(kept) = self.children.get_mut(child)
-        {
-            kept.install_reply = Some(reply);
-        }
-        for event in output_events {
-            notices.push(ChildNotice::Event(event));
-        }
-        let mut sample = false;
-        if matches!(child.role, Role::Serving(_) | Role::StoreControl(_))
-            && let Some(listener) = self.listener_mut(&child.group)
-        {
-            sample = listener.readable();
-            listener.reported = sample;
-        }
+        self.children.insert(child.clone(), None);
         let end = End {
             status,
-            report,
-            readable: sample,
+            readable: self.sample_listener(child),
             oom_kills,
             ordered_stop: self.ordered_stops.contains(child),
         };
-        self.log_certs_exit(child, &end);
-        self.control.record(control::Change::Ended(child, &end));
-        self.dec_active(child)?;
-        self.fronts.recorded.remove(child);
-        self.fronts.invalidate_owner(child);
-        self.front_ended(child);
-        notices.push(ChildNotice::Exited(child.clone()));
-        notices.push(ChildNotice::ClaimReleased(child.clone()));
-        notices.push(ChildNotice::Event(Event::Ended(child.clone(), end)));
-        self.check_retired(&child.group, notices);
-        Ok(())
+        self.finish_end(child, end, notices)
+    }
+
+    pub(super) fn ended_unconfirmed(
+        &mut self,
+        child: &Child,
+        oom_kills: Option<u64>,
+        notices: &mut Vec<ChildNotice>,
+    ) -> io::Result<()> {
+        self.children.insert(child.clone(), None);
+        let end = End {
+            status: Status::Unconfirmed,
+            readable: self.sample_listener(child),
+            oom_kills,
+            ordered_stop: self.ordered_stops.contains(child),
+        };
+        self.finish_end(child, end, notices)
     }
 }
 
@@ -871,8 +307,8 @@ impl Drop for ChildSupervisor {
             drop(entry.watch);
             let _ = entry.running.terminate(deadline);
         }
-        for (_, mut kept) in self.children.drain() {
-            if let Some(mut process) = kept.process.take()
+        for (_, process) in self.children.drain() {
+            if let Some(mut process) = process
                 && let Some(child) = process.child.take()
             {
                 process.watch.take();

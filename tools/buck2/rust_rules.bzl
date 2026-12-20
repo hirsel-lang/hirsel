@@ -12,7 +12,6 @@ names the crate from any package directory, locally or on the pool, and so do
 CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 """
 
-load(":operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES")
@@ -193,7 +192,7 @@ def _codegen_flags(name):
 _FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
 _DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
 _FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
-_FAULT_PACKAGES = ["hirsel-cli-launcher", "hirsel-core-rt", "hirsel-pkg", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform"]
+_FAULT_PACKAGES = ["hirsel-core-rt", "hirsel-pkg", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform"]
 
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
     if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -234,7 +233,6 @@ RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "
 
 _EXTRA_MAPPED_SRCS = {
     "crates/hirsel-distribution/src/lib.rs": {"//:launcher-grammar": "crates/hirsel-distribution/launcher-grammar.json"},
-    "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
 }
 GENERATED_MAPPED_SRCS = {
     dest: target for mapping in _EXTRA_MAPPED_SRCS.values() for target, dest in mapping.items()
@@ -332,8 +330,6 @@ _pool_opener = rule(
 def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None, staticlib = False, doctests = False, default_target_platform = None):
     """A workspace library. With `doctests` it is also the test of its
     documentation examples, as `cargo test` runs them (label `doctest`)."""
-    if name == "hirsel-cli-launcher":
-        operator_wire()
     if crate_root == "crates/hirsel-pack/src/archive.rs":
         deps = deps + [":pool-opener"]
     elif package_name == "hirsel-core-rt":
@@ -364,7 +360,7 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         srcs = selects.apply(features, lambda enabled: runtime_srcs if "standalone" in enabled else [
             path for path in runtime_srcs if path != "crates/hirsel-core-rt/src/standalone_allocator.rs"
         ])
-    if package_name in ["hirsel-cli-launcher", "hirsel-pkg", "hirsel-rt-host"]:
+    if package_name in ["hirsel-pkg", "hirsel-rt-host"]:
         deps = deps + select({_FAULT_CFG: ["//:hirsel-test-platform"], "DEFAULT": []})
     if package_name == "hirsel-rt-host":
         deps = deps + select({_FAULT_CFG: ["//:hirsel-client"], "DEFAULT": []})
@@ -449,7 +445,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     _rust(
         native.rust_binary,
         name = harness,
-        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli-launcher", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
+        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name == "hirsel-test-platform" and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,

@@ -1,81 +1,38 @@
-use super::control_session::ChildReport;
-use super::places::read_child_outputs;
 use super::ready::{CHANGE, READ, Readiness, ReadyEvent, Watch};
-use super::secret_rights::SecretDelivery;
-use super::session::{
-    Child, ChildState, End, Event, Group, HostCommand, HostReply, Launch, Mode, Refusal, Role,
-    Status, WorkloadSample,
-};
+use super::session::{Child, ChildState, End, Event, Group, Launch, Mode, Refusal, Status};
 use super::spawn::{PreparedChild, RunningChild, spawn_child};
-use super::{Conn, Image, cgroup, spawn};
+use super::{cgroup, spawn};
 use hirsel_core_ids::hex;
 use listening::Listening;
-use rustc_hash::FxHashMap;
-use std::collections::BTreeSet;
-use std::fs::File;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
 mod control;
-mod custody;
-mod destination;
 #[cfg(test)]
 mod fixtures;
-mod front;
-mod handover;
 mod listening;
 mod pending;
-mod places;
 mod start;
-mod stderr;
-mod tail;
-pub(super) use places::PlacesStream;
 pub(super) use start::StartCheck;
 
 pub(super) enum ChildNotice {
     Event(Event),
-    Reply(Child, HostReply),
     ClaimReleased(Child),
-    Exited(Child),
-    Restart(Launch),
 }
 
 enum WatchTarget {
     Listener(Group),
-    Endpoint(Child),
-    Places(Child),
-    SecretDelivery(Child),
     ChildExit(Child),
     ExecPipe(Child),
     PendingExit(Child),
-    Stderr(Child),
 }
 
 struct Process {
-    handover: Option<super::handover::Endpoint>,
-    _opener: Option<super::local_opener::Lease>,
-    secret_delivery: Option<SecretDelivery>,
     watch: Option<Watch>,
     child: Option<RunningChild>,
-    endpoint: Option<Conn>,
-    front: front::FrontEnd,
-    reattach_front: bool,
-    report: ChildReport,
-    answer: Option<(File, u64)>,
-    install_target: Option<u64>,
-    triggers: Option<(PathBuf, u64)>,
-    places: Option<places::PlacesStream>,
-    telemetry: Option<super::telemetry::Lease>,
-    stderr: Option<super::stderr_tail::StderrTail>,
-}
-
-struct Kept {
-    end_reason: Option<&'static str>,
-    process: Option<Process>,
-    install_reply: Option<HostReply>,
-    owed: Option<HostReply>,
-    mailbox_depth: Option<(u64, u64)>,
+    _prepared: PreparedChild,
 }
 
 struct PendingChild {
@@ -93,152 +50,56 @@ struct Unconfirmed {
     _prepared: PreparedChild,
 }
 
-pub(super) enum ChildProgram {
-    Application(Image, bool),
-    StoreControl,
-}
-
 struct QueuedStart {
     launch: Launch,
-    program: ChildProgram,
-    journal: Option<super::journal::SlotStreams>,
-}
-
-pub(super) struct InstalledCalls {
-    pub(super) bytes: Vec<u8>,
-    opening_genesis: bool,
-}
-
-/// A package dev member's directories: the working directory its Place runs in and the
-/// `<store>/app` directory that stands for its Store.
-#[derive(Clone, Debug)]
-pub(in crate::launcher) struct DevDirs {
-    pub(in crate::launcher) workdir: PathBuf,
-    pub(in crate::launcher) store: PathBuf,
-    /// The checked member's slot tree, held across restarts and code edits.
-    pub(in crate::launcher) assets: Option<std::sync::Arc<super::assets::DevAssets>>,
+    program: PathBuf,
 }
 
 pub(super) struct ChildSupervisor {
-    pub(super) broker: super::handover::HandoverBroker,
-    pub(super) cores: super::cores_settings::Leases,
     control: control::Control,
-    draining: FxHashMap<Child, Unconfirmed>,
-    failed_cleanup: FxHashMap<Child, pending::Cleanup>,
+    draining: HashMap<Child, Unconfirmed>,
+    failed_cleanup: HashMap<Child, pending::Cleanup>,
     cleanup_at: Option<Instant>,
     cgroup_root: Option<PathBuf>,
-    pub(super) protected: hirsel_rt_host::os::launcher_paths::LauncherPaths,
+    state: PathBuf,
     scratch: PathBuf,
     groups: super::group_dir::GroupDirs,
-    places: super::place_dir::PlaceDirs,
-    child_place: FxHashMap<Child, (u64, u64)>,
-    place_live: FxHashMap<(u64, u64), usize>,
-    deferred_reap: BTreeSet<(u64, u64)>,
-    #[cfg(test)]
-    pub(super) stderr: Option<File>,
-    #[cfg(test)]
-    pub(in crate::launcher) logged_stderr: Vec<String>,
-    pub(super) listeners: FxHashMap<Box<str>, Listening>,
-    children: FxHashMap<Child, Kept>,
-    pending: FxHashMap<Child, PendingChild>,
-    start_queue: FxHashMap<Child, QueuedStart>,
+    listeners: HashMap<Box<str>, Listening>,
+    /// Started children, kept after they end until the catalog acknowledges.
+    children: HashMap<Child, Option<Process>>,
+    pending: HashMap<Child, PendingChild>,
+    start_queue: HashMap<Child, QueuedStart>,
     ordered_stops: BTreeSet<Child>,
-    pub(super) hub_bindings: FxHashMap<Child, InstalledCalls>,
-    linked: FxHashMap<Child, [u8; 32]>,
-    custody: custody::Custody,
-    group_live: FxHashMap<Group, usize>,
-    group_serving: FxHashMap<Group, usize>,
-    destinations: FxHashMap<Group, destination::Destination>,
-    tokens: FxHashMap<u64, WatchTarget>,
-    places_deadlines: BTreeSet<(u64, Child)>,
+    group_live: HashMap<Group, usize>,
+    tokens: HashMap<u64, WatchTarget>,
     already_exited: Vec<Child>,
-    fronts: front::Fronts,
-    /// Package dev's members by group name, each with its own working directory and
-    /// `<store>/app` directory; `None` outside package dev.
-    pub(super) dev_members: Option<std::collections::BTreeMap<String, DevDirs>>,
-    pub(super) bucket: Option<super::seat::Credentials>,
-    pub(super) flight: Option<super::flight::Recorder>,
-    #[cfg(test)]
-    pub(super) store_control: Option<PathBuf>,
-    pub(super) sinks: Option<super::telemetry::Sinks>,
 }
 
-pub(in crate::launcher) use control::{Collection, CollectionDecision};
-
 impl ChildSupervisor {
-    pub(in crate::launcher) fn collection(
-        &mut self,
-        action: Collection,
-    ) -> Option<CollectionDecision> {
-        match self
-            .control
-            .dispatch(0, control::Input::Collection(action))?
-        {
-            control::Effect::CollectionStep(decision) => Some(decision),
-            _ => {
-                self.control.invalid("unexpected collection result");
-                None
-            }
-        }
-    }
-
     pub(super) fn new(
         poll: &Readiness,
         cgroup_root: Option<PathBuf>,
-        protected: hirsel_rt_host::os::launcher_paths::LauncherPaths,
+        state: PathBuf,
         scratch: PathBuf,
         groups: super::group_dir::GroupDirs,
-        places: super::place_dir::PlaceDirs,
     ) -> io::Result<Self> {
         Ok(Self {
-            broker: Default::default(),
             control: control::Control::start(poll, &scratch)?,
-            draining: FxHashMap::default(),
-            failed_cleanup: FxHashMap::default(),
+            draining: HashMap::new(),
+            failed_cleanup: HashMap::new(),
             cleanup_at: None,
             cgroup_root,
-            protected,
+            state,
             scratch,
             groups,
-            places,
-            child_place: FxHashMap::default(),
-            place_live: FxHashMap::default(),
-            deferred_reap: BTreeSet::new(),
-            #[cfg(test)]
-            stderr: None,
-            #[cfg(test)]
-            logged_stderr: Vec::new(),
-            listeners: FxHashMap::default(),
-            children: FxHashMap::default(),
-            pending: FxHashMap::default(),
-            start_queue: FxHashMap::default(),
+            listeners: HashMap::new(),
+            children: HashMap::new(),
+            pending: HashMap::new(),
+            start_queue: HashMap::new(),
             ordered_stops: BTreeSet::new(),
-            hub_bindings: FxHashMap::default(),
-            linked: FxHashMap::default(),
-            cores: Default::default(),
-            custody: Default::default(),
-            group_live: FxHashMap::default(),
-            group_serving: FxHashMap::default(),
-            destinations: FxHashMap::default(),
-            tokens: FxHashMap::default(),
-            places_deadlines: BTreeSet::new(),
+            group_live: HashMap::new(),
+            tokens: HashMap::new(),
             already_exited: Vec::new(),
-            fronts: front::Fronts::default(),
-            dev_members: None,
-            bucket: None,
-            flight: None,
-            #[cfg(test)]
-            store_control: None,
-            sinks: None,
-        })
-    }
-
-    pub(super) fn has_exec_observation(&self, events: &[ReadyEvent]) -> bool {
-        events.iter().any(|event| {
-            matches!(
-                self.tokens.get(&event.token()),
-                Some(WatchTarget::ExecPipe(_) | WatchTarget::PendingExit(_))
-            )
         })
     }
 
@@ -246,7 +107,7 @@ impl ChildSupervisor {
         self.control.check(events)
     }
 
-    pub(super) fn scratch_of(&self, group: &Group) -> PathBuf {
+    fn scratch_of(&self, group: &Group) -> PathBuf {
         self.scratch.join(format!(
             "{}-{}",
             hex::encode(group.name.as_bytes()),
@@ -254,152 +115,43 @@ impl ChildSupervisor {
         ))
     }
 
-    pub(super) fn sample_workload(&self, child: Child) -> Option<WorkloadSample> {
-        if !matches!(child.role, Role::Serving(_)) {
-            return None;
-        }
-        let kept = self.children.get(&child)?;
-        let process = kept.process.as_ref()?;
-        let rss = if let Some(running) = &process.child {
-            if running.status.is_some() {
-                return None;
-            }
-            let rss = Self::resident_memory(running);
-            if running.process.exited() {
-                return None;
-            }
-            rss
-        } else {
-            None
-        };
-        (rss.is_some() || kept.mailbox_depth.is_some()).then_some(WorkloadSample {
-            child,
-            rss,
-            mailbox_depth: kept.mailbox_depth,
-        })
-    }
-
-    fn resident_memory(running: &RunningChild) -> Option<(u64, u64)> {
-        let bytes =
-            hirsel_host_tools::launch::process_resident_bytes(running.process.pid() as u32)?;
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        Some((at.as_millis().try_into().ok()?, bytes))
-    }
-
-    pub(super) fn record_mailbox_depth(&mut self, child: &Child, at: u64, depth: u64) {
-        if matches!(child.role, Role::Serving(_))
-            && let Some(kept) = self.children.get_mut(child)
-            && kept.process.is_some()
-        {
-            kept.mailbox_depth = Some((at, depth));
-        }
-    }
-
-    pub(super) fn serves_fork_source(&self, source: &Child, place: u64) -> bool {
-        matches!(source.role, Role::Serving(_))
-            && self
-                .children
-                .get(source)
-                .is_some_and(|kept| kept.process.is_some())
-            && self
-                .child_place
-                .get(source)
-                .is_some_and(|(p, _)| *p == place)
-    }
-
-    pub(super) fn may_hold_fork_capture(&self, child: &Child) -> bool {
-        self.children.contains_key(child)
-            || self.draining.contains_key(child)
-            || self.failed_cleanup.contains_key(child)
-            || self.pending.contains_key(child)
-            || self.start_queue.contains_key(child)
-    }
-
     fn group_live_count(&self, group: &Group) -> usize {
         self.group_live.get(group).copied().unwrap_or(0)
     }
 
-    fn group_serving_count(&self, group: &Group) -> usize {
-        self.group_serving.get(group).copied().unwrap_or(0)
-    }
-
     fn sync_listener_watch(&mut self, group: &Group) -> io::Result<()> {
-        let serving = self.group_serving_count(group) > 0;
+        let serving = self.group_live_count(group) > 0;
         if let Some(listener) = self.listener_mut(group) {
             listener.arm_if_cold(serving)?;
         }
         Ok(())
     }
 
-    fn inc_active(&mut self, child: &Child, place: Option<(u64, u64)>) -> io::Result<()> {
+    fn inc_active(&mut self, child: &Child) -> io::Result<()> {
         *self.group_live.entry(child.group.clone()).or_insert(0) += 1;
-        if matches!(child.role, Role::Serving(_) | Role::StoreControl(_)) {
-            *self.group_serving.entry(child.group.clone()).or_insert(0) += 1;
-            self.sync_listener_watch(&child.group)?;
-        }
-        if !matches!(child.role, Role::Reader(_)) {
-            self.inc_place(child, place);
-        }
-        Ok(())
+        self.sync_listener_watch(&child.group)
     }
 
     fn dec_active(&mut self, child: &Child) -> io::Result<()> {
-        self.cores.release(child);
         self.ordered_stops.remove(child);
-        self.hub_bindings.remove(child);
-        self.dec_place(child);
         if let Some(count) = self.group_live.get_mut(&child.group) {
             *count -= 1;
             if *count == 0 {
                 self.group_live.remove(&child.group);
             }
         }
-        if matches!(child.role, Role::Serving(_) | Role::StoreControl(_)) {
-            if let Some(count) = self.group_serving.get_mut(&child.group) {
-                *count -= 1;
-                if *count == 0 {
-                    self.group_serving.remove(&child.group);
-                }
-            }
-            self.sync_listener_watch(&child.group)?;
-        }
-        Ok(())
+        self.sync_listener_watch(&child.group)
     }
 
     pub(super) fn close(&mut self, group: Group) -> Event {
-        self.broker.discard(&group);
-        self.withdraw_and_stop(&group);
         if self.listener(&group).is_some()
             && let Some(listener) = self.listeners.remove(group.name.as_str())
         {
-            self.control.clear_front(&group);
             for socket in listener.sockets() {
                 self.tokens.remove(&socket.watch.token());
             }
-            drop(listener);
         }
         Event::Closed(group)
-    }
-
-    pub(super) fn retire(&mut self, group: &Group, notices: &mut Vec<ChildNotice>) {
-        if self.listener(group).is_some() {
-            self.custody.forget(&group.name);
-        }
-        self.broker.discard(group);
-        if let Some(listener) = self.listener_mut(group) {
-            listener.retiring = true;
-            listener.disarm();
-        }
-        self.withdraw_and_stop(group);
-        self.check_retired(group, notices);
-    }
-
-    fn check_retired(&self, group: &Group, notices: &mut Vec<ChildNotice>) {
-        if self.listener(group).is_some_and(|l| l.retiring) && self.group_live_count(group) == 0 {
-            notices.push(ChildNotice::Event(Event::Retired(group.clone())));
-        }
     }
 
     fn fail_active_start(
@@ -408,19 +160,16 @@ impl ChildSupervisor {
         refusal: Refusal,
         notices: &mut Vec<ChildNotice>,
     ) {
-        Self::log_certs_refusal(child, &refusal);
         let _ = self.dec_active(child);
         notices.push(ChildNotice::ClaimReleased(child.clone()));
         notices.push(ChildNotice::Event(Event::Refused(child.clone(), refusal)));
-        self.check_retired(&child.group, notices);
     }
 
     fn begin_spawn(
         &mut self,
         poll: &Readiness,
         mut launch: Launch,
-        program: ChildProgram,
-        journal: Option<super::journal::SlotStreams>,
+        program: PathBuf,
         pending_signal: Option<i32>,
         notices: &mut Vec<ChildNotice>,
     ) {
@@ -435,8 +184,7 @@ impl ChildSupervisor {
                 }
             }
         }
-        super::flight::Recorder::configure(self.flight.as_ref(), &mut launch);
-        match self.start_program(poll, launch, program, journal, pending_signal) {
+        match self.start_program(launch, &program, pending_signal) {
             Ok((spawn::StartOutcome::Started(spawned), prepared)) => {
                 self.finish_started_sync(poll, child, spawned, prepared, pending_signal, notices);
             }
@@ -473,27 +221,13 @@ impl ChildSupervisor {
         };
         let watch = match poll.watch_exit(&running.process) {
             Ok(watch) => watch,
-            Err(error) => {
-                return self.refuse_started(&child, error, running, notices);
-            }
+            Err(error) => return self.refuse_started(&child, error, running, notices),
         };
-        let mut exits = Vec::new();
-        if let Err(error) = self.promote_started(
-            child.clone(),
-            Some((running, watch)),
-            prepared,
-            pending_signal,
-            false,
-            &mut exits,
-            notices,
-        ) {
-            let refusal = Refusal::Spawn(error.to_string());
-            Self::log_certs_refusal(&child, &refusal);
-            notices.push(ChildNotice::ClaimReleased(child.clone()));
-            notices.push(ChildNotice::Event(Event::Refused(child.clone(), refusal)));
-            self.check_retired(&child.group, notices);
-            return;
+        if let Some(signal) = pending_signal {
+            let _ = running.signal(signal);
         }
+        let mut exits = Vec::new();
+        self.promote_started(child, running, watch, prepared, &mut exits, notices);
         self.already_exited.extend(exits);
     }
 
@@ -520,7 +254,6 @@ impl ChildSupervisor {
             poll,
             queued.launch,
             queued.program,
-            queued.journal,
             signal.number(),
             notices,
         );
@@ -536,176 +269,25 @@ impl ChildSupervisor {
         }
     }
 
-    pub(super) fn send_command(&mut self, child: &Child, command: &HostCommand) -> bool {
-        if matches!(command, HostCommand::ExecutionReceipt(_)) && !self.can_attest(child) {
-            return false;
-        }
-        let Some(kept) = self.children.get_mut(child) else {
-            return false;
-        };
-        let Some(process) = kept.process.as_mut() else {
-            return false;
-        };
-        if !self.custody.command(child, command) {
-            return false;
-        }
-        let draining = *command == HostCommand::Drain;
-        let accepting = *command == HostCommand::StoreAccepted;
-        if let HostCommand::Child(key, ..) = command {
-            front::wake_mark(key, 0, "launcher_lookup_request");
-        }
-        // Hello can replay an open after the catalog lost its in-flight claim.
-        // Only the broker can clear claimant, after delivering Activate. A replay
-        // must never attach Front to a child still waiting for that decision.
-        if accepting && process.handover.as_ref().is_some_and(|h| h.claimant) {
-            self.signal(child, libc::SIGKILL);
-            return false;
-        }
-        if accepting {
-            child.wake_mark("launcher_store_accepted");
-            if !self.control.has_open_proof(child) {
-                return false;
-            }
-        }
-        let command = if accepting && process.reattach_front {
-            &HostCommand::StoreAcceptedFront
-        } else {
-            command
-        };
-        let Some(conn) = process.endpoint.as_mut() else {
-            return false;
-        };
-        if conn.closed {
-            return false;
-        }
-        let front_pending = conn.offering_front();
-        if accepting {
-            self.custody.accepting(child);
-            conn.queue_tracked(command);
-        } else {
-            conn.queue(command);
-        }
-        conn.flush();
-        let _ = conn.watch();
-        if conn.closed {
-            return matches!(
-                command,
-                HostCommand::HubCall(_)
-                    | HostCommand::FrontCall(..)
-                    | HostCommand::AppDelivery(..)
-                    | HostCommand::FrontDelivery(..)
-            );
-        }
-        let front_delivered = front_pending && !conn.offering_front();
-        let opened = self.finish_open(child);
-        if draining {
-            self.deselect_serving(child);
-        } else if opened || front_delivered {
-            self.sync_child_front(child);
-        }
-        true
-    }
-
-    fn finish_open(&mut self, child: &Child) -> bool {
-        let Some(process) = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.as_mut())
-        else {
-            return false;
-        };
-        if !process.endpoint.as_mut().is_some_and(Conn::take_delivery) {
-            return false;
-        }
-        let sockets = match self.control.opening(control::Open::Delivered(child)) {
-            Some(control::Effect::AcceptStore(Some(n))) => n,
-            Some(control::Effect::AcceptStore(None)) | None => return false,
-            _ => {
-                self.control.invalid("unexpected Store delivery");
-                return false;
-            }
-        };
-        self.custody.accepted(child);
-        let front = std::mem::replace(&mut process.front, front::FrontEnd::Absent);
-        process.front = match front {
-            front::FrontEnd::Held(stream) => front::FrontEnd::Accepted(stream, sockets),
-            other => other,
-        };
-        true
-    }
-
-    pub(super) fn record_answer(&mut self, child: &Child, reply: &HostReply) {
-        if self
-            .children
-            .get(child)
-            .is_some_and(|kept| kept.process.is_some())
-        {
-            self.control.record(control::Change::Answered(child, reply));
-        }
-    }
-
-    pub(super) fn record_owed(&mut self, child: &Child, reply: &HostReply) {
-        if let Some(kept) = self.children.get_mut(child) {
-            kept.owed = Some(reply.clone());
-        }
-    }
-
-    pub(super) fn record_deposed(&mut self, child: &Child, reply: &HostReply) {
-        if self.children.contains_key(child) {
-            self.control.record(control::Change::Answered(child, reply));
-        }
-    }
-
-    pub(super) fn inventory_for_hello(
-        &mut self,
-    ) -> Option<(Vec<ChildState>, Vec<Group>, Vec<(Child, HostReply)>)> {
+    pub(super) fn inventory_for_hello(&mut self) -> Option<(Vec<ChildState>, Vec<Group>)> {
         let children = self.control.inventory()?;
         let mut cold = Vec::new();
         for (name, listener) in &mut self.listeners {
-            if listener.retiring || listener.sockets().next().is_none() {
+            if listener.sockets().next().is_none() {
                 continue;
             }
             let group = Group {
                 name: name.to_string(),
                 incarnation: listener.incarnation,
             };
-            let serving = self.group_serving.get(&group).copied().unwrap_or(0) > 0;
+            let serving = self.group_live.get(&group).copied().unwrap_or(0) > 0;
             if !serving && listener.readable() {
                 listener.reported = true;
                 listener.disarm();
                 cold.push(group);
             }
         }
-        let mut replayed = Vec::new();
-        for row in &children {
-            if row.phase != super::session::Phase::Started
-                || row.store_accepted
-                || !matches!(row.child.role, Role::Serving(_))
-            {
-                continue;
-            }
-            match self.control.opening(control::Open::Reopen(&row.child))? {
-                control::Effect::Replay(Some(ready)) => {
-                    replayed.push((row.child.clone(), HostReply::Opened(ready)))
-                }
-                control::Effect::Replay(None) => {}
-                _ => {
-                    self.control.invalid("unexpected Store replay");
-                    return None;
-                }
-            }
-        }
-        for (child, kept) in &self.children {
-            if let Some(reply) = &kept.install_reply {
-                replayed.push((child.clone(), reply.clone()));
-            }
-            if kept.process.is_some()
-                && let Some(reply) = &kept.owed
-            {
-                replayed.push((child.clone(), reply.clone()));
-            }
-        }
-        Some((children, cold, replayed))
+        Some((children, cold))
     }
 
     pub(super) fn step(
@@ -716,23 +298,13 @@ impl ChildSupervisor {
     ) -> io::Result<()> {
         let mut exec_ready = Vec::new();
         let mut pending_exited = Vec::new();
-        let mut endpoints = Vec::new();
-        let mut places = Vec::new();
-        let mut stderrs = Vec::new();
-        let mut deliveries = Vec::new();
         let mut exits = std::mem::take(&mut self.already_exited);
         let mut arrivals = Vec::new();
-        self.turn_ingress(poll, events, notices)?;
-        self.expire_places_input()?;
 
         for event in events {
             match self.tokens.get(&event.token()) {
                 Some(WatchTarget::ExecPipe(child)) => exec_ready.push(child.clone()),
                 Some(WatchTarget::PendingExit(child)) => pending_exited.push(child.clone()),
-                Some(WatchTarget::Endpoint(child)) => endpoints.push(child.clone()),
-                Some(WatchTarget::Places(child)) => places.push(child.clone()),
-                Some(WatchTarget::Stderr(child)) => stderrs.push(child.clone()),
-                Some(WatchTarget::SecretDelivery(child)) => deliveries.push(child.clone()),
                 Some(WatchTarget::ChildExit(child)) => exits.push(child.clone()),
                 Some(WatchTarget::Listener(group)) => arrivals.push(group.clone()),
                 None => {}
@@ -752,19 +324,6 @@ impl ChildSupervisor {
             self.pump_start_queue(poll, notices);
         }
 
-        for child in deliveries {
-            self.deliver_secrets(&child);
-        }
-        for child in endpoints {
-            self.service_endpoint(&child, notices)?;
-        }
-        for child in places {
-            self.service_places(&child, notices)?;
-        }
-        for child in stderrs {
-            self.drain_stderr(&child);
-        }
-
         for child in exits {
             if self.draining.contains_key(&child) {
                 self.complete_unconfirmed(poll, &child, notices)?;
@@ -774,9 +333,9 @@ impl ChildSupervisor {
         }
 
         for group in arrivals {
-            let serving = self.group_serving_count(&group) > 0;
+            let serving = self.group_live_count(&group) > 0;
             let arrived = self.listener_mut(&group).is_some_and(|listener| {
-                if !listener.reported && !listener.retiring && !serving && listener.readable() {
+                if !listener.reported && !serving && listener.readable() {
                     listener.reported = true;
                     listener.disarm();
                     true
@@ -788,120 +347,7 @@ impl ChildSupervisor {
                 notices.push(ChildNotice::Event(Event::Arrived(group)));
             }
         }
-        self.retry_failed_cleanup(notices)?;
-        Ok(())
-    }
-
-    fn service_endpoint(
-        &mut self,
-        child: &Child,
-        notices: &mut Vec<ChildNotice>,
-    ) -> io::Result<()> {
-        let mut attached = false;
-        if let Some(conn) = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.as_mut())
-            .and_then(|p| p.endpoint.as_mut())
-        {
-            let pending = conn.offering_front();
-            conn.flush();
-            attached = pending && !conn.closed && !conn.offering_front();
-        }
-        self.drain_endpoint(child, notices);
-        if let Some(conn) = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.as_mut())
-            .and_then(|p| p.endpoint.as_mut())
-        {
-            conn.watch()?;
-        }
-        if self.finish_open(child) || attached {
-            self.sync_child_front(child);
-        }
-        Ok(())
-    }
-
-    fn drain_endpoint(&mut self, child: &Child, notices: &mut Vec<ChildNotice>) {
-        let Some(kept) = self.children.get_mut(child) else {
-            return;
-        };
-        let end_reason = &mut kept.end_reason;
-        let Some(process) = kept.process.as_mut() else {
-            return;
-        };
-        let Some(conn) = process.endpoint.as_mut() else {
-            return;
-        };
-        let mut refused = false;
-        let flight = &mut self.flight;
-        for mut reply in process.report.read(conn, &child.group.name, |reply| {
-            super::flight::consume_reply(flight, end_reason, reply)
-        }) {
-            // An unsolicited, superseded, or guest-forged reply cannot authorize a development restart.
-            if matches!(reply, HostReply::StageRestart(_))
-                || matches!(
-                    reply,
-                    HostReply::StageDeclined(super::session::StageDecline::StartupKeyedRecovery)
-                )
-            {
-                reply = HostReply::Uncertain;
-            }
-            if let HostReply::Child(key, ..) = &reply {
-                front::wake_mark(key, 0, "launcher_lookup_answer");
-            }
-            if let HostReply::Opened(ready) = &reply {
-                child.wake_mark("launcher_open_received");
-                match self.control.opening(control::Open::Ready(child, ready)) {
-                    Some(control::Effect::OpenChecked(Ok(()))) => {
-                        child.wake_mark("launcher_open_checked");
-                        if let Some(event) = self.custody.opened(child, ready) {
-                            notices.push(ChildNotice::Event(event));
-                        }
-                        if let Some(table) = self.hub_bindings.get_mut(child)
-                            && std::mem::take(&mut table.opening_genesis)
-                            && !hirsel_core_ids::launch::HubBindings::bind_genesis(
-                                &mut table.bytes,
-                                &child.group.name,
-                                ready.version,
-                            )
-                        {
-                            table.bytes.clear();
-                        }
-                    }
-                    Some(control::Effect::OpenChecked(Err(reason))) => {
-                        process.report = ChildReport::ProtocolError;
-                        refused = true;
-                        notices.push(ChildNotice::Reply(
-                            child.clone(),
-                            HostReply::Refused(reason),
-                        ));
-                        break;
-                    }
-                    None => return,
-                    _ => {
-                        self.control.invalid("unexpected Store open result");
-                        return;
-                    }
-                }
-            }
-            if matches!(reply, HostReply::Deposed(..) | HostReply::StoreMismatch(..)) {
-                self.control.opening(control::Open::Invalidate(child));
-            }
-            if let HostReply::StoreMismatch(ehi, elo, ahi, alo) = reply {
-                eprintln!(
-                    "hirsel host: group {}: store identity mismatch (expected {ehi:016x}{elo:016x}, found {ahi:016x}{alo:016x})",
-                    child.group.name
-                );
-            }
-            if self.custody.reply(child, &reply) {
-                notices.push(ChildNotice::Reply(child.clone(), reply));
-            }
-        }
-        if refused {
-            self.signal(child, libc::SIGKILL);
-        }
+        self.retry_failed_cleanup(notices)
     }
 
     fn complete_child_exit(
@@ -910,19 +356,11 @@ impl ChildSupervisor {
         child: &Child,
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
-        let Some(process) = self
-            .children
-            .get_mut(child)
-            .and_then(|kept| kept.process.as_mut())
-        else {
+        let Some(Some(process)) = self.children.get_mut(child) else {
             return Ok(());
         };
-        if let Some(delivery) = process.secret_delivery.take() {
-            self.tokens.remove(&delivery.watch.token());
-        }
         if let Some(watch) = process.watch.take() {
             self.tokens.remove(&watch.token());
-            drop(watch);
         }
         let running = process.child.as_mut().expect("a live child");
         running.reap_leader()?;
@@ -938,11 +376,5 @@ impl ChildSupervisor {
         let oom_kills = running.oom_kills;
         let status = process.child.take().expect("a live child").finish()?;
         self.ended(child, status, oom_kills, notices)
-    }
-}
-
-impl ChildSupervisor {
-    pub(in crate::launcher) fn dev_dirs(&self, group: &str) -> Option<&DevDirs> {
-        self.dev_members.as_ref()?.get(group)
     }
 }

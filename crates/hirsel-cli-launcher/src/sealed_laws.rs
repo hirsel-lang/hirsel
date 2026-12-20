@@ -462,7 +462,7 @@ fn secret_status_manifest_reconciliation() {
     assert!(!missing_settings.status.success());
 
     let packages = root.join("packages");
-    crate::fixtures::pin_library(&app_dir, "web", &packages);
+    crate::fixtures::pin_library(&binary, &app_dir, "web", &packages);
     crate::fixtures::lock_workspace(&binary, &app_dir, &packages);
     let path = packages.to_str().unwrap();
     let status = |args: &[&str]| {

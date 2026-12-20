@@ -1,6 +1,5 @@
 use super::*;
 use crate::native_kit_laws::edge;
-use hirsel_config_schema::install_layout::REGISTRATION;
 use hirsel_rt_host::host::HOST_TARGET;
 use hirsel_rt_host::native_kit::{Engine, digest, operation_table, shell::image::read_shell_image};
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -46,7 +45,7 @@ impl Fixture {
 
 fn prefix(root: &Path) {
     fs::create_dir(root).unwrap();
-    Registration::default().write(root).unwrap();
+    publish(root, &empty_registration()).unwrap();
     let doc: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join(REGISTRATION)).unwrap()).unwrap();
     assert_eq!(doc["version"], 12);

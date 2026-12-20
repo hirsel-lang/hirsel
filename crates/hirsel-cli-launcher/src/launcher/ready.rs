@@ -1,19 +1,37 @@
-pub(super) use hirsel_rt_reactor::ready::Event as ReadyEvent;
-use hirsel_rt_reactor::ready::{Event, Ready, Selector, Trigger};
-use std::cell::Cell;
-use std::fs::File;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
 use std::time::Duration;
 
-pub(super) const READ: Ready = Ready::READABLE;
-pub(super) const WRITE: Ready = Ready::WRITABLE;
-pub(super) const CHANGE: Ready = Ready::CHANGED;
-pub(super) const NONE: Ready = Ready::EMPTY;
+use crate::host::spawn::ExitSource;
+
+/// A poll(2) interest mask.
+pub(super) type Ready = libc::c_short;
+
+pub(super) const READ: Ready = libc::POLLIN;
+pub(super) const CHANGE: Ready = libc::POLLPRI;
+pub(super) const NONE: Ready = 0;
+
+/// One readiness report, naming the registration that fired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadyEvent {
+    token: u64,
+}
+
+impl ReadyEvent {
+    pub(crate) const EMPTY: Self = Self { token: 0 };
+
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+type Registry = Rc<RefCell<BTreeMap<u64, (RawFd, Ready)>>>;
 
 pub(super) struct Readiness {
-    selector: Rc<Selector>,
+    registry: Registry,
     exited_before_watch: Cell<bool>,
     last_token: Cell<u64>,
 }
@@ -21,7 +39,7 @@ pub(super) struct Readiness {
 impl Readiness {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
-            selector: Rc::new(Selector::new()?),
+            registry: Rc::default(),
             exited_before_watch: Cell::new(false),
             last_token: Cell::new(0),
         })
@@ -35,11 +53,12 @@ impl Readiness {
             .ok_or_else(|| io::Error::other("launcher watch tokens exhausted"))?;
         self.last_token.set(token);
         Ok(Watch {
-            selector: Rc::clone(&self.selector),
+            registry: Rc::clone(&self.registry),
             fd,
             token,
-            interest: Ready::EMPTY,
+            interest: NONE,
             exited: false,
+            _source: None,
         })
     }
 
@@ -50,70 +69,100 @@ impl Readiness {
     }
 
     pub(super) fn watch_exit(&self, child: &super::spawn::Spawned) -> io::Result<Watch> {
-        let (source, fd) = child.exit_source();
-        self.watch_exit_source(source, fd)
+        self.watch_exit_source(child.exit_source())
     }
 
-    pub(super) fn watch_exit_source(
-        &self,
-        source: hirsel_rt_reactor::ready::Child<'_>,
-        fd: Option<RawFd>,
-    ) -> io::Result<Watch> {
-        let mut watch = self.registration(fd)?;
-        match self.selector.add_exit(source, watch.token) {
-            Ok(()) => watch.interest = READ,
+    pub(super) fn watch_exit_source(&self, source: ExitSource) -> io::Result<Watch> {
+        match source.descriptor() {
+            Ok((fd, owned)) => {
+                let mut watch = self.registration(Some(fd))?;
+                watch._source = owned;
+                watch.set(READ)?;
+                Ok(watch)
+            }
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                let mut watch = self.registration(None)?;
                 watch.exited = true;
                 self.exited_before_watch.set(true);
+                Ok(watch)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
-        Ok(watch)
     }
 
     pub(super) fn wait(
         &self,
         timeout: Option<Duration>,
-        events: &mut [Event],
+        events: &mut [ReadyEvent],
     ) -> io::Result<usize> {
         let timeout = if self.exited_before_watch.take() {
             Some(Duration::ZERO)
         } else {
             timeout
         };
-        match self.selector.wait(events, timeout) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(0),
-            result => result,
+        let (tokens, mut records): (Vec<u64>, Vec<libc::pollfd>) = self
+            .registry
+            .borrow()
+            .iter()
+            .map(|(&token, &(fd, interest))| {
+                (
+                    token,
+                    libc::pollfd {
+                        fd,
+                        events: interest,
+                        revents: 0,
+                    },
+                )
+            })
+            .unzip();
+        let millis = timeout.map_or(-1, |timeout| {
+            libc::c_int::try_from(timeout.as_nanos().div_ceil(1_000_000))
+                .unwrap_or(libc::c_int::MAX)
+        });
+        // SAFETY: poll reads and writes only the records it is given.
+        let rc = unsafe { libc::poll(records.as_mut_ptr(), records.len() as libc::nfds_t, millis) };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::Interrupted => Ok(0),
+                _ => Err(error),
+            };
         }
+        let mut count = 0;
+        for (token, record) in tokens.into_iter().zip(&records) {
+            if count == events.len() {
+                break;
+            }
+            let fired = record.events | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+            if record.revents & fired != 0 {
+                events[count] = ReadyEvent { token };
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }
 
 /// Keep the registration with its descriptor. Drop the watch before the file,
 /// since a serving process can still hold a duplicate of the listener.
 pub(super) struct Watch {
-    selector: Rc<Selector>,
+    registry: Registry,
     fd: Option<RawFd>,
     token: u64,
     interest: Ready,
     exited: bool,
+    _source: Option<OwnedFd>,
 }
 
 impl Watch {
     pub(super) fn set(&mut self, interest: Ready) -> io::Result<()> {
-        if self.interest == interest {
-            return Ok(());
-        }
-        let Some(fd) = self.fd else {
-            self.interest = interest;
-            return Ok(());
-        };
-        let token = self.token;
-        if interest.is_empty() {
-            self.selector.remove(fd)?;
-        } else if self.interest.is_empty() {
-            self.selector.add(fd, token, interest, Trigger::Level)?;
-        } else {
-            self.selector.modify(fd, token, interest)?;
+        if let Some(fd) = self.fd {
+            let mut registry = self.registry.borrow_mut();
+            if interest == NONE {
+                registry.remove(&self.token);
+            } else {
+                registry.insert(self.token, (fd, interest));
+            }
         }
         self.interest = interest;
         Ok(())
@@ -127,23 +176,13 @@ impl Watch {
         self.exited
     }
 
-    pub(super) fn fired(&self, events: &[Event]) -> bool {
-        self.exited
-            || !self.interest.is_empty() && events.iter().any(|event| event.token() == self.token)
+    pub(super) fn fired(&self, events: &[ReadyEvent]) -> bool {
+        self.exited || self.interest != NONE && events.iter().any(|event| event.token == self.token)
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.set(Ready::EMPTY);
+        self.registry.borrow_mut().remove(&self.token);
     }
-}
-
-pub(super) fn pipe() -> io::Result<(File, OwnedFd)> {
-    let (read, write) = hirsel_host_tools::pipe()?;
-    // SAFETY: fcntl on an owned descriptor.
-    if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((File::from(read), write))
 }

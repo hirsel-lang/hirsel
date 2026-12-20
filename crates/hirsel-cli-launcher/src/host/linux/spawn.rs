@@ -1,15 +1,24 @@
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::launcher::spawn::{IMAGE_FD, Prepared, pointers};
+use crate::launcher::spawn::{Prepared, pointers};
 use crate::launcher::{duplicate_from, wait_pid};
 
 #[cfg(test)]
 pub(crate) const PENDING_EXEC: bool = true;
+
+/// A child's pidfd, which reads as ready once the process exits.
+pub(crate) struct ExitSource(RawFd);
+
+impl ExitSource {
+    pub(crate) fn descriptor(self) -> io::Result<(RawFd, Option<OwnedFd>)> {
+        Ok((self.0, None))
+    }
+}
 
 pub struct Spawned {
     pid: libc::pid_t,
@@ -35,9 +44,8 @@ impl Spawned {
         unsafe { libc::poll(&raw mut record, 1, 0) > 0 && record.revents & libc::POLLIN != 0 }
     }
 
-    pub(crate) fn exit_source(&self) -> (hirsel_rt_reactor::ready::Child<'_>, Option<RawFd>) {
-        let fd = self.pidfd.as_raw_fd();
-        (self.pidfd.as_fd(), Some(fd))
+    pub(crate) fn exit_source(&self) -> ExitSource {
+        ExitSource(self.pidfd.as_raw_fd())
     }
 }
 
@@ -96,10 +104,8 @@ impl PendingSpawn {
         self.errors.as_raw_fd()
     }
 
-    pub(crate) fn exit_source(&self) -> (hirsel_rt_reactor::ready::Child<'_>, Option<RawFd>) {
-        let pidfd = self.pidfd.as_ref().expect("pending pidfd");
-        let fd = pidfd.as_raw_fd();
-        (pidfd.as_fd(), Some(fd))
+    pub(crate) fn exit_source(&self) -> ExitSource {
+        ExitSource(self.pidfd.as_ref().expect("pending pidfd").as_raw_fd())
     }
 
     pub fn signal(&self, signal: i32) -> io::Result<()> {
@@ -218,25 +224,12 @@ pub(crate) fn open_cwd(path: &Path) -> io::Result<OwnedFd> {
         .into())
 }
 
-/// The data limit a child's `HIRSEL_MEMORY_LIMIT` in `env` names, which it starts under
-/// as its soft `RLIMIT_DATA`: its guard only ever lowers the limit it inherits, so a limit
-/// above the launcher's own holds only once the child starts under it.
-fn data_limit(env: &[CString]) -> io::Result<Option<u64>> {
-    env.iter()
-        .find_map(|entry| entry.to_bytes().strip_prefix(b"HIRSEL_MEMORY_LIMIT="))
-        .map(|text| {
-            hirsel_guard::parse_limit(text).ok_or_else(|| io::ErrorKind::InvalidInput.into())
-        })
-        .transpose()
-}
-
-pub fn begin(
+pub(crate) fn begin(
     prepared: &Prepared,
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
-    serving: bool,
 ) -> io::Result<StartOutcome> {
-    launch(prepared, cwd, cgroup, serving)
+    launch(prepared, cwd, cgroup)
 }
 
 /// The slot above every destination that carries the child's exec error report.
@@ -255,18 +248,12 @@ fn launch(
     prepared: &Prepared,
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
-    serving: bool,
 ) -> io::Result<StartOutcome> {
     let program = &prepared.program;
     #[cfg(test)]
     let delay_ms = test_exec_delay_ms(program);
     let arguments = pointers(&prepared.argv);
-    let mut envp = pointers(&prepared.env);
-    let data_limit = data_limit(&prepared.env)?;
-    if serving {
-        envp.pop();
-        envp.extend([std::ptr::null(), std::ptr::null()]);
-    }
+    let envp = pointers(&prepared.env);
     let fds: Vec<_> = prepared.layout.mappings().collect();
     let parent = std::process::id() as libc::pid_t;
     let report_slot = report_slot(prepared);
@@ -308,15 +295,12 @@ fn launch(
             exec(
                 program,
                 &arguments,
-                &mut envp,
+                &envp,
                 &fds,
                 cwd.as_raw_fd(),
                 report.as_raw_fd(),
                 report_slot,
                 parent,
-                serving,
-                prepared.layout.image().is_some(),
-                data_limit,
                 #[cfg(test)]
                 delay_ms,
             )
@@ -342,13 +326,12 @@ fn launch(
     }))
 }
 
-pub fn start(
+pub(crate) fn start(
     prepared: &Prepared,
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
-    serving: bool,
 ) -> io::Result<Spawned> {
-    match begin(prepared, cwd, cgroup, serving)? {
+    match begin(prepared, cwd, cgroup)? {
         StartOutcome::Started(spawned) => Ok(spawned),
         StartOutcome::Pending(pending) => pending.wait(),
     }
@@ -374,15 +357,12 @@ fn error_pipe(source_floor: RawFd) -> io::Result<(File, OwnedFd)> {
 unsafe fn exec(
     program: &CString,
     argv: &[*const libc::c_char],
-    env: &mut [*const libc::c_char],
+    env: &[*const libc::c_char],
     fds: &[(RawFd, RawFd)],
     cwd: RawFd,
     report: RawFd,
     report_slot: RawFd,
     parent: libc::pid_t,
-    serving: bool,
-    image: bool,
-    data_limit: Option<u64>,
     #[cfg(test)] delay_ms: u64,
 ) -> ! {
     // SAFETY: this runs after clone in the child. The pointers and fd sources
@@ -421,27 +401,6 @@ unsafe fn exec(
         {
             failed(report_slot, *libc::__errno_location());
         }
-        if let Some(limit) = data_limit {
-            let mut data = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            libc::getrlimit(libc::RLIMIT_DATA, &mut data);
-            data.rlim_cur = limit.min(data.rlim_max);
-            if libc::setrlimit(libc::RLIMIT_DATA, &data) != 0 {
-                failed(report_slot, *libc::__errno_location());
-            }
-        }
-        let mut activation = *b"LISTEN_PID=0000000000\0";
-        if serving {
-            let mut pid = libc::getpid() as u32;
-            for digit in activation[11..21].iter_mut().rev() {
-                *digit = b'0' + (pid % 10) as u8;
-                pid /= 10;
-            }
-            let slot = env.len() - 2;
-            env[slot] = activation.as_ptr().cast();
-        }
         #[cfg(test)]
         if delay_ms > 0 {
             let ts = libc::timespec {
@@ -450,18 +409,7 @@ unsafe fn exec(
             };
             libc::nanosleep(&ts, std::ptr::null_mut());
         }
-        if image {
-            libc::syscall(
-                libc::SYS_execveat,
-                IMAGE_FD,
-                c"".as_ptr(),
-                argv.as_ptr(),
-                env.as_ptr(),
-                libc::AT_EMPTY_PATH,
-            );
-        } else {
-            libc::execve(program.as_ptr(), argv.as_ptr(), env.as_ptr());
-        }
+        libc::execve(program.as_ptr(), argv.as_ptr(), env.as_ptr());
         failed(report_slot, *libc::__errno_location());
     }
 }
@@ -474,55 +422,6 @@ unsafe fn failed(report: RawFd, errno: i32) -> ! {
             && *libc::__errno_location() == libc::EINTR
         {}
         libc::_exit(127);
-    }
-}
-
-fn lower_rlimit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) -> io::Result<()> {
-    let mut current = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes one initialized record.
-    if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let next = libc::rlimit {
-        rlim_cur: soft.min(current.rlim_cur),
-        rlim_max: hard.min(current.rlim_max),
-    };
-    // SAFETY: setrlimit reads one initialized record.
-    if unsafe { libc::setrlimit(resource, &next) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-pub(crate) fn confine_publish_child(cpu_seconds: u64) -> io::Result<()> {
-    lower_rlimit(libc::RLIMIT_CPU, cpu_seconds, cpu_seconds.saturating_add(1))?;
-    lower_rlimit(libc::RLIMIT_CORE, 0, 0)?;
-    // SAFETY: prctl with PR_SET_PDEATHSIG reads one integer signal argument.
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-pub(crate) fn child_exited(pid: libc::pid_t) -> io::Result<bool> {
-    // SAFETY: an all-zero siginfo is valid output storage for waitid.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: waitid inspects our own child without reaping it.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc == 0 {
-        Ok(unsafe { info.si_pid() } != 0)
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 

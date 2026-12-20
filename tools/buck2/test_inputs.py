@@ -5,11 +5,9 @@ REVIEWED_HTTP1 = {"HIRSEL_REVIEWED_HTTP1": "//tools/decoder-fuzz:http1"}
 TEST_FILES_ENV = {
     "hirsel-cli-launcher-unittest": {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
-        "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]",
         "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]",
-        "HIRSEL_FLEET_TEST_CONTROL": "//:toolchain-helpers[fleet_control]",
     },
     "hirsel-core-rt-test-compiler_input": {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",

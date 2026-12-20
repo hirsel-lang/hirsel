@@ -1,5 +1,5 @@
-use super::{Child, ChildSupervisor, Launch, Mode, Role, cgroup};
-use crate::launcher::Image;
+use super::{Child, ChildSupervisor, Launch, Mode, cgroup};
+use crate::launcher::session::Role;
 use hirsel_core_ids::{hex, launch::SupervisionEvidence};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,28 +65,11 @@ fn term_path(state: &Path, name: &str) -> std::path::PathBuf {
 }
 
 impl ChildSupervisor {
-    pub(in crate::launcher::supervision) fn reservation_matches(
-        &self,
-        evidence: &SupervisionEvidence,
-    ) -> bool {
-        let path = term_path(&self.protected.state, &evidence.group);
-        Term::read(&path).is_ok_and(|record| {
-            record.is_some_and(|term| {
-                term.covered
-                    && term.exclusive
-                    && term.group == evidence.group
-                    && term.domain == evidence.domain
-                    && term.incarnation == evidence.incarnation
-                    && term.generation == evidence.generation
-            })
-        })
-    }
-
     pub(super) fn retire_exclusive(&self, child: &Child) -> io::Result<()> {
         let (Role::Serving(generation), Some(root)) = (&child.role, &self.cgroup_root) else {
             return Ok(());
         };
-        let state = &self.protected.state;
+        let state = &self.state;
         let path = term_path(state, &child.group.name);
         if let Some(mut term) = Term::read(&path)?
             && term.exclusive
@@ -103,21 +86,16 @@ impl ChildSupervisor {
     }
 
     pub(super) fn serving_evidence(
-        &mut self,
+        &self,
         launch: &Launch,
-        image: &Image,
         exclusive: bool,
     ) -> io::Result<Option<SupervisionEvidence>> {
-        if !matches!(launch.mode, Mode::Serving(..) | Mode::Install(..)) {
-            return Ok(None);
-        }
-        let state = &self.protected.state;
+        let state = &self.state;
         let name = &launch.group.name;
         let incarnation = launch.group.incarnation;
         let path = term_path(state, name);
         let previous = Term::read(&path)?;
         let Some(root) = self.cgroup_root.as_deref() else {
-            self.custody.forget(name);
             if previous.as_ref().is_some_and(|term| term.exclusive) {
                 return Err(io::Error::other(
                     "managed serving history requires its delegation",
@@ -132,29 +110,15 @@ impl ChildSupervisor {
             return Ok(None);
         };
         let domain = domain_for(root)?;
-        let Mode::Serving(generation, _) = &launch.mode else {
-            self.custody.forget(name);
-            if previous.is_none() && !self.groups.path(name)?.try_exists()? {
-                Term {
-                    group: name.clone(),
-                    domain,
-                    incarnation,
-                    generation: 0,
-                    covered: cgroup::retired(root, name)?,
-                    exclusive: false,
-                }
-                .publish(state, &path)?;
-            }
-            return Ok(None);
-        };
+        let Mode::Serving(generation, _) = &launch.mode;
         if let Some(old) = &previous {
             old.successor(name, incarnation, *generation)?;
         }
         // inc_active counts this reservation too. Its peers retain custody through
         // pending exec, leader exit and even failed cleanup until the cgroup is gone.
-        let alone = self.group_serving_count(&launch.group) == 1
+        let alone = self.group_live_count(&launch.group) == 1
             && !self
-                .group_serving
+                .group_live
                 .keys()
                 .any(|g| g.name == *name && g != &launch.group)
             && cgroup::retired(root, name)?;
@@ -164,10 +128,7 @@ impl ChildSupervisor {
         {
             return Err(io::Error::other("prior exclusive service has not retired"));
         }
-        let identified = self.dev_members.is_none()
-            && image.place
-            && image.edge.is_none()
-            && incarnation != 0
+        let identified = incarnation != 0
             && *generation != 0
             && domain != (0, 0)
             && !name.is_empty()
@@ -188,19 +149,12 @@ impl ChildSupervisor {
             exclusive: prior_retired,
         }
         .publish(state, &path)?;
-        let evidence = identified.then(|| SupervisionEvidence {
+        Ok(identified.then(|| SupervisionEvidence {
             group: name.clone(),
             domain,
             incarnation,
             generation: *generation,
             prior_retired,
-        });
-        self.custody.reserve(
-            launch,
-            image.digest,
-            evidence.as_ref(),
-            previous.as_ref().map(|old| old.generation),
-        );
-        Ok(evidence)
+        }))
     }
 }

@@ -1,7 +1,6 @@
 use super::session::tests::serve_fixture as serve;
 use super::session::{Child, Event, Group, Launch, Mode, Phase, Request, Role};
-use super::{Artifact, Image, ImageFile, Images, Launcher, Lifecycle};
-use std::collections::BTreeSet;
+use super::{Images, Launcher, Lifecycle};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,34 +11,11 @@ struct TestImages {
 }
 
 impl Images for TestImages {
-    fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String> {
-        let path = self
-            .paths
+    fn resolve(&self, assembly: [u8; 32]) -> Result<PathBuf, String> {
+        self.paths
             .get(assembly[0] as usize)
-            .ok_or("no such image")?
-            .clone();
-        let recording = path.file_name().is_some_and(|name| name == "recording");
-        Ok(Image {
-            sealed: Vec::new(),
-            artifact: Artifact::Executable {
-                path,
-                file: ImageFile::Script,
-            },
-            services: Default::default(),
-            digest: [assembly[0]; 32],
-            assembly,
-            recipe: Some([assembly[0].max(1); 32]),
-            n_place: 1 << 16,
-            place: true,
-            prefix: Vec::new(),
-            recording,
-            edge: None,
-            env: None,
-        })
-    }
-
-    fn collect(&self, _: &BTreeSet<[u8; 32]>, _: &mut dyn FnMut()) -> std::io::Result<u64> {
-        Ok(0)
+            .cloned()
+            .ok_or_else(|| "no such image".into())
     }
 }
 
@@ -66,13 +42,7 @@ fn start_req(group: Group, image: u8, mode: Mode) -> Request {
         assembly,
         args: vec![],
         mode,
-        recording: None,
         generation: [0; 32],
-        place: None,
-        seat: None,
-        memory: None,
-        net_allowances: None,
-        core_allowances: None,
     })
 }
 

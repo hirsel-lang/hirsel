@@ -1,6 +1,7 @@
 use super::*;
 use crate::launcher::Lifecycle;
 use hirsel_core_ids::launch::{Metadata, SupervisionEvidence};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 fn grp(name: &str) -> Group {
