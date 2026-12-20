@@ -346,6 +346,23 @@ fn drop_temporary(mut w: Writer, value: u32) {
     } else {
         row
     }
+    if let Some(storage) = row_for(w.frames, at) {
+        let refund = block(mut w)
+        let heap = block(mut w)
+        let done = block(mut w)
+        frame_branch(mut w, storage, refund, heap)
+        start(mut w, refund, 0)
+        frame_refund(mut w, storage)
+        end(mut w, 64)
+        edge(mut w, done)
+        start(mut w, heap, 0)
+        op(mut w, 33)
+        id(mut w, at)
+        id(mut w, ty)
+        byte(mut w, 0)
+        jump_to(mut w, done)
+        return
+    }
     let guard_flag = match row_for(w.move_guards, value) {
         Some(f) => Some(clone(f)),
         None => None,
@@ -410,26 +427,62 @@ fn local(w: Writer, key: u32) -> Result[u32, Issue] {
     Ok(w.locals[int.widen(key - w.base)])
 }
 
+type ByteUses {
+    other: u64,
+    grows: bool,
+}
+
 fn only_lent(ids: Indices, key: u32) -> bool {
     let Some(n) = map.get(ids.byte_uses, key) else {
         return false
     }
-    n == 0
+    n.other == 0 && (!ids.normal || n.grows)
+}
+
+fn direct_use(mut uses: Map[u32, ByteUses], key: u32, push: bool) {
+    if let Some(state) = option.copied(map.get(uses, key)) {
+        if state.other > 0 {
+            let next = ByteUses(other: state.other - 1, grows: state.grows || push)
+            map.insert(mut uses, key, next)
+        }
+    }
 }
 
 // Track mutable byte owners whose every occurrence is a direct loan.
 // Expressions precede their enclosing call in the checked traversal.
 // Unclassified uses (including a move or a return) stay outstanding.
-fn byte_uses(m: source.syntax.Module, c: check.Checked, mut uses: Map[u32, u64], i: u64) {
+fn byte_uses(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut uses: Map[u32, ByteUses],
+    i: u64,
+    normal: bool,
+) {
     if c.kind[i] == check.LOCAL && octets(c, c.types[i]) && c.local_mut[int.widen(c.target[i])] {
         let n = match map.get(uses, c.target[i]) {
-            Some(v) => v + 1,
-            None => 1u64
+            Some(v) => ByteUses(other: v.other + 1, grows: v.grows),
+            None => ByteUses(other: 1, grows: false)
         }
         map.insert(mut uses, c.target[i], n)
         return
     }
-    if c.kind[i] != check.FUNCTION
+    // A frame-backed buffer can only be used directly, with no aliases,
+    // escapes or calls that might replace its storage behind our back.
+    if normal {
+        if let source.syntax.Index(
+            base: base,
+            ..,
+        ) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(i))) {
+            let j: u64 = int.widen(base.index)
+            if c.kind[j] == check.LOCAL {
+                direct_use(mut uses, c.target[j], false)
+            }
+            return
+        }
+    }
+    let push = normal && (c.kind[i] == check.LIST_PUSH || c.kind[i] == check.PUT_WORD_LE)
+    if !push
+        && (normal || c.kind[i] != check.FUNCTION)
         && c.kind[i] != check.LIST_LEN
         && c.kind[i] != check.LIST_CAPACITY {
         return
@@ -441,6 +494,9 @@ fn byte_uses(m: source.syntax.Module, c: check.Checked, mut uses: Map[u32, u64],
         return
     }
     for k in check.low(args) .. check.high(args) {
+        if push && k != check.low(args) {
+            break
+        }
         let a = m.args[k]
         let site: u64 = int.widen(a.value.index)
         if c.kind[site] != check.LOCAL || a.mode == source.syntax.TAKE {
@@ -451,13 +507,7 @@ fn byte_uses(m: source.syntax.Module, c: check.Checked, mut uses: Map[u32, u64],
                 == source.syntax.TAKE {
             continue
         }
-        let remaining = match map.get(uses, c.target[site]) {
-            Some(v) => clone(v),
-            None => continue
-        }
-        if remaining > 0 {
-            map.insert(mut uses, c.target[site], remaining - 1)
-        }
+        direct_use(mut uses, c.target[site], push)
     }
 }
 
@@ -529,7 +579,19 @@ fn statement(
                     Some(origin) => clone(origin),
                     None => return Error(Expression(x.index)),
                 }
-                track_place_owner(mut w, key, v, home, layout.row)?
+                if mutable
+                    && kind == check.LIST_NEW
+                    && !has_count(m, x.index)
+                    && octets(c, t)
+                    && only_lent(ids, key) {
+                    let storage = declared_slot(mut w, FRAME_BYTES_ROW, 128)
+                    bind_row(mut w.frames, home, storage)
+                    bind_row(mut w.byte_locals, v, home)
+                    bind_row(mut w.owned_rows, v, layout.row)
+                    list.push(mut w.owned_text, v)
+                } else {
+                    track_place_owner(mut w, key, v, home, layout.row)?
+                }
                 bind(
                     mut w,
                     key,
