@@ -1,0 +1,459 @@
+const ASSET_HOST: String = "release-assets.githubusercontent.com"
+
+const MIRROR_HOST: String = "objects.githubusercontent.com"
+
+type Origin: send {
+    listener: Listener,
+    tls: Option[std.https.Server],
+    requests: Sender[String],
+    scenario: String,
+    path: String,
+    mirror: String,
+    worker: Bytes,
+}
+
+fn request_name(mut input: ReadHalf) -> Result[String, String] waits {
+    let mut raw: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        let room = std.http1.HEAD_MAX - list.len(raw)
+        if room == 0
+            || (
+                host.recv_bounded(mut input, mut raw, room, Never)
+                    ?=> |_| "cannot read curl request"
+            )
+                == 0 {
+            return Error("incomplete curl request")
+        }
+        match std.http1.resume(raw, mut head, mut cursor) {
+            Partial => continue,
+            Complete => break,
+            _ => return Error("invalid curl request"),
+        }
+    }
+    check(list.slice(raw, head.method.start, head.method.end) == b"GET", "expected GET")?
+    for i in 0u64 .. head.count {
+        let field1 = head.fields[i]
+        let name = string.lossy_utf8(list.slice(raw, field1.name.start, field1.name.end))
+        if std.string.eq_ignore_ascii_case(name, "Host") {
+            let authority = string.lossy_utf8(list.slice(raw, field1.value.start, field1.value.end))
+            let path = string.lossy_utf8(list.slice(raw, head.target.start, head.target.end))
+            return Ok("\(authority)\(path)")
+        }
+    }
+    Error("missing Host")
+}
+
+fn redirect_to(mut output: WriteHalf, url: String) -> Result[(), String] waits {
+    let head = "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: \(url)\r\n\r\n"
+    std.net.send_all(mut output, string.as_bytes(head), b"", Never) ?=> |_| "cannot send redirect"
+    Ok(())
+}
+
+fn serve_body(
+    mut output: WriteHalf,
+    status: String,
+    kind: String,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let head = "HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Type: \(kind)\r\nContent-Length: \(list.len(data))\r\n\r\n"
+    std.net.send_all(mut output, string.as_bytes(head), data, Never) ?=> |_| "cannot send worker"
+    Ok(())
+}
+
+fn serve_origin(take origin: Origin) -> Result[(), String] waits {
+    let Origin(
+        listener: take binding,
+        tls: take tls,
+        requests: take requests,
+        scenario: take name,
+        path: take path,
+        mirror: take mirror,
+        worker: take worker,
+    ) = take origin
+    let mut listener = take binding
+    loop {
+        let (socket, _) = host.accept(mut listener, Never) ?=> |_| "accept failed"
+        let (rx, tx) = match tls {
+            None => net.split(take socket),
+            Some(server) => match std.https.handshake(take socket, server, Never) {
+                Ok((take input, take output)) => (take input, take output),
+                Error(_) if name == "stranger" => continue,
+                Error(_) => return Error("TLS handshake failed"),
+            },
+        }
+        let mut input = take rx
+        let mut output = take tx
+        let request = request_name(mut input)?
+        channel.try_send(requests, clone(request)) ?=> |_| "too many requests"
+        if name == "stall" {
+            let mut buf: Bytes = list.with_capacity(1)
+            let _ = host.recv_bounded(mut input, mut buf, 1, Never)
+            continue
+        }
+        if name == "plain" || name == "stranger" {
+            serve_body(mut output, "200 OK", "application/octet-stream", worker)?
+        } else if request == mirror {
+            match name {
+                "redirect" => redirect_to(mut output, "https://github.com\(path)")?,
+                "missing" => serve_body(mut output, "404 Not Found", "text/plain", b"")?,
+                "corrupt" => serve_body(
+                    mut output,
+                    "200 OK",
+                    "application/octet-stream",
+                    b"wrong",
+                )?,
+                _ => serve_body(mut output, "200 OK", "application/octet-stream", worker)?,
+            }
+        } else if request == "github.com\(path)" {
+            match name {
+                "http-404" => serve_body(
+                    mut output,
+                    "404 Not Found",
+                    "text/html",
+                    b"<!DOCTYPE html><html><body>Not Found</body></html>\n",
+                )?,
+                "downgrade" => redirect_to(mut output, "http://\(ASSET_HOST)/hop/1")?,
+                _ => {
+                    let hops = match name {
+                        "max-redirects" => 5u64,
+                        "too-many-redirects" => 6,
+                        _ => 1
+                    }
+                    redirect_to(mut output, "https://\(ASSET_HOST)/hop/\(hops)")?
+                },
+            }
+        } else if let Some(part1) = string.strip_prefix(request, "\(ASSET_HOST)/hop/") {
+            let left: u64 = int.parse(part1) ?=> |_| "bad hop"
+            if left > 1 {
+                redirect_to(mut output, "https://\(ASSET_HOST)/hop/\(left - 1)")?
+            } else {
+                serve_body(mut output, "200 OK", "application/octet-stream", worker)?
+            }
+        } else {
+            return Error("unexpected request \(request)")
+        }
+    }
+}
+
+fn identity(g: Gate, r: Random, c: Clock, trusted: bool) -> Result[std.https.Server, String] waits {
+    let now = host.wall_ms(c)
+    let start = option.unwrap(std.time.from_unix_ms(now - 3600000))
+    let end = option.unwrap(std.time.from_unix_ms(now + 86400000))
+    let common = if trusted {
+        "installer test"
+    } else {
+        "stranger"
+    }
+    let mut ca = std.https.run_ca(r, common, start, end) ?=> |_| "cannot create test CA"
+    if trusted {
+        let mut roots: Bytes = []
+        std.https.push_roots(mut roots, ca)
+        write(g, "trusted.pem", roots)?
+    }
+    let names: List[std.x509_build.San] = [Dns("github.com"), Dns(ASSET_HOST), Dns(MIRROR_HOST)]
+    let leaf = std.https.issue(mut ca, r, "github.com", names)
+        ?=> |_| "cannot issue fixture certificate"
+    let Some(take server) = std.https.server([take leaf]) else {
+        return Error("cannot build TLS server")
+    }
+    Ok(take server)
+}
+
+type Endpoint {
+    port: u16,
+    server: Task[Result[(), String]],
+    log: Receiver[String],
+}
+
+fn listen_origin(
+    g: Gate,
+    n: Net,
+    take tls: Option[std.https.Server],
+    name: String,
+    path: String,
+    mirror: String,
+    worker: Bytes,
+) -> Result[Endpoint, String] waits {
+    let (listener, addr) = host.listen(n, std.net.localhost(0), 8) ?=> |_| "cannot bind loopback"
+    let (tx, rx): (Sender[String], Receiver[String]) = channel.new(32)
+    let origin = Origin(
+        listener: take listener,
+        tls: take tls,
+        requests: take tx,
+        scenario: clone(name),
+        path: clone(path),
+        mirror: clone(mirror),
+        worker: clone(worker),
+    )
+    Ok(Endpoint(
+        port: addr.port,
+        server: task.spawn(g.tasks, bytes 33554432, take origin, serve_origin),
+        log: take rx,
+    ))
+}
+
+fn finish_origin(take endpoint: Endpoint) -> Result[List[String], String] waits {
+    let Endpoint(port: _, server: take job, log: take log) = take endpoint
+    let mut server = take job
+    task.cancel(mut server)
+    match task.join(take server) {
+        Error(Cancelled(_)) => {},
+        Error(_) => return Error("loopback server failed"),
+        Ok(take status) => status?,
+    }
+    let mut seen: List[String] = []
+    while let Ok(take request) = channel.try_receive(log) {
+        list.push(mut seen, take request)
+    }
+    Ok(take seen)
+}
+
+fn curl_log(name: String, path: String, mirror: String) -> List[String] {
+    if name == "stranger" || name == "offline" || name == "offline-mirror" {
+        return []
+    }
+    if name == "mirror" || name == "redirect" || name == "missing" || name == "corrupt" {
+        return [clone(mirror)]
+    }
+    let mut seen: List[String] = ["github.com\(path)"]
+    let hops = match name {
+        "ok" => 1u64,
+        "max-redirects" => 5,
+        "too-many-redirects" => 6,
+        _ => 0
+    }
+    for i in 0u64 .. std.order.min(hops, 5) {
+        list.push(mut seen, "\(ASSET_HOST)/hop/\(hops - i)")
+    }
+    take seen
+}
+
+fn verify_fetch(
+    g: Gate,
+    name: String,
+    code: u8,
+    err: String,
+    worker: Bytes,
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(g.work, mut entries, Some("tmp")) ?=> |_| "cannot inspect download directory"
+    check(list.is_empty(entries), "private download directory leaked")?
+    absent(g, "a hirsel's prefix")?
+    let trace = text(g, "trace")?
+    let success = name == "ok" || name == "max-redirects" || name == "mirror"
+    if success {
+        check(code == 0 && string.starts_with(trace, "install\n"), "did not install: \(err)")?
+        check(read(g, "worker-seen")? == worker, "worker bytes changed")?
+    } else {
+        check(code == 1 && trace == "", "expected refusal without execution: exit \(code) \(err)")?
+        absent(g, "worker-seen")?
+    }
+    if name == "stall" {
+        return Ok(())
+    }
+    if name == "offline" || name == "offline-mirror" {
+        check(string.contains(err, "offline bootstrap"), err)?
+        return absent(g, "curl-status")
+    }
+    let expected = match name {
+        "redirect" | "too-many-redirects" => "47",
+        "missing" | "http-404" => "22",
+        "stranger" => "60",
+        "downgrade" => "1",
+        _ => "0",
+    }
+    let actual = text(g, "curl-status")?
+    check(
+        std.string.trim_ascii(actual)
+            == expected, "expected curl \(expected), got \(actual): \(err)",
+    )?
+    if name == "corrupt" {
+        return check(string.contains(err, "worker checksum mismatch"), err)
+    }
+    if !success {
+        check(
+            string.contains(err, "cannot download pinned bootstrap worker")
+                && !string.contains(err, "checksum mismatch"),
+            err,
+        )?
+    }
+    Ok(())
+}
+
+fn bootstrap_fetch(
+    g: Gate,
+    n: Net,
+    c: Clock,
+    server: std.https.Server,
+    name: String,
+    path: String,
+    mirror: String,
+    worker: Bytes,
+) -> Result[(), String] waits {
+    put(g, "trace", "")?
+    for file in ["curl-status", "worker-seen"] {
+        match host.remove(g.work, file) {
+            Ok(()) | Error(NotFound) => {},
+            Error(_) => return Error("cannot clear \(file)"),
+        }
+    }
+    let tls = listen_origin(g, n, Some(std.https.share(server)), name, path, mirror, worker)?
+    let plain = listen_origin(g, n, None, "plain", path, mirror, worker)?
+    let mut env: List[
+        (String, Bytes),
+    ] = [
+        ("TLS_PORT", string.into_bytes("\(tls.port)")),
+        ("PLAIN_PORT", string.into_bytes("\(plain.port)")),
+    ]
+    match name {
+        "offline" => list.push(mut env, ("HIRSEL_OFFLINE", b"1")),
+        "offline-mirror" => {
+            list.push(mut env, ("HIRSEL_OFFLINE", b"1"))
+            list.push(
+                mut env,
+                ("HIRSEL_DOWNLOAD_BASE", string.into_bytes("https://\(MIRROR_HOST)/local")),
+            )
+        },
+        "mirror"
+            | "redirect"
+            | "missing"
+            | "corrupt" => list.push(
+            mut env,
+            ("HIRSEL_DOWNLOAD_BASE", string.into_bytes("https://\(MIRROR_HOST)/local/")),
+        ),
+        _ => {},
+    }
+    let stall = name == "stall"
+    let command = Launch(
+        program: "shell",
+        args: if stall {
+            [b"install.sh"]
+        } else {
+            [b"install.sh", b"--no-modify-path"]
+        },
+        env: take env,
+        dir: "work",
+        path: "",
+        io: Streams(
+            stdin: Discard,
+            stdout: Discard,
+            stderr: if stall {
+                Discard
+            } else {
+                Piped
+            },
+        ),
+    )
+    let mut seen: List[String] = []
+    let (code, err) = if stall {
+        let Spawned(
+            take child,
+            _,
+            _,
+            _,
+        ) = exec.spawn(g.cli, command) ?=> |_| "cannot start installer"
+        let mut p = take child
+        let first = channel.receive_until(
+            tls.log,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000)),
+        )
+            ?=> |_| "worker fetch did not start"
+        list.push(mut seen, take first)
+        exec.signal(mut p, SigTerm) ?=> |_| "cannot cancel installer"
+        let Exited(
+            status,
+        ) = (
+            exec.wait(mut p, At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000)))
+                ?=> |_| "cannot wait for cancellation"
+        ) else {
+            return Error("installer did not clean up on cancellation")
+        }
+        (status, "")
+    } else {
+        let response = std.exec.output(
+            g.tasks,
+            g.cli,
+            command,
+            bytes 0,
+            bytes 65536,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 60000)),
+        )
+            ?=> |_| "cannot run installer"
+        let Exited(status) = response.termination else {
+            return Error("installer was signalled")
+        }
+        check(!response.stderr.truncated, "truncated installer diagnostic")?
+        (status, string.lossy_utf8(response.stderr.data))
+    }
+    for request in finish_origin(take tls)? {
+        list.push(mut seen, clone(request))
+    }
+    check(list.is_empty(finish_origin(take plain)?), "curl followed an insecure redirect")?
+    if seen != curl_log(name, path, mirror) {
+        let mut log = ""
+        string.join(mut log, seen, ", ")
+        return Error("unexpected curl requests: \(log) (exit \(code) \(err))")
+    }
+    verify_fetch(g, name, code, err, worker)
+}
+
+fn transport_cases(g: Gate, n: Net, c: Clock, r: Random, url: String) -> Result[(), String] waits {
+    let Some(path) = string.strip_prefix(url, "https://github.com") else {
+        return Error("expected GitHub release URL")
+    }
+    let Some((_, asset)) = string.split_once(path, "/download/") else {
+        return Error("expected download path")
+    }
+    let mirror = "\(MIRROR_HOST)/local/\(asset)"
+    let worker = read(g, "release/hirsel-install-x86_64-unknown-linux-gnu")?
+    host.mkdir(g.work, "tmp") ?=> |_| "cannot create download directory"
+    let trusted = identity(g, r, c, true)?
+    let stranger = identity(g, r, c, false)?
+    for name in [
+        "ok",
+        "max-redirects",
+        "offline",
+        "offline-mirror",
+        "mirror",
+        "redirect",
+        "missing",
+        "corrupt",
+        "stranger",
+        "too-many-redirects",
+        "downgrade",
+        "http-404",
+        "stall",
+    ] {
+        let server = if name == "stranger" {
+            std.https.share(stranger)
+        } else {
+            std.https.share(trusted)
+        }
+        bootstrap_fetch(g, n, c, server, name, path, mirror, worker) ?=> |why| "\(name): \(why)"
+    }
+    Ok(())
+}
+
+pub fn transport(
+    a: Args,
+    t: Tasks,
+    cli: Exec,
+    work: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(url) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let g = Gate(tasks: t, cli: cli, work: work, out: out, script: "", path: "")
+    if let Error(why) = transport_cases(g, n, c, r, url) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
