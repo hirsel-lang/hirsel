@@ -27,8 +27,6 @@ MAX_HOST_PATH_BYTES = 64 << 20
 
 HEX = r"[0-9a-f]{64}"
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?"
-# Every host binds both helpers. The bootstrap installs the launcher.
-ROLES = (("worker", "hirsel-install"), ("launcher", "hirsel-launcher"))
 # A tagged candidate has no publication time. Signing replaces this value.
 CANDIDATE_PUBLISHED_AT = 1
 # The builder fixes a rolling tag, and with it the record's publication instant, before building.
@@ -194,22 +192,11 @@ def targets(archive, tag, commit, host):
 
 def hosts(tag, commit, directory, sums, qualified):
     """Host entries for `qualified` ({host: archive digest}) and the asset names they use."""
-    entries = []
-    used = set()
-    for host, digest in qualified.items():
-        name = f"hirsel-{tag}-{host}.tar.gz"
-        check(sums[name] == digest, f"{host} qualification digest differs from archive")
-        archive = directory / name
-        assets = []
-        used.update([name, f"hirsel-fixtures-{tag}-{host}.tar.gz"])
-        for role, prefix in ROLES:
-            helper = f"{prefix}-{host}"
-            check(helper in sums, f"missing qualified {role} {helper}")
-            assets.append(dict(role=role, host=host, name=helper, sha256=sums[helper]))
-            used.add(helper)
-        entries.append(dict(host=host, name=name, size=archive.stat().st_size, sha256=digest,
-                            targets=targets(archive, tag, commit, host), assets=assets))
-    return sorted(entries, key=lambda h: h["host"]), used
+    plan = query("qualified-hosts", tag=tag, sums=sums, qualified=qualified)
+    for entry in plan["hosts"]:
+        archive = directory / entry["name"]
+        entry.update(size=archive.stat().st_size, targets=targets(archive, tag, commit, entry["host"]))
+    return plan["hosts"], set(plan["used"])
 
 
 def prerelease(tag):
