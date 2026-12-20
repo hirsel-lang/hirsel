@@ -139,3 +139,38 @@ Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
 The current Direct socket registry has no native TLS ciphertext slot.
 Linux timestamps require socket options set before lending. Direct uses
 the defaults of 256 queued completions and 64 drained per socket per turn.
+
+## HSE1 on Direct
+
+Call `hirsel_core_host_io(ctx, 222, handle, operand, mode, site)`. The
+standalone symbol `hirsel_core_hse1_io(ctx, handle, operand, mode, site)`
+identifies support without adding a shell slot. Each operand points to
+consecutive native u64 words. A star means one pointer to a pinned
+`{data, len, capacity}` byte buffer, including for single-word operands.
+
+| Mode | Operation | Handle | Operand words | value | written |
+|---:|---|---|---|---|---|
+| 0 | recipient | Secret | public* | 1568 | 0 |
+| 1 | open | Secret | fields*, headers* | Opening | 0 |
+| 2 | open_chunk | Opening | index, proof*, chunk* | plaintext length | 0 |
+| 3 | seal | Random | fields*, publics*, plaintext length, headers* | Sealer | 0 |
+| 4 | seal_chunk | Sealer | chunk* | sealed length | 0 |
+
+Mode 3 takes the whole object's length. Its fields contain a purpose byte
+(5 or 6), generation and epoch, then deployment, tenant, namespace and
+object, each prefixed by its byte count. All those integers after purpose
+are big-endian u64. Mode 1 appends the three 48-byte commitment digests
+to the same fields in header, recipients, root order. Public keys are
+concatenated 1,568-byte ML-KEM-1024 keys. Proofs contain 48-byte siblings
+from the leaf up. See [HSE1 sealed objects](../../docs/spec/core-crypto.md#hse1-sealed-objects).
+
+Modes 0 and 1 borrow a 64-byte `store_restore` Secret. Modes 0 and 3
+append to the output buffer. Modes 2 and 4 replace the chunk in place
+and update its length. Drop each returned handle with
+`hirsel_core_hostfile_drop(ctx, handle)`. The first authentication failure
+on a chunk ends that Opening. Later calls return Tampered.
+
+Success has zero status, kind and error. KeyError refusals have zero
+status and kind. The error word is 1 Denied, 2 Invalid, 3 Tampered or
+4 Capacity. Only Capacity sets value to requested bytes and written to
+available bytes. Refusals leave output unchanged. Cancellation has status 1.

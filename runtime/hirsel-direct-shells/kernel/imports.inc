@@ -1,3 +1,4 @@
+extern fn hirsel_core_hse1_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_poll_port(ctx: u64, served: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_drop_call(ctx: u64, id: u64) noalloc
 struct Cell { next: u64, family: u64, lock: u64, dir_rights: u64, reserved: Inline[u64,3], closed: u64, id: u64, hand: u64, kind: u64, a: u64, b: u64, boot: u64, length: u64, pending: u64, held: u64 }
