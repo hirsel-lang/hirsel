@@ -1,0 +1,174 @@
+// Qualify the staged, unsigned installer through both trust roots. The shell
+// profile admits only the installer, its PATH probe and the two launchers.
+type Gate {
+    x: Exec,
+    tasks: Tasks,
+    clock: Clock,
+    log: Stdout,
+    work: Dir,
+    release: Dir,
+    staged: Dir,
+    root: String,
+    candidate: String,
+    tag: String,
+}
+
+const PUBLIC: String = "home/.hirsel/bin/hirsel"
+
+const PATH_PROBE: String = ". \"$HOME/.hirsel/env\"; command -v hirsel"
+
+const STAGED: String = "exec \"$HIRSEL_CANDIDATE/bin/hirsel\" --version"
+
+const INSTALLED: String = "exec \"$HOME/.hirsel/bin/hirsel\" --version"
+
+fn target(host: String) -> Result[String, String] {
+    match host {
+        "Linux-x86_64" => Ok("x86_64-unknown-linux-gnu"),
+        "Linux-aarch64" => Ok("aarch64-unknown-linux-gnu"),
+        "Darwin-arm64" => Ok("aarch64-apple-darwin"),
+        _ => Error("unsupported installer host \(host)"),
+    }
+}
+
+fn verify(code: u8, want: u8, err: String) -> Result[(), String] {
+    if code != want {
+        return Error("installer command exited \(code), expected \(want)")
+    }
+    if want == 1 && !string.contains(err, "unauthorized signer") {
+        return Error("the production launcher did not refuse the candidate signer")
+    }
+    Ok(())
+}
+
+fn installed(image: Bytes, actual: Bytes, tag: String, version: String) -> Result[(), String] {
+    if list.is_empty(image) || actual != image {
+        return Error("installed launcher differs from the release image")
+    }
+    let Some(v) = string.strip_prefix(tag, "v") else {
+        return Error("expected a v-prefixed release tag")
+    }
+    let line = match string.split_once(version, "\n") {
+        Some((s, _)) => clone(s),
+        None => clone(version),
+    }
+    if line != "hirsel \(v)" {
+        return Error("unexpected compiler version \(line)")
+    }
+    Ok(())
+}
+
+fn run(
+    g: Gate,
+    words: List[String],
+    env: List[(String, Bytes)],
+    want: u8,
+) -> Result[String, String] waits {
+    let mut args: List[Bytes] = []
+    let mut command = string.new()
+    for word in words {
+        list.push(mut args, clone(string.as_bytes(word)))
+        string.push(mut command, ",")
+        string.push(mut command, std.json.quote(word))
+    }
+    let launch = Launch(
+        program: "shell",
+        args: take args,
+        env: clone(env),
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 600000))
+    let reply = std.exec.output(g.tasks, g.x, launch, bytes 4194304, bytes 4194304, until)
+        ?=> |_| "cannot execute shell \(command)"
+    let Exited(code) = reply.termination else {
+        return Error("shell terminated by signal")
+    }
+    if reply.stdout.truncated || reply.stderr.truncated {
+        return Error("installer output truncated")
+    }
+    let out = string.from_utf8(clone(reply.stdout.data)) ?=> |_| "invalid stdout"
+    let err = string.from_utf8(clone(reply.stderr.data)) ?=> |_| "invalid stderr"
+    stdout.write_line(
+        g
+            .log, "{\"command\":[\"shell\"\(command)],\"exit\":\(code),\"stdout\":\(std.json.quote(out)),\"stderr\":\(std.json.quote(err))}",
+    )
+        ?=> |_| "cannot write installer receipt"
+    verify(code, want, err)?
+    Ok(take out)
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, 134217728) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn qualify(g: Gate, machine: String) -> Result[(), String] waits {
+    let triple = target(machine)?
+    let image = read(g.release, "hirsel-launcher-\(triple)")?
+    let installer = "\(g.candidate)/release/install.sh"
+    let mirror = ("HIRSEL_DOWNLOAD_BASE", clone(string.as_bytes("file://\(g.candidate)/release")))
+    let pin = ("HIRSEL_VERSION", clone(string.as_bytes(g.tag)))
+    let _ = run(g, [clone(installer)], [clone(mirror), clone(pin)], 0)?
+    let actual = read(g.work, PUBLIC)?
+    let home = ("HIRSEL_HOME", clone(string.as_bytes("\(g.root)/home/.hirsel")))
+    let version = run(g, ["-c", STAGED], [take home], 0)?
+    installed(image, actual, g.tag, version)?
+    let found = run(g, ["-c", PATH_PROBE], [], 0)?
+    if string.trim(found) != "\(g.root)/\(PUBLIC)" {
+        return Error("wrong launcher on PATH: \(found)")
+    }
+    let _ = run(g, ["-c", INSTALLED], [("HIRSEL_OFFLINE", b"1")], 1)?
+    let _ = run(g, [clone(installer), "--check"], [clone(mirror), take pin], 0)?
+    let _ = run(g, [take installer, "--uninstall", "--quiesced"], [take mirror], 0)?
+    let Error(NotFound) = std.dir.stat(g.work, PUBLIC) else {
+        return Error("could not confirm launcher removal")
+    }
+    let stat = std.dir.stat(g.staged, "hirsel-install-\(triple)") ?=> |_| "missing staged worker"
+    let File = stat.kind else {
+        return Error("worker is not a regular file")
+    }
+    stdout.write_line(g.log, "\(g.tag) qualified on \(triple) through the launcher.")
+        ?=> |_| "cannot log result"
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    t: Tasks,
+    x: Exec,
+    c: Clock,
+    log: Stdout,
+    err: Stderr,
+    work: Dir,
+    release: Dir,
+    staged: Dir,
+) -> Result[(), Exit] waits {
+    let (
+        Some(root),
+        Some(candidate),
+        Some(tag),
+        Some(machine),
+        None,
+    ) = (args.get(a, 0), args.get(a, 1), args.get(a, 2), args.get(a, 3), args.get(a, 4)) else {
+        return Error(Exit(status: 2))
+    }
+    let g = Gate(
+        x: x,
+        tasks: t,
+        clock: c,
+        log: log,
+        work: work,
+        release: release,
+        staged: staged,
+        root: clone(root),
+        candidate: clone(candidate),
+        tag: clone(tag),
+    )
+    if let Error(m) = qualify(g, machine) {
+        let _ = stderr.write_line(err, m)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
