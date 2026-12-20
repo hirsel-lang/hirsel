@@ -1,0 +1,251 @@
+fn fields(line: String) -> List[String] {
+    let mut at = 0u64
+    let mut row: List[String] = []
+    while let Some((s, next)) = string.next_split(line, at, " ") {
+        at = next
+        if !string.is_empty(s) {
+            list.push(mut row, clone(s))
+        }
+    }
+    take row
+}
+
+fn linux_headers(headers: String, machine: String) -> Result[(), String] {
+    let mut arch = false
+    let mut pie = false
+    let mut stack = false
+    let mut libs: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(headers, at) {
+        at = next
+        let row = fields(line)
+        if list.len(row) < 2 {
+            continue
+        }
+        if row[0] == "Machine:" {
+            arch = string.contains(line, machine)
+        }
+        if row[0] == "Type:" {
+            pie = row[1] == "DYN"
+        }
+        if row[0] == "GNU_STACK" {
+            stack = list.len(row) >= 7 && row[6] == "RW"
+        }
+        if string.contains(line, "NEEDED") {
+            list.push(mut libs, clone(row[list.len(row) - 1]))
+        }
+    }
+    check(
+        arch
+            && pie
+            && stack
+            && string.contains(headers, "INTERP")
+            && string.contains(headers, "GNU_RELRO")
+            && !string.contains(
+                headers,
+                "TEXTREL",
+            ), "expected \(machine) PIE with interpreter, RW stack, RELRO and no text relocations",
+    )?
+    check(libs == ["[libc.so.6]"], "expected only libc.so.6")
+}
+
+fn darwin_headers(headers: String) -> Result[(), String] {
+    let mut arch = false
+    let mut entry = false
+    let mut cmd = string.new()
+    let mut commands: List[String] = []
+    let mut libs: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(headers, at) {
+        at = next
+        let row = fields(line)
+        if list.len(row) < 2 {
+            continue
+        }
+        if row[0] == "MH_MAGIC_64" {
+            arch = row[1] == "ARM64" && list.contains(row, "EXECUTE")
+        }
+        if row[0] == "cmd" {
+            cmd = clone(row[1])
+            list.push(mut commands, clone(cmd))
+        }
+        if row[0] == "name" {
+            list.push(mut libs, "\(cmd) \(row[1])")
+        }
+        if row[0] == "entryoff" {
+            let mut positive = false
+            for b in string.as_bytes(row[1]) {
+                if b < b'0' || b > b'9' {
+                    return Error("invalid Mach-O entry offset")
+                }
+                if b != b'0' {
+                    positive = true
+                }
+            }
+            entry = positive
+        }
+    }
+    for required in ["LC_MAIN", "LC_SYMTAB", "LC_LOAD_DYLIB", "LC_CODE_SIGNATURE"] {
+        check(list.contains(commands, required), "missing \(required)")?
+    }
+    check(
+        arch
+            && entry
+            && libs
+                == ["LC_LOAD_DYLINKER /usr/lib/dyld", "LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib"],
+        "expected ARM64 Mach-O executable with entry, dyld and libSystem",
+    )
+}
+
+fn forbidden(line: String) -> bool {
+    for s in ["__rust_", "rust_eh_personality", ".rlib", "/rustc/"] {
+        if string.contains(line, s) {
+            return true
+        }
+    }
+    let raw = string.as_bytes(line)
+    let mut at = 0u64
+    while at < list.len(raw) && raw[at] == b'_' {
+        at += 1
+    }
+    if at > 0 && at + 1 < list.len(raw) && raw[at] == b'R' && list.contains(b"NCMX", raw[at + 1]) {
+        return true
+    }
+    if let Some(start) = string.find(line, 0, "_ZN") {
+        let mut i = start + 3
+        while let Some(j) = string.find(line, i, "17h") {
+            if j + 20 <= list.len(raw) && raw[j + 19] == b'E' {
+                let mut valid = true
+                for b in list.slice(raw, j + 3, j + 19) {
+                    if !list.contains(b"0123456789abcdef", b) {
+                        valid = false
+                    }
+                }
+                if valid {
+                    return true
+                }
+            }
+            i = j + 3
+        }
+    }
+    let name = string.slice(
+        line,
+        if at > 0 {
+            1
+        } else {
+            0
+        },
+        list.len(raw),
+    )
+    for prefix in ["OPENSSL_", "EVP_", "SSL_", "CRYPTO_", "HMAC_", "curl_", "sqlite3_"] {
+        if string.starts_with(name, prefix) {
+            return true
+        }
+    }
+    for lib in ["libcrypto.", "libssl.", "libcurl.", "libsqlite3."] {
+        if string.contains(line, lib) {
+            for suffix in ["a", "so", "dylib"] {
+                if string.contains(line, "\(lib)\(suffix)") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn scan(data: String, imports: bool) -> Result[u64, String] {
+    let mut count = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(data, at) {
+        at = next
+        let bad = if imports {
+            string.starts_with(line, "hirsel_") || string.starts_with(line, "_hirsel_")
+        } else {
+            forbidden(line)
+        }
+        if bad {
+            return Error("forbidden linkage: \(line)")
+        }
+        count += 1
+    }
+    Ok(count)
+}
+
+fn target_of(h: Driver, dir: String) -> Result[String, String] waits {
+    let target_name = read_text(h.work, "\(dir)/target")?
+    if let Some(name) = string.strip_suffix(target_name, "\n") {
+        return Ok(clone(name))
+    }
+    Ok(take target_name)
+}
+
+fn linkage(h: Driver, dir: String) -> Result[(), String] waits {
+    let image = "\(dir)/hirsel-store-retain"
+    let platform = target_of(h, dir)?
+    tool(h, ".", ["file", clone(image)], "")?
+    tool(h, ".", ["llvm-nm-21", "-j", clone(image)], "\(dir)/symbols")?
+    tool(h, ".", ["llvm-nm-21", "-uj", clone(image)], "\(dir)/imports")?
+    let symbols = read_text(h.work, "\(dir)/symbols")?
+    let headers = "\(dir)/headers"
+    if platform == "darwin-arm64" {
+        tool(h, ".", ["llvm-objdump-21", "--macho", "--private-headers", clone(image)], headers)?
+        darwin_headers(read_text(h.work, headers)?)?
+        for s in ["_main", "_slot_hirsel_core_os_run"] {
+            check(string.contains("\n\(symbols)\n", "\n\(s)\n"), "missing \(s)")?
+        }
+    } else if platform == "linux-x86_64" || platform == "linux-arm64" {
+        tool(h, ".", ["readelf", "-Whld", clone(image)], headers)?
+        linux_headers(
+            read_text(h.work, headers)?,
+            if platform == "linux-arm64" {
+                "AArch64"
+            } else {
+                "X86-64"
+            },
+        )?
+        tool(h, ".", ["readelf", "-p", ".hirsel_task_abi", clone(image)], "\(dir)/abi")?
+        let abi = read_text(h.work, "\(dir)/abi")?
+        let mut live = false
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(abi, at) {
+            at = next
+            if let Some((_, rest)) = string.split_once(line, "hirsel-direct-") {
+                if string.contains(rest, " linux-lp64 live") {
+                    live = true
+                }
+            }
+        }
+        check(
+            live && string.contains("\n\(symbols)\n", "\nhirsel_core_os_run\n"),
+            "missing Direct live ABI or entry",
+        )?
+    } else {
+        return Error("unknown target")
+    }
+    let imports = scan(read_text(h.work, "\(dir)/imports")?, true)?
+    tool(h, ".", ["strings", "-a", clone(image)], "\(dir)/strings")?
+    let _ = scan(read_text(h.work, "\(dir)/strings")?, false)?
+    let mut count = 0u64
+    for b in string.as_bytes(symbols) {
+        if b == b'\n' {
+            count += 1
+        }
+    }
+    let _ = stderr.write_line(
+        h.log, "\(platform) linkage passed, \(count) symbols, \(imports) imports",
+    )
+    Ok(())
+}
+
+fn inspect(h: Driver, first: String, second: String) -> Result[(), String] waits {
+    let platform = target_of(h, first)?
+    check(platform == target_of(h, second)?, "target mismatch")?
+    let a = load(h.work, "\(first)/hirsel-store-retain")?
+    let b = load(h.work, "\(second)/hirsel-store-retain")?
+    check(a == b, "receiver images differ")?
+    let _ = stderr.write_line(
+        h.log, "\(platform) byte-identical \(std.sha256.hex(a)) \(std.sha256.hex(b))",
+    )
+    linkage(h, first)
+}

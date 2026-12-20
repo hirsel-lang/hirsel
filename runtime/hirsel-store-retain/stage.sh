@@ -23,13 +23,24 @@ sed -i '/("store-publication.hirsel"/a\        ("rows.hirsel", "store"),
     /^    dependencies: \[/a\        ("admission", Path(package: "local/hirsel_code_admission", major: 0, path: "../hirsel-code-admission", authority: [Stdin, Stderr, Args])),
 ' store/hirsel.hcfg
 cp "$here/tests/request.hirsel" hirsel-code-admission/tests/
-cp "$here/request.hirsel" hirsel-code-admission/
+cp "$here"/{request,record}.hirsel hirsel-code-admission/
 printf 'const INSTALLED_COMPILER: String = "%s"\nconst INSTALLED_CHECKER: String = "%s"\n' "$compiler" "$checker" >hirsel-code-admission/installation.hirsel
-sed -i '/("publication.hirsel"/a\        ("request.hirsel", "publication"),\n        ("installation.hirsel", "publication"),
+sed -i '/("publication.hirsel"/a\        ("request.hirsel", "publication"),\n        ("installation.hirsel", "publication"),\n        ("record.hirsel", "publication"),
     /("tests\/publication.hirsel"/a\            ("tests/request.hirsel", "publication"),
 ' hirsel-code-admission/hirsel.hcfg
 cp "$engine"/{module,code,operators}.hirsel hirsel-code-admission/
 cp "$here/engine.hirsel" hirsel-code-admission/
 sed -i '/("publication.hirsel"/a\        ("module.hirsel", "target_engine"),\n        ("code.hirsel", "target_engine"),\n        ("operators.hirsel", "target_engine"),\n        ("engine.hirsel", "target_engine"),
 ' hirsel-code-admission/hirsel.hcfg
-"$here/registration.sh" "$installation"
+if [[ -z $installation ]]; then
+    cat "$here/empty.hirsel" >>hirsel-code-admission/installation.hirsel
+else
+    prepared=$(realpath -e "$installation/core-packages/prepared")
+    cp "$here/installed.hirsel" hirsel-code-admission/
+    driver=$(mktemp -d)
+    trap 'rm -rf -- "$driver"' EXIT
+    cp -R "$here/driver" "$driver/"
+    (cd "$driver" && "${HIRSEL:-hirsel}" build driver --frozen --dir . --grant "ReadOnlyDir=$installation" \
+        --grant Stdin --grant Stdout --grant Stderr --grant Args -o register)
+    "$driver/register" register "$prepared"
+fi

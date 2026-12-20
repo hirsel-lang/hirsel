@@ -1,0 +1,237 @@
+type Suite {
+    host: Driver,
+    dir: String,
+    db_root: Dir,
+    retain: List[Bytes],
+    client: List[Bytes],
+    compiler: String,
+    checker: String,
+}
+
+type Reply {
+    data: Bytes,
+    diagnostic: String
+}
+
+fn suite(h: Driver, a: List[String]) -> Result[Suite, String] waits {
+    let registered = a[0] == "registered"
+    let path = if registered {
+        clone(a[6])
+    } else {
+        clone(a[5])
+    }
+    mkdir(h.work, path)?
+    let d = std.dir.narrow(h.work, path) ?=> |_| "cannot open \(path)"
+    mkdir(d, "db")?
+    mkdir(d, "cwd")?
+    let mut runner: List[Bytes] = []
+    if !registered {
+        runner = words(list.slice(a, 6, list.len(a)))
+    }
+    let mut helper = clone(runner)
+    list.push(mut helper, clone(string.as_bytes(a[1])))
+    list.push(mut runner, clone(string.as_bytes(a[2])))
+    Ok(Suite(
+        host: h,
+        dir: take path,
+        db_root: d,
+        retain: take helper,
+        client: take runner,
+        compiler: clone(a[3]),
+        checker: clone(a[4]),
+    ))
+}
+
+fn empty_dir(s: Suite, path: String) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(s.db_root, mut entries, Some(clone(path))) ?=> |_| "cannot list \(path)"
+    check(list.is_empty(entries), "expected empty \(path)")
+}
+
+fn diagnostic_line(text_in: String, expected: String, prefix: bool) -> bool {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text_in, at) {
+        if line == expected || (prefix && string.starts_with(line, expected)) {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+fn expect(
+    s: Suite,
+    name: String,
+    status: u8,
+    client: bool,
+    directory: String,
+    arguments: List[Bytes],
+    data: Bytes,
+) -> Result[Reply, String] waits {
+    let mut cmd = if client {
+        clone(s.client)
+    } else {
+        clone(s.retain)
+    }
+    for arg in arguments {
+        list.push(mut cmd, clone(arg))
+    }
+    let fd = if directory == "" {
+        ""
+    } else {
+        "\(s.dir)/\(directory)"
+    }
+    save(s.db_root, "input", data)?
+    let code = invoke(
+        s.host, "\(s.dir)/cwd", "\(s.dir)/input", "\(s.dir)/answer", "\(s.dir)/diagnostic",
+        fd,
+        cmd,
+    )?
+    let answer = load(s.db_root, "answer")?
+    let diagnostic = read_text(s.db_root, "diagnostic")?
+    let _ = stderr.write_line(
+        s.host.log, "\(name) exit=\(code) bytes=\(list.len(answer)) \(diagnostic)",
+    )
+    check(code == status, "\(name) expected exit \(status)")?
+    if code != 0 {
+        check(list.is_empty(answer), "\(name) wrote an answer on failure")?
+    }
+    if status == 65 && name != "bad-hold" {
+        check(diagnostic_line(diagnostic, "CAC-2: ", true), "\(name) missing admission diagnostic")?
+    }
+    Ok(Reply(data: take answer, diagnostic: take diagnostic))
+}
+
+fn fixture(s: Suite, directory: String, args_in: List[String]) -> Result[Bytes, String] waits {
+    let reply = expect(s, args_in[0], 0, true, directory, words(args_in), b"")?
+    check(list.len(reply.data) >= 42, "short fixture")?
+    let Reply(data: take data, diagnostic: _) = take reply
+    Ok(take data)
+}
+
+fn root_hex(frame: Bytes) -> String {
+    std.hex.encode(list.slice(frame, 10, 42))
+}
+
+fn operands(s: Suite, kind: String, frame: Bytes) -> List[Bytes] {
+    words([
+        clone(s.compiler),
+        clone(s.checker),
+        clone(kind),
+        root_hex(frame),
+        "268435456",
+        "1",
+        "16777216",
+        "65536",
+        "67108864",
+        "67108864",
+        "65536",
+        "262144",
+        "256",
+    ])
+}
+
+fn registered(s: Suite, pin: String) -> Result[(), String] waits {
+    let frame = fixture(s, "db", ["prepared", clone(pin)])?
+    let mut launch = operands(s, "3", frame)
+    for budget in [b"1048576", b"536870912"] {
+        launch[9] = clone(budget)
+        let r = expect(s, "registered", 65, false, "db", launch, frame)?
+        empty_dir(s, "db")?
+        if budget == b"1048576" {
+            check(
+                diagnostic_line(r.diagnostic, "CAC-2: Limit(DecodeBytes,", true),
+                "missing decode byte refusal",
+            )?
+        } else {
+            check(
+                diagnostic_line(r.diagnostic, "CAC-2: Binding(unused prepared library)", false),
+                "expected unused prepared library",
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn library_frame(source: Dir) -> Result[Bytes, String] waits {
+    let src = read_text(source, "compiler/hirsel-code-admission/tests/publication.hirsel")?
+    let Some(
+        (_, rest),
+    ) = string.split_once(src, "fn publication_library_retains_only_expanded_content(") else {
+        return Error("missing library law")
+    }
+    let Some((_, bytes_in)) = string.split_once(rest, "b\"") else {
+        return Error("missing library fixture")
+    }
+    let Some((literal, _)) = string.split_once(bytes_in, "\"") else {
+        return Error("unterminated library fixture")
+    }
+    let mut digits = string.new()
+    string.push_replaced(mut digits, literal, "\\x", "")
+    let data = std.hex.decode_string(digits) ?=> |_| "expected hex escapes in library fixture"
+    check(list.len(data) == 206, "wrong library frame length")?
+    Ok(take data)
+}
+
+fn refusals(
+    s: Suite,
+    recipe: Bytes,
+    library: Bytes,
+    launch: List[Bytes],
+) -> Result[(), String] waits {
+    let truncated = list.slice(recipe, 0, list.len(recipe) - 1)
+    let mut extra = clone(recipe)
+    list.push(mut extra, b'x')
+    let mut corrupt = clone(recipe)
+    corrupt[90] = 255
+    save(s.db_root, "recipe", recipe)?
+    let _ = expect(s, "absent-dir-before-usage", 103, false, "", [b"--help"], b"")?
+    let _ = expect(s, "absent-dir-before-frame", 103, false, "", launch, truncated)?
+    let _ = expect(s, "regular-file-before-frame", 103, false, "recipe", launch, truncated)?
+    let usage = expect(s, "usage", 64, false, "empty", [b"--help"], b"")?
+    check(
+        diagnostic_line(usage.diagnostic, "invalid Store retain launch arguments", false),
+        "usage diagnostic",
+    )?
+    let _ = expect(s, "invalid-utf8", 64, false, "empty", [b"\xff"], b"")?
+    for i in 0u64 .. 13 {
+        let mut bad = clone(launch)
+        bad[i] = b"18446744073709551616"
+        let _ = expect(s, "operand-\(i)", 64, false, "empty", bad, recipe)?
+    }
+    for i in [0u64, 1, 3] {
+        let mut bad = clone(launch)
+        bad[i] = string.into_bytes(root_hex(library))
+        let _ = expect(s, "identity-\(i)", 65, false, "empty", bad, recipe)?
+    }
+    let _ = expect(s, "frame-truncated", 65, false, "empty", launch, truncated)?
+    let _ = expect(s, "frame-extra", 65, false, "empty", launch, extra)?
+    let _ = expect(s, "frame-corrupt", 65, false, "empty", launch, corrupt)?
+    let _ = expect(s, "frame-library", 65, false, "empty", launch, library)?
+    let _ = expect(s, "frame-empty", 65, false, "empty", launch, b"")?
+    for i in [2u64, 6, 7, 8, 9, 10, 12] {
+        let mut bad = clone(launch)
+        bad[i] = b"0"
+        let _ = expect(s, "kind-or-limit-\(i)", 65, false, "empty", bad, recipe)?
+    }
+    let linked = fixture(s, "empty", ["chain"])?
+    let mut chain = operands(s, "3", linked)
+    chain[11] = b"0"
+    let edge = expect(s, "edge-limit", 65, false, "empty", chain, linked)?
+    check(string.contains(edge.diagnostic, "Limit(Edges,"), "expected edge limit")?
+    let unregistered = fixture(s, "empty", ["prepared", root_hex(library)])?
+    let missing = expect(
+        s,
+        "unregistered-digest",
+        65,
+        false,
+        "empty",
+        operands(s, "3", unregistered),
+        unregistered,
+    )?
+    check(
+        string.contains(missing.diagnostic, "Binding(prepared library digest)"),
+        "missing digest diagnostic",
+    )?
+    empty_dir(s, "empty")
+}

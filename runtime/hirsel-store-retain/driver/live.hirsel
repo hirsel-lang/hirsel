@@ -1,0 +1,156 @@
+fn hold(
+    s: Suite,
+    name: String,
+    db: String,
+    launch: List[Bytes],
+    frame: Bytes,
+) -> Result[Bytes, String] waits {
+    let reply = expect(s, name, 0, false, db, launch, frame)?
+    check(list.len(reply.data) == 24 && string.is_empty(reply.diagnostic), "invalid hold \(name)")?
+    save(s.db_root, name, reply.data)?
+    let Reply(data: take data, diagnostic: _) = take reply
+    Ok(take data)
+}
+
+fn version(hold_bytes: Bytes) -> u64 {
+    list.word_le(hold_bytes, 16)
+}
+
+fn client(
+    s: Suite,
+    name: String,
+    db: String,
+    op: Bytes,
+    pin: Bytes,
+    status: u8,
+) -> Result[Bytes, String] waits {
+    let reply = expect(s, name, status, true, db, [clone(op)], pin)?
+    let Reply(data: take data, diagnostic: _) = take reply
+    Ok(take data)
+}
+
+fn confinement(s: Suite, launch: List[Bytes], recipe: Bytes) -> Result[(), String] waits {
+    mkdir(s.db_root, "sealed")?
+    save(s.db_root, "outside", b"external file")?
+    tool(s.host, s.dir, ["ln", "-s", "../outside", "sealed/LOCK"], "")?
+    let _ = expect(s, "confined-lock", 1, false, "sealed", launch, recipe)?
+    check(load(s.db_root, "outside")? == b"external file", "receiver changed external file")?
+    tool(s.host, s.dir, ["readlink", "-n", "sealed/LOCK"], "\(s.dir)/target")?
+    check(load(s.db_root, "target")? == b"../outside", "LOCK target changed")?
+    let _ = expect(s, "absent-dir", 103, false, "", launch, recipe)?
+    let _ = expect(s, "regular-file", 103, false, "recipe", launch, recipe)?
+    empty_dir(s, "empty")?
+    empty_dir(s, "cwd")?
+    let mut bad = clone(launch)
+    bad[4] = b"1"
+    let _ = expect(s, "room", 1, false, "small", bad, recipe)?
+    bad = clone(launch)
+    bad[5] = b"0"
+    let _ = expect(s, "absent-store", 1, false, "empty", bad, recipe)?
+    Ok(())
+}
+
+fn integrity(s: Suite, launch: List[Bytes], recipe: Bytes) -> Result[(), String] waits {
+    mkdir(s.db_root, "damaged")?
+    let db = std.dir.narrow(s.db_root, "db") ?=> |_| "cannot open db"
+    let damaged = std.dir.narrow(s.db_root, "damaged") ?=> |_| "cannot open damaged"
+    let mut buf: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 0xffffffffffffffff, bytes: 0xffffffffffffffff)
+    let _ = std.dir.copy_tree(db, damaged, limits, mut buf) ?=> |_| "cannot copy Store"
+    save(damaged, "MANIFEST.a", b"broken")?
+    save(damaged, "MANIFEST.b", b"broken")?
+    let _ = expect(s, "corrupt-manifest", 1, false, "damaged", launch, recipe)?
+    let mut lease = host.open(db, "LOCK", Read) ?=> |_| "cannot open LOCK"
+    let held = host.try_lock(mut lease) ?=> |_| "cannot lock Store"
+    check(held, "Store already locked")?
+    let _ = expect(s, "writer-lease", 75, false, "db", launch, recipe)?
+    host.close(take lease) ?=> |_| "cannot close LOCK"
+    Ok(())
+}
+
+fn shared(s: Suite, launch: List[Bytes], recipe: Bytes) -> Result[(), String] waits {
+    let first = hold(s, "first", "db", launch, recipe)?
+    check(version(first) == 1, "first version")?
+    integrity(s, launch, recipe)?
+    let mut again = clone(launch)
+    again[2] = b"+3"
+    again[5] = b"0"
+    again[11] = b"0"
+    let second = hold(s, "second", "db", again, recipe)?
+    check(
+        list.slice(first, 0, 16) == list.slice(second, 0, 16) && version(second) == 2,
+        "second version",
+    )?
+    let foreign_hold = hold(s, "foreign", "other", launch, recipe)?
+    let _ = client(s, "foreign-store", "db", b"release", foreign_hold, 66)?
+    let _ = client(s, "bad-hold", "db", b"export", list.slice(recipe, 0, list.len(recipe) - 1), 65)?
+    let _ = client(s, "release-first", "db", b"release", first, 0)?
+    let _ = client(s, "released", "db", b"export", first, 66)?
+    let _ = client(s, "double-release", "db", b"release", first, 66)?
+    check(
+        client(s, "shared-member", "db", b"export", second, 0)? == recipe,
+        "shared export changed",
+    )?
+    let _ = client(s, "release-second", "db", b"release", second, 0)?
+    let _ = client(s, "collected", "db", b"collected", second, 0)?
+    let _ = client(s, "last-released", "db", b"export", second, 66)?
+    Ok(())
+}
+
+fn expanded_library(s: Suite, library: Bytes) -> Result[(), String] waits {
+    let launch = operands(s, "6", library)
+    let expanded = hold(s, "expanded", "db", launch, library)?
+    let canonical = client(s, "canonical", "db", b"export", expanded, 0)?
+    check(
+        list.len(canonical) > 42
+            && list.slice(library, 0, 42) == list.slice(canonical, 0, 42)
+            && canonical[42] == 1,
+        "noncanonical library export",
+    )?
+    save(s.db_root, "canonical", canonical)?
+    let repinned = hold(s, "repinned", "db", launch, canonical)?
+    check(client(s, "reexport", "db", b"export", repinned, 0)? == canonical, "reexport changed")?
+    for name in ["expanded", "repinned"] {
+        let _ = client(s, "release-\(name)", "db", b"release", load(s.db_root, name)?, 0)?
+    }
+    let _ = client(s, "library-collected", "db", b"collected", repinned, 0)?
+    Ok(())
+}
+
+fn lost_ack(s: Suite, launch: List[Bytes], recipe: Bytes) -> Result[(), String] waits {
+    let mut cmd = clone(s.retain)
+    for arg in launch {
+        list.push(mut cmd, clone(arg))
+    }
+    let code = invoke(s.host, s.dir, "\(s.dir)/recipe", "/dev/full", "", "\(s.dir)/other", cmd)?
+    check(code == 74, "lost acknowledgement returned \(code)")?
+    let retry = hold(s, "retry", "other", launch, recipe)?
+    check(version(retry) == 3, "retry version")?
+    let mut lost = clone(retry)
+    lost[16] = 2
+    save(s.db_root, "lost", lost)?
+    check(
+        client(s, "durable-after-lost-ack", "other", b"export", lost, 0)? == recipe,
+        "lost publication",
+    )?
+    for name in ["foreign", "lost", "retry"] {
+        let _ = client(s, "release-\(name)", "other", b"release", load(s.db_root, name)?, 0)?
+    }
+    let _ = client(s, "retry-collected", "other", b"collected", retry, 0)?
+    Ok(())
+}
+
+fn live(s: Suite) -> Result[(), String] waits {
+    for name in ["other", "empty", "small"] {
+        mkdir(s.db_root, name)?
+    }
+    let library = library_frame(s.host.source)?
+    let recipe = fixture(s, "empty", ["recipe"])?
+    check(list.len(recipe) > 90, "short recipe")?
+    let launch = operands(s, "3", recipe)
+    refusals(s, recipe, library, launch)?
+    confinement(s, launch, recipe)?
+    shared(s, launch, recipe)?
+    expanded_library(s, library)?
+    lost_ack(s, launch, recipe)
+}
