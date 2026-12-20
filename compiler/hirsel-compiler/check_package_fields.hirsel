@@ -132,9 +132,13 @@ fn cfg_fields(doc: source.hcfg.Document, id: source.hcfg.NodeId, allowed: List[S
 }
 
 fn cfg_document(take data: Bytes, kind: String, allowed: List[String]) -> Result[source.hcfg.Document, String] {
+    policy_document(take data, "pkg_v1", kind, allowed)
+}
+
+fn policy_document(take data: Bytes, schema: String, kind: String, allowed: List[String]) -> Result[source.hcfg.Document, String] {
     let Ok(take doc) = source.hcfg.read(take data, source.hcfg.limits()) else { return Error("invalid HCFG") }
     let root = source.hcfg.root()
-    if !cfg_is(doc, root, source.hcfg.ROOT, "pkg_v1") { return Error("expected pkg_v1") }
+    if !cfg_is(doc, root, source.hcfg.ROOT, schema) { return Error("expected \(schema)") }
     let mut left = 2u32
     let mut i: u64 = int.widen(source.hcfg.node(doc, root).token.index)
     while left > 0 {
@@ -142,7 +146,7 @@ fn cfg_document(take data: Bytes, kind: String, allowed: List[String]) -> Result
         let t = doc.tokens[i]
         if t.kind != source.lex.COMMENT && t.kind != source.lex.DOC { left -= 1 }
     }
-    if !source.lex.spelled(doc.source, doc.tokens[i].span, kind) { return Error("expected pkg_v1.\(kind)") }
+    if !source.lex.spelled(doc.source, doc.tokens[i].span, kind) { return Error("expected \(schema).\(kind)") }
     if !list.is_empty(allowed) { cfg_fields(doc, root, allowed)? }
     Ok(take doc)
 }
@@ -989,4 +993,110 @@ pub fn member_metadata(
     project_dependencies(mut edges, row.test_edges, true)
     Ok(MemberMetadata(name: clone(row.name), version: clone(row.version), id: clone(row.id),
         edges: take edges, test_paths: take paths, test_span: span))
+}
+
+pub type ExecProfile {
+    name: String,
+    image: String,
+    pin: Bytes,
+    argv0: String,
+    forms: List[List[(u64, String)]],
+    env: List[(String, Option[String])],
+    dirs: List[(String, String)]
+}
+
+fn exec_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[String, String] {
+    let s = cfg_text(doc, id)?
+    for b in string.as_bytes(s) { if b == 0 { return Error("NUL in Exec policy") } }
+    Ok(take s)
+}
+
+fn exec_profile(doc: source.hcfg.Document, name: String, id: source.hcfg.NodeId) -> Result[ExecProfile, String] {
+    if !cfg_is(doc, id, source.hcfg.CALL, "Profile") { return Error("expected Profile") }
+    cfg_fields(doc, id, ["image", "sha256", "argv0", "args", "env", "dirs", "installed", "terminal"])?
+    for key in ["installed", "terminal"] {
+        if let Some(v) = cfg_given(doc, id, key)? {
+            if cfg_bool(doc, v)? { return Error("unsupported Exec profile: \(key)") }
+        }
+    }
+    let image = exec_text(doc, cfg_get(doc, id, "image")?)?
+    if !string.starts_with(image, "/") { return Error("Exec image must be absolute") }
+    let hash_text = exec_text(doc, cfg_get(doc, id, "sha256")?)?
+    let hash = string.as_bytes(hash_text)
+    if !valid_sha256_root("sha256:\(hash_text)") { return Error("expected Exec image SHA-256") }
+    let mut pin: Bytes = []
+    for i in 0u64 .. 32 {
+        let Some(hi) = int.ascii_digit(hash[i * 2], 16) else { return Error("invalid Exec image SHA-256") }
+        let Some(lo) = int.ascii_digit(hash[i * 2 + 1], 16) else { return Error("invalid Exec image SHA-256") }
+        list.push(mut pin, int.narrow(hi * 16 + lo))
+    }
+    let argv0 = exec_text(doc, cfg_get(doc, id, "argv0")?)?
+    let args = cfg_get(doc, id, "args")?
+    if source.hcfg.node(doc, args).kind != source.hcfg.LIST { return Error("expected Exec argument forms") }
+    let mut forms: List[List[(u64, String)]] = []
+    for i in 0u32 .. source.hcfg.node(doc, args).count {
+        let form = source.hcfg.child(doc, args, i)
+        let n = source.hcfg.node(doc, form)
+        if n.kind != source.hcfg.LIST { return Error("expected Exec argument form") }
+        let mut tokens: List[(u64, String)] = []
+        for j in 0u32 .. n.count {
+            let item = source.hcfg.child(doc, form, j)
+            if cfg_is(doc, item, source.hcfg.NAME, "Any") {
+                list.push(mut tokens, (1u64, ""))
+            } else if cfg_is(doc, item, source.hcfg.NAME, "Rest") && j + 1 == n.count {
+                list.push(mut tokens, (2u64, ""))
+            } else if cfg_is(doc, item, source.hcfg.CALL, "Lit") && source.hcfg.node(doc, item).count == 1 {
+                list.push(mut tokens, (0u64, exec_text(doc, source.hcfg.child(doc, item, 0))?))
+            } else { return Error("invalid Exec argument token") }
+        }
+        list.push(mut forms, take tokens)
+    }
+    let mut env: List[(String, Option[String])] = []
+    for (key, v) in cfg_pairs_of(doc, cfg_get(doc, id, "env")?, "env")? {
+        if string.is_empty(key) || string.contains(key, "=") { return Error("invalid Exec environment key") }
+        for b in string.as_bytes(key) { if b == 0 { return Error("invalid Exec environment key") } }
+        if cfg_is(doc, v, source.hcfg.NAME, "Caller") {
+            list.push(mut env, (clone(key), None))
+        } else if cfg_is(doc, v, source.hcfg.CALL, "Fixed") && source.hcfg.node(doc, v).count == 1 {
+            list.push(mut env, (clone(key), Some(exec_text(doc, source.hcfg.child(doc, v, 0))?)))
+        } else { return Error("invalid Exec environment rule") }
+    }
+    let mut dirs: List[(String, String)] = []
+    for (label, v) in cfg_pairs_of(doc, cfg_get(doc, id, "dirs")?, "dirs")? {
+        let path = exec_text(doc, v)?
+        if !string.starts_with(path, "/") || string.is_empty(label) || string.contains(label, ",") { return Error("invalid Exec directory") }
+        for b in string.as_bytes(label) { if b == 0 { return Error("invalid Exec directory label") } }
+        list.push(mut dirs, (clone(label), take path))
+    }
+    if list.is_empty(dirs) { return Error("missing Exec directory") }
+    Ok(ExecProfile(name: clone(name), image: take image, pin: take pin, argv0: take argv0,
+        forms: take forms, env: take env, dirs: take dirs))
+}
+
+pub fn exec_profiles(take data: Bytes, names: String) -> Result[List[ExecProfile], String] {
+    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles", "install"])?
+    if cfg_option(doc, source.hcfg.root(), "install")? != None { return Error("installed Exec policy unsupported") }
+    let mut available: Map[String, ExecProfile] = map.new()
+    for (name, entry) in cfg_pairs(doc, "profiles")? {
+        if string.is_empty(name) || string.contains(name, ",") { return Error("invalid Exec profile name") }
+        for b in string.as_bytes(name) { if b == 0 { return Error("invalid Exec profile name") } }
+        let profile = exec_profile(doc, name, entry)?
+        let _ = map.insert(mut available, clone(name), take profile)
+    }
+    let mut selected: List[String] = []
+    let raw = string.as_bytes(names)
+    let mut start = 0u64
+    for end in 0u64 .. list.len(raw) + 1 {
+        if end != list.len(raw) && raw[end] != b',' { continue }
+        if start == end { return Error("empty Exec profile name") }
+        list.push(mut selected, clone(string.slice(names, start, end)))
+        start = end + 1
+    }
+    list.sort_ordered(mut selected)
+    let mut profiles: List[ExecProfile] = []
+    for name in selected {
+        let Some(take p) = map.remove(mut available, name) else { return Error("missing or duplicate Exec profile \(name)") }
+        list.push(mut profiles, take p)
+    }
+    Ok(take profiles)
 }

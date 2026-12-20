@@ -10,7 +10,7 @@ type Fixture {
 
 type Goal =
     Check(bool, Option[String])
-    | Build(String, bool)
+    | Build(String, bool, Dir, List[String], Option[String])
     | Workspace(bool, Option[String])
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
     | InvalidTest(String, bool, bool)
@@ -375,7 +375,7 @@ fn member(request: parse.Request) -> Option[String] {
     Some(take name)
 }
 
-fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
+fn goal(cwd: Dir, commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let name = view commands[request.command].name
     if name == "run" {
         for option in request.options {
@@ -421,11 +421,20 @@ fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
     let mut output = "program"
+    let mut grants: List[String] = []
+    let mut entry: Option[String] = None
     let mut json = false
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
         if flag == "--json" {
             json = true
+        } else if flag == "--entry" {
+            if entry != None { return None }
+            let Some(value) = option.value else { return None }
+            entry = Some(clone(value))
+        } else if flag == "--dir" || flag == "--grant" {
+            let Some(value) = option.value else { return None }
+            list.push(mut grants, if flag == "--dir" { "Dir=\(value)" } else { clone(value) })
         } else if flag == "-o" {
             let Some(path) = option.value else { return None }
             output = clone(path)
@@ -445,7 +454,7 @@ fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
             return None
         }
     }
-    Some(Build(take output, json))
+    Some(Build(take output, json, cwd, take grants, take entry))
 }
 
 fn valid_fixture_name(name: String) -> bool {
@@ -927,7 +936,7 @@ fn compile(
     goal: Goal,
 ) -> Served waits {
     let pkg_json = match goal {
-        Check(json, _) | Build(_, json) => json,
+        Check(json, _) | Build(_, json, ..) => json,
         _ => false,
     }
     let check_mode = match goal {
@@ -939,11 +948,11 @@ fn compile(
         _ => None,
     }
     let pkg_cmd = match goal {
-        Build(_, _) => "build",
+        Build(..) => "build",
         _ => "check",
     }
     let pkg_contract = match goal {
-        Build(_, _) => "execute",
+        Build(..) => "execute",
         _ => "read",
     }
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
@@ -965,7 +974,7 @@ fn compile(
             take o
         }),
     }
-    let target = if let Build(_, _) = goal {
+    let target = if let Build(_, _, cwd, specs, entry) = view goal {
         let shell = match toolchain(t, "shell") {
             Ok(take b) => take b,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
@@ -974,13 +983,16 @@ fn compile(
             Ok(take s) => take s,
             Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
         }
-        driver_call.BuildMember(shell: take shell, descriptor: take descriptor)
+        match driver_call.build_target(cwd, t, specs, entry, take shell, take descriptor) {
+            Ok(take target) => take target,
+            Error(why) => return Shown(format_goal_output(goal, failed(why))),
+        }
     } else { driver_call.CheckMember }
     let mut cache = driver_call.watch_check_cache()
     let outcome = driver_call.compile_package(
         mut cache, name, planned.capture, library, take target,
     )
-    if let Build(path, _) = goal {
+    if let Build(path, _, ..) = goal {
         return match take outcome {
             Accepted(take counts, take image) => {
                 if list.is_empty(image) {
@@ -1085,7 +1097,7 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend, pkg_store: Option[String]) 
 fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
     match chosen {
         Check(true, _) | Workspace(true, _) => json_from_output("check", "read", take o),
-        Build(_, true) => json_from_output("build", "execute", take o),
+        Build(_, true, ..) => json_from_output("build", "execute", take o),
         Tested(_, _, _, _, true, _, _, _) => json_test_from_output(take o, "execute"),
         _ => take o,
     }
@@ -1195,7 +1207,7 @@ pub fn serve(
     mut held: List[driver_call.HeldFixture],
 ) -> Served waits {
     let name = clone(commands[request.command].name)
-    let Some(chosen) = goal(commands, request) else { return Shown(render.unserved(name)) }
+    let Some(chosen) = goal(d, commands, request) else { return Shown(render.unserved(name)) }
     if let InvalidTest(msg, listed, json) = view chosen {
         if json {
             let contract = if listed { "read" } else { "execute" }
@@ -1208,7 +1220,7 @@ pub fn serve(
             let message = "package path \(given) escapes the workspace"
             match chosen {
                 Check(true, _) | Workspace(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
-                Build(_, true) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
+                Build(_, true, ..) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Tested(_, _, _, _, true, _, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
             }
@@ -1288,12 +1300,12 @@ pub fn serve(
                 if list.is_empty(names) { return compile(d, t, e, ".", chosen) }
                 return Shown(json_workspace_root_refusal("check", "read", names))
             },
-            Build(path, true) => {
+            Build(_, true, ..) => {
                 let names = match members(d, mut diagnostic) {
                     Ok(take n) => take n,
                     Error(take o) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),
                 }
-                if list.is_empty(names) { return compile(d, t, e, ".", Build(clone(path), true)) }
+                if list.is_empty(names) { return compile(d, t, e, ".", chosen) }
                 return Shown(json_workspace_root_refusal("build", "execute", names))
             },
             _ => (),
@@ -1328,7 +1340,7 @@ pub fn serve(
                             }
                             return Shown(json_workspace_root_refusal("check", "read", names))
                         },
-                        Build(_, true) => {
+                        Build(_, true, ..) => {
                             let names = match members(sub_dir, mut diagnostic) {
                                 Ok(take n) => take n,
                                 Error(take o) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),

@@ -336,7 +336,7 @@
     add rdi, 8
     sub ecx, 1
     jne .Ltzero
-    mov QWORD PTR [rsp], 67108864
+    mov [rsp], r13
     mov QWORD PTR [rsp+40], 512
     mov DWORD PTR [rsp+48], 1
     mov DWORD PTR [rsp+52], 2

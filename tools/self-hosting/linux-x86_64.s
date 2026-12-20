@@ -4101,3 +4101,162 @@
 .Lzero_denied:
     mov rax, -13
     finish
+
+.section .text.wall_ms,"ax"
+    sub rsp, 16
+    xor edi, edi
+    mov rsi, rsp
+    mov eax, 228
+    syscall
+    test rax, rax
+    js .Lwall_error
+    mov rax, [rsp+8]
+    xor edx, edx
+    mov ecx, 1000000
+    div rcx
+    mov rcx, [rsp]
+    mov edx, 1000
+    imul rcx, rdx
+    add rax, rcx
+    add rsp, 16
+    finish
+.Lwall_error:
+    add rsp, 16
+    mov edx, 5
+    ret
+
+.section .text.exec_policy,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 144
+    mov rbx, rdi
+    mov rdi, -100
+    mov edx, 0xa0900
+    mov eax, 257
+    syscall
+    test rax, rax
+    js .Lpolicy_failed
+    mov r8, rax
+    mov rdi, rax
+    mov rsi, rsp
+    mov eax, 5
+    syscall
+    test rax, rax
+    js .Lpolicy_close
+    mov edx, [rbp-120]
+    and edx, 0xf000
+    cmp edx, 0x8000
+    jne .Lpolicy_close
+    mov rsi, [rbp-96]
+    xor edi, edi
+    mov edx, 1
+    mov r10d, 2
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Lpolicy_close
+    mov [rbx], rax
+    mov [rbx+8], rsi
+    mov rdi, r8
+    mov eax, 3
+    syscall
+    mov eax, 1
+    leave
+    finish
+.Lpolicy_close:
+    mov rdi, r8
+    mov eax, 3
+    syscall
+.Lpolicy_failed:
+    xor eax, eax
+    leave
+    finish
+
+# Replace each selected path by a private descriptor in a read-only
+# copy of the profile table. The scheduler may already own low descriptors.
+.section .text.exec_bind,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 64
+    mov rbx, [rdi+24]
+    mov rsi, [rdi+32]
+    mov [rbp-8], rsi
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Lbind_error
+    mov [rbp-16], rax
+    mov r15, [rbx+8]
+    mov [rax+8], r15
+    mov rbx, [rbx]
+    lea r9, [rax+24]
+    mov [rax], r9
+    mov r10, r9
+    mov ecx, 56
+    imul rcx, r15
+    add r10, rcx
+.Lbind_profile:
+    mov rax, [rbx]
+    mov [r9], rax
+    mov rsi, [rbx+8]
+    mov rdi, -100
+    mov edx, 0xa0900
+    mov eax, 257
+    syscall
+    cmp rax, 3
+    jl .Lbind_error
+    mov [r9+8], rax
+    .irp off,16,24,32,40
+    mov rax, [rbx+\off]
+    mov [r9+\off], rax
+    .endr
+    mov [r9+48], r10
+    mov rax, [rbx+48]
+    mov r8, [rax+8]
+    mov [r10+8], r8
+    mov rax, [rax]
+    mov [rbp-24], rax
+    lea rax, [r10+24]
+    mov [r10], rax
+    mov r10, rax
+.Lbind_dir:
+    mov rax, [rbp-24]
+    mov rcx, [rax]
+    mov [r10], rcx
+    mov rsi, [rax+8]
+    add rax, 16
+    mov [rbp-24], rax
+    mov rdi, -100
+    mov edx, 0x290000
+    mov eax, 257
+    syscall
+    cmp rax, 3
+    jl .Lbind_error
+    mov [r10+8], rax
+    add r10, 16
+    sub r8, 1
+    jnz .Lbind_dir
+    add rbx, 56
+    add r9, 56
+    sub r15, 1
+    jnz .Lbind_profile
+    mov rdi, [rbp-16]
+    mov rsi, [rbp-8]
+    mov edx, 1
+    mov eax, 10
+    syscall
+    test rax, rax
+    js .Lbind_error
+    mov rax, [rbp-16]
+    leave
+    finish
+.Lbind_error:
+    mov edi, 103
+    mov eax, 231
+    syscall

@@ -26,7 +26,7 @@ fn label(name: String, seen: List[String]) -> bool {
 fn exec_grant(value: String) -> Option[Grant] {
     let mut data: Bytes = list.new()
     let Some(_) = exec_data(mut data, value) else { return None }
-    Some(Grant(kind: types.EXEC, value: clone(value), read_only: false, installed: false))
+    Some(Grant(kind: types.EXEC, value: clone(value), read_only: false, installed: false, policy: None))
 }
 
 fn frozen(mut pool: Bytes, raw: Bytes, count: u64) -> u64 {
@@ -403,3 +403,175 @@ const EXEC_SOURCE: String =
     #|}
     #|
     #|fn exec_release(take plans: List[Plan]) {}
+    #|
+    #|fn exec_approval(image: Bytes, prefix: Bytes, suffix: Bytes, err: Stderr) -> bool waits {
+    #|    let size = list.len(image)
+    #|    if size < 64 || list.word_le::[u32](image, 0) != 0x464c457f
+    #|        || image[4] != 2 || image[5] != 1 || image[6] != 1 { return false }
+    #|    let kind = list.word_le::[u16](image, 16)
+    #|    if (kind != 2 && kind != 3) || list.word_le::[u16](image, 18) != 62
+    #|        || list.word_le::[u16](image, 52) != 64 || list.word_le::[u16](image, 54) != 56 { return false }
+    #|    let entry = list.word_le::[u64](image, 24)
+    #|    let start = list.word_le::[u64](image, 32)
+    #|    let count: u64 = int.widen(list.word_le::[u16](image, 56))
+    #|    if start > size || count > (size - start) / 56 { return false }
+    #|    let mut executable = false
+    #|    let mut interp = 0u64
+    #|    let mut len = 0u64
+    #|    for i in 0u64 .. count {
+    #|        let ph = start + i * 56
+    #|        let tag = list.word_le::[u32](image, ph)
+    #|        let off = list.word_le::[u64](image, ph + 8)
+    #|        let addr = list.word_le::[u64](image, ph + 16)
+    #|        let n = list.word_le::[u64](image, ph + 32)
+    #|        let fits = off <= size && n <= size - off
+    #|        if tag == 1 && image[ph + 4] & 1 != 0 && fits && entry >= addr && entry - addr < n {
+    #|            executable = true
+    #|        }
+    #|        if tag == 3 {
+    #|            if len != 0 || !fits || n < 2 || n > 4096 || image[off + n - 1] != 0 { return false }
+    #|            interp = off
+    #|            len = n - 1
+    #|        }
+    #|    }
+    #|    if !executable { return false }
+    #|    let mut line = clone(prefix)
+    #|    if len == 0 {
+    #|        for b in [110u8, 111u8, 110u8, 101u8] { list.push(mut line, b) }
+    #|    } else {
+    #|        for i in interp .. interp + len {
+    #|            if image[i] == 0 { return false }
+    #|            list.push(mut line, image[i])
+    #|        }
+    #|    }
+    #|    list.append(mut line, suffix)
+    #|    match stderr.write_bytes(err, line) { Ok(_) => true, Error(_) => false }
+    #|}
+
+pub opaque type ExecPolicy {
+    path: String,
+    digest: Bytes,
+    profiles: List[check.ExecProfile],
+}
+
+fn c_path(mut pool: Bytes, path: String) -> u64 {
+    let at = check.STATIC + list.len(pool)
+    list.append(mut pool, string.as_bytes(path))
+    list.push(mut pool, 0)
+    while list.len(pool) % 8 != 0 { list.push(mut pool, 0) }
+    at
+}
+
+// Profile and directory rows carry paths until launch. Only the launcher's
+// private copy receives descriptors. Everything else stays in the frozen pool.
+fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
+    let approval = c_path(mut pool, "--hirsel-exec=\(value)")
+    let file = c_path(mut pool, policy.path)
+    let digest = frozen(mut pool, policy.digest, 32)
+    let suffix = text_data(mut pool, ", policy \(policy_digest(policy.profiles))\n")
+    let mut rows: Bytes = []
+    let mut size = 24u64 + list.len(policy.profiles) * 56
+    for p in policy.profiles {
+        list.put_word_le(mut rows, text_data(mut pool, p.name))
+        list.put_word_le(mut rows, c_path(mut pool, p.image))
+        let mut hex = ""
+        let _ = append_pin_hex(mut hex, p.pin)
+        let prefix = text_data(mut pool, "exec: \(p.name): image \(p.image), sha256 \(hex), interpreter ")
+        list.put_word_le(mut rows, frozen(mut pool, p.pin, 32))
+        list.put_word_le(mut pool, prefix)
+        list.put_word_le(mut pool, suffix)
+        list.put_word_le(mut rows, text_data(mut pool, p.argv0))
+        let mut forms: Bytes = []
+        for form in p.forms {
+            let mut tokens: Bytes = []
+            for token in form {
+                list.put_word_le(mut tokens, token.0)
+                let payload = if token.0 == 0 { text_data(mut pool, token.1) } else { 0u64 }
+                list.put_word_le(mut tokens, payload)
+            }
+            list.put_word_le(mut forms, frozen(mut pool, tokens, list.len(form)))
+        }
+        list.put_word_le(mut rows, frozen(mut pool, forms, list.len(p.forms)))
+        let mut env: Bytes = []
+        for item in p.env {
+            list.put_word_le(mut env, text_data(mut pool, item.0))
+            list.put_word_le(mut env, if option.is_some(item.1) { 1u64 } else { 0u64 })
+            let v = if let Some(fixed) = view item.1 { text_data(mut pool, fixed) } else { 0u64 }
+            list.put_word_le(mut env, v)
+        }
+        list.put_word_le(mut rows, frozen(mut pool, env, list.len(p.env)))
+        let mut dirs: Bytes = []
+        for dir in p.dirs {
+            list.put_word_le(mut dirs, text_data(mut pool, dir.0))
+            list.put_word_le(mut dirs, c_path(mut pool, dir.1))
+        }
+        list.put_word_le(mut rows, frozen(mut pool, dirs, list.len(p.dirs)))
+        size += 24 + list.len(dirs)
+    }
+    let profiles = frozen(mut pool, rows, list.len(policy.profiles))
+    let start = check.STATIC + list.len(pool)
+    for word in [approval, file, digest, profiles, size] { list.put_word_le(mut pool, word) }
+    start
+}
+
+pub fn policy_grant(value: String, take data: Bytes) -> Result[Grant, String] {
+    let Some((path, names)) = string.rsplit_once(value, " ") else { return Error("expected Exec=FILE NAME[,NAME]") }
+    if string.is_empty(path) { return Error("missing Exec policy path") }
+    let digest = standalone.sha256_bytes(data)
+    let profiles = check.exec_profiles(take data, names)?
+    let policy = ExecPolicy(path: clone(path), digest: take digest, profiles: take profiles)
+    Ok(Grant(kind: types.EXEC, value: clone(value), read_only: false, installed: false, policy: Some(take policy)))
+}
+
+fn policy_count(mut data: Bytes, count: u64) {
+    list.put_word_le(mut data, int.narrow::[u64, u32](count))
+}
+
+fn policy_text(mut data: Bytes, text: String) {
+    policy_count(mut data, string.byte_len(text))
+    list.append(mut data, string.as_bytes(text))
+}
+
+fn policy_map(mut data: Bytes, take pairs: List[(String, String)]) {
+    list.sort_ordered(mut pairs)
+    policy_count(mut data, list.len(pairs))
+    for (k, v) in pairs {
+        policy_text(mut data, k)
+        policy_text(mut data, v)
+    }
+}
+
+fn policy_digest(profiles: List[check.ExecProfile]) -> String {
+    let mut data = b"hirsel.exec-policy.v2"
+    policy_count(mut data, list.len(profiles))
+    for p in profiles {
+        policy_text(mut data, p.name)
+        policy_text(mut data, p.image)
+        list.append(mut data, p.pin)
+        policy_text(mut data, p.argv0)
+        policy_count(mut data, list.len(p.forms))
+        for form in p.forms {
+            policy_count(mut data, list.len(form))
+            for (kind, literal) in form {
+                list.push(mut data, int.narrow(kind))
+                if kind == 0 { policy_text(mut data, literal) }
+            }
+        }
+        let mut fixed: List[(String, String)] = []
+        let mut caller: List[String] = []
+        for (key, value) in p.env {
+            if let Some(text) = value {
+                list.push(mut fixed, (clone(key), clone(text)))
+            } else { list.push(mut caller, clone(key)) }
+        }
+        policy_map(mut data, take fixed)
+        list.sort_ordered(mut caller)
+        policy_count(mut data, list.len(caller))
+        for key in caller { policy_text(mut data, key) }
+        policy_map(mut data, clone(p.dirs))
+        list.push(mut data, 0)
+    }
+    let mut hex = ""
+    let _ = append_pin_hex(mut hex, standalone.sha256_bytes(data))
+    hex
+}

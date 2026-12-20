@@ -1,18 +1,37 @@
 const READ_ONLY_DIR: u64 = 4294967296
 
-fn program_args(mut l: Lower, stack: ir.ValueId) -> ir.ValueId {
+fn program_args(mut l: Lower, stack: ir.ValueId, skip: u64, tasks: bool) -> ir.ValueId {
     let args = one(runtime(mut l, "list_new", [], 1, true))
-    let zero = constant(mut l, 0)
+    let first = constant(mut l, skip)
     let head = block(mut l, 1)
     let push = block(mut l, 0)
     let done = block(mut l, 0)
-    jump(mut l, head, [zero])
+    jump(mut l, head, [first])
     l.cur = Some(head)
     let i = params_of(l, head)[0]
-    let text = one(runtime(mut l, "arg_text", [stack, i], 1, true))
-    let present = compare(mut l, ir.Ne, types.U64, text, zero)
-    branch(mut l, present, push, done)
-    l.cur = Some(push)
+    let text = if tasks {
+        let argc = read_word(mut l, stack, 0)
+        let one_v = constant(mut l, 1)
+        let index = wrap(mut l, ir.Add, i, one_v)
+        let more = compare(mut l, ir.Lt, types.U64, index, argc)
+        branch(mut l, more, push, done)
+        l.cur = Some(push)
+        let width = constant(mut l, 8)
+        let offset = wrap(mut l, ir.Mul, index, width)
+        let item = wrap(mut l, ir.Add, stack, offset)
+        let ptr = read_word(mut l, item, 1)
+        let raw = c_string(mut l, ptr)
+        let owned = one(runtime(mut l, "list_new", [], 1, true))
+        append(mut l, owned, raw, packed_list(1))
+        owned
+    } else {
+        let arg = one(runtime(mut l, "arg_text", [stack, i], 1, true))
+        let zero = constant(mut l, 0)
+        let present = compare(mut l, ir.Ne, types.U64, arg, zero)
+        branch(mut l, present, push, done)
+        l.cur = Some(push)
+        arg
+    }
     let slot = reserve_one(mut l, args, packed_list(8))
     store_word(mut l, slot, 0, text)
     let step = constant(mut l, 1)
@@ -48,17 +67,45 @@ pub fn host_entry_with_shift(
     let mut prog = blank()
     prog.static_shift = static_shift
     let mut l = fresh(c, types.UNIT, take prog)
-    let first = block(mut l, 1)
+    let tasks = task_root(c)
+    let first = block(mut l, if tasks { 2 } else { 1 })
     l.cur = Some(first)
     let stack = params_of(l, first)[0]
+    let mut bound_exec: Option[ir.ValueId] = None
+    let mut skip = 0u64
     let mut values: List[List[ir.ValueId]] = list.new()
     for g in grants {
         if g.0 == types.EXEC {
-            let profile = constant(mut l, g.1)
-            let _ = runtime(mut l, "exec_init", [profile], 0, false)
-            let valid = verify_profiles(mut l, profile)
-            let allowed = block(mut l, 0)
+            let binding = constant(mut l, g.1)
             let invalid = block(mut l, 0)
+            let profile = if g.3 {
+                skip = 1
+                let argc = read_word(mut l, stack, 0)
+                let two = constant(mut l, 2)
+                let present = compare(mut l, ir.Ge, types.U64, argc, two)
+                let approve = block(mut l, 0)
+                branch(mut l, present, approve, invalid)
+                l.cur = Some(approve)
+                let arg = read_word(mut l, stack, 2)
+                let required = read_word(mut l, binding, 0)
+                let given = c_string(mut l, arg)
+                let expected = c_string(mut l, required)
+                let same = same_list(mut l, given, expected, 1)
+                let inspect = block(mut l, 0)
+                branch(mut l, same, inspect, invalid)
+                l.cur = Some(inspect)
+                let path = read_word(mut l, binding, 1)
+                let pin = read_word(mut l, binding, 2)
+                let valid = verified_file(mut l, path, pin, None, "exec_policy", false)
+                let bind = block(mut l, 0)
+                branch(mut l, valid, bind, invalid)
+                l.cur = Some(bind)
+                one(runtime(mut l, "exec_bind", [binding], 1, false))
+            } else { binding }
+            bound_exec = Some(profile)
+            let _ = runtime(mut l, "exec_init", [profile], 0, false)
+            let valid = verify_profiles(mut l, profile, g.3)
+            let allowed = block(mut l, 0)
             branch(mut l, valid, allowed, invalid)
             l.cur = Some(invalid)
             let error = constant(mut l, 1)
@@ -72,15 +119,14 @@ pub fn host_entry_with_shift(
         let ty = sig.params[i]
         if types.is_stream(ty) { continue }
         if ty == types.ARGS {
-            list.push(mut values, [program_args(mut l, stack)])
+            list.push(mut values, [program_args(mut l, stack, skip, tasks)])
             continue
         }
         if next >= list.len(grants) || grants[next].0 != ty {
             return Error("entry capability requires a matching grant")
         }
-        // task_root_member supplies the scheduler handle in place of argv.
-        if ty == types.TASKS && task_root(c) {
-            list.push(mut values, [stack])
+        if ty == types.TASKS && tasks {
+            list.push(mut values, [params_of(l, first)[1]])
             next += 1
             continue
         }
@@ -95,7 +141,9 @@ pub fn host_entry_with_shift(
         } else if ty == types.DIR || ty == types.UNIX_CLIENT {
             let rights = constant(mut l, if grants[next].2 { READ_ONLY_DIR } else { 0 })
             one(runtime(mut l, "dir_grant", [text, rights], 1, true))
-        } else if ty == types.EXEC || ty == types.CLOCK || ty == types.RANDOM || ty == types.COMPILER {
+        } else if ty == types.EXEC {
+            option.unwrap(bound_exec)
+        } else if ty == types.CLOCK || ty == types.RANDOM || ty == types.COMPILER {
             text
         } else if ty == types.PROCESS {
             one(runtime(mut l, "process_grant", [], 1, false))
@@ -164,7 +212,7 @@ pub fn test_entry(
         branch(mut l, valid, choose, invalid)
         l.cur = Some(choose)
         let ptr = read_word(mut l, stack, 2)
-        let name = test_selector(mut l, ptr)
+        let name = c_string(mut l, ptr)
         for (row, addr) in c.test_dispatch {
             let expected = constant(mut l, addr)
             let equal = same_list(mut l, name, expected, 1)
@@ -185,7 +233,7 @@ pub fn test_entry(
     assemble(take l, mut p)
 }
 
-fn test_selector(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
+fn c_string(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
     let start = constant(mut l, 0)
     let scan = block(mut l, 1)
     let more = block(mut l, 0)
