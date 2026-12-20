@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(dir=output) as tmp:
     package = native_fixture(compiler, work / 'fixture', corpus, 'store@1/store/chaos_main', [])
     command = [compiler, 'build', package, '--backend', 'direct', '--target', target,
                '--runtime', Path(runtime).resolve(strict=True), '--dir', '.',
-               '--set', 'build.root_limit=1073741824', '--set', 'build.workers=2', '-o', 'chaos']
+               '--set', 'build.root_limit=1073741824', '--set', 'build.workers=1', '-o', 'chaos']
     for grant in ('Clock', 'Random', 'Tasks', 'Stdout', 'Stdin'):
         command.extend(['--grant', grant])
     subprocess.run(command, cwd=work, check=True)
@@ -36,8 +36,12 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   arch=${2:-$(uname -m)}
   compiler=$(realpath -- "${HIRSEL_BIN:-$(command -v hirsel)}")
   kit=$(dirname "$compiler")
-  build_disk_fixture "$output" "$arch-unknown-linux-gnu" "$compiler" \
-    "${HIRSEL_DISK_FAULT_RUNTIME:?supply the target Direct shell with the disk fault provider}"
+  if [[ -z ${HIRSEL_DISK_FAULT_RUNTIME:-} ]]; then
+    source tools/store-chaos/private_faults.sh
+    target=linux-$arch
+    private_fault_runtimes "$compiler" "$output/private" "${target/aarch64/arm64}"
+  fi
+  build_disk_fixture "$output" "$arch-unknown-linux-gnu" "$compiler" "$HIRSEL_DISK_FAULT_RUNTIME"
   mkdir "$output/verifier"
   cp -L "$compiler" "$output/verifier/hirsel"
   cp -RL "$kit"/{toolchain,lib,libexec,runtime} "$output/verifier/"

@@ -5,7 +5,13 @@ cd "$(dirname "$0")/../.."
 source tools/store-chaos/linux_build.sh
 output=$1
 compiler=$(realpath -- "${HIRSEL_BIN:-$(command -v hirsel)}")
-runtime=${HIRSEL_DISK_FAULT_RUNTIME:?supply the Darwin Direct shell with the disk fault provider}
+if [[ -z ${HIRSEL_DISK_FAULT_RUNTIME:-} ]]; then
+  # Without a supplied shell and archive, stage this checkout's private ones in a private kit.
+  source tools/store-chaos/private_faults.sh
+  private_fault_runtimes "$compiler" "$output/private" darwin-arm64
+  compiler=$(private_darwin_kit "$compiler" "$output/private")
+fi
+runtime=$HIRSEL_DISK_FAULT_RUNTIME
 archive=${HIRSEL_DISK_FAULT_ARCHIVE:?supply the Darwin runtime archive for the durability check}
 [[ -s $archive ]] || { echo "missing Darwin archive: $archive" >&2; exit 1; }
 

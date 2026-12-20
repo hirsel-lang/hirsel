@@ -3,8 +3,8 @@
 #
 #   nightly-vopr.sh build BUILT
 #     Stage this checkout's native kit from the pinned seed (or HIRSEL_BIN's
-#     kit), its config exporter and the private W2 crash runtime
-#     (HIRSEL_STORE_CRASH_RUNTIME) in BUILT for every shard.
+#     kit), its config exporter and the private W2 crash runtime (built from
+#     runtime/private-faults unless HIRSEL_STORE_CRASH_RUNTIME names one).
 #   nightly-vopr.sh shard RUN SHARD SHARDS BLOCK BUILT [--law DEFINITION]...
 #     Prepare the shard's laws, replay their earlier reds, run the night's
 #     controls on shard 0, then sweep fresh seeds until HIRSEL_VOPR_MINUTES
@@ -47,7 +47,7 @@ build() {
   built=$(realpath -m -- "$1")
   mkdir -p "$built"
   (
-    local compiler kit exporter
+    local compiler kit exporter faults
     compiler=$(realpath -- "${HIRSEL_BIN:-$(tools/compiler-cycle native)}")
     kit=$(dirname "$compiler")
     [[ -x $compiler && -s $kit/toolchain/shell ]] || {
@@ -60,9 +60,13 @@ build() {
     exporter=$(realpath -- "${HIRSEL_CONFIG_EXPORTER:-$(tools/compiler-cycle config-exporter)}")
     mkdir "$built/config-export"
     cp -L "$exporter" "$built/config-export/hirsel-config-export"
-    if [[ -n ${HIRSEL_STORE_CRASH_RUNTIME:-} ]]; then
-      install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
+    if [[ -z ${HIRSEL_STORE_CRASH_RUNTIME:-} ]]; then
+      faults=$(mktemp -d)
+      trap 'rm -rf -- "$faults"' EXIT
+      source tools/store-chaos/private_faults.sh
+      private_fault_runtimes "$compiler" "$faults" linux-x86_64
     fi
+    install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
   ) 2>&1 | tee "$built/build.log"
 }
 
