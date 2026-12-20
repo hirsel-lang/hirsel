@@ -7,8 +7,7 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
 
 - `llvm-23.lock`: the source archive and compiled assets, with SHA-256 and size
   checks.
-- `install --unpack DIR`: unpack the verified tree without root and print the
-  `LLVM_SYS_231_PREFIX` and loader path that select it. `install --source` prints
+- `install` prints the pinned asset URLs. `install --source` prints
   the build commands for the pinned source. `install --bolt-tools DIR` unpacks
   the verified post-link tools used to build the distribution.
 - `check [--prefix DIR]`: verify the LLVM version, shared library, headers,

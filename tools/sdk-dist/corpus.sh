@@ -12,6 +12,6 @@ revision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["comm
 git archive "$revision" core/core | tar -x -C "$work"
 mkdir "$work/core/tools"
 cp core/tools/*.py "$work/core/tools/"
-ln -s "$PWD"/{Cargo.toml,docs,tools} "$work/"
+ln -s "$PWD"/{docs,tools} "$work/"
 ln -s "$PWD"/core/{programs,std,vendor} "$work/core/"
 python3 -B "$work/core/tools/client_corpus.py" --compiler "$hirsel" --sdk-dist "$cli" --check "$@"
