@@ -8,13 +8,13 @@ shift 2
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-cp -R "$root"/compiler/{hirsel-code-admission,hirsel-read-source,hirsel-source} .
+cp -R "$root"/compiler/{hirsel-code-admission,hirsel-native-archive,hirsel-read-source,hirsel-source} .
 cat > hirsel.hcfg <<'END'
-pkg_v1.Workspace(members: ["hirsel-code-admission", "hirsel-read-source", "hirsel-source"])
+pkg_v1.Workspace(members: ["hirsel-code-admission", "hirsel-native-archive", "hirsel-read-source", "hirsel-source"])
 END
 awk '
     NR <= 3 || /^    \],$/ || /^\)$/ { print; next }
-    /^        \("(hirsel[.]ai\/source@1|local\/hirsel_code_admission@0|local\/hirsel_read_source@0|std@1)",/ { row=1 }
+    /^        \("(hirsel[.]ai\/source@1|local\/hirsel_code_admission@0|local\/hirsel_native_archive@0|local\/hirsel_read_source@0|std@1)",/ { row=1 }
     row { print }
     /^        \)\),$/ { row=0 }
 ' "$root/compiler/hirsel.lock" > hirsel.lock
