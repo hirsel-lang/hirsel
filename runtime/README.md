@@ -201,7 +201,7 @@ steps on the saved perf stack using prof-image, from `crc_reflected` through
 
 [hirsel_rt.h](include/hirsel_rt.h) declares the consumer surface, including
 the TLS pump callback ABI.
-The [Direct TLS test](hirsel-direct-shells/tests/tls.sh) runs both Hirsel peers.
+The [Direct TLS test](tests/driver/tls.hirsel) runs both Hirsel peers.
 The [pump](hirsel-rt-tls/reactor.hirsel) owns one outstanding token per
 stream. It drains pending output, submits sends and receives, retains input
 suffixes and rejects EOF without a TLS close. Keep the stream, socket, spans

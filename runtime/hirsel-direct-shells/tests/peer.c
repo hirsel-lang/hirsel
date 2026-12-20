@@ -18,14 +18,14 @@ static void transfer(int fd, void *p, size_t n, int send_bytes) {
     }
 }
 
-static pid_t start(const char *endpoint, int fd, int other, int server, int hybrid) {
+static pid_t start(char **endpoint, int fd, int other, int server, int hybrid) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
         close(other);
         assert(dup2(fd, 0) == 0 && dup2(fd, 1) == 1);
         close(fd);
-        execl(endpoint, endpoint, (char *)NULL);
+        execvp(endpoint[0], endpoint);
         _exit(127);
     }
     unsigned char mode[] = {server, hybrid};
@@ -34,17 +34,17 @@ static pid_t start(const char *endpoint, int fd, int other, int server, int hybr
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc >= 2);
     for (int hybrid = 0; hybrid <= 1; ++hybrid) {
         int pair[2], status;
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-        pid_t server = start(argv[1], pair[0], pair[1], 1, hybrid);
+        pid_t server = start(argv + 1, pair[0], pair[1], 1, hybrid);
         uint16_t len;
         unsigned char cert[241];
         transfer(pair[1], &len, 2, 0);
         assert(len == sizeof cert);
         transfer(pair[1], cert, len, 0);
-        pid_t client = start(argv[1], pair[1], pair[0], 0, hybrid);
+        pid_t client = start(argv + 1, pair[1], pair[0], 0, hybrid);
         transfer(pair[0], &len, 2, 1);
         transfer(pair[0], cert, len, 1);
         transfer(pair[0], cert + 109, 32, 1);

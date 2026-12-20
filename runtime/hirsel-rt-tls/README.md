@@ -1,13 +1,15 @@
 # Runtime TLS and digest kernels
 
-Run the checked package and the Linux x86-64 ABI consumer from this directory.
+Run the checked package from this directory.
 
 ```sh
 hirsel fmt --check .
 hirsel check .
 hirsel test . --rerun
-tests/native.sh /path/to/rt-build
 ```
+
+From the repository root, use the [test driver](../README.md#runtime-test-driver)
+with `"$runner/host" "$runner/driver" tls-native "$rt_build"` on Linux x86-64.
 
 The ABI tests use the typed Hirsel runtime compiler, a C11 compiler,
 libnettle.so.8 and libxxhash.so.0 as independent test oracles. Build the runtime
@@ -32,7 +34,7 @@ callback receives a nonce, the authenticated eight-byte sequence prefix and
 the body. A failed seal spends its number. Only authenticated opens advance
 the window.
 
-The [Direct TLS test](../hirsel-direct-shells/tests/tls.sh) runs separate
+The [Direct TLS test](../tests/driver/tls.hirsel) runs separate
 Hirsel client and server processes with a pinned localhost identity. The
 reactor callback ABI carries only byte spans and progress. Socket ownership
 stays with the host.

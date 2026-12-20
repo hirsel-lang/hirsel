@@ -16,7 +16,8 @@ Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
 OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
 `ld.lld` if needed. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
-Build the launcher and driver once for all targets.
+Build the [runtime test driver](../README.md#runtime-test-driver) for TLS.
+Build the dispatch launcher and driver once for all targets.
 
 ```sh
 shells=runtime/hirsel-direct-shells
@@ -30,7 +31,7 @@ cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o 
 "$cli" build runtime/hirsel-native-tests --frozen -o "$d/driver"
 "$d/launch" "$d/driver" "$out" dispatch x86_64
 "$d/launch" "$d/driver" "$out" observation x86_64
-"$shells/tests/tls.sh" "$out"
+"$runner/host" "$runner/driver" tls "$out"
 "$d/launch" "$d/driver" "$out" linkage x86_64
 ```
 
@@ -141,7 +142,7 @@ linux_arm=target/direct-aarch64
 "$shells/build.sh" "$linux_arm" "$cli" aarch64
 "$d/launch" "$d/driver" "$linux_arm" dispatch aarch64
 "$d/launch" "$d/driver" "$linux_arm" observation aarch64
-"$shells/tests/tls.sh" "$linux_arm" aarch64 "$PWD/$out/peer"
+"$runner/host" "$runner/driver" tls "$linux_arm" "$PWD/$out/peer"
 "$d/launch" "$d/driver" "$linux_arm" linkage aarch64
 ```
 

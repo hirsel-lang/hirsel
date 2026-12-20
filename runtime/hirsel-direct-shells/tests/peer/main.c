@@ -30,7 +30,7 @@ static ht_input record(int fd, unsigned char *buf) {
     return (ht_input){buf, n + 5};
 }
 
-static void interop(const char *endpoint, int server, int hybrid) {
+static void interop(char **endpoint, int server, int hybrid) {
     int pair[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     int fd = pair[0];
@@ -40,7 +40,7 @@ static void interop(const char *endpoint, int server, int hybrid) {
         close(fd);
         assert(dup2(pair[1], 0) == 0 && dup2(pair[1], 1) == 1);
         close(pair[1]);
-        execl(endpoint, endpoint, (char *)NULL);
+        execvp(endpoint[0], endpoint);
         _exit(127);
     }
     close(pair[1]);
@@ -115,8 +115,8 @@ static void interop(const char *endpoint, int server, int hybrid) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc >= 2);
     for (int hybrid = 0; hybrid <= 1; ++hybrid)
         for (int server = 0; server <= 1; ++server)
-            interop(argv[1], server, hybrid);
+            interop(argv + 1, server, hybrid);
 }
