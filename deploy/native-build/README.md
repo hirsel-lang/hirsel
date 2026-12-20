@@ -1,22 +1,34 @@
 # Native build services
 
-Review the two private TCP endpoints from the checkout root with
-`hirsel inspect deploy/native-build/app.hirsel --json`. Check the package
-identities under `release.packages` and both `connect.exports` rows.
+Review the two hosted Programs from the checkout root. Choose a new output
+path for each archive.
 
-| Program | Package in the compiler workspace | Review address |
+```sh
+hirsel inspect deploy/native-build/app.hirsel --json
+hirsel deploy deploy/native-build/app.hirsel --plan --offline --json
+hirsel pack deploy/native-build/app.hirsel --offline -o native-build.hpkg
+hirsel inspect native-build.hpkg --json
+```
+
+| Hosted Program | Package | TCP listener |
 | --- | --- | --- |
-| depot | hirsel-depot-server | 127.0.0.1:17443 |
-| executor | hirsel-executor | 127.0.0.1:17444 |
+| depot | hirsel-depot-server | 0.0.0.0:17443 |
+| executor | hirsel-executor | 0.0.0.0:17444 |
 
-The workspace links select the same sources as the kit. Build from the
-canonical `compiler/` paths. Both entries are native programs. The App
-describes their topology. Fleet must provision their grants, arguments and
-processes separately. The hosted Place planner cannot activate these entries.
-Use one executor per host and assign it either the build or the test role.
-Keep both ports private. For a non-loopback install, review the actual listen
-IP in the App, the Net grant, the service arguments and the client address
-together. Pin the TLS name independently of that numeric address.
+Check both keys under `release.roots`, their `Host` declarations with
+`program: true` in `provenance`, and the two `connect.exports` rows.
+The deployment manifests request grants for the kit sources linked under
+`src/`. Pack from the checkout root so those links resolve. For standalone
+package checks, first materialize the workspace with its links dereferenced.
+Offline planning leaves the two recipe bindings and Executor's Exec approval
+to the operator. Archive review grants no permission to start a process.
+
+Both sockets listen on all IPv4 interfaces. Each `0.0.0.0/0` listen rule
+allows only its service port. Restrict ingress to authorized private peers
+before startup. For a single-interface deployment set the App address,
+a matching /32 Net rule and `LISTEN_IP` together. Give clients a
+routable address and pin the TLS name independently. Assign each executor
+host either the build or the test role.
 
 ## Storage before startup
 
@@ -53,7 +65,7 @@ Use lowercase hex throughout.
 * Executor takes the same four arguments followed by
   `ROLE COMPILER_HEX x86_64-unknown-linux-gnu`. Use the role's signer and
   separate credentials. Change the listen rule to TCP 17444 and replace the
-  state grant with `Exec=FILE supervisor`. Pass `--hirsel-exec=FILE supervisor`
+  state grant with `Exec=exec.hdata supervisor`. Pass `--hirsel-exec=exec.hdata supervisor`
   as one argument before the service arguments. Bind the profile's `state`
   key to the absolute supervisor working directory. Pin the executable with
   one empty argument form and no environment entries.
