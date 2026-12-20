@@ -4,7 +4,12 @@ export LC_ALL=C
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 export HIRSEL
 HIRSEL=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
-bootstrap=$(mktemp -d)
+if [[ ${1:-} == --smoke ]]; then
+    mkdir -p "$repo/target"
+    bootstrap=$(mktemp -d "$repo/target/sdk-smoke.XXXXXXXX")
+else
+    bootstrap=$(mktemp -d)
+fi
 trap 'rm -rf -- "$bootstrap"' EXIT
 project() (
     local output=$1
@@ -29,6 +34,115 @@ if [[ ${1:-} == --candidate ]]; then
     exit
 fi
 cd "$repo"
+if [[ ${1:-} == --kit ]]; then
+    umask 077
+    [[ $# == 4 ]] || exit 64
+    commit=$(git rev-parse HEAD)
+    work=$bootstrap
+    mkdir "$work/ci" "$work/distribution"
+    cp -R tools/ci/{projection,tooling,check} "$work/ci"
+    cp -R tools/distribution/kit "$work/distribution"
+    install -m500 "$(command -v "${QEMU_AARCH64:-qemu-aarch64-static}")" "$work/qemu"
+    for host in linux-x86_64 linux-arm64 darwin-arm64; do
+        shift
+        for program in hirsel-sdk-dist hirsel-release; do
+            test -x "${1:?expected kit for $host}/$program"
+            install -Dm500 "$1/$program" "$work/$host/$program"
+        done
+        tar -C "$work/$host" -czf "$work/$host.tar.gz" hirsel-sdk-dist hirsel-release
+    done
+    cd "$work"
+    echo 'pkg_v1.Workspace(members: ["ci/projection","ci/tooling","ci/check","distribution/kit"])' >hirsel.hdata
+    "$HIRSEL" lock . --offline
+    "$HIRSEL" build distribution/kit --frozen --entry local/sdk_kit@1/main/profiles --dir . --grant Stderr -o profiles
+    ./profiles "$PWD"
+    grant='kit.hdata sdk,release,qemu'
+    "$HIRSEL" build distribution/kit --frozen --dir . --grant Tasks --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
+    ./check "--hirsel-exec=$grant" "$PWD" "$commit"
+    exit
+fi
+sdk=$repo/tools/sdk-dist
+ready_check() {
+    local mode=$1 input=$2 tool hash
+    shift 2
+    cp -R "$repo/tools/toolchain-dist/ready" ready
+    install -m500 "$cli" sdk
+    local pins=() grants=()
+    for tool in "$PWD/sdk" "$@"; do
+        hash=$(sha256sum <"$tool")
+        pins+=("$tool" "${hash%% *}")
+    done
+    if [[ $mode == install ]]; then grants+=(--grant "ReadOnlyDir=$runtimes"); fi
+    "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_profiles" --dir . \
+        "${grants[@]}" --grant Stderr -o profiles
+    ./profiles "$PWD" "$input" "${pins[@]}"
+    grant=$(cat grant)
+    "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_test" --dir . --grant Tasks \
+        --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
+}
+install_test() (
+    umask 077
+    kit=$(dirname "$cli")
+    runtimes=.
+    source=fixtures
+    if [[ -n ${2:-} ]]; then runtimes=$(realpath "$2"); source=archives; fi
+    scratch=
+    if [[ -z ${1:-} ]]; then scratch=$(mktemp -d); fi
+    cd "${1:-$scratch}"
+    test -z "$(ls -A)"
+    trap 'rm -f keys/record.der wrong/record.der; if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
+    (cd "$sdk" && "$HIRSEL" config export host-inventory-v1.hdata --json) >inventory.json
+    for i in 1 2 3; do
+        clang-21 -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
+    done
+    install -m500 "$kit/hirsel-candidate" signer
+    install -m500 "$kit/hirsel-install-mirror" mirror
+    ready_check install "$source" "$kit/hirsel-release" "$PWD/signer" "$HIRSEL" /usr/bin/{chmod,ln,readlink,stat,env}
+    ./check "--hirsel-exec=$grant" "$PWD"
+)
+if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
+    cli=$(realpath "${2:?expected hirsel-sdk-dist}")
+    if [[ $1 == --install ]]; then
+        install_test "${@:3}"
+        exit
+    fi
+    umask 077
+    tsc=$(realpath "$(command -v "${TSC:-tsc}")")
+    node "$sdk/release.test.mjs" "$(dirname "$cli")/hirsel-release"
+    install_test
+    cp -R "$sdk/http" "$sdk/bundles.test.mjs" "$bootstrap"
+    install -m500 "$(command -v node)" "$bootstrap/node"
+    if [[ -n ${3:-} ]]; then
+        cp -RL "$3/apple" "$3/digest.wasm" "$3/runtime.a" "$bootstrap"
+    else
+        cp -R tools/tests/native_compute/fixtures/digest "$bootstrap"
+        "$HIRSEL" build compiler/hirsel-runtime-build --frozen -o "${bootstrap#"$repo"/}/rt-build"
+        "$bootstrap/rt-build" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >"$bootstrap/runtime.a"
+        cd "$bootstrap"
+        entry=local/native_digest@1/digest/fold
+        "$HIRSEL" build digest --product compute --emit staticlib --target aarch64-apple-darwin --entry "$entry" -o apple
+        "$HIRSEL" build digest --product compute --target wasm32 --emit wasm --entry "$entry" -o digest.wasm
+    fi
+    cd "$bootstrap"
+    chmod u+w apple/compute.json
+    ready_check consumer "$tsc" "$PWD/node" /usr/bin/diff
+    ./check "--hirsel-exec=$grant" bundles
+    python3 - <<'PY'
+import plistlib
+from pathlib import Path
+doc = plistlib.loads(Path('swift/DigestCore.xcframework/Info.plist').read_bytes())
+assert doc['CFBundlePackageType'] == 'XFWK'
+assert doc['AvailableLibraries'] == [dict(HeadersPath='Headers', LibraryIdentifier='macos-arm64',
+    LibraryPath='libdigest.a', SupportedArchitectures=['arm64'], SupportedPlatform='macos')]
+PY
+    for name in place changed; do
+        if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
+        "$HIRSEL" build http --set place.n_place=16777216 -o "$name"
+        "./$name" --hirsel-n-place=16777216 --hirsel-describe >"$name.bin"
+    done
+    ./check "--hirsel-exec=$grant" bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
+    exit
+fi
 test_sdk=false
 if [[ ${1:-} == --test ]]; then
     test_sdk=true
@@ -101,6 +215,7 @@ if "$test_sdk"; then
         tee laws.json
     "$bootstrap/project" sdk-laws
     cd "$repo"
-    tools/sdk-dist/smoke.sh --install "$work/hirsel-sdk-dist"
+    cli=$work/hirsel-sdk-dist
+    install_test
     HIRSEL_RELEASE_TOOL="$work/hirsel-release" python3 -B tools/toolchain-dist/fixtures/verification.py --catalog
 fi

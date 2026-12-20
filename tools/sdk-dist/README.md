@@ -10,7 +10,7 @@ to reuse an existing [bare runtime compiler](../../compiler/hirsel-runtime-build
 Otherwise staging builds it in the new workspace.
 
 The native test checks the SDK law report for executed passes, then runs the installer
-and catalog checks. Run `tools/sdk-dist/smoke.sh --install "$cli"` to exercise
+and catalog checks. Run `tools/sdk-dist/build.sh --install "$cli"` to exercise
 the signed installation and rollback cases against an existing kit. Cross builds
 need a staged target shell for each target and AArch64 binutils for Linux ARM64.
 The kit test requires QEMU user mode with openat2 support.
@@ -32,7 +32,7 @@ rt=$work/linux/source/rt-build
 bounded RT_BUILD="$rt" SDK_ARCH=arm64 tools/sdk-dist/build.sh "$work/arm"
 bounded RT_BUILD="$rt" SDK_ARCH=darwin-arm64 tools/sdk-dist/build.sh "$work/mac"
 bounded QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
-    tools/sdk-dist/smoke.sh --kit "$work/linux" "$work/arm" "$work/mac"
+    tools/sdk-dist/build.sh --kit "$work/linux" "$work/arm" "$work/mac"
 ```
 
 Qualification inspects both executables for each architecture, requires static
@@ -160,7 +160,7 @@ Set `TYPE_ROOTS` if the Node typings do not sit next to TypeScript. Set
 `HIRSEL_CONFIG_EXPORTER` to the native config exporter for this compiler.
 
 ```bash
-bounded env TSC="$TSC" tools/sdk-dist/smoke.sh "$cli"
+bounded env TSC="$TSC" tools/sdk-dist/build.sh --smoke "$cli"
 bounded tools/sdk-dist/frames.sh "$cli"
 ```
 
@@ -183,10 +183,11 @@ and tampering, rolls back and collects.
 A shared generation lease blocks collection until the holder releases it.
 It also builds a real Wasm export and calls it, measures the combined scalar
 index and codec under 32,768 bytes, and cross-builds the macOS arm64 Compute
-XCFramework. The Darwin runtime fixture requires Git commit `c72bf05a`
-for the runtime sources and `rt-build` tool.
-The smoke script drives the installed compiler's `--emit` commands. The
-standalone CLI takes their artifacts as inputs and does not compile source.
+XCFramework. The compiler must support both Compute targets. With a standalone compiler
+that lacks those backends, pass a directory after `--smoke "$cli"` containing
+the digest fixture's `apple/` static library output, `digest.wasm` and the
+Darwin arm64 runtime archive `runtime.a`. The [native consumer checks](../toolchain-dist/ready/consumers.hirsel)
+assemble and exercise the same bundles in both cases.
 The Compute library is freestanding. Its archive, matching header, descriptor,
 Mach-O export and plist are checked on Linux. Running Swift requires a Mac.
 
