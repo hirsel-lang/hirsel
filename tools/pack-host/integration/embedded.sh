@@ -17,5 +17,6 @@ cd "$scratch/proof"
 cp "$root/integration/embedded.hirsel" host/tests/
 sed -i '/("tests\/helper.hirsel", "helper")/a\            ("tests/embedded.hirsel", "helper"),' host/hirsel.hcfg
 sed -i '/grants: \[$/a\            Env(["EMB_FIXTURE", "EMB_PARENT", "EMB_DIGEST"]),' host/hirsel.hcfg
-"$H" test host --frozen --backend cranelift --cc /usr/bin/cc --runtime "$root/.build/ordinary.a" -j2 --test-timeout 300 --rerun --filter delegated_helper_cleanup \
+"$H" test host --frozen --backend cranelift --cc /usr/bin/cc --runtime "$root/.build/ordinary.a" -j2 --test-timeout 300 --rerun \
+    --exact local/hirsel_pack_host@0/helper/delegated_helper_cleanup \
     --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host </dev/null

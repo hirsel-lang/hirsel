@@ -50,5 +50,10 @@ archive=runtime-x86_64-unknown-linux-gnu.a
 llvm-ar rcsD "pack-runtime/$archive" spawn.o admission.o
 pin=$(sha256sum "pack-runtime/$archive" | cut -d' ' -f1)
 sed -i "/file: \"$archive\"/{n;s/[a-f0-9]\\{64\\}/$pin/;}" pack-runtime/hirsel.hcfg
-PLACE_FIXTURE=$scratch "$H" test host --cc /usr/bin/cc -j2 --test-timeout 300 --runtime "$root/.build/ordinary.a" --frozen --backend "$backend" --rerun --filter loaded_abi_ \
+PLACE_FIXTURE=$scratch "$H" test host --cc /usr/bin/cc -j2 --test-timeout 300 --runtime "$root/.build/ordinary.a" --frozen --backend "$backend" --rerun \
+    --exact local/hirsel_pack_host@0/pack_host/loaded_abi_refusals_leave_the_installed_generation_callable \
+    --exact local/hirsel_pack_host@0/pack_host/loaded_abi_nested_swap_retains_old_pins \
+    --exact local/hirsel_pack_host@0/pack_host/loaded_abi_callback_outlives_eviction_and_factory \
+    --exact local/hirsel_pack_host@0/pack_host/loaded_abi_fault_unwinds_then_recovers \
+    --exact local/hirsel_pack_host@0/pack_host/loaded_abi_bounded_step_preserves_memory \
     --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host

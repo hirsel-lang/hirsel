@@ -160,5 +160,12 @@ cp -r "$root"/{host,mod,pack-ops,pack-runtime,evaluator,source,unicode,hirsel.hc
 cp "$root/integration/place_laws.hirsel" proof/host/tests/
 sed -i '/("tests\/leaf.hirsel"/a\            ("tests/place_laws.hirsel", "pack_host"),' proof/host/hirsel.hcfg
 sed -i '/grants: \[$/a\            Env(["PLACE_FIXTURE"]),' proof/host/hirsel.hcfg
-PLACE_FIXTURE=$scratch "$H" test proof/host --cc /usr/bin/cc -j2 --test-timeout 300 --runtime "$root/.build/ordinary.a" --frozen --backend cranelift --rerun --filter live_place_ \
+PLACE_FIXTURE=$scratch "$H" test proof/host --cc /usr/bin/cc -j2 --test-timeout 300 --runtime "$root/.build/ordinary.a" --frozen --backend cranelift --rerun \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_lease_guards_the_factory_literal_and_originating_release \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_failed_probe_after_promotion_reopens_the_pinned_predecessor \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_escaping_registration_and_literal_outlive_replacement \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_cause_survives_the_last_worker \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_shared_pool_recovers_after_a_stalled_call \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_shared_class_refuses_excess_and_refunds_on_drain \
+    --exact local/hirsel_pack_host@0/pack_host/live_place_replies_pin_origin_until_the_receiver_drops \
     --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host
