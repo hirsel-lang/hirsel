@@ -26,8 +26,9 @@ def main():
     if not modules:
         print('no core/std/tests module declares a @test', file=sys.stderr)
         return 1
+    package = 'local/stdtests'
     exact = [word for p in modules for name in tests[p]
-             for word in ('--exact', f'stdtests@1/tests/{p.stem}/{name}')]
+             for word in ('--exact', f'{package}@1/tests/{p.stem}/{name}')]
     core = {'name': 'core', 'version': '1'}
     std = {'name': 'std', 'version': '1'}
     with tempfile.TemporaryDirectory(prefix='std-tests-') as scratch:
@@ -39,7 +40,7 @@ def main():
         inputs = {'core': core, 'packages': [
             {'package': core, 'sources': library_sources(root / 'core/core', True), 'dependencies': []},
             {'package': std, 'sources': library_sources(root / 'core/std', False), 'dependencies': [core]},
-            {'package': {'name': 'stdtests', 'version': '1'},
+            {'package': {'name': package, 'version': '1'},
              'sources': [{'file': str(test_sources / p.name), 'modules': ['tests', p.stem], 'signatures': False}
                          for p in modules],
              'dependencies': [core, std]}]}
