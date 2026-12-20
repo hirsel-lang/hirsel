@@ -65,7 +65,6 @@ def apple_metadata_checks(targets):
     cargo_sealed_fixtures(
         name = "cargo-sealed-fixtures",
         mapped_srcs = GENERATED_MAPPED_SRCS | {
-            "crates/hirsel-distribution/libhirsel_release_zstd.a": "//:hirsel-release-zstd-component[x86_64]",
             "crates/hirsel-core-rt/libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
         },
         visibility = ["PUBLIC"],
@@ -111,9 +110,7 @@ def apple_metadata_checks(targets):
             triple = triple,
             check_args = args,
             srcs = sources,
-            mapped_srcs = GENERATED_MAPPED_SRCS | ({
-                "crates/hirsel-distribution/libhirsel_release_zstd.a": "//:hirsel-release-zstd-component[aarch64-apple-darwin]",
-            } if triple == "aarch64-apple-darwin" else {}),
+            mapped_srcs = GENERATED_MAPPED_SRCS,
             sysroot = "toolchains//:" + name,
             exec_compatible_with = [special_budget("apple_metadata_check")],
         )

@@ -26,33 +26,6 @@ def _fake_llvm_sdk(root):
 
 
 class CargoFixturesTest(unittest.TestCase):
-    def setUp(self):
-        git = patch("mac_cargo_fixtures.source_commit", return_value="a" * 40)
-        self.git = git.start()
-        self.addCleanup(git.stop)
-
-    def stage_codec(self, directory):
-        archive = directory / mac_native.RELEASE_ZSTD
-        archive.write_bytes(b"!<arch>\nrelease\n")
-        archive.with_suffix(".json").write_text(json.dumps(mac_native.release_identity(directory, archive)))
-        return archive
-
-    def test_release_archive_checks_source_and_bytes_before_cargo(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            archive = self.stage_codec(root)
-            self.assertEqual(mac_native.checked_release_archive(root, archive), archive.resolve())
-            self.git.return_value = "b" * 40
-            with self.assertRaisesRegex(SystemExit, "Stale"):
-                mac_native.checked_release_archive(root, archive)
-            self.git.return_value = "a" * 40
-            archive.write_bytes(b"other")
-            with self.assertRaisesRegex(SystemExit, "mismatched"):
-                mac_native.checked_release_archive(root, archive)
-            archive.unlink()
-            with self.assertRaisesRegex(SystemExit, "Missing"):
-                mac_native.checked_release_archive(root, archive)
-
     def test_discovers_all_rust_rules_mapped_srcs(self):
         discovered = mac_native.discover_mapped_srcs()
         all_mapped = mac_native.discover_mapped_srcs(generated_only=False)
@@ -84,13 +57,11 @@ class CargoFixturesTest(unittest.TestCase):
             preexisting.parent.mkdir(parents=True, exist_ok=True)
             preexisting.write_text("preexisting")
 
-            release = self.stage_codec(staged_dir)
             stage_env = {}
             with mac_native.staged_cargo_fixtures(
                 checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES, env=stage_env,
             ) as active:
                 self.assertEqual(active, discovered)
-                self.assertEqual(stage_env[mac_native.RELEASE_ZSTD_ENV], str(release.resolve()))
                 for rel_path in discovered:
                     self.assertEqual((checkout / rel_path).read_text(), f"payload:{rel_path}")
                 staged_decode = checkout / mac_native.DATA_DECODE_COMPONENT_REL
@@ -99,7 +70,6 @@ class CargoFixturesTest(unittest.TestCase):
                 self.assertEqual((checkout / mac_native.CONFIG_PROJECTIONS).read_text(), '{"ok":true}\n')
 
             self.assertNotIn(mac_native.DATA_DECODE_COMPONENT_ENV, stage_env)
-            self.assertNotIn(mac_native.RELEASE_ZSTD_ENV, stage_env)
             self.assertEqual(preexisting.read_text(), "preexisting")
             for rel_path in discovered:
                 self.assertFalse((checkout / rel_path).exists())
@@ -162,7 +132,6 @@ class CargoFixturesTest(unittest.TestCase):
 
             explicit_decode = root / "explicit-decode.a"
             explicit_decode.write_bytes(b"!<arch>\nexplicit\n")
-            self.stage_codec(staged_dir)
             override_env = {mac_native.DATA_DECODE_COMPONENT_ENV: str(explicit_decode)}
             with mac_native.staged_cargo_fixtures(
                 checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES, env=override_env,
@@ -235,17 +204,14 @@ def _rust(rule, name, **attrs):
             built_file.write_text("shared-ir-bytes")
             decode_file = root / "buck-out/libhirsel_data_decode_component.a"
             decode_file.write_bytes(b"!<arch>\ncomponent\n")
-            release = self.stage_codec(root / "buck-out")
             dest = root / "exported"
             with (patch.object(mac_native, "ROOT", root),
                   patch.object(mac_native, "buck_outputs", return_value={
-                      mac_native.RELEASE_ZSTD_TARGET: release,
                       "root//:shared-package": "buck-out/shared.ir",
                       mac_native.DATA_DECODE_COMPONENT_TARGET: "buck-out/libhirsel_data_decode_component.a",
                   }) as buck):
                 mac_native.export_mapped_srcs(dest, rules_path=rules)
-            buck.assert_called_once_with("root//:shared-package", mac_native.DATA_DECODE_COMPONENT_TARGET, mac_native.RELEASE_ZSTD_TARGET)
-            self.assertEqual(mac_native.checked_release_archive(root, dest / mac_native.RELEASE_ZSTD).read_bytes(), release.read_bytes())
+            buck.assert_called_once_with("root//:shared-package", mac_native.DATA_DECODE_COMPONENT_TARGET)
             self.assertEqual((dest / "crates/hirsel-a/shared.ir").read_text(), "shared-ir-bytes")
             self.assertEqual((dest / "crates/hirsel-b/shared.ir").read_text(), "shared-ir-bytes")
             self.assertEqual((dest / mac_native.DATA_DECODE_COMPONENT_REL).read_bytes(), b"!<arch>\ncomponent\n")
@@ -256,7 +222,6 @@ def _rust(rule, name, **attrs):
             (root / "buck-out/kit").mkdir(parents=True)
             (root / "buck-out/kit/manifest.json").write_text("{}")
             (root / "buck-out/decode.a").write_bytes(b"!<arch>\ndecode\n")
-            (root / "buck-out/libhirsel_release_zstd.a").write_bytes(b"!<arch>\nrelease\n")
             runtime_outputs = {}
             for name in mac_native.DRIVER_RUNTIMES.values():
                 archive = root / f"buck-out/{name}.a"
@@ -273,14 +238,10 @@ def _rust(rule, name, **attrs):
                   patch.object(mac_native, "buck_outputs", return_value={
                       mac_native.LINK_KIT: "buck-out/kit",
                       mac_native.DECODE_COMPONENT: "buck-out/decode.a",
-                      "root//:hirsel-release-zstd-component[aarch64-apple-darwin]": "buck-out/libhirsel_release_zstd.a",
                       "root//:hirsel-core-rt-slot-archives[aarch64-apple-darwin]": "buck-out/decode.a",
                       **runtime_outputs,
                   }) as buck):
                 mac_native.export_driver_inputs(rt_dest, "runtimes", release_dest)
-            for directory in (rt_dest, release_dest):
-                checked = mac_native.checked_release_archive(root, directory / mac_native.RELEASE_ZSTD)
-                self.assertEqual(checked.read_bytes(), b"!<arch>\nrelease\n")
             self.assertEqual((release_dest / "slot.a").read_bytes(), b"!<arch>\ndecode\n")
             self.assertIn(mac_native.DECODE_COMPONENT, buck.call_args.args)
             self.assertEqual((rt_dest / "libhirsel_data_decode_component.a").read_bytes(), b"!<arch>\ndecode\n")

@@ -510,7 +510,8 @@ class HostProduct(unittest.TestCase):
                     kwargs.update(lld=lld, lld_sha256=lld_sha)
 
                 with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-s5-no-cache'}), \
-                     patch('subprocess.run', side_effect=fake_run), \
+                     patch('tools.compiler_cycle.session.BWRAP', driver), \
+                     patch.object(toolchain_programs, 'subprocess', run=fake_run), \
                      patch.object(toolchain_programs, '_verify_elf') as mock_elf, \
                      patch.object(toolchain_programs, '_darwin_link_macho', return_value=fake_image) as mock_link, \
                      patch.object(toolchain_programs, '_darwin_verify_macho') as mock_macho:
@@ -532,6 +533,7 @@ class HostProduct(unittest.TestCase):
                 self.assertEqual(target_out.read_bytes(), fake_image)
                 self.assertEqual(stat.S_IMODE(target_out.stat().st_mode), 0o555)
                 self.assertEqual(sorted(p.name for p in target_out.parent.iterdir()), ['dev-control'])
+                self.assertIn('--unshare-all', seen['cmd'])
                 self.assertIn('standalone', seen['cmd'])
                 self.assertIn('UnixClient=/proc/self/fd/8', seen['cmd'])
                 self.assertTrue(seen['stdin'].startswith(shell_bytes))
@@ -714,7 +716,8 @@ class HostProduct(unittest.TestCase):
                     return Res()
 
                 with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-no-cache'}), \
-                     patch('subprocess.run', side_effect=fake_run), \
+                     patch('tools.compiler_cycle.session.BWRAP', driver), \
+                     patch.object(toolchain_programs, 'subprocess', run=fake_run), \
                      patch.object(toolchain_programs, '_verify_elf') as mock_elf:
                     rec = toolchain_programs.stage_direct_helper(
                         helper_name, 'x86_64-unknown-linux-gnu', repo_root, out,

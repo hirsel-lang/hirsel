@@ -31,7 +31,6 @@ mod inventory;
 pub mod launcher;
 mod path;
 mod release;
-mod release_zstd;
 pub mod selection;
 pub mod startup;
 pub mod statements;
@@ -42,10 +41,9 @@ pub mod worker;
 
 pub use archive::{ArchiveLimits, Member, MemberKind, extract, verify_archive};
 pub use install::{
-    Identity, Install, Method, Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path,
+    Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path, installed_archive,
 };
 pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts};
-pub use release_zstd::{ReleaseDecoder, decode_release, encode_release};
 pub use transaction::{Barrier, Hooks, Locked};
 pub use transport::ReleaseSource;
 

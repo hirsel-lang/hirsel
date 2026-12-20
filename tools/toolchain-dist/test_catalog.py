@@ -52,7 +52,7 @@ class CatalogTest(unittest.TestCase):
         env = dict(os.environ, GITHUB_REF_NAME=tag, GITHUB_SHA=commit)
 
         def hosted(value):
-            return subprocess.run([sys.executable, HERE / "release_decision.py"],
+            return subprocess.run(["python3", HERE / "release_decision.py"],
                                   env=dict(env, RELEASE_DECISION=json.dumps(value)), capture_output=True, text=True)
 
         self.assertEqual(hosted(verdict).returncode, 0)

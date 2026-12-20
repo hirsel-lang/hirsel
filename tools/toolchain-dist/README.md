@@ -362,7 +362,7 @@ collection checks that existing file bytes did not change; compiler identity,
 ordinary std products remain untouched. `hirsel-build.json` records the
 notice manifest hash and a canonical digest of the `core-packages` file map.
 The product selects an inventory version and declares its release-specific additions in `product.hcfg`. The build and installer
-share `crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg`, which fixes the
+share `tools/sdk-dist/host-inventory-v1.hcfg`, which fixes the
 minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
 It lists the platform and catalog, ingress, serving pack host, certificates, Fleet,

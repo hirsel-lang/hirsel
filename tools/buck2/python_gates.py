@@ -55,7 +55,7 @@ def python_gates(out, reads, root):
                                          '"core/programs/runner/tests/http_*_trace.c", '
                                          '"crates/hirsel-core-rt/include/**", ' + WORKSPACE + '])')))
     exporter = {"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}
-    inventory = "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg"
+    inventory = "tools/sdk-dist/host-inventory-v1.hcfg"
     product = ["//tools/toolchain-dist:product.py", "//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", inventory]
     sync_test_sources = ["//tools/buck2:" + file for file in (
         "sync.py", "starlark_emit.py", "host_test_timing.py", "prepare.py", "cargo_units.py", "rust_environment.py", "generated.py",

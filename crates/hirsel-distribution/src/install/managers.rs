@@ -1,4 +1,4 @@
-use super::{Code, Failure, Install, Method, display_path, read_record, refused, shell_quote};
+use super::{Code, Failure, display_path, read_record, shell_quote};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -8,20 +8,18 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub(super) fn classify(executable: &Path, query: bool) -> Option<Install> {
+pub(super) fn classify(executable: &Path, query: bool) -> Option<Failure> {
     nix(executable)
         .or_else(|| brew(executable))
         .or_else(|| checkout(executable))
         .or_else(|| pacman(executable, query))
 }
 
-fn external(method: Method, prefix: Option<PathBuf>, detail: String, next: Vec<String>) -> Install {
-    refused(
-        method,
-        prefix,
-        Failure::new(Code::ExternallyManaged, detail),
+fn external(detail: String, next: Vec<String>) -> Failure {
+    Failure {
         next,
-    )
+        ..Failure::new(Code::ExternallyManaged, detail)
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,7 +41,7 @@ struct BrewVersions {
     version_scheme: Option<u32>,
 }
 
-fn brew(executable: &Path) -> Option<Install> {
+fn brew(executable: &Path) -> Option<Failure> {
     let cellar = executable
         .ancestors()
         .find(|path| path.file_name().is_some_and(|name| name == "Cellar"))?;
@@ -88,8 +86,6 @@ fn brew(executable: &Path) -> Option<Install> {
         format!("{tap}/{formula}")
     };
     Some(external(
-        Method::Homebrew,
-        Some(keg),
         format!(
             "Homebrew formula {qualified} owns {}",
             display_path(executable)
@@ -112,7 +108,7 @@ struct NixElement {
     original_url: Option<String>,
 }
 
-fn nix(executable: &Path) -> Option<Install> {
+fn nix(executable: &Path) -> Option<Failure> {
     let store = Path::new("/nix/store");
     let name = executable.strip_prefix(store).ok()?.components().next()?;
     let object = store.join(name);
@@ -151,8 +147,6 @@ fn nix(executable: &Path) -> Option<Install> {
                 .filter(|path| !path.chars().any(char::is_control))
         {
             return Some(external(
-                Method::Nix,
-                Some(object),
                 "Hirsel belongs to an imperative Nix profile".into(),
                 vec![format!(
                     "nix profile upgrade --profile {} {}",
@@ -167,14 +161,12 @@ fn nix(executable: &Path) -> Option<Install> {
         shell_quote(&display_path(&object))
     );
     Some(external(
-        Method::Nix,
-        Some(object),
         "Hirsel belongs to the Nix store. Upgrade the configuration that declares it.".into(),
         vec![command],
     ))
 }
 
-fn checkout(executable: &Path) -> Option<Install> {
+fn checkout(executable: &Path) -> Option<Failure> {
     for parent in executable.ancestors() {
         let kind = parent.file_name()?.to_str()?;
         if !matches!(kind, "buck-out" | "target") {
@@ -204,71 +196,15 @@ fn checkout(executable: &Path) -> Option<Install> {
         } else {
             continue;
         };
-        let mut install = external(
-            Method::DevCheckout,
-            None,
+        return Some(external(
             format!("Hirsel is a {kind} source build in {}", display_path(root)),
             vec![command],
-        );
-        install.commit = git_head_commit(root);
-        return Some(install);
+        ));
     }
     None
 }
 
-fn git_head_commit(root: &Path) -> Option<String> {
-    let dot_git = root.join(".git");
-    let git_dir = if dot_git.is_file() {
-        let line = fs::read_to_string(&dot_git).ok()?;
-        let path = line.trim().strip_prefix("gitdir:")?.trim();
-        let path = Path::new(path);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        }
-    } else if dot_git.is_dir() {
-        dot_git
-    } else {
-        return None;
-    };
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    let sha = if let Some(reference) = head.strip_prefix("ref:") {
-        let reference = reference.trim();
-        let common = fs::read_to_string(git_dir.join("commondir"))
-            .ok()
-            .map(|rel| {
-                let rel = Path::new(rel.trim());
-                if rel.is_absolute() {
-                    rel.to_path_buf()
-                } else {
-                    git_dir.join(rel)
-                }
-            })
-            .unwrap_or_else(|| git_dir.clone());
-        fs::read_to_string(git_dir.join(reference))
-            .or_else(|_| fs::read_to_string(common.join(reference)))
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .or_else(|| {
-                let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
-                packed.lines().find_map(|line| {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-                        return None;
-                    }
-                    let (oid, name) = line.split_once(' ')?;
-                    (name.trim() == reference).then(|| oid.trim().to_owned())
-                })
-            })?
-    } else {
-        head.to_owned()
-    };
-    super::valid_hex(&sha, 40).then_some(sha)
-}
-
-fn pacman(executable: &Path, query: bool) -> Option<Install> {
+fn pacman(executable: &Path, query: bool) -> Option<Failure> {
     let package = pacman_local_owner(executable)?;
     let sync = query && pacman_sync_package(executable, &package);
     let (detail, command) = if sync {
@@ -285,7 +221,7 @@ fn pacman(executable: &Path, query: bool) -> Option<Install> {
             format!("pacman -Qi {package}"),
         )
     };
-    Some(external(Method::Pacman, None, detail, vec![command]))
+    Some(external(detail, vec![command]))
 }
 
 fn pacman_sync_package(executable: &Path, package: &str) -> bool {
@@ -350,45 +286,4 @@ fn name(value: &str) -> bool {
 
 fn name_is_operand(value: &str) -> bool {
     name(value) && !value.starts_with('-')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn git_head_commit_resolves_loose_packed_detached_and_worktree() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let sha_main = "11".repeat(20);
-        let sha_packed = "22".repeat(20);
-        let sha_detached = "33".repeat(20);
-        fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(repo.join(".git/refs/heads/main"), format!("{sha_main}\n")).unwrap();
-        assert_eq!(git_head_commit(&repo).as_deref(), Some(sha_main.as_str()));
-
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/release\n").unwrap();
-        fs::write(
-            repo.join(".git/packed-refs"),
-            format!("# pack-refs with: peeled\n{sha_packed} refs/heads/release\n"),
-        )
-        .unwrap();
-        assert_eq!(git_head_commit(&repo).as_deref(), Some(sha_packed.as_str()));
-
-        fs::write(repo.join(".git/HEAD"), format!("{sha_detached}\n")).unwrap();
-        assert_eq!(
-            git_head_commit(&repo).as_deref(),
-            Some(sha_detached.as_str())
-        );
-
-        let wt_git = repo.join(".git/worktrees/wt1");
-        fs::create_dir_all(&wt_git).unwrap();
-        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-        fs::write(wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let wt = dir.path().join("wt1");
-        fs::create_dir_all(&wt).unwrap();
-        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
-        assert_eq!(git_head_commit(&wt).as_deref(), Some(sha_main.as_str()));
-    }
 }

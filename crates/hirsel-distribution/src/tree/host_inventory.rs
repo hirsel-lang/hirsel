@@ -30,8 +30,11 @@ struct LinuxFloor {
 fn contract_v1() -> &'static HostInventoryV1 {
     static CONTRACT: OnceLock<HostInventoryV1> = OnceLock::new();
     CONTRACT.get_or_init(|| {
-        HostInventoryV1::read(include_bytes!("host-inventory-v1.hcfg"), Limits::default())
-            .expect("built-in host inventory v1")
+        HostInventoryV1::read(
+            include_bytes!("../../../../tools/sdk-dist/host-inventory-v1.hcfg"),
+            Limits::default(),
+        )
+        .expect("built-in host inventory v1")
     })
 }
 

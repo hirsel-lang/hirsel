@@ -72,6 +72,19 @@ function release(version) {
             shared_libraries: ['libc.so.6','libdl.so.2','libgcc_s.so.1','libm.so.6','libpthread.so.0',
                 'librt.so.1','libstdc++.so.6','libz.so.1']}}))
     const name = `hirsel-${tag}-${host}.tar.gz`
+    if (version === 1) {
+        const manifest = join(source, 'hirsel-host.json')
+        const doc = JSON.parse(readFileSync(manifest))
+        const original = doc.roles.assembly
+        doc.roles.assembly = original.filter(path => path !== 'runtime/runtime.a')
+        file('hirsel-host.json', JSON.stringify(doc))
+        refuse(/unlisted host runtime/, 'verify-host', host, tag, commit)
+        refuse(/unlisted host runtime/, 'assemble', host, tag, commit, name)
+        assert(!existsSync(join(work, name)))
+        doc.roles.assembly = original
+        file('hirsel-host.json', JSON.stringify(doc))
+        assert.equal(run('verify-host', host, tag, commit), 'verified')
+    }
     run('assemble', host, tag, commit, name)
     const archive = readFileSync(join(work, name))
     refuse(/already exists/, 'assemble', host, tag, commit, name)
@@ -117,11 +130,28 @@ try {
         keys: [{role: 'record', scope: 'stable', public_key: raw(signer).toString('base64')}]})
     const a = release(1), b = release(2), c = release(3)
     const heads = () => JSON.parse(readFileSync(join(work, 'home/.install/default.json')))
+    const current = join(work, 'home/current')
+    const selected = generation => {
+        assert.equal(readlinkSync(current), generation.dir.slice(join(work, 'home').length + 1))
+        assert.equal(execFileSync(join(current, 'hirsel'), ['--version'], {encoding:'utf8'}), 'hirsel ' + generation.args[2].slice(1) + '\n')
+    }
+    writeFileSync(current, 'occupied')
+    refuse(/occupied manager path/, 'activate', ...a.args, '-')
+    assert(!existsSync(join(work, 'home/.install/default.json')))
+    assert.equal(readFileSync(current, 'utf8'), 'occupied')
+    unlinkSync(current)
     assert.equal(run('activate', ...a.args, '-'), 'activated ' + a.id)
+    selected(a)
+    unlinkSync(current)
+    assert.equal(run('activate', ...a.args, '-'), 'already active ' + a.id)
+    selected(a)
     release(4)
     assert.deepEqual(heads(), {record: a.id, previous: null})
     refuse(/default changed/, 'activate', ...b.args, c.id)
+    selected(a)
+    assert(!existsSync(join(work, 'home/.current-next')))
     assert.equal(run('activate', ...b.args, a.id), 'activated ' + b.id)
+    selected(b)
     unlinkSync(a.alias)
     symlinkSync('../runtime/helper', a.alias)
     refuse(/inventory changed/, 'rollback', ...a.args, b.id)
@@ -133,9 +163,11 @@ try {
     chmodSync(a.alias, 0o700)
     refuse(/changed executable permissions/, 'rollback', ...a.args, b.id)
     assert.deepEqual(heads(), {record:b.id, previous:a.id})
+    selected(b)
     chmodSync(a.alias, 0o500)
     assert.equal(run('rollback', ...a.args, b.id), 'activated ' + a.id)
     assert.deepEqual(heads(), {record: a.id, previous: b.id})
+    selected(a)
     assert.equal(run('gc', ...a.args), 'retained default')
     assert.equal(run('gc', ...b.args), 'retained previous')
     const lease = 'home/.install/lease-' + c.sha256
@@ -146,7 +178,7 @@ try {
     assert(existsSync(c.dir))
     assert.equal(run('gc', ...c.args), 'collected ' + c.id)
     assert(!existsSync(c.dir) && existsSync(a.dir) && existsSync(b.dir))
-    console.log('PASS signed install, candidate probes, no-clobber, mode, relative link, stale head, rollback and leased GC')
+    console.log('PASS signed install, candidate probes, no-clobber, mode, relative link, atomic current link, stale head, rollback and leased GC')
 } finally {
     rmSync(work, {recursive: true, force: true})
 }

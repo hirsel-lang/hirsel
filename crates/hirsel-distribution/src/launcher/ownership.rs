@@ -22,7 +22,7 @@ pub(super) fn public_dir(home: &Path, create: bool) -> Result<OwnedFd> {
 pub(super) fn check_owner(home: &Path, executable: &Path) -> Result<Digest> {
     verify(home, executable).map_err(|error| {
         if error.code == Code::ExternallyManaged {
-            crate::Install::manager_refusal(executable).unwrap_or(error)
+            crate::install::manager_refusal(executable).unwrap_or(error)
         } else {
             error
         }

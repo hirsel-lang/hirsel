@@ -42,7 +42,6 @@ impl From<hirsel_code_admission::AdmissionError> for NativeStop {
 }
 use hirsel_core_ids::{encoding, launch::TestSweep};
 use hirsel_core_layout::Target;
-use hirsel_distribution::{Identity, Install};
 use hirsel_pkg::installed::registration::{Flavour, Observation, check_runtime_slot};
 use hirsel_pkg::installed::{PackageRefusal, version as installed_version};
 use serde::Serialize;
@@ -102,20 +101,6 @@ impl Refusal<'_> {
     }
 }
 
-fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Result<Install> {
-    let metadata = hirsel_host_tools::compiler_executable_metadata(executable)?;
-    Ok(Install::observe(
-        &Identity {
-            executable,
-            executable_metadata: &metadata,
-            registered_root: installed.map(|installed| installed.root.as_path()),
-            version: installed_version()?,
-            target: hirsel_pack::TARGET.triple(),
-        },
-        false,
-    ))
-}
-
 fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
     let compiler = hirsel_host_tools::compiler_executable().ok();
     let executable = compiler.as_deref();
@@ -128,10 +113,18 @@ fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
             .filter_map(|path| path.parent().map(|prefix| prefix.display().to_string()))
             .collect(),
     };
-    let digest = executable
-        .and_then(|path| observe_install(path, installed.as_ref()).ok())
-        .and_then(|install| install.receipt)
-        .map(|(_, receipt)| receipt.archive_sha256.to_string());
+    let digest = installed.as_ref().and_then(|found| {
+        let path = executable?;
+        let metadata = hirsel_host_tools::compiler_executable_metadata(path).ok()?;
+        hirsel_distribution::installed_archive(
+            path,
+            &metadata,
+            &found.root,
+            installed_version().ok()?,
+            hirsel_pack::TARGET.triple(),
+        )
+        .map(|digest| digest.to_string())
+    });
     Refusal::NoSupplier(package.to_string(), prefixes, digest).render()
 }
 

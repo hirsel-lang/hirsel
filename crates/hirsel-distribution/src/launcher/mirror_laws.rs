@@ -161,7 +161,7 @@ impl Published {
 
 fn archive(version: &str) -> Vec<u8> {
     let contract = HostInventoryV1::read(
-        include_bytes!("../tree/host-inventory-v1.hcfg"),
+        include_bytes!("../../../../tools/sdk-dist/host-inventory-v1.hcfg"),
         Limits::default(),
     )
     .unwrap();
@@ -487,7 +487,18 @@ fn asset_mirror_flat_file_worker_and_offline() {
         .join(Digest::of(&uncached.archive).to_string());
     assert!(!generation.exists());
     command(&install, None).unwrap();
-    assert!(generation.join("hirsel").is_file());
+    let compiler = generation.join("hirsel");
+    let archive_of = |image: &Path| {
+        crate::installed_archive(
+            &compiler,
+            &image.metadata().unwrap(),
+            &generation,
+            "9.0.2",
+            HOST,
+        )
+    };
+    assert_eq!(archive_of(&compiler), Some(Digest::of(&uncached.archive)));
+    assert_eq!(archive_of(&home.join("bin/hirsel")), None);
     assert_eq!(
         fs::read_to_string(project.join("hirsel.hcfg")).unwrap(),
         manifest

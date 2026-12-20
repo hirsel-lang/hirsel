@@ -41,6 +41,28 @@ int32_t hpo_link_at(int32_t dir, const uint8_t *raw, uint64_t n,
     return syscall(SYS_symlinkat, target, dir, leaf);
 }
 
+static bool link_or_absent(int dir, const char *name) {
+    struct stat s;
+    if (syscall(SYS_newfstatat, dir, name, &s, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
+    return S_ISLNK(s.st_mode);
+}
+
+int32_t hpo_current(int32_t dir, const uint8_t *raw, uint64_t n, uint32_t publish) {
+    const char *pending = ".current-next";
+    struct stat s;
+    if (os_fstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != os_geteuid() ||
+        (s.st_mode & 0022) || !link_or_absent(dir, "current") || !link_or_absent(dir, pending))
+        return -1;
+    if (publish) return syscall(SYS_renameat, dir, pending, dir, "current");
+    if (syscall(SYS_unlinkat, dir, pending, 0) && errno != ENOENT) return -1;
+    if (!n) return 0;
+    char target[PATH_MAX];
+    if (!copy_path(target, raw, n) || strncmp(target, "toolchains/", 11)) return -1;
+    for (const char *p = target; (p = strchr(p, '/')); ++p)
+        if (p[1] == '.' && p[2] == '.' && (!p[3] || p[3] == '/')) return -1;
+    return syscall(SYS_symlinkat, target, dir, pending);
+}
+
 int64_t hpo_read_link_at(int32_t dir, const uint8_t *raw, uint64_t n,
                          uint8_t *data, uint64_t len) {
     char leaf[PATH_MAX];

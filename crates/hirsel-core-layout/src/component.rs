@@ -18,8 +18,6 @@
 //! `WORKLIST_*` words, then the staged buffer's charge, payload and recipe)
 //! and `depth` suspended slots, so a release nested in a recipe has its own.
 
-pub mod release_zstd;
-
 use crate::abi_layout::CONTEXT_STACK_LIMIT;
 use crate::{Cleanup, FieldTy, Handle, RecipeRow, Repr, Row, TypeRef, cleanup_class};
 
@@ -243,18 +241,6 @@ mod tests {
             d.of(TypeRef(3)),
             Err(Refusal::Edge(FieldTy::Rc(TypeRef(0))))
         );
-    }
-
-    #[test]
-    fn retained_codec_rejects_views_inside_owned_buffers() {
-        let byte = FieldTy::Scalar(Scalar::U8);
-        let mut shapes = vec![
-            record("Codec", vec![("chunks", seq(FieldTy::Inline(TypeRef(1))))]),
-            record("Chunk", vec![("bytes", seq(byte.clone()))]),
-        ];
-        assert!(release_zstd::owns_storage(&shapes, TypeRef(0)));
-        shapes[1] = record("Chunk", vec![("bytes", FieldTy::View(Box::new(seq(byte))))]);
-        assert!(!release_zstd::owns_storage(&shapes, TypeRef(0)));
     }
 
     /// A block's size must not wrap: a wrapped extent hands `alloc` and

@@ -16,25 +16,6 @@ pub(crate) const RECEIPT: &str = "install-receipt.json";
 pub(crate) const STATE: &str = ".install";
 const RECORD_LIMIT: u64 = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Method {
-    Standalone,
-    Homebrew,
-    Pacman,
-    Nix,
-    DevCheckout,
-    Unknown,
-}
-
-pub struct Identity<'a> {
-    pub executable: &'a Path,
-    pub executable_metadata: &'a Metadata,
-    pub registered_root: Option<&'a Path>,
-    pub version: &'a str,
-    pub target: &'a str,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Owner {
@@ -79,55 +60,21 @@ pub enum PathStatus {
     Pending,
 }
 
-pub struct Install {
-    pub method: Method,
-    pub prefix: Option<PathBuf>,
-    pub commit: Option<String>,
-    pub receipt: Option<(PathBuf, Receipt)>,
-    pub refusal: Failure,
+pub fn installed_archive(
+    executable: &Path,
+    metadata: &Metadata,
+    root: &Path,
+    version: &str,
+    target: &str,
+) -> Option<Digest> {
+    if executable.parent() != Some(root) || managers::classify(executable, false).is_some() {
+        return None;
+    }
+    standalone(executable, metadata, version, target).ok()
 }
 
-impl Install {
-    pub fn observe(identity: &Identity<'_>, query_managers: bool) -> Self {
-        let build = identity.registered_root.and_then(build_record);
-        let commit = build.as_ref().map(|record| record.commit.clone());
-        if let Some(manager) = managers::classify(identity.executable, query_managers) {
-            return Self {
-                commit: commit.or(manager.commit),
-                ..manager
-            };
-        }
-        let ownership = if identity.registered_root.is_some()
-            && identity.registered_root == identity.executable.parent()
-        {
-            standalone(
-                identity.executable,
-                identity.executable_metadata,
-                identity.version,
-                identity.target,
-                build.is_some(),
-            )
-        } else {
-            Err("executable, registration and generation disagree".into())
-        };
-        match ownership {
-            Ok(mut install) => {
-                install.commit = commit;
-                install
-            }
-            Err(reason) => Self {
-                method: Method::Unknown,
-                prefix: None,
-                commit,
-                receipt: None,
-                refusal: unknown(identity.executable, reason),
-            },
-        }
-    }
-
-    pub(crate) fn manager_refusal(executable: &Path) -> Option<Failure> {
-        managers::classify(executable, true).map(|install| install.refusal)
-    }
+pub(crate) fn manager_refusal(executable: &Path) -> Option<Failure> {
+    managers::classify(executable, true)
 }
 
 pub(crate) fn has_pre_launcher_layout(prefix: &Path) -> Result<bool> {
@@ -172,26 +119,26 @@ pub(crate) fn check_fresh_path(prefix: &Path, target: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(manager) = managers::classify(&executable, false) {
-        return Err(manager.refusal);
+        return Err(manager);
     }
     let directory = executable
         .parent()
         .expect("resolved executable has a parent");
+    if let Some(old) = directory
+        .parent()
+        .filter(|p| p.file_name() == Some(OsStr::new("versions")))
+        .and_then(Path::parent)
+        && has_pre_launcher_layout(old)?
+    {
+        return Err(pre_launcher(old));
+    }
     let label = directory
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or_default();
-    match standalone(
-        &executable,
-        &metadata,
-        label,
-        target,
-        build_record(directory).is_some(),
-    ) {
-        Ok(install) if install.method == Method::Standalone => Ok(()),
-        Ok(install) => Err(install.refusal),
-        Err(reason) => Err(unknown(&executable, reason)),
-    }
+    standalone(&executable, &metadata, label, target)
+        .map(|_| ())
+        .map_err(|reason| unknown(&executable, reason))
 }
 
 #[derive(Deserialize)]
@@ -200,58 +147,31 @@ pub(crate) struct BuildRecord {
     pub(crate) hirsel_sha256: Digest,
 }
 
-fn build_record(root: &Path) -> Option<BuildRecord> {
-    let record: BuildRecord = read_record(&root.join("hirsel-build.json"), false).ok()?;
-    let _ = record.hirsel_sha256;
-    valid_hex(&record.commit, 40).then_some(record)
-}
-
 fn standalone(
     executable: &Path,
     executable_metadata: &Metadata,
     version: &str,
     target: &str,
-    recognized_build: bool,
-) -> std::result::Result<Install, String> {
+) -> std::result::Result<Digest, String> {
     let directory = executable
         .parent()
         .ok_or("executable has no toolchain directory")?;
-    if let Some(receipt) =
-        crate::startup::observed(executable, version, target).map_err(|e| e.detail)?
-    {
-        if !recognized_build || !same_inode(&owned(executable, false)?, executable_metadata) {
-            return Err("running compiler differs from its managed generation".into());
-        }
-        let public = receipt.prefix.join("bin/hirsel");
-        return Ok(Install {
-            method: Method::Standalone,
-            prefix: Some(receipt.prefix.clone()),
-            commit: None,
-            receipt: Some((directory.join(RECEIPT), receipt)),
-            refusal: Failure {
-                next: vec![format!("{} upgrade", shell_quote(&display_path(&public)))],
-                ..Failure::new(
-                    Code::StaleInstall,
-                    "upgrade the user default through the public launcher",
-                )
-            },
-        });
-    }
-    let prefix = directory
-        .parent()
-        .filter(|path| path.file_name() == Some(OsStr::new("versions")))
-        .and_then(Path::parent)
+    let receipt = crate::startup::observed(executable, version, target)
+        .map_err(|e| e.detail)?
         .ok_or("executable is outside a launcher generation")?;
-    if !has_pre_launcher_layout(prefix).map_err(|e| e.detail)? {
-        return Err("executable is outside a launcher generation".into());
+    let record: BuildRecord = read_record(&directory.join("hirsel-build.json"), false)
+        .map_err(|_| "missing or invalid local build record")?;
+    let found = executable.symlink_metadata().map_err(|e| e.to_string())?;
+    if !valid_hex(&record.commit, 40)
+        || !found.is_file()
+        || found.uid() != rustix::process::geteuid().as_raw()
+        || found.mode() & 0o022 != 0
+        || found.dev() != executable_metadata.dev()
+        || found.ino() != executable_metadata.ino()
+    {
+        return Err("running compiler differs from its managed generation".into());
     }
-    Ok(Install {
-        method: Method::Unknown,
-        prefix: Some(prefix.to_owned()),
-        commit: None,
-        receipt: None,
-        refusal: pre_launcher(prefix),
-    })
+    Ok(receipt.archive_sha256)
 }
 
 pub(crate) fn validate_receipt(
@@ -284,27 +204,6 @@ pub(crate) fn valid_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn same_inode(a: &Metadata, b: &Metadata) -> bool {
-    a.ino() == b.ino() && a.dev() == b.dev()
-}
-
-fn owned(path: &Path, directory: bool) -> std::result::Result<Metadata, String> {
-    let valid = path.symlink_metadata().ok().filter(|metadata| {
-        (if directory {
-            metadata.is_dir()
-        } else {
-            metadata.is_file()
-        }) && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o022 == 0
-    });
-    valid.ok_or_else(|| {
-        format!(
-            "invalid owner, type or permissions at {}",
-            display_path(path)
-        )
-    })
 }
 
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path, require_owner: bool) -> io::Result<T> {
@@ -353,21 +252,6 @@ pub(crate) fn forbidden_prefix(prefix: &Path) -> bool {
             .as_encoded_bytes()
             .iter()
             .any(|byte| byte.is_ascii_control() || *byte == b':')
-}
-
-fn refused(
-    method: Method,
-    prefix: Option<PathBuf>,
-    failure: Failure,
-    next: Vec<String>,
-) -> Install {
-    Install {
-        method,
-        prefix,
-        commit: None,
-        receipt: None,
-        refusal: Failure { next, ..failure },
-    }
 }
 
 pub(crate) fn unknown(path: &Path, detail: String) -> Failure {

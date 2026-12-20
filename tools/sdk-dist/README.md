@@ -40,6 +40,7 @@ printed by `verify-catalog`. A dash requires an empty default. Activation and
 rollback compare the previous head under the manager lock.
 
 ```text
+hirsel-sdk-dist dist verify-host HOST RELEASE_DIR COMMIT
 hirsel-sdk-dist dist assemble HOST RELEASE_DIR COMMIT ARCHIVE_NAME
 hirsel-sdk-dist dist verify-catalog ROOT_HEX MIRROR TAG HOST
 hirsel-sdk-dist dist install ROOT_HEX MIRROR TAG HOST HOME ARCHIVE
@@ -54,13 +55,18 @@ hirsel-sdk-dist sdk client OUTPUT
 hirsel-sdk-dist sdk ts-protocol --output OUTPUT
 ```
 
-Install verifies the signed size and digest, stages owner-only executable
+Use `verify-host` to check the compiler digest, registration, host roles and
+library floor without publishing an archive. Assembly applies the same checks.
+Install verifies the signed size and digest, stages read-only executable
 files and relative links, and compares the candidate descriptor to the sealed
 compiler bytes. It runs the staged binary so the candidate can locate its
 products relative to its executable. Each probe has 120 seconds and 64 KiB of
 output. Version, target, physical installation path and registered core and
 std products must agree before the generation becomes visible. GC retains
-the active, previous and leased generations. The offline manager still
+the active, previous and leased generations. Activation and rollback stage
+a relative symlink before updating the signed record selection. They atomically
+replace `HOME/current` under the lock. If interrupted after the record update,
+repeat the same command to repair the link. The offline manager still
 requires its signed local mirror for each command.
 
 Generate the input once using `./place --hirsel-n-place=16777216 --hirsel-describe > describe.bin`.

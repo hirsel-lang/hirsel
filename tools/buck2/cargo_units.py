@@ -33,7 +33,7 @@ CROSS_ONLY_PLATFORMS = {'macos-arm64', 'ios-arm64', 'ios-sim-arm64'}
 EXTRA_NATIVE_DEPS = {
     'hirsel-core-layout': ('//:hirsel-abort-renderer', 'abort-renderer'),
 }
-CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-distribution', 'hirsel-core-rt'}
+CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-core-rt'}
 
 
 def native_deps(package, features):
@@ -610,6 +610,9 @@ class Resolution:
                                              for binary, label in binaries.items()}
                     if name != base and 'doctests' in attrs:
                         fields['doctests'] = False
+                    if name == 'hirsel-test-platform':
+                        fault = dict(fields, name='hirsel-test-platform-fault-protocol')
+                        result.append([replace(source, statement, fault, render)])
                     result.append([replace(source, statement, fields, render)])
             else:
                 result.append(source.splitlines(keepends=True)[statement.lineno - 1:statement.end_lineno])

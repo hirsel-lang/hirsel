@@ -1,4 +1,4 @@
-"""Closed native components for the runtime and release tools."""
+"""Closed native runtime components."""
 
 load("@root//tools/toolchain-dist:product.bzl", "EMBED_RUNTIME_TARGETS", "RUNTIME_TARGETS")
 load(":runtime_archives.bzl", "runtime_target_key")
@@ -22,11 +22,7 @@ def _closed_component_impl(ctx):
             identifier = triple,
         )
         entries[path] = archive
-        sub_targets = {}
-        if ctx.attrs.component == "release_zstd":
-            library = ctx.actions.symlinked_dir(triple + "/lib", {archive.basename: archive})
-            sub_targets["lib"] = [DefaultInfo(default_output = library)]
-        views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive, sub_targets = sub_targets)]
+        views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
     return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
 
 _closed_component = rule(
@@ -47,14 +43,5 @@ def hirsel_data_decode_component(hirsel, **kwargs):
         component = "data_decode_component",
         script = "root//tools/toolchain-dist:data_decode_component.py",
         triples = RUNTIME_TARGETS.keys() + EMBED_RUNTIME_TARGETS.keys(),
-        **kwargs
-    )
-
-def hirsel_release_zstd_component(**kwargs):
-    _closed_component(
-        hirsel = ("root//:hirsel-native", "root//tools/buck2:checked"),
-        component = "release_zstd",
-        script = "root//tools/toolchain-dist:release_zstd_component.py",
-        triples = RUNTIME_TARGETS.keys(),
         **kwargs
     )

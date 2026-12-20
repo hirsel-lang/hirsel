@@ -58,7 +58,7 @@ def compiler_bolted(target):
 
 
 def inventory_v1():
-    return hcfg.read(hcfg.ROOT / 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg',
+    return hcfg.read(hcfg.ROOT / 'tools/sdk-dist/host-inventory-v1.hcfg',
                      'product_v1.HostInventoryV1')
 
 

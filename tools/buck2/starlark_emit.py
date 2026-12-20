@@ -224,10 +224,6 @@ def emit_native_driver_and_arm_gates(out: list[str], std_schema_vectors: str) ->
 
 
 def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emit_distribution_gates, emit_runner_gates) -> None:
-    emit(out, "hirsel_library", name="hirsel-test-platform-fault-protocol", crate="hirsel_test_platform",
-         crate_root="crates/hirsel-test-platform/src/lib.rs", srcs=Raw('glob(["crates/hirsel-test-platform/src/**/*.rs"])'),
-         features=[], deps=["//third-party:libc"], manifest_dir="crates/hirsel-test-platform",
-         package_name="hirsel-test-platform", version="0.2.0-pre", edition="2024")
     emit(out, "hirsel_test", name="hirsel-test-tool-profile", crate="test_tool_profile",
          crate_root="tools/tests/test_tool_profile.rs", srcs=["tools/tests/test_tool_profile.rs"],
          features=[], deps=[], manifest_dir=".", package_name="test-tool-profile",
