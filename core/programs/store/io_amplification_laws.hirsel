@@ -1,0 +1,251 @@
+// IO amplification per Store operation, counted exactly on the sim disk. A barrier on the
+// mount root closes each operation's window, so every count belongs to one operation.
+//
+// The oracles are STORE-SPEC §3.2's barrier table and STORE-FORMAT's lazy cold-open. A group
+// commit is one aligned `Direct` write with no separate sync, so the sim records one change
+// and one sync for it however many rows its one frame carries. With the END group limit
+// at `GROUP_COMMITS` and the clock held, no END falls inside these windows. A read of
+// rows the open Store holds touches no file. A lazy reopen authenticates each collection's
+// root and leaves its subtrees cold, so a point lookup in a two-level table pages in one
+// leaf, a short scan at most two, and neither reads a page twice.
+
+// Room for the sim server task: the image stays well under it at these row counts.
+const IO_ROOM: u64 = 8388608
+
+// Enough rows that the table spans many leaves, so a cold reopen holds only its upper
+// levels and a lookup or scan far from the first leaf must page in what it reads.
+const IO_ROWS: u64 = 4096
+
+const IO_FAR: u64 = 3000
+
+const IO_MID: u64 = 2000
+
+// AP3: a logical page is one 4 KiB-target PAGE frame. A cold read of one page stays
+// within a page and its framing, never a pack or a neighbour.
+const IO_PAGE_FRAME: u64 = 5120
+
+type IoTally {
+    writes: u64,
+    syncs: u64,
+    barriers: u64,
+    renames: u64,
+    reads: u64,
+    read_bytes: u64,
+    // Reads of a (file, offset) already read since the first measured window.
+    repeats: u64
+}
+
+fn io_tally() -> IoTally {
+    IoTally(writes: 0, syncs: 0, barriers: 0, renames: 0, reads: 0, read_bytes: 0, repeats: 0)
+}
+
+// Splits a trace at root barriers into one tally per window. The first window, which
+// opens the Store, does not count toward repeats.
+fn io_windows(trace: List[std.sim.fs.IoEvent]) -> List[IoTally] {
+    let mut windows: List[IoTally] = list.new()
+    let mut current = io_tally()
+    let mut seen: Map[Bytes, ()] = map.new()
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                list.push(mut windows, current)
+                current = io_tally()
+            },
+            DirectorySynced(..) => {
+                current.barriers += 1
+            },
+            FileChanged(_) => {
+                current.writes += 1
+            },
+            FileSynced(_) => {
+                current.syncs += 1
+            },
+            Renamed(..) => {
+                current.renames += 1
+            },
+            FileRead(node, at, count) => {
+                current.reads += 1
+                current.read_bytes += count
+                if list.len(windows) > 0 {
+                    let mut page: Bytes = list.new()
+                    std.codec.put_u64(mut page, node)
+                    std.codec.put_u64(mut page, at)
+                    if let Some(_) = map.get(seen, page) {
+                        current.repeats += 1
+                    } else {
+                        map.insert(mut seen, take page, ())
+                    }
+                }
+            },
+        }
+    }
+    windows
+}
+
+fn io_shown(name: String, t: IoTally) -> String {
+    "\(name): \(t.writes) writes, \(t.syncs) syncs, \(t.barriers) barriers, \(t.renames) renames, \(t.reads) reads (\(t.read_bytes) B, \(t.repeats) repeated)"
+}
+
+fn io_expect(
+    windows: List[IoTally],
+    from_end: u64,
+    name: String,
+    writes: u64,
+    syncs: u64,
+    reads: (u64, u64),
+) -> Result[(), Error] {
+    if from_end == 0 || list.len(windows) < from_end {
+        return Error(Missing("io window \(name)"))
+    }
+    let t = windows[list.len(windows) - from_end]
+    let reads_ok = t.reads >= reads.0
+        && t.reads <= reads.1
+        && t.read_bytes <= t.reads * IO_PAGE_FRAME
+    if t.writes != writes
+        || t.syncs != syncs
+        || t.barriers != 0
+        || t.renames != 0
+        || !reads_ok
+        || t.repeats != 0 {
+        fail(io_shown(name, t))
+    }
+    Ok(())
+}
+
+fn io_options() -> OpenPlan {
+    let mut options = csim_publication_options()
+    options.group_commits = GROUP_COMMITS
+    options
+}
+
+fn io_put_rows(
+    mut db: Db,
+    rows: Table[u64, u64],
+    from: u64,
+    count: u64,
+) -> Result[(), Error] waits {
+    let written = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(from), copy_env(count)),
+        fn(mut tx, env) -> Result[(), Error] {
+            for key in env.1 .. env.1 + env.2 {
+                put(mut tx, env.0, key, key * 3 + 1)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done) = written else {
+        fail("io fixture refused its rows")
+    }
+    durable(mut db, done.ticket)
+}
+
+fn io_get(db: Db, rows: Table[u64, u64], key: u64) -> Result[(), Error] waits {
+    if get(reader(db)?, snapshot(db), rows, key)? != Some(key * 3 + 1) {
+        fail("io lookup returned the wrong value")
+    }
+    Ok(())
+}
+
+fn io_scan(db: Db, rows: Table[u64, u64], from: u64, count: u64) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let mut cursor = scan(rd, snapshot(db), rows, Included(from), Excluded(from + count))?
+    let mut expected = from
+    while let Some((key, value)) = next(rd, mut cursor)? limit count {
+        if key != expected || value != key * 3 + 1 {
+            fail("io scan returned the wrong row")
+        }
+        expected += 1
+    }
+    if expected != from + count {
+        fail("io scan missed rows")
+    }
+    Ok(())
+}
+
+@test
+fn directory_io_amplification_per_operation(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(40417)
+    let options = io_options()
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(40417),
+        IO_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for chunk in 0 .. IO_ROWS / 512 {
+        io_put_rows(mut db, rows, chunk * 512, 512)?
+    }
+    host.sync_dir(root) ?=> Io
+    io_put_rows(mut db, rows, IO_ROWS, 1)?
+    host.sync_dir(root) ?=> Io
+    io_put_rows(mut db, rows, IO_ROWS + 1, 64)?
+    host.sync_dir(root) ?=> Io
+    io_get(db, rows, IO_FAR)?
+    host.sync_dir(root) ?=> Io
+    io_scan(db, rows, IO_FAR, 65)?
+    host.sync_dir(root) ?=> Io
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let warm = io_windows(result.unwrap(channel.receive(recv)))
+    io_expect(warm, 4, "single commit", 1, 1, (0, 0))?
+    io_expect(warm, 3, "64-row commit", 1, 1, (0, 0))?
+    io_expect(warm, 2, "resident lookup", 0, 0, (0, 0))?
+    io_expect(warm, 1, "resident scan", 0, 0, (0, 0))?
+
+    let (
+        send_cold,
+        recv_cold,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(40419),
+        IO_ROOM,
+        Some(IoOrder(take send_cold)),
+    )
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    let mut reopening = io_options()
+    reopening.create = false
+    let mut reopened = open_funded(tasks, directory, c, r, reopening)?
+    let cold_rows = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    host.sync_dir(fresh) ?=> Io
+    io_get(reopened, cold_rows, IO_FAR)?
+    host.sync_dir(fresh) ?=> Io
+    io_get(reopened, cold_rows, IO_FAR)?
+    host.sync_dir(fresh) ?=> Io
+    io_scan(reopened, cold_rows, IO_MID, 65)?
+    host.sync_dir(fresh) ?=> Io
+    io_scan(reopened, cold_rows, IO_MID, 65)?
+    host.sync_dir(fresh) ?=> Io
+    close(take reopened)?
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    let cold = io_windows(result.unwrap(channel.receive(recv_cold)))
+    io_expect(cold, 4, "cold lookup", 0, 0, (1, 1))?
+    io_expect(cold, 3, "repeated lookup", 0, 0, (0, 0))?
+    io_expect(cold, 2, "cold scan", 0, 0, (1, 2))?
+    io_expect(cold, 1, "repeated scan", 0, 0, (0, 0))?
+    Ok(())
+}

@@ -46,7 +46,7 @@ fn fallback_write(
     data: store.Table[u64, u64],
     first: (u64, u64),
     second: (u64, u64),
-) waits {
+) -> store.Ticket waits {
     let done = store.run(
         mut db,
         None,
@@ -57,7 +57,7 @@ fn fallback_write(
         },
     )
     match take done {
-        Ok(Committed(_)) => (),
+        Ok(Committed(written)) => written.ticket,
         _ => fail("L61 fallback: a fixture write"),
     }
 }
@@ -344,6 +344,7 @@ fn fallback_trial(
     tasks: Tasks,
     case: FallbackCase,
     staged: bool,
+    marked: bool,
 ) -> Result[List[Bytes], String] waits {
     let mut name = string.with_capacity(64u64)
     let dir = result.unwrap(std.dir.create_temp(d, mut name))
@@ -359,13 +360,13 @@ fn fallback_trial(
     set(mut db, data, 3u64, 5u64)
     let base = store.snapshot(db)
     let a = store.version(base)
-    fallback_write(mut db, data, (0u64, 2u64), (2u64, 7u64))
+    let _ = fallback_write(mut db, data, (0u64, 2u64), (2u64, 7u64))
     let at_v = store.snapshot(db)
     let v = store.version(at_v)
     set(mut db, data, 2u64, 6u64)
     let at_w = store.snapshot(db)
     let w = store.version(at_w)
-    fallback_write(mut db, data, (0u64, 9u64), (2u64, 8u64))
+    let last = fallback_write(mut db, data, (0u64, 9u64), (2u64, 8u64))
     let at_x = store.snapshot(db)
     let x = store.version(at_x)
     let registration = if case == PartialFailure {
@@ -414,6 +415,12 @@ fn fallback_trial(
     if case == Coalesced {
         result.unwrap(send_input(out, fallback_release(v, clone(at_v), first, 1u64)))
         result.unwrap(send_input(out, fallback_release(w, clone(at_w), first, 2u64)))
+    }
+    // On an observed disk, a barrier on `d` before the publisher starts and after it
+    // halts brackets everything the publisher does to files.
+    if marked {
+        result.unwrap(store.durable(mut db, last))
+        result.unwrap(host.sync_dir(d))
     }
     let publishing = task.spawn(tasks, bytes 8388608u64, take job, publish)
     if let Ok(None) = channel.receive(ready_from) {} else {
@@ -471,6 +478,9 @@ fn fallback_trial(
     }
     result.unwrap(send_input(out, Halt))
     result.unwrap(task.join(take publishing))
+    if marked {
+        result.unwrap(host.sync_dir(d))
+    }
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(d, name))
     Ok(take phases)
@@ -484,9 +494,9 @@ fn fallback_case(
     case: FallbackCase,
 ) -> Result[(), String] waits {
     let label = fallback_name(case)
-    let staged = fallback_trial(d, clock, random, tasks, case, true)
+    let staged = fallback_trial(d, clock, random, tasks, case, true, false)
         ?=> |problem| "\(label): \(problem)"
-    let control = fallback_trial(d, clock, random, tasks, case, false)
+    let control = fallback_trial(d, clock, random, tasks, case, false, false)
         ?=> |problem| "\(label) control: \(problem)"
     if list.len(staged) != list.len(control) {
         return Error("L61 fallback \(label): the trials observed different phases")
@@ -512,5 +522,82 @@ fn test_staged_publication_falls_back(
     fallback_case(d, clock, random, tasks, PartialFailure)?
     fallback_case(d, clock, random, tasks, Exhausted)?
     fallback_case(d, clock, random, tasks, Coalesced)?
+    Ok(())
+}
+
+const FALLBACK_PORT_BYTES: u64 = 262144u64
+
+const FALLBACK_DISK_BYTES: u64 = 16777216u64
+
+type FallbackDisk: send {
+    ready: Sender[Dir],
+    clock: Clock
+}
+
+fn fallback_disk(take m: FallbackDisk) -> List[std.sim.fs.IoEvent] waits {
+    let FallbackDisk(ready: take ready, clock) = take m
+    let (d, port) = provide.dir(bytes FALLBACK_PORT_BYTES)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let mut image = std.sim.fs.new()
+    let mut trace: List[std.sim.fs.IoEvent] = list.new()
+    let mut plan = std.sim.world.plan(61u64)
+    std.sim.fs.serve_observed(mut image, mut trace, mut plan, clock, take port)
+    take trace
+}
+
+// Every file event between the two barriers on the mount root.
+fn fallback_publisher_io(trace: List[std.sim.fs.IoEvent]) -> Result[u64, String] {
+    let mut marks = 0u64
+    let mut events = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0u64, _) => {
+                marks += 1
+            },
+            _ => {
+                if marks == 1u64 {
+                    events += 1
+                }
+            },
+        }
+    }
+    if marks != 2u64 {
+        return Error("the publisher's barriers were not both observed (\(marks))")
+    }
+    Ok(events)
+}
+
+// IO amplification of staged publication (§4 "Pipelining"): the publisher reads the
+// resident image through its read handle and keeps staged plans in memory, so with the
+// clock held (no timed END) it writes, syncs, renames and reads nothing, staged or not,
+// through a Release that installs, discards or coalesces its staged round.
+@test
+fn test_staged_publication_touches_no_file(
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, take _held) = provide.clock(0u64, 0u64)
+    for case in [Supersede, PartialFailure, Exhausted, Coalesced] {
+        for staged in [true, false] {
+            let (ready, wait_ready): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
+            let disk = task.spawn(
+                tasks,
+                bytes FALLBACK_DISK_BYTES + FALLBACK_PORT_BYTES,
+                FallbackDisk(ready: take ready, clock),
+                fallback_disk,
+            )
+            let d = channel.receive(wait_ready) ?=> |_| "the disk did not start"
+            let label = "\(fallback_name(case)) staged=\(staged)"
+            let _ = fallback_trial(d, clock, random, tasks, case, staged, true)
+                ?=> |problem| "\(label): \(problem)"
+            drop(take d)
+            let trace = task.join(take disk) ?=> |_| "\(label): the disk failed"
+            let events = fallback_publisher_io(trace) ?=> |problem| "\(label): \(problem)"
+            if events != 0u64 {
+                return Error("L61 \(label): the publisher touched files \(events) times")
+            }
+        }
+    }
     Ok(())
 }
