@@ -422,6 +422,37 @@ class Preparation(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertFalse(calls[1].exists())
 
+    def test_pre_contracts_v2_seed_bootstraps_before_building_the_profiler(self):
+        import prepare
+        from tools.compiler_cycle import cache
+
+        root = self.directory()
+        generated.write(root / 'tools/prof/build.sh', '')
+        target = cache.native_cli_dir(root)
+        bootstrap = root / 'recheck/bootstrap/hirsel'
+        refusal = 'hirsel self-host: contracts.json must pin exactly one rechecked claim\n'
+        calls = []
+
+        def run(command, cwd, **kwargs):
+            calls.append(list(command))
+            if command[0] == 'bash':
+                return prepare.subprocess.CompletedProcess(command, 0, '', '')
+            if command[0] == str(root / 'seed'):
+                return prepare.subprocess.CompletedProcess(command, 1, '', refusal)
+            if '--prof-shell' in command:
+                generated.write(target / 'toolchain/libexec/hirsel/prof', 'prof')
+                generated.write(target / 'record.json', json.dumps({'prof_digest': hashlib.sha256(b'prof').hexdigest()}))
+            return prepare.subprocess.CompletedProcess(command, 0, '{}', '')
+
+        with (patch.object(cache.subprocess, 'run', side_effect=run),
+              patch.object(cache, '_bootstrap_recheck_layout', return_value=bootstrap) as recheck,
+              patch.object(cache.sys, 'platform', 'linux'),
+              patch.object(cache.platform, 'machine', return_value='x86_64')):
+            cache.stage_hirsel(target, root=root, seed=root / 'seed')
+        recheck.assert_called_once()
+        self.assertEqual([c[0] for c in calls], [str(root / 'seed'), str(bootstrap), 'bash', str(target / 'hirsel')])
+        self.assertEqual(calls[2][2], str(target / 'hirsel'))
+
     def test_native_cli_passes_materialized_tasks_shell_and_checks_the_native_record(self):
         import prepare
         from tools.compiler_cycle import cache

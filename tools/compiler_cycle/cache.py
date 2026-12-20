@@ -197,37 +197,37 @@ def stage_hirsel(
             local = Path(work) / "shell"
             local.write_bytes(tasks_shell)
             cmd.extend(["--tasks-shell", str(local.relative_to(root))])
+
+        def run_stage() -> subprocess.CompletedProcess:
+            # Older seeds refuse this layout: stage a compiler that reads it, then rerun the checked stage with it.
+            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            if (proc.returncode and (root / "tools/sdk-bindings/client/protocol/codec.d.ts").is_file() and (missing := re.search(
+                    r"missing file: (crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts$", proc.stderr.strip()))):
+                work = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".protocol-seed-")))
+                cmd[0] = str(_bootstrap_protocol_layout(root, work, missing[1], seed, tasks_shell))
+                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            if proc.returncode and "contracts.json must pin exactly one rechecked claim" in proc.stderr:
+                work = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".recheck-seed-")))
+                cmd[0] = str(_bootstrap_recheck_layout(root, work, seed, tasks_shell))
+                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            return proc
         profiler = (target == native_cli_dir(root) and (root / "tools/prof/build.sh").is_file()
                     and sys.platform == "linux" and platform.machine() == "x86_64")
         if profiler:
             # Bootstrap seeds may predate --prof-shell. Build the compiler that will pin the helper first.
             seed_record = seed.parent / "record.json"
-            if not (seed_record.is_file()
-                    and "prof_digest" in json.loads(_read_regular_nofollow(seed_record))):
-                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            if not (seed_record.is_file() and "prof_digest" in json.loads(_read_regular_nofollow(seed_record))):
+                proc = run_stage()
                 if proc.returncode:
                     raise Refused(f"profiler bootstrap failed: {proc.stderr.strip()}")
                 cmd[0] = str(target / "hirsel")
             shell_dir = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".prof-shell-")))
             build = subprocess.run(["bash", "tools/prof/build.sh", cmd[0], str(shell_dir.relative_to(root))], cwd=root,
-                                   env=dict(os.environ, PATH=os.environ.get("PATH") or os.defpath),
-                                   capture_output=True, text=True)
+                                   env=dict(os.environ, PATH=os.environ.get("PATH") or os.defpath), capture_output=True, text=True)
             if build.returncode:
                 raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
             cmd.extend(["--prof-shell", str(shell_dir.relative_to(root) / "prof-shell")])
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-        if proc.returncode and (root / "tools/sdk-bindings/client/protocol/codec.d.ts").is_file():
-            missing = re.search(r"missing file: (crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts$", proc.stderr.strip())
-            if missing:
-                work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".protocol-seed-"))
-                cmd[0] = str(_bootstrap_protocol_layout(root, Path(work), missing[1], seed, tasks_shell))
-                # Re-read the actual checkout with the new compiler and check
-                # its normal snapshot, cache and Tasks shell receipts.
-                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-        if proc.returncode and "contracts.json must pin exactly one rechecked claim" in proc.stderr:
-            work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".recheck-seed-"))
-            cmd[0] = str(_bootstrap_recheck_layout(root, Path(work), seed, tasks_shell))
-            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        proc = run_stage()
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     doc = json.loads(proc.stdout)
