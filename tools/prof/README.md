@@ -55,10 +55,6 @@ bash tools/prof/tests/snapshots.sh "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
 bash tools/prof/tests/sources.sh "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 
-Buck uses the native stage for Linux x86-64. For an ARM64 distribution
-build, `tools/buck2/stage-helpers.sh` stages the cross-built profiler with
-the other desktop helpers.
-
 The cross build emits objects for the same checked reader and links them with
 the target runtime. The Linux binaries use static libc. Darwin links libSystem.
 The pinned release CLIs predate the `prof` subcommand. Invoke the installed
