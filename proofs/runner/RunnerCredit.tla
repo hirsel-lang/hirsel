@@ -569,7 +569,7 @@ FenceAccounting ==
 
 FenceProgress == <>(writer.sent = <<1, 2, 3>> /\ writer.fates = <<1, 3>>)
 
-\* Bounds (check_proofs.py substitutes these for Caller and Queue). Two
+\* Bounds (proofs/gate/check/runner.hirsel substitutes these for Caller and Queue). Two
 \* connections of Caller 1 and one of Caller 2. The third connection's item
 \* is above MaxItem. In Items the first connection holds credit for its
 \* second item after sending its first, so a younger waiter can hold credit

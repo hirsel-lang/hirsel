@@ -2,7 +2,7 @@
 (*
  * Trace validation of the Store crash sim against StoreForkJournal. The trace is
  * the NDJSON test_store_fork_retention_trace prints (core/programs/store/
- * store_retention_trace_laws.hirsel); check_proofs.py writes the cfg. Children
+ * store_retention_trace_laws.hirsel); proofs/gate/check/store.hirsel writes the cfg. Children
  * are the rows' heads after main (slot 0, listed first), as (name, branch id).
  *
  * Each row must be one model action whose result equals what the sim observed:

@@ -174,7 +174,7 @@ development launcher first. Release toolchains do not ship them yet.
   never count as agreement). Scope limit: the separately built replay harness
   exercises the function on the witness inputs only; proving equivalence of
   final relocated machine instructions remains separate work.
-- **Uncached CI**: `python3 proofs/lean_check.py checked-ir` verifies the
+- **Uncached CI**: `proofs/gate/check` (`lean checked-ir`) verifies the
   pinned contract digest, builds `proofs/checked-ir` uncached (`--no-cache
   --wfail`<!-- doc-ref: external -->) in a fresh temporary directory, and re-exports the typed-claim base
   against its pin on every Linux CI run.

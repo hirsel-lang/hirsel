@@ -5,19 +5,18 @@ Model-checked specifications of the Runner head's output gate over group commit
 call-credit controller (§3.1 "Call credit"). They are opt-in, not part of pre-push:
 
 ```sh
-python3 proofs/runner/check_proofs.py   # about 8 minutes on 8 workers
+proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.md defines proofs_check
 ```
 
 TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
-(or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/formal_tools.py` pins
-both by sha256 (`--fetch` downloads them). `--module RunnerGate` or `--module RunnerCredit` runs one
-module's checks. Set `HIRSEL_VERDICT_CLI` to reuse trusted verdicts for identical TLC
-inputs. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
+(or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/gate/check/host.hirsel`
+pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate` or `--module RunnerCredit`
+runs one module's checks. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
 inputs change since the tested base; Linux full runs all cells nightly.
 
 **Standing rule.** A RUNNER-SPEC revision that touches the head's groups, the seal, the release of
 a group or the delivery of a commitless answer updates `RunnerGate.tla` to the new text and passes
-`check_proofs.py` before an implementation lane starts. A revision of §3.1 "Call credit" (the grant
+`proofs_check runner` before an implementation lane starts. A revision of §3.1 "Call credit" (the grant
 bounds, shares, FIFO eligibility, reclaim, restoration, forfeit or WindowRefused) does the same for
 `RunnerCredit.tla`.
 
@@ -76,11 +75,11 @@ whether the head may seal, release or answer is the model's decision. `WriteDone
 not observed and run between rows; a byte cap shows as an acknowledgement inside a group.
 
 ```sh
-python3 proofs/runner/check_proofs.py --trace-only                  # the committed traces
-python3 proofs/runner/check_proofs.py --trace-only --trace-from-tests out.json
+proofs_check runner --trace-only                  # the committed traces
+proofs_check runner --trace-only --trace-from-tests out.json
 ```
 
-`traces/runner-gate-trace-green.ndjson` (158 rows, 265 distinct states) must conform; check_proofs
+`traces/runner-gate-trace-green.ndjson` (158 rows, 265 distinct states) must conform; the checker
 derives the bounds from the trace and names the first refused row otherwise. The head mutant
 `release_at_seal` in `mutants.txt` hands every held group to the publisher at the seal;
 `traces/runner-gate-trace-release-at-seal.ndjson` is its trace and must be refused (row 26). The

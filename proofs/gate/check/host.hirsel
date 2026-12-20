@@ -1,0 +1,351 @@
+// The checker's host: the checkout, the pinned tool directory and the Exec policy's
+// programs. Every launched program runs under a policy dir (`repo` is the checkout, `veil` the
+// pinned Veil checkout), never through a shell.
+
+pub type Host {
+    root: Dir,
+    tools: Dir,
+    out: Stdout,
+    err: Stderr,
+    programs: Exec,
+    root_path: String,
+    tools_path: String,
+}
+
+pub fn say(h: Host, s: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(s)\n") ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+pub fn warn(h: Host, s: String) -> Result[(), String] waits {
+    stderr.write(h.err, "\(s)\n") ?=> |_| "cannot write stderr"
+    Ok(())
+}
+
+pub fn read_text(h: Host, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(h.root, mut raw, path) ?=> |_| "cannot read \(path)"
+    let text = string.from_utf8(take raw) ?=> |_| "\(path) is not UTF-8"
+    Ok(text)
+}
+
+pub fn write_text(h: Host, path: String, text: String) -> Result[(), String] waits {
+    std.file.write(h.root, path, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+/// A fresh, empty scratch directory under target/proofs-gate/work.
+pub fn scratch(h: Host, name: String) -> Result[String, String] waits {
+    let path = "target/proofs-gate/work/\(name)"
+    let _ = std.dir.remove_all(h.root, path)
+    let _ = std.dir.create_dir_all(h.root, path) ?=> |_| "cannot create \(path)"
+    Ok(path)
+}
+
+pub fn make_dir(h: Host, path: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(h.root, path) ?=> |_| "cannot create \(path)"
+    Ok(())
+}
+
+/// A launched program's exit status (256 + the signal when signalled) and its stdout, then
+/// its stderr.
+pub type Ran {
+    code: u64,
+    out: String,
+}
+
+pub type Call {
+    program: String,
+    args: List[String],
+    env: List[(String, String)],
+    dir: String,
+    path: String,
+    echo: bool,
+}
+
+pub fn call(program: String, args: List[String], dir: String, path: String) -> Call {
+    Call(
+        program: clone(program),
+        args: clone(args),
+        env: list.new(),
+        dir: clone(dir),
+        path: clone(path),
+        echo: false,
+    )
+}
+
+fn drain(h: Host, mut pipe: ReadHalf, mut data: Bytes, echo: bool) -> Result[(), String] waits {
+    let mut scratch: Bytes = list.with_capacity(65536)
+    while true {
+        list.clear(mut scratch)
+        let n = host.recv_bounded(mut pipe, mut scratch, 65536, Never)
+            ?=> |_| "cannot read a child pipe"
+        if n == 0 {
+            break
+        }
+        if echo {
+            stdout.write_bytes(h.out, scratch) ?=> |_| "cannot write stdout"
+        }
+        for b in scratch {
+            list.push(mut data, b)
+        }
+    }
+    Ok(())
+}
+
+/// Runs one program to completion. Reads its stdout to the end, then its stderr: a program that
+/// fills the stderr pipe before closing stdout would stall, and none of the checked tools does.
+pub fn launch(h: Host, c: Call) -> Result[Ran, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for a in c.args {
+        list.push(mut words, string.into_bytes(clone(a)))
+    }
+    let mut env: List[(String, Bytes)] = list.new()
+    for (k, v) in c.env {
+        list.push(mut env, (clone(k), string.into_bytes(clone(v))))
+    }
+    let cmd = Launch(
+        program: clone(c.program),
+        args: take words,
+        env: take env,
+        dir: clone(c.dir),
+        path: clone(c.path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, cmd) else {
+        return Error("cannot launch \(c.program) (is it in the Exec policy?)")
+    }
+    let mut proc = take child
+    let mut data: Bytes = list.new()
+    if let Some(take half) = take o {
+        let mut pipe = take half
+        drain(h, mut pipe, mut data, c.echo)?
+    }
+    if let Some(take half) = take e {
+        let mut pipe = take half
+        drain(h, mut pipe, mut data, c.echo)?
+    }
+    let t = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(c.program)"
+    let code = match t {
+        Exited(s) => {
+            let n: u64 = int.widen(s)
+            n
+        },
+        Signalled(s) => {
+            let n: u64 = int.widen(s)
+            256 + n
+        },
+    }
+    let text = match string.from_utf8(clone(data)) {
+        Ok(s) => s,
+        Error(_) => "\(c.program) wrote output that is not UTF-8",
+    }
+    Ok(Ran(code: code, out: take text))
+}
+
+/// Runs a program whose stdout is data: its exit status and raw stdout; stderr is echoed.
+pub fn capture(h: Host, c: Call) -> Result[(u64, Bytes), String] waits {
+    let mut words: List[Bytes] = list.new()
+    for a in c.args {
+        list.push(mut words, string.into_bytes(clone(a)))
+    }
+    let mut env: List[(String, Bytes)] = list.new()
+    for (k, v) in c.env {
+        list.push(mut env, (clone(k), string.into_bytes(clone(v))))
+    }
+    let cmd = Launch(
+        program: clone(c.program),
+        args: take words,
+        env: take env,
+        dir: clone(c.dir),
+        path: clone(c.path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, cmd) else {
+        return Error("cannot launch \(c.program) (is it in the Exec policy?)")
+    }
+    let mut proc = take child
+    let mut data: Bytes = list.new()
+    if let Some(take half) = take o {
+        let mut pipe = take half
+        drain(h, mut pipe, mut data, false)?
+    }
+    let mut noise: Bytes = list.new()
+    if let Some(take half) = take e {
+        let mut pipe = take half
+        drain(h, mut pipe, mut noise, true)?
+    }
+    let t = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(c.program)"
+    let code = match t {
+        Exited(s) => {
+            let n: u64 = int.widen(s)
+            n
+        },
+        Signalled(s) => {
+            let n: u64 = int.widen(s)
+            256 + n
+        },
+    }
+    Ok((code, take data))
+}
+
+/// A program's trimmed stdout, or an error when it fails.
+pub fn text_of(h: Host, c: Call) -> Result[String, String] waits {
+    let (code, data) = capture(h, clone(c))?
+    if code != 0 {
+        let mut line = string.new()
+        string.join(mut line, c.args, " ")
+        return Error("\(c.program) \(line) exited \(code)")
+    }
+    let text = string.from_utf8(take data) ?=> |_| "\(c.program) wrote output that is not UTF-8"
+    Ok(string.from(string.trim(text)))
+}
+
+/// Which of an area's checks run: every one, one module's (`--module`, a proofs/gate cell), or
+/// none while `--list` prints each as `check<TAB>module<TAB>name`. A selection that runs nothing
+/// fails.
+pub type Checks {
+    module: Option[String],
+    listing: bool,
+    ran: u64,
+    failures: List[String],
+}
+
+pub fn want(h: Host, mut c: Checks, module: String, name: String) -> Result[bool, String] waits {
+    if c.listing {
+        say(h, "check\t\(module)\t\(name)")?
+        return Ok(false)
+    }
+    if let Some(m) = c.module {
+        if m != module {
+            return Ok(false)
+        }
+    }
+    c.ran = c.ran + 1
+    Ok(true)
+}
+
+pub fn fail(mut c: Checks, what: String) {
+    list.push(mut c.failures, clone(what))
+}
+
+/// Prints the summary line; true when every selected check passed.
+pub fn finish(h: Host, mut c: Checks) -> Result[bool, String] waits {
+    if c.listing {
+        return Ok(true)
+    }
+    if c.ran == 0 {
+        let m = match c.module {
+            Some(m) => clone(m),
+            None => "None",
+        }
+        list.push(mut c.failures, "no check selected (--module \(m))")
+    }
+    summary(h, c)
+}
+
+pub fn summary(h: Host, c: Checks) -> Result[bool, String] waits {
+    if list.len(c.failures) == 0 {
+        say(h, "== all checks passed")?
+        return Ok(true)
+    }
+    let mut names = string.new()
+    string.join(mut names, c.failures, ", ")
+    say(h, "== FAILED: \(names)")?
+    Ok(false)
+}
+
+// The pinned TLC and CommunityModules jars, by name and sha256 (formal-proofs.yml fetches them).
+// tla2tools.jar is built from tlaplus/tlaplus 5073dc59fc5b1e90558b178f034f910a0d1aab2d and taken
+// from extension/tools/tla2tools.jar of tlaplus.vscode-ide 2026.12.31944 on Open VSX (upstream
+// re-publishes its v1.8.0 release asset in place). CommunityModules-deps.jar is the asset of
+// tlaplus/CommunityModules release 202611191749.
+pub const TLC_JAR: String = "tla2tools-1.8.0.jar"
+
+pub const TLC_SHA256: String = "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e"
+
+pub const COMMUNITY_JAR: String = "CommunityModules-deps.jar"
+
+pub const COMMUNITY_SHA256: String =
+    "5ca48222f7d137accbbae1e632ccfee14d786a2ad16ee31fe27fc540ee2dd8ba"
+
+// The pinned verse-lab/veil commit the Fleet Veil proofs build against (formal-proofs.yml clones
+// it into the `veil` policy dir).
+pub const VEIL_REV: String = "b1128cc5e0df337443b268e3c78dd2aaabf2706e"
+
+fn pinned(h: Host, name: String, sha256: String) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(h.tools, mut raw, name)
+        ?=> |_| "missing \(h.tools_path)/\(name); install the pinned \(name) (sha256 \(sha256))"
+    let actual = std.digest.sha256_hex(raw)
+    if actual != sha256 {
+        return Error("\(h.tools_path)/\(name) has sha256 \(actual); the pin is \(sha256)")
+    }
+    Ok(())
+}
+
+/// The TLC classpath, once both jars match their pins.
+pub fn classpath(h: Host) -> Result[String, String] waits {
+    pinned(h, TLC_JAR, TLC_SHA256)?
+    pinned(h, COMMUNITY_JAR, COMMUNITY_SHA256)?
+    Ok("\(h.tools_path)/\(TLC_JAR):\(h.tools_path)/\(COMMUNITY_JAR)")
+}
+
+/// One TLC run of `<area dir>/<model>.tla`. cfg, meta and trace are checkout paths; TLC runs in
+/// the model's directory with only the policy's environment and TRACE_FILE.
+pub type Tlc {
+    dir: String,
+    model: String,
+    cfg: String,
+    meta: String,
+    workers: u64,
+    heap: String,
+    trace: Option[String],
+    expect: tlc.Expect,
+}
+
+fn up(dir: String, path: String) -> String {
+    let mut prefix = string.new()
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_split(dir, at, "/") {
+        at = next
+        string.push(mut prefix, "../")
+    }
+    "\(prefix)\(path)"
+}
+
+pub fn run_tlc(h: Host, cp: String, t: Tlc) -> Result[(Ran, Option[tlc.Outcome]), String] waits {
+    let java_tmp = "\(t.meta)-java"
+    make_dir(h, java_tmp)?
+    let mut args: List[String] = list.new()
+    list.push(mut args, "-Djava.io.tmpdir=\(up(t.dir, java_tmp))")
+    list.push(mut args, "-Xmx\(t.heap)")
+    list.push(mut args, "-XX:+UseParallelGC")
+    list.push(mut args, "-cp")
+    list.push(mut args, clone(cp))
+    list.push(mut args, "tlc2.TLC")
+    list.push(mut args, "-noGenerateSpecTE")
+    list.push(mut args, "-deadlock")
+    if t.expect.continue_after_violation {
+        list.push(mut args, "-continue")
+    }
+    let workers = if option.is_some(t.expect.violation) || option.is_some(t.expect.rejected_trace) {
+        1
+    } else {
+        t.workers
+    }
+    list.push(mut args, "-workers")
+    list.push(mut args, "\(workers)")
+    list.push(mut args, "-metadir")
+    list.push(mut args, up(t.dir, t.meta))
+    list.push(mut args, "-config")
+    list.push(mut args, up(t.dir, t.cfg))
+    list.push(mut args, "\(t.model).tla")
+    let mut c = call("java", args, "repo", t.dir)
+    if let Some(trace) = t.trace {
+        list.push(mut c.env, ("TRACE_FILE", up(t.dir, trace)))
+    }
+    let ran = launch(h, c)?
+    let outcome = tlc.outcome(t.expect, ran.code, ran.out)
+    Ok((take ran, take outcome))
+}

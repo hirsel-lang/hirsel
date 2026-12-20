@@ -28,7 +28,7 @@
  * A deposed controller's head writes are never applied after its successor's, and
  * every Adopt replaces exactly the head its window watched.
  *
- * TLC 2026.11.26 (rev 1138302, pinned in proofs/formal_tools.py), FleetControl.cfg:
+ * TLC 2026.11.26 (rev 1138302, pinned in proofs/gate/check/host.hirsel), FleetControl.cfg:
  *   Ctrls = {1, 2, 3}, Window = 2, MaxWrites = 4, MaxCrashes = 0
  *   4,567,689 states generated, 888,126 distinct states, depth 36, no error
  *   (29 s with 4 workers). MaxWrites = 5 also passes: 32,901,991 generated,

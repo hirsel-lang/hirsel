@@ -18,11 +18,10 @@ Rust names are items of `crates/hirsel-core-ir/src/wf/` (`own.rs`, `own/acts.rs`
 ## Running
 
 ```sh
-python3 proofs/lean_check.py core-ir
+proofs_check lean core-ir   # proofs/gate/check/README.md defines proofs_check
 ```
 
-Set `HIRSEL_VERDICT_CLI` to a verdict-capable `hirsel` for `tool:lean-v1`
-reuse. A miss runs the axiom audit in a fresh Lake build before publishing.
+Every run is an uncached Lake build (`--no-cache --wfail`)<!-- doc-ref: external -->.
 
 The `proofs` job of `.github/workflows/linux-ci.yml` runs this build in every tier M run: on
 pull requests to `main`, on `main` when the `tools/ci/cadence.py` host timer dispatches it,

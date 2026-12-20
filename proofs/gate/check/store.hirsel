@@ -1,0 +1,1864 @@
+// The Store retention models (proofs/store, opt-in, not pre-push). Checks, in order:
+//   1. Traces: the crash sim's retention trace (traces/retention-trace-green.ndjson, or --trace
+//      FILE) conforms to StoreRetention through TraceStoreRetention; the hand-edited F1 trace (a
+//      cut that retires P while its queue still names P) is refused at its offending cut and the
+//      idle_predicts_drain mutant model admits it; the green trace with a removal moved before its
+//      Snapshot's drop is refused at the remove row. The fork trace conforms to StoreRetention and
+//      StoreForkJournal, and its negative controls are refused; the catch-up trace conforms to
+//      StoreCatchUp and its stale-overlay edit is refused at row 5. `--trace-only` runs only these
+//      (StoreRetention's by default); `--trace-from-tests` takes the trace from a `hirsel test
+//      --json` report.
+//   2. Baselines: each module under the current STORE-SPEC, every invariant, no error (`--deep`
+//      adds the fork, export-lease and park-twice baselines, their own `<module>-deep` cells).
+//   3. Known holes: STORE-SPEC v2.157 as written, and the two park wake checks that read too
+//      little, must each produce the listed counterexample (`--save-traces` writes it to
+//      traces/).
+//   4. Mutants: every line of mutants.txt must be caught by its named invariant.
+//   5. Reachability witnesses: each behaviour the v2.164 fold adds must occur, and each
+//      catch-up witness is unreachable with its action disabled.
+// A check passes only on the expected outcome; state counts are printed, never asserted.
+
+const STORE_DIR: String = "proofs/store"
+
+const TRACE_GREEN: String = "proofs/store/traces/retention-trace-green.ndjson"
+
+// retention-trace-f1 is retention-trace-green with the generation-6 cut retiring P while its
+// drain left P's rows queued.
+const TRACE_F1: String = "proofs/store/traces/retention-trace-f1.ndjson"
+
+const TRACE_F1_GENERATION: u64 = 6
+
+// fork-trace-green is test_store_fork_retention_trace: a child forked, recovered from the
+// journal, published, left alone in P1 by main's rewrite, then deleted.
+const TRACE_FORK: String = "proofs/store/traces/fork-trace-green.ndjson"
+
+const CATCHUP_TRACE: String = "proofs/store/traces/catchup-trace-green.ndjson"
+
+const RETENTION_TEST: String = "store@1/store/test_store_retention_trace"
+
+const FORK_TEST: String = "store@1/store/test_store_fork_retention_trace"
+
+const CATCHUP_TEST: String = "store@1/store/test_store_catchup_trace"
+
+fn retention_bounds() -> List[(String, String)] {
+    [
+        ("NKeys", "2"),
+        ("MaxStamp", "3"),
+        ("MaxPack", "3"),
+        ("MaxCrash", "1"),
+        ("WithExport", "FALSE"),
+        ("WithFork", "FALSE"),
+        ("WithBuild", "FALSE"),
+        ("WithTail", "FALSE"),
+        ("WithInPlace", "FALSE"),
+    ]
+}
+
+fn puts(base: List[(String, String)], changes: List[(String, String)]) -> List[(String, String)] {
+    let mut out = clone(base)
+    for (k, v) in changes {
+        out = put(out, k, v)
+    }
+    out
+}
+
+fn stream_bounds() -> List[(String, String)] {
+    [
+        ("MaxFrame", "2"),
+        ("MaxBatch", "2"),
+        ("MaxHold", "2"),
+        ("MaxInc", "1"),
+        ("MaxSettle", "2"),
+        ("MaxPark", "0"),
+    ]
+}
+
+// Idle park (§12.11.16, proposed): three frames, two claimants, one election, one park and one
+// wake.
+fn park_bounds() -> List[(String, String)] {
+    puts(
+        stream_bounds(),
+        [
+            ("MaxFrame", "3"),
+            ("MaxBatch", "3"),
+            ("MaxInc", "2"),
+            ("MaxSettle", "1"),
+            ("MaxPark", "1"),
+        ],
+    )
+}
+
+// The reclaim horizon (STORE-SPEC §12.6): Fleet time 1..4, two holders and one claim, 2 rows a
+// chunk. `horizon` lengthens the window (1 day, then 3) and `horizon_shorten` shortens it.
+fn horizon_bounds() -> List[(String, String)] {
+    [
+        ("MaxTime", "4"),
+        ("MaxCuts", "4"),
+        ("MaxClaims", "1"),
+        ("Revisions", "2"),
+        ("D1", "1"),
+        ("D2", "3"),
+        ("D3", "0"),
+        ("Retain", "1"),
+        ("ChunkRows", "2"),
+        ("Retire", "FALSE"),
+        ("PoolHome", "FALSE"),
+    ]
+}
+
+fn store_bounds(name: String) -> Result[List[(String, String)], String] {
+    let r = retention_bounds()
+    if name == "retention" {
+        return Ok(r)
+    }
+    // Fork row and lineage cells; one key and no crash keep it tractable.
+    if name == "retention_fork" {
+        return Ok(puts(r, [("NKeys", "1"), ("MaxCrash", "0"), ("WithFork", "TRUE")]))
+    }
+    // A witnessed fork, parent divergence, a crash and reopen with the child durable, then
+    // delete_branch (NoForkCrashDelete).
+    if name == "retention_fork_crash" {
+        return Ok(puts(
+            r,
+            [("NKeys", "1"), ("MaxStamp", "2"), ("MaxPack", "2"), ("WithFork", "TRUE")],
+        ))
+    }
+    if name == "retention_export" {
+        return Ok(put(r, "WithExport", "TRUE"))
+    }
+    // The hot Tiered build pin: one key of the built collection plus the untouched collection U.
+    if name == "retention_build" {
+        return Ok(puts(r, [("NKeys", "1"), ("MaxStamp", "4"), ("WithBuild", "TRUE")]))
+    }
+    // A projector image as a capture's tail base (STORE-SPEC v2.177). bucket_cycle reuses it.
+    if name == "retention_tail" || name == "bucket_cycle" {
+        return Ok(puts(r, [("NKeys", "1"), ("MaxPack", "2"), ("WithTail", "TRUE")]))
+    }
+    // Tiered Hot in-place edits beside Snapshots, cuts, compaction and crashes.
+    if name == "retention_inplace" || name == "retention_inplace_tend" {
+        return Ok(puts(
+            r,
+            [("NKeys", "1"), ("MaxStamp", "4"), ("MaxPack", "2"), ("WithInPlace", "TRUE")],
+        ))
+    }
+    if name == "catchup" {
+        return Ok([
+            ("Disabled", "\"none\""),
+            ("Vals", "{\"a\", \"b\", \"c\"}"),
+            ("MaxWrites", "4"),
+            ("MaxDemote", "2"),
+            ("MaxCrash", "1"),
+        ])
+    }
+    if name == "sequence" || name == "bucket_follower" {
+        return Ok(list.new())
+    }
+    if name == "janitor" {
+        return Ok([("MaxBatch", "5")])
+    }
+    if name == "direct" {
+        return Ok([("MaxPack", "4")])
+    }
+    // A live-head fork's journal frame: two names, three ids, two crashes.
+    if name == "fork_journal" {
+        return Ok([("Names", "{\"a\", \"b\"}"), ("MaxId", "3"), ("MaxCrash", "2")])
+    }
+    if name == "direct_replay" {
+        return Ok([("MaxOps", "4")])
+    }
+    // Directory follower capture retention (STORE-SPEC §13.5 "Followers").
+    if name == "follower_capture" {
+        return Ok([("MaxPub", "3"), ("MaxPack", "3"), ("MaxCrash", "1"), ("MaxErase", "1")])
+    }
+    if name == "inplace" {
+        return Ok([("NSlots", "2"), ("MaxOps", "3"), ("MaxSnaps", "2"), ("MaxCrash", "1")])
+    }
+    // The tended cut (STORE-SPEC TEND-5, Rules "tend"): one key, two packs, one crash.
+    if name == "tend" {
+        return Ok(puts(r, [("NKeys", "1"), ("MaxPack", "2")]))
+    }
+    // The host stream's ack, claim and unhold rules for one Place, no park.
+    if name == "stream" {
+        return Ok(stream_bounds())
+    }
+    if name == "park" {
+        return Ok(park_bounds())
+    }
+    // A second park and a second unhold settle.
+    if name == "park_twice" {
+        return Ok(puts(park_bounds(), [("MaxSettle", "2"), ("MaxPark", "2")]))
+    }
+    // The smallest bound that shows the two broken wake checks.
+    if name == "park_one" {
+        return Ok(puts(stream_bounds(), [("MaxSettle", "1"), ("MaxPark", "1")]))
+    }
+    let hz = horizon_bounds()
+    if name == "horizon" {
+        return Ok(hz)
+    }
+    if name == "horizon_shorten" {
+        return Ok(puts(hz, [("D1", "3"), ("D2", "1")]))
+    }
+    if name == "horizon_count" {
+        return Ok(put(hz, "Retain", "2"))
+    }
+    // A cut-founded Place whose head records a pool home, removed.
+    if name == "horizon_retire" {
+        return Ok(puts(
+            hz,
+            [("MaxCuts", "3"), ("D2", "2"), ("Retire", "TRUE"), ("PoolHome", "TRUE")],
+        ))
+    }
+    // A longer revision and a shorter one that no MANIFEST installs.
+    if name == "horizon_retire3" {
+        return Ok(puts(hz, [("MaxCuts", "2"), ("Revisions", "3"), ("D3", "1"), ("Retire", "TRUE")]))
+    }
+    Error("proofs/store: no bounds named \(name)")
+}
+
+fn store_invariants(module: String) -> List[String] {
+    if module == "StoreRetention" {
+        return [
+            "RetainReachable",
+            "SnapReadable",
+            "ImageComplete",
+            "AckedDurable",
+            "IdleReachesNoFrame",
+            "ProbeClaim",
+            "Progress",
+            "CellsListed",
+            "IdleProgress",
+            "ListedKept",
+            "LiveCoversCells",
+            "HotSnapStable",
+            "HotHeadExact",
+            "HotStampFunctional",
+            "HotTendPinned",
+        ]
+    }
+    if module == "StoreDirectReplay" {
+        return ["StampDisjoint", "CounterCovers"]
+    }
+    if module == "StoreBucketFollower" {
+        return [
+            "HeadComplete",
+            "ProtectedClosure",
+            "WholeCapture",
+            "AckSelected",
+            "NoExpiredValue",
+            "NoFalseReclaim",
+            "MissingVerdict",
+        ]
+    }
+    if module == "StoreBucketResidency" {
+        return ["RetainReachable", "SnapReadable", "SelectedCut", "BoundMark", "DirectCharge"]
+    }
+    if module == "StoreFollowerCapture" {
+        return [
+            "NoReclaimedRead",
+            "NoFalseReclaim",
+            "NoFalseAbsent",
+            "CaptureDurable",
+            "FloorDurable",
+        ]
+    }
+    if module == "StoreDirectPack" {
+        return ["DirectReadable", "FollowerReadable"]
+    }
+    if module == "StoreCatchUp" {
+        return [
+            "NoFalseCorrupt",
+            "InstallExact",
+            "BackfillNoneEmpty",
+            "HolderNoCorrupt",
+            "RecoveredPrefix",
+            "SupersedePremise",
+        ]
+    }
+    if module == "StoreSequence" {
+        return ["CutSafe"]
+    }
+    if module == "StoreForkJournal" {
+        return ["AckedSurvives", "AckedDurable", "UniqueHeads"]
+    }
+    if module == "StoreJanitor" {
+        return ["HeadBatchesKept"]
+    }
+    if module == "StoreStreamPark" {
+        return ["AckedDurable", "ClaimVisible", "HoldStands", "ParkedIdle", "NoStray"]
+    }
+    if module == "StoreInPlace" {
+        return [
+            "SnapshotStable",
+            "StampFunctional",
+            "CutComplete",
+            "CutSnapshotStable",
+            "PlanPinned",
+            "PlanCrashRecovers",
+            "TendRelieves",
+        ]
+    }
+    if module == "StoreHorizon" {
+        return [
+            "WindowKept",
+            "RetainedMonotone",
+            "HorizonMonotone",
+            "RunConsecutive",
+            "HeadClosure",
+            "IndexComplete",
+            "TombstoneHasReceipt",
+            "NoEarlyErase",
+            "RestoreExact",
+            "TombstoneCustody",
+        ]
+    }
+    list.new()
+}
+
+// Action properties a baseline also checks.
+fn store_properties(module: String) -> List[String] {
+    if module == "StoreInPlace" {
+        return ["CutPublishes"]
+    }
+    list.new()
+}
+
+// (name, module, rules ("" for none), bounds, deep). Every invariant must hold. Deep baselines
+// (about 5 minutes each on 8 workers) run only with --deep.
+fn store_baselines() -> List[(String, String, String, String, bool)] {
+    [
+        ("direct-replay", "StoreDirectReplay", "", "direct_replay", false),
+        ("bucket-follower", "StoreBucketFollower", "", "bucket_follower", false),
+        ("bucket-residency-cycle", "StoreBucketResidency", "v2164", "bucket_cycle", false),
+        ("follower-capture", "StoreFollowerCapture", "", "follower_capture", false),
+        ("direct-pack", "StoreDirectPack", "", "direct", false),
+        ("retention-v2164", "StoreRetention", "v2164", "retention", false),
+        ("retention-v2164-fork", "StoreRetention", "v2164", "retention_fork", true),
+        ("retention-v2164-fork-crash", "StoreRetention", "v2164", "retention_fork_crash", false),
+        ("fork-journal", "StoreForkJournal", "", "fork_journal", false),
+        ("retention-count3157", "StoreRetention", "count3157", "retention", false),
+        ("retention-v2164-build", "StoreRetention", "v2164", "retention_build", false),
+        ("retention-v2164-tail", "StoreRetention", "v2164", "retention_tail", false),
+        ("retention-tend", "StoreRetention", "tend", "tend", false),
+        ("retention-inplace", "StoreRetention", "v2164", "retention_inplace", false),
+        ("retention-inplace-tend", "StoreRetention", "tend", "retention_inplace_tend", false),
+        ("catchup-v2161", "StoreCatchUp", "v2161", "catchup", false),
+        ("sequence", "StoreSequence", "", "sequence", false),
+        ("janitor", "StoreJanitor", "", "janitor", false),
+        ("stream", "StoreStreamPark", "lease_head", "stream", false),
+        ("stream-park", "StoreStreamPark", "lease_head", "park", false),
+        ("stream-park-void", "StoreStreamPark", "reg_drop", "park_one", false),
+        ("stream-park-twice", "StoreStreamPark", "lease_head", "park_twice", true),
+        ("inplace", "StoreInPlace", "", "inplace", false),
+        ("horizon", "StoreHorizon", "", "horizon", false),
+        ("horizon-shorten", "StoreHorizon", "", "horizon_shorten", false),
+        ("horizon-count", "StoreHorizon", "", "horizon_count", false),
+        ("horizon-retire", "StoreHorizon", "", "horizon_retire", false),
+        ("horizon-retire3", "StoreHorizon", "", "horizon_retire3", false),
+        ("retention-v2164-export", "StoreRetention", "v2164", "retention_export", true),
+    ]
+}
+
+// Baselines that run as their own proofs-tla cell (`--module StoreRetention-<suffix>`).
+fn own_cell(name: String) -> Option[String] {
+    if name == "retention-count3157" {
+        return Some("count3157")
+    }
+    if name == "retention-v2164" {
+        return Some("v2164")
+    }
+    if name == "retention-v2164-build" {
+        return Some("build")
+    }
+    if name == "retention-v2164-tail" {
+        return Some("tail")
+    }
+    None
+}
+
+// (trace name, module, rules, bounds, invariant): the rules as named must violate it. The first
+// five are v2.157 as written; the park pair are wake checks that read too little.
+fn store_holes() -> List[(String, String, String, String, String)] {
+    [
+        ("tiered-idle-v2157", "StoreRetention", "v2157", "retention", "RetainReachable"),
+        ("tiered-idle-v2157-restart", "StoreRetention", "v2157_restart", "retention", "Progress"),
+        ("catchup-f1-premise", "StoreCatchUp", "v2157", "catchup", "SupersedePremise"),
+        ("catchup-f1-corrupt", "StoreCatchUp", "v2157", "catchup", "NoFalseCorrupt"),
+        ("catchup-f1-stale-index", "StoreCatchUp", "v2157", "catchup", "BackfillNoneEmpty"),
+        ("park-wake-register-only", "StoreStreamPark", "reg", "park_one", "AckedDurable"),
+        (
+            "park-wake-head-before-lease",
+            "StoreStreamPark",
+            "head_lease",
+            "park_one",
+            "AckedDurable",
+        ),
+    ]
+}
+
+fn cover_module(bounds: String) -> String {
+    for (
+        b,
+        m,
+    ) in [
+        ("catchup", "StoreCatchUp"),
+        ("sequence", "StoreSequence"),
+        ("direct_replay", "StoreDirectReplay"),
+        ("direct", "StoreDirectPack"),
+        ("follower_capture", "StoreFollowerCapture"),
+        ("bucket_follower", "StoreBucketFollower"),
+        ("bucket_cycle", "StoreBucketResidency"),
+        ("park", "StoreStreamPark"),
+        ("horizon", "StoreHorizon"),
+        ("horizon_shorten", "StoreHorizon"),
+        ("horizon_retire", "StoreHorizon"),
+        ("fork_journal", "StoreForkJournal"),
+    ] {
+        if b == bounds {
+            return string.from(m)
+        }
+    }
+    "StoreRetention"
+}
+
+// The rules a witness runs under: none for the unruled modules, v2164 for the rest.
+fn cover_rules(bounds: String) -> Option[String] {
+    for b in [
+        "sequence",
+        "direct_replay",
+        "direct",
+        "follower_capture",
+        "bucket_follower",
+        "horizon",
+        "horizon_shorten",
+        "horizon_retire",
+        "fork_journal",
+    ] {
+        if b == bounds {
+            return None
+        }
+    }
+    for (
+        b,
+        r,
+    ) in [
+        ("catchup", "v2161"),
+        ("tend", "tend"),
+        ("retention_inplace_tend", "tend"),
+        ("park", "lease_head"),
+    ] {
+        if b == bounds {
+            return Some(string.from(r))
+        }
+    }
+    Some("v2164")
+}
+
+fn catchup_actions() -> List[(String, String)] {
+    [
+        ("NoSupersessionInstall", "Demote"),
+        ("NoChunkInstall", "Build"),
+        ("NoReexportInstall", "Crash"),
+    ]
+}
+
+// (witness invariant, bounds): each must be violated under the current rules, with Track on, so
+// every behaviour is reachable (not vacuous).
+fn store_covers() -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for (inv, _) in catchup_actions() {
+        list.push(mut out, (clone(inv), "catchup"))
+    }
+    let groups: List[
+        (String, List[String]),
+    ] = [
+        ("sequence", ["NoSequenceRecovery"]),
+        ("bucket_follower", ["NoRetainedRead", "NoPresentReclaim", "NoLostReplyRace", "NoLateCAS"]),
+        ("bucket_cycle", ["NoResidencyCycle"]),
+        // One per §13.12 L66 follower-capture case.
+        (
+            "follower_capture",
+            [
+                "NoWarmReclaim",
+                "NoColdReclaim",
+                "NoAbsent",
+                "NoRemovedReclaim",
+                "NoLostRenameRead",
+                "NoSyncedReclaim",
+                "NoReclaimAfterCatchUp",
+                "NoKeptRenameReclaim",
+                "NoWitIo",
+            ],
+        ),
+        ("direct_replay", ["NoReplayRebase"]),
+        ("direct", ["NoDirectReopen", "NoDirectAbandon", "NoDirectAdopt"]),
+        (
+            "retention_fork",
+            [
+                "NoIdleRetire",
+                "NoIdleUnselected",
+                "NoIdleCursor",
+                "NoIdleCells",
+                "NoIdleHolderCells",
+                "NoIdleDropped",
+                "NoDrainNotIdle",
+                "NoDrainSkipped",
+                "NoUnforkQueued",
+                "NoCellFiled",
+                "NoCellMoved",
+            ],
+        ),
+        ("retention_fork_crash", ["NoForkCrashDelete"]),
+        // A live-head fork's journal frame.
+        (
+            "fork_journal",
+            [
+                "NoLostAckRecovered",
+                "NoLostAckDropped",
+                "NoJournalRecovered",
+                "NoForkPublished",
+                "NoForkDeleted",
+            ],
+        ),
+        ("retention_build", ["NoBuildMovesU", "NoGraftLeavesPinFrame", "NoOrphanDropped"]),
+        ("retention_tail", ["NoTailRetire", "NoTailReclaim"]),
+        ("tend", ["NoTendWrite", "NoTendRetire", "NoTendRebase"]),
+        ("retention_inplace", ["NoHotInPlace", "NoHotCowOnSnap", "NoHotInPlaceThenCut"]),
+        ("retention_inplace_tend", ["NoHotCowOnTend"]),
+        // Park (§12.11.16, proposed).
+        (
+            "park",
+            [
+                "NoWakeAck",
+                "NoRivalOnPark",
+                "NoRefusedWake",
+                "NoWakeStalled",
+                "NoWakeUnheld",
+                "NoParkAbandon",
+                "NoParkNewInc",
+                "NoZombieWake",
+                "NoVerdict",
+                "NoWakeLatched",
+                "NoParkJanitor",
+                "NoRuleF",
+                "NoWakeDropped",
+            ],
+        ),
+        // The reclaim horizon.
+        ("horizon", ["NoTimeReclaim", "NoChunkTrim", "NoLateDelete", "NoStalePolicyCut"]),
+        ("horizon_shorten", ["NoResidual"]),
+        (
+            "horizon_retire",
+            ["NoErase", "NoSupersededReceipt", "NoRetiredRestore", "NoRetiredWindow"],
+        ),
+    ]
+    for (bounds, invs) in groups {
+        for inv in invs {
+            list.push(mut out, (clone(inv), clone(bounds)))
+        }
+    }
+    out
+}
+
+fn tracked(module: String) -> bool {
+    list.contains(
+        [
+            "StoreCatchUp",
+            "StoreBucketResidency",
+            "StoreRetention",
+            "StoreDirectPack",
+            "StoreStreamPark",
+            "StoreForkJournal",
+        ],
+        module,
+    )
+}
+
+/// The cfg text of one Store check.
+pub fn store_cfg(
+    module: String,
+    rules: Option[String],
+    mutant: String,
+    bounds: String,
+    invariants: List[String],
+    track: bool,
+    properties: List[String],
+    extra: List[(String, String)],
+    spec: Option[String],
+) -> Result[String, String] {
+    let spec = match spec {
+        Some(s) => clone(s),
+        None => if bounds == "direct" {
+            "DirectSpec"
+        } else if bounds == "bucket_cycle" {
+            "CycleSpec"
+        } else {
+            "Spec"
+        },
+    }
+    let mut s = "SPECIFICATION \(spec)\nCONSTANTS\n"
+    for (k, v) in puts(store_bounds(bounds)?, extra) {
+        string.push(mut s, "    \(k) = \(v)\n")
+    }
+    if tracked(module) {
+        string.push(mut s, "    Track = \(if track { "TRUE" } else { "FALSE" })\n")
+    }
+    if let Some(r) = rules {
+        string.push(mut s, "    Rules = \"\(r)\"\n")
+    }
+    string.push(mut s, "    Mutant = \"\(mutant)\"\n")
+    if list.len(invariants) > 0 {
+        string.push(mut s, "INVARIANTS\n")
+        for i in invariants {
+            string.push(mut s, "    \(i)\n")
+        }
+    }
+    if list.len(properties) > 0 {
+        string.push(mut s, "PROPERTIES\n")
+        for p in properties {
+            string.push(mut s, "    \(p)\n")
+        }
+    }
+    Ok(s)
+}
+
+fn alnum(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.new()
+    for c in b {
+        if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') {
+            list.push(mut out, c)
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(t) => t,
+        Error(_) => string.new(),
+    }
+}
+
+fn rules_name(rules: Option[String]) -> String {
+    match rules {
+        Some(r) => clone(r),
+        None => "None",
+    }
+}
+
+fn store_tlc(
+    h: Host,
+    a: Area,
+    module: String,
+    rules: Option[String],
+    mutant: String,
+    bounds: String,
+    invariants: List[String],
+    track: bool,
+    properties: List[String],
+    extra: List[(String, String)],
+    e: tlc.Expect,
+) -> Result[(bool, String, String), String] waits {
+    let which = if list.len(invariants) == 1 {
+        clone(invariants[0])
+    } else {
+        "all"
+    }
+    let mut tag = "\(module)-\(rules_name(rules))-\(mutant)-\(bounds)-\(which)"
+    for (k, v) in extra {
+        string.push(mut tag, "-\(alnum("\(k)\(v)"))")
+    }
+    for p in properties {
+        string.push(mut tag, "-\(p)")
+    }
+    let cfg = "\(a.tmp)/\(tag).cfg"
+    write_text(
+        h,
+        cfg,
+        store_cfg(module, rules, mutant, bounds, invariants, track, properties, extra, None)?,
+    )?
+    let (
+        ran,
+        outcome,
+    ) = run_tlc(
+        h,
+        a.cp,
+        Tlc(
+            dir: STORE_DIR,
+            model: clone(module),
+            cfg: clone(cfg),
+            meta: "\(a.tmp)/meta-\(tag)",
+            workers: a.workers,
+            heap: "2g",
+            trace: None,
+            expect: clone(e),
+        ),
+    )?
+    let mut stats = tlc.stats(ran.out)
+    if let Some(d) = tlc.depth(ran.out) {
+        string.push(mut stats, ", depth \(d)")
+    }
+    Ok((option.is_some(outcome), take stats, clone(ran.out)))
+}
+
+fn sorted_u64(xs: List[u64]) -> List[u64] {
+    let mut out = clone(xs)
+    list.sort(
+        mut out,
+        fn(a: u64, b: u64) -> Order {
+            order.cmp(a, b)
+        },
+    )
+    out
+}
+
+fn add_new(mut xs: List[u64], ys: List[u64]) {
+    for y in ys {
+        if !list.contains(xs, y) {
+            list.push(mut xs, y)
+        }
+    }
+}
+
+fn overlaps(xs: List[u64], ys: List[u64]) -> bool {
+    for x in xs {
+        if list.contains(ys, x) {
+            return true
+        }
+    }
+    false
+}
+
+fn kind(r: J) -> String {
+    text(r, "kind")
+}
+
+fn pack_fields() -> List[String] {
+    ["listed", "queue", "files", "removed", "leased"]
+}
+
+/// The head records a row carries (cut and reopen rows: heads; fork rows: head).
+fn row_heads(r: J) -> List[J] {
+    let mut out = items(r, "heads")
+    if let Some(h) = get(r, "head") {
+        list.push(mut out, take h)
+    }
+    out
+}
+
+fn ranked(seqs: List[u64], xs: List[u64]) -> J {
+    let mut out: List[u64] = list.new()
+    for x in xs {
+        match list.binary_search(seqs, x) {
+            Ok(i) => list.push(mut out, i + 1),
+            Error(_) => {},
+        }
+    }
+    nums(sorted_u64(out))
+}
+
+/// Renumbers pack sequence numbers 1..n in sequence order (the model's nextPack order): the
+/// rows and n.
+pub fn normalize(rows: List[J]) -> (List[J], u64) {
+    let mut seen: List[u64] = list.new()
+    for r in rows {
+        for k in pack_fields() {
+            add_new(mut seen, nums_at(r, k))
+        }
+        if let Some(p) = num_at(r, "pack") {
+            add_new(mut seen, [p])
+        }
+        for h in row_heads(r) {
+            add_new(mut seen, nums_at(h, "packs"))
+        }
+    }
+    let seqs = sorted_u64(seen)
+    let mut out: List[J] = list.new()
+    for r in rows {
+        let mut n = clone(r)
+        for k in pack_fields() {
+            if has(n, k) {
+                n = set_field(n, k, ranked(seqs, nums_at(n, k)))
+            }
+        }
+        if let Some(p) = num_at(n, "pack") {
+            if let Ok(i) = list.binary_search(seqs, p) {
+                n = set_field(n, "pack", num(i + 1))
+            }
+        }
+        if has(n, "heads") {
+            let mut heads: List[J] = list.new()
+            for h in items(n, "heads") {
+                list.push(mut heads, set_field(h, "packs", ranked(seqs, nums_at(h, "packs"))))
+            }
+            n = set_field(n, "heads", Arr(take heads))
+        }
+        if let Some(h) = get(n, "head") {
+            n = set_field(n, "head", set_field(h, "packs", ranked(seqs, nums_at(h, "packs"))))
+        }
+        list.push(mut out, take n)
+    }
+    let count = list.len(seqs)
+    (out, count)
+}
+
+fn show_u64s(xs: List[u64]) -> String {
+    let mut parts: List[String] = list.new()
+    for x in xs {
+        list.push(mut parts, "\(x)")
+    }
+    let mut s = string.new()
+    string.join(mut s, parts, ", ")
+    "[\(s)]"
+}
+
+/// What a conforming retention trace must exercise to say anything about F1: the gaps.
+pub fn trace_shape(rows: List[J]) -> List[String] {
+    let mut gaps: List[String] = list.new()
+    let mut gens: List[u64] = list.new()
+    for r in rows {
+        if kind(r) == "cut" {
+            if let Some(g) = num_at(r, "generation") {
+                list.push(mut gens, g)
+            }
+        }
+    }
+    for i in 1u64 .. list.len(gens) {
+        if gens[i] != gens[i - 1] + 1 {
+            list.push(mut gaps, "cut rows skip or merge generations \(show_u64s(gens))")
+            break
+        }
+    }
+    let mut held: List[u64] = list.new()
+    let mut held_cut = 0u64
+    let mut delisted_held = false
+    let mut removed_after_drop = false
+    let mut dropped: List[u64] = list.new()
+    let mut listed: List[u64] = list.new()
+    for r in rows {
+        let k = kind(r)
+        if k == "capture" {
+            held = nums_at(r, "leased")
+        } else if k == "drop" {
+            add_new(mut dropped, held)
+            held = list.new()
+        } else if k == "cut" {
+            if overlaps(nums_at(r, "queue"), held) {
+                held_cut = held_cut + 1
+            }
+            let now = nums_at(r, "listed")
+            for p in listed {
+                if !list.contains(now, p) && list.contains(held, p) {
+                    delisted_held = true
+                }
+            }
+            listed = now
+        } else if k == "remove" {
+            if let Some(p) = num_at(r, "pack") {
+                if list.contains(dropped, p) {
+                    removed_after_drop = true
+                }
+            }
+        }
+    }
+    if held_cut < 2 {
+        list.push(mut gaps, "fewer than two cuts drain a held pack's rows")
+    }
+    if !delisted_held {
+        list.push(mut gaps, "no cut retires a pack a held Snapshot leases")
+    }
+    if !removed_after_drop {
+        list.push(mut gaps, "no pack file is removed after its Snapshot drops")
+    }
+    let mut reopened = false
+    for r in rows {
+        if kind(r) == "reopen" {
+            reopened = true
+        }
+    }
+    if !reopened {
+        list.push(mut gaps, "no reopen row")
+    }
+    gaps
+}
+
+/// The trace with its first drop moved after the removal that follows it, so the removal (its
+/// cut and remove rows) comes before the drop that allowed it.
+pub fn early_removal(rows: List[J]) -> Option[List[J]] {
+    let n = list.len(rows)
+    for i in 0u64 .. n {
+        if kind(rows[i]) != "drop" {
+            continue
+        }
+        for j in i + 1 .. n {
+            if kind(rows[j]) == "remove" {
+                let mut out = clone(rows)
+                let d = list.remove(mut out, i)
+                list.insert(mut out, j, take d)
+                return Some(out)
+            }
+        }
+        return None
+    }
+    None
+}
+
+/// The first cut where the child reaches a pack main does not: (row index, pack).
+pub fn child_only_pack(rows: List[J]) -> Option[(u64, u64)] {
+    for i in 0u64 .. list.len(rows) {
+        let r = rows[i]
+        if kind(r) != "cut" {
+            continue
+        }
+        let heads = items(r, "heads")
+        if list.len(heads) == 0 {
+            continue
+        }
+        let main = nums_at(heads[0], "packs")
+        for k in 1u64 .. list.len(heads) {
+            let packs = nums_at(heads[k], "packs")
+            let mut only: List[u64] = list.new()
+            for p in packs {
+                if !list.contains(main, p) {
+                    list.push(mut only, p)
+                }
+            }
+            if list.len(only) > 0 && list.len(packs) == 1 {
+                return Some((i, only[0]))
+            }
+        }
+    }
+    None
+}
+
+fn names_child(r: J, child: String) -> bool {
+    for h in items(r, "heads") {
+        if text(h, "name") == child {
+            return true
+        }
+    }
+    false
+}
+
+fn first_kind(rows: List[J], from: u64, k: String) -> Option[u64] {
+    for i in from .. list.len(rows) {
+        if kind(rows[i]) == k {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// What the fork trace must exercise: the gaps.
+pub fn fork_shape(rows: List[J]) -> List[String] {
+    let mut gaps: List[String] = list.new()
+    let Some(fork) = first_kind(rows, 0, "fork") else {
+        return ["no fork row"]
+    }
+    let child = match get(rows[fork], "head") {
+        Some(h) => text(h, "name"),
+        None => string.new(),
+    }
+    let n = list.len(rows)
+    let recovered = match (
+        first_kind(rows, fork + 1, "reopen"),
+        first_kind(rows, fork + 1, "cut"),
+    ) {
+        (Some(re), Some(cut)) => re < cut && names_child(rows[re], child),
+        _ => false,
+    }
+    if !recovered {
+        list.push(mut gaps, "the child is not recovered by a reopen before any cut publishes it")
+    }
+    if option.is_none(child_only_pack(rows)) {
+        list.push(mut gaps, "no cut where the child alone reaches a pack")
+    }
+    let mut deleted = false
+    let mut removed = false
+    for i in fork + 1 .. n {
+        let k = kind(rows[i])
+        if k == "cut" && !names_child(rows[i], child) {
+            deleted = true
+        }
+        if k == "remove" {
+            removed = true
+        }
+    }
+    if !deleted {
+        list.push(mut gaps, "the child is never deleted")
+    }
+    if !removed {
+        list.push(mut gaps, "no pack file is removed after the fork")
+    }
+    gaps
+}
+
+fn store_row_name(rows: List[J], stuck: u64) -> String {
+    let r = rows[stuck - 1]
+    let mut name = "row \(stuck) (\(kind(r))"
+    if let Some(s) = get(r, "step") {
+        string.push(mut name, " at sim step \(render(s))")
+    }
+    if let Some(g) = get(r, "generation") {
+        string.push(mut name, ", generation \(render(g))")
+    }
+    "\(name)): \(without(r, ["kind", "step", "generation"]))"
+}
+
+fn admits(h: Host, module: String, rows: List[J], stuck: Option[u64]) -> Result[(), String] waits {
+    if let Some(k) = stuck {
+        if k >= 1 && k <= list.len(rows) {
+            say(h, "        no \(module) action admits \(store_row_name(rows, k))")?
+        }
+    }
+    Ok(())
+}
+
+fn count_kind(rows: List[J], k: String) -> u64 {
+    let mut n = 0u64
+    for r in rows {
+        if kind(r) == k {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn trace_cfg(
+    h: Host,
+    tmp: String,
+    tag: String,
+    consts: List[(String, String)],
+    invariant: String,
+) -> Result[String, String] waits {
+    let path = "\(tmp)/\(tag)-\(invariant).cfg"
+    let mut s = "SPECIFICATION TraceSpec\nCONSTANTS\n"
+    for (k, v) in consts {
+        string.push(mut s, "    \(k) = \(v)\n")
+    }
+    string.push(mut s, "INVARIANTS\n    \(invariant)\n")
+    write_text(h, path, s)?
+    Ok(path)
+}
+
+fn trace_run(
+    h: Host,
+    a: Area,
+    module: String,
+    cfg: String,
+    meta: String,
+    trace: String,
+    e: tlc.Expect,
+) -> Result[(Ran, Option[tlc.Outcome]), String] waits {
+    run_tlc(
+        h,
+        a.cp,
+        Tlc(
+            dir: STORE_DIR,
+            model: clone(module),
+            cfg: clone(cfg),
+            meta: clone(meta),
+            workers: 1,
+            heap: "1g",
+            trace: Some(clone(trace)),
+            expect: clone(e),
+        ),
+    )
+}
+
+/// (conforms, stuck row or None, rows, stats) for one raw trace under mutant. reject: the
+/// 1-based rows the trace must be refused at. refuse_row (TraceStoreForkJournal, whose
+/// unobserved steps make TLC's depth no row number; 0 for none): the trace must match the rows
+/// before it and never match it, and stuck is that row.
+fn trace_tlc(
+    h: Host,
+    a: Area,
+    path: String,
+    mutant: String,
+    given: Option[List[J]],
+    reject: Option[List[u64]],
+    module: String,
+    refuse_row: u64,
+) -> Result[(bool, Option[u64], List[J], String), String] waits {
+    let raw = match given {
+        Some(rows) => clone(rows),
+        None => load_rows(h, path)?,
+    }
+    let (rows, packs) = normalize(raw)
+    let tag = "\(module)-\(stem(path))-\(mutant)"
+    let norm = "\(a.tmp)/\(tag).ndjson"
+    write_text(h, norm, ndjson(rows))?
+    let crashes = "\(count_kind(rows, "reopen"))"
+    let consts: List[(String, String)] = if module == "TraceStoreForkJournal" {
+        [
+            ("Names", "{\"f0\", \"f1\", \"f2\"}"),
+            ("MaxId", "3"),
+            ("MaxCrash", crashes),
+            ("Track", "FALSE"),
+            ("Mutant", "\"\(mutant)\""),
+            ("RefuseRow", "\(refuse_row)"),
+        ]
+    } else {
+        // One stamp for Init's Hot head and one per write row.
+        let stamps = 1 + count_kind(rows, "write")
+        [
+            ("NKeys", "1"),
+            ("MaxStamp", "\(if stamps > 2 { stamps } else { 2 })"),
+            ("MaxPack", "\(if packs > 1 { packs } else { 1 })"),
+            ("MaxCrash", crashes),
+            ("WithExport", "FALSE"),
+            ("WithFork", "TRUE"),
+            ("WithBuild", "FALSE"),
+            ("WithTail", "FALSE"),
+            ("WithInPlace", "FALSE"),
+            ("Track", "FALSE"),
+            ("Rules", "\"v2164\""),
+            ("Mutant", "\"\(mutant)\""),
+        ]
+    }
+    let n = list.len(rows)
+    if refuse_row > 0 {
+        let reached_cfg = trace_cfg(h, a.tmp, tag, consts, "ReachedRefuseRow")?
+        let (
+            _,
+            reached,
+        ) = trace_run(
+            h,
+            a,
+            module,
+            reached_cfg, "\(a.tmp)/meta-\(tag)-r",
+            norm,
+            tlc.reached("ReachedRefuseRow"),
+        )?
+        let stopped_cfg = trace_cfg(h, a.tmp, tag, consts, "StoppedAtRefuseRow")?
+        let (
+            _,
+            stopped,
+        ) = trace_run(h, a, module, stopped_cfg, "\(a.tmp)/meta-\(tag)-s", norm, tlc.pass())?
+        let matched = option.is_some(reached)
+        let refused = option.is_some(stopped)
+        let stats = "\(n) rows, rows before \(refuse_row) \(if matched { "matched" } else { "NOT matched" }), row \(refuse_row) \(if refused { "refused" } else { "NOT refused" })"
+        let stuck = if matched && refused {
+            Some(refuse_row)
+        } else {
+            None
+        }
+        return Ok((false, stuck, rows, stats))
+    }
+    let cfg = trace_cfg(h, a.tmp, tag, consts, "TraceUnfinished")?
+    let rejecting = option.is_some(reject)
+    let e = match reject {
+        Some(ds) => tlc.refused("trace stops before the expected row", Some(clone(ds))),
+        None => tlc.reached("TraceUnfinished"),
+    }
+    let (ran, outcome) = trace_run(h, a, module, cfg, "\(a.tmp)/meta-\(tag)", norm, e)?
+    let stats = "\(n) rows"
+    if let Some(o) = outcome {
+        let depth = match o {
+            Refuted(label: _, depth: d) => if rejecting {
+                d
+            } else {
+                None
+            },
+            _ => None,
+        }
+        return Ok((!rejecting, depth, rows, stats))
+    }
+    if let Some(
+        Exhaustive(states: _, edges: _, depth: d),
+    ) = tlc.outcome(tlc.pass(), ran.code, ran.out) {
+        return Ok((false, Some(d), rows, stats))
+    }
+    warn(h, tail(ran.out, 4000))?
+    Ok((false, None, rows, "TLC did not reach its expected verdict"))
+}
+
+fn verdict(ok: bool) -> String {
+    if ok {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+fn report_trace(
+    h: Host,
+    mut c: Checks,
+    name: String,
+    ok: bool,
+    stuck: Option[u64],
+    rows: List[J],
+    stats: String,
+    claim: String,
+    failure: String,
+    module: String,
+) -> Result[(), String] waits {
+    say(h, "  \(verdict(ok))  \(name) \(claim): \(stats)")?
+    admits(h, module, rows, stuck)?
+    if !ok {
+        fail(mut c, failure)
+    }
+    Ok(())
+}
+
+fn is_f1_cut(r: J) -> bool {
+    kind(r) == "cut" && num_at(r, "generation") == Some(TRACE_F1_GENERATION)
+}
+
+fn depths_where(rows: List[J], k: String) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        if kind(rows[i]) == k && (k != "cut" || is_f1_cut(rows[i])) {
+            list.push(mut out, i + 1)
+        }
+    }
+    out
+}
+
+fn check_traces(h: Host, a: Area, mut c: Checks, green: String) -> Result[(), String] waits {
+    say(h, "== retention traces (TraceStoreRetention: the crash sim against StoreRetention)")?
+    let (
+        ok,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(h, a, green, "none", None, None, "TraceStoreRetention", 0)?
+    let gaps = trace_shape(rows)
+    say(h, "  \(verdict(ok && list.len(gaps) == 0))  \(base_name(green)) conforms: \(stats)")?
+    if !ok {
+        fail(mut c, "trace/green")
+        admits(h, "StoreRetention", rows, stuck)?
+    }
+    for gap in gaps {
+        fail(mut c, "trace/green-shape")
+        say(h, "        vacuous trace: \(gap)")?
+    }
+    let f1 = load_rows(h, TRACE_F1)?
+    let (
+        _,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(
+        h,
+        a,
+        TRACE_F1,
+        "none",
+        Some(clone(f1)),
+        Some(depths_where(f1, "cut")),
+        "TraceStoreRetention",
+        0,
+    )?
+    let hit = match stuck {
+        Some(k) => k >= 1 && k <= list.len(rows) && is_f1_cut(rows[k - 1]),
+        None => false,
+    }
+    say(h, "  \(verdict(hit))  \(base_name(TRACE_F1)) refused at its F1 cut: \(stats)")?
+    admits(h, "StoreRetention", rows, stuck)?
+    if !hit {
+        fail(mut c, "trace/f1")
+    }
+    let (
+        ok,
+        _,
+        _,
+        stats,
+    ) = trace_tlc(h, a, TRACE_F1, "idle_predicts_drain", None, None, "TraceStoreRetention", 0)?
+    say(
+        h, "  \(verdict(ok))  \(base_name(TRACE_F1)) admitted by Mutant idle_predicts_drain: \(stats)",
+    )?
+    if !ok {
+        fail(mut c, "trace/f1-mutant")
+    }
+    // Removal is matched apart from publication: the green trace with its removal moved before
+    // the Snapshot's drop is refused at the remove row.
+    let Some(early) = early_removal(load_rows(h, green)?) else {
+        fail(mut c, "trace/early-removal")
+        say(h, "  FAIL  no drop followed by a removal to reorder")?
+        return Ok(())
+    }
+    let removes = depths_where(early, "remove")
+    let (
+        _,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(
+        h,
+        a, "\(a.tmp)/early-removal.ndjson",
+        "none",
+        Some(clone(early)),
+        Some(removes),
+        "TraceStoreRetention",
+        0,
+    )?
+    let hit = match stuck {
+        Some(k) => k >= 1 && k <= list.len(rows) && kind(rows[k - 1]) == "remove",
+        None => false,
+    }
+    say(h, "  \(verdict(hit))  removal before its drop refused at the remove row: \(stats)")?
+    admits(h, "StoreRetention", rows, stuck)?
+    if !hit {
+        fail(mut c, "trace/early-removal")
+    }
+    Ok(())
+}
+
+fn without_pack(xs: List[u64], p: u64) -> J {
+    let mut out: List[u64] = list.new()
+    for x in xs {
+        if x != p {
+            list.push(mut out, x)
+        }
+    }
+    nums(out)
+}
+
+fn check_fork_retention(h: Host, a: Area, mut c: Checks, path: String) -> Result[(), String] waits {
+    say(h, "== fork trace (TraceStoreRetention: heads and reach at each publication)")?
+    let (
+        ok,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(h, a, path, "none", None, None, "TraceStoreRetention", 0)?
+    let raw = load_rows(h, path)?
+    let gaps = fork_shape(raw)
+    report_trace(
+        h,
+        mut c,
+        base_name(path),
+        ok && list.len(gaps) == 0,
+        stuck,
+        rows,
+        stats,
+        "conforms",
+        "trace/fork",
+        "StoreRetention",
+    )?
+    for gap in gaps {
+        fail(mut c, "trace/fork-shape")
+        say(h, "        vacuous trace: \(gap)")?
+    }
+    // The negative control: the cut where the child alone reaches P drops P (delisted and its
+    // file removed) while the child still reaches it.
+    let Some((i, p)) = child_only_pack(raw) else {
+        fail(mut c, "trace/fork-dropped-pack")
+        say(h, "  FAIL  no cut where the child alone reaches a pack")?
+        return Ok(())
+    }
+    let cut = clone(raw[i])
+    let mut removed = nums_at(cut, "removed")
+    list.push(mut removed, p)
+    let edited = set_field(
+        set_field(
+            set_field(cut, "listed", without_pack(nums_at(cut, "listed"), p)),
+            "files",
+            without_pack(nums_at(cut, "files"), p),
+        ),
+        "removed",
+        nums(sorted_u64(removed)),
+    )
+    let step = match get(cut, "step") {
+        Some(s) => s,
+        None => Null,
+    }
+    let generation = match get(cut, "generation") {
+        Some(g) => g,
+        None => Null,
+    }
+    let remove = Obj([
+        ("kind", Str("remove")),
+        ("step", step),
+        ("generation", generation),
+        ("pack", num(p)),
+    ])
+    let mut edit: List[J] = list.new()
+    for k in 0u64 .. list.len(raw) {
+        if k == i {
+            list.push(mut edit, clone(edited))
+            list.push(mut edit, clone(remove))
+        } else {
+            list.push(mut edit, clone(raw[k]))
+        }
+    }
+    let (
+        _,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(
+        h,
+        a, "\(a.tmp)/fork-dropped-pack.ndjson",
+        "none",
+        Some(edit),
+        Some([i + 1]),
+        "TraceStoreRetention",
+        0,
+    )?
+    report_trace(
+        h,
+        mut c,
+        "fork trace with the child's only pack dropped",
+        stuck == Some(i + 1),
+        stuck,
+        rows,
+        stats, "refused at row \(i + 1)",
+        "trace/fork-dropped-pack",
+        "StoreRetention",
+    )
+}
+
+fn check_fork_journal(h: Host, a: Area, mut c: Checks, path: String) -> Result[(), String] waits {
+    say(h, "== fork trace (TraceStoreForkJournal: the fork's journal durability)")?
+    let (
+        ok,
+        _,
+        rows,
+        stats,
+    ) = trace_tlc(h, a, path, "none", None, None, "TraceStoreForkJournal", 0)?
+    // TLC's depth names no row here (unobserved steps), so no row is blamed.
+    report_trace(
+        h,
+        mut c,
+        base_name(path),
+        ok,
+        None,
+        rows,
+        stats,
+        "conforms",
+        "trace/fork-journal",
+        "StoreForkJournal",
+    )?
+    // The negative control: the first reopen after the acknowledged fork does not show the child.
+    let raw = load_rows(h, path)?
+    let found = match first_kind(raw, 0, "fork") {
+        Some(f) => match first_kind(raw, f + 1, "reopen") {
+            Some(i) => Some((f, i)),
+            None => None,
+        },
+        None => None,
+    }
+    let Some((fork, i)) = found else {
+        fail(mut c, "trace/fork-journal-lost")
+        say(h, "  FAIL  no reopen after the fork row")?
+        return Ok(())
+    }
+    let child = match get(raw[fork], "head") {
+        Some(hd) => text(hd, "name"),
+        None => string.new(),
+    }
+    let mut heads: List[J] = list.new()
+    for hd in items(raw[i], "heads") {
+        if text(hd, "name") != child {
+            list.push(mut heads, clone(hd))
+        }
+    }
+    let mut edit: List[J] = list.new()
+    for k in 0u64 .. list.len(raw) {
+        if k == i {
+            list.push(mut edit, set_field(raw[k], "heads", Arr(clone(heads))))
+        } else {
+            list.push(mut edit, clone(raw[k]))
+        }
+    }
+    let (
+        _,
+        stuck,
+        rows,
+        stats,
+    ) = trace_tlc(
+        h,
+        a, "\(a.tmp)/fork-lost-at-reopen.ndjson",
+        "none",
+        Some(edit),
+        None,
+        "TraceStoreForkJournal",
+        i + 1,
+    )?
+    report_trace(
+        h,
+        mut c,
+        "fork trace with the acked child missing at reopen",
+        stuck == Some(i + 1),
+        stuck,
+        rows,
+        stats, "refused at row \(i + 1)",
+        "trace/fork-journal-lost",
+        "StoreForkJournal",
+    )
+}
+
+fn check_catchup(h: Host, a: Area, mut c: Checks, path: String) -> Result[(), String] waits {
+    let rows = load_rows(h, path)?
+    let mut kinds: List[String] = list.new()
+    for r in rows {
+        list.push(mut kinds, kind(r))
+    }
+    if kinds != ["begin", "write", "round", "demote", "round", "build", "round", "install"] {
+        return Error("\(path): expected the write, demotion and build rounds through installation")
+    }
+    let cfg = "\(a.tmp)/catchup.cfg"
+    write_text(
+        h,
+        cfg,
+        store_cfg(
+            "StoreCatchUp",
+            Some("v2161"),
+            "none",
+            "catchup",
+            ["TraceUnfinished"],
+            false,
+            list.new(),
+            [("Vals", "{10, 20, 30}")],
+            Some("TraceSpec"),
+        )?,
+    )?
+    let stale = "\(a.tmp)/stale-overlay.ndjson"
+    let entries = match get(rows[2], "entries") {
+        Some(e) => e,
+        None => Null,
+    }
+    let mut edit: List[J] = list.new()
+    for k in 0u64 .. list.len(rows) {
+        if k == 4 {
+            list.push(mut edit, set_field(rows[k], "entries", clone(entries)))
+        } else {
+            list.push(mut edit, clone(rows[k]))
+        }
+    }
+    write_text(h, stale, ndjson(edit))?
+    let runs: List[
+        (String, tlc.Expect, String),
+    ] = [
+        (clone(path), tlc.reached("TraceUnfinished"), "all eight observations conform"),
+        (clone(stale), tlc.refused("stale overlay", Some([5])), "stale overlay refused at row 5"),
+    ]
+    for (file, e, claim) in runs {
+        let (
+            ran,
+            outcome,
+        ) = trace_run(h, a, "StoreCatchUp", cfg, "\(a.tmp)/meta-\(stem(file))", file, e)?
+        let ok = option.is_some(outcome)
+        say(h, "  \(verdict(ok))  \(base_name(file)): \(claim)")?
+        if !ok {
+            fail(mut c, "catchup/\(base_name(file))")
+            warn(h, tail(ran.out, 4000))?
+        }
+    }
+    Ok(())
+}
+
+// The test definitions a `hirsel test --json` report names; none when it cannot be read.
+fn report_has(h: Host, report: String, definition: String) -> bool waits {
+    let Ok(raw) = read_text(h, report) else {
+        return false
+    }
+    let Ok(envelope) = parse_json(raw) else {
+        return false
+    }
+    let body = if num_at(envelope, "v") == Some(2) {
+        match get(envelope, "result") {
+            Some(Obj(fs)) => Obj(fs),
+            _ => Obj(list.new()),
+        }
+    } else {
+        clone(envelope)
+    }
+    for t in items(body, "tests") {
+        if text(t, "definition") == definition {
+            return true
+        }
+    }
+    false
+}
+
+fn selected_traces(h: Host, a: Area, mut c: Checks, o: Options) -> Result[(), String] waits {
+    let requested = match o.module {
+        Some(m) => clone(m),
+        None => "StoreRetention",
+    }
+    let cases: List[
+        (String, String, String, String),
+    ] = [
+        ("StoreRetention", RETENTION_TEST, TRACE_GREEN, "traces"),
+        ("StoreRetention", FORK_TEST, TRACE_FORK, "fork-retention"),
+        ("StoreForkJournal", FORK_TEST, TRACE_FORK, "fork-journal"),
+        ("StoreCatchUp", CATCHUP_TEST, CATCHUP_TRACE, "catchup"),
+    ]
+    for (module, definition, archived, check) in cases {
+        let name = match string.strip_prefix(archived, "\(STORE_DIR)/") {
+            Some(n) => string.from(n),
+            None => clone(archived),
+        }
+        if !want(h, mut c, module, name)? {
+            continue
+        }
+        // A StoreRetention report may run only the original trace law; the fork trace then
+        // replays its archive, and says so.
+        let mut fresh: Option[String] = None
+        if let Some(report) = o.trace_from_tests {
+            if module == requested
+                && (
+                    definition != FORK_TEST
+                        || module != "StoreRetention"
+                        || report_has(h, report, definition)
+                ) {
+                fresh = Some(clone(report))
+            }
+        }
+        let path = if let Some(report) = fresh {
+            let p = fresh_trace(
+                h,
+                report,
+                definition, "\(a.tmp)/\(base_name(definition)).ndjson",
+                true,
+            )?
+            say(h, "== fresh execution of \(definition)")?
+            p
+        } else {
+            let p = match o.trace {
+                Some(
+                    t,
+                ) => if module == requested
+                    && (archived == TRACE_FORK) == (module == "StoreForkJournal") {
+                    clone(t)
+                } else {
+                    clone(archived)
+                },
+                None => clone(archived),
+            }
+            say(h, "== archived replay of \(base_name(p))")?
+            p
+        }
+        if check == "traces" {
+            check_traces(h, a, mut c, path)?
+        } else if check == "fork-retention" {
+            check_fork_retention(h, a, mut c, path)?
+        } else if check == "fork-journal" {
+            check_fork_journal(h, a, mut c, path)?
+        } else {
+            check_catchup(h, a, mut c, path)?
+        }
+    }
+    Ok(())
+}
+
+fn optional(rules: String) -> Option[String] {
+    if rules == "" || rules == "-" {
+        None
+    } else {
+        Some(clone(rules))
+    }
+}
+
+pub fn store_checks(h: Host, o: Options) -> Result[bool, String] waits {
+    let traced = option.is_some(o.trace) || option.is_some(o.trace_from_tests)
+    if traced {
+        if let Some(m) = o.module {
+            if m != "StoreRetention" && m != "StoreForkJournal" && m != "StoreCatchUp" {
+                return Error(
+                    "trace input requires StoreRetention, StoreForkJournal or StoreCatchUp",
+                )
+            }
+        }
+    }
+    let mut c = checks(h, o)
+    if o.trace_only && option.is_none(o.module) {
+        c.module = Some("StoreRetention")
+    }
+    let cp = if o.list {
+        string.new()
+    } else {
+        classpath(h)?
+    }
+    let tmp = scratch(h, "store")?
+    let workers = match o.workers {
+        Some(w) => w,
+        None => 8,
+    }
+    let a = Area(cp: cp, tmp: clone(tmp), workers: workers)
+    selected_traces(h, a, mut c, o)?
+    if o.trace_only {
+        return finish(h, mut c)
+    }
+
+    say(h, "== baselines (every invariant holds)")?
+    for (name, module, rules, bounds, deep) in store_baselines() {
+        // The deep baselines are their own cells, <module>-deep; a whole run takes them with
+        // --deep.
+        let cell = if deep {
+            "\(module)-deep"
+        } else {
+            match own_cell(name) {
+                Some(s) => "\(module)-\(s)",
+                None => clone(module),
+            }
+        }
+        if deep && option.is_none(c.module) && !c.listing && !o.deep {
+            say(h, "  skip  \(name) (--deep)")?
+            continue
+        }
+        if !want(h, mut c, cell, "baseline/\(name)")? {
+            continue
+        }
+        let (
+            ok,
+            stats,
+            out,
+        ) = store_tlc(
+            h,
+            a,
+            module,
+            optional(rules),
+            "none",
+            bounds,
+            store_invariants(module),
+            false,
+            store_properties(module),
+            list.new(),
+            tlc.pass(),
+        )?
+        say(h, "  \(verdict(ok))  \(name): \(stats)")?
+        if !ok {
+            fail(mut c, name)
+            warn(h, tlc.trace_text(out))?
+        }
+    }
+
+    say(h, "== known holes (each rule as named must fail)")?
+    for (name, module, rules, bounds, inv) in store_holes() {
+        if !want(h, mut c, module, "hole/\(name)")? {
+            continue
+        }
+        let (
+            hit,
+            stats,
+            out,
+        ) = store_tlc(
+            h,
+            a,
+            module,
+            optional(rules),
+            "none",
+            bounds,
+            [clone(inv)],
+            false,
+            list.new(),
+            list.new(),
+            tlc.violated(inv),
+        )?
+        let seen = if hit {
+            "violated"
+        } else {
+            "NOT violated"
+        }
+        say(h, "  \(verdict(hit))  \(name): \(inv) \(seen); \(stats)")?
+        if !hit {
+            fail(mut c, name)
+        } else if o.save_traces {
+            write_text(
+                h, "\(STORE_DIR)/traces/\(name).txt", "# \(module) Rules=\(rules) bounds=\(bounds): \(inv)\n\(tlc.trace_text(out))",
+            )?
+        }
+    }
+
+    say(h, "== mutants (each caught by its invariant)")?
+    let mut seeded = 0u64
+    let mut caught = 0u64
+    for words in mutant_lines(h, STORE_DIR)? {
+        if list.len(words) < 5 {
+            return Error("\(STORE_DIR)/mutants.txt: a line has fewer than five columns")
+        }
+        let module = clone(words[0])
+        let mutant = clone(words[2])
+        if !want(h, mut c, module, "mutant/\(mutant)")? {
+            continue
+        }
+        seeded = seeded + 1
+        let inv = clone(words[4])
+        let (
+            hit,
+            stats,
+            _,
+        ) = store_tlc(
+            h,
+            a,
+            module,
+            optional(words[1]),
+            mutant,
+            words[3],
+            [clone(inv)],
+            false,
+            list.new(),
+            list.new(),
+            tlc.violated(inv),
+        )?
+        if hit {
+            caught = caught + 1
+        }
+        say(
+            h, "  \(if hit { "CAUGHT" } else { "SURVIVED" })  \(module)/\(mutant) by \(inv); \(stats)",
+        )?
+        if !hit {
+            fail(mut c, "\(module)/\(mutant)")
+        }
+    }
+    say(h, "  \(caught)/\(seeded) mutants caught")?
+
+    say(h, "== reachability witnesses")?
+    for (inv, bounds) in store_covers() {
+        let module = cover_module(bounds)
+        if !want(h, mut c, module, "cover/\(inv)")? {
+            continue
+        }
+        let (
+            hit,
+            stats,
+            _,
+        ) = store_tlc(
+            h,
+            a,
+            module,
+            cover_rules(bounds),
+            "none",
+            bounds,
+            [clone(inv)],
+            true,
+            list.new(),
+            list.new(),
+            tlc.reached(inv),
+        )?
+        say(h, "  \(if hit { "REACHED" } else { "UNREACHED" })  \(inv); \(stats)")?
+        if !hit {
+            fail(mut c, "cover/\(inv)")
+        }
+    }
+    for (inv, action) in catchup_actions() {
+        if !want(h, mut c, "StoreCatchUp", "disable/\(action)")? {
+            continue
+        }
+        let (
+            closed,
+            stats,
+            out,
+        ) = store_tlc(
+            h,
+            a,
+            "StoreCatchUp",
+            Some("v2161"),
+            "none",
+            "catchup",
+            [clone(inv)],
+            true,
+            list.new(),
+            [("Disabled", "\"\(action)\"")],
+            tlc.pass(),
+        )?
+        say(
+            h, "  \(if closed { "UNREACHED" } else { "FAIL" })  \(inv) without \(action); \(stats)",
+        )?
+        if !closed {
+            fail(mut c, "disable/\(action)")
+            warn(h, tlc.trace_text(out))?
+        }
+    }
+    finish(h, mut c)
+}

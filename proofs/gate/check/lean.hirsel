@@ -1,0 +1,291 @@
+// The Lean proofs: Core IR ownership soundness, the checked-IR claims and their pinned typed-claim
+// export, and the Fleet Veil inductions. Each builds uncached (`--no-cache --wfail`); a failed
+// Lake build fails the check.
+
+fn toolchain_text(t: String) -> String {
+    "+\(string.trim(t))"
+}
+
+fn lake_build(
+    h: Host,
+    args: List[String],
+    dir: String,
+    path: String,
+) -> Result[bool, String] waits {
+    let mut c = call("lake", args, dir, path)
+    c.echo = true
+    let ran = launch(h, c)?
+    Ok(ran.code == 0)
+}
+
+pub fn core_ir(h: Host) -> Result[bool, String] waits {
+    let project = "proofs/core-ir"
+    let tc = toolchain_text(read_text(h, "\(project)/lean-toolchain")?)
+    lake_build(h, [tc, "--no-cache", "--wfail", "build", "OwnSoundness"], "repo", project)
+}
+
+fn copy_file(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(h.root, mut raw, from) ?=> |_| "cannot read \(from)"
+    if let Some((parent, _)) = string.rsplit_once(to, "/") {
+        make_dir(h, string.from(parent))?
+    }
+    std.file.write(h.root, to, raw) ?=> |_| "cannot write \(to)"
+    Ok(())
+}
+
+fn field(j: J, keys: List[String]) -> Option[J] {
+    let mut at = clone(j)
+    for k in keys {
+        at = get(at, k)?
+    }
+    Some(at)
+}
+
+fn strings(j: Option[J]) -> List[String] {
+    let mut out: List[String] = list.new()
+    if let Some(Arr(xs)) = j {
+        for x in xs {
+            if let Str(s) = x {
+                list.push(mut out, clone(s))
+            }
+        }
+    }
+    out
+}
+
+fn object_fields(j: Option[J]) -> List[(String, J)] {
+    match j {
+        Some(Obj(fs)) => clone(fs),
+        _ => list.new(),
+    }
+}
+
+pub fn checked_ir(h: Host) -> Result[bool, String] waits {
+    let project = "proofs/checked-ir"
+    let contracts = parse_json(read_text(h, "\(project)/contracts.json")?)?
+    if text(contracts, "format") != "hirsel.verify.contracts.v2" {
+        return Error("invalid proofs/checked-ir/contracts.json format")
+    }
+    let claims = object_fields(get(contracts, "claims"))
+    for (claim_id, claim) in claims {
+        let Some(lean) = field(claim, ["consumers", "lean4"]) else {
+            continue
+        }
+        let file = text(lean, "contract_file")
+        let cpath = "\(project)/\(file)"
+        let mut raw: Bytes = list.new()
+        let readable = match std.file.read(h.root, mut raw, cpath) {
+            Ok(_) => true,
+            Error(_) => false,
+        }
+        if !readable || std.digest.sha256_hex(raw) != text(lean, "contract_sha256") {
+            return Error("pinned contract digest mismatch for \(claim_id): \(h.root_path)/\(cpath)")
+        }
+    }
+    let mut files: List[String] = ["lean-toolchain", "lakefile.toml", "contracts.json"]
+    let mut found: List[String] = list.new()
+    std.dir.glob(h.root, mut found, "\(project)/CheckedIR/**/*.lean")
+        ?=> |_| "cannot list \(project)/CheckedIR"
+    for path in found {
+        if string.ends_with(path, "/EvidenceData.lean") {
+            continue
+        }
+        let Some(rel) = string.strip_prefix(path, "\(project)/") else {
+            continue
+        }
+        list.push(mut files, string.from(rel))
+    }
+    // Always build uncached in a fresh directory so every semantics and validator theorem is
+    // checked from scratch without reusing .oleans.
+    let work = scratch(h, "checked-ir")?
+    for f in files {
+        copy_file(h, "\(project)/\(f)", "\(work)/\(f)")?
+    }
+    let tc = toolchain_text(read_text(h, "\(project)/lean-toolchain")?)
+    if !lake_build(h, [clone(tc), "--no-cache", "--wfail", "build"], "repo", work)? {
+        return Ok(false)
+    }
+    // The typed claims' export is the shared base every recheck suffix extends; its pin must
+    // follow the claim sources, and it must declare every claim predicate.
+    let Some(base) = field(contracts, ["consumers", "lean4", "base"]) else {
+        return Error("proofs/checked-ir/contracts.json has no consumers.lean4.base")
+    }
+    let roots = strings(get(base, "roots"))
+    for (claim_id, claim) in claims {
+        let statement = match field(claim, ["consumers", "lean4", "statement"]) {
+            Some(Str(s)) => s,
+            _ => return Error("\(claim_id) has no lean4 statement"),
+        }
+        let predicate = match string.split_once(statement, " ") {
+            Some((p, _)) => string.from(p),
+            None => clone(statement),
+        }
+        if !list.contains(roots, predicate) {
+            return Error("\(claim_id) predicate \(predicate) is not a shared base root")
+        }
+    }
+    let mut args: List[String] = [clone(tc), "env", "leanexport", text(base, "module"), "--"]
+    for r in roots {
+        list.push(mut args, clone(r))
+    }
+    let (code, exported) = capture(h, call("lake", args, "repo", work))?
+    if code != 0 {
+        return Ok(false)
+    }
+    let sha = std.digest.sha256_hex(exported)
+    let want_bytes = match num_at(base, "bytes") {
+        Some(n) => n,
+        None => 0,
+    }
+    if list.len(exported) != want_bytes || sha != text(base, "sha256") {
+        return Error("pinned typed-claim base mismatch: \(list.len(exported)) B \(sha)")
+    }
+    Ok(true)
+}
+
+fn git_text(h: Host, path: String, args: List[String]) -> Result[String, String] waits {
+    text_of(h, call("git", args, "veil", path))
+}
+
+fn require_clean(h: Host, path: String) -> Result[(), String] waits {
+    let dirty = git_text(h, path, ["status", "--porcelain", "--untracked-files=no"])?
+    if dirty != "" {
+        let shown = if path == "" {
+            "veil"
+        } else {
+            "veil/\(path)"
+        }
+        return Error("Veil dependency has tracked edits: \(shown)")
+    }
+    Ok(())
+}
+
+type Package {
+    name: String,
+    rev: String,
+}
+
+const SHARED_GUARD: String = "  require ∀ d, ¬ (uses a d ∧ uses b d)"
+
+fn occurrences(s: String, pat: String) -> u64 {
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some(i) = string.find(s, at, pat) {
+        n = n + 1
+        at = i + string.byte_len(pat)
+    }
+    n
+}
+
+/// FleetEvidenceVeil without its disjointness guard must fail exactly assess/IndependentEvidence.
+fn shared_negative(h: Host, proof: String, dest: String, tc: String) -> Result[(), String] waits {
+    let source = read_text(h, proof)?
+    if occurrences(source, SHARED_GUARD) != 1 {
+        return Error("SharedNegative: missing or ambiguous disjointness guard")
+    }
+    let head = match string.split_once(source, "#check_invariants") {
+        Some((before, _)) => string.from(before),
+        None => clone(source),
+    }
+    let mut mutant = string.new()
+    string.push_replaced(mut mutant, head, SHARED_GUARD, "")
+    string.push(
+        mut mutant,
+        "set_option veil.violationIsError false\n#check_action assess\nend FleetEvidenceVeil\n",
+    )
+    write_text(h, dest, mutant)?
+    let ran = launch(
+        h,
+        call(
+            "lake",
+            [clone(tc), "--no-cache", "--wfail", "lean", "\(h.root_path)/\(dest)"],
+            "veil",
+            "",
+        ),
+    )?
+    stdout.write(h.out, ran.out) ?=> |_| "cannot write stdout"
+    let expected =
+        "  assess\n    doesNotThrow ... ✅\n    FreshVotes ... ✅\n    IndependentEvidence ... ❌\n      Counterexample"
+    if ran.code != 0 || !string.contains(ran.out, expected) || occurrences(ran.out, "❌") != 1 {
+        return Error("SharedNegative: expected only assess/IndependentEvidence counterexample")
+    }
+    say(h, "PASS SharedNegative: assess/IndependentEvidence")
+}
+
+/// Elaborates proofs/fleet/<name>.lean in the pinned Veil checkout, with FleetAudit.lean requiring
+/// each obligation, then checks every Lake dependency is a clean checkout at its pinned rev.
+/// Veil's tracked files are read through git: the checkout is clean, so HEAD is the tree.
+pub fn fleet_veil(h: Host, name: String, obligations: List[String]) -> Result[(), String] waits {
+    // A dir nested in another checkout (the empty local placeholder) is not a Veil checkout.
+    let prefix = match git_text(h, "", ["rev-parse", "--show-prefix"]) {
+        Ok(s) => s,
+        Error(_) => "?",
+    }
+    let head = if prefix != "" {
+        string.new()
+    } else {
+        match git_text(h, "", ["rev-parse", "HEAD"]) {
+            Ok(s) => s,
+            Error(_) => string.new(),
+        }
+    }
+    if head != VEIL_REV {
+        let shown = if head == "" {
+            "not a git checkout"
+        } else {
+            clone(head)
+        }
+        return Error("Veil in the Exec policy's veil dir is \(shown); the pin is \(VEIL_REV)")
+    }
+    require_clean(h, "")?
+    let manifest = parse_json(git_text(h, "", ["show", "HEAD:lake-manifest.json"])?)?
+    let packages_dir = text(manifest, "packagesDir")
+    let mut packages: List[Package] = list.new()
+    if let Some(Arr(ps)) = get(manifest, "packages") {
+        for p in ps {
+            if text(p, "type") != "git" {
+                return Error("Veil Lake dependencies must be pinned git checkouts")
+            }
+            list.push(mut packages, Package(name: text(p, "name"), rev: text(p, "rev")))
+        }
+    }
+    let tc = toolchain_text(git_text(h, "", ["show", "HEAD:lean-toolchain"])?)
+    let proof = "proofs/fleet/\(name).lean"
+    let work = scratch(h, "veil-\(name)")?
+    let dest = "\(work)/\(name).lean"
+    let mut body = read_text(h, proof)?
+    if list.len(obligations) > 0 {
+        let mut names: List[String] = list.new()
+        for n in obligations {
+            list.push(mut names, "`\(name).\(n)")
+        }
+        let mut joined = string.new()
+        string.join(mut joined, names, ", ")
+        string.push(mut body, "meta def requiredTheorems : Array Lean.Name := #[\(joined)]\n")
+        string.push(mut body, read_text(h, "proofs/fleet/FleetAudit.lean")?)
+        string.push(mut body, "\n")
+    }
+    write_text(h, dest, body)?
+    // Lake fetches any missing pinned packages before elaborating the proof.
+    if !lake_build(
+        h,
+        [clone(tc), "--no-cache", "--wfail", "lean", "\(h.root_path)/\(dest)"],
+        "veil",
+        "",
+    )? {
+        return Error("lake lean \(proof) failed in the Veil checkout")
+    }
+    if name == "FleetEvidenceVeil" {
+        shared_negative(h, proof, dest, tc)?
+    }
+    for p in packages {
+        let checkout = "\(packages_dir)/\(p.name)"
+        let at = git_text(h, checkout, ["rev-parse", "HEAD"])?
+        if at != p.rev {
+            return Error("Veil dependency does not match the Lake pin: veil/\(checkout)")
+        }
+        require_clean(h, checkout)?
+    }
+    Ok(())
+}

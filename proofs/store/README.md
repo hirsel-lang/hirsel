@@ -4,29 +4,29 @@ Model-checked specifications of Hirsel Store retention (`core/programs/store/STO
 the executable models STORE-SPEC §3.9 cites (`models/`, Hirsel laws). The TLC checks are opt-in, not part of pre-push:
 
 ```sh
-python3 proofs/store/check_proofs.py                # everything, about 17 minutes on 8 workers
-python3 proofs/store/check_proofs.py --save-traces  # also rewrite traces/ from the known holes
-python3 proofs/store/check_proofs.py --deep         # also the fork and export-lease baselines (the fork bound runs about 25 min)
-(cd proofs/store/models && hirsel test . --all)       # the §3.9 models, about 25 s
-python3 proofs/store/check_proofs.py --trace-only   # retention traces alone
+proofs_check store                # everything, about 17 minutes on 8 workers
+proofs_check store --save-traces  # also rewrite traces/ from the known holes
+proofs_check store --deep         # also the fork and export-lease baselines (the fork bound runs about 25 min)
+(cd proofs/store/models && hirsel test . --all)   # the §3.9 models, about 25 s
+proofs_check store --trace-only   # retention traces alone
 ```
 
 TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
-(or `$FORMAL_TOOLS`), as for `proofs/fleet`; nothing is vendored here. `proofs/formal_tools.py` pins
-both by sha256 and the runner refuses any other jar; `python3 proofs/formal_tools.py --fetch`
-downloads them from their releases. `--module M` runs one module's checks and `--list` names them
-all. Set `HIRSEL_VERDICT_CLI` to reuse trusted verdicts for identical TLC inputs.
+(or `$FORMAL_TOOLS`), as for `proofs/fleet`; nothing is vendored here. `proofs/gate/check/host.hirsel`
+pins both by sha256 and the checker refuses any other jar; `formal-proofs.yml` downloads them. The
+checker is `proofs/gate/check` (its README defines `proofs_check`). `--module M` runs one module's
+checks and `--list` names them all.
 Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification inputs
 change since the tested base; Linux full runs all cells nightly. The four largest
 StoreRetention baselines are cells of their own
-(`StoreRetention-count3157`, `-v2164`, `-build`, `-tail`, `OWN_CELL` in `check_proofs.py`), so no
+(`StoreRetention-count3157`, `-v2164`, `-build`, `-tail`, `own_cell` in `proofs/gate/check/store.hirsel`), so no
 Linux CI cell runs past the 34 min of count3157. The `--deep` baselines are the cells
 `StoreRetention-deep` (360 min timeout) and `StoreStreamPark-deep` (240 min), which only Linux full runs. A surviving mutant or an
 unreached witness is red.
 
 **Standing rule (STORE-SPEC §3.9).** A STORE-SPEC revision that touches retention (the probe,
 deadlists and Tiered-idle cuts, promotion, leases, export and catch-up, the reclaim horizon, retirement, the
-cut's staging (TEND-5) or the janitor) updates these models to the new text and passes `check_proofs.py` before an
+cut's staging (TEND-5) or the janitor) updates these models to the new text and passes `proofs_check store` before an
 implementation lane starts.
 
 ## Artifacts
@@ -48,7 +48,7 @@ implementation lane starts.
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
 | `traces/` | TLC counterexamples for the v2.157 holes and the two park wake checks that read too little (`park-wake-*.txt`), written by `--save-traces`, and `idle-predicts-drain-f1.txt`, review 3177 F1's broken idle reading. `retention-trace-green.ndjson` is the crash sim's retention trace; `retention-trace-f1.ndjson` is the same trace hand-edited into F1's behaviour. `fork-trace-green.ndjson` is the crash sim's fork trace. |
 | `models/` | The §3.9 executable models, Hirsel laws run by `hirsel test`. `journal.hirsel` and `cuts.hirsel`: journal, checkpoint, damage, activation and install cuts, with mutants M1–M4. `packs.hirsel`: v2.5 pack naming and crash cleanup. `refusal.hirsel`: v2.9 refused cut. `streams.hirsel`: v2.21 streams (laws A–H). `scope.hirsel`: v2.21 key scopes, AE4 (a)–(e). Each `*_laws.hirsel` checks that the rules hold and that each one-rule mutant breaks its named law. |
-| `check_proofs.py` | Runs the retention traces, the baselines, the known holes and the mutants. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
+| `proofs/gate/check/store.hirsel` | Runs the retention traces, the baselines, the known holes and the mutants. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
 
 ## Rules under check
 
@@ -106,9 +106,9 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `AckedDurable` (`StoreForkJournal`) | §1.9; §3.6 | Success is reported only for a durable fork: every acknowledged child is in the MANIFEST or in the journal's synced prefix, never only in unsynced frames. |
 | `UniqueHeads` | §1.9; §11.13 | No two heads share a name or a branch id, and the next branch id is past every id a head or a replayable journal frame holds. |
 
-## Results (bounds in `check_proofs.py` `BOUNDS`)
+## Results (bounds in `store.hirsel` `store_bounds`)
 
-Counts are from one run with 8 workers unless a row says otherwise. `check_proofs.py` prints them and never asserts them.
+Counts are from one run with 8 workers unless a row says otherwise. The checker prints them and never asserts them.
 Rows marked † were last run before `Cut`'s drain could take the rows the same cut added
 (§13.6a T8, "Retention traces" below). That change only adds behaviour, so their mutants and
 witnesses still hold, but their state counts predate it.
@@ -202,7 +202,7 @@ STORE-SPEC §12.11.16 says that an idle stop of an attached Place parks it (clos
 
 `StoreHorizon.tla` models STORE-SPEC §12.6 "The reclaim horizon", §12.3 "Retiring a Place with a
 window" and §15.3 "A retired Place as a source". Run it alone:
-`TLC_WORKERS=2 python3 proofs/store/check_proofs.py --module StoreHorizon`.
+`proofs_check store --module StoreHorizon --workers 2`.
 
 **What it models.** Fleet's clock and its policy revisions; two holders with one claim; a cut that
 may install the next revision, record a scoped time, date the row of the base it supersedes, select
@@ -318,7 +318,7 @@ This is a bounded protocol trace. L62, L66, L68 and L70 specify the correspondin
 - **Budgets of 1.** `probe_budget` and `FreeBudget` are 1 row per cut, so a probe spans cuts, which is where both holes live. Larger budgets change only the step count.
 - **Holders.** One pin name stands for every pin of a Snapshot (the import pin and `ImportPin` follow the same promotion and probe rules), and one live-head fork of main stands for the fork rows (its child's head is frozen at the fork). `StoreRetention` publishes a fork at the cut that creates it; the journaled interval before that cut is `StoreForkJournal`'s, and the fork trace checks the two together. One Snapshot at a time. Optional holders include the export lease (`WithExport`) and the hot build's owner-3 `build` pin (`WithBuild`, above).
 - **Accounting.** `live` and the deadlists are advisory (D-ZL-1). The model keeps `live` and retires only by a finished probe or a Tiered-idle cut, so the mutant that retires on zero live shows why. Lineage cells are holder cells of main's chain, one per frame (`k` the holder watermark, the pack, the stamp), filed, dropped and relocated as §13.6 says; origin cells, `m` keys and byte counts are abstracted (a frame's stamp stands for its `m`). Fork ghost rows are abstracted: `unfork` removes the row with the child's head. Recount probes, `repair_cuts` and `compact_ratio` arithmetic are abstracted: any listed pack without a cursor may be selected at any cut.
-- **Reachability witnesses.** `ev` records what the last cut did. Baselines keep only the tag `IdleProgress` reads, so it adds no states. `check_proofs.py` reruns with `Track = TRUE` and requires TLC to violate each `No…` witness in the module, so each new behaviour (an idle retirement, of an unselected pack, of a pack with a cursor, of a pack with cells; an idle generation with a holder and cells; a dropped idle step; the drain emptying the queue at a non-idle cut; a skipped drain; `unfork` queueing roots; a filed and a moved cell) occurs.
+- **Reachability witnesses.** `ev` records what the last cut did. Baselines keep only the tag `IdleProgress` reads, so it adds no states. The checker reruns with `Track = TRUE` and requires TLC to violate each `No…` witness in the module, so each new behaviour (an idle retirement, of an unselected pack, of a pack with a cursor, of a pack with cells; an idle generation with a holder and cells; a dropped idle step; the drain emptying the queue at a non-idle cut; a skipped drain; `unfork` queueing roots; a filed and a moved cell) occurs.
 - **Cuts are atomic.** A cut is one action in §13.6a's order. A crash inside a cut is the state before the MANIFEST rename (§3.6), which equals no cut. The pre-rename durability steps are `models/journal.hirsel`'s and `models/refusal.hirsel`'s job.
 - **Catch-up.** One row and one Many index, with priors reduced to "present" and "absent". A demotion and a build chunk are the only steps. Rounds apply everything not yet shipped. The pause, ROUND and PREPARED files, `apply_round`'s kept import and the account checks are abstracted. The child's install is checked as a state predicate whenever it is caught up.
 - **Stream and park.** `StoreStreamPark` reads the register and the head atomically with the decision taken on them, except a batch create, a claim's steps and a wake's steps ("Idle park" above).
@@ -339,7 +339,7 @@ For a fresh comparison run the Directory law and supply its successful test repo
 
 ```sh
 hirsel test --all core/programs/store --libraries core --exact store@1/store/test_store_catchup_trace --rerun --test-timeout 300 --json > catchup.json
-python3 proofs/store/check_proofs.py --module StoreCatchUp --trace-only --trace-from-tests catchup.json
+proofs_check store --module StoreCatchUp --trace-only --trace-from-tests catchup.json
 ```
 
 The law reads the row, index state and Many entries from the copied child, from
@@ -390,7 +390,7 @@ and reachable packs are observed at every publication boundary.
 
 The rows carry observations only, never the store's idle decision or what it retired: the
 model's `Cut` decides from the observed generations whether a cut may retire a pack, so a
-broken idle decision in the store cannot certify itself. `check_proofs.py` renumbers pack
+broken idle decision in the store cannot certify itself. The checker renumbers pack
 sequence numbers 1..n in sequence order and writes the cfg (`NKeys = 1`, one `MaxPack` per
 pack, one `MaxCrash` per reopen row, one stamp per write row; the queue is compared as the set
 of packs it names, and the optional drain lets one key stand for P's many queued pages). Every
@@ -430,7 +430,7 @@ first.
 The same fork trace is also checked against `StoreForkJournal` (below).
 
 The nightly Store retention check (the `store-retention-trace` job of `tools/perf/suites/checks.hirsel`) runs the green law once, fresh, and
-`check_proofs.py --trace-only --trace-from-tests` on its report; a red law or a refused trace
+`proofs_check store --trace-only --trace-from-tests` on its report; a red law or a refused trace
 is a Store law red (about 10 s). A report that does not run `test_store_fork_retention_trace`
 replays the archived fork trace instead. Removal is observed by listing the directory after
 each call, so it is ordered against the call's publication only by the cut row that precedes it.
@@ -522,6 +522,6 @@ The witnesses `NoTendWrite`, `NoTendRetire` and `NoTendRebase` are each reached 
 | `StoreDirectPack.DirectSpec` | Four pack ordinals, up to three bases, one row, one reader lease, one durable holder and one outstanding introduction. Reserve, seal, commit, erase, cut, abandon, crash/reopen and source removal are distinct transitions. A Pin or DeferredFree row contributes the same physical obligation here. The Tiered model checks their individual cut mechanics. Reopen loses the volatile hold, resets allocation to the durable frontier and sweeps after recovering the prefix. Follow selects a captured GROUP whose source files may since have been reclaimed. |
 | `StoreDirectReplay.Spec` | Up to four live ops. An ordinary edit draws one stamp live and one or two on replay. A direct edit carries its fixed stamp. TLC checks unique live frame stamps and the allocator's lower bound for full and incrementally extended prefixes. A witness requires a real collision with an earlier private draw and a follower re-base. |
 
-The direct controls exercise commit before seal, sweep before replay, stale abort, follower advance without fetching the pack, and both replay stamp collisions. Each row of `mutants.txt` names the invariant that must report the error. The default `python3 proofs/store/check_proofs.py` runs these baselines, controls and witnesses with real TLC.
+The direct controls exercise commit before seal, sweep before replay, stale abort, follower advance without fetching the pack, and both replay stamp collisions. Each row of `mutants.txt` names the invariant that must report the error. The default `proofs_check store` runs these baselines, controls and witnesses with real TLC.
 
 A model pack is an immutable identity. `Seal` stands for the completed file+directory barriers or exact object creation. A model GROUP stands for an accepted prefix after native framing and D6 have selected its end. `EraseValue` projects a later logical deletion in that suffix without changing its pack dependencies. File contents, checksums, provider fences, host-stream cutoff selection, allocator exhaustion, I/O budgets, latency and fair cleanup scheduling require product laws. These are bounded safety results.

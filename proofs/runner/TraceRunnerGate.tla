@@ -4,8 +4,8 @@
  * proofs/store/TraceStoreRetention.tla checks the Store). The trace is the
  * NDJSON test_runner_gate_trace prints (core/programs/runner/
  * runner-gate-trace-law.hirsel): the head's own steps on a Directory Store over
- * the simulated file system, with crashes and reopens. check_proofs.py writes
- * the cfg; the bounds come from the trace.
+ * the simulated file system, with crashes and reopens. proofs/gate/check/runner.hirsel
+ * writes the cfg; the bounds come from the trace.
  *
  * Each row must be one model action whose result equals what the head did:
  *   resend      Resend(s) of the client's current position p;
@@ -33,7 +33,7 @@
  *
  * The trace conforms iff TLC reports TraceUnfinished violated (l passed the
  * last row). Otherwise row `depth` of the deepest state is the first row no
- * model action admits; check_proofs.py names it.
+ * model action admits; the checker names it.
  *)
 EXTENDS RunnerGate, Json, IOUtils
 

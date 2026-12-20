@@ -3,7 +3,8 @@
  * Trace validation of the Store crash sim against StoreRetention. The trace is the NDJSON
  * test_store_retention_trace prints (core/programs/store/
  * store_retention_trace_laws.hirsel), with pack sequence numbers renumbered
- * 1..n in sequence order by check_proofs.py, which also writes the cfg.
+ * 1..n in sequence order by proofs/gate/check/store.hirsel, which also writes
+ * the cfg.
  *
  * Each row must be one model action whose result equals what the sim observed:
  *   write    Write: main has Hot pages again;
@@ -35,7 +36,7 @@
  *
  * The trace conforms iff TLC reports TraceUnfinished violated (l passed the
  * last row). Otherwise the deepest state matched rows 1..depth-1 and row
- * `depth` is the first row no model action admits; check_proofs.py names it.
+ * `depth` is the first row no model action admits; the checker names it.
  *)
 EXTENDS StoreRetention, Json, IOUtils
 

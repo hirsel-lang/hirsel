@@ -953,7 +953,7 @@ HotTendPinned ==
             /\ hot.pages[stg.from[x].p].stamp = stg.from[x].s
 
 -----------------------------------------------------------------------------
-\* Reachability witnesses. check_proofs.py requires TLC to violate each one: a
+\* Reachability witnesses. proofs/gate/check/store.hirsel requires TLC to violate each one: a
 \* violation is a trace in which the behaviour happens, so the fold is not vacuous.
 NoIdleRetire        == "idleRetire" \notin ev        \* an idle cut retires a pack whole
 NoIdleUnselected    == "idleUnselected" \notin ev    \* ... one no probe selected (v2.164, F2)

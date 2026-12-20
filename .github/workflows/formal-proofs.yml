@@ -38,6 +38,9 @@ jobs:
         shell: bash
     outputs:
       cells: ${{ steps.plan.outputs.cells }}
+    env:
+      FORMAL_TOOLS: ${{ github.workspace }}/.formal/tools
+      VEIL_DIR: ${{ github.workspace }}/.formal/veil
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -50,10 +53,29 @@ jobs:
       # The pinned seed builds this checkout's native compiler, which runs the proof gate.
       - name: Stage the native Hirsel compiler
         run: echo "HIRSEL_BIN=$(tools/compiler-cycle native)" >> "$GITHUB_ENV"
-      - name: Check verification verdict boundaries
+      - name: Check the proof gate laws
         run: |
-          python3 proofs/test_verdicts.py
           "$HIRSEL_BIN" test proofs/gate --all
+          "$HIRSEL_BIN" test proofs/gate/check --all
+      # The checker launches only these tools, each pinned to its resolved image and sha256, in the
+      # checkout (`repo`) or the Veil checkout (`veil`); a served run reads grants only under the
+      # working directory, so the policy and the jar directory live in the checkout.
+      - name: Approve the proof tools
+        run: |
+          mkdir -p target/proofs-gate "$FORMAL_TOOLS" "$VEIL_DIR"
+          names=()
+          {
+            echo 'exec_v1.Policy(profiles: ['
+            for tool in java lake git; do
+              path=$(command -v "$tool") || continue
+              image=$(realpath "$path")
+              digest=$(sha256sum "$image" | cut -d' ' -f1)
+              echo "    (\"$tool\", Profile(image: \"$image\", sha256: \"$digest\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$VEIL_DIR\")])),"
+              names+=("$tool")
+            done
+            echo '])'
+          } > target/proofs-gate/exec.hcfg
+          echo "PROOFS_EXEC=target/proofs-gate/exec.hcfg $(IFS=,; echo "${names[*]}")" >> "$GITHUB_ENV"
       - name: Plan cells with changed inputs
         id: plan
         env:
@@ -63,7 +85,7 @@ jobs:
           inputs=target/proofs-gate
           mkdir -p "$inputs"
           for area in store runner fleet; do
-            python3 "proofs/$area/check_proofs.py" --list > "$inputs/$area.list"
+            "$HIRSEL_BIN" run proofs/gate/check --grant Stdout --grant Stderr --grant "Exec=$PROOFS_EXEC" --dir . --dir .formal/tools -- --root "$PWD" --tools "$FORMAL_TOOLS" "$area" --list > "$inputs/$area.list"
           done
           if [[ "$TIER" == M && -n "$BASE" ]]; then
             git diff --no-renames --name-only -z "$BASE" HEAD > "$inputs/changed"
@@ -97,15 +119,40 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld zstd
+      # The pinned seed builds this checkout's native compiler, which runs the proof checker.
+      - name: Stage the native Hirsel compiler
+        run: echo "HIRSEL_BIN=$(tools/compiler-cycle native)" >> "$GITHUB_ENV"
       - name: Cache the pinned TLC jars
         if: ${{ matrix.tools != 'none' }}
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.FORMAL_TOOLS }}/*.jar
-          key: formal-tools-v1-${{ hashFiles('proofs/formal_tools.py') }}
+          key: formal-tools-v2-${{ hashFiles('proofs/gate/check/host.hirsel') }}
+      # The checker refuses a jar whose sha256 differs from its pin in proofs/gate/check/host.hirsel.
+      # Upstream re-publishes its TLC release asset in place, so tla2tools.jar comes from the
+      # extension archive pinned here by size and sha256.
       - name: Fetch the pinned TLC and CommunityModules jars
         if: ${{ matrix.tools != 'none' }}
-        run: python3 proofs/formal_tools.py --fetch tlc
+        env:
+          VSIX_URL: https://open-vsx.org/api/tlaplus/vscode-ide/2026.12.31944/file/tlaplus.vscode-ide-2026.12.31944.vsix
+          VSIX_SIZE: 18583255
+          VSIX_SHA256: 815687776582ef36657d17b93bde5d5ac7975e28c7b867cc036f6815e9fa9702
+          COMMUNITY_URL: https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar
+        run: |
+          mkdir -p "$FORMAL_TOOLS"
+          if [[ ! -f "$FORMAL_TOOLS/tla2tools-1.8.0.jar" ]]; then
+            curl --proto '=https' --tlsv1.2 -sSfL --max-filesize 67108864 -o "$RUNNER_TEMP/tlc.vsix" "$VSIX_URL"
+            [[ $(stat -c %s "$RUNNER_TEMP/tlc.vsix") == "$VSIX_SIZE" ]]
+            echo "$VSIX_SHA256  $RUNNER_TEMP/tlc.vsix" | sha256sum --check
+            unzip -p "$RUNNER_TEMP/tlc.vsix" extension/tools/tla2tools.jar > "$FORMAL_TOOLS/tla2tools-1.8.0.jar"
+          fi
+          if [[ ! -f "$FORMAL_TOOLS/CommunityModules-deps.jar" ]]; then
+            curl --proto '=https' --tlsv1.2 -sSfL --max-filesize 67108864 -o "$FORMAL_TOOLS/CommunityModules-deps.jar" "$COMMUNITY_URL"
+          fi
       - name: Cache the Lean toolchain and the Veil build
         if: ${{ matrix.tools == 'veil' }}
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -113,7 +160,7 @@ jobs:
           path: |
             ~/.elan
             ${{ env.VEIL_DIR }}
-          key: formal-veil-v1-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/formal_tools.py') }}
+          key: formal-veil-v2-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/gate/check/host.hirsel') }}
       - name: Install elan and clone the pinned Veil
         if: ${{ matrix.tools == 'veil' }}
         run: |
@@ -127,7 +174,29 @@ jobs:
             "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          python3 proofs/formal_tools.py --fetch veil
+          if [[ ! -d "$VEIL_DIR/.git" ]]; then
+            git clone --filter=blob:none --no-checkout https://github.com/verse-lab/veil "$VEIL_DIR"
+            git -C "$VEIL_DIR" checkout --detach "$(sed -n 's/^pub const VEIL_REV: String = "\([0-9a-f]*\)"$/\1/p' proofs/gate/check/host.hirsel)"
+          fi
+      # The checker launches only these tools, each pinned to its resolved image and sha256, in the
+      # checkout (`repo`) or the Veil checkout (`veil`); a served run reads grants only under the
+      # working directory, so the policy and the jar directory live in the checkout.
+      - name: Approve the proof tools
+        run: |
+          mkdir -p target/proofs-gate "$FORMAL_TOOLS" "$VEIL_DIR"
+          names=()
+          {
+            echo 'exec_v1.Policy(profiles: ['
+            for tool in java lake git; do
+              path=$(command -v "$tool") || continue
+              image=$(realpath "$path")
+              digest=$(sha256sum "$image" | cut -d' ' -f1)
+              echo "    (\"$tool\", Profile(image: \"$image\", sha256: \"$digest\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$VEIL_DIR\")])),"
+              names+=("$tool")
+            done
+            echo '])'
+          } > target/proofs-gate/exec.hcfg
+          echo "PROOFS_EXEC=target/proofs-gate/exec.hcfg $(IFS=,; echo "${names[*]}")" >> "$GITHUB_ENV"
       # The checker's merged output and `EXIT SECONDS` are the cell's report for the verdict job.
       - name: Run the ${{ matrix.cell }} checks
         env:
@@ -139,7 +208,7 @@ jobs:
           mkdir -p "$report"
           started=$SECONDS
           code=0
-          python3 "proofs/$AREA/check_proofs.py" --module "$MODULE" 2>&1 | tee "$report/$CELL.log" || code=$?
+          "$HIRSEL_BIN" run proofs/gate/check --grant Stdout --grant Stderr --grant "Exec=$PROOFS_EXEC" --dir . --dir .formal/tools -- --root "$PWD" --tools "$FORMAL_TOOLS" "$AREA" --module "$MODULE" 2>&1 | tee "$report/$CELL.log" || code=$?
           echo "$code $((SECONDS - started))" > "$report/$CELL.status"
           exit "$code"
       - name: Keep the cell's report

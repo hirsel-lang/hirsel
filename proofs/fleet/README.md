@@ -2,7 +2,7 @@
 
 Verification artifacts for the Hirsel Fleet per-Place move-authorization protocol
 (`docs/spec/fleet.md`, `core/programs/fleet`). Run the move laws with `hirsel test` and
-the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
+the election model and Veil proof with `proofs/gate/check` (`fleet`).
 
 ## Artifacts
 
@@ -147,7 +147,7 @@ the writer projection leaves the `reg_step_refines` gap above open.
 | [FleetCapacity](FleetCapacity.lean) | `ConservedCapacity` partitions a fixed fund and equates the ordered transfer fold with independently computed balances. An arbitrary reservation may settle. Crash strands open units. Only proven unused units return. Worker ordinals are single-use keys. | Replay a reconciled return after a crash. |
 | [FleetEvidenceVeil](FleetEvidenceVeil.lean) | `FreshVotes` and `IndependentEvidence` check authenticated reports, current target and window, distinct domains and disjoint known dependencies. The owner supplies physical facts and the union of both legs across path changes. | Hosts-only assessment counts two reports sharing a dependency. |
 
-For a single cell, pass its name to `check_proofs.py --module`. The pinned
+For a single cell, pass its name to `fleet --module`. The pinned
 Lean runner appends [FleetAudit](FleetAudit.lean) and requires each registered
 theorem. The audit checks all local theorem dependencies against
 `propext`, `Classical.choice` and `Quot.sound`. The plain Lean negatives
@@ -158,13 +158,10 @@ Only the named counterexample with successful elaboration passes.
 ## Running
 
 External tools live outside the repository (`~/.local/opt/fleet-formal` for TLC and CommunityModules
-and `/tmp/ref-veil` or `$VEIL_DIR` for Veil). `proofs/formal_tools.py` pins each: the TLC and
-CommunityModules jars by SHA-256 and Veil by commit. `--fetch tlc veil` installs them.
-Building Veil from source on Linux
-also needs Clang and libc++ headers. Set `HIRSEL_VERDICT_CLI` to a verdict-capable
-Hirsel executable to reuse matching TLC and Lean verdicts.
-Without a configured CLI, the checks run normally. Do
-not share a local verdict store across CI trust tiers. Linux CI runs each module
+and a Veil checkout as the Exec policy's `veil` dir). `proofs/gate/check/host.hirsel` pins each: the
+TLC and CommunityModules jars by SHA-256 and Veil by commit (`VEIL_REV`); `formal-proofs.yml`
+fetches them, and `proofs/gate/check/README.md` defines the local `proofs_check`. Building Veil
+from source on Linux also needs Clang and libc++ headers. Linux CI runs each module
 as its own `proofs-tla` cell when its verification inputs change since the
 tested base; Linux full runs every cell nightly.
 
@@ -172,11 +169,11 @@ tested base; Linux full runs every cell nightly.
 hirsel test --all --libraries core --backend cranelift core/programs/fleet_kernel
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --probe-fleet
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
-python3 proofs/fleet/check_proofs.py                      # every check
-python3 proofs/fleet/check_proofs.py --list               # each check and its module
-python3 proofs/fleet/check_proofs.py --module FleetControl
-python3 proofs/fleet/check_proofs.py --module FleetTopology
-python3 proofs/fleet/check_proofs.py --module Veil
+proofs_check fleet                        # every check
+proofs_check fleet --list                 # each check and its module
+proofs_check fleet --module FleetControl
+proofs_check fleet --module FleetTopology
+VEIL_DIR=/tmp/ref-veil proofs_check fleet --module Veil
 ```
 
 ### Reducer observations
