@@ -348,18 +348,37 @@ class Preparation(unittest.TestCase):
             self.assertTrue((helpers / 'darwin-arm64/libexec/hirsel/store_retain').is_file())
 
     @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'desktop builder')
-    def test_native_prepare_without_a_bootstrap_compiler_skips_the_helpers(self):
-        # A fresh CI runner has no ~/.hirsel; staging must not stop preparation.
+    def test_native_prepare_without_a_bootstrap_compiler_builds_all_but_the_receiver(self):
+        # A fresh CI runner has no ~/.hirsel: the kit-built helpers still stage; only the
+        # Store receiver waits. An explicit HIRSEL_BOOTSTRAP that is missing still fails.
         import prepare
 
         root = self.directory()
         native = root / 'tools/buck2/toolchains/hirsel-native'
+        helpers = root / 'tools/buck2/toolchains/hirsel-helpers'
+        generated.write(native / 'record.json', json.dumps(dict(driver_digest='a' * 64, digest='cli')))
+        generated.write(root / 'tools/native-toolchain/native.lock.json',
+                        json.dumps(dict(link_kit={'libSystem-tbd': dict(sha256='sdk')})))
+        generated.write(root / 'runtime/source', 'runtime')
+
+        def builder(command, **kwargs):
+            tree = command[-1]
+            generated.write(tree / 'compiler', 'a' * 64 + '\n')
+            for name in ['hirsel-exec-helper', 'libexec/hirsel/hirsel-precompile']:
+                generated.write(tree / 'linux-x86_64' / name, 'image')
+                (tree / 'linux-x86_64' / name).chmod(0o500)
+
         with patch.object(prepare, 'ROOT', root), patch.dict(os.environ, {'HOME': str(root), 'CI': 'true'}, clear=True), \
              patch.object(prepare, 'prepare_native_cli', return_value=native / 'hirsel'), \
-             patch.object(prepare.subprocess, 'run') as run, patch('builtins.print'):
+             patch.object(prepare.subprocess, 'check_output', return_value=b'runtime/source\0'), \
+             patch.object(prepare.subprocess, 'run', side_effect=builder) as run, patch('builtins.print'):
             self.assertEqual(prepare.main(['--native-only']), 0)
-            run.assert_not_called()
-            self.assertFalse((root / 'tools/buck2/toolchains/hirsel-helpers').exists())
+            run.assert_called_once()
+            self.assertTrue(os.access(helpers / 'linux-x86_64/hirsel-exec-helper', os.X_OK))
+            self.assertFalse((helpers / 'linux-x86_64/libexec/hirsel/store_retain').exists())
+            os.environ['HIRSEL_BOOTSTRAP'] = str(root / 'missing')
+            self.assertEqual(prepare.main(['--native-only']), 1)
+            run.assert_called_once()
 
     def test_old_seed_reads_protocol_in_private_source_view_only(self):
         import prepare
