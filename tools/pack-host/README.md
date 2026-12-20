@@ -1,55 +1,68 @@
 # Packed serving host
 
-The local serving host uses the unified Hirsel runtime, a packed kernel and a code loader. Linux host services and the compiler's data decoder entry still use C. The installed launcher and macOS workflow are unchanged. Keep the existing crates until their remaining consumers and gates move.
+The local serving host uses the unified Hirsel runtime, a packed kernel and a code loader. Linux host services and the compiler's data decoder entry still use C. The installed launcher and macOS workflow are unchanged.
 
 ## Build and run
 
-Run from the repository root with the installed Hirsel CLI, the installed self-host compiler, a prebuilt v3 `rt-build` (tested SHA-256 `6f3f172f0073395e6756735cb851afb72d627dc421ac84cd114e8e60dfe4dbec`), GCC, binutils, Clang 21, LLD 21, LLVM utilities and `patch`. Use a private build tree. [Staging](native/driver/stage.hirsel) reads pack-ops, pack-runtime and headers from `fa1f739c`. [The runtime build](native/runtime.sh) stages the [native driver](native/driver/) with the [module ABI](mod/rows.hirsel) and pins its build tools in an Exec policy. The driver compiles the kernel, system and loader objects and binds pack imports against the target runtime archive. The loader registry and pack imports use the same slot order. The [module package](mod/hirsel.hcfg), [packed grant providers](native/adapters/) and [loader](native/loader/) are tracked here. The loader uses the checkout’s Linux host primitives. Staging applies the installed CLI dialect to settings sources from `5d6f88bc`. [The decoder build](native/driver/decode.hirsel) compiles the closed Hirsel guest evaluator from `393fe697` with the native CLI and seals its C entry against the operation table, object and companion archive. Staging regenerates the Foreign header and pins the local archive. [The archive driver](native/driver/archive.hirsel) builds the packed-place worker at `23b6f28e` with its eight workspace members if it is absent. The driver publishes fresh archives, pins the target files in the package manifest and writes a Clang configuration beside each staged linker driver. Rerun staging after changing a native input, compiler or source dependency. Grant both Foreign interfaces only to a trusted worker.
+Run from the repository root with the installed Hirsel CLI, the installed self-host compiler, a prebuilt v3 `rt-build` (tested SHA-256 `6f3f172f0073395e6756735cb851afb72d627dc421ac84cd114e8e60dfe4dbec`), GCC, binutils, Clang 21, LLD 21, LLVM utilities and `patch`. Use a private build tree. [Staging](native/driver/stage.hirsel) reads pack-ops, pack-runtime and headers from `fa1f739c`. [The build launcher](../ci/pack_host/main.hirsel) stages the [native driver](native/driver/) with the [module ABI](mod/rows.hirsel) and pins its build tools in an Exec policy. The driver compiles the kernel, system and loader objects and binds pack imports against the target runtime archive. The loader registry and pack imports use the same slot order. The [module package](mod/hirsel.hcfg), [packed grant providers](native/adapters/) and [loader](native/loader/) are tracked here. The loader uses the checkout’s Linux host primitives. Staging applies the installed CLI dialect to settings sources from `5d6f88bc`. [The decoder build](native/driver/decode.hirsel) compiles the closed Hirsel guest evaluator from `393fe697` with the native CLI and seals its C entry against the operation table, object and companion archive. Staging regenerates the Foreign header and pins the local archive. [The archive driver](native/driver/archive.hirsel) builds the packed-place worker at `23b6f28e` with its eight workspace members if it is absent. The driver publishes fresh archives, pins the target files in the package manifest and writes a Clang configuration beside each staged linker driver. Rerun staging after changing a native input, compiler or source dependency. Grant both Foreign interfaces only to a trusted worker.
 
 [Operator enrollment](native/driver/operator.hirsel) stages the Hirsel Ed25519 and HMAC primitives at `42318ff0`. The [key adapter](native/operator.hirsel) checks the Random grant and single signing policy, meters work and stores the key pair in a wipe-on-drop secret. [ML-DSA-65](native/mldsa.hirsel) uses the runtime Keccak sponge for key generation, hedged signing and verification. Signing draws fresh randomness, uses an empty context and wipes temporary secrets. [The conformance harness](native/driver/vectors.hirsel) reads the checked-in FIPS 204 vectors with the shared JSON projection package. It compares all 25 key pairs and 60 signatures byte for byte and checks 30 verification decisions on both Linux architectures. It uses no downloaded crypto source. Vector agreement does not establish side-channel resistance or certification.
 
-```sh
+[The policy generator](../ci/pack_policy/main.hirsel) pins the native compiler and system tools. Run the setup again after a compiler or tool update. The launcher creates a separate Exec policy for each operation. Use Bash for the command array below and run one command at a time in this checkout. Use `"${pack[@]}" system "$RT_BUILD"` to stop after building the ordinary runtime archive. The full stage also links the host.
+
+```bash
 set -eo pipefail
-H="$HOME/.hirsel/bin/hirsel"
-tools/pack-host/native/runtime.sh targets "$RT_BUILD"
-tools/pack-host/native/runtime.sh "$RT_BUILD" fips204
-tools/pack-host/native/runtime.sh stage "$RT_BUILD"
-tools/pack-host/native/runtime.sh stage "$RT_BUILD" linux-arm64
+native="$HOME/.cache/hirsel/self-host/hirsel"
+work=tools/pack-host/.build
+mkdir -p "$work"
+"$native" build tools/ci/pack_policy --offline --grant ReadOnlyDir=/usr/bin \
+  --grant "ReadOnlyDir=$HOME/.cache/hirsel/self-host" --dir . --grant Stderr -o "$work/policy"
+"$work/policy" "$PWD" "$HOME"
+grant=$(<"$work/launch.grant")
+"$native" build tools/ci/pack_host --offline --dir . \
+  --grant Env=HIRSEL,QEMU_AARCH64,DELEGATED_PARENT,DARWIN_HEADERS,LIBSYSTEM_TBD,DARWIN_FRAMEWORKS \
+  --grant Tasks --grant Stdout --grant Stderr --grant "Exec=$grant" -o "$work/pack"
+pack=("$work/pack" "--hirsel-exec=$grant" "$PWD" "$HOME")
+H="${HIRSEL:-$HOME/.hirsel/bin/hirsel}"
+"${pack[@]}" targets "$RT_BUILD"
+"${pack[@]}" fips204 "$RT_BUILD"
+"${pack[@]}" stage "$RT_BUILD"
+"${pack[@]}" stage "$RT_BUILD" linux-arm64
 git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hcfg' \
   ':!tools/pack-host/native/api.hirsel' | xargs -0 "$H" fmt --check
 "$H" fmt --check --signatures tools/pack-host/native/api.hirsel
 "$H" check tools/pack-host/host --frozen
-tools/pack-host/native/runtime.sh static
+"${pack[@]}" static
 R="$PWD/tools/pack-host/.build/ordinary.a"
-"$H" test tools/pack-host/host --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
+"$H" test tools/pack-host/host --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host
-"$H" test tools/pack-host/pack-ops --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
+"$H" test tools/pack-host/pack-ops --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --filter /pack/
-"$H" test tools/pack-host/pack-runtime --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
+"$H" test tools/pack-host/pack-runtime --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_runtime@0/runtime/Host --filter /runtime/
-"$H" test tools/pack-host/host --frozen --backend llvm --runtime "$R" --cc /usr/bin/cc --rerun -j2 --test-timeout 300 \
+"$H" test tools/pack-host/host --frozen --backend llvm --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host --filter export_abi
-tools/pack-host/native/runtime.sh kernel
-tools/pack-host/native/runtime.sh loaded
-tools/pack-host/native/runtime.sh live
-tools/pack-host/native/runtime.sh retire
-tools/pack-host/native/runtime.sh serving
-tools/pack-host/native/runtime.sh places
+"${pack[@]}" kernel
+"${pack[@]}" loaded
+"${pack[@]}" live
+"${pack[@]}" retire
+"${pack[@]}" serving
+"${pack[@]}" places
 ```
 
 [The ABI test](native/driver/checks.hirsel), [loader test](native/driver/checks.hirsel), laws and linked fixtures all use the same staged `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
 
-The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules and checks all five loaded ABI laws in a temporary host workspace. Pass `llvm` after `loaded` for the LLVM backend. The [image driver](native/driver/images.hirsel) builds the two live replacement images and the refusal manifests for the Place tests. For density measurements, run `tools/pack-host/native/runtime.sh cohort DIR [TARGET]` with a fresh output directory and pass it to [the density check](native/driver/density.hirsel) with `tools/pack-host/native/runtime.sh density HOST DIR [arm64]`. Use the matching static host and add `arm64` for QEMU. The Linux check uses `fuser` to identify the host in its private working directory. The default target is `x86_64-unknown-linux-gnu`.
+The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules and checks all five loaded ABI laws in a temporary host workspace. Pass `llvm` after `loaded` for the LLVM backend. The [image driver](native/driver/images.hirsel) builds the two live replacement images and the refusal manifests for the Place tests. For density measurements, run `"${pack[@]}" cohort DIR [TARGET]` with a fresh output directory and pass it to [the density check](native/driver/density.hirsel) with `"${pack[@]}" density HOST DIR [arm64]`. Use the matching static host and add `arm64` for QEMU. The Linux check uses `fuser` to identify the host in its private working directory. The default target is `x86_64-unknown-linux-gnu`.
 
 [The optional helper test](native/driver/proof.hirsel) requires a private delegated Linux cgroup v2 parent and a prebuilt x86-64 sibling helper from `56280604` with the host archive from the same commit. Pass an independently verified digest. The test creates a fresh leaf, sends a cwd via SCM_RIGHTS, observes a real child exit and releases it, disconnects, reaps the helper and removes the leaf. The test runs in a temporary copy with three additional environment grants. The default parent is the caller's own scope. Set `DELEGATED_PARENT` to select another private delegation.
 
 ```sh
-tools/pack-host/native/runtime.sh embedded "$HELPER" "$HELPER_SHA256"
+"${pack[@]}" embedded "$HELPER" "$HELPER_SHA256"
 ```
 
 ## Serving interfaces and evidence
 
-Run the default stage first. It builds the static x86-64 host and prepares the sources shared by both ARM64 builds. Each cross-build pins its own archives in a temporary workspace. For macOS, set `LIBSYSTEM_TBD` to an ARM64 libSystem stub and `DARWIN_FRAMEWORKS` to the directory containing CoreFoundation and Security. Set `DARWIN_HEADERS` to override the Zig macOS headers. Run `tools/pack-host/native/runtime.sh stage "$RT_BUILD" darwin-arm64` to produce `.build/darwin/pack-host`.
+Run the default stage first. It builds the static x86-64 host and prepares the sources shared by both ARM64 builds. Each build refreshes its lock offline and pins its archives in a temporary workspace. For macOS, set `LIBSYSTEM_TBD` to an ARM64 libSystem stub and `DARWIN_FRAMEWORKS` to the directory containing CoreFoundation and Security. Set `DARWIN_HEADERS` to override the Zig macOS headers. Run `"${pack[@]}" stage "$RT_BUILD" darwin-arm64` to produce `.build/darwin/pack-host`.
 
 [The target check](native/driver/targets.hirsel) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 602 symbols on each Linux target and 600 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools, Clang and LLVM utilities. [The static check](native/driver/checks.hirsel) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
 

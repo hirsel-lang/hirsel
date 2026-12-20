@@ -1,0 +1,141 @@
+fn quoted(value: String) -> String {
+    let mut out = ""
+    std.json.push_quoted(mut out, value)
+    take out
+}
+
+fn binary(h: Host, p: Plan, name: String) -> String {
+    let arm = p.target == "linux-arm64"
+    let darwin = p.target == "darwin-arm64"
+    let suffix = if darwin {
+        "-21"
+    } else {
+        ""
+    }
+    match name {
+        "build-runtime" => "bash",
+        "objdump" => "llvm-objdump",
+        "rt-build" | "density-host" => clone(p.tool),
+        "nm" | "objcopy" => "llvm-\(name)\(suffix)",
+        "archive" => "llvm-ar\(suffix)",
+        "ld" => if arm {
+            "aarch64-linux-gnu-ld"
+        } else {
+            "ld"
+        },
+        "host-cli" => setting(h, "HIRSEL", "\(h.home)/.hirsel/bin/hirsel"),
+        "cc" => if darwin {
+            "clang-21"
+        } else if arm {
+            "aarch64-linux-gnu-gcc"
+        } else {
+            "gcc"
+        },
+        "section" => if arm {
+            "aarch64-linux-gnu-objcopy"
+        } else {
+            "objcopy"
+        },
+        "cross" => "aarch64-linux-gnu-gcc",
+        "hirsel" => "\(h.home)/.cache/hirsel/self-host/hirsel",
+        "qemu" => setting(h, "QEMU_AARCH64", "qemu-aarch64-static"),
+        "host" => "\(h.base)/\(PACK)/.build/pack-host-static",
+        "pins" | "live-host" | "listener" | "fixtures" | "fixture" => "env",
+        _ => clone(name),
+    }
+}
+
+fn image(h: Host, p: Plan, name: String) -> Result[String, String] waits {
+    let mut file = binary(h, p, name)
+    if !string.contains(file, "/") {
+        file = "/usr/bin/\(file)"
+    }
+    let path = canonical(h, file, false)?
+    if !list.contains(["host-cli", "density-host", "host", "rt-build", "qemu"], name) {
+        return Ok(take path)
+    }
+    let dest = "\(OUT)/images/\(name)"
+    let _ = std.dir.create_dir_all(h.root, dest) ?=> |_| "cannot stage \(name)"
+    if name == "host-cli" {
+        let Some(dir) = std.path.parent(path) else {
+            return Error("missing CLI directory")
+        }
+        for item in [
+            "bin",
+            "compute",
+            "core-packages",
+            "hirsel-build.json",
+            "hirsel-core-toolchain.json",
+            "lib",
+            "libexec",
+            "link",
+            "runtime",
+        ] {
+            let _ = run(h, "ln", ["-sfn", "\(dir)/\(item)", "\(dest)/\(item)"])?
+        }
+    }
+    let target = "\(dest)/\(std.path.name(path))"
+    let _ = run(h, "install", ["-m", "500", "--", take path, clone(target)])?
+    Ok("\(h.base)/\(target)")
+}
+
+fn forms(p: Plan, name: String, base: String) -> String {
+    match name {
+        "build-runtime" => "[[Lit(\(quoted("\(base)/../../runtime/build.sh"))),Rest]]",
+        "pins" => "[[Lit(\"-i\"),Lit(\"--\"),Lit(\"./pins\")]]",
+        "live-host" =>
+            "[[Lit(\"--\"),Lit(\"./pack-host\"),Rest],[Lit(\"--\"),Lit(\"../pack-host\"),Rest]]",
+        "nc" => if p.step == "serving" {
+            "[[Lit(\"-N\"),Lit(\"-U\"),Lit(\"module.sock\")],[Lit(\"-N\"),Lit(\"-U\"),Lit(\(quoted(p.extra[0])))]]"
+        } else {
+            "[[Lit(\"-N\"),Lit(\"-U\"),Lit(\"places.sock\")]]"
+        },
+        "fuser" => "[[Lit(\".\")]]",
+        "listener" => "[[Lit(\"--\"),Lit(\"./listener\"),Rest]]",
+        "fixtures" => "[[Lit(\"--\"),Lit(\"./fixtures\")],[Lit(\"--\"),Lit(\"./process\"),Rest]]",
+        "fixture" =>
+            "[[Lit(\"-i\"),Lit(\"--\"),Lit(\"./frames\")],[Lit(\"-i\"),Lit(\"--\"),Lit(\"./probe\")]]",
+        _ => "[[Rest]]",
+    }
+}
+
+fn variables(step: String, name: String, native: String) -> String {
+    if name == "build-runtime" {
+        return ",(\"HIRSEL\",Fixed(\(quoted(native)))),(\"LC_ALL\",Fixed(\"C\"))"
+    }
+    if name == "host-cli" {
+        if step == "embedded" {
+            return ",(\"EMB_FIXTURE\",Caller),(\"EMB_PARENT\",Caller),(\"EMB_DIGEST\",Caller)"
+        }
+        if step == "places" || step == "loaded" {
+            return ",(\"PLACE_FIXTURE\",Caller)"
+        }
+    }
+    if name == "host" && step == "serving" {
+        return ",(\"PACK_HOST_SOCKET\",Caller)"
+    }
+    if name == "live-host" {
+        return ",(\"XDG_CACHE_HOME\",Caller),(\"XDG_STATE_HOME\",Caller)"
+    }
+    ""
+}
+
+fn approval(h: Host, p: Plan) -> Result[String, String] waits {
+    let mut text = "exec_v1.Policy(profiles: [\n"
+    let mut names = ""
+    for name in p.names {
+        let path = image(h, p, name)?
+        let pin = digest(h, path)?
+        let file = quoted(path)
+        let args = forms(p, name, "\(h.base)/\(PACK)")
+        let envs = variables(p.step, name, "\(h.home)/.cache/hirsel/self-host/hirsel")
+        string.push(
+            mut text, "(\"\(name)\",Profile(image:\(file),sha256:\"\(pin)\",argv0:\(file),args:\(args),env:[(\"PATH\",Fixed(\"/usr/bin:/bin\")),(\"HOME\",Fixed(\(quoted(h.home))))\(envs)],dirs:[(\"pack\",\(quoted(p.work)))])),\n",
+        )
+    }
+    string.push(mut text, "])\n")
+    string.join(mut names, p.names, ",")
+    std.file.write(h.root, "\(OUT)/native.hcfg", string.as_bytes(text))
+        ?=> |_| "cannot write driver policy"
+    Ok("native.hcfg \(names)")
+}

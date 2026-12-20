@@ -1,0 +1,205 @@
+const PACK: String = "tools/pack-host"
+
+const OUT: String = "tools/pack-host/.build/driver-work"
+
+type Host {
+    root: Dir,
+    base: String,
+    home: String,
+    env: Env,
+    tasks: Tasks,
+    tools: Exec,
+    log: Stdout,
+}
+
+fn setting(h: Host, name: String, fallback: String) -> String {
+    if let Ok(Some(value)) = env.get(h.env, name) {
+        if value != "" {
+            return clone(value)
+        }
+    }
+    clone(fallback)
+}
+
+fn invoke(
+    h: Host,
+    path: String,
+    program: String,
+    args: List[String],
+) -> Result[String, String] waits {
+    let mut cmd = tool.command.new(program, "repo", args)
+    cmd.path = clone(path)
+    let reply = tool.command.run(
+        h.tasks,
+        h.tools,
+        cmd,
+        tool.command.Limits(stdout: 16777216, stderr: 4194304),
+        Never,
+    )?
+    if reply.code != 0 {
+        return Error("\(program) exited \(reply.code): \(reply.out)\(reply.err)")
+    }
+    let tool.command.Text(out: take out, ..) = take reply
+    Ok(take out)
+}
+
+fn run(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+    invoke(h, "", program, args)
+}
+
+fn canonical(h: Host, value: String, create: bool) -> Result[String, String] waits {
+    tool.verdict.expect(value != "", "missing path")?
+    let mode = if create {
+        "-m"
+    } else {
+        "-e"
+    }
+    let text = run(h, "realpath", [take mode, "--", clone(value)])?
+    let Some(path) = string.strip_suffix(text, "\n") else {
+        return Error("missing absolute path")
+    }
+    Ok(clone(path))
+}
+
+fn digest(h: Host, path: String) -> Result[String, String] waits {
+    let text = run(h, "sha256sum", ["--", clone(path)])?
+    let Some((pin, _)) = string.split_once(text, " ") else {
+        return Error("missing digest")
+    }
+    let _ = std.hex.decode_fixed32(pin) ?=> |_| "invalid digest for \(path)"
+    Ok(clone(pin))
+}
+
+fn workspace(h: Host) -> Result[(), String] waits {
+    let out = std.dir.create_dir_all(h.root, OUT) ?=> |_| "cannot create \(OUT)"
+    for folder in ["driver", "distribution/programs", "tooling", "projection"] {
+        let _ = std.dir.create_dir_all(out, folder) ?=> |_| "cannot stage \(folder)"
+    }
+    for (
+        from,
+        to,
+    ) in [
+        ("\(PACK)/native/driver", "driver"),
+        ("tools/ci/tooling", "tooling"),
+        ("tools/ci/projection", "projection"),
+        ("tools/distribution", "distribution"),
+    ] {
+        let mut files: List[std.dir.Entry] = []
+        std.dir.list(h.root, mut files, Some(clone(from))) ?=> |_| "cannot list \(from)"
+        let mut sources: List[String] = []
+        for f in files {
+            if string.ends_with(f.name, ".hirsel") || f.name == "hirsel.hcfg" {
+                list.push(mut sources, "\(from)/\(f.name)")
+            }
+        }
+        list.push(mut sources, "\(OUT)/\(to)")
+        let _ = run(h, "cp", sources)?
+    }
+    let _ = run(h, "cp", ["\(PACK)/native/driver/hirsel.hcfg.in", "\(OUT)/driver/hirsel.hcfg"])?
+    let _ = run(
+        h,
+        "cp",
+        ["\(PACK)/mod/rows.hirsel", "\(PACK)/host/tests/tape_fixture.hirsel", "\(OUT)/driver"],
+    )?
+    let _ = run(
+        h,
+        "cp",
+        ["tools/distribution/programs/generation.hirsel", "\(OUT)/distribution/programs"],
+    )?
+    std.file.write(
+        out,
+        "hirsel.hcfg",
+        b"pkg_v1.Workspace(members:[\"driver\",\"tooling\",\"projection\",\"distribution\"])\n",
+    )
+        ?=> |_| "cannot write driver workspace"
+    let _ = invoke(h, OUT, "hirsel", ["lock", "--offline"])?
+    Ok(())
+}
+
+fn execute(h: Host, args: List[String]) -> Result[(), String] waits {
+    let plan = configure(h, args)?
+    workspace(h)?
+    let grant = approval(h, plan)?
+    if plan.step == "kernel" {
+        let tests = invoke(h, OUT, "hirsel", ["test", "driver", "--all", "-j", "2"])?
+        stdout.write(h.log, tests) ?=> |_| "cannot report tests"
+    }
+    let _ = invoke(
+        h,
+        OUT,
+        "hirsel",
+        [
+            "build",
+            "driver",
+            "--dir",
+            clone(plan.work),
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Stdin",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Stderr",
+            "--grant", "Exec=\(grant)",
+            "-o",
+            "native-build",
+        ],
+    )?
+    let mut words: List[
+        String,
+    ] = [
+        "--",
+        "./native-build", "--hirsel-exec=\(grant)",
+        clone(plan.step),
+        clone(plan.target), "\(h.base)/\(PACK)",
+        clone(h.home),
+    ]
+    for arg in plan.extra {
+        list.push(mut words, clone(arg))
+    }
+    let result1 = invoke(h, OUT, "env", words)?
+    stdout.write(h.log, result1) ?=> |_| "cannot report driver output"
+    if plan.step == "retire" && list.contains(plan.names, "qemu") {
+        words[3] = "ownership"
+        words[4] = "linux-arm64"
+        let report = invoke(h, OUT, "env", words)?
+        stdout.write(h.log, report) ?=> |_| "cannot report arm64 retirement"
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    environment: Env,
+    tasks: Tasks,
+    tools: Exec,
+    log: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(base) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(home) = args.get(argv, 1) else {
+        return Error(Exit(status: 2))
+    }
+    let h = Host(
+        root: root,
+        base: clone(base),
+        home: clone(home),
+        env: environment,
+        tasks: tasks,
+        tools: tools,
+        log: log,
+    )
+    let mut words: List[String] = []
+    for i in 2u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    if let Error(why) = execute(h, words) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
