@@ -55,14 +55,12 @@ The decision does not change the law or campaign verdict.
 `hirsel test --all --locked` keeps its meaning: it requires a current workspace lock
 ([packages](spec/packages.md)). Nothing in this document adds to it.
 
-The nightly board (`core/tools/law_board.py nightly`, run by the perf board) runs every
-workspace member's full suite with `--laws`, then builds the pinned external library
-revisions: for each exact Git binding of each cohort member (`core/programs/realtime_cohort`), it
-fetches the cohort with `--locked`, checks out the pinned commit and runs the member's suite under
-`--frozen`. Per-package results under `laws/` retain the `cached` or `executed` source of
-each verdict; nightly law packages that execute no test body are refused rather
-than passing silently. The nightly rotates forced repeats and runs fresh-seed exploration
-separately.
+The workspace law board (`core/tools/law_board`, the `law-board` job of Linux full) runs every
+workspace member's full suite with `--laws --rerun`, split into eight parts, and names one red
+label per failing law (`law:<package>@<major>/<module>/<law>`), `law:<package>@<major>:infra`
+for a member that failed with no red law to name, and `law:board:infra` until the board finishes.
+Each part also counts the members that ran a test body, so a board that executes no body is red
+rather than passing silently.
 
 The board keeps each night's rows, witness counts and reach in its own history database,
 never in the source tree. It compares a night with the board's earlier nights and flags in

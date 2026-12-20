@@ -1,0 +1,297 @@
+// Runs each core/programs workspace member's laws through a pinned `hirsel test --rerun` and
+// publishes the red labels, so a part of the nightly board is red exactly when a member's law is.
+// Run from the checkout root:
+//
+//   hirsel run core/tools/law_board --grant Stdout --grant Stderr --grant "Exec=POLICY hirsel" \
+//       --dir . --dir SCRATCH -- --root ABS --scratch ABS_SCRATCH --logs DIR --test-cache DIR \
+//       [--labels F] [--part I/N --bodies F] [--packages M,M..]
+//
+// The policy's `hirsel` profile runs in the policy dir `repo` (ABS) and takes TMPDIR from the
+// caller. SCRATCH is a checkout-relative link to ABS_SCRATCH, where each member gets a fresh
+// TMPDIR. Output paths are checkout-relative. core/tools/law_board/README.md has the policy.
+
+const USAGE: String =
+    "usage: law_board --root ABS --scratch ABS --logs DIR [--test-cache DIR] [--labels F] [--part I/N --bodies F] [--packages M,M..]"
+
+pub type Options {
+    root: String,
+    scratch: String,
+    logs: String,
+    test_cache: String,
+    labels: Option[String],
+    part: Option[(u64, u64)],
+    bodies: Option[String],
+    packages: Option[List[String]],
+}
+
+fn options(words: List[String]) -> Result[Options, String] {
+    let mut o = Options(
+        root: string.new(),
+        scratch: string.new(),
+        logs: string.new(),
+        test_cache: "target/law-board-cache",
+        labels: None,
+        part: None,
+        bodies: None,
+        packages: None,
+    )
+    let n = list.len(words)
+    let mut i = 0u64
+    while i < n {
+        let w = clone(words[i])
+        i = i + 1
+        if i >= n {
+            return Error("\(w) needs a value\n\(USAGE)")
+        }
+        let v = clone(words[i])
+        i = i + 1
+        if w == "--root" {
+            o.root = v
+        } else if w == "--scratch" {
+            o.scratch = v
+        } else if w == "--logs" {
+            o.logs = v
+        } else if w == "--test-cache" {
+            o.test_cache = v
+        } else if w == "--labels" {
+            o.labels = Some(v)
+        } else if w == "--part" {
+            o.part = Some(parse_part(v)?)
+        } else if w == "--bodies" {
+            o.bodies = Some(v)
+        } else if w == "--packages" {
+            let mut names: List[String] = list.new()
+            let mut at = 0u64
+            while let Some((part, next)) = string.next_split(v, at, ",") {
+                at = next
+                if part != "" {
+                    list.push(mut names, string.from(part))
+                }
+            }
+            o.packages = Some(names)
+        } else {
+            return Error("unknown argument \(w)\n\(USAGE)")
+        }
+    }
+    if !string.starts_with(o.root, "/") || !string.starts_with(o.scratch, "/") || o.logs == "" {
+        return Error("--root and --scratch must be absolute and --logs is required\n\(USAGE)")
+    }
+    if option.is_some(o.part) != option.is_some(o.bodies) {
+        return Error("--part and --bodies go together")
+    }
+    Ok(o)
+}
+
+/// A checkout-relative path for p, which is relative to the checkout or absolute beneath root.
+fn checkout_path(root: String, p: String, what: String) -> Result[String, String] {
+    let mut s = if string.starts_with(p, "/") {
+        let Some(rest) = string.strip_prefix(p, "\(root)/") else {
+            return Error("\(what) must be inside the checkout \(root): \(p)")
+        }
+        string.from(rest)
+    } else {
+        clone(p)
+    }
+    if string.contains(s, "..") {
+        return Error("\(what) must not leave the checkout: \(p)")
+    }
+    while let Some(rest) = string.strip_prefix(s, "./") {
+        s = string.from(rest)
+    }
+    while string.ends_with(s, "/") {
+        s = string.from(option.unwrap(string.strip_suffix(s, "/")))
+    }
+    if s == "" || s == "." {
+        return Error("\(what) must name a path inside the checkout: \(p)")
+    }
+    Ok(s)
+}
+
+fn parent(p: String) -> String {
+    match string.rsplit_once(p, "/") {
+        Some((d, _)) => string.from(d),
+        None => string.new(),
+    }
+}
+
+fn write_out(h: Host, path: String, text: String) -> Result[(), String] waits {
+    let dir = parent(path)
+    if dir != "" {
+        make_dir(h, dir)?
+    }
+    write_text(h, path, text)
+}
+
+/// The checked config `FILE` in checkout directory `dir`, as `config export` prints its value.
+fn exported(h: Host, dir: String, root: String) -> Result[J, String] waits {
+    let ran = hirsel(h, ["config", "export", "./hirsel.hcfg", "--json"], list.new(), dir)?
+    let doc = parse_json(string.from(string.trim(ran.out)))
+        ?=> |_| "config export failed for \(dir)/hirsel.hcfg (exit \(ran.code)): \(ran.err)"
+    let Some(result) = get(doc, "result") else {
+        return Error("config export failed for \(dir)/hirsel.hcfg (exit \(ran.code)): \(ran.err)")
+    }
+    if str_at(result, "root") != Some(clone(root)) {
+        return Error("\(dir)/hirsel.hcfg is not a \(root)")
+    }
+    let Some(value) = get(result, "value") else {
+        return Error("config export of \(dir)/hirsel.hcfg has no value")
+    }
+    Ok(value)
+}
+
+fn workspace_members(h: Host) -> Result[List[String], String] waits {
+    let value = exported(h, "core/programs", "pkg_v1.Workspace")?
+    let Some(names) = items(value, "members") else {
+        return Error("core/programs/hirsel.hcfg has no members")
+    }
+    let mut out: List[String] = list.new()
+    for n in names {
+        let Str(s) = n else {
+            return Error("core/programs/hirsel.hcfg has a non-string member")
+        }
+        list.push(mut out, clone(s))
+    }
+    Ok(out)
+}
+
+/// The member's `name@major` and whether its manifest declares `tests`.
+fn manifest(h: Host, member: String) -> Result[(String, bool), String] waits {
+    let value = exported(h, "core/programs/\(member)", "pkg_v1.Package")?
+    let (Some(name), Some(version)) = (str_at(value, "name"), str_at(value, "version")) else {
+        return Error("core/programs/\(member)/hirsel.hcfg has no name or version")
+    }
+    let has_tests = match get(value, "tests") {
+        Some(t) => str_at(t, "case") == Some("Some"),
+        None => false,
+    }
+    Ok((package_id(name, version), has_tests))
+}
+
+/// The members this run covers: the workspace, narrowed to --packages, then to --part.
+fn selection(o: Options, all: List[String]) -> Result[List[String], String] {
+    let mut selected = clone(all)
+    if let Some(wanted) = o.packages {
+        let mut unknown: List[String] = list.new()
+        for w in sorted_set(wanted) {
+            if !list.contains(all, w) {
+                list.push(mut unknown, clone(w))
+            }
+        }
+        if list.len(unknown) != 0 {
+            let mut s = string.new()
+            string.join(mut s, unknown, ", ")
+            return Error("unknown workspace member(s): \(s)")
+        }
+        selected = list.new()
+        for m in all {
+            if list.contains(wanted, m) {
+                list.push(mut selected, clone(m))
+            }
+        }
+    }
+    if let Some((index, total)) = o.part {
+        selected = part_members(selected, index, total)
+    }
+    Ok(selected)
+}
+
+fn publish(h: Host, o: Options, labels: List[String]) -> Result[(), String] waits {
+    if let Some(path) = o.labels {
+        write_out(h, path, labels_text(labels))?
+    }
+    Ok(())
+}
+
+fn run_member(h: Host, o: Options, member: String) -> Result[Outcome, String] waits {
+    let (package, has_tests) = manifest(h, member)?
+    let logs = "\(o.logs)/\(member)"
+    make_dir(h, logs)?
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
+    string.push(mut name, "hirsel-laws-")
+    string.push_replaced(mut name, member, "/", "-")
+    string.push(mut name, "-")
+    let _ = std.dir.create_temp(h.scratch, mut name)
+        ?=> |_| "cannot create a scratch dir in \(o.scratch)"
+    let env: List[(String, String)] = [("TMPDIR", "\(o.scratch)/\(name)")]
+    let ran = hirsel(h, test_command(member, o.test_cache, has_tests), env, "")
+    let _ = std.dir.remove_all(h.scratch, name)
+    let ran = ran?
+    write_text(h, "\(logs)/tests.jsonl", ran.out)?
+    write_text(h, "\(logs)/stderr.log", ran.err)?
+    let got = outcome(member, package, ran.code, ran.out, "\(o.root)/\(logs)/tests.jsonl")
+    for line in got.lines {
+        say(h, line)?
+    }
+    if list.len(got.labels) != 0 && ran.err != "" {
+        stderr.write(h.err, ran.err) ?=> |_| "cannot write stderr"
+    }
+    Ok(got)
+}
+
+fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
+    let mut o = options(words)?
+    o.logs = checkout_path(o.root, o.logs, "--logs")?
+    let labels_path = match o.labels {
+        Some(p) => Some(checkout_path(o.root, p, "--labels")?),
+        None => None,
+    }
+    o.labels = labels_path
+    let bodies_path = match o.bodies {
+        Some(p) => Some(checkout_path(o.root, p, "--bodies")?),
+        None => None,
+    }
+    o.bodies = bodies_path
+    publish(h, o, opening())?
+    let selected = selection(o, workspace_members(h)?)?
+    let mut b = board()
+    for member in selected {
+        let outcome = run_member(h, o, member)?
+        let published = record(mut b, outcome)
+        publish(h, o, published)?
+    }
+    if let Some(path) = o.bodies {
+        write_out(h, path, "\(b.bodies)\n")?
+    } else if b.bodies == 0 {
+        warn(h, "workspace: no completed test bodies")?
+    }
+    let labels = closing(b, option.is_some(o.bodies))
+    publish(h, o, labels)?
+    if list.len(labels) != 0 {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    x: Exec,
+    root: Dir,
+    scratch: Dir,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut words, clone(w))
+    }
+    let h = Host(
+        root: root,
+        scratch: scratch,
+        out: out,
+        err: err,
+        programs: x,
+        root_path: string.new(),
+    )
+    match run(h, words) {
+        Ok(0) => Ok(()),
+        Ok(_) => Error(Exit(status: 1)),
+        Error(msg) => {
+            stderr.write(err, "law_board: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 2))
+        },
+    }
+}
