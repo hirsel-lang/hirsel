@@ -46,7 +46,7 @@ def tasks_kit(compiler: Path) -> tuple[bytes, str]:
         raise Refused("package requires Tasks but no staged Tasks shell was found")
     proc = subprocess.run([str(compiler), "shell-descriptor"], input=shell, capture_output=True)
     if proc.returncode != 0 or len(proc.stdout) != 32:
-        raise Refused(f"compiler refused the staged Tasks shell (rc {proc.returncode}); restage it with cache.stage_tasks_kit")
+        raise Refused(f"compiler refused the staged Tasks shell (rc {proc.returncode}); restage it with `tools/compiler-cycle native`")
     return shell, proc.stdout.hex()
 
 

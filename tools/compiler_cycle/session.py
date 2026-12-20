@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import array
-import fcntl
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shlex
-import socket
 import stat
-import struct
 import subprocess
 import tempfile
 import threading
@@ -82,13 +77,6 @@ def _read_exact(stream, count: int, label: str) -> bytes:
             raise Refused(f"session v1 truncated {label}: expected {count} bytes, got {len(buf)}")
         buf.extend(chunk)
     return bytes(buf)
-
-
-def encode_response_frame(status: int, meta: dict, body: bytes) -> bytes:
-    """Encode a `session v1` response frame (used by protocol tests)."""
-    meta_bytes = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    head = f"response {status} {len(meta_bytes)} {len(body)}\n".encode("ascii")
-    return head + meta_bytes + body
 
 
 class SessionV1Client:
@@ -265,103 +253,6 @@ class SessionV1Client:
 
 
 # No program in the ordinary producer, seed or session path is a private checker.
-_CHECKER_IMAGE_SHA256: str | None = None
-
-
-class _CheckerRoot:
-    """The controller owns the enclosing private run area and removes it after the last lease."""
-
-    def __init__(self, run_area: Path):
-        self._lock = threading.Lock()
-        path = tempfile.mkdtemp(dir=run_area)
-        self._fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            self._identity = os.fstat(self._fd)
-            self._checked()
-            fcntl.flock(self._fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BaseException:
-            os.close(self._fd)
-            raise
-
-    def _checked(self) -> int:
-        if self._fd < 0:
-            raise Refused("closed private checker root")
-        info = os.fstat(self._fd)
-        if (not os.path.samestat(info, self._identity) or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
-                or info.st_nlink == 0 or os.get_inheritable(self._fd)):
-            raise Refused("invalid private checker root")
-        return self._fd
-
-    def _deliver(self, peer: socket.socket) -> None:
-        # A concurrent controller close must never recycle the descriptor
-        # between fstat and sendmsg.
-        with self._lock:
-            rights = array.array("i", [self._checked()])
-            if peer.sendmsg([b"D"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)]) != 1:
-                raise Refused("short private checker handoff")
-        peer.sendall(struct.pack("<QQ", self._identity.st_dev, self._identity.st_ino))
-
-    def __enter__(self) -> _CheckerRoot:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        with self._lock:
-            fd, self._fd = self._fd, -1
-            if fd >= 0:
-                os.close(fd)
-
-
-class _CheckerSession(SessionV1Client):
-    """Private entry only. No path, descriptor number or session request selects the root."""
-
-    def __init__(self, image: bytes, root: _CheckerRoot, *, timeout_s: int = 120):
-        if _CHECKER_IMAGE_SHA256 is None:
-            raise Refused("private checker is unbound")
-        if type(image) is not bytes or sha256_bytes(image) != _CHECKER_IMAGE_SHA256:
-            raise Refused("private checker differs from its pin")
-        if platform.system() != "Linux" or platform.machine() != "x86_64":
-            raise Refused("private checker unavailable on this target")
-        if type(root) is not _CheckerRoot:
-            raise Refused("missing private checker root")
-        with root._lock:
-            root._checked()
-        # Bubblewrap receives only the verified executable bytes. The root
-        # stays in the controller until the static entry signals readiness.
-        parent, child = socket.socketpair()
-        flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
-        with parent, child, os.fdopen(os.memfd_create("checker", flags), "wb") as executable:
-            executable.write(image)
-            executable.seek(0)
-            image_fd = executable.fileno()
-            fcntl.fcntl(image_fd, fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
-            if os.pread(image_fd, len(image) + 1, 0) != image:
-                raise Refused("sealed private checker differs from its pin")
-            cmd = [*_isolation(), "--perms", "0555", "--ro-bind-data", str(image_fd),
-                   "/candidate", "--", "/candidate"]
-            proc = subprocess.Popen(cmd, cwd="/", env={}, stdin=child, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, pass_fds=(image_fd,))
-            try:
-                child.close()
-                parent.settimeout(timeout_s)
-                if parent.recv(1) != b"R":
-                    raise Refused("private checker handoff refused before entry")
-                root._deliver(parent)
-                if parent.recv(1) != b"A":
-                    raise Refused("private checker handoff refused by entry")
-                parent.settimeout(None)
-                proc.stdin = parent.makefile("wb")
-                self._attach(proc, timeout_s)
-            except BaseException as exc:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.communicate()
-                if isinstance(exc, OSError):
-                    raise Refused(f"private checker handoff failed: {exc}") from exc
-                raise
-
-
 LAYOUT_LIMIT = 16 << 20
 # The bounded runner stops every local invocation at 300 s; end the session first.
 SESSION_LIMIT_S = 295
@@ -724,10 +615,3 @@ def load_producer(state_dir: Path) -> dict:
     if sha256_bytes(shell_bytes) != record["shell_sha256"]:
         raise Refused(f"registered shell copy {shell} no longer matches {record['shell_sha256']}")
     return {"path": compiler, "kit": (shell_bytes, record["descriptor"]), "record": record}
-
-
-def open_producer_session(state_dir: Path, *, runner_cmd: str | None = None) -> ProducerSession:
-    """Start the established producer of `state_dir` as one resident layout session."""
-    producer = load_producer(state_dir)
-    return ProducerSession(producer["path"], producer["kit"], producer["record"]["producer_sha256"],
-                           runner_cmd=runner_cmd)

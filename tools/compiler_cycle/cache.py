@@ -162,6 +162,7 @@ def stage_hirsel(
     root: Path = ROOT,
     refresh_units: bool = True,
     tasks_shell: bytes | None = None,
+    launcher_shell: bytes | None = None,
     seed: Path | None = None,
 ) -> dict:
     """Stage standalone `hirsel` and its sibling `toolchain/` via native `hirsel self-host stage`."""
@@ -176,12 +177,17 @@ def stage_hirsel(
     if not refresh_units:
         cmd.append("--no-refresh-units")
     with ExitStack() as staging:
-        if tasks_shell is not None:
+        def supply(flag: str, shell: bytes, *pin: str) -> None:
             # Native staging requires a checkout-relative regular file.
-            work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".tasks-shell-"))
+            work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".shell-"))
             local = Path(work) / "shell"
-            local.write_bytes(tasks_shell)
-            cmd.extend(["--tasks-shell", str(local.relative_to(root))])
+            local.write_bytes(shell)
+            cmd.extend([flag, str(local.relative_to(root)), *pin])
+
+        if tasks_shell is not None:
+            supply("--tasks-shell", tasks_shell)
+        if launcher_shell is not None:
+            supply("--launcher-shell", launcher_shell, sha256_bytes(launcher_shell))
 
         def run_stage() -> subprocess.CompletedProcess:
             # Older seeds refuse this layout: stage a compiler that reads it, then rerun the checked stage with it.
@@ -223,6 +229,12 @@ def stage_hirsel(
                 or sha256_bytes(_read_regular_nofollow(target / "toolchain/tasks-shell", max_bytes=64 << 20)) != digest):
             raise Refused("staged Tasks shell does not match the requested shell and record.json")
         doc["tasks_shell_digest"] = digest
+    if launcher_shell is not None:
+        digest = sha256_bytes(launcher_shell)
+        record = json.loads(_read_regular_nofollow(target / "record.json"))
+        if (record.get("launcher_shell_digest") != digest
+                or sha256_bytes(_read_regular_nofollow(target / "toolchain/launcher-shell", max_bytes=64 << 20)) != digest):
+            raise Refused("staged launcher shell does not match the requested shell and record.json")
     doc["hit"] = bool(doc.get("launcher_hit"))
     return doc
 
@@ -237,16 +249,34 @@ def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
 
 
-# The sources `build_tasks_shell` links. A shell is current only for the fingerprint of these trees.
-TASKS_SHELL_TREES = ("runtime/hirsel-direct-shells", "runtime/hirsel-native-tests", "compiler/hirsel-runtime-build")
-TASKS_SHELL_INPUTS = "tasks-shell.inputs.json"
+def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
+    """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
+    (root / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".launcher-shell-") as work:
+        rt_build = Path(work) / "rt-build"
+        steps = (
+            [str(cli), "build", "compiler/hirsel-runtime-build", "--frozen", "-o", str(rt_build.relative_to(root))],
+            ["bash", "runtime/hirsel-launcher-shell/build.sh", str(rt_build), "linux-x86_64", work],
+        )
+        for step in steps:
+            proc = subprocess.run(step, cwd=root, env=dict(os.environ, HIRSEL=str(cli)), capture_output=True, text=True)
+            if proc.returncode:
+                raise Refused(f"launcher shell build failed: {proc.stderr.strip()}")
+        return _read_regular_nofollow(Path(work) / "linux-x86_64", max_bytes=64 << 20)
 
 
-def tasks_shell_inputs_fingerprint(root: Path = ROOT) -> str:
-    """SHA-256 over the tracked and untracked files of TASKS_SHELL_TREES, as the working tree holds them."""
+# Every source a staged launcher, Tasks or profiler shell is linked from. A kit's shells are current
+# only for the fingerprint of these trees.
+SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-macho-input",
+               "compiler/hirsel-source", "tools/prof")
+SHELL_INPUTS = "shell.inputs.json"
+
+
+def shell_inputs_fingerprint(root: Path = ROOT) -> str:
+    """SHA-256 over the tracked and untracked files of SHELL_TREES, as the working tree holds them."""
     listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-                             *TASKS_SHELL_TREES], cwd=root, capture_output=True, check=True).stdout
-    h = hashlib.sha256(b"hirsel.tasks-shell.inputs.v1\0")
+                             *SHELL_TREES], cwd=root, capture_output=True, check=True).stdout
+    h = hashlib.sha256(b"hirsel.shell.inputs.v2\0")
     for rel in sorted(set(filter(None, listed.split(b"\0")))):
         path = root / os.fsdecode(rel)
         if path.is_symlink():
@@ -260,8 +290,8 @@ def tasks_shell_inputs_fingerprint(root: Path = ROOT) -> str:
     return h.hexdigest()
 
 
-def _recorded_tasks_inputs(dest: Path) -> dict | None:
-    path = dest / TASKS_SHELL_INPUTS
+def _recorded_shell_inputs(dest: Path) -> dict | None:
+    path = dest / SHELL_INPUTS
     if path.is_symlink() or not path.is_file():
         return None
     try:
@@ -270,26 +300,37 @@ def _recorded_tasks_inputs(dest: Path) -> dict | None:
         return None
 
 
-def stage_tasks_kit(dest: Path, *, root: Path = ROOT, tasks_shell: bytes | None, seed: Path | None = None) -> dict:
-    """Stage `dest` with `tasks_shell` when `dest` records it as linked from this checkout's shell sources.
+def _shell_record(inputs: str, launcher_shell: bytes, tasks_shell: bytes) -> dict:
+    return {"inputs": inputs, "launcher_shell_digest": sha256_bytes(launcher_shell),
+            "tasks_shell_digest": sha256_bytes(tasks_shell)}
 
-    Seeds and cached kits carry the shell of the sources they were built from. Any other shell, or one
-    this checkout's Tasks ABI refuses, is relinked with the staged CLI and recorded beside the kit."""
-    inputs = tasks_shell_inputs_fingerprint(root)
-    if tasks_shell is not None and _recorded_tasks_inputs(dest) == {
-            "inputs": inputs, "tasks_shell_digest": sha256_bytes(tasks_shell)}:
+
+def stage_shell_kit(dest: Path, *, root: Path = ROOT, tasks_shell: bytes | None, launcher_shell: bytes | None,
+                    seed: Path | None = None) -> dict:
+    """Stage `dest` with the given shells when `dest` records them as linked from this checkout's shell sources.
+
+    Seeds and cached kits carry the shells of the sources they were built from. Any other shell, or a
+    Tasks shell this checkout's ABI refuses, is relinked with the staged CLI and recorded beside the kit."""
+    inputs = shell_inputs_fingerprint(root)
+    if (tasks_shell is not None and launcher_shell is not None
+            and _recorded_shell_inputs(dest) == _shell_record(inputs, launcher_shell, tasks_shell)):
         try:
-            return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
+            return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks_shell,
+                                launcher_shell=launcher_shell, seed=seed)
         except Refused as exc:
             if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
                 raise
-    (dest / TASKS_SHELL_INPUTS).unlink(missing_ok=True)
+    (dest / SHELL_INPUTS).unlink(missing_ok=True)
     (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
     stage_hirsel(dest, root=root, refresh_units=False, seed=seed)
-    shell = build_tasks_shell(dest / "hirsel", root)
-    doc = stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell, seed=dest / "hirsel")
-    atomic_write_bytes(dest / TASKS_SHELL_INPUTS,
-                       canonical_json({"inputs": inputs, "tasks_shell_digest": sha256_bytes(shell)}), mode=0o400)
+    cli = dest / "hirsel"
+    # Only the Linux x86-64 launcher links here; other hosts keep the seed's.
+    linux_x86 = sys.platform == "linux" and platform.machine() == "x86_64"
+    launcher = build_launcher_shell(cli, root) if linux_x86 else None
+    tasks = build_tasks_shell(cli, root)
+    doc = stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks, launcher_shell=launcher, seed=cli)
+    staged = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
+    atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, staged, tasks)), mode=0o400)
     return doc
 
 
@@ -385,6 +426,10 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     digest = json.loads(_read_regular_nofollow(record)).get("tasks_shell_digest")
     if digest is None:
         return None
+    recorded = _recorded_shell_inputs(dest)
+    if recorded is None or recorded.get("inputs") != shell_inputs_fingerprint(root) or recorded.get("tasks_shell_digest") != digest:
+        raise Refused(f"the Tasks shell in {dest} was not linked from this checkout's shell sources; "
+                      "restage it with `tools/compiler-cycle native`")
     data = _read_regular_nofollow(dest / "toolchain/tasks-shell", max_bytes=64 << 20)
     if sha256_bytes(data) != digest:
         raise Refused("cached Tasks shell does not match record.json")
