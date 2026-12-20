@@ -1,0 +1,258 @@
+type Build {
+    host: Host,
+    runtime: String,
+    work: String,
+    tool: String,
+    out: String,
+}
+
+fn announce(h: Host, line: String) -> Result[(), String] waits {
+    let mut packet: Bytes = [0; 16]
+    list.put_word_le(mut packet, string.byte_len(line) + 1)
+    list.append(mut packet, string.as_bytes(line))
+    list.push(mut packet, 10)
+    send(h, packet)
+}
+
+fn files_in(b: Build, dir: String) -> Result[List[String], String] waits {
+    let mut files = lines(
+        text(
+            b.host,
+            b.runtime,
+            ["find", clone(dir), "-maxdepth", "1", "-name", "*.hirsel", "-print"],
+        )?,
+    )
+    verify(!list.is_empty(files), "missing runtime sources in \(dir)")?
+    list.sort_ordered(mut files)
+    Ok(take files)
+}
+
+fn slot_omissions(slot: String) -> Result[List[String], String] {
+    if slot == "" {
+        return Ok([])
+    }
+    verify(
+        list.contains(
+            [
+                "runtime",
+                "recording-runtime",
+                "prof-runtime",
+                "prof-recording-runtime",
+                "observed-runtime",
+                "observed-recording-runtime",
+                "embed-runtime",
+            ],
+            slot,
+        ), "unknown runtime slot: \(slot)",
+    )?
+    let mut omit: List[String] = ["hirsel-core-rt/bare/embed_gate.hirsel"]
+    if slot != "embed-runtime" {
+        for name in ["embed", "embed_inputs", "embed_launch", "embed_text"] {
+            list.push(mut omit, "hirsel-core-rt/bare/\(name).hirsel")
+        }
+    }
+    if !string.ends_with(slot, "recording-runtime") {
+        list.push(mut omit, "hirsel-core-rt/bare/recording.hirsel")
+    }
+    if !string.starts_with(slot, "prof-") {
+        list.push(mut omit, "hirsel-core-rt/bare/profiling.hirsel")
+    }
+    if !string.starts_with(slot, "observed-") {
+        list.push(mut omit, "hirsel-rt-kernel/observed/charge.hirsel")
+    }
+    Ok(take omit)
+}
+
+fn runtime_sources(
+    b: Build,
+    target: String,
+    mode: String,
+    omit: List[String],
+) -> Result[List[String], String] waits {
+    let embed = mode == "embed" || mode == "embed-gate"
+    let (os, arch) = option.unwrap(string.split_once(target, "-"))
+    let mut parts: List[String] = []
+    if embed {
+        for unit in ["descriptors", "paths", "socket", "sockets", "threads"] {
+            list.push(mut parts, "hirsel-rt-host-darwin/native/\(unit).hirsel")
+        }
+        list.push(mut parts, "hirsel-rt-host-darwin/embed")
+    } else if os == "darwin" {
+        extend(
+            mut parts,
+            [
+                "hirsel-rt-host-darwin/native",
+                "hirsel-rt-reactor/native/shared.hirsel",
+                "hirsel-rt-reactor/native/socket.hirsel",
+                "hirsel-rt-reactor/darwin",
+                "hirsel-exec-helper/requests.hirsel",
+                "hirsel-exec-helper/wire.hirsel",
+                "hirsel-exec-helper/darwin",
+                "hirsel-rt-contained/darwin",
+                "hirsel-prof-native/observation.hirsel",
+                "hirsel-prof-native/darwin",
+                "hirsel-rt-kernel/platform/darwin_desktop.hirsel",
+            ],
+        )
+    } else {
+        extend(
+            mut parts,
+            [
+                "hirsel-rt-host/native",
+                "hirsel-rt-reactor/native",
+                "hirsel-rt-contained/bare",
+                "hirsel-exec-helper",
+                "hirsel-prof-native",
+            ],
+        )
+    }
+    extend(
+        mut parts,
+        ["hirsel-rt-kernel/bare", "hirsel-rt-kernel/scheduled", "hirsel-rt-kernel/host"],
+    )
+    if !embed {
+        extend(
+            mut parts,
+            ["hirsel-rt-kernel/observed/charge.hirsel", "hirsel-rt-tls/reactor.hirsel"],
+        )
+    }
+    extend(
+        mut parts,
+        [
+            "hirsel-rt-tls/bare",
+            "hirsel-rt-tls/native",
+            "hirsel-rt-tls/pq/keccak.hirsel",
+            "hirsel-rt-tls/mldsa", "hirsel-rt-kernel/platform/\(arch).hirsel", "hirsel-rt-kernel/platform/\(os).hirsel", "hirsel-core-rt/platform/\(os).hirsel",
+            "hirsel-rt-sim/bare",
+            "hirsel-core-rt/bare",
+        ],
+    )
+    let mut sources: List[String] = []
+    for part in parts {
+        let files: List[String] = if string.ends_with(part, ".hirsel") {
+            [clone(part)]
+        } else {
+            files_in(b, part)?
+        }
+        for file in files {
+            if list.contains(omit, file) {
+                continue
+            }
+            if embed && part == "hirsel-core-rt/bare" {
+                let name = std.path.name(file)
+                if list.contains(
+                    ["recording.hirsel", "profiling.hirsel", "dir_stream.hirsel"],
+                    name,
+                )
+                    || (mode == "embed" && name == "embed_gate.hirsel") {
+                    continue
+                }
+            }
+            list.push(mut sources, clone(file))
+        }
+    }
+    Ok(take sources)
+}
+
+fn compile_archive(
+    b: Build,
+    target: String,
+    files: List[String],
+    output: String,
+) -> Result[(), String] waits {
+    let mut cmd: List[
+        String,
+    ] = [clone(b.tool), "--runtime-build", "--emit=archive", "--target=\(target)"]
+    extend(mut cmd, files)
+    binary(b.host, b.runtime, cmd, b"", output)
+}
+
+fn compile_unit(
+    b: Build,
+    target: String,
+    source: Bytes,
+    output: String,
+) -> Result[(), String] waits {
+    binary(
+        b.host,
+        b.work,
+        [clone(b.tool), "--runtime-build", "--emit=obj", "--target=\(target)"],
+        source, "\(b.work)/\(output)",
+    )
+}
+
+fn symbol_rows(h: Host, cmd: List[String]) -> Result[List[String], String] waits {
+    let mut names: List[String] = []
+    for row in lines(text(h, ".", cmd)?) {
+        if !string.ends_with(row, ":") {
+            list.push(mut names, clone(row))
+        }
+    }
+    list.sort_ordered(mut names)
+    Ok(take names)
+}
+
+fn check_index(
+    h: Host,
+    lib: String,
+    names: List[String],
+    single: bool,
+) -> Result[(), String] waits {
+    verify(!list.is_empty(names), "empty symbol table \(lib)")?
+    let mut index: List[String] = []
+    for row in lines(text(h, ".", ["llvm-nm", "--print-armap", clone(lib)])?) {
+        if let Some((name, member)) = string.split_once(row, " in ") {
+            if string.ends_with(member, ".o") {
+                verify(!single || member == "runtime.o", "unexpected archive member \(member)")?
+                list.push(mut index, clone(name))
+            }
+        }
+    }
+    list.sort_ordered(mut index)
+    verify(index == names, "archive index mismatch \(lib)")?
+    for i in 1u64 .. list.len(names) {
+        verify(names[i] != names[i - 1], "duplicate symbol \(names[i])")?
+    }
+    Ok(())
+}
+
+fn save_rows(h: Host, file: String, rows: List[String]) -> Result[(), String] waits {
+    let data = joined(rows, "\n")
+    save(h, file, "\(data)\n")
+}
+
+fn build_archives(
+    h: Host,
+    work: String,
+    runtime: String,
+    args_in: List[String],
+) -> Result[(), String] waits {
+    let private = args_in[0] == "--private-faults"
+    let start = if private {
+        1u64
+    } else {
+        0u64
+    }
+    verify(list.len(args_in) >= start + 2, "expected rt-build and output directory")?
+    let out = absolute(h, args_in[start + 1])?
+    run(h, ".", ["mkdir", "-p", "--", clone(out)])?
+    let b = Build(
+        host: clone(h),
+        runtime: clone(runtime),
+        work: clone(work),
+        tool: absolute(h, args_in[start])?,
+        out: take out,
+    )
+    let rest = list.slice(args_in, start + 2, list.len(args_in))
+    if private {
+        return private_archives(b, rest)
+    }
+    if !list.is_empty(rest) && (rest[0] == "embed" || rest[0] == "embed-gate") {
+        return embed_archives(b, rest[0], list.slice(rest, 1, list.len(rest)))
+    }
+    if !list.is_empty(rest) && rest[0] == "--slot" {
+        verify(list.len(rest) >= 2, "expected runtime slot")?
+        return desktop_archives(b, rest[1], list.slice(rest, 2, list.len(rest)))
+    }
+    desktop_archives(b, "", rest)
+}

@@ -1,6 +1,6 @@
 # Native runtime assembly
 
-[build.sh](build.sh) compiles the [kernel](hirsel-rt-kernel) and its
+The [build driver](tests/driver/build.hirsel) compiles the [kernel](hirsel-rt-kernel) and its
 runtime services in one invocation of [rt-build](../compiler/hirsel-runtime-build/README.md).
 Desktop archives also contain [native host members](hirsel-native-host).
 Linux uses libc, pthread and libm. Darwin uses libSystem. Both arm64 targets
@@ -75,7 +75,7 @@ conformance on those vectors. Side-channel review and certification are separate
 
 See [private Direct fault shells](private-faults/README.md) for the Store crash and disk fault fixtures.
 
-## Runtime test driver
+## Runtime build and test driver
 
 Build the [test driver](tests/driver) once from the repository root on x86-64
 Linux. Set `rt_build` to a native [rt-build](../compiler/hirsel-runtime-build/README.md).
@@ -102,6 +102,21 @@ Use `"$runner/host" "$runner/driver" COMMAND` in the same shell for the
 commands below. The [Linux integration suite](tests/fullstack/README.md)
 covers the staged CLI, archives, supervised workers and recovery.
 
+The `build` command takes the runtime source directory followed by the
+arguments accepted by [build.sh](build.sh). The wrapper builds the host and
+driver in a temporary directory. It uses `HIRSEL` if set, then looks for
+`hirsel` in `KIT` or beside `rt-build`, and falls back to the self-host cache.
+To reuse the driver for several builds, run it directly.
+
+```sh
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out"
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out/slot" --slot runtime linux-x86_64
+"$runner/host" "$runner/driver" build runtime --private-faults "$rt_build" "$out" linux-x86_64
+```
+
+By default the desktop build produces all three archives. To build a subset,
+append one or more of `linux-x86_64`, `linux-arm64` and `darwin-arm64`.
+
 ## Apple embed archives
 
 On a Linux host with LLVM, use separate output directories for shipping and
@@ -122,11 +137,19 @@ Only `embed-gate` exports the four Pipe controls. The test links all six
 archives against the project's libSystem stubs with `ld64.lld`
 (override with `LD64_LLD`).
 
-These are bare archives. [embed-install.sh](embed-install.sh)
-makes them installable. It seals the [data-decode entry](hirsel-core-rt/decode_entry.c)
-into each slice as `entry.c.pic.o` and places the closed component archive
-beside it. Cross-linking does not exercise the Swift fixtures or provide
-their launch grants.
+For installable slices supply a closed decoder archive at
+`$components/<triple>/libhirsel_data_decode_component.a` for each target.
+The [installer](tests/driver/embed.hirsel) seals the
+[data-decode entry](hirsel-core-rt/decode_entry.c) into each slice as
+`entry.c.pic.o` and places the component archive beside it. Both profiles
+accept `--install`. Optionally append the LLVM installation directory to
+select its Clang and archiver for sealing.
+
+```sh
+runtime/build.sh "$rt_build" "$out/installed" embed --install "$components"
+```
+
+Cross-linking does not exercise the Swift fixtures or provide their launch grants.
 
 ## Desktop kits
 

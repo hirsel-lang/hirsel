@@ -1,0 +1,202 @@
+fn apple_target(triple: String) -> Result[(String, String, String), String] {
+    match triple {
+        "aarch64-apple-darwin" => Ok(("darwin-arm64", "macos", "arm64-apple-macos26.0")),
+        "aarch64-apple-ios" => Ok(("ios-arm64", "ios", "arm64-apple-ios26.0")),
+        "aarch64-apple-ios-sim" => Ok((
+            "ios-sim-arm64",
+            "iossimulator",
+            "arm64-apple-ios26.0-simulator",
+        )),
+        _ => Error("unsupported Apple embed target: \(triple)"),
+    }
+}
+
+fn apple_header(h: Host, lib: String, platform: String) -> Result[(), String] waits {
+    let rows = lines(
+        text(h, ".", ["llvm-readobj", "--file-headers", "--macho-version-min", clone(lib)])?,
+    )
+    for wanted in [
+        "Format: Mach-O arm64",
+        "FileType: Relocatable",
+        "Cmd: LC_BUILD_VERSION", "Platform: \(platform)",
+        "Version: 26.0",
+    ] {
+        let mut count = 0u64
+        for line in rows {
+            let item = string.trim_ascii(line)
+            if item == wanted
+                || (
+                    wanted == "FileType: Relocatable"
+                        && string.starts_with(item, "FileType: Relocatable (")
+                ) {
+                count += 1
+            }
+        }
+        verify(count == 1, "expected exactly one \(wanted) in \(lib)")?
+    }
+    Ok(())
+}
+
+fn install_command(llvm: String, name: String, flags: List[String]) -> List[String] {
+    let mut args_in: List[String] = if llvm == "" {
+        [clone(name)]
+    } else {
+        ["env", "LD_LIBRARY_PATH=\(llvm)/lib", "\(llvm)/bin/\(name)"]
+    }
+    extend(mut args_in, flags)
+    take args_in
+}
+
+fn install_slice(
+    b: Build,
+    lib: String,
+    triple: String,
+    clang_target: String,
+    components: String,
+    llvm: String,
+) -> Result[(), String] waits {
+    let h = view b.host
+    let w = view b.work
+    let component = "\(components)/\(triple)/libhirsel_data_decode_component.a"
+    let member = "hirsel_data_decode_component.o"
+    let entries = text(h, w, install_command(llvm, "llvm-ar", ["t", clone(component)]))?
+    verify(entries == member, "\(component): expected only \(member)")?
+    let object = capture(
+        h,
+        w,
+        install_command(llvm, "llvm-ar", ["p", clone(component), clone(member)]),
+        b"",
+    )?
+    let mut seal = b"HDWseal1"
+    list.append(
+        mut seal,
+        decoded("e2243e4dbf0ff56ccf1bd2ea57aaea61be35e6bb51e43944aa4095fea36b2b81")?,
+    )
+    let digest = std.sha256.hash(object)
+    list.append(mut seal, inline.as_list(digest))
+    list.append(mut seal, decoded(checksum(h, component)?)?)
+    let mut values: List[String] = []
+    for byte in seal {
+        list.push(mut values, "\(byte)")
+    }
+    let bytes_in = joined(values, ",")
+    let entry = text(h, b.runtime, ["cat", "hirsel-core-rt/decode_entry.c"])?
+    let (left, right) = option.unwrap(string.split_once(entry, "\"HDWseal1\""))
+    save(h, "\(w)/entry.c", "\(left){\(bytes_in)}\(right)\n")?
+    let clang = if llvm == "" {
+        tool_choice(h, "clang", "clang-21")?
+    } else {
+        "clang"
+    }
+    run(
+        h,
+        w,
+        install_command(
+            llvm,
+            clang,
+            [
+                "--target=\(clang_target)",
+                "-fno-autolink",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-c",
+                "entry.c",
+                "-o",
+                "entry.c.pic.o",
+            ],
+        ),
+    )?
+    run(
+        h,
+        w,
+        install_command(llvm, "llvm-ar", ["--format=darwin", "rsD", clone(lib), "entry.c.pic.o"]),
+    )?
+    let members = text(h, w, install_command(llvm, "llvm-ar", ["t", clone(lib)]))?
+    verify(members == "runtime.o\nentry.c.pic.o", "unexpected sealed archive members")?
+    single_seal(h, lib)?
+    run(h, w, ["cp", clone(component), "\(b.out)/\(triple)/"])
+}
+
+fn embed_archives(b: Build, mode: String, args_in: List[String]) -> Result[(), String] waits {
+    let h = view b.host
+    let files = runtime_sources(b, "darwin-arm64", mode, [])?
+    let mut targets = clone(args_in)
+    let mut components = string.new()
+    let mut llvm = string.new()
+    if !list.is_empty(targets) && targets[0] == "--install" {
+        verify(
+            list.len(targets) == 2 || list.len(targets) == 3,
+            "expected --install COMPONENTS [LLVM]",
+        )?
+        components = absolute(h, targets[1])?
+        if list.len(targets) == 3 {
+            llvm = absolute(h, targets[2])?
+        }
+        targets = []
+    }
+    if list.is_empty(targets) {
+        targets = ["aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim"]
+    }
+    let mut allowed = lines(
+        text(h, b.runtime, ["grep", "^_", "../tools/native-toolchain/ios/libSystem.symbols"])?,
+    )
+    extend(
+        mut allowed,
+        [
+            "_pthread_getspecific",
+            "_pthread_key_create",
+            "_pthread_key_delete",
+            "_pthread_setspecific",
+            "_recvfrom",
+        ],
+    )
+    let mut required: List[String] = []
+    for name in lines(
+        text(
+            h,
+            b.runtime,
+            [
+                "grep",
+                "-oE",
+                "(__hirsel_default_embed|hirsel_embed_[a-z0-9_]+)",
+                "include/hirsel_rt.h",
+            ],
+        )?,
+    ) {
+        if mode == "embed-gate" || !string.starts_with(name, "hirsel_embed_gate_") {
+            list.push(mut required, "_\(name)")
+        }
+    }
+    list.sort_ordered(mut required)
+    let lib = "\(b.work)/libhirsel_core_rt.a"
+    for triple in targets {
+        let (target, platform, clang_target) = apple_target(triple)?
+        compile_archive(b, target, files, lib)?
+        apple_header(h, lib, platform)?
+        let imports = symbol_rows(h, ["llvm-nm", "-uj", clone(lib)])?
+        coverage(allowed, imports, [])?
+        let exports = symbol_rows(h, ["llvm-nm", "-gj", "--defined-only", clone(lib)])?
+        let mut embed: List[String] = []
+        for name in exports {
+            if string.starts_with(name, "___hirsel_default_embed")
+                || string.starts_with(name, "_hirsel_embed_") {
+                list.push(mut embed, clone(name))
+            }
+        }
+        verify(required == embed, "\(triple) unexpected embed exports")?
+        check_index(h, lib, exports, true)?
+        let dest = "\(b.out)/\(triple)"
+        run(h, ".", ["mkdir", "-p", clone(dest)])?
+        announce(
+            h, "\(triple) \(mode) arm64 \(platform) 26.0, \(list.len(required)) embed exports",
+        )?
+        if components != "" {
+            install_slice(b, lib, triple, clang_target, components, llvm)?
+            announce(h, "\(triple) \(mode): sealed the data-decode entry for \(clang_target)")?
+        }
+        run(h, ".", ["mv", clone(lib), clone(dest)])?
+    }
+    Ok(())
+}

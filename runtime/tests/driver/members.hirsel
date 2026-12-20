@@ -1,0 +1,206 @@
+fn concatenate(h: Host, dir: String, paths: List[String]) -> Result[Bytes, String] waits {
+    let mut cmd: List[String] = ["cat", "--"]
+    extend(mut cmd, paths)
+    capture(h, dir, cmd, b"")
+}
+
+fn tool_choice(h: Host, preferred: String, fallback: String) -> Result[String, String] waits {
+    if invoke(h, ".", [clone(preferred), "--version"], b"")?.code == 0 {
+        return Ok(clone(preferred))
+    }
+    Ok(clone(fallback))
+}
+
+fn hide_members(
+    b: Build,
+    copier: String,
+    file: String,
+    symbols: List[String],
+    darwin: bool,
+) -> Result[(), String] waits {
+    let h = view b.host
+    if !darwin {
+        let mut flags: List[String] = [clone(copier)]
+        for symbol in symbols {
+            list.push(mut flags, "--set-symbol-visibility=\(symbol)=hidden")
+        }
+        list.push(mut flags, clone(file))
+        return run(h, b.work, flags)
+    }
+    // LLVM objcopy cannot set N_PEXT. Edit only external section definitions.
+    let path = "\(b.work)/\(file)"
+    let mut raw = get(h, path)?
+    let offset = text(h, b.work, ["llvm-objdump", "--macho", "--private-headers", clone(file)])?
+    let mut start = 0u64
+    for row in lines(offset) {
+        if let Some(at) = string.strip_prefix(string.trim_ascii(row), "symoff ") {
+            start = result.unwrap(int.parse_uint(string.trim_ascii(at), 10))
+        }
+    }
+    verify(start != 0, "missing Mach-O symbol table")?
+    let mut index = 0u64
+    let mut seen: List[String] = []
+    for row in lines(text(h, b.work, ["llvm-readobj", "--symbols", clone(file)])?) {
+        if let Some(tail) = string.strip_prefix(string.trim_ascii(row), "Name: ") {
+            let (entry, _) = option.unwrap(string.split_once(tail, " "))
+            for name in symbols {
+                if entry == "_\(name)" {
+                    let at = start + 16 * index + 4
+                    verify(
+                        at < list.len(raw)
+                            && raw[at] == 15
+                            && !list.contains(seen, name), "unexpected symbol type for \(entry)",
+                    )?
+                    raw[at] = 31
+                    list.push(mut seen, clone(name))
+                }
+            }
+            index += 1
+        }
+    }
+    verify(list.len(seen) == list.len(symbols), "missing private symbols in \(file)")?
+    put(h, path, raw)
+}
+
+fn single_seal(h: Host, path: String) -> Result[(), String] waits {
+    verify(
+        capture(h, ".", ["grep", "-ao", "HDWseal1", clone(path)], b"")?
+            == b"HDWseal1\n", "expected one seal in \(path)",
+    )
+}
+
+fn host_members(b: Build, target: String, available: List[String]) -> Result[(), String] waits {
+    let h = view b.host
+    let w = view b.work
+    let base = desktop_base(target)?
+    let dir = "\(b.runtime)/hirsel-native-host"
+    let lib = "\(w)/libhirsel_rt_\(base).a"
+    let darwin = target == "darwin-arm64"
+    let os = if darwin {
+        "darwin"
+    } else {
+        "linux"
+    }
+    let prefix = if darwin {
+        "_"
+    } else {
+        ""
+    }
+    let format = if darwin {
+        "darwin"
+    } else {
+        "gnu"
+    }
+    let copier = tool_choice(h, "llvm-objcopy-21", "llvm-objcopy")?
+    binary(h, w, ["llvm-ar", "p", clone(lib), "runtime.o"], b"", "\(w)/runtime.o")?
+    save_rows(h, "\(w)/available", available)?
+    binary(
+        h,
+        dir,
+        [
+            "awk",
+            "-F\"",
+            "-f",
+            "rows.awk", "\(w)/available",
+            "../../compiler/hirsel-packed-place/rows.hirsel",
+        ],
+        b"", "\(w)/rows.hirsel",
+    )?
+    let pool = concatenate(
+        h,
+        dir,
+        [
+            "common.hirsel", "\(os).hirsel",
+            "registry.hirsel",
+            "pools.hirsel",
+            "install.hirsel",
+            "module.hirsel", "\(w)/rows.hirsel",
+        ],
+    )?
+    compile_unit(b, target, pool, "pools.o")?
+    run(
+        h,
+        w,
+        [
+            clone(copier),
+            "--redefine-sym", "\(prefix)hirsel_core_pool_address=\(prefix)__hirsel_pool_address",
+            "--redefine-sym", "\(prefix)hirsel_core_open_bound=\(prefix)__hirsel_open_bound",
+            "pools.o",
+        ],
+    )?
+    hide_members(b, copier, "pools.o", ["__hirsel_pool_address", "__hirsel_open_bound"], darwin)?
+    compile_unit(b, target, get(h, "\(dir)/opener.hirsel")?, "hirsel_pack_open_pool.o")?
+    run(
+        h,
+        w,
+        [
+            clone(copier),
+            "--redefine-sym", "\(prefix)hirsel_core_open_pool=\(prefix)hirsel_pack_open_pool",
+            "hirsel_pack_open_pool.o",
+        ],
+    )?
+    compile_unit(b, target, get(h, "\(dir)/decode.hirsel")?, "entry.c.pic.o")?
+    run(
+        h,
+        w,
+        [
+            clone(copier),
+            "--redefine-sym", "\(prefix)hirsel_core_settings_bind=\(prefix)__hirsel_settings_bind",
+            "entry.c.pic.o",
+        ],
+    )?
+    hide_members(b, copier, "entry.c.pic.o", ["__hirsel_settings_bind"], darwin)?
+    single_seal(h, "\(w)/entry.c.pic.o")?
+    let slab = concatenate(
+        h,
+        dir,
+        [
+            "common.hirsel", "\(os).hirsel",
+            "slab.hirsel",
+            "sort.hirsel", "slab_\(os).hirsel",
+            "../hirsel-core-rt/bare/utf8.hirsel",
+        ],
+    )?
+    compile_unit(b, target, slab, "slab.o")?
+    run(
+        h,
+        w,
+        [
+            "llvm-ar", "--format=\(format)",
+            "rcsD",
+            "archive.a",
+            "runtime.o",
+            "slab.o",
+            "pools.o",
+            "hirsel_pack_open_pool.o",
+            "entry.c.pic.o",
+        ],
+    )?
+    run(h, w, ["mv", "archive.a", clone(lib)])?
+    verify(
+        text(h, w, ["llvm-ar", "t", clone(lib)])?
+            == "runtime.o\nslab.o\npools.o\nhirsel_pack_open_pool.o\nentry.c.pic.o",
+        "runtime members changed",
+    )?
+    let exports = symbol_rows(h, ["llvm-nm", "-gj", "--defined-only", clone(lib)])?
+    check_index(h, lib, exports, false)?
+    save_rows(h, "\(w)/libhirsel_rt_\(base).exports", exports)?
+    let mut external = false
+    for symbol in symbol_rows(h, ["llvm-nm", "-uj", clone(lib)])? {
+        let mut i = 0u64
+        while i < string.byte_len(symbol) && string.as_bytes(symbol)[i] == b'_' {
+            i += 1
+        }
+        if string.starts_with(string.slice(symbol, i, string.byte_len(symbol)), "hirsel_")
+            && !list.contains(exports, symbol) {
+            verify(
+                symbol == "\(prefix)hirsel_data_decode_component", "unexpected import \(symbol)",
+            )?
+            external = true
+        }
+    }
+    verify(external, "missing decode component")?
+    announce(
+        h, "\(target) native host, isolated Loader and FORM members, \(list.len(exports)) unique definitions",
+    )
+}

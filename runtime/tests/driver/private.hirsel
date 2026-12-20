@@ -1,0 +1,207 @@
+fn private_source(source: String, names: List[String]) -> Result[String, String] {
+    let mut result = clone(source)
+    for name in names {
+        let marker = "\npub fn hirsel_core_\(name)("
+        let Some((before, after)) = string.split_once(result, marker) else {
+            return Error("missing private override \(name)")
+        }
+        verify(!string.contains(after, marker), "duplicate override \(name)")?
+        result = "\(before)\nfn standard_\(name)(\(after)"
+    }
+    Ok(take result)
+}
+
+fn private_darwin(b: Build, compiler_path: String) -> Result[(), String] waits {
+    let h = view b.host
+    let w = view b.work
+    let direct = "\(b.runtime)/hirsel-direct-shells"
+    let mut slots = lines(
+        text(
+            h,
+            w,
+            [
+                "awk",
+                "-v",
+                "sim=1",
+                "-v",
+                "header=sim.header",
+                "-f", "\(direct)/slots.awk", "\(b.runtime)/../tools/target-shell/shell.bzl",
+            ],
+        )?,
+    )
+    list.sort_ordered(mut slots)
+    save_rows(h, "\(w)/sim.slots", slots)?
+    run(
+        h,
+        w,
+        [
+            "awk",
+            "-f", "\(direct)/signatures.awk",
+            "sim.slots",
+            "core.hirsel",
+            "kernel.hirsel",
+            "capabilities.hirsel",
+        ],
+    )?
+    let abi = capture(h, w, ["sed", "s/linux-lp64/darwin-lp64/", "sim.header", "sim.slots"], b"")?
+    let digest = std.sha256.hash(abi)
+    let mut wire = clone(inline.as_list(digest))
+    for row in slots {
+        let (name, _) = option.unwrap(string.split_once(row, " "))
+        list.append(mut wire, string.as_bytes("hirsel_core_\(name)\0"))
+    }
+    binary(h, w, [clone(compiler_path), "darwin-shell"], wire, "\(w)/sim.shell")?
+    run(
+        h,
+        w,
+        [
+            "llvm-ar",
+            "--format=darwin",
+            "rcsD",
+            "runtime.a",
+            "sim.shell",
+            "kernel.o",
+            "platform.o",
+            "capabilities.o",
+            "core.o",
+        ],
+    )?
+    let imports = capture(h, w, ["llvm-nm", "-u", "runtime.a"], b"")?
+    require_match(h, imports, "[[:space:]]_(fsync|fdatasync)$", false)
+}
+
+fn private_linux(b: Build, arch: String, w2: bool) -> Result[(), String] waits {
+    let h = view b.host
+    let ld = tool_choice(h, "ld.lld", "ld.lld-21")?
+    let mut cmd: List[
+        String,
+    ] = [clone(ld), "-r", "kernel.o", "platform.o", "capabilities.o", "core.o"]
+    if w2 {
+        list.push(mut cmd, "model.o")
+    }
+    extend(mut cmd, ["-o", "runtime.o"])
+    run(h, b.work, cmd)?
+    let log = text(
+        h,
+        b.work,
+        ["bash", "\(b.runtime)/hirsel-direct-shells/link.sh", clone(b.work), clone(arch)],
+    )?
+    if log != "" {
+        announce(h, log)?
+    }
+    Ok(())
+}
+
+fn fixture_env(h: Host, name: String, path: String) -> Result[(), String] waits {
+    let quoted = text(h, ".", ["printf", "%q", clone(path)])?
+    announce(h, "\(name)=\(quoted)")
+}
+
+fn private_archives(b: Build, args_in: List[String]) -> Result[(), String] waits {
+    verify(!list.is_empty(args_in), "expected private fault target")?
+    let target = args_in[0]
+    let _ = desktop_base(target)?
+    let darwin = target == "darwin-arm64"
+    verify(!darwin || list.len(args_in) == 2, "expected hirsel-compiler executable")?
+    let h = view b.host
+    let w = view b.work
+    let out = "\(b.out)/private-faults/\(target)"
+    run(h, ".", ["mkdir", "-p", clone(out)])?
+    run(
+        h,
+        b.runtime,
+        ["bash", "hirsel-direct-shells/components.sh", clone(w), "--assemble", clone(target)],
+    )?
+    for unit in ["core", "platform"] {
+        compile_unit(b, target, get(h, "\(w)/\(unit).hirsel")?, "\(unit).o")?
+    }
+    let kernel = private_source(
+        string.lossy_utf8(get(h, "\(w)/kernel.hirsel")?),
+        ["hostfile_drop", "os_run_with_sources"],
+    )?
+    let base = string.lossy_utf8(get(h, "\(w)/capabilities.hirsel")?)
+    let extra = string.lossy_utf8(get(h, "\(b.runtime)/private-faults/kernel.hirsel")?)
+    let mut profiles: List[String] = ["disk"]
+    if target == "linux-x86_64" {
+        list.push(mut profiles, "w2")
+    }
+    for profile in profiles {
+        let mut names: List[
+            String,
+        ] = ["os_run", "host_op", "host_dir_entry", "host_at", "host_stat", "host_io"]
+        let mut source = "\(kernel)\(extra)"
+        let mut files: List[String] = ["private-faults/common.hirsel"]
+        extend(mut files, files_in(b, "private-faults/\(profile)")?)
+        if profile == "w2" {
+            list.push(mut names, "host_clock")
+            source = private_source(
+                source,
+                ["host_sleep_until", "host_sleep_until_wall", "host_wait_until"],
+            )?
+            string.push(
+                mut source,
+                string.lossy_utf8(get(h, "\(b.runtime)/private-faults/w2-clock.inc")?),
+            )
+            binary(
+                h, "\(b.runtime)/hirsel-crash-model",
+                [clone(b.tool), "--runtime-build", "--emit=obj", "native", "host"],
+                b"", "\(w)/model.o",
+            )?
+        } else {
+            list.push(
+                mut files,
+                if darwin {
+                    "private-faults/darwin.inc"
+                } else {
+                    "private-faults/linux.inc"
+                },
+            )
+        }
+        let mut caps = string.into_bytes(private_source(base, names)?)
+        list.append(mut caps, concatenate(h, b.runtime, files)?)
+        save(h, "\(w)/kernel.hirsel", source)?
+        put(h, "\(w)/capabilities.hirsel", caps)?
+        compile_unit(b, target, string.as_bytes(source), "kernel.o")?
+        compile_unit(b, target, caps, "capabilities.o")?
+        if darwin {
+            private_darwin(b, absolute(h, args_in[1])?)?
+        } else {
+            private_linux(
+                b,
+                if target == "linux-arm64" {
+                    "aarch64"
+                } else {
+                    "x86_64"
+                },
+                profile == "w2",
+            )?
+        }
+        let symbols = capture(h, w, ["llvm-nm", "-g", "--defined-only", "runtime.a"], b"")?
+        require_match(h, symbols, " _?hirsel_core_fault_\(profile)$", true)?
+        if darwin {
+            let hash = checksum(h, "\(w)/sim.shell")?
+            save(h, "\(w)/sim.descriptor", "\(hash)\n")?
+            run(h, w, ["mv", "sim.shell", "sim.descriptor", clone(out)])?
+            run(h, w, ["mv", "runtime.a", "\(out)/libhirsel_direct_sim_v1.a"])?
+        } else {
+            run(h, w, ["mv", "sim.shell", "\(out)/\(profile).shell"])?
+            run(h, w, ["mv", "runtime.a", "\(out)/\(profile).a"])?
+        }
+    }
+    let shell = if darwin {
+        "sim.shell"
+    } else {
+        "disk.shell"
+    }
+    let archive_name = if darwin {
+        "libhirsel_direct_sim_v1.a"
+    } else {
+        "disk.a"
+    }
+    fixture_env(h, "HIRSEL_DISK_FAULT_RUNTIME", "\(out)/\(shell)")?
+    fixture_env(h, "HIRSEL_DISK_FAULT_ARCHIVE", "\(out)/\(archive_name)")?
+    if target == "linux-x86_64" {
+        fixture_env(h, "HIRSEL_STORE_CRASH_RUNTIME", "\(out)/w2.shell")?
+    }
+    Ok(())
+}
