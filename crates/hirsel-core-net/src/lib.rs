@@ -66,7 +66,7 @@ impl AddressDirection {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AddressFamily {
+pub(crate) enum AddressFamily {
     V4 = 0,
     V6 = 1,
 }
@@ -424,10 +424,7 @@ pub use ip::{IP_RECORD_LEN, Ip, ip_record, ip_records};
 mod grant;
 mod launch_plan;
 pub use grant::{GrantRule, NetGrant, RuleView, UnixDirection, UnixRule, valid_relative_path};
-pub use launch_plan::{
-    LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, bound_cred_grants,
-    bound_secret_grants, launch_rule_rows,
-};
+pub use launch_plan::{LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, launch_rule_rows};
 pub(crate) mod mldsa65;
 pub use mldsa65::verify_mldsa65;
 mod signature;

@@ -48,9 +48,7 @@ pub struct Allocator {
     pub grow: bool,
 }
 
-impl Allocator {
-    pub const STATE_BYTES: u32 = 8;
-}
+impl Allocator {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ByteResult {
@@ -87,13 +85,6 @@ pub enum Instances {
 }
 
 impl WasmBinding {
-    pub fn byte_result(&self, name: &str) -> Option<ByteResult> {
-        self.byte_results
-            .binary_search_by(|(key, _)| key.as_str().cmp(name))
-            .ok()
-            .map(|i| self.byte_results[i].1)
-    }
-
     pub fn symbol(&self, prefix: &str, name: &str) -> String {
         match self
             .exports
@@ -132,7 +123,6 @@ pub mod module_build;
 pub mod native_import;
 pub mod path_error;
 pub mod prepared;
-pub mod prof_job;
 pub mod prof_settings;
 pub mod replay_output;
 pub mod setting;
@@ -351,16 +341,6 @@ impl PackageId {
             version: "1".into(),
         }
     }
-
-    #[inline]
-    pub fn package_is(&self, name: &str, version: &str) -> bool {
-        self.name == name && self.version == version
-    }
-
-    /// Requires `supplied_by_toolchain` so user manifests naming `runner@1` never qualify.
-    pub fn is_toolchain_runner(&self, supplied_by_toolchain: bool) -> bool {
-        supplied_by_toolchain && self.package_is("runner", "1")
-    }
 }
 #[derive(
     serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
@@ -380,7 +360,7 @@ impl From<ItemPath> for DefPath {
     }
 }
 impl DefPath {
-    pub fn item_mut(&mut self) -> &mut ItemPath {
+    pub(crate) fn item_mut(&mut self) -> &mut ItemPath {
         std::sync::Arc::make_mut(&mut self.0)
     }
 
@@ -395,29 +375,6 @@ impl DefPath {
             modules,
             name,
         })
-    }
-    #[inline]
-    pub fn is_core(&self, name: &str) -> bool {
-        if !self.package_is("core", "1") {
-            return false;
-        }
-        let Some(prefix) = name.strip_suffix(self.0.name.as_str()) else {
-            return false;
-        };
-        if self.0.name.contains('.') {
-            return false;
-        }
-        match self.0.modules.as_slice() {
-            [] => prefix.is_empty(),
-            [m] => !m.contains('.') && prefix.strip_suffix('.') == Some(m.as_str()),
-            modules => prefix
-                .strip_suffix('.')
-                .is_some_and(|rest| modules.iter().map(String::as_str).eq(rest.split('.'))),
-        }
-    }
-    #[inline]
-    pub fn package_is(&self, name: &str, version: &str) -> bool {
-        self.0.package.package_is(name, version)
     }
     fn write_to(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let item = &self.0;
@@ -446,7 +403,7 @@ impl DefPath {
             name: item,
         }))
     }
-    pub fn definition_identity_len(&self) -> usize {
+    pub(crate) fn definition_identity_len(&self) -> usize {
         fn escaped_len(part: &str) -> usize {
             part.as_bytes()
                 .iter()
@@ -467,7 +424,7 @@ impl DefPath {
         len
     }
 
-    pub fn write_definition_identity(&self, mut write: impl FnMut(&[u8])) {
+    pub(crate) fn write_definition_identity(&self, mut write: impl FnMut(&[u8])) {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         fn escape(part: &str, write: &mut impl FnMut(&[u8])) {
             let bytes = part.as_bytes();
@@ -610,17 +567,13 @@ mod tests {
 
     #[test]
     fn fixed_record_wire_vectors() {
-        use serde::{Deserialize, Serialize, de::DeserializeOwned};
+        use serde::Serialize;
 
-        fn expect<T: Serialize + DeserializeOwned + std::fmt::Debug + PartialEq>(
-            value: T,
-            fixed: &[u8],
-        ) {
+        fn expect<T: Serialize>(value: T, fixed: &[u8]) {
             let mut out = Vec::new();
             encoding::write_fixed(&mut out, &value).unwrap();
             assert_eq!(out, fixed);
             assert_eq!(encoding::encode_fixed(&value).unwrap(), fixed);
-            assert_eq!(encoding::read_fixed::<T>(fixed).unwrap(), value);
         }
 
         for value in [
@@ -636,19 +589,15 @@ mod tests {
         }
         expect((255u8, -1i8, -126i16), &[255, 255, 130, 255]);
 
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[derive(Serialize)]
         enum Field {
             Empty,
             Number(u16),
         }
         expect(None::<Field>, &[0]);
+        expect(Some(Field::Empty), &[1, 0, 0, 0, 0]);
         expect(Some(Field::Number(251)), &[1, 1, 0, 0, 0, 251, 0]);
         expect(vec![4u8, 5], &[2, 0, 0, 0, 0, 0, 0, 0, 4, 5]);
-
-        assert!(encoding::read_fixed::<serde::de::IgnoredAny>(&[]).is_err());
-        let error = encoding::read_fixed::<u8>(&[42, 0]).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "trailing record bytes");
     }
 }
 
@@ -656,21 +605,12 @@ mod tests {
 pub struct CompilerIdentity(pub ContentHash, ContentHash, Option<ContentHash>);
 
 impl CompilerIdentity {
-    /// Records a host-independent `checker` identity (excluding codegen libraries) so image keys match across hosts.
-    pub const fn checked_as(compiler: ContentHash, checker: ContentHash) -> Self {
-        Self(compiler, checker, None)
-    }
-
     pub const fn new(compiler: ContentHash) -> Self {
         Self(compiler, compiler, None)
     }
 
     pub const fn checker(self) -> Self {
         Self(self.1, self.1, self.2)
-    }
-
-    pub const fn reviewed_x86_closure(self) -> Option<ContentHash> {
-        self.2
     }
 }
 

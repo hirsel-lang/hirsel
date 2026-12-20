@@ -86,12 +86,6 @@ pub enum Os {
     Ios,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObjectFormat {
-    Elf,
-    MachO,
-}
-
 impl Target {
     pub const ALL: [Self; 5] = [
         Self::X86_64Linux,
@@ -153,13 +147,6 @@ impl Target {
             Self::X86_64Linux | Self::Aarch64Linux => Os::Linux,
             Self::Aarch64Darwin => Os::Macos,
             Self::Aarch64Ios | Self::Aarch64IosSim => Os::Ios,
-        }
-    }
-
-    pub const fn object_format(self) -> ObjectFormat {
-        match self.os() {
-            Os::Linux => ObjectFormat::Elf,
-            Os::Macos | Os::Ios => ObjectFormat::MachO,
         }
     }
 

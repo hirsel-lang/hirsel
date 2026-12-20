@@ -70,25 +70,6 @@ fn stored_vectors_match_inline_arrays_in_every_holder() {
             field_size(&[], &[], &arr_ty),
             "list stride differs for {v:?}"
         );
-        let storage = |shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy| {
-            storage::StorageBytes::of(
-                PhysicalLayout::Native64,
-                shapes,
-                recipes,
-                &FieldTy::Columns(Box::new(ty.clone())),
-            )
-            .unwrap()
-        };
-        assert_eq!(storage(&sv, &rv, &vec_ty), storage(&sa, &ra, &arr_ty));
-        let row = FieldTy::Inline(TypeRef(0));
-        assert_eq!(storage(&sv, &rv, &row), storage(&sa, &ra, &row));
-        for key in [u(Scalar::U64), u(Scalar::U8)] {
-            assert_eq!(
-                recipe::map_stride(&[], &[], &key, &vec_ty),
-                recipe::map_stride(&[], &[], &key, &arr_ty),
-                "map entry differs for {v:?} with key {key:?}"
-            );
-        }
         let bad = record("C", Repr::Compact(Width::U32), vec![field("v", vec_ty)]);
         assert!(matches!(compute(&[bad]), Err(LayoutError::Field { .. })));
     }

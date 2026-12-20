@@ -12,7 +12,6 @@
 
 mod codec;
 pub mod inventory;
-pub mod release;
 mod root_abi;
 #[cfg(test)]
 mod tests;
@@ -91,14 +90,14 @@ pub(crate) fn sorted_unique<K: Ord + std::fmt::Debug>(
 // HandleV1
 
 /// Bytes of a `HandleV1` word in guest memory and registers.
-pub const HANDLE_V1_SIZE: usize = 8;
+pub(crate) const HANDLE_V1_SIZE: usize = 8;
 /// Alignment of a `HandleV1` word.
-pub const HANDLE_V1_ALIGN: usize = 8;
+pub(crate) const HANDLE_V1_ALIGN: usize = 8;
 /// Low bits of the word: the slot index in the issuing execution's table.
-pub const HANDLE_V1_INDEX_BITS: u32 = 32;
+pub(crate) const HANDLE_V1_INDEX_BITS: u32 = 32;
 /// High bits of the word: the slot generation. Generation 0 is never issued, so
 /// a zeroed word never designates a live slot.
-pub const HANDLE_V1_GENERATION_BITS: u32 = 32;
+pub(crate) const HANDLE_V1_GENERATION_BITS: u32 = 32;
 
 /// An opaque provider designation: a slot index and generation scoped to the
 /// issuing execution's provider table (DRV-6).
@@ -497,11 +496,7 @@ fn names_decode(input: &mut Reader<'_>) -> Result<Vec<String>, DriverAbiError> {
 
 /// The most phases or resource classes a provider declares: admission lowers a
 /// set of them to a 64-bit mask.
-pub const PROVIDER_NAMES_MAX: usize = 64;
-
-/// The revision of the rule that lowers a set of declared names to a mask: bit
-/// `i` is the `i`th name in canonical order. Provider evidence binds it.
-pub const PROVIDER_MASK_LOWERING: u32 = 1;
+pub(crate) const PROVIDER_NAMES_MAX: usize = 64;
 
 /// A provider package's host protocol: its version and the names of its host
 /// phases and resource classes, each sorted and unique. Its operations cite

@@ -47,7 +47,6 @@ fn artifact_identity_and_embedder_inputs_are_owned() {
         "\0ro:dir",
         "\0ro:\0install:x",
         SIM_DIR_SLOT,
-        SIM_FS_SLOT,
         INHERITED_SLOT,
     ] {
         assert_eq!(dir_view_slot_parts(slot), Ok(None));
@@ -65,11 +64,6 @@ fn artifact_identity_and_embedder_inputs_are_owned() {
     for name in ["", "create_link,read_link_data", "create_link:other"] {
         assert!(dir_view_slot("root", false, &[name]).is_err());
     }
-    let view = dir_view_slot("a:b", true, &["classify_executable", "read_link_data"]).unwrap();
-    assert_eq!(
-        DirViewAudit::from_slot(3, &view).unwrap().to_string(),
-        r#"Dir[3] DirView(path: "a:b", read_only: true, rights: [classify_executable,read_link_data])"#
-    );
 
     let path = std::env::temp_dir().join(format!("hirsel-launch-image-{}", std::process::id()));
     std::fs::write(&path, b"abc").unwrap();

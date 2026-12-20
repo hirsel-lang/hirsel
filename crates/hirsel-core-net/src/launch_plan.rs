@@ -195,7 +195,7 @@ impl LaunchParameter {
 }
 
 /// Secret grant rows across `parameters`, in Secret parameter order (`None` = unbound).
-pub fn bound_secret_grants(
+pub(crate) fn bound_secret_grants(
     parameters: &[LaunchParameter],
 ) -> impl Iterator<Item = Option<&SecretGrant>> {
     parameters.iter().filter_map(|param| match &param.binding {
@@ -205,7 +205,7 @@ pub fn bound_secret_grants(
 }
 
 /// Cred grant rows across `parameters`, in Cred parameter order (`None` = unbound).
-pub fn bound_cred_grants(
+pub(crate) fn bound_cred_grants(
     parameters: &[LaunchParameter],
 ) -> impl Iterator<Item = Option<&CredGrant>> {
     parameters.iter().filter_map(|param| match &param.binding {

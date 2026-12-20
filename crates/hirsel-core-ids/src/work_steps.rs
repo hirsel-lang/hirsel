@@ -123,12 +123,9 @@ pub mod table {
     use super::Work;
 
     pub const COPY: Work = Work::per(12);
-    pub const WALK: Work = Work::per(5);
-    pub const COLUMNS_FILL: Work = Work::per(6);
     pub const PARSE: Work = Work::per(4);
     pub const UTF8: Work = Work::per(3);
     pub const BASE64: Work = Work::per(3);
-    pub const ASCII_CASE: Work = Work::per(6);
     pub const SHA1: Work = Work::per(8);
     pub const SHA256: Work = Work::per(8);
     pub const SHA512: Work = Work::per(5);

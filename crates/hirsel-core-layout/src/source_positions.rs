@@ -12,9 +12,9 @@ pub const LINKED_TABLE: usize = usize::MAX;
 pub static LINKED_DECODER: u8 = TAG;
 
 pub const LINKED_HEADER_BYTES: usize = 24;
-pub const LINKED_TAG: u64 = u64::MAX - 1;
+pub(crate) const LINKED_TAG: u64 = u64::MAX - 1;
 /// Linked site words stay below 2^31 so codegen emits 32-bit sign-extended immediates; 0 means no site.
-pub const SITE_END: u64 = 1 << 31;
+pub(crate) const SITE_END: u64 = 1 << 31;
 
 pub fn linked_table_len(header: &[u8; LINKED_HEADER_BYTES]) -> Option<usize> {
     let tag = u64::from_le_bytes(header[..8].try_into().unwrap());

@@ -76,7 +76,7 @@ impl SframeDirection {
     pub const MAX_BITS: u8 = 16;
 
     /// Whether `kid` lies in a send block. A receive import has no block.
-    pub fn in_block(self, kid: u64) -> bool {
+    pub(crate) fn in_block(self, kid: u64) -> bool {
         self.overlaps(kid, kid)
     }
 

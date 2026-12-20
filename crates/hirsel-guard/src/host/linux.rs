@@ -42,13 +42,6 @@ pub(crate) fn limit() -> Option<u64> {
     (soft != libc::RLIM_INFINITY).then_some(soft)
 }
 
-pub(crate) fn data_used() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmData:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
-}
-
 /// The process's resident peak (`VmHWM`), read without allocating: it tells
 /// growth apart from reservations the data limit also counts.
 pub(crate) fn resident_peak_kib() -> Option<u64> {

@@ -2,7 +2,7 @@
 
 pub const TASK_RECORD: u64 = 256;
 pub const CAUSE_CELL: u64 = 32;
-pub const CHANNEL_BASE: u64 = 64;
+pub(crate) const CHANNEL_BASE: u64 = 64;
 pub const CONNECTION_BASE: u64 = 64;
 pub const CONNECTION_MAX_CAPACITY: u64 = (1 << 22) - 1;
 pub const CONNECTION_MAX_ROOM: u64 = (1 << 40) - 1;
@@ -12,8 +12,8 @@ pub const CORES_HANDLE: u64 = 64;
 pub const SHARED_NODE: u64 = 40;
 pub const PROVIDE_CELL: u64 = 32;
 pub const EXEC_HANDLE: u64 = 8;
-pub const FLOW_PORT_BASE: u64 = 64;
-pub const FLOW_SLOT_EXTRA: u64 = 16;
+pub(crate) const FLOW_PORT_BASE: u64 = 64;
+pub(crate) const FLOW_SLOT_EXTRA: u64 = 16;
 pub const ROUND_MASK: u64 = 7;
 
 /// Resource and region blocks are admitted separately, so holders count only the pointer.
@@ -24,7 +24,7 @@ pub fn held(repr: crate::Repr, recipe: &crate::Recipe) -> Option<u64> {
         _ => recipe.logical_size,
     }
 }
-pub const FIRST_GROWTH: u64 = 4;
+pub(crate) const FIRST_GROWTH: u64 = 4;
 
 pub const fn round8(n: u64) -> Option<u64> {
     match n.checked_add(ROUND_MASK) {

@@ -10,13 +10,13 @@ pub const LINK: u8 = 0x0c;
 pub const ANSWER: u8 = 0x80;
 pub const OFFER: u8 = 0x81;
 pub const MAX_ARGUMENT: usize = 65_536;
-pub const HUB_HEADER: usize = 29;
+pub(crate) const HUB_HEADER: usize = 29;
 pub const CHILD_HEADER: usize = HUB_HEADER + 42;
-pub const ANSWER_HEADER: usize = 10;
+pub(crate) const ANSWER_HEADER: usize = 10;
 /// `0c ‖ id ‖ timeout_ms ‖ birth[41] ‖ base_len`, before `base ‖ tail ‖ policy`.
 pub const LINK_HEADER: usize = 63;
 /// `81 ‖ offer_id ‖ kind ‖ carrier ‖ registration ‖ 01 ‖ birth[41] ‖ token[16]`.
-pub const OFFER_MAX: usize = 77;
+pub(crate) const OFFER_MAX: usize = 77;
 pub const MAX_TIMEOUT_MS: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -72,7 +72,7 @@ pub fn valid_link_reply(reply: &[u8]) -> bool {
 
 /// A `0c` tail: exactly `Designation::frame`'s suffix, up to the policy byte:
 /// `param ‖ n ‖ n×(len ‖ prefix) ‖ t∈{0,1} ‖ [len ‖ hash] ‖ (00 | 01 ‖ len ‖ label)`.
-pub fn valid_link_tail(tail: &[u8]) -> bool {
+pub(crate) fn valid_link_tail(tail: &[u8]) -> bool {
     fn word(rest: &mut &[u8]) -> Option<u64> {
         let (w, tail) = rest.split_first_chunk()?;
         *rest = tail;

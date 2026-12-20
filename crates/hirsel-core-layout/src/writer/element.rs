@@ -76,42 +76,6 @@ pub fn range<C, E>(
     }))
 }
 
-pub fn seq_index_table(
-    rows: &[Row],
-    recipes: &[RecipeRow],
-    input: TypeRef,
-    output: TypeRef,
-) -> Option<Vec<u8>> {
-    let shape = rows.get(input.index())?;
-    if !matches!(shape.repr, crate::Repr::Own | crate::Repr::Scoped) || shape.finalizer.is_some() {
-        return None;
-    }
-    let [seq, offsets] = shape.fields(None)? else {
-        return None;
-    };
-    let FieldTy::Locator(seq_target) = &seq.ty else {
-        return None;
-    };
-    let FieldTy::SeqSpan(element) = seq_target.as_ref() else {
-        return None;
-    };
-    let FieldTy::Locator(off_target) = &offsets.ty else {
-        return None;
-    };
-    if !matches!(off_target.as_ref(), FieldTy::FixedSpan(e) if **e == FieldTy::Scalar(crate::Scalar::U64))
-    {
-        return None;
-    }
-    if clone::locator_target(rows, output)? != element.as_ref() {
-        return None;
-    }
-    let linked = clone::clone_table(rows, recipes, output)? == u64::MAX.to_le_bytes();
-    let mut plan = vec![0; 8];
-    plan[1] = u8::from(linked);
-    plan.extend(extent::table(recipes, element)?);
-    Some(plan)
-}
-
 pub fn step_range(
     plan: &[u8],
     width: u64,

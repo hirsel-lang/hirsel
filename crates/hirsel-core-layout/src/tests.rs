@@ -1,3 +1,4 @@
+use crate::recipe::{ComputeError, compute_budgeted};
 use crate::*;
 
 mod charge_spec;
@@ -559,15 +560,6 @@ fn inline_arrays_hold_n_elements_without_a_block() {
 }
 
 #[test]
-fn map_entries_share_the_own_tuple_layout() {
-    let s = || FieldTy::Seq(Box::new(u(Scalar::U8)));
-    let e = |k, v| recipe::map_stride(&[], &[], &k, &v);
-    assert_eq!(e(u(Scalar::U8), u(Scalar::U64)), 24);
-    assert_eq!(e(s(), u(Scalar::U16)), 40);
-    assert_eq!(e(u(Scalar::U16), u(Scalar::U8)), 16);
-}
-
-#[test]
 fn recursive_sequences_end_layout_dependencies() {
     for indexed in [false, true] {
         let elements = Box::new(FieldTy::Inline(TypeRef(0)));
@@ -881,52 +873,6 @@ fn a_record_lends_its_niche_from_any_field_at_that_fields_offset() {
     let t = f.tag.unwrap();
     assert_eq!((f.size, t.offset, t.width), (16, 8, 8));
     assert_eq!(f.offsets, vec![vec![], vec![0]]);
-}
-
-#[test]
-fn cleanup_classes_follow_what_cleaning_the_block_drops() {
-    let string = || FieldTy::Seq(Box::new(u(Scalar::U8)));
-    let row = |i: u32| TypeRef(i);
-    let shapes = [
-        record("Leaf", Repr::Own, vec![field("x", u(Scalar::U64))]),
-        record("Text", Repr::Own, vec![field("s", string())]),
-        record("Res", Repr::Resource, vec![field("n", u(Scalar::U64))]),
-        record(
-            "Pair",
-            Repr::Own,
-            vec![
-                field("l", FieldTy::Inline(row(0))),
-                field("n", u(Scalar::U64)),
-            ],
-        ),
-        record("Node", Repr::Own, vec![field("next", FieldTy::Box(row(0)))]),
-    ];
-    let r = compute(&shapes).unwrap();
-    let seq = |e: FieldTy| FieldTy::Seq(Box::new(e));
-    let map = |k: FieldTy, v: FieldTy| FieldTy::Map(Box::new(k), Box::new(v));
-    use Cleanup::{Dynamic as D, Fixed as F, Resource as R, Terminal as T};
-    for (edge, want) in [
-        (FieldTy::Box(row(0)), Some(T)),
-        (FieldTy::Box(row(3)), Some(T)),
-        (FieldTy::Box(row(1)), Some(F)),
-        (FieldTy::Box(row(4)), Some(F)),
-        (FieldTy::Box(row(2)), Some(R)),
-        (FieldTy::Rc(row(0)), Some(T)),
-        (FieldTy::Arc(row(1)), Some(F)),
-        (string(), Some(T)),
-        (seq(FieldTy::Inline(row(3))), Some(T)),
-        (seq(FieldTy::Inline(row(1))), Some(D)),
-        (seq(string()), Some(D)),
-        (seq(FieldTy::Box(row(0))), Some(D)),
-        (map(u(Scalar::U64), FieldTy::Inline(row(0))), Some(T)),
-        (map(u(Scalar::U64), string()), Some(D)),
-        (map(string(), u(Scalar::U64)), Some(D)),
-        (FieldTy::OwnFn(SigRef(0)), Some(F)),
-        (u(Scalar::U64), None),
-        (FieldTy::Inline(row(4)), None),
-    ] {
-        assert_eq!(cleanup_class(&shapes, &r, &edge), want, "{edge:?}");
-    }
 }
 
 #[test]

@@ -20,15 +20,6 @@ pub fn write_fixed(out: &mut impl Write, value: &(impl Serialize + ?Sized)) -> i
 
 pub use write_fixed as write_fixed_vec;
 
-pub fn read_fixed<T: de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    let mut decoder = Decoder(bytes);
-    let value = T::deserialize(&mut decoder).map_err(|error| error.0)?;
-    if !decoder.0.is_empty() {
-        return Err(invalid("trailing record bytes").0);
-    }
-    Ok(value)
-}
-
 #[derive(Debug)]
 struct Error(io::Error);
 

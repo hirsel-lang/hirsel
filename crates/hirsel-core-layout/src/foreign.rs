@@ -1,17 +1,4 @@
-use crate::{Body, Carried, Encoding, FieldTy, Repr, Scalar, Shape, Tag, Ty};
-
-pub fn foreign_kind(shape: &Shape) -> Option<&str> {
-    let kind = shape
-        .name
-        .strip_prefix("core@1/foreign/Ptr[")?
-        .strip_suffix(']')?;
-    (shape.repr == Repr::Own
-        && shape.carried == Carried::Value(Ty::Scalar(Scalar::U64))
-        && shape.finalizer.is_none()
-        && matches!(&shape.body, Body::Record(fields) if matches!(fields.as_slice(),
-            [field] if field.ty == FieldTy::Scalar(Scalar::U64))))
-    .then_some(kind)
-}
+use crate::{Encoding, Tag};
 
 pub fn next_foreign_handle(
     mut words: &[u64],

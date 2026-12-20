@@ -171,38 +171,6 @@ pub fn skip(
     Some(walk.at)
 }
 
-pub fn plain_stride(
-    rows: &[crate::Row],
-    recipes: &[RecipeRow],
-    row: crate::TypeRef,
-) -> Option<u64> {
-    let (FieldTy::SeqSpan(e) | FieldTy::IndexedSpan(e)) = super::clone::locator_target(rows, row)?
-    else {
-        return None;
-    };
-    match &**e {
-        FieldTy::Scalar(s) => Some(s.size()),
-        FieldTy::Inline(t) if rows.get(t.index())?.repr == crate::Repr::Own => {
-            recipes.get(t.index())?.logical_size.filter(|s| *s != 0)
-        }
-        _ => None,
-    }
-}
-
-pub fn offsets_table(
-    rows: &[crate::Row],
-    recipes: &[RecipeRow],
-    input: crate::TypeRef,
-) -> Option<Vec<u8>> {
-    match super::clone::locator_target(rows, input)? {
-        FieldTy::SeqSpan(elem) => table(recipes, elem),
-        FieldTy::FixedSpan(elem) if **elem == FieldTy::Scalar(crate::Scalar::U64) => {
-            Some(Vec::from(u64::MAX.to_le_bytes()))
-        }
-        _ => None,
-    }
-}
-
 pub struct OffsetSource {
     pub count: u64,
     pub first: u64,

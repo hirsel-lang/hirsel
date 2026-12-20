@@ -33,10 +33,6 @@ impl GrantKind {
         )
     }
 
-    pub const fn process_network(self, busy_poll_us: u32, hw_timestamps: bool) -> bool {
-        self.requires_process(0, false, busy_poll_us, hw_timestamps)
-    }
-
     const fn requires_process(
         self,
         dedicated: u32,

@@ -2,7 +2,7 @@ use super::extent;
 use crate::{Body, FieldTy, RecipeRow, Repr, Row, TypeRef};
 use std::collections::HashSet;
 
-pub fn locator_target(rows: &[Row], row: TypeRef) -> Option<&FieldTy> {
+pub(crate) fn locator_target(rows: &[Row], row: TypeRef) -> Option<&FieldTy> {
     let shape = rows.get(row.index())?;
     if !matches!(shape.repr, Repr::Own | Repr::Scoped) || shape.finalizer.is_some() {
         return None;
@@ -21,7 +21,7 @@ pub fn locator_target(rows: &[Row], row: TypeRef) -> Option<&FieldTy> {
 }
 
 /// `u64::MAX` selects a whole-window copy; otherwise starts with the first width's extent index.
-pub fn clone_table(rows: &[Row], recipes: &[RecipeRow], row: TypeRef) -> Option<Vec<u8>> {
+pub(crate) fn clone_table(rows: &[Row], recipes: &[RecipeRow], row: TypeRef) -> Option<Vec<u8>> {
     let target = locator_target(rows, row)?;
     let mut pending = vec![target];
     let mut seen = HashSet::new();

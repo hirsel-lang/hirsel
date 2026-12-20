@@ -11,20 +11,16 @@
 //!
 //! Functions are named by their PROG-9 identity bytes and revision. Machine
 //! addresses are meaningful only inside one linked image and never appear here,
-//! so two projections of one release compare equal. The digest of an inventory
-//! is computed over [`DriverInventory::encode`] under
-//! [`DRIVER_INVENTORY_DIGEST_DOMAIN`] and is never a field of the record it hashes.
+//! so two projections of one release compare equal.
 
 use super::codec::{Reader, Writer};
-pub use super::root_abi::{ExecutionInput, MAX_ROOT_WORDS, ResultLayout, RootAbi, SlotAbi};
+pub use super::root_abi::{ExecutionInput, ResultLayout, RootAbi, SlotAbi};
 use super::{DriverAbiError, ParamMode, invalid, nonempty, root_abi, sorted_unique};
 
 /// Leading text of an encoded inventory.
-pub const DRIVER_INVENTORY_MAGIC: &str = "hirsel.driver-inventory";
+pub(crate) const DRIVER_INVENTORY_MAGIC: &str = "hirsel.driver-inventory";
 /// Version of the inventory encoding.
-pub const DRIVER_INVENTORY_VERSION: u64 = 5;
-/// Content-hash domain of the inventory digest.
-pub const DRIVER_INVENTORY_DIGEST_DOMAIN: &str = "hirsel.driver-inventory.v5";
+pub(crate) const DRIVER_INVENTORY_VERSION: u64 = 5;
 /// Content-hash domain of the durable release identity: the inventory digest
 /// and the provider evidence digest, never the machine artifact digest.
 pub const DRIVER_RELEASE_DOMAIN: &str = "hirsel.driver-release.v1";

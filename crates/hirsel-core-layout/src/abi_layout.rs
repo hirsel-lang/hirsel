@@ -89,7 +89,7 @@ pub mod contained_v4 {
     use std::mem::{align_of, offset_of};
 
     #[repr(C, align(8))]
-    pub struct ContainedModuleV4 {
+    pub(crate) struct ContainedModuleV4 {
         pub artifact: u64,
         pub len: u64,
         pub loan_area: u64,
@@ -106,7 +106,7 @@ pub mod contained_v4 {
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedCallV4 {
+    pub(crate) struct ContainedCallV4 {
         pub module: u64,
         pub name: u64,
         pub name_len: u64,
@@ -119,13 +119,13 @@ pub mod contained_v4 {
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedInstanceV4 {
+    pub(crate) struct ContainedInstanceV4 {
         pub id: u64,
         pub generation: u64,
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedImportRowV4 {
+    pub(crate) struct ContainedImportRowV4 {
         pub mod_ptr: u64,
         pub mod_len: u64,
         pub field_ptr: u64,
@@ -193,7 +193,6 @@ pub mod contained_v4 {
     pub const LANE_F64: u8 = 6;
 
     pub const VERSION: u8 = 4;
-    pub const REQUEST_EXIT: u8 = 0;
     pub const UNREACHABLE: u8 = 0;
     pub const MEMORY_OUT_OF_BOUNDS: u8 = 1;
     pub const TABLE_OUT_OF_BOUNDS: u8 = 2;
@@ -205,7 +204,7 @@ pub mod contained_v4 {
     pub const STACK_OVERFLOW: u8 = 8;
     pub const REQUESTED_EXIT: u8 = 9;
     pub const REQUESTED_TRAP: u8 = 10;
-    pub const EXIT_SHIFT: u32 = 32;
+    pub(crate) const EXIT_SHIFT: u32 = 32;
 
     pub const fn exit_word(code: u32) -> u64 {
         ((code as u64) << EXIT_SHIFT) | REQUESTED_EXIT as u64
@@ -411,7 +410,7 @@ pub const CAUSE_MESSAGE_LENGTH: usize = 8;
 pub const CAUSE_MESSAGE_CAPACITY: usize = 16;
 pub const CAUSE_KIND: usize = CAUSE_MESSAGE_CAPACITY;
 pub const CAUSE_KIND_START: u64 = 1 << 63;
-pub const CAUSE_FAIL: u8 = 4;
+pub(crate) const CAUSE_FAIL: u8 = 4;
 pub const CAUSE_SITE: usize = 24;
 pub const CAUSE_CELL_VALUE: usize = 0;
 pub const CAUSE_CELL_NEXT: usize = 32;

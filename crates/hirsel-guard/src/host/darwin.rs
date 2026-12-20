@@ -113,10 +113,6 @@ pub(crate) fn limit() -> Option<u64> {
     Some(LIMIT.load(Ordering::Acquire)).filter(|&limit| limit != 0)
 }
 
-pub(crate) fn data_used() -> Option<u64> {
-    None
-}
-
 pub(crate) fn resident_peak_kib() -> Option<u64> {
     // SAFETY: an all-zero rusage is a valid output record; getrusage writes one.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };

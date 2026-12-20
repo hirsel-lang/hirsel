@@ -1,5 +1,4 @@
 use crate::dir_rights::DirRights;
-use std::fmt;
 
 pub const DIR_VIEW_PREFIX: &str = "\0view:";
 
@@ -51,34 +50,4 @@ pub fn dir_view_slot_parts(slot: &str) -> Result<Option<(&str, bool, DirRights)>
         return Err("read-only DirView cannot grant creation");
     }
     Ok(Some((path, read_only, rights)))
-}
-
-pub struct DirViewAudit<'a> {
-    pub ordinal: usize,
-    pub path: &'a str,
-    pub read_only: bool,
-    pub names: &'a str,
-}
-
-impl<'a> DirViewAudit<'a> {
-    pub fn from_slot(ordinal: usize, slot: &'a str) -> Option<Self> {
-        let (path, read_only, _) = dir_view_slot_parts(slot).ok()??;
-        let names = slot.strip_prefix(DIR_VIEW_PREFIX)?.split(':').nth(1)?;
-        Some(Self {
-            ordinal,
-            path,
-            read_only,
-            names,
-        })
-    }
-}
-
-impl fmt::Display for DirViewAudit<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Dir[{}] DirView(path: {:?}, read_only: {}, rights: [{}])",
-            self.ordinal, self.path, self.read_only, self.names
-        )
-    }
 }

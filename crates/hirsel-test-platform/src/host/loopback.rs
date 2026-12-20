@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
 };
 
-pub const STRAY_PREFIX: &str = "skipped unexpected loopback connection from ";
+pub(crate) const STRAY_PREFIX: &str = "skipped unexpected loopback connection from ";
 
 pub fn accept_from_address(listener: &TcpListener, expected: SocketAddr) -> io::Result<TcpStream> {
     loop {
@@ -15,11 +15,11 @@ pub fn accept_from_address(listener: &TcpListener, expected: SocketAddr) -> io::
     }
 }
 
-pub fn log_stray(address: SocketAddr) {
+pub(crate) fn log_stray(address: SocketAddr) {
     eprintln!("{STRAY_PREFIX}{address}");
 }
 
-pub fn accept_from_process(listener: &TcpListener, pid: u32) -> io::Result<TcpStream> {
+pub(crate) fn accept_from_process(listener: &TcpListener, pid: u32) -> io::Result<TcpStream> {
     loop {
         let (peer, address) = listener.accept()?;
         if owns_client(pid, address, peer.local_addr()?)? {
@@ -34,7 +34,7 @@ pub fn accept_local(listener: &TcpListener) -> io::Result<TcpStream> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn owns_client(pid: u32, client: SocketAddr, server: SocketAddr) -> io::Result<bool> {
+pub(crate) fn owns_client(pid: u32, client: SocketAddr, server: SocketAddr) -> io::Result<bool> {
     use std::fs;
     fn endpoint(address: SocketAddr) -> String {
         let ip = match address.ip() {
@@ -92,7 +92,7 @@ pub fn owns_client(pid: u32, client: SocketAddr, server: SocketAddr) -> io::Resu
 }
 
 #[cfg(target_os = "macos")]
-pub fn owns_client(pid: u32, client: SocketAddr, server: SocketAddr) -> io::Result<bool> {
+pub(crate) fn owns_client(pid: u32, client: SocketAddr, server: SocketAddr) -> io::Result<bool> {
     // sys/proc_info.h of the macOS 26 SDK: socket_fdinfo is 792 bytes, soi_kind
     // is at 256 and a TCP socket's in_sockinfo at 264, with the foreign port at
     // 0, the local port at 4, the foreign address at 32 and the local at 48.

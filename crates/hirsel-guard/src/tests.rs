@@ -45,7 +45,7 @@ fn exhaustion_child() {
     if std::env::var_os("HIRSEL_GUARD_TEST_OWNER").is_some() {
         let owner = admission::Owner::new(admission::OwnerKind::Ledger);
         let budget = admission::host_budget().0;
-        let _held = budget.reserve(budget.free()).unwrap();
+        assert!(budget.retain_owner(budget.free()));
         let _scope = owner.enter();
         let block = std::hint::black_box(vec![0u8; 4096]);
         println!("unadmitted owner published {} bytes", block.len());
@@ -188,82 +188,6 @@ fn an_eight_mib_limit_cannot_allow_a_nine_mib_allocation() {
 }
 
 #[test]
-fn a_thread_stack_past_the_limit_ends_the_process_with_the_message() {
-    let output = child("tests::stack_child", &[("HIRSEL_MEMORY_LIMIT", "64M")]);
-    if !host::KERNEL_LIMIT {
-        assert!(String::from_utf8_lossy(&output.stdout).contains("stack accepted"));
-        return;
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(EXIT_STATUS), "{stderr}");
-    assert!(
-        stderr.contains(
-            "hirsel: memory limit 64M reached (HIRSEL_MEMORY_LIMIT); allocating 134217728 more"
-        ),
-        "{stderr}"
-    );
-    let output = child("tests::stack_child", &[("HIRSEL_MEMORY_LIMIT", "768M")]);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("stack accepted"));
-}
-
-#[test]
-fn stack_child() {
-    if std::env::var_os(CHILD).is_none() {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .stack_size(128 << 20)
-        .spawn(|| ());
-    match spawned {
-        Ok(thread) => {
-            thread.join().unwrap();
-            println!("stack accepted");
-        }
-        Err(error) => spawn_failed(128 << 20, error),
-    }
-}
-
-#[test]
-fn an_in_order_pool_stack_past_the_limit_ends_the_process_with_the_message() {
-    let output = child("tests::pool_stack_child", &[("HIRSEL_MEMORY_LIMIT", "64M")]);
-    if !host::KERNEL_LIMIT {
-        assert!(String::from_utf8_lossy(&output.stdout).contains("pool accepted"));
-        return;
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(EXIT_STATUS), "{stderr}");
-    assert!(
-        stderr.contains(
-            "hirsel: memory limit 64M reached (HIRSEL_MEMORY_LIMIT); allocating 134217728 more"
-        ),
-        "{stderr}"
-    );
-    let output = child(
-        "tests::pool_stack_child",
-        &[("HIRSEL_MEMORY_LIMIT", "768M")],
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("pool accepted"));
-}
-
-#[test]
-fn pool_stack_child() {
-    if std::env::var_os(CHILD).is_none() {
-        return;
-    }
-    let values: Vec<usize> = in_order_on(
-        Pool {
-            threads: 2,
-            stack: 128 << 20,
-        },
-        vec![1usize, 2usize],
-        |x| Ok::<_, std::io::Error>(x + 1),
-    )
-    .unwrap();
-    assert_eq!(values, vec![2, 3]);
-    println!("pool accepted");
-}
-
-#[test]
 fn child_processes_inherit_the_limit_and_cannot_raise_it() {
     let output = child(
         "tests::inheritance_child",
@@ -309,33 +233,4 @@ fn soft_limit_child() {
     }
     let _ = Box::new(0u8);
     println!("guarded soft {}", host::limit().unwrap_or(u64::MAX));
-}
-
-#[test]
-fn workers_join_in_order_and_return_the_first_error() {
-    use std::sync::Barrier;
-    let pool = Pool {
-        threads: 3,
-        stack: JOB_STACK,
-    };
-    let together = Barrier::new(3);
-    let values = in_order_on(pool, (0..5).collect(), |i| {
-        if i >= 2 {
-            together.wait();
-        }
-        Ok::<_, std::io::Error>(i)
-    })
-    .unwrap();
-    assert_eq!(values, [0, 1, 2, 3, 4]);
-
-    let together = Barrier::new(2);
-    let error = in_order_on(pool, (0..3).collect(), |i| {
-        if i == 0 {
-            return Ok(());
-        }
-        together.wait();
-        Err(std::io::Error::other(i.to_string()))
-    })
-    .unwrap_err();
-    assert_eq!(error.to_string(), "1");
 }

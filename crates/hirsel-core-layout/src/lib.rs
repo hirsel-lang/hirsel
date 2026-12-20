@@ -22,44 +22,26 @@ pub mod show;
 pub mod source_positions;
 pub mod stack;
 pub mod steps;
-pub mod storage;
 mod target;
 pub mod writer;
 
-pub use foreign::{foreign_kind, next_foreign_handle};
-pub use target::{AppleRecord, Arch, BuildTarget, ObjectFormat, Os, OutputKind, Target};
-
-pub fn intern_shape<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
-    shapes: &mut Vec<Row>,
-    rows: &mut std::collections::HashMap<K, TypeRef, S>,
-    key: K,
-    shape: Row,
-) -> (TypeRef, bool) {
-    match rows.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), false),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let row = TypeRef(shapes.len() as u32);
-            shapes.push(shape);
-            entry.insert(row);
-            (row, true)
-        }
-    }
-}
+pub use foreign::next_foreign_handle;
+pub use target::{AppleRecord, Arch, BuildTarget, Os, OutputKind, Target};
 
 use recipe::Pos;
+pub(crate) use recipe::RecipeRow;
 pub use recipe::{
-    Cleanup, ComputeError, Encoding, Fixed, Layout, LayoutError, POINTER, PhysicalLayout, Recipe,
-    RecipeRow, Size, Tag, case_of, cleanup_class, columns, compute, compute_budgeted, field_size,
+    Cleanup, Encoding, Fixed, Layout, LayoutError, POINTER, PhysicalLayout, Recipe, Size, Tag,
+    case_of, compute, field_size,
 };
 pub use shape::{
-    Body, Carried, Case, Field, FieldTy, FuncRef, Handle, PtRef, RefMap, RefVisit, Repr, Row,
-    Scalar, Shape, SigRef, Ty, TypeRef, Vector, Width,
+    Body, Carried, Case, Field, FieldTy, FuncRef, Handle, PtRef, Repr, Row, Scalar, Shape, SigRef,
+    Ty, TypeRef, Vector, Width,
 };
 
 #[cfg(test)]
 mod tests;
 
-pub const FRAME_LIST_BYTES: u64 = 128;
 pub const COMPUTE_WIRE_BYTES_MAX: u32 = 1024 * 1024 * 1024;
 pub const FRAME_LIST_LINK_BYTES: u64 = 24;
 

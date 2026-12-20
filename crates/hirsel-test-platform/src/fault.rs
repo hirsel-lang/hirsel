@@ -1,9 +1,6 @@
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
-use std::time::Duration;
 
 pub mod disk;
 mod fixture;
@@ -22,7 +19,7 @@ const VERSION: [u8; 4] = *b"HFL1";
 pub const CONTROLLER_FLAG: &str = "--hirsel-fault-controller";
 pub const INSTALL_FD: RawFd = 17;
 pub const INSTALL_FLAG: &str = "--hirsel-fault-install=";
-pub const INSTALL_REPLY_LIMIT: usize = 44;
+pub(crate) const INSTALL_REPLY_LIMIT: usize = 44;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -237,47 +234,6 @@ pub struct Armed {
     socket: UnixStream,
     plan: Plan,
     seen: u16,
-}
-
-pub struct Controller {
-    socket: UnixStream,
-}
-
-impl Controller {
-    pub fn probe_release_installer(
-        plan: Plan,
-        scope: InstallScope,
-        timeout: Duration,
-        mut command: Command,
-    ) -> io::Result<(Self, std::process::Child)> {
-        let (mut socket, peer) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        scope.delegate(plan, &mut socket)?;
-        let fd = peer.as_raw_fd();
-        // SAFETY: the child owns the forked copy. fcntl is safe between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                if fd != INSTALL_FD && libc::dup2(fd, INSTALL_FD) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::fcntl(INSTALL_FD, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Ok((Self { socket }, command.spawn()?))
-    }
-
-    pub fn refused(&self) -> io::Result<()> {
-        match (&self.socket).read(&mut [0]) {
-            Ok(0) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
-            Err(error) => Err(error),
-            Ok(_) => Err(invalid()),
-        }
-    }
 }
 
 impl Armed {

@@ -18,11 +18,11 @@ pub enum PhysicalLayout {
 }
 
 impl PhysicalLayout {
-    pub const fn pointer_bytes(self) -> u64 {
+    pub(crate) const fn pointer_bytes(self) -> u64 {
         POINTER
     }
 
-    pub fn held_size(
+    pub(crate) fn held_size(
         self,
         shapes: &[Row],
         recipes: &[RecipeRow],
@@ -42,7 +42,7 @@ pub struct Recipe {
     pub drop: Option<DropRecipe>,
 }
 
-pub type RecipeRow = std::sync::Arc<Recipe>;
+pub(crate) type RecipeRow = std::sync::Arc<Recipe>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Layout {
@@ -219,7 +219,7 @@ fn align_up(n: u64, a: u64) -> u64 {
 }
 
 mod budget;
-pub use budget::{ComputeError, compute_budgeted};
+pub(crate) use budget::{ComputeError, compute_budgeted};
 pub fn compute(shapes: &[Row]) -> Result<Vec<RecipeRow>, LayoutError> {
     match compute_budgeted(shapes, |_| Ok::<_, std::convert::Infallible>(())) {
         Ok(rows) => Ok(rows),
@@ -561,16 +561,6 @@ pub fn field_size(shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy) -> (u64, 
     PhysicalLayout::Native64.held_size(shapes, recipes, Repr::Own, ty)
 }
 
-pub fn columns<'s>(shapes: &'s [Row], row: &'s FieldTy) -> Vec<&'s FieldTy> {
-    if let FieldTy::Inline(t) = row
-        && let Body::Record(fields) = &shapes[t.index()].body
-        && !fields.is_empty()
-    {
-        return fields.iter().map(|f| &f.ty).collect();
-    }
-    vec![row]
-}
-
 fn needs_drop(shapes: &[Row], ty: &FieldTy, out: &Computed) -> bool {
     drops(
         shapes,
@@ -586,34 +576,6 @@ pub enum Cleanup {
     Fixed,
     Dynamic,
     Resource,
-}
-
-pub fn cleanup_class(shapes: &[Row], recipes: &[RecipeRow], edge: &FieldTy) -> Option<Cleanup> {
-    let drop = |t: TypeRef| recipes[t.index()].drop.is_some();
-    let mut zero = ZeroSizes::default();
-    Some(match edge {
-        FieldTy::Box(t) | FieldTy::Rc(t) | FieldTy::Arc(t) => {
-            if shapes[t.index()].repr == Repr::Resource {
-                Cleanup::Resource
-            } else if drop(*t) {
-                Cleanup::Fixed
-            } else {
-                Cleanup::Terminal
-            }
-        }
-        FieldTy::FrozenBytes => Cleanup::Terminal,
-        FieldTy::Seq(e) | FieldTy::Columns(e) if !drops(shapes, e, &drop, &mut zero) => {
-            Cleanup::Terminal
-        }
-        FieldTy::Map(k, v)
-            if !drops(shapes, k, &drop, &mut zero) && !drops(shapes, v, &drop, &mut zero) =>
-        {
-            Cleanup::Terminal
-        }
-        FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => Cleanup::Dynamic,
-        FieldTy::OwnFn(_) => Cleanup::Fixed,
-        _ => return None,
-    })
 }
 
 fn drops(
@@ -913,21 +875,4 @@ fn packed_plain(shapes: &[Row], t: TypeRef) -> Result<Option<u64>, ()> {
         size = size.checked_add(bytes).ok_or(())?;
     }
     Ok(Some(size))
-}
-
-pub(crate) fn map_stride(
-    shapes: &[Row],
-    recipes: &[RecipeRow],
-    key: &FieldTy,
-    value: &FieldTy,
-) -> u64 {
-    let measured = [
-        (8, 8, 8),
-        field_size(shapes, recipes, key),
-        field_size(shapes, recipes, value),
-    ];
-    let align = measured.iter().map(|&(_, align, _)| align).max().unwrap();
-    let (_, end) = place_in_order(&measured, &field_order(Repr::Own, &measured), 0)
-        .expect("an accepted map entry");
-    align_up(end, align)
 }

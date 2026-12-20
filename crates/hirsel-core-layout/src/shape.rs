@@ -33,18 +33,6 @@ impl PtRef {
     }
 }
 
-pub trait RefVisit {
-    fn ty(&mut self, ty: TypeRef);
-    fn sig(&mut self, sig: SigRef);
-    fn pointee(&mut self, pt: PtRef);
-}
-
-pub trait RefMap {
-    fn ty(&mut self, ty: TypeRef) -> TypeRef;
-    fn sig(&mut self, sig: SigRef) -> SigRef;
-    fn pointee(&mut self, pt: PtRef) -> PtRef;
-}
-
 #[derive(
     serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash,
 )]
@@ -219,19 +207,6 @@ impl Vector {
         }
     }
 
-    pub fn float_mask(self) -> Option<Self> {
-        let unsigned = match self.lane() {
-            Scalar::F32 => Scalar::U32,
-            Scalar::F64 => Scalar::U64,
-            _ => return None,
-        };
-        Self::new(unsigned, self.lanes())
-    }
-
-    pub fn is_integer(self) -> bool {
-        Ty::Scalar(self.lane()).int().is_some()
-    }
-
     pub const fn lanes(self) -> u64 {
         self.size() / self.lane().size()
     }
@@ -256,15 +231,6 @@ impl Ty {
                 _ => None,
             },
             Ty::Ptr(_) | Ty::Vector(_) => None,
-        }
-    }
-    pub fn is_float(self) -> bool {
-        matches!(self, Ty::Scalar(Scalar::F32 | Scalar::F64))
-    }
-    pub const fn pointee(self) -> Option<PtRef> {
-        match self {
-            Ty::Ptr(pt) => Some(pt),
-            _ => None,
         }
     }
 }
@@ -298,7 +264,7 @@ impl Width {
             Width::U64 => 8,
         }
     }
-    pub const fn max_blob(self) -> u64 {
+    pub(crate) const fn max_blob(self) -> u64 {
         match self {
             Width::U16 => u16::MAX as u64,
             Width::U32 => u32::MAX as u64,
@@ -376,96 +342,7 @@ pub enum FieldTy {
     SealedBuilder(Box<FieldTy>),
 }
 
-impl FieldTy {
-    pub fn projection_type(&self, shapes: &[Row]) -> &Self {
-        if let FieldTy::View(inner) | FieldTy::Mut(inner) = self
-            && !matches!(&**inner, FieldTy::Inline(t) if shapes.get(t.index()).is_some_and(|s| matches!(s.repr, Repr::Compact(_))))
-        {
-            inner
-        } else {
-            self
-        }
-    }
-
-    pub fn for_each_ref(&self, f: &mut impl RefVisit) {
-        match self {
-            FieldTy::Inline(id)
-            | FieldTy::Box(id)
-            | FieldTy::Rc(id)
-            | FieldTy::Arc(id)
-            | FieldTy::Shared(id)
-            | FieldTy::RegionRef(id)
-            | FieldTy::Link(id) => f.ty(*id),
-            FieldTy::Fn(sig)
-            | FieldTy::OwnFn(sig)
-            | FieldTy::ScopedFn(sig)
-            | FieldTy::Code(sig)
-            | FieldTy::Descriptor(sig)
-            | FieldTy::CodeSlot(sig) => f.sig(*sig),
-            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => f.pointee(*pt),
-            FieldTy::Seq(ty)
-            | FieldTy::Columns(ty)
-            | FieldTy::Array(ty, _)
-            | FieldTy::View(ty)
-            | FieldTy::Mut(ty)
-            | FieldTy::SealedBuilder(ty)
-            | FieldTy::Locator(ty)
-            | FieldTy::FixedSpan(ty)
-            | FieldTy::SeqSpan(ty)
-            | FieldTy::IndexedSpan(ty) => ty.for_each_ref(f),
-            FieldTy::Map(k, v) => {
-                k.for_each_ref(f);
-                v.for_each_ref(f);
-            }
-            FieldTy::Scalar(_)
-            | FieldTy::Vector(_)
-            | FieldTy::Dest
-            | FieldTy::Writer
-            | FieldTy::Handle(_)
-            | FieldTy::Text
-            | FieldTy::FrozenBytes => {}
-        }
-    }
-    pub fn map_refs(&mut self, f: &mut impl RefMap) {
-        match self {
-            FieldTy::Inline(id)
-            | FieldTy::Box(id)
-            | FieldTy::Rc(id)
-            | FieldTy::Arc(id)
-            | FieldTy::Shared(id)
-            | FieldTy::RegionRef(id)
-            | FieldTy::Link(id) => *id = f.ty(*id),
-            FieldTy::Fn(sig)
-            | FieldTy::OwnFn(sig)
-            | FieldTy::ScopedFn(sig)
-            | FieldTy::Code(sig)
-            | FieldTy::Descriptor(sig)
-            | FieldTy::CodeSlot(sig) => *sig = f.sig(*sig),
-            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => *pt = f.pointee(*pt),
-            FieldTy::Seq(ty)
-            | FieldTy::Columns(ty)
-            | FieldTy::Array(ty, _)
-            | FieldTy::View(ty)
-            | FieldTy::Mut(ty)
-            | FieldTy::SealedBuilder(ty)
-            | FieldTy::Locator(ty)
-            | FieldTy::FixedSpan(ty)
-            | FieldTy::SeqSpan(ty)
-            | FieldTy::IndexedSpan(ty) => ty.map_refs(f),
-            FieldTy::Map(k, v) => {
-                k.map_refs(f);
-                v.map_refs(f);
-            }
-            FieldTy::Scalar(_)
-            | FieldTy::Vector(_)
-            | FieldTy::Dest
-            | FieldTy::Writer
-            | FieldTy::Handle(_)
-            | FieldTy::Text
-            | FieldTy::FrozenBytes => {}
-        }
-    }
-}
+impl FieldTy {}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Field {
@@ -506,36 +383,6 @@ pub struct Shape {
 pub type Row = std::sync::Arc<Shape>;
 
 impl Shape {
-    pub fn for_each_ref(&self, f: &mut impl RefVisit) {
-        if let Carried::Value(Ty::Ptr(pt)) = self.carried {
-            f.pointee(pt);
-        }
-        match &self.body {
-            Body::Record(fields) => fields.iter().for_each(|x| x.ty.for_each_ref(f)),
-            Body::Variant(cases) => cases
-                .iter()
-                .flat_map(|c| &c.fields)
-                .for_each(|x| x.ty.for_each_ref(f)),
-        }
-        if let Some(held) = &self.held {
-            held.for_each_ref(f);
-        }
-    }
-    pub fn map_refs(&mut self, f: &mut impl RefMap) {
-        if let Carried::Value(Ty::Ptr(pt)) = &mut self.carried {
-            *pt = f.pointee(*pt);
-        }
-        match &mut self.body {
-            Body::Record(fields) => fields.iter_mut().for_each(|x| x.ty.map_refs(f)),
-            Body::Variant(cases) => cases
-                .iter_mut()
-                .flat_map(|c| &mut c.fields)
-                .for_each(|x| x.ty.map_refs(f)),
-        }
-        if let Some(held) = &mut self.held {
-            held.map_refs(f);
-        }
-    }
     pub fn fields(&self, case: Option<u32>) -> Option<&[Field]> {
         match (&self.body, case) {
             (Body::Record(fields), None) => Some(fields),

@@ -20,7 +20,6 @@ pub const FORK_TRANSFER_PLACE_RIGHT: u64 = 16;
 pub const FORK_TRANSFER_CODE_RIGHT: u64 = 17;
 pub const DESCRIBE_VERSION: u32 = 13;
 pub const MAX_SIZING_DECLARATION: usize = 1 << 20;
-pub const MAX_SIZING_EVIDENCE: usize = 2 << 20;
 pub const SIZING_DECLARATION_VERSION: u32 = 1;
 
 #[derive(Debug)]
@@ -84,11 +83,10 @@ macro_rules! grant_kinds {
 include!(concat!(env!("OUT_DIR"), "/grant_kinds.rs"));
 
 mod dir_view;
-pub use dir_view::{DIR_VIEW_PREFIX, DirViewAudit, dir_view_slot, dir_view_slot_parts};
+pub use dir_view::{DIR_VIEW_PREFIX, dir_view_slot, dir_view_slot_parts};
 mod installed;
 pub use installed::{
     INSTALLED_DIR_MARKER, installed_dir_path, installed_dir_slot, installed_path_problem,
-    read_only_grant_display,
 };
 mod isolation;
 
@@ -123,25 +121,10 @@ pub const TEST_ADMISSION_ORDINAL_ENV: &str = "HIRSEL_TEST_ADMISSION_ORDINAL_V1";
 pub const TEST_IO_REPORT_ENV: &str = "HIRSEL_TEST_IO_REPORT_V1";
 pub const TEST_IO_ORDINAL_ENV: &str = "HIRSEL_TEST_IO_ORDINAL_V1";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub enum TestSweep {
-    Admission,
-    Io,
-}
-
-impl TestSweep {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Admission => "admission",
-            Self::Io => "io",
-        }
-    }
-}
 /// NUL marks an inherited descriptor slot; host paths never contain NUL.
 pub const INHERITED_SLOT: &str = "\0";
 pub const READ_ONLY_DIR_PREFIX: &str = "\0ro:";
 pub const SIM_DIR_SLOT: &str = "\0sim-dir";
-pub const SIM_FS_SLOT: &str = "\0sim-fs";
 
 pub fn read_only_dir_slot(path: &str) -> Result<String, &'static str> {
     if path.is_empty() || path.contains('\0') {
@@ -204,15 +187,6 @@ pub fn xdg_slot(slot: &[u8]) -> Option<Result<Xdg<'_>, ()>> {
         valid_app(app).then_some(Xdg { form, app })
     });
     Some(parsed.ok_or(()))
-}
-
-pub fn dir_display(slot: &str) -> std::borrow::Cow<'_, str> {
-    match xdg_slot(slot.as_bytes()) {
-        Some(Ok(xdg)) => xdg.to_string().into(),
-        _ if slot == SIM_DIR_SLOT => "SimDir".into(),
-        _ if slot == SIM_FS_SLOT => "SimFs".into(),
-        _ => slot.into(),
-    }
 }
 
 pub fn path_grant_refusal(
@@ -361,7 +335,7 @@ pub use slot_binding::SlotBinding;
 
 #[path = "launch_class.rs"]
 mod launch_class;
-pub use launch_class::{ClassAdmission, ClassFront, LaunchClass, LaunchRoom};
+pub use launch_class::{LaunchClass, LaunchRoom};
 #[path = "launch_hub.rs"]
 mod launch_hub;
 pub use launch_hub::{HubBindings, HubEntryBinding, valid_hub_entry};

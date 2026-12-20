@@ -2,12 +2,12 @@ use super::*;
 use std::mem::size_of;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ComputeError<E> {
+pub(crate) enum ComputeError<E> {
     Layout(LayoutError),
     Budget(E),
 }
 
-pub fn compute_budgeted<E>(
+pub(crate) fn compute_budgeted<E>(
     shapes: &[Row],
     mut charge: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Vec<RecipeRow>, ComputeError<E>> {

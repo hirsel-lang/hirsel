@@ -460,45 +460,6 @@ fn launch_thunk_identity_is_part_of_the_canonical_inventory() {
 }
 
 #[test]
-fn driver_release_recipe_round_trips_and_refuses_other_records() {
-    use super::release::*;
-    let recipe = DriverReleaseRecipe {
-        inventory: hosted(),
-    };
-    let bytes = recipe.encode().unwrap();
-    let mut expected = vec![28];
-    expected.extend_from_slice(b"hirsel.driver-release-recipe");
-    expected.push(1);
-    let inventory = hosted().encode().unwrap();
-    // The frame length as an unsigned LEB128 number.
-    let mut length = inventory.len();
-    while length >= 0x80 {
-        expected.push((length as u8 & 0x7f) | 0x80);
-        length >>= 7;
-    }
-    expected.push(length as u8);
-    expected.extend_from_slice(&inventory);
-    assert_eq!(bytes, expected);
-    assert_eq!(DriverReleaseRecipe::decode(&bytes), Ok(recipe));
-    // A bare inventory, a trailing byte and a process driver are refused.
-    assert!(DriverReleaseRecipe::decode(&inventory).is_err());
-    let mut trailing = bytes;
-    trailing.push(0);
-    assert!(DriverReleaseRecipe::decode(&trailing).is_err());
-    let process = DriverReleaseRecipe {
-        inventory: DriverInventory {
-            entry: Entry::Process,
-            protocol: None,
-            exports: Vec::new(),
-            launch: None,
-            imports: Vec::new(),
-            projections: Vec::new(),
-        },
-    };
-    assert!(process.encode().is_err());
-}
-
-#[test]
 fn inventory_refuses_declaration_rule_violations() {
     // Exports in canonical order: describe, run, setup.
     let cases: [(&str, fn(&mut DriverInventory)); 20] = [

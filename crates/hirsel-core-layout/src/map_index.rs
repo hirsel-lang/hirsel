@@ -1,11 +1,7 @@
 use crate::map_hash::PreparedKey;
 
-pub const MAX_CAPACITY: u64 = 1 << 59;
-pub const WIDE_CAPACITY: u64 = 1 << 32;
-pub const GROUP_WIDTH: usize = 16;
+pub(crate) const GROUP_WIDTH: usize = 16;
 pub const HEADER_BYTES: u64 = 32;
-pub const NARROW_GROUP_BYTES: u64 = 80;
-pub const WIDE_GROUP_BYTES: u64 = 144;
 
 const MIX: u64 = 0x9e3779b97f4a7c15;
 

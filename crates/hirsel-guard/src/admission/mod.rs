@@ -1,6 +1,5 @@
 mod budget;
-pub(crate) use budget::sites;
-pub use budget::{MemoryReservation, ProcessBudget};
+use budget::ProcessBudget;
 use std::sync::{Arc, OnceLock};
 mod owners;
 pub use owners::Owner;
@@ -15,7 +14,7 @@ pub enum OwnerKind {
 }
 
 static HOST: OnceLock<(Arc<ProcessBudget>, u64)> = OnceLock::new();
-pub fn host_budget() -> (&'static Arc<ProcessBudget>, u64) {
+pub(crate) fn host_budget() -> (&'static Arc<ProcessBudget>, u64) {
     let (budget, cap) = HOST.get_or_init(|| {
         let cap = std::env::var("HIRSEL_MEMORY_LIMIT")
             .ok()

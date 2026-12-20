@@ -35,11 +35,3 @@ pub fn installed_dir_slot(path: &str) -> Result<String, String> {
 pub fn installed_dir_path(slot: &str) -> Option<&str> {
     read_only_dir_path(slot)?.strip_prefix(INSTALLED_DIR_MARKER)
 }
-
-pub fn read_only_grant_display(slot: &str) -> Option<String> {
-    let payload = read_only_dir_path(slot)?;
-    Some(match payload.strip_prefix(INSTALLED_DIR_MARKER) {
-        Some(path) => format!("InstalledDir={path}"),
-        None => format!("ReadOnlyDir={payload}"),
-    })
-}

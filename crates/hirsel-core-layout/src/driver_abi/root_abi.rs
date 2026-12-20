@@ -13,7 +13,7 @@ use super::{DriverAbiError, invalid, sorted_unique};
 use std::collections::BTreeMap;
 
 /// The most words a hosted root takes.
-pub const MAX_ROOT_WORDS: usize = 16;
+pub(crate) const MAX_ROOT_WORDS: usize = 16;
 
 /// The call shape of one hosted root.
 #[derive(Clone, Debug, PartialEq, Eq)]

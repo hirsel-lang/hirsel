@@ -212,112 +212,6 @@ pub fn parse_limit(text: &[u8]) -> Option<u64> {
     count.checked_mul(unit)
 }
 
-thread_local! {
-    static SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn process_jobs() -> usize {
-    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-    match std::env::var("HIRSEL_JOBS") {
-        Err(std::env::VarError::NotPresent) => available,
-        Ok(text) => match text.parse::<usize>() {
-            Ok(jobs) if jobs > 0 => jobs.min(available),
-            _ => {
-                crate::eprintln!("hirsel: HIRSEL_JOBS={text} is not a positive count of workers");
-                std::process::exit(USAGE_STATUS);
-            }
-        },
-        Err(std::env::VarError::NotUnicode(_)) => {
-            crate::eprintln!("hirsel: HIRSEL_JOBS is not a positive count of workers");
-            std::process::exit(USAGE_STATUS);
-        }
-    }
-}
-
-pub fn jobs() -> usize {
-    let process = process_jobs();
-    match SHARE.get() {
-        0 => process,
-        share => share.min(process),
-    }
-}
-
-pub const JOB_STACK: usize = 8 << 20;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Pool {
-    pub threads: usize,
-    pub stack: usize,
-}
-
-pub fn in_order_on<T: Send, R: Send, E: Send + From<std::io::Error>>(
-    pool: Pool,
-    tasks: Vec<T>,
-    run: impl Fn(T) -> Result<R, E> + Sync,
-) -> Result<Vec<R>, E> {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let count = tasks.len();
-    let threads = pool.threads.min(count);
-    if threads <= 1 {
-        return tasks.into_iter().map(run).collect();
-    }
-    let tasks: Vec<Mutex<Option<T>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
-    let results: Vec<Mutex<Option<Result<R, E>>>> = (0..count).map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    let failed = AtomicUsize::new(usize::MAX);
-    let share = (jobs() / threads).max(1);
-    let work = || {
-        SHARE.set(share);
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= count || i > failed.load(Ordering::Acquire) {
-                return;
-            }
-            let task = tasks[i]
-                .lock()
-                .unwrap()
-                .take()
-                .expect("each task runs once");
-            let result = run(task);
-            if result.is_err() {
-                failed.fetch_min(i, Ordering::AcqRel);
-            }
-            *results[i].lock().unwrap() = Some(result);
-        }
-    };
-    std::thread::scope(|scope| {
-        let workers = (0..threads)
-            .map(|_| {
-                std::thread::Builder::new()
-                    .name("hirsel-job".into())
-                    .stack_size(pool.stack)
-                    .spawn_scoped(scope, &work)
-                    .inspect_err(|error| {
-                        if spawn_hit_limit(pool.stack, error) {
-                            exhausted(pool.stack);
-                        }
-                    })
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        for worker in workers {
-            if let Err(panic) = worker.join() {
-                std::panic::resume_unwind(panic);
-            }
-        }
-        Ok::<_, std::io::Error>(())
-    })?;
-    let mut out = Vec::with_capacity(count);
-    for result in results {
-        match result.into_inner().unwrap() {
-            Some(Ok(r)) => out.push(r),
-            Some(Err(error)) => return Err(error),
-            None => unreachable!("every task before the first failure ran"),
-        }
-    }
-    Ok(out)
-}
-
 /// Text built on the stack: the reports run where allocation has failed.
 struct Line {
     bytes: [u8; 512],
@@ -384,27 +278,6 @@ impl Line {
     }
 }
 
-pub fn data_used() -> Option<u64> {
-    host::data_used()
-}
-
-fn spawn_hit_limit(stack: usize, error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
-    ) && host::limit().is_some_and(|limit| {
-        host::data_used().is_some_and(|used| used.saturating_add(stack as u64) > limit)
-    })
-}
-
-#[cold]
-pub fn spawn_failed(stack: usize, error: std::io::Error) -> ! {
-    if spawn_hit_limit(stack, &error) {
-        exhausted(stack);
-    }
-    panic!("thread creation failed: {error}");
-}
-
 #[cold]
 fn owner_exhausted(bytes: usize) -> ! {
     let report = admission::host_budget().0.report();
@@ -431,19 +304,6 @@ fn owner_exhausted(bytes: usize) -> ! {
         .number(report.peak_owned)
         .text(b"\n")
         .emit();
-    admission::sites::each(1 << 20, |site, at_peak, own| {
-        Line::new()
-            .text(b"hirsel: budget site ")
-            .text(site.file().as_bytes())
-            .text(b":")
-            .number(site.line() as u64)
-            .text(b" at peak ")
-            .number(at_peak)
-            .text(b" own peak ")
-            .number(own)
-            .text(b"\n")
-            .emit();
-    });
     Line::new().exit(EXIT_STATUS)
 }
 

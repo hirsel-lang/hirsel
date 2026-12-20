@@ -299,11 +299,11 @@ pub fn net_operation(op: u8) -> bool {
     )
 }
 
-pub const NET_OP_ACCEPT: u64 = 3;
-pub const NET_OP_UNIX_ACCEPT: u64 = 11;
-pub const NET_OP_CONNECT_WITH: u64 = 31;
-pub const NET_OP_LISTEN_WITH: u64 = 32;
-pub const NET_OP_TCP_SET_OPTION: u64 = 33;
+pub(crate) const NET_OP_ACCEPT: u64 = 3;
+pub(crate) const NET_OP_UNIX_ACCEPT: u64 = 11;
+pub(crate) const NET_OP_CONNECT_WITH: u64 = 31;
+pub(crate) const NET_OP_LISTEN_WITH: u64 = 32;
+pub(crate) const NET_OP_TCP_SET_OPTION: u64 = 33;
 
 #[derive(Clone, Copy)]
 pub enum NetCall {
