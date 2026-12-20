@@ -26,30 +26,27 @@ impl HelperEnding {
     }
 
     pub fn decode(kind: EndKind, body: Vec<u8>) -> Result<Self, Corrupt> {
-        decode(&body, |c| {
-            let outcome = outcome(c, kind, read_canonical_value)?;
-            c.varint()?;
-            c.varint()?;
-            Ok(outcome)
-        })?;
-        Ok(Self { kind, body })
+        let ending = Self { kind, body };
+        ending.fields()?;
+        Ok(ending)
+    }
+
+    fn fields(&self) -> Result<(HelperOutcome<'_, CanonicalValue<'_>>, u64, u64), Corrupt> {
+        decode(&self.body, |c| {
+            Ok((
+                outcome(c, self.kind, read_canonical_value)?,
+                c.varint()?,
+                c.varint()?,
+            ))
+        })
     }
 
     pub fn residual(&self) -> u64 {
-        self.accounts().0
+        self.fields().expect("a checked helper END").1
     }
 
     pub fn charge(&self) -> u64 {
-        self.accounts().1
-    }
-
-    fn accounts(&self) -> (u64, u64) {
-        decode(&self.body, |c| {
-            outcome(c, self.kind, read_canonical_value)?;
-            Ok((c.varint()?, c.varint()?))
-        })
-        .ok()
-        .expect("a checked helper END")
+        self.fields().expect("a checked helper END").2
     }
 
     pub fn kind(&self) -> EndKind {
@@ -61,14 +58,7 @@ impl HelperEnding {
     }
 
     pub fn outcome(&self) -> HelperOutcome<'_, CanonicalValue<'_>> {
-        decode(&self.body, |c| {
-            let outcome = outcome(c, self.kind, read_canonical_value)?;
-            c.varint()?;
-            c.varint()?;
-            Ok(outcome)
-        })
-        .ok()
-        .expect("a checked helper END")
+        self.fields().expect("a checked helper END").0
     }
 }
 

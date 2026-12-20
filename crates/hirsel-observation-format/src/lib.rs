@@ -4,9 +4,6 @@ hirsel_guard::install!();
 pub mod debug_bundle;
 pub mod outcome;
 
-pub const CODEGEN_REMARK_SECTION: &str = ".debug_hirsel_remarks";
-pub const SOURCE_DIGEST_SECTION: &str = ".debug_hirsel_source_digests";
-
 pub const MAGIC: [u8; 8] = *b"HIRSOBS5";
 pub const HEADER_BYTES: usize = 28;
 /// One whole record, including its header. This is a stream-format limit, not
@@ -14,26 +11,9 @@ pub const HEADER_BYTES: usize = 28;
 pub const RECORD_BYTES: usize = 64 * 1024;
 pub const PAYLOAD_BYTES: usize = RECORD_BYTES - HEADER_BYTES;
 
-macro_rules! kinds {
-    ($($(#[$doc:meta])* $name:ident = $value:expr,)*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u16)]
-        pub enum Kind {
-            $($(#[$doc])* $name = $value,)*
-        }
-
-        impl Kind {
-            pub const fn from_wire(kind: u16) -> Option<Self> {
-                $(if kind == Self::$name as u16 {
-                    return Some(Self::$name);
-                })*
-                None
-            }
-        }
-    };
-}
-
-kinds! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Kind {
     Task = 1,
     State = 2,
     DispatchBegin = 3,
@@ -105,7 +85,7 @@ impl Kind {
 }
 
 macro_rules! vocabulary {
-    ($($(#[$doc:meta])* $ty:ident { $($name:ident = $value:literal => $text:literal,)* })*) => {$(
+    ($($(#[$doc:meta])* $ty:ident { $($name:ident = $value:literal,)* })*) => {$(
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(u64)]
@@ -114,12 +94,6 @@ macro_rules! vocabulary {
         }
 
         impl $ty {
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$name => $text,)*
-                }
-            }
-
             pub fn from_wire(code: u64) -> Option<Self> {
                 match code {
                     $($value => Some(Self::$name),)*
@@ -133,91 +107,93 @@ macro_rules! vocabulary {
 vocabulary! {
     /// What a bounded numeric join ID names. IDs carry no payload.
     Entity {
-        Request = 1 => "request",
-        Unit = 2 => "unit",
-        Task = 3 => "task",
-        Batch = 4 => "batch",
-        Group = 5 => "group",
-        Sync = 6 => "sync",
-        DurablePrefix = 7 => "durable_prefix",
-        Reply = 8 => "reply",
+        Request = 1,
+        Unit = 2,
+        Task = 3,
+        Batch = 4,
+        Group = 5,
+        Sync = 6,
+        DurablePrefix = 7,
+        Reply = 8,
     }
     Stage {
-        Request = 1 => "request",
-        SdkSubmit = 2 => "sdk_submit",
-        Issue = 3 => "issue",
-        SocketWrite = 4 => "socket_write",
-        SocketRead = 5 => "socket_read",
-        FrontAdmit = 6 => "front_admit",
-        Serve = 7 => "serve",
-        HeadQueue = 8 => "head_queue",
-        HeadRun = 9 => "head_run",
-        Store = 10 => "store",
-        Cut = 11 => "cut",
-        Seal = 12 => "seal",
-        LogIssue = 13 => "log_issue",
-        LogSync = 14 => "log_sync",
-        DurableRelease = 15 => "durable_release",
-        Output = 16 => "output",
-        Receipt = 17 => "receipt",
-        Resolve = 18 => "resolve",
-        Refill = 19 => "refill",
+        Request = 1,
+        SdkSubmit = 2,
+        Issue = 3,
+        SocketWrite = 4,
+        SocketRead = 5,
+        FrontAdmit = 6,
+        Serve = 7,
+        HeadQueue = 8,
+        HeadRun = 9,
+        Store = 10,
+        Cut = 11,
+        Seal = 12,
+        LogIssue = 13,
+        LogSync = 14,
+        DurableRelease = 15,
+        Output = 16,
+        Receipt = 17,
+        Resolve = 18,
+        Refill = 19,
         // A batch from its last staged turn until a sealed journal group takes it.
-        SealWait = 20 => "seal_wait",
+        SealWait = 20,
         // A batch staged before an inline cut, for as long as the cut runs.
-        CutWait = 21 => "cut_wait",
+        CutWait = 21,
         // A sync from its acknowledgement until the Head takes that acknowledgement.
-        ReleaseWait = 22 => "release_wait",
+        ReleaseWait = 22,
     }
     Edge {
-        Point = 0 => "point",
-        Begin = 1 => "begin",
-        End = 2 => "end",
+        Point = 0,
+        Begin = 1,
+        End = 2,
     }
     UnitState {
-        Running = 1 => "running",
-        Runnable = 2 => "runnable",
-        Blocked = 3 => "blocked",
-        Idle = 4 => "idle",
-        Ended = 5 => "ended",
+        Running = 1,
+        Runnable = 2,
+        Blocked = 3,
+        Idle = 4,
+        Ended = 5,
     }
     UnitCause {
-        None = 0 => "",
-        Wake = 1 => "wake",
-        Timer = 2 => "timer",
-        Vacate = 3 => "vacate",
-        Reply = 4 => "reply",
-        Sync = 5 => "sync",
-        Credit = 6 => "credit",
+        None = 0,
+        Wake = 1,
+        Timer = 2,
+        Vacate = 3,
+        Reply = 4,
+        Sync = 5,
+        Credit = 6,
     }
     Counter {
-        Operations = 1 => "operations",
-        Turns = 2 => "turns",
-        Wakes = 3 => "wakes",
-        Frames = 4 => "frames",
-        Bytes = 5 => "bytes",
-        Hashes = 6 => "hashes",
-        Copies = 7 => "copies",
-        Allocs = 8 => "allocs",
-        JournalGroups = 9 => "journal_groups",
-        Syncs = 10 => "syncs",
-        CutEvents = 11 => "cut_events",
+        Operations = 1,
+        Turns = 2,
+        Wakes = 3,
+        Frames = 4,
+        Bytes = 5,
+        Hashes = 6,
+        Copies = 7,
+        Allocs = 8,
+        JournalGroups = 9,
+        Syncs = 10,
+        CutEvents = 11,
     }
     MarkReason {
-        None = 0 => "",
-        Commit = 1 => "commit",
-        Rollback = 2 => "rollback",
-        Refused = 3 => "refused",
-        Abandoned = 4 => "abandoned",
+        None = 0,
+        Commit = 1,
+        Rollback = 2,
+        Refused = 3,
+        Abandoned = 4,
     }
-    /// Why the writer dropped records. `Lost`: both chunks awaited the drain.
-    /// `Omitted`: the record exceeds a chunk, or was emitted while the
-    /// thread's writer was already in use.
-    GapCause {
-        Lost = 1 => "lost",
-        Omitted = 2 => "omitted",
-        Evicted = 3 => "evicted",
-    }
+}
+
+/// Why the writer dropped records. `Lost` means both chunks awaited the drain.
+/// `Omitted` means a record exceeded a chunk or the writer was already in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum GapCause {
+    Lost = 1,
+    Omitted = 2,
+    Evicted = 3,
 }
 
 pub fn payload_bytes(words: usize, bytes: usize) -> Option<usize> {

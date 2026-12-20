@@ -684,7 +684,24 @@ pub fn run_route<E>(
     route(header_payload(&bytes)).map_err(|e| Stop::from(e).into())
 }
 
-pub(super) fn read_block<E>(
+pub(super) fn read_checked_at<E>(
+    bytes: &mut Vec<u8>,
+    tape_id: &[u8; 16],
+    number: u64,
+    mut offset: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+) -> Result<(), ReadError<E>> {
+    read_block(bytes, number, &mut |buf| {
+        let n = read(offset, buf)?;
+        offset += n as u64;
+        Ok(n)
+    })?;
+    check_head(bytes, number)?;
+    check_digest(bytes, tape_id, number)?;
+    Ok(())
+}
+
+fn read_block<E>(
     bytes: &mut Vec<u8>,
     seq: u64,
     read: &mut impl FnMut(&mut [u8]) -> Result<usize, E>,
@@ -710,7 +727,7 @@ pub(super) fn read_block<E>(
     Ok(())
 }
 
-pub(super) fn check_head(bytes: &[u8], seq: u64) -> Result<(), Stop> {
+fn check_head(bytes: &[u8], seq: u64) -> Result<(), Stop> {
     let flags = bytes[0];
     if bytes[1..4] != MAGIC
         || !matches!(flags, 0 | END | TRUNCATED | OPAQUE | PRUNED)
@@ -721,7 +738,7 @@ pub(super) fn check_head(bytes: &[u8], seq: u64) -> Result<(), Stop> {
     Ok(())
 }
 
-pub(super) fn check_digest(bytes: &[u8], id: &[u8; 16], seq: u64) -> Result<(), Stop> {
+fn check_digest(bytes: &[u8], id: &[u8; 16], seq: u64) -> Result<(), Stop> {
     let (body, stored) = bytes.split_at(bytes.len() - BLOCK_CHECK);
     if xxh3(&[id, body]) != u64::from_le_bytes(stored.try_into().unwrap()) {
         return Err(Stop::Damaged(seq));

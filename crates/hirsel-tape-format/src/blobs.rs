@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use super::blocks::{check_digest, check_head, header_payload, read_block, sequence, stream};
+use super::blocks::{header_payload, read_checked_at, sequence, stream};
 use super::{
     BLOB_STREAM, CanonicalValue, Corrupt, Cursor, PAYLOAD_CHUNK, ReadError, Stop, put_bytes,
     put_varint,
@@ -104,14 +104,13 @@ impl BlobEntry {
         let mut loaded: Option<u64> = None;
         for slice in &self.chunks {
             if loaded != Some(slice.block_offset) {
-                let mut off = slice.block_offset;
-                read_block(&mut block_buf, slice.block_number, &mut |buf| {
-                    let n = read(off, buf)?;
-                    off += n as u64;
-                    Ok(n)
-                })?;
-                check_head(&block_buf, slice.block_number)?;
-                check_digest(&block_buf, tape_id, slice.block_number)?;
+                read_checked_at(
+                    &mut block_buf,
+                    tape_id,
+                    slice.block_number,
+                    slice.block_offset,
+                    &mut *read,
+                )?;
                 if stream(&block_buf) != BLOB_STREAM || sequence(&block_buf) != slice.block_seq {
                     return Err(Stop::Damaged(slice.block_number).into());
                 }

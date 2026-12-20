@@ -11,20 +11,6 @@ pub enum ContainerError {
     Format(u32),
 }
 
-impl std::fmt::Display for ContainerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Malformed(what) => write!(f, "not a debug bundle: {what}"),
-            Self::Format(format) => write!(
-                f,
-                "debug bundle format {format}; this compiler reads format {FORMAT}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ContainerError {}
-
 pub fn sections(bytes: &[u8]) -> Result<Vec<(String, &[u8])>, ContainerError> {
     Ok(section_table(&mut &*bytes, bytes.len() as u64)?
         .into_iter()

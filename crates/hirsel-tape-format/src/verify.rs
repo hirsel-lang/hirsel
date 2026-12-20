@@ -221,7 +221,7 @@ pub fn verify<E>(
         let Some(mut blocks) = index.take(*id) else {
             continue;
         };
-        let cut = |kind, frame, cut_streams: &mut BTreeSet<u32>, gaps: &mut Vec<Gap>| {
+        let mut cut = |kind, frame| {
             cut_streams.insert(*id);
             gaps.push(Gap {
                 kind,
@@ -235,7 +235,7 @@ pub fn verify<E>(
             Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
             Err(ReadError::Format(Stop::Damaged(block))) => {
                 violations.push(Violation::DamagedBlock { block });
-                cut(GapKind::Unreadable, 0, &mut cut_streams, &mut gaps);
+                cut(GapKind::Unreadable, 0);
                 continue;
             }
             Err(ReadError::Format(_)) => {
@@ -244,7 +244,7 @@ pub fn verify<E>(
                     stream: *id,
                     frame: 0,
                 });
-                cut(GapKind::Unreadable, 0, &mut cut_streams, &mut gaps);
+                cut(GapKind::Unreadable, 0);
                 continue;
             }
         };
@@ -262,17 +262,20 @@ pub fn verify<E>(
         loop {
             let (flags, payload) = match blocks.next(&mut read) {
                 Ok(Some(block)) => block,
-                Ok(None) => break,
+                Ok(None) => {
+                    if !saw_end {
+                        cut(GapKind::Truncated, at);
+                    }
+                    break;
+                }
                 Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
                 Err(ReadError::Format(Stop::Damaged(block))) => {
                     violations.push(Violation::DamagedBlock { block });
-                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
-                    saw_end = true;
+                    cut(GapKind::Unreadable, at);
                     break;
                 }
                 Err(ReadError::Format(Stop::Truncated | Stop::Missing)) => {
-                    cut(GapKind::Truncated, at, &mut cut_streams, &mut gaps);
-                    saw_end = true;
+                    cut(GapKind::Truncated, at);
                     break;
                 }
                 Err(ReadError::Format(_)) => {
@@ -281,8 +284,7 @@ pub fn verify<E>(
                         stream: *id,
                         frame: at,
                     });
-                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
-                    saw_end = true;
+                    cut(GapKind::Unreadable, at);
                     break;
                 }
             };
@@ -295,8 +297,7 @@ pub fn verify<E>(
                         stream: *id,
                         frame: at + 1,
                     });
-                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
-                    saw_end = true;
+                    cut(GapKind::Unreadable, at);
                     break;
                 }
             };
@@ -486,20 +487,11 @@ pub fn verify<E>(
                             }
                         }
                         child_ends.insert(*id, (at, ending.clone()));
-                        saw_end = true;
-                    }
-                    Frame::End { .. } => {
-                        saw_end = true;
                     }
                     _ => {}
                 }
             }
-            if is_end {
-                saw_end = true;
-            }
-        }
-        if !saw_end {
-            cut(GapKind::Truncated, at, &mut cut_streams, &mut gaps);
+            saw_end |= is_end;
         }
         stream_points.entry(*id).or_default().insert(0);
     }
@@ -631,15 +623,7 @@ pub fn verify<E>(
         }
     }
 
-    let helper_end_parents: BTreeSet<u32> = spawns_by_parent
-        .keys()
-        .chain(helper_end_takes.keys())
-        .copied()
-        .collect();
-    for parent_id in helper_end_parents {
-        let Some(takes) = helper_end_takes.get(&parent_id) else {
-            continue;
-        };
+    for (&parent_id, takes) in &helper_end_takes {
         let parent_name = name_of(parent_id);
         let spawns = spawns_by_parent
             .get(&parent_id)
@@ -670,7 +654,7 @@ pub fn verify<E>(
             });
             continue;
         }
-        if !has_dup && takes.len() == spawns.len() && !spawns.is_empty() {
+        if !has_dup && takes.len() == spawns.len() {
             let mut sorted: Vec<&HelperEndTakeRec> = takes.iter().collect();
             sorted.sort_by_key(|t| t.helper_ord);
             for (sp, take) in spawns.iter().zip(sorted.into_iter()) {
@@ -807,7 +791,7 @@ pub fn verify<E>(
     }
 
     let history_gap = gaps.iter().any(|g| g.stream != BLOB_STREAM);
-    let reg = register_verifier.collect_edges(&stream_names, history_gap);
+    let reg = register_verifier.collect_edges(&name_of, history_gap);
     causal_edges.extend(reg.edges);
     violations.extend(reg.violations.into_iter().map(Violation::RegisterViolation));
     unproven.extend(reg.unproven.into_iter().map(Violation::RegisterViolation));
@@ -928,7 +912,7 @@ pub fn verify<E>(
             };
             vc[b_idx][a_slot] >= a.frame.saturating_add(1)
         };
-        for w in register_verifier.check_linearizability(&stream_names, &happens_before) {
+        for w in register_verifier.check_linearizability(&name_of, &happens_before) {
             violations.push(Violation::RegisterViolation(w));
         }
     }

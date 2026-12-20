@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::blobs::{BlobIndex, BlobKind, SharedPayload, encode_blob_payloads};
-use crate::blocks::{check_digest, check_head, header_payload, read_block, sequence, stream};
+use crate::blocks::{header_payload, read_checked_at, sequence, stream};
 pub use crate::index::index_blob_blocks;
 use crate::{
     Arrival, BLOB_STREAM, Decoder, END, Frame, HelperOutcome, Index, PRUNED, ReadError, Settlement,
@@ -131,17 +131,11 @@ pub fn collect_spool_blob_digests<E>(
     let mut digests = BTreeSet::new();
     let mut decoder = Decoder::default();
     for seq in 0u64.. {
-        match read_block(&mut bytes, seq, &mut |buf| {
-            let n = read(offset, buf)?;
-            offset += n as u64;
-            Ok(n)
-        }) {
-            Ok(()) => {}
+        match read_checked_at(&mut bytes, tape_id, seq, offset, &mut read) {
+            Ok(()) => offset += bytes.len() as u64,
             Err(ReadError::Format(Stop::Missing | Stop::Truncated)) => break,
             Err(other) => return Err(other),
         }
-        check_head(&bytes, seq)?;
-        check_digest(&bytes, tape_id, seq)?;
         if stream(&bytes) != stream_id || sequence(&bytes) != seq {
             return Err(Stop::Damaged(seq).into());
         }
@@ -176,8 +170,17 @@ pub fn collect_reachable_blobs<E>(
     blobs: &BlobIndex,
     roots: &BTreeSet<[u8; 32]>,
     allow_missing: bool,
-    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+    read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
 ) -> Result<BTreeMap<[u8; 32], (BlobKind, Vec<u8>)>, PruneError<E, std::convert::Infallible>> {
+    reachable_blobs(blobs, roots, allow_missing, read)
+}
+
+fn reachable_blobs<E, W>(
+    blobs: &BlobIndex,
+    roots: &BTreeSet<[u8; 32]>,
+    allow_missing: bool,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+) -> Result<BTreeMap<[u8; 32], (BlobKind, Vec<u8>)>, PruneError<E, W>> {
     let mut visited: BTreeSet<[u8; 32]> = roots.clone();
     let mut queue: VecDeque<[u8; 32]> = roots.iter().copied().collect();
     let mut reachable: BTreeMap<[u8; 32], (BlobKind, Vec<u8>)> = BTreeMap::new();
@@ -252,9 +255,6 @@ pub fn prune_tape<E, W>(
 
     let mut drop_set: BTreeSet<u32> = BTreeSet::new();
     for unit in &options.drop_units {
-        if unit == "root" {
-            return Err(PruneError::CannotDropRoot);
-        }
         let Some(&id) = name_to_id.get(unit) else {
             return Err(PruneError::UnknownUnit(unit.clone()));
         };
@@ -308,9 +308,6 @@ pub fn prune_tape<E, W>(
         if drop_set.contains(id) {
             continue;
         }
-        if !matches!(stream_states.get(id), Some(StreamState::Recorded { .. })) {
-            continue;
-        }
         let Some(mut blocks) = index.take(*id) else {
             continue;
         };
@@ -340,30 +337,14 @@ pub fn prune_tape<E, W>(
         }
     }
 
-    let reachable_blobs = collect_reachable_blobs(&blob_index, &root_digests, false, &mut read)
-        .map_err(|err| match err {
-            PruneError::Read(e) => PruneError::Read(e),
-            PruneError::MissingBlob { digest } => PruneError::MissingBlob { digest },
-            PruneError::CannotDropRoot => PruneError::CannotDropRoot,
-            PruneError::UnknownUnit(u) => PruneError::UnknownUnit(u),
-            PruneError::CannotDropOpaque { unit } => PruneError::CannotDropOpaque { unit },
-            PruneError::UnfinishedStream { unit, stream } => {
-                PruneError::UnfinishedStream { unit, stream }
-            }
-            PruneError::CorruptStream { unit, stream } => {
-                PruneError::CorruptStream { unit, stream }
-            }
-            PruneError::Write(never) => match never {},
-        })?;
-
-    let root_locs = raw_locations
-        .get(&0)
-        .ok_or(PruneError::Read(Stop::Missing.into()))?;
-    let (hdr_num, hdr_off) = root_locs[0];
-    let hdr_bytes =
-        Index::read_raw_block(&tape_id, hdr_num, hdr_off, &mut read).map_err(PruneError::Read)?;
-    write(&hdr_bytes).map_err(PruneError::Write)?;
-
+    let reachable_blobs = reachable_blobs(&blob_index, &root_digests, false, &mut read)?;
+    let mut bytes = Vec::new();
+    let mut raw_block = |(number, offset), write: &mut dyn FnMut(&[u8]) -> Result<(), W>| {
+        read_checked_at(&mut bytes, &tape_id, number, offset, &mut read)
+            .map_err(PruneError::Read)?;
+        write(&bytes).map_err(PruneError::Write)
+    };
+    raw_block((0, 0), &mut write)?;
     write_reachable_blobs(&tape_id, &reachable_blobs, &mut write).map_err(PruneError::Write)?;
 
     let mut dropped_units = Vec::new();
@@ -392,10 +373,7 @@ pub fn prune_tape<E, W>(
     for (id, _) in &paths {
         if matches!(stream_states.get(id), Some(StreamState::Opaque { .. })) {
             opaque += 1;
-            let (num, off) = raw_locations[id][0];
-            let block =
-                Index::read_raw_block(&tape_id, num, off, &mut read).map_err(PruneError::Read)?;
-            write(&block).map_err(PruneError::Write)?;
+            raw_block(raw_locations[id][0], &mut write)?;
         }
     }
 
@@ -406,10 +384,8 @@ pub fn prune_tape<E, W>(
             continue;
         }
         kept_recorded += 1;
-        for &(num, off) in &raw_locations[id][usize::from(*id == 0)..] {
-            let block =
-                Index::read_raw_block(&tape_id, num, off, &mut read).map_err(PruneError::Read)?;
-            write(&block).map_err(PruneError::Write)?;
+        for &location in &raw_locations[id][usize::from(*id == 0)..] {
+            raw_block(location, &mut write)?;
         }
     }
 

@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::blobs::{BLOB_CHUNK, BLOB_START, BlobEntry, BlobIndex, BlobKind, BlobSlice};
-use super::blocks::{
-    check_digest, check_head, header_block, header_payload, read_block, sequence, stream,
-};
+use super::blocks::{header_block, header_payload, read_checked_at, sequence, stream};
 use super::{
     BLOB_STREAM, Cursor, Decoder, END, Header, OPAQUE, PAYLOAD_CHUNK, PRUNED, ReadError, Stop,
     TRUNCATED,
@@ -157,12 +155,8 @@ impl Index {
         for number in u64::from(!blobs_only).. {
             let location = Location { number, offset };
             let root_ended = self.streams.get(&0).is_some_and(Stream::is_ended);
-            match read_block(&mut bytes, number, &mut |buf| {
-                let n = read(offset, buf)?;
-                offset += n as u64;
-                Ok(n)
-            }) {
-                Ok(()) => {}
+            match read_checked_at(&mut bytes, &self.tape_id, number, offset, &mut read) {
+                Ok(()) => offset += bytes.len() as u64,
                 Err(ReadError::Format(Stop::Missing)) => break,
                 Err(ReadError::Format(Stop::Truncated)) if !root_ended => {
                     self.partial = true;
@@ -173,8 +167,6 @@ impl Index {
                 }
                 Err(other) => return Err(other),
             }
-            check_head(&bytes, number)?;
-            check_digest(&bytes, &self.tape_id, number)?;
             if root_ended {
                 return Err(Stop::Damaged(number).into());
             }
@@ -401,23 +393,6 @@ impl Index {
         Some(out)
     }
 
-    pub(crate) fn read_raw_block<E>(
-        tape_id: &[u8; 16],
-        number: u64,
-        mut offset: u64,
-        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-    ) -> Result<Vec<u8>, ReadError<E>> {
-        let mut bytes = Vec::new();
-        read_block(&mut bytes, number, &mut |buf| {
-            let n = read(offset, buf)?;
-            offset += n as u64;
-            Ok(n)
-        })?;
-        check_head(&bytes, number)?;
-        check_digest(&bytes, tape_id, number)?;
-        Ok(bytes)
-    }
-
     pub fn paths(&self) -> impl Iterator<Item = (u32, String)> + '_ {
         let mut stack: Vec<_> = self
             .streams
@@ -544,16 +519,10 @@ impl StreamBlocks {
         &mut self,
         location: Location,
         seq: u64,
-        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+        read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
     ) -> Result<(u8, &[u8]), ReadError<E>> {
-        let Location { number, mut offset } = location;
-        read_block(&mut self.bytes, number, &mut |buf| {
-            let n = read(offset, buf)?;
-            offset += n as u64;
-            Ok(n)
-        })?;
-        check_head(&self.bytes, number)?;
-        check_digest(&self.bytes, &self.tape_id, number)?;
+        let Location { number, offset } = location;
+        read_checked_at(&mut self.bytes, &self.tape_id, number, offset, read)?;
         if stream(&self.bytes) != self.id || sequence(&self.bytes) != seq {
             return Err(Stop::Damaged(number).into());
         }

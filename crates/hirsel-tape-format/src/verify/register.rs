@@ -59,15 +59,9 @@ impl PostedRegisterVerifier {
 
     pub(super) fn collect_edges(
         &self,
-        stream_names: &BTreeMap<u32, String>,
+        name_of: &dyn Fn(u32) -> String,
         history_gap: bool,
     ) -> RegisterFindings {
-        let name_of = |s: u32| {
-            stream_names
-                .get(&s)
-                .cloned()
-                .unwrap_or_else(|| format!("stream.{s}"))
-        };
         let mut edges = Vec::new();
         let mut witnesses = Vec::new();
         let mut unproven = Vec::new();
@@ -111,39 +105,28 @@ impl PostedRegisterVerifier {
             }
             last_ver.insert(mono_key, pr.version);
 
+            let unmatched = || RegisterWitness::UnmatchedRead {
+                reader_unit,
+                reader_stream: *reader_stream,
+                frame: *frame_pos,
+                home_stream: pr.home_stream,
+                home_reg_ord: pr.home_reg_ord,
+                version: pr.version,
+                digest: pr.blob_digest,
+            };
+            let reg = (pr.home_stream, pr.home_reg_ord);
             if pr.version == 1 {
-                if let Some(d) = pr.blob_digest {
-                    let reg = (pr.home_stream, pr.home_reg_ord);
-                    if let Some(&prev_d) = v1_digests.get(&reg) {
-                        if prev_d != d {
-                            witnesses.push(RegisterWitness::UnmatchedRead {
-                                reader_unit,
-                                reader_stream: *reader_stream,
-                                frame: *frame_pos,
-                                home_stream: pr.home_stream,
-                                home_reg_ord: pr.home_reg_ord,
-                                version: pr.version,
-                                digest: pr.blob_digest,
-                            });
-                        }
-                    } else {
-                        v1_digests.insert(reg, d);
-                    }
+                if let Some(digest) = pr.blob_digest
+                    && *v1_digests.entry(reg).or_insert(digest) != digest
+                {
+                    witnesses.push(unmatched());
                 }
             } else if let Some(&(pub_stream, pub_frame, pub_digest)) =
                 self.publishes
                     .get(&(pr.home_stream, pr.home_reg_ord, pr.version))
             {
                 if pr.blob_digest.is_some_and(|d| d != pub_digest) {
-                    witnesses.push(RegisterWitness::UnmatchedRead {
-                        reader_unit,
-                        reader_stream: *reader_stream,
-                        frame: *frame_pos,
-                        home_stream: pr.home_stream,
-                        home_reg_ord: pr.home_reg_ord,
-                        version: pr.version,
-                        digest: pr.blob_digest,
-                    });
+                    witnesses.push(unmatched());
                 } else {
                     edges.push(CausalEdge {
                         from: FramePos {
@@ -157,22 +140,11 @@ impl PostedRegisterVerifier {
                         kind: "posted_read",
                     });
                 }
-            } else {
+            } else if history_gap {
                 // The publication may sit in a unit whose history is missing.
-                let witness = RegisterWitness::UnmatchedRead {
-                    reader_unit,
-                    reader_stream: *reader_stream,
-                    frame: *frame_pos,
-                    home_stream: pr.home_stream,
-                    home_reg_ord: pr.home_reg_ord,
-                    version: pr.version,
-                    digest: pr.blob_digest,
-                };
-                if history_gap {
-                    unproven.push(witness);
-                } else {
-                    witnesses.push(witness);
-                }
+                unproven.push(unmatched());
+            } else {
+                witnesses.push(unmatched());
             }
         }
 
@@ -185,15 +157,9 @@ impl PostedRegisterVerifier {
 
     pub(super) fn check_linearizability(
         &self,
-        stream_names: &BTreeMap<u32, String>,
+        name_of: &dyn Fn(u32) -> String,
         happens_before: &dyn Fn(FramePos, FramePos) -> bool,
     ) -> Vec<RegisterWitness> {
-        let name_of = |s: u32| {
-            stream_names
-                .get(&s)
-                .cloned()
-                .unwrap_or_else(|| format!("stream.{s}"))
-        };
         let mut witnesses = Vec::new();
         for (reader_stream, read_frame, pr) in &self.reads {
             let Some(pubs) = self
