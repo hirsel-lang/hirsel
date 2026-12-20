@@ -38,11 +38,103 @@ fn worker_report() -> u64 noalloc {
     unlock(registry)
     let mut record = c.pthread_getspecific(key)
     if record == 0 {
-        record = block(0, 0, 32, 8, 0)
-        rt.zero(record, 32)
+        record = block(0, 0, 48, 8, 0)
+        rt.zero(record, 48)
         if c.pthread_setspecific(key, record) != 0i32 { stop(102) }
     }
     record
+}
+
+struct Observation {
+    mutex: u64,
+    live: u64,
+    peak: u64,
+    phase_peak: u64,
+    phases: u64,
+    ended: u64,
+    mode: u64,
+    bound: u64,
+    spawns: u64,
+    marks: u64
+}
+
+@private_kernel
+fn begin_observation(ctx: u64) noalloc {
+    let p = pages(bytes[Observation])
+    rt.store64(ctx + 560, p)
+    let key = rt.stack_alloc(32, 8)
+    rt.store64(key + 0, 0x4c5f4c4553524948)
+    rt.store64(key + 8, 0x435f4c414349474f)
+    rt.store64(key + 16, 0x414d5f4547524148)
+    rt.store64(key + 24, 0x4b52)
+    let value = c.getenv(key)
+    if value != 0 {
+        let obs = rt.borrow_mut(Observation, p)
+        if rt.load8(value) == 109 && rt.load8(value + 1) == 97 && rt.load8(value + 2) == 105 && rt.load8(value + 3) == 110 && rt.load8(value + 4) == 0 {
+            obs.mode = 1
+            rt.store64(ctx + 584, 1)
+        } else if parse_worker_number(value, p + rt.offset_of(Observation, bound)) {
+            obs.mode = 2
+        } else { obs.mode = 3 }
+    }
+}
+
+@private_kernel
+fn observe_spawn(ctx: u64, child: u64, n: u64) noalloc {
+    let p = rt.load64(ctx + 560)
+    rt.store64(child + 560, p)
+    let obs = rt.borrow(Observation, p)
+    if obs.mode == 2 && obs.bound == n {
+        let prior = rt.atomic_fetch_add64(p + rt.offset_of(Observation, spawns), 1, AcqRel)
+        if prior == 0 { rt.store64(child + 584, 1) }
+    }
+}
+
+@private_kernel
+fn observe_cancel(ctx: u64) noalloc {
+    if rt.load64(ctx + 584) != 0 {
+        let p = rt.load64(ctx + 560)
+        let prior = rt.atomic_fetch_add64(p + rt.offset_of(Observation, marks), 1, AcqRel)
+        if prior == 0 {
+            let name = rt.stack_alloc(16, 8)
+            rt.store64(name + 0, 0x6269726373627573)
+            rt.store64(name + 8, 0x6465)
+            hirsel_core_memory_checkpoint(name, 10)
+        }
+    }
+}
+
+@private_kernel
+fn marks_valid(ctx: u64) -> bool noalloc {
+    let obs = rt.borrow(Observation, rt.load64(ctx + 560))
+    obs.mode == 0 || (obs.marks == 1 && (obs.mode == 1 || (obs.mode == 2 && obs.spawns == 1)))
+}
+
+// A block can outlive its allocating task and can be dropped on a different worker.
+@private_kernel
+fn retain_block(p: u64, n: u64) noalloc {
+    if p != 0 && n != 0 {
+        lock(p)
+        let obs = rt.borrow_mut(Observation, p)
+        if n > 0xffffffffffffffff - obs.live { stop(102) }
+        obs.live = obs.live + n
+        if obs.live > obs.peak { obs.peak = obs.live }
+        if obs.live > obs.phase_peak { obs.phase_peak = obs.live }
+        unlock(p)
+    }
+}
+
+@private_kernel
+fn release_block(p: u64, n: u64) noalloc {
+    if p != 0 && n != 0 {
+        lock(p)
+        let obs = rt.borrow_mut(Observation, p)
+        if n > obs.live { stop(102) }
+        obs.live = obs.live - n
+        let last = obs.ended != 0 && obs.live == 0
+        unlock(p)
+        if last { unmap(p, bytes[Observation]) }
+    }
 }
 
 @private_kernel
@@ -55,7 +147,10 @@ fn sample_charge(ctx: u64, amount: u64) noalloc {
 pub fn hirsel_core_observe_charge() noalloc {
     let ctx = rt.tls_get()
     if ctx != 0 && (ctx & 1) == 0 && rt.load64(ctx + 344) == ctx {
+        let payer = rt.load64(ctx + 408)
+        lock(payer + 32)
         sample_charge(ctx, root_charge(ctx))
+        unlock(payer + 32)
     }
 }
 
@@ -92,31 +187,62 @@ fn reservations(buf: u64, current: u64, peak: u64) noalloc {
 }
 
 @private_kernel
+fn retained(buf: u64, live: u64, peak: u64) noalloc {
+    literal(buf, 0x6e6961746572222c, 8)
+    literal(buf, 0x73657479625f6465, 8)
+    literal(buf, 0x3a22, 2)
+    digits(buf, live, 10)
+    literal(buf, 0x725f6b616570222c, 8)
+    literal(buf, 0x5f64656e69617465, 8)
+    literal(buf, 0x3a227365747962, 7)
+    digits(buf, peak, 10)
+}
+
+@private_kernel
 pub fn hirsel_core_memory_checkpoint(name: u64, len: u64) noalloc {
     let ctx = rt.tls_get()
-    if ctx != 0 && (ctx & 1) == 0 && rt.load64(ctx + 344) == ctx {
-        hirsel_core_observe_charge()
-        if rt.load64(ctx + 560) == 0 { rt.store64(ctx + 560, new_text()) }
-        let buf = rt.load64(ctx + 560)
+    if ctx != 0 && (ctx & 1) == 0 {
+        let root = rt.load64(ctx + 344)
+        let payer = rt.load64(root + 408)
+        let p = rt.load64(root + 560)
+        lock(payer + 32)
+        lock(p)
+        let obs = rt.borrow_mut(Observation, p)
+        if obs.phases == 0 { obs.phases = new_text() }
+        let buf = obs.phases
         if rt.load64(buf + 8) != 0 { literal(buf, 44, 1) }
         literal(buf, 0x3a22656d616e227b, 8)
         phase_label(buf, name, len)
-        let current = root_charge(ctx)
-        reservations(buf, current, rt.load64(ctx + 552))
+        let current = root_charge(root)
+        sample_charge(root, current)
+        reservations(buf, current, rt.load64(root + 552))
+        retained(buf, obs.live, obs.phase_peak)
         literal(buf, 125, 1)
-        rt.store64(ctx + 552, current)
+        rt.store64(root + 552, current)
+        obs.phase_peak = obs.live
+        unlock(p)
+        unlock(payer + 32)
     }
 }
 
 @private_kernel
-fn save_report(peak: u64, current: u64, phases: u64) noalloc {
+fn save_report(ctx: u64) noalloc {
     let record = worker_report()
     if rt.load64(record) != 0 { free_text(rt.load64(record)) }
     if rt.load64(record + 24) != 0 { free_text(rt.load64(record + 24)) }
+    let p = rt.load64(ctx + 560)
+    lock(p)
+    let obs = rt.borrow_mut(Observation, p)
     rt.store64(record, 0)
-    rt.store64(record + 8, peak)
-    rt.store64(record + 16, current)
-    rt.store64(record + 24, phases)
+    rt.store64(record + 8, rt.load64(ctx + 544))
+    rt.store64(record + 16, root_charge(ctx))
+    rt.store64(record + 24, obs.phases)
+    rt.store64(record + 32, obs.live)
+    rt.store64(record + 40, obs.peak)
+    obs.ended = 1
+    let last = obs.live == 0
+    unlock(p)
+    if last { unmap(p, bytes[Observation]) }
 }
 
 @private_kernel
@@ -139,6 +265,7 @@ fn finish_report(record: u64) noalloc {
     literal(buf, 0x3a227365747962, 7)
     digits(buf, peak, 10)
     reservations(buf, current, peak)
+    retained(buf, rt.load64(record + 32), rt.load64(record + 40))
     literal(buf, 0x736573616870222c, 8)
     literal(buf, 0x5b3a22, 3)
     if phases != 0 {
@@ -160,4 +287,25 @@ pub fn hirsel_core_memory_report(len: u64) -> u64 noalloc {
     let buf = rt.load64(record)
     rt.store64(len, rt.load64(buf + 8))
     rt.load64(buf)
+}
+
+@private_kernel
+pub fn hirsel_core_write_memory_report(path: u64) -> u8 noalloc {
+    let len = rt.stack_alloc(8, 8)
+    let data = hirsel_core_memory_report(len)
+    let size = rt.load64(len)
+    let fd = c.open(path, memory_report_flags(), 384u32)
+    let mut status = 105u8
+    if fd >= 0i32 {
+        let mut done = 0
+        let mut ok = true
+        while ok && done < size {
+            let wrote = c.write(fd, data + done, size - done)
+            if wrote > 0i64 { done = done + rt.u64(wrote) }
+            else { ok = wrote == -1i64 && rt.errno() == 4 }
+        }
+        let closed = c.close(fd)
+        if ok && closed == 0i32 { status = 0u8 }
+    }
+    status
 }
