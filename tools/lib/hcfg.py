@@ -154,7 +154,7 @@ def workspace(directory, members):
         'pkg_v1.Workspace(members: ' + json.dumps(list(members), ensure_ascii=False) + ')\n')
 
 
-def path_closure(roots, siblings, compiler=None):
+def path_closure(roots, siblings, compiler=None, *, include_tests=False):
     """Map workspace member names to source directories: `roots` plus every package their
     `Path` dependencies reach. A dependency path resolves against its dependent's member name,
     and a member that is not a root is read from `siblings / name`."""
@@ -162,7 +162,13 @@ def path_closure(roots, siblings, compiler=None):
     pending = list(sources)
     while pending:
         member = pending.pop()
-        for _, dep in read(sources[member] / 'hirsel.hcfg', 'pkg_v1.Package', compiler)['dependencies']:
+        manifest = read(sources[member] / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+        dependencies = list(manifest['dependencies'])
+        if include_tests:
+            tests = option(manifest['tests']) or {}
+            if tests.get('dependencies'):
+                dependencies.extend(option(tests['dependencies']) or [])
+        for _, dep in dependencies:
             if dep['case'] != 'Path':
                 continue
             name = os.path.normpath(os.path.join(member, dep['fields']['path']))

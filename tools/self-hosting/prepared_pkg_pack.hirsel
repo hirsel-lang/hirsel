@@ -224,10 +224,78 @@ fn pack_error(status: u8, exit_class: String, code: String, message: String, jso
     render.Output(status: status, out: take out, err: "")
 }
 
-// Compiler libraries already declare installed bindings. Check the exact encoded
-// sources against the dependency archives supplied by the build action.
+fn encode_installed_driver(
+    take base: Bytes,
+    header: check.InstalledDriver,
+) -> Result[(Bytes, Inline[u8, 32]), String] {
+    if base[0] != 7 {
+        return Error("unsupported installed driver declarations")
+    }
+    let mut data = take base
+    data[0] = 8
+    pkg_archive_core.write_text(mut data, header.alias)
+    pkg_archive_core.write_frame(mut data, [0u8, 0u8, 0u8, 0u8])
+    pkg_archive_core.write_uleb(mut data, 1)
+    pkg_archive_core.write_text(mut data, header.key)
+    pkg_archive_core.write_uleb(mut data, 1)
+    pkg_archive_core.write_module(mut data, header.producer)
+    pkg_archive_core.write_uleb(mut data, 1)
+    pkg_archive_core.write_text(mut data, header.provider)
+    pkg_archive_core.write_uleb(mut data, header.version)
+    pkg_archive_core.write_uleb(mut data, list.len(header.references))
+    for (name, path) in header.references {
+        pkg_archive_core.write_text(mut data, name)
+        pkg_archive_core.write_module(mut data, path)
+    }
+    pkg_archive_core.write_uleb(mut data, list.len(header.exports))
+    for (name, module, function) in header.exports {
+        pkg_archive_core.write_text(mut data, name)
+        pkg_archive_core.write_uleb(mut data, 1)
+        pkg_archive_core.write_module(mut data, module)
+        pkg_archive_core.write_text(mut data, function)
+    }
+    let root = pkg_archive_core.library_root_digest(data)
+    let _ = pkg_archive_core.decode_entry(data, root, true)?
+    Ok((take data, root))
+}
+
+// Build in an isolated source directory. Use exactly the lock inventory,
+// checked archives and vendored published closure supplied by the action.
 pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits {
-    let discovered = dep_edit_cli.ops_discover_at(d, map.new(), "", false)?
+    let original = read_regular_bounded(
+        d,
+        "hirsel.hcfg",
+        "hirsel.hcfg",
+        source.hcfg.limits().bytes,
+    )?
+    let (take edited, take closed, take header) = dep_edit_cli.installed_manifest(name, original)?
+    let mut example: Map[String, Bytes] = map.new()
+    let path = "closed-example/hirsel.hcfg"
+    let raw = read_optional_regular(d, path, source.hcfg.limits().bytes)?
+    if option.is_some(view header) {
+        let Some(_) = view raw else {
+            return Error(
+                "\(name)@1 is a driver; pass --closed-example DIR, its author's closed example client",
+            )
+        }
+        let example_ws = dep_edit_cli.ops_discover_at(d, map.new(), "closed-example", false)?
+        if example_ws.is_workspace || list.len(example_ws.members) != 1 {
+            return Error("expected a standalone example")
+        }
+        for (file, _) in example_ws.members[0].sources {
+            let full = "closed-example/\(file)"
+            map.insert(
+                mut example,
+                clone(file),
+                read_regular_bounded(d, full, full, CONTENT_LIMIT)?,
+            )
+        }
+    } else if option.is_some(view raw) {
+        return Error("closed example provided for a non-driver")
+    }
+    let mut overrides: Map[String, Bytes] = map.new()
+    map.insert(mut overrides, "hirsel.hcfg", clone(closed))
+    let discovered = dep_edit_cli.ops_discover_at(d, overrides, "", false)?
     if discovered.is_workspace || list.len(discovered.members) != 1 {
         return Error("expected a standalone toolchain package")
     }
@@ -240,42 +308,71 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
         || pkg.has_foreign {
         return Error("expected a standalone toolchain library \(name)@1")
     }
-    for dep in pkg.deps {
-        if dep.kind != DEP_TOOLCHAIN {
-            return Error("\(pkg.id): expected an installed toolchain binding for \(dep.alias)")
-        }
-    }
     let mut capture: Bytes = []
-    driver.record(mut capture, "hirsel.hcfg", discovered.root_bytes)
+    driver.record(mut capture, "hirsel.hcfg", closed)
+    let mut contents: Map[String, Bytes] = map.new()
+    let lock = dep_edit_cli.production_lock(d, discovered, None)?
     if !list.is_empty(pkg.deps) {
-        let lock = dep_edit_cli.production_lock(d, discovered, None)?
         driver.record(mut capture, "hirsel.lock", lock)
     }
     let mut issue: Option[check.ManifestIssue] = None
     let plan = check.capture_located(capture, ".", false, true, true, false, true, mut issue)?
-    let mut contents: Map[String, Bytes] = map.new()
-    for dep in plan.archives {
-        driver.capture_toolchain(Ok(d), dep.id, mut capture, mut contents) ?=> |o| clone(o.err)
+    for row in parse_lock_rows(clone(lock))? {
+        if row.kind == LOCK_TOOLCHAIN && row.id != "std@1" {
+            driver.capture_toolchain(Ok(d), row.id, mut capture, mut contents) ?=> |o| clone(o.err)
+        }
     }
-    let (take encoded, root) = pub_encode_v7_content(d, ws, pkg, map.new(), map.new(), false, true)?
+    let mut entries: List[(Inline[u8, 32], Bytes)] = []
+    let mut meta: List[(String, String, Inline[u8, 32])] = []
+    let mut seen: Map[String, bool] = map.new()
+    pack_collect_published_closure(
+        d,
+        ws,
+        [0u64],
+        map.new(),
+        Some("vendor"),
+        None,
+        mut entries,
+        mut meta,
+        mut seen,
+    )?
+    for (pin, data) in entries {
+        map.insert(mut contents, "@store/\(hex_of(pin))", clone(data))
+    }
+    let mut keys: List[String] = []
+    for (key, _) in contents {
+        list.push(mut keys, clone(key))
+    }
+    list.sort_ordered(mut keys)
+    for key in keys {
+        let Some(take data) = map.remove(mut contents, key) else {
+            return Error("missing verified content")
+        }
+        driver.record(mut capture, key, data)
+    }
+    let (take base, digest) = pub_encode_v7_content(d, ws, pkg, map.new(), map.new(), false, true)?
+    let (take encoded, root) = if let Some(h) = view header {
+        encode_installed_driver(take base, h)?
+    } else {
+        (take base, digest)
+    }
     for file in content_sources(encoded)? {
         driver.record(mut capture, file.path, file.body)
     }
     let library = driver.standard(t, plan.standard) ?=> |o| clone(o.err)
-    let mut cache = driver_call.watch_check_cache()
-    let outcome = driver_call.compile_package(
-        t,
-        mut cache,
-        ".",
-        capture,
-        library,
-        driver_call.CheckMember,
-    )
-    let result = driver.check_output(take outcome, false)
-    if result.status != 0 {
-        return Error(clone(result.err))
+    driver_call.check_installed(capture, library, original, header, raw, example)?
+    list.push(mut entries, (root, take encoded))
+    let archive = pkg_archive_core.encode_library_archive(root, take entries, None)
+    let verified = pkg_archive_core.verify_installed_archive(archive, ARCHIVE_LIMIT, PACKAGE_LIMIT)?
+    for (pin, content) in verified.entries {
+        if pkg_archive_core.digest_eq(pin, verified.head) && content.id != pkg.id {
+            return Error("expected \(pkg.id), found \(content.id)")
+        }
     }
-    let archive = pkg_archive_core.encode_installed_library(name, root, take encoded)?
+    if edited != original {
+        atomic_write_rel(d, "", "hirsel.hcfg", take edited)?
+    }
+    atomic_write_rel(d, "", "hirsel.lock", take lock)?
     atomic_write_rel(d, "", "\(name)-1.hpkg", take archive)
 }
 

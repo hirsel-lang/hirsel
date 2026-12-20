@@ -19,8 +19,7 @@ def release_product(reads):
 
 def toolchain_package(reads, package, packages):
     """The archive name of toolchain package `package` and the toolchain
-    packages its manifest binds, as their action's inputs. A pinned published
-    binding is no input: the compiler embeds its vendored copy."""
+    packages its manifest binds. Published pins resolve from core/vendor."""
     path = reads.root / "core/programs" / package / "hirsel.hcfg"
     reads.bytes(path)
     manifest = hcfg.read(path, "pkg_v1.Package")
@@ -339,7 +338,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     helper_packages = {helper.get('package', 'platform') for helper in helpers}
     helper_packages.update(member for helper in helpers
                            for member in helper.get('source_workspace', []))
-    helper_patterns = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
+    helper_patterns = ["core/vendor/**", "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     helper_patterns.extend(f"core/programs/{package}/**/{file}" for package in sorted(helper_packages)
                            for file in ("*.hirsel", "hirsel.hcfg"))
     helper_patterns.extend(f"core/{helper['source_package']}/{file}" for helper in helpers
@@ -428,7 +427,6 @@ def distribution_gates(out, call, Raw, reads, slots):
     for name in ("hirsel-toolchain", "hirsel-toolchain-dist", "hirsel-toolchain-linux-dist"):
         helpers = "toolchain-helpers" if name == "hirsel-toolchain" else f"{name}-helpers"
         out.append("\n" + call("hirsel_toolchain_helpers", name=helpers, base=f"//:{name}-base",
-                                distribution=name.endswith("-dist"),
                                 toolchain_packages="//:toolchain-packages",
                                 platform_sources=platform_sources,
                                 explain_sources=explain_sources))

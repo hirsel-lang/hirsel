@@ -220,7 +220,8 @@ class ToolchainActions(unittest.TestCase):
                 for label in actions:
                     self.assertIn(f'//tools/buck2:{profile}#', label)
                 images, = [row['cmd'] for row in actions.values() if row['category'] == 'toolchain_images']
-                self.assertIn('"$root/hirsel" toolchain-images "$root"', images)
+                self.assertIn('cp "$packages"/*.hpkg "$root/core-packages/"', images)
+                self.assertNotIn('toolchain-images', images)
                 self.assertIn('__hirsel-toolchain-base__', images)
                 self.assertIn('__toolchain-packages__', images)
                 assembly = self.actions(profile, '"//:hirsel-toolchain"')

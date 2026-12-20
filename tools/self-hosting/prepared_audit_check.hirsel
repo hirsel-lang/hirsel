@@ -301,3 +301,223 @@ pub fn audit_member_graph(
     }
     Ok(AuditCheckOutput(cards: take cards, violations: take violations))
 }
+
+// A sibling now binds an installed archive. Check the original Path ceiling
+// against the resolved package, with the original manifest span for diagnostics.
+pub fn installed_ceilings(mut input: MemberInput, original: Bytes) -> Result[(), String] {
+    let mut issue: Option[ManifestIssue] = None
+    let row = local_member(".", clone(original), false, false, true, [], mut issue)?
+    let selected: u64 = int.widen(input.selected)
+    if row.id != input.packages[selected].id {
+        return Error("staged package identity changed")
+    }
+    for edge in row.edges {
+        if edge.kind != EDGE_PATH {
+            continue
+        }
+        let mut matched = false
+        for binding in input.packages[selected].aliases {
+            let k: u64 = int.widen(binding.package)
+            if binding.alias == edge.alias && input.packages[k].id == edge.id {
+                matched = true
+                input.authority[k] = Some(edge.auth)
+                list.push(
+                    mut input.ceilings,
+                    DependencyCeiling(
+                        manifest: "hirsel.hcfg",
+                        alias: clone(edge.alias),
+                        target: binding.package,
+                        allowed: edge.auth,
+                        span: edge.auth_span,
+                    ),
+                )
+            }
+        }
+        if !matched {
+            return Error("missing staged binding \(edge.alias)")
+        }
+    }
+    Ok(())
+}
+
+// Installation checks the library, including the bodies of programs whose
+// entry grants are supplied only by the eventual host.
+pub fn installed_library_entry(
+    input: MemberInput,
+    m: source.syntax.Module,
+) -> Result[MemberEntry, String] {
+    check_frozen_std(input, m)?
+    Ok(eval_library_entry(input))
+}
+
+pub type InstalledDriver {
+    alias: String,
+    key: String,
+    producer: List[String],
+    provider: String,
+    version: u64,
+    references: List[(String, List[String])],
+    exports: List[(String, List[String], String)],
+}
+
+fn required_option(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    name: String,
+) -> Result[source.hcfg.NodeId, String] {
+    let Some(value) = cfg_option(doc, node, name)? else {
+        return Error("missing \(name)")
+    }
+    Ok(value)
+}
+
+pub fn installed_driver(raw: Bytes, alias: String) -> Result[InstalledDriver, String] {
+    let doc = cfg_document(clone(raw), "Package", [])?
+    let program = required_option(doc, source.hcfg.root(), "program")?
+    cfg_fields(doc, program, ["entry", "protocol", "exports"])?
+    let entry = required_option(doc, program, "entry")?
+    let protocol = required_option(doc, program, "protocol")?
+    if !cfg_is(doc, entry, source.hcfg.CALL, "Hosted")
+        || !cfg_is(doc, protocol, source.hcfg.CALL, "Protocol") {
+        return Error("expected hosted toolchain driver")
+    }
+    cfg_fields(doc, entry, ["key", "produce"])?
+    cfg_fields(doc, protocol, ["provider", "version", "references"])?
+    let key = cfg_text(doc, cfg_get(doc, entry, "key")?)?
+    let producer = member_module(cfg_text(doc, required_option(doc, entry, "produce")?)?)?
+    let provider = cfg_text(doc, cfg_get(doc, protocol, "provider")?)?
+    let version = cfg_uint(doc, cfg_get(doc, protocol, "version")?, source.number.U32)?
+    let mut references: List[(String, List[String])] = []
+    for (name, value) in cfg_pairs_of(doc, cfg_get(doc, protocol, "references")?, "references")? {
+        let path = member_module(cfg_text(doc, value)?)?
+        if string.is_empty(name) || list.len(path) < 2 || path[0] != alias {
+            return Error("expected a client protocol reference")
+        }
+        list.push(mut references, (clone(name), take path))
+    }
+    list.sort_stable(
+        mut references,
+        scoped fn(a: (String, List[String]), b: (String, List[String])) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut exports: List[(String, List[String], String)] = []
+    let mut primary = false
+    check_exports(doc, program)?
+    for (name, value) in cfg_pairs_of(doc, required_option(doc, program, "exports")?, "exports")? {
+        cfg_fields(doc, value, ["role", "module", "function"])?
+        if name == "main" || !cfg_is(doc, cfg_get(doc, value, "role")?, source.hcfg.NAME, "Host") {
+            return Error("expected a host export")
+        }
+        let module = member_module(cfg_text(doc, required_option(doc, value, "module")?)?)?
+        let function = cfg_text(doc, cfg_get(doc, value, "function")?)?
+        if name == key {
+            primary = true
+        }
+        list.push(mut exports, (clone(name), take module, take function))
+    }
+    list.sort_stable(
+        mut exports,
+        scoped fn(a: (String, List[String], String), b: (String, List[String], String)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    if !primary || list.len(producer) < 2 || producer[0] != alias || version == 0 {
+        return Error("invalid hosted entry or driver protocol")
+    }
+    Ok(InstalledDriver(
+        alias: clone(alias),
+        key: take key,
+        producer: take producer,
+        provider: take provider,
+        version: version,
+        references: take references,
+        exports: take exports,
+    ))
+}
+
+// The hosted program is encoded separately in the driver extension. The
+// standalone library checker must see neither an open alias nor a process.
+pub fn driver_library_manifest(raw: Bytes) -> Result[Bytes, String] {
+    let doc = cfg_document(clone(raw), "Package", [])?
+    let field = cfg_get(doc, source.hcfg.root(), "program")?
+    let span = source.hcfg.node(doc, field).span
+    let mut out = clone(list.slice(raw, 0, int.widen(span.start)))
+    list.append(mut out, string.as_bytes("None"))
+    list.append(mut out, list.slice(raw, source.lex.end(span), list.len(raw)))
+    Ok(take out)
+}
+
+pub fn bind_example(
+    mut input: MemberInput,
+    header: InstalledDriver,
+    raw: Bytes,
+    files: Map[String, Bytes],
+) -> Result[(), String] {
+    let mut issue: Option[ManifestIssue] = None
+    let row = local_member(".", clone(raw), false, false, true, [], mut issue)?
+    let doc = cfg_document(clone(raw), "Package", [])?
+    let program = required_option(doc, source.hcfg.root(), "program")?
+    let driver = required_option(doc, program, "driver")?
+    let name = cfg_text(doc, cfg_get(doc, driver, "package")?)?
+    let major = cfg_uint(doc, cfg_get(doc, driver, "major")?, source.number.U32)?
+    let selected: u64 = int.widen(input.selected)
+    if !cfg_is(doc, driver, source.hcfg.CALL, "Toolchain")
+        || "\(name)@\(major)" != input.packages[selected].id {
+        return Error("the closed example must select the installed driver")
+    }
+    let _ = dependency_authority(doc, cfg_get(doc, driver, "authority")?)?
+    let mut client = audit_package(row.id)?
+    for pkg in input.packages {
+        if row.id == pkg.id {
+            return Error("duplicate example identity")
+        }
+    }
+    for edge in row.edges {
+        if edge.kind != EDGE_TOOLCHAIN {
+            return Error("expected a closed toolchain example")
+        }
+        let mut found = false
+        for binding in input.packages[selected].aliases {
+            if input.packages[int.widen(binding.package)].id == edge.id {
+                list.push(
+                    mut client.aliases,
+                    source.syntax.Binding(alias: clone(edge.alias), package: binding.package),
+                )
+                found = true
+            }
+        }
+        if !found {
+            return Error("missing example dependency \(edge.id)")
+        }
+    }
+    let index: u32 = int.narrow(list.len(input.packages))
+    list.push(
+        mut input.packages[selected].aliases,
+        source.syntax.Binding(alias: clone(header.alias), package: index),
+    )
+    list.push(mut input.packages, take client)
+    list.push(mut input.authority, None)
+    list.push(mut input.comptime, row.comptime)
+    list.push(mut input.stated_loops, row.stated_loops)
+    for bound in row.bounds {
+        list.push(mut input.bounds, (index, clone(bound)))
+    }
+    for (path, module) in row.sources {
+        let Some(data) = map.get(files, path) else {
+            return Error("missing example source \(path)")
+        }
+        list.push(
+            mut input.units,
+            source.syntax.Unit(
+                name: "closed-example/\(path)",
+                package: index,
+                module: clone(module),
+                start: list.len(input.text),
+                len: list.len(data),
+            ),
+        )
+        list.append(mut input.text, data)
+    }
+    Ok(())
+}

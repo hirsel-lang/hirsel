@@ -59,11 +59,9 @@ def _stage_explain_package(compiler, core_root, work):
     (gen_ws / 'gen/hirsel.hcfg').write_text(_EXPLAIN_GENERATOR_MANIFEST, encoding='utf-8')
     (gen_ws / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["core_diag", "gen"])\n', encoding='utf-8')
     (gen_ws / 'hirsel.lock').write_text(_EXPLAIN_GENERATOR_LOCK, encoding='utf-8')
-    gen_dir = work / 'explain-gen-bin'
-    gen_dir.mkdir(parents=True)
-    gen_bin = gen_dir / 'generator'
-    subprocess.run([compiler, 'build', gen_ws / 'gen', '--no-debug-bundle', '--frozen', '-o', gen_bin],
-                   stdout=subprocess.DEVNULL, check=True)
+    gen_bin = gen_ws / 'generator'
+    subprocess.run([compiler.absolute(), 'build', 'gen', '--backend', 'direct', '--frozen', '-o', 'generator'],
+                   cwd=gen_ws, stdout=subprocess.DEVNULL, check=True)
     # Materialize the generator's exact inputs as regular files so Hirsel's
     # ReadOnlyDir(".") (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) accepts symlinked
     # Buck source trees as well as full checkouts.
@@ -77,7 +75,6 @@ def _stage_explain_package(compiler, core_root, work):
     proc = subprocess.run([gen_bin], cwd=inputs_dir, env={}, capture_output=True)
     shutil.rmtree(inputs_dir)
     shutil.rmtree(gen_ws)
-    shutil.rmtree(gen_dir)
     if proc.returncode != 0 or proc.stderr:
         detail = proc.stderr.decode('utf-8', errors='replace').strip()
         raise ValueError(f'explain diagnostic generator failed ({proc.returncode}): {detail}')
@@ -97,72 +94,35 @@ def _stage_explain_package(compiler, core_root, work):
     return explain_ws / 'explain'
 
 
-def place(compiler, source, destination, libraries=None, closed_example=None, left_out=None):
-    """Stage `source` at `destination` as its installed manifest. A driver's
-    `closed_example` binds its Open client for the staging check only: it is
-    no binding of the staged manifest, and its source `left_out` of `source`
-    is no file of the staged package."""
-    package = hcfg.read(source / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
-    ignore = None
-    if left_out is not None:
-        ignore = lambda directory, names: [
-            name for name in names if (Path(directory) / name).resolve() == left_out.resolve()]
-    shutil.copytree(source, destination, dirs_exist_ok=True, ignore=ignore)
-    compiler_rel = _COMPILER_TOOLCHAIN_SOURCES.get(source.name)
-    if compiler_rel is not None and not any(destination.glob('*.hirsel')):
-        repo_root = source.resolve().parents[2]
-        compiler_dir = repo_root / compiler_rel
-        for rel_file, _ in package['sources']:
-            dst_file = destination / rel_file
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(compiler_dir / rel_file, dst_file)
-    manifest = destination / 'hirsel.hcfg'
-    stage = [compiler, '--stage-toolchain-package', destination]
-    if libraries is not None:
-        stage.append(libraries)
-    if closed_example is not None:
-        stage += ['--closed-example', closed_example]
-    edited = subprocess.check_output(stage)
-    # A Buck action's staged source files can have read-only permissions.
-    with tempfile.NamedTemporaryFile(dir=destination, delete=False) as output:
-        output.write(edited)
-    Path(output.name).replace(manifest)
-    return package['name'], package['version'].split('.')[0]
-
-
 def stage_helper(compiler, sources, work, package, members, source_package):
-    if source_package is not None:
-        if source_package == 'hosts/explain':
-            staged = _stage_explain_package(compiler, sources.parent, work)
-        else:
-            staged = work / source_package
-            shutil.copytree(sources.parent / source_package, staged)
-        manifest = hcfg.package(staged, compiler)
-        bound, major = manifest['name'], manifest['version'].split('.')[0]
-        # A source package that declares its program grants or root limit is
-        # their one authority; its product row leaves them out.
-        build = hcfg.option(manifest['build']) or {}
-        own = {'grants': bool(manifest['program'].get('grants')),
-               'root_limit': hcfg.option(build.get('root_limit', {'case': 'None'})) is not None}
-        libraries = []
-    elif members is None:
-        staged = work / package
-        bound, major = place(compiler, sources / package, staged)
-        libraries, own = [], {}
+    if source_package == 'hosts/explain':
+        staged = _stage_explain_package(compiler, sources.parent, work)
+        workspace = staged.parent
+    elif source_package is not None:
+        staged = workspace = work / source_package
+        shutil.copytree(sources.parent / source_package, staged)
     else:
-        root = work / 'source-workspaces' / package
-        workspace = root / 'programs'
+        workspace = work / 'source-workspaces' / package
+        roots = {member: sources / member for member in members or [package]}
+        members = hcfg.path_closure(roots, sources, compiler, include_tests=True)
         for member in members:
             shutil.copytree(sources / member, workspace / member,
-                            ignore=shutil.ignore_patterns('hirsel.lock', 'corpus'))
+                            ignore=shutil.ignore_patterns('hirsel.lock', 'hirsel.test.lock', 'corpus'))
         hcfg.workspace(workspace, members)
-        for library in ('core', 'std'):
-            (root / library).symlink_to((sources.parent / library).resolve(strict=True), target_is_directory=True)
         staged = workspace / package
-        manifest = hcfg.package(staged, compiler)
-        bound, major = manifest['name'], manifest['version'].split('.')[0]
-        libraries, own = ['--libraries', root], {}
-    return staged, f'{bound}@{major}', libraries, own
+    store = []
+    if (sources.parent / 'vendor').is_dir():
+        shutil.copytree(sources.parent / 'vendor', workspace / 'vendor')
+        store = ['--package-store', 'vendor']
+    if source_package is None:
+        subprocess.run([compiler.absolute(), 'lock', '--offline', *store], cwd=workspace,
+                       stdout=subprocess.DEVNULL, check=True)
+    manifest = hcfg.package(staged, compiler)
+    build = hcfg.option(manifest['build']) or {}
+    own = {'grants': bool(manifest['program'].get('grants')),
+           'root_limit': hcfg.option(build.get('root_limit', {'case': 'None'})) is not None}
+    identity = f"{manifest['name']}@{manifest['version'].split('.')[0]}"
+    return workspace, staged, identity, store, own
 
 
 def helper_args(grants, values):
@@ -216,44 +176,40 @@ def pack(compiler, sources, output, work, names, installed=(), closed_examples=N
     in `installed`, which must hold its whole toolchain dependency closure.
     `closed_examples` maps a driver's name to its author's closed example
     client, which its stage and pack checks bind and nothing ships."""
-    output.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=work, prefix='prefix-') as directory:
-        prefix = Path(directory)
-        subprocess.run([compiler, 'std-product', '--install', prefix],
-                       stdout=subprocess.DEVNULL, check=True)
-        for archive in installed:
-            shutil.copyfile(archive, prefix / 'core-packages' / archive.name)
-        pack_into(prefix, sources, output, work, names, closed_examples)
-
-
-def pack_into(prefix, sources, output, work, names, closed_examples=None):
-    """Pack in dependency order with the compiler registered in prefix."""
     closed_examples = closed_examples or {}
     unknown = sorted(set(closed_examples) - set(names))
     if unknown:
         raise ValueError(f'closed examples for packages not packed here: {unknown}')
-    compiler = prefix / 'hirsel'
-    libraries = work / 'libraries'
-    (libraries / 'programs').mkdir(parents=True)
-    for library in ('core', 'std'):
-        (libraries / library).symlink_to((sources.parent / library).resolve(), target_is_directory=True)
+    output.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+    archives = {path.name: path for path in installed}
+    compiler = compiler.absolute()
     for name in names:
-        staged = work / name
-        (libraries / 'programs' / name).symlink_to(staged.resolve(), target_is_directory=True)
-        example, left_out = None, closed_examples.get(name)
-        if left_out is not None:
-            # Outside the staged package and any workspace, so nothing resolves it but the checks.
-            example = work / 'closed-examples' / name
-            shutil.copytree(left_out, example)
-        bound, major = place(compiler, sources / name, staged, libraries, example, left_out)
-        archive = output / f"{bound}-{major}.hpkg"
-        subprocess.run([compiler, 'pack', staged, '--libraries', libraries, '--package-store', work / 'packages',
-                        *(['--closed-example', example] if example else []),
-                        '--output', archive], stdout=subprocess.DEVNULL, check=True)
-        installed = prefix / 'core-packages' / archive.name
-        if archive != installed:
-            shutil.copyfile(archive, installed)
+        source, staged = sources / name, work / name
+        example = closed_examples.get(name)
+        shutil.copytree(source, staged, copy_function=shutil.copyfile,
+                        ignore=shutil.ignore_patterns('fixtures', 'hirsel.lock', 'hirsel.test.lock'))
+        if name in _COMPILER_TOOLCHAIN_SOURCES and not any(staged.glob('*.hirsel')):
+            directory = source.resolve().parents[2] / _COMPILER_TOOLCHAIN_SOURCES[name]
+            for path in hcfg.package(staged, compiler)['sources']:
+                (staged / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(directory / path, staged / path)
+        archive = f'{name}-1.hpkg'
+        # Native file grants require regular files beneath the current directory.
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            build = Path(directory)
+            shutil.copytree(staged, build, dirs_exist_ok=True, copy_function=shutil.copyfile)
+            if (sources.parent / 'vendor').is_dir():
+                shutil.copytree(sources.parent / 'vendor', build / 'vendor')
+            for filename, path in archives.items():
+                shutil.copyfile(path, build / filename)
+            if example is not None:
+                shutil.copytree(example, build / 'closed-example')
+            subprocess.run([compiler, 'self-host', 'pack-toolchain', name], cwd=build, check=True)
+            for path in ('hirsel.hcfg', 'hirsel.lock'):
+                shutil.copyfile(build / path, staged / path)
+            shutil.copyfile(build / archive, output / archive)
+        archives[archive] = output / archive
 
 
 def store_tool_root(product):
@@ -284,7 +240,7 @@ class Helpers:
         if key not in self.staged:
             self.staged[key] = stage_helper(self.root / 'hirsel', self.source.parent, self.work,
                                             package_name, members, source_package)
-        staged, identity, libraries, own = self.staged[key]
+        workspace, staged, identity, store, own = self.staged[key]
         restated = [field for field in ('grants', 'root_limit') if own.get(field) and helper.get(field)]
         if restated:
             raise ValueError(f'helpers.{name}: {", ".join(restated)} restate what its source package declares')
@@ -296,13 +252,30 @@ class Helpers:
                          else 1 << 30)
         limit = helper.get('root_limit', default_limit)
         settings = [] if own.get('root_limit') else ['--set', f'build.root_limit={limit}']
-        # Installed helpers ship the executable and its detached DWARF.
-        subprocess.run([self.root / 'hirsel', 'build', staged, '--entry', f"{identity}/{helper['entry']}",
-                        '--no-debug-bundle',
+        entry = [] if own['grants'] else ['--entry', f"{identity}/{helper['entry']}"]
+        subprocess.run([(self.root / 'hirsel').absolute(), 'build', staged.relative_to(workspace),
+                        '--backend', 'direct', '--frozen', *entry, *store,
                         *(['--target', self.target] if self.target else []),
-                        *(['--frozen'] if source_package is not None else []),
-                        *libraries, *grants, *settings, '-o', image],
-                       stdout=subprocess.DEVNULL, check=True)
+                        *grants, *settings, '-o', 'helper-image'],
+                       cwd=workspace, stdout=subprocess.DEVNULL, check=True)
+        linked = workspace / 'helper-image'
+        shutil.move(linked, image)
+        image.chmod(DIRECT_HELPER_MODE)
+        if platform.system() != 'Darwin':
+            # Direct appends load segments after the shell's original section table.
+            # Keep those offsets intact. Give objcopy only the section view for DWARF.
+            sections = bytearray(image.read_bytes())
+            if sections[:6] != b'\x7fELF\x02\x01' or len(sections) < 64:
+                raise ValueError(f'{name}: expected little-endian ELF64')
+            digest = hashlib.sha256(sections).hexdigest()
+            debug = image.parent / '.hirsel-debug' / f'{digest}.debug'
+            debug.parent.mkdir(exist_ok=True)
+            struct.pack_into('<Q', sections, 32, 0)  # e_phoff
+            struct.pack_into('<HH', sections, 54, 0, 0)  # e_phentsize, e_phnum
+            linked.write_bytes(sections)
+            subprocess.run([os.environ.get('HIRSEL_OBJCOPY', 'llvm-objcopy'),
+                            '--only-keep-debug', linked, debug], check=True)
+            linked.unlink()
         for directory in installs:
             install_library(self.source.parent.parent, directory, Path(image).parent, self.root / 'hirsel')
         return installs
@@ -407,8 +380,8 @@ def helpers(product, root, source, work, host_image, retain_image):
 
 def built(name, digest='0' * 64, installs=(), libraries=Path(__file__).resolve().parents[2] / 'core'):
     """What the build of helper `name` leaves in its directory: the image, the
-    detached DWARF `hirsel build -o` writes for an ELF image with no GNU build ID
-    (docs/spec/profiling.md), and each directory it `installs` with the library's
+    detached DWARF indexed by the exact installed image digest, and each directory
+    it `installs` with the library's
     sources under src/. `digest` stands for the image's."""
     return sorted([f'.hirsel-debug/{digest}.debug', name,
                    *(f'{directory}/{directory}.{suffix}' for directory in installs
@@ -432,17 +405,10 @@ def installed(product, digest='0' * 64, sources=Path(__file__).resolve().parents
     return sorted(paths)
 
 
-def helper(product, root, source, work, name, output, target=None, *, install_elf=False):
+def helper(product, root, source, work, name, output, target=None):
     output.mkdir(parents=True, exist_ok=True)
     builder = Helpers(product, root, source, work, target=target)
-    if install_elf:
-        linked = work / 'linked'
-        installs = builder.build(name, linked)
-        for directory in installs:
-            shutil.copytree(linked.parent / directory, output / directory)
-        subprocess.run([root / 'hirsel', 'toolchain-install-helper', linked, output / name], check=True)
-    else:
-        installs = builder.build(name, output / name)
+    installs = builder.build(name, output / name)
     # notices.py classifies the shipped helpers from `installed` without building them.
     left = sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir())
     if platform.system() != 'Darwin' and not (
@@ -965,8 +931,7 @@ if __name__ == '__main__':
     elif command == 'helpers':
         helpers(*map(Path, args))
     elif command == 'helper':
-        install_elf = args[6:7] == ['--install-elf']
-        helper(*map(Path, args[:4]), args[4], Path(args[5]), *args[7 if install_elf else 6:], install_elf=install_elf)
+        helper(*map(Path, args[:4]), args[4], Path(args[5]), *args[6:])
     elif command == 'direct-helper':
         _direct_helper_cli(args)
     else:

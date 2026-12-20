@@ -115,36 +115,18 @@ def _toolchain_package_impl(ctx):
     })
     archive = ctx.actions.declare_output(ctx.attrs.archive)
     installed = _package_archives(ctx.attrs.deps)
-    if ctx.attrs.package in _COMPILER_TOOLCHAIN_SOURCES:
-        compiler = ctx.attrs.hirsel[DefaultInfo]
-        ctx.actions.run(
-            cmd_args("/bin/sh", "-ec", SCRATCH_SH +
-                     'c="$PWD/$1"; s=$2; o="$PWD/$3"; n=$4; shift 4; ' +
-                     'cp -RL "$s/." "$scratch/"; chmod u+w "$scratch"; ' +
-                     'for dep in "$@"; do cp "$dep" "$scratch/"; done; ' +
-                     'cd "$scratch"; "$c" self-host pack-toolchain "$n"; cp "$n-1.hpkg" "$o"', "sh",
-                     compiler.default_outputs[0], cmd_args(sources, format = "{}/programs/" + ctx.attrs.package),
-                     archive.as_output(), ctx.attrs.package, [installed[name] for name in sorted(installed)],
-                     hidden = compiler.other_outputs),
-            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
-            category = "toolchain_packages",
-            identifier = ctx.attrs.package,
-        )
-    else:
-        ctx.actions.run(
-            # e: a driver's closed example client under its package directory, which
-            # binds its Open client for the stage and pack checks and ships nowhere.
-            cmd_args("/bin/sh", "-c", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5 e=$6; shift 6; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" ${e:+--closed-example "$n=$s/$n/$e"} -- "$@"', "sh",
-                     ctx.attrs._programs, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
-                     cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
-                     ctx.attrs.closed_example or "",
-                     [installed[name] for name in sorted(installed)],
-                     hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib + ctx.attrs.hirsel[DefaultInfo].other_outputs + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
-            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1",
-                   "HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
-            category = "toolchain_packages",
-            identifier = ctx.attrs.package,
-        )
+    compiler = ctx.attrs.hirsel[DefaultInfo]
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-ec", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5 e=$6; shift 6; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" ${e:+--closed-example "$n=$s/$n/$e"} -- "$@"', "sh",
+                 ctx.attrs._programs, compiler.default_outputs[0],
+                 cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
+                 ctx.attrs.closed_example or "",
+                 [installed[name] for name in sorted(installed)],
+                 hidden = [ctx.attrs._hcfg] + ctx.attrs._hcfg_lib + compiler.other_outputs),
+        env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
+        category = "toolchain_packages",
+        identifier = ctx.attrs.package,
+    )
     installed[ctx.attrs.archive] = archive
     return [DefaultInfo(default_output = archive), ToolchainPackageInfo(archives = installed)]
 
@@ -157,8 +139,6 @@ _toolchain_package = rule(
         "closed_example": attrs.option(attrs.string(), default = None),
         "deps": attrs.list(attrs.dep(providers = [ToolchainPackageInfo])),
         "sources": attrs.list(attrs.source()),
-        "llvm_libraries": attrs.one_of(attrs.configured_dep(), attrs.dep()),
-        "_config_exporter": attrs.source(default = "root//:config-exporter"),
         "_hcfg": attrs.source(default = "root//tools/toolchain-dist:hcfg.py"),
         "_hcfg_lib": attrs.list(attrs.source(), default = _HCFG_LIB),
         "_programs": attrs.source(default = "root//tools/toolchain-dist:toolchain_programs.py"),
@@ -166,17 +146,15 @@ _toolchain_package = rule(
 )
 
 def hirsel_toolchain_package(name, hirsel, package, archive, deps, closed_example = None):
-    sources = native.glob(["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])
     compiler_prefix = _COMPILER_TOOLCHAIN_SOURCES.get(package)
     if compiler_prefix != None:
         exclude = ["{}tests/**".format(compiler_prefix)] + (["{}main.hirsel".format(compiler_prefix), "{}guest_*.hirsel".format(compiler_prefix), "{}prepared_app*.hirsel".format(compiler_prefix)] if package == "hcompiler" else [])
         sources = native.glob(["{}*.hirsel".format(compiler_prefix)], exclude = exclude) + ["core/programs/{}/hirsel.hcfg".format(package)]
     else:
-        sources += native.glob(["core/programs/{}/**/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
+        sources = native.glob(["core/programs/{}/**/*.hirsel".format(package), "core/vendor/**"]) + ["core/programs/{}/hirsel.hcfg".format(package)]
     if closed_example:
         sources.append("core/programs/{}/{}/hirsel.hcfg".format(package, closed_example))
     _toolchain_package(name = name, hirsel = _arm_cross_dep(hirsel),
-                       llvm_libraries = _arm_cross_dep("toolchains//:llvm-libraries"),
                        package = package, archive = archive, deps = deps, sources = sources,
                        closed_example = closed_example)
 
@@ -609,7 +587,7 @@ def hirsel_toolchain_base(fault_test = False, **kwargs):
     )
 
 # Unpack a base installation at $root and add the toolchain packages.
-INSTALLED_SH = 'mkdir -p "$root"; tar -m -C "$root" -xf "$base"; cp "$packages"/*.hpkg "$root/core-packages/"'
+INSTALLED_SH = 'mkdir -p "$root"; tar -m -C "$root" -xf "$base"; mkdir -p "$root/core-packages"; cp "$packages"/*.hpkg "$root/core-packages/"'
 
 def _toolchain_helpers_impl(ctx):
     # Host programs named in product.hcfg, each built by the installed host compiler into
@@ -619,9 +597,7 @@ def _toolchain_helpers_impl(ctx):
     explain_sources = ctx.actions.symlinked_dir("explain-sources", {s.short_path: s for s in ctx.attrs.explain_sources}) if ctx.attrs.explain_sources else None
     target = [ctx.attrs.target] if ctx.attrs.target else []
     views = {}
-    for helper, embedded in BUILT_HELPERS.items():
-        # The embedded platform host has no separate debug file in the bundle.
-        install = ["--install-elf"] if ctx.attrs.distribution and not embedded else []
+    for helper in BUILT_HELPERS:
         output = ctx.actions.declare_output("helpers/" + helper, dir = True)
         helper_sources = cmd_args(explain_sources, format = "{}/core/programs/platform") if helper == "explain" and explain_sources else cmd_args(platform_sources, format = "{}/programs/platform")
         ctx.actions.run(
@@ -632,9 +608,10 @@ def _toolchain_helpers_impl(ctx):
                      'rm -rf "$scratch"', "sh",
                      ctx.attrs.base[DefaultInfo].default_outputs[0],
                      ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0],
-                     ctx.attrs._programs, ctx.attrs._product, helper_sources, helper, output.as_output(), install, target,
+                     ctx.attrs._programs, ctx.attrs._product, helper_sources, helper, output.as_output(), target,
                      hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib),
-            env = _product_env(ctx) | {"HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
+            env = _product_env(ctx) | {"HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter),
+                                       "HIRSEL_OBJCOPY": cmd_args(ctx.attrs._clang[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-objcopy")},
             category = "toolchain_helper",
             identifier = helper,
         )
@@ -650,7 +627,7 @@ _toolchain_helpers = rule(
         "target": attrs.option(attrs.string(), default = None),
         "platform_sources": attrs.list(attrs.source()),
         "explain_sources": attrs.list(attrs.source(), default = []),
-        "distribution": attrs.bool(),
+        "_clang": attrs.dep(default = "toolchains//:clang"),
         "_config_exporter": attrs.source(default = "root//:config-exporter"),
         "_product": attrs.source(default = "root//tools/toolchain-dist:product.hcfg"),
         "_hcfg": attrs.source(default = "root//tools/toolchain-dist:hcfg.py"),
@@ -665,20 +642,14 @@ def hirsel_toolchain_helpers(base, toolchain_packages, **kwargs):
 
 def _toolchain_images_impl(ctx):
     _check_release_inputs(ctx)
-    # Keep the entire updated installation together. Image production also
-    # publishes target proofs, objects and their registration.
+    # The native launcher opens verified archives in PREFIX/core-packages
+    # directly, including on cross installs. No host-specific object registry.
     images = ctx.actions.declare_output("imaged", dir = True)
-    cross = ctx.attrs.host_hirsel != None
-    host_hirsel = [ctx.attrs.host_hirsel[DefaultInfo].default_outputs[0]] if cross else []
-    hidden = list(ctx.attrs.host_llvm_libraries[DefaultInfo].default_outputs) if ctx.attrs.host_llvm_libraries else []
     ctx.actions.run(
-        cmd_args("/bin/sh", "-c", "set -eu; " + SCRATCH_SH +
-                 'base="$1"; mkdir -p "$2"; root="$(cd "$2" && pwd)"; packages="$3"; ' +
-                 'export TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR"; ' +
-                 INSTALLED_SH + '; exec ' + ('"$4"' if cross else '"$root/hirsel"') + ' toolchain-images "$root"', "sh",
+        cmd_args("/bin/sh", "-ec",
+                 'base="$1"; root="$2"; packages="$3"; ' + INSTALLED_SH, "sh",
                  ctx.attrs.base[DefaultInfo].default_outputs[0], images.as_output(),
-                 ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0], host_hirsel,
-                 hidden = hidden),
+                 ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0]),
         env = _product_env(ctx),
         category = "toolchain_images",
     )
@@ -689,8 +660,6 @@ _toolchain_images = rule(
     attrs = {
         "product_jobs": attrs.int(),
         "base": attrs.dep(),
-        "host_hirsel": attrs.option(attrs.configured_dep(), default = None),
-        "host_llvm_libraries": attrs.option(attrs.configured_dep(), default = None),
         "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "fault_inputs": attrs.query(),
     },
@@ -702,8 +671,6 @@ def hirsel_toolchain_images(name, base, toolchain_packages):
         "toolchain_images",
         name = name,
         base = base,
-        host_hirsel = _arm_cross_option("//:hirsel-native"),
-        host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
         toolchain_packages = _arm_cross_dep(toolchain_packages),
         fault_inputs = _fault_inputs([base, toolchain_packages]),
     )
