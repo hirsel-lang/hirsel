@@ -8,9 +8,9 @@ target=${PWD##*/}
 lib=lib/libhirsel_core_rt.a
 pq=lib/libhirsel_pq_${target//-/_}.a
 case $target in
-    linux-x86_64) format=elf64-x86-64; count=580 ;;
-    linux-arm64) format=elf64-littleaarch64; count=580 ;;
-    darwin-arm64) format='mach-o arm64'; count=578 ;;
+    linux-x86_64) format=elf64-x86-64; count=587 ;;
+    linux-arm64) format=elf64-littleaarch64; count=587 ;;
+    darwin-arm64) format='mach-o arm64'; count=585 ;;
     *) exit 64 ;;
 esac
 test -s toolchain/core/core.hirsel
