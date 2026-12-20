@@ -22,11 +22,14 @@ fn hostable_test(c: check.Checked, row: u32) -> bool {
     true
 }
 
-// Steps are counted only by the task runtime, so a test suite whose code opens
-// `bound steps` runs under it even when no test takes Tasks.
-fn counts_steps(c: check.Checked) -> bool {
-    for k in c.kind {
-        if k == check.STEP_BOUND { return true }
+// Even tests with no Tasks parameter need the scheduler for step accounting
+// and for served ports. The target distinguishes the checked Dir constructor.
+fn needs_scheduler(c: check.Checked) -> bool {
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] == check.STEP_BOUND
+            || c.kind[i] == check.HANDLE_CALL && c.target[i] == types.DIR {
+            return true
+        }
     }
     false
 }
@@ -40,10 +43,10 @@ pub fn task_root(c: check.Checked) -> bool {
             if has_task_param(c, row) { return true }
             hostable = hostable && hostable_test(c, row)
         }
-        return hostable && counts_steps(c)
+        return hostable && needs_scheduler(c)
     }
     if c.test_fixture != None || c.seeded_test {
-        return has_task_param(c, entry) || hostable_test(c, entry) && counts_steps(c)
+        return has_task_param(c, entry) || hostable_test(c, entry) && needs_scheduler(c)
     }
     let mut tasks = false
     for ty in params {
@@ -498,6 +501,9 @@ fn channel_receive_call(m: source.syntax.Module, c: check.Checked, mut l: Lower,
 }
 
 fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32) -> Result[Option[Values], String] {
+    if let Some(op) = provider_operation(m, e, l.program.task_clock) {
+        return Ok(Some(provider_call(m, c, mut l, args, op, ty)?))
+    }
     let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else { return Ok(None) }
     let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return Ok(None) }
     let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return Ok(None) }
@@ -650,4 +656,237 @@ fn task_causes_loop(
     l.cur = Some(exit_b)
     close_to(m, c, mut l, before)
     Ok(Some(list.new()))
+}
+
+// A typed provider call must keep its designation all the way to the
+// scheduler. In particular a virtual Clock must never become an OS read.
+fn provider_operation(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    task_clock: bool,
+) -> Option[String] {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    let source.syntax.Field(name: n, ..) = source.syntax.expr(m, f) else {
+        return None
+    }
+    let op = check.token_text(m, n)
+    if library_member(m, e, "provide", op) {
+        if op == "dir_op" || op == "dir_reply" {
+            return Some(op)
+        }
+        if op == "dir" || op == "clock" {
+            return Some("provide_\(op)")
+        }
+        if op == "next" || op == "reply" || op == "fill" {
+            return Some("port_\(op)")
+        }
+        if op == "payload" || op == "payload_prefix" {
+            return Some("call_\(op)")
+        }
+    }
+    if library_member(m, e, "clock", op)
+        && (
+            op == "idle"
+                || op == "idle_armed"
+                || op == "advance_to"
+                || op == "advance_to_with_boot"
+                || op == "set_wall"
+        ) {
+        return Some("clock_\(op)")
+    }
+    if task_clock
+        && library_member(m, e, "host", op)
+        && (
+            op == "mono_ns"
+                || op == "boot_ns"
+                || op == "wall_ms"
+                || op == "sleep_until"
+                || op == "sleep_until_wall"
+        ) {
+        return Some("host_\(op)")
+    }
+    None
+}
+
+fn provider_outcome(
+    mut l: Lower,
+    op: String,
+    args: List[ir.ValueId],
+    site: ir.ValueId,
+) -> ir.ValueId {
+    let input = scratch_words(mut l, list.len(args) + 1)
+    store_words(mut l, input, 0, args)
+    store_word(mut l, input, int.narrow(list.len(args)), site)
+    let out = scratch_words(mut l, 4)
+    let _ = runtime(mut l, "task_\(op)", [input, out], 0, true)
+    out
+}
+
+fn provider_capacity(
+    mut l: Lower,
+    ok: ir.ValueId,
+    site: ir.ValueId,
+    requested: ir.ValueId,
+    available: ir.ValueId,
+) {
+    let good = block(mut l, 0)
+    let bad = block(mut l, 0)
+    branch(mut l, ok, good, bad)
+    l.cur = Some(bad)
+    let _ = runtime(mut l, "task_raise_capacity", [site, requested, available], 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(good)
+}
+
+fn provider_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    op: String,
+    ty: u32,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let mut inputs: List[ir.ValueId] = []
+    let mut pending: List[u64] = []
+    for i in first .. check.high(args) {
+        let x = m.args[i].value
+        if op == "port_reply" && i == first + 1 {
+            // Evaluation of the reply and the step check may still fail.
+            // Transfer the call only when the runtime takes responsibility.
+            let Some(v) = value_at(m, c, mut l, x, MOVE)? else {
+                return Ok(None)
+            }
+            list.push(mut inputs, one(v))
+            hold_argument(m, c, mut l, v, type_at(c, x), mut pending)
+        } else {
+            let v = sub(m, c, mut l, x)?
+            if l.cur == None {
+                return Ok(None)
+            }
+            list.append(mut inputs, v)
+        }
+    }
+    if op == "dir_reply" {
+        // The wire uses one-based IoError tags, including the nested WriteError.
+        let step = constant(mut l, 1)
+        let write = constant(mut l, 2)
+        let created = constant(mut l, 12)
+        let failed = compare(mut l, ir.Eq, types.U64, inputs[0], step)
+        let partial = compare(mut l, ir.Eq, types.U64, inputs[0], write)
+        let create = compare(mut l, ir.Eq, types.U64, inputs[0], created)
+        let error = wrap(mut l, ir.BitOr, failed, create)
+        let w0 = wrap(mut l, ir.Add, inputs[1], error)
+        let w1 = wrap(mut l, ir.Add, inputs[2], partial)
+        let zero = constant(mut l, 0)
+        return Ok(Some([inputs[0], w0, w1, inputs[3], inputs[4], zero, zero]))
+    }
+    let site = task_site(mut l)
+    if op == "dir_op" {
+        let mut fields: List[ir.ValueId] = []
+        for i in 0u64 .. 4 {
+            let index = constant(mut l, i)
+            let raw = provider_outcome(mut l, "call_word", [inputs[0], index], site)
+            list.push(mut fields, read_word(mut l, raw, 0))
+        }
+        return Ok(Some(take fields))
+    }
+    task_tick(mut l)
+    let zero = constant(mut l, 0)
+    if op == "host_mono_ns" || op == "host_wall_ms" || op == "host_boot_ns" {
+        let code = constant(
+            mut l,
+            if op == "host_mono_ns" {
+                11
+            } else if op == "host_wall_ms" {
+                10
+            } else {
+                184
+            },
+        )
+        let out = provider_outcome(mut l, "host_clock", [code, inputs[0], zero, zero], site)
+        return Ok(Some([read_word(mut l, out, 0)]))
+    }
+    commit_arguments(m, c, mut l, pending)
+    let out = provider_outcome(mut l, op, inputs, site)
+    let value = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    if op == "provide_dir" || op == "provide_clock" {
+        let cell = constant(mut l, 32)
+        let requested = if op == "provide_clock" {
+            cell
+        } else {
+            let total = wrap(mut l, ir.Add, inputs[0], cell)
+            let overflow = compare(mut l, ir.Lt, types.U64, total, cell)
+            let max = constant(mut l, 18446744073709551615)
+            select(mut l, overflow, max, total)
+        }
+        provider_capacity(mut l, value, site, requested, written)
+        return Ok(Some([value, written]))
+    }
+    if op == "port_next" || op == "clock_idle" || op == "clock_idle_armed" {
+        let some = compare(mut l, ir.Ne, types.U64, written, zero)
+        return Ok(Some([some, value]))
+    }
+    if op == "port_fill" || op == "port_reply" {
+        let err = read_word(mut l, out, 1)
+        let mask = constant(mut l, 255)
+        let tag = wrap(mut l, ir.BitAnd, err, mask)
+        let ok = compare(mut l, ir.Eq, types.U64, tag, zero)
+        provider_capacity(mut l, ok, site, value, written)
+        if op == "port_reply" {
+            let withdrawn = compare(mut l, ir.Ne, types.U64, value, zero)
+            let mut answer: List[ir.ValueId] = [withdrawn]
+            zeros(mut l, words(m, c, ty) - 1, mut answer)
+            return Ok(Some(take answer))
+        }
+    }
+    if ty == types.UNIT {
+        return Ok(Some([]))
+    }
+    Ok(Some([value]))
+}
+
+// A port designation must never reach a descriptor syscall.
+fn served_directory(mut l: Lower, op: u32, values: List[ir.ValueId]) -> Result[Values, String] {
+    let code: u64 = if op == check.SYNC_DIR {
+        17
+    } else if op == check.MKDIR {
+        6
+    } else if op == check.REMOVE {
+        8
+    } else if op == check.REMOVE_TREE {
+        9
+    } else {
+        return Error("unsupported served directory operation")
+    }
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let zero = constant(mut l, 0)
+    let operation = constant(mut l, code)
+    let path = if op == check.SYNC_DIR {
+        zero
+    } else {
+        values[1]
+    }
+    let out = provider_outcome(mut l, "host_op", [operation, values[0], path, zero], site)
+    let error = read_word(mut l, out, 1)
+    let mask = constant(mut l, 255)
+    let tag = wrap(mut l, ir.BitAnd, error, mask)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let variant = wrap(mut l, ir.Sub, tag, failed)
+    let shift = constant(mut l, 32)
+    let detail = binary_op(mut l, ir.Shr, types.U64, error, shift)
+    Ok(Some([failed, variant, detail]))
+}
+
+fn mixed_provider(c: check.Checked, row: u32, dir: bool, clock: bool) -> bool {
+    for ty in view c.signatures[int.widen(row)].params {
+        if dir && ty == types.DIR || clock && ty == types.CLOCK {
+            return true
+        }
+    }
+    false
 }
