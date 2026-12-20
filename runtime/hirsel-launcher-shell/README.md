@@ -46,7 +46,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 |---|---|
 | `--fixtures OUT` | Build all three targets and extract their symbol tables for CI. |
 | `--tables OUT` | Extract the linked symbols in compiler declaration order. |
-| `--smoke CLI OUT` | Run five uncached binding laws and build and run the greeting with a bound CLI. |
+| `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, and check the default `hirsel test` width against `HIRSEL_MAX_JOBS` and `-j`. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
 
