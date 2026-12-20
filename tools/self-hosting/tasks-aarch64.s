@@ -643,6 +643,7 @@
     cbnz x2, .Ltlr_phys_ok
     mov x2, #8
 .Ltlr_phys_ok:
+    mov x3, x5  // backing alignment, independent of logical charge
     mov x5, xzr
     mul x25, x23, x21
     umulh x9, x23, x21
@@ -658,7 +659,6 @@
     add x8, sp, #64
     mov x0, x28
     mov x1, xzr
-    mov x3, #8
     mov x4, x25
     mov x6, xzr
     IMPORT

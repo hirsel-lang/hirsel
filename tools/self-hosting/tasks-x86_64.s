@@ -703,13 +703,13 @@
     ret
 
 .section .text.task_list_reserve
-    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8) -> element_ptr in rax.
+    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, alignment=r9) -> element_ptr in rax.
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
     mov [rsp+64], rdx
     mov [rsp+72], rcx
-    mov [rsp+80], r8
+    mov [rsp+80], r9
     mov r9, [rdi+8]
     mov r10, [rdi+16]
     mov rax, r9
@@ -770,7 +770,7 @@
     mov rsi, r14
     xor edx, edx
     mov rcx, r10
-    mov r8d, 8
+    mov r8, [rsp+80]
     mov r9, rax
     IMPORT
     mov rdi, [rsp+16]
