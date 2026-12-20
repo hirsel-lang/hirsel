@@ -1529,3 +1529,84 @@ fn resident_session_reuses_trivia_emits_native_and_rolls_back_refusals() -> Resu
     assert(r5.status == 0 && string.contains(r5.meta, "\"checked\":0,\"reused\":2"))
     Ok(())
 }
+
+// A parcel state machine across four modules. `extra` adds an arm to each state match.
+fn parcel_units(variant: bool, extra: List[String]) -> List[(String, String)] {
+    let failed = if variant { " | AttemptFailed(attempt: Attempt, reason: Reason)" } else { "" }
+    let mut states: List[String] = ["InTransit", "Delivered", "Returned"]
+    if variant { list.push(mut states, "AttemptFailed(attempt: one, reason: NoOneHome)") }
+    let mut law = ""
+    for st in states { law = "\(law)    assert(agrees(\(st), Deliver) && agrees(\(st), Return))\n" }
+    let mut arm: List[String] = ["", "", ""]
+    for i in 0u64 .. list.len(extra) { arm[i] = "        \(extra[i])\n" }
+    [
+        ("app", "pub fn run(_: Bytes) -> Bytes {\n    let one = match state.attempt(1u8) { Some(x) => x, None => fail(\"attempt\") }\n\(law)    b\"\"\n}\nfn agrees(s: state.State, a: state.Action) -> bool {\n    let done = match transition.apply(s, a) { Ok(_) => true, Error(_) => false }\n    availability.available(s, a) == done\n}\n"),
+        ("state", "pub opaque type Attempt: key { n: u8 }\npub fn attempt(n: u8) -> Option[Attempt] { if n >= 1 && n <= 3 { Some(Attempt(n: n)) } else { None } }\npub type Reason: key = NoOneHome | BadAddress\npub type State: key = InTransit | Delivered | Returned\(failed)\npub type Action: key = Deliver | Return\npub type Refusal: key = Finished()\n"),
+        ("transition", "pub fn apply(s: state.State, a: state.Action) -> Result[state.State, state.Refusal] {\n    match s {\n        InTransit => match a { Deliver => Ok(Delivered), Return => Ok(Returned) },\n        Delivered => Error(Finished),\n        Returned => Error(Finished),\n\(arm[0u64])    }\n}\n"),
+        ("describe", "pub fn describe(s: state.State) -> String {\n    match s {\n        InTransit => \"On its way.\",\n        Delivered => \"Delivered.\",\n        Returned => \"Returned to sender.\",\n\(arm[1u64])    }\n}\n"),
+        ("availability", "pub fn available(s: state.State, a: state.Action) -> bool {\n    let _ = a\n    match s {\n        InTransit => true,\n        Delivered => false,\n        Returned => false,\n\(arm[2u64])    }\n}\n"),
+    ]
+}
+
+// Runs the availability law in the closed evaluator: an action is offered exactly when it applies.
+fn parcel_law_holds(units: List[(String, String)]) -> bool {
+    let mut m = inc_read_units(units)
+    let Ok(take c) = check.check(mut m) else { fail("parcel law check") }
+    let paths: List[String] = ["app@1/app", "app@1/state", "app@1/transition", "app@1/describe", "app@1/availability"]
+    let Ok(take code) = closed.guest(m, c, paths, 0, [0u8; 32]) else { fail("parcel guest") }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else { fail("parcel guest open") }
+    evaluator.hook_ops.evaluate(g, b"", 5000000u64, 1048576u64).outcome == Ok(b"")
+}
+
+@test
+fn parcel_variant_edit_reports_every_site_repairs_from_suggestions_and_undoes() -> Result[(), ()] {
+    let mut s = check.session()
+    let mut rs = main.resident_session()
+    let v1 = parcel_units(false, [])
+    let mut m1 = inc_read_units(v1)
+    let Ok(before) = driver.inspect(mut s, mut m1) else { fail("v1 inspect") }
+    assert(list.is_empty(before.refusals) && parcel_law_holds(v1))
+    assert(inc_call_source(mut rs, "check", v1).status == 0)
+
+    // Adding the variant leaves three independent stale matches, one per module.
+    let step = parcel_units(true, [])
+    let reply = inc_call_source(mut rs, "check", step)
+    assert(reply.status == 65)
+    let Some(body) = string.view_utf8(reply.body) else { return Error(()) }
+    for site in ["transition:2:5", "describe:2:5", "availability:3:5"] {
+        assert(std.string.contains(body, "\(site): match does not cover every value\n"))
+    }
+    assert(list.len(inc_lines(body)) == 3)
+    let mut m2 = inc_read_units(step)
+    let Ok(stale) = driver.inspect(mut s, mut m2) else { fail("step inspect") }
+    assert(list.len(stale.refusals) == 3)
+    // The opaque payload is matched by labelled wildcards, so the importing modules can write it.
+    let mut suggested: List[String] = list.new()
+    for (_, r) in stale.refusals {
+        assert(check.missing_patterns(r) == ["AttemptFailed(attempt: _, reason: _)"])
+        list.push(mut suggested, clone(check.missing_patterns(r)[0u64]))
+    }
+
+    let p = suggested[0u64]
+    let fixed = parcel_units(true, [
+        "\(p) => match a { Deliver => Ok(Delivered), Return => Ok(Returned) },", "\(p) => \"We missed you.\",", "\(p) => true,",
+    ])
+    let mut m3 = inc_read_units(fixed)
+    let Ok(repaired) = driver.inspect(mut s, mut m3) else { fail("repair inspect") }
+    assert(list.is_empty(repaired.refusals) && parcel_law_holds(fixed))
+    assert(inc_call_source(mut rs, "check", fixed).status == 0)
+    // A suggested arm that compiles can still break the law: only running it catches this.
+    let wrong = parcel_units(true, [
+        "\(p) => match a { Deliver => Ok(Delivered), Return => Ok(Returned) },", "\(p) => \"We missed you.\",", "\(p) => false,",
+    ])
+    assert(inc_call_source(mut rs, "check", wrong).status == 0 && !parcel_law_holds(wrong))
+
+    // Undo, then redo: retained bodies must neither mask the stale sites nor keep the variant.
+    let mut cold = main.resident_session()
+    assert(inc_call_source(mut rs, "check", v1).body == inc_call_source(mut cold, "check", v1).body)
+    let mut m4 = inc_read_units(v1)
+    let Ok(undone) = driver.inspect(mut s, mut m4) else { fail("undo inspect") }
+    assert(list.is_empty(undone.refusals))
+    assert(inc_call_source(mut rs, "check", step).body == reply.body)
+    Ok(())
+}
