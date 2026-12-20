@@ -60,35 +60,6 @@ pub(super) fn published(
     Ok((root, source))
 }
 
-/// The ceiling mask of comma-separated kind names (`--allow K1,K2`). A name must be a
-/// case of `pkg_v1.Capability`, the enum a manifest's `authority` list takes, so the two
-/// spellings accept the same kinds.
-pub fn capability_mask(names: &str) -> Result<u32, String> {
-    let types = <cfg::Package as Config>::schema().types();
-    let Some(hirsel_data::Body::Sum(cases)) = types
-        .iter()
-        .find(|nominal| nominal.name == "Capability")
-        .map(|nominal| &nominal.body)
-    else {
-        unreachable!("pkg_v1 declares Capability as a sum")
-    };
-    let mut mask = 0;
-    for name in names.split(',') {
-        let bit = cases
-            .iter()
-            .any(|case| case.name == name)
-            .then(|| crate::grant::kind(name))
-            .flatten()
-            .map(|kind| 1u32 << kind)
-            .ok_or_else(|| format!("{name:?} is not a capability kind"))?;
-        if mask & bit != 0 {
-            return Err(format!("names {name} twice"));
-        }
-        mask |= bit;
-    }
-    Ok(mask)
-}
-
 pub(super) fn ceiling(kinds: &[cfg::Capability], field: &str) -> Result<u32, String> {
     use cfg::Capability as C;
     use hirsel_core_ids::launch::GrantKind as G;
@@ -127,14 +98,6 @@ pub(super) fn ceiling(kinds: &[cfg::Capability], field: &str) -> Result<u32, Str
         mask |= bit;
     }
     Ok(mask)
-}
-
-/// Direct package aliases before workspace inheritance.
-/// A driver's `Open` alias is not a closed binding and is not among them.
-pub fn direct_dependencies(
-    rows: Vec<(String, cfg::Dependency)>,
-) -> Result<BTreeMap<String, Dependency>, String> {
-    dependencies(rows, "dependencies", true, false, Some(&mut None))
 }
 
 /// The closed bindings of `rows`. `open` receives a package's one `Open`
@@ -263,13 +226,13 @@ fn closed_dependency(
                     "{field}: {package} is a toolchain package's name, bound only as {package}"
                 ));
             }
+            ceiling(&authority, &field)?;
             Dependency::Member(
                 Id {
                     name: package,
                     major,
                 },
                 path,
-                ceiling(&authority, &field)?,
             )
         }
         cfg::Dependency::Published {
@@ -288,6 +251,7 @@ fn closed_dependency(
                 ));
             }
             let (root, source) = published(&root, locator, &field)?;
+            ceiling(&authority, &field)?;
             Dependency::Published(
                 Id {
                     name: package,
@@ -295,7 +259,6 @@ fn closed_dependency(
                 },
                 root,
                 source,
-                ceiling(&authority, &field)?,
             )
         }
     };

@@ -278,28 +278,6 @@ pub struct Release {
     pub packages: BTreeMap<String, String>,
 }
 
-/// The package sources a plan was discovered with, which its revalidation reads again.
-/// Admission never reads them: the discovering driver stores its own handle and takes it back.
-#[derive(Clone, Default)]
-pub struct StoredSources(Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
-
-impl StoredSources {
-    pub fn new<T: std::any::Any + Send + Sync>(sources: T) -> Self {
-        Self(Some(std::sync::Arc::new(sources)))
-    }
-
-    /// The handle stored by `new`, if it has type `T`.
-    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
-        self.0.as_ref()?.downcast_ref()
-    }
-}
-
-impl std::fmt::Debug for StoredSources {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StoredSources(..)")
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckedPlan {
     pub selection: Selection,
@@ -321,26 +299,12 @@ pub struct CheckedPlan {
     pub effective_grants: BTreeMap<String, Vec<String>>,
     pub root_limits: BTreeMap<String, u64>,
     pub unresolved: Vec<String>,
-    #[serde(skip)]
-    pub sources: StoredSources,
 }
 
 pub mod distribution;
 mod publication_grants;
 pub use publication_grants::{class_grants, publication_grants};
 pub mod native;
-
-impl Span {
-    pub fn error(&self, category: &str, message: impl Into<String>) -> Diagnostic {
-        Diagnostic {
-            category: category.into(),
-            message: message.into(),
-            key: String::new(),
-            slot: String::new(),
-            sites: vec![self.clone()],
-        }
-    }
-}
 
 pub type MemberKey = String;
 
@@ -357,50 +321,14 @@ pub struct EndpointValue {
     pub required: bool,
     pub source: Binding,
 }
-impl EndpointValue {
-    pub fn new(f: &Fact, source: Binding) -> Self {
-        Self {
-            consumer: f.key.clone(),
-            argv_index: (f.kind == Kind::Argument).then_some(f.amount),
-            slot: f.slot.clone(),
-            provider: f.peer.clone(),
-            export: f.value.clone(),
-            address: f.address.clone(),
-            protocol: f.protocol,
-            delivery: f.kind,
-            required: f.required,
-            source,
-        }
-    }
-}
-impl CheckedPlan {
-    /// Each workspace and app has a separate local catalog. Its group name is the exact key.
-    pub fn local_group<'a>(&'a self, key: &str) -> Option<(&'a std::path::Path, &'a str, &'a str)> {
-        let member = self.selected.iter().find(|m| m.as_str() == key)?;
-        Some((&self.workspace, &self.key, member))
-    }
-
-    pub fn classes_for<'a>(&'a self, manager: &'a str) -> impl Iterator<Item = &'a Fact> {
-        self.own
-            .classes_for(manager)
-            .chain(self.release.classes_for(manager))
-    }
-}
 impl Own {
-    /// The release memory a dev session admits for `key` (`app.limits`): the old and new
-    /// generations' root limits together stay within it.
-    pub fn memory_for(&self, key: &str) -> Option<u64> {
-        self.configuration
-            .iter()
-            .find(|f| f.kind == Kind::Limits && f.key == key)
-            .map(|f| f.amount)
-    }
     pub fn classes_for<'a>(&'a self, manager: &'a str) -> impl Iterator<Item = &'a Fact> {
         self.configuration
             .iter()
             .filter(move |f| f.kind == Kind::Class && f.key == manager)
     }
 }
+#[cfg(test)]
 impl Release {
     pub fn classes_for<'a>(&'a self, manager: &'a str) -> impl Iterator<Item = &'a Fact> {
         self.configuration
@@ -409,83 +337,7 @@ impl Release {
     }
 }
 
-pub fn digest(bytes: &[u8]) -> String {
-    hirsel_core_ids::ContentHash::of_bytes(bytes).to_string()
-}
-
-pub fn identity(domain: &str, value: &impl serde::Serialize) -> String {
-    hirsel_core_ids::ContentHash::of_parts(
-        domain,
-        [serde_json::to_vec(value)
-            .expect("serializable app facts")
-            .as_slice()],
-    )
-    .to_string()
-}
-
-pub fn front_decision(manager: &str, param: &str) -> String {
-    format!("class Front {manager:?} {param:?}")
-}
-
 impl CheckedPlan {
-    pub fn class_fronts_mut(&mut self) -> &mut ClassPolicies {
-        if self.selection.command == Command::Dev {
-            &mut self.own.class_fronts
-        } else {
-            &mut self.release.class_fronts
-        }
-    }
-
-    /// Approve exactly the declared surface, optionally reducing wake and Origins.
-    pub fn bind_front_access(
-        &mut self,
-        manager: &str,
-        param: &str,
-        origin: &str,
-        access: Option<(Vec<String>, bool)>,
-    ) -> Result<(), String> {
-        let policy = self
-            .class_fronts_mut()
-            .get(manager)
-            .and_then(|classes| classes.get(param))
-            .ok_or("unknown or private class Front")?;
-        let requested = access.map(|(origins, wake)| policy.ceiling.with_access(origins, wake));
-        self.bind_class_front(manager, param, origin, requested)
-    }
-
-    /// Bind one verified operator decision. A declaration alone never authorizes a route.
-    pub fn bind_class_front(
-        &mut self,
-        manager: &str,
-        param: &str,
-        origin: &str,
-        approved: Option<ClassFront>,
-    ) -> Result<(), String> {
-        let policy = self
-            .class_fronts_mut()
-            .get_mut(manager)
-            .and_then(|classes| classes.get_mut(param))
-            .ok_or("unknown or private class Front")?;
-        if policy.origin != origin {
-            return Err("unapproved class Front origin suffix".into());
-        }
-        if !matches!(policy.decision, FrontDecision::Pending) {
-            return Err("duplicate class Front decision".into());
-        }
-        policy.decision = match approved {
-            Some(front) => {
-                policy.ceiling.check_narrowing(&front)?;
-                FrontDecision::Approved(front)
-            }
-            None => FrontDecision::Private,
-        };
-        let pending = front_decision(manager, param);
-        self.unresolved.retain(|e| e != &pending);
-        self.desired_state_digest = self.desired_digest();
-        self.operator_decision_digest = None;
-        Ok(())
-    }
-
     pub fn approved_class_front(
         &self,
         manager: &str,
@@ -505,31 +357,6 @@ impl CheckedPlan {
             Some(FrontDecision::Pending) => Err("class Front is not approved"),
             Some(FrontDecision::Approved(front)) => Ok(Some(front)),
         }
-    }
-
-    pub fn check_class_front(
-        &self,
-        manager: &str,
-        param: &str,
-        origin: &str,
-        requested: &ClassFront,
-    ) -> Result<(), String> {
-        let policies = if self.selection.command == Command::Dev {
-            &self.own.class_fronts
-        } else {
-            &self.release.class_fronts
-        };
-        let policy = policies
-            .get(manager)
-            .and_then(|classes| classes.get(param))
-            .ok_or("unknown or private class Front")?;
-        if policy.origin != origin {
-            return Err("unapproved class Front origin suffix".into());
-        }
-        let FrontDecision::Approved(approved) = &policy.decision else {
-            return Err("class Front is not approved".into());
-        };
-        approved.check_narrowing(requested).map_err(String::from)
     }
 
     pub fn desired_digest(&self) -> String {
@@ -596,23 +423,6 @@ impl CheckedPlan {
         Ok(())
     }
 
-    /// Mark already-bound recipes as verified after operator object/target verification.
-    pub fn verify_recipes(&mut self, verified: &[String]) -> Result<(), String> {
-        for key in verified {
-            match self.release.recipes.get(key) {
-                Some(Some(_)) => {}
-                Some(None) => return Err(format!("recipe {key} is not bound")),
-                None => return Err(format!("unknown recipe key {key}")),
-            }
-        }
-        for key in verified {
-            self.unresolved
-                .retain(|e| e != &format!("unverified recipe {key}"));
-        }
-        self.unresolved.sort();
-        Ok(())
-    }
-
     /// Keep a supplied hash unresolved until the operator verifies its object and target.
     pub fn bind_recipes(&mut self, bindings: &[(String, String)]) -> Result<(), String> {
         let mut slots = self.release.recipes.clone();
@@ -638,17 +448,6 @@ impl CheckedPlan {
         self.desired_state_digest = self.desired_digest();
         self.operator_decision_digest = None;
         Ok(())
-    }
-
-    pub fn decision_digest(&self, reviewed_inputs: &[u8]) -> String {
-        identity(
-            "hirsel.app.decision.v1",
-            &(&self.desired_state_digest, digest(reviewed_inputs)),
-        )
-    }
-
-    pub fn inspect_json(&self) -> serde_json::Result<serde_json::Value> {
-        serde_json::to_value(self)
     }
 }
 
@@ -687,7 +486,7 @@ fn native_deploy_plan_preserves_reviewed_facts_and_pending_front() {
         "template"
     );
     assert!(plan.approved_class_front("hub", "rooms").is_err());
-    assert_eq!(plan.inspect_json().unwrap(), wire);
+    assert_eq!(serde_json::to_value(&plan).unwrap(), wire);
     let mut invalid = wire;
     invalid["release"]["class_fronts"]["hub"]["rooms"]["decision"] = "Automatic".into();
     assert!(serde_json::from_value::<CheckedPlan>(invalid).is_err());

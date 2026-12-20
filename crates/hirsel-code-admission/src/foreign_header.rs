@@ -37,16 +37,6 @@ pub struct Abi<'a> {
 }
 
 impl<'a> Abi<'a> {
-    pub fn declares_bytes(header: &str) -> bool {
-        split(header).is_some_and(|(_, _, _, result)| {
-            result == "core@1/core/Result[core@1/core/List[u8],core@1/foreign/GuestStop]"
-        })
-    }
-
-    pub fn declares_waits(header: &str) -> bool {
-        split(header).is_some_and(|(_, _, waits, _)| waits)
-    }
-
     pub fn parse(header: &'a str, contained: bool, state: Option<&'a str>) -> Option<Self> {
         let (interface, arguments, waits, result) = split(header)?;
         let result = if contained {

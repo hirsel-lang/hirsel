@@ -37,6 +37,7 @@ pub struct ErrorShown {
 const WIRE_DEPTH: usize = 128;
 
 impl ErrorShown {
+    #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         count(&mut out, self.defs.len());
@@ -112,15 +113,18 @@ impl Shown {
     }
 }
 
+#[cfg(test)]
 fn count(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&(n as u32).to_le_bytes());
 }
 
+#[cfg(test)]
 fn text(out: &mut Vec<u8>, s: &str) {
     count(out, s.len());
     out.extend_from_slice(s.as_bytes());
 }
 
+#[cfg(test)]
 fn put_fields(out: &mut Vec<u8>, fields: &[(String, Shown)]) {
     count(out, fields.len());
     for (label, shown) in fields {
@@ -129,6 +133,7 @@ fn put_fields(out: &mut Vec<u8>, fields: &[(String, Shown)]) {
     }
 }
 
+#[cfg(test)]
 fn put(out: &mut Vec<u8>, shown: &Shown, depth: usize) {
     if depth == WIRE_DEPTH {
         return put(out, &Shown::Text("<value>".into()), 0);

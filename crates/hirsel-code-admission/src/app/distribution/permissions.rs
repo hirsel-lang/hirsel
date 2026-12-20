@@ -1,4 +1,4 @@
-use super::{BTreeMap, Output};
+use super::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,32 +34,3 @@ pub struct PermissionOffer {
 }
 
 pub type Members = BTreeMap<String, Vec<PermissionOffer>>;
-
-pub fn encode(members: &Members, out: &mut Output) {
-    out.sorted(members.iter().map(|(name, rows)| {
-        let mut row = Output::default();
-        row.text(name);
-        row.number(rows.len() as u64);
-        for offer in rows {
-            row.text(&offer.key);
-            row.text(&offer.member);
-            row.text(&offer.interface);
-            row.bytes(&offer.identity);
-            row.number(offer.kind as u64);
-            row.number(offer.recovery.is_some() as u64);
-            if let Some(recovery) = offer.recovery {
-                row.number(recovery as u64)
-            }
-            for n in [
-                offer.args_fp,
-                offer.result_fp,
-                offer.args_max,
-                offer.reply_max,
-            ] {
-                row.number(n);
-            }
-            row.text(&offer.review);
-        }
-        row.0
-    }));
-}

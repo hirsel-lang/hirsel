@@ -1,33 +1,19 @@
 use crate::{AdmissionError, ObjectKind};
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::{
-    decode::{Debit, DecodeBudget},
+    decode::Debit,
     release_recipe::{ForeignLeaf, ObjectRef},
 };
 use object::read::archive::{ArchiveFile, ArchiveKind};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
 };
 mod elf;
 mod macho;
 
 const AR: &[u8] = b"!<arch>\n";
 const THIN: &[u8] = b"!<thin>\n";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SymbolKind {
-    Function,
-    Object,
-}
-
-pub struct Import {
-    pub name: Vec<u8>,
-    pub kind: Option<SymbolKind>,
-}
 
 pub fn elf_version(name: &[u8], macho: bool) -> (&[u8], Option<&[u8]>) {
     if macho {
@@ -40,7 +26,6 @@ pub fn elf_version(name: &[u8], macho: bool) -> (&[u8], Option<&[u8]>) {
 }
 
 pub struct SealedArchive {
-    file: hirsel_host_tools::SealedFile,
     macho: bool,
     indexed: BTreeMap<Vec<u8>, IndexedSymbol>,
     pub members: Vec<Member>,
@@ -48,13 +33,9 @@ pub struct SealedArchive {
 
 /// One sealed input per pin, with a separate selection for each module that
 /// uses it. The first selection names the archive in collision diagnostics.
-/// Beside them, each contained module's precompiled artifact by its pin
-/// (FFI-15), which the entry object holds and no linker input does.
+/// Contained modules are compiled during verification. Only the checked pins are needed afterwards.
 #[derive(Default)]
-pub struct ArchiveInputs(
-    BTreeMap<ContentHash, StagedArchive>,
-    BTreeMap<ContentHash, BTreeMap<ContentHash, Vec<u8>>>,
-);
+pub struct ArchiveInputs(BTreeMap<ContentHash, StagedArchive>, BTreeSet<ContentHash>);
 
 struct StagedArchive {
     archive: SealedArchive,
@@ -68,14 +49,6 @@ struct ArchiveRow {
 }
 
 impl ArchiveInputs {
-    pub fn listed_budget(&self) -> DecodeBudget {
-        let len = self
-            .0
-            .values()
-            .fold(0u64, |sum, staged| sum.saturating_add(staged.object.len));
-        DecodeBudget::listed(usize::try_from(len).unwrap_or(usize::MAX))
-    }
-
     pub fn admit(
         &mut self,
         object: ObjectRef,
@@ -117,38 +90,15 @@ impl ArchiveInputs {
         Ok(())
     }
 
-    pub fn system_libraries(&self) -> BTreeSet<&str> {
-        self.0
-            .values()
-            .flat_map(|archive| archive.rows.values())
-            .flat_map(|row| row.system.iter().map(String::as_str))
-            .collect()
-    }
-
-    pub fn has_archives(&self) -> bool {
-        !self.0.is_empty()
-    }
-
-    pub fn pins(&self) -> impl Iterator<Item = ContentHash> + '_ {
-        self.0.keys().chain(self.1.keys()).copied()
-    }
-
-    pub fn contain(&mut self, pin: ContentHash, binding: ContentHash, artifact: Vec<u8>) {
-        self.1.entry(pin).or_default().insert(binding, artifact);
-    }
-
-    pub fn artifact(&self, pin: ContentHash, binding: ContentHash) -> Option<&[u8]> {
-        self.1.get(&pin)?.get(&binding).map(Vec::as_slice)
+    pub fn contain(&mut self, pin: ContentHash) {
+        self.1.insert(pin);
     }
 
     pub fn contains(&self, pin: ContentHash) -> bool {
-        self.0.contains_key(&pin) || self.1.contains_key(&pin)
+        self.0.contains_key(&pin) || self.1.contains(&pin)
     }
 
-    pub fn definitions(
-        &self,
-        budget: &Debit<'_>,
-    ) -> Result<ForeignDefinitions<'_>, AdmissionError> {
+    pub fn definitions(&self, budget: &Debit<'_>) -> Result<(), AdmissionError> {
         let mut sorted = Vec::new();
         for staged in self.0.values() {
             budget.reserve(&mut sorted, staged.rows.len())?;
@@ -167,31 +117,6 @@ impl ArchiveInputs {
         sorted.sort_unstable_by(|a, b| a.1.module.cmp(b.1.module));
         check_distinct_definitions(sorted, budget)
     }
-
-    pub fn read_archives(&self) -> std::io::Result<Vec<(String, Vec<u8>)>> {
-        use std::os::unix::fs::FileExt;
-        self.0
-            .values()
-            .map(|row| {
-                let file = row.archive.file.file();
-                let mut bytes = vec![0; file.metadata()?.len() as usize];
-                file.read_exact_at(&mut bytes, 0)?;
-                let path = row.rows.values().next().and_then(|row| row.path.as_deref());
-                Ok((archive_name(row.object, path), bytes))
-            })
-            .collect()
-    }
-
-    pub fn native_pins(&self) -> impl Iterator<Item = ContentHash> + '_ {
-        self.0.keys().copied()
-    }
-
-    pub fn append_paths(&self, paths: &mut Vec<PathBuf>) -> std::io::Result<()> {
-        for row in self.0.values() {
-            paths.push(row.archive.file.path()?);
-        }
-        Ok(())
-    }
 }
 
 struct IndexedSymbol {
@@ -204,7 +129,7 @@ struct IndexedSymbol {
 pub struct Member {
     pub name: String,
     symbols: Vec<Symbol>,
-    pub imports: Vec<Import>,
+    imports: Vec<Vec<u8>>,
     abi: Vec<Option<Vec<u8>>>,
     bad_feature: Option<String>,
 }
@@ -232,16 +157,6 @@ impl ArchiveOrigin<'_> {
     }
 }
 
-/// What the admitted archives define, and what they import that no archive
-/// defines. Symbol names are the object file's own: on Mach-O they carry the
-/// platform's leading `_`, which diagnostics leave out.
-pub struct ForeignDefinitions<'a> {
-    pub defined: BTreeMap<&'a [u8], ArchiveOrigin<'a>>,
-    pub rows: Vec<SelectedArchive<'a>>,
-    pub unresolved: BTreeSet<&'a [u8]>,
-    pub macho: bool,
-}
-
 pub type SelectedArchive<'a> = (&'a SealedArchive, ArchiveOrigin<'a>, &'a [String]);
 
 pub fn c_name(symbol: &[u8], macho: bool) -> std::borrow::Cow<'_, str> {
@@ -256,7 +171,7 @@ pub fn c_name(symbol: &[u8], macho: bool) -> std::borrow::Cow<'_, str> {
 pub fn check_distinct_definitions<'a>(
     archives: Vec<SelectedArchive<'a>>,
     budget: &Debit<'_>,
-) -> Result<ForeignDefinitions<'a>, AdmissionError> {
+) -> Result<(), AdmissionError> {
     let mut seen = BTreeSet::new();
     let mut definitions = BTreeMap::<&[u8], ArchiveOrigin<'_>>::new();
     let scratch = budget.scratch();
@@ -304,7 +219,7 @@ pub fn check_distinct_definitions<'a>(
         }
         for member in &archive.members {
             for symbol in &member.imports {
-                let name = symbol.name.as_slice();
+                let name = symbol.as_slice();
                 if provided.contains(&elf_version(name, archive.macho)) {
                     continue;
                 }
@@ -315,15 +230,7 @@ pub fn check_distinct_definitions<'a>(
             }
         }
     }
-    let macho = archives
-        .first()
-        .is_some_and(|(archive, _, _)| archive.macho);
-    Ok(ForeignDefinitions {
-        defined: definitions,
-        rows: archives,
-        unresolved,
-        macho,
-    })
+    Ok(())
 }
 
 pub fn collision(
@@ -491,7 +398,6 @@ impl SealedArchive {
             members.push(member);
         }
         Ok(Self {
-            file: sealed,
             macho: is_macho(target),
             indexed: symbols,
             members,

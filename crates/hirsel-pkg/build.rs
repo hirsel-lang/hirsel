@@ -78,8 +78,7 @@ fn pinned(core: &Path, rows: &[(String, Vec<Binding>)], out: &Path, generated: &
     }
     let directory = core.join("vendor");
     println!("cargo:rerun-if-changed={}", directory.display());
-    let vendor::Vendored { entries, records } =
-        vendor::read(&directory).unwrap_or_else(|error| panic!("{error}"));
+    let entries = vendor::read(&directory).unwrap_or_else(|error| panic!("{error}"));
     for ((name, major), (package, root)) in &roots {
         assert!(
             entries.contains_key(root),
@@ -98,11 +97,6 @@ fn pinned(core: &Path, rows: &[(String, Vec<Binding>)], out: &Path, generated: &
             "    ({root:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/vendor/{name}\"))),"
         )
         .unwrap();
-    }
-    generated.push_str("];\n");
-    generated.push_str("pub const PINNED_RECORDS: &[([u8; 32], [u8; 32])] = &[\n");
-    for (source, root) in records {
-        writeln!(generated, "    ({source:?}, {root:?}),").unwrap();
     }
     generated.push_str("];\n");
 }

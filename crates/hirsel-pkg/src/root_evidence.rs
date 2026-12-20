@@ -1,6 +1,5 @@
 use crate::{package_content::Root, package_lock};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 mod submission;
 pub use submission::Submission;
@@ -39,85 +38,10 @@ pub struct RootEvidence {
     pub rows: Vec<PinRow>,
 }
 
-#[derive(Default)]
-pub struct Graph(BTreeMap<String, (Hash, BTreeMap<String, (String, u32)>)>);
-
-impl Graph {
-    pub fn insert(
-        &mut self,
-        id: String,
-        source: Hash,
-        bindings: impl IntoIterator<Item = (String, String, u32)>,
-    ) -> Result<(), &'static str> {
-        let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(id) else {
-            return Err("duplicate evidence graph identity");
-        };
-        let mut edges = BTreeMap::new();
-        for (alias, id, mask) in bindings {
-            if edges.insert(alias, (id, mask)).is_some() {
-                return Err("duplicate evidence graph alias");
-            }
-        }
-        slot.insert((source, edges));
-        Ok(())
-    }
-
-    pub fn digest(&self) -> Result<Hash, &'static str> {
-        let mut h = Sha256::new();
-        h.update(length(self.0.len())?);
-        for (id, (identity, bindings)) in &self.0 {
-            hash_string(&mut h, id)?;
-            h.update(identity);
-            h.update(length(bindings.len())?);
-            for (alias, (effective, mask)) in bindings {
-                if !self.0.contains_key(effective) {
-                    return Err("missing effective evidence graph identity");
-                }
-                hash_string(&mut h, alias)?;
-                hash_string(&mut h, effective)?;
-                h.update(mask.to_le_bytes());
-            }
-        }
-        Ok(h.finalize().into())
-    }
-}
-
 fn length(n: usize) -> Result<[u8; 4], &'static str> {
     Ok(u32::try_from(n)
         .map_err(|_| "evidence field exceeds u32")?
         .to_le_bytes())
-}
-
-fn hash_string(h: &mut Sha256, text: &str) -> Result<(), &'static str> {
-    h.update(length(text.len())?);
-    h.update(text.as_bytes());
-    Ok(())
-}
-
-impl Inputs {
-    pub fn from_build(
-        tree: Hash,
-        lock: &[u8],
-        production: &Graph,
-        gate: &Graph,
-        target: &str,
-        options: Hash,
-        recipe: Hash,
-        green_toolchain: &[u8],
-    ) -> Result<Self, &'static str> {
-        let mut graph = Sha256::new();
-        graph.update(production.digest()?);
-        graph.update(gate.digest()?);
-        hash_string(&mut graph, target)?;
-        graph.update(options);
-        Ok(Self {
-            tree,
-            lock: Sha256::digest(lock).into(),
-            graph: graph.finalize().into(),
-            recipe,
-            toolchain: Sha256::digest(green_toolchain).into(),
-        })
-    }
 }
 
 impl RootEvidence {

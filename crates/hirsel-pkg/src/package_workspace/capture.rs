@@ -1,40 +1,4 @@
-use super::{
-    ARCHIVE_LIMIT, BTreeMap, BTreeSet, Captured, Content, Edge, File, FileId, ForeignCode, Id,
-    MANIFEST, Member, Package, Path, PathBuf, RefusalCase, Serialize, Source, WalkError, Workspace,
-    identity, open_directory, walk,
-};
-use crate::package_content::{ArchiveRow, ForeignModule};
-
-impl Workspace {
-    pub fn member_manifest(&self, member: &Member) -> Option<&[u8]> {
-        Some(&self.manifests.get(&member.directory_id?)?.as_ref()?.bytes)
-    }
-
-    pub fn root_manifest(&self) -> std::io::Result<&[u8]> {
-        self.captured_manifest(self.handle()?)?
-            .map(|captured| captured.bytes.as_ref())
-            .ok_or_else(|| std::io::Error::other("frozen workspace has no captured root manifest"))
-    }
-
-    pub fn discover_standalone(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::discover_in_tree(dir, dir)
-    }
-
-    pub fn discover_in_tree(dir: &Path, root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let boundary = identity(&open_directory(root)?)?;
-        Self::discover_with_budget(
-            dir,
-            true,
-            false,
-            BTreeMap::new(),
-            None,
-            Some(boundary),
-            &mut CaptureBudget::default(),
-            false,
-        )?
-        .ok_or_else(|| format!("{} has no package manifest", dir.display()).into())
-    }
-}
+use super::*;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkspaceRootRefusal {
@@ -82,7 +46,7 @@ impl std::fmt::Display for WorkspaceRootRefusal {
 
 impl std::error::Error for WorkspaceRootRefusal {}
 
-pub fn archive_path(from: &Path, path: &str) -> Option<String> {
+pub(crate) fn archive_path(from: &Path, path: &str) -> Option<String> {
     if path.is_empty() || path.starts_with('/') {
         return None;
     }
@@ -99,7 +63,7 @@ pub fn archive_path(from: &Path, path: &str) -> Option<String> {
     (!components.is_empty()).then(|| components.join("/"))
 }
 
-pub fn cycles(edges: &BTreeMap<Id, BTreeMap<Id, Edge>>) -> Result<(), String> {
+pub(super) fn cycles(edges: &BTreeMap<Id, BTreeMap<Id, Edge>>) -> Result<(), String> {
     let mut finished = BTreeSet::new();
     for start in edges.keys() {
         if finished.contains(start) {
@@ -148,51 +112,7 @@ pub fn cycles(edges: &BTreeMap<Id, BTreeMap<Id, Edge>>) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Default)]
-pub(super) enum CaptureBudget {
-    #[default]
-    Full,
-    ForeignHeader,
-    Bounded {
-        files: usize,
-        bytes: usize,
-    },
-}
-
-impl CaptureBudget {
-    pub(super) fn bounded(files: usize, bytes: usize) -> Self {
-        Self::Bounded { files, bytes }
-    }
-
-    pub(super) fn limit(&self) -> usize {
-        match self {
-            Self::Bounded { bytes, .. } => (*bytes).min(ARCHIVE_LIMIT),
-            Self::Full | Self::ForeignHeader => ARCHIVE_LIMIT,
-        }
-    }
-
-    pub(super) fn debit(&mut self, length: usize) -> Result<(), String> {
-        if let Self::Bounded { files, bytes } = self {
-            *files = files
-                .checked_sub(1)
-                .ok_or("too many remote test workspace files")?;
-            *bytes = bytes
-                .checked_sub(length)
-                .ok_or("remote test workspace exceeds its byte limit")?;
-        }
-        Ok(())
-    }
-}
-
-pub fn read_manifest(dir: &File, path: &Path) -> Result<Option<Captured>, String> {
-    read_manifest_bounded(dir, path, &mut CaptureBudget::default())
-}
-
-pub(super) fn read_manifest_bounded(
-    dir: &File,
-    path: &Path,
-    budget: &mut CaptureBudget,
-) -> Result<Option<Captured>, String> {
+pub(super) fn read_manifest(dir: &File, path: &Path) -> Result<Option<Captured>, String> {
     let manifest = path.join(MANIFEST);
     let file = match walk(dir, Path::new(MANIFEST)) {
         Ok(file) => file,
@@ -205,14 +125,13 @@ pub(super) fn read_manifest_bounded(
             ));
         }
     };
-    let captured = file.read(budget.limit()).map_err(|error| {
+    let captured = file.read(ARCHIVE_LIMIT).map_err(|error| {
         format!(
             "{}: {}",
             manifest.display(),
             error.explain("package", "a regular file")
         )
     })?;
-    budget.debit(captured.bytes.len())?;
     Ok(Some(captured))
 }
 
@@ -224,26 +143,33 @@ fn file_error(path: &Path, field: &str, file: &str, error: &WalkError) -> String
     )
 }
 
-pub(super) fn capture_member(
+// Discovery still refuses missing, oversized or inaccessible inputs even when
+// the launcher only needs the selected package's allowances.
+pub(super) fn check_files(
     dir: &File,
     manifest_path: &Path,
     package: &Package,
-    inputs: &mut BTreeSet<FileId>,
-    budget: &mut CaptureBudget,
-) -> Result<(Content, BTreeMap<String, Source>, Vec<RefusalCase>), String> {
-    let header = matches!(budget, CaptureBudget::ForeignHeader);
-    let mut read = |file: &str, field: &str, optional: bool| {
-        let opened = walk(dir, Path::new(file));
-        if optional && header && matches!(opened, Err(WalkError::Missing)) {
-            return Ok(None);
-        }
-        let result = opened.and_then(|file| file.read(budget.limit()));
-        let result = result.map_err(|error| file_error(manifest_path, field, file, &error))?;
-        budget.debit(result.bytes.len())?;
-        inputs.insert(result.identity);
-        Ok::<_, String>(Some(result.bytes))
+) -> Result<(), String> {
+    let read = |file: &str, field: &str| {
+        let result = walk(dir, Path::new(file)).and_then(|file| file.read(ARCHIVE_LIMIT));
+        result
+            .map(|_| ())
+            .map_err(|error| file_error(manifest_path, field, file, &error))
     };
-    let (mut content, tests, refusals) = member_content(package, &mut read)?;
+    for file in package.sources.keys() {
+        read(file, "sources:")?;
+    }
+    for file in package.test_sources.keys() {
+        read(file, "tests.sources:")?;
+    }
+    for path in &package.refusal_cases {
+        read(path, "tests.refusals:")?;
+    }
+    for (module, files) in &package.foreign {
+        for (file, what) in files {
+            read(file, &format!("foreign.{}: {what}", module.join(".")))?;
+        }
+    }
     let mut remaining = crate::package_content::ASSET_BYTES;
     for path in &package.assets {
         let error = |e| file_error(manifest_path, "assets:", path, &e);
@@ -252,130 +178,10 @@ pub(super) fn capture_member(
         if opened.length() > remaining as u64 {
             return Err(crate::package_content::ASSET_OVERFLOW.into());
         }
-        let (bytes, identity) = opened
-            .read_vec(remaining.min(budget.limit()))
+        let bytes = opened
+            .read_vec(remaining.min(ARCHIVE_LIMIT))
             .map_err(error)?;
         remaining -= bytes.len();
-        budget.debit(bytes.len())?;
-        inputs.insert(identity);
-        content.assets.insert(path.clone(), bytes.into());
     }
-    Ok((content, tests, refusals))
-}
-
-pub(super) fn member_content(
-    package: &Package,
-    mut read: impl FnMut(&str, &str, bool) -> Result<Option<std::sync::Arc<[u8]>>, String>,
-) -> Result<(Content, BTreeMap<String, Source>, Vec<RefusalCase>), String> {
-    let mut sources = |listed: &BTreeMap<String, Vec<String>>, field| {
-        listed
-            .iter()
-            .map(|(file, module)| {
-                Ok((
-                    file.clone(),
-                    Source {
-                        module: module.clone(),
-                        bytes: bytes::Bytes::from_owner(read(file, field, false)?.unwrap()),
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()
-    };
-    let files = sources(&package.sources, "sources:")?;
-    let tests = sources(&package.test_sources, "tests.sources:")?;
-    let refusal_cases = package
-        .refusal_cases
-        .iter()
-        .map(|path| {
-            Ok(RefusalCase {
-                path: path.clone(),
-                bytes: bytes::Bytes::from_owner(read(path, "tests.refusals:", false)?.unwrap()),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let mut foreign = BTreeMap::new();
-    for (module, spec) in &package.foreign {
-        let field = format!("foreign.{}", module.join("."));
-        let mut row = |row: &crate::package_manifest::Archive, what: &str, optional| {
-            Ok::<_, String>(
-                read(&row.file, &format!("{field}: {what}"), optional)?.map(|bytes| ArchiveRow {
-                    path: row.file.clone(),
-                    pin: row.pin,
-                    system: row.system.clone(),
-                    bytes,
-                }),
-            )
-        };
-        let code = match &spec.code {
-            crate::package_manifest::Code::Native { thread, archives } => {
-                let mut captured = BTreeMap::new();
-                for (target, archive) in archives {
-                    if let Some(value) = row(archive, "archive", true)? {
-                        captured.insert(target.clone(), value);
-                    }
-                }
-                ForeignCode::Native {
-                    thread: *thread,
-                    archives: captured,
-                }
-            }
-            crate::package_manifest::Code::Wasm {
-                module,
-                imports,
-                binding,
-            } => ForeignCode::Wasm {
-                binding: binding.clone(),
-                module: row(module, "module", false)?.unwrap(),
-                imports: imports.clone(),
-            },
-        };
-        foreign.insert(
-            module.clone(),
-            ForeignModule {
-                symbols: spec.symbols.clone(),
-                code,
-            },
-        );
-    }
-    let content = Content {
-        assets: Default::default(),
-        comptime: package.comptime,
-        id: package.id.clone(),
-        version: package.version.clone(),
-        min_hirsel: package
-            .min_hirsel
-            .unwrap_or(hirsel_core_ids::hirsel_version::Core::LOCAL),
-        bindings: BTreeMap::new(),
-        files,
-        foreign,
-        extension: package.content_extension(),
-    };
-    Ok((content, tests, refusal_cases))
-}
-
-impl Member {
-    pub fn from_git_snapshot(
-        directory: PathBuf,
-        manifest_path: PathBuf,
-        package: Package,
-        edges: BTreeMap<Id, Edge>,
-        aliases: BTreeMap<String, Id>,
-        content: Content,
-    ) -> Self {
-        Self {
-            directory,
-            manifest_path,
-            package,
-            edges,
-            aliases,
-            content,
-            directory_id: None,
-            toolchain: false,
-            supplied: false,
-            closed_example: false,
-            ceilings: BTreeMap::new(),
-            tests: BTreeMap::new(),
-            refusal_cases: Vec::new(),
-        }
-    }
+    Ok(())
 }

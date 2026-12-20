@@ -198,34 +198,6 @@ pub fn admit_with<'a, B: Bindings>(
     .map_err(AdmissionError::Refused)
 }
 
-/// FFI-11 admission of a contained module's pin, shape and import bindings,
-/// which hold whatever reaches it. `module` names its foreign module.
-pub fn admit_imports<'a, B: Bindings>(
-    module: &str,
-    binding: &hirsel_core_ids::WasmBinding,
-    pin: [u8; 32],
-    path: &str,
-    bytes: &'a [u8],
-    bindings: &mut B,
-) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
-    admission::admit_with(
-        bytes,
-        pin,
-        path,
-        module,
-        Names {
-            owned: binding.instances == hirsel_core_ids::Instances::Owned,
-            memory: binding.memory_name(),
-            initialize: &binding.initialize,
-            loans: "",
-        },
-        |_| Ok(None),
-        bindings,
-        boundaries(binding),
-    )
-    .map_err(AdmissionError::Refused)
-}
-
 fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {
     let scalar = |s: Scalar| match s {
         Scalar::U64 | Scalar::I64 => ValType::I64,

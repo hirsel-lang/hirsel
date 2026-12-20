@@ -31,11 +31,6 @@ pub(super) fn check_adapter(
     ))
 }
 
-pub(crate) struct CheckedGroups {
-    pub(crate) exports: Vec<Vec<usize>>,
-    pub(crate) place: Option<Vec<usize>>,
-}
-
 pub(super) fn export_groups(
     roots: Vec<MemberIndex>,
     secondary: &[(usize, usize)],

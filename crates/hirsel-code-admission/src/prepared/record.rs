@@ -69,147 +69,6 @@ pub struct MemberRef {
     pub annex_len: u64,
 }
 
-pub struct MemberRow<'a> {
-    pub body: ContentHash,
-    pub body_len: u64,
-    pub annex: ContentHash,
-    pub annex_len: u64,
-    pub supplier: Option<&'a PackageId>,
-    pub record: Member,
-}
-
-pub struct GroupRow {
-    pub hash: ContentHash,
-    pub len: u64,
-    pub members: Vec<ContentHash>,
-    pub projection: Vec<ContentHash>,
-}
-
-fn put_table(out: &mut Vec<u8>, rows: &[Vec<u8>]) {
-    let mut offset = 0u64;
-    for row in rows {
-        out.extend_from_slice(&offset.to_le_bytes());
-        offset += row.len() as u64;
-    }
-    out.extend_from_slice(&offset.to_le_bytes());
-    for row in rows {
-        out.extend_from_slice(row);
-    }
-}
-
-fn put_ordinals(out: &mut Vec<u8>, rows: &[Vec<u32>]) {
-    let mut offset = 0u64;
-    for row in rows {
-        out.extend_from_slice(&offset.to_le_bytes());
-        offset += row.len() as u64;
-    }
-    out.extend_from_slice(&offset.to_le_bytes());
-    for ordinal in rows.iter().flatten() {
-        out.extend_from_slice(&ordinal.to_le_bytes());
-    }
-}
-
-/// Encode the canonical library record. Rows are sorted here, so the bytes
-/// depend only on their contents.
-pub fn encode(
-    image: ContentHash,
-    compiler: ContentHash,
-    target: &str,
-    suppliers: &[Supplier],
-    mut members: Vec<MemberRow<'_>>,
-    mut groups: Vec<GroupRow>,
-) -> std::io::Result<Vec<u8>> {
-    let invalid = |reason: &str| std::io::Error::other(format!("prepared library {reason}"));
-    let mut suppliers = suppliers.to_vec();
-    suppliers.sort();
-    suppliers.dedup();
-    if suppliers.windows(2).any(|w| w[0].package == w[1].package) {
-        return Err(invalid("supplier conflict"));
-    }
-    members.sort_by_key(|row| row.body);
-    groups.sort_by_key(|row| row.hash);
-    if members.windows(2).any(|w| w[0].body == w[1].body)
-        || groups.windows(2).any(|w| w[0].hash == w[1].hash)
-    {
-        return Err(invalid("duplicate row"));
-    }
-    let annexes: std::collections::BTreeSet<_> = members.iter().map(|row| row.annex).collect();
-    let annexes: Vec<_> = annexes.into_iter().collect();
-    let count = |n: usize| u32::try_from(n).map_err(|_| invalid("count"));
-    let mut out = super::VERSION.to_le_bytes().to_vec();
-    out.extend_from_slice(&image.0);
-    out.extend_from_slice(&compiler.0);
-    let target_len = u16::try_from(target.len()).map_err(|_| invalid("target"))?;
-    out.extend_from_slice(&target_len.to_le_bytes());
-    out.extend_from_slice(target.as_bytes());
-    for n in [groups.len(), members.len(), annexes.len(), suppliers.len()] {
-        out.extend_from_slice(&count(n)?.to_le_bytes());
-    }
-    for row in &groups {
-        out.extend_from_slice(&row.hash.0);
-    }
-    for row in &members {
-        out.extend_from_slice(&row.body.0);
-    }
-    for annex in &annexes {
-        out.extend_from_slice(&annex.0);
-    }
-    for row in &groups {
-        out.extend_from_slice(&row.len.to_le_bytes());
-    }
-    for row in &members {
-        let annex = annexes.binary_search(&row.annex).expect("collected annex");
-        let supplier = match row.supplier {
-            Some(package) => suppliers
-                .binary_search_by(|s| s.package.cmp(package))
-                .map_err(|_| invalid("supplier"))?,
-            None => NO_SUPPLIER as usize,
-        };
-        out.extend_from_slice(&count(annex)?.to_le_bytes());
-        out.extend_from_slice(&(supplier as u32).to_le_bytes());
-        out.extend_from_slice(&row.body_len.to_le_bytes());
-        out.extend_from_slice(&row.annex_len.to_le_bytes());
-    }
-    let rows = suppliers
-        .iter()
-        .map(hirsel_core_ids::encoding::encode_fixed)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    put_table(&mut out, &rows);
-    let rows = members
-        .iter()
-        .map(|row| hirsel_core_ids::encoding::encode_fixed(&row.record))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    put_table(&mut out, &rows);
-    let ordinal = |hashes: &[ContentHash], within: &dyn Fn(&ContentHash) -> Option<usize>| {
-        hashes
-            .iter()
-            .map(|hash| {
-                within(hash)
-                    .ok_or_else(|| invalid("group reference"))
-                    .and_then(count)
-            })
-            .collect::<std::io::Result<Vec<u32>>>()
-    };
-    let body_at = |hash: &ContentHash| members.binary_search_by_key(hash, |row| row.body).ok();
-    let group_at = |hash: &ContentHash| groups.binary_search_by_key(hash, |row| row.hash).ok();
-    let refs = groups
-        .iter()
-        .map(|row| ordinal(&row.members, &body_at))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    put_ordinals(&mut out, &refs);
-    let projections = groups
-        .iter()
-        .map(|row| {
-            let mut at = ordinal(&row.projection, &group_at)?;
-            at.sort_unstable();
-            at.dedup();
-            Ok(at)
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    put_ordinals(&mut out, &projections);
-    Ok(out)
-}
-
 pub struct Layout {
     pub image: ContentHash,
     pub compiler: ContentHash,
@@ -217,11 +76,9 @@ pub struct Layout {
     pub groups: Vec<ContentHash>,
     pub bodies: Vec<ContentHash>,
     pub annexes: Vec<ContentHash>,
-    pub group_lens: Vec<u64>,
     pub refs: Vec<MemberRef>,
     pub suppliers: Vec<Supplier>,
     pub members: Vec<Member>,
-    pub group_members: Vec<Vec<u32>>,
     pub projections: Vec<Vec<u32>>,
 }
 
@@ -354,11 +211,9 @@ pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> Result<Layout, AdmissionError
     let group_hashes = c.hashes(groups, budget)?;
     let bodies = c.hashes(members, budget)?;
     let annex_hashes = c.hashes(annexes, budget)?;
-    let mut group_lens = Vec::new();
-    budget.reserve(&mut group_lens, groups)?;
-    for _ in 0..groups {
-        group_lens.push(c.u64()?);
-    }
+    // Lengths are part of the installed wire record, but admission uses the group hashes.
+    budget.allocation::<u64>(groups)?;
+    c.take(need(groups, 8)?)?;
     let mut refs = Vec::new();
     budget.reserve(&mut refs, members)?;
     for _ in 0..members {
@@ -420,11 +275,9 @@ pub fn decode(bytes: &[u8], budget: &Debit<'_>) -> Result<Layout, AdmissionError
         groups: group_hashes,
         bodies,
         annexes: annex_hashes,
-        group_lens,
         refs,
         suppliers: supplier_rows,
         members: member_rows,
-        group_members,
         projections,
     })
 }

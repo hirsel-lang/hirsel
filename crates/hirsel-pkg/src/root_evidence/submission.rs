@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 pub struct Submission<'a> {
-    pub(super) tree: Hash,
-    pub package: &'a str,
+    tree: Hash,
     files: BTreeMap<&'a str, &'a [u8]>,
-    supplied: &'a [[u8; 32]],
 }
 
 impl<'a> Submission<'a> {
@@ -26,7 +24,7 @@ impl<'a> Submission<'a> {
             std::str::from_utf8(field(bytes)?).map_err(|_| "invalid publish text")
         }
         let mut bytes = body;
-        let package = text(&mut bytes)?;
+        text(&mut bytes)?;
         for _ in 0..count(&mut bytes)? {
             text(&mut bytes)?;
         }
@@ -56,28 +54,14 @@ impl<'a> Submission<'a> {
         }
         Ok(Self {
             tree: Sha256::digest(body).into(),
-            package,
             files,
-            supplied: &[],
         })
     }
 
     pub fn tree(&self) -> Hash {
         self.tree
     }
-    pub fn file(&self, path: &str) -> Option<&'a [u8]> {
-        self.files.get(path).copied()
-    }
     pub fn lock(&self) -> &'a [u8] {
         self.files["hirsel.lock"]
-    }
-
-    pub fn with_supplied(mut self, supplied: &'a [[u8; 32]]) -> Self {
-        self.supplied = supplied;
-        self
-    }
-
-    pub fn supplies(&self, root: crate::package_content::Root) -> bool {
-        self.supplied.contains(&root.0)
     }
 }

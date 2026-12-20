@@ -62,7 +62,6 @@ pub fn open_directory(path: &Path) -> io::Result<File> {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Captured {
     pub bytes: Arc<[u8]>,
-    pub identity: FileId,
 }
 
 pub struct Walked {
@@ -80,7 +79,7 @@ impl Walked {
         Ok(self.file)
     }
 
-    pub fn reader(self) -> Result<(File, FileId), WalkError> {
+    pub fn reader(self) -> Result<File, WalkError> {
         if !self.metadata.is_file() {
             return Err(WalkError::WrongType);
         }
@@ -96,15 +95,15 @@ impl Walked {
         if FileId::of(&file.metadata()?) != identity {
             return Err(WalkError::Unsupported);
         }
-        Ok((file, identity))
+        Ok(file)
     }
 
     pub(crate) fn length(&self) -> u64 {
         self.metadata.len()
     }
 
-    pub fn read_vec(self, limit: usize) -> Result<(Vec<u8>, FileId), WalkError> {
-        let (file, identity) = self.reader()?;
+    pub fn read_vec(self, limit: usize) -> Result<Vec<u8>, WalkError> {
+        let file = self.reader()?;
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > limit {
@@ -112,14 +111,13 @@ impl Walked {
                 "over the limit of {limit} bytes"
             ))));
         }
-        Ok((bytes, identity))
+        Ok(bytes)
     }
 
     pub fn read(self, limit: usize) -> Result<Captured, WalkError> {
-        let (bytes, identity) = self.read_vec(limit)?;
+        let bytes = self.read_vec(limit)?;
         Ok(Captured {
             bytes: bytes.into(),
-            identity,
         })
     }
 }
@@ -129,24 +127,8 @@ fn child(parent: &File, name: &std::ffi::OsStr) -> Result<(File, CString), WalkE
     Ok((hirsel_host_tools::open_child(parent, &name)?, name))
 }
 
-pub trait Directory {
-    fn handle(&self) -> Option<&File>;
-}
-
-impl Directory for File {
-    fn handle(&self) -> Option<&File> {
-        Some(self)
-    }
-}
-
-impl Directory for Option<File> {
-    fn handle(&self) -> Option<&File> {
-        self.as_ref()
-    }
-}
-
-pub fn walk(root: &impl Directory, path: &Path) -> Result<Walked, WalkError> {
-    walk_with_links(root.handle().ok_or(WalkError::Unsupported)?, path, true)
+pub(crate) fn walk(root: &File, path: &Path) -> Result<Walked, WalkError> {
+    walk_with_links(root, path, true)
 }
 
 pub(crate) fn walk_with_links(root: &File, path: &Path, follow: bool) -> Result<Walked, WalkError> {

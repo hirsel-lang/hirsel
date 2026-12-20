@@ -1,61 +1,17 @@
 use crate::origin::Origin;
 use crate::package_content::{Id, Root};
-use crate::package_manifest::{SourceLocation, name::Version};
+use crate::package_manifest::name::Version;
 use hirsel_config_schema::{Config, Limits, pkg_v1 as cfg};
-use hirsel_data::quote;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write};
+use std::fmt;
 use std::path::Path;
 
 pub const NAME: &str = "hirsel.lock";
 pub const FROZEN_FLAG: &str = "--frozen";
-pub const TEST_NAME: &str = "hirsel.test.lock";
+
 pub const LEGACY_TOML_REFUSAL: &str =
     "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`.";
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Mode {
-    pub locked: bool,
-    pub offline: bool,
-}
-
-impl Mode {
-    pub const UPDATE: Self = Self {
-        locked: false,
-        offline: false,
-    };
-    pub const FROZEN: Self = Self {
-        locked: true,
-        offline: true,
-    };
-
-    /// `HIRSEL_OFFLINE=1` forbids all transport exactly as `--offline` does (cli.md).
-    pub fn of_flags(locked: bool, offline: bool, frozen: bool) -> Self {
-        Self {
-            locked: locked || frozen,
-            offline: offline || frozen || offline_environment(),
-        }
-    }
-
-    pub fn flag(self) -> Option<&'static str> {
-        match (self.locked, self.offline) {
-            (true, true) => Some(FROZEN_FLAG),
-            (true, false) => Some("--locked"),
-            (false, _) => None,
-        }
-    }
-
-    pub fn require_workspace(self, input: &str) -> Result<(), String> {
-        if let Some(flag) = self.flag() {
-            return Err(format!("{flag} needs a workspace lock; {input} has none"));
-        }
-        Ok(())
-    }
-}
-
-pub fn offline_environment() -> bool {
-    std::env::var_os("HIRSEL_OFFLINE").is_some_and(|value| value == "1")
-}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LockSource {
@@ -69,21 +25,6 @@ pub enum LockSource {
         rev: String,
         dir: Option<String>,
     },
-}
-
-impl From<&SourceLocation> for LockSource {
-    fn from(source: &SourceLocation) -> Self {
-        match source {
-            SourceLocation::Archive(path) => Self::Archive(path.clone()),
-            SourceLocation::Url(url) => Self::Url(url.clone()),
-            SourceLocation::Registry(origin) => Self::Registry(origin.clone()),
-            SourceLocation::Git(git) => Self::Git {
-                url: git.url.clone(),
-                rev: git.rev.clone(),
-                dir: git.dir.clone(),
-            },
-        }
-    }
 }
 
 impl fmt::Display for LockSource {
@@ -137,33 +78,11 @@ pub struct Row {
 }
 
 impl Row {
-    pub fn version(&self) -> Option<&Version> {
-        match &self.kind {
-            RowKind::Toolchain => None,
-            RowKind::Member { version, .. } | RowKind::Published { version, .. } => Some(version),
-        }
-    }
-
     pub fn root(&self) -> Option<Root> {
         match self.kind {
             RowKind::Toolchain => None,
             RowKind::Member { exact_root, .. } => exact_root,
             RowKind::Published { root, .. } => Some(root),
-        }
-    }
-
-    pub fn is_toolchain(&self) -> bool {
-        matches!(self.kind, RowKind::Toolchain)
-    }
-
-    pub fn is_member(&self) -> bool {
-        matches!(self.kind, RowKind::Member { .. })
-    }
-
-    pub fn tested(&self) -> &[TestedOverride] {
-        match &self.kind {
-            RowKind::Published { tested, .. } => tested,
-            RowKind::Toolchain | RowKind::Member { .. } => &[],
         }
     }
 
@@ -177,111 +96,6 @@ impl Row {
 }
 
 pub type Rows = BTreeMap<Id, Row>;
-
-fn list_text<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
-    let items: Vec<_> = items
-        .into_iter()
-        .map(|item| quote(&item.to_string()))
-        .collect();
-    format!("[{}]", items.join(", "))
-}
-
-fn encode_source(source: &LockSource) -> String {
-    match source {
-        LockSource::Via(id) => format!("Via({})", quote(&id.to_string())),
-        LockSource::Registry(origin) => format!("Registry({})", quote(&origin.to_string())),
-        LockSource::Store => "Store".to_owned(),
-        LockSource::Archive(path) => format!("Archive({})", quote(path)),
-        LockSource::Url(url) => format!("Url({})", quote(url)),
-        LockSource::Git { url, rev, dir } => match dir {
-            Some(dir) => format!(
-                "Git(url: {}, rev: {}, dir: Some({}))",
-                quote(url),
-                quote(rev),
-                quote(dir)
-            ),
-            None => format!("Git(url: {}, rev: {})", quote(url), quote(rev)),
-        },
-    }
-}
-
-pub fn encode(rows: &Rows) -> String {
-    encode_named(rows, NAME)
-}
-
-pub fn encode_named(rows: &Rows, name: &'static str) -> String {
-    let mut out = format!("// {name}: written by hirsel; do not edit.\n");
-    if rows.is_empty() {
-        out.push_str("pkg_v1.Lock(packages: [])\n");
-        return out;
-    }
-    out.push_str("pkg_v1.Lock(\n    packages: [\n");
-    for (id, row) in rows {
-        writeln!(out, "        ({}, LockRow(", quote(&id.to_string())).unwrap();
-        match &row.kind {
-            RowKind::Toolchain => {
-                writeln!(out, "            kind: Toolchain,").unwrap();
-            }
-            RowKind::Member {
-                version,
-                dir,
-                exact_root,
-            } => {
-                writeln!(out, "            kind: Member(").unwrap();
-                writeln!(
-                    out,
-                    "                version: {},",
-                    quote(&version.to_string())
-                )
-                .unwrap();
-                writeln!(out, "                dir: {},", quote(dir)).unwrap();
-                if let Some(root) = exact_root {
-                    writeln!(
-                        out,
-                        "                exact_root: Some({}),",
-                        quote(&root.to_string())
-                    )
-                    .unwrap();
-                }
-                writeln!(out, "            ),").unwrap();
-            }
-            RowKind::Published {
-                version,
-                root,
-                source,
-                tested,
-            } => {
-                writeln!(out, "            kind: Published(").unwrap();
-                writeln!(
-                    out,
-                    "                version: {},",
-                    quote(&version.to_string())
-                )
-                .unwrap();
-                writeln!(out, "                root: {},", quote(&root.to_string())).unwrap();
-                writeln!(out, "                source: {},", encode_source(source)).unwrap();
-                if !tested.is_empty() {
-                    writeln!(out, "                tested: Some([").unwrap();
-                    for item in tested {
-                        writeln!(
-                            out,
-                            "                    TestedOverride(edge: {}, root: {}),",
-                            quote(&item.edge.to_string()),
-                            quote(&item.root.to_string())
-                        )
-                        .unwrap();
-                    }
-                    writeln!(out, "                ]),").unwrap();
-                }
-                writeln!(out, "            ),").unwrap();
-            }
-        }
-        writeln!(out, "            edges: {},", list_text(&row.edges)).unwrap();
-        writeln!(out, "        )),").unwrap();
-    }
-    out.push_str("    ],\n)\n");
-    out
-}
 
 pub fn is_legacy_toml(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -412,71 +226,4 @@ pub fn pinned_roots(bytes: &[u8]) -> Result<Vec<(Id, Root, String)>, String> {
             Some((id, row.root()?, source))
         })
         .collect())
-}
-
-pub fn published_roots(bytes: &[u8]) -> Result<BTreeMap<Root, Id>, String> {
-    Ok(parse_rows(bytes)?
-        .into_iter()
-        .filter_map(|(id, row)| match row.kind {
-            RowKind::Published { root, .. } => Some((root, id)),
-            RowKind::Toolchain | RowKind::Member { .. } => None,
-        })
-        .collect())
-}
-
-pub fn differences(old: &[u8], now: &Rows) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(old) = parse_rows(old) {
-        let ids: BTreeSet<_> = old.keys().chain(now.keys()).collect();
-        let version_text =
-            |version: Option<&Version>| version.map_or_else(|| "none".into(), ToString::to_string);
-        let root_text =
-            |root: Option<Root>| root.map_or_else(|| "none".into(), |root| root.to_string());
-        for id in ids {
-            match (old.get(id), now.get(id)) {
-                (None, Some(_)) => out.push(format!("  {id}: added")),
-                (Some(_), None) => out.push(format!("  {id}: removed")),
-                (Some(old), Some(new)) => {
-                    if old.version() != new.version() {
-                        out.push(format!(
-                            "  {id}: version {} -> {}",
-                            version_text(old.version()),
-                            version_text(new.version())
-                        ));
-                    }
-                    if old.root() != new.root() {
-                        out.push(format!(
-                            "  {id}: root {} -> {}",
-                            root_text(old.root()),
-                            root_text(new.root())
-                        ));
-                    }
-                    let old_source = old.source_display();
-                    let new_source = new.source_display();
-                    if old_source != new_source {
-                        out.push(format!("  {id}: source {old_source} -> {new_source}"));
-                    }
-                    if old.edges != new.edges {
-                        out.push(format!(
-                            "  {id}: edges {} -> {}",
-                            list_text(&old.edges),
-                            list_text(&new.edges)
-                        ));
-                    }
-                    if old.tested() != new.tested() {
-                        out.push(format!(
-                            "  {id}: tested {} -> {}",
-                            list_text(old.tested()),
-                            list_text(new.tested())
-                        ));
-                    }
-                }
-                (None, None) => unreachable!(),
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push("  hirsel.lock is not in the form this hirsel writes".into());
-    }
-    out
 }

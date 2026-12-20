@@ -6,7 +6,7 @@ pub use assembly_record::AssemblyRecord;
 mod closure;
 pub mod code_store;
 mod constants;
-pub use constants::bind_value;
+
 pub mod contained;
 pub mod dev_config;
 mod dev_frames;
@@ -15,10 +15,7 @@ pub mod entry_show;
 pub mod exchange;
 pub mod exec_launch;
 mod foreign_grants;
-pub use foreign_grants::{
-    foreign_grant_lines, foreign_grant_refusal, foreign_recording_refusal, native_bindings,
-    recording_refusal, unapproved_foreign,
-};
+pub use foreign_grants::{foreign_grant_lines, foreign_grant_refusal, foreign_recording_refusal};
 mod identity_ids;
 pub mod installation;
 pub(crate) mod fast_map {
@@ -121,8 +118,8 @@ hirsel_guard::install!();
 #[cfg(test)]
 mod tests;
 
-pub use closure::send_order;
-pub use dev_frames::{DevFrames, GENERATION_ROWS, cap_rows};
+use closure::send_order;
+pub use dev_frames::{DevFrames, GENERATION_ROWS};
 use fast_map::Closure;
 pub use hirsel_core_ids::ContentHash;
 pub use hirsel_core_ir::normal::EngineTag;
@@ -137,7 +134,7 @@ pub use object::ObjectKind;
 use prepared::PreparedEvidence;
 use std::time::Duration;
 pub use types::BodySummary;
-pub use types::bind_module_constants;
+
 pub use types::{AdmissionError, Limit, LimitContext, SlotContract};
 pub use verify_core::{BodyVerdicts, VerifyCore};
 
@@ -199,13 +196,7 @@ impl BackendSemantics for NativeSemantics {
 }
 
 pub struct VerifiedCore {
-    pub entry_idx: usize,
-    pub groups: Vec<std::sync::Arc<Group>>,
-    pub group_hashes: Vec<ContentHash>,
-    pub bodies: Vec<BodySummary>,
     pub serve_entry: (DecodedBody, std::sync::Arc<Annex>),
-    pub export_groups: Vec<Vec<usize>>,
-    pub place_groups: Option<Vec<usize>>,
 }
 
 pub fn verify_release<A>(
@@ -418,7 +409,7 @@ fn verify_frames<A>(
         .as_ref()
         .map(|(idx, decoded, annex)| (*idx, decoded, annex.as_ref()));
     let mut pack_cache: packed::PackCache<'_> = None;
-    let export_groups = closure::check_bindings(
+    closure::check_bindings(
         recipe,
         &groups,
         &group_hashes,
@@ -500,17 +491,11 @@ fn verify_frames<A>(
         .map(|ids| 1 + ids.slots.len())
         .sum::<usize>();
     drop(identity_ids);
-    let (entry_idx, entry_decoded, entry_annex) =
+    let (_, entry_decoded, entry_annex) =
         entry_candidate.expect("checked Serve entry carries startup parameters");
     Ok((
         VerifiedCore {
-            entry_idx,
-            groups,
-            group_hashes,
-            bodies,
             serve_entry: (entry_decoded, entry_annex),
-            export_groups: export_groups.exports,
-            place_groups: export_groups.place,
         },
         link_archives,
         frames.next.capped(),

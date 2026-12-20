@@ -1,6 +1,6 @@
 mod input;
 
-use super::{Import, Member, Symbol, c_name};
+use super::{Member, Symbol, c_name};
 use hirsel_core_ir::decode::{Debit, DecodeResult};
 use hirsel_core_layout::AppleRecord;
 use input::{MachO, MachSection, u32_at};
@@ -223,10 +223,7 @@ pub(super) fn parse_member(
         if symbol.imports() && !symbol.name.is_empty() {
             budget.charge_bytes(symbol.name.len())?;
             budget.reserve(&mut member.imports, 1)?;
-            member.imports.push(Import {
-                name: symbol.name.to_vec(),
-                kind: None,
-            });
+            member.imports.push(symbol.name.to_vec());
         }
         if !symbol.defines() {
             continue;

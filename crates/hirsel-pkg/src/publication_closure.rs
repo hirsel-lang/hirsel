@@ -4,7 +4,6 @@ use std::io::{BufRead, Read};
 pub const MAGIC: &[u8; 8] = b"HIRSCLOS";
 pub const VERSION: u8 = 1;
 pub const LIBRARY: u8 = 6;
-pub const LOCK: u8 = 11;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Key {

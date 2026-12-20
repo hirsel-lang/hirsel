@@ -9,14 +9,11 @@ use hirsel_pkg::installed::registration::Registration;
 use std::path::{Path, PathBuf};
 
 mod record;
-pub use record::{Bound, Constant, Debits, Edge, GroupRow, Member, MemberRow, Supplier, encode};
-
-pub use hirsel_core_ids::prepared::{VERSION, digest};
+pub(crate) use record::Member;
 
 pub struct PreparedIndex {
     pub(crate) digest: ContentHash,
     layout: record::Layout,
-    len: usize,
 }
 
 impl PreparedIndex {
@@ -35,10 +32,6 @@ impl PreparedIndex {
         self.at(pair).map(|at| &self.layout.members[at])
     }
 
-    pub fn image(&self) -> ContentHash {
-        self.layout.image
-    }
-
     pub fn projected(&self, group: ContentHash) -> Option<impl Iterator<Item = ContentHash> + '_> {
         let at = self.layout.groups.binary_search(&group).ok()?;
         Some(
@@ -48,25 +41,8 @@ impl PreparedIndex {
         )
     }
 
-    /// The body hashes of `pairs` this library installs with the same annex
-    /// and lengths.
-    pub fn covered_pairs<'a>(
-        &'a self,
-        pairs: impl Iterator<Item = &'a BodyRef> + 'a,
-    ) -> impl Iterator<Item = ContentHash> + 'a {
-        pairs.filter_map(|pair| self.at(pair).map(|_| pair.body.hash))
-    }
-
-    pub fn group_hashes(&self) -> impl Iterator<Item = ContentHash> + '_ {
-        self.layout.groups.iter().copied()
-    }
-
     pub fn covers_pair(&self, pair: &BodyRef) -> bool {
         self.at(pair).is_some()
-    }
-
-    pub fn index_len(&self) -> usize {
-        self.len
     }
 
     pub fn contains(&self, kind: ObjectKind, hash: ContentHash) -> bool {
@@ -99,31 +75,6 @@ impl PreparedIndex {
             return Err(AdmissionError::Binding("prepared library supplier"));
         }
         Ok(())
-    }
-
-    /// One key per installed member over all of its validated evidence.
-    pub fn member_keys(&self) -> impl Iterator<Item = (ContentHash, ContentHash)> + '_ {
-        let layout = &self.layout;
-        layout.bodies.iter().enumerate().map(move |(at, &body)| {
-            let row = layout.refs[at];
-            let supplier = layout.suppliers.get(row.supplier as usize);
-            let supplier =
-                hirsel_core_ids::encoding::encode_fixed(&supplier).expect("supplier row encodes");
-            let member = hirsel_core_ids::encoding::encode_fixed(&layout.members[at])
-                .expect("member row encodes");
-            let key = ContentHash::of_parts(
-                "hirsel.prepared-member.v9",
-                [
-                    body.0.as_slice(),
-                    &layout.annexes[row.annex as usize].0,
-                    &row.body_len.to_le_bytes(),
-                    &row.annex_len.to_le_bytes(),
-                    &supplier,
-                    &member,
-                ],
-            );
-            (body, key)
-        })
     }
 }
 
@@ -221,7 +172,7 @@ impl PreparedIndex {
             },
         )?
         .ok_or(AdmissionError::Binding("prepared library digest"))?;
-        let len = bytes.len();
+
         let layout = record::decode(&bytes, budget)?;
         if layout.image != image || layout.compiler != compiler || layout.target != target {
             return Err(AdmissionError::Binding("prepared library layout"));
@@ -229,7 +180,6 @@ impl PreparedIndex {
         Ok(PreparedIndex {
             digest: expected,
             layout,
-            len,
         })
     }
 }

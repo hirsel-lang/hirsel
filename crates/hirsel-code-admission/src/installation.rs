@@ -3,7 +3,7 @@
 use hirsel_config_schema::install_layout;
 use hirsel_config_schema::install_layout::{REGISTRATION as FILE, registration_roots};
 use hirsel_core_ids::ContentHash;
-use hirsel_pkg::installed::registration::{Flavour, Observation, Registration};
+use hirsel_pkg::installed::registration::{Flavour, Registration};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,10 +21,6 @@ pub struct Installed {
     registration: Registration,
 }
 impl Installed {
-    /// An installation at `root` with a registration not yet published.
-    pub fn new(root: PathBuf, registration: Registration) -> Self {
-        Self { root, registration }
-    }
     pub fn at(root: &Path) -> io::Result<Option<Self>> {
         Ok(Registration::read(root)?.map(|registration| Self {
             root: root.to_owned(),
@@ -39,30 +35,6 @@ impl Installed {
     pub fn libexec(&self, name: &str) -> PathBuf {
         self.root.join(install_layout::LIBEXEC).join(name)
     }
-    pub fn cache(&self) -> PathBuf {
-        self.root.join(install_layout::PACKAGES)
-    }
-    /// The package images this toolchain shipped (PKG §10), one store per
-    /// image key.
-    pub fn images(&self) -> PathBuf {
-        self.cache().join("images")
-    }
-    /// The offline documentation sidecar directory (`share/hirsel/docs`).
-    pub fn docs_dir(&self) -> PathBuf {
-        self.root.join("share/hirsel/docs")
-    }
-    /// The signed offline documentation manifest (`share/hirsel/docs/manifest.v1`).
-    pub fn docs_manifest(&self) -> PathBuf {
-        self.docs_dir().join("manifest.v1")
-    }
-
-    pub fn runtimes(&self) -> impl Iterator<Item = (Flavour, &str, &Path)> {
-        self.registration
-            .runtimes
-            .iter()
-            .map(|((flavour, target), path)| (*flavour, target.as_str(), path.as_path()))
-    }
-
     pub fn runtime(&self, target: &str, flavour: Flavour) -> Option<PathBuf> {
         self.registration
             .runtimes
@@ -106,40 +78,10 @@ impl Installed {
             .get(target)
             .map(|path| self.root.join(path))
     }
-    /// Resolve the registered desktop Exec helper for an embedded launch.
-    pub fn exec_helper(&self, target: &str) -> Option<PathBuf> {
-        self.registration
-            .exec_helpers
-            .get(target)
-            .map(|path| self.root.join(path))
-    }
-
     /// The registration this installation was found by.
     pub fn registration(&self) -> &Registration {
         &self.registration
     }
-
-    pub fn registration_mut(&mut self) -> &mut Registration {
-        &mut self.registration
-    }
-
-    pub fn into_registration(self) -> Registration {
-        self.registration
-    }
-}
-
-/// The slot option a flavour is installed by, for diagnostics.
-pub fn slot_name(flavour: Flavour) -> String {
-    let slot = match (flavour.embedded, flavour.observation, flavour.record) {
-        (true, ..) => "embed-runtime",
-        (false, Observation::None, false) => "runtime",
-        (false, Observation::None, true) => "recording-runtime",
-        (false, Observation::Prof, false) => "prof-runtime",
-        (false, Observation::Prof, true) => "prof-recording-runtime",
-        (false, Observation::Observed, false) => "observed-runtime",
-        (false, Observation::Observed, true) => "observed-recording-runtime",
-    };
-    slot.to_owned()
 }
 
 /// Where a native link's link editor and its argv come from.
@@ -151,15 +93,6 @@ pub enum Link {
     /// The recipe an installation bundled: its own `bin/ld.lld`
     /// and its link kit. No C driver runs.
     Installed(PathBuf),
-}
-impl Link {
-    #[doc(hidden)]
-    pub fn driver(&self) -> &Path {
-        match self {
-            Link::Driver(driver) => driver,
-            Link::Installed(_) => panic!("tests link through a C driver"),
-        }
-    }
 }
 pub fn read_runtime_archive(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(path).map_err(|error| {

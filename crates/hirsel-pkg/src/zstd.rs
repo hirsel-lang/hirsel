@@ -5,7 +5,6 @@
 
 use std::fmt;
 use std::io;
-use zstd_safe::{CCtx, CParameter};
 
 /// One frame of `bytes` at `level`, recording its content size.
 pub fn encode(bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
@@ -13,37 +12,6 @@ pub fn encode(bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
     zstd_safe::compress(&mut frame, bytes, level)
         .map_err(|code| io::Error::other(zstd_safe::get_error_name(code)))?;
     Ok(frame)
-}
-
-/// A reusable encoder whose frames record their content size.
-pub struct Encoder(CCtx<'static>);
-
-impl Encoder {
-    pub fn new(level: i32, window_log: Option<u32>) -> Result<Self, String> {
-        let mut context = CCtx::try_create().ok_or("could not allocate a Zstandard encoder")?;
-        let window = window_log.map(CParameter::WindowLog);
-        for parameter in [
-            CParameter::CompressionLevel(level),
-            CParameter::ContentSizeFlag(true),
-        ]
-        .into_iter()
-        .chain(window)
-        {
-            context
-                .set_parameter(parameter)
-                .map_err(zstd_safe::get_error_name)?;
-        }
-        Ok(Self(context))
-    }
-
-    pub fn encode_into(&mut self, frame: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
-        frame.clear();
-        frame.reserve(zstd_safe::compress_bound(bytes.len()));
-        self.0
-            .compress2(frame, bytes)
-            .map_err(zstd_safe::get_error_name)?;
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

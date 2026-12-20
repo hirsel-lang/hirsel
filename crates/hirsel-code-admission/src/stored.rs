@@ -61,17 +61,6 @@ pub fn read_stored_object(
     read_verified(open_object(store, kind, object.hash)?, kind, object, budget)
 }
 
-/// `verify_release` checks every loaded object's
-/// length and digest, so its loaders read with this and skip a second hash.
-pub fn read_stored_unverified(
-    store: &CodeStore,
-    kind: ObjectKind,
-    object: &ObjectRef,
-    budget: &Debit<'_>,
-) -> Result<Vec<u8>, AdmissionError> {
-    read_unverified(open_object(store, kind, object.hash)?, kind, object, budget)
-}
-
 pub fn read_verified(
     file: Object,
     kind: ObjectKind,

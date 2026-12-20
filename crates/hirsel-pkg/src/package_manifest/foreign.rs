@@ -1,4 +1,3 @@
-use super::{Archive, Code, Foreign};
 use crate::package_content::{symbol_prefix, target_name};
 use crate::package_dir::{module_path, path_rule};
 use hirsel_config_schema::pkg_v1 as cfg;
@@ -12,7 +11,7 @@ pub(super) fn modules<'a>(
     test_sources: &BTreeMap<String, Vec<String>>,
     min_hirsel: Option<Core>,
     listed: &mut Vec<(&'a str, String)>,
-) -> Result<BTreeMap<Vec<String>, Foreign>, String> {
+) -> Result<BTreeMap<Vec<String>, Vec<(String, &'static str)>>, String> {
     let mut prefixes = BTreeSet::new();
     let mut archive_paths = BTreeSet::new();
     let mut foreign = BTreeMap::new();
@@ -36,19 +35,17 @@ pub(super) fn modules<'a>(
         {
             return Err(format!("{field}.symbols: bad symbol prefix {:?}", symbols));
         }
-        let code = match module {
+        let files = match module {
             cfg::ForeignModule::Contained {
                 file,
                 sha256,
                 imports,
                 export,
                 byte_results,
-                imported_memory,
                 allocator,
                 loans,
                 memory,
                 initialize,
-                instances,
                 ..
             } => {
                 path_rule(file, ".wasm")
@@ -57,12 +54,12 @@ pub(super) fn modules<'a>(
                     return Err(format!("{field}: {:?} is named by two rows", file));
                 }
                 listed.push((file, field.clone()));
-                let pin = Sha256Digest::parse(sha256).ok_or_else(|| {
+                Sha256Digest::parse(sha256).ok_or_else(|| {
                     format!("{field}.module: sha256 must be 64 lower-case hex digits")
                 })?;
-                let mut bound = BTreeMap::new();
+
                 for (namespace, target) in imports.iter().flatten() {
-                    let path = module_path(target)
+                    module_path(target)
                         .filter(|path| {
                             sources.values().any(|source| source == path)
                                 && !test_sources.values().any(|source| source == path)
@@ -75,9 +72,8 @@ pub(super) fn modules<'a>(
                                 "{field}.imports: {namespace:?} must name an ordinary source module of this package, found {target:?}"
                             )
                         })?;
-                    bound.insert(namespace.clone(), path);
                 }
-                use hirsel_core_ids::{Instances, WasmBinding};
+
                 if [memory, loans, initialize]
                     .iter()
                     .any(|name| name.as_ref().is_some_and(String::is_empty))
@@ -93,29 +89,17 @@ pub(super) fn modules<'a>(
                 if exports.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err(format!("{field}: duplicate Wasm export binding"));
                 }
-                use hirsel_core_ids::{ByteResult, PackedLayout};
                 let mut results = Vec::new();
-                for (key, result) in byte_results.iter().flatten() {
+                for (key, _) in byte_results.iter().flatten() {
                     if key.is_empty() {
                         return Err(format!("{field}: empty Wasm byte result name"));
                     }
-                    let layout = match result.layout {
-                        cfg::PackedLayout::OffsetLow => PackedLayout::OffsetLow,
-                        cfg::PackedLayout::LengthLow => PackedLayout::LengthLow,
-                    };
-                    results.push((
-                        key.clone(),
-                        ByteResult {
-                            layout,
-                            max_bytes: result.max_bytes,
-                        },
-                    ));
+                    results.push(key);
                 }
-                results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                if results.windows(2).any(|p| p[0].0 == p[1].0) {
+                results.sort_unstable();
+                if results.windows(2).any(|p| p[0] == p[1]) {
                     return Err(format!("{field}: duplicate Wasm byte result"));
                 }
-                use hirsel_core_ids::{Allocator, PrivateMemory};
                 if allocator.as_ref().is_some_and(|a| {
                     a.heap_base.as_ref().is_some_and(String::is_empty)
                         || (a.place_inputs && loans.is_some())
@@ -124,50 +108,9 @@ pub(super) fn modules<'a>(
                         "{field}: empty heap base or conflicting loan allocators"
                     ));
                 }
-                Code::Wasm {
-                    binding: WasmBinding {
-                        instances: match instances {
-                            None | Some(cfg::Instances::Task) => Instances::Task,
-                            Some(cfg::Instances::PerCall) => Instances::PerCall,
-                            Some(cfg::Instances::Owned) => Instances::Owned,
-                        },
-                        memory: memory.clone().unwrap_or_default(),
-                        initialize: initialize.clone().unwrap_or_default(),
-                        loans: loans.clone().unwrap_or_default(),
-                        exports,
-                        byte_results: results,
-                        imported_memory: imported_memory.as_ref().map(|m| PrivateMemory {
-                            namespace: m.namespace.clone(),
-                            field: m.field.clone(),
-                            initial: m.initial,
-                            maximum: m.maximum,
-                        }),
-                        host_allocator: allocator.as_ref().map(|a| Allocator {
-                            slot: a.slot,
-                            heap_base: a.heap_base.clone().unwrap_or_default(),
-                            start: a.start,
-                            end: a.end,
-                            alignment: a.alignment,
-                            place_inputs: a.place_inputs,
-                            grow: a.grow,
-                        }),
-                    },
-                    module: Archive {
-                        file: file.clone(),
-                        pin,
-                        system: Vec::new(),
-                    },
-                    imports: bound,
-                }
+                vec![(file.clone(), "module")]
             }
-            cfg::ForeignModule::Native {
-                thread, archives, ..
-            } => {
-                let thread = match thread {
-                    None | Some(cfg::Thread::Any) => hirsel_core_ids::ForeignThread::Any,
-                    Some(cfg::Thread::Own) => hirsel_core_ids::ForeignThread::Own,
-                    Some(cfg::Thread::Initial) => hirsel_core_ids::ForeignThread::Initial,
-                };
+            cfg::ForeignModule::Native { archives, .. } => {
                 let mut rows = BTreeMap::new();
                 for row in archives {
                     if !target_name(&row.target) {
@@ -183,7 +126,7 @@ pub(super) fn modules<'a>(
                         ));
                     }
                     listed.push((&row.file, field.clone()));
-                    let pin = Sha256Digest::parse(&row.sha256).ok_or_else(|| {
+                    Sha256Digest::parse(&row.sha256).ok_or_else(|| {
                         format!("{field}.archives: sha256 must be 64 lower-case hex digits")
                     })?;
                     let mut system = BTreeSet::new();
@@ -196,28 +139,17 @@ pub(super) fn modules<'a>(
                             ));
                         }
                     }
-                    let archive = Archive {
-                        file: row.file.clone(),
-                        pin,
-                        system: system.into_iter().collect(),
-                    };
-                    if rows.insert(row.target.clone(), archive).is_some() {
+                    if rows
+                        .insert(row.target.clone(), (row.file.clone(), "archive"))
+                        .is_some()
+                    {
                         return Err(format!("{field}.archives: two rows for {}", row.target));
                     }
                 }
-                Code::Native {
-                    thread,
-                    archives: rows,
-                }
+                rows.into_values().collect()
             }
         };
-        foreign.insert(
-            components,
-            Foreign {
-                symbols: symbols.clone(),
-                code,
-            },
-        );
+        foreign.insert(components, files);
     }
     Ok(foreign)
 }

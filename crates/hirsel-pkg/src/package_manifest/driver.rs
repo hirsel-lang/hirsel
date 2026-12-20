@@ -5,8 +5,8 @@
 //! exactly one `Open` dependency, its client. Field bounds and provider inputs
 //! and operations are signed header tables; any of them, or a driver, makes
 //! the package encoding 8.
-use super::{SourceLocation, ceiling, names, package_name_refusal, published};
-use crate::package_content::{Id, Root, toolchain_major};
+use super::{ceiling, names, package_name_refusal, published};
+use crate::package_content::toolchain_major;
 use crate::package_dir::module_path;
 use hirsel_config_schema::pkg_v1 as cfg;
 use hirsel_core_ids::DefPath;
@@ -19,41 +19,10 @@ use hirsel_core_layout::driver_abi::{
 };
 use std::collections::BTreeMap;
 
-/// The package a driver selection names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DriverTarget {
-    /// A package the toolchain supplies.
-    Toolchain(Id),
-    /// A workspace member at a path relative to the selecting manifest.
-    Member(Id, String),
-    /// Exactly this published root.
-    Published(Id, Root, Option<SourceLocation>),
-}
-
-impl DriverTarget {
-    pub fn id(&self) -> &Id {
-        match self {
-            Self::Toolchain(id) | Self::Member(id, _) | Self::Published(id, ..) => id,
-        }
-    }
-}
-
-/// `program.driver`: the selected driver and the authority ceiling its code and
-/// its closed dependencies run under. Every target kind, the toolchain's
-/// included, carries a ceiling read by the same rule as a published binding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriverSelection {
-    pub target: DriverTarget,
-    pub ceiling: u32,
-}
-
-/// Read `program.driver`. Only a closed, named package can be selected.
-pub(super) fn selection(
-    binding: cfg::Dependency,
-    tolerant: bool,
-) -> Result<DriverSelection, String> {
+/// Check the selected package and its authority ceiling.
+pub(super) fn selection(binding: cfg::Dependency) -> Result<(), String> {
     let field = "program.driver";
-    let (target, authority) = match binding {
+    let authority = match binding {
         cfg::Dependency::Toolchain {
             package,
             major,
@@ -65,24 +34,15 @@ pub(super) fn selection(
                         "{field}: the toolchain has {package}@{supplied}, not {package}@{major}"
                     ));
                 }
-                None if !tolerant => {
+                None => {
                     return Err(format!("{field}: {package:?} is not a toolchain package"));
                 }
                 _ => {}
             }
-            (
-                DriverTarget::Toolchain(Id {
-                    name: package,
-                    major,
-                }),
-                authority,
-            )
+            authority
         }
         cfg::Dependency::Path {
-            package,
-            major,
-            path,
-            authority,
+            package, authority, ..
         } => {
             if !(names::scoped(&package) || names::local(&package)) {
                 return Err(package_name_refusal(
@@ -92,20 +52,11 @@ pub(super) fn selection(
                     |fixed| names::scoped(fixed) || names::local(fixed),
                 ));
             }
-            (
-                DriverTarget::Member(
-                    Id {
-                        name: package,
-                        major,
-                    },
-                    path,
-                ),
-                authority,
-            )
+            authority
         }
         cfg::Dependency::Published {
             package,
-            major,
+            major: _,
             root,
             locator,
             authority,
@@ -118,18 +69,8 @@ pub(super) fn selection(
                     names::scoped,
                 ));
             }
-            let (root, source) = published(&root, locator, field)?;
-            (
-                DriverTarget::Published(
-                    Id {
-                        name: package,
-                        major,
-                    },
-                    root,
-                    source,
-                ),
-                authority,
-            )
+            published(&root, locator, field)?;
+            authority
         }
         cfg::Dependency::Inherit => {
             return Err(format!(
@@ -142,10 +83,8 @@ pub(super) fn selection(
             ));
         }
     };
-    Ok(DriverSelection {
-        target,
-        ceiling: ceiling(&authority, field)?,
-    })
+    ceiling(&authority, field)?;
+    Ok(())
 }
 
 /// A driver's one entry choice (`program.entry`).
@@ -346,34 +285,6 @@ pub(crate) fn check_protocol(
         if key.is_empty() || path.is_empty() {
             return Err(format!(
                 "program.protocol.references.{key}: names no function of the client"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// A driver's protocol against the protocol its provider package `provider`
-/// declares: the version is the provider's exactly, and every Host export
-/// `host` names is one of the provider's phases.
-pub(crate) fn check_served<'a>(
-    protocol: &DriverProtocol,
-    host: impl IntoIterator<Item = &'a str>,
-    provider: Option<&ProviderProtocolDecl>,
-) -> Result<(), String> {
-    let alias = &protocol.provider;
-    let provider = provider.ok_or_else(|| {
-        format!("program.protocol.provider: {alias} declares no provider protocol")
-    })?;
-    if protocol.version != provider.version {
-        return Err(format!(
-            "program.protocol.version: {alias} provides protocol version {}, not {}",
-            provider.version, protocol.version
-        ));
-    }
-    for key in host {
-        if provider.phase_bit(key).is_none() {
-            return Err(format!(
-                "program.exports.{key}: a Host export is a phase of {alias}, which declares no phase {key:?}"
             ));
         }
     }

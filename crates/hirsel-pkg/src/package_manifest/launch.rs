@@ -3,11 +3,7 @@ use super::cfg;
 #[derive(Clone, Default)]
 pub struct ManifestLaunch {
     pub root_limit: Option<u64>,
-    pub sizing: Option<hirsel_core_ids::DefPath>,
     pub n_place: Option<u64>,
-    pub recording: Option<bool>,
-    pub workers: Option<u32>,
-    pub compute: Option<cfg::Compute>,
 }
 
 impl ManifestLaunch {
@@ -22,11 +18,9 @@ impl ManifestLaunch {
             .and_then(|b| b.root_limit)
             .map(|value| BUILD_ROOT.check(value))
             .transpose()?;
-        let workers = build
-            .as_ref()
-            .and_then(|b| b.workers)
-            .map(|value| BUILD_WORKERS.check(u64::from(value)).map(|v| v as u32))
-            .transpose()?;
+        if let Some(workers) = build.and_then(|b| b.workers) {
+            BUILD_WORKERS.check(u64::from(workers))?;
+        }
         let n_place = place
             .and_then(|p| p.n_place)
             .map(|value| PLACE_BYTES.check(value))
@@ -42,11 +36,7 @@ impl ManifestLaunch {
         }
         Ok(Self {
             root_limit,
-            sizing: None,
             n_place,
-            recording: build.and_then(|b| b.recording),
-            workers,
-            compute,
         })
     }
 }

@@ -56,7 +56,7 @@ pub fn verify_archives(
         &str,
     ) -> Result<Vec<u8>, AdmissionError>,
     mut load: impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
-) -> Result<crate::foreign::ArchiveInputs, AdmissionError> {
+) -> Result<(), AdmissionError> {
     let mut link_archives = crate::foreign::ArchiveInputs::default();
     if recipe.has_foreign() {
         charge_rows::<crate::foreign::ArchiveOrigin<'_>>(budget, recipe.foreign_modules.len())
@@ -73,12 +73,8 @@ pub fn verify_archives(
                         Some(module.hash),
                     )
                 })?;
-                let artifact = compile_contained(leaf, module.hash, &bytes, target)?;
-                link_archives.contain(
-                    module.hash,
-                    leaf.imports().unwrap().digest(&leaf.symbols),
-                    artifact,
-                );
+                compile_contained(leaf, module.hash, &bytes, target)?;
+                link_archives.contain(module.hash);
                 continue;
             }
             let row = leaf
@@ -113,5 +109,5 @@ pub fn verify_archives(
             }
         }
     }
-    Ok(link_archives)
+    Ok(())
 }

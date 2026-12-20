@@ -36,6 +36,7 @@ fn publication_wire_rejects_partial_unknown_or_reordered_evidence() {
     };
     assert_eq!(RootEvidence::decode(&bytes), Ok(expected.clone()));
     assert_eq!(expected.encode().unwrap(), bytes);
+    assert!(RootEvidence::decode(&vec![0; MAX_BYTES + 1]).is_err());
     for cut in 0..bytes.len() {
         assert!(RootEvidence::decode(&bytes[..cut]).is_err());
     }
@@ -50,28 +51,4 @@ fn publication_wire_rejects_partial_unknown_or_reordered_evidence() {
     let mut extra = bytes;
     extra.push(0);
     assert!(RootEvidence::decode(&extra).is_err());
-}
-
-#[test]
-fn publication_graph_uses_utf8_sorted_effective_aliases_and_little_endian_ceilings() {
-    let mut g = Graph::default();
-    g.insert(
-        "a@1".into(),
-        [2; 32],
-        [("z".into(), "b@1".into(), 0x01020304)],
-    )
-    .unwrap();
-    assert!(g.digest().is_err(), "dangling effective identity");
-    g.insert("b@1".into(), [3; 32], []).unwrap();
-    assert_eq!(
-        hirsel_core_ids::hex::encode(&g.digest().unwrap()),
-        "75dfe9a778f4fb702fe13d4a7dc5920fe448908ae9f102d6e84a7a5c6b295011"
-    );
-    assert!(g.insert("a@1".into(), [4; 32], []).is_err());
-    let alias = ("z".to_owned(), "b@1".to_owned(), 0);
-    assert!(
-        g.insert("c@1".into(), [0; 32], [alias.clone(), alias])
-            .is_err()
-    );
-    assert!(RootEvidence::decode(&vec![0; MAX_BYTES + 1]).is_err());
 }

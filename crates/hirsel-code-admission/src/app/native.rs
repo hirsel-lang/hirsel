@@ -1,6 +1,5 @@
 use super::distribution::{
-    AppRoot, DeclarationDigest, Input, Output, Publication, ReleaseStatement, SiteBindings,
-    permissions::Members,
+    AppRoot, DeclarationDigest, Input, Output, Publication, ReleaseStatement, permissions::Members,
 };
 use super::{CheckedPlan, Command, Diagnostic, Span};
 use hirsel_core_ids::hex;
@@ -16,8 +15,6 @@ const HEADER: usize = 8 << 20;
 const PLAN_LIMIT: usize = 32 << 20;
 const REVIEW: u8 = 1;
 const REVALIDATE: u8 = 2;
-const CHECK_RECIPE: u8 = 3;
-const PUBLICATION: u8 = 4;
 const PACK_DIR: u8 = 5;
 
 pub struct Native {
@@ -81,12 +78,9 @@ impl Native {
         offline: bool,
     ) -> Result<(ReleaseInputs, CheckedPlan), Diagnostic> {
         let (packed, lock) = self.snapshot(&workspace, &store)?;
-        let mut review = self.review(&packed, offline, None, &Default::default())?;
-        if review.release.is_some() {
-            return Err(Diagnostic::store("unexpected signed local App"));
-        }
-        review.plan.workspace = workspace.clone();
-        let origin = Origin::Workspace {
+        let mut plan = self.review(&packed, offline)?;
+        plan.workspace = workspace.clone();
+        let origin = Origin {
             root: packed.root,
             declarations: packed.declarations,
             lock,
@@ -98,7 +92,7 @@ impl Native {
                 store,
                 origin,
             },
-            review.plan,
+            plan,
         ))
     }
 
@@ -136,7 +130,7 @@ impl Native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(error(format!("hirsel.lock: {e}"))),
         };
-        let packed = self.pack(workspace, Some(store.path())).map_err(|why| {
+        let packed = self.pack(workspace, store.path()).map_err(|why| {
             if let Some((lock, _)) = &lock {
                 for (id, row) in &lock.packages {
                     if let LockRowKind::Published { root, .. } = &row.kind
@@ -201,23 +195,21 @@ impl Native {
         reply(&bytes, op, decode).map_err(Diagnostic::store)?
     }
 
-    pub fn pack(&self, workspace: &Path, store: Option<&Path>) -> Result<Packed, Diagnostic> {
+    fn pack(&self, workspace: &Path, store: &Path) -> Result<Packed, Diagnostic> {
         let path = |p: &Path| {
             p.to_str()
                 .map(str::to_owned)
                 .ok_or_else(|| Diagnostic::store("expected UTF-8 App path"))
         };
         let workspace = path(workspace)?;
-        let store = store.map(path).transpose()?;
+        let store = path(store)?;
         self.request(
             PACK_DIR,
             |out| {
                 out.text(&workspace);
                 out.number(0);
-                out.number(store.is_some() as u64);
-                if let Some(store) = store {
-                    out.text(&store);
-                }
+                out.number(1);
+                out.text(&store);
             },
             |input| {
                 Ok(Packed {
@@ -229,28 +221,15 @@ impl Native {
         )
     }
 
-    pub fn review(
-        &self,
-        packed: &Packed,
-        offline: bool,
-        expected: Option<&ReleaseStatement>,
-        bindings: &SiteBindings,
-    ) -> Result<Reviewed, Diagnostic> {
-        let expected = expected
-            .map(ReleaseStatement::encode)
-            .transpose()
-            .map_err(Diagnostic::store)?;
+    fn review(&self, packed: &Packed, offline: bool) -> Result<CheckedPlan, Diagnostic> {
         self.request(
             REVIEW,
             |out| {
                 out.bytes(&packed.archive);
                 out.fixed(&[3, 0, 0, 0, offline as u8, 1]);
                 out.fixed(&packed.root.0);
-                out.number(expected.is_some() as u64);
-                if let Some(expected) = expected {
-                    out.bytes(&expected);
-                }
-                out.bytes(&bindings.encode());
+                out.number(0); // No signed release is expected for a local workspace.
+                out.bytes(&[1, 0]); // Site bindings version 1, zero entries.
             },
             |input| {
                 if AppRoot(input.array()?) != packed.root
@@ -263,9 +242,9 @@ impl Native {
                 } else {
                     None
                 };
-                let mut permissions: Members =
+                let _: Members =
                     serde_json::from_slice(input.bytes(PLAN_LIMIT)?).map_err(|e| e.to_string())?;
-                let publications =
+                let _: Vec<Publication> =
                     serde_json::from_slice(input.bytes(PLAN_LIMIT)?).map_err(|e| e.to_string())?;
                 let raw = input.bytes(PLAN_LIMIT)?;
                 let plan: CheckedPlan = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
@@ -289,63 +268,15 @@ impl Native {
                 if input.count(1)? == 1 {
                     input.text()?;
                 }
-                for key in plan.release.roots.iter().chain(&plan.release.jobs) {
-                    permissions.entry(key.clone()).or_default();
-                }
-                Ok(Reviewed {
-                    plan,
-                    release,
-                    permissions,
-                    publications,
-                })
+                Ok((plan, release))
             },
         )
-    }
-
-    pub fn check_recipe(
-        &self,
-        packed: &Packed,
-        plan: &CheckedPlan,
-        key: &str,
-        recipe: &[u8],
-    ) -> Result<(), Diagnostic> {
-        let plan = encode_plan(plan)?;
-        self.request(
-            CHECK_RECIPE,
-            |out| {
-                out.bytes(&plan);
-                out.text(key);
-                out.bytes(recipe);
-                out.number(1);
-                out.bytes(&packed.archive);
-            },
-            |_| Ok(()),
-        )
-    }
-
-    pub fn publication(
-        &self,
-        packed: &Packed,
-        plan: &CheckedPlan,
-        hub: &str,
-        param: &str,
-    ) -> Result<(), Diagnostic> {
-        let plan = encode_plan(plan)?;
-        self.request(
-            PUBLICATION,
-            |out| {
-                out.bytes(&packed.archive);
-                out.bytes(&plan);
-                out.text(hub);
-                out.text(param);
-            },
-            |input| {
-                if input.bytes(ARCHIVE_LIMIT)?.is_empty() {
-                    return Err("empty App publication".into());
-                }
-                Ok(())
-            },
-        )
+        .and_then(|(plan, release)| {
+            if release.is_some() {
+                return Err(Diagnostic::store("unexpected signed local App"));
+            }
+            Ok(plan)
+        })
     }
 }
 
@@ -389,33 +320,23 @@ fn reply<T>(
     Ok(result)
 }
 
-pub struct Packed {
+struct Packed {
     pub archive: Vec<u8>,
     pub root: AppRoot,
     pub declarations: DeclarationDigest,
-}
-
-pub struct Reviewed {
-    pub plan: CheckedPlan,
-    pub release: Option<ReleaseStatement>,
-    pub permissions: Members,
-    pub publications: Vec<Publication>,
 }
 
 pub struct ReleaseInputs {
     pub native: Native,
     pub workspace: PathBuf,
     pub store: PackageStore,
-    pub(super) origin: Origin,
+    origin: Origin,
 }
 
-pub(super) enum Origin {
-    Workspace {
-        root: AppRoot,
-        declarations: DeclarationDigest,
-        lock: Option<[u8; 32]>,
-    },
-    Archive(Packed),
+struct Origin {
+    root: AppRoot,
+    declarations: DeclarationDigest,
+    lock: Option<[u8; 32]>,
 }
 
 pub struct Capture {
@@ -445,29 +366,20 @@ impl Manifests for Capture {
 
 impl ReleaseInputs {
     pub fn revalidate(&self, plan: &CheckedPlan) -> Result<Capture, Diagnostic> {
-        let current;
-        let packed = match &self.origin {
-            Origin::Archive(packed) => packed,
-            Origin::Workspace {
-                root,
-                declarations,
-                lock,
-            } => {
-                let stale = |why: String| Diagnostic {
-                    category: "APP-STALE".into(),
-                    ..Diagnostic::store(why)
-                };
-                let (fresh, now) = self
-                    .native
-                    .snapshot(&self.workspace, &self.store)
-                    .map_err(|why| stale(why.to_string()))?;
-                if fresh.root != *root || fresh.declarations != *declarations || now != *lock {
-                    return Err(stale("reviewed App inputs changed".into()));
-                }
-                current = fresh;
-                &current
-            }
+        let stale = |why: String| Diagnostic {
+            category: "APP-STALE".into(),
+            ..Diagnostic::store(why)
         };
+        let (packed, lock) = self
+            .native
+            .snapshot(&self.workspace, &self.store)
+            .map_err(|why| stale(why.to_string()))?;
+        if packed.root != self.origin.root
+            || packed.declarations != self.origin.declarations
+            || lock != self.origin.lock
+        {
+            return Err(stale("reviewed App inputs changed".into()));
+        }
         let raw = encode_plan(plan)?;
         self.native.request(
             REVALIDATE,

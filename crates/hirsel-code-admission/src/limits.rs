@@ -1,4 +1,4 @@
-use super::{AdmissionError, AdmissionLimits, Limit};
+use super::AdmissionLimits;
 use hirsel_core_ir::decode::{DecodeBudget, DecodeLimits};
 use std::time::Instant;
 
@@ -16,18 +16,6 @@ pub fn local_admission_limits() -> AdmissionLimits {
         outstanding: 0,
         timeout: None,
     }
-}
-
-/// The budget for re-reading code this host already holds, bounded by the admitting
-/// envelope's stated `decoded_bytes` and decoder nesting rather than current settings.
-pub fn listed_budget(decoded_bytes: u64) -> DecodeBudget {
-    budget(
-        &AdmissionLimits {
-            decoded_bytes: usize::try_from(decoded_bytes).unwrap_or(usize::MAX),
-            ..local_admission_limits()
-        },
-        None,
-    )
 }
 
 /// The budget for re-reading code this host already holds. The admission envelope
@@ -51,13 +39,6 @@ pub fn control_limits() -> AdmissionLimits {
         outstanding: 196_608,
         timeout: None,
     }
-}
-
-pub fn deadline(limits: &AdmissionLimits) -> Result<Instant, AdmissionError> {
-    limits
-        .timeout
-        .and_then(|timeout| Instant::now().checked_add(timeout))
-        .ok_or_else(|| AdmissionError::limit(Limit::Deadline))
 }
 
 pub fn budget(limits: &AdmissionLimits, deadline: Option<Instant>) -> DecodeBudget {

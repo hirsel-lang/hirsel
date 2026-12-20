@@ -33,14 +33,8 @@ fn unhex(text: &str) -> [u8; 32] {
     bytes
 }
 
-#[derive(Debug, Default)]
-pub struct Vendored {
-    pub entries: BTreeMap<[u8; 32], Vec<u8>>,
-    pub records: BTreeMap<[u8; 32], [u8; 32]>,
-}
-
-pub fn read(directory: &Path) -> Result<Vendored, String> {
-    let mut vendored = Vendored::default();
+pub fn read(directory: &Path) -> Result<BTreeMap<[u8; 32], Vec<u8>>, String> {
+    let mut vendored = BTreeMap::new();
     let listing = match fs::read_dir(directory) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vendored),
@@ -75,7 +69,7 @@ pub fn read(directory: &Path) -> Result<Vendored, String> {
                     spelling(&named)
                 ));
             }
-            vendored.entries.insert(named, content);
+            vendored.insert(named, content);
         }
     }
     let Some(path) = records else {
@@ -92,14 +86,13 @@ pub fn read(directory: &Path) -> Result<Vendored, String> {
             .map_err(|error| io(&path, error))?
             .try_into()
             .map_err(|_| format!("{}: a commit record holds one root", path.display()))?;
-        if !vendored.entries.contains_key(&root) {
+        if !vendored.contains_key(&root) {
             return Err(format!(
                 "{}: records {}, which the vendored store does not hold; refresh it with core/tools/toolchain_pins.py",
                 path.display(),
                 spelling(&root)
             ));
         }
-        vendored.records.insert(unhex(&name), root);
     }
     Ok(vendored)
 }

@@ -1,5 +1,5 @@
 use crate::code_store::{CodeStore, ObjectKind};
-use crate::limits::{budget, deadline};
+use crate::limits::budget;
 use crate::listing::{Listing, listed_objects};
 use crate::stored::{open_object, read_recipe, read_verified};
 use crate::{
@@ -268,15 +268,6 @@ impl Write for Exchange<'_> {
 
 /// Offer a recipe and stream only objects named by the host's one Need.
 /// The caller explicitly attests the complete recipe rooted at `root`.
-pub fn send_release(
-    stream: &mut UnixStream,
-    store: &CodeStore,
-    root: ContentHash,
-    limits: &AdmissionLimits,
-) -> Result<(), AdmissionError> {
-    send_release_until(stream, store, root, limits, deadline(limits)?)
-}
-
 pub fn send_release_until(
     stream: &mut UnixStream,
     store: &CodeStore,
@@ -293,26 +284,6 @@ pub fn send_release_until(
     exchange.write_frame(&(bytes.len() as u64).to_le_bytes())?;
     exchange.write_frame(&bytes)?;
     send_needed(&mut exchange, store, root, recipe, limits, &held)
-}
-
-/// Send the objects the receiver requests after it has received the recipe in Begin.
-pub fn send_release_objects(
-    stream: &mut UnixStream,
-    store: &CodeStore,
-    recipe: Recipe,
-    limits: &AdmissionLimits,
-) -> Result<(), AdmissionError> {
-    let deadline = deadline(limits)?;
-    let budget = budget(limits, Some(deadline));
-    let root = Recipe::hash(&recipe.encode());
-    send_needed(
-        &mut Exchange::on(stream, deadline),
-        store,
-        root,
-        recipe,
-        limits,
-        &budget.debit(),
-    )
 }
 
 /// Offer a recipe from an archive and stream frames only for objects selected by Need.

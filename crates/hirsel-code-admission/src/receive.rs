@@ -7,15 +7,14 @@ use crate::listing::{Listing, listed_objects};
 use crate::prepared::PreparedIndex;
 use crate::stored::{object_error, read_unverified, read_verified};
 use crate::{
-    AdmissionError, AdmissionLimits, Limit, LimitContext, ObjectKey, ObjectKind, check_hash,
-    check_recipe_hash,
+    AdmissionError, AdmissionLimits, Limit, LimitContext, ObjectKey, ObjectKind, check_recipe_hash,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::decode::Debit;
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -82,20 +81,6 @@ impl AdmissionStore {
             collection: Mutex::default(),
             _owner: owner,
         })
-    }
-
-    /// Remove an otherwise unrooted object if no admission leases it. The
-    /// caller is responsible for computing the host's durable roots.
-    pub fn remove_unreserved(&self, key: ObjectKey) -> io::Result<bool> {
-        let collection = self.collection();
-        if collection.pins.contains_key(&key) {
-            return Ok(false);
-        }
-        match fs::remove_file(self.store.path(key.kind, key.hash)) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
     }
 
     fn collection(&self) -> MutexGuard<'_, Collection> {
@@ -370,11 +355,6 @@ impl Drop for Reservation<'_> {
 }
 
 impl Reservation<'_> {
-    /// The host's code store this reservation pins.
-    pub fn store(&self) -> &CodeStore {
-        &self.owner.store
-    }
-
     /// The private files containing objects received in this attempt.
     pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
         self.objects
@@ -407,48 +387,6 @@ impl Reservation<'_> {
             hash: object.hash,
         })
         .map_err(|error| object_error(object.hash, error))
-    }
-}
-
-impl Reservation<'_> {
-    /// The exchange already checked staged objects. Check a reserved object's
-    /// bytes with bounded scratch before using the facts recorded for them.
-    pub fn check_bytes(
-        &self,
-        key: ObjectKey,
-        len: u64,
-        held: &Debit<'_>,
-    ) -> Result<(), AdmissionError> {
-        let mut file = self.open(key).map_err(|e| object_error(key.hash, e))?;
-        if file.len() != len {
-            return Err(AdmissionError::Hash(key.hash));
-        }
-        let mut remaining = len;
-        let hash = key
-            .kind
-            .hash_stream(len, |hasher| {
-                let mut buf = [0; 8192];
-                while remaining != 0 {
-                    held.check()?;
-                    let count = remaining.min(buf.len() as u64) as usize;
-                    let n = file.read(&mut buf[..count])?;
-                    if n == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    hasher.write_all(&buf[..n])?;
-                    remaining -= n as u64;
-                }
-                Ok(())
-            })
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::UnexpectedEof => AdmissionError::Hash(key.hash),
-                _ => AdmissionError::from(e),
-            })?;
-        if file.read(&mut [0; 1])? != 0 {
-            return Err(AdmissionError::Hash(key.hash));
-        }
-        held.check()?;
-        check_hash(hash, key.hash)
     }
 }
 
@@ -495,10 +433,6 @@ impl<'a, R> AdmittedRelease<'a, R> {
     /// Move the verified inputs into assembly while retaining the host's leases.
     pub fn into_parts(self) -> (R, ReleaseLease<'a>) {
         (self.release, self.lease)
-    }
-
-    pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
-        self.lease.staged_objects()
     }
 }
 

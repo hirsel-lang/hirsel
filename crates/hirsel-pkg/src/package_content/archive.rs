@@ -1,164 +1,24 @@
+#[cfg(test)]
 mod library_frame;
 use super::*;
-use crate::package_docs::{DOCS, DOCS_LIMIT, DocsDigest, PackageDocs};
-use crate::publication_closure::{BundleReader, Key, LIBRARY, LOCK, write_header};
+use crate::package_docs::{DOCS, DOCS_LIMIT, DocsDigest};
+use crate::publication_closure::{BundleReader, LIBRARY};
 #[cfg(test)]
 use crate::publication_closure::{MAGIC, VERSION};
-use std::io::{self, BufRead, BufReader, Read, Seek};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Read};
 use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
 
 const WINDOW_LOG: u32 = 23;
 const WINDOW_LIMIT: u64 = 1 << WINDOW_LOG;
-const COMPRESSION_LEVEL: i32 = 19;
 const FRAME_HEADER_MAX: usize = 18;
 const NOT_ONE_FRAME: &str = "not one Zstandard frame";
 const FRAME_LIMIT: usize = 65 << 20;
 
-pub fn frame_reader_bytes() -> u64 {
-    unsafe extern "C" {
-        fn ZSTD_estimateDStreamSize(window_size: usize) -> usize;
-    }
-    // SAFETY: libzstd accepts a window size by value and borrows no pointers.
-    let workspace = unsafe { ZSTD_estimateDStreamSize(WINDOW_LIMIT as usize) };
-    (CONTENT_LIMIT + workspace + DCtx::out_size() + FRAME_READ_BUFFER + 2 * FRAME_HEADER_MAX) as u64
-}
-
 const FRAME_READ_BUFFER: usize = 8192;
 
-pub fn frame_encoder() -> Result<crate::zstd::Encoder, String> {
-    crate::zstd::Encoder::new(COMPRESSION_LEVEL, Some(WINDOW_LOG))
-}
-
 impl PackageArchive {
-    pub fn expect_root(&self, expected: &Id, pin: Root, source: &str) -> Result<(), String> {
-        if self.head != pin {
-            return Err(format!(
-                "{expected}: {source} holds {}, but the binding pins {pin}",
-                self.head
-            ));
-        }
-        check_identity(expected, pin, &self.entries[&self.head].content.id)
-    }
-
-    pub fn open(path: &Path, toolchain: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        let read = || -> Result<Self, Box<dyn std::error::Error>> {
-            let file = archive_file(path, ARCHIVE_LIMIT)?;
-            let (archive, _) = Self::read(file, toolchain)?;
-            Ok(archive)
-        };
-        read().map_err(|error| format!("{}: {error}", path.display()).into())
-    }
-
-    pub fn prepare_closure(
-        path: &Path,
-        output: &Path,
-        byte_limit: usize,
-        package_limit: usize,
-    ) -> io::Result<()> {
-        Ok(crate::fs::atomic_write_with(
-            output,
-            |staged| {
-                let limit = byte_limit.min(ARCHIVE_LIMIT);
-                let mut source = archive_file(path, limit)
-                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?
-                    .take(limit as u64 + 1);
-                if io::copy(&mut source, staged)? > limit as u64 {
-                    return Err(io::Error::other(format!(
-                        "{}: over the limit of {limit} bytes",
-                        path.display()
-                    )));
-                }
-                staged.rewind()?;
-                Self::read_bounded(BufReader::new(staged), false, limit, package_limit)
-                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
-                Ok(())
-            },
-            #[cfg(hirsel_fault_laws)]
-            None,
-        )?)
-    }
-
-    pub fn encode(
-        head: Root,
-        entries: &BTreeMap<Root, Library>,
-        docs: Option<&PackageDocs>,
-    ) -> Result<Vec<u8>, String> {
-        let mut encoder = frame_encoder()?;
-        Self::encode_frames(head, entries, docs, |bytes, frame| {
-            encoder.encode_into(frame, bytes)
-        })
-    }
-
-    /// Embedded archives enter their parent's source identity. RFC 8878 raw blocks
-    /// have a fixed representation independent of compressor versions and settings.
-    /// Publisher documents never enter a source identity, so the docs entry is left out.
-    pub fn embedded_bytes(&self) -> Result<Vec<u8>, String> {
-        Self::encode_frames(self.head, &self.entries, None, |bytes, frame| {
-            const BLOCK: usize = 128 << 10;
-            frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x38]);
-            frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            let mut blocks = bytes.chunks(BLOCK).peekable();
-            while let Some(block) = blocks.next() {
-                let last = u32::from(blocks.peek().is_none());
-                let header = ((block.len() as u32) << 3) | last;
-                frame.extend_from_slice(&header.to_le_bytes()[..3]);
-                frame.extend_from_slice(block);
-            }
-            Ok(())
-        })
-    }
-
-    fn encode_frames(
-        head: Root,
-        entries: &BTreeMap<Root, Library>,
-        docs: Option<&PackageDocs>,
-        mut encode: impl FnMut(&[u8], &mut Vec<u8>) -> Result<(), String>,
-    ) -> Result<Vec<u8>, String> {
-        if entries.len() > PACKAGE_LIMIT {
-            return Err(format!("over the limit of {PACKAGE_LIMIT} packages"));
-        }
-        if let Some(docs) = docs
-            && docs.root() != head
-        {
-            return Err(format!("docs entry documents {}, not {head}", docs.root()));
-        }
-        let mut out = Writer::new(ARCHIVE_LIMIT);
-        check_library_closure(head, entries)?;
-        let count = entries.len() + usize::from(docs.is_some());
-        write_header(key(head), count, |bytes| out.raw(bytes));
-        let mut compressed = Vec::new();
-        let mut total = 0;
-        for (root, library) in entries {
-            let bytes = &library.encoded;
-            total += bytes.len();
-            if total > ARCHIVE_LIMIT {
-                return Err("entries inflate past 512 MiB".into());
-            }
-            compressed.clear();
-            encode(bytes, &mut compressed)?;
-            key(*root).write(|bytes| out.raw(bytes));
-            out.frame(&compressed);
-            if out.exceeded {
-                break;
-            }
-        }
-        if let Some(docs) = docs {
-            docs_key(docs.digest()).write(|bytes| out.raw(bytes));
-            out.frame(docs.payload());
-        }
-        out.finish()
-    }
-
-    pub fn decode_as(bytes: Bytes, toolchain: bool) -> Result<Self, String> {
-        if bytes.len() > ARCHIVE_LIMIT {
-            return Err(format!("over the limit of {ARCHIVE_LIMIT} bytes"));
-        }
-        Self::read(io::Cursor::new(bytes), toolchain).map(|(archive, _)| archive)
-    }
-
-    pub fn read(reader: impl Read, toolchain: bool) -> Result<(Self, usize), String> {
+    #[cfg(test)]
+    fn read(reader: impl Read, toolchain: bool) -> Result<(Self, usize), String> {
         Self::read_bounded(
             BufReader::new(reader),
             toolchain,
@@ -184,7 +44,7 @@ impl PackageArchive {
             return Err(format!("over the limit of {package_limit} packages"));
         }
         let mut entries = BTreeMap::new();
-        let mut docs = None;
+        let mut has_docs = false;
         let mut total = 0;
         let mut decoder = DCtx::try_create().ok_or("could not allocate a Zstandard decoder")?;
         decoder
@@ -193,10 +53,11 @@ impl PackageArchive {
         for index in 0..count {
             let (claimed, len, payload) = input.entry(|kind| kind == LIBRARY || kind == DOCS)?;
             if claimed.kind == DOCS {
-                if docs.is_some() {
+                if has_docs {
                     return Err("more than one docs entry".into());
                 }
-                docs = Some(docs_entry(DocsDigest(claimed.digest), head, payload, len)?);
+                docs_entry(DocsDigest(claimed.digest), head, payload, len)?;
+                has_docs = true;
                 continue;
             }
             if entries.len() == package_limit {
@@ -217,14 +78,7 @@ impl PackageArchive {
         }
         let offset = input.end()?;
         check_library_closure(head, &entries)?;
-        Ok((
-            Self {
-                head,
-                entries,
-                docs,
-            },
-            offset,
-        ))
+        Ok((Self { head, entries }, offset))
     }
 }
 
@@ -233,7 +87,7 @@ fn docs_entry(
     head: Root,
     payload: impl Read,
     len: usize,
-) -> Result<PackageDocs, String> {
+) -> Result<(), String> {
     let refused = |refusal| format!("docs entry: {refusal}");
     if len > DOCS_LIMIT {
         return Err(refused(crate::package_docs::DocsRefusal::TooLarge));
@@ -249,7 +103,7 @@ fn docs_entry(
             bytes.len()
         ));
     }
-    PackageDocs::verify(digest, head, &bytes).map_err(refused)
+    crate::package_docs::verify(digest, head, &bytes).map_err(refused)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -294,139 +148,6 @@ fn decode_verified(root: Root, encoded: Bytes, toolchain: bool) -> Result<Librar
     }
     let content = Content::decode_for(&encoded, toolchain, running)?;
     Ok(Library { content, encoded })
-}
-
-pub struct LockArchive {
-    pub lock: Vec<u8>,
-    pub entries: BTreeMap<Root, Library>,
-}
-
-impl LockArchive {
-    pub fn encode(lock: &[u8], entries: &BTreeMap<Root, Library>) -> Result<Vec<u8>, String> {
-        if entries.len() > PACKAGE_LIMIT {
-            return Err(format!("over the limit of {PACKAGE_LIMIT} packages"));
-        }
-        let lock_key = Key {
-            kind: LOCK,
-            digest: archive_digest(lock),
-        };
-        let mut encoder = frame_encoder()?;
-        let mut out = Writer::new(ARCHIVE_LIMIT);
-        write_header(lock_key, entries.len() + 1, |bytes| out.raw(bytes));
-        let mut compressed = Vec::new();
-        for (root, library) in entries {
-            encoder.encode_into(&mut compressed, &library.encoded)?;
-            key(*root).write(|bytes| out.raw(bytes));
-            out.frame(&compressed);
-        }
-        lock_key.write(|bytes| out.raw(bytes));
-        out.frame(lock);
-        out.finish()
-    }
-
-    pub fn open(path: &Path) -> io::Result<Result<Self, String>> {
-        match archive_file(path, ARCHIVE_LIMIT) {
-            Ok(file) => Ok(Self::read(file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
-            Err(error) if error.raw_os_error().is_none() => Ok(Err(error.to_string())),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn read(reader: impl Read) -> Result<Self, String> {
-        let mut input = BundleReader::open(BufReader::new(reader), ARCHIVE_LIMIT)?;
-        let root = input.key(|kind| kind == LOCK)?;
-        let count = input.number()?;
-        if count == 0 {
-            return Err("no entries".into());
-        }
-        if count - 1 > PACKAGE_LIMIT {
-            return Err(format!("over the limit of {PACKAGE_LIMIT} packages"));
-        }
-        let mut entries = BTreeMap::new();
-        let mut lock = None;
-        let mut total = 0;
-        let mut decoder = DCtx::try_create().ok_or("could not allocate a Zstandard decoder")?;
-        decoder
-            .set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
-            .map_err(zstd_safe::get_error_name)?;
-        for index in 0..count {
-            let (claimed, len, mut payload) =
-                input.entry(|kind| kind == LIBRARY || kind == LOCK)?;
-            if claimed.kind == LIBRARY {
-                let root = Root(claimed.digest);
-                let library = library_entry(
-                    root,
-                    payload,
-                    len,
-                    index,
-                    &mut total,
-                    ARCHIVE_LIMIT,
-                    &mut decoder,
-                    false,
-                )?;
-                entries.insert(root, library);
-                continue;
-            }
-            let mut bytes = Vec::new();
-            payload.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            if bytes.len() != len {
-                return Err(format!(
-                    "lock entry ends after {} of {len} bytes",
-                    bytes.len()
-                ));
-            }
-            if claimed != root || archive_digest(&bytes) != root.digest {
-                return Err("lock entry does not match the archive's lock digest".into());
-            }
-            lock = Some(bytes);
-        }
-        input.end()?;
-        let lock = lock.ok_or("no lock entry")?;
-        let pinned = crate::package_lock::published_roots(&lock)
-            .map_err(|error| format!("lock entry is invalid: {error}"))?;
-        for (root, id) in &pinned {
-            let library = entries
-                .get(root)
-                .ok_or_else(|| format!("archive lacks {root}, which the lock pins as {id}"))?;
-            check_identity(id, *root, &library.content.id)?;
-        }
-        if let Some(extra) = entries.keys().find(|root| !pinned.contains_key(root)) {
-            return Err(format!(
-                "archive holds {extra}, which the lock does not pin"
-            ));
-        }
-        Ok(Self { lock, entries })
-    }
-}
-
-pub(crate) fn archive_file(path: &Path, limit: usize) -> io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::other("expected a regular file"));
-    }
-    if meta.len() > limit as u64 {
-        return Err(io::Error::other(format!("over the limit of {limit} bytes")));
-    }
-    Ok(file)
-}
-
-fn key(root: Root) -> Key {
-    Key {
-        kind: LIBRARY,
-        digest: root.0,
-    }
-}
-
-fn docs_key(digest: DocsDigest) -> Key {
-    Key {
-        kind: DOCS,
-        digest: digest.0,
-    }
 }
 
 fn entry(
@@ -702,7 +423,6 @@ mod short_reads {
         let decoded = Library::read_frame_observed(
             &mut reader,
             known.then_some(frame.len() as u64),
-            None,
             |buf, chunk, decoder| {
                 observations.push((buf.len(), buf.capacity(), chunk + decoder.sizeof()));
             },
@@ -824,18 +544,19 @@ mod short_reads {
         }
     }
 
+    #[cfg(fuzzing)]
     const DISCOVERY_LIMITS: Limits = Limits {
         initial_output_bytes: 64 << 10,
         max_output_bytes: CONTENT_LIMIT,
     };
 
+    #[cfg(fuzzing)]
     pub(super) fn discovered(frame: &[u8], max_read: usize, expect: Option<&str>) -> String {
         let id = "discovered";
         let mut inflated = 0;
-        let answer =
-            Library::read_frame_observed(frame, Some(frame.len() as u64), None, |buf, _, _| {
-                inflated = buf.len()
-            });
+        let answer = Library::read_frame_observed(frame, Some(frame.len() as u64), |buf, _, _| {
+            inflated = buf.len()
+        });
         let (expected, observation) = match answer {
             Ok((root, library)) => (
                 Expected::Decoded {

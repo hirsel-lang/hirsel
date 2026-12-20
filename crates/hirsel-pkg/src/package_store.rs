@@ -1,10 +1,7 @@
-use crate::package_content::{CONTENT_LIMIT, Content, Id, Library, PackageArchive, Root};
-use crate::package_manifest::SourceLocation;
-
-use crate::package_files::{FileId, open_directory};
+use crate::package_content::{CONTENT_LIMIT, Content, Id, Library, Root};
+use crate::package_files::open_directory;
 use bytes::BytesMut;
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -12,19 +9,12 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct PackageStore {
     path: PathBuf,
-    read_only_cache: Option<PathBuf>,
 }
 
 pub enum Entry {
     Present(Library),
     Missing,
     Damaged,
-}
-
-pub fn trace_work(work: impl FnOnce() -> serde_json::Value) {
-    if std::env::var_os("HIRSEL_TRACE_PACKAGE_WORK").is_some_and(|value| value == "1") {
-        eprintln!("hirsel-package-work {}", work());
-    }
 }
 
 impl PackageStore {
@@ -40,70 +30,38 @@ impl PackageStore {
                     _ => "HIRSEL_CACHE_DIR must be absolute",
                 })?,
         };
-        Ok(Self {
-            path,
-            read_only_cache: None,
-        })
+        Ok(Self { path })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn read_only_cache(&self) -> Option<&Path> {
-        self.read_only_cache.as_deref()
-    }
-
-    pub fn with_temporary_cache(mut self, scratch: PathBuf) -> Self {
-        self.read_only_cache = Some(std::mem::replace(&mut self.path, scratch));
-        self
-    }
-
     pub fn read(&self, root: Root) -> io::Result<Entry> {
-        self.read_batch(&[root])
-            .remove(&root)
-            .expect("requested entry")
-    }
-
-    pub fn read_batch(&self, roots: &[Root]) -> BTreeMap<Root, io::Result<Entry>> {
-        let mut entries = self.read_batch_at(&self.path, roots);
-        if let Some(cache) = &self.read_only_cache {
-            let missing: Vec<_> = entries
-                .iter()
-                .filter_map(|(root, entry)| matches!(entry, Ok(Entry::Missing)).then_some(*root))
-                .collect();
-            entries.extend(self.read_batch_at(cache, &missing));
-        }
-        entries
-    }
-
-    fn read_batch_at(&self, path: &Path, roots: &[Root]) -> BTreeMap<Root, io::Result<Entry>> {
-        let workers = if roots.len() < 4 {
-            1
-        } else {
-            hirsel_guard::jobs().min(4)
+        let directory = match open_directory(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entry::Missing),
+            Err(error) => return Err(error),
         };
-        let chunk = roots.len().div_ceil(workers).max(4);
-        if roots.len() <= chunk {
-            return read_entries(path, roots);
+        let path = entry_path(root);
+        let file = match open_shard(&directory, path.parent().unwrap())
+            .and_then(|shard| open_entry(&shard, path.file_name().unwrap()))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entry::Missing),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(Entry::Damaged),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > CONTENT_LIMIT as u64 {
+            return Ok(Entry::Damaged);
         }
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = roots
-                .chunks(chunk)
-                .map(|roots| scope.spawn(|| read_entries(path, roots)))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().expect("package store reader panicked"))
-                .collect()
-        })
-    }
-
-    pub fn install(&self, archive: &PackageArchive) -> io::Result<()> {
-        for (root, library) in &archive.entries {
-            self.install_entry(*root, &library.encoded)?;
-        }
-        Ok(())
+        let length = metadata.len() as usize;
+        let mut buffer = BytesMut::with_capacity(length + 1);
+        hirsel_host_tools::prefault_capture(&mut buffer.spare_capacity_mut()[..length + 1]);
+        capture(file, length, root, buffer)
     }
 
     pub fn install_entry(&self, root: Root, encoded: &[u8]) -> io::Result<bool> {
@@ -136,31 +94,6 @@ impl PackageStore {
         Ok(true)
     }
 
-    pub fn supplies(&self, source: Option<&SourceLocation>, root: Root) -> io::Result<bool> {
-        let Some(source @ SourceLocation::Git(_)) = source else {
-            return Ok(true);
-        };
-        let spelling = source.to_string();
-        let digest = crate::package_content::archive_digest(spelling.as_bytes());
-        if crate::package_content::vendored_record(digest) == Some(root) {
-            return Ok(true);
-        }
-        let relative = commit_path(&spelling);
-        let record = fs::read(self.path.join(&relative)).or_else(|error| {
-            if let Some(cache) = &self.read_only_cache
-                && error.kind() == io::ErrorKind::NotFound
-            {
-                return fs::read(cache.join(relative));
-            }
-            Err(error)
-        });
-        match record {
-            Ok(bytes) => Ok(bytes == root.0),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     pub fn record(&self, spelling: &str, root: Root) -> io::Result<()> {
         if !spelling.starts_with("git:") {
             return Ok(());
@@ -184,133 +117,6 @@ impl PackageStore {
         }
         self.install_entry(root, &library.encoded)?;
         Ok(true)
-    }
-
-    pub fn output_alias(
-        &self,
-        parent: FileId,
-        name: &std::ffi::OsStr,
-        archive: &PackageArchive,
-    ) -> bool {
-        archive.entries.keys().any(|root| {
-            let relative = entry_path(*root);
-            relative.file_name() == Some(name)
-                && self
-                    .path
-                    .join(relative.parent().unwrap())
-                    .metadata()
-                    .is_ok_and(|dir| FileId::of(&dir) == parent)
-        })
-    }
-
-    pub fn identities_include(&self, id: FileId) -> io::Result<bool> {
-        let files = match fs::read_dir(&self.path) {
-            Ok(files) => files,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        for shard in files {
-            let shard = shard?;
-            if !shard.file_type()?.is_dir() || !hex_name(&shard.file_name(), 2) {
-                continue;
-            }
-            for entry in fs::read_dir(shard.path())? {
-                let entry = entry?;
-                if hex_name(&entry.file_name(), 62)
-                    && fs::metadata(entry.path()).is_ok_and(|meta| FileId::of(&meta) == id)
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-}
-
-enum StoreFile {
-    Readable(File, usize),
-    Missing,
-    Damaged,
-}
-
-fn open_store_file(path: &Path, directory: &mut Option<File>, root: Root) -> io::Result<StoreFile> {
-    let directory = match directory {
-        Some(file) => file,
-        None => match open_directory(path) {
-            Ok(file) => directory.insert(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(StoreFile::Missing),
-            Err(error) => return Err(error),
-        },
-    };
-    let path = entry_path(root);
-    let file = match open_shard(directory, path.parent().unwrap())
-        .and_then(|shard| open_entry(&shard, path.file_name().unwrap()))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(StoreFile::Missing),
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-            return Err(error);
-        }
-        Err(_) => return Ok(StoreFile::Damaged),
-    };
-    let metadata = file.metadata()?;
-    if metadata.is_file() && metadata.len() <= CONTENT_LIMIT as u64 {
-        Ok(StoreFile::Readable(file, metadata.len() as usize))
-    } else {
-        Ok(StoreFile::Damaged)
-    }
-}
-
-fn read_entries(path: &Path, roots: &[Root]) -> BTreeMap<Root, io::Result<Entry>> {
-    let mut results = BTreeMap::new();
-    let mut directory = None;
-    let mut files = Vec::new();
-    let mut total = 0;
-    for &root in roots {
-        let mut opened = open_store_file(path, &mut directory, root);
-        if opened
-            .as_ref()
-            .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)))
-            && !files.is_empty()
-        {
-            capture_entries(&mut files, total, &mut results);
-            total = 0;
-            opened = open_store_file(path, &mut directory, root);
-        }
-        let result = match opened {
-            Ok(StoreFile::Readable(file, length)) => {
-                if total + length + 1 > 8 << 20 {
-                    capture_entries(&mut files, total, &mut results);
-                    total = 0;
-                }
-                files.push((root, file, length));
-                total += length + 1;
-                continue;
-            }
-            Ok(StoreFile::Missing) => Ok(Entry::Missing),
-            Ok(StoreFile::Damaged) => Ok(Entry::Damaged),
-            Err(error) => Err(error),
-        };
-        results.insert(root, result);
-    }
-    capture_entries(&mut files, total, &mut results);
-    results
-}
-
-fn capture_entries(
-    files: &mut Vec<(Root, File, usize)>,
-    total: usize,
-    results: &mut BTreeMap<Root, io::Result<Entry>>,
-) {
-    if files.is_empty() {
-        return;
-    }
-    let mut buffer = BytesMut::with_capacity(total);
-    hirsel_host_tools::prefault_capture(&mut buffer.spare_capacity_mut()[..total]);
-    for (root, file, length) in files.drain(..) {
-        let tail = buffer.split_off(length + 1);
-        results.insert(root, capture(file, length, root, buffer));
-        buffer = tail;
     }
 }
 
@@ -392,13 +198,6 @@ fn capture(file: File, length: usize, root: Root, mut buffer: BytesMut) -> io::R
     }
 }
 
-pub fn decode(id: &Id, pin: Root, source: &str, bytes: Vec<u8>) -> Result<PackageArchive, String> {
-    let archive = PackageArchive::decode_as(bytes.into(), false)
-        .map_err(|error| format!("{id}: {source} is not a package archive: {error}"))?;
-    archive.expect_root(id, pin, source)?;
-    Ok(archive)
-}
-
 fn open_shard(directory: &File, name: &Path) -> io::Result<File> {
     Ok(openat(
         directory,
@@ -428,13 +227,3 @@ fn commit_path(spelling: &str) -> PathBuf {
     let digest = crate::package_content::archive_digest(spelling.as_bytes());
     Path::new("git").join(hirsel_core_ids::hex::encode(&digest))
 }
-
-fn hex_name(name: &std::ffi::OsStr, len: usize) -> bool {
-    name.as_encoded_bytes().len() == len
-        && name
-            .as_encoded_bytes()
-            .iter()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-pub type Libraries = BTreeMap<Root, Library>;

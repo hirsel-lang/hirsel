@@ -24,7 +24,6 @@ pub struct Span {
 
 pub use edit::{Edit, PathPart, quote};
 pub use read::{decode, decode_with_root, pre_read_strings, project_field, structure};
-pub use syntax::data_tokens;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {

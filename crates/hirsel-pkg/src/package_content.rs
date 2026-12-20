@@ -20,10 +20,9 @@ pub use assets::{ASSET_BYTES, ASSET_OVERFLOW};
 pub(crate) use assets::{asset_count, asset_path};
 pub use extension::{ContentExtension, DriverContent, EXTENDED_CONTENT_VERSION};
 mod path_tree;
-mod stamp;
+
 mod wasm;
-pub(crate) use archive::archive_file;
-pub use archive::{LockArchive, frame_encoder, frame_reader_bytes};
+
 pub use path_tree::PathTree;
 pub(crate) use path_tree::admit_path;
 pub const CHARGE: &str = "charge-v1";
@@ -102,13 +101,6 @@ pub fn vendored(root: Root) -> Option<Result<Library, String>> {
     )
 }
 
-pub fn vendored_record(digest: [u8; 32]) -> Option<Root> {
-    crate::bundled::PINNED_RECORDS
-        .iter()
-        .find(|(source, _)| *source == digest)
-        .map(|(_, root)| Root(*root))
-}
-
 pub fn toolchain_supply(
     mut bound: Vec<Id>,
 ) -> Result<(BTreeSet<Id>, BTreeMap<Root, Library>), String> {
@@ -145,15 +137,6 @@ pub fn toolchain_supply(
 pub struct Id {
     pub name: String,
     pub major: u32,
-}
-
-impl Id {
-    pub fn compiler_id(&self) -> PackageId {
-        PackageId {
-            name: self.name.clone(),
-            version: self.major.to_string(),
-        }
-    }
 }
 
 impl fmt::Display for Id {
@@ -208,17 +191,6 @@ pub const CONTENT_VERSION: u64 = 7;
 
 pub const fn encoding_first_reader() -> Core {
     Core::new(0, 6, 0)
-}
-
-pub fn check_encoding_minimum(declared: Core, manifest: &std::path::Path) -> Result<(), String> {
-    let first = encoding_first_reader();
-    if declared != Core::LOCAL && declared < first {
-        return Err(format!(
-            "{}: min_hirsel: this Hirsel writes package encoding {CONTENT_VERSION}, which Hirsel {first} first reads; declare at least \"{first}\"",
-            manifest.display(),
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -880,7 +852,6 @@ pub struct Library {
 pub struct PackageArchive {
     pub head: Root,
     pub entries: BTreeMap<Root, Library>,
-    pub docs: Option<crate::package_docs::PackageDocs>,
 }
 
 pub fn check_library_closure(head: Root, entries: &BTreeMap<Root, Library>) -> Result<(), String> {
@@ -927,13 +898,4 @@ pub fn check_identity(expected: &Id, root: Root, found: &Id) -> Result<(), Strin
         return Err(format!("{expected}: {root} is {found}"));
     }
     Ok(())
-}
-
-impl Binding {
-    pub fn accepts(self, root: Root, version: &Version) -> bool {
-        self.root() == Some(root)
-            || matches!(self, Binding::Floor { minor, patch, .. }
-            if version.pre.is_empty() && (version.minor, version.patch) >= (minor, patch)
-                && (version.major != 0 || version.minor == minor))
-    }
 }

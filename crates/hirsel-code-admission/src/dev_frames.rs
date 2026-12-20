@@ -895,9 +895,3 @@ impl DevFrames {
 /// fact, definition and support rows; `DevFrames`' replay rows): a build
 /// reuses at most this many of each, and makes the rest again.
 pub const GENERATION_ROWS: usize = 1 << 16;
-
-pub fn cap_rows<K: Ord, V>(rows: &mut std::collections::BTreeMap<K, V>, cap: usize) {
-    while rows.len() > cap {
-        rows.pop_last();
-    }
-}

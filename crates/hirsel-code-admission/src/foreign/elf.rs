@@ -1,5 +1,4 @@
-use super::SymbolKind;
-use super::{Import, Member, Symbol};
+use super::{Member, Symbol};
 use hirsel_core_ir::decode::{Debit, DecodeResult};
 use hirsel_core_layout::Target;
 use object::read::elf::{ElfFile64, FileHeader, SectionHeader, Sym};
@@ -131,14 +130,9 @@ pub(super) fn parse_member(
                 }
                 if symbol.st_shndx(endian) == elf::SHN_UNDEF {
                     if !name.is_empty() {
-                        let kind = match symbol.st_type() {
-                            elf::STT_FUNC => Some(SymbolKind::Function),
-                            elf::STT_OBJECT => Some(SymbolKind::Object),
-                            _ => None,
-                        };
                         budget.charge_bytes(name.len())?;
                         budget.reserve(&mut member.imports, 1)?;
-                        member.imports.push(Import { name, kind });
+                        member.imports.push(name);
                     }
                     continue;
                 }

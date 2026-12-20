@@ -26,7 +26,6 @@ mod projection;
 #[path = "replay.rs"]
 mod replay;
 use closure_foreign::ForeignIndex;
-pub(super) use projection::CheckedGroups;
 use projection::{InternalEdges, acyclic, check_adapter, export_groups};
 
 #[derive(Clone, Copy)]
@@ -68,7 +67,7 @@ pub(super) fn check_bindings(
     entry_candidate: Option<(usize, &DecodedBody, &Annex)>,
     first_engine_err: Option<AdmissionError>,
     load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<std::sync::Arc<DecodedBody>, AdmissionError>,
-) -> Result<CheckedGroups, AdmissionError> {
+) -> Result<(), AdmissionError> {
     let scratch = retained.scratch();
     let budget = &scratch;
     let index = index(recipe, groups, group_hashes, group_addresses, budget)?;
@@ -573,7 +572,7 @@ pub(super) fn check_bindings(
         budget.reserve(&mut dispatch_roots, 1)?;
         dispatch_roots.push(activation);
     }
-    let mut projections = export_groups(
+    let projections = export_groups(
         dispatch_roots,
         &secondary,
         &out,
@@ -582,7 +581,6 @@ pub(super) fn check_bindings(
         prepared,
         retained,
     )?;
-    let place = activation.map(|_| projections.pop().expect("checked Place roots"));
     if activation.is_none() {
         for &group in &projections[serve_row] {
             for member in &members[group] {
@@ -598,10 +596,7 @@ pub(super) fn check_bindings(
             }
         }
     }
-    Ok(CheckedGroups {
-        exports: projections,
-        place,
-    })
+    Ok(())
 }
 
 fn check_export(

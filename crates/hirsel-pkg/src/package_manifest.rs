@@ -1,27 +1,23 @@
-use crate::package_content::{Id, PathTree, Root, symbol_prefix, target_name};
+use crate::package_content::{Id, PathTree, Root};
 use crate::package_dir::{module_path, path_rule};
 use hirsel_config_schema::{Config, pkg_v1 as cfg};
-use hirsel_core_ids::Sha256Digest;
+
 mod bindings;
 mod driver;
 mod foreign;
 mod git;
 pub mod name;
-pub use bindings::{capability_mask, direct_dependencies};
+
 use bindings::{ceiling, dependencies, published};
-pub use driver::{Callable, DriverEntry, DriverProtocol, DriverSelection, DriverTarget};
+pub use driver::{Callable, DriverEntry, DriverProtocol};
 pub(crate) use driver::{
     check_entry as check_driver_entry, check_protocol as check_driver_protocol,
-    check_served as check_driver_served,
 };
 use git::git_ref_rule;
 pub use git::{GitSource, git_dir_rule, git_rev_rule, git_url_rule};
 use hirsel_core_ids::DefPath;
 use hirsel_core_ids::hirsel_version::{Core, HirselVersion};
 use hirsel_core_layout::driver_abi::inventory::Call;
-use hirsel_core_layout::driver_abi::{
-    ExtendedDeclarations, PackageEncoding, PackageExtensionFacts,
-};
 use name::{self as names, Version, dashed_package_name, package_name_refusal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -34,132 +30,27 @@ pub enum SourceLocation {
     Git(GitSource),
 }
 
-impl std::fmt::Display for SourceLocation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Archive(path) => write!(f, "archive:{path}"),
-            Self::Url(url) => write!(f, "url:{url}"),
-            Self::Registry(origin) => write!(f, "registry:{origin}"),
-            Self::Git(git) => {
-                write!(f, "{}", git.commit())?;
-                match &git.dir {
-                    Some(dir) => write!(f, "/{dir}"),
-                    None => Ok(()),
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub enum Dependency {
     Toolchain(Id),
-    Member(Id, String, u32),
-    Published(Id, Root, Option<SourceLocation>, u32),
+    Member(Id, String),
+    Published(Id, Root, Option<SourceLocation>),
     Inherited,
 }
 
-#[derive(Clone)]
-pub struct Archive {
-    pub file: String,
-    pub pin: Sha256Digest,
-    pub system: Vec<String>,
-}
-
-#[derive(Clone)]
-pub enum Code {
-    Native {
-        thread: hirsel_core_ids::ForeignThread,
-        archives: BTreeMap<String, Archive>,
-    },
-    Wasm {
-        binding: hirsel_core_ids::WasmBinding,
-        module: Archive,
-        imports: BTreeMap<String, Vec<String>>,
-    },
-}
-
-#[derive(Clone)]
-pub struct Foreign {
-    pub symbols: String,
-    pub code: Code,
-}
-
-#[derive(Clone)]
 pub struct Package {
-    pub id: Id,
-    pub version: Version,
-    pub min_hirsel: Option<Core>,
-    pub description: Option<String>,
-    pub topics: Option<Vec<String>>,
-    pub stated_loops: bool,
-    pub comptime: hirsel_core_ids::ComptimeEnvelope,
-    pub inherit_charge: bool,
-    pub assets: Vec<String>,
-    pub sources: BTreeMap<String, Vec<String>>,
-    pub test_sources: BTreeMap<String, Vec<String>>,
-    pub refusal_cases: Vec<String>,
-    pub dependencies: BTreeMap<String, Dependency>,
-    pub test_dependencies: BTreeMap<String, Dependency>,
+    pub(crate) id: Id,
+    pub(crate) inherit_charge: bool,
+    pub(crate) assets: Vec<String>,
+    pub(crate) sources: BTreeMap<String, Vec<String>>,
+    pub(crate) test_sources: BTreeMap<String, Vec<String>>,
+    pub(crate) refusal_cases: Vec<String>,
+    pub(crate) dependencies: BTreeMap<String, Dependency>,
     pub entry: DefPath,
-    pub compute_exports: Vec<DefPath>,
-    pub compute_state: Option<DefPath>,
-    pub guest_archives: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, hirsel_core_ids::package_input::ProgramExport>,
-    /// The `Public` and `Host` exports by key: a driver's exports, or an
-    /// application's own Public callables.
-    pub callables: BTreeMap<String, Callable>,
     pub tests: Option<cfg::Tests>,
     pub program: Option<cfg::Program>,
-    pub launch: ManifestLaunch,
-    pub foreign: BTreeMap<Vec<String>, Foreign>,
-    pub schemas: BTreeMap<String, DefPath>,
-    /// A driver's one `Open` dependency alias: its client, bound per selecting
-    /// application and never in `dependencies`.
-    pub open_alias: Option<String>,
-    /// `program.driver`: the driver this application selects. Program
-    /// settings, outside canonical library content and its encoding.
-    pub driver: Option<DriverSelection>,
-    /// A driver's one entry choice, `Process` when `program.entry` is absent.
-    /// `None` exactly when the package is not a driver.
-    pub driver_entry: Option<DriverEntry>,
-    /// A driver's host protocol, when it serves one.
-    pub driver_protocol: Option<DriverProtocol>,
-    /// Field bounds and provider inputs and operations, in canonical order.
-    pub declarations: ExtendedDeclarations,
-    /// What the package declares that decides its encoding.
-    pub extension_facts: PackageExtensionFacts,
-    /// The one content encoding the package's declarations require.
-    pub encoding: PackageEncoding,
-}
-
-impl Package {
-    /// What this package's canonical library content carries beyond encoding 7:
-    /// a driver's Open alias, entry and exports, and the header declarations.
-    /// The driver selection is program settings and stays out, as are an
-    /// application's own Public callables.
-    pub fn content_extension(&self) -> crate::package_content::ContentExtension {
-        crate::package_content::ContentExtension {
-            driver: self.open_alias.as_ref().map(|open_alias| {
-                crate::package_content::DriverContent {
-                    open_alias: open_alias.clone(),
-                    entry: (self.driver_entry.clone()).expect("a driver chooses an entry"),
-                    protocol: self.driver_protocol.clone(),
-                    callables: self.callables.clone(),
-                }
-            }),
-            declarations: self.declarations.clone(),
-        }
-    }
-
-    /// Admit a declared content encoding version for this package: version 7
-    /// with a driver, bounds or provider declarations, and version 8 without
-    /// any, are both refused.
-    pub fn admit_encoding(&self, version: u64) -> Result<PackageEncoding, String> {
-        self.extension_facts
-            .admit(version)
-            .map_err(|error| format!("{}: {error}", self.id))
-    }
+    pub(crate) launch: ManifestLaunch,
+    pub(crate) foreign: BTreeMap<Vec<String>, Vec<(String, &'static str)>>,
 }
 
 pub struct Workspace {
@@ -179,9 +70,8 @@ pub struct Manifest {
 
 /// Settings declared by the selected package, outside its content identity.
 mod launch;
-mod published;
+
 pub use launch::ManifestLaunch;
-pub use published::PublishedTemplate;
 
 /// Decode a package manifest, a `pkg_v1.Package` or `pkg_v1.Workspace` root,
 /// with its validation rules on the process's installed engine; `is_workspace`
@@ -206,30 +96,11 @@ impl Manifest {
         Self::classify(bytes, path).1
     }
 
-    pub fn parse_tolerant(bytes: &[u8], path: &Path) -> Result<Self, String> {
-        Self::classify_tolerant(bytes, path).1
-    }
-
     pub fn classify(bytes: &[u8], path: &Path) -> (bool, Result<Self, String>) {
         match crate::installed::running_version() {
-            Ok(running) => Self::classify_with(bytes, path, running, false),
+            Ok(running) => Self::classify_with(bytes, path, running),
             Err(error) => (false, Err(format!("{}: {error}", path.display()))),
         }
-    }
-
-    pub fn classify_tolerant(bytes: &[u8], path: &Path) -> (bool, Result<Self, String>) {
-        match crate::installed::running_version() {
-            Ok(running) => Self::classify_with(bytes, path, running, true),
-            Err(error) => (false, Err(format!("{}: {error}", path.display()))),
-        }
-    }
-
-    pub(crate) fn classify_as(
-        bytes: &[u8],
-        path: &Path,
-        running: &HirselVersion,
-    ) -> (bool, Result<Self, String>) {
-        Self::classify_with(bytes, path, running, false)
     }
 
     pub(crate) fn minimum_refusal(
@@ -262,7 +133,6 @@ impl Manifest {
         bytes: &[u8],
         path: &Path,
         running: &HirselVersion,
-        tolerant: bool,
     ) -> (bool, Result<Self, String>) {
         if let Some((workspace, refusal)) = Self::minimum_refusal(bytes, path, running) {
             return (workspace, Err(refusal));
@@ -316,22 +186,19 @@ impl Manifest {
                             root.dependencies.unwrap_or_default(),
                             "workspace.dependencies",
                             false,
-                            tolerant,
+                            false,
                             None,
                         )?,
                     }),
                     selections: root.selections.map(selections).transpose()?,
-                    package: root
-                        .root_package
-                        .map(|pkg| Self::package(pkg, tolerant))
-                        .transpose()?,
+                    package: root.root_package.map(Self::package).transpose()?,
                 })
             } else {
                 let mut pkg = cfg::Package::from_value(&document.value).expect("package schema");
                 Ok(Self {
                     toolchain: pkg.toolchain.take(),
                     selections: pkg.selections.take().map(selections).transpose()?,
-                    package: Some(Self::package(pkg, tolerant)?),
+                    package: Some(Self::package(pkg)?),
                     workspace: None,
                 })
             }
@@ -342,25 +209,23 @@ impl Manifest {
         )
     }
 
-    fn package(mut package: cfg::Package, tolerant: bool) -> Result<Package, String> {
-        let comptime = package.comptime_envelope();
-        let (id, version, min_hirsel) =
-            identity(package.name, &package.version, &package.min_hirsel)?;
+    fn package(mut package: cfg::Package) -> Result<Package, String> {
+        let (id, _, min_hirsel) = identity(package.name, &package.version, &package.min_hirsel)?;
         let inherit_charge = package.charge == cfg::Charge::WorkspaceCharge;
         let mut open_alias = None;
         let dependencies = dependencies(
             package.dependencies,
             "dependencies",
             true,
-            tolerant,
+            false,
             Some(&mut open_alias),
         )?;
-        let mut launch = ManifestLaunch::read(package.build, package.place, package.compute)?;
+        let launch = ManifestLaunch::read(package.build, package.place, package.compute)?;
         let mut program = package.program;
         let driver = program
             .as_mut()
             .and_then(|program| program.driver.take())
-            .map(|binding| driver::selection(binding, tolerant))
+            .map(driver::selection)
             .transpose()?;
         if open_alias.is_some() {
             // A driver is selected by its client and never selects a driver or
@@ -373,14 +238,13 @@ impl Manifest {
             }
         }
         if let Some(sizing) = program.as_ref().and_then(|p| p.sizing.as_deref()) {
-            let parts = module_path(sizing)
+            module_path(sizing)
                 .filter(|parts| parts.len() >= 2)
                 .ok_or_else(|| {
                     format!(
                         "program.sizing: {sizing:?} must name a package-local module and function"
                     )
                 })?;
-            launch.sizing = DefPath::from_full(&format!("{id}/{}", parts.join("/")));
         }
         let module = program
             .as_ref()
@@ -398,31 +262,20 @@ impl Manifest {
             ));
         }
         let entry = DefPath::from_full(&format!("{id}/{}/{function}", modules.join("/"))).unwrap();
-        let compute_exports = package
-            .compute_exports
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| {
-                let parts = module_path(&entry).filter(|parts| parts.len() >= 2).ok_or_else(|| {
-                    format!("compute_exports: {entry:?} must name a package-local module and function")
-                })?;
-                Ok(DefPath::from_full(&format!("{id}/{}", parts.join("/"))).unwrap())
-            })
-            .collect::<Result<_, String>>()?;
-        let compute_state = package
-            .compute_state
-            .map(|state| {
-                let parts = module_path(&state)
-                    .filter(|parts| parts.len() >= 2)
-                    .ok_or_else(|| {
-                        format!(
-                            "compute_state: {state:?} must name a package-local module and type"
-                        )
-                    })?;
-                Ok::<_, String>(DefPath::from_full(&format!("{id}/{}", parts.join("/"))).unwrap())
-            })
-            .transpose()?;
-        let mut exports = BTreeMap::new();
+        for entry in package.compute_exports.unwrap_or_default() {
+            if module_path(&entry).is_none_or(|parts| parts.len() < 2) {
+                return Err(format!(
+                    "compute_exports: {entry:?} must name a package-local module and function"
+                ));
+            }
+        }
+        if let Some(state) = package.compute_state
+            && module_path(&state).is_none_or(|parts| parts.len() < 2)
+        {
+            return Err(format!(
+                "compute_state: {state:?} must name a package-local module and type"
+            ));
+        }
         let mut callables = BTreeMap::new();
         for (name, export) in program
             .iter()
@@ -443,9 +296,8 @@ impl Manifest {
             }
             let path =
                 DefPath::from_full(&format!("{id}/{}/{function}", modules.join("/"))).unwrap();
-            let role = match export.role {
-                cfg::Role::Replay => hirsel_core_ids::package_input::ProgramExportRole::Replay,
-                cfg::Role::Publish => hirsel_core_ids::package_input::ProgramExportRole::Publish,
+            match export.role {
+                cfg::Role::Replay | cfg::Role::Publish => {}
                 cfg::Role::Public => {
                     callables.insert(
                         name.clone(),
@@ -461,16 +313,11 @@ impl Manifest {
                     continue;
                 }
             };
-            exports.insert(
-                name.clone(),
-                hirsel_core_ids::package_input::ProgramExport { path, role },
-            );
         }
-        let driver_entry = driver::entry(program.as_ref(), open_alias.as_deref(), &callables)?;
-        let driver_protocol =
-            driver::protocol(program.as_ref(), open_alias.as_deref(), &|alias| {
-                dependencies.contains_key(alias)
-            })?;
+        let _ = driver::entry(program.as_ref(), open_alias.as_deref(), &callables)?;
+        let _ = driver::protocol(program.as_ref(), open_alias.as_deref(), &|alias| {
+            dependencies.contains_key(alias)
+        })?;
         if package.sources.is_empty() {
             return Err("sources: a package lists at least one source".into());
         }
@@ -520,7 +367,7 @@ impl Manifest {
                 .iter()
                 .map(|p| (p.as_str(), "tests.refusals".to_owned())),
         );
-        let mut schemas = BTreeMap::new();
+
         for (root, binding) in package.schemas.unwrap_or_default() {
             let parts = module_path(&root);
             let Some([alias, _]) = parts.as_deref() else {
@@ -548,10 +395,6 @@ impl Manifest {
                     module.join(".")
                 ));
             }
-            schemas.insert(
-                root,
-                DefPath::from_full(&format!("{id}/{}", parts.join("/"))).unwrap(),
-            );
         }
         let mut guest_archives = BTreeMap::new();
         for (module, alias) in package.guest_archives.unwrap_or_default() {
@@ -604,7 +447,7 @@ impl Manifest {
             open_alias.is_some() && program.is_some(),
             &declarations,
         );
-        let encoding = driver::encoding(extension_facts, open_alias.as_deref())?;
+        driver::encoding(extension_facts, open_alias.as_deref())?;
         let assets = package.assets.unwrap_or_default();
         crate::package_content::asset_count(assets.len())?;
         for path in &assets {
@@ -621,42 +464,21 @@ impl Manifest {
         }
         Ok(Package {
             id,
-            version,
-            min_hirsel,
-            description: package.description,
-            topics: package.topics,
-            comptime,
-            stated_loops: package.stated_loops.unwrap_or(false),
             inherit_charge,
             sources,
             assets,
             test_sources,
             refusal_cases,
             dependencies,
-            test_dependencies,
             entry,
-            compute_exports,
-            compute_state,
-            guest_archives,
             tests,
             program: program.filter(|p| p.grants.is_some()),
             launch,
-            exports,
-            callables,
             foreign,
-            schemas,
-            open_alias,
-            driver,
-            driver_entry,
-            driver_protocol,
-            declarations,
-            extension_facts,
-            encoding,
         })
     }
 }
 
-/// A package record's identity, version and minimum (MIN-1).
 fn identity(
     name: String,
     version: &str,
@@ -758,6 +580,3 @@ pub fn selections(rows: Vec<(String, cfg::Selection)>) -> Result<Selections, Str
         })
         .collect()
 }
-
-#[cfg(test)]
-mod driver_tests;

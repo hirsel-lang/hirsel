@@ -4,6 +4,7 @@
 // A request's prints go where `hirsel_guard::output` sends them: to the
 // process's streams, or into a workspace member's capture. These shadow
 // `std`'s macros in every module below.
+#[cfg(test)]
 macro_rules! eprintln {
     () => {
         ::hirsel_guard::output::write(true, format_args!("\n"))
@@ -19,7 +20,7 @@ pub mod bundled {
 pub mod exec_binding;
 pub mod fs;
 pub mod grant;
-pub mod grant_lists;
+
 pub mod installed;
 #[cfg(test)]
 mod installed_bindings;

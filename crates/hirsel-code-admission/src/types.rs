@@ -54,13 +54,6 @@ impl AdmissionError {
         Self::Limit(kind, Box::new(ctx))
     }
 
-    pub fn limit_kind(&self) -> Option<Limit> {
-        match self {
-            Self::Limit(kind, _) => Some(*kind),
-            _ => None,
-        }
-    }
-
     pub fn with_limit_context(
         self,
         recipe: Option<ContentHash>,

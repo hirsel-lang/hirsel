@@ -4,27 +4,17 @@ use hirsel_pkg::{
     origin::Origin,
     package_manifest::name::{self, Version},
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod permissions;
 pub mod publication;
 mod wire;
 pub use permissions::{PermissionKind, PermissionOffer, PermissionRecovery};
-pub use publication::{Publication, PublicationCeiling, PublicationInput};
+pub use publication::{Publication, PublicationCeiling};
 pub use wire::{Input, Output};
 
 pub type Hash = [u8; 32];
 pub type Result<T> = std::result::Result<T, String>;
-
-pub fn hash(domain: &str, data: &[u8]) -> Hash {
-    let mut sha = Sha256::new();
-    for part in [domain.as_bytes(), data] {
-        sha.update((part.len() as u64).to_le_bytes());
-        sha.update(part);
-    }
-    sha.finalize().into()
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppRoot(pub Hash);
@@ -99,9 +89,6 @@ impl Lineage {
         out.fixed(&self.genesis);
         out.0
     }
-    pub fn digest(&self) -> Hash {
-        hash("hirsel.app-lineage.v1", &self.encode())
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,17 +136,6 @@ impl ReleaseStatement {
         out.fixed(&self.requirements.encode());
         Ok(out.0)
     }
-    pub fn mapping(&self) -> Result<Hash> {
-        Ok(hash("hirsel.app-release.v1", &self.encode()?))
-    }
-    pub fn proof_digest(&self, subject: &str, generation: u64) -> Result<Hash> {
-        let mut out = Output::default();
-        out.fixed(&self.mapping()?);
-        out.text(subject);
-        out.number(generation);
-        Ok(hash("hirsel.app-release-proof.v1", &out.0))
-    }
-
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut input = Input(bytes);
         input.version()?;
@@ -181,30 +157,7 @@ impl ReleaseStatement {
         }
         Ok(result)
     }
-    pub fn successor(&self, next: &Self) -> Result<()> {
-        if self.lineage != next.lineage || self.scoped_name != next.scoped_name {
-            return Err("App publisher or name changed".into());
-        }
-        if precedence(&next.version)? <= precedence(&self.version)? {
-            return Err("App update does not exceed the version floor".into());
-        }
-        Ok(())
-    }
 }
 
 mod sites;
-pub use sites::{SiteBindings, SiteKind, SiteSlot};
-
-pub fn review_digest(
-    host_decision: Hash,
-    compiler: hirsel_core_ids::CompilerIdentity,
-    target: &str,
-) -> Hash {
-    let mut out = Output::default();
-    out.number(1);
-    out.text("installation");
-    out.fixed(&host_decision);
-    out.fixed(&(compiler.0).0);
-    out.text(target);
-    hash("hirsel.app-decision.v1", &out.0)
-}
+pub use sites::SiteSlot;
