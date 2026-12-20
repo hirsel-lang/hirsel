@@ -150,6 +150,8 @@ It links the [Exec helper](hirsel-exec-helper) from that archive and
 verifies the helper's content-addressed path and the manifest digests.
 
 To run the Linux consumers, set `HIRSEL` to the development CLI.
+The own-address test needs iproute2 and permission to create private user
+and network namespaces. Its dummy link disappears when the process exits.
 
 ```sh
 set -eu
@@ -163,6 +165,7 @@ for arch in x86_64 arm64; do
 done
 "$runner/host" "$runner/driver" parity "$out"
 "$runner/host" "$runner/driver" arm64-qemu "$rt" "$out"
+"$runner/host" "$runner/driver" own-address "$HIRSEL"
 "$runner/host" "$runner/driver" pq "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
 "$runner/host" "$runner/driver" mldsa "$rt" "$out"
 ```

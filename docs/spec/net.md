@@ -795,11 +795,11 @@ operator who must exclude one writes prefixes that leave it out.
 
 **Laws.**
 
-- [Address classification cases](../../crates/hirsel-core-net/src/class/tests.rs)
-- [Public rule narrowing cases](../../crates/hirsel-core-net/src/lib.rs)
+- [Address classification cases](../../core/std/tests/net.hirsel)
+- [Public rule narrowing cases](../../core/hosts/net/laws.hirsel)
 - [Public connect and UDP laws](../../core/std/tests/net.hirsel)
 - [HTTP rebinding law](../../core/std/tests/http_fetch.hirsel)
-- [Native own-address law](../../core/tools/net_own_address.py)
+- [Native own-address law](../../core/tools/net_own_address/main.hirsel)
 - [TURN peer policy law](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/policy_laws.hirsel)
 
 ## Unix-domain sockets
