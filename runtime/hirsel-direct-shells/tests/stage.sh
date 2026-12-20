@@ -7,3 +7,12 @@ cp "$out/sim.shell" input.shell
 cmp input.shell sim-kit/toolchain/tasks-shell
 digest=$(sha256sum input.shell | cut -d' ' -f1)
 grep -Fq "\"tasks_shell_digest\":\"$digest\"" sim-kit/record.json
+kit() { (cd sim-kit && find . -type f -exec sha256sum {} + | sort); }
+before=$(kit)
+head -c 4096 input.shell > refused.shell
+if "$seed" self-host stage --tasks-shell refused.shell --out sim-kit 2> refused.err; then exit 1; fi
+grep -Fq 'invalid --tasks-shell' refused.err
+test "$(kit)" = "$before"
+"$seed" self-host stage --out sim-kit
+test ! -e sim-kit/toolchain/tasks-shell
+grep -Fq '"tasks_shell_digest":null' sim-kit/record.json
