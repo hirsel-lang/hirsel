@@ -28,7 +28,7 @@ import './submission.ts';
 type Open = (s: Seed, mutants?: Mutants) => BoardTransport;
 const opened: BoardTransport[] = [];
 const track = (t: BoardTransport) => (opened.push(t), t);
-// With `BOARD_PLACE` set (`sdk_board.py`), `real` is a served `board.hirsel` Place; otherwise the in-process one.
+// With `BOARD_PLACE` set, `real` is a served `board.hirsel` Place; otherwise the in-process one.
 const place = served();
 const hirsel17 = place && await Hirsel17.load(place);
 const real: Open = hirsel17 ? s => track(hirsel17(s)) : s => track(new Loopback(s));
