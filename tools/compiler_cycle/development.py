@@ -12,13 +12,14 @@ import fcntl
 import os
 from pathlib import Path
 import platform
+import subprocess
 import sys
 import tempfile
 
-from .cache import cache_root
+from .cache import _native_tasks_shell, cache_root, find_hirsel_seed
 from .declared import establish_declared, open_declared
 from .errors import Refused
-from .seed import check_abi, read_sources, shell_abi
+from .seed import ROOT, check_abi, read_sources, shell_abi
 from tools.lib.hashutil import sha256_file
 
 PIN = "8dd655d2730a1b31c1338a713b7e4bcf80d20d1e7fcbf55c7f258c6585471689"
@@ -36,6 +37,17 @@ def check_image(kit: tuple[bytes, str], path: Path, role: str) -> None:
         check_abi(path.read_bytes(), profile, role)
     except ValueError as error:
         raise Refused(str(error)) from error
+
+
+def tasks_kit(compiler: Path) -> tuple[bytes, str]:
+    """The staged Tasks shell, pinned by `compiler`'s own reading of it."""
+    shell = _native_tasks_shell(ROOT, find_hirsel_seed(ROOT).parent)
+    if shell is None:
+        raise Refused("package requires Tasks but no staged Tasks shell was found")
+    proc = subprocess.run([str(compiler), "shell-descriptor"], input=shell, capture_output=True)
+    if proc.returncode != 0 or len(proc.stdout) != 32:
+        raise Refused(f"compiler refused the staged Tasks shell (rc {proc.returncode}); restage it with cache.stage_tasks_kit")
+    return shell, proc.stdout.hex()
 
 
 def state_path() -> Path:

@@ -235,17 +235,14 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
     for sel in selectors:
         ev_flags.extend(["--evidence-def", sel])
 
+    kit = dev["kit"]
     if is_compiler:
-        kit = dev["kit"]
         expected_sources_sha = compute_unit_sources_sha256(units)
     else:
-        kit = dev["kit"]
         member = str(pkg_dir.resolve().relative_to(pkg_dir.resolve().parent))
         workspace = pkg_dir.resolve().parent
         capture, std = framing.workspace_member([str(c3_path)], workspace, member, ROOT / "core/vendor")
         expected_sources_sha = framing.sources_sha256(member, std, capture)
-    expected_shell_sha = sha256_bytes(kit[0])
-    expected_desc_sha = kit[1]
 
     session = producer.ProducerSession(c3_path, kit, c3_sha)
     try:
@@ -253,8 +250,12 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
             res = session.lay_out(units, work / "resident_out", flags=tuple(ev_flags))
         else:
             res = session.lay_out_package(member, capture, std, kit, work / "resident_out", flags=tuple(ev_flags))
+            if res["rc"] != 0 and "shell section .hirsel_task_abi" in res["stderr"]:
+                kit = development.tasks_kit(c3_path)
+                res = session.lay_out_package(member, capture, std, kit, work / "resident_out", flags=tuple(ev_flags))
     finally:
         session.close()
+    expected_shell_sha, expected_desc_sha = sha256_bytes(kit[0]), kit[1]
     if not is_compiler and framing.workspace_member([str(c3_path)], workspace, member, ROOT / "core/vendor") != (capture, std):
         raise Refused("package sources changed during verification")
 
