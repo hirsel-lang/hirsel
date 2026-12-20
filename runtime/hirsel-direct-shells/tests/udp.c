@@ -229,6 +229,17 @@ static uint8_t unix_server(Word ctx, Word *result, Word *input) {
     payload(ctx, call, 1, "pi");
     payload(ctx, call, 2, "ng");
     reply(ctx, port, call, 3, 4, 0);
+    // A send withdrawn by its deadline reads as an empty, settled call, so a
+    // server that retries it (sim.net after restore) still serves the next send.
+    Word stalled = request(ctx, port, 5, 72, 1, 0);
+    assert(!ok(hirsel_core_clock_advance_to(ctx, clock_hand, 40, 0)));
+    call = request(ctx, port, 5, 72, 1, 0);
+    char none[2] = "!";
+    Buffer empty = {none, 1, sizeof none};
+    assert(!ok(hirsel_core_call_payload_prefix(ctx, stalled, 1, 1, &empty, 0)) && empty.len == 1);
+    assert(ok(hirsel_core_port_reply(ctx, port, stalled, 3, 1, 0, 0, 0, 0, 0, 0)) == 1);
+    payload(ctx, call, 1, "b");
+    reply(ctx, port, call, 3, 1, 0);
     call = request(ctx, port, 4, 72, 4, 4);
     Buffer pong = {"pong", 4, 4};
     assert(ok(hirsel_core_port_fill(ctx, port, call, &pong, 0)) == 4);
@@ -271,6 +282,10 @@ static void unix_control(Word ctx) {
     Word reader = ok(halves), writer = halves.written;
     Buffer pi = {"pi", 2, 0}, ng = {"ng", 2, 0};
     assert(ok(hirsel_core_host_send_pair(ctx, writer, &pi, &ng, 0, 0, 0, 0)) == 4);
+    Buffer b = {"b", 1, 0}, nothing = {0};
+    Outcome stalled = hirsel_core_host_send_pair(ctx, writer, &b, &nothing, 1, clock_hand, 40, 0);
+    assert(!stalled.status && stalled.error == 6 && !stalled.written);
+    assert(ok(hirsel_core_host_send_pair(ctx, writer, &b, &nothing, 0, 0, 0, 0)) == 1);
     char bytes[5] = "!";
     Buffer data = {bytes, 1, 5};
     assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &data, 4, 0, 0, 0, 0)) == 4);
