@@ -1,0 +1,207 @@
+pub type Deployment {
+    target: String,
+    recipes: Map[String, String],
+    settings: List[String],
+    plan_out: Option[String]
+}
+
+fn deployment(
+    cmd: table.Command,
+    req: parse.Request,
+    opts: Map[String, String],
+) -> Result[Operation, String] {
+    if let Some(id) = map.get(opts, "--request-id") {
+        hex_id(id, "--request-id")?
+    }
+    let offline = map.contains(opts, "--offline")
+    let archive = map.contains(opts, "--as")
+    let planning = map.contains(opts, "--plan") || archive
+    if offline && !planning {
+        return Error("--offline requires --plan")
+    }
+    if planning && (map.contains(opts, "--approve") || map.contains(opts, "--wait")) {
+        return Error("a plan cannot approve or wait for a deployment")
+    }
+    if let Some(approval) = map.get(opts, "--approve") {
+        if approval != "all"
+            && approval != "held"
+            && !(string.starts_with(approval, "@") && string.byte_len(approval) > 1) {
+            return Error("--approve expects held, all or @FILE")
+        }
+    }
+    if cmd.name == "rollback" {
+        let revision = map.contains(opts, "--revision")
+        if revision == option.is_some(req.positional) || revision == map.contains(opts, "--group") {
+            return Error("rollback requires ACTIVATION --group NAME or --revision REV")
+        }
+        return Ok(Catalog(clone(req)))
+    }
+    let target = match req.positional {
+        Some(s) => clone(s),
+        None => "."
+    }
+    if target == "" || (archive && option.is_none(req.positional)) {
+        return Error("missing deploy target")
+    }
+    if string.ends_with(target, ".hpkg") && !archive {
+        return Error("an App archive requires --as NAME")
+    }
+    if let Some(root) = map.get(opts, "--root") {
+        if !archive || option.is_none(pkg_archive_core.parse_root_str(root)) {
+            return Error("--root requires --as and sha256:HEX")
+        }
+    }
+    if map.contains(opts, "--source") && map.contains(opts, "--recipe") {
+        return Error("--source conflicts with --recipe")
+    }
+    let mut recipes: Map[String, String] = map.new()
+    let mut keys: Map[String, ()] = map.new()
+    let mut settings: List[String] = []
+    for arg in req.options {
+        let flag = view cmd.options[arg.option].names[0]
+        let Some(text) = arg.value else {
+            continue
+        }
+        if flag == "--recipe" {
+            let (key, digest) = match string.split_once(text, "=") {
+                Some((k, h)) => {
+                    if k == "" {
+                        return Error("empty recipe member")
+                    }
+                    (clone(k), clone(h))
+                },
+                None => ("", clone(text)),
+            }
+            if option.is_none(pkg_archive_core.parse_hex32(digest)) {
+                return Error("--recipe expects 64 lowercase hexadecimal digits")
+            }
+            if map.contains(recipes, key)
+                || map.contains(recipes, "")
+                || (key == "" && !map.is_empty(recipes)) {
+                return Error("duplicate or ambiguous recipe binding")
+            }
+            map.insert(mut recipes, take key, take digest)
+        } else if flag == "--set" {
+            let Some((key, _)) = string.split_once(text, "=") else {
+                return Error("--set requires KEY=VALUE")
+            }
+            if key == ""
+                || map.contains(keys, key)
+                || string.contains(text, "\n")
+                || string.contains(text, "\r") {
+                return Error("invalid or duplicate deployment setting")
+            }
+            map.insert(mut keys, clone(key), ())
+            list.push(mut settings, clone(text))
+        }
+    }
+    if !offline {
+        return Ok(Catalog(clone(req)))
+    }
+    if archive || string.ends_with(target, ".hcfg") || map.contains(opts, "--source") {
+        return Error("offline planning requires a local App composition")
+    }
+    for flag in ["--group", "--context", "--request-id", "--package-store", "--code-store"] {
+        if map.contains(opts, flag) {
+            return Error("\(flag) is not supported in a local offline App review")
+        }
+    }
+    app_review_core.sort_strings(mut settings)
+    Ok(Offline(Deployment(
+        target: take target,
+        recipes: take recipes,
+        settings: take settings,
+        plan_out: optional(opts, "--plan-out"),
+    )))
+}
+
+pub fn bind_recipes(
+    deploy: Deployment,
+    mut slots: List[(String, Option[String])],
+    mut unresolved: List[String],
+) -> Result[(), String] {
+    if map.contains(deploy.recipes, "") && list.len(slots) != 1 {
+        return Error("ambiguous --recipe HASH, supply MEMBER=HASH")
+    }
+    let mut bound = 0u64
+    let mut updates: List[(u64, String)] = []
+    for i in 0u64 .. list.len(slots) {
+        let key = view slots[i].0
+        let lookup = if map.contains(deploy.recipes, "") {
+            ""
+        } else {
+            clone(key)
+        }
+        if let Some(hash) = map.get(deploy.recipes, lookup) {
+            list.push(mut updates, (i, clone(hash)))
+            bound += 1
+        }
+    }
+    if bound != map.len(deploy.recipes) {
+        return Error("unknown --recipe member")
+    }
+    for (i, hash) in updates {
+        let key = clone(slots[i].0)
+        slots[i] = (clone(key), Some(clone(hash)))
+        for j in 0u64 .. list.len(unresolved) {
+            if unresolved[j] == "missing required recipe \(key)" {
+                unresolved[j] = "unverified recipe \(key)"
+            }
+        }
+    }
+    app_review_core.sort_strings(mut unresolved)
+    Ok(())
+}
+
+pub fn decision_digest(deploy: Deployment, desired: String) -> String {
+    let mut assignments = ""
+    std.string.join(mut assignments, deploy.settings, "\n")
+    let digest = "sha256:\(std.sha256.hex(string.as_bytes(assignments)))"
+    let inputs = "[\(startup_cmds.json_quote(desired)),\(startup_cmds.json_quote(digest))]"
+    let hash = app_review_core.domain_hash(b"hirsel.app.decision.v1", string.as_bytes(inputs))
+    "sha256:\(app_review_core.hex_digest(hash))"
+}
+
+pub fn offline_output(
+    d: Dir,
+    deploy: Deployment,
+    json: bool,
+    app: String,
+    text: String,
+    unresolved: List[String],
+) -> render.Output waits {
+    let mut issues = "["
+    for i in 0u64 .. list.len(unresolved) {
+        if i > 0 {
+            string.push(mut issues, ",")
+        }
+        std.json.push_quoted(mut issues, unresolved[i])
+    }
+    string.push(mut issues, "]")
+    let report = "{\"v\":2,\"command\":\"deploy\",\"contract\":\"plan\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":{\"mode\":\"offline\",\"app\":\(app),\"unresolved\":\(issues)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    if let Some(path) = deploy.plan_out {
+        if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
+            return startup_cmds.install_failure_output(
+                "deploy",
+                "plan",
+                json,
+                None,
+                "io",
+                "negative",
+                1,
+                Some("plan-out"),
+                "cannot create a new --plan-out file",
+                [],
+            )
+        }
+    }
+    render.Output(
+        status: 0,
+        out: if json {
+            take report
+        } else {
+            "offline plan\n\(text)"
+        },
+        err: "",
+    )
+}

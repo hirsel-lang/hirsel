@@ -1,0 +1,386 @@
+pub type Plan {
+    name: String,
+    contract: String,
+    json: bool,
+    operation: Operation
+}
+
+pub type Operation =
+    Install(Installation)
+    | Start(HostConfig)
+    | Ready(String, bool)
+    | Helper(HelperRequest)
+    | Catalog(parse.Request)
+    | Offline(Deployment)
+
+pub type HelperRequest {
+    image: String,
+    state: Option[String],
+    arguments: List[String],
+    founder: bool
+}
+
+fn optional(opts: Map[String, String], key: String) -> Option[String] {
+    match map.get(opts, key) {
+        Some(s) => Some(clone(s)),
+        None => None
+    }
+}
+
+fn value(opts: Map[String, String], key: String, fallback: String) -> String {
+    match map.get(opts, key) {
+        Some(s) => clone(s),
+        None => clone(fallback)
+    }
+}
+
+fn required(opts: Map[String, String], key: String) -> Result[String, String] {
+    let Some(s) = map.get(opts, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(clone(s))
+}
+
+fn number(text: String, name: String, positive: bool) -> Result[u64, String] {
+    let n: u64 = int.parse(text) ?=> |_| "\(name) expects an unsigned integer"
+    if n == 0 && positive {
+        return Error("\(name) must be positive")
+    }
+    Ok(n)
+}
+
+fn check_listen(address: String) -> Result[(), String] {
+    let addr = std.net.parse_addr(address) ?=> |_| "expected a Fleet listen address IP:PORT"
+    if addr.port == 0 {
+        return Error("Fleet listen port must be positive")
+    }
+    Ok(())
+}
+
+fn hex_id(text: String, flag: String) -> Result[(), String] {
+    let mut raw: Bytes = []
+    if string.byte_len(text) != 32 || !std.hex.decode(mut raw, string.as_bytes(text)) {
+        return Error("\(flag) expects 32 hexadecimal digits")
+    }
+    Ok(())
+}
+
+fn dev_args(
+    req: parse.Request,
+    opts: Map[String, String],
+    format: String,
+) -> Result[List[String], String] {
+    let verb = match req.positional {
+        Some(s) => clone(s),
+        None => "start"
+    }
+    let arity = match verb {
+        "start" | "stop" | "reset" | "status" => 0u64,
+        "snapshot" | "rewind" => 1u64,
+        "fork" => 2u64,
+        _ => return Error("unknown fleet dev subcommand"),
+    }
+    if list.len(req.arguments) != arity {
+        return Error("fleet dev \(verb) expects \(arity) operands")
+    }
+    let mut args: List[String] = [clone(verb), clone(format), "0", "0", "1"]
+    if verb == "start" {
+        args[2] = "\(number(value(opts,"--nodes","2"),"--nodes",true)?)"
+        let port: u16 = int.parse(value(opts, "--port", "0")) ?=> |_| "invalid --port"
+        args[3] = "\(port)"
+    } else if map.contains(opts, "--nodes")
+        || map.contains(opts, "--port")
+        || map.contains(opts, "--no-fsync") {
+        return Error("cluster options require fleet dev start")
+    }
+    if map.contains(opts, "--no-fsync") {
+        args[4] = "0"
+    }
+    for flag in ["--store-share-bytes", "--handler-bytes", "--max-connections"] {
+        if let Some(raw) = map.get(opts, flag) {
+            if verb != "start" {
+                return Error("capacity options require fleet dev start")
+            }
+            let n = number(raw, flag, true)?
+            list.push(mut args, "\(n)")
+        } else {
+            list.push(mut args, "")
+        }
+    }
+    for i in 0u64 .. 2 {
+        list.push(
+            mut args,
+            if i < arity {
+                clone(req.arguments[i])
+            } else {
+                ""
+            },
+        )
+    }
+    Ok(take args)
+}
+
+fn domain(label: String) -> bool {
+    let raw = string.as_bytes(label)
+    if list.is_empty(raw) || list.len(raw) > 63 {
+        return false
+    }
+    for i in 0u64 .. list.len(raw) {
+        let c = raw[i]
+        if (c < b'a' || c > b'z')
+            && (c < b'0' || c > b'9')
+            && (i == 0 || (c != b'.' && c != b'_' && c != b'-')) {
+            return false
+        }
+    }
+    true
+}
+
+fn ask_args(
+    verb: String,
+    req: parse.Request,
+    opts: Map[String, String],
+    format: String,
+) -> Result[List[String], String] {
+    let mut args: List[String] = [clone(verb), clone(format)]
+    if verb == "invite" {
+        if let Some(expiry) = map.get(opts, "--expires-at") {
+            let _ = number(expiry, "--expires-at", false)?
+            list.push(mut args, clone(expiry))
+        }
+        if let Some(label) = map.get(opts, "--failure-domain") {
+            if !domain(label) {
+                return Error("invalid --failure-domain")
+            }
+            if list.len(args) == 2 {
+                list.push(mut args, "")
+            }
+            list.push(mut args, clone(label))
+        }
+    } else if verb == "revoke" {
+        let Some(target) = req.positional else {
+            return Error("fleet revoke requires NODE or INVITATION_ID")
+        }
+        if let Some(id) = string.strip_prefix(target, "hi1_") {
+            let mut raw: Bytes = []
+            if string.byte_len(id) != 64 || !std.hex.decode(mut raw, string.as_bytes(id)) {
+                return Error("invalid invitation ID")
+            }
+        } else {
+            let _ = number(target, "NODE", false)?
+        }
+        list.push(mut args, clone(target))
+    } else if verb == "drain" || verb == "remove" || verb == "restore-source" {
+        if verb == "drain" {
+            let Some(node) = req.positional else {
+                return Error("fleet drain requires NODE")
+            }
+            let _ = number(node, "NODE", false)?
+            list.push(mut args, clone(node))
+        } else {
+            let place = required(opts, "--place")?
+            let _ = number(place, "--place", true)?
+            list.push(mut args, take place)
+        }
+        if verb != "restore-source" {
+            let mut mode = "once"
+            let mut limit = 0u64
+            if let Some(wait) = map.get(opts, "--wait") {
+                mode = "wait"
+                if wait == "--wait=erased" {
+                    mode = "erased"
+                } else if let Some(duration) = string.strip_prefix(wait, "--wait=") {
+                    limit = parse.wait_duration(duration)?
+                    if limit == 0 {
+                        return Error("a bounded --wait must be positive")
+                    }
+                }
+            }
+            list.push(mut args, take mode)
+            list.push(mut args, "\(limit)")
+        }
+    } else if verb != "status" {
+        args[1] = "json"
+        let fields: List[String] = match verb {
+            "execution-fence" => ["--node", "--group"],
+            "authorize-execution" => ["--token", "--deployment"],
+            "witness-execution" => ["--node", "--token", "--request", "--place-head", "--vacant"],
+            _ => return Error("unknown Fleet operator request"),
+        }
+        for flag in fields {
+            let raw = required(opts, flag)?
+            if flag == "--node" {
+                let _ = number(raw, flag, false)?
+            }
+            if flag == "--token" {
+                let mut token: Bytes = []
+                if !std.base64.decode(mut token, string.as_bytes(raw)) || list.len(token) != 32 {
+                    return Error("invalid execution token")
+                }
+            }
+            if flag == "--place-head" && option.is_none(pkg_archive_core.parse_hex32(raw)) {
+                return Error("invalid --place-head")
+            }
+            list.push(mut args, take raw)
+        }
+    }
+    Ok(take args)
+}
+
+fn fleet(
+    name: String,
+    req: parse.Request,
+    opts: Map[String, String],
+    json: bool,
+) -> Result[Operation, String] {
+    let format = if json {
+        "json"
+    } else {
+        "text"
+    }
+    if name == "fleet dev" {
+        return Ok(Helper(HelperRequest(
+            image: "fleet_dev",
+            state: optional(opts, "--state"),
+            arguments: dev_args(req, opts, format)?,
+            founder: false,
+        )))
+    }
+    if name == "fleet class-history" {
+        for flag in ["--group", "--class"] {
+            let pin = required(opts, flag)?
+            let Some((key, inc)) = string.split_once(pin, "@") else {
+                return Error("\(flag) requires name@incarnation")
+            }
+            if key == "" {
+                return Error("empty \(flag)")
+            }
+            let _ = number(inc, flag, true)?
+        }
+        let days = number(required(opts, "--days")?, "--days", true)?
+        if days > 4294967295 {
+            return Error("--days exceeds u32")
+        }
+        let _ = number(required(opts, "--request-id")?, "--request-id", false)?
+        return Ok(Catalog(clone(req)))
+    }
+    let state = Some(required(opts, "--state")?)
+    if name == "fleet control" {
+        let addr = required(opts, "--listen")?
+        check_listen(addr)?
+        return Ok(Helper(HelperRequest(
+            image: "fleet_control",
+            state: take state,
+            arguments: [take addr],
+            founder: map.contains(opts, "--founder"),
+        )))
+    }
+    let verb = option.unwrap(string.strip_prefix(name, "fleet "))
+    Ok(Helper(HelperRequest(
+        image: "fleet_ask",
+        state: take state,
+        arguments: ask_args(verb, req, opts, format)?,
+        founder: false,
+    )))
+}
+
+pub fn plan(commands: List[table.Command], req: parse.Request) -> Result[Plan, String] {
+    let cmd = view commands[req.command]
+    let name = view cmd.name
+    let mut opts: Map[String, String] = map.new()
+    for given in req.options {
+        let flag = view cmd.options[given.option].names[0]
+        if given.value == Some("") {
+            return Error("\(flag) requires a nonempty value")
+        }
+        map.insert(
+            mut opts,
+            clone(flag),
+            match given.value {
+                Some(s) => clone(s),
+                None => ""
+            },
+        )
+    }
+    let json = map.contains(opts, "--json")
+    let operation = match cmd.invocation {
+        Up() => installation(cmd, req, opts)?,
+        Host() => Start(host_config(cmd, req, opts)?),
+        HostReady() => Ready(
+            value(opts, "--state", "/var/lib/hirsel"),
+            map.contains(opts, "--fleet-only"),
+        ),
+        Fleet() => fleet(name, req, opts, json)?,
+        FleetPlace() => {
+            if name == "fleet review" {
+                let _ = required(opts, "--group")?
+                hex_id(required(opts, "--registration")?, "--registration")?
+                let _ = number(required(opts, "--place")?, "--place", true)?
+                let _ = number(required(opts, "--node")?, "--node", false)?
+            } else {
+                let _ = required(opts, "--request-id")?
+            }
+            if let Some(id) = map.get(opts, "--request-id") {
+                hex_id(id, "--request-id")?
+            }
+            Catalog(clone(req))
+        },
+        Deploy() => deployment(cmd, req, opts)?,
+        Decide() => {
+            if map.contains(opts, "--decision") && map.contains(opts, "--approve") {
+                return Error("--decision conflicts with --approve")
+            }
+            Catalog(clone(req))
+        },
+        Observe() => {
+            if option.is_some(req.positional) && map.contains(opts, "--group") {
+                return Error("select a directory or --group")
+            }
+            Catalog(clone(req))
+        },
+        _ => return Error("unknown service command"),
+    }
+    let contract = if map.contains(opts, "--plan") || map.contains(opts, "--offline") {
+        "plan"
+    } else if map.contains(opts, "--wait") {
+        "wait"
+    } else if name == "fleet dev" && req.positional == Some("status") {
+        "read"
+    } else {
+        render.mode(cmd)
+    }
+    Ok(Plan(name: clone(name), contract: take contract, json, operation: take operation))
+}
+
+pub fn missing_authority(plan: Plan) -> render.Output {
+    let why = match plan.operation {
+        Install(_) => "up requires the systemd installer and a verified installed toolchain",
+        Start(
+            _,
+        ) =>
+            "platform host service requires a Linux launcher with socket activation and delegated cgroup v2 child creation",
+        Ready(_, _) => "host readiness requires a live service probe",
+        Helper(h) => "installed Fleet helper \(h.image) and its launch grants are required",
+        Catalog(_) => "the pinned operator catalog transport is required",
+        Offline(_) => "offline deploy requires the App evaluator in the prepared compiler",
+    }
+    let mut output = startup_cmds.install_failure_output(
+        plan.name,
+        plan.contract,
+        plan.json,
+        None,
+        "unavailable",
+        "blocked",
+        75,
+        None,
+        why,
+        [],
+    )
+    if plan.json && (plan.name == "logs" || plan.name == "tail") {
+        let subject = "{\"command\":\"\(plan.name)\"}"
+        let refusal = "{\"v\":2,\"kind\":\"refusal\",\"subject\":\(subject),\"payload\":{\"code\":\"unavailable\",\"exit_class\":\"blocked\",\"message\":\(startup_cmds.json_quote(why)),\"retry\":{\"kind\":\"read\"},\"diagnostics\":[]}}"
+        output
+            .out = "\(refusal)\n{\"v\":2,\"kind\":\"end\",\"subject\":\(subject),\"payload\":\(string.trim(output.out))}\n"
+    }
+    take output
+}

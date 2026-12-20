@@ -1,0 +1,358 @@
+pub type HostConfig {
+    state: String,
+    ports: List[u16],
+    joined: bool,
+    external_controller: bool,
+    settings: Option[String],
+    waiters: u64,
+    overrides: List[String]
+}
+
+pub type Installation {
+    units: String,
+    role: InstallRole
+}
+
+pub type InstallRole =
+    Runner(Option[String])
+    | Serving(HostConfig, Option[String], Option[String], Option[String])
+
+fn install_dir(path: String, flag: String) -> Result[(), String] {
+    if !string.starts_with(path, "/") {
+        return Error("\(flag) requires an absolute path")
+    }
+    for b in string.as_bytes(path) {
+        if b < 32 || b == 127 {
+            return Error("control character in \(flag)")
+        }
+    }
+    let mut at = 0u64
+    let mut root = true
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        at = next
+        if part == ".." {
+            return Error("\(flag) must not contain '..'")
+        }
+        if part != "" && part != "." {
+            root = false
+        }
+    }
+    if root && flag == "--state" {
+        return Error("--state cannot be /")
+    }
+    Ok(())
+}
+
+fn host_config(
+    cmd: table.Command,
+    req: parse.Request,
+    opts: Map[String, String],
+) -> Result[HostConfig, String] {
+    host_options(cmd, req)?
+    let mut waiters = 64u64
+    let mut overrides: List[String] = []
+    for opt in req.options {
+        if cmd.options[opt.option].names[0] == "--set" {
+            let assignment = option.unwrap(clone(opt.value))
+            if let Some(raw) = string.strip_prefix(assignment, "host.wake.waiters=") {
+                waiters = number(raw, "host.wake.waiters", true)?
+                if waiters > 4096 {
+                    return Error("host.wake.waiters must be in 1..4096")
+                }
+            }
+            list.push(mut overrides, take assignment)
+        }
+    }
+    let joined = map.contains(opts, "--joined") || map.contains(opts, "--join")
+    let external = map.contains(opts, "--external-controller")
+        || map.contains(opts, "--fleet-listen")
+    if joined && external {
+        return Error("a joined host cannot run a founder controller")
+    }
+    let state = value(opts, "--state", "/var/lib/hirsel")
+    if cmd.name == "up" {
+        install_dir(state, "--state")?
+    }
+    Ok(HostConfig(
+        state: take state,
+        ports: ports(value(opts, "--ports", "80,443"))?,
+        joined,
+        external_controller: external,
+        settings: optional(opts, "--settings"),
+        waiters,
+        overrides: take overrides,
+    ))
+}
+
+fn installation(
+    cmd: table.Command,
+    req: parse.Request,
+    opts: Map[String, String],
+) -> Result[Operation, String] {
+    let units = value(opts, "--units", "/etc/systemd/system")
+    install_dir(units, "--units")?
+    if let Some(role) = map.get(opts, "--role") {
+        if role != "runner" {
+            return Error("--role expects runner")
+        }
+        for flag in ["--state", "--ports", "--fleet-listen", "--join", "--invitation"] {
+            if map.contains(opts, flag) {
+                return Error("--role runner conflicts with \(flag)")
+            }
+        }
+        return Ok(Install(Installation(
+            units: take units,
+            role: Runner(optional(opts, "--runner-profile")),
+        )))
+    }
+    if map.contains(opts, "--runner-profile") {
+        return Error("--runner-profile requires --role runner")
+    }
+    let host = host_config(cmd, req, opts)?
+    let listen = optional(opts, "--fleet-listen")
+    if let Some(endpoint) = listen {
+        check_listen(endpoint)?
+    }
+    let join = optional(opts, "--join")
+    if let Some(token) = join {
+        let Some(encoded) = string.strip_prefix(token, "hj2_") else {
+            return Error("invalid Fleet join token")
+        }
+        let mut body: Bytes = []
+        if !std.base64.decode_url(mut body, string.as_bytes(encoded), false)
+            || list.len(body) <= 4
+            || list.word_le::[u32](body, 0) != 2 {
+            return Error("invalid Fleet join token")
+        }
+    }
+    Ok(Install(Installation(
+        units: take units,
+        role: Serving(take host, take listen, take join, optional(opts, "--invitation")),
+    )))
+}
+
+pub type Socket = Tcp(Addr, bool) | Udp(Addr, bool) | UnixListener
+
+pub type Ingress = BindDualStack | Inherited(Map[String, u64])
+
+pub type Activation {
+    pid: u64,
+    environment: Map[String, String],
+    descriptors: List[Socket]
+}
+
+pub fn ingress(config: HostConfig, activation: Activation) -> Result[Ingress, String] {
+    let env = view activation.environment
+    if !map.contains(env, "LISTEN_PID")
+        && !map.contains(env, "LISTEN_FDS")
+        && !map.contains(env, "LISTEN_FDNAMES")
+        && !map.contains(env, "LISTEN_PIDFDID") {
+        return Ok(BindDualStack)
+    }
+    if activation.pid == 0 || value(env, "LISTEN_PID", "") != "\(activation.pid)" {
+        return Error("socket activation PID does not match this process")
+    }
+    let count = list.len(activation.descriptors)
+    if count == 0 || count > 4 || value(env, "LISTEN_FDS", "") != "\(count)" {
+        return Error("invalid LISTEN_FDS")
+    }
+    let names = required(env, "LISTEN_FDNAMES")?
+    let mut at = 0u64
+    let mut slots: Map[String, u64] = map.new()
+    let mut ip: Option[Ip] = None
+    while let Some((name, next)) = string.next_split(names, at, ":") {
+        at = next
+        let i = map.len(slots)
+        if i >= count || map.contains(slots, name) {
+            return Error("duplicate or excess activation name")
+        }
+        map.insert(mut slots, clone(name), 3 + i)
+        let socket = view activation.descriptors[i]
+        if name == "operator" {
+            if let UnixListener = socket {
+                continue
+            }
+            return Error("operator requires a listening Unix socket")
+        }
+        let index = match name {
+            "http" => 0u64,
+            "https" => 1u64,
+            "quic" => 2u64,
+            _ => return Error("unknown activation name"),
+        }
+        let addr = match socket {
+            Tcp(addr, true) if index != 2 => addr,
+            Udp(addr, false) if index == 2 => addr,
+            _ => return Error("invalid protocol, listening or peer state for \(name)"),
+        }
+        if index >= list.len(config.ports) || addr.port != config.ports[index] {
+            return Error("wrong port for \(name)")
+        }
+        if let Some(first) = ip {
+            if first != addr.ip {
+                return Error("public socket addresses disagree")
+            }
+        }
+        ip = Some(addr.ip)
+    }
+    if map.len(slots) != count
+        || !map.contains(slots, "http")
+        || (
+            list.len(config.ports) == 3
+                && (!map.contains(slots, "https") || !map.contains(slots, "quic"))
+        ) {
+        return Error("incomplete socket activation")
+    }
+    Ok(Inherited(take slots))
+}
+
+pub fn start_host(
+    config: HostConfig,
+    activation: Activation,
+    canonical_state: String,
+    delegate_and_probe: scoped fn(String) -> Result[(), String] waits,
+    launch: scoped fn(HostConfig, Ingress, String) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let sockets = ingress(config, activation)?
+    install_dir(canonical_state, "--state")?
+    let group = "hirsel-\(std.sha256.hex(string.as_bytes(canonical_state)))"
+    delegate_and_probe(group) ?=> |why| "delegated cgroup v2 child probe: \(why)"
+    launch(config, sockets, group)
+}
+
+pub type HostInvocation {
+    image: String,
+    directory: String,
+    arguments: List[String],
+    replace_process: bool
+}
+
+pub type FleetLink {
+    image: String,
+    listen: String,
+    node: u64,
+    incarnation: u64,
+    roster: String,
+    batch: u64
+}
+
+fn ports_arg(config: HostConfig) -> String {
+    if list.len(config.ports) == 1 {
+        return "\(config.ports[0])"
+    }
+    "\(config.ports[0]),\(config.ports[1]),\(config.ports[2])"
+}
+
+pub fn host_units(install: Installation, cli: String) -> Result[HostInvocation, String] {
+    let Serving(host, listen, join, invitation) = install.role else {
+        return Error("a runner requires the dedicated runner installer")
+    }
+    if option.is_some(join) {
+        return Error("joining requires authenticated Fleet enrollment before installation")
+    }
+    if option.is_some(invitation) {
+        return Error("an invitation requires a ready operator service and private file creation")
+    }
+    install_dir(cli, "CLI")?
+    let mut args: List[String] = [clone(cli), clone(host.state), ports_arg(host)]
+    if let Some(addr) = listen {
+        list.push(mut args, clone(addr))
+    }
+    Ok(HostInvocation(
+        image: "libexec/hirsel/host-units",
+        directory: clone(install.units),
+        arguments: take args,
+        replace_process: false,
+    ))
+}
+
+pub fn host_run(
+    config: HostConfig,
+    platform: String,
+    link: Option[FleetLink],
+) -> Result[HostInvocation, String] {
+    install_dir(platform, "PLATFORM")?
+    if config.joined && option.is_none(link) {
+        return Error("joined host requires the enrolled Fleet link")
+    }
+    if option.is_some(config.settings) {
+        return Error("host settings must be admitted before launch")
+    }
+    for raw in config.overrides {
+        if !string.starts_with(raw, "host.wake.waiters=") {
+            return Error("unadmitted host setting")
+        }
+    }
+    let mut args: List[
+        String,
+    ] = [clone(config.state), ports_arg(config), clone(platform), "\(config.waiters)"]
+    if let Some(fleet) = link {
+        install_dir(fleet.image, "FLEET_LINK")?
+        let _ = std.net.parse_addr(fleet.listen) ?=> |_| "invalid Fleet link address"
+        let mut row: Bytes = []
+        if fleet.incarnation == 0
+            || fleet.batch == 0
+            || fleet.batch > 1024
+            || !std.hex.decode(mut row, string.as_bytes(fleet.roster))
+            || list.is_empty(row) {
+            return Error("invalid Fleet link roster or batch")
+        }
+        for arg in [
+            clone(fleet.image),
+            clone(fleet.listen), "\(fleet.node)", "\(fleet.incarnation)",
+            clone(fleet.roster), "\(fleet.batch)",
+        ] {
+            list.push(mut args, clone(arg))
+        }
+    }
+    // A child launch would invalidate LISTEN_PID and lose the inherited descriptors.
+    Ok(HostInvocation(
+        image: "libexec/hirsel/host-run",
+        directory: clone(config.state),
+        arguments: take args,
+        replace_process: true,
+    ))
+}
+
+pub fn launch_host(
+    plan: Plan,
+    platform_path: scoped fn() -> Result[String, String] waits,
+    cli_path: scoped fn() -> Result[String, String] waits,
+    issue: scoped fn(HostInvocation) -> Result[u8, String] waits,
+) -> render.Output waits {
+    let platform = match platform_path() {
+        Ok(take path) => take path,
+        Error(why) => return unavailable(plan.name, false, why),
+    }
+    let prepared = match plan.operation {
+        Start(config) => host_run(config, platform, None),
+        Install(install) => match cli_path() {
+            Ok(cli) => host_units(install, cli),
+            Error(why) => return unavailable(plan.name, false, why),
+        },
+        _ => return missing_authority(plan),
+    }
+    let invocation = match prepared {
+        Ok(take call) => take call,
+        Error(why) => return unavailable(plan.name, false, why),
+    }
+    match issue(invocation) {
+        Error(why) => unavailable(plan.name, false, why),
+        Ok(
+            0,
+        ) if invocation
+            .replace_process => unavailable(
+            plan.name,
+            false,
+            "host-run returned without replacing the launcher",
+        ),
+        Ok(
+            0,
+        ) => unavailable(
+            plan.name,
+            false,
+            "unit files written, systemd activation and host readiness are still required",
+        ),
+        Ok(status) => render.Output(status, out: "", err: ""),
+    }
+}
