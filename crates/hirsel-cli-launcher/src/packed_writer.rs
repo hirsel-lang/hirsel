@@ -494,7 +494,7 @@ impl Compiler {
         let mut stream = connection.into_stream()?;
         let (release, lease) = admitted.into_parts();
         let launch = &release.recipe().launch;
-        if launch.target != hirsel_code::TARGET.triple() {
+        if launch.target != hirsel_pack::TARGET.triple() {
             return Err(invalid("packed compiler requires a local target"));
         }
         let installation = crate::toolchain::require_target_installation(

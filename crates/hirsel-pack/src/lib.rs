@@ -6,15 +6,11 @@ use hirsel_rt_kernel::run_stop::Execution;
 mod binding;
 mod bound_worker;
 pub mod packed_place;
+pub use binding::{ActivationError, RegisterRefusal};
 pub use bound_worker::RunError;
-mod place;
-mod publication;
-mod runner_call;
-pub use binding::{ActivationError, BoundRow, BoundTable, RegisterRefusal};
-pub use place::{DispatchError, Place, PlaceError, PlaceSlot};
-pub use publication::{PublicationRefusal, invoke_publication};
+pub use hirsel_code::{BindingSlot, Refusal, ServingInstaller, Stop, TARGET};
 pub mod rows;
-pub mod runtime;
+mod runtime;
 
 #[cfg(test)]
 hirsel_guard::install!();
@@ -42,9 +38,9 @@ pub fn config(
     )
 }
 
-pub fn start_serving(config: Config) -> Result<&'static hirsel_code::ServingInstaller, Refused> {
+pub fn start_serving(config: Config) -> Result<&'static ServingInstaller, Refused> {
     let installer = Box::leak(Box::new(
-        hirsel_code::ServingInstaller::new(config).map_err(Refused::Loader)?,
+        ServingInstaller::new(config).map_err(Refused::Loader)?,
     ));
     pools::register(installer.loader(), true)?;
     Ok(installer)

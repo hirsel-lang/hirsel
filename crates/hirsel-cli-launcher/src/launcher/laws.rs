@@ -381,7 +381,7 @@ int main(int argc, char **argv) {
         values: vec![],
         launch: release_recipe::Launch {
             backend: release_recipe::Backend::Cranelift,
-            target: hirsel_code::TARGET.triple().to_owned(),
+            target: hirsel_pack::TARGET.triple().to_owned(),
             root_limit: 1 << 20,
             n_place: 1 << 16,
             unit: false,
@@ -733,7 +733,7 @@ fn session_admission() {
     .unwrap();
     rig.launcher.admit_with(admission).unwrap();
     let mut fixture = Fixture::leaf();
-    fixture.recipe.launch.target = hirsel_code::TARGET.triple().to_owned();
+    fixture.recipe.launch.target = hirsel_pack::TARGET.triple().to_owned();
     let (root, _) = fixture.request();
     let admit = |a: u64, root: &[u8], deadline_ms| {
         Request::Admit(

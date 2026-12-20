@@ -2,7 +2,6 @@ use hirsel_code::Bindings;
 use hirsel_mod::{BindingCandidate, BindingOperation};
 use hirsel_rt_kernel::Context;
 use std::alloc::Layout;
-use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -31,7 +30,7 @@ pub enum ActivationError {
 pub(super) use hirsel_rt_host::runner_bindings::Adapters;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BoundRow {
+pub(crate) struct BoundRow {
     pub key: Vec<u8>,
     pub candidate: BindingCandidate,
     pub(super) adapters: Adapters,
@@ -133,17 +132,6 @@ impl Storage {
         unsafe { self.word(context, self.bindings.fact(), row, field) }
     }
 
-    pub(crate) unsafe fn keeps_registry(
-        &self,
-        context: *mut Context,
-    ) -> Result<bool, ActivationError> {
-        match unsafe { self.fact(context, 0, 9) }? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(ActivationError::Contract),
-        }
-    }
-
     pub(crate) unsafe fn read_rows(
         &self,
         context: *mut Context,
@@ -217,41 +205,5 @@ impl Storage {
             0 => Ok(()),
             status => Err(ActivationError::Failed(status)),
         }
-    }
-}
-
-/// Low-level access for a host that already holds a running worker. The owner
-/// must call release on that worker before its execution retires.
-pub struct BoundTable(ManuallyDrop<Storage>);
-
-impl BoundTable {
-    /// # Safety
-    /// The worker context belongs to the image pool and remains live through release.
-    pub unsafe fn activate(
-        bindings: Bindings,
-        context: *mut Context,
-        n_place: u64,
-    ) -> Result<Self, ActivationError> {
-        let mut table = Storage::new(Arc::new(bindings))?;
-        if let Err(error) = unsafe { table.initialize(context, n_place) } {
-            unsafe { table.finish(context) }?;
-            return Err(error);
-        }
-        Ok(Self(ManuallyDrop::new(table)))
-    }
-
-    /// # Safety
-    /// The worker and the table satisfy the activation contract.
-    pub unsafe fn rows(&self, context: *mut Context) -> Result<Vec<BoundRow>, ActivationError> {
-        let mut rows = Vec::new();
-        unsafe { self.0.read_rows(context, &mut rows) }?;
-        Ok(rows)
-    }
-
-    /// # Safety
-    /// The worker owns the last borrow and no call is running on any capture.
-    pub unsafe fn release(self, context: *mut Context) -> Result<(), ActivationError> {
-        let mut table = ManuallyDrop::into_inner(self.0);
-        unsafe { table.finish(context) }
     }
 }

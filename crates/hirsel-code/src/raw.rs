@@ -52,15 +52,14 @@ impl RawCode {
             .and_then(|img| img.cause_data.map(|h| h.owner))
     }
 
-    pub fn pin(&self) -> CodePin {
-        CodePin(self.image.clone())
+    pub fn data(&self) -> Option<usize> {
+        self.image.as_ref().map(|image| image.data)
     }
 }
 
 impl Want<'_> {
     fn code(&self, image: Arc<Image>) -> Result<RawCode, Refusal> {
-        let index = image.entry_index(self).ok_or(Refusal::NoEntry)?;
-        let (entry, descriptor) = image.addresses(index);
+        let (entry, descriptor) = image.entry(self).ok_or(Refusal::NoEntry)?;
         Ok(RawCode {
             image: Some(image),
             entry,

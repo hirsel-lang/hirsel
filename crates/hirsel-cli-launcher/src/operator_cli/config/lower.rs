@@ -409,7 +409,7 @@ impl DevRecipes {
             let root = roots.get(key).ok_or_else(|| missing_recipe(fact))?;
             let recipe = read_stored_recipe(&store, *root, &limits)
                 .map_err(|why| format!("template {key} recipe {root}: {why}"))?;
-            if recipe.launch.target != hirsel_code::TARGET.triple() {
+            if recipe.launch.target != hirsel_pack::TARGET.triple() {
                 return Err(
                     format!("template {key}: attested recipe cannot run on this host").into(),
                 );

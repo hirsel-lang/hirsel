@@ -217,7 +217,7 @@ struct Host<'a> {
     compiler: hirsel_core_ids::CompilerIdentity,
     pool: &'a HostPool,
     workspace: Arc<WorkspacePool>,
-    installer: &'static hirsel_code::ServingInstaller,
+    installer: &'static hirsel_pack::ServingInstaller,
     board: Arc<Mutex<Board>>,
     places: BTreeMap<Child, Held>,
     reapable: BTreeSet<Child>,
@@ -486,7 +486,6 @@ impl Host<'_> {
         // abandon a replacement, between two order reads.
         let served = unsafe {
             place.serve(
-                runtime,
                 &mut loader.worker(),
                 self.pool,
                 reservation.until_retired(move |result| {
@@ -559,7 +558,7 @@ impl Host<'_> {
         admitted::check_launch(held.generation, stage.generation, &held.plan, &plan)?;
         let refusal = |error| match error {
             PackedError::Draining(handle) => Unstaged::Draining(handle),
-            PackedError::Slot(hirsel_code::Stop::Capacity) => Unstaged::Failed(format!(
+            PackedError::Slot(hirsel_pack::Stop::Capacity) => Unstaged::Failed(format!(
                 "stage: Capacity ({})",
                 crate::launch_settings::MODULE_RETIRED.key,
             )),
@@ -957,7 +956,7 @@ const INSTALLED_BYTES: u64 = 1 << 30;
 
 fn start_installer(
     retired_code_bytes: u64,
-) -> Result<&'static hirsel_code::ServingInstaller, hirsel_pack::Refused> {
+) -> Result<&'static hirsel_pack::ServingInstaller, hirsel_pack::Refused> {
     hirsel_pack::start_serving(hirsel_pack::config(
         0,
         hirsel_mod::Mask::PROVIDER,

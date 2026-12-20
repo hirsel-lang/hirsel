@@ -61,17 +61,23 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
         );
     }
     let (wide, small) = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| loader.load::<Leaf>(&wide, &IDENTITY, false).unwrap());
+        let waiting = scope.spawn(|| {
+            loader
+                .load_entry_raw(&wide, &IDENTITY, &LEAF, false, false)
+                .unwrap()
+        });
         while loader.installed() == 0 {
             std::thread::yield_now();
         }
-        let flushed = loader.load::<Leaf>(&small, &IDENTITY, true).unwrap();
+        let flushed = loader
+            .load_entry_raw(&small, &IDENTITY, &LEAF, false, true)
+            .unwrap();
         (waiting.join().unwrap(), flushed)
     });
     let (text, page) = (wide.text(), loader.0.page);
     let shared = text + WIDE / page * page;
     assert_eq!(small.text(), text + WIDE.next_multiple_of(64));
-    assert_eq!(wide.entry() as usize / page, small.text() / page);
+    assert_eq!(wide.entry() / page, small.text() / page);
     assert_eq!((call(&wide, 1), call(&small, 1)), (3, 4));
     let installed = loader.installed();
     let neighbor_bytes = || {
@@ -87,10 +93,10 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
     let worker = std::thread::spawn(move || {
         let check = || {
             assert_eq!(call(&neighbor, 1), 4);
-            let table = &neighbor.image.shared.table;
+            let table = &neighbor.image.as_ref().unwrap().shared.table;
             assert_eq!(
                 table.find(neighbor.text(), 1, |row, _| row.digest).unwrap(),
-                neighbor.digest().0[..16]
+                neighbor.digest().unwrap().0[..16]
             );
         };
         check();
@@ -129,7 +135,7 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
         reclaimed.recv().unwrap();
         if let Some(role) = stale {
             let site = if role == "entry" {
-                entry as usize
+                entry
             } else {
                 text + WIDE.next_multiple_of(64)
                     - match TARGET.arch() {
@@ -182,7 +188,7 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
     assert_eq!(
         loader.resolve(small.text()),
         Some(Hit {
-            digest: small.digest().0[..16].try_into().unwrap(),
+            digest: small.digest().unwrap().0[..16].try_into().unwrap(),
             offset: 0,
         })
     );
@@ -218,7 +224,8 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
         .data_fixups
         .push(fixup(at as u32, Kind::Abs64Text, 0, 0));
     let replacement = load(&loader, &replacement.encode()).unwrap();
-    let data = loader.0.slab.lock().unwrap().cohorts[&replacement.image.cohort.unwrap()]
+    let data = loader.0.slab.lock().unwrap().cohorts
+        [&replacement.image.as_ref().unwrap().cohort.unwrap()]
         .data
         .0;
     // SAFETY: the replacement's read-only data holds its aligned text-address fixup at `at`.

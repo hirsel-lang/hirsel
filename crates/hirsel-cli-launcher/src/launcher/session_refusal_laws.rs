@@ -42,7 +42,7 @@ fn pre_a1_runner_child_is_refused_before_serving() {
         prepared: vec![ContentHash([0xaa; 32])],
         launch: RecipeLaunch {
             backend: Backend::Cranelift,
-            target: hirsel_code::TARGET.triple().into(),
+            target: hirsel_pack::TARGET.triple().into(),
             root_limit: 1,
             n_place: 1,
             unit: false,

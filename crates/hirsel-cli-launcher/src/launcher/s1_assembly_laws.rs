@@ -374,8 +374,8 @@ fn check_release_boundary(
     law_runtime: &Path,
 ) {
     use crate::fixtures::check_static_pie;
-    use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::installation::Installed;
+    use hirsel_pack::TARGET as HOST_TARGET;
     use hirsel_pkg::installed::registration::Flavour;
     use hirsel_test_platform::fault::{
         Action, Controller, INSTALL_FLAG, InstallScope, Plan, Point,
@@ -458,10 +458,10 @@ fn check_registered_archive_substitution(
     root: ContentHash,
     replacement: &Path,
 ) {
-    use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::ObjectKind;
     use hirsel_code_admission::code_store::CodeStore;
     use hirsel_code_admission::installation::Installed;
+    use hirsel_pack::TARGET as HOST_TARGET;
     use hirsel_pkg::installed::registration::Flavour;
     use std::os::unix::fs::symlink;
 
@@ -643,7 +643,7 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
         if let Some(runtime) = fault_runtime {
             use hirsel_pkg::installed::registration::runtime_path;
             use sha2::{Digest, Sha256};
-            let target = hirsel_code::TARGET.triple();
+            let target = hirsel_pack::TARGET.triple();
             let override_path = app.join(runtime_path(target, ContentHash::default()));
             fs::create_dir_all(override_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(runtime, &override_path).unwrap();

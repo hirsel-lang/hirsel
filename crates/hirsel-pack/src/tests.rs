@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use hirsel_code::{Code, Loader, Refusal, Signature};
+use hirsel_code::{Loader, RawCode};
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Backend, Entry, Fixup, Header, Kind, Mask, NO_DESCRIPTOR, SLOTS, Span};
 use hirsel_rt_kernel::run_stop::EndReason;
@@ -11,20 +11,13 @@ use super::*;
 
 mod row_abi;
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Root(hirsel_rt_kernel::process::Entry);
-// SAFETY: every law module whose entry has this digest is a root entry.
-unsafe impl Signature for Root {
-    const DIGEST: ContentHash = ContentHash([7; 32]);
-}
+const ROOT: ContentHash = ContentHash([7; 32]);
+const FILL: ContentHash = ContentHash([6; 32]);
+type Fill = unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8;
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Fill(unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8);
-// SAFETY: the one law module with this digest jumps to `memset`.
-unsafe impl Signature for Fill {
-    const DIGEST: ContentHash = ContentHash([6; 32]);
+fn root_entry(code: &RawCode) -> hirsel_rt_kernel::process::Entry {
+    // SAFETY: all ROOT fixtures implement the process entry ABI.
+    unsafe { std::mem::transmute(code.entry()) }
 }
 
 const IDENTITY: ContentHash = ContentHash([0xaa; 32]);
@@ -158,13 +151,13 @@ fn module(
 }
 
 fn root(seed: u8, name: &str, text: Vec<u8>) -> Vec<u8> {
-    module(seed, name, Root::DIGEST, text, vec![], vec![])
+    module(seed, name, ROOT, text, vec![], vec![])
 }
 
-fn load<F: Signature>(bytes: &[u8]) -> Result<Code<F>, Refusal> {
+fn load(bytes: &[u8], signature: ContentHash) -> Result<RawCode, Refusal> {
     let module = hirsel_mod::Module::parse(bytes).unwrap();
     loader().admit(module.header.key(), hirsel_mod::digest(bytes));
-    loader().load(bytes, &IDENTITY, true)
+    loader().load_entry_raw(bytes, &IDENTITY, &signature, false, true)
 }
 
 unsafe extern "C" fn silent(_: *mut u8, _: *const u8, _: usize) {}
@@ -205,12 +198,12 @@ fn a_fault_in_loaded_code_stops_its_execution_names_its_image_and_quarantines_it
     for (seed, name, (text, at)) in [(1, "wild", wild()), (2, "trap", trap())] {
         let bytes = root(seed, name, text);
         let digest = hirsel_mod::digest(&bytes);
-        let code = load::<Root>(&bytes).unwrap();
+        let code = load(&bytes, ROOT).unwrap();
         let execution = Execution::contained();
-        assert_eq!(stopped(run(&execution, code.entry().0)), b"Code");
-        let pc = code.text() + at as usize;
+        assert_eq!(stopped(run(&execution, root_entry(&code))), b"Code");
+        let pc = code.entry() + at as usize;
         drop(code);
-        loader().reclaim();
+        loader().reclaim().unwrap();
         let report = report(&execution).unwrap();
         assert_eq!(report.pc, pc);
         assert_eq!(report.hit, Some((digest.0[..16].try_into().unwrap(), at)));
@@ -219,11 +212,11 @@ fn a_fault_in_loaded_code_stops_its_execution_names_its_image_and_quarantines_it
             report.span(&hirsel_mod::Module::parse(&bytes).unwrap()),
             Some(name)
         );
-        assert!(matches!(load::<Root>(&bytes), Err(Refusal::Quarantined)));
+        assert!(matches!(load(&bytes, ROOT), Err(Refusal::Quarantined)));
     }
-    let code = load::<Root>(&root(3, "sound", sound())).unwrap();
+    let code = load(&root(3, "sound", sound()), ROOT).unwrap();
     let execution = Execution::contained();
-    assert_eq!(run(&execution, code.entry().0), Ok(0));
+    assert_eq!(run(&execution, root_entry(&code)), Ok(0));
     assert_eq!(report(&execution), None);
 }
 
@@ -231,14 +224,17 @@ fn a_fault_in_loaded_code_stops_its_execution_names_its_image_and_quarantines_it
 fn a_stale_code_address_stops_its_execution_and_names_no_image() {
     let _alone = alone();
     let bytes = root(4, "stale", sound());
-    let code = load::<Root>(&bytes).unwrap();
-    let (entry, text) = (code.entry().0, code.text());
+    let code = load(&bytes, ROOT).unwrap();
+    let (entry, text) = (root_entry(&code), code.entry());
     drop(code);
-    loader().reclaim();
+    loader().reclaim().unwrap();
     let execution = Execution::contained();
     assert_eq!(stopped(run(&execution, entry)), b"Code");
     let later: Vec<Vec<u8>> = (0..4).map(|n| root(8 + n, "later", sound())).collect();
-    let held: Vec<Code<Root>> = later.iter().map(|bytes| load(bytes).unwrap()).collect();
+    let held: Vec<_> = later
+        .iter()
+        .map(|bytes| load(bytes, ROOT).unwrap())
+        .collect();
     assert_eq!(
         report(&execution),
         Some(Report {
@@ -248,8 +244,8 @@ fn a_stale_code_address_stops_its_execution_and_names_no_image() {
         })
     );
     drop(held);
-    assert!(later.iter().all(|bytes| load::<Root>(bytes).is_ok()));
-    assert!(load::<Root>(&bytes).is_ok());
+    assert!(later.iter().all(|bytes| load(bytes, ROOT).is_ok()));
+    assert!(load(&bytes, ROOT).is_ok());
 }
 
 #[test]
@@ -257,11 +253,11 @@ fn a_row_import_binds_to_the_named_symbol_of_this_image() {
     let _alone = alone();
     let row = hirsel_mod::row("memset").unwrap();
     let (text, fixups) = jump(row);
-    let bytes = module(5, "fill", Fill::DIGEST, text, vec![row], fixups);
-    let code = load::<Fill>(&bytes).unwrap();
+    let bytes = module(5, "fill", FILL, text, vec![row], fixups);
+    let code = load(&bytes, FILL).unwrap();
     let mut filled = [0u8; 5];
     // SAFETY: the module's text is a jump to `memset`, and the range is `filled`.
-    unsafe { (code.entry().0)(filled.as_mut_ptr(), 0x5a, 4) };
+    unsafe { std::mem::transmute::<usize, Fill>(code.entry())(filled.as_mut_ptr(), 0x5a, 4) };
     assert_eq!(filled, [0x5a, 0x5a, 0x5a, 0x5a, 0]);
     let absent = hirsel_mod::row("hirsel_core_law_witness").unwrap();
     assert_eq!(rows::address(absent), None);
@@ -272,9 +268,9 @@ fn a_sampled_stack_resolves_its_loaded_code_frames() {
     let _alone = alone();
     let bytes = root(6, "sampled", sound());
     let digest = hirsel_mod::digest(&bytes).0;
-    let code = load::<Root>(&bytes).unwrap();
+    let code = load(&bytes, ROOT).unwrap();
     let outside = a_sampled_stack_resolves_its_loaded_code_frames as *const () as u64;
-    let pcs = [outside, code.text() as u64 + 2, 0, code.text() as u64];
+    let pcs = [outside, code.entry() as u64 + 2, 0, code.entry() as u64];
     let mut out = Vec::new();
     assert_eq!(hirsel_rt_kernel::code::frames(&pcs, &mut out), 2);
     let low = u64::from_le_bytes(digest[..8].try_into().unwrap());
@@ -290,10 +286,12 @@ fn a_sampled_stack_resolves_its_loaded_code_frames() {
     .unwrap();
     let module = hirsel_mod::Module::parse(&bytes).unwrap();
     other.admit(module.header.key(), hirsel_mod::digest(&bytes));
-    let twin: Code<Root> = other.load(&bytes, &IDENTITY, true).unwrap();
+    let twin = other
+        .load_entry_raw(&bytes, &IDENTITY, &ROOT, false, true)
+        .unwrap();
     let mut out = Vec::new();
     assert_eq!(
-        hirsel_rt_kernel::code::frames(&[twin.text() as u64 + 2], &mut out),
+        hirsel_rt_kernel::code::frames(&[twin.entry() as u64 + 2], &mut out),
         1
     );
     assert_eq!(out, [0, 2, low, high]);
@@ -305,13 +303,8 @@ fn a_sampled_stack_resolves_its_loaded_code_frames() {
     assert!(handles.0.is_some() && handles.1.is_some() && handles.0 != handles.1);
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct RaiseEntry(unsafe extern "C" fn(*mut hirsel_rt_kernel::Context, u64, *const u8, u64));
-// SAFETY: every test module with this signature implements the C ABI above.
-unsafe impl Signature for RaiseEntry {
-    const DIGEST: ContentHash = ContentHash([0x2b; 32]);
-}
+type RaiseEntry = unsafe extern "C" fn(*mut hirsel_rt_kernel::Context, u64, *const u8, u64);
+const RAISE: ContentHash = ContentHash([0x2b; 32]);
 
 fn cause_module(seed: u64, literal: &[u8], sites: Vec<u8>) -> Vec<u8> {
     let owner_row = hirsel_mod::row("hirsel_core_cause_owner").unwrap();
@@ -478,7 +471,7 @@ fn cause_module(seed: u64, literal: &[u8], sites: Vec<u8>) -> Vec<u8> {
         entries: vec![Entry {
             role: hirsel_mod::EntryRole::Callable,
             identity: IDENTITY,
-            signature: RaiseEntry::DIGEST,
+            signature: RAISE,
             text: 0,
             descriptor: NO_DESCRIPTOR,
             waits: false,
@@ -546,10 +539,10 @@ fn l2_owned_cause_metadata_survives_full_rx_reclaim_and_address_reuse() {
 
     let mod_a = cause_module(101, long_lit_a.as_bytes(), sites_a);
     let mod_b = cause_module(102, lit_b.as_bytes(), sites_b);
-    let code_a = load::<RaiseEntry>(&mod_a).unwrap();
-    let code_b = load::<RaiseEntry>(&mod_b).unwrap();
-    let text_a = code_a.text();
-    let data_a_lit_ptr = (code_a.data() + SLOTS + 8) as *const u8;
+    let code_a = load(&mod_a, RAISE).unwrap();
+    let code_b = load(&mod_b, RAISE).unwrap();
+    let text_a = code_a.entry();
+    let data_a_lit_ptr = (code_a.data().unwrap() + SLOTS + 8) as *const u8;
     let owner_a_ptr =
         code_a.cause_owner().unwrap() as *const hirsel_rt_kernel::cause_data::CauseData;
     let owner_b_ptr =
@@ -557,8 +550,8 @@ fn l2_owned_cause_metadata_survives_full_rx_reclaim_and_address_reuse() {
     assert_ne!(owner_a_ptr, owner_b_ptr);
     assert!(loader.installed() > 0);
 
-    let slot = loader.slot::<RaiseEntry>();
-    assert_eq!(slot.activate(0, code_a.clone()), Ok(1));
+    let slot = loader.raw_slot();
+    assert_eq!(slot.activate(0, &code_a), Ok(1));
 
     let mut ctx = hirsel_rt_kernel::context::new(8192);
     causes::task_start(&mut ctx).unwrap();
@@ -582,18 +575,24 @@ fn l2_owned_cause_metadata_survives_full_rx_reclaim_and_address_reuse() {
     assert_eq!(ctx.available(), 0);
     assert!(Block::new(&ctx, Some(8), 8, 8).is_err());
 
-    code_a.with_entry(|f| unsafe { (f.0)(&mut ctx, SAME_ORDINAL, std::ptr::null(), 0) });
+    // SAFETY: both RAISE images stay pinned through their calls.
+    unsafe {
+        std::mem::transmute::<usize, RaiseEntry>(code_a.entry())(
+            &mut ctx,
+            SAME_ORDINAL,
+            std::ptr::null(),
+            0,
+        )
+    };
 
     unsafe {
         causes::finalizer_begin(&mut ctx, resources[0]);
-        code_b.with_entry(|f| {
-            (f.0)(
-                &mut ctx,
-                SAME_ORDINAL,
-                data_a_lit_ptr,
-                long_lit_a.len() as u64,
-            )
-        });
+        std::mem::transmute::<usize, RaiseEntry>(code_b.entry())(
+            &mut ctx,
+            SAME_ORDINAL,
+            data_a_lit_ptr,
+            long_lit_a.len() as u64,
+        );
         causes::finalizer_end(&mut ctx, resources[0]);
         causes::resource_free(resources[0], 8);
     }
@@ -602,7 +601,7 @@ fn l2_owned_cause_metadata_survives_full_rx_reclaim_and_address_reuse() {
         causes::finalizer_begin(&mut ctx, resources[1]);
         ctx.site_owner = owner_a_ptr;
         shared_core_inheriting_helper(&mut ctx, SAME_ORDINAL, || {
-            assert_eq!(slot.activate(1, code_b.clone()), Ok(2));
+            assert_eq!(slot.activate(1, &code_b), Ok(2));
             ctx.site_owner = owner_b_ptr; // Simulate an inner call touching Release B.
         });
         causes::finalizer_end(&mut ctx, resources[1]);
@@ -654,8 +653,8 @@ fn l2_owned_cause_metadata_survives_full_rx_reclaim_and_address_reuse() {
     let mut churn_kept = Vec::new();
     for k in 200..280u64 {
         let replacement = cause_module(k, b"OVERWRITTEN-REUSED-DATA-BYTES", vec![]);
-        let handle = load::<RaiseEntry>(&replacement).unwrap();
-        if handle.text() == text_a {
+        let handle = load(&replacement, RAISE).unwrap();
+        if handle.entry() == text_a {
             reused_text = true;
         }
         churn_kept.push(handle);
@@ -764,30 +763,29 @@ fn l2_cause_surviving_reuse_churn_100k() {
     let mut reused_count = 0usize;
     for round in 0..=ROUNDS {
         let (bytes, expected) = &templates[round % templates.len()];
-        let image = loader.image(bytes, true).unwrap();
-        let code = image.code::<RaiseEntry>(&IDENTITY).unwrap();
-        let entry = image.resolve::<RaiseEntry>(&IDENTITY).unwrap();
-        let registered = code.register([entry.candidate()]).unwrap();
-        let slot = PlaceSlot::new(loader).unwrap();
-        let place = slot.activate(0, |_| Ok::<_, ()>((registered, ()))).unwrap();
+        let code = loader
+            .load_entry_raw(bytes, &IDENTITY, &RAISE, false, true)
+            .unwrap();
+        let slot = loader.raw_slot();
+        slot.activate(0, &code).unwrap();
         if round == 0 {
-            first_text = code.text();
-        } else if code.text() == first_text {
+            first_text = code.entry();
+        } else if code.entry() == first_text {
             reused_count += 1;
         }
         let entered = unsafe { hirsel_rt_kernel::isolate::hirsel_core_isolate_enter(&mut ctx) };
         assert!(entered.entered);
-        place
-            .dispatch(&mut worker, 0, |f: RaiseEntry, _, _| {
-                // SAFETY: the checkout pins the test module's cause entry for this call.
-                unsafe { (f.0)(&mut ctx, 10, std::ptr::null(), 0) };
-            })
-            .unwrap()
-            .unwrap();
+        drop(code);
+        let (entry, token) = worker.begin_dispatch(&slot).unwrap();
+        // SAFETY: the worker pins the loaded RAISE entry through the call.
+        unsafe {
+            std::mem::transmute::<usize, RaiseEntry>(entry)(&mut ctx, 10, std::ptr::null(), 0)
+        };
+        worker.end_dispatch(token);
         let caught = unsafe { hirsel_rt_kernel::isolate::hirsel_core_isolate_catch(&mut ctx) };
         assert_eq!(caught.status, 0);
 
-        drop((place, slot, code, image));
+        drop(slot);
         worker.park();
         loader.reclaim().unwrap();
         assert_eq!(loader.installed(), 0);
@@ -834,47 +832,6 @@ fn l2_cause_surviving_reuse_churn_100k() {
 }
 
 #[test]
-fn ended_place_refuses_registration_and_fresh_calls() {
-    let _alone = alone();
-    let loader = loader();
-    let bytes = root(61, "place", sound());
-    loader.admit_module(&bytes).unwrap();
-    let image = loader.image(&bytes, true).unwrap();
-    let code = image.code::<Root>(&IDENTITY).unwrap();
-    let entry = image.resolve::<Root>(&IDENTITY).unwrap();
-    let registered = code.register([entry.candidate()]).unwrap();
-    let slot = PlaceSlot::new(loader).unwrap();
-    let first = slot
-        .activate(0, |_| Ok::<_, ()>((registered.clone(), ())))
-        .unwrap();
-    let attempted = slot.activate(first.version(), |execution| {
-        execution.record_stop_bytes(b"RegistrationStop");
-        Ok::<_, ()>((registered.clone(), ()))
-    });
-    assert!(
-        matches!(attempted, Err(PlaceError::Ended(EndReason::RunStop(stop))) if stop.as_bytes() == b"RegistrationStop")
-    );
-
-    let mut worker = loader.worker();
-    let outcome = first.dispatch(&mut worker, 0, |root: Root, exec, _| run(exec, root.0));
-    assert_eq!(outcome.unwrap(), Some(Ok(0)));
-    first.execution().request_host_stop();
-    let later: Result<Option<()>, _> = first.dispatch(&mut worker, 0, |_: Root, _, _| {
-        panic!("entered a stopped Place")
-    });
-    assert_eq!(later, Err(DispatchError::Ended(EndReason::HostStop)));
-    let second = slot
-        .activate(first.version(), |_| Ok::<_, ()>((registered, ())))
-        .unwrap();
-    assert_eq!(
-        second
-            .dispatch(&mut worker, 0, |root: Root, exec, _| run(exec, root.0))
-            .unwrap(),
-        Some(Ok(0))
-    );
-}
-
-#[test]
 fn serving_code_fault_retires_the_pack_host_process() {
     const CHILD: &str = "HIRSEL_SERVING_FAULT_LAW";
     if std::env::var_os(CHILD).is_some() {
@@ -884,8 +841,10 @@ fn serving_code_fault_retires_the_pack_host_process() {
         let bytes = root(9, "fault", trap().0);
         let module = hirsel_mod::Module::parse(&bytes).unwrap();
         loader.admit(module.header.key(), hirsel_mod::digest(&bytes));
-        let code = loader.load::<Root>(&bytes, &IDENTITY, true).unwrap();
-        let _ = run(&Execution::contained(), code.entry().0);
+        let code = loader
+            .load_entry_raw(&bytes, &IDENTITY, &ROOT, false, true)
+            .unwrap();
+        let _ = run(&Execution::contained(), root_entry(&code));
         return;
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())

@@ -9,25 +9,16 @@
 //! and the resident memory at each step. `gates releases` measures `activate` while
 //! every swap's old code dies and is reclaimed.
 
-use hirsel_code::{Code, Config, Loader, Signature, TARGET};
-use hirsel_core_ids::ContentHash;
-use hirsel_mod::{
-    Backend, Class, Entry, Fixup, Header, Image, Kind, Mask, Module, NO_DESCRIPTOR, Span,
-};
+#[path = "gates/leaf.rs"]
+mod leaf;
+use hirsel_code::{Config, Loader, RawCode, TARGET};
+use hirsel_mod::{Class, Mask, Module};
+use leaf::{call, dispatch, load, shaped};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 hirsel_guard::install!();
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Leaf(unsafe extern "C" fn() -> u64);
-// SAFETY: the measured modules' one entry takes nothing and returns a word.
-unsafe impl Signature for Leaf {
-    const DIGEST: ContentHash = ContentHash([9; 32]);
-}
-
-const IDENTITY: ContentHash = ContentHash([0xaa; 32]);
 const TEXT: usize = 8 << 10;
 const FIXUPS: u32 = 200;
 
@@ -35,60 +26,6 @@ extern "C" fn stub() {}
 
 fn module(n: u32) -> Vec<u8> {
     shaped(n, TEXT, 64, FIXUPS)
-}
-
-fn shaped(n: u32, length: usize, align: u32, fixups: u32) -> Vec<u8> {
-    let mut text = match TARGET.arch() {
-        // mov eax, n; ret
-        hirsel_core_layout::Arch::X86_64 => [&[0xb8][..], &n.to_le_bytes(), &[0xc3]].concat(),
-        // movz w0, n; ret
-        hirsel_core_layout::Arch::Aarch64 => [0x5280_0000 | (n & 0xffff) << 5, 0xd65f_03c0u32]
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect(),
-    };
-    text.resize(length, 0);
-    Image {
-        header: Header {
-            target: TARGET,
-            backend: Backend::Cranelift,
-            policy: 0,
-            abi: hirsel_mod::abi(),
-            compiler: ContentHash([2; 32]),
-            coreir: ContentHash(std::array::from_fn(|at| n.to_le_bytes()[at % 4])),
-            text_align: align,
-            data_align: 64,
-            density: hirsel_mod::Density::Packed,
-        },
-        spans: vec![Span {
-            start: 0,
-            length: length as u32,
-        }],
-        names: vec!["leaf".into()],
-        text,
-        data: vec![0; 8 * fixups as usize],
-        imports: vec![],
-        text_fixups: vec![],
-        data_fixups: (0..fixups)
-            .map(|at| Fixup {
-                site: hirsel_mod::SLOTS as u32 + 8 * at,
-                kind: Kind::Abs64Text,
-                bias: 0,
-                addend: i64::from(at),
-            })
-            .collect(),
-        entries: vec![Entry {
-            role: hirsel_mod::EntryRole::Callable,
-            identity: IDENTITY,
-            signature: Leaf::DIGEST,
-            text: 0,
-            descriptor: NO_DESCRIPTOR,
-            waits: false,
-        }],
-        cfi: vec![],
-        sites: vec![],
-    }
-    .encode()
 }
 
 fn admit(loader: &Loader, bytes: &[u8]) {
@@ -132,7 +69,7 @@ fn density(loader: &Loader, align: u32) {
     const LENGTH: usize = 256;
     let before = resident();
     let started = Instant::now();
-    let mut codes: Vec<Option<Code<Leaf>>> = std::thread::scope(|scope| {
+    let mut codes: Vec<Option<RawCode>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..16u32)
             .map(|thread| {
                 scope.spawn(move || {
@@ -141,8 +78,7 @@ fn density(loader: &Loader, align: u32) {
                         .map(|n| {
                             let bytes = shaped(n, LENGTH, align, 2);
                             admit(loader, &bytes);
-                            let code: Code<Leaf> =
-                                loader.load(&bytes, &IDENTITY, false).expect("a load");
+                            let code: RawCode = load(loader, &bytes, false);
                             Some(code)
                         })
                         .collect::<Vec<_>>()
@@ -158,7 +94,7 @@ fn density(loader: &Loader, align: u32) {
     let mut sum = 0;
     for code in codes.iter().flatten() {
         // SAFETY: the entry is `leaf`.
-        sum += code.with_entry(|leaf| unsafe { (leaf.0)() });
+        sum += unsafe { call(code.entry()) };
     }
     assert_eq!(sum, u64::from(IMAGES) * u64::from(IMAGES - 1) / 2);
     let grown = (resident() - before) as usize;
@@ -205,7 +141,7 @@ fn releases(loader: &Loader) {
     for bytes in &modules {
         admit(loader, bytes);
     }
-    let slot = loader.slot::<Leaf>();
+    let slot = loader.raw_slot();
     for (pace, swaps) in [
         (Duration::ZERO, 50_000usize),
         (Duration::from_micros(50), 20_000),
@@ -219,8 +155,7 @@ fn releases(loader: &Loader) {
                         let mut worker = loader.worker();
                         let mut calls = 0u64;
                         while !stop.load(Ordering::Relaxed) {
-                            // SAFETY: the entry is `leaf`.
-                            worker.dispatch(&slot, |leaf| unsafe { (leaf.0)() });
+                            dispatch(&mut worker, &slot);
                             calls += 1;
                         }
                         calls
@@ -230,12 +165,10 @@ fn releases(loader: &Loader) {
             let mut version = slot.version();
             for n in 0..swaps {
                 let began = Instant::now();
-                let code: Code<Leaf> = loader
-                    .load(&modules[n % modules.len()], &IDENTITY, true)
-                    .expect("a load");
+                let code: RawCode = load(loader, &modules[n % modules.len()], true);
                 loads.push(began.elapsed());
                 let started = Instant::now();
-                match slot.activate(version, code) {
+                match slot.activate(version, &code) {
                     Ok(next) => {
                         version = next;
                         times.push(started.elapsed());
@@ -308,13 +241,10 @@ fn main() {
     for n in 0..LOADS {
         let bytes = &modules[n as usize % modules.len()];
         let started = Instant::now();
-        let code: Code<Leaf> = loader.load(bytes, &IDENTITY, true).expect("a load");
+        let code: RawCode = load(&loader, bytes, true);
         loads.push(started.elapsed());
         // SAFETY: the entry is `leaf`.
-        assert_eq!(
-            code.with_entry(|leaf| unsafe { (leaf.0)() }),
-            u64::from(n % 256)
-        );
+        assert_eq!(unsafe { call(code.entry()) }, u64::from(n % 256));
     }
     report("G3 load 8 KiB, 200 fixups, flushed", loads);
     println!(
@@ -323,14 +253,12 @@ fn main() {
         resident() - before
     );
 
-    let codes: Vec<Code<Leaf>> = modules[..2]
+    let codes: Vec<RawCode> = modules[..2]
         .iter()
-        .map(|bytes| loader.load(bytes, &IDENTITY, true).expect("a load"))
+        .map(|bytes| load(&loader, bytes, true))
         .collect();
-    let slot = loader.slot::<Leaf>();
-    let mut version = slot
-        .activate(0, codes[0].clone())
-        .expect("the first activate");
+    let slot = loader.raw_slot();
+    let mut version = slot.activate(0, &codes[0]).expect("the first activate");
     for (pace, swaps) in [
         (Duration::ZERO, 100_000usize),
         (Duration::from_micros(50), 20_000),
@@ -344,8 +272,7 @@ fn main() {
                         let mut worker = loader.worker();
                         let mut calls = 0u64;
                         while !stop.load(Ordering::Relaxed) {
-                            // SAFETY: the entry is `leaf`.
-                            let said = worker.dispatch(&slot, |leaf| unsafe { (leaf.0)() });
+                            let said = dispatch(&mut worker, &slot);
                             assert!(said.is_some_and(|said| said < 2));
                             calls += 1;
                         }
@@ -354,7 +281,7 @@ fn main() {
                 })
                 .collect();
             for n in 1..=swaps {
-                let code = codes[n % 2].clone();
+                let code = &codes[n % 2];
                 let started = Instant::now();
                 version = slot.activate(version, code).expect("an activate");
                 times.push(started.elapsed());

@@ -149,8 +149,18 @@ impl Loader {
         for row in module.imports() {
             slots.push((row, (config.row)(row).ok_or(Refusal::Import(row))?));
         }
-        let descriptions = super::descriptors::directory(module)?;
-        let bindable = super::descriptors::bindable(module)?;
+        let mut bindable = Vec::new();
+        for row in module.entry_records() {
+            if module
+                .descriptor(&row)
+                .map_err(Refusal::Malformed)?
+                .is_some()
+                && row.role.bindable()
+            {
+                bindable.push((row.descriptor, row.text));
+            }
+        }
+        bindable.sort_unstable();
         let aligns = (
             module.header.text_align as usize,
             module.header.data_align as usize,
@@ -269,8 +279,7 @@ impl Loader {
             cause_data,
             entries: ImageEntries::Native {
                 entries: module.entries().collect(),
-                bindable,
-                descriptions,
+                bindable: bindable.into_boxed_slice(),
             },
             slots: AtomicU32::new(0),
             retired: AtomicBool::new(false),

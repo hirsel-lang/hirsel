@@ -201,7 +201,7 @@ pub fn verify<'a>(
             )
         },
     )?;
-    if recipe.launch.target != hirsel_code::TARGET.triple() {
+    if recipe.launch.target != hirsel_pack::TARGET.triple() {
         return Err(AdmissionError::Unsupported("incident image target"));
     }
     if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(&recipe) {

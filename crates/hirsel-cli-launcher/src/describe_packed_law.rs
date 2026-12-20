@@ -251,7 +251,7 @@ fn verify_packed_launch_and_cached_describe(
         .unwrap();
     assert_eq!(serving.root, recipe);
 
-    let installer = hirsel_code::ServingInstaller::new(hirsel_pack::config(
+    let installer = hirsel_pack::ServingInstaller::new(hirsel_pack::config(
         0,
         hirsel_mod::Mask::PROVIDER,
         1 << 30,
@@ -263,7 +263,7 @@ fn verify_packed_launch_and_cached_describe(
     wrong_digest.0[0] ^= 1;
     assert!(matches!(
         installer.install_place(&serving, module_bytes, wrong_digest),
-        Err(hirsel_code::Refusal::NotAdmitted)
+        Err(hirsel_pack::Refusal::NotAdmitted)
     ));
     let installed = installer
         .install_place(&serving, module_bytes, digest)
@@ -333,7 +333,7 @@ fn private_writer_replays_only_authenticated_packs() {
     // Use the writer's inherited control channel in both modes. A recognized
     // non-host target stops a successful admission just before code generation.
     // No failed control may reach that point or return a launchable product.
-    let target = match hirsel_code::TARGET.arch() {
+    let target = match hirsel_pack::TARGET.arch() {
         Arch::X86_64 => Target::Aarch64Linux,
         Arch::Aarch64 => Target::X86_64Linux,
     };

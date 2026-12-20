@@ -91,7 +91,7 @@ fn reap_with_rusage(pid: libc::pid_t) -> io::Result<(ExitStatus, libc::rusage)> 
 
 fn peak_rss(usage: &libc::rusage) -> u64 {
     let n = u64::try_from(usage.ru_maxrss).unwrap_or_default();
-    match hirsel_code::TARGET.os() {
+    match hirsel_pack::TARGET.os() {
         hirsel_core_layout::Os::Linux => n.saturating_mul(1024),
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => n,
     }

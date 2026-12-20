@@ -110,7 +110,7 @@ fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Resu
             executable_metadata: &metadata,
             registered_root: installed.map(|installed| installed.root.as_path()),
             version: installed_version()?,
-            target: hirsel_code::TARGET.triple(),
+            target: hirsel_pack::TARGET.triple(),
         },
         false,
     ))
@@ -294,7 +294,7 @@ fn template_pack7(
     launch: &hirsel_core_ir::release_recipe::Launch,
     limits: &hirsel_code_admission::AdmissionLimits,
 ) -> Result<bool, String> {
-    if launch.target != hirsel_code::TARGET.triple() {
+    if launch.target != hirsel_pack::TARGET.triple() {
         return Ok(false);
     }
     let Ok(installed) =
@@ -435,7 +435,7 @@ pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
     };
     installed_link_kit::check_runtime(
         &installed,
-        hirsel_code::TARGET.triple(),
+        hirsel_pack::TARGET.triple(),
         Flavour {
             record: recording,
             ..Flavour::PLAIN

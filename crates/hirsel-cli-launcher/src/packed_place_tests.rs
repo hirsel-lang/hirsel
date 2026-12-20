@@ -422,7 +422,7 @@ b0:
     assert!(!exec_record.packed);
     assert_eq!(exec_record.recipe, root_ref.hash);
     assert_eq!(exec_record.digest, executable.image_digest.into());
-    match hirsel_code::TARGET {
+    match hirsel_pack::TARGET {
         hirsel_core_layout::Target::X86_64Linux => {
             let status = Command::new(&image_path).status().unwrap();
             assert!(status.success(), "assembled ELF exited with {status}");

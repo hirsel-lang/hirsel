@@ -280,7 +280,7 @@ fn source_publishes_with_the_normal_checker() {
         "();".repeat(1_300_000)
     );
     fs::write(app.join("main.hirsel"), large).unwrap();
-    let cap = match hirsel_code::TARGET.os() {
+    let cap = match hirsel_pack::TARGET.os() {
         hirsel_core_layout::Os::Linux => 8 << 20,
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => 32 << 20,
     };

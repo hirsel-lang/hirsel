@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::config;
-use crate::{Config, Loader, Refusal, Signature, TARGET};
+use crate::{Config, Loader, Refusal, TARGET};
 use hirsel_core_ids::{CODE_IDENTITY_VERSION, ContentHash};
 use hirsel_mod::{
     ACTIVATOR, BLOCK, Backend, BindingTable, DESCRIPTOR, Density, Entry, EntryRole, Fixup, Header,
@@ -10,14 +10,7 @@ use hirsel_mod::{
 use std::cell::Cell;
 use std::io;
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct ServingLeaf(unsafe extern "C" fn(u64) -> u64);
-// SAFETY: transparent wrapper around a function pointer matching the law entry.
-unsafe impl Signature for ServingLeaf {
-    const DIGEST: ContentHash = ContentHash([0x5a; 32]);
-}
-
+const SIGNATURE: ContentHash = ContentHash([0x5a; 32]);
 const LEAF_ID: ContentHash = ContentHash([0x33; 32]);
 
 extern "C" fn triple(x: u64) -> u64 {
@@ -407,7 +400,7 @@ fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
         entries: vec![Entry {
             role: EntryRole::Callable,
             identity: LEAF_ID,
-            signature: ServingLeaf::DIGEST,
+            signature: SIGNATURE,
             text: 0,
             descriptor: NO_DESCRIPTOR,
             waits: false,
@@ -419,9 +412,12 @@ fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
     let module = Module::parse(&bytes).unwrap();
     let digest = hirsel_mod::digest(&bytes);
     loader.admit(module.header.key(), digest);
-    let code: crate::Code<ServingLeaf> = loader.load(&bytes, &LEAF_ID, true).unwrap();
+    let code = loader
+        .load_entry_raw(&bytes, &LEAF_ID, &SIGNATURE, false, true)
+        .unwrap();
 
-    let (t, d) = (code.image.text, code.image.data);
+    let image = code.image.as_ref().unwrap();
+    let (t, d) = (image.text, image.data);
     let mut ref_text = module.text().to_vec();
     let mut ref_data = module.data().to_vec();
     let slot_at = 8 * row as usize;
@@ -440,7 +436,10 @@ fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
     let installed_data = unsafe { std::slice::from_raw_parts(d as *const u8, ref_data.len()) };
     assert_eq!(installed_text, ref_text.as_slice());
     assert_eq!(installed_data, ref_data.as_slice());
-    assert_eq!(code.with_entry(|entry| unsafe { (entry.0)(10) }), 41);
+    // SAFETY: code pins the installed word-to-word entry.
+    let entry =
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u64) -> u64>(code.entry()) };
+    assert_eq!(unsafe { entry(10) }, 41);
 
     let mut bad = img;
     bad.header.coreir = ContentHash([0x78; 32]);
@@ -457,7 +456,9 @@ fn in_place_fixup_matches_reference_and_retraps_on_refusal() {
     loader.admit(bad_module.header.key(), hirsel_mod::digest(&bad_bytes));
     let before_installed = loader.installed();
     assert_eq!(
-        loader.load::<ServingLeaf>(&bad_bytes, &LEAF_ID, true).err(),
+        loader
+            .load_entry_raw(&bad_bytes, &LEAF_ID, &SIGNATURE, false, true)
+            .err(),
         Some(Refusal::Fixup(0))
     );
     assert_eq!(loader.installed(), before_installed);
@@ -551,6 +552,52 @@ fn serving_install_place_uses_file_backed_base_and_preserves_incremental_hotswap
 
     drop((held1, held2, held_packed));
     installer.loader().reclaim().unwrap();
+}
+
+#[test]
+fn checkout_pins_the_outgoing_image_and_refuses_stale_or_foreign_dispatch() {
+    if !crate::host::slab() {
+        return;
+    }
+    let installer = ServingInstaller::new(Config {
+        mask: Mask::PROVIDER,
+        ..config()
+    })
+    .unwrap();
+    let loader = installer.loader();
+    let slot = crate::BindingSlot::new(loader);
+    let publish = |version, edit| {
+        let (bytes, recipe) = serving_module(Density::Packed, 4, edit);
+        let installed = installer
+            .install_place(&recipe, &bytes, hirsel_mod::digest(&bytes))
+            .unwrap();
+        slot.stage(version, installed.bindings())
+            .unwrap()
+            .publish()
+            .unwrap()
+    };
+    let first = publish(0, 0x90);
+    let mut worker = loader.worker();
+    let second = worker
+        .with_checkout(&first, || {
+            let next = publish(first.version(), 0x91);
+            assert!(loader.retired() > 0);
+            next
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(loader.retired(), 0);
+    assert_eq!(
+        worker.with_checkout(&first, || panic!("stale")),
+        Err::<Option<()>, _>(Refusal::NoEntry)
+    );
+    let mut foreign = Loader::new(config()).unwrap().worker();
+    assert_eq!(
+        foreign.with_checkout(&second, || panic!("foreign")),
+        Err::<Option<()>, _>(Refusal::NotAdmitted)
+    );
+    assert_eq!(worker.with_checkout(&second, || 42), Ok(Some(42)));
+    assert_eq!(worker.active_borrows(), 0);
 }
 
 #[test]

@@ -346,16 +346,6 @@ unsafe fn worker_park() {
     });
 }
 
-pub fn current_thread_active_borrows() -> u32 {
-    DISPATCH.with(|cell| {
-        cell.borrow()
-            .workers
-            .values()
-            .map(Worker::active_borrows)
-            .sum()
-    })
-}
-
 static OPS: CodeOps = CodeOps {
     admit_module: |handle, bytes| {
         crate::pool(handle).is_some_and(|pool| pool.admit_module(bytes).is_ok())

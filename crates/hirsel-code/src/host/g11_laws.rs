@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
-pub(super) fn check(loader: &Loader, replacement: Code<Leaf>) {
+pub(super) fn check(loader: &Loader, replacement: RawCode) {
     assert_eq!(loader.mappings(), Some((2, 0)));
     host::check_alias_lines();
     let bytes = image(8).encode();
@@ -148,7 +148,7 @@ fn writer_vma_releases_ptes_after_publish_and_reclaim_preserving_wx_and_hot_swap
         module.entries.push(Entry {
             role: hirsel_mod::EntryRole::Callable,
             identity: COLD_IDENTITY,
-            signature: Leaf::DIGEST,
+            signature: LEAF,
             text: COLD_OFFSET as u32,
             descriptor: NO_DESCRIPTOR,
             waits: false,
@@ -211,7 +211,9 @@ fn writer_vma_releases_ptes_after_publish_and_reclaim_preserving_wx_and_hot_swap
     let first_bytes = build_wide(100);
     let first_module = Module::parse(&first_bytes).unwrap();
     loader.admit(first_module.header.key(), hirsel_mod::digest(&first_bytes));
-    let hot = loader.load::<Leaf>(&first_bytes, &IDENTITY, true).unwrap();
+    let hot = loader
+        .load_entry_raw(&first_bytes, &IDENTITY, &LEAF, false, true)
+        .unwrap();
     let first_text = hot.text();
     let (rx_installed, _) = assert_wx_and_clean_writer("after install before exec");
     assert_eq!(
@@ -229,7 +231,7 @@ fn writer_vma_releases_ptes_after_publish_and_reclaim_preserving_wx_and_hot_swap
     );
 
     let cold = loader
-        .load::<Leaf>(&first_bytes, &COLD_IDENTITY, true)
+        .load_entry_raw(&first_bytes, &COLD_IDENTITY, &LEAF, false, true)
         .unwrap();
     assert_eq!(call(&cold, 21), 142);
     let (rx_cold, _) = assert_wx_and_clean_writer("after cold exec");
@@ -255,20 +257,19 @@ fn writer_vma_releases_ptes_after_publish_and_reclaim_preserving_wx_and_hot_swap
         second_module.header.key(),
         hirsel_mod::digest(&second_bytes),
     );
-    let second = loader.load::<Leaf>(&second_bytes, &IDENTITY, true).unwrap();
+    let second = loader
+        .load_entry_raw(&second_bytes, &IDENTITY, &LEAF, false, true)
+        .unwrap();
     assert_eq!(second.text(), first_text);
     assert_eq!(call(&second, 21), 242);
     assert_wx_and_clean_writer("after hot-swap second install");
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn check(loader: &Loader, replacement: Code<Leaf>) {
+pub(super) fn check(loader: &Loader, replacement: RawCode) {
     let bytes = image(8).encode();
-    let fresh = replacement.with_entry(|entry| {
-        // SAFETY: `replacement` is live through the call.
-        assert_eq!(unsafe { entry(1) }, 9);
-        load(loader, &bytes)
-    });
+    assert_eq!(call(&replacement, 1), 9);
+    let fresh = load(loader, &bytes);
     assert_eq!(call(&fresh.unwrap(), 1), 10);
     drop(replacement);
     assert_eq!(loader.reclaim(), Ok(()));
@@ -309,6 +310,6 @@ fn a_publication_stops_running_threads_and_outlasts_exiting_ones() {
 }
 
 #[cfg(target_os = "ios")]
-pub(super) fn check(_: &Loader, _: Code<Leaf>) {
+pub(super) fn check(_: &Loader, _: RawCode) {
     unreachable!("iOS has no slab")
 }

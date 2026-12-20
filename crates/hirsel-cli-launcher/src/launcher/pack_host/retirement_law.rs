@@ -33,7 +33,7 @@ fn warm_binding_publication_fits_the_default_retirement_budget() {
         }
         let policy = HostPolicy::resolve(&mut settings, None).unwrap();
         settings.finish().unwrap();
-        let installer = hirsel_code::ServingInstaller::new(hirsel_pack::config(
+        let installer = hirsel_pack::ServingInstaller::new(hirsel_pack::config(
             0,
             hirsel_mod::Mask::PROVIDER,
             BAND_BYTES,
@@ -45,7 +45,7 @@ fn warm_binding_publication_fits_the_default_retirement_budget() {
         let first = installer.install(&outgoing, outgoing_digest).unwrap();
         assert_eq!(loader.installed(), OUTGOING_BYTES as u64);
         let first = first.bindings(&outgoing).unwrap().unwrap();
-        let slot = hirsel_code::BindingSlot::new(loader);
+        let slot = hirsel_pack::BindingSlot::new(loader);
         let serving = slot.stage(0, &first).unwrap().publish().unwrap();
         let next = installer.install(&replacement, replacement_digest).unwrap();
         let next = next.bindings(&replacement).unwrap().unwrap();
@@ -55,7 +55,7 @@ fn warm_binding_publication_fits_the_default_retirement_budget() {
             assert_eq!(published.version(), serving.version() + 1);
             assert_eq!(loader.retired(), OUTGOING_BYTES as u64);
         } else {
-            assert!(matches!(staged, Err(hirsel_code::Stop::Capacity)));
+            assert!(matches!(staged, Err(hirsel_pack::Stop::Capacity)));
             assert_eq!(loader.retired(), 0);
             slot.stage(serving.version(), &first).unwrap();
         }
@@ -75,7 +75,7 @@ fn binding_module(image_bytes: Option<usize>) -> Vec<u8> {
         .copy_from_slice(&identity);
     let mut image = Image {
         header: Header {
-            target: hirsel_code::TARGET,
+            target: hirsel_pack::TARGET,
             backend: hirsel_mod::Backend::Cranelift,
             density: hirsel_mod::Density::Edit,
             abi: hirsel_mod::abi(),

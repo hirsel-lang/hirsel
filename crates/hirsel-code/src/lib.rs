@@ -1,6 +1,6 @@
 //! The code slab and `Code[F]` (PACK-4, PACK-6, PACK-7, PACK-10).
 //!
-//! A [`Loader`] installs `.hirsel-mod` images into its slab and gives counted [`Code`]
+//! A [`Loader`] installs `.hirsel-mod` images into its slab and gives counted [`RawCode`]
 //! handles to their entries. It holds no compiler and calls no linker: an image is
 //! copied and fixed up at RX-relative addresses. Linux keeps two whole memfd views.
 //! Only the trusted loader knows the RW address. Loaded code receives RX addresses
@@ -9,14 +9,12 @@
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Malformed, Mask, Module};
 use std::collections::{HashMap, HashSet};
-use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 mod bindings;
-mod descriptors;
 use hirsel_mod::fixup;
 mod host;
 mod install;
@@ -38,10 +36,7 @@ use host::Access;
 pub use raw::RawCode;
 use retire::Retire;
 use runs::Runs;
-pub use slot::{
-    BindingPublication, BindingSlot, BorrowToken, Checkout, CodePin, RawSlot, Registered, Slot,
-    Worker,
-};
+pub use slot::{BindingPublication, BindingSlot, BorrowToken, Checkout, CodePin, RawSlot, Worker};
 pub use table::Hit;
 use table::{DataRow, Owner, Table};
 
@@ -81,17 +76,6 @@ pub enum Stop {
     WrongPool,
     Stale(u64),
     Capacity,
-}
-
-/// A callable type and the signature digest of the entries that have it.
-///
-/// # Safety
-/// `Self` is a function pointer type or a transparent wrapper of one, and every entry
-/// whose signature is `DIGEST` and `waits == WAITS` can be called through it. Invoking
-/// a copied pointer must require unsafe code: it may run only under a live image count.
-pub unsafe trait Signature: Copy {
-    const DIGEST: ContentHash;
-    const WAITS: bool = false;
 }
 
 /// Opaque handle to one image's independent R/NX cause data owner (PACK-9.7).
@@ -277,37 +261,33 @@ impl Want<'_> {
 enum ImageEntries {
     Native {
         entries: Box<[hirsel_mod::Entry]>,
-        descriptions: Box<[descriptors::Description]>,
         bindable: Box<[(u32, u32)]>,
     },
     Prelinked(&'static [PrelinkedEntry]),
 }
 
 impl Image {
-    fn entry_index(&self, want: &Want<'_>) -> Option<usize> {
+    fn entry(&self, want: &Want<'_>) -> Option<(usize, usize)> {
         match &self.entries {
             ImageEntries::Native { entries, .. } => {
                 let index = entries
                     .binary_search_by_key(want.identity, |row| row.identity)
                     .ok()?;
-                want.names(&entries[index]).then_some(index)
-            }
-            ImageEntries::Prelinked(entries) => entries.iter().position(|row| row.matches(want)),
-        }
-    }
-
-    fn addresses(&self, index: usize) -> (usize, usize) {
-        match &self.entries {
-            ImageEntries::Native { entries, .. } => {
                 let row = &entries[index];
+                if !want.names(row) {
+                    return None;
+                }
                 let descriptor = if row.descriptor == hirsel_mod::NO_DESCRIPTOR {
                     0
                 } else {
                     self.data + row.descriptor as usize
                 };
-                (self.text + row.text as usize, descriptor)
+                Some((self.text + row.text as usize, descriptor))
             }
-            ImageEntries::Prelinked(entries) => (entries[index].address, entries[index].descriptor),
+            ImageEntries::Prelinked(entries) => entries
+                .iter()
+                .find(|row| row.matches(want))
+                .map(|row| (row.address, row.descriptor)),
         }
     }
 }
@@ -592,25 +572,6 @@ impl Loader {
         self.0.unrevoked.load(Ordering::Relaxed)
     }
 
-    /// The `Code` of the entry `identity` of the module `bytes`, validating the entry
-    /// identity, typed signature, and `waits` flag before publishing any image (PACK-14).
-    /// `flush` publishes at once instead of when the batch closes.
-    pub fn load<F: Signature>(
-        &self,
-        bytes: &[u8],
-        identity: &ContentHash,
-        flush: bool,
-    ) -> Result<Code<F>, Refusal> {
-        const { assert!(size_of::<F>() == size_of::<usize>()) };
-        let raw = self.load_entry_raw(bytes, identity, &F::DIGEST, F::WAITS, flush)?;
-        Ok(Code {
-            image: raw.image.expect("loaded image"),
-            entry: raw.entry,
-            descriptor: raw.descriptor,
-            callable: PhantomData,
-        })
-    }
-
     /// The image of the module `bytes`, installed and published.
     pub fn image(&self, bytes: &[u8], flush: bool) -> Result<Installed, Refusal> {
         let digest = hirsel_mod::digest(bytes);
@@ -685,12 +646,6 @@ impl Loader {
         shared.settled(slab, image, flush)
     }
 
-    /// The image the host image holds for the module key `key`, or `NotPrelinked`
-    /// (PACK-5). It is counted and interned like an installed image and uses no budget.
-    pub fn prelinked(&self, key: &ContentHash) -> Result<Installed, Refusal> {
-        self.prelinked_image(key, None).map(Installed)
-    }
-
     fn prelinked_image(
         &self,
         key: &ContentHash,
@@ -748,10 +703,6 @@ impl Loader {
         Ok(image)
     }
 
-    pub fn slot<F: Signature>(&self) -> Slot<F> {
-        Slot::new(self.0.clone())
-    }
-
     pub fn worker(&self) -> Worker {
         Worker::new(self.0.clone())
     }
@@ -763,123 +714,5 @@ pub struct Installed(Arc<Image>);
 impl Installed {
     pub fn digest(&self) -> ContentHash {
         self.0.digest
-    }
-
-    /// Resolve a typed candidate once for selection under a worker's generation pin.
-    pub fn resolve<F: Signature>(&self, identity: &ContentHash) -> Result<EntryIndex<F>, Refusal> {
-        let index = self
-            .0
-            .entry_index(&Want {
-                identity,
-                signature: &F::DIGEST,
-                waits: F::WAITS,
-            })
-            .ok_or(Refusal::NoEntry)?;
-        Ok(EntryIndex::new(&self.0, index))
-    }
-
-    /// The `Code` of the entry `identity`, when its signature and `waits` flag match `F`.
-    pub fn code<F: Signature>(&self, identity: &ContentHash) -> Result<Code<F>, Refusal> {
-        const { assert!(size_of::<F>() == size_of::<usize>()) };
-        let index = self
-            .0
-            .entry_index(&Want {
-                identity,
-                signature: &F::DIGEST,
-                waits: F::WAITS,
-            })
-            .ok_or(Refusal::NoEntry)?;
-        let (entry, descriptor) = self.0.addresses(index);
-        Ok(Code {
-            image: self.0.clone(),
-            entry,
-            descriptor,
-            callable: PhantomData,
-        })
-    }
-}
-
-/// A typed ordinal in one installation. It can reside in the installation's
-/// registration table without keeping that installation's executable pages alive.
-pub struct EntryIndex<F> {
-    candidate: Candidate,
-    callable: PhantomData<fn() -> F>,
-}
-
-/// One image-relative entry, usable in a registration order with mixed signatures.
-pub struct Candidate {
-    image: Weak<Image>,
-    index: usize,
-}
-
-impl<F> EntryIndex<F> {
-    fn new(image: &Arc<Image>, index: usize) -> Self {
-        Self {
-            candidate: Candidate {
-                image: Arc::downgrade(image),
-                index,
-            },
-            callable: PhantomData,
-        }
-    }
-
-    pub fn candidate(&self) -> &Candidate {
-        &self.candidate
-    }
-}
-
-/// A counted handle to one entry of one image (PACK-6).
-pub struct Code<F> {
-    image: Arc<Image>,
-    entry: usize,
-    descriptor: usize,
-    callable: PhantomData<fn() -> F>,
-}
-
-impl<F> Clone for Code<F> {
-    fn clone(&self) -> Self {
-        Self {
-            image: self.image.clone(),
-            entry: self.entry,
-            descriptor: self.descriptor,
-            callable: PhantomData,
-        }
-    }
-}
-
-impl<F: Signature> Code<F> {
-    /// Borrow the image count through the call. A copied raw entry may only be invoked
-    /// under a live count.
-    pub fn with_entry<R>(&self, call: impl FnOnce(F) -> R) -> R {
-        call(self.entry())
-    }
-
-    /// The host ABI entry. The caller must retain this image through its last use,
-    /// including suspended returns.
-    pub fn entry(&self) -> F {
-        // SAFETY: `F` is a function pointer type (`Signature`) and the entry has its
-        // signature.
-        unsafe { std::mem::transmute_copy(&self.entry) }
-    }
-}
-
-impl<F> Code<F> {
-    pub fn digest(&self) -> ContentHash {
-        self.image.digest
-    }
-
-    /// The address of the image's `text[0]`.
-    pub fn text(&self) -> usize {
-        self.image.text
-    }
-
-    /// The address of the image's `data[0]` in the data band (0 for prelinked).
-    pub fn data(&self) -> usize {
-        self.image.data
-    }
-
-    /// The image's independent R/NX cause data owner pointer, if established.
-    pub fn cause_owner(&self) -> Option<usize> {
-        self.image.cause_data.map(|handle| handle.owner)
     }
 }

@@ -186,7 +186,7 @@ fn open_publish_memory_guard_stops_unbounded_allocation() {
         .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap())
         .canonicalize()
         .unwrap();
-    let cap = match hirsel_code::TARGET.os() {
+    let cap = match hirsel_pack::TARGET.os() {
         hirsel_core_layout::Os::Linux => 8 << 20,
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => 32 << 20,
     };

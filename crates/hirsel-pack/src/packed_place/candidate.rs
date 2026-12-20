@@ -85,17 +85,13 @@ impl HeadCheckout {
 }
 
 impl Instance {
-    pub(super) fn install_factory(
-        &mut self,
-        worker: &mut ContainedWorker,
-        routes: &Arc<Routes>,
-    ) -> Result<(), PackedError> {
+    pub(super) fn install_factory(&mut self, routes: &Arc<Routes>) -> Result<(), PackedError> {
         if let Some(transfer) = routes.image.handoff() {
-            let (activation, captures) = self.wake(worker, routes)?;
+            let activation = &mut self.activation;
             let directory = ServingDirectory {
                 candidate: None,
                 routes: routes.clone(),
-                captures: std::mem::take(captures),
+                captures: std::mem::take(&mut self.captures),
                 table: activation.storage.table() as usize,
                 transfer,
             };

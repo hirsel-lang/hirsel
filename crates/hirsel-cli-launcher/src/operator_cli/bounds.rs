@@ -19,7 +19,7 @@ pub fn to_wire(limits: &AdmissionLimits, policy: HostPolicy, state: &Path) -> io
         manifest_bytes: policy.manifest_bytes,
         reply_bytes: policy.reply_bytes,
         state: state.into(),
-        target: hirsel_code::TARGET.triple().into(),
+        target: hirsel_pack::TARGET.triple().into(),
     })
 }
 

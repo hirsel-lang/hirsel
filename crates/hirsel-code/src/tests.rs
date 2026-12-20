@@ -3,14 +3,13 @@ use hirsel_core_layout::{Arch, Target};
 use hirsel_mod::{Backend, Class, Entry, Fixup, Header, Kind, NO_DESCRIPTOR, Span};
 
 type Leaf = unsafe extern "C" fn(u64) -> u64;
-// SAFETY: the law modules' one entry takes and returns a word.
-unsafe impl Signature for Leaf {
-    const DIGEST: ContentHash = ContentHash([9; 32]);
-}
-type Other = unsafe extern "C" fn();
-// SAFETY: no entry has this signature.
-unsafe impl Signature for Other {
-    const DIGEST: ContentHash = ContentHash([8; 32]);
+const LEAF: ContentHash = ContentHash([9; 32]);
+const OTHER: ContentHash = ContentHash([8; 32]);
+
+impl RawCode {
+    fn text(&self) -> usize {
+        self.image.as_ref().unwrap().text
+    }
 }
 
 const IDENTITY: ContentHash = ContentHash([0xaa; 32]);
@@ -108,7 +107,7 @@ fn image(k: u64) -> hirsel_mod::Image {
         entries: vec![Entry {
             role: hirsel_mod::EntryRole::Callable,
             identity: IDENTITY,
-            signature: Leaf::DIGEST,
+            signature: LEAF,
             text: 0,
             descriptor: NO_DESCRIPTOR,
             waits: false,
@@ -192,16 +191,24 @@ const OWNERS: CauseDataOps = CauseDataOps {
     release: |_| {},
 };
 
-fn load(loader: &Loader, bytes: &[u8]) -> Result<Code<Leaf>, Refusal> {
+fn load(loader: &Loader, bytes: &[u8]) -> Result<RawCode, Refusal> {
     if let Ok(module) = Module::parse(bytes) {
         loader.admit(module.header.key(), hirsel_mod::digest(bytes));
     }
-    loader.load(bytes, &IDENTITY, true)
+    loader.load_entry_raw(bytes, &IDENTITY, &LEAF, false, true)
 }
 
-fn call(code: &Code<Leaf>, x: u64) -> u64 {
+fn call(code: &RawCode, x: u64) -> u64 {
     // SAFETY: the law module's entry is `leaf`.
-    code.with_entry(|entry| unsafe { entry(x) })
+    unsafe { std::mem::transmute::<usize, Leaf>(code.entry())(x) }
+}
+
+fn dispatch(worker: &mut Worker, slot: &RawSlot, x: u64) -> Option<u64> {
+    let (entry, token) = worker.begin_dispatch(slot)?;
+    // SAFETY: the worker pins the law's leaf until end_dispatch.
+    let result = unsafe { std::mem::transmute::<usize, Leaf>(entry)(x) };
+    worker.end_dispatch(token);
+    Some(result)
 }
 
 fn size() -> u64 {
@@ -339,7 +346,9 @@ fn a_loaded_entry_runs_and_a_refused_module_installs_nothing() {
     let loader = Loader::new(config()).unwrap();
     let bytes = image(1000).encode();
     assert_eq!(
-        loader.load::<Leaf>(&bytes, &IDENTITY, true).err(),
+        loader
+            .load_entry_raw(&bytes, &IDENTITY, &LEAF, false, true)
+            .err(),
         Some(Refusal::NotAdmitted)
     );
     let code = load(&loader, &bytes).unwrap();
@@ -363,12 +372,16 @@ fn a_loaded_entry_runs_and_a_refused_module_installs_nothing() {
     assert_eq!(call(&again, 1), 1002);
 
     assert_eq!(
-        loader.load::<Other>(&bytes, &IDENTITY, true).err(),
+        loader
+            .load_entry_raw(&bytes, &IDENTITY, &OTHER, false, true)
+            .err(),
         Some(Refusal::NoEntry)
     );
     let absent = ContentHash([0xab; 32]);
     assert_eq!(
-        loader.load::<Leaf>(&bytes, &absent, true).err(),
+        loader
+            .load_entry_raw(&bytes, &absent, &LEAF, false, true)
+            .err(),
         Some(Refusal::NoEntry)
     );
 
@@ -442,14 +455,14 @@ fn a_loaded_entry_runs_and_a_refused_module_installs_nothing() {
         (owned.text_band().0, size(), true)
     );
     let literal = owned
-        .resolve_literal(kept.data() + hirsel_mod::SLOTS, 8)
+        .resolve_literal(kept.data().unwrap() + hirsel_mod::SLOTS, 8)
         .unwrap();
     // SAFETY: the law owner's copy of the literal word lives as long as the process.
     assert_eq!(unsafe { *(literal.1 as *const u64) }, 2000);
 
     let next = load(&loader, &image(3000).encode()).unwrap();
     assert_eq!((call(&next, 1), next.text() % page), (3002, 0));
-    loader.quarantine(next.digest());
+    loader.quarantine(next.digest().unwrap());
     assert_eq!(
         load(&loader, &image(3000).encode()).err(),
         Some(Refusal::Quarantined)
@@ -481,7 +494,7 @@ fn a_dead_cohort_faults_and_its_range_is_published_again() {
     loader.reclaim().unwrap();
     if std::env::var_os(CHILD).is_some() {
         // SAFETY: none; the law is that this call faults.
-        unsafe { entry(1) };
+        unsafe { std::mem::transmute::<usize, Leaf>(entry)(1) };
         std::process::exit(0);
     }
     assert_eq!(loader.installed(), 0);
@@ -523,13 +536,19 @@ fn a_batch_is_one_cohort_that_lives_until_its_last_image_dies() {
     }
     let started = Instant::now();
     let (waiting, flushed) = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| loader.load::<Leaf>(&early, &IDENTITY, false).unwrap());
+        let waiting = scope.spawn(|| {
+            loader
+                .load_entry_raw(&early, &IDENTITY, &LEAF, false, false)
+                .unwrap()
+        });
         while loader.installed() == 0 {
             std::thread::yield_now();
         }
         assert_eq!(loader.resolve(loader.0.text(0)), None);
         assert_eq!(host::protection(loader.0.text(0)), host::OPEN);
-        let flushed = loader.load::<Leaf>(&late, &IDENTITY, true).unwrap();
+        let flushed = loader
+            .load_entry_raw(&late, &IDENTITY, &LEAF, false, true)
+            .unwrap();
         (waiting.join().unwrap(), flushed)
     });
     assert!(started.elapsed() < Duration::from_secs(30));
@@ -567,24 +586,24 @@ fn activate_swaps_at_the_expected_version_within_the_retired_budget() {
     })
     .unwrap();
     let code = |k| load(&loader, &image(k).encode()).unwrap();
-    let slot = loader.slot::<Leaf>();
+    let slot = loader.raw_slot();
     let mut worker = loader.worker();
-    // SAFETY: the law module's entry is `leaf`.
-    let mut run = |slot: &Slot<Leaf>| worker.dispatch(slot, |leaf| unsafe { leaf(1) });
+    let mut run = |slot: &RawSlot| dispatch(&mut worker, slot, 1);
     assert_eq!(run(&slot), None);
 
     let first = code(10);
     let old = first.text();
-    assert_eq!(slot.activate(0, first), Ok(1));
-    assert_eq!(slot.activate(0, code(20)), Err(Stop::Stale(1)));
+    assert_eq!(slot.activate(0, &first), Ok(1));
+    drop(first);
+    assert_eq!(slot.activate(0, &code(20)), Err(Stop::Stale(1)));
     assert_eq!((run(&slot), loader.retired()), (Some(12), 0));
 
-    assert_eq!(slot.activate(1, code(20)), Ok(2));
+    assert_eq!(slot.activate(1, &code(20)), Ok(2));
     assert_eq!(
         (loader.retired(), host::protection(old)),
         (size(), host::LIVE.into())
     );
-    assert_eq!(slot.activate(2, code(30)), Err(Stop::Capacity));
+    assert_eq!(slot.activate(2, &code(30)), Err(Stop::Capacity));
     assert_eq!((slot.version(), loader.retired()), (2, size()));
 
     assert_eq!(run(&slot), Some(22));
@@ -592,19 +611,19 @@ fn activate_swaps_at_the_expected_version_within_the_retired_budget() {
         (loader.retired(), host::protection(old)),
         (0, host::LIVE.into())
     );
-    assert_eq!(slot.activate(2, code(30)), Ok(3));
+    assert_eq!(slot.activate(2, &code(30)), Ok(3));
     assert_eq!(loader.retired(), size());
     worker.park();
     assert_eq!(loader.retired(), 0);
 
     let kept = code(30);
-    assert_eq!(slot.activate(3, code(40)), Ok(4));
+    assert_eq!(slot.activate(3, &code(40)), Ok(4));
     assert_eq!(loader.retired(), size());
-    assert_eq!(slot.activate(4, kept), Ok(5));
+    assert_eq!(slot.activate(4, &kept), Ok(5));
+    drop(kept);
     assert_eq!((loader.retired(), loader.installed()), (0, size()));
 
-    // SAFETY: the law module's entry is `leaf`.
-    assert_eq!(worker.dispatch(&slot, |leaf| unsafe { leaf(1) }), Some(32));
+    assert_eq!(dispatch(&mut worker, &slot, 1), Some(32));
     drop(slot);
     assert_eq!((loader.retired(), loader.installed()), (size(), size()));
     worker.park();
@@ -667,8 +686,8 @@ fn a_code_address_resolves_to_its_image_and_a_fault_quarantines_it() {
     let bytes = faulty.encode();
     let code = load(&loader, &bytes).unwrap();
 
-    let short = |code: &Code<Leaf>| -> [u8; 16] { code.digest().0[..16].try_into().unwrap() };
-    let hit = |code: &Code<Leaf>, offset: u32| {
+    let short = |code: &RawCode| -> [u8; 16] { code.digest().unwrap().0[..16].try_into().unwrap() };
+    let hit = |code: &RawCode, offset: u32| {
         Some(Hit {
             digest: short(code),
             offset,
@@ -694,7 +713,7 @@ fn a_code_address_resolves_to_its_image_and_a_fault_quarantines_it() {
             action.sa_sigaction = report as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO;
             libc::sigaction(libc::SIGILL, &action, std::ptr::null_mut());
-            code.with_entry(|entry| entry(1));
+            call(&code, 1);
         }
         std::process::exit(1);
     }
@@ -709,7 +728,7 @@ fn a_code_address_resolves_to_its_image_and_a_fault_quarantines_it() {
     );
 
     let pc = code.text() + at as usize;
-    let (digest, recorded) = (code.digest(), loader.resolve(pc).unwrap());
+    let (digest, recorded) = (code.digest().unwrap(), loader.resolve(pc).unwrap());
     drop(code);
     assert_eq!(loader.resolve(pc), Some(recorded));
     loader.reclaim().unwrap();
@@ -731,7 +750,7 @@ fn a_loader_without_a_slab_gives_prelinked_code_and_refuses_every_other_key() {
     let entries = vec![PrelinkedEntry {
         role: hirsel_mod::EntryRole::Callable,
         identity: IDENTITY,
-        signature: Leaf::DIGEST,
+        signature: LEAF,
         waits: false,
         address: double as *const () as usize,
         descriptor: 0,
@@ -753,31 +772,40 @@ fn a_loader_without_a_slab_gives_prelinked_code_and_refuses_every_other_key() {
         ..config()
     })
     .unwrap();
-    let code = loader.load::<Leaf>(&held, &IDENTITY, true).unwrap();
+    let code = loader
+        .load_entry_raw(&held, &IDENTITY, &LEAF, false, true)
+        .unwrap();
     assert_eq!((call(&code, 21), loader.installed()), (42, 0));
     assert_eq!(
-        loader.load::<Other>(&held, &IDENTITY, true).err(),
+        loader
+            .load_entry_raw(&held, &IDENTITY, &OTHER, false, true)
+            .err(),
         Some(Refusal::NoEntry)
     );
     assert_eq!(
-        loader.load::<Leaf>(&other, &IDENTITY, true).err(),
+        loader
+            .load_entry_raw(&other, &IDENTITY, &LEAF, false, true)
+            .err(),
         Some(Refusal::NotPrelinked)
     );
     assert_eq!(
-        loader.prelinked(&key(&other)).err(),
+        loader
+            .load_by_key(&key(&other), &IDENTITY, &LEAF, false, true)
+            .err(),
         Some(Refusal::NotPrelinked)
     );
 
-    let slot = loader.slot::<Leaf>();
-    assert_eq!(slot.activate(0, code.clone()), Ok(1));
+    let slot = loader.raw_slot();
+    assert_eq!(slot.activate(0, &code), Ok(1));
     let mut worker = loader.worker();
-    // SAFETY: the entry is `double`.
-    assert_eq!(worker.dispatch(&slot, |entry| unsafe { entry(4) }), Some(8));
+    assert_eq!(dispatch(&mut worker, &slot, 4), Some(8));
     assert_eq!(loader.resolve(code.text()), None);
 
-    loader.quarantine(code.digest());
+    loader.quarantine(code.digest().unwrap());
     assert_eq!(
-        loader.prelinked(&key(&held)).err(),
+        loader
+            .load_by_key(&key(&held), &IDENTITY, &LEAF, false, true)
+            .err(),
         Some(Refusal::Quarantined)
     );
     assert_eq!(
@@ -809,7 +837,7 @@ fn validate_before_publication_refuses_without_changing_installed_bytes_or_image
 
     assert_eq!(
         loader
-            .load_by_key(&sync_key, &IDENTITY, &Other::DIGEST, false, true)
+            .load_by_key(&sync_key, &IDENTITY, &OTHER, false, true)
             .err(),
         Some(Refusal::NoEntry)
     );
@@ -817,7 +845,7 @@ fn validate_before_publication_refuses_without_changing_installed_bytes_or_image
 
     assert_eq!(
         loader
-            .load_by_key(&sync_key, &IDENTITY, &Leaf::DIGEST, true, true)
+            .load_by_key(&sync_key, &IDENTITY, &LEAF, true, true)
             .err(),
         Some(Refusal::NoEntry)
     );
@@ -826,19 +854,19 @@ fn validate_before_publication_refuses_without_changing_installed_bytes_or_image
     let absent = ContentHash([0xcd; 32]);
     assert_eq!(
         loader
-            .load_by_key(&sync_key, &absent, &Leaf::DIGEST, false, true)
+            .load_by_key(&sync_key, &absent, &LEAF, false, true)
             .err(),
         Some(Refusal::NoEntry)
     );
     assert_eq!((loader.installed(), loader.live_images()), (0, 0));
 
     let loaded_sync = loader
-        .load_by_key(&sync_key, &IDENTITY, &Leaf::DIGEST, false, true)
+        .load_by_key(&sync_key, &IDENTITY, &LEAF, false, true)
         .unwrap();
     assert_eq!((loader.installed(), loader.live_images()), (size(), 1));
 
     let again = loader
-        .load_by_key(&sync_key, &IDENTITY, &Leaf::DIGEST, false, true)
+        .load_by_key(&sync_key, &IDENTITY, &LEAF, false, true)
         .unwrap();
     assert_eq!(
         (again.entry(), loader.installed(), loader.live_images()),
@@ -847,7 +875,7 @@ fn validate_before_publication_refuses_without_changing_installed_bytes_or_image
     drop(again);
     assert_eq!(
         loader
-            .load_by_key(&sync_key, &IDENTITY, &Other::DIGEST, false, true)
+            .load_by_key(&sync_key, &IDENTITY, &OTHER, false, true)
             .err(),
         Some(Refusal::NoEntry)
     );
@@ -858,14 +886,14 @@ fn validate_before_publication_refuses_without_changing_installed_bytes_or_image
     let (waits_key, _) = loader.admit_module(&waits_bytes).unwrap();
     assert_eq!(
         loader
-            .load_by_key(&waits_key, &IDENTITY, &Leaf::DIGEST, false, true)
+            .load_by_key(&waits_key, &IDENTITY, &LEAF, false, true)
             .err(),
         Some(Refusal::NoEntry)
     );
     assert_eq!((loader.installed(), loader.live_images()), (size(), 1));
 
     let loaded_waits = loader
-        .load_by_key(&waits_key, &IDENTITY, &Leaf::DIGEST, true, true)
+        .load_by_key(&waits_key, &IDENTITY, &LEAF, true, true)
         .unwrap();
     assert_eq!((loader.installed(), loader.live_images()), (2 * size(), 2));
     drop(loaded_sync);
@@ -883,8 +911,8 @@ fn wrong_pool_and_worker_borrow_pinning_across_nested_calls_swap_park_and_promot
     let loader_b = Loader::new(config()).unwrap();
     let b_bytes = image(55).encode();
     let b_code = load(&loader_b, &b_bytes).unwrap();
-    let slot_a = loader_a.slot::<Leaf>();
-    assert_eq!(slot_a.activate(0, b_code), Err(Stop::WrongPool));
+    let slot_a = loader_a.raw_slot();
+    assert_eq!(slot_a.activate(0, &b_code), Err(Stop::WrongPool));
     assert_eq!(slot_a.version(), 0);
 
     let v1_bytes = image(10).encode();
@@ -892,10 +920,10 @@ fn wrong_pool_and_worker_borrow_pinning_across_nested_calls_swap_park_and_promot
     let (k1, _) = loader_a.admit_module(&v1_bytes).unwrap();
     let (k2, _) = loader_a.admit_module(&v2_bytes).unwrap();
     let v1 = loader_a
-        .load_by_key(&k1, &IDENTITY, &Leaf::DIGEST, false, true)
+        .load_by_key(&k1, &IDENTITY, &LEAF, false, true)
         .unwrap();
     let v2 = loader_a
-        .load_by_key(&k2, &IDENTITY, &Leaf::DIGEST, false, true)
+        .load_by_key(&k2, &IDENTITY, &LEAF, false, true)
         .unwrap();
     let raw_slot = loader_a.raw_slot();
     assert_eq!(raw_slot.activate(0, &v1), Ok(1));

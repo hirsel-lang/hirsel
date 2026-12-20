@@ -326,7 +326,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     assert!(checks > 0);
     assert_eq!(check(&mut offline, &clean), Ok(true));
     assert_eq!(trace::work("admission body WF checks"), checks);
-    let fast = match hirsel_code::TARGET.object_format() {
+    let fast = match hirsel_pack::TARGET.object_format() {
         hirsel_core_layout::ObjectFormat::Elf => 1,
         hirsel_core_layout::ObjectFormat::MachO => 0,
     };

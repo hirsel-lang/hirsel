@@ -90,7 +90,7 @@ impl OfflinePreflight {
         launch: &Launch,
         limits: &AdmissionLimits,
     ) -> Result<Result<bool, String>, NativeStop> {
-        if launch.target != hirsel_code::TARGET.triple() || launch.backend != Backend::Llvm {
+        if launch.target != hirsel_pack::TARGET.triple() || launch.backend != Backend::Llvm {
             return Ok(self.exact(store, root, launch, limits));
         }
         let installed =

@@ -201,11 +201,6 @@ impl Bindings {
         (self.size, self.align)
     }
 
-    /// Closed PACK-15 candidates in the admitted image directory.
-    pub fn candidates(&self) -> &[BindingCandidate] {
-        &self.candidates
-    }
-
     /// The checked candidate whose local callable descriptor is at `descriptor`,
     /// and its adapter's address.
     pub fn candidate(&self, descriptor: usize) -> Option<(&BindingCandidate, usize)> {

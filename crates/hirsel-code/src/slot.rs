@@ -1,5 +1,4 @@
-use super::{Candidate, Code, EntryIndex, Image, Refusal, Shared, Signature, Stop};
-use std::marker::PhantomData;
+use super::{Image, Refusal, Shared, Stop};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -155,161 +154,12 @@ impl Cell {
     }
 }
 
-/// A shared `(version, Code)` that workers dispatch through (PACK-6).
-pub struct Slot<F> {
-    lease: Lease,
-    callable: PhantomData<fn() -> F>,
-}
-
-impl<F> Clone for Slot<F> {
-    fn clone(&self) -> Self {
-        Self {
-            lease: self.lease.clone(),
-            callable: PhantomData,
-        }
-    }
-}
-
-/// A launch's selected native adapters in Runner registration order. A release
-/// with a canonical order can activate any number of slots from this one value.
-#[derive(Clone)]
-pub struct Registered<F> {
-    code: Code<F>,
-    order: RegistrationOrder,
-}
-
-#[derive(Clone)]
-enum RegistrationOrder {
-    Empty,
-    Image { first: u32, last: u32 },
-    Selected(Arc<[u32]>),
-}
-
-impl RegistrationOrder {
-    fn new(mut indices: impl Iterator<Item = Result<u32, Refusal>>) -> Result<Self, Refusal> {
-        let Some(first) = indices.next().transpose()? else {
-            return Ok(Self::Empty);
-        };
-        let mut last = first;
-        while let Some(index) = indices.next().transpose()? {
-            if Some(index) != last.checked_add(1) {
-                let selected = (first..=last)
-                    .map(Ok)
-                    .chain([Ok(index)])
-                    .chain(indices)
-                    .collect::<Result<_, _>>()?;
-                return Ok(Self::Selected(selected));
-            }
-            last = index;
-        }
-        Ok(Self::Image { first, last })
-    }
-
-    fn get(&self, ordinal: usize) -> Option<u32> {
-        match self {
-            Self::Empty => None,
-            Self::Image { first, last } => {
-                let index = first.checked_add(u32::try_from(ordinal).ok()?)?;
-                (index <= *last).then_some(index)
-            }
-            Self::Selected(indices) => indices.get(ordinal).copied(),
-        }
-    }
-}
-
-impl<F> Code<F> {
-    fn candidate_index(&self, candidate: &Candidate) -> Result<u32, Refusal> {
-        if !std::ptr::eq(candidate.image.as_ptr(), Arc::as_ptr(&self.image)) {
-            return Err(Refusal::NoEntry);
-        }
-        u32::try_from(candidate.index).map_err(|_| Refusal::Capacity)
-    }
-
-    /// Bind the installer-selected rows to this realization before activation.
-    /// Several distinct routes can use one executable with different bindings.
-    pub fn register<'a>(
-        &self,
-        candidates: impl IntoIterator<Item = &'a Candidate>,
-    ) -> Result<Registered<F>, Refusal> {
-        let indices = candidates.into_iter().map(|c| self.candidate_index(c));
-        Ok(Registered {
-            code: self.clone(),
-            order: RegistrationOrder::new(indices)?,
-        })
-    }
-}
-
-impl<F> Registered<F> {
-    /// Compare this launch's observed selection with the release's canonical
-    /// order. Even a sparse canonical selection shares its index array. On a
-    /// difference, retain exactly the launch's selected ordinals.
-    pub fn rebind<'a>(
-        &self,
-        candidates: impl IntoIterator<Item = &'a Candidate>,
-    ) -> Result<Self, Refusal> {
-        let mut selected = candidates.into_iter().map(|c| self.code.candidate_index(c));
-        let mut matched = 0;
-        let order = loop {
-            let observed = selected.next().transpose()?;
-            if self.order.get(matched) != observed {
-                let prefix = (0..matched).map(|at| Ok(self.order.get(at).unwrap()));
-                break RegistrationOrder::new(prefix.chain(observed.map(Ok)).chain(selected))?;
-            }
-            if observed.is_none() {
-                break self.order.clone();
-            }
-            matched += 1;
-        };
-        Ok(Self {
-            code: self.code.clone(),
-            order,
-        })
-    }
-}
-
-impl<F: Signature> Slot<F> {
-    pub(super) fn new(shared: Arc<Shared>) -> Self {
-        Self {
-            lease: Lease::new(shared),
-            callable: PhantomData,
-        }
-    }
-
-    pub fn version(&self) -> u64 {
-        self.lease.0.version()
-    }
-
-    /// Publish a complete installation and issue dispatch permission for exactly
-    /// the version selected under the activation lock.
-    pub fn activate_checkout(
-        &self,
-        expected: u64,
-        registration: &Registered<F>,
-    ) -> Result<Checkout, Stop> {
-        let version = self.activate(expected, registration.code.clone())?;
-        Ok(Checkout {
-            lease: self.lease.clone(),
-            version,
-            order: registration.order.clone(),
-        })
-    }
-
-    /// Store `code` when the slot is at version `expected`, and return the new version.
-    /// It waits for no call, worker or unit that still uses the old code.
-    pub fn activate(&self, expected: u64, code: Code<F>) -> Result<u64, Stop> {
-        self.lease
-            .0
-            .activate(expected, Some(code.image), code.entry, None)
-    }
-}
-
 /// Dispatch permission for one activation. Its holder can neither replace the
 /// slot nor use bindings from a previous activation of the same image.
 #[derive(Clone)]
 pub struct Checkout {
     lease: Lease,
     version: u64,
-    order: RegistrationOrder,
 }
 
 impl Checkout {
@@ -412,7 +262,6 @@ impl BindingPublication {
         Ok(Checkout {
             lease: self.lease.clone(),
             version,
-            order: RegistrationOrder::Empty,
         })
     }
 }
@@ -446,11 +295,6 @@ impl RawSlot {
         self.lease
             .0
             .activate(expected, code.image.clone(), code.entry, None)
-    }
-
-    /// Check whether this slot belongs to `loader`'s pool.
-    pub fn same_pool(&self, loader: &super::Loader) -> bool {
-        Arc::ptr_eq(&self.lease.0.shared, &loader.0)
     }
 }
 
@@ -638,121 +482,18 @@ impl Worker {
         kept
     }
 
-    /// Call `with` on the slot's current entry, or return `None` for an empty slot. A
-    /// hit reads the slot's version and writes nothing another thread reads.
-    pub fn dispatch<F: Signature, R>(
-        &mut self,
-        slot: &Slot<F>,
-        with: impl FnOnce(F) -> R,
-    ) -> Option<R> {
-        self.with_borrow(&slot.lease.0, |entry, _, _, _| {
-            // SAFETY: the slot admits only F and the worker pins its generation through with.
-            with(unsafe { std::mem::transmute_copy(&entry) })
-        })
-    }
-
-    /// Call a registration selected from the slot's installation. A replacement
-    /// cannot pair an ordinal resolved in the old directory with text in the new one.
-    pub fn dispatch_entry<F: Signature, R>(
-        &mut self,
-        checkout: &Checkout,
-        ordinal: usize,
-        selection: &EntryIndex<F>,
-        with: impl FnOnce(F) -> R,
-    ) -> Result<Option<R>, Refusal> {
-        const { assert!(size_of::<F>() == size_of::<usize>()) };
-        self.with_registration(checkout, ordinal, |image, index| {
-            let candidate = selection.candidate();
-            if !std::ptr::eq(image, candidate.image.as_ptr()) || index != candidate.index {
-                return Err(Refusal::NoEntry);
-            }
-            let (entry, _) = image.addresses(index);
-            // SAFETY: resolve checked F on this installation, pinned through the call.
-            Ok(with(unsafe { std::mem::transmute_copy(&entry) }))
-        })
-    }
-
-    /// Invoke the entry selected at this checkout's registration ordinal. The caller
-    /// needs only the expected callable type, including its waits effect.
-    pub fn dispatch_registered<F: Signature, R>(
-        &mut self,
-        checkout: &Checkout,
-        ordinal: usize,
-        with: impl FnOnce(F) -> R,
-    ) -> Result<Option<R>, Refusal> {
-        const { assert!(size_of::<F>() == size_of::<usize>()) };
-        self.with_registration(checkout, ordinal, |image, index| {
-            let (digest, waits) = match &image.entries {
-                super::ImageEntries::Native { entries, .. } => {
-                    let row = &entries[index];
-                    (row.signature, row.waits)
-                }
-                super::ImageEntries::Prelinked(entries) => {
-                    (entries[index].signature, entries[index].waits)
-                }
-            };
-            if (digest, waits) != (F::DIGEST, F::WAITS) {
-                return Err(Refusal::NoEntry);
-            }
-            let (entry, _) = image.addresses(index);
-            // SAFETY: the selected row has F's checked signature. Its worker pin
-            // covers execution and failure cleanup, including concurrent replacement.
-            Ok(with(unsafe { std::mem::transmute_copy(&entry) }))
-        })
-    }
-
     /// Keep the generation current at entry pinned through the whole invocation.
     pub fn with_checkout<R>(
         &mut self,
         checkout: &Checkout,
         invoke: impl FnOnce() -> R,
     ) -> Result<Option<R>, Refusal> {
-        self.with_image(checkout, |_| Ok(invoke()))
-    }
-
-    fn with_registration<R>(
-        &mut self,
-        checkout: &Checkout,
-        ordinal: usize,
-        with: impl FnOnce(&Image, usize) -> Result<R, Refusal>,
-    ) -> Result<Option<R>, Refusal> {
-        self.with_image(checkout, |image| {
-            let index = checkout.order.get(ordinal).ok_or(Refusal::NoEntry)?;
-            with(image, index as usize)
-        })
-    }
-
-    fn with_image<R>(
-        &mut self,
-        checkout: &Checkout,
-        with: impl FnOnce(&Image) -> Result<R, Refusal>,
-    ) -> Result<Option<R>, Refusal> {
         if !Arc::ptr_eq(&self.shared, &checkout.lease.0.shared) {
             return Err(Refusal::NotAdmitted);
         }
-        self.with_borrow(&checkout.lease.0, |_, version, worker, token| {
-            if version != checkout.version {
-                return Err(Refusal::NoEntry);
-            }
-            let image = match &token.kind {
-                BorrowKind::Row(at) => worker.rows[*at]
-                    .as_ref()
-                    .and_then(|row| row.code.0.as_deref()),
-                BorrowKind::Owned(image) => image.as_deref(),
-                BorrowKind::Promoted => None,
-            }
-            .ok_or(Refusal::NoEntry)?;
-            with(image)
-        })
-        .transpose()
-    }
-
-    fn with_borrow<R>(
-        &mut self,
-        cell: &Arc<Cell>,
-        with: impl FnOnce(usize, u64, &Self, &BorrowToken) -> R,
-    ) -> Option<R> {
-        let (entry, version, token) = self.begin_cell(cell)?;
+        let Some((_, version, token)) = self.begin_cell(&checkout.lease.0) else {
+            return Ok(None);
+        };
         struct Guard<'a> {
             worker: &'a mut Worker,
             token: Option<BorrowToken>,
@@ -764,16 +505,14 @@ impl Worker {
                 }
             }
         }
-        let guard = Guard {
+        let _guard = Guard {
             worker: self,
             token: Some(token),
         };
-        Some(with(
-            entry,
-            version,
-            guard.worker,
-            guard.token.as_ref().unwrap(),
-        ))
+        if version != checkout.version {
+            return Err(Refusal::NoEntry);
+        }
+        Ok(Some(invoke()))
     }
 
     /// Release idle pins before sleeping. A slot can retire after the worker
@@ -793,7 +532,8 @@ impl Worker {
         }
     }
 
-    pub fn active_borrows(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn active_borrows(&self) -> u32 {
         self.rows
             .iter()
             .filter_map(|s| s.as_ref())
