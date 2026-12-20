@@ -26,6 +26,9 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_ticket_peer.c" -lssl -lcrypto -
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_tickets.c" capabilities.o kernel.o core.o platform.o -pthread \
     -Wl,-z,noexecstack,--wrap=hirsel_core_host_clock_gettime -o tls_tickets
 "${runner[@]}" ./tls_tickets
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/exchange.c" capabilities.o kernel.o core.o platform.o -pthread \
+    -Wl,-z,noexecstack,--wrap=hirsel_core_host_getrandom -o exchange
+"${runner[@]}" ./exchange
 jq -er '.testGroups[0] | .privateSeed + .publicKey + .tests[0].sig' \
     "$here/../../../core/core/tests/vectors/mldsa65/mldsa_65_sign_seed_test.json" | xxd -r -p > mldsa.vector
 cp "$here/../../../core/core/tests/vectors/mlkem/keygen.bin" mlkem.vector
