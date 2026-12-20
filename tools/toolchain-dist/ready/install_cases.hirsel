@@ -1,0 +1,442 @@
+fn dist(g: Gate, words: List[String], code: u8) -> Result[String, String] waits {
+    let mut command: List[String] = ["dist"]
+    for word in words {
+        list.push(mut command, clone(word))
+    }
+    run(g, "sdk", command, code)
+}
+
+fn accept(g: Gate, words: List[String], expected: String) -> Result[(), String] waits {
+    let actual = dist(g, words, 0)?
+    check(actual == expected, "expected \(expected), got \(actual)")
+}
+
+fn reject(g: Gate, words: List[String], why: String) -> Result[(), String] waits {
+    let err = dist(g, words, 1)?
+    check(string.contains(err, why), "expected \(why), got \(err)")
+}
+
+fn stage_candidate(
+    g: Gate,
+    root: String,
+    tag: String,
+    id: String,
+    payload: String,
+) -> Result[(), String] waits {
+    put(g, "staged/candidate.json", payload)?
+    let cmd: List[String] = [clone(tag)]
+    check(run_at(g, "staged", "signer", cmd, 0)? == id, "wrong candidate ID")?
+    check(
+        read(g, "staged/grants.json")? == read(g, "staged/catalog/keys.json")?,
+        "wrong candidate keys",
+    )?
+    let record = "staged/catalog/tags/\(tag).json"
+    check(
+        read(g, record)? == read(g, "staged/catalog/records/\(id).json")?,
+        "wrong signed candidate",
+    )?
+    let body = run(
+        g,
+        "release",
+        [
+            "verify-record", "\(root)/staged/root.pub", "\(root)/staged/grants.json",
+            clone(tag),
+            clone(id), "\(root)/\(record)",
+        ],
+        0,
+    )?
+    check(body == payload, "wrong candidate payload")?
+    let again = run_at(g, "staged", "signer", cmd, 1)?
+    check(string.contains(again, "cannot create candidate catalog"), again)?
+    put(g, "refused/candidate.json", edit(payload, "/schema", "2")?)?
+    let refused = run_at(g, "refused", "signer", cmd, 1)?
+    check(string.contains(refused, "only schema 3 can be signed"), refused)?
+    absent(g, "refused/catalog")?
+    absent(g, "refused/root.pub")
+}
+
+fn tamper(
+    g: Gate,
+    verify: List[String],
+    record: String,
+    sums: String,
+    payload: String,
+) -> Result[(), String] waits {
+    let original = text(g, record)?
+    let mut signature: Bytes = []
+    list.fill(mut signature, 64, 0)
+    put(g, record, edit(original, "/signature", quoted(std.base64.encode_string(signature)))?)?
+    reject(g, verify, "invalid release record")?
+    put(g, record, original)?
+    let inventory = read(g, sums)?
+    put(g, sums, "changed")?
+    reject(g, verify, "checksum inventory")?
+    check(std.sha256.hex(inventory) == field(payload, "/sums_sha256")?, "wrong inventory digest")?
+    write(g, sums, inventory)?
+    for entry in items(part(payload, "/hosts")?)? {
+        let name = field(entry, "/name")?
+        let mut bytes1 = read(g, name)?
+        check(std.sha256.hex(bytes1) == field(entry, "/sha256")?, "wrong digest \(name)")?
+        check("\(list.len(bytes1))" == field(entry, "/size")?, "wrong size \(name)")?
+        let saved = bytes1[0]
+        bytes1[0] = 0
+        write(g, name, bytes1)?
+        reject(g, verify, "archive differs")?
+        bytes1[0] = saved
+        write(g, name, bytes1)?
+    }
+    Ok(())
+}
+
+type Generation {
+    tag: String,
+    mirror: String,
+    archive: String,
+    hash: String,
+    id: String,
+    path: String,
+}
+
+fn signed(g: Gate, root: String, anchor: String, i: u64) -> Result[Generation, String] waits {
+    let tag = "v1.0.\(i)"
+    let mut commit = ""
+    std.string.push_repeat(mut commit, "\(i)", 40)
+    let version = if i == 4 {
+        1u64
+    } else {
+        i
+    }
+    let candidate = read(g, "candidate-\(version)")?
+    let targets: List[
+        (String, String),
+    ] = [(X86, "linux_x86_64"), (ARM, "linux_arm64"), ("aarch64-apple-darwin", "darwin_arm64")]
+    for (target, suffix) in targets {
+        install_tree(g, target, tag, commit, "libhirsel_rt_\(suffix).a", candidate)?
+    }
+    let mirror = "catalog-\(tag)"
+    let archive = "hirsel-\(tag)-\(X86).tar.gz"
+    let hash = std.sha256.hex(read(g, archive)?)
+    let mut publish: List[
+        String,
+    ] = [
+        "publish",
+        clone(anchor),
+        "keys/keys.json",
+        "keys/record.der",
+        clone(tag),
+        clone(commit),
+        "1766000000",
+        clone(mirror),
+    ]
+    if i == 1 {
+        publish[3] = "wrong/record.der"
+        reject(g, publish, "unauthorized record")?
+        absent(g, mirror)?
+        publish[3] = "keys/record.der"
+        approval_cases(g, tag, commit)?
+    }
+    accept(g, publish, "published")?
+    let record = "\(mirror)/tags/\(tag).json"
+    let payload = string.from_utf8(b64_payload(text(g, record)?)?) ?=> |_| "invalid signed payload"
+    let id = std.sha256.hex(string.as_bytes(payload))
+    let inspection = run(
+        g,
+        "release",
+        [
+            "inspect-record", "\(root)/root.bin", "\(root)/keys/keys.json",
+            clone(tag), "\(root)/\(record)",
+        ],
+        0,
+    )?
+    check(field(inspection, "/record_sha256")? == id, "wrong release ID")?
+    let verify: List[
+        String,
+    ] = ["verify-release", clone(anchor), clone(mirror), clone(tag), clone(commit)]
+    accept(g, verify, "verified \(id)")?
+    for (target, _) in targets {
+        accept(
+            g,
+            [
+                "verify-catalog",
+                clone(anchor),
+                clone(mirror),
+                clone(tag),
+                clone(target),
+            ], "verified \(id)",
+        )?
+    }
+    if i == 1 {
+        stage_candidate(g, root, tag, id, payload)?
+        tamper(g, verify, record, "\(mirror)/SHA256SUMS", payload)?
+    }
+    let path = "toolchains/\(tag)/\(X86)/\(hash)"
+    Ok(Generation(
+        tag: take tag,
+        mirror: take mirror,
+        archive: take archive,
+        hash: take hash,
+        id: take id,
+        path: take path,
+    ))
+}
+
+fn action(gen: Generation, anchor: String, verb: String, arg: String) -> List[String] {
+    let mut cmd: List[
+        String,
+    ] = [clone(verb), clone(anchor), clone(gen.mirror), clone(gen.tag), X86, "home"]
+    if arg != "" {
+        list.push(mut cmd, clone(arg))
+    }
+    take cmd
+}
+
+fn download(
+    g: Gate,
+    root: String,
+    anchor: String,
+    gen: Generation,
+    source: String,
+    why: String,
+) -> Result[(), String] waits {
+    let command: List[
+        String,
+    ] = [
+        "launcher",
+        "run", "\(root)/mirror",
+        "--",
+        clone(anchor),
+        clone(gen.mirror),
+        clone(gen.tag),
+        X86,
+        "home",
+        clone(source),
+    ]
+    if why == "" {
+        let reply = run(g, "launcher", command, 0)?
+        return check(reply == "installed \(gen.id)", "unexpected mirror result: \(reply)")
+    }
+    let err = run(g, "launcher", command, 1)?
+    check(string.contains(err, why), "expected mirror refusal \(why), got \(err)")?
+    absent(g, "home/\(gen.path)")?
+    absent(g, "home/.install/default.json")
+}
+
+fn mirror_cases(
+    g: Gate,
+    root: String,
+    anchor: String,
+    gen: Generation,
+) -> Result[(), String] waits {
+    let mut archive = read(g, gen.archive)?
+    let size = list.len(archive)
+    let saved = archive[size - 1]
+    archive[size - 1] = saved ^ 1
+    write(g, "tampered", archive)?
+    reject(g, action(gen, anchor, "install", "tampered"), "archive differs from signed release")?
+    absent(g, "home/.install")?
+    let _ = run(g, "ln", ["-s", "home", "redirect"], 0)?
+    let mut redirected = action(gen, anchor, "install", gen.archive)
+    redirected[5] = "redirect"
+    reject(g, redirected, "cannot open manager")?
+    absent(g, "home/.install")?
+    host.mkdir(g.work, "assets") ?=> |_| "cannot create assets"
+    download(g, root, anchor, gen, "https://other@github.com/bytes", "invalid HTTPS mirror")?
+    absent(g, "home/.install")?
+    download(g, root, anchor, gen, "assets", "missing release archive")?
+    write(g, "assets/\(gen.archive)", archive)?
+    download(g, root, anchor, gen, "assets", "checksum mismatch")?
+    archive[size - 1] = saved
+    write(g, "assets/\(gen.archive)", archive)?
+    let partial = "home/.install/partial-\(gen.hash)-\(size)"
+    absent(g, partial)?
+    check(size >= 384, "archive too short for resume")?
+    let prefix = list.slice(archive, 0, 384)
+    write(g, "prefix", prefix)?
+    let _ = run(g, "ln", ["-s", "\(root)/prefix", clone(partial)], 0)?
+    download(g, root, anchor, gen, "assets", "partial")?
+    host.remove(g.work, partial) ?=> |_| "cannot remove symlink"
+    let _ = run(g, "ln", ["prefix", clone(partial)], 0)?
+    let mut lock = host.open(g.work, partial, Read) ?=> |_| "cannot open partial"
+    check(host.try_lock(mut lock) ?=> |_| "cannot lock partial", "partial already locked")?
+    download(g, root, anchor, gen, "assets", "busy")?
+    drop(take lock)
+    download(g, root, anchor, gen, "assets", "")?
+    absent(g, partial)?
+    check(read(g, "prefix")? == prefix, "resume changed linked prefix")
+}
+
+fn install_one(
+    g: Gate,
+    root: String,
+    anchor: String,
+    gen: Generation,
+    i: u64,
+) -> Result[(), String] waits {
+    let mut zero = ""
+    std.string.push_repeat(mut zero, "0", 64)
+    reject(g, action(gen, zero, "install", gen.archive), "invalid release authorization")?
+    let install = action(gen, anchor, "install", gen.archive)
+    let dir = "home/\(gen.path)"
+    if i == 4 {
+        reject(g, install, "candidate version mismatch")?
+        absent(g, "home/.install/staging-generation")?
+        absent(g, dir)?
+        return absent(g, "home/toolchains/\(gen.tag)/\(X86)/staging-generation")
+    }
+    if i == 1 {
+        mirror_cases(g, root, anchor, gen)?
+    } else {
+        accept(g, install, "installed \(gen.id)")?
+    }
+    let alias = "\(dir)/bin/alias"
+    check(run(g, "readlink", [clone(alias)], 0)? == "../hirsel", "broken installed alias")?
+    check(run(g, "stat", ["-Lc%a", clone(alias)], 0)? == "500", "wrong executable mode")?
+    check(
+        run_at(g, dir, "env", ["bin/alias", clone(gen.tag)], 0)? == gen.tag,
+        "wrong installed program",
+    )?
+    accept(g, install, "installed \(gen.id)")?
+    stdout.write(g.out, "installed \(gen.id)\n") ?=> |_| "cannot report installation"
+    Ok(())
+}
+
+fn selected(g: Gate, gen: Generation) -> Result[(), String] waits {
+    let path = run(g, "readlink", ["home/current"], 0)?
+    check(path == gen.path, "unexpected current link \(path)")?
+    let version = run(g, "env", ["home/current/hirsel", "--version"], 0)?
+    check(
+        version
+            == "hirsel \(string.slice(gen.tag, 1, string.byte_len(gen.tag)))", "unexpected version \(version)",
+    )
+}
+
+fn heads(g: Gate, gen: Generation, previous: String) -> Result[(), String] waits {
+    let prior = if previous == "" {
+        "null"
+    } else {
+        quoted(previous)
+    }
+    same_json(
+        text(g, "home/.install/default.json")?, "{\"record\":\"\(gen.id)\",\"previous\":\(prior)}",
+    )
+}
+
+fn activate(
+    g: Gate,
+    anchor: String,
+    one: Generation,
+    three: Generation,
+) -> Result[(), String] waits {
+    let mut lookup: List[
+        String,
+    ] = ["resolve-tagged", clone(anchor), clone(one.mirror), "1.0.1", X86, "home", "1766000000"]
+    let tagged = "\(one.mirror)/tags/\(one.tag).json"
+    host.rename(g.work, tagged, "original.json") ?=> |_| "cannot move tag"
+    accept(g, lookup, "\(one.tag) \(one.id)")?
+    host.rename(g.work, "original.json", tagged) ?=> |_| "cannot restore tag"
+    lookup[2] = clone(three.mirror)
+    lookup[3] = "1.0.1-pre"
+    reject(g, lookup, "expected a version core")?
+    lookup[2] = clone(one.mirror)
+    lookup[3] = "1.0.1"
+    let cached = "home/.install/record-\(one.id).json"
+    let saved = read(g, cached)?
+    write(g, cached, read(g, "\(three.mirror)/tags/\(three.tag).json")?)?
+    reject(g, lookup, "integrity_failure: cached release record \(one.id) changed")?
+    write(g, cached, saved)?
+    let select = action(one, anchor, "activate", "-")
+    put(g, "home/current", "occupied\n")?
+    reject(g, select, "occupied manager path")?
+    absent(g, "home/.install/default.json")?
+    check(text(g, "home/current")? == "occupied\n", "overwrote manager path")?
+    for status in ["activated", "already active"] {
+        host.remove(g.work, "home/current") ?=> |_| "cannot remove current"
+        accept(g, select, "\(status) \(one.id)")?
+        selected(g, one)?
+    }
+    heads(g, one, "")
+}
+
+fn rollback(
+    g: Gate,
+    anchor: String,
+    one: Generation,
+    two: Generation,
+    three: Generation,
+) -> Result[(), String] waits {
+    reject(g, action(two, anchor, "activate", three.id), "default changed")?
+    selected(g, one)?
+    absent(g, "home/.current-next")?
+    accept(g, action(two, anchor, "activate", one.id), "activated \(two.id)")?
+    selected(g, two)?
+    let undo = action(one, anchor, "rollback", two.id)
+    let alias = "home/\(one.path)/bin/alias"
+    let _ = run(g, "ln", ["-sfn", "../runtime/helper", clone(alias)], 0)?
+    reject(g, undo, "inventory changed")?
+    heads(g, two, one.id)?
+    let _ = run(g, "ln", ["-sfn", "../hirsel", clone(alias)], 0)?
+    for (mode, why) in [("400", "invalid hirsel"), ("700", "changed executable permissions")] {
+        let _ = run(g, "chmod", [clone(mode), clone(alias)], 0)?
+        reject(g, undo, why)?
+        heads(g, two, one.id)?
+        selected(g, two)?
+    }
+    let _ = run(g, "chmod", ["500", clone(alias)], 0)?
+    accept(g, undo, "activated \(one.id)")?
+    heads(g, one, two.id)?
+    selected(g, one)?
+    accept(g, action(one, anchor, "gc", ""), "retained default")?
+    accept(g, action(two, anchor, "gc", ""), "retained previous")?
+    let collect = action(three, anchor, "gc", "")
+    let mut lease = host.open(g.work, "home/.install/lease-\(three.hash)", Read)
+        ?=> |_| "missing lease"
+    check(host.try_lock_shared(mut lease) ?=> |_| "cannot lease", "lease busy")?
+    accept(g, collect, "retained leased")?
+    let _ = host.open_dir(g.work, "home/\(three.path)") ?=> |_| "collected leased generation"
+    drop(take lease)
+    accept(g, collect, "collected \(three.id)")?
+    absent(g, "home/\(three.path)")?
+    for path in [clone(one.path), clone(two.path)] {
+        let _ = host.open_dir(g.work, "home/\(path)") ?=> |_| "lost retained generation"
+    }
+    Ok(())
+}
+
+fn install_cases(g: Gate, root: String) -> Result[(), String] waits {
+    host.mkdir(g.work, "home") ?=> |_| "cannot create home"
+    let anchor = dist(g, ["test-keys", "keys", "stable"], 0)?
+    let _ = dist(g, ["test-keys", "wrong", "stable"], 0)?
+    write(g, "root.bin", std.hex.decode_string(anchor) ?=> |_| "invalid root")?
+    let mut generations: List[Generation] = []
+    for i in 1u64 .. 5 {
+        let gen = signed(g, root, anchor, i)?
+        install_one(g, root, anchor, gen, i)?
+        list.push(mut generations, take gen)
+        if i == 3 {
+            activate(g, anchor, generations[0], generations[2])?
+        }
+    }
+    rollback(g, anchor, generations[0], generations[1], generations[2])?
+    stdout.write(g.out, "pass signed install, activation, rollback and leased GC\n")
+        ?=> |_| "cannot report installer result"
+    Ok(())
+}
+
+pub fn install_test(
+    a: Args,
+    t: Tasks,
+    cli: Exec,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(root) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let g = Gate(tasks: t, cli: cli, work: work, out: out, script: "", path: "")
+    if let Error(why) = install_cases(g, root) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

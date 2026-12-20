@@ -8,7 +8,7 @@ tsc=$(realpath "$(command -v "${TSC:-tsc}")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 node tools/sdk-dist/release.test.mjs "$(dirname "$cli")/hirsel-release"
-tools/sdk-dist/install.test.sh "$cli"
+tools/sdk-dist/test.sh --install "$cli"
 cp -R tools/sdk-dist/http "$work"
 cp -R tools/tests/native_compute/fixtures/digest "$work"
 git archive c72bf05a4d3160883f84764a3f956083db8460ed \

@@ -1,6 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HIRSEL=${HIRSEL:-hirsel}
+export HIRSEL
+HIRSEL=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
+install_test() (
+    umask 077
+    cli=$(realpath "${1:?expected hirsel-sdk-dist}")
+    kit=$(dirname "$cli")
+    sdk=$(realpath "$(dirname "$0")")
+    runtimes=${3:+$(realpath "$3")}
+    scratch=
+    if [[ -z ${2:-} ]]; then scratch=$(mktemp -d); fi
+    cd "${2:-$scratch}"
+    test -z "$(ls -A)"
+    trap 'rm -f keys/record.der wrong/record.der; if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
+    (cd "$sdk" && "$HIRSEL" config export host-inventory-v1.hcfg --json) >inventory.json
+    cp -R "$sdk/../toolchain-dist/ready" ready
+    for i in 1 2 3; do
+        clang-21 -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
+    done
+    for pair in linux_x86_64:x86_64-unknown-linux-gnu linux_arm64:aarch64-unknown-linux-gnu darwin_arm64:aarch64-apple-darwin; do
+        archive=libhirsel_rt_${pair%:*}.a
+        if [[ -n $runtimes ]]; then cp "$runtimes/$archive" .
+        else printf %s "${pair#*:}" >"$archive"; fi
+    done
+    install -m500 "$cli" sdk
+    install -m500 "$kit/hirsel-candidate" signer
+    install -m500 "$kit/hirsel-install-mirror" mirror
+    pins=()
+    for tool in "$PWD/sdk" "$kit/hirsel-release" "$PWD/signer" "$HIRSEL" /usr/bin/{chmod,ln,readlink,stat,env}; do
+        hash=$(sha256sum <"$tool")
+        pins+=("$tool" "${hash%% *}")
+    done
+    "$HIRSEL" build ready --frozen --entry local/ready_cut@1/main/install_profiles --dir . --grant Stderr -o profiles
+    ./profiles "$PWD" "${pins[@]}"
+    grant=$(cat grant)
+    "$HIRSEL" build ready --frozen --entry local/ready_cut@1/main/install_test --dir . --grant Tasks \
+        --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
+    ./check "--hirsel-exec=$grant" "$PWD"
+)
+if [[ ${1:-} == --install ]]; then
+    shift
+    install_test "$@"
+    exit
+fi
 sdk=$(realpath -m "${1:?expected a fresh build directory}")
 tools/sdk-dist/build.sh "$sdk"
 # Simulated filesystem laws use the compiler test runtime.
@@ -22,6 +64,6 @@ for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \
     sdk_describe/{rust_kernel_publication,sdk_publication,swift_package_publication}; do
     grep -Fq "pass executed local/sdk_dist@1/$law " "$sdk/laws.log"
 done
-tools/sdk-dist/install.test.sh "$sdk/hirsel-sdk-dist"
+install_test "$sdk/hirsel-sdk-dist"
 if [[ -z ${HIRSEL_CONFIG_PROJECTIONS:-} ]]; then python3 -B tools/lib/hcfg.py; fi
 HIRSEL_RELEASE_TOOL="$sdk/hirsel-release" python3 -B tools/toolchain-dist/fixtures/verification.py --catalog
