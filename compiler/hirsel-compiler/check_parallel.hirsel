@@ -1,0 +1,1796 @@
+// Multi-core parallel function body type checking and move checking via
+// HIRSEL_UNITS_V01 (`native.par_map`).
+//
+// Each worker clones `Ctx` into its private bump arena, checks its assigned
+// slice of concrete functions in ascending index order, runs `moves` right
+// inside the worker on the complete final round, and streams compact per-body
+// deltas into its output buffer. The main thread merges all worker buffers in
+// strict `0 .. len(m.functions)` order, re-interning new types, literals, and
+// generic requests in exact canonical order so `Checked` and all emitted native
+// binaries are 100% bit-exact with single-core execution.
+
+const PAR_CHECK_MIN_JOBS: u64 = 128
+
+const PAR_CHECK_BLOCK: u64 = 64
+
+fn par_rd_u8(buf: Bytes, mut pos: u64, mut ok: bool) -> u8 {
+    if pos >= list.len(buf) {
+        ok = false
+        return 0u8
+    }
+    let v = buf[pos]
+    pos += 1
+    v
+}
+
+fn par_rd_bool(buf: Bytes, mut pos: u64, mut ok: bool) -> bool {
+    par_rd_u8(buf, mut pos, mut ok) != 0u8
+}
+
+fn par_rd_u32(buf: Bytes, mut pos: u64, mut ok: bool) -> u32 {
+    if pos + 4 > list.len(buf) {
+        ok = false
+        return 0u32
+    }
+    let v = ir.word_le::[u32](buf, pos)
+    pos += 4
+    v
+}
+
+fn par_rd_u64(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
+    if pos + 8 > list.len(buf) {
+        ok = false
+        return 0u64
+    }
+    let v = ir.word_le::[u64](buf, pos)
+    pos += 8
+    v
+}
+
+fn par_rd_bytes(buf: Bytes, mut pos: u64, mut ok: bool) -> Bytes {
+    let n = par_rd_u64(buf, mut pos, mut ok)
+    if !ok || pos + n > list.len(buf) {
+        ok = false
+        return ir.empty_list()
+    }
+    let out = ir.dup(ir.slice_list(buf, pos, pos + n))
+    pos += n
+    take out
+}
+
+fn par_rd_str(buf: Bytes, mut pos: u64, mut ok: bool) -> String {
+    let raw = par_rd_bytes(buf, mut pos, mut ok)
+    if !ok {
+        return ir.empty_text()
+    }
+    match ir.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => {
+            ok = false
+            ir.empty_text()
+        }
+    }
+}
+
+fn par_put_bytes(mut buf: Bytes, bs: Bytes) {
+    put_u64(mut buf, list.len(bs))
+    ir.extend(mut buf, bs)
+}
+
+fn par_put_span(mut buf: Bytes, s: source.lex.Span) {
+    put_u32(mut buf, s.start)
+    put_u32(mut buf, s.len)
+}
+
+fn par_rd_span(buf: Bytes, mut pos: u64, mut ok: bool) -> source.lex.Span {
+    let start = par_rd_u32(buf, mut pos, mut ok)
+    let len = par_rd_u32(buf, mut pos, mut ok)
+    source.lex.Span(start: start, len: len)
+}
+
+fn par_put_opt_str(mut buf: Bytes, s: Option[String]) {
+    match view s {
+        Some(t) => {
+            put_u8(mut buf, 1u8)
+            put_str(mut buf, t)
+        }
+        None => put_u8(mut buf, 0u8),
+    }
+}
+
+fn par_rd_opt_str(buf: Bytes, mut pos: u64, mut ok: bool) -> Option[String] {
+    if par_rd_u8(buf, mut pos, mut ok) == 0u8 {
+        None
+    } else {
+        Some(par_rd_str(buf, mut pos, mut ok))
+    }
+}
+
+fn par_put_refusal(mut buf: Bytes, r: Refusal) {
+    par_put_span(mut buf, r.span)
+    put_str(mut buf, r.message)
+    put_u32(mut buf, ir.narrow(list.len(r.detail.rows)))
+    for row in view r.detail.rows {
+        let f = view row.finding
+        put_str(mut buf, f.rule)
+        par_put_span(mut buf, f.at)
+        put_str(mut buf, f.message)
+        par_put_opt_str(mut buf, f.declared)
+        par_put_opt_str(mut buf, f.required)
+        put_u32(mut buf, ir.narrow(list.len(f.related)))
+        for (role, sp) in view f.related {
+            let tag: u8 = match role {
+                DefinitionSite => 0u8,
+                QualifierSite => 1u8,
+                MoveSite => 2u8,
+            }
+            put_u8(mut buf, tag)
+            par_put_span(mut buf, sp)
+        }
+        put_u32(mut buf, ir.narrow(list.len(row.missing)))
+        for ms in view row.missing {
+            put_str(mut buf, ms)
+        }
+        put_u32(mut buf, ir.narrow(list.len(row.edits)))
+        for ed in view row.edits {
+            let ktag: u8 = match ed.kind {
+                SafeEdit => 0u8,
+                SuggestedEdit => 1u8,
+                PlaceholderEdit => 2u8,
+            }
+            put_u8(mut buf, ktag)
+            put_u64(mut buf, ed.start)
+            put_u64(mut buf, ed.end)
+            put_str(mut buf, ed.text)
+        }
+        match row.closing {
+            Some(x) => {
+                put_u8(mut buf, 1u8)
+                put_u64(mut buf, x)
+            }
+            None => put_u8(mut buf, 0u8),
+        }
+    }
+}
+
+fn par_rd_refusal(buf: Bytes, mut pos: u64, mut ok: bool) -> Refusal {
+    let sp = par_rd_span(buf, mut pos, mut ok)
+    let msg = par_rd_str(buf, mut pos, mut ok)
+    let nrows: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    let mut rows: List[FindingRow] = list.with_capacity(nrows)
+    for _ in 0u64 .. nrows {
+        let rule = par_rd_str(buf, mut pos, mut ok)
+        let at = par_rd_span(buf, mut pos, mut ok)
+        let fmsg = par_rd_str(buf, mut pos, mut ok)
+        let declared = par_rd_opt_str(buf, mut pos, mut ok)
+        let required = par_rd_opt_str(buf, mut pos, mut ok)
+        let nrel: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut related: List[(SiteRole, source.lex.Span)] = list.with_capacity(nrel)
+        for _ in 0u64 .. nrel {
+            let rtag = par_rd_u8(buf, mut pos, mut ok)
+            let role: SiteRole = if rtag == 0u8 {
+                DefinitionSite
+            } else if rtag == 1u8 {
+                QualifierSite
+            } else {
+                MoveSite
+            }
+            ir.push(mut related, (role, par_rd_span(buf, mut pos, mut ok)))
+        }
+        let nmiss: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut missing: List[String] = list.with_capacity(nmiss)
+        for _ in 0u64 .. nmiss {
+            ir.push(mut missing, par_rd_str(buf, mut pos, mut ok))
+        }
+        let ned: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut edits: List[Repair] = list.with_capacity(ned)
+        for _ in 0u64 .. ned {
+            let ktag = par_rd_u8(buf, mut pos, mut ok)
+            let kind: RepairKind = if ktag == 0u8 {
+                SafeEdit
+            } else if ktag == 1u8 {
+                SuggestedEdit
+            } else {
+                PlaceholderEdit
+            }
+            let start = par_rd_u64(buf, mut pos, mut ok)
+            let end = par_rd_u64(buf, mut pos, mut ok)
+            let text = par_rd_str(buf, mut pos, mut ok)
+            ir.push(mut edits, Repair(kind: kind, start: start, end: end, text: take text))
+        }
+        let closing = if par_rd_u8(buf, mut pos, mut ok) == 0u8 {
+            None
+        } else {
+            Some(par_rd_u64(buf, mut pos, mut ok))
+        }
+        ir.push(
+            mut rows,
+            FindingRow(
+                finding: Finding(
+                    rule: take rule,
+                    at: at,
+                    message: take fmsg,
+                    declared: take declared,
+                    required: take required,
+                    related: take related,
+                ),
+                missing: take missing,
+                edits: take edits,
+                closing: closing,
+            ),
+        )
+    }
+    Refusal(span: sp, message: take msg, detail: FindingDetail(rows: take rows))
+}
+
+fn par_put_type_row(mut buf: Bytes, row: types.TypeRow) {
+    match row {
+        types.Fixed => put_u8(mut buf, 0u8),
+        types.Formal(index: i, bounds: b) => {
+            put_u8(mut buf, 1u8)
+            put_u32(mut buf, i)
+            put_u32(mut buf, b.start)
+            put_u32(mut buf, b.len)
+        }
+        types.Applied(base: b, args: a) => {
+            put_u8(mut buf, 2u8)
+            put_u32(mut buf, b)
+            put_u32(mut buf, a)
+        }
+        types.RecordOf(x) => {
+            put_u8(mut buf, 3u8);
+            put_u32(mut buf, x)
+        }
+        types.SumOf(x) => {
+            put_u8(mut buf, 4u8);
+            put_u32(mut buf, x)
+        }
+        types.SecretOf(x) => {
+            put_u8(mut buf, 5u8);
+            put_u32(mut buf, x)
+        }
+        types.ServedOf(x) => {
+            put_u8(mut buf, 6u8);
+            put_u32(mut buf, x)
+        }
+        types.CallOf(x) => {
+            put_u8(mut buf, 7u8);
+            put_u32(mut buf, x)
+        }
+        types.StaticFnOf(x) => {
+            put_u8(mut buf, 8u8);
+            put_u32(mut buf, x)
+        }
+        types.CodeOf(x) => {
+            put_u8(mut buf, 9u8);
+            put_u32(mut buf, x)
+        }
+        types.ViewParamOf(x) => {
+            put_u8(mut buf, 10u8);
+            put_u32(mut buf, x)
+        }
+        types.SenderOf(x) => {
+            put_u8(mut buf, 11u8);
+            put_u32(mut buf, x)
+        }
+        types.ReceiverOf(x) => {
+            put_u8(mut buf, 12u8);
+            put_u32(mut buf, x)
+        }
+        types.SharedOf(x) => {
+            put_u8(mut buf, 13u8);
+            put_u32(mut buf, x)
+        }
+        types.RegionParam => put_u8(mut buf, 14u8),
+        types.Stream(role: r, item: it, region: reg) => {
+            put_u8(mut buf, 15u8)
+            put_u8(mut buf, r)
+            put_u32(mut buf, it)
+            put_u32(mut buf, reg)
+        }
+        types.CompactRef(name: n, indexed: ix, region: reg) => {
+            put_u8(mut buf, 16u8)
+            put_u32(mut buf, n)
+            put_bool(mut buf, ix)
+            put_u32(mut buf, reg)
+        }
+        types.CellOf(x) => {
+            put_u8(mut buf, 17u8);
+            put_u32(mut buf, x)
+        }
+        types.BoxOf(x) => {
+            put_u8(mut buf, 18u8);
+            put_u32(mut buf, x)
+        }
+        types.ArcOf(x) => {
+            put_u8(mut buf, 19u8);
+            put_u32(mut buf, x)
+        }
+        types.RcOf(x) => {
+            put_u8(mut buf, 20u8);
+            put_u32(mut buf, x)
+        }
+        types.ClientOf(x) => {
+            put_u8(mut buf, 21u8);
+            put_u32(mut buf, x)
+        }
+        types.InboxOf(x) => {
+            put_u8(mut buf, 22u8);
+            put_u32(mut buf, x)
+        }
+        types.TaskOf(x) => {
+            put_u8(mut buf, 23u8);
+            put_u32(mut buf, x)
+        }
+        types.LatestOf(x) => {
+            put_u8(mut buf, 24u8);
+            put_u32(mut buf, x)
+        }
+        types.PublisherOf(x) => {
+            put_u8(mut buf, 25u8);
+            put_u32(mut buf, x)
+        }
+        types.ReaderOf(x) => {
+            put_u8(mut buf, 26u8);
+            put_u32(mut buf, x)
+        }
+        types.FrozenBuffer => put_u8(mut buf, 27u8),
+        types.ListOf(x) => {
+            put_u8(mut buf, 28u8);
+            put_u32(mut buf, x)
+        }
+        types.DequeOf(x) => {
+            put_u8(mut buf, 29u8);
+            put_u32(mut buf, x)
+        }
+        types.MapOf(k: k, v: v) => {
+            put_u8(mut buf, 30u8);
+            put_u32(mut buf, k);
+            put_u32(mut buf, v)
+        }
+        types.ColumnsOf(x) => {
+            put_u8(mut buf, 31u8);
+            put_u32(mut buf, x)
+        }
+        types.SimdOf(lane: l, count: n) => {
+            put_u8(mut buf, 32u8);
+            put_u32(mut buf, l);
+            put_u64(mut buf, n)
+        }
+        types.InlineOf(element: e, count: n) => {
+            put_u8(mut buf, 33u8);
+            put_u32(mut buf, e);
+            put_u64(mut buf, n)
+        }
+        types.OptionOf(x) => {
+            put_u8(mut buf, 34u8);
+            put_u32(mut buf, x)
+        }
+        types.OptionViewOf(payload: p, tuple_views: tv) => {
+            put_u8(mut buf, 35u8)
+            put_u32(mut buf, p)
+            put_bool(mut buf, tv)
+        }
+        types.ResultOf(ok: o, err: e) => {
+            put_u8(mut buf, 36u8);
+            put_u32(mut buf, o);
+            put_u32(mut buf, e)
+        }
+        types.TupleOf(head: h, rest: r) => {
+            put_u8(mut buf, 37u8);
+            put_u32(mut buf, h);
+            put_u32(mut buf, r)
+        }
+        types.CallableOf(
+            scope: sc,
+            params: ps,
+            muts: ms,
+            takes: tk,
+            result: res,
+            waits: w,
+            noalloc: na,
+        ) => {
+            put_u8(mut buf, 38u8)
+            put_u8(mut buf, sc)
+            put_u32(mut buf, ps)
+            put_u64(mut buf, ms)
+            put_u64(mut buf, tk)
+            put_u32(mut buf, res)
+            put_bool(mut buf, w)
+            put_bool(mut buf, na)
+        }
+    }
+}
+
+fn par_remap_ty(base_tys: u64, remap: List[u32], t: u32) -> u32 {
+    let idx: u64 = int.widen(t)
+    if idx < base_tys {
+        t
+    } else {
+        remap[idx - base_tys]
+    }
+}
+
+fn par_rd_type_row(
+    buf: Bytes,
+    mut pos: u64,
+    base_tys: u64,
+    remap: List[u32],
+    mut ok: bool,
+) -> types.TypeRow {
+    let tag = par_rd_u8(buf, mut pos, mut ok)
+    if tag == 0u8 {
+        return types.Fixed
+    }
+    if tag == 1u8 {
+        let i = par_rd_u32(buf, mut pos, mut ok)
+        let s = par_rd_u32(buf, mut pos, mut ok)
+        let l = par_rd_u32(buf, mut pos, mut ok)
+        return types.Formal(index: i, bounds: source.syntax.Range(start: s, len: l))
+    }
+    if tag == 2u8 {
+        let b = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let a = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        return types.Applied(base: b, args: a)
+    }
+    if tag == 3u8 {
+        return types.RecordOf(par_rd_u32(buf, mut pos, mut ok))
+    }
+    if tag == 4u8 {
+        return types.SumOf(par_rd_u32(buf, mut pos, mut ok))
+    }
+    if tag == 5u8 {
+        return types.SecretOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 6u8 {
+        return types.ServedOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 7u8 {
+        return types.CallOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 8u8 {
+        return types.StaticFnOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 9u8 {
+        return types.CodeOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 10u8 {
+        return types.ViewParamOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 11u8 {
+        return types.SenderOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 12u8 {
+        return types.ReceiverOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 13u8 {
+        return types.SharedOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 14u8 {
+        return types.RegionParam
+    }
+    if tag == 15u8 {
+        let r = par_rd_u8(buf, mut pos, mut ok)
+        let it = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let reg = par_rd_u32(buf, mut pos, mut ok)
+        return types.Stream(role: r, item: it, region: reg)
+    }
+    if tag == 16u8 {
+        let n = par_rd_u32(buf, mut pos, mut ok)
+        let ix = par_rd_bool(buf, mut pos, mut ok)
+        let reg = par_rd_u32(buf, mut pos, mut ok)
+        return types.CompactRef(name: n, indexed: ix, region: reg)
+    }
+    if tag == 17u8 {
+        return types.CellOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 18u8 {
+        return types.BoxOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 19u8 {
+        return types.ArcOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 20u8 {
+        return types.RcOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 21u8 {
+        return types.ClientOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 22u8 {
+        return types.InboxOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 23u8 {
+        return types.TaskOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 24u8 {
+        return types.LatestOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 25u8 {
+        return types.PublisherOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 26u8 {
+        return types.ReaderOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 27u8 {
+        return types.FrozenBuffer
+    }
+    if tag == 28u8 {
+        return types.ListOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 29u8 {
+        return types.DequeOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 30u8 {
+        let k = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let v = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        return types.MapOf(k: k, v: v)
+    }
+    if tag == 31u8 {
+        return types.ColumnsOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 32u8 {
+        let l = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let n = par_rd_u64(buf, mut pos, mut ok)
+        return types.SimdOf(lane: l, count: n)
+    }
+    if tag == 33u8 {
+        let e = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let n = par_rd_u64(buf, mut pos, mut ok)
+        return types.InlineOf(element: e, count: n)
+    }
+    if tag == 34u8 {
+        return types.OptionOf(par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok)))
+    }
+    if tag == 35u8 {
+        let p = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let tv = par_rd_bool(buf, mut pos, mut ok)
+        return types.OptionViewOf(payload: p, tuple_views: tv)
+    }
+    if tag == 36u8 {
+        let o = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let e = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        return types.ResultOf(ok: o, err: e)
+    }
+    if tag == 37u8 {
+        let h = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let r = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        return types.TupleOf(head: h, rest: r)
+    }
+    if tag == 38u8 {
+        let sc = par_rd_u8(buf, mut pos, mut ok)
+        let ps = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let ms = par_rd_u64(buf, mut pos, mut ok)
+        let tk = par_rd_u64(buf, mut pos, mut ok)
+        let res = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+        let w = par_rd_bool(buf, mut pos, mut ok)
+        let na = par_rd_bool(buf, mut pos, mut ok)
+        return types.CallableOf(
+            scope: sc,
+            params: ps,
+            muts: ms,
+            takes: tk,
+            result: res,
+            waits: w,
+            noalloc: na,
+        )
+    }
+    ok = false
+    types.Fixed
+}
+
+fn par_put_format_plan(mut buf: Bytes, plan: FormatPlan) {
+    put_u32(mut buf, plan.init)
+    put_u32(mut buf, ir.narrow(list.len(plan.pieces)))
+    for piece in view plan.pieces {
+        match view piece {
+            FormatLiteral(bs) => {
+                put_u8(mut buf, 0u8)
+                par_put_bytes(mut buf, bs)
+            }
+            FormatField(value: v, render: r) => {
+                put_u8(mut buf, 1u8)
+                put_u32(mut buf, v.index)
+                match view r {
+                    FormatInteger(field: f, size: s, byte: b, width: w, base: bs, upper: up) => {
+                        put_u8(mut buf, 0u8)
+                        put_u32(mut buf, f)
+                        put_u32(mut buf, s)
+                        put_u32(mut buf, b)
+                        put_u64(mut buf, w)
+                        put_u32(mut buf, bs)
+                        put_bool(mut buf, up)
+                    }
+                    FormatFloat(field: f, size: s, byte: b, fixed: fx, precision: pr) => {
+                        put_u8(mut buf, 1u8)
+                        put_u32(mut buf, f)
+                        put_u32(mut buf, s)
+                        put_u32(mut buf, b)
+                        put_bool(mut buf, fx)
+                        put_u64(mut buf, pr)
+                    }
+                    FormatAligned(padding: p, byte: b, align: al, width: w) => {
+                        put_u8(mut buf, 2u8)
+                        put_u32(mut buf, p)
+                        put_u32(mut buf, b)
+                        put_u8(mut buf, al)
+                        put_u64(mut buf, w)
+                    }
+                    FormatText => put_u8(mut buf, 3u8),
+                    FormatBool(f) => {
+                        put_u8(mut buf, 4u8);
+                        put_u32(mut buf, f)
+                    }
+                    FormatChar(size: s, byte: b) => {
+                        put_u8(mut buf, 5u8);
+                        put_u32(mut buf, s);
+                        put_u32(mut buf, b)
+                    }
+                    FormatHex(f) => {
+                        put_u8(mut buf, 6u8);
+                        put_u32(mut buf, f)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn par_rd_format_plan(buf: Bytes, mut pos: u64, mut ok: bool) -> FormatPlan {
+    let init = par_rd_u32(buf, mut pos, mut ok)
+    let n: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    let mut pieces: List[FormatPiece] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let ptag = par_rd_u8(buf, mut pos, mut ok)
+        if ptag == 0u8 {
+            ir.push(mut pieces, FormatLiteral(par_rd_bytes(buf, mut pos, mut ok)))
+        } else {
+            let eidx = par_rd_u32(buf, mut pos, mut ok)
+            let rtag = par_rd_u8(buf, mut pos, mut ok)
+            let render: Render = if rtag == 0u8 {
+                let f = par_rd_u32(buf, mut pos, mut ok)
+                let s = par_rd_u32(buf, mut pos, mut ok)
+                let b = par_rd_u32(buf, mut pos, mut ok)
+                let w = par_rd_u64(buf, mut pos, mut ok)
+                let bs = par_rd_u32(buf, mut pos, mut ok)
+                let up = par_rd_bool(buf, mut pos, mut ok)
+                FormatInteger(field: f, size: s, byte: b, width: w, base: bs, upper: up)
+            } else if rtag == 1u8 {
+                let f = par_rd_u32(buf, mut pos, mut ok)
+                let s = par_rd_u32(buf, mut pos, mut ok)
+                let b = par_rd_u32(buf, mut pos, mut ok)
+                let fx = par_rd_bool(buf, mut pos, mut ok)
+                let pr = par_rd_u64(buf, mut pos, mut ok)
+                FormatFloat(field: f, size: s, byte: b, fixed: fx, precision: pr)
+            } else if rtag == 2u8 {
+                let p = par_rd_u32(buf, mut pos, mut ok)
+                let b = par_rd_u32(buf, mut pos, mut ok)
+                let al = par_rd_u8(buf, mut pos, mut ok)
+                let w = par_rd_u64(buf, mut pos, mut ok)
+                FormatAligned(padding: p, byte: b, align: al, width: w)
+            } else if rtag == 3u8 {
+                FormatText
+            } else if rtag == 4u8 {
+                FormatBool(par_rd_u32(buf, mut pos, mut ok))
+            } else if rtag == 5u8 {
+                let s = par_rd_u32(buf, mut pos, mut ok)
+                let b = par_rd_u32(buf, mut pos, mut ok)
+                FormatChar(size: s, byte: b)
+            } else {
+                FormatHex(par_rd_u32(buf, mut pos, mut ok))
+            }
+            ir.push(
+                mut pieces,
+                FormatField(value: source.syntax.ExprId(index: eidx), render: take render),
+            )
+        }
+    }
+    FormatPlan(pieces: take pieces, init: init)
+}
+
+fn worker_ctx(c: Ctx) -> Ctx {
+    Ctx(
+        served: c.served,
+        ranges: native.par_borrow_map(c.ranges),
+        entered: ir.empty_list(),
+        inspection: Inspection(
+            enabled: c.inspection.enabled,
+            source_only: c.inspection.source_only,
+            unresolved: native.par_borrow_map(c.inspection.unresolved),
+            dependent: false,
+            poisoned: map.new(),
+            after_fault: NONE,
+            active: None,
+            refusals: ir.empty_list(),
+        ),
+        standard_codec: c.standard_codec,
+        stated_loops: native.par_borrow_list(c.stated_loops),
+        declarations: native.par_borrow_map(c.declarations),
+        tys: ir.dup(c.tys),
+        type_slots: ir.dup(c.type_slots),
+        bound_known: ir.empty_list(),
+        bound_value: ir.empty_list(),
+        has_foreign: c.has_foreign,
+        program_units: c.program_units,
+        types: native.par_borrow_list(c.types),
+        formats: map.new(),
+        kind: native.par_borrow_list(c.kind),
+        target: native.par_borrow_list(c.target),
+        constant: native.par_borrow_list(c.constant),
+        bits: native.par_borrow_list(c.bits),
+        const_words: native.par_borrow_list(c.const_words),
+        inline_types: native.par_borrow_map(c.inline_types),
+        binds: native.par_borrow_list(c.binds),
+        local_ty: ir.empty_list(),
+        local_mut: ir.empty_list(),
+        local_view: ir.empty_list(),
+        view_literals: map.new(),
+        scope: Scope(names: ir.empty_list(), locals: ir.empty_list()),
+        field_ty: native.par_borrow_list(c.field_ty),
+        const_ty: native.par_borrow_list(c.const_ty),
+        const_bits: native.par_borrow_list(c.const_bits),
+        const_state: native.par_borrow_list(c.const_state),
+        signatures: native.par_borrow_list(c.signatures),
+        pat_ty: native.par_borrow_list(c.pat_ty),
+        pat_kind: native.par_borrow_list(c.pat_kind),
+        pat_target: native.par_borrow_list(c.pat_target),
+        pat_bits: native.par_borrow_list(c.pat_bits),
+        pat_high: native.par_borrow_list(c.pat_high),
+        pat_field: native.par_borrow_list(c.pat_field),
+        arg_field: native.par_borrow_list(c.arg_field),
+        alias_state: ir.dup(c.alias_state),
+        expansion: ir.empty_list(),
+        result: types.UNIT,
+        view_result: false,
+        unit: 0,
+        waits: false,
+        noalloc: false,
+        in_test: false,
+        in_finalizer: false,
+        inline_initializer: NONE,
+        inline_builders: native.par_borrow_list(c.inline_builders),
+        loops: 0,
+        breaks: ir.empty_list(),
+        break_want: ir.empty_list(),
+        lifted: ir.empty_list(),
+        lifted_sigs: ir.empty_list(),
+        called: ir.empty_list(),
+        prelude_resource: NONE,
+        program_box: false,
+        finalizer_self: ir.empty_list(),
+        floors: ir.empty_list(),
+        captures: ir.empty_list(),
+        writes: ir.empty_list(),
+        frozen: ir.empty_list(),
+        literals: LiteralPool(text: map.new(), frozen: map.new(), uses: ir.empty_list()),
+        statics: ir.dup(c.statics),
+        static_count: c.static_count,
+        arg: NONE,
+        view_initializer: NONE,
+        equality: (NONE, NONE),
+        column: NONE,
+        declaring: false,
+        inline_at: ir.empty_list(),
+        map_keys: ir.empty_list(),
+        handle_args: ir.empty_list(),
+        function_names: native.par_borrow_list(c.function_names),
+        generic: Generic(
+            schema: false,
+            pending: false,
+            instances: ir.dup(c.generic.instances),
+            function_uses: ir.empty_list(),
+            current: NONE,
+            names: ir.empty_list(),
+            types: ir.empty_list(),
+            bound_at: ir.empty_list(),
+            in_type_argument: false,
+            functions: c.generic.functions,
+            records: c.generic.records,
+            sums: c.generic.sums,
+            scoped_sums: native.par_borrow_list(c.generic.scoped_sums),
+        ),
+    )
+}
+
+fn move_worker_ctx(c: Ctx) -> Ctx {
+    Ctx(
+        served: c.served,
+        ranges: native.par_borrow_map(c.ranges),
+        entered: ir.empty_list(),
+        inspection: Inspection(
+            enabled: c.inspection.enabled,
+            source_only: c.inspection.source_only,
+            unresolved: native.par_borrow_map(c.inspection.unresolved),
+            dependent: false,
+            poisoned: map.new(),
+            after_fault: NONE,
+            active: None,
+            refusals: ir.empty_list(),
+        ),
+        standard_codec: c.standard_codec,
+        stated_loops: native.par_borrow_list(c.stated_loops),
+        declarations: native.par_borrow_map(c.declarations),
+        tys: native.par_borrow_list(c.tys),
+        type_slots: native.par_borrow_list(c.type_slots),
+        bound_known: ir.empty_list(),
+        bound_value: ir.empty_list(),
+        has_foreign: c.has_foreign,
+        program_units: c.program_units,
+        types: native.par_borrow_list(c.types),
+        formats: native.par_borrow_map(c.formats),
+        kind: native.par_borrow_list(c.kind),
+        target: native.par_borrow_list(c.target),
+        constant: native.par_borrow_list(c.constant),
+        bits: native.par_borrow_list(c.bits),
+        const_words: native.par_borrow_list(c.const_words),
+        inline_types: native.par_borrow_map(c.inline_types),
+        binds: native.par_borrow_list(c.binds),
+        local_ty: native.par_borrow_list(c.local_ty),
+        local_mut: native.par_borrow_list(c.local_mut),
+        local_view: native.par_borrow_list(c.local_view),
+        view_literals: native.par_borrow_map(c.view_literals),
+        scope: Scope(names: ir.empty_list(), locals: ir.empty_list()),
+        field_ty: native.par_borrow_list(c.field_ty),
+        const_ty: native.par_borrow_list(c.const_ty),
+        const_bits: native.par_borrow_list(c.const_bits),
+        const_state: native.par_borrow_list(c.const_state),
+        signatures: native.par_borrow_list(c.signatures),
+        pat_ty: native.par_borrow_list(c.pat_ty),
+        pat_kind: native.par_borrow_list(c.pat_kind),
+        pat_target: native.par_borrow_list(c.pat_target),
+        pat_bits: native.par_borrow_list(c.pat_bits),
+        pat_high: native.par_borrow_list(c.pat_high),
+        pat_field: native.par_borrow_list(c.pat_field),
+        arg_field: native.par_borrow_list(c.arg_field),
+        alias_state: native.par_borrow_list(c.alias_state),
+        expansion: ir.empty_list(),
+        result: types.UNIT,
+        view_result: false,
+        unit: 0,
+        waits: false,
+        noalloc: false,
+        in_test: false,
+        in_finalizer: false,
+        inline_initializer: NONE,
+        inline_builders: native.par_borrow_list(c.inline_builders),
+        loops: 0,
+        breaks: ir.empty_list(),
+        break_want: ir.empty_list(),
+        lifted: native.par_borrow_list(c.lifted),
+        lifted_sigs: native.par_borrow_list(c.lifted_sigs),
+        called: ir.empty_list(),
+        prelude_resource: NONE,
+        program_box: false,
+        finalizer_self: ir.empty_list(),
+        floors: ir.empty_list(),
+        captures: ir.empty_list(),
+        writes: ir.empty_list(),
+        frozen: ir.empty_list(),
+        literals: LiteralPool(text: map.new(), frozen: map.new(), uses: ir.empty_list()),
+        statics: native.par_borrow_list(c.statics),
+        static_count: c.static_count,
+        arg: NONE,
+        view_initializer: NONE,
+        equality: (NONE, NONE),
+        column: NONE,
+        declaring: false,
+        inline_at: ir.empty_list(),
+        map_keys: ir.empty_list(),
+        handle_args: ir.empty_list(),
+        function_names: native.par_borrow_list(c.function_names),
+        generic: Generic(
+            schema: false,
+            pending: false,
+            instances: Instances(
+                rows: native.par_borrow_list(c.generic.instances.rows),
+                args: native.par_borrow_list(c.generic.instances.args),
+                slots: native.par_borrow_list(c.generic.instances.slots),
+                template_formals: native.par_borrow_map(c.generic.instances.template_formals),
+                fn_base: c.generic.instances.fn_base,
+                rec_base: c.generic.instances.rec_base,
+                sum_base: c.generic.instances.sum_base,
+                fn_rows: native.par_borrow_list(c.generic.instances.fn_rows),
+                rec_rows: native.par_borrow_list(c.generic.instances.rec_rows),
+                sum_rows: native.par_borrow_list(c.generic.instances.sum_rows),
+                materialized: c.generic.instances.materialized,
+            ),
+            function_uses: ir.empty_list(),
+            current: NONE,
+            names: ir.empty_list(),
+            types: ir.empty_list(),
+            bound_at: ir.empty_list(),
+            in_type_argument: false,
+            functions: c.generic.functions,
+            records: c.generic.records,
+            sums: c.generic.sums,
+            scoped_sums: native.par_borrow_list(c.generic.scoped_sums),
+        ),
+    )
+}
+
+fn encode_body_delta(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    wc: Ctx,
+    fn_idx: u64,
+    base_tys: u64,
+    local_base: u64,
+    local_end: u64,
+    lifted_start: u64,
+    lifted_end: u64,
+    called_start: u64,
+    called_end: u64,
+    statics_start: u64,
+    statics_end: u64,
+) {
+    put_u32(mut buf, ir.narrow(local_end - local_base))
+    for l in local_base .. local_end {
+        put_u32(mut buf, wc.local_ty[l])
+        let mut lf = 0u8
+        if wc.local_mut[l] {
+            lf = lf | 1u8
+        }
+        if wc.local_view[l] {
+            lf = lf | 2u8
+        }
+        if ir.map_contains(wc.view_literals, ir.narrow(l)) {
+            lf = lf | 4u8
+        }
+        put_u8(mut buf, lf)
+    }
+    let (take lits, ordinals) = capture_literals(wc, statics_start, statics_end)
+    par_put_bytes(mut buf, lits)
+
+    let has_new_tys = list.len(wc.tys) > base_tys
+    let need_walk = local_end > local_base
+        || lifted_end > lifted_start
+        || statics_end > statics_start
+        || has_new_tys
+        || map.len(wc.formats) > 0
+    if !need_walk {
+        put_u32(mut buf, 0u32)
+        put_u32(mut buf, 0u32)
+        put_u32(mut buf, 0u32)
+        put_u32(mut buf, 0u32)
+    } else {
+        let mut nodes = BodyNodes(
+            arguments: ir.empty_list(),
+            structure: [0u32; 8],
+            first_token: 0u32,
+            formats: ir.empty_list(),
+            exprs: ir.empty_list(),
+            stmts: ir.empty_list(),
+            pats: ir.empty_list(),
+            pat_fields: ir.empty_list(),
+            args: ir.empty_list(),
+        )
+        walk_expr_nodes(m, mut nodes, m.functions[fn_idx].body)
+
+        let e_count_at = list.len(buf)
+        put_u32(mut buf, 0u32)
+        let mut n_efix = 0u32
+        for j in 0u64 .. list.len(nodes.exprs) {
+            let e = nodes.exprs[j]
+            let at: u64 = int.widen(e)
+            let ty = wc.types[at]
+            let k = wc.kind[at]
+            let raw_t = wc.target[at]
+            let mut mask = 0u8
+            let mut tv = 0u32
+            let mut ord_val = 0u32
+            if int.widen(ty) >= base_tys {
+                mask = mask | 1u8
+            }
+            if is_local_expr(m, e, k, raw_t) {
+                if int.widen(raw_t) >= local_base && int.widen(raw_t) < local_end {
+                    mask = mask | 2u8
+                    tv = ir.narrow(int.widen(raw_t) - local_base)
+                }
+            } else if k == CLOSURE {
+                if int.widen(raw_t) >= lifted_start && int.widen(raw_t) < lifted_end {
+                    mask = mask | 4u8
+                    tv = ir.narrow(int.widen(raw_t) - lifted_start)
+                }
+            } else if k == CALL_VALUE && int.widen(raw_t) >= base_tys {
+                mask = mask | 8u8
+                tv = raw_t
+            }
+            if statics_end > statics_start && is_static_expr(m, wc, e) {
+                if let Some(ord) = map.get(ordinals, wc.bits[at]) {
+                    mask = mask | 16u8
+                    ord_val = ir.narrow(ord)
+                }
+            }
+            if mask != 0u8 {
+                n_efix += 1
+                put_u32(mut buf, e)
+                put_u8(mut buf, mask)
+                if (mask & 1u8) != 0u8 {
+                    put_u32(mut buf, ty)
+                }
+                if (mask & 14u8) != 0u8 {
+                    put_u32(mut buf, tv)
+                }
+                if (mask & 16u8) != 0u8 {
+                    put_u32(mut buf, ord_val)
+                }
+            }
+        }
+        buf[e_count_at] = ir.narrow(n_efix & 255)
+        buf[e_count_at + 1] = ir.narrow((n_efix >> 8) & 255)
+        buf[e_count_at + 2] = ir.narrow((n_efix >> 16) & 255)
+        buf[e_count_at + 3] = ir.narrow((n_efix >> 24) & 255)
+
+        let s_count_at = list.len(buf)
+        put_u32(mut buf, 0u32)
+        let mut n_sfix = 0u32
+        if local_end > local_base {
+            for j in 0u64 .. list.len(nodes.stmts) {
+                let s = nodes.stmts[j]
+                let b = wc.binds[int.widen(s)]
+                if b != NONE && int.widen(b) >= local_base && int.widen(b) < local_end {
+                    n_sfix += 1
+                    put_u32(mut buf, s)
+                    put_u32(mut buf, ir.narrow(int.widen(b) - local_base))
+                }
+            }
+        }
+        buf[s_count_at] = ir.narrow(n_sfix & 255)
+        buf[s_count_at + 1] = ir.narrow((n_sfix >> 8) & 255)
+        buf[s_count_at + 2] = ir.narrow((n_sfix >> 16) & 255)
+        buf[s_count_at + 3] = ir.narrow((n_sfix >> 24) & 255)
+
+        let p_count_at = list.len(buf)
+        put_u32(mut buf, 0u32)
+        let mut n_pfix = 0u32
+        for j in 0u64 .. list.len(nodes.pats) {
+            let p = nodes.pats[j]
+            let at: u64 = int.widen(p)
+            let pty = wc.pat_ty[at]
+            let pk = wc.pat_kind[at]
+            let pt = wc.pat_target[at]
+            let mut mask = 0u8
+            let mut tv = 0u32
+            let mut ord_val = 0u32
+            if int.widen(pty) >= base_tys {
+                mask = mask | 1u8
+            }
+            if pk == patterns.P_BIND
+                && pt != NONE
+                && int.widen(pt) >= local_base
+                && int.widen(pt) < local_end {
+                mask = mask | 2u8
+                tv = ir.narrow(int.widen(pt) - local_base)
+            }
+            if statics_end > statics_start && pk == patterns.P_VALUE {
+                let is_str_pat = pty == types.STRING
+                    || match wc.tys[int.widen(pty)] {
+                        types.ListOf(el) => el == types.U8,
+                        _ => false
+                    }
+                if is_str_pat {
+                    if let Some(ord) = map.get(ordinals, wc.pat_bits[at]) {
+                        mask = mask | 4u8
+                        ord_val = ir.narrow(ord)
+                    }
+                }
+            }
+            if mask != 0u8 {
+                n_pfix += 1
+                put_u32(mut buf, p)
+                put_u8(mut buf, mask)
+                if (mask & 1u8) != 0u8 {
+                    put_u32(mut buf, pty)
+                }
+                if (mask & 2u8) != 0u8 {
+                    put_u32(mut buf, tv)
+                }
+                if (mask & 4u8) != 0u8 {
+                    put_u32(mut buf, ord_val)
+                }
+            }
+        }
+        buf[p_count_at] = ir.narrow(n_pfix & 255)
+        buf[p_count_at + 1] = ir.narrow((n_pfix >> 8) & 255)
+        buf[p_count_at + 2] = ir.narrow((n_pfix >> 16) & 255)
+        buf[p_count_at + 3] = ir.narrow((n_pfix >> 24) & 255)
+
+        if map.len(wc.formats) == 0 {
+            put_u32(mut buf, 0u32)
+        } else {
+            let mut fmt_ids: List[u32] = ir.empty_list()
+            for (fid, _, _) in view nodes.formats {
+                if option.is_some(map.get(wc.formats, fid)) {
+                    ir.push(mut fmt_ids, fid)
+                }
+            }
+            put_u32(mut buf, ir.narrow(list.len(fmt_ids)))
+            for fid in fmt_ids {
+                put_u32(mut buf, fid)
+                if let Some(plan) = map.get(wc.formats, fid) {
+                    par_put_format_plan(mut buf, plan)
+                }
+            }
+        }
+    }
+
+    put_u32(mut buf, ir.narrow(lifted_end - lifted_start))
+    for k in lifted_start .. lifted_end {
+        let row = view wc.lifted[k]
+        put_u32(mut buf, row.body.index)
+        put_u32(mut buf, row.token)
+        put_u32(mut buf, ir.narrow(int.widen(row.first) - local_base))
+        put_u32(mut buf, ir.narrow(list.len(row.captures)))
+        for cap in view row.captures {
+            put_u32(mut buf, ir.narrow(int.widen(cap) - local_base))
+        }
+        put_u32(mut buf, ir.narrow(list.len(row.writes)))
+        for wr in view row.writes {
+            put_u32(mut buf, ir.narrow(int.widen(wr) - local_base))
+        }
+        put_u32(mut buf, row.ty)
+        let sig = view wc.lifted_sigs[k]
+        put_u32(mut buf, ir.narrow(list.len(sig.params)))
+        for pt in view sig.params {
+            put_u32(mut buf, pt)
+        }
+        for md in view sig.modes {
+            put_u8(mut buf, md)
+        }
+        put_u32(mut buf, sig.result)
+    }
+
+    put_u32(mut buf, ir.narrow(called_end - called_start))
+    for k in called_start .. called_end {
+        let (f_id, ty) = wc.called[k]
+        put_u32(mut buf, f_id)
+        put_u32(mut buf, ty)
+    }
+}
+
+fn run_check_workers(
+    m: source.syntax.Module,
+    c: Ctx,
+    entry: Option[u32],
+    jobs: List[u64],
+    complete: bool,
+    inspect: bool,
+    workers: u64,
+) -> Option[List[Bytes]] {
+    let n = list.len(jobs)
+    let base_tys = list.len(c.tys)
+    let base_inst = list.len(c.generic.instances.rows)
+    native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut wc = worker_ctx(c)
+            let mut buf: Bytes = list.with_capacity(65536)
+            put_u8(mut buf, 0u8)
+            let mut blk = w
+            let mut stop = false
+            while !stop {
+                let start = blk * PAR_CHECK_BLOCK
+                if start >= n {
+                    break
+                }
+                let mut end = start + PAR_CHECK_BLOCK
+                if end > n {
+                    end = n
+                }
+                blk += workers
+                for q in start .. end {
+                    let i = jobs[q]
+                    let tys_before = list.len(wc.tys)
+                    let inst_before = list.len(wc.generic.instances.rows)
+                    let ref_before = list.len(wc.inspection.refusals)
+                    let local_base = list.len(wc.local_ty)
+                    let lifted_start = list.len(wc.lifted)
+                    let called_start = list.len(wc.called)
+                    let statics_start = list.len(wc.literals.uses)
+                    let pre_res_before = wc.prelude_resource
+                    let box_before = wc.program_box
+                    wc.generic.pending = false
+                    wc.unit = m.functions[i].unit
+                    match inspect_body(m, mut wc, i, entry) {
+                        Error(take r) => {
+                            put_u8(mut buf, 1u8)
+                            put_u32(mut buf, ir.narrow(i))
+                            par_put_refusal(mut buf, r)
+                            stop = true
+                            break
+                        }
+                        Ok(good) => {
+                            let req_any = list.len(wc.generic.instances.rows) > base_inst
+                            if req_any {
+                                buf[0] = 1u8
+                            }
+                            let emit_delta = complete && !req_any
+                            let mut flags = 0u8
+                            if good {
+                                flags = flags | 1u8
+                            }
+                            if !wc.generic.pending {
+                                flags = flags | 2u8
+                            }
+                            if emit_delta {
+                                flags = flags | 4u8
+                            }
+                            if !box_before && wc.program_box {
+                                flags = flags | 16u8
+                            }
+                            let has_pre = pre_res_before == NONE && wc.prelude_resource != NONE
+                            if has_pre {
+                                flags = flags | 32u8
+                            }
+                            if req_any {
+                                flags = flags | 64u8
+                            }
+                            put_u8(mut buf, 0u8)
+                            put_u32(mut buf, ir.narrow(i))
+                            put_u8(mut buf, flags)
+                            let tys_after = list.len(wc.tys)
+                            put_u32(mut buf, ir.narrow(tys_after - tys_before))
+                            for k in tys_before .. tys_after {
+                                par_put_type_row(mut buf, wc.tys[k])
+                            }
+                            let inst_after = list.len(wc.generic.instances.rows)
+                            put_u32(mut buf, ir.narrow(inst_after - inst_before))
+                            for k in inst_before .. inst_after {
+                                let row = wc.generic.instances.rows[k]
+                                put_u8(mut buf, row.kind)
+                                put_u32(mut buf, row.template)
+                                put_u32(mut buf, row.at)
+                                put_u32(mut buf, row.parent)
+                                put_u32(mut buf, row.len)
+                                let astart: u64 = int.widen(row.start)
+                                for j in 0u64 .. int.widen(row.len) {
+                                    put_u32(mut buf, wc.generic.instances.args[astart + j])
+                                }
+                            }
+                            let ref_after = list.len(wc.inspection.refusals)
+                            put_u32(mut buf, ir.narrow(ref_after - ref_before))
+                            for k in ref_before .. ref_after {
+                                par_put_refusal(mut buf, wc.inspection.refusals[k].1)
+                            }
+                            if has_pre {
+                                put_u32(mut buf, wc.prelude_resource)
+                            }
+                            if emit_delta {
+                                encode_body_delta(
+                                    mut buf,
+                                    m,
+                                    wc,
+                                    i,
+                                    base_tys,
+                                    local_base,
+                                    list.len(wc.local_ty),
+                                    lifted_start,
+                                    list.len(wc.lifted),
+                                    called_start,
+                                    list.len(wc.called),
+                                    statics_start,
+                                    list.len(wc.literals.uses),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            take buf
+        },
+    )
+}
+
+fn apply_body_delta(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    fn_idx: u64,
+    buf: Bytes,
+    mut pos: u64,
+    base_tys: u64,
+    remap: List[u32],
+    c_local_base: u64,
+    skip_apply: bool,
+    mut ok: bool,
+) -> Result[(), Refusal] {
+    let n_locals: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    if skip_apply {
+        pos += n_locals * 5
+    } else {
+        for off in 0u64 .. n_locals {
+            let ty = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+            let lf = par_rd_u8(buf, mut pos, mut ok)
+            ir.push(mut c.local_ty, ty)
+            ir.push(mut c.local_mut, (lf & 1u8) != 0u8)
+            ir.push(mut c.local_view, (lf & 2u8) != 0u8)
+            if (lf & 4u8) != 0u8 {
+                ir.map_insert(mut c.view_literals, ir.narrow(c_local_base + off), true)
+            }
+        }
+    }
+    let lits = par_rd_bytes(buf, mut pos, mut ok)
+    let cursors: List[u64] = if skip_apply || list.is_empty(lits) {
+        ir.empty_list()
+    } else {
+        replay_literals(m, mut c, token_of(m, m.functions[fn_idx].body), lits)?
+    }
+    let c_lifted_base = list.len(c.lifted)
+
+    let n_exprs: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    for _ in 0u64 .. n_exprs {
+        let e = par_rd_u32(buf, mut pos, mut ok)
+        let mask = par_rd_u8(buf, mut pos, mut ok)
+        let at: u64 = int.widen(e)
+        if (mask & 1u8) != 0u8 {
+            let ty = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                c.types[at] = par_remap_ty(base_tys, remap, ty)
+            }
+        }
+        if (mask & 14u8) != 0u8 {
+            let tv = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                if (mask & 2u8) != 0u8 {
+                    c.target[at] = ir.narrow(c_local_base + int.widen(tv))
+                } else if (mask & 4u8) != 0u8 {
+                    c.target[at] = ir.narrow(c_lifted_base + int.widen(tv))
+                } else {
+                    c.target[at] = par_remap_ty(base_tys, remap, tv)
+                }
+            }
+        }
+        if (mask & 16u8) != 0u8 {
+            let ord = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                c.bits[at] = cursors[int.widen(ord)]
+            }
+        }
+    }
+
+    let n_stmts: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    if skip_apply {
+        pos += n_stmts * 8
+    } else {
+        for _ in 0u64 .. n_stmts {
+            let s = par_rd_u32(buf, mut pos, mut ok)
+            let off = par_rd_u32(buf, mut pos, mut ok)
+            c.binds[int.widen(s)] = ir.narrow(c_local_base + int.widen(off))
+        }
+    }
+
+    let n_pats: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    for _ in 0u64 .. n_pats {
+        let p = par_rd_u32(buf, mut pos, mut ok)
+        let mask = par_rd_u8(buf, mut pos, mut ok)
+        let at: u64 = int.widen(p)
+        if (mask & 1u8) != 0u8 {
+            let pty = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                c.pat_ty[at] = par_remap_ty(base_tys, remap, pty)
+            }
+        }
+        if (mask & 2u8) != 0u8 {
+            let off = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                c.pat_target[at] = ir.narrow(c_local_base + int.widen(off))
+            }
+        }
+        if (mask & 4u8) != 0u8 {
+            let ord = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                c.pat_bits[at] = cursors[int.widen(ord)]
+            }
+        }
+    }
+
+    let n_fmts: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    for _ in 0u64 .. n_fmts {
+        let fid = par_rd_u32(buf, mut pos, mut ok)
+        let plan = par_rd_format_plan(buf, mut pos, mut ok)
+        if !skip_apply {
+            ir.map_insert(mut c.formats, fid, take plan)
+        }
+    }
+
+    let n_lifted: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    for _ in 0u64 .. n_lifted {
+        let body_idx = par_rd_u32(buf, mut pos, mut ok)
+        let tok = par_rd_u32(buf, mut pos, mut ok)
+        let first_off = par_rd_u32(buf, mut pos, mut ok)
+        let ncaps: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut caps: List[u32] = list.with_capacity(ncaps)
+        for _ in 0u64 .. ncaps {
+            let off = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                ir.push(mut caps, ir.narrow(c_local_base + int.widen(off)))
+            }
+        }
+        let nwr: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut wrs: List[u32] = list.with_capacity(nwr)
+        for _ in 0u64 .. nwr {
+            let off = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                ir.push(mut wrs, ir.narrow(c_local_base + int.widen(off)))
+            }
+        }
+        let row_ty = par_rd_u32(buf, mut pos, mut ok)
+        let nsp: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+        let mut sig_params: List[u32] = list.with_capacity(nsp)
+        for _ in 0u64 .. nsp {
+            let pt = par_rd_u32(buf, mut pos, mut ok)
+            if !skip_apply {
+                ir.push(mut sig_params, par_remap_ty(base_tys, remap, pt))
+            }
+        }
+        let mut sig_modes: List[u8] = list.with_capacity(nsp)
+        for _ in 0u64 .. nsp {
+            let md = par_rd_u8(buf, mut pos, mut ok)
+            if !skip_apply {
+                ir.push(mut sig_modes, md)
+            }
+        }
+        let sig_res = par_rd_u32(buf, mut pos, mut ok)
+        if !skip_apply {
+            ir.push(
+                mut c.lifted_sigs,
+                Signature(
+                    params: take sig_params,
+                    modes: take sig_modes,
+                    result: par_remap_ty(base_tys, remap, sig_res),
+                ),
+            )
+            ir.push(
+                mut c.lifted,
+                Lifted(
+                    body: source.syntax.ExprId(index: body_idx),
+                    token: tok,
+                    first: ir.narrow(c_local_base + int.widen(first_off)),
+                    captures: take caps,
+                    writes: take wrs,
+                    ty: par_remap_ty(base_tys, remap, row_ty),
+                ),
+            )
+        }
+    }
+
+    let n_called: u64 = int.widen(par_rd_u32(buf, mut pos, mut ok))
+    if skip_apply {
+        pos += n_called * 8
+    } else {
+        for _ in 0u64 .. n_called {
+            let f_id = par_rd_u32(buf, mut pos, mut ok)
+            let ty = par_remap_ty(base_tys, remap, par_rd_u32(buf, mut pos, mut ok))
+            let pair = (f_id, ty)
+            let mut present = false
+            for q in 0u64 .. list.len(c.called) {
+                if c.called[q] == pair {
+                    present = true
+                    break
+                }
+            }
+            if !present {
+                ir.push(mut c.called, pair)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Run one-shot body checking (and on complete final rounds, move checking) across
+// `HIRSEL_UNITS_V01` workers. Returns:
+// - `Ok(None)` when parallel execution is unavailable/skipped (caller runs serial)
+// - `Ok(Some(moves_done))` when all bodies merged cleanly (with `moves_done == true`
+//   meaning `moves` also completed and merged in canonical order)
+// - `Error(r)` on a fail-fast refusal in strict canonical function order.
+fn check_bodies_parallel(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    entry: Option[u32],
+    complete: bool,
+    inspect: bool,
+    mut settled: List[bool],
+    mut local_base: List[u32],
+    mut skip_moves: List[bool],
+    mut checked_count: u64,
+) -> Result[Option[bool], Refusal] {
+    if !list.is_empty(c.inspection.refusals) {
+        return Ok(None)
+    }
+    let nf = list.len(m.functions)
+    let mut jobs: List[u64] = ir.empty_list()
+    for i in 0u64 .. nf {
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        if !complete && i < list.len(settled) && settled[i] {
+            continue
+        }
+        if inspect && option.is_some(ir.map_get(c.inspection.unresolved, i)) {
+            continue
+        }
+        ir.push(mut jobs, i)
+    }
+    let njobs = list.len(jobs)
+    if njobs < PAR_CHECK_MIN_JOBS {
+        return Ok(None)
+    }
+    let mut workers = native.par_cpus()
+    if workers > native.PARALLEL_MAX_WORKERS {
+        workers = native.PARALLEL_MAX_WORKERS
+    }
+    if workers <= 1 {
+        return Ok(None)
+    }
+    let max_useful = njobs / 128
+    if max_useful < workers {
+        workers = max_useful
+    }
+    if workers <= 1 {
+        return Ok(None)
+    }
+    let base_tys = list.len(c.tys)
+    let Some(take bufs) = run_check_workers(m, c, entry, jobs, complete, inspect, workers) else {
+        return Ok(None)
+    }
+    let mut cursors: List[u64] = list.with_capacity(workers)
+    let mut remaps: List[List[u32]] = list.with_capacity(workers)
+    let mut any_requested = false
+    for w in 0u64 .. workers {
+        if list.is_empty(bufs[w]) {
+            return Ok(None)
+        }
+        if bufs[w][0] != 0u8 {
+            any_requested = true
+        }
+        ir.push(mut cursors, 1u64)
+        ir.push(mut remaps, ir.empty_list())
+    }
+    let mut all_had_delta = complete && !any_requested
+    let mut ok = true
+    let mut job_cursor = 0u64
+    let mut next_fn = 0u64
+    while job_cursor < njobs {
+        let fn_idx = jobs[job_cursor]
+        while next_fn < fn_idx {
+            let f = m.functions[next_fn]
+            ir.push(mut local_base, ir.narrow(list.len(c.local_ty)))
+            let skip = !(f.generics.len > 0 && !f.codec_value || signature_only(f))
+            ir.push(mut skip_moves, skip)
+            next_fn += 1
+        }
+        let w = (job_cursor / PAR_CHECK_BLOCK) % workers
+        let mut pos = cursors[w]
+        let tag = par_rd_u8(bufs[w], mut pos, mut ok)
+        let got_idx: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+        if !ok || got_idx != fn_idx {
+            fail("parallel check decode")
+        }
+        while list.len(c.entered) <= fn_idx {
+            ir.push(mut c.entered, false)
+        }
+        c.entered[fn_idx] = true
+        if tag == 1u8 {
+            let r = par_rd_refusal(bufs[w], mut pos, mut ok)
+            if !ok {
+                fail("parallel check decode")
+            }
+            return Error(take r)
+        }
+        let flags = par_rd_u8(bufs[w], mut pos, mut ok)
+        let good = (flags & 1u8) != 0u8
+        let is_settled = (flags & 2u8) != 0u8
+        let has_delta = (flags & 4u8) != 0u8
+        let box_set = (flags & 16u8) != 0u8
+        let has_pre = (flags & 32u8) != 0u8
+        if !has_delta {
+            all_had_delta = false
+        }
+        let n_tys: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+        for _ in 0u64 .. n_tys {
+            let row = par_rd_type_row(bufs[w], mut pos, base_tys, remaps[w], mut ok)
+            let mapped = intern(mut c, take row)
+            ir.push(mut remaps[w], mapped)
+        }
+        let n_inst: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+        for _ in 0u64 .. n_inst {
+            let ikind = par_rd_u8(bufs[w], mut pos, mut ok)
+            let tmpl = par_rd_u32(bufs[w], mut pos, mut ok)
+            let at = par_rd_u32(bufs[w], mut pos, mut ok)
+            let parent = par_rd_u32(bufs[w], mut pos, mut ok)
+            let nargs: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+            let mut args: List[u32] = list.with_capacity(nargs)
+            for _ in 0u64 .. nargs {
+                ir.push(
+                    mut args,
+                    par_remap_ty(base_tys, remaps[w], par_rd_u32(bufs[w], mut pos, mut ok)),
+                )
+            }
+            c.generic.current = parent
+            match instance_of(m, mut c, ikind, tmpl, take args, at) {
+                Ok(_) => {}
+                Error(take r) => {
+                    if !inspect {
+                        return Error(take r)
+                    }
+                    ir.push(mut c.inspection.refusals, (FunctionItem(fn_idx), take r))
+                }
+            }
+        }
+        let n_ref: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+        for _ in 0u64 .. n_ref {
+            let r = par_rd_refusal(bufs[w], mut pos, mut ok)
+            ir.push(mut c.inspection.refusals, (FunctionItem(fn_idx), take r))
+        }
+        if has_pre {
+            let pre_tok = par_rd_u32(bufs[w], mut pos, mut ok)
+            if c.prelude_resource == NONE {
+                c.prelude_resource = pre_tok
+            }
+        }
+        if box_set {
+            c.program_box = true
+        }
+        let c_local_base = list.len(c.local_ty)
+        ir.push(mut local_base, ir.narrow(c_local_base))
+        if has_delta {
+            let skip_apply = !all_had_delta || requested(c)
+            apply_body_delta(
+                m,
+                mut c,
+                fn_idx,
+                bufs[w],
+                mut pos,
+                base_tys,
+                remaps[w],
+                c_local_base,
+                skip_apply,
+                mut ok,
+            )?
+        }
+        if !ok {
+            fail("parallel check decode")
+        }
+        cursors[w] = pos
+        if fn_idx < list.len(settled) {
+            settled[fn_idx] = is_settled
+        }
+        ir.push(mut skip_moves, !good)
+        checked_count += 1
+        next_fn = fn_idx + 1
+        job_cursor += 1
+    }
+    while next_fn < nf {
+        let f = m.functions[next_fn]
+        ir.push(mut local_base, ir.narrow(list.len(c.local_ty)))
+        let skip = !(f.generics.len > 0 && !f.codec_value || signature_only(f))
+        ir.push(mut skip_moves, skip)
+        next_fn += 1
+    }
+    Ok(Some(false))
+}
+
+fn run_move_workers(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    jobs: List[u64],
+    inspect: bool,
+    workers: u64,
+) -> Option[List[Bytes]] {
+    let n = list.len(jobs)
+    let nlb = list.len(local_base)
+    let total_locals = list.len(c.local_ty)
+    native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut wc = move_worker_ctx(c)
+            let mut buf: Bytes = list.with_capacity(4096)
+            let mut blk = w
+            let mut stop = false
+            while !stop {
+                let start = blk * PAR_CHECK_BLOCK
+                if start >= n {
+                    break
+                }
+                let mut end = start + PAR_CHECK_BLOCK
+                if end > n {
+                    end = n
+                }
+                blk += workers
+                for q in start .. end {
+                    let i = jobs[q]
+                    wc.unit = m.functions[i].unit
+                    wc.result = wc.signatures[i].result
+                    let base: u64 = int.widen(local_base[i])
+                    let lend: u64 = if i + 1 == nlb {
+                        total_locals
+                    } else {
+                        int.widen(local_base[i + 1])
+                    }
+                    if let Error(take r) = moves(m, mut wc, i, base, lend) {
+                        put_u8(mut buf, 1u8)
+                        put_u32(mut buf, ir.narrow(i))
+                        par_put_refusal(mut buf, r)
+                        if !inspect {
+                            stop = true;
+                            break
+                        }
+                    }
+                }
+            }
+            put_u8(mut buf, 0u8)
+            take buf
+        },
+    )
+}
+
+fn check_moves_parallel(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    local_base: List[u32],
+    skip_moves: List[bool],
+    inspect: bool,
+) -> Result[bool, Refusal] {
+    let mut jobs: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
+            && !signature_only(m.functions[i])
+            && !skip_moves[i] {
+            ir.push(mut jobs, i)
+        }
+    }
+    let njobs = list.len(jobs)
+    if njobs < PAR_CHECK_MIN_JOBS {
+        return Ok(false)
+    }
+    let mut workers = native.par_cpus()
+    if workers > native.PARALLEL_MAX_WORKERS {
+        workers = native.PARALLEL_MAX_WORKERS
+    }
+    if workers <= 1 {
+        return Ok(false)
+    }
+    let max_useful = njobs / 128
+    if max_useful < workers {
+        workers = max_useful
+    }
+    if workers <= 1 {
+        return Ok(false)
+    }
+    let Some(take bufs) = run_move_workers(m, c, local_base, jobs, inspect, workers) else {
+        return Ok(false)
+    }
+    let mut found: List[(u64, Refusal)] = ir.empty_list()
+    let mut ok = true
+    for w in 0u64 .. workers {
+        let mut pos = 0u64
+        loop {
+            let tag = par_rd_u8(bufs[w], mut pos, mut ok)
+            if !ok {
+                fail("parallel moves decode")
+            }
+            if tag == 0u8 {
+                break
+            }
+            let idx: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
+            let r = par_rd_refusal(bufs[w], mut pos, mut ok)
+            if !ok {
+                fail("parallel moves decode")
+            }
+            ir.push(mut found, (idx, take r))
+        }
+    }
+    list.sort_stable(
+        mut found,
+        fn(a: (u64, Refusal), b: (u64, Refusal)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    for (idx, r) in found {
+        if !inspect {
+            return Error(ir.dup(r))
+        }
+        ir.push(mut c.inspection.refusals, (FunctionItem(idx), ir.dup(r)))
+    }
+    Ok(true)
+}

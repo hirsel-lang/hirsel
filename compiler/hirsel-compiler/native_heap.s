@@ -63,21 +63,46 @@
 .Lskip_trace\@:
 .endm
 
+# Resolve the current thread's heap state page into \dst (STATE on the boot
+# thread, or the worker's private 4 KiB state page when MT_FLAG != 0).
+# Clobbers only \dst, \t1, \t2, \t3.
+.macro load_state dst, t1, t2, t3
+    mov \dst, STATE
+    mov \t1, [\dst + 2312]
+    test \t1, \t1
+    je .Lstate_ok\@
+    xor \t1, \t1
+    mov \t1, qword ptr fs:[\t1]
+    cmp [\dst + 2320], \t1
+    je .Lstate_ok\@
+    mov \t2, [\dst + 2344]
+    xor \t3, \t3
+.Lstate_scan\@:
+    cmp \t3, \t2
+    jae .Lstate_ok\@
+    cmp [\dst + 8*\t3 + 2368], \t1
+    je .Lstate_hit\@
+    add \t3, 1
+    jmp .Lstate_scan\@
+.Lstate_hit\@:
+    mov \dst, [\dst + 8*\t3 + 2624]
+.Lstate_ok\@:
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive.
 .macro allocate charge, denied, caller=0
     add rsi, 15
     jc \denied
     and rsi, -16
+    load_state rdi, rdx, rcx, rax
 .Ladmit\@:
-    mov ecx, LIMIT
-    mov r11, [rcx]
+    mov r11, [rdi + 24]
     add r11, \charge
     jnc .Ladmitted\@
-    mov r11, [rcx]
+    mov r11, [rdi + 24]
     not r11
-    mov ecx, CAUSE_REQ
-    mov [rcx], \charge
-    mov [rcx + 8], r11
+    mov [rdi + 2224], \charge
+    mov [rdi + 2232], r11
     jmp \denied
 .Ladmitted\@:
     cmp rsi, LARGE_LIMIT
@@ -97,34 +122,37 @@
     add r9, 1
     jmp .Ldouble\@
 .Lclass\@:
-    mov r10d, FREE
-    lea r10, [r10 + 8*r9]
+    lea r10, [rdi + 8*r9 + 64]
     mov rax, [r10]
     test rax, rax
     je .Lbump\@
     mov rdx, [rax + 8]
     mov [r10], rdx
-    lea rdi, [rax + 16]
+    lea r10, [rax + 16]
     mov rcx, rsi
     xor edx, edx
 .Lclear\@:
     test rcx, rcx
     je .Lcommit\@
-    mov [rdi], rdx
-    add rdi, 8
+    mov [r10], rdx
+    add r10, 8
     sub rcx, 8
     jmp .Lclear\@
 .Lbump\@:
-    mov ecx, STATE
-    mov rax, [rcx]
+    mov rax, [rdi]
     lea r10, [r8 + 16]
     add r10, rax
     jc \denied
-    mov rdx, [rcx + 8]
+    mov rdx, [rdi + 8]
     cmp r10, rdx
     jbe .Lfit\@
-    mov [rcx + 16], rsi
+    mov [rdi + 16], rsi
     mov esi, 67108864
+    mov eax, STATE
+    cmp rdi, rax
+    je .Lmmap_do\@
+    mov esi, 4194304
+.Lmmap_do\@:
     xor edi, edi
     mov edx, 3
     mov r10d, 0x4022
@@ -135,23 +163,36 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja 99f
-    mov ecx, STATE
-    mov [rcx], rax
+    load_state rdi, rdx, rcx, r8
+    mov edx, STATE
+    cmp rdi, rdx
+    je .Lmmap_main\@
+    mov r8, [rdi + 56]
+    mov [rax], r8
+    mov [rax + 8], rsi
+    mov [rdi + 56], rax
+    add rsi, rax
+    add rax, 16
+    mov [rdi], rax
+    mov [rdi + 8], rsi
+    mov rsi, [rdi + 16]
+    jmp .Ladmit\@
+.Lmmap_main\@:
+    mov [rdi], rax
     add rax, rsi
-    mov [rcx + 8], rax
-    mov rsi, [rcx + 16]
+    mov [rdi + 8], rax
+    mov rsi, [rdi + 16]
     jmp .Ladmit\@
 .Lfit\@:
-    mov [rcx], r10
+    mov [rdi], r10
     jmp .Lcommit\@
 .Ldirect\@:
     mov r8, rsi
     add r8, 4127
     jc \denied
     and r8, -4096
-    mov ecx, STATE
-    mov [rcx + 16], rsi
-    mov [rcx + 48], r8
+    mov [rdi + 16], rsi
+    mov [rdi + 48], r8
     mov rsi, r8
     xor edi, edi
     mov edx, 3
@@ -163,23 +204,21 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja 99f
-    mov ecx, STATE
-    mov r8, [rcx + 48]
-    mov rsi, [rcx + 16]
+    load_state rdi, rdx, rcx, r8
+    mov r8, [rdi + 48]
+    mov rsi, [rdi + 16]
     mov [rax], r8
     add rax, 16
-    mov r11, [rcx + 24]
+    mov r11, [rdi + 24]
     add r11, \charge
     mov r9d, DIRECT_CLASS
 .Lcommit\@:
-    mov ecx, EPOCH
-    mov rdx, [rcx]
+    mov rdx, [rdi + 40]
     or r9, rdx
     mov [rax], r9
     mov [rax + 8], \charge
     add rax, 16
-    mov ecx, LIMIT
-    mov [rcx], r11
+    mov [rdi + 24], r11
     observe rax, rsi, r9, \caller
 .endm
 
@@ -192,13 +231,20 @@
     observe rdi, r8, r8, 0
     sub rdi, 16
     mov rax, [rdi]
+    mov r11d, STATE
+    mov rdx, [r11 + 2312]
+    test rdx, rdx
+    je .Lrel_own\@
+    test rax, rax
+    jns .Ldone\@
+    load_state r11, rdx, rcx, r8
+.Lrel_own\@:
     mov rsi, rax
     and rsi, -256
     mov r8d, 255
     and rax, r8
-    mov edx, LIMIT
-    mov ecx, BOUND
-    mov rcx, [rcx]
+    lea rdx, [r11 + 24]
+    mov rcx, [r11 + 32]
 .Lpayer\@:
     test rcx, rcx
     je .Lrefund\@
@@ -220,8 +266,7 @@
     cmp rax, r10
     je .Lunmap\@
     mov [rdi], rax
-    mov r10d, FREE
-    lea r10, [r10 + 8*rax]
+    lea r10, [r11 + 8*rax + 64]
     mov rax, [r10]
     mov [rdi + 8], rax
     mov [r10], rdi

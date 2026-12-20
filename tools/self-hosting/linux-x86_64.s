@@ -3916,182 +3916,450 @@
     finish
 
 .ifndef PREPARED_RUN
-# Bounded fork-worker primitives for parallel Direct codegen (compiler-internal).
+# HIRSEL_UNITS_V01 multi-core worker dispatch (Tasks + Cores via launcher-shell).
+.section .text.parallel_borrow_ptr,"ax"
+    mov rax, rdi
+    finish
+
 .section .text.parallel_cpus,"ax"
-    push rbp
-    mov rbp, rsp
-    sub rsp, 128
-    xor edi, edi
-    mov esi, 128
-    mov rdx, rsp
-    mov eax, 204
-    syscall
-    cmp rax, 1
-    jl .Lcpus_one
-    mov r8, rax
-    mov rsi, rsp
-    xor eax, eax
-.Lcpus_byte:
-    test r8, r8
-    jz .Lcpus_done
-    movzx ecx, BYTE PTR [rsi]
-.Lcpus_bit:
-    test rcx, rcx
-    jz .Lcpus_next
-    mov rdx, rcx
-    sub rdx, 1
-    and rcx, rdx
-    add rax, 1
-    jmp .Lcpus_bit
-.Lcpus_next:
-    add rsi, 1
-    sub r8, 1
-    jmp .Lcpus_byte
-.Lcpus_done:
-    test rax, rax
-    jnz .Lcpus_ret
-.Lcpus_one:
+    mov ecx, 0x3ff000
+    mov rax, [rcx + 2328]
+    cmp rax, 2
+    jae .Lcpus_ret
     mov eax, 1
 .Lcpus_ret:
-    leave
     finish
 
-.section .text.parallel_memfd,"ax"
-    push rbp
-    mov rbp, rsp
-    sub rsp, 16
-    mov QWORD PTR [rbp-16], 119
-    mov rdi, rsp
-    mov esi, 1
-    mov eax, 319
-    syscall
-    leave
+.section .text.parallel_init,"ax"
+    cmp rdi, 2
+    jb .Linit_zero
+    cmp rdi, 32
+    ja .Linit_zero
+    test rsi, rsi
+    jz .Linit_zero
+    mov ecx, 0x3ff000
+    mov [rcx + 2328], rdi
+    mov [rcx + 2336], rsi
+    mov rax, rdi
     finish
-
-.section .text.parallel_fork,"ax"
-    mov eax, 57
-    syscall
-    finish
-
-.section .text.parallel_exit,"ax"
-    mov edi, edi
-    mov eax, 231
-    syscall
+.Linit_zero:
     xor eax, eax
     finish
 
-.section .text.parallel_wait,"ax"
-    push rbp
-    mov rbp, rsp
-    sub rsp, 16
-    mov r8, rdi
-    mov QWORD PTR [rbp-8], 0
-.Lpar_wait:
-    mov rdi, r8
-    mov rsi, rsp
-    add rsi, 8
-    xor edx, edx
-    xor r10d, r10d
-    mov eax, 61
-    syscall
-    cmp rax, -4
-    je .Lpar_wait
-    test rax, rax
-    js .Lpar_wait_done
-    mov rsi, rsp
-    add rsi, 8
-    mov rax, [rsi]
-.Lpar_wait_done:
-    leave
-    finish
-
-.section .text.parallel_write,"ax"
-    mov r8, rdi
-    mov rdi, rsi
-    mov edi, edi
-    mov rdx, r8
-    add rdx, 8
-    mov rdx, [rdx]
-    mov rsi, [r8]
-.Lpar_write_more:
-    xor eax, eax
-    test rdx, rdx
-    jz .Lpar_write_done
-    mov eax, 1
-    syscall
-    cmp rax, -4
-    je .Lpar_write_more
-    test rax, rax
-    js .Lpar_write_done
-    jz .Lpar_write_err
-    add rsi, rax
-    sub rdx, rax
-    jmp .Lpar_write_more
-.Lpar_write_err:
-    mov rax, -5
-.Lpar_write_done:
-    finish
-
-.section .text.parallel_size,"ax"
-    mov r9, rdi
-    mov edi, edi
-    xor esi, esi
-    mov edx, 2
-    mov eax, 8
-    syscall
-    test rax, rax
-    js .Lpar_size_done
-    mov r8, rax
-    mov rdi, r9
-    mov edi, edi
-    xor esi, esi
-    xor edx, edx
-    mov eax, 8
-    syscall
-    test rax, rax
-    js .Lpar_size_done
-    mov rax, r8
-.Lpar_size_done:
-    finish
-
-.section .text.parallel_read,"ax"
-    mov r8, [rdi]
-    mov rdi, rsi
-    mov edi, edi
-    mov rsi, [r8]
-    add r8, 8
-    mov r9, [r8]
-    add rsi, r9
-    mov r10, r8
-    add r10, 8
-    mov r10, [r10]
-    sub r10, r9
-.Lpar_read_more:
+.section .text.parallel_dispatch,"ax"
+    mov ecx, 0x3ff000
+    mov r8, [rcx + 2328]
+    mov r9, [rcx + 2336]
+    test r9, r9
+    jz .Ldisp_err_fast
+    mov r10, [rcx + 2312]
     test r10, r10
-    jz .Lpar_read_ok
-    mov rdx, r10
-    xor eax, eax
+    jnz .Ldisp_err_fast
+    cmp rdx, 2
+    jb .Ldisp_err_fast
+    cmp rdx, r8
+    ja .Ldisp_err_fast
+    cmp rdx, 32
+    ja .Ldisp_err_fast
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r14
+    push r15
+    sub rsp, 648
+    mov [rbp - 32], r12
+    mov [rbp - 40], r13
+    mov rax, [rdi]
+    mov [rbp - 48], rax
+    mov [rbp - 56], rdx
+    mov r14, r9
+    mov rax, [rsi]
+    mov [rbp - 96], rax
+    mov rax, [rsi + 8]
+    mov [rbp - 88], rax
+    mov [rbp - 104], rdx
+    lea rax, [rbp - 616]
+    mov [rbp - 80], rax
+    mov rsi, rdx
+    shl rsi, 12
+    mov [rbp - 72], rsi
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 0x22
+    movabs r8, -1
+    xor r9d, r9d
+    mov eax, 9
     syscall
-    cmp rax, -4
-    je .Lpar_read_more
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja .Ldisp_mmap_fail
+    mov [rbp - 64], rax
+    mov rbx, rax
+    mov ecx, 0x3ff000
+    xor eax, eax
+    mov rax, qword ptr fs:[rax]
+    mov [rcx + 2320], rax
+    mov rdx, [rbp - 56]
+    mov [rcx + 2344], rdx
+    xor r12, r12
+    lea r13, [rbp - 616]
+    xor eax, eax
+.Ldisp_init_loop:
+    cmp r12, rdx
+    jae .Ldisp_init_done
+    mov [rcx + 8*r12 + 2368], rax
+    mov r8, r12
+    shl r8, 12
+    add r8, rbx
+    movabs r10, 0x8000000000000000
+    mov [r8 + 40], r10
+    mov [rcx + 8*r12 + 2624], r8
+    mov r9, r12
+    shl r9, 4
+    mov [r13 + r9], rax
+    mov [r13 + r9 + 8], rax
+    add r12, 1
+    jmp .Ldisp_init_loop
+.Ldisp_init_done:
+    mov qword ptr [rcx + 2312], 1
+    mov rdi, rdx
+    shl rdi, 15
+    add rdi, 352
+    mov rsi, rdx
+    lea rax, [rip + .Lpar_root]
+    mov rdx, rax
+    lea rcx, [rbp - 104]
+    mov rax, r14
+    call rax
+    movzx r15d, al
+    mov ecx, 0x3ff000
+    mov qword ptr [rcx + 2312], 0
+    mov qword ptr [rcx + 2344], 0
+    mov r14, [rbp - 56]
+    xor r12, r12
+    xor eax, eax
+.Ldisp_clean_loop:
+    cmp r12, r14
+    jae .Ldisp_clean_done
+    mov ecx, 0x3ff000
+    mov [rcx + 8*r12 + 2368], rax
+    mov [rcx + 8*r12 + 2624], rax
+    mov r8, r12
+    shl r8, 12
+    add r8, rbx
+    mov r13, [r8 + 56]
+.Ldisp_chunk_loop:
+    test r13, r13
+    jz .Ldisp_chunk_done
+    mov rdi, r13
+    mov rsi, [r13 + 8]
+    mov r13, [r13]
+    mov eax, 11
+    syscall
+    jmp .Ldisp_chunk_loop
+.Ldisp_chunk_done:
+    add r12, 1
+    xor eax, eax
+    jmp .Ldisp_clean_loop
+.Ldisp_clean_done:
+    mov rdi, rbx
+    mov rsi, [rbp - 72]
+    mov eax, 11
+    syscall
+    test r15, r15
+    jnz .Ldisp_unmap_results
+    mov ecx, 0x3ff000
+    mov r8, [rcx + 40]
+    mov r9, [rbp - 48]
+    mov r9, [r9]
+    lea r13, [rbp - 616]
+    xor r12, r12
+.Ldisp_pub_loop:
+    cmp r12, r14
+    jae .Ldisp_ok
+    mov rcx, r12
+    shl rcx, 4
+    mov rax, [r13 + rcx]
+    mov rdx, [r13 + rcx + 8]
     test rax, rax
-    js .Lpar_read_done
-    jz .Lpar_read_ok
-    add r9, rax
-    add rsi, rax
-    sub r10, rax
-    jmp .Lpar_read_more
-.Lpar_read_ok:
-    mov [r8], r9
-    mov rax, r9
-.Lpar_read_done:
+    jz .Ldisp_pub_next
+    mov r10, [rax - 16]
+    or r10, r8
+    mov [rax - 16], r10
+    mov r11, [r9 + 8*r12]
+    mov [r11], rax
+    mov [r11 + 8], rdx
+    mov [r11 + 16], rdx
+.Ldisp_pub_next:
+    add r12, 1
+    jmp .Ldisp_pub_loop
+.Ldisp_ok:
+    xor eax, eax
+    jmp .Ldisp_epilogue
+.Ldisp_unmap_results:
+    lea r13, [rbp - 616]
+    xor r12, r12
+.Ldisp_unmap_loop:
+    cmp r12, r14
+    jae .Ldisp_mmap_fail
+    mov rcx, r12
+    shl rcx, 4
+    mov rdi, [r13 + rcx]
+    test rdi, rdi
+    jz .Ldisp_unmap_next
+    sub rdi, 32
+    mov rsi, [rdi]
+    mov eax, 11
+    syscall
+.Ldisp_unmap_next:
+    add r12, 1
+    jmp .Ldisp_unmap_loop
+.Ldisp_mmap_fail:
+    movabs rax, 0x8000000000000000
+.Ldisp_epilogue:
+    mov r12, [rbp - 32]
+    mov r13, [rbp - 40]
+    add rsp, 648
+    pop r15
+    pop r14
+    pop rbx
+    leave
+    finish
+.Ldisp_err_fast:
+    movabs rax, 0x8000000000000000
     finish
 
-.section .text.parallel_close,"ax"
-    mov edi, edi
-    mov eax, 3
+.Lpar_root:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r14
+    push r15
+    sub rsp, 648
+    mov [rbp - 32], r12
+    mov [rbp - 40], r13
+    mov [rbp - 48], rdi
+    mov [rbp - 56], rsi
+    mov [rbp - 64], rdx
+    mov [rbp - 72], rcx
+    mov [rbp - 80], r8
+    lea rdi, [rbp - 240]
+    xor ecx, ecx
+    xor eax, eax
+.Lroot_zentry:
+    cmp ecx, 20
+    jae .Lroot_fentry
+    mov [rdi + 8*rcx], rax
+    add ecx, 1
+    jmp .Lroot_zentry
+.Lroot_fentry:
+    lea rax, [rip + .Lpar_bridge]
+    mov [rbp - 240], rax
+    mov qword ptr [rbp - 224], 24
+    mov qword ptr [rbp - 216], 8
+    mov qword ptr [rbp - 208], 24
+    mov qword ptr [rbp - 192], 16
+    mov qword ptr [rbp - 184], 8
+    mov qword ptr [rbp - 176], 16
+    mov qword ptr [rbp - 160], 24
+    mov qword ptr [rbp - 120], 16
+    mov r13, [rbp - 72]
+    mov r14, [r13]
+    xor r12, r12
+    xor r15, r15
+.Lroot_spawn:
+    cmp r12, r14
+    jae .Lroot_join_start
+    mov [rbp - 304], r12
+    mov rax, [r13 + 8]
+    mov [rbp - 296], rax
+    mov rax, [r13 + 16]
+    mov [rbp - 288], rax
+    lea rdi, [rbp - 272]
+    mov rsi, [rbp - 48]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8d, 8192
+    lea r9, [rbp - 304]
+    lea rax, [rbp - 240]
+    mov [rsp], rax
+    mov rax, r12
+    add rax, 1
+    mov [rsp + 8], rax
+    mov rax, [rbp - 80]
+    mov rax, [rax]
+    call rax
+    mov rax, [rbp - 272]
+    test rax, rax
+    jz .Lroot_spawn_fail
+    movzx edx, byte ptr [rbp - 248]
+    test edx, edx
+    jnz .Lroot_spawn_fail
+    mov [rbp + 8*r12 - 560], rax
+    add r12, 1
+    jmp .Lroot_spawn
+.Lroot_spawn_fail:
+    mov eax, 1
+    jmp .Lroot_ret
+.Lroot_join_start:
+    mov rbx, [r13 + 24]
+    xor r12, r12
+.Lroot_join:
+    cmp r12, r14
+    jae .Lroot_done
+    lea rdi, [rbp - 272]
+    mov rsi, [rbp - 48]
+    mov rdx, [rbp + 8*r12 - 560]
+    mov rcx, r12
+    shl rcx, 4
+    add rcx, rbx
+    mov r8, r12
+    add r8, 1
+    mov rax, [rbp - 80]
+    mov rax, [rax + 8]
+    call rax
+    mov rdi, [rbp - 264]
+    test rdi, rdi
+    jz .Lroot_no_causes
+    mov rax, [rbp - 80]
+    mov rax, [rax + 88]
+    call rax
+.Lroot_no_causes:
+    movzx eax, byte ptr [rbp - 272]
+    movzx edx, byte ptr [rbp - 256]
+    or eax, edx
+    test eax, eax
+    jz .Lroot_join_next
+    mov r15d, 1
+.Lroot_join_next:
+    add r12, 1
+    jmp .Lroot_join
+.Lroot_done:
+    mov rax, r15
+.Lroot_ret:
+    mov r12, [rbp - 32]
+    mov r13, [rbp - 40]
+    add rsp, 648
+    pop r15
+    pop r14
+    pop rbx
+    leave
+    ret
+
+.Lpar_bridge:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r14
+    push r15
+    sub rsp, 72
+    mov [rbp - 32], r12
+    mov [rbp - 40], r13
+    mov r12, [rdx]
+    mov [rbp - 64], r12
+    mov rax, [rdx + 8]
+    mov [rbp - 56], rax
+    mov rax, [rdx + 16]
+    mov [rbp - 48], rax
+    mov [rbp - 72], rsi
+    xor eax, eax
+    mov rax, qword ptr fs:[rax]
+    mov ecx, 0x3ff000
+    mov [rcx + 8*r12 + 2368], rax
+    lea rdi, [rbp - 56]
+    mov rsi, r12
+    call .+5
+    test rdx, rdx
+    jnz .Lbridge_fail
+    mov r13, [rbp - 72]
+    mov r14, [rax]
+    mov r15, [rax + 8]
+    test r15, r15
+    jz .Lbridge_empty
+    mov rsi, r15
+    add rsi, 4127
+    and rsi, -4096
+    mov rbx, rsi
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 0x22
+    movabs r8, -1
+    xor r9d, r9d
+    mov eax, 9
     syscall
-    finish
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja .Lbridge_fail_free
+    mov [rax], rbx
+    xor edx, edx
+    mov [rax + 8], rdx
+    mov qword ptr [rax + 16], 255
+    mov [rax + 24], rdx
+    lea rdi, [rax + 32]
+    mov [r13], rdi
+    mov [r13 + 8], r15
+    mov rsi, r14
+    mov rcx, r15
+    jmp .Lbridge_cp_chk
+.Lbridge_cp_word:
+    mov rdx, [rsi]
+    mov [rdi], rdx
+    add rsi, 8
+    add rdi, 8
+.Lbridge_cp_chk:
+    sub rcx, 8
+    jae .Lbridge_cp_word
+    add rcx, 8
+    jz .Lbridge_free_ret
+.Lbridge_cp_byte:
+    movzx edx, byte ptr [rsi]
+    mov [rdi], dl
+    add rsi, 1
+    add rdi, 1
+    sub rcx, 1
+    jnz .Lbridge_cp_byte
+    jmp .Lbridge_free_ret
+.Lbridge_empty:
+    xor eax, eax
+    mov [r13], rax
+    mov [r13 + 8], rax
+.Lbridge_free_ret:
+    xor ebx, ebx
+    jmp .Lbridge_cleanup
+.Lbridge_fail_free:
+    mov ebx, 1
+    jmp .Lbridge_cleanup
+.Lbridge_fail:
+    xor r14, r14
+    mov ebx, 1
+.Lbridge_cleanup:
+    mov ecx, 0x400000
+    cmp r14, rcx
+    jb .Lbridge_unreg
+    mov rax, [r14 - 16]
+    mov r8d, 255
+    and rax, r8
+    cmp rax, r8
+    jne .Lbridge_unreg
+    mov rdi, r14
+    sub rdi, 32
+    mov rsi, [rdi]
+    mov eax, 11
+    syscall
+.Lbridge_unreg:
+    mov r12, [rbp - 64]
+    mov ecx, 0x3ff000
+    xor eax, eax
+    mov [rcx + 8*r12 + 2368], rax
+    mov rax, rbx
+    mov r12, [rbp - 32]
+    mov r13, [rbp - 40]
+    add rsp, 72
+    pop r15
+    pop r14
+    pop rbx
+    leave
+    ret
 .endif
 
 # Proc owns a pid and pidfd. Neither is a terminal master. Both admission

@@ -1,4 +1,4 @@
-// Bounded multi-process parallel Direct codegen for empty-shell Linux x86-64.
+// Bounded multi-core parallel Direct codegen via HIRSEL_UNITS_V01.
 
 const PARALLEL_MIN_JOBS: u64 = 16
 
@@ -16,6 +16,18 @@ fn has_compiler_units(m: source.syntax.Module) -> bool {
     mask == 7
 }
 
+fn parallel_worker_invoke_id(m: source.syntax.Module) -> Option[u32] {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.visibility != source.syntax.PUBLIC
+            && m.units[int.widen(f.unit)].name == "native"
+            && check.token_text(m, f.name) == "par_worker_invoke" {
+            return Some(ir.narrow(i))
+        }
+    }
+    None
+}
+
 fn parallel_hook_name(m: source.syntax.Module, c: check.Checked, i: u64) -> Option[String] {
     if i >= list.len(m.functions) {
         return None
@@ -25,36 +37,35 @@ fn parallel_hook_name(m: source.syntax.Module, c: check.Checked, i: u64) -> Opti
         return None
     }
     let sig = view c.signatures[i]
+    let name = check.token_text(m, f.name)
+    let np = list.len(sig.params)
+    if np == 1 && name == "parallel_borrow_ptr" && sig.result == sig.params[0] {
+        let ok_ptr = match c.tys[int.widen(sig.result)] {
+            types.ListOf(_) => true,
+            types.MapOf(..) => true,
+            _ => false,
+        }
+        if ok_ptr {
+            return Some("parallel_borrow_ptr")
+        }
+        return None
+    }
     if sig.result != types.U64 {
         return None
     }
-    let name = check.token_text(m, f.name)
-    let np = list.len(sig.params)
-    if (
-        np == 0
-            && (
-                name == "parallel_cpus"
-                    || name == "parallel_memfd"
-                    || name == "parallel_fork"
-                    || name == "mono_ns"
-            )
-    )
-        || (
-            np == 1
-                && (
-                    name == "parallel_exit"
-                        || name == "parallel_wait"
-                        || name == "parallel_size"
-                        || name == "parallel_close"
-                )
-        )
-        || (np == 2 && (name == "parallel_write" || name == "parallel_read")) {
+    if (np == 0 && (name == "parallel_cpus" || name == "mono_ns"))
+        || (np == 2 && name == "parallel_init")
+        || (np == 3 && name == "parallel_dispatch" && parallel_worker_invoke_id(m) != None) {
         return Some(take name)
     }
     None
 }
 
-fn parallel_hook_member(id: u32, name: String) -> Result[member.Member, String] {
+fn parallel_hook_member(
+    m: source.syntax.Module,
+    id: u32,
+    name: String,
+) -> Result[member.Member, String] {
     let members = linux_members()
     let mut j = 0u64
     while j < list.len(members) && members[j].0 != name {
@@ -63,7 +74,15 @@ fn parallel_hook_member(id: u32, name: String) -> Result[member.Member, String] 
     if j == list.len(members) {
         return Error(ir.cat2("missing parallel runtime operation ", name))
     }
-    let mut slot = routine(id, ir.dup(members[j].1), None)?
+    let callee: Option[member.Symbol] = if name == "parallel_dispatch" {
+        let Some(inv) = parallel_worker_invoke_id(m) else {
+            return Error("missing par_worker_invoke for parallel_dispatch")
+        }
+        Some(member.Function(inv))
+    } else {
+        None
+    }
+    let mut slot = routine(id, ir.dup(members[j].1), callee)?
     slot.header.origin = member.Function(id)
     slot.defs[0].symbol = member.Function(id)
     Ok(take slot)
@@ -470,12 +489,6 @@ fn assign_owners(job_bodies: List[ir.Body], prebuilt: List[bool], workers: u64) 
     take owner
 }
 
-fn close_fds(fds: List[u64], from: u64) {
-    for i in from .. list.len(fds) {
-        let _ = parallel_close(fds[i])
-    }
-}
-
 fn compile_body_job(
     m: source.syntax.Module,
     c: check.Checked,
@@ -515,24 +528,9 @@ fn compile_batch_parallel(
     }
     let count = list.len(job_ids)
     let owner = assign_owners(job_bodies, prebuilt, workers)
-    let mut fds: List[u64] = ir.empty_list()
-    for _ in 0u64 .. workers {
-        let fd = parallel_memfd()
-        if fd >= PAR_ERR {
-            close_fds(fds, 0);
-            return Ok(false)
-        }
-        ir.push(mut fds, fd)
-    }
-    let mut pids: List[u64] = ir.empty_list()
-    for w in 0u64 .. workers {
-        let pid = parallel_fork()
-        if pid == 0 {
-            for j in 0u64 .. workers {
-                if j != w {
-                    let _ = parallel_close(fds[j])
-                }
-            }
+    let Some(take bufs) = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
             let mut buf: Bytes = list.with_capacity(262144)
             ir.put_byte(mut buf, 0u8)
             for q in 0u64 .. count {
@@ -551,51 +549,17 @@ fn compile_batch_parallel(
                     }
                 }
             }
-            let wrote = parallel_write(buf, fds[w])
-            let _ = parallel_close(fds[w])
-            let _ = parallel_exit(
-                if wrote == 0 {
-                    0u64
-                } else {
-                    1u64
-                },
-            )
-            return Ok(false)
-        }
-        if pid >= PAR_ERR {
-            for i in 0u64 .. list.len(pids) {
-                let _ = parallel_wait(pids[i])
-            }
-            close_fds(fds, 0)
-            return Ok(false)
-        }
-        ir.push(mut pids, pid)
-    }
-    let mut waited = true
-    for i in 0u64 .. list.len(pids) {
-        if parallel_wait(pids[i]) != 0 {
-            waited = false
-        }
-    }
-    if !waited {
-        close_fds(fds, 0);
+            take buf
+        },
+    ) else {
         return Ok(false)
     }
-    let mut bufs: List[Bytes] = ir.empty_list()
     let mut cursors: List[u64] = ir.empty_list()
     let mut err_q = count
     let mut err_msg = ""
     for w in 0u64 .. workers {
-        let size = parallel_size(fds[w])
-        if size >= PAR_ERR {
-            close_fds(fds, w);
-            return Ok(false)
-        }
-        let mut buf: Bytes = list.with_capacity(size)
-        let got = parallel_read(mut buf, fds[w])
-        let _ = parallel_close(fds[w])
-        if got != size || list.is_empty(buf) {
-            close_fds(fds, w + 1);
+        let buf = view bufs[w]
+        if list.is_empty(buf) {
             return Ok(false)
         }
         let tag = buf[0]
@@ -605,22 +569,18 @@ fn compile_batch_parallel(
             let q = rd32(buf, mut pos, mut ok)
             let elen = rd32(buf, mut pos, mut ok)
             if !ok || pos + elen > list.len(buf) {
-                close_fds(fds, w + 1);
                 return Ok(false)
             }
             let Ok(take why) = ir.from_utf8(ir.dup(ir.slice_list(buf, pos, pos + elen))) else {
-                close_fds(fds, w + 1)
                 return Ok(false)
             }
             if q < err_q {
-                err_q = q;
+                err_q = q
                 err_msg = take why
             }
         } else if tag != 0 {
-            close_fds(fds, w + 1)
             return Ok(false)
         }
-        ir.push(mut bufs, take buf)
         ir.push(mut cursors, 1u64)
     }
     if err_q < count {
@@ -653,6 +613,314 @@ fn compile_batch_parallel(
     Ok(true)
 }
 
+const PAR_WAVE_MIN_JOBS: u64 = 32
+
+const PAR_WAVE_BLOCK: u64 = 16
+
+fn worker_lower_program(p: lower.Program) -> lower.Program {
+    lower.Program(
+        helpers: ir.dup(p.helpers),
+        lines: ir.empty_list(),
+        known: par_borrow_list(p.known),
+        header_counts: par_borrow_list(p.header_counts),
+        positions: par_borrow_list(p.positions),
+        captured: par_borrow_list(p.captured),
+        need: ir.dup(p.need),
+        unwind: p.unwind,
+        connections: p.connections,
+        clock_root: p.clock_root,
+        served_dir: p.served_dir,
+        mixed_dir: p.mixed_dir,
+        task_clock: p.task_clock,
+        task_random: p.task_random,
+        has_isolate: p.has_isolate,
+        tasks: p.tasks,
+        verifier_units: par_borrow_list(p.verifier_units),
+        network_run: p.network_run,
+        task_base: p.task_base,
+        task_start: p.task_start,
+        task_end: p.task_end,
+        state: p.state,
+        static_shift: p.static_shift,
+        component_headers: p.component_headers,
+        probe_keys: par_borrow_map(p.probe_keys),
+        admission: Ok(()),
+    )
+}
+
+fn intern_wave_helper(mut p: lower.Program, kind: u8, ty: u32) -> u64 {
+    for i in 0u64 .. list.len(p.helpers) {
+        let (hk, ht) = p.helpers[i]
+        if hk == kind && ht == ty {
+            return i
+        }
+    }
+    let k = list.len(p.helpers)
+    ir.push(mut p.helpers, (kind, ty))
+    k
+}
+
+fn remap_wave_fn(f: u32, h_base: u64, remap: List[u32]) -> u32 {
+    let fi: u64 = int.widen(f)
+    if fi >= h_base {
+        let off = fi - h_base
+        if off < list.len(remap) {
+            return remap[off]
+        }
+    }
+    f
+}
+
+fn compile_wave_fused(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut seen: List[bool],
+    mut pending: List[u32],
+    wave_start: u64,
+    wave_end: u64,
+    target: member.Target,
+    allow_hooks: bool,
+    launcher: bool,
+    mut members: List[member.Member],
+    mut batch: Batch,
+    track_batch: bool,
+) -> Result[bool, String] {
+    let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    let wave_len = wave_end - wave_start
+    let mut is_hook: List[bool] = list.with_capacity(wave_len)
+    let mut hook_members: List[member.Member] = ir.empty_list()
+    let mut par_ids: List[u32] = list.with_capacity(wave_len)
+    for k in wave_start .. wave_end {
+        let id = pending[k]
+        let i: u64 = int.widen(id)
+        if allow_hooks {
+            if let Some(take hook) = parallel_hook_name(m, c, i) {
+                let item = parallel_hook_member(m, id, take hook)?
+                ir.push(mut is_hook, true)
+                ir.push(mut hook_members, take item)
+                continue
+            }
+        }
+        ir.push(mut is_hook, false)
+        ir.push(mut par_ids, id)
+    }
+    let njobs = list.len(par_ids)
+    let workers = worker_count(njobs)
+    if njobs < PAR_WAVE_MIN_JOBS || workers <= 1 {
+        return Ok(false)
+    }
+    let target_tag = match batch.target {
+        member.X86_64Linux => 0u8,
+        member.Aarch64Linux => 1u8,
+        member.Aarch64Darwin => 2u8,
+    }
+    let fp_opt: Option[Fingerprint] = match view batch.next.prior {
+        Some((fp, _)) => Some(fp),
+        None => None,
+    }
+    let base_helpers = list.len(p.helpers)
+    let h_base = n + base_helpers
+    let Some(take bufs) = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut wp = worker_lower_program(p)
+            let mut buf: Bytes = list.with_capacity(131072)
+            ir.put_byte(mut buf, 0u8)
+            let mut blk = w
+            let mut stop = false
+            while !stop {
+                let start = blk * PAR_WAVE_BLOCK
+                if start >= njobs {
+                    break
+                }
+                let mut end = start + PAR_WAVE_BLOCK
+                if end > njobs {
+                    end = njobs
+                }
+                blk += workers
+                for q in start .. end {
+                    let id = par_ids[q]
+                    let i: u64 = int.widen(id)
+                    let h_before = list.len(wp.helpers)
+                    let lowered = if i < n {
+                        match lower.function(m, c, i, mut wp) {
+                            Ok(take b) => Ok(take b),
+                            Error(why) => Error(
+                                if launcher {
+                                    ir.cat4("@", ir.int_text(position_of(m, c, i)), ": ", why)
+                                } else {
+                                    why
+                                },
+                            ),
+                        }
+                    } else {
+                        lower.native_helper(m, c, i - n, mut wp)
+                    }
+                    let body = match take lowered {
+                        Ok(take b) => b,
+                        Error(why) => {
+                            buf = [1u8]
+                            wr32(mut buf, q)
+                            let raw = string.as_bytes(why)
+                            wr32(mut buf, list.len(raw))
+                            ir.extend(mut buf, raw)
+                            stop = true
+                            break
+                        }
+                    }
+                    let digest_opt: Option[Digest] = if list.len(wp.helpers) == base_helpers {
+                        if let Some(fp) = fp_opt {
+                            (code.callable(fp))(body, target_tag)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                    match compile_body_job(m, c, body, id, target, launcher) {
+                        Ok(take item) => {
+                            let h_after = list.len(wp.helpers)
+                            wr32(mut buf, h_after - h_before)
+                            for hk in h_before .. h_after {
+                                let (kind, ty) = wp.helpers[hk]
+                                ir.put_byte(mut buf, kind)
+                                wr32(mut buf, int.widen(ty))
+                            }
+                            if let Some(d) = digest_opt {
+                                ir.put_byte(mut buf, 1u8)
+                                for dw in 0u64 .. 8 {
+                                    wr32(mut buf, int.widen(d[dw]))
+                                }
+                            } else {
+                                ir.put_byte(mut buf, 0u8)
+                            }
+                            encode_member(mut buf, item)
+                        }
+                        Error(why) => {
+                            buf = [1u8]
+                            wr32(mut buf, q)
+                            let raw = string.as_bytes(why)
+                            wr32(mut buf, list.len(raw))
+                            ir.extend(mut buf, raw)
+                            stop = true
+                            break
+                        }
+                    }
+                }
+            }
+            take buf
+        },
+    ) else {
+        return Ok(false)
+    }
+    let mut cursors: List[u64] = list.with_capacity(workers)
+    let mut remaps: List[List[u32]] = list.with_capacity(workers)
+    let mut err_q = njobs
+    let mut err_msg = ir.empty_text()
+    for w in 0u64 .. workers {
+        if list.is_empty(bufs[w]) {
+            return Ok(false)
+        }
+        let tag = bufs[w][0]
+        if tag == 1 {
+            let mut pos = 1u64
+            let mut ok = true
+            let q = rd32(bufs[w], mut pos, mut ok)
+            let len = rd32(bufs[w], mut pos, mut ok)
+            if !ok || pos + len > list.len(bufs[w]) {
+                return Ok(false)
+            }
+            let raw = ir.dup(ir.slice_list(bufs[w], pos, pos + len))
+            let msg = match ir.from_utf8(take raw) {
+                Ok(take s) => s,
+                Error(_) => return Ok(false),
+            }
+            if q < err_q {
+                err_q = q
+                err_msg = take msg
+            }
+        } else if tag != 0 {
+            return Ok(false)
+        }
+        ir.push(mut cursors, 1u64)
+        ir.push(mut remaps, ir.empty_list())
+    }
+    if err_q < njobs {
+        return Error(take err_msg)
+    }
+    let mut hi = 0u64
+    let mut pq = 0u64
+    let mut ok = true
+    for k in 0u64 .. wave_len {
+        let id = pending[wave_start + k]
+        let i: u64 = int.widen(id)
+        if is_hook[k] {
+            let item = ir.dup(hook_members[hi])
+            hi += 1
+            for r in item.refs {
+                if let member.Function(f) = r.target {
+                    enqueue(mut seen, mut pending, f)?
+                }
+            }
+            if track_batch {
+                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+            }
+            ir.push(mut members, take item)
+            continue
+        }
+        let w = (pq / PAR_WAVE_BLOCK) % workers
+        pq += 1
+        let mut pos = cursors[w]
+        let nh = rd32(bufs[w], mut pos, mut ok)
+        for _ in 0u64 .. nh {
+            let kind = rd8(bufs[w], mut pos, mut ok)
+            let ty: u32 = ir.narrow(rd32(bufs[w], mut pos, mut ok))
+            let idx = intern_wave_helper(mut p, kind, ty)
+            ir.push(mut remaps[w], ir.narrow(n + idx))
+        }
+        while list.len(seen) < n + list.len(p.helpers) {
+            ir.push(mut seen, false)
+        }
+        let has_d = rd8(bufs[w], mut pos, mut ok)
+        if has_d != 0u8 {
+            let mut d: Digest = [0u32; 8]
+            for dw in 0u64 .. 8 {
+                d[dw] = ir.narrow(rd32(bufs[w], mut pos, mut ok))
+            }
+            ir.push(mut batch.next.fingerprints, (id, d))
+        }
+        let mut item = decode_member(bufs[w], mut pos, id, target, mut ok)
+        cursors[w] = pos
+        if !ok {
+            return Error("parallel wave decode")
+        }
+        for rj in 0u64 .. list.len(item.refs) {
+            if let member.Function(f) = item.refs[rj].target {
+                let nf_id = if list.is_empty(remaps[w]) {
+                    f
+                } else {
+                    remap_wave_fn(f, h_base, remaps[w])
+                }
+                if nf_id != f {
+                    item.refs[rj].target = member.Function(nf_id)
+                }
+                enqueue(mut seen, mut pending, nf_id)?
+            }
+        }
+        if track_batch {
+            batch.next.lowered += 1
+            ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+            ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+        }
+        ir.push(mut members, take item)
+    }
+    let _ = nf
+    Ok(true)
+}
+
 fn compile_waves(
     m: source.syntax.Module,
     c: check.Checked,
@@ -667,6 +935,166 @@ fn compile_waves(
     track_batch: bool,
 ) -> Result[(), String] {
     let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    let cold_prior = match view batch.next.prior {
+        None => true,
+        Some((_, prior)) => map.len(prior) == 0,
+    }
+    if parallel_cpus() >= 2 && cold_prior {
+        let mut next = 0u64
+        while next < list.len(pending) {
+            let wave_avail = list.len(pending)
+            let mut wave_end = next
+            while wave_end < wave_avail {
+                let id = pending[wave_end]
+                let i: u64 = int.widen(id)
+                if (i >= nf && i < n)
+                    || (launcher && i < nf && check.signature_only(m.functions[i])) {
+                    break
+                }
+                wave_end += 1
+            }
+            if wave_end - next >= PAR_WAVE_MIN_JOBS
+                && compile_wave_fused(
+                    m,
+                    c,
+                    mut p,
+                    mut seen,
+                    mut pending,
+                    next,
+                    wave_end,
+                    target,
+                    allow_hooks,
+                    launcher,
+                    mut members,
+                    mut batch,
+                    track_batch,
+                )? {
+                next = wave_end
+                continue
+            }
+            let id = pending[next]
+            let i: u64 = int.widen(id)
+            next += 1
+            if launcher && i < nf && check.signature_only(m.functions[i]) {
+                return Error("unbound launcher import")
+            }
+            if allow_hooks {
+                if let Some(take hook) = parallel_hook_name(m, c, i) {
+                    let item = parallel_hook_member(m, id, take hook)?
+                    for r in item.refs {
+                        if let member.Function(f) = r.target {
+                            enqueue(mut seen, mut pending, f)?
+                        }
+                    }
+                    if track_batch {
+                        ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                        ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+                    }
+                    ir.push(mut members, take item)
+                    continue
+                }
+            }
+            let body = if i < n {
+                match lower.function(m, c, i, mut p) {
+                    Ok(take b) => b,
+                    Error(why) => {
+                        return Error(
+                            if launcher {
+                                ir.cat4("@", ir.int_text(position_of(m, c, i)), ": ", why)
+                            } else {
+                                why
+                            },
+                        )
+                    }
+                }
+            } else {
+                lower.native_helper(m, c, i - n, mut p)?
+            }
+            while list.len(seen) < n + list.len(p.helpers) {
+                ir.push(mut seen, false)
+            }
+            if track_batch {
+                batch.next.lowered += 1
+                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+            }
+            let item = compile_body_job(m, c, body, id, target, launcher)?
+            for r in item.refs {
+                if let member.Function(f) = r.target {
+                    enqueue(mut seen, mut pending, f)?
+                }
+            }
+            ir.push(mut members, take item)
+        }
+        batch.marks.lowered = clock_ns()
+        batch.marks.encoded = batch.marks.lowered
+        return Ok(())
+    }
+    if parallel_cpus() <= 1 {
+        let mut next = 0u64
+        while next < list.len(pending) {
+            let id = pending[next]
+            let i: u64 = int.widen(id)
+            next += 1
+            if launcher && i < nf && check.signature_only(m.functions[i]) {
+                return Error("unbound launcher import")
+            }
+            if allow_hooks {
+                if let Some(take hook) = parallel_hook_name(m, c, i) {
+                    let item = parallel_hook_member(m, id, take hook)?
+                    for r in item.refs {
+                        if let member.Function(f) = r.target {
+                            enqueue(mut seen, mut pending, f)?
+                        }
+                    }
+                    if track_batch {
+                        ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                        ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+                    }
+                    ir.push(mut members, take item)
+                    continue
+                }
+            }
+            let body = if i < n {
+                match lower.function(m, c, i, mut p) {
+                    Ok(take b) => b,
+                    Error(why) => {
+                        return Error(
+                            if launcher {
+                                ir.cat4("@", ir.int_text(position_of(m, c, i)), ": ", why)
+                            } else {
+                                why
+                            },
+                        )
+                    }
+                }
+            } else {
+                lower.native_helper(m, c, i - n, mut p)?
+            }
+            while list.len(seen) < n + list.len(p.helpers) {
+                ir.push(mut seen, false)
+            }
+            if track_batch {
+                batch.next.lowered += 1
+                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+            }
+            let item = match cached_member(mut batch, id, body) {
+                Some(take hit) => hit,
+                None => compile_body_job(m, c, body, id, target, launcher)?,
+            }
+            for r in item.refs {
+                if let member.Function(f) = r.target {
+                    enqueue(mut seen, mut pending, f)?
+                }
+            }
+            ir.push(mut members, take item)
+        }
+        batch.marks.lowered = clock_ns()
+        batch.marks.encoded = batch.marks.lowered
+        return Ok(())
+    }
     let mut job_ids: List[u32] = ir.empty_list()
     let mut job_bodies: List[ir.Body] = ir.empty_list()
     let mut prebuilt: List[bool] = ir.empty_list()
@@ -684,7 +1112,12 @@ fn compile_waves(
         }
         if allow_hooks {
             if let Some(take hook) = parallel_hook_name(m, c, i) {
-                let item = parallel_hook_member(id, take hook)?
+                let item = parallel_hook_member(m, id, take hook)?
+                for r in item.refs {
+                    if let member.Function(f) = r.target {
+                        enqueue(mut seen, mut pending, f)?
+                    }
+                }
                 if track_batch {
                     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
                     ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
@@ -730,16 +1163,27 @@ fn compile_waves(
         for t in 0u64 .. list.len(body.blocks) {
             let range = body.blocks[t].insts
             for k in int.widen(range.start) .. ir.end(range) {
-                if let ir.Call(call: call) = body.insts[k] {
-                    match body.calls[int.widen(call.id)].callee {
-                        ir.Direct(f) | ir.TaskEntry(f) => {
+                match body.insts[k] {
+                    ir.Call(call: call) => {
+                        match body.calls[int.widen(call.id)].callee {
+                            ir.Direct(f) | ir.TaskEntry(f) => {
+                                if let Error(why) = enqueue(mut seen, mut pending, f) {
+                                    lower_err = Some(take why)
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ir.Place(address: a, ..) => {
+                        if let ir.FunctionBase(f) = body.addresses[int.widen(a.id)].base {
                             if let Error(why) = enqueue(mut seen, mut pending, f) {
                                 lower_err = Some(take why)
                                 break
                             }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
             if lower_err != None {
