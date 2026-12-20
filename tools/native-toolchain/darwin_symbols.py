@@ -12,9 +12,10 @@ import tempfile
 
 import yaml
 
-from link_kit import check_darwin_owner, refused_darwin_symbol
-
-TOOLCHAIN = Path(__file__).resolve().parents[2] / 'native-toolchain'
+TOOLCHAIN = Path(__file__).resolve().parent
+# The link kit owns the Darwin ownership and refusal rules this generator applies.
+sys.path.insert(0, str(TOOLCHAIN.parent / 'buck2/native-toolchain'))
+from link_kit import check_darwin_owner, refused_darwin_symbol  # noqa: E402
 
 
 # TBD names are strings: do not apply YAML 1.1's implicit scalar typing to them.

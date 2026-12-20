@@ -2,8 +2,9 @@
 # The nightly VOPR's steps, run by .github/workflows/vopr.yml:
 #
 #   nightly-vopr.sh build BUILT
-#     Stage the installed native kit and the private W2 crash
-#     runtime in BUILT for every shard.
+#     Stage this checkout's native kit from the pinned seed (or HIRSEL_BIN's
+#     kit), its config exporter and the private W2 crash runtime
+#     (HIRSEL_STORE_CRASH_RUNTIME) in BUILT for every shard.
 #   nightly-vopr.sh shard RUN SHARD SHARDS BLOCK BUILT [--law DEFINITION]...
 #     Prepare the shard's laws, replay their earlier reds, run the night's
 #     controls on shard 0, then sweep fresh seeds until HIRSEL_VOPR_MINUTES
@@ -23,7 +24,7 @@ checkout=$PWD
 release=nightly-vopr
 
 usage() {
-  sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -46,17 +47,19 @@ build() {
   built=$(realpath -m -- "$1")
   mkdir -p "$built"
   (
-    local compiler kit
-    compiler=$(realpath -- "${HIRSEL_BIN:-$(command -v hirsel)}")
+    local compiler kit exporter
+    compiler=$(realpath -- "${HIRSEL_BIN:-$(tools/compiler-cycle native)}")
     kit=$(dirname "$compiler")
     [[ -x $compiler && -s $kit/toolchain/shell ]] || {
-      echo "set HIRSEL_BIN to a native Hirsel kit" >&2
+      echo "not a native Hirsel kit: $compiler" >&2
       exit 1
     }
     "$compiler" version --json
-    mkdir "$built/kit"
-    cp -L "$compiler" "$built/kit/hirsel"
-    cp -RL "$kit"/{toolchain,lib,libexec,runtime} "$built/kit/"
+    cp -RL "$kit" "$built/kit"
+    [[ $(basename "$compiler") == hirsel ]] || cp -L "$compiler" "$built/kit/hirsel"
+    exporter=$(realpath -- "${HIRSEL_CONFIG_EXPORTER:-$(tools/compiler-cycle config-exporter)}")
+    mkdir "$built/config-export"
+    cp -L "$exporter" "$built/config-export/hirsel-config-export"
     if [[ -n ${HIRSEL_STORE_CRASH_RUNTIME:-} ]]; then
       install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
     fi
@@ -97,6 +100,7 @@ shard() {
   printf '%s\n' 'host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))' > "$HIRSEL_NETWORK_SETTINGS"
   export TMPDIR HIRSEL_NETWORK_SETTINGS
   local compiler="$built/kit/hirsel" runtime="$built/kit/toolchain/shell"
+  export HIRSEL_CONFIG_EXPORTER="$built/config-export/hirsel-config-export"
   local crash_runtime="$built/w2-shell"
   if (( shard == 0 && ${#law_filter[@]} == 0 )) && [[ ! -s $crash_runtime ]]; then
     echo "full VOPR needs HIRSEL_STORE_CRASH_RUNTIME at build time (private Direct W2 shell)" >&2

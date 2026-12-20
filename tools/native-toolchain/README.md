@@ -262,7 +262,7 @@ install names. The Zig pin checks the curated libSystem list. On the Mac with
 Xcode's **26.0** SDK selected, run this from the checkout root (uv supplies PyYAML):
 
 ```sh
-uv run --script tools/buck2/native-toolchain/darwin_symbols.py --sdk "$(xcrun --sdk macosx26.0 --show-sdk-path)"
+uv run --script tools/native-toolchain/darwin_symbols.py --sdk "$(xcrun --sdk macosx26.0 --show-sdk-path)"
 ```
 
 This regenerates only declarable libraries. The generator checks the SDK version,

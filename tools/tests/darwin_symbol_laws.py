@@ -19,7 +19,7 @@ TOOLCHAIN = ROOT / 'tools/native-toolchain'
 PIN = json.loads((TOOLCHAIN / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
 CACHE = Path(os.environ.get('HIRSEL_CACHE_DIR', Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'hirsel'))
 ZIG_TBD = Path(os.environ.get('HIRSEL_ZIG_TBD', CACHE / 'native-kit/downloads' / PIN['sha256']))
-sys.path.insert(0, os.environ.get('HIRSEL_DARWIN_TOOLS', str(ROOT / 'tools/buck2/native-toolchain')))
+sys.path.insert(0, str(TOOLCHAIN))
 if 'HIRSEL_YAML_WHEEL' in os.environ:
     sys.path.insert(0, os.environ['HIRSEL_YAML_WHEEL'])
 import darwin_symbols as generator

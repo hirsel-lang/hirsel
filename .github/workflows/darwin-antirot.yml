@@ -15,44 +15,56 @@ jobs:
   native:
     name: Darwin runtime laws
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Prepare the pinned native toolchain
-        id: setup
+      - name: Install the Mach-O inspection tools
         run: |
-          rust=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$rust" --profile minimal --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-      - name: Darwin runtime archive laws
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
+      - name: Stage the native Hirsel compiler and runtime builder
         run: |
-          buck=.buck2/bin/buck2
-          mapfile -t targets < <("$buck" uquery 'kind("^_darwin_", root//:)')
-          if ((${#targets[@]} == 0)); then
-            echo 'Buck found no Darwin runtime laws' >&2
+          set -euo pipefail
+          kit=$(dirname "$(tools/compiler-cycle native)")
+          work="$RUNNER_TEMP/runtime-builder"
+          mkdir -p "$work/compiler"
+          cp -R compiler/hirsel-{runtime-build,source,macho-input} "$work/compiler/"
+          cd "$work/compiler"
+          echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-source", "hirsel-macho-input"])' > hirsel.hcfg
+          "$kit/hirsel" lock hirsel-runtime-build --offline
+          # The build writes only below its working directory.
+          "$kit/hirsel" build hirsel-runtime-build --frozen -o rt-build
+          mv rt-build "$work/rt-build"
+          {
+            echo "KIT=$kit"
+            echo "RT_BUILD=$work/rt-build"
+          } >> "$GITHUB_ENV"
+      - name: Build and inspect the Darwin runtime archive
+        run: runtime/build.sh "$RT_BUILD" "$RUNNER_TEMP/archives" darwin-arm64
+      - name: Refuse fsync and fdatasync in every Darwin member
+        # STORE-SPEC §3.3c: every Darwin durability point is fcntl(F_FULLFSYNC), including members no link reaches.
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/archives/libhirsel_rt_darwin_arm64.a"
+          llvm-nm --undefined-only --print-file-name --no-sort "$archive" > "$RUNNER_TEMP/imports" 2> "$RUNNER_TEMP/nm.err"
+          if grep -Ev '^$|: no symbols$' "$RUNNER_TEMP/nm.err" >&2; then
             exit 1
           fi
-          "$buck" test -j4 --keep-going "${targets[@]}"
-
-  native-proof:
-    name: Native toolchain proof
-    runs-on: ubuntu-24.04
-    timeout-minutes: 28
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Prepare the pinned native toolchain
+          if grep -E '[[:space:]]_(fsync|fdatasync)$' "$RUNNER_TEMP/imports" >&2; then
+            echo 'Darwin durability requires fcntl(F_FULLFSYNC)' >&2
+            exit 1
+          fi
+      - name: Check Darwin imports against the libSystem allowlist
         run: |
-          rust=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$rust" --profile minimal --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-      - name: Native toolchain proof
-        run: .buck2/bin/buck2 test -j4 //tools/buck2/native-toolchain:proof
+          set -euo pipefail
+          tools/hirsel-ci/build.sh linux-x86_64 "$KIT" "$RT_BUILD"
+          d="$PWD/target/hirsel-ci/linux-x86_64"
+          "$d/native-ci" "--hirsel-exec=$d/exec.hcfg git,hirsel,rt-build" gate darwin-archive
 
   metadata:
     name: Apple metadata check
@@ -62,10 +74,5 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Rust for the macOS and iOS targets
-        run: |
-          rust=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$rust" --profile minimal --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          python3 tools/apple_check.py
+      - name: Check the macOS and iOS targets
+        run: python3 tools/apple_check.py
