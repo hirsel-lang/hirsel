@@ -415,7 +415,62 @@ def run_apfs(executable, output, mode, shard):
     (output / 'completed.json').write_text(json.dumps(done) + '\n')
 
 
+def run_linux(call, directory, hirsel, systems, faults):
+    tool = Path(os.environ.get('HIRSEL_CHAOS_TOOL', Path(__file__).resolve().parents[2] / 'target/store-chaos'))
+    with (tempfile.TemporaryFile(mode='w+') as errors,
+          subprocess.Popen([tool.resolve(), 'linux', systems, faults], cwd=directory, text=True,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as checker):
+        done = False
+        for line in checker.stdout:
+            action, *args = json.loads(line)
+            if action == 'done':
+                done = True
+                break
+            try:
+                if action in ('seed', 'image'):
+                    target, cut = args
+                    require(target not in ('', '.', '..') and Path(target).name == target, 'invalid image name')
+                    result = call(action, cut)
+                    verify_copy(result['image'] if action == 'seed' else result, directory / target, hirsel)
+                    result = result['native'] if action == 'seed' else None
+                else:
+                    result = call(action, *args)
+                reply = json.dumps(dict(ok=result), allow_nan=False)
+            except Exception as exc:
+                reply = json.dumps(dict(error=str(exc)))
+            print(reply, file=checker.stdin, flush=True)
+        checker.stdin.close()
+        status = checker.wait()
+        require(status or done, 'Linux qualification stopped before completion')
+        errors.seek(0)
+        return status, errors.read().strip()
+
+
+def linux_host(argv):
+    directory = Path(os.environ['HIRSEL_CHAOS_RECEIPTS']).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    hirsel = Path(os.environ['HIRSEL_CHAOS_DRIVER']).resolve()
+    systems, faults = (' '.join(os.getenv('HIRSEL_CHAOS_' + key, '*').split()) for key in ('FILESYSTEMS', 'FAULTS'))
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as guest:
+        def call(*args):
+            print(json.dumps(args), file=guest.stdin, flush=True)
+            line = guest.stdout.readline()
+            require(line, 'Linux guest disconnected')
+            reply = json.loads(line)
+            if 'error' in reply:
+                raise ValueError(reply['error'])
+            return reply['ok']
+        status, errors = run_linux(call, directory, hirsel, systems, faults)
+        guest.stdin.close()
+        if errors:
+            print(errors, file=sys.stderr)
+        require(guest.wait() == 0, 'guest command failed')
+        return status
+
+
 if __name__ == '__main__':
+    if len(sys.argv) >= 3 and sys.argv[1] == 'linux':
+        sys.exit(linux_host(sys.argv[2:]))
     if len(sys.argv) != 6 or sys.argv[1] != 'apfs':
-        sys.exit('usage: recover.py apfs FIXTURE OUTPUT MODE SHARD')
+        sys.exit('usage: recover.py linux GUEST_COMMAND ... | apfs FIXTURE OUTPUT MODE SHARD')
     run_apfs(Path(sys.argv[2]).resolve(), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5]))

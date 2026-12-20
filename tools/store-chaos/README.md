@@ -6,7 +6,7 @@ The native `store-chaos` executable records the two-key workload and checks its 
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p target
 "$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o target/store-chaos
-"$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs -j 2
+"$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs --grant Stdout -j 2
 python3 -B tools/store-chaos/test_harness.py
 ```
 
@@ -40,7 +40,7 @@ Use `qualification` for one cycle on shard 0 or `deep` for three shards of at le
 
 ## Linux replay
 
-Run the Linux controller with the guest command as its arguments. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The controller starts `store-chaos linux FILESYSTEM FAULT` for each selection. It forwards guest calls and checks preserved copies with `hirsel store verify` before returning control to the native checker.
+Run `python3 -B tools/store-chaos/recover.py linux GUEST_COMMAND ...` with the command that starts `linux_guest.py` inside a disposable guest. Set `HIRSEL_CHAOS_RECEIPTS` to a fresh evidence directory and `HIRSEL_CHAOS_DRIVER` to the installed verifier. The host forwards guest calls and verifies preserved copies with `hirsel store verify`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
 
 The guest runs `ring-probe PID FILESYSTEM` to generate the io_uring probe for the fixture. It launches bpftrace and saves the kernel events in `ring.log`. For space faults, `witness FAULT` matches that log or the `syscalls` trace against the held operation and disk completions on standard input. A ring witness requires a positive write followed by ENOSPC on the same journal. The exhausted journal may be a successor of the held segment.
 

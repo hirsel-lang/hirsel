@@ -24,8 +24,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
 
 from _support.harness import identity
 
-import linux
-from recover import attach, create_image, detach, verify_copy
+from recover import attach, create_image, detach, run_linux, verify_copy
 from relay import running
 
 
@@ -324,12 +323,12 @@ class RecoveryControllerTests(unittest.TestCase):
             self.assertIn(action, ('arm', 'observed', 'close'))
             return {}
 
-        return linux.qualify(call, 'delalloc', 'log-writes', root, Path('/bin/true'))
+        return run_linux(call, root, Path('/bin/true'), 'delalloc', 'log-writes')
 
     def test_only_completed_opens_bind_later_replays(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertEqual(self.run_cell(root), ('pass', ''))
+            self.assertEqual(self.run_cell(root), (0, ''))
             rows = [json.loads(s) for s in (root / 'linux.ndjson').read_text().splitlines()]
             self.assertEqual([(r['native']['phase'], r['acked'], r['recovered']) for r in rows[1:]], [
                 ('during', 2, 3), ('replied', 2, 2), ('continued', 4, 4),
@@ -345,8 +344,9 @@ class RecoveryControllerTests(unittest.TestCase):
                               ('timeout', 'missing continuation ACK 17'),
                               ('resurrection', 'absent transaction reappeared')]:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaisesRegex(ValueError, reason):
-                    self.run_cell(Path(tmp), fault)
+                status, error = self.run_cell(Path(tmp), fault)
+                self.assertEqual(status, 1)
+                self.assertIn(reason, error)
 
 
 class LinuxControllerTests(unittest.TestCase):
@@ -361,7 +361,7 @@ class LinuxControllerTests(unittest.TestCase):
                 'HIRSEL_CHAOS_FAULTS': faults,
             }
             proc = subprocess.run(
-                [sys.executable, str(HERE / 'linux.py'), sys.executable, '-c', guest_code],
+                [sys.executable, str(HERE / 'recover.py'), 'linux', sys.executable, '-c', guest_code],
                 env=env, capture_output=True, text=True,
             )
             ndjson = receipts / 'linux.ndjson'
@@ -383,70 +383,6 @@ for line in sys.stdin:
         self.assertNotEqual(code, 0, stderr)
         self.assertEqual(len(rows), 4)
         self.assertTrue(all(row['status'] == 'incomplete' for row in rows))
-
-    def test_mixed_pass_and_incomplete_witness_exits_nonzero(self):
-        guest = '''
-import json, sys
-current_fault = None
-for line in sys.stdin:
-    action, *args = json.loads(line)
-    if action == 'setup':
-        current_fault = args[1]
-        reply = {'ok': {'base': 1}}
-    elif action == 'tx':
-        op = args[0]
-        reply = {'ok': f'ACK {op + 1} {op} 0 0\\n' if op in (1, 2) else 'CUT' if op == 0 else ''}
-    elif action == 'arm':
-        reply = {'ok': ['dropped'] if current_fault == 'flakey-drop' else []}
-    elif action == 'cold':
-        reply = {'ok': {'cases': []} if current_fault == 'log-writes' else {}}
-    elif action == 'image':
-        reply = {'ok': {}}
-    elif action == 'dump':
-        reply = {'ok': 'TX 2 1 0 0\\nTX 3 2 0 0\\nKEY 1 1\\nKEY 2 2\\nKEY 4 2\\nKEY 5 3\\nHEAD 3\\n'}
-    elif action == 'witness':
-        reply = {'ok': []}
-    else:
-        reply = {'ok': {}}
-    print(json.dumps(reply), flush=True)
-'''
-        code, stderr, rows = self._run_controller(guest, filesystems='delalloc', faults='flakey-drop log-writes space-rename')
-        self.assertNotEqual(code, 0, stderr)
-        statuses = {row['scheduled']: row['status'] for row in rows}
-        self.assertEqual(statuses, {'flakey-drop': 'pass', 'log-writes': 'incomplete', 'space-rename': 'incomplete'})
-
-    def test_empty_selection_exits_nonzero(self):
-        guest = 'import sys\nsys.stdin.read()\n'
-        code, stderr, rows = self._run_controller(guest, filesystems='delalloc', faults='')
-        self.assertNotEqual(code, 0, stderr)
-        self.assertEqual(rows, [])
-
-    def test_all_passing_rows_exit_zero(self):
-        guest = '''
-import json, sys
-for line in sys.stdin:
-    action, *args = json.loads(line)
-    if action == 'setup':
-        reply = {'ok': {'base': 1}}
-    elif action == 'tx':
-        op = args[0]
-        reply = {'ok': f'ACK {op + 1} {op} 0 0\\n'}
-    elif action == 'arm':
-        reply = {'ok': ['drop-witness']}
-    elif action == 'cold':
-        reply = {'ok': {}}
-    elif action == 'image':
-        reply = {'ok': {}}
-    elif action == 'dump':
-        reply = {'ok': 'TX 2 1 0 0\\nTX 3 2 0 0\\nKEY 1 1\\nKEY 2 2\\nKEY 4 2\\nKEY 5 3\\nHEAD 3\\n'}
-    else:
-        reply = {'ok': {}}
-    print(json.dumps(reply), flush=True)
-'''
-        code, stderr, rows = self._run_controller(guest, filesystems='delalloc', faults='flakey-drop')
-        self.assertEqual(code, 0, stderr)
-        self.assertEqual([row['status'] for row in rows], ['pass'])
-
 
 if __name__ == '__main__':
     unittest.main()

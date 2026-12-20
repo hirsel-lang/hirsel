@@ -1,0 +1,99 @@
+fn run_matrix(
+    root: Dir,
+    out: Stdout,
+    systems: String,
+    faults: String,
+    answers: String,
+) -> (u8, String, String) waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    result.unwrap(std.file.write(d, "responses", string.as_bytes(answers)))
+    let f = result.unwrap(host.open(d, "responses", Read))
+    let mut c = Controller(d, clock, input: std.io.buffered_input(File(take f), 128), out)
+    let (status, why) = linux_matrix(mut c, systems, faults)
+    let data = match load(d, "linux.ndjson") {
+        Ok(take raw) => take raw,
+        Error(_) => "",
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+    (status, take why, take data)
+}
+
+const UNAVAILABLE: String = "{\"ok\":{\"reason\":\"unavailable target\"}}\n{\"ok\":{}}\n"
+
+const OK_REPLY: String = "{\"ok\":{}}\n"
+
+fn drop_answers() -> String {
+    let dump = "TX 2 1 0 0\nTX 3 2 0 0\nKEY 1 1\nKEY 2 2\nKEY 4 2\nKEY 5 3\nHEAD 3\n"
+    let replies = "{\"ok\":{\"base\":1}}\n{\"ok\":\"ACK 2 1 0 0\"}\n{\"ok\":\"ACK 3 2 0 0\"}\n"
+    "\(replies){\"ok\":[\"dropped\"]}\n\(OK_REPLY){\"ok\":null}\n{\"ok\":\(std.json.quote(dump))}\n\(OK_REPLY)"
+}
+
+@test
+fn linux_matrix_reports_each_missing_target_and_rejects_empty_selection(
+    root: Dir,
+    out: Stdout,
+) waits {
+    let missing = "\(UNAVAILABLE)\(UNAVAILABLE)\(UNAVAILABLE)\(UNAVAILABLE)"
+    let (code, _, rows) = run_matrix(root, out, "delalloc xfs", "flakey-drop dust-pack", missing)
+    assert(code == 2)
+    let mut at = 0u64
+    for name in ["delalloc-flakey-drop", "delalloc-dust-pack", "xfs-flakey-drop", "xfs-dust-pack"] {
+        let (row, next) = option.unwrap(string.next_line(rows, at))
+        at = next
+        let (_, fault) = option.unwrap(string.split_once(name, "-"))
+        assert(
+            row
+                == "{\"law\":\"N1\",\"row\":\"\(name)\",\"scheduled\":\"\(fault)\",\"status\":\"incomplete\",\"native\":[],\"reason\":\"unavailable target\"}",
+        )
+    }
+    assert(at == string.byte_len(rows))
+    for selection in ["", "ring ring", "not-a-fault"] {
+        let (status, _, data) = run_matrix(root, out, "xfs", selection, "")
+        assert(status == 2 && data == "")
+    }
+}
+
+@test
+fn linux_matrix_requires_every_selected_cell_to_pass(root: Dir, out: Stdout) waits {
+    let clean = drop_answers()
+    let (code, why, rows) = run_matrix(root, out, "delalloc", "flakey-drop", clean)
+    assert(code == 0 && why == "")
+    assert(string.contains(rows, "\"status\":\"pass\",\"native\":[\"dropped\"]"))
+    assert(string.contains(rows, "\"acked\":2,\"recovered\":2,\"acked_loss\":0"))
+    let checkpoint = "{\"ok\":{\"base\":1}}\n{\"ok\":\"ACK 2 1 0 0\"}\n{\"ok\":\"ACK 3 2 0 0\"}\n\(OK_REPLY){\"ok\":\"\"}\n{\"ok\":\"CUT\"}\n{\"ok\":{\"cases\":[]}}\n\(OK_REPLY)"
+    let (
+        mixed,
+        reason,
+        both,
+    ) = run_matrix(root, out, "delalloc", "flakey-drop log-writes", "\(clean)\(checkpoint)")
+    assert(mixed == 2 && string.starts_with(both, rows))
+    assert(string.contains(both, "\"scheduled\":\"log-writes\",\"status\":\"incomplete\""))
+    assert(string.contains(reason, "no PREFLUSH/FUA"))
+}
+
+@test
+fn linux_matrix_closes_failed_cells_and_keeps_failures_over_incomplete(
+    root: Dir,
+    out: Stdout,
+) waits {
+    let failed = "{\"error\":\"guest refused\"}\n{\"error\":\"unmount failed\"}\n"
+    let (
+        code,
+        why,
+        rows,
+    ) = run_matrix(
+        root,
+        out,
+        "xfs",
+        "damage-D6 dust-pack flakey-drop", "\(failed)\(UNAVAILABLE)\(drop_answers())",
+    )
+    assert(code == 1 && string.contains(why, "guest refused close: unmount failed"))
+    assert(string.contains(
+        rows,
+        "\"law\":\"D6\",\"row\":\"xfs-damage-D6\",\"scheduled\":\"damage-D6\",\"status\":\"fail\"",
+    ))
+    assert(string.contains(rows, "\"scheduled\":\"dust-pack\",\"status\":\"incomplete\""))
+    assert(string.contains(rows, "\"scheduled\":\"flakey-drop\",\"status\":\"pass\""))
+}
