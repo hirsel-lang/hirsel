@@ -46,6 +46,7 @@ else
 fi
 llvm-ar-21 rcsD "$pack/host.a" "$work/host.o"
 manifest "$(sha256sum "$pack/host.a" | cut -d' ' -f1)"
+(cd "$work" && "${HIRSEL:-hirsel}" lock . --offline)
 "${HIRSEL:-hirsel}" inspect "$pack" --foreign-header local/pack_ops@0/native > "$work/native.h"
 sed -n 's/^.*section(HIRSEL_ABI_SECTION))) = "\(.*\)";$/\1/p' "$work/native.h" |
     while IFS= read -r lines; do printf '%b' "$lines"; done > "$work/abi"

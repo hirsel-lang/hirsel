@@ -46,8 +46,11 @@ class ReadyCutTest(unittest.TestCase):
         self.commit("compiler/hirsel-read-source/content.hirsel",
                     "pub const ENCODING_FIRST_READER: Release = Release(major: 0, minor: 4, patch: 4)\n")
         self.commit(CANARY_EVIDENCE, "schema 3")
-        self.before_signer = self.commit("tools/toolchain-dist/archive_members.py", "packager")
-        self.first = self.commit("tools/sdk-dist/build-candidate.sh", "signer")
+        self.commit("tools/toolchain-dist/archive_members.py", "packager")
+        self.commit("tools/sdk-dist/build.sh", "build")
+        self.commit("tools/distribution/stage/main.hirsel", "stage")
+        self.before_signer = self.commit("tools/sdk-dist/candidate.hcfg", "manifest")
+        self.first = self.commit("tools/sdk-dist/candidate.hirsel", "signer")
         self.git("tag", "v0.4.4-pre")
         self.queue = Queue(self.root / "state", self.origin)
         self.controller = runpy.run_path(str(HERE / "cut"))

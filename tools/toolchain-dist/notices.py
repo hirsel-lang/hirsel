@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
-"""Collect release notices from the configured link graph, pinned crate archives and native pins.
+"""Collect release notices from the shipped files and native pins.
 
     notices.py --write [--bundle DIR]   rewrite every Linux host's record (NOTICES.md, NOTICES-aarch64.md)
     notices.py --check                 check the declared shipped files and each host's record
-    notices.py --check-crates           check crate texts and every Linux host's bundle-free inventory
+    notices.py --check-native           verify native texts against each Linux host record
 
 No SPDX-to-text substitution: retain the actual upstream texts, including nested
 C/assembly notices. Paths in the result are relative and timestamps are absent.
 """
 import difflib
 import fnmatch
-from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
-from typing import NamedTuple
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,159 +72,6 @@ def host_target():
     return host_target(hcfg.product(SOURCES.with_name('product.hcfg'))['hosts'])
 
 
-class LinkGraph(NamedTuple):
-    roots: list[str]
-    nodes: dict
-
-
-def linked_crates(graph, root):
-    """Follow link edges, not build scripts, proc macros or implicit toolchains.
-
-    Archive source edges identify packages without guessing Reindeer's aliases.
-    The inventory is of link inputs, before linker dead-code elimination.
-    """
-    seen, crates = set(), {}
-
-    def visit(label):
-        if label in seen:
-            return
-        seen.add(label)
-        attrs = graph.nodes[label]
-        if attrs.get('proc_macro'):
-            return
-        for dependency in attrs.get('buck.deps', []):
-            match = re.match(r'root//third-party:([^ :]+)\.crate \(', dependency)
-            if match:
-                crates.setdefault(match[1], set()).add(label.split(' (')[0])
-        edges = attrs.get('deps', []) + attrs.get('exported_deps', [])
-        edges += list(attrs.get('named_deps', {}).values())
-        edges += [edge[0] for edge in attrs.get('flagged_deps', [])]
-        if isinstance(attrs.get('archives'), dict):
-            # Runtime and helper archive sets also depend on the tools that build them.
-            edges += list(attrs['archives'].values())
-        elif not any(key in attrs for key in ('deps', 'named_deps', 'proc_macro')):
-            # Alias rules have only implicit buck.deps; stop at toolchain cells.
-            edges = attrs.get('buck.deps', [])
-        for dependency in edges:
-            if dependency.startswith('root//'):
-                visit(dependency)
-
-    matches = [label for label in graph.roots if label.startswith(root + ' (')]
-    if len(matches) != 1:
-        raise ValueError(f'expected one configured root {root}, found {len(matches)}')
-    if matches[0] not in graph.nodes:
-        raise ValueError(f'configured root missing from dependency graph: {matches[0]}')
-    visit(matches[0])
-    if not crates:
-        raise ValueError('empty linked crate inventory')
-    return {name: sorted(targets) for name, targets in sorted(crates.items())}
-
-
-def crate_texts(archive, checksum, package, required=(), allow_empty=False):
-    if sha256(archive) != checksum:
-        raise ValueError(f'{package}: crate archive checksum mismatch')
-    texts = {}
-    primary = False
-    prefix = package['name'] + '-' + package['version'] + '/'
-    declared = package.get('license_file')
-    if declared:
-        if Path(declared).is_absolute():
-            declared = os.path.relpath(declared, Path(package['manifest_path']).parent)
-    with tarfile.open(archive) as source:
-        for member in source:
-            if not member.name.startswith(prefix) or not member.isfile():
-                continue
-            relative = member.name[len(prefix):]
-            path = PurePosixPath(relative)
-            if path.is_absolute() or '..' in path.parts:
-                raise ValueError('unsafe crate path: ' + relative)
-            data = source.extractfile(member).read()
-            named = LICENSE_NAME.fullmatch(path.name) or relative == declared
-            if named:
-                if not data.strip():
-                    raise NoticeRefusal('empty license: ' + relative)
-                primary = True
-            # Preserve full upstream files with embedded notices: extracting a
-            # guessed comment prefix can truncate a copyright or permission grant.
-            embedded = b'\0' not in data and re.search(rb'copyright|SPDX-License-Identifier', data, re.I)
-            if named or embedded:
-                texts[relative] = data
-    missing = set(required) - texts.keys()
-    if declared and declared not in texts:
-        missing.add(declared)
-    if missing or (not primary and not allow_empty):
-        raise NoticeRefusal(f"{prefix}missing license text: {sorted(missing) or 'no upstream license files'}")
-    return texts, primary
-
-
-def pinned_archive(cargo_home, name, checksum):
-    archives = sorted((cargo_home / 'registry/cache').glob('*/' + name + '.crate'))
-    for archive in archives:
-        if sha256(archive) == checksum:
-            return archive
-    if archives:
-        raise ValueError(f'{name}: crate archive checksum mismatch')
-    raise ValueError(f'{name}: pinned crate archive unavailable in Cargo cache')
-
-
-@lru_cache
-def upstream_license(url, checksum):
-    with urllib.request.urlopen(url, timeout=30) as response:
-        data = response.read()
-    if hashlib.sha256(data).hexdigest() != checksum:
-        raise ValueError(f'{url}: fallback license checksum mismatch')
-    return data
-
-
-def omitted_text(archive, name, package, fallback):
-    """The archive checksum binds the crate to the immutable upstream revision."""
-    with tarfile.open(archive) as source:
-        vcs = json.load(source.extractfile(name + '/.cargo_vcs_info.json'))
-    git = vcs['git']
-    revision = git['sha1']
-    path = fallback['path']
-    if git.get('dirty') or not re.fullmatch(r'[0-9a-f]{40}', revision):
-        raise ValueError(f'{name}: invalid fallback revision')
-    if vcs['path_in_vcs'] != fallback['packages'][package['name']] or package['license'] != fallback['license']:
-        raise ValueError(f'{name}: fallback source path or declared license mismatch')
-    url = f"{fallback['source']}/{revision}/{path}"
-    data = upstream_license(url, fallback['sha256'])
-    return data, dict(upstream=url, revision=revision, path=path, sha256=fallback['sha256'])
-
-
-def crate_notices(linked, metadata, sources, root=ROOT, cargo_home=None):
-    cargo_home = cargo_home or Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
-    packages = {p['name'] + '-' + p['version']: p for p in metadata['packages'] if p['source']}
-    lock = tomllib.loads((root / 'Cargo.lock').read_text())
-    locked = {p['name'] + '-' + p['version']: p for p in lock['package'] if 'source' in p}
-    fallbacks = {name: fallback for fallback in sources.get('archive_omissions', {}).values()
-                 for name in fallback['packages']}
-    shipped = {}
-    for crates in linked.values():
-        for name, targets in crates.items():
-            shipped.setdefault(name, set()).update(targets)
-    for name, targets in sorted(shipped.items()):
-        package, pin = packages[name], locked[name]
-        if package['source'] != pin['source'] or not pin['source'].startswith('registry+'):
-            raise ValueError(f'{name}: unsupported or mismatched package source')
-        archive = pinned_archive(cargo_home, name, pin['checksum'])
-        fallback = fallbacks.get(package['name'])
-        texts, primary = crate_texts(archive, pin['checksum'], package,
-                                     sources['required_texts'].get(name, []), allow_empty=bool(fallback))
-        record = dict(name=package['name'], version=package['version'],
-                      source=pin['source'], archive_sha256=pin['checksum'],
-                      url=f"https://static.crates.io/crates/{package['name']}/{package['version']}/download",
-                      declared_license=package['license'], targets=sorted(targets),
-                      selection='All upstream license/notice files and full text files with embedded copyright/SPDX notices retained; no alternative license elected.')
-        if not primary:
-            data, provenance = omitted_text(archive, name, package, fallback)
-            texts[provenance['path']] = data
-            record['archive_omission'] = provenance
-        if not package['license']:
-            record['gap'] = 'No Cargo license expression; inspect upstream license files.'
-        yield name, record, texts
-
-
 def file_inventory(bundle):
     return {p.relative_to(bundle).as_posix(): sha256(p)
             for p in sorted(bundle.rglob('*'))
@@ -244,30 +87,6 @@ def lock_records(path):
         if fields:
             records.setdefault(fields[0], []).append(fields[1:])
     return records
-
-
-def lock_closure(lock, packages):
-    """Every Cargo.lock registry package the named workspace packages reach,
-    by any dependency kind and for any platform: the lock does not say which."""
-    named = {}
-    for package in lock['package']:
-        named.setdefault(package['name'], []).append(package)
-
-    def find(dependency):
-        name, *rest = dependency.split(' ')
-        candidates = [p for p in named.get(name, []) if not rest or p['version'] == rest[0]]
-        if len(candidates) != 1:
-            raise ValueError(f'Cargo.lock: cannot resolve dependency {dependency!r}')
-        return candidates[0]
-
-    seen, pending = {}, [find(name) for name in packages]
-    while pending:
-        package = pending.pop()
-        key = package['name'] + '-' + package['version']
-        if key not in seen:
-            seen[key] = package
-            pending += [find(d) for d in package.get('dependencies', [])]
-    return {key: package for key, package in sorted(seen.items()) if 'source' in package}
 
 
 def native_texts(archive, sources):
@@ -294,10 +113,14 @@ def native_texts(archive, sources):
     return texts
 
 
-def llvm_archive(pins):
-    """The locked LLVM source archive: HIRSEL_LLVM_SOURCE_ARCHIVE, or the cache, or a download into it."""
-    url, digest = pins['source_url'][0][0], pins['source_sha256'][0][0]
-    given = os.environ.get('HIRSEL_LLVM_SOURCE_ARCHIVE')
+def llvm_archive(pins, component=None):
+    if component is None:
+        url, digest = pins['source_url'][0][0], pins['source_sha256'][0][0]
+        given = os.environ.get('HIRSEL_LLVM_SOURCE_ARCHIVE')
+    else:
+        (digest, _, asset), = pins[component]
+        url = f"{pins['asset_pool'][0][0]}/{asset}"
+        given = None
     cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'hirsel/llvm-source'
     path = Path(given) if given else cache / (digest + '.tar.xz')
     if not path.exists():
@@ -309,35 +132,14 @@ def llvm_archive(pins):
             raise ValueError(f'{url} does not have the locked SHA-256')
         os.replace(partial.name, path)
     if sha256(path) != digest:
-        raise ValueError(f'{path} does not have the locked source_sha256')
+        raise ValueError(f'{path} does not have the locked SHA-256')
     return path
 
 
-def inventory(root, sources, recorded=None, linked=None, metadata=None, texts=None):
-    """NOTICES.md's inventory, from Cargo.lock, llvm-23.lock and notice-sources.json.
-
-    `linked` (pattern -> linked crates, from the link graph), `metadata` (Cargo's
-    license expressions) and `texts` (llvm-project path -> bytes) need Buck,
-    Cargo and the source archive; without one, its facts are taken from `recorded`.
-    """
+def inventory(root, sources, recorded=None, texts=None):
+    """Derive the installation inventory, reusing text hashes only for the same LLVM source."""
     recorded = recorded or {}
     files = sources['files']
-    lock = tomllib.loads((root / 'Cargo.lock').read_text())
-    crate_files = {pattern: entry for pattern, entry in files.items() if 'crates' in entry}
-    closure = lock_closure(lock, [entry['package'] for entry in crate_files.values()])
-    if linked is not None:
-        stray = set().union(*map(set, linked.values())) - closure.keys()
-        if stray:
-            raise ValueError(f'linked crates outside the Cargo.lock closure: {sorted(stray)}')
-    known = {row['crate']: row for row in recorded.get('crates', [])}
-    licenses = {p['name'] + '-' + p['version']: p['license'] for p in metadata['packages'] if p['source']} if metadata else None
-    crates = []
-    for name, package in closure.items():
-        old = known.get(name, {})
-        crates.append(dict(
-            crate=name, checksum=package['checksum'],
-            license=licenses.get(name) if licenses is not None else old.get('license'),
-            linked=sorted(p for p in crate_files if name in linked[p]) if linked is not None else old.get('linked')))
     pins = lock_records(root / sources['llvm_lock'])
     source = dict(url=pins['source_url'][0][0], sha256=pins['source_sha256'][0][0])
     old_native = {row['path']: row for row in recorded.get('native', [])}
@@ -360,17 +162,15 @@ def inventory(root, sources, recorded=None, linked=None, metadata=None, texts=No
                                   for path, upstream in sorted(runtime['texts'].items())])
                 for name, runtime in sorted(sources['host_runtimes'].items())}
     return dict(schema=1, files=[dict(path=pattern, **entry) for pattern, entry in files.items()],
-                crates=crates, native=native, host_runtimes=runtimes, external=sources['external'])
+                native=native, host_runtimes=runtimes, external=sources['external'])
 
 
 def render(recorded, darwin_scope=None):
     """NOTICES.md: tables for readers, then the inventory they are rendered from."""
     intro = darwin_scope or (
-        'Generated by `tools/toolchain-dist/notices.py --write`; edit `tools/toolchain-dist/notice-sources.json`, '
-        'not this file. `//:gate-distribution-notices` fails when this file is not what Cargo.lock, '
-        '`tools/native-toolchain/llvm-23.lock` and the installation derive, and release packaging '
-        '(`tools/toolchain-dist/build`) refuses an installation it does not cover. Packaging retains every '
-        'text named here under the installation\'s `notices/`.')
+        'Generated by `tools/toolchain-dist/notices.py --write` from `tools/toolchain-dist/notice-sources.json`, '
+        '`tools/native-toolchain/llvm-23.lock` and the locked LLVM sources. '
+        'Release packaging checks the installed files and retains the license texts under `notices/`.')
     out = ['# Distribution notices', '', intro, '',
            'Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licenses/NOTICES.md). '
            'Hirsel itself is under [LICENSE](LICENSE).', '',
@@ -378,10 +178,6 @@ def render(recorded, darwin_scope=None):
     for entry in recorded['files']:
         if 'native' in entry:
             notices = f'native component `{entry["native"]}`, below'
-        elif 'crates' in entry:
-            notices = (f'Hirsel; the Rust standard library; crate notices for `{entry["path"]}`, below'
-                       if darwin_scope else
-                       f'Hirsel; the Rust standard library; crates linked into `{entry["path"]}`, below')
         elif 'runtimes' in entry:
             notices = ', '.join(f'`{name}`' for name in entry['runtimes'])
         elif 'notice_dir' in entry:
@@ -389,17 +185,6 @@ def render(recorded, darwin_scope=None):
         else:
             notices = 'Hirsel'
         out.append(f'| `{entry["path"]}` | {entry["contents"]} | {notices} |')
-    if recorded['crates']:
-        out += ['', '## Rust crates', '']
-        out += [
-            'Every registry package in Cargo.lock that the shipped files\' workspace packages reach, by any '
-            'dependency kind and for any platform. "Linked into" names the shipped files whose link inputs '
-            'include the crate; one linked into none is a build script, proc macro, test or other-platform '
-            'dependency and ships no code. The Rust standard library\'s own notices are retained from the pinned '
-            'toolchain.', '', '| Crate | License | Linked into | Cargo.lock checksum |', '|---|---|---|---|']
-    for row in recorded['crates']:
-        into = ', '.join(f'`{p}`' for p in row['linked'] or []) or 'none'
-        out.append(f'| {row["crate"]} | {row["license"] or "none declared"} | {into} | `{row["checksum"]}` |')
     out += ['', '## Native components', '']
     for row in recorded['native']:
         out += [f'### `{row["path"]}`', '',
@@ -436,29 +221,6 @@ def stale_diff(current, written, text):
     return ''.join(difflib.unified_diff(
         text.splitlines(keepends=True), render(current).splitlines(keepends=True),
         fromfile='committed ' + NOTICES, tofile='rendered ' + NOTICES))
-
-
-ADAPTED = 'licenses/NOTICES.md'
-
-
-def citations(text):
-    """Each adapted-source row of licenses/NOTICES.md and the repository files it
-    cites: every backticked span under "Where in this tree", and each backticked
-    path under "License". `{a,b}` expands and a trailing `:lines` is dropped."""
-    def expand(span):
-        match = re.search(r'\{([^{}]*)\}', span)
-        if not match:
-            return [span]
-        return [path for choice in match[1].split(',')
-                for path in expand(span[:match.start()] + choice + span[match.end():])]
-    rows = []
-    for line in text.split('\n'):
-        cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
-        if not line.startswith('| ') or len(cells) != 5 or cells[0] == 'Source':
-            continue
-        spans = re.findall(r'`([^`]+)`', cells[2]) + [span for span in re.findall(r'`([^`]+)`', cells[4]) if '/' in span]
-        rows.append((cells[0], [re.sub(r':[0-9][0-9,-]*$', '', path) for span in spans for path in expand(span)]))
-    return rows
 
 
 def classify(path, sources):
@@ -498,13 +260,7 @@ def check_declared(product=None, hosts=None):
 
 
 def check_records():
-    """Each Linux host's committed record is what its sources, Cargo.lock and the native pins derive.
-
-    The facts only a link graph, Cargo metadata or the LLVM source archive supply are taken from
-    the record itself; every other fact — the shipped-file inventory, the Cargo.lock closure and
-    checksums, the native pins, the retained runtime texts, the rendered text — is derived now, so
-    a record that falls behind its configuration refuses here in milliseconds without Buck or Cargo.
-    """
+    """Check pins, shipped classes and vendored texts without downloading LLVM."""
     records = []
     for target in record_hosts():
         sources, _ = notice_sources(target)
@@ -528,7 +284,7 @@ def check_shipped(files, product=None):
         raise ValueError(f'declared files the bundle does not ship: {missing}')
 
 
-def check_bundle(bundle, sources, inventory, llvm_tree=None, *, bootstrap_tree=None):
+def check_bundle(bundle, sources, inventory, llvm_tree=None):
     """Every shipped file is in exactly one `files` class, and each native file is its pin."""
     allowed = set(sources['bundle_entries']) | OPTIONAL_ENTRIES | {'notices', 'hirsel-build.json', 'hirsel-host.json', 'compute'}
     present = {p.name for p in bundle.iterdir()}
@@ -539,45 +295,47 @@ def check_bundle(bundle, sources, inventory, llvm_tree=None, *, bootstrap_tree=N
     files = file_inventory(bundle)
     for path in files:
         classify(path, sources)
+    tools = {}
     for row in inventory['native']:
-        # Compare members of a pinned tool archive with the verified unpacked tree.
-        tree = llvm_tree
         if row['lock'] in ('bootstrap_llvm', 'bootstrap_llvm_aarch64'):
-            tree = bootstrap_tree or ROOT / 'tools/buck2/toolchains/llvm-files'
-        pinned = tree / row['path'] if tree is not None else None
-        digest = sha256(pinned) if pinned else row['sha256']
-        size = pinned.stat().st_size if pinned else row['size']
+            if not tools:
+                archive = llvm_archive(lock_records(ROOT / sources['llvm_lock']), row['lock'])
+                if archive.stat().st_size != row['size']:
+                    raise NoticeRefusal('wrong LLVM archive size')
+                with tarfile.open(archive) as source:
+                    for member in source:
+                        path = PurePosixPath(member.name).as_posix()
+                        if path in ('bin/llvm-ar', 'bin/llvm-objcopy') and member.isfile():
+                            tools[path] = hashlib.file_digest(source.extractfile(member), 'sha256').hexdigest(), member.size
+            digest, size = tools.get(row['path'], (None, None))
+        elif llvm_tree is not None:
+            pinned = llvm_tree / row['path']
+            digest, size = sha256(pinned), pinned.stat().st_size
+        else:
+            digest, size = row['sha256'], row['size']
         if files.get(row['path']) != digest or (bundle / row['path']).stat().st_size != size:
             raise ValueError(f'{row["path"]} is not the llvm-23.lock {row["lock"]} pin its notices cover')
     for pattern, entry in sources['files'].items():
-        if ('crates' in entry or entry.get('required')) and not any(fnmatch.fnmatchcase(path, pattern) for path in files):
+        if entry.get('required') and not any(fnmatch.fnmatchcase(path, pattern) for path in files):
             raise ValueError(f'no shipped file matches {pattern}')
     return files
 
 
-def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, archive=None, *, llvm_tree=None, bootstrap_tree=None):
-    """Only add notices; refuse missing inputs without leaving a partial directory."""
-    sources = sources or notice_sources()[0]
+def generate(bundle, sources, *, llvm_tree=None):
+    """Only add notices after checking the shipped files and native pins."""
     if llvm_tree is None:
-        linked = {pattern: linked_crates(graph, entry['crates'])
-                  for pattern, entry in sources['files'].items() if 'crates' in entry}
-        written, text = recorded(root, sources.get('notice_record', NOTICES))
-        checked = inventory(root, sources, written)
+        written, text = recorded(ROOT, sources.get('notice_record', NOTICES))
+        checked = inventory(ROOT, sources, written)
     else:
-        if any('crates' in entry for entry in sources['files'].values()):
-            raise NoticeRefusal('Darwin bundle declares a Rust crate without a link graph')
-        linked = {}
-        checked = inventory(root, sources)
-    before = check_bundle(bundle, sources, checked, llvm_tree, bootstrap_tree=bootstrap_tree)
-    if bootstrap_tree is not None:
+        checked = inventory(ROOT, sources)
+    before = check_bundle(bundle, sources, checked, llvm_tree)
+    if llvm_tree is None:
         check_shipped(before)
     if not before or 'hirsel' not in before:
         raise ValueError('bundle has no compiler')
-    native = {}
-    if any('native' in entry for entry in sources['files'].values()):
-        pins = lock_records(root / sources['llvm_lock'])
-        native = native_texts(archive or llvm_archive(pins), sources)
-    current = inventory(root, sources, linked=linked, metadata=metadata, texts=native)
+    pins = lock_records(ROOT / sources['llvm_lock'])
+    native = native_texts(llvm_archive(pins), sources)
+    current = inventory(ROOT, sources, texts=native)
     if llvm_tree is not None:
         text = render(current, darwin_scope=sources['scope'])
     else:
@@ -589,7 +347,7 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
         raise ValueError('notices already exists; use a fresh bundle')
     manifest = dict(schema=1, scope=sources['scope'], components=[],
                     external=sources['external'], files=before,
-                    inputs={'Cargo.lock': sha256(root / 'Cargo.lock')})
+                    inputs={})
     with tempfile.TemporaryDirectory(prefix='.notices-', dir=bundle.parent) as raw:
         stage = Path(raw)
 
@@ -598,11 +356,6 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             return dict(path=name, sha256=hashlib.sha256(data).hexdigest())
-
-        for name, record, texts in crate_notices(linked, metadata, sources, root, cargo_home):
-            record['texts'] = [dict(upstream=path, **retain(f'crates/{name}/{path}', data))
-                               for path, data in sorted(texts.items())]
-            manifest['components'].append(record)
 
         for row in current['native']:
             manifest['components'].append(dict(
@@ -614,42 +367,17 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
             manifest['components'].append(dict(
                 name=name, package=runtime['package'], version=runtime['version'], source=runtime['source'],
                 texts=[dict(upstream=t['upstream'], **retain(f'native/{name}/' + PurePosixPath(t['path']).name,
-                                                            (root / t['path']).read_bytes()))
+                                                            (ROOT / t['path']).read_bytes()))
                        for t in runtime['texts']]))
 
-        if llvm_tree is None:
-            sys.path.insert(0, str(ROOT / 'tools/buck2'))
-            from bootstrap_rust_toolchain import load_lock
-            rust_lock = load_lock(root / sources['rust_lock'])
-            rust = root / sources['rust_tree']
-            if json.loads((rust / '.hirsel-toolchain.json').read_text()) != rust_lock:
-                raise ValueError('Rust license inputs do not match the pinned toolchain')
-        else:
-            channel = tomllib.loads((root / sources['rust_lock']).read_text())['toolchain']['channel']
-            rust_lock = dict(rust_version=channel, host='aarch64-apple-darwin')
-            rust = Path(subprocess.check_output(['rustc', '+' + channel, '--print', 'sysroot'],
-                                                cwd=root, text=True).strip())
-        docs = rust / 'share/doc/rust'
-        copyright_file = docs / 'COPYRIGHT-library.html'
-        if not copyright_file.is_file() or not (docs / 'licenses').is_dir():
-            raise ValueError('pinned Rust standard-library license inputs unavailable')
-        rust_texts = [copyright_file, *sorted((docs / 'licenses').glob('*'))]
-        if not (docs / 'licenses/MIT.txt').is_file() or not (docs / 'licenses/Apache-2.0.txt').is_file():
-            raise ValueError('missing Rust license text')
-        manifest['components'].append(dict(
-            name='Rust standard library', version=rust_lock['rust_version'],
-            source=rust_lock, selection='Upstream library copyright inventory and complete accompanying license directory.',
-            texts=[dict(upstream=p.relative_to(rust).as_posix(),
-                        **retain('rust/' + p.relative_to(docs).as_posix(), p.read_bytes())) for p in rust_texts]))
         for name in sources['adapted_source_notices']:
-            retain('adapted-source/' + name, (root / name).read_bytes())
-        retain('HIRSEL-LICENSE', (root / 'LICENSE').read_bytes())
+            retain('adapted-source/' + name, (ROOT / name).read_bytes())
+        retain('HIRSEL-LICENSE', (ROOT / 'LICENSE').read_bytes())
         retain(NOTICES, text.encode())
-        for name in [sources['rust_lock'], sources['llvm_lock'], 'tools/toolchain-dist/notice-sources.json',
-                     'tools/toolchain-dist/notices.py', 'Cargo.toml',
-                     *[pin for component in sources['external'] for pin in component.get('pins', [])], *sorted(str(p.relative_to(root)) for p in (root / 'crates').glob('*/Cargo.toml')),
-                     *sorted(str(p.relative_to(root)) for p in (root / 'third-party/fixups').rglob('*') if p.is_file())]:
-            manifest['inputs'][name] = sha256(root / name)
+        for name in [sources['llvm_lock'], 'tools/toolchain-dist/notice-sources.json',
+                     'tools/toolchain-dist/notices.py',
+                     *[pin for component in sources['external'] for pin in component.get('pins', [])]]:
+            manifest['inputs'][name] = sha256(ROOT / name)
         manifest['notice_files'] = {p.relative_to(stage).as_posix(): sha256(p) for p in sorted(stage.rglob('*')) if p.is_file()}
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
         if file_inventory(bundle) != before:
@@ -658,44 +386,8 @@ def generate(bundle, graph, metadata, root=ROOT, cargo_home=None, sources=None, 
     return manifest
 
 
-def facts(mode='off', target=None):
-    """The link graph of every `crates` root and Cargo's metadata: the inputs only Buck and Cargo know."""
-    sources, _ = notice_sources(target)
-    roots = [entry['crates'] for entry in sources['files'].values() if 'crates' in entry]
-    if not roots:
-        return LinkGraph([], {}), {'packages': []}
-    # `dist` is the host's CPU; another Linux host's record is configured for its own CPU.
-    platform = '//tools/buck2:dist' if target in (None, host_target()) else '//tools/buck2:dist-' + target.split('-')[0]
-    buck = str(ROOT / '.buck2/bin/buck2')
-    configuration = ['--target-platforms', platform, '-c', 'hirsel.dist_pgo=' + mode]
-    # Even a bare cquery label includes the compiler under build-only transitions.
-    configured = subprocess.check_output([buck, 'ctargets', *configuration, *roots], cwd=ROOT, text=True).splitlines()
-    nodes = json.loads(subprocess.check_output([
-        buck, 'cquery', *configuration, f"deps(set({' '.join(roots)}))",
-        '--output-attribute', r'^(buck\.deps|deps|exported_deps|named_deps|flagged_deps|proc_macro|archives)$', '--json'], cwd=ROOT))
-    # Unfiltered: the inventory names every locked crate, other platforms' included.
-    metadata = json.loads(subprocess.check_output([
-        os.environ.get('CARGO', 'cargo'), 'metadata', '--locked', '--format-version', '1'], cwd=ROOT))
-    return LinkGraph(configured, nodes), metadata
-
-
-def bundle_free_inventory(target=None):
-    """A Linux host record's sources and current inventory, without an installation bundle."""
-    sources = notice_sources(target)[0]
-    graph, metadata = facts('off', target)
-    linked = {pattern: linked_crates(graph, entry['crates'])
-              for pattern, entry in sources['files'].items() if 'crates' in entry}
-    pins = lock_records(ROOT / sources['llvm_lock'])
-    current = inventory(ROOT, sources, linked=linked, metadata=metadata,
-                        texts=native_texts(llvm_archive(pins), sources))
-    return sources, metadata, linked, current
-
-
-def collect(bundle, mode, target=None):
-    bootstrap = ROOT / 'tools/buck2/toolchains/llvm-files'
-    if target is not None and target != host_target():
-        bootstrap = bootstrap.with_name(f'llvm-files-{target}')
-    return generate(bundle, *facts(mode, target), sources=notice_sources(target)[0], bootstrap_tree=bootstrap)
+def collect(bundle, target):
+    return generate(bundle, notice_sources(target)[0])
 
 
 def collect_darwin(bundle, llvm_tree):
@@ -715,35 +407,31 @@ def collect_darwin(bundle, llvm_tree):
     files['libexec/hirsel/*.dSYM/*'] = dict(contents='detached debug information for the platform executables')
     sources.update(
         scope='Apple Silicon macOS installation prefix. The runtime and Exec helper are built from Hirsel sources.',
-        rust_lock='rust-toolchain.toml',
         host_runtimes={},
         external=[dict(component='macOS libSystem, CoreFoundation, Security, libiconv, libc++ and libz',
                        status='System dependencies. The bundle supplies Hirsel-generated link stubs for programs.')])
-    return generate(bundle, None, {'packages': []}, sources=sources, llvm_tree=llvm_tree)
+    return generate(bundle, sources, llvm_tree=llvm_tree)
 
 
-def check_crates():
-    """Run the packaging crate scan for every host and check each Linux record without building a bundle."""
+def native_records(write, bundle=None):
+    """Open the verified LLVM archive once for both host inventories."""
+    texts = None
     stale = False
     for target in record_hosts():
-        sources, metadata, linked, current = bundle_free_inventory(target)
-        counts = [bool(record.get('archive_omission')) for _, record, _ in crate_notices(linked, metadata, sources)]
-        print(f'{target}: verified {len(counts)} crate archives, {sum(counts)} upstream license fallbacks')
-        written, text = recorded(ROOT, sources.get('notice_record', NOTICES))
-        if diff := stale_diff(current, written, text):
+        sources, _ = notice_sources(target)
+        if texts is None:
+            texts = native_texts(llvm_archive(lock_records(ROOT / sources['llvm_lock'])), sources)
+        current = inventory(ROOT, sources, texts=texts)
+        name = sources.get('notice_record', NOTICES)
+        if write:
+            if bundle is not None and target == host_target():
+                check_bundle(bundle, sources, current)
+            (ROOT / name).write_text(render(current))
+        elif diff := stale_diff(current, *recorded(ROOT, name)):
             print(diff, end='')
             stale = True
     if stale:
         raise NoticeRefusal('the checked-in notice records are stale')
-
-
-def write(bundle=None):
-    """Rewrite every Linux host's record from the lock files, Buck, Cargo and the source archive."""
-    for target in record_hosts():
-        sources, _, _, current = bundle_free_inventory(target)
-        if bundle is not None and target == host_target():
-            check_bundle(bundle, sources, current)
-        (ROOT / sources.get('notice_record', NOTICES)).write_text(render(current))
 
 
 if __name__ == '__main__':
@@ -752,7 +440,7 @@ if __name__ == '__main__':
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--write', action='store_true')
     action.add_argument('--check', action='store_true')
-    action.add_argument('--check-crates', action='store_true')
+    action.add_argument('--check-native', action='store_true')
     parser.add_argument('--bundle', type=Path, help='check this installation before writing')
     args = parser.parse_args()
     if args.bundle is not None and not args.write:
@@ -761,9 +449,7 @@ if __name__ == '__main__':
         if args.check:
             check_declared()
             check_records()
-        elif args.check_crates:
-            check_crates()
         else:
-            write(args.bundle)
+            native_records(args.write, args.bundle)
     except NoticeRefusal as error:
         parser.exit(2, f'notices: {error}\n')

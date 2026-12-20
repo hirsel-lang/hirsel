@@ -43,18 +43,10 @@ existing directory with a mismatched receipt or kit digest causes a refusal.
 
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
 archives. The same native build supplies the Store receiver and the bounded
-Wasm precompiler for each host. Run `python3 tools/buck2/prepare.py` on Linux x86-64.
-The host build uses LLVM 21, the native GNU driver and the standalone
-compiler installed at `~/.hirsel/bin/hirsel`. To supply a different compiler
-and its matching core and std directory, set `HIRSEL_BOOTSTRAP` and
-`HIRSEL_BOOTSTRAP_LIBRARIES`. For all three targets, install the AArch64 GNU
-cross-driver and place the pinned Zig stub at `.buck2/libSystem.tbd` or set
-`HIRSEL_ZIG_TBD` to its path. Preparation reuses helpers until their inputs change. Buck checks the kit compiler identity before installing the receiver.
-The three-target kit builder uses the same
-inputs and packages these helpers directly.
+Wasm precompiler for each host. The three-target kit builder packages these
+helpers directly. The macOS host links against `libSystem.tbd`.
 
-For
-an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
+For an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
 and pass the absolute path in `hirsel_embed_config.exec_helper`. If a macOS
 app uses App Sandbox, copy the helper into the app as nested code, sign it with
 the App Sandbox inherit entitlement, and pass the path of that copy.
@@ -322,60 +314,27 @@ publication. Post-publication validation fetches the published installer and
 its sums. Scheduled validation also compares the served bytes with the published
 asset named by the site's `X-Hirsel-Bootstrap-Tag` response header.
 
-`NOTICES.md` at the repository root is the distribution's notice inventory. It is
-generated, never edited: `tools/toolchain-dist/notices.py --write [--bundle DIR]`
-derives it from Cargo.lock, Cargo metadata, the Buck link graph,
-`tools/native-toolchain/llvm-23.lock` and the locked LLVM source archive.
-`--bundle DIR` additionally checks an installation before writing. The archive is
-`HIRSEL_LLVM_SOURCE_ARCHIVE`, or the copy under `$XDG_CACHE_HOME/hirsel/llvm-source`,
-downloaded from `source_url` and checked against `source_sha256` when absent.
-`notice-sources.json` classifies shipped files in `files`. The compiler,
-runtime archives and Exec helper name their workspace packages and link roots. The LLVM library,
-linker and archive tools name their native pins. A native pin's notices are the
-LLVM source tree's license and copyright-bearing files (`native_text_rule`) and the texts of the C and C++
-runtimes it links statically. The manylinux_2_28 build host's AlmaLinux
-runtime notices and the pinned link kit's source notices are in `licenses/`.
+The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
+Regenerate both with `python3 tools/toolchain-dist/notices.py --write`.
+Add `--bundle DIR` to check a local installation before writing its record.
 
-`//:gate-distribution-notices` fails when a crate Cargo.lock
-reaches from the shipped workspace packages has no row, when a native row is
-not its llvm-23.lock pin, when a vendored text changed, or when the built
-installation has a file no `files` class covers or a native file that is not
-its pin. A dependency change therefore lands with `notices.py --write`.
+`notice-sources.json` assigns each shipped file to one class. It names the
+LLVM library, linker and archive tool pins in `tools/native-toolchain/llvm-23.lock`.
+The generator checks the LLVM source archive against `source_sha256` and retains
+the upstream license and copyright-bearing files selected by `native_text_rule`.
+Set `HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
+the download under `$XDG_CACHE_HOME/hirsel/llvm-source`. The same cache
+holds the pinned archives used to check the installed LLVM tools.
+The C and C++ runtime notices for the host and link kit live in `licenses/`.
 
-Release packaging writes `notices/manifest.json`, `notices/crates/`,
-`notices/rust/`, `notices/native/`, `notices/adapted-source/` and a copy of
-`NOTICES.md` beside the compiler. Copy or archive the **whole output
-directory**, including `notices/`. The GitHub release workflow archives that
-directory and publishes it with `SHA256SUMS` and `install.sh`. The installer
-puts Hirsel in `~/.hirsel`, installs the launcher at `~/.hirsel/bin/hirsel`, and adds `~/.hirsel/bin` to `PATH` via the shell environment file.
-The bare Buck `hirsel-toolchain-dist` target is a build artifact; use
-`tools/toolchain-dist/build` for the redistributable output. Packaging recomputes
-the whole inventory, refuses when `NOTICES.md` differs, and refuses a bundle
-`check_bundle` does not cover.
+Run `python3 tools/toolchain-dist/notices.py --check` to check the declared
+files, pins and vendored texts offline. Use `--check-native` to compare
+both records with the verified LLVM sources. Packaging checks every installed
+file and refuses a stale record, an unclassified file or a mismatched native
+binary. Distribute the whole prefix, including `notices/manifest.json`,
+`notices/native/`, `notices/adapted-source/` and `notices/NOTICES.md`.
 
-`notices.py` walks the compiler's and the runtime's configured Buck link edges
-and identifies crate archives from source edges, then joins them to locked Cargo
-metadata. It excludes build scripts and proc-macro executables, and inventories
-linked inputs before dead-code elimination. It reads license-file inputs and all
-upstream LICENSE/COPYING/COPYRIGHT/NOTICE files (including nested C and assembly
-licenses), plus full text files with embedded copyright or SPDX notices,
-from Cargo's cached archives after checking their Cargo.lock SHA-256.
-Run Cargo metadata to populate an absent cache. Missing archives, declared
-license files, required native texts or Rust notices fail packaging and remove
-the incomplete output. No license text is synthesized from a package name or
-SPDX identifier. All supplied alternatives are retained without electing an
-alternative; a missing Cargo license expression is reported as a manifest gap.
-`required_texts` names the explicitly required mimalloc v3 and
-ring/BoringSSL/fiat/once_cell texts.
-
-For listed upstream workspace crates that omit their license, packaging fetches
-the upstream root license at the exact Git revision recorded in the locked
-archive. It checks the crate's source path and declared license, then verifies
-the license bytes against the pinned SHA-256. Run
-`python3 tools/toolchain-dist/notices.py --check-crates` after Buck preparation
-to check both release link graphs and the inventory without building the bundles.
-
-The manifest records the pinned archive provenance, license expressions,
+The manifest records the pinned archive provenance,
 upstream text paths and hashes, source/build-input hashes, and every bundled
 file's hash. It has no timestamps, checkout paths or host identifiers. Notice
 collection checks that existing file bytes did not change; compiler identity,
@@ -439,8 +398,7 @@ precompile and Store images. The kit inspection checks the architecture,
 entry points and system imports before packaging. Every Mach-O is
 built with `MACOSX_DEPLOYMENT_TARGET` from `link_kit.DARWIN_FLOOR` and carries an
 ad-hoc signature. The bundle includes `notices/` and `hirsel-build.json` with the
-version, compiler, core package and notice digests. Its crate notices cover the compiler,
-runtime and Exec helper's Darwin link inputs.
+version, compiler, core package and notice digests.
 
 The manual macOS workflow builds these archives during macOS qualification.
 It tests the installation and runs the native smoke on Apple Silicon. Linux
@@ -486,27 +444,3 @@ keys and exact payload bytes.
 installed bundle and the checkout's pinned LLVM tools. Linux CI passes its
 build-tree compiler and supplies the shipped kit with `--compute-kit`.
 Pass `--llvm-source` to reuse a local copy of the pinned source archive.
-
-Prior art: Rust release packaging at rust-lang/rust
-`a7c37f9f0ee5e93396106e9de20f4a86b4154e63`,
-`src/bootstrap/src/core/build_steps/dist.rs:678-697`, installs generated HTML
-copyright inventories and the accompanying REUSE license directory. We retain
-the pinned toolchain's `COPYRIGHT-library.html` and its complete `licenses/`
-directory for the linked Rust libraries, instead of the compiler-wide inventory
-for an unshipped rustc executable. Crate text selection follows the upstream
-archive and its Cargo license-file declaration; ring 0.17.14 `LICENSE:1-9`
-explicitly points to BoringSSL, ISC and once_cell texts. This differs from a
-single chosen-license report: keeping all upstream texts preserves multiple
-licenses and nested native notices without making a legal-policy choice.
-
-Focused checks:
-
-```sh
-.buck2/bin/buck2 test //:gate-distribution-notices
-python3 tools/tests/native_toolchain.py
-```
-
-For crate archives that omit `LICENSE`, `notice-sources.json` specifies the
-upstream package paths and license checksum. The notice generator uses the VCS
-revision from each locked archive and verifies the upstream license text against
-that checksum. The manifest records each omission, checksum and upstream URL.

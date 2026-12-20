@@ -7,7 +7,6 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import sys
 import tempfile
@@ -87,9 +86,12 @@ class BuildRecordTest(unittest.TestCase):
                 target = 'aarch64-unknown-linux-gnu' if cross else build.HOST_TARGET
                 helpers = output / 'libexec/hirsel'
                 helpers.mkdir(parents=True)
-                source = 'ARM_SOURCE' if cross else 'SOURCE'
-                shutil.copy(os.environ[f'{source}_WORKER'], helpers)
-                shutil.copy(os.environ[f'{source}_PIN'], helpers)
+                reader = helpers / 'hirsel-read-source'
+                payload = target.encode()
+                reader.write_bytes(payload)
+                reader.chmod(0o500)
+                wire = struct.pack('<Q16sQ', 16, b'hirsel.worker.v1', len(payload)) + payload
+                (helpers / f'hirsel-read-source.{target}.pin').write_bytes(hashlib.sha256(wire).digest())
                 precompile = helpers / 'hirsel-precompile'
                 precompile.touch()
                 precompile.chmod(0o755)
@@ -132,7 +134,7 @@ class BuildRecordTest(unittest.TestCase):
                     return {'files': build.notices.file_inventory(output)}
 
                 with (patch.object(build.subprocess, 'run', side_effect=run),
-                      patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '', 'rustc']),
+                      patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '']),
                       patch.object(build, 'inventory_at', return_value={}),
                       patch.object(build.notices, 'collect', side_effect=collect)):
                     build.manifest(output, 'v0.0.0-local', 'off', None, images=self.images, linux_only=True,

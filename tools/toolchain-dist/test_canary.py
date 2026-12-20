@@ -182,11 +182,11 @@ class CanaryTest(unittest.TestCase):
             self.assertTrue(command[command.index("--tag") + 1].endswith(f".g{checks[-1][:7]}"))
             path = command[command.index("--failure") + 1]
             self.assertTrue(command[command.index("--work") + 1].is_dir())
-            path.write_text(json.dumps({"check": "crate notices", "inputs": ["NOTICES.md"]}))
+            path.write_text(json.dumps({"check": "native notices", "inputs": ["NOTICES.md"]}))
             raise subprocess.CalledProcessError(2, command)
 
         self.assertEqual(self.tick(in_checkout=builder), 1)
-        self.assertEqual(self.attempt()["failed_check"], "crate notices")
+        self.assertEqual(self.attempt()["failed_check"], "native notices")
         self.commit("docs/usage.md", "unrelated")
         self.assertEqual(self.tick(in_checkout=builder), 0)
         changed = self.commit("NOTICES.md", "different")
@@ -491,8 +491,8 @@ class LinuxQualificationTest(unittest.TestCase):
             )
 
             build_cmd = next(cmd for cmd, _ in invocations if cmd[0].endswith("tools/toolchain-dist/build") and "--output" in cmd)
-            signer, env = next((cmd, env) for cmd, env in invocations if cmd[0].endswith("build-candidate.sh"))
-            self.assertEqual(signer[1], str(work / "hirsel-candidate"))
+            signer, env = next((cmd, env) for cmd, env in invocations if cmd[0].endswith("sdk-dist/build.sh") and cmd[1] == "--candidate")
+            self.assertEqual(signer[2], str(work / "hirsel-candidate"))
             self.assertEqual(env["HIRSEL"], str((work / "prefix/hirsel").resolve()))
             self.assertIn("--docs-signing-key", build_cmd)
             self.assertEqual(build_cmd[build_cmd.index("--docs-signing-key") + 1], str(key))

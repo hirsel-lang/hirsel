@@ -1,16 +1,16 @@
 # Native SDK and distribution CLI
 
-Build on Linux x86-64 with the installed Hirsel compiler, GCC, Clang and LLVM 21.
-The SDK and release binaries share a bare Hirsel runtime and a descriptor-based
-host built from Hirsel sources. Staging checks the host exports against the
-generated foreign header. Set `RT_BUILD` to an absolute path to reuse an existing
-[bare runtime compiler](../../compiler/hirsel-runtime-build/README.md).
+Build on Linux x86-64 with the self-hosted Hirsel compiler, GNU binutils and LLVM 21.
+The [staging program](../distribution/stage/main.hirsel) reads package manifests,
+copies their declared program and test sources, and embeds the signed fixture corpus
+in the test module. The SDK and release binaries use Direct target shells and
+a descriptor-based host built from Hirsel sources. Staging checks the host
+exports against the generated foreign header. Set `RT_BUILD` to an absolute path
+to reuse an existing [bare runtime compiler](../../compiler/hirsel-runtime-build/README.md).
 Otherwise staging builds it in the new workspace.
 
-The native test runs the complete SDK law suite with the compiler's simulator,
-then checks the bare binaries with the transactional installer and catalog tests.
-Cross builds require AArch64 GCC and the macOS 26 SDK. Point `SDK_LIBSYSTEM`
-at the SDK's libSystem stub and `SDK_FRAMEWORKS` at its Frameworks directory.
+The native test runs the SDK laws, installer and catalog checks. Cross builds
+need a staged target shell for each target and AArch64 binutils for Linux ARM64.
 The kit test requires QEMU user mode with openat2 support.
 
 ```bash
@@ -28,8 +28,7 @@ bounded tools/sdk-dist/test.sh "$work/linux"
 bounded node tools/sdk-dist/release.test.mjs "$work/linux/hirsel-release"
 rt=$work/linux/source/rt-build
 bounded RT_BUILD="$rt" SDK_ARCH=arm64 tools/sdk-dist/build.sh "$work/arm"
-bounded RT_BUILD="$rt" SDK_ARCH=darwin-arm64 SDK_LIBSYSTEM="$SDK_LIBSYSTEM" \
-    SDK_FRAMEWORKS="$SDK_FRAMEWORKS" tools/sdk-dist/build.sh "$work/mac"
+bounded RT_BUILD="$rt" SDK_ARCH=darwin-arm64 tools/sdk-dist/build.sh "$work/mac"
 bounded QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
     tools/sdk-dist/kit.test.sh "$work/linux" "$work/arm" "$work/mac"
 ```
@@ -39,22 +38,13 @@ Linux links and libSystem alone on Darwin, then signs and verifies a local
 three-host archive inventory. Each Linux signer checks the other architecture's
 signature and rejects a modified one. Darwin execution needs an Apple Silicon Mac.
 
-To run the Buck corpus gates, prepare the checkout and select the installed
-compiler. The host builds the SDK with that compiler. Each gate stages the
-matching core sources from the Git commit recorded in its hirsel-build.json.
-
-```bash
-.buck2/bin/buck2 test -c hirsel.sdk_compiler="$(realpath "$HIRSEL")" //:core-client-corpus //:core-client-corpus-rust
-.buck2/bin/buck2 test -c hirsel.sdk_compiler="$(realpath "$HIRSEL")" //:test-release-catalog
-```
-
 The standalone `hirsel-release` tool signs and verifies [release statements](../../docs/spec/release-statements.md)
 and documentation manifests. Use a raw 32-byte root public key and an owner-only
 Ed25519 PKCS#8 DER file for signing. The tool reads regular files and refuses symlinks
 at the input filename. Archive verification streams the signed host's exact bytes.
 
 Build the candidate signer separately on the qualification host with
-`tools/sdk-dist/build-candidate.sh /absolute/path/to/hirsel-candidate`.
+`tools/sdk-dist/build.sh --candidate /absolute/path/to/hirsel-candidate`.
 Run `hirsel-candidate TAG` in a fresh directory containing `candidate.json`.
 It validates the schema and tag, signs the exact payload, prints its digest
 and creates `root.pub`, `grants.json` and `catalog/`. The private keys stay

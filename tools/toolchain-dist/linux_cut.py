@@ -88,7 +88,7 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
     invoke(TOOLS / 'pack-release', '--linux-target', target, '--prefix', prefix,
            '--release', tag, '--output', release, *options, env=environment)
     if target == TARGETS[0]:
-        invoke('tools/sdk-dist/build-candidate.sh', work / 'hirsel-candidate',
+        invoke('tools/sdk-dist/build.sh', '--candidate', work / 'hirsel-candidate',
                env=dict(environment, HIRSEL=str((prefix / 'hirsel').resolve())))
     shutil.rmtree(prefix)
     shutil.rmtree(work / 'prefix-work', ignore_errors=True)

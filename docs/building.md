@@ -67,18 +67,10 @@ keep the release they started from. An interrupted upgrade is completed or
 rolled back by the next installer or upgrade in that prefix.
 
 The standalone prefix holds the launcher at `bin/hirsel`, one compiler per
-installed release under `toolchains/<tag>/<host>/<archive-sha256>/`, the `env`
-and `env.fish` scripts, and installer state in `.install/`. The launcher
-selects a compiler, verifies it against the signed release record and runs it.
-On a fresh install the installer adds one line sourcing `env` to your shell
-startup file (fish, zsh, bash or `.profile`), records the edit, and removes
-exactly that line on uninstall. In GitHub Actions it appends `bin` to
-`GITHUB_PATH` instead. `hirsel-install install --no-modify-path` leaves startup files alone.
-
-A prefix written by an installer from before the launcher, with `bin/hirsel`
-linked to `../current/hirsel`, is not upgraded in place. The installer and
-`hirsel upgrade` refuse it unchanged and print the command that installs
-Hirsel into a new prefix beside it.
+installed release under `toolchains/<tag>/<host>/<archive-sha256>/`, and
+installer state in `.install/`. Add the prefix's `bin` directory to PATH.
+The launcher verifies the selected generation against the signed record
+and holds its lease through compiler execution.
 
 The installer's private worker is `hirsel-install` and the public command is
 `hirsel-launcher`. Both are Hirsel programs under
@@ -89,9 +81,8 @@ Stage them with a self-hosted compiler from the same checkout, as
 describes.
 
 `hirsel-install install` verifies the signed record, installs the
-launcher and activates the selected compiler in one transaction, the same one
-`hirsel upgrade` runs. `hirsel-install uninstall --quiesced` removes an
-installation it owns.
+launcher and probes the staged compiler before activation.
+`hirsel-install uninstall --quiesced` removes an installation it owns.
 See the [CLI contract](spec/cli.md#toolchain-version-and-upgrade) for exits and
 release selection.
 

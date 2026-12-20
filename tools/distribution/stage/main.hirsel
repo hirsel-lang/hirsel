@@ -1,0 +1,198 @@
+fn load(repo: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(repo, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn put(out: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    let mut file = host.open(out, name, CreateNew) ?=> |_| "cannot create \(name)"
+    host.write(mut file, data) ?=> |_| "cannot write \(name)"
+    host.close(take file) ?=> |_| "cannot close \(name)"
+    Ok(())
+}
+
+fn create(out: Dir, name: String) -> Result[Dir, String] waits {
+    host.mkdir(out, name) ?=> |_| "cannot create \(name)"
+    Ok(host.open_dir(out, name) ?=> |_| "cannot open \(name)")
+}
+
+fn workspace(out: Dir, members: List[String]) -> Result[(), String] waits {
+    let mut manifest = "pkg_v1.Workspace(members: ["
+    for i in 0u64 .. list.len(members) {
+        if i > 0 {
+            string.push(mut manifest, ", ")
+        }
+        std.json.push_quoted(mut manifest, members[i])
+    }
+    string.push(mut manifest, "])\n")
+    put(out, "hirsel.hcfg", string.as_bytes(manifest))
+}
+
+const SDK: String = "tools/sdk-dist"
+
+fn source_files(raw: Bytes) -> Result[List[String], String] {
+    let doc = source.hcfg.read(clone(raw), source.hcfg.limits())
+        ?=> |e| "invalid manifest at \(e.span.start)"
+    let mut names: List[String] = []
+    for i in 0u64 .. list.len(doc.nodes) {
+        let n = doc.nodes[i]
+        if n.kind != source.hcfg.LABELLED
+            || !source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, "sources") {
+            continue
+        }
+        let items = source.hcfg.child(doc, source.hcfg.NodeId(index: int.narrow(i)), 0)
+        let rows = source.hcfg.node(doc, items)
+        if rows.kind != source.hcfg.LIST {
+            return Error("expected a list of sources")
+        }
+        for j in 0u32 .. rows.count {
+            let item = source.hcfg.child(doc, items, j)
+            let row = source.hcfg.node(doc, item)
+            if row.kind != source.hcfg.TUPLE || row.count != 2 {
+                return Error("invalid source row")
+            }
+            let key = source.hcfg.node(doc, source.hcfg.child(doc, item, 0))
+            if key.kind != source.hcfg.LITERAL {
+                return Error("expected a source path")
+            }
+            let token = source.hcfg.token(doc, key.token)
+            let mut bytes_out: Bytes = []
+            if token.kind != source.lex.STRING
+                || !source.lex.decode(doc.source, token, mut bytes_out, list.len(doc.source)) {
+                return Error("invalid path literal")
+            }
+            let name = string.from_utf8(take bytes_out) ?=> |_| "invalid source name"
+            if !std.path.is_valid(name)
+                || !string.ends_with(name, ".hirsel")
+                || list.contains(names, name) {
+                return Error("invalid or duplicate source \(name)")
+            }
+            list.push(mut names, take name)
+        }
+    }
+    if list.is_empty(names) {
+        return Error("empty source list")
+    }
+    Ok(take names)
+}
+
+fn origin(name: String) -> String {
+    if name == "ed25519_core.hirsel" {
+        return "compiler/hirsel-cli-args"
+    }
+    if name == "runner-manifest.hirsel" {
+        return "core/programs/runner"
+    }
+    if name == "hirsel_install_transaction_laws.hirsel" {
+        return SDK
+    }
+    if string.starts_with(name, "prepared_sdk_") || string.starts_with(name, "hirsel_install_") {
+        return "tools/self-hosting"
+    }
+    if string.starts_with(name, "mcp_schema")
+        || string.starts_with(name, "compute_parity_plan")
+        || string.starts_with(name, "sdk_") {
+        return "compiler/hirsel-guest-eval"
+    }
+    match name {
+        "archive.hirsel"
+            | "archive_laws.hirsel"
+            | "assemble.hirsel"
+            | "dir_access.hirsel"
+            | "regular.hirsel"
+            | "maintenance.hirsel"
+            | "host.hirsel"
+            | "transaction.hirsel" => "tools/distribution",
+        "loader.hirsel" | "loader_laws.hirsel" | "templates.hirsel" => "tools/sdk-compute",
+        "describe.hirsel"
+            | "publish.hirsel"
+            | "customer.hirsel"
+            | "apple.hirsel"
+            | "swift_sources.hirsel"
+            | "kernel.hirsel"
+            | "http.hirsel"
+            | "web.hirsel"
+            | "web_kernel.hirsel"
+            | "web_publication.hirsel"
+            | "laws.hirsel" => "tools/sdk-bindings",
+        _ => SDK,
+    }
+}
+
+fn member(repo: Dir, out: Dir, path: String) -> Result[(), String] waits {
+    let sdk = std.path.is_name(path)
+    let manifest = if sdk {
+        "\(SDK)/\(path).hcfg"
+    } else {
+        "\(path)/hirsel.hcfg"
+    }
+    let raw = load(repo, manifest)?
+    let files = source_files(raw)?
+    let dir = create(out, std.path.name(path))?
+    put(dir, "hirsel.hcfg", raw)?
+    for name in files {
+        if let Some(parent) = std.path.parent(name) {
+            let _ = std.dir.create_dir_all(dir, parent) ?=> |_| "cannot create \(parent)"
+        }
+        let base = if sdk {
+            origin(name)
+        } else {
+            clone(path)
+        }
+        let mut data = load(repo, "\(base)/\(name)")?
+        if sdk && name == "statement_laws.hirsel" {
+            for (file, label) in [("corpus", "CORPUS"), ("oracle", "ORACLE")] {
+                let fixture = load(repo, "tools/distribution/fixtures/\(file).json")?
+                let encoded = std.base64.encode_string(fixture)
+                list.append(
+                    mut data,
+                    string.as_bytes("\nconst \(label)_DATA: String = \"\(encoded)\"\n"),
+                )
+            }
+        }
+        put(dir, name, data)?
+    }
+    Ok(())
+}
+
+fn stage(repo: Dir, out: Dir, mode: String) -> Result[(), String] waits {
+    if mode == "sdk" {
+        let builder = create(out, "builder")?
+        let members: List[String] = ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source"]
+        for name in members {
+            member(repo, builder, "compiler/\(name)")?
+        }
+        workspace(builder, members)?
+    }
+    if mode != "sdk" && mode != "candidate" && mode != "sdk-prebuilt" {
+        return Error("expected sdk, sdk-prebuilt or candidate")
+    }
+    member(repo, out, "core/net_client")?
+    member(repo, out, "candidate")?
+    if mode == "candidate" {
+        return workspace(out, ["candidate", "net_client"])
+    }
+    member(repo, out, "compiler/hirsel-macho-input")?
+    let path = "hirsel-macho-input/archive.hirsel"
+    let mut archive = load(out, path)?
+    list.append(mut archive, load(repo, "\(SDK)/macho.hirsel")?)
+    std.file.write(out, path, archive) ?=> |_| "cannot extend archive inputs"
+    for name in ["cli", "release", "install"] {
+        member(repo, out, name)?
+    }
+    workspace(
+        out,
+        ["cli", "release", "install", "candidate", "net_client", "pack-ops", "hirsel-macho-input"],
+    )
+}
+
+pub fn main(argv: Args, repo: Dir, out: Dir, err: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) != 1 {
+        return Error(Exit(status: 2))
+    }
+    if let Error(why) = stage(repo, out, option.unwrap(args.get(argv, 0))) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
