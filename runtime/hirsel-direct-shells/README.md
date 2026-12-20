@@ -155,7 +155,7 @@ query (cell 1 in region `UINT64_MAX`).
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
 takes a Net handle. Op 224 mode 4 and ops 232, 234 and 236 require handle zero.
-Other op 224 modes ignore the handle.
+Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
@@ -179,6 +179,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 234 | 4 | ML-KEM-1024 Encaps | ek* (1568), m* (32), ct_out* (1568), key_out* (32) | 1 on success | 0 |
 | 234 | 5 | ML-KEM-1024 Decaps | dk* (3168), ct* (1568), key_out* (32) | 1 on success | 0 |
 | 236 | 0 | argon2.id | password*, salt*, key*, data*, memory_kib, passes, lanes, len, out* | 0 or requested | 0 or available |
+| 237 | 0 | secret.agree | peer* (32), uses* | Secret handle or requested bytes | available bytes on Capacity |
 
 The global ELF function `hirsel_core_argon2id` marks support for op 236.
 Only `out*` is mutable. Its spare space must be disjoint from the inputs.
@@ -194,6 +195,14 @@ The runtime charges one call step, including on refusal. It rounds
 admits `1024 * blocks` bytes, then charges `passes * blocks` additional steps.
 The initial hash uses the original memory request. The runtime wipes the
 workspace after hashing and refunds the allocation before returning.
+
+The global ELF function `hirsel_core_secret_agree` marks support for op 237.
+The call consumes and wipes the share on every outcome, including malformed
+operands and cancellation. The peer and policy headers are borrowed.
+The policy accepts derived uses (mac, verify, kdf, digest, aead and open).
+Invalid policies and invalid peer keys return Invalid (2). A stale handle
+or a conflict with a TLS schedule returns Denied (1). Capacity (4) reports
+112 bytes for the Secret and the agreement reservation together.
 
 The global ELF function `hirsel_core_mlkem_io` marks support for op 234.
 The caller supplies the random inputs (seed = d followed by z, or m)
