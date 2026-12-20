@@ -10,7 +10,7 @@ target=aarch64-apple-darwin
 (
     cd .build/runtime
     source inputs.sh
-    runtime_inputs darwin-arm64 ordinary
+    runtime_inputs darwin-arm64 sdk
     for part in hirsel-direct-adapters/bare/*.hirsel; do
         if [[ $part != */abi.hirsel ]]; then inputs+=("$part"); fi
     done

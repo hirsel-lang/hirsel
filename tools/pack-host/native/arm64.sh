@@ -11,7 +11,7 @@ target=aarch64-unknown-linux-gnu
 (
     cd .build/runtime
     source inputs.sh
-    runtime_inputs linux-arm64 ordinary
+    runtime_inputs linux-arm64 sdk
     for part in hirsel-direct-adapters/bare/*.hirsel; do
         if [[ $part != */abi.hirsel ]]; then inputs+=("$part"); fi
     done

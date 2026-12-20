@@ -13,10 +13,8 @@ cp native/services.hirsel .build/runtime/
     sed -i "s/if !seal_policy(policy, size) {/if !seal_policy(policy, size) \&\& !pack_tls_destination(policy, size) {/" hirsel-direct-adapters/bare/secret.hirsel
     sed -i 's/hirsel_core_host_io(/pack_stream(/g' hirsel-direct-adapters/bare/run.hirsel
     source inputs.sh
-    runtime_inputs linux-x86_64 ordinary
-    # The serving launcher has no recording grant or replay entry.
-    sed -i '/^pub fn hirsel_core_os_run_recording(/,$d' hirsel-core-rt/bare/record.hirsel
-    sed -i '$d' hirsel-core-rt/bare/record.hirsel
+    # The serving launcher has no recording grant.
+    runtime_inputs linux-x86_64 sdk
     sed -i -E 's/hirsel_core_sys_clock/hirsel_core_host_clock_gettime/g; s/hirsel_core_sys_/hirsel_core_host_sys_/g' hirsel-direct-adapters/{bare,platform}/*.hirsel
     # Keep the native replay providers internal where the packed launcher
     # installs its own grant table and lifetime rules.
@@ -31,7 +29,7 @@ cp native/services.hirsel .build/runtime/
     done
     "$tool" --runtime-build --emit=obj --target=linux-x86_64 "${inputs[@]}" services.hirsel operator/*.hirsel >../core.o
 )
-for op in os_run_with_sources os_run_without_digest os_run_with_units host_op host_io hostfile_drop host_stat env_get; do
+for op in os_run_with_sources os_run_without_digest os_run_with_units os_run_foreign_with_sources os_directory_ops host_op host_io hostfile_drop host_stat host_rename host_rename_dir env_get; do
     echo "hirsel_core_$op hpr_core_$op"
 done >.build/host.names
 objcopy --redefine-syms=.build/host.names .build/core.o

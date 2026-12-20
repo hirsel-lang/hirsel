@@ -17,6 +17,10 @@ done
 "$root/.build/sources" "$("$H" --version)" \
     "$(sha256sum "$HOME/.cache/hirsel/self-host/hirsel" | cut -d' ' -f1)"
 # Stage the CLI dialect consumed by the installed compiler.
+for f in "$root"/host/args/*.hirsel; do
+    part=$(basename "$f" .hirsel)
+    if [[ $part != reference ]]; then git show "9e5339038af66a79f2042501b6f6584db60546de:compiler/hirsel-cli-args/$part.hirsel" >"$f"; fi
+done
 for part in startup_version_core startup_version_laws serve_settings_cli; do
     git show "83f2be0dcbdd48f7e8ba2a68876e55ec4c026ce5:compiler/hirsel-cli-args/$part.hirsel" >"$root/host/args/$part.hirsel"
 done
