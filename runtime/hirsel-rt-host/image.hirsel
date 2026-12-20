@@ -1,0 +1,184 @@
+pub type Fault: plain + key =
+    BadImage
+    | Unsealed
+    | Changed
+    | BadName
+    | OutOfOrder
+    | Exists
+    | Io
+    | DurabilityUnknown
+
+pub type Seal: plain + key =
+    Memfd(flags: u32)
+    | PrivateClone(owner: u32, directory_mode: u32, links: u64)
+
+pub opaque type Verified: plain + key {
+    handle: reactor.Handle,
+    identity: confine.Identity,
+    os: reactor.Platform,
+}
+
+pub type Preparation: plain + key = SealMemfd(u32) | ClonePrivate
+
+pub opaque type Pending {
+    os: reactor.Platform,
+    expected: Inline[u8, 32],
+}
+
+pub fn prepare(os: reactor.Platform, expected: Inline[u8, 32]) -> (Pending, Preparation) {
+    let op = match os {
+        reactor.Linux => SealMemfd(15),
+        reactor.Darwin => ClonePrivate,
+    }
+    (Pending(os: os, expected: expected), op)
+}
+
+pub fn verify(
+    take pending: Pending,
+    t: reactor.Table,
+    h: reactor.Handle,
+    id: confine.Identity,
+    evidence: Seal,
+    euid: u32,
+    mode: u32,
+    contents: Bytes,
+) -> Result[Verified, Fault] {
+    let Ok((_, reactor.File)) = reactor.resolve(t, h) else {
+        return Error(BadImage)
+    }
+    if mode != 0o500 || list.len(contents) == 0 {
+        return Error(BadImage)
+    }
+    let os = match evidence {
+        Memfd(flags) => {
+            if (flags & 15) != 15 {
+                return Error(Unsealed)
+            }
+            reactor.Linux
+        },
+        PrivateClone(owner, directory_mode, links) => {
+            if owner != euid || directory_mode != 0o700 || links != 1 {
+                return Error(Unsealed)
+            }
+            reactor.Darwin
+        },
+    }
+    if os != pending.os || std.sha256.hash(contents) != pending.expected {
+        return Error(Changed)
+    }
+    Ok(Verified(handle: h, identity: id, os: os))
+}
+
+pub fn executable(
+    t: reactor.Table,
+    v: Verified,
+    os: reactor.Platform,
+    observed: confine.Identity,
+) -> Result[u32, Fault] {
+    if v.os != os || v.identity != observed {
+        return Error(Changed)
+    }
+    let Ok((fd, reactor.File)) = reactor.resolve(t, v.handle) else {
+        return Error(Changed)
+    }
+    Ok(fd)
+}
+
+pub type Step: plain + key = SyncFile | RenameExclusive | SyncDirectory | Published | Failed
+
+pub type Outcome: plain + key = Success | Collision | Failure
+
+pub opaque type Publication {
+    directory: reactor.Handle,
+    staged: reactor.Handle,
+    id: confine.Identity,
+    temporary: String,
+    destination: String,
+    step: Step,
+    issued: bool,
+}
+
+pub type Action: key = FlushFile(u32) | Rename(u32, String, String) | FlushDirectory(u32)
+
+pub fn publish(
+    t: reactor.Table,
+    directory: reactor.Handle,
+    staged: reactor.Handle,
+    id: confine.Identity,
+    temporary: String,
+    destination: String,
+) -> Result[Publication, Fault] {
+    if !confine.component(temporary)
+        || !confine.component(destination)
+        || temporary == destination {
+        return Error(BadName)
+    }
+    let Ok((_, reactor.Directory)) = reactor.resolve(t, directory) else {
+        return Error(Changed)
+    }
+    let Ok((_, reactor.File)) = reactor.resolve(t, staged) else {
+        return Error(Changed)
+    }
+    Ok(Publication(
+        directory: directory,
+        staged: staged,
+        id: id,
+        temporary: clone(temporary),
+        destination: clone(destination),
+        step: SyncFile,
+        issued: false,
+    ))
+}
+
+pub fn action(
+    t: reactor.Table,
+    mut p: Publication,
+    observed: confine.Identity,
+) -> Result[Action, Fault] {
+    if p.issued || p.step == Published || p.step == Failed {
+        return Error(OutOfOrder)
+    }
+    let Ok((dir, _)) = reactor.resolve(t, p.directory) else {
+        return Error(Changed)
+    }
+    if p.step == SyncDirectory {
+        p.issued = true
+        return Ok(FlushDirectory(dir))
+    }
+    if p.id != observed {
+        return Error(Changed)
+    }
+    let Ok((file, _)) = reactor.resolve(t, p.staged) else {
+        return Error(Changed)
+    }
+    p.issued = true
+    match p.step {
+        SyncFile => Ok(FlushFile(file)),
+        RenameExclusive => Ok(Rename(dir, clone(p.temporary), clone(p.destination))),
+        _ => Error(OutOfOrder),
+    }
+}
+
+pub fn complete(mut p: Publication, step: Step, outcome: Outcome) -> Result[Step, Fault] {
+    if !p.issued || p.step != step {
+        return Error(OutOfOrder)
+    }
+    p.issued = false
+    if outcome != Success {
+        if step == SyncDirectory {
+            return Error(DurabilityUnknown)
+        }
+        p.step = Failed
+        if outcome == Collision && step == RenameExclusive {
+            return Error(Exists)
+        }
+        return Error(Io)
+    }
+    p.step = match step {
+        SyncFile => RenameExclusive,
+        RenameExclusive => SyncDirectory,
+        SyncDirectory => Published,
+        _ => return Error(OutOfOrder),
+    }
+    Ok(p.step)
+}

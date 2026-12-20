@@ -1,0 +1,161 @@
+pub type Channel: plain = Orders | Helper
+
+pub type Fault: plain + key =
+    Oversize
+    | TooMany
+    | BadFd
+    | Truncated
+    | LateRights
+    | End
+    | BadCount
+    | Finished
+
+pub type Frame: key {
+    body: Bytes,
+    fds: List[u32]
+}
+
+pub type Refusal: key {
+    reason: Fault,
+    close: List[u32]
+}
+
+fn capacity(channel: Channel) -> u64 {
+    match channel {
+        Orders => 16,
+        Helper => 4
+    }
+}
+
+pub opaque type Send {
+    wire: Bytes,
+    at: u64,
+    handles: List[reactor.Handle],
+}
+
+pub fn encode(
+    channel: Channel,
+    limit: u32,
+    body: Bytes,
+    take handles: List[reactor.Handle],
+) -> Result[Send, Fault] {
+    if list.len(body) > int.widen(limit) {
+        return Error(Oversize)
+    }
+    if list.len(handles) > capacity(channel) {
+        return Error(TooMany)
+    }
+    let mut wire: Bytes = list.new()
+    let n: u32 = int.narrow(list.len(body))
+    list.put_word_le(mut wire, n)
+    list.append(mut wire, body)
+    Ok(Send(wire: take wire, at: 0, handles: take handles))
+}
+
+pub fn pending(s: Send) -> View[Bytes] in s {
+    list.slice(s.wire, s.at, list.len(s.wire))
+}
+
+pub fn ancillary(s: Send, t: reactor.Table) -> Result[List[u32], Fault] {
+    let mut fds: List[u32] = list.new()
+    if s.at == 0 {
+        for h in s.handles {
+            let Ok((fd, _)) = reactor.resolve(t, h) else {
+                return Error(BadFd)
+            }
+            list.push(mut fds, fd)
+        }
+    }
+    Ok(take fds)
+}
+
+pub fn sent(mut s: Send, count: u64) -> Result[bool, Fault] {
+    if count == 0 || count > list.len(s.wire) - s.at {
+        return Error(BadCount)
+    }
+    s.at += count
+    Ok(s.at == list.len(s.wire))
+}
+
+pub opaque type Receive {
+    limit: u32,
+    cap: u64,
+    header: Bytes,
+    frame: Frame,
+    left: u64,
+    done: bool,
+}
+
+pub fn receive(channel: Channel, limit: u32) -> Receive {
+    Receive(
+        limit: limit,
+        cap: capacity(channel),
+        header: list.new(),
+        frame: Frame(body: list.new(), fds: list.new()),
+        left: 4,
+        done: false,
+    )
+}
+
+// A stream recvmsg may coalesce earlier data with the byte carrying rights.
+pub fn wanted(r: Receive) -> u64 {
+    if r.done {
+        return 0
+    }
+    if list.len(r.header) == 0 {
+        return 1
+    }
+    r.left
+}
+
+pub fn abort(mut r: Receive, why: Fault) -> Refusal {
+    r.done = true
+    Refusal(reason: why, close: replace(mut r.frame.fds, list.new()))
+}
+
+pub fn feed(
+    mut r: Receive,
+    data: Bytes,
+    fds: List[u32],
+    truncated: bool,
+) -> Result[Option[Frame], Refusal] {
+    let late = list.len(r.header) != 0 && list.len(fds) != 0
+    list.append(mut r.frame.fds, fds)
+    if r.done {
+        return Error(abort(mut r, Finished))
+    }
+    if truncated {
+        return Error(abort(mut r, Truncated))
+    }
+    if late {
+        return Error(abort(mut r, LateRights))
+    }
+    if list.len(r.frame.fds) > r.cap {
+        return Error(abort(mut r, TooMany))
+    }
+    if list.len(data) == 0 {
+        return Error(abort(mut r, End))
+    }
+    if list.len(data) > wanted(r) {
+        return Error(abort(mut r, BadCount))
+    }
+    r.left -= list.len(data)
+    if list.len(r.header) < 4 {
+        list.append(mut r.header, data)
+        if r.left != 0 {
+            return Ok(None)
+        }
+        let size: u32 = list.word_le(r.header, 0)
+        if size > r.limit {
+            return Error(abort(mut r, Oversize))
+        }
+        r.left = int.widen(size)
+    } else {
+        list.append(mut r.frame.body, data)
+    }
+    if r.left != 0 {
+        return Ok(None)
+    }
+    r.done = true
+    Ok(Some(replace(mut r.frame, Frame(body: list.new(), fds: list.new()))))
+}

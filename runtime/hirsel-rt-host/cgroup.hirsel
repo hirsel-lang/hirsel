@@ -1,0 +1,234 @@
+pub type Fault: plain + key = Malformed | Missing | Outside | Unavailable | Regressed | Replaced
+
+pub type Mount: key {
+    point: String,
+    directory: String
+}
+
+fn absolute(s: String) -> bool {
+    if s == "/" {
+        return true
+    }
+    let Some(tail) = std.string.strip_prefix(s, "/") else {
+        return false
+    }
+    confine.relative(tail)
+}
+
+fn unescape(field: String) -> Result[String, Fault] {
+    let b = string.as_bytes(field)
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < list.len(b) {
+        if b[i] == 92 {
+            if list.len(b) - i < 4 {
+                return Error(Malformed)
+            }
+            let digits = list.slice(b, i + 1, i + 4)
+            if digits == b"040" {
+                list.push(mut out, 32)
+            } else if digits == b"011" {
+                list.push(mut out, 9)
+            } else if digits == b"012" {
+                list.push(mut out, 10)
+            } else if digits == b"134" {
+                list.push(mut out, 92)
+            } else {
+                return Error(Malformed)
+            }
+            i += 4
+        } else {
+            list.push(mut out, b[i])
+            i += 1
+        }
+    }
+    let Ok(take s) = string.from_utf8(take out) else {
+        return Error(Malformed)
+    }
+    if !absolute(s) {
+        return Error(Malformed)
+    }
+    Ok(take s)
+}
+
+fn membership(text: String) -> Result[String, Fault] {
+    let mut found = ""
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        at = next
+        if let Some(path) = std.string.strip_prefix(line, "0::") {
+            if found != "" || !absolute(path) {
+                return Error(Malformed)
+            }
+            found = clone(path)
+        }
+    }
+    if found == "" {
+        return Error(Missing)
+    }
+    Ok(take found)
+}
+
+pub fn resolve(mountinfo: String, groups: String) -> Result[Mount, Fault] {
+    let path = membership(groups)?
+    let mut at = 0u64
+    let mut depth = 0u64
+    let mut best: Option[Mount] = None
+    while let Some((line, next)) = std.string.next_line(mountinfo, at) {
+        at = next
+        let Some((before, after)) = std.string.split_once(line, " - ") else {
+            continue
+        }
+        if !std.string.starts_with(after, "cgroup2 ") {
+            continue
+        }
+        let mut pos = 0u64
+        for _ in 0u64 .. 3 {
+            let Some((_, end)) = std.string.next_split(before, pos, " ") else {
+                return Error(Malformed)
+            }
+            pos = end
+        }
+        let Some((r, p)) = std.string.next_split(before, pos, " ") else {
+            return Error(Malformed)
+        }
+        let Some((m, tail)) = std.string.next_split(before, p, " ") else {
+            return Error(Malformed)
+        }
+        if tail >= string.byte_len(before) {
+            return Error(Malformed)
+        }
+        let root = unescape(r)?
+        let point = unescape(m)?
+        let n = string.byte_len(root)
+        if n <= depth {
+            continue
+        }
+        let Some(rest) = std.string.strip_prefix(path, root) else {
+            continue
+        }
+        if root != "/" && rest != "" && !std.string.starts_with(rest, "/") {
+            continue
+        }
+        let mut directory = clone(point)
+        if rest != "" {
+            if root == "/" && point != "/" {
+                string.push(mut directory, "/")
+            }
+            if root != "/" && point == "/" {
+                directory = ""
+            }
+            string.push(mut directory, rest)
+        }
+        best = Some(Mount(point: take point, directory: take directory))
+        depth = n
+    }
+    let Some(take result) = best else {
+        return Error(Outside)
+    }
+    Ok(take result)
+}
+
+fn counter(text: String, name: String) -> Result[u64, Fault] {
+    if !std.string.ends_with(text, "\n") {
+        return Error(Malformed)
+    }
+    let mut at = 0u64
+    let mut answer: Option[u64] = None
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        at = next
+        let Some((key, raw)) = std.string.split_once(line, " ") else {
+            return Error(Malformed)
+        }
+        if key != name {
+            continue
+        }
+        if option.is_some(answer) {
+            return Error(Malformed)
+        }
+        let Ok(value) = (int.parse(raw) : Result[u64, ParseError]) else {
+            return Error(Malformed)
+        }
+        if "\(value)" != raw {
+            return Error(Malformed)
+        }
+        answer = Some(value)
+    }
+    let Some(value) = answer else {
+        return Error(Missing)
+    }
+    Ok(value)
+}
+
+pub type Control: plain + key = EnableMemory | Ready
+
+pub fn controller(available: String, enabled: String) -> Result[Control, Fault] {
+    if !has_memory(available) {
+        return Error(Unavailable)
+    }
+    if has_memory(enabled) {
+        return Ok(Ready)
+    }
+    Ok(EnableMemory)
+}
+
+fn has_memory(text: String) -> bool {
+    let mut at = 0u64
+    while let Some((name, next)) = std.string.next_split(std.string.trim_ascii(text), at, " ") {
+        if name == "memory" {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+pub opaque type Group: plain + key {
+    directory: reactor.Handle,
+    id: confine.Identity,
+    initial: u64
+}
+
+pub fn open(
+    t: reactor.Table,
+    directory: reactor.Handle,
+    id: confine.Identity,
+    events: String,
+) -> Result[Group, Fault] {
+    let Ok((_, reactor.Directory)) = reactor.resolve(t, directory) else {
+        return Error(Replaced)
+    }
+    Ok(Group(directory: directory, id: id, initial: counter(events, "oom_kill")?))
+}
+
+pub fn target(t: reactor.Table, group: Group, id: confine.Identity) -> Result[u32, Fault] {
+    if group.id != id {
+        return Error(Replaced)
+    }
+    let Ok((fd, reactor.Directory)) = reactor.resolve(t, group.directory) else {
+        return Error(Replaced)
+    }
+    Ok(fd)
+}
+
+pub fn oom_kills(group: Group, events: String) -> Result[u64, Fault] {
+    let count = counter(events, "oom_kill")?
+    if count < group.initial {
+        return Error(Regressed)
+    }
+    Ok(count - group.initial)
+}
+
+pub type Drain: plain + key = Remove | Wait(u64) | TimedOut
+
+pub fn drain(events: String, now: u64, deadline: u64) -> Result[Drain, Fault] {
+    match counter(events, "populated")? {
+        0 => Ok(Remove),
+        1 => if now >= deadline {
+            Ok(TimedOut)
+        } else {
+            Ok(Wait(deadline - now))
+        },
+        _ => Error(Malformed),
+    }
+}

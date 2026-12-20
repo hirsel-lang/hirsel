@@ -1,0 +1,327 @@
+pub type Platform: plain + key = Linux | Darwin
+
+pub type Backend: plain + key = Auto | Epoll | Uring | Kqueue
+
+pub type Fault: plain + key =
+    Unsupported
+    | Occupied
+    | Exhausted
+    | InvalidFd
+    | Stale
+    | BadInterest
+    | WrongPeer
+
+pub fn choose(
+    os: Platform,
+    requested: Backend,
+    major: u32,
+    minor: u32,
+    funded: bool,
+    probed: bool,
+) -> Result[Backend, Fault] {
+    if os == Darwin {
+        if requested == Auto || requested == Kqueue {
+            return Ok(Kqueue)
+        }
+        return Error(Unsupported)
+    }
+    if requested == Kqueue {
+        return Error(Unsupported)
+    }
+    if requested == Epoll {
+        return Ok(Epoll)
+    }
+    if (major > 6 || (major == 6 && minor >= 13)) && funded && probed {
+        return Ok(Uring)
+    }
+    if requested == Auto {
+        return Ok(Epoll)
+    }
+    Error(Unsupported)
+}
+
+pub const READ: u32 = 1
+
+pub const WRITE: u32 = 2
+
+pub const READ_CLOSED: u32 = 4
+
+pub const HANG_UP: u32 = 8
+
+pub const ERROR: u32 = 16
+
+pub const CHANGED: u32 = 32
+
+pub const MAX_FD: u32 = 2147483647
+
+pub type Kind: plain + key = UnixStream | File | Directory | Socket | Pipe | Process
+
+pub type Peer: plain + key {
+    uid: u32,
+    gid: u32,
+    pid: u32
+}
+
+pub opaque type Handle: plain + key {
+    owner: u64,
+    raw: u32,
+    generation: u64
+}
+
+type Slot: plain {
+    handle: Handle,
+    kind: Kind,
+    token: u64,
+    interest: u32
+}
+
+pub opaque type Table {
+    owner: u64,
+    limit: u64,
+    serial: u64,
+    orders_taken: bool,
+    slots: Map[u32, Slot],
+    watches: Map[u64, u32],
+}
+
+pub fn table(owner: u64, limit: u64) -> Table {
+    Table(
+        owner: owner,
+        limit: limit,
+        serial: 0,
+        orders_taken: false,
+        slots: map.new(),
+        watches: map.new(),
+    )
+}
+
+fn room(t: Table, n: u64) -> bool {
+    n <= t.limit - map.len(t.slots) && n <= 0xffffffffffffffffu64 - t.serial
+}
+
+pub fn adopt(mut t: Table, fd: u32, kind: Kind) -> Result[Handle, Fault] {
+    if fd > MAX_FD {
+        return Error(InvalidFd)
+    }
+    if option.is_some(map.get(t.slots, fd)) {
+        return Error(Occupied)
+    }
+    if !room(t, 1) {
+        return Error(Exhausted)
+    }
+    t.serial += 1
+    let h = Handle(owner: t.owner, raw: fd, generation: t.serial)
+    map.insert(mut t.slots, fd, Slot(handle: h, kind: kind, token: 0, interest: 0))
+    Ok(h)
+}
+
+pub fn pair(mut t: Table, a: u32, b: u32) -> Result[(Handle, Handle), Fault] {
+    if a > MAX_FD || b > MAX_FD {
+        return Error(InvalidFd)
+    }
+    if a == b || option.is_some(map.get(t.slots, a)) || option.is_some(map.get(t.slots, b)) {
+        return Error(Occupied)
+    }
+    if !room(t, 2) {
+        return Error(Exhausted)
+    }
+    let left = adopt(mut t, a, UnixStream)?
+    let right = adopt(mut t, b, UnixStream)?
+    Ok((left, right))
+}
+
+pub fn orders(
+    mut t: Table,
+    fd: u32,
+    connected_unix_stream: bool,
+    peer: Peer,
+    expected: Peer,
+) -> Result[Handle, Fault] {
+    if t.orders_taken {
+        return Error(Occupied)
+    }
+    if fd != 3 || !connected_unix_stream {
+        return Error(InvalidFd)
+    }
+    if peer.pid == 0 || peer != expected {
+        return Error(WrongPeer)
+    }
+    let h = adopt(mut t, fd, UnixStream)?
+    t.orders_taken = true
+    Ok(h)
+}
+
+fn lookup(t: Table, h: Handle) -> Result[Slot, Fault] {
+    let Some(s) = map.get(t.slots, h.raw) else {
+        return Error(Stale)
+    }
+    if s.handle != h {
+        return Error(Stale)
+    }
+    Ok(clone(s))
+}
+
+pub fn resolve(t: Table, h: Handle) -> Result[(u32, Kind), Fault] {
+    let s = lookup(t, h)?
+    Ok((h.raw, s.kind))
+}
+
+pub type Watch: plain + key {
+    fd: u32,
+    previous: u64,
+    token: u64,
+    interest: u32
+}
+
+pub fn watch(mut t: Table, h: Handle, interest: u32) -> Result[Watch, Fault] {
+    if (interest | (READ | WRITE | CHANGED)) != (READ | WRITE | CHANGED) {
+        return Error(BadInterest)
+    }
+    let mut s = lookup(t, h)?
+    let previous = s.token
+    if interest != 0 && t.serial == 0xffffffffffffffffu64 {
+        return Error(Exhausted)
+    }
+    if previous != 0 {
+        let _ = map.remove(mut t.watches, previous)
+    }
+    s.interest = interest
+    s.token = 0
+    if interest != 0 {
+        t.serial += 1
+        s.token = t.serial
+        map.insert(mut t.watches, s.token, h.raw)
+    }
+    map.insert(mut t.slots, h.raw, s)
+    Ok(Watch(fd: h.raw, previous: previous, token: s.token, interest: interest))
+}
+
+pub fn release(mut t: Table, h: Handle) -> Result[Watch, Fault] {
+    let cancel = watch(mut t, h, 0)?
+    let _ = map.remove(mut t.slots, h.raw)
+    Ok(cancel)
+}
+
+pub type Event: plain {
+    token: u64,
+    flags: u32
+}
+
+pub type Delivery: plain + key {
+    handle: Handle,
+    flags: u32,
+    wake: u32
+}
+
+pub fn dispatch(t: Table, events: List[Event]) -> List[Delivery] {
+    let mut out: List[Delivery] = list.new()
+    let mut seen: Map[u64, u64] = map.new()
+    for e in events {
+        let Some(fd) = map.get(t.watches, e.token) else {
+            continue
+        }
+        let Some(s) = map.get(t.slots, fd) else {
+            continue
+        }
+        let mut wake = s.interest & e.flags
+        if (e.flags & READ_CLOSED) != 0 {
+            wake = wake | (s.interest & READ)
+        }
+        if (e.flags & (ERROR | HANG_UP)) != 0 {
+            wake = s.interest
+        }
+        if wake == 0 {
+            continue
+        }
+        if let Some(i) = map.get(seen, e.token) {
+            let old = out[i]
+            out[i] = Delivery(handle: s.handle, flags: old.flags | e.flags, wake: old.wake | wake)
+        } else {
+            map.insert(mut seen, e.token, list.len(out))
+            list.push(mut out, Delivery(handle: s.handle, flags: e.flags, wake: wake))
+        }
+    }
+    out
+}
+
+pub fn adopt_batch(mut t: Table, fds: List[u32], kinds: List[Kind]) -> Result[List[Handle], Fault] {
+    if list.len(fds) != list.len(kinds) {
+        return Error(InvalidFd)
+    }
+    if !room(t, list.len(fds)) {
+        return Error(Exhausted)
+    }
+    let mut seen: Map[u32, bool] = map.new()
+    for fd in fds {
+        if fd > MAX_FD {
+            return Error(InvalidFd)
+        }
+        if option.is_some(map.get(t.slots, fd)) || option.is_some(map.get(seen, fd)) {
+            return Error(Occupied)
+        }
+        map.insert(mut seen, fd, true)
+    }
+    let mut handles: List[Handle] = list.new()
+    for i in 0u64 .. list.len(fds) {
+        let h = adopt(mut t, fds[i], kinds[i])?
+        list.push(mut handles, h)
+    }
+    Ok(take handles)
+}
+
+pub opaque type Ring {
+    owner: u64,
+    limit: u64,
+    live: Map[u64, u64],
+}
+
+pub fn ring(t: Table, limit: u64) -> Ring {
+    Ring(owner: t.owner, limit: limit, live: map.new())
+}
+
+pub fn submit(mut t: Table, mut r: Ring, h: Handle) -> Result[u64, Fault] {
+    let slot = lookup(t, h)?
+    if r.owner != t.owner || slot.token == 0 {
+        return Error(Stale)
+    }
+    if map.len(r.live) >= r.limit || t.serial == 0xffffffffffffffffu64 {
+        return Error(Exhausted)
+    }
+    t.serial += 1
+    map.insert(mut r.live, t.serial, slot.token)
+    Ok(t.serial)
+}
+
+pub type Completion: plain + key {
+    notify: Option[u64],
+    release_pin: bool,
+}
+
+// Only a final CQE for the original operation releases its pin. A cancel
+// acknowledgement has its own id and can arrive before that CQE.
+pub fn complete(
+    t: Table,
+    mut r: Ring,
+    id: u64,
+    more: bool,
+    notification: bool,
+) -> Result[Completion, Fault] {
+    if r.owner != t.owner {
+        return Error(Stale)
+    }
+    let Some(token) = option.copied(map.get(r.live, id)) else {
+        return Error(Stale)
+    }
+    let current = option.is_some(map.get(t.watches, token))
+    if !more {
+        let _ = map.remove(mut r.live, id)
+    }
+    Ok(Completion(
+        notify: if current && !notification {
+            Some(token)
+        } else {
+            None
+        },
+        release_pin: !more,
+    ))
+}
