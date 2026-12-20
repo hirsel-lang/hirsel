@@ -2,6 +2,12 @@
 use super::*;
 use crate::readiness::quiescence::Decision;
 
+/// The host scheduler has no bare Direct queue to turn.
+#[unsafe(no_mangle)]
+pub extern "C" fn hirsel_core_direct_yield(_context: *const Context) -> bool {
+    false
+}
+
 /// # Safety
 /// Called on the active fiber, with no Rust references held to scheduler/task state.
 #[inline(never)]

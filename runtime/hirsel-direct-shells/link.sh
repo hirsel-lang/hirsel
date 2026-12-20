@@ -19,8 +19,8 @@ ar rcs "$d/runtime.a" "$d/runtime.o"
 for kind in network sim; do
     prefix=$d/$kind
     sim=0
-    count=152
-    if [[ $kind = sim ]]; then sim=1; count=196; fi
+    count=157
+    if [[ $kind = sim ]]; then sim=1; count=201; fi
     awk -v sim="$sim" -v header="$prefix.header" -f "$here/slots.awk" "$target/shell.bzl" |
         sort > "$prefix.slots"
     test "$(wc -l < "$prefix.slots")" = "$count"

@@ -24,7 +24,7 @@ const STANDALONE: Role = Role::DirectLayout { standalone: true };
 mod exec;
 
 /// The shared runtime surface exported by both Linux startup objects.
-const EXPORTS: [&str; 71] = [
+const EXPORTS: [&str; 72] = [
     "hirsel_core_alloc",
     "hirsel_core_cancel",
     "hirsel_core_cause_next",
@@ -34,6 +34,7 @@ const EXPORTS: [&str; 71] = [
     "hirsel_core_channel_new",
     "hirsel_core_check_cancel",
     "hirsel_core_data_decode",
+    "hirsel_core_direct_yield",
     "hirsel_core_exec_signal",
     "hirsel_core_exec_spawn",
     "hirsel_core_exec_wait",
@@ -175,21 +176,12 @@ fn check_archive(bytes: &[u8], target: Target) {
 /// Both sides of the layout use the real build artifacts. The shell
 /// descriptor the writer uses must match the one derived by the inventory.
 fn admitted_bound(shell: &ShellImage) -> AdmittedKit {
-    let producer = inventory(STANDALONE, Side::Producer, X86);
-    let mut target = inventory(STANDALONE, Side::Target, shell.target);
-    bind_target_shell(&mut target, shell).unwrap();
-    let pins = edge(STANDALONE, &producer, &target);
-    admit_edge(
-        STANDALONE,
-        X86,
-        shell.target,
-        &pins,
-        &producer,
-        Some(&target),
-    )
-    .unwrap()
-    .target
-    .unwrap()
+    let host = inventory(STANDALONE, Side::Producer, X86);
+    let mut kit = inventory(STANDALONE, Side::Target, shell.target);
+    bind_target_shell(&mut kit, shell).unwrap();
+    let pins = edge(STANDALONE, &host, &kit);
+    let admitted = admit_edge(STANDALONE, X86, shell.target, &pins, &host, Some(&kit));
+    admitted.unwrap().target.unwrap()
 }
 
 pub(crate) fn admitted(shell: &ShellImage) -> AdmittedKit {
@@ -766,6 +758,7 @@ fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
             "channel_new ChannelNew(ctx,u64,Value,u64)",
             "isolate_catch IsolateCatch(ctx)",
             "data_decode u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
+            "direct_yield bool(ctx)",
             "foreign_call u8(ctx,ptr,ptr,ptr,u64)",
             "foreign_cleanup void(ctx,ptr,ptr,u64)",
             "foreign_resolve ptr(ctx,ptr,ptr,ptr)",
