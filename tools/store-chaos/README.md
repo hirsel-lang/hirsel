@@ -15,7 +15,18 @@ The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSE
 
 ## Bucket qualification
 
-After building the controller, run `bash tools/store-chaos/minio.sh` for signed controls or add `--case put_lost_reply` to check only the dropped conditional PUT reply. The host needs Docker, Go, curl and boto3. It creates a disposable TLS endpoint on loopback, uses fresh local credentials and checks that the run prefix is empty after cleanup.
+After building the controller, run the disposable MinIO host with Docker, OpenSSL, curl and boto3. It generates a local CA and fresh credentials, binds only to loopback, and removes its container by ID. The relay checks that both the run prefix and multipart upload list are empty after cleanup.
+
+```bash
+set -e
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL")" --dir . --grant Stderr -o target/store-policy
+target/store-policy "$PWD" "$HOME" "$HIRSEL" minio
+grant=$(<target/minio.grant)
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/minio --grant Tasks --grant Stderr --grant Stdout --grant Random --grant "Exec=$grant" --dir . -o target/minio
+target/minio "--hirsel-exec=$grant" "$PWD" --case put_lost_reply
+```
+
+Omit `--case put_lost_reply` for the whole suite. To use a different launcher, pass its absolute path as the third argument to `target/store-policy`.
 
 Stage the signed fixture and the two-client provider check in one private Store workspace. Use a Store driver supporting the environment-backed KDF Secret grant. For a cross-build pass the same `--target` to both builds and supply the matching `--runtime` and `--cc` to the fixture build.
 
@@ -31,7 +42,7 @@ mapfile -t args <"$work/args"
 mv "$work/bucket" "$work/store-chaos" "$BIN/"
 ```
 
-To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
+To include Store histories, add `--bucket-fixture PATH` to the MinIO command. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
 
 The native controller selects the operations, checks each relay observation and compares recovered transactions with its synced history. The host runs the independent signed client, handles the loopback HTTP and TCP relay, and starts the fixture through `hirsel launcher run`.
 

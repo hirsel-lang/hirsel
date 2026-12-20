@@ -1,0 +1,242 @@
+const IMAGE: String =
+    "bitnamilegacy/minio@sha256:a70e90bb70f4732221901de53502334cef58665c6c4275a014d47adad10e1883"
+
+const SERVER: String = "/opt/bitnami/minio/bin/minio"
+
+fn tls_files(h: Host, work: String) -> Result[(), String] waits {
+    command(h, "mkdir", ["-p", "\(work)/certs/CAs"])?
+    let _ = run(
+        h,
+        work,
+        "openssl",
+        [
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-x509",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=hirsel-chaos-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
+        ],
+    )?
+    let _ = run(
+        h,
+        work,
+        "openssl",
+        [
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout",
+            "certs/private.key",
+            "-out",
+            "server.csr",
+        ],
+    )?
+    let _ = run(
+        h,
+        work,
+        "openssl",
+        [
+            "x509",
+            "-req",
+            "-in",
+            "server.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-copy_extensions",
+            "copy",
+            "-out",
+            "certs/public.crt",
+        ],
+    )?
+    let _ = run(h, work, "cp", ["ca.crt", "certs/CAs/ca.crt"])?
+    let _ = run(
+        h,
+        work,
+        "chmod",
+        ["644", "certs/private.key", "certs/public.crt", "certs/CAs/ca.crt"],
+    )?
+    Ok(())
+}
+
+fn loopback(raw: String) -> Result[String, String] {
+    let Some(value) = string.strip_prefix(string.trim_ascii(raw), "127.0.0.1:") else {
+        return Error("MinIO must listen only on loopback")
+    }
+    let port: u16 = int.parse(value) ?=> |_| "invalid MinIO port"
+    if port == 0 {
+        return Error("missing MinIO port")
+    }
+    Ok("\(port)")
+}
+
+fn local_client(
+    h: Host,
+    log: Stdout,
+    work: String,
+    id: String,
+    password: String,
+    options: List[String],
+) -> Result[(), String] waits {
+    let port = loopback(run(h, "", "docker", ["port", clone(id), "9000/tcp"])?)?
+    let ca = "\(work)/ca.crt"
+    command(
+        h,
+        "curl",
+        [
+            "-fsS",
+            "--retry",
+            "19",
+            "--retry-delay",
+            "1",
+            "--retry-all-errors",
+            "--retry-max-time",
+            "20",
+            "--cacert",
+            clone(ca), "https://127.0.0.1:\(port)/minio/health/live",
+        ],
+    )?
+    let mut args1: List[
+        String,
+    ] = [
+        "--",
+        "python3",
+        "-B",
+        "tools/store-chaos/relay.py",
+        "--port",
+        take port,
+        "--ca",
+        take ca,
+        "--cert", "\(work)/certs/public.crt",
+        "--key", "\(work)/certs/private.key",
+    ]
+    for word in options {
+        list.push(mut args1, clone(word))
+    }
+    let mut cmd = tool.command.new("env", "repo", args1)
+    cmd.env = [("AWS_ACCESS_KEY_ID", "pitr-probe"), ("AWS_SECRET_ACCESS_KEY", clone(password))]
+    let reply = tool.command.run(
+        h.tasks,
+        h.tools,
+        cmd,
+        tool.command.Limits(stdout: 16777216, stderr: 1048576),
+        Never,
+    )?
+    stdout.write(log, reply.out) ?=> |_| "cannot report Bucket rows"
+    if reply.code != 0 {
+        return Error("Bucket qualification failed: \(reply.err)")
+    }
+    Ok(())
+}
+
+fn serve(
+    h: Host,
+    log: Stdout,
+    work: String,
+    password: String,
+    options: List[String],
+) -> Result[(), String] waits {
+    tls_files(h, work)?
+    command(h, "docker", ["run", "--rm", "--entrypoint", SERVER, IMAGE, "--version"])?
+    let mut cmd = tool.command.new(
+        "docker",
+        "repo",
+        [
+            "run",
+            "--detach",
+            "--rm",
+            "-e",
+            "MINIO_ROOT_USER",
+            "-e",
+            "MINIO_ROOT_PASSWORD",
+            "--entrypoint",
+            SERVER,
+            "-p",
+            "127.0.0.1::9000",
+            "--tmpfs",
+            "/pitr-data:mode=1777,size=128m",
+            "-v", "\(h.base)/\(work)/certs:/pitr-certs:ro",
+            IMAGE,
+            "server",
+            "/pitr-data",
+            "--certs-dir",
+            "/pitr-certs",
+            "--address",
+            ":9000",
+        ],
+    )
+    cmd.env = [("MINIO_ROOT_USER", "pitr-probe"), ("MINIO_ROOT_PASSWORD", clone(password))]
+    let reply = tool.command.run(
+        h.tasks,
+        h.tools,
+        cmd,
+        tool.command.Limits(stdout: 4096, stderr: 1048576),
+        Never,
+    )?
+    let raw = tool.command.success("docker", take reply)?
+    let id = string.trim_ascii(raw)
+    let _ = std.hex.decode_fixed32(id) ?=> |_| "malformed container id"
+    let outcome = local_client(h, log, work, id, password, options)
+    command(h, "docker", ["rm", "-f", clone(id)])?
+    take outcome
+}
+
+fn start_minio(h: Host, log: Stdout, r: Random, a: List[String]) -> Result[(), String] waits {
+    let opts = tool.flags.parse(a, ["--case", "--bucket-fixture"], [])?
+    if list.len(opts.positional) != 0 {
+        return Error("expected --case or --bucket-fixture")
+    }
+    let mut data: Bytes = list.with_capacity(24)
+    list.fill(mut data, 24, 0u8)
+    host.random(r, mut data)
+    let password = std.hex.encode(data)
+    let target1 = std.dir.create_dir_all(h.repo, "target") ?=> |_| "cannot create target"
+    tool.scratch.with_dir(
+        target1,
+        "minio-",
+        scoped fn(_dir: Dir, name: String) -> Result[(), String] waits {
+            serve(h, log, "target/\(name)", password, a)
+        },
+    )
+}
+
+pub fn minio(
+    argv: Args,
+    repo: Dir,
+    tasks: Tasks,
+    tools: Exec,
+    r: Random,
+    log: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(base) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let mut options: List[String] = []
+    for i in 1u64 .. args.len(argv) {
+        list.push(mut options, clone(option.unwrap(args.get(argv, i))))
+    }
+    let h = Host(repo: repo, tasks: tasks, tools: tools, base: clone(base), compiler: "")
+    report(err, start_minio(h, log, r, options))
+}
