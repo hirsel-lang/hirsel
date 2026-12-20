@@ -465,6 +465,9 @@ def main():
             current, target = initial["version"], initial["target"]
             prefix = root / "quoted ' prefix"
             tree = make_install(source, prefix, current, target)
+            # A relocated compiler authenticates its own LSP executable and both
+            # source bundles. Copy them so no link points outside this prefix.
+            shutil.copytree(source.parent / "toolchain/lsp", tree / "toolchain/lsp")
             driver = prefix / "bin/hirsel"
             zero_network_laws(run, proxy, driver, source)
             ownership_laws(run, driver, root, initial["compiler"], target, current, prefix, tree)

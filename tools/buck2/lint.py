@@ -38,7 +38,7 @@ EDITOR_WORDS = 'compiler/hirsel-source/lex.hirsel'
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / EDITOR))
 import corpus_manifest
 DOC_INPUTS = (
-    'crates/hirsel-cli-args/src', 'compiler/hirsel-guest-eval/package_report.hirsel',
+    'compiler/hirsel-cli-args', 'compiler/hirsel-guest-eval/package_report.hirsel',
     'core/programs/store', 'tools/doc_constants.py', 'tools/doc_gate.py',
     'tools/check_doc_refs.py', 'tools/check_spec_narration.py', doc_gate.REGISTRY,
 )

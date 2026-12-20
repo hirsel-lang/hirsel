@@ -47,7 +47,7 @@ class Store:
 
 class CatalogTest(unittest.TestCase):
     def test_tagged_cores(self):
-        oracle = HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/oracle.json"
+        oracle = HERE.parents[1] / "tools/distribution/fixtures/oracle.json"
         cases = [case for case in json.loads(oracle.read_bytes()) if case["op"] == "core"]
         self.assertTrue(cases)
         for case in cases:
@@ -141,7 +141,7 @@ class CatalogTest(unittest.TestCase):
                                              f"refs/tags/{tag}", commit)])
 
     def test_expired_pointer_renews_from_checkpoint_without_overwriting_a_concurrent_snapshot(self):
-        fixtures = HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/corpus.json"
+        fixtures = HERE.parents[1] / "tools/distribution/fixtures/corpus.json"
         corpus = json.loads(fixtures.read_bytes())
         stable = json.loads(corpus["inputs"]["pointer"])
         snapshot = SOURCE["encode"](dict(stable=stable, pre=None, latest=None))
@@ -175,7 +175,7 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(store.get(CHANNELS).body, promoted)
 
     def test_schema_2_prerelease_pointer_advances_to_schema_3_only_from_its_verified_sequence(self):
-        corpus = json.loads((HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/corpus.json").read_bytes())
+        corpus = json.loads((HERE.parents[1] / "tools/distribution/fixtures/corpus.json").read_bytes())
         tool = Path(os.environ["HIRSEL_RELEASE_TOOL"]).resolve()
         der = bytes.fromhex("302e020100300506032b657004220420")
         with TemporaryDirectory() as temporary:
@@ -223,7 +223,7 @@ class CatalogTest(unittest.TestCase):
         from fixtures.synthetic_releases import write_release
         from release_record import sha
 
-        corpus = json.loads((HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/corpus.json").read_bytes())
+        corpus = json.loads((HERE.parents[1] / "tools/distribution/fixtures/corpus.json").read_bytes())
         tool = Path(os.environ["HIRSEL_RELEASE_TOOL"]).resolve()
         tag = "v1.2.3-canary.20231114221320.g0000000"
         linux = ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
@@ -404,7 +404,7 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual({path: store.get(path) for path in pointers}, before)
 
     def test_signed_tag_attachment_preserves_the_original_record_and_hosts(self):
-        fixtures = HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/corpus.json"
+        fixtures = HERE.parents[1] / "tools/distribution/fixtures/corpus.json"
         corpus = json.loads(fixtures.read_bytes())
         tool = Path(os.environ["HIRSEL_RELEASE_TOOL"]).resolve()
         store = Store({SOURCE["KEYS"]: corpus["inputs"]["keys1"].encode()})

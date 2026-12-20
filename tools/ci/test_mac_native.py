@@ -25,18 +25,14 @@ import sys
 
 args = sys.argv[1:]
 binary = os.path.basename(sys.argv[0])
-if args == ["--list"] and os.getcwd().endswith("hirsel-cli-args"):
-    print("grammar_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"]:
-    print("first: test\\nsecond: test\\nopt_in: test\\n\\n3 tests, 0 benchmarks")
-elif args == ["--list", "--ignored"] and os.getcwd().endswith("hirsel-cli-args"):
-    print("0 tests, 0 benchmarks")
+if args == ["--list"]:
+    print("first: test\\nsecond: test\\nthird: test\\nopt_in: test\\n\\n4 tests, 0 benchmarks")
 elif args == ["--list", "--ignored"]:
     print("opt_in: test\\n\\n1 test, 0 benchmarks")
 else:
     flag, case, threads = args
     assert flag == "--exact" and threads == "--test-threads=1"
-    assert case in ("first", "second", "grammar_case")
+    assert case in ("first", "second", "third")
     assert os.environ["HIRSEL_JOBS"] == "1"
     for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
                              ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
@@ -65,8 +61,7 @@ class NativeDriverTest(unittest.TestCase):
         self.harness.chmod(0o755)
         self.binaries = work / "binaries"
         self.binaries.mkdir()
-        for name in ("launcher", "grammar"):
-            (self.binaries / name).symlink_to(self.harness)
+        (self.binaries / "launcher").symlink_to(self.harness)
         for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
             (self.binaries / name).touch()
         for helper in ("platform-host", "supervisor"):
@@ -133,7 +128,7 @@ class NativeDriverTest(unittest.TestCase):
         for shard in range(2):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
-        for case in ("first", "second", "grammar_case"):
+        for case in ("first", "second", "third"):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
     def test_absent_scripted_record_runtime_fails_before_running_tests(self):
@@ -355,7 +350,7 @@ class DriverBuildTest(unittest.TestCase):
                 with patch.object(sys, "argv", ["mac_native", "build-driver-part", str(path), "--part", part]):
                     self.assertEqual(mac_native.main(), 0)
         expected = {
-            "unit": {"launcher": "hirsel-cli-launcher", "grammar": "hirsel-cli-args"},
+            "unit": {"launcher": "hirsel-cli-launcher"},
             "tools": {"scripted_record": "libhirsel_core_rt.a"},
             "fault": {"fault-runtime.a": "libhirsel_core_rt.a"},
         }

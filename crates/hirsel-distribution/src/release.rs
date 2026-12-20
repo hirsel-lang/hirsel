@@ -120,23 +120,17 @@ pub enum Channel {
 }
 
 impl Channel {
-    pub fn for_upgrade(flags: &[hirsel_cli_args::UpgradeOption]) -> Result<Self> {
-        use hirsel_cli_args::UpgradeOption as Opt;
-        if flags.contains(&Opt::UpgradeCheck) && flags.contains(&Opt::UpgradeDryRun) {
+    pub(crate) fn for_upgrade(flags: &crate::arguments::Options) -> Result<Self> {
+        if flags.contains_key("--check") && flags.contains_key("--dry-run") {
             return Err(Failure::input(
                 "mode",
                 "--check and --dry-run are mutually exclusive",
             ));
         }
-        let tag = flags.iter().find_map(|f| match f {
-            Opt::UpgradeVersion(v) => Some(v.as_str()),
-            _ => None,
-        });
-        let named = flags.iter().find_map(|f| match f {
-            Opt::UpgradeChannel(name) => Some(name.as_str()),
-            _ => None,
-        });
-        Self::select(tag, named)
+        Self::select(
+            flags.get("--version").map(String::as_str),
+            flags.get("--channel").map(String::as_str),
+        )
     }
 
     pub(crate) fn resolve<T>(

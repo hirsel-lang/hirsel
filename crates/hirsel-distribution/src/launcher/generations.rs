@@ -1,9 +1,9 @@
 use super::catalog;
 use crate::{
-    ArchiveLimits, Code, Digest, Failure, Locked, Owner, PathPolicy, PathStatus, Receipt,
-    ReceiptPath, Result, Tag, fsx,
+    ArchiveLimits, Code, Digest, Failure, Locked, PathPolicy, PathStatus, Receipt, ReceiptPath,
+    Result, Tag, fsx,
     host::HOST,
-    install::{RECEIPT, STATE, valid_hex, validate_receipt},
+    install::{RECEIPT, STATE, valid_hex},
     inventory,
     selection::Release,
     tree,
@@ -13,14 +13,8 @@ use rustix::{
     fs::{FlockOperation, Mode, OFlags, RenameFlags, flock, openat, renameat_with},
     io::Errno,
 };
-use serde::{Deserialize, Serialize};
-use std::{
-    ffi::OsStr,
-    fs::File,
-    io::Seek,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use serde::Deserialize;
+use std::{ffi::OsStr, fs::File, io::Seek, os::unix::fs::MetadataExt, path::Path};
 
 use crate::startup::generation_key as key;
 pub(super) use crate::startup::{

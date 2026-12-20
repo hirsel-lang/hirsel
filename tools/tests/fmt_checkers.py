@@ -58,9 +58,9 @@ class GitRepoMixin:
 class SanitizerRunnerTests(unittest.TestCase):
     def test_empty_selection_exits_nonzero(self):
         for argv in (
-            ["run.py", "miri", "--crates", "hirsel-cli-args"],
+            ["run.py", "miri", "--crates", "hirsel-cli-launcher"],
             ["run.py", "miri", "--crates", "hirsel-pack"],
-            ["run.py", "tsan", "--crates", "hirsel-cli-args"],
+            ["run.py", "tsan", "--crates", "hirsel-cli-launcher"],
         ):
             with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
                 json_out = Path(tmp) / "summary.json"
@@ -279,11 +279,9 @@ class DocGateTests(GitRepoMixin, unittest.TestCase):
 class CheckDocRefsTests(GitRepoMixin, unittest.TestCase):
     def _fixture(self):
         root = self.make_repo()
-        self.write(root, "crates/hirsel-cli-args/src/lib.rs", '''
-commands! {
-    "build", "hirsel build [PATH]"
-    "test", "hirsel test [PATH]"
-}
+        self.write(root, "compiler/hirsel-cli-args/commands.hirsel", '''
+Command(name: "build", usage: "build [PATH]")
+Command(name: "test", usage: "test [PATH]")
 ''')
         self.write(root, "compiler/hirsel-cli-args/flags.hirsel", 'Flag(names: ["--version"])')
         self.write(root, "compiler/hirsel-cli-args/tool_flags.hirsel", 'Flag(names: ["--release", "--all"])')

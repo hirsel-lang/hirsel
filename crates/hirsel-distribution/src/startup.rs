@@ -1,9 +1,8 @@
 use crate::{
-    Code, Digest, Failure, MemberKind, Owner, Receipt, Result, Tag, fsx,
+    Code, Digest, Failure, Owner, Receipt, Result, Tag, fsx,
     host::HOST,
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
 };
-use hirsel_config_schema::install_layout;
 use hirsel_host_tools::envelope as hirsel_envelope;
 use rustix::{
     fd::OwnedFd,
@@ -13,7 +12,6 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -185,82 +183,9 @@ pub(crate) fn observed(executable: &Path, version: &str, target: &str) -> Result
     Ok(Some(r))
 }
 
-/// A helper executable opened from a managed generation and verified against
-/// its authenticated inventory. Keep this handle alive through exec so callers
-/// read launch metadata and execute the verified descriptor without
-/// re-resolving `path`.
-pub struct GenerationHelper {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl GenerationHelper {
-    pub fn into_parts(self) -> (PathBuf, std::fs::File) {
-        (self.path, self.file)
-    }
-}
-
-/// The checked helper `name` of the managed generation at `root`, admitted only
-/// as the executable regular file its authenticated inventory records. `None`
-/// when `root` is no managed generation: a development build or an extracted
-/// archive has no inventory, and its helpers stay selected by presence.
-pub fn generation_helper(root: &Path, name: &str) -> Result<Option<GenerationHelper>> {
-    let executable = root.join("hirsel");
-    let Some((home, root, generation, state)) = managed(&executable)? else {
-        return Ok(None);
-    };
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return Err(Failure::integrity(format!("invalid helper name {name:?}")));
-    }
-    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
-        .map_err(fsx::fs("open managed compiler"))?;
-    read_receipt(
-        &dir,
-        &owned_id(&state)?,
-        home,
-        &generation.tag,
-        generation.archive,
-    )?;
-    let members = crate::inventory::read(&state, generation.archive, generation.inventory)?;
-    let path = Path::new(install_layout::LIBEXEC).join(name);
-    let refused = |why: &str| Failure::integrity(format!("helper {name} {why}"));
-    let Some(expected @ MemberKind::File { executable, .. }) = members
-        .iter()
-        .find(|member| member.path == path)
-        .map(|member| &member.kind)
-    else {
-        return Err(refused("is not a file in its generation inventory"));
-    };
-    if executable & 0o100 == 0 {
-        return Err(refused("is not executable in its generation inventory"));
-    }
-    let libexec = crate::tree::open_relative(&dir, Path::new(install_layout::LIBEXEC))?;
-    let mut image = fsx::open_owned_file(&libexec, name)?
-        .ok_or_else(|| refused("is missing from its generation"))?;
-    let mode = image
-        .metadata()
-        .map_err(fsx::io_failure("inspect generation helper"))?
-        .mode();
-    let (_, sha256) =
-        crate::tree::hash_reader(&mut image).map_err(fsx::io_failure("hash generation helper"))?;
-    let found = MemberKind::File {
-        executable: mode & 0o111,
-        sha256,
-        group_other_write: 0,
-    };
-    if !crate::tree::matches(&found, expected) {
-        return Err(refused("differs from its generation inventory"));
-    }
-    std::io::Seek::rewind(&mut image).map_err(fsx::io_failure("rewind generation helper"))?;
-    Ok(Some(GenerationHelper {
-        path: root.join(path),
-        file: image,
-    }))
-}
-
 pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> Option<i32> {
-    let (command, stream) = hirsel_cli_args::render::detect_json_invocation(args)?;
-    let mut contract = hirsel_cli_args::default_contract(&command);
+    let (command, stream) = crate::arguments::detect_json_invocation(args)?;
+    let mut contract = crate::arguments::default_contract(&command);
     if contract == hirsel_envelope::ContractMode::Submit
         && args
             .iter()
@@ -277,7 +202,7 @@ pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> O
         env.target = Some(serde_json::json!(HOST));
     }
     let (mut refusal, mut diagnostics, next) = failure.to_envelope_parts();
-    if hirsel_cli_args::exits::is_registry(&command) {
+    if crate::arguments::is_registry(&command) {
         let (code, exit_class, retry) = match failure.code {
             Code::InvalidInput | Code::UnsupportedInlineToolchain | Code::StaleInstall => (
                 refusal.code,
@@ -310,9 +235,9 @@ pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> O
     env.fail(refusal, diagnostics);
     env.next = next;
     let exit = if stream {
-        hirsel_cli_args::render::emit_stream_end(serde_json::json!({"command": command}), &mut env)
+        crate::arguments::emit_stream_end(serde_json::json!({"command": command}), &mut env)
     } else {
-        hirsel_cli_args::render::emit_json(&mut env)
+        crate::arguments::emit_json(&mut env)
     };
     Some(exit)
 }

@@ -82,9 +82,16 @@ Hirsel into a new prefix beside it.
 
 The installer's private worker is `hirsel-install` and the public command is
 `hirsel-launcher` (`buck2 build //:hirsel-distribution-bin-hirsel-install
-//:hirsel-distribution-bin-hirsel-launcher` on Linux x86_64; `cargo build -p
-hirsel-distribution --bin hirsel-install --bin hirsel-launcher` on macOS
-arm64). `hirsel-install install` verifies the signed record, installs the
+//:hirsel-distribution-bin-hirsel-launcher` on Linux x86_64). The launcher embeds
+the Hirsel command catalogue so it can select a compiler before running one.
+On macOS arm64, use the staged compiler to generate it before building the pair.
+
+```sh
+hirsel help --json > crates/hirsel-distribution/launcher-grammar.json
+cargo build -p hirsel-distribution --bin hirsel-install --bin hirsel-launcher
+```
+
+`hirsel-install install` verifies the signed record, installs the
 launcher and activates the selected compiler in one transaction, the same one
 `hirsel upgrade` runs. `hirsel-install uninstall --quiesced` removes an
 installation it owns.

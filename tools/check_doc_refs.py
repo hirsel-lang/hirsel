@@ -46,7 +46,6 @@ RELEASE_TAG_LINK = re.compile(
     r'https://github\.com/hirsel-lang/hirsel/releases/tag/(v[0-9A-Za-z.+-]+)'
 )
 MACOS_STANDALONE_TAG = 'v0.4.2-pre'
-DRIVER = 'crates/hirsel-cli-args/src/lib.rs'
 EXEMPT = r'<!-- doc-ref: (historical|planned|external) -->'
 CODE_SPAN = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)(?:[ \t]*' + EXEMPT + r')?')
 FENCE = re.compile(r'^\s*(`{3,}|~{3,})([^`~]*)$')
@@ -65,11 +64,13 @@ SHELL_SEPARATOR = re.compile(r'\s+(?:&&|\|\||[;|])\s+|\s+#.*$')
 
 
 def cli_names(root):
-    driver = root / DRIVER
-    source = driver.read_text(encoding='utf-8')
-    catalogue = source.split('\ncommands! {', 1)[1].split('\n}', 1)[0]
+    declarations = root / 'compiler/hirsel-cli-args'
+    source = '\n'.join(unit.read_text(encoding='utf-8') for unit in sorted(declarations.glob('*commands.hirsel')))
+    rows = re.findall(r'Command\(\s*name:\s*"([\w -]+)".*?usage:\s*"((?:[^"\\]|\\.)*)"', source, re.S)
+    # Package subcommands use shared constructors for families and operations.
+    rows.extend((name, '') for name in re.findall(r'\b(?:operation|family)\(\s*"([\w -]+)"', source))
     commands = {}
-    for name, usage in re.findall(r'^\s*"([\w -]+)", "((?:[^"\\]|\\.)*)"', catalogue, re.M):
+    for name, usage in rows:
         parent, _, child = name.partition(' ')
         children = commands.setdefault(parent, set())
         if child:
@@ -77,7 +78,6 @@ def cli_names(root):
         elif match := re.match(r'[\w-]+ ([a-z][\w-]*)\b', usage):
             children.add(match[1])
 
-    declarations = root / 'compiler/hirsel-cli-args'
     flags = {
         flag
         for unit in ('flags.hirsel', 'tool_flags.hirsel', 'types.hirsel')
@@ -374,7 +374,7 @@ def main():
     try:
         errors = list(check(ROOT))
     except (IndexError, OSError, ValueError) as error:
-        print(f'{DRIVER}: could not check documentation references ({error})', file=sys.stderr)
+        print(f'compiler/hirsel-cli-args: could not check documentation references ({error})', file=sys.stderr)
         return 1
     if errors:
         print('\n'.join(errors), file=sys.stderr)

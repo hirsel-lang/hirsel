@@ -19,7 +19,7 @@ pub(super) fn emit_ok(
     let mut envelope = Envelope::ok(command, contract, Some(result));
     envelope.target = Some(json!(HOST));
     envelope.outcome = outcome;
-    hirsel_cli_args::render::emit_json(&mut envelope)
+    crate::arguments::emit_json(&mut envelope)
 }
 
 pub(super) fn emit_upgrade_available(
@@ -43,7 +43,7 @@ pub(super) fn emit_upgrade_available(
     );
     envelope.fail(refusal, vec![diag]);
     envelope.outcome = Outcome::new("Observed", Effect::None);
-    hirsel_cli_args::render::emit_json(&mut envelope)
+    crate::arguments::emit_json(&mut envelope)
 }
 
 pub(super) fn show(
@@ -120,5 +120,5 @@ pub(super) fn failure(command: &str, contract: ContractMode, error: &Failure) ->
     let (refusal, diagnostics, next) = error.to_envelope_parts();
     envelope.fail(refusal, diagnostics);
     envelope.next = next;
-    hirsel_cli_args::render::emit_json(&mut envelope)
+    crate::arguments::emit_json(&mut envelope)
 }

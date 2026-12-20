@@ -382,8 +382,8 @@ def python_gates(out, reads, root):
                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
                                   "//tools/toolchain-dist:fixtures/verification.py",
                                   "tools/native-toolchain/apple-targets.json",
-                                  "crates/hirsel-distribution/src/statements/fixtures/oracle.json",
-                                  "crates/hirsel-distribution/src/statements/fixtures/corpus.json"],
+                                  "tools/distribution/fixtures/oracle.json",
+                                  "tools/distribution/fixtures/corpus.json"],
                             files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-release"},
                             needs_llvm=False))
     # These tests still use host services or a host checkout. List their

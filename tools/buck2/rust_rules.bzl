@@ -233,6 +233,7 @@ RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host"
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
 _EXTRA_MAPPED_SRCS = {
+    "crates/hirsel-distribution/src/lib.rs": {"//:launcher-grammar": "crates/hirsel-distribution/launcher-grammar.json"},
     "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
 }
 GENERATED_MAPPED_SRCS = {

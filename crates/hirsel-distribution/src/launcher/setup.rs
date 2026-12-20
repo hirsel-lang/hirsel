@@ -1,11 +1,11 @@
 use super::{Authority, catalog, generations, lock, output, state};
+use crate::arguments::Options;
 use crate::{
     Code, Digest, Failure, Result,
     host::HOST,
     install::valid_hex,
     selection::{self, Invocation, Release, Request, Resolution, Source, Winner},
 };
-use hirsel_cli_args::ToolchainOption as Opt;
 use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
 use std::{ffi::OsString, io::Read, path::Path};
@@ -27,17 +27,8 @@ pub(super) fn command(args: &[OsString]) -> Option<(&'static str, ContractMode)>
     }
 }
 
-macro_rules! value {
-    ($options:expr, $variant:ident) => {
-        $options.iter().find_map(|option| match option {
-            Opt::$variant(value) => Some(value.as_str()),
-            _ => None,
-        })
-    };
-}
-
-fn targets(options: &[Opt]) -> Result<Vec<String>> {
-    let Some(list) = value!(options, SetupTargets) else {
+fn targets(options: &Options) -> Result<Vec<String>> {
+    let Some(list) = options.get("--targets").map(String::as_str) else {
         return Ok(Vec::new());
     };
     let targets: Vec<String> = list.split(',').map(str::to_owned).collect();
@@ -65,7 +56,7 @@ pub(super) fn run(
     executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
-    options: &[Opt],
+    options: &Options,
 ) -> Result<()> {
     match command(&invocation.arguments) {
         Some((RESOLVE, _)) => resolve(home, executable, invocation, authority, options),
@@ -82,15 +73,15 @@ fn resolve(
     executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
-    options: &[Opt],
+    options: &Options,
 ) -> Result<()> {
     let targets = targets(options)?;
-    let root = value!(options, SetupCheckoutRoot);
+    let root = options.get("--checkout-root").map(String::as_str);
     let pin = root
         .map(|root| selection::pinned_within(&invocation.directory, Path::new(root)))
         .transpose()?
         .flatten();
-    let winner = match (value!(options, SetupVersion), &pin, root) {
+    let winner = match (options.get("--version").map(String::as_str), &pin, root) {
         (Some(spec), ..) => Winner {
             source: Source::Argument,
             request: Request::Published(spec.parse().map_err(|mut e: Failure| {
@@ -115,7 +106,9 @@ fn resolve(
             ));
         }
     };
-    let mirror = value!(options, SetupCatalog)
+    let mirror = options
+        .get("--catalog")
+        .map(String::as_str)
         .map(|directory| catalog::Mirror::new(Path::new(directory)))
         .transpose()?;
     let mirrored;
@@ -167,16 +160,20 @@ fn install(
     executable: &Path,
     invocation: &Invocation,
     authority: &Authority<'_>,
-    options: &[Opt],
+    options: &Options,
 ) -> Result<()> {
-    let record = value!(options, SetupRecord)
+    let record = options
+        .get("--record")
+        .map(String::as_str)
         .ok_or_else(|| Failure::input("record", "setup install requires --record"))?;
     let record = digest("record", record)?;
     let targets = targets(options)?;
-    let checksum = value!(options, SetupChecksum)
+    let checksum = options
+        .get("--checksum")
+        .map(String::as_str)
         .map(|text| digest("checksum", text))
         .transpose()?;
-    let attested = match value!(options, SetupVerify) {
+    let attested = match options.get("--verify").map(String::as_str) {
         None | Some("signature") => false,
         Some("signature+attestation") => true,
         Some(_) => {
@@ -211,10 +208,13 @@ fn install(
     };
     let admission = generations::Admission {
         offline: invocation.offline,
-        archive: value!(options, SetupArchive).map(Path::new),
+        archive: options.get("--archive").map(String::as_str).map(Path::new),
         checksum,
         provenance: token.as_ref().map(Option::as_deref),
-        export: value!(options, SetupExportArchive).map(Path::new),
+        export: options
+            .get("--export-archive")
+            .map(String::as_str)
+            .map(Path::new),
     };
     let (_lease, reuse) = generations::admit(home, &release, &admission, authority)?;
     // The job uses the returned root directly, so collection must not take it.
@@ -231,7 +231,7 @@ fn report(
     pin: Option<&Winner>,
     release: &Release,
     reuse: Option<generations::Reuse>,
-    options: &[Opt],
+    options: &Options,
 ) -> Result<()> {
     let installed = generations::lease(home, state(home)?.as_ref(), release)?.is_some();
     let (source, request) = match (&winner.source, &winner.request) {
@@ -281,7 +281,7 @@ fn report(
             }
         }
     };
-    if options.contains(&Opt::Json) {
+    if options.contains_key("--json") {
         output::emit_ok(command, contract, Outcome::new(outcome, effect), result);
     } else {
         println!(

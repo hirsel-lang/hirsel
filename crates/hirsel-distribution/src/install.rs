@@ -1,6 +1,6 @@
 mod managers;
 
-use crate::{Code, Digest, Failure, Result, Tag};
+use crate::{Code, Digest, Failure, Result};
 use rustix::fs::{Access, AtFlags, CWD, Mode, OFlags, accessat, open};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{

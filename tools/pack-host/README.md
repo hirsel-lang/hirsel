@@ -129,7 +129,7 @@ Physical lines at the Wave 2 and 3 base, including comments and whitespace. The 
 | --- | ---: | ---: | ---: | --- |
 | hirsel-cli-launcher | 64,454 | 7,687 | – | Supervision, admission, session, replacement and recovery plus `cli/` deployment, dev, fleet, operator, toolchain and tape policies. Live owner services remain. |
 | hirsel-pack | 2,281 | 548 | – | `binding`, `instance`, `pools` check activation, Transact members, candidate ownership, frozen layout, wake, dispatch, publication and worker borrows. Runtime still owns code and guest memory. |
-| hirsel-cli-args | 3,636 | 184 | 10,263 | `main` uses the full command, flag, option and schema tables. Many parsed requests still need handlers. |
+| CLI argument grammar | 3,636 | 184 | 10,263 | `main` uses the full command, flag, option and schema tables. Many parsed requests still need handlers. |
 | hirsel-cli-output | 852 | 213 | 915 | `output`, shared render and startup commands handle usage, refusal, settings, plans, quoting and version. Remaining command-specific edits, diagnostics and follow-up actions need their producers. |
 | hirsel-launch | 682 | 472 | – | `launch` and `image` check ELF64, Mach-O and slab sections, services, seed frames, argument handoff and termination. Process launch, signal forwarding and live Places and resolver channels remain. |
 | hirsel-host-tools | 1,227 | 100 | – | `paths` handles program lookup, runtime directory and boot identity. Descriptor and image operations use Runtime. OS process, installation, accounting and filesystem operations remain. |
@@ -164,7 +164,7 @@ Do not run this while the gates above are open. Once all owners and non-deleted 
 
 ```sh
 git rm -r -- \
-  crates/hirsel-cli-launcher crates/hirsel-pack crates/hirsel-cli-args \
+  crates/hirsel-cli-launcher crates/hirsel-pack \
   crates/hirsel-cli-output crates/hirsel-launch crates/hirsel-host-tools \
   crates/hirsel-dirs crates/hirsel-config-schema crates/hirsel-durable-publish
 git diff --cached --check

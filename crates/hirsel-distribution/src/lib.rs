@@ -1,11 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 // Shadow std's print macros so request output routes through `hirsel_guard::output`.
-macro_rules! print {
-    ($($arg:tt)*) => {
-        ::hirsel_guard::output::write(false, format_args!($($arg)*))
-    };
-}
 macro_rules! println {
     () => {
         ::hirsel_guard::output::write(false, format_args!("\n"))
@@ -24,6 +19,7 @@ macro_rules! eprintln {
 }
 
 mod archive;
+mod arguments;
 mod fsx;
 mod host;
 mod install;

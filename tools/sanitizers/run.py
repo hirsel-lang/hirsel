@@ -35,7 +35,6 @@ DEFAULT_CRATES = (
     "hirsel-rt-reactor",
     "hirsel-pack",
     "hirsel-core-rt",
-    "hirsel-cli-args",
 )
 EX_DEFERRED = 75
 
@@ -212,10 +211,6 @@ SUITES: tuple[Suite, ...] = (
                 "RLIMIT_NPROC child spawn interacts with ASan thread runtime.",
             ),
         ),
-    ),
-    Suite(
-        tool="asan", crate="hirsel-cli-args", name="hirsel-cli-args::lib",
-        package="hirsel-cli-args", target_args=("--lib",),
     ),
     Suite(
         tool="tsan",

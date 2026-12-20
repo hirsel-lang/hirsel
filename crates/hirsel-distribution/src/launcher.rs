@@ -325,13 +325,8 @@ pub fn run_at(
 }
 
 fn run_image(invocation: &Invocation) -> Result<Option<i32>> {
-    let request = match parse(&invocation.arguments)? {
-        hirsel_cli_args::Action::Help(command) => {
-            print!("{}", hirsel_cli_args::help(command));
-            return Ok(Some(0));
-        }
-        hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Simple(request)) => request,
-        _ => return Err(Failure::input("arguments", "expected launcher run IMAGE")),
+    let Some(request) = crate::arguments::parse(&invocation.arguments)? else {
+        return Ok(Some(0));
     };
     let image = request
         .positional
@@ -344,27 +339,9 @@ fn run_image(invocation: &Invocation) -> Result<Option<i32>> {
     if hirsel_launch::services(&image).map_err(failure)?.compiler {
         return Ok(None);
     }
-    hirsel_launch::run(&image, request.arguments.into_iter().map(Into::into))
+    hirsel_launch::run(&image, request.arguments)
         .map(Some)
         .map_err(failure)
-}
-
-fn parse(arguments: &[std::ffi::OsString]) -> Result<hirsel_cli_args::Action> {
-    let utf8 = arguments
-        .iter()
-        .map(|word| {
-            word.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| Failure::input("arguments", "invalid UTF-8 argument"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    hirsel_cli_args::parse_detailed(utf8).map_err(|error| {
-        let field = match error {
-            hirsel_cli_args::ParseError::Duplicate { option, .. } => option.trim_start_matches('-'),
-            _ => "arguments",
-        };
-        Failure::input(field, error.into_detail())
-    })
 }
 
 fn dispatch(
@@ -387,21 +364,15 @@ fn dispatch(
         return bindings::change(home, &invocation.directory, executable, &args[2..]);
     }
     let request = if manager {
-        match parse(&invocation.arguments)? {
-            hirsel_cli_args::Action::Help(command) => {
-                print!("{}", hirsel_cli_args::help(command));
-                return Ok(());
-            }
-            hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Toolchain(request)) => {
-                Some(request)
-            }
-            _ => return Err(Failure::input("arguments", "expected toolchain command")),
-        }
+        let Some(request) = crate::arguments::parse(&invocation.arguments)? else {
+            return Ok(());
+        };
+        Some(request)
     } else {
         None
     };
     if sub == Some("setup") {
-        let options = request.as_ref().map_or(&[][..], |r| r.options.as_slice());
+        let options = &request.as_ref().expect("manager request").options;
         return setup::run(home, executable, invocation, authority, options);
     }
     let state = state(home)?;
@@ -458,9 +429,7 @@ fn dispatch(
         let request = request.as_ref().expect("manager request");
         let selector = match (
             request.positional.as_deref(),
-            request
-                .options
-                .contains(&hirsel_cli_args::ToolchainOption::PinUpdate),
+            request.options.contains_key("--update"),
             &manifest,
         ) {
             (Some(spec), false, _) => spec.parse()?,

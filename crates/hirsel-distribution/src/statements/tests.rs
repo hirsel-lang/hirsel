@@ -90,8 +90,14 @@ fn exercise(c: &Case, corpus: &Corpus, root: &[u8; 32]) -> Result<()> {
 
 #[test]
 fn signed_release_fixture_table() {
-    let corpus: Corpus = serde_json::from_str(include_str!("fixtures/corpus.json")).unwrap();
-    let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/oracle.json")).unwrap();
+    let corpus: Corpus = serde_json::from_str(include_str!(
+        "../../../../tools/distribution/fixtures/corpus.json"
+    ))
+    .unwrap();
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../../../tools/distribution/fixtures/oracle.json"
+    ))
+    .unwrap();
     let root = b64(&corpus.root).unwrap().try_into().unwrap();
     for c in cases.into_iter().filter(|case| case.op != "core") {
         let outcome = exercise(&c, &corpus, &root);
@@ -108,7 +114,10 @@ fn signer_emits_metadata_only_records_while_reader_accepts_frozen_predecessors()
     use serde_json::{Value, json};
     use sha2::{Digest as _, Sha256};
 
-    let corpus: Corpus = serde_json::from_str(include_str!("fixtures/corpus.json")).unwrap();
+    let corpus: Corpus = serde_json::from_str(include_str!(
+        "../../../../tools/distribution/fixtures/corpus.json"
+    ))
+    .unwrap();
     let root = b64(&corpus.root).unwrap().try_into().unwrap();
     for (class, label, grants) in [
         ("canary", "rolling", "keys-rolling"),

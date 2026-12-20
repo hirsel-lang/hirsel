@@ -504,7 +504,7 @@ def buck_outputs(*targets):
     ))
 
 
-UNIT_TESTS = {"launcher": DRIVER, "grammar": "hirsel-cli-args"}
+UNIT_TESTS = {"launcher": DRIVER}
 # The pinned LLVM tree a compiler outside its Cargo profile directory needs beside
 # it: resolve_engine loads lib/libLLVM.23.1.dylib, and std-product installs the
 # bin/ld.lld and archive tools next to that engine, which load it from ../lib.

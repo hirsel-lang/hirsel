@@ -91,8 +91,10 @@ fn toolchain_selection_contract() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::signature::Ed25519KeyPair;
     use sha2::{Digest as _, Sha256};
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../statements/fixtures/corpus.json")).unwrap();
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tools/distribution/fixtures/corpus.json"
+    ))
+    .unwrap();
     let input = |name: &str| corpus["inputs"][name].as_str().unwrap().as_bytes();
     let public = STANDARD
         .decode(corpus["root"].as_str().unwrap())
@@ -290,8 +292,10 @@ fn toolchain_selection_contract() {
         (tag.canonical(), record, selected_archive),
         ("v2.3.4".into(), stable_digest, archive)
     );
-    let oracle: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../statements/fixtures/oracle.json")).unwrap();
+    let oracle: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../tools/distribution/fixtures/oracle.json"
+    ))
+    .unwrap();
     for name in [
         "frozen exact payload",
         "rotation overlap new, same digest",

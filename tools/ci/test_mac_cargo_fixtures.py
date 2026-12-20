@@ -29,7 +29,10 @@ class CargoFixturesTest(unittest.TestCase):
     def test_discovers_all_rust_rules_mapped_srcs(self):
         discovered = mac_native.discover_mapped_srcs()
         all_mapped = mac_native.discover_mapped_srcs(generated_only=False)
-        self.assertEqual(discovered, {"crates/hirsel-cli-launcher/operator_wire.rs": "root//:operator-wire[source]"})
+        self.assertEqual(discovered, {
+            "crates/hirsel-cli-launcher/operator_wire.rs": "root//:operator-wire[source]",
+            "crates/hirsel-distribution/launcher-grammar.json": "root//:launcher-grammar",
+        })
         self.assertNotIn("tools/toolchain-dist/release-trust/keys.json", discovered)
         self.assertNotIn("tools/decoder-fuzz/host_target.rs", discovered)
         self.assertIn("tools/toolchain-dist/release-trust/keys.json", all_mapped)

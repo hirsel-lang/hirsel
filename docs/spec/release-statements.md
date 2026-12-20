@@ -346,7 +346,7 @@ pointer to that record.
 The trust directory retains the historical schema 2 record for `v0.4.2-pre`.
 Readers verify and accept it under the original signature and exact pin.
 The shared fixture corpus
-under `crates/hirsel-distribution/src/statements/fixtures/` contains original envelope strings
+under `tools/distribution/fixtures/` contains original envelope strings
 and an independent table of expected outcomes. Test Ed25519 seeds are SHA-256 of the UTF-8
 string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next`, `pointer`,
 `other`, `limited` or `rolling`.

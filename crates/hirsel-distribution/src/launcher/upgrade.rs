@@ -3,7 +3,6 @@ use crate::{
     Channel, Code, Failure, Result, Status, UpgradeFacts,
     selection::{Invocation, Request, Resolution, Source, Winner},
 };
-use hirsel_cli_args::{Action, UpgradeOption as Opt};
 use hirsel_host_tools::envelope::{ContractMode, Effect, Outcome};
 use serde_json::json;
 use std::{ffi::OsString, path::Path};
@@ -25,17 +24,12 @@ pub(super) fn run(
     authority: &Authority<'_>,
     contract: ContractMode,
 ) -> Result<i32> {
-    let request = match super::parse(&invocation.arguments)? {
-        Action::Help(command) => {
-            print!("{}", hirsel_cli_args::help(command));
-            return Ok(0);
-        }
-        Action::Invoke(hirsel_cli_args::Invocation::Upgrade(request)) => request,
-        _ => unreachable!(),
+    let Some(request) = crate::arguments::parse(&invocation.arguments)? else {
+        return Ok(0);
     };
     let flags = &request.options;
-    let check = flags.contains(&Opt::UpgradeCheck);
-    let dry = flags.contains(&Opt::UpgradeDryRun);
+    let check = flags.contains_key("--check");
+    let dry = flags.contains_key("--dry-run");
     let channel = Channel::for_upgrade(flags)?;
     let launcher = ownership::check_owner(home, executable)?;
     let state = state(home)?;
@@ -149,7 +143,7 @@ pub(super) fn run(
             ),
         ),
     };
-    if flags.contains(&Opt::Json) {
+    if flags.contains_key("--json") {
         if exit == 0 {
             output::emit_ok("upgrade", contract, Outcome::new(outcome, effect), result);
         } else {
