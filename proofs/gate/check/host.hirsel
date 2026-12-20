@@ -86,15 +86,32 @@ fn drain(h: Host, mut pipe: ReadHalf, mut data: Bytes, echo: bool) -> Result[(),
         if echo {
             stdout.write_bytes(h.out, scratch) ?=> |_| "cannot write stdout"
         }
-        for b in scratch {
-            list.push(mut data, b)
-        }
+        list.append(mut data, scratch)
     }
     Ok(())
 }
 
-/// Runs one program to completion. Reads its stdout to the end, then its stderr: a program that
-/// fills the stderr pipe before closing stdout would stall, and none of the checked tools does.
+// The sandbox can run arbitrary elaborator code. Never let it block on a
+// second pipe while the gate is draining its output.
+fn diagnostic_stream(c: Call) -> Stdio {
+    if c.program == "builder" {
+        Discard
+    } else {
+        Piped
+    }
+}
+
+fn launch_error(c: Call, e: ExecError) -> String {
+    let reason = match e {
+        Denied => "denied",
+        TimedOut => "timed out",
+        Aborted => "aborted",
+        Other(code) => "error \(code)",
+    }
+    "cannot launch \(c.program) in \(c.dir): \(reason)"
+}
+
+/// Runs one program to completion. Reads its stdout to the end, then its stderr.
 pub fn launch(h: Host, c: Call) -> Result[Ran, String] waits {
     let mut words: List[Bytes] = list.new()
     for a in c.args {
@@ -110,11 +127,14 @@ pub fn launch(h: Host, c: Call) -> Result[Ran, String] waits {
         env: take env,
         dir: clone(c.dir),
         path: clone(c.path),
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: diagnostic_stream(c)),
     )
-    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, cmd) else {
-        return Error("cannot launch \(c.program) (is it in the Exec policy?)")
-    }
+    let Spawned(
+        take child,
+        _,
+        take o,
+        take e,
+    ) = exec.spawn(h.programs, cmd) ?=> |e| launch_error(c, e)
     let mut proc = take child
     let mut data: Bytes = list.new()
     if let Some(take half) = take o {
@@ -145,6 +165,10 @@ pub fn launch(h: Host, c: Call) -> Result[Ran, String] waits {
 
 /// Runs a program whose stdout is data: its exit status and raw stdout; stderr is echoed.
 pub fn capture(h: Host, c: Call) -> Result[(u64, Bytes), String] waits {
+    capture_input(h, c, b"")
+}
+
+fn capture_input(h: Host, c: Call, input: Bytes) -> Result[(u64, Bytes), String] waits {
     let mut words: List[Bytes] = list.new()
     for a in c.args {
         list.push(mut words, string.into_bytes(clone(a)))
@@ -159,10 +183,26 @@ pub fn capture(h: Host, c: Call) -> Result[(u64, Bytes), String] waits {
         env: take env,
         dir: clone(c.dir),
         path: clone(c.path),
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+        io: Streams(
+            stdin: if list.is_empty(input) {
+                Discard
+            } else {
+                Piped
+            },
+            stdout: Piped,
+            stderr: diagnostic_stream(c),
+        ),
     )
-    let Ok(Spawned(take child, _, take o, take e)) = exec.spawn(h.programs, cmd) else {
-        return Error("cannot launch \(c.program) (is it in the Exec policy?)")
+    let Spawned(
+        take child,
+        take writer,
+        take o,
+        take e,
+    ) = exec.spawn(h.programs, cmd) ?=> |e| launch_error(c, e)
+    if let Some(take tx) = take writer {
+        let mut pipe = take tx
+        std.net.send_all(mut pipe, input, b"", Never) ?=> |_| "cannot send data to \(c.program)"
+        drop(take pipe)
     }
     let mut proc = take child
     let mut data: Bytes = list.new()

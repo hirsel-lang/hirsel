@@ -1,0 +1,357 @@
+// Read committed blobs, never a working tree or a Git archive with
+// export-subst filters. Batch-command buffers replies until the final flush.
+type SourceBlob {
+    path: String,
+    oid: String,
+}
+
+fn sources(tree: String, prefix: String) -> Result[List[SourceBlob], String] {
+    let mut files: List[SourceBlob] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(tree, at) {
+        at = next
+        let Some((meta, path)) = string.split_once(line, "\t") else {
+            return Error("missing tree path")
+        }
+        let Some(relative) = string.strip_prefix(path, "\(prefix)/") else {
+            return Error("unexpected tree path")
+        }
+        if !std.path.is_valid(relative) {
+            return Error("invalid tree path")
+        }
+        if prefix == "compiler" {
+            if !string.ends_with(relative, ".hirsel")
+                && !string.ends_with(relative, ".hcfg")
+                && relative != "hirsel.lock" {
+                continue
+            }
+        } else if !string.ends_with(relative, ".lean") || relative == "EvidenceData.lean" {
+            continue
+        }
+        let Some(oid) = string.strip_prefix(meta, "100644 blob ") else {
+            return Error("not a regular source: \(path)")
+        }
+        if !hex_string(oid, 40) {
+            return Error("invalid source object")
+        }
+        list.push(mut files, SourceBlob(path: string.from(relative), oid: string.from(oid)))
+    }
+    if list.is_empty(files) {
+        return Error("empty source tree \(prefix)")
+    }
+    Ok(take files)
+}
+
+fn blob_range(data: Bytes, at: u64, oid: String) -> Result[(u64, u64), String] {
+    let n = list.len(data)
+    if at >= n || !hex_string(oid, 40) {
+        return Error("missing object")
+    }
+    let Some(end) = std.list.find_byte(data, at, n, b'\n') else {
+        return Error("truncated object header")
+    }
+    let header = string.from_utf8(clone(list.slice(data, at, end))) ?=> |_| "invalid object header"
+    let Some(digits) = string.strip_prefix(header, "\(oid) blob ") else {
+        return Error("different source object")
+    }
+    let size = int.parse_uint(digits, 10) ?=> |_| "invalid object size"
+    let start = end + 1
+    if size > 4194304 || size >= n - start || data[start + size] != b'\n' {
+        return Error("oversized or truncated source")
+    }
+    Ok((start, start + size))
+}
+
+fn git_batch(h: Host, side: String, mut input: String) -> Result[Bytes, String] waits {
+    string.push(mut input, "flush\n")
+    let (
+        rc,
+        data,
+    ) = capture_input(
+        h,
+        call("git", ["--no-replace-objects", "cat-file", "--batch-command", "--buffer"], side, ""),
+        string.as_bytes(input),
+    )?
+    if rc != 0 {
+        return Error("cannot fetch objects for \(side)")
+    }
+    Ok(take data)
+}
+
+fn snapshot(
+    h: Host,
+    side: String,
+    rev: String,
+    prefix: String,
+    dest: String,
+) -> Result[(), String] waits {
+    let tree = text_of(
+        h,
+        call(
+            "git",
+            [
+                "--no-replace-objects",
+                "ls-tree",
+                "-r",
+                "--full-tree",
+                clone(rev),
+                "--",
+                clone(prefix),
+            ],
+            side,
+            "",
+        ),
+    )?
+    let files = sources(tree, prefix)?
+    let mut input = string.new()
+    for f in files {
+        string.push(mut input, "contents \(f.oid)\n")
+    }
+    let data = git_batch(h, side, mut input)?
+    make_dir(h, dest)?
+    let mut at = 0u64
+    for f in files {
+        let (start, end) = blob_range(data, at, f.oid)?
+        if let Some((parent, _)) = string.rsplit_once(f.path, "/") {
+            make_dir(h, "\(dest)/\(parent)")?
+        }
+        std.file.write(h.root, "\(dest)/\(f.path)", list.slice(data, start, end))
+            ?=> |_| "cannot stage \(f.path)"
+        at = end + 1
+    }
+    if at != list.len(data) {
+        return Error("extra objects after source tree")
+    }
+    Ok(())
+}
+
+// The untrusted elaborator sees only its own project and the pinned tools.
+// Even a successful build yields data for the protected rechecker.
+fn isolated_lake(h: Host, dir: String, args: List[String]) -> Call {
+    let mut flags: List[
+        String,
+    ] = [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind", "\(h.tools_path)/lean",
+        "/lean",
+        "--bind", "\(h.root_path)/\(dir)",
+        "/project",
+        "--chdir",
+        "/project",
+        "--setenv",
+        "PATH",
+        "/lean/bin:/usr/bin",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "LEAN_SYSROOT",
+        "/lean",
+        "--",
+        "/lean/bin/lake",
+    ]
+    for a in args {
+        list.push(mut flags, clone(a))
+    }
+    call("builder", flags, "repo", "")
+}
+
+fn prove_export(
+    h: Host,
+    dir: String,
+    r: Registry,
+    module: String,
+    theorem: String,
+) -> Result[Bytes, String] waits {
+    let build = launch(h, isolated_lake(h, dir, ["--no-cache", "--wfail", "build", clone(module)]))?
+    if build.code != 0 {
+        return Error("build \(module): \(build.out)")
+    }
+    let mut args: List[String] = ["env", "leanexport", clone(module), "--"]
+    for root in r.roots {
+        list.push(mut args, clone(root))
+    }
+    if theorem != "" {
+        list.push(mut args, clone(theorem))
+    }
+    let (rc, take data) = capture(h, isolated_lake(h, dir, args))?
+    if rc != 0 || list.len(data) < r.bytes || list.len(data) - r.bytes > 33554432 {
+        return Error("invalid export of \(module)")
+    }
+    export_pin(list.slice(data, 0, r.bytes), r.bytes, r.digest)?
+    Ok(take data)
+}
+
+fn project(h: Host, side: String, rev: String, dir: String) -> Result[(), String] waits {
+    snapshot(h, side, rev, "\(PROOF_PROJECT)/CheckedIR", "\(dir)/CheckedIR")?
+    copy_file(h, "\(PROOF_PROJECT)/lakefile.toml", "\(dir)/lakefile.toml")
+}
+
+fn compressed(data: Bytes) -> Result[Bytes, String] {
+    let mut frame: Bytes = []
+    std.zstd.encode(mut frame, data, option.unwrap(std.zstd.checked_level(3)))
+    if list.len(frame) > 8388608 {
+        return Error("proof frame exceeds verifier limit")
+    }
+    Ok(take frame)
+}
+
+fn stage_base(h: Host, rev: String, r: Registry, data: Bytes) -> Result[(), String] waits {
+    export_pin(data, r.bytes, r.digest)?
+    let dir = "\(rev)/toolchain/verify/checked-ir"
+    let path = "\(dir)/base.zst"
+    match std.dir.stat(h.tools, path) {
+        Ok(_) => {
+            let frame = protected_file(h, path, 8388608)?
+            let mut decoder = std.zstd.try_decoder(23, r.bytes, 8388608)
+                ?=> |_| "cannot allocate decoder"
+            let mut raw: Bytes = list.with_capacity(r.bytes)
+            std.zstd.decode_frame(mut decoder, mut raw, frame) ?=> |_| "invalid installed base"
+            export_pin(raw, r.bytes, r.digest)
+        },
+        Error(NotFound) => {
+            let _ = std.dir.create_dir_all(h.tools, dir) ?=> |_| "cannot create \(dir)"
+            std.file.write(h.tools, path, compressed(data)?) ?=> |_| "cannot write \(path)"
+            Ok(())
+        },
+        Error(_) => Error("cannot inspect \(path)"),
+    }
+}
+
+fn evidence_module(raw: String, digest: String, size: u64) -> Result[String, String] {
+    let doc = strict_doc(raw)?
+    let Some(build) = get(doc, "build") else {
+        return Error("no build in evidence")
+    }
+    let source = text(build, "sources_sha256")
+    let shell = text(build, "shell_sha256")
+    if size == 0
+        || num_at(build, "image_bytes") != Some(size)
+        || !hex_string(digest, 64)
+        || text(build, "image_sha256") != digest
+        || !hex_string(source, 64)
+        || !hex_string(shell, 64) {
+        return Error("evidence does not bind the independent image")
+    }
+    Ok(
+        "import CheckedIR.ImportEvidence\nnamespace CheckedIR.EvidenceData\nload_checked_evidence \"evidence.json\" \"\(digest)\" \"\(source)\" \"\(shell)\"\nend CheckedIR.EvidenceData\n",
+    )
+}
+
+fn build_proofs(h: Host, work: String, base: String, head: String) -> Result[bool, String] waits {
+    context(h, base, head)?
+    let old = pinned_registry(h, "target", base)?
+    let r = pinned_registry(h, "candidate", head)?
+    if list.is_empty(old.claims)
+        || list.is_empty(r.claims)
+        || r.checker != old.checker
+        || r.version != old.version
+        || old.version != "leanprover/lean4:v4.35.0" {
+        return Error("empty claims or changed checker or toolchain")
+    }
+    pinned(h, "bin/con-leche", old.checker)?
+    pinned(h, "\(head)/toolchain/libexec/hirsel/con-leche", old.checker)?
+    snapshot(h, "candidate", head, "compiler", "\(work)/compiler")?
+    let dest = "\(work)/build"
+    let digest = text_of(
+        h,
+        call(
+            "recheck",
+            ["verify", "--build-compiler", "\(work)/compiler", "--out", clone(dest)],
+            "repo",
+            "",
+        ),
+    )?
+    let mut image: Bytes = []
+    std.file.read_bounded(h.root, mut image, "\(dest)/image", 16777216)
+        ?=> |_| "missing compiler image"
+    if list.len(image) < 64 || digest != std.digest.sha256_hex(image) {
+        return Error("independent image digest mismatch")
+    }
+    say(h, "BUILT \(head) \(list.len(image)) bytes \(digest)")?
+    let old_dir = "\(work)/reference"
+    project(h, "target", base, old_dir)?
+    let raw = prove_export(h, old_dir, old, old.module, "")?
+    stage_base(h, base, old, raw)?
+    for c in r.claims {
+        let dir = "\(work)/project-\(c.id)"
+        let data = read_text(h, "\(dest)/\(c.id).json")?
+        let source = evidence_module(data, digest, list.len(image))?
+        project(h, "candidate", head, dir)?
+        write_text(h, "\(dir)/CheckedIR/evidence.json", data)?
+        write_text(h, "\(dir)/CheckedIR/EvidenceData.lean", source)?
+        let Some(module) = string.strip_suffix(c.contract, ".lean") else {
+            return Error("invalid contract")
+        }
+        let Some(stem) = string.strip_prefix(module, "CheckedIR/") else {
+            return Error("invalid module")
+        }
+        let name = "CheckedIR.\(stem)"
+        let export = prove_export(h, dir, r, name, c.theorem)?
+        stage_base(h, head, r, list.slice(export, 0, r.bytes))?
+        let frame = compressed(list.slice(export, r.bytes, list.len(export)))?
+        let proof = "\(dest)/\(c.id)"
+        make_dir(h, proof)?
+        write_text(h, "\(proof)/evidence.json", data)?
+        std.file.write(h.root, "\(proof)/proof.zst", frame) ?=> |_| "cannot write proof"
+        match offline_image(h, proof, c, "\(dest)/image")? {
+            Verified => (),
+            ProofFailed(why) | InvalidInput(why) | CheckerUnavailable(why) => {
+                return Error("recheck failed for \(c.id): \(why)")
+            },
+        }
+        say(h, "RECHECKED \(c.id)")?
+    }
+    context(h, base, head)?
+    std.dir.create_dir(h.tools, "\(head)/images") ?=> |_| "images must be a fresh directory"
+    std.dir.create_dir(h.tools, "\(head)/proofs") ?=> |_| "proofs must be a fresh directory"
+    for c in r.claims {
+        std.file.write(h.tools, "\(head)/images/\(c.id)", image)
+            ?=> |_| "cannot stage independent image"
+        let dir = "\(head)/proofs/\(c.id)"
+        std.dir.create_dir(h.tools, dir) ?=> |_| "cannot create \(dir)"
+        for file in ["evidence.json", "proof.zst"] {
+            let mut raw: Bytes = []
+            std.file.read_bounded(h.root, mut raw, "\(dest)/\(c.id)/\(file)", 8388608)
+                ?=> |_| "cannot read \(file)"
+            std.file.write(h.tools, "\(dir)/\(file)", raw) ?=> |_| "cannot stage \(file)"
+        }
+    }
+    context(h, base, head)?
+    Ok(true)
+}
+
+fn produce(h: Host, base: String, head: String) -> Result[bool, String] waits {
+    if !string.starts_with(h.root_path, "/") || !string.starts_with(h.tools_path, "/") {
+        return Error("production requires absolute --root and --tools paths")
+    }
+    let tmp = std.dir.create_dir_all(h.root, "target/proofs-gate/work")
+        ?=> |_| "cannot open scratch parent"
+    let mut name = string.with_capacity(128)
+    string.push(mut name, "produce-")
+    let _ = std.dir.create_temp(tmp, mut name) ?=> |_| "cannot create production directory"
+    let answer = build_proofs(h, "target/proofs-gate/work/\(name)", base, head)
+    std.dir.remove_all(tmp, name) ?=> |_| "cannot remove production directory"
+    take answer
+}

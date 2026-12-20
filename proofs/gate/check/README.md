@@ -7,6 +7,7 @@ store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-
 runner [--module M] [--workers N] [--trace-only] [--trace-from-tests R] [--list]
 fleet  [--module M] [--workers N] [--list]
 lean   core-ir | checked-ir | evidence
+lean   produce --base SHA --candidate SHA
 lean   admission --base SHA --candidate SHA
 ```
 
@@ -85,6 +86,51 @@ requires a verified theorem on the original image and the image mismatch
 diagnostic on a same-length copy with one changed byte. A missing checker
 cannot satisfy either assertion. Generated guard variants exercise the
 checked evaluator separately and never enter a submitted proof bundle.
+
+## Producing a candidate
+
+Run the protected gate from a trusted checkout on Linux. Use a launcher
+staged with its Exec shell and helper. Supply the Git and verifier profiles
+described below and a `builder` profile pinning `bwrap` in `repo`. Put the
+accepted Lean installation at `target/proof-tools/lean`. Start with a
+private tools directory containing the two pinned copies of con-leche and
+the trusted verifier with its toolchain. Leave `images` and `proofs` absent.
+The installed data reader requires mode 0644 or 0400 for the shared bases.
+Exec requires non-writable user-owned binaries. For a user installation
+of Lean, stage its comparator as `target/proof-tools/bin/lean` with mode
+0500 and make its trusted libraries available at `target/proof-tools/lib`.
+Pin that executable in the `lean` profile. Keep the toolchain and policy
+unchanged through both commands.
+
+```bash
+umask 022
+hirsel run proofs/gate/check --grant Stdout --grant Stderr \
+  --grant "Exec=target/producer-exec.hcfg git,builder,recheck" \
+  --dir . --dir target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
+  lean produce --base "$base" --candidate "$head"
+```
+
+The producer reads regular blobs at the exact commits. The protected
+`hirsel verify --build-compiler COMPILER_DIR --out NEW_DIR` builds an
+ordinary image in memory, then requires byte equality for every installed
+claim on the same sources. It writes `image` and `<claim-id>.json` and
+prints the ordinary image's SHA-256. It never runs the candidate image.
+
+Each Lean project runs in a separate sandbox with private scratch space,
+the trusted Lake configuration, read-only system and Lean tools and no
+network. The gate checks export prefixes against both registries, stages
+the shared bases and rechecks every proof against the ordinary image
+before publishing separate images and proof pairs. Discard the staging
+directory on any error. Protect the completed tools tree against writes
+before admission. Use a fresh checkout for the gate if the candidate
+could change any files in it.
+
+```bash
+hirsel run proofs/gate/check --grant Stdout --grant Stderr \
+  --grant "Exec=target/producer-exec.hcfg git,lean,checker,recheck" \
+  --dir . --grant ReadOnlyDir=target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
+  lean admission --base "$base" --candidate "$head"
+```
 
 ## Protected admission
 
