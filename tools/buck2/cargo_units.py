@@ -291,9 +291,9 @@ class Resolution:
                         args.append('--no-run')
                     commands.append(args + feature_args)
         resolved = iter(unit_graphs(root, meta, platform_source, commands))
-        for member, testing, feature_args in builds:
-            graphs = {platform: next(resolved) for platform in self.platforms}
-            target_keys = self.add_platforms(graphs)
+        build_graphs = [{platform: next(resolved) for platform in self.platforms} for _ in builds]
+        all_target_keys = self.add_all_platforms(build_graphs)
+        for (member, testing, feature_args), graphs, target_keys in zip(builds, build_graphs, all_target_keys):
             graph = graphs[self.host_platform]
             keys = target_keys[self.host_platform]
             if feature_args and not testing:
@@ -347,61 +347,105 @@ class Resolution:
             intern(i)
         return keys
 
-    def add_platforms(self, graphs):
-        """Pair target units across configurations; host units keep Cargo's exact identities."""
+    def add_all_platforms(self, build_graphs):
+        """Pair target units across configurations and builds; host units keep Cargo's exact identities."""
         def target_unit(unit):
             return unit.get('platform') is not None and unit['mode'] != 'run-custom-build'
 
         def role(unit):
             return (unit['pkg_id'], unit['target']['name'], tuple(unit['target']['kind']), unit['mode'])
 
-        projections, roles = {}, {}
-        for platform, graph in graphs.items():
-            projection = Resolution.__new__(Resolution)
-            projection.packages, projection.units = self.packages, {}
-            keys = projection.add(graph)
-            projections[platform] = keys, projection.units
-            for index, unit in enumerate(graph['units']):
-                if target_unit(unit):
-                    variants = roles.setdefault(role(unit), {})
-                    if platform in variants:
-                        raise ValueError(f'duplicate Cargo compilation context: {role(unit)} on {platform}')
-                    variants[platform] = keys[index]
         def family(variants):
             # Even identical Rust edges can have different native fixups on
             # host and target. Do not let a host unit overwrite target variants.
             return hashlib.sha256(json.dumps(['target', sorted(variants.items())]).encode()).hexdigest()
 
+        def naming_of(variants):
+            return family({p: k for p, k in variants.items() if p not in CROSS_ONLY_PLATFORMS} or variants)
+
+        per_build = []
+        build_families = []
+        for graphs in build_graphs:
+            projections, roles = {}, {}
+            for platform, graph in graphs.items():
+                projection = Resolution.__new__(Resolution)
+                projection.packages, projection.units = self.packages, {}
+                keys = projection.add(graph)
+                projections[platform] = keys, projection.units
+                for index, unit in enumerate(graph['units']):
+                    if target_unit(unit):
+                        variants = roles.setdefault(role(unit), {})
+                        if platform in variants:
+                            raise ValueError(f'duplicate Cargo compilation context: {role(unit)} on {platform}')
+                        variants[platform] = keys[index]
+            per_build.append((graphs, projections, roles))
+            build_families.append({context: naming_of(variants) for context, variants in roles.items()})
+
         # A family is named by its variants on the platforms that build the
         # whole workspace. A cross-only platform's variant joins the family it
-        # pairs with, so adding one renames no Linux target. Where two families
-        # agree on every naming platform but not on a cross-only one, both are
-        # named by all their variants; a family seen only cross-only is named
-        # by that variant.
-        named = {}
-        for context, variants in roles.items():
-            naming = {p: k for p, k in variants.items() if p not in CROSS_ONLY_PLATFORMS} or variants
-            named.setdefault(family(naming), set()).add(family(variants))
-        families = {}
-        for context, variants in roles.items():
-            naming = family({p: k for p, k in variants.items() if p not in CROSS_ONLY_PLATFORMS} or variants)
-            families[context] = naming if len(named[naming]) == 1 else family(variants)
-        result = {}
-        for platform, graph in graphs.items():
-            keys, units = projections[platform]
-            result[platform] = {index: families[role(unit)] if target_unit(unit) else keys[index]
-                                for index, unit in enumerate(graph['units'])}
-            for index, unit in enumerate(graph['units']):
-                key = result[platform][index]
-                projected = dict(units[keys[index]], edges=[
-                    (edge['extern_crate_name'], result[platform][edge['index']])
-                    for edge in unit['dependencies']])
-                if target_unit(unit):
-                    family = self.units.setdefault(key, dict(projected, variants={}))
-                    family.setdefault('variants', {})[platform] = projected
-                else:
-                    self.units[key] = projected
-        return result
+        # pairs with, so adding one renames no Linux target. Where two builds
+        # agree on every naming platform but disagree on a cross-only platform
+        # (in features or resolved dependency family keys), split them by all
+        # platform signatures until fixed point so no build overwrites another.
+        while True:
+            groups = {}
+            build_sigs = []
+            for families, (graphs, projections, _) in zip(build_families, per_build):
+                sigs = {}
+                for platform, graph in graphs.items():
+                    keys, _ = projections[platform]
+                    idx_key = {index: families[role(unit)] if target_unit(unit) else keys[index]
+                               for index, unit in enumerate(graph['units'])}
+                    for index, unit in enumerate(graph['units']):
+                        if target_unit(unit):
+                            dep_edges = sorted((edge['extern_crate_name'], idx_key[edge['index']])
+                                               for edge in unit['dependencies'])
+                            sig = hashlib.sha256(json.dumps([keys[index], dep_edges]).encode()).hexdigest()
+                            sigs.setdefault(role(unit), {})[platform] = (keys[index], sig)
+                build_sigs.append(sigs)
+                for context, pv in sigs.items():
+                    naming = naming_of({p: k for p, (k, _) in pv.items()})
+                    by_platform = groups.setdefault(naming, {})
+                    for platform, (_, sig) in pv.items():
+                        by_platform.setdefault(platform, set()).add(sig)
+            conflicts = {naming for naming, by_platform in groups.items()
+                         if any(len(seen) > 1 for seen in by_platform.values())}
+            changed = False
+            for families, sigs in zip(build_families, build_sigs):
+                for context, pv in sigs.items():
+                    naming = naming_of({p: k for p, (k, _) in pv.items()})
+                    new_key = family({p: sig for p, (_, sig) in pv.items()}) if naming in conflicts else naming
+                    if new_key != families[context]:
+                        families[context] = new_key
+                        changed = True
+            if not changed:
+                break
+
+        results = []
+        for families, (graphs, projections, _) in zip(build_families, per_build):
+            result = {}
+            for platform, graph in graphs.items():
+                keys, units = projections[platform]
+                result[platform] = {index: families[role(unit)] if target_unit(unit) else keys[index]
+                                    for index, unit in enumerate(graph['units'])}
+                for index, unit in enumerate(graph['units']):
+                    key = result[platform][index]
+                    projected = dict(units[keys[index]], edges=[
+                        (edge['extern_crate_name'], result[platform][edge['index']])
+                        for edge in unit['dependencies']])
+                    if target_unit(unit):
+                        entry = self.units.setdefault(key, dict(projected, variants={}))
+                        variants = entry.setdefault('variants', {})
+                        if platform in variants and (
+                            variants[platform]['features'] != projected['features']
+                            or sorted(variants[platform]['edges']) != sorted(projected['edges'])
+                        ):
+                            raise ValueError(f'conflicting cross-platform unit for {key[:12]} on {platform}')
+                        variants[platform] = projected
+                    else:
+                        self.units[key] = projected
+            results.append(result)
+        return results
 
     def variant(self, key, platform=None):
         unit = self.units[key]
