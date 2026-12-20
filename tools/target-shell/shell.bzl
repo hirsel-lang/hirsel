@@ -215,6 +215,7 @@ _SIM_FUNCTIONS = {
     "provide_clock": "Outcome(ctx,u64,u64,u64)",
     "provide_dir": "Outcome(ctx,u64,u64)",
     "provide_net": "Outcome(ctx,u64,u64)",
+    "provide_random": "Outcome(ctx,u64,u64)",
     "provide_stderr": "Outcome(ctx,u64,u64,u64)",
     "provide_stdout": "Outcome(ctx,u64,u64,u64)",
     "receive_until": "ReceiveUntil(ctx,ptr,ptr,u8,u64,u64,u64)",
