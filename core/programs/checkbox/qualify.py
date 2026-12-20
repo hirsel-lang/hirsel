@@ -215,6 +215,8 @@ def qualify(compiler, work, case, mutant, flags=(), capture=False, timeout=None,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list-wire", action="version", version=" ".join(sorted(WIRE)))
+    parser.add_argument("--timeout", type=int, help="bound the Node law in seconds, excluding the build")
     parser.add_argument("--hirsel", type=Path)
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--store", type=Path)
@@ -243,10 +245,10 @@ def main():
     for case in args.cases:
         with TemporaryDirectory(prefix=f"checkbox-{case}-", dir=args.scratch) as directory:
             if args.prebuilt:
-                rc = run_prebuilt(args.prebuilt, Path(directory), case, args.mutant, node=args.node)
+                rc = run_prebuilt(args.prebuilt, Path(directory), case, args.mutant, node=args.node, timeout=args.timeout)
             else:
                 rc = qualify(args.hirsel.resolve(), Path(directory), case, args.mutant,
-                             source_core=not args.no_source_core, store=store, node=args.node)
+                             source_core=not args.no_source_core, store=store, node=args.node, timeout=args.timeout)
         if rc:
             return rc
     return 0
