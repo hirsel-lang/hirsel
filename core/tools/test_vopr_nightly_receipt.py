@@ -291,6 +291,18 @@ from pathlib import Path
 
 args = sys.argv[1:]
 mode = args[0]
+if mode == "config":
+    assert args[1] == "export"
+    name = Path.cwd().name
+    none = {{"case": "None"}}
+    sources = [["runner-event-publication-law.hirsel", "runner"]] if name == "runner" else []
+    value = dict(name=name, version="1.0.0", sources=sources, dependencies=[], comptime=none, tests=none, program=none)
+    print(json.dumps(dict(version=1, root="pkg_v1.Package", value=value)))
+    sys.exit(0)
+if mode == "lock":
+    assert "--offline" in args
+    sys.exit(0)
+assert "--cc" not in args and "--inputs" not in args
 if mode == "run":
     tape = Path(args[args.index("--record") + 1])
     damage = os.environ.get("FAKE_DAMAGE_TAPE")
@@ -303,13 +315,8 @@ if mode == "run":
 if mode == "tape" and args[1] == "replay":
     assert "--backend" in args and args[args.index("--backend") + 1] == "direct"
     tape = Path(args[args.index("--tape") + 1])
-    inputs = json.loads(Path(args[args.index("--inputs") + 1]).read_text())
-    candidate = next(
-        Path(entry["file"])
-        for pkg in inputs["packages"]
-        for entry in pkg["sources"]
-        if Path(entry["file"]).name == "runner-event-publication-law.hirsel"
-    )
+    candidate = Path(args[2]) / "runner-event-publication-law.hirsel"
+    assert candidate.is_file()
     if "--diagnose" in args:
         text = candidate.read_text()
         sys.stderr.write("replay: revision differs\\n")

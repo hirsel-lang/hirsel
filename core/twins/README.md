@@ -36,6 +36,9 @@ cargo +1.99.0 fmt --manifest-path "$TWINS/Cargo.toml" --all --check
 
 Pass `--rust-src "$TWIN_INPUT"` to `core/tools/measure.py` and
 `core/tools/codec_encode.py`. Each driver checks and stages the control again
-and records the revision and inventory digest with its results. The M2b,
+and records the revision and inventory digest with its results. For codec
+comparisons, build the release twin in the staged external workspace and pass
+`--twin PATH` to the driver. It records the executable digest alongside the
+source inventory. The M2b,
 tally and codec binary names, arguments and profiles are unchanged. The local
 workspace retains the M4 member for the separate Store comparisons.

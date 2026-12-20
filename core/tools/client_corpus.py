@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import tomllib
 
-from store_tests import ROOT, inputs, place_fixture
+from store_tests import ROOT, inputs, native_fixture
 
 
 PROBE = """pub fn main(input: Stdin, out: Stdout, tasks: Tasks, telemetry: Telemetry) -> Result[(), Exit] waits {
@@ -44,16 +44,16 @@ def generate(root, compiler, runtime, node=None, controls=(), playout_only=False
         tests = root / 'core/programs/runner/tests'
         output = '""' if playout_only else 'runner_calls.client_corpus(tasks, telemetry)'
         source.write_text(PROBE.replace('CORPUS_OUTPUT', output))
-        manifest = inputs(root, tests=True, package='runner', compiler=compiler)
+        manifest = inputs(root, tests=not playout_only, package='runner', compiler=compiler)
         manifest['packages'][-1]['sources'].append(
             {'file': str(tests / 'client_room_playout.hirsel'), 'modules': ['room_client'], 'signatures': False})
         manifest['packages'][-1]['sources'].append(
             {'file': str(source), 'modules': ['corpus_probe'], 'signatures': False})
-        package = place_fixture(work / 'fixture', manifest, 'runner@1/corpus_probe/main', [])
+        package = native_fixture(compiler, work / 'fixture', manifest, 'runner@1/corpus_probe/main', [])
         executable = work / 'probe'
-        command = [compiler, 'build', *package, '--source-core', '--source-std',
+        command = [compiler, 'build', package, '--backend', 'direct',
                    '--set', 'build.root_limit=1342177280',
-                   '-o', executable]
+                   '-o', executable.name]
         for capability in ('Tasks', 'Stdout', 'Stdin', 'Telemetry'):
             command.extend(['--grant', capability])
         if runtime:
@@ -249,7 +249,7 @@ def check_transport_lowering(rustc):
 
 
 def place_flags(release, directory):
-    return [*(('--release',) if release else ()), '--source-core', '--source-std', '--dir', str(directory),
+    return [*(('--release',) if release else ()), '--backend', 'direct', '--dir', str(directory),
             '--set', 'build.root_limit=268435456', *PLACE_ALLOWANCE]
 
 
@@ -261,10 +261,10 @@ def remote_bindings(root, compiler, runtime, work, names, *, release=False, dire
         {'file': str(tests.parent / 'fixtures/ingress.hirsel'),
          'modules': ['ingress_fixture'], 'signatures': False},
     ])
-    package = place_fixture(work / 'fixture', fixture, 'runner@1/runner/swift_corpus_main', [])
+    package = native_fixture(compiler, work / 'fixture', fixture, 'runner@1/runner/swift_corpus_main', [])
     executable = work / 'place'
-    build = [compiler, 'build', *package, *place_flags(release, work if directory is None else directory),
-             '-o', executable]
+    build = [compiler, 'build', package, *place_flags(release, work if directory is None else directory),
+             '-o', executable.name]
     if runtime:
         build.extend(['--runtime', runtime])
     for capability in PLACE_GRANTS:
@@ -434,8 +434,7 @@ def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, sdk_
                                                    directory=directory, sdk_dist=sdk_dist)
     kernel, = consumer.glob('hirsel-client-*')
     check_rust_packages(root, consumer, kernel)
-    prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
-    linker = next((tool for tool in (prefix / 'bin/hirsel-clang', prefix / 'bin/clang') if tool.is_file()), 'cc')
+    linker = os.environ.get('CC', 'cc')
     subprocess.run([rustc, '--version'], check=True)
     outputs = {}
     for name, flags in variants:
@@ -518,7 +517,8 @@ def main():
     parser.add_argument('--sdk-dist', type=Path, help='generate protocol and Rust packages with the standalone native SDK')
     parser.add_argument('--node', type=Path, help='replay the corpus into the TypeScript client')
     parser.add_argument('--swift', type=Path, help='qualify the source-only Swift port on macOS')
-    parser.add_argument('--rust', type=Path, nargs='?', const=Path(os.environ.get('HIRSEL_ARCHIVE_RUST', '')) / 'bin/rustc',
+    rust = os.environ.get('HIRSEL_ARCHIVE_RUST')
+    parser.add_argument('--rust', type=Path, nargs='?', const=Path(rust) / 'bin/rustc' if rust else Path('rustc'),
                         help='qualify the Rust port with this rustc, or the pinned one')
     parser.add_argument('--frames', type=int, action='append',
                         help='with --rust: also run the frame workload at this rate')
@@ -540,7 +540,11 @@ def main():
     path = ROOT / 'core/programs/runner/tests/client-corpus.json'
     runtime = args.runtime.resolve() if args.runtime else None
     if args.rust:
-        rust_check(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), path, args.frames, args.frame_seconds, sdk_dist)
+        rustc = shutil.which(str(args.rust))
+        if not rustc:
+            parser.error(f'cannot find Rust SDK consumer compiler {args.rust}')
+        rust_check(ROOT, args.compiler.resolve(), runtime, Path(rustc).absolute(), path,
+                   args.frames, args.frame_seconds, sdk_dist)
         return
     if args.swift:
         swift_check(ROOT, args.compiler.resolve(), args.runtime.resolve() if args.runtime else None,

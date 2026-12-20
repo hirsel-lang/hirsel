@@ -20,10 +20,12 @@ beside the table.
 ## Artifacts
 
 Run `python3 core/tools/measurement_artifacts.py > /tmp/measurement-artifacts.json`.
-This builds or locates the release compiler and the shipping x86-64 runtime archive
-with fat LTO, one codegen unit and no debug assertions. Use the returned `compiler`
-and `runtime` paths. The ordinary release staticlib has different build settings
-and is refused, as is the checked archive. Supplied paths can be checked with
+The tool uses the native kit selected by `HIRSEL_BIN` or `hirsel` on PATH.
+It pins the executable with its adjacent toolchain and the kit's
+`lib/libhirsel_core_rt.a` under `target/measurement`. Use the returned `compiler`
+and `runtime` paths for archive-based measurements. Direct package builds use
+the pinned compiler's own target shell. The archive profile is `shipping-native`.
+Supplied paths can be checked with
 `--compiler PATH --runtime PATH --compiler-profile release`; only `--diagnostic`
 permits other artifacts.
 
@@ -126,9 +128,11 @@ capped uses its process-limit fallback, the tree peak stays missing; do not fabr
 one. Logical charges, allocated bytes and retained slack are different metrics; future
 runtime lanes report their curves separately from these physical-memory baselines.
 
-For Store phase allocation counts, add `--allocation-counter` to
-`measurement_artifacts.py` and `--allocations` to both preparation and sampling
-in `store_disk_bench.py`. Use `--workload migrate` for the 100,000-row table
+For Store phase allocation counts, supply the instrumented archive with
+`measurement_artifacts.py --allocation-runtime PATH` or use `--allocation-counter`
+when the kit provides `lib/libhirsel_core_rt_allocation_count.a`. Add
+`--allocations` to both preparation and sampling in `store_disk_bench.py`.
+Use `--workload migrate` for the 100,000-row table
 migration. The separate archive counts successful task-heap block allocations,
 new region backing chunks, and standalone Rust allocator calls including
 reallocations across all runtime threads. Each sample subtracts the count at

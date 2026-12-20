@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Measurement pins survive a later build that replaces Buck's live outputs.
-
-Bug law: a run recorded one compiler sha256 and measured with another, because
-a later buck build in its checkout replaced the live path it executed. The
-pinned copy the tool reports must keep running (its $ORIGIN RPATH still finds
-the checkout's LLVM toolchain) and keep hashing as recorded, and the pre-batch
-check must refuse anything else."""
+"""A pinned native kit still runs after the installed compiler and libraries change."""
 import contextlib
 import hashlib
 import io
@@ -22,10 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'core/tools'))
 import measurement_artifacts as tool  # noqa: E402
 
-CLANG = Path(os.environ.get('LLVM_SYS_231_PREFIX', '/usr')) / 'bin/clang'
+CC = os.environ.get('CC', 'cc')
 LIBRARY = 'const char *toolchain(void) { return "toolchain found"; }\n'
-# The real compiler dlopens libLLVM by name through RPATH
-# $ORIGIN/../../../../../../tools/buck2/toolchains/llvm-files/lib.
 PROGRAM = r'''
 #include <dlfcn.h>
 #include <stdio.h>
@@ -38,17 +30,8 @@ int main(void) {
     return 0;
 }
 '''
-COMPILER = 'buck-out/v2/art/root/release/__hirsel-native__/hirsel_core'
-RUNTIME = 'buck-out/v2/art/root/release/__hirsel-core-rt-archives__/hirsel-core-rt-archives'
-FAKE_BUCK = f'''#!/bin/sh
-set -e
-cd "$(dirname "$0")/../.."
-mkdir -p {Path(COMPILER).parent} {RUNTIME}/x86_64-unknown-linux-gnu
-"{CLANG}" -DVERSION='"built first"' -x c program.c -ldl -Wl,--disable-new-dtags \
-  -Wl,-rpath,'$ORIGIN/../../../../../../tools/buck2/toolchains/llvm-files/lib' -o {COMPILER}
-printf 'shipping archive' > {RUNTIME}/x86_64-unknown-linux-gnu/libhirsel_core_rt.a
-printf '{{"root//:hirsel-native":"{COMPILER}","root//:hirsel-core-rt-archives":"{RUNTIME}"}}\\n'
-'''
+COMPILER = 'kit/hirsel'
+RUNTIME = 'kit/lib/libhirsel_core_rt.a'
 
 
 class PinnedArtifacts(unittest.TestCase):
@@ -56,18 +39,21 @@ class PinnedArtifacts(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix='hirsel-measurement-pins-')
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        lib = self.root / 'tools/buck2/toolchains/llvm-files/lib'
+        lib = self.root / 'kit/lib'
         lib.mkdir(parents=True)
+        (self.root / 'kit/toolchain').mkdir()
+        (self.root / RUNTIME).write_bytes(b'shipping archive')
         (self.root / 'lib.c').write_text(LIBRARY)
-        subprocess.run([str(CLANG), '-shared', '-fPIC', str(self.root / 'lib.c'), '-o', str(lib / 'libtoolchain.so')], check=True)
+        subprocess.run([CC, '-shared', '-fPIC', self.root / 'lib.c', '-o', lib / 'libtoolchain.so'], check=True)
         (self.root / 'program.c').write_text(PROGRAM)
-        buck = self.root / '.buck2/bin/buck2'
-        buck.parent.mkdir(parents=True)
-        buck.write_text(FAKE_BUCK)
-        buck.chmod(0o755)
+        self.build('built first')
         self.addCleanup(patch.stopall)
         patch.object(tool, 'ROOT', self.root).start()
-        patch.object(tool, 'wait_load', lambda: None).start()
+        patch.dict(os.environ, {'HIRSEL_BIN': str(self.root / COMPILER)}).start()
+
+    def build(self, version):
+        subprocess.run([CC, f'-DVERSION="{version}"', self.root / 'program.c', '-ldl',
+                        '-Wl,-rpath,$ORIGIN/lib', '-o', self.root / COMPILER], check=True)
 
     def tool(self, *argv):
         out = io.StringIO()
@@ -86,13 +72,11 @@ class PinnedArtifacts(unittest.TestCase):
         self.assertEqual(recorded['compiler_source'], str(live))
         first = hashlib.sha256(live.read_bytes()).hexdigest()
         self.assertEqual(recorded['compiler_sha256'], first)
-        self.assertIn(first, pinned.name)
-        # Another configuration's build replaces the live compiler in place.
-        live.chmod(0o755)
-        subprocess.run([str(CLANG), '-DVERSION="built later"', '-x', 'c', str(self.root / 'program.c'), '-ldl',
-                        '-Wl,--disable-new-dtags', '-Wl,-rpath,$ORIGIN/../../../../../../tools/buck2/toolchains/llvm-files/lib',
-                        '-o', str(live)], check=True)
+        self.assertIn(first, pinned.parts)
+        self.build('built later')
         self.assertEqual(subprocess.run([str(live)], capture_output=True, text=True).stdout.splitlines()[1], 'built later')
+        (self.root / 'kit/lib/libtoolchain.so').unlink()
+        (self.root / RUNTIME).write_bytes(b'changed archive')
         ran = subprocess.run([str(pinned)], capture_output=True, text=True, env={'PATH': os.environ['PATH']})
         self.assertEqual((ran.returncode, ran.stdout), (0, 'toolchain found\nbuilt first\n'), ran.stderr)
         identity = self.root / 'identity.json'
@@ -102,8 +86,19 @@ class PinnedArtifacts(unittest.TestCase):
             self.assertEqual(self.tool('--check', str(live), '--identity', str(identity))[0], 2)
         # The pinned runtime is a shipping identity a harness accepts.
         again = tool.identity(pinned, Path(recorded['runtime']), 'release')
-        self.assertEqual(again['runtime_archive_profile'], 'shipping-release-fat-lto')
+        self.assertEqual(again['runtime_archive_profile'], 'shipping-native')
         self.assertEqual(again['compiler_sha256'], first)
+
+    def test_allocation_counter_requires_distinct_archive(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.tool('--allocation-runtime', str(self.root / RUNTIME))[0], 2)
+        archive = self.root / 'kit/lib/libhirsel_core_rt_allocation_count.a'
+        archive.write_bytes(b'counting archive')
+        code, out = self.tool('--allocation-counter')
+        self.assertEqual(code, 0)
+        recorded = json.loads(out)
+        self.assertEqual(tool.check(recorded['allocation_runtime'], recorded),
+                         hashlib.sha256(archive.read_bytes()).hexdigest())
 
     def test_check_refuses_a_pinned_path_whose_bytes_changed(self):
         code, out = self.tool()

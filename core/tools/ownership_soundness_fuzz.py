@@ -10,7 +10,6 @@ import resource
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_LIMIT = 1 << 27
 RUN_SECONDS = 120
 NATIVE = {
+    'direct-dev': ('direct', False),
+    'direct-release': ('direct', True),
     'cranelift-dev': ('cranelift', False),
     'llvm-dev': ('llvm', False),
     'llvm-release': ('llvm', True),
@@ -49,14 +50,14 @@ def rule_family(rule: str) -> str:
     return rule.split('-', 1)[0] if '-' in rule else rule
 
 
-def manifest(root: Path, source: Path, std: bool = False) -> dict:
+def manifest(root: Path, source: Path, std: bool = False, *, compiler: Path) -> dict:
     core = {'name': 'core', 'version': '1'}
     pkg = {'name': 'gen', 'version': '1'}
     packages = [{'package': core, 'sources': library_sources(root / 'core/core', True), 'dependencies': []}]
     dependencies = [core]
     if std:
         library = {'name': 'std', 'version': '1'}
-        packages.append({'package': library, 'sources': library_sources(root / 'core/std', False),
+        packages.append({'package': library, 'sources': library_sources(root / 'core/std', False, compiler=compiler),
                          'dependencies': [core]})
         dependencies.append(library)
     packages.append({'package': pkg, 'dependencies': dependencies,
@@ -64,19 +65,31 @@ def manifest(root: Path, source: Path, std: bool = False) -> dict:
     return {'core': core, 'packages': packages}
 
 
-def check_source(compiler: Path, root: Path, work: Path, store: Path, source: str,
-                 entry: str | None = None, std: bool = False) -> dict:
+def package(compiler: Path, work: Path, source: str, std: bool, entry: str | None = 'gen@1/main/main'):
     work.mkdir(parents=True, exist_ok=True)
-    src_file = work / 'main.hirsel'
-    src_file.write_text(source)
-    inp_file = work / 'inputs.json'
-    inp_file.write_text(json.dumps(manifest(root, src_file, std)))
-    cmd = [str(compiler), 'check', '--source-core', '--inputs', str(inp_file),
-           '--store', str(store), '--json']
+    (work / 'main.hirsel').write_text(source)
+    dependency = '("std", Toolchain(package: "std", major: 1, authority: []))' if std else ''
+    program = ''
     if entry:
-        cmd.extend(['--entry', entry])
+        _, module, function = entry.split('/')
+        program = (f'program: Some(Program(module: Some("{module}"), function: Some("{function}"), '
+                   'grants: Some([Stdout, Tasks]))),')
+    (work / 'hirsel.hcfg').write_text(f"""pkg_v1.Package(
+    name: "local/gen", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [("main.hirsel", "main")], dependencies: [{dependency}],
+    {program}
+)
+""")
+    if std:
+        subprocess.run([compiler, 'lock', '--offline'], cwd=work, check=True, stdout=subprocess.DEVNULL)
+
+
+def check_source(compiler: Path, work: Path, source: str,
+                 entry: str | None = 'gen@1/main/main', std: bool = False) -> dict:
+    package(compiler, work, source, std, entry)
+    cmd = [compiler, 'check', '.', '--offline', '--json']
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RUN_SECONDS)
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=RUN_SECONDS)
     except subprocess.TimeoutExpired:
         return {'status': 'timeout', 'accepted': False, 'rules': [], 'families': [], 'diagnostics': []}
     if proc.returncode < 0 or proc.returncode > 128:
@@ -236,30 +249,13 @@ def compare_engine_outcomes(idx: int, seed: int, surface: str, outcomes: dict[st
     return reds
 
 
-def thread_counter():
-    n = 0
-    lock = threading.Lock()
-    while True:
-        with lock:
-            val = n
-            n += 1
-        yield val
-
-
 def run_negative_controls(args, out_dir: Path) -> dict:
     ctrl_dir = out_dir / 'controls'
     shutil.rmtree(ctrl_dir, ignore_errors=True)
     ctrl_dir.mkdir(parents=True, exist_ok=True)
-    local_state = threading.local()
-    store_ids = thread_counter()
-
-    def worker_store() -> Path:
-        if not hasattr(local_state, 'store'):
-            local_state.store = ctrl_dir / f'store-{next(store_ids)}'
-        return local_state.store
 
     def eval_one(ctrl: NegativeControl) -> dict:
-        res = check_source(args.compiler, args.root, ctrl_dir / ctrl.name, worker_store(), ctrl.source, entry=ctrl.entry)
+        res = check_source(args.compiler, ctrl_dir / ctrl.name, ctrl.source, entry=ctrl.entry)
         expected_set = set(ctrl.expected_rules)
         expected_fams = {rule_family(r) for r in ctrl.expected_rules}
         actual_rules = set(res['rules'])
@@ -282,8 +278,6 @@ def run_negative_controls(args, out_dir: Path) -> dict:
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         items = list(pool.map(eval_one, NEGATIVE_CONTROLS))
-    for store_path in ctrl_dir.glob('store-*'):
-        shutil.rmtree(store_path, ignore_errors=True)
     passed = sum(1 for i in items if i['passed'])
     failed = [i for i in items if not i['passed']]
     by_family = Counter()
@@ -311,9 +305,10 @@ def execute_accepted(args, batch: list[GeneratedProgram], work: Path,
     single = len(batch) == 1
     std = any(prog.needs_std for prog in batch)
     src_file = work / 'main.hirsel'
-    src_file.write_text(batch[0].render_standalone() if single else render_batch(batch))
+    package(args.compiler, work, batch[0].render_standalone() if single else render_batch(batch), std)
     inp_file = work / 'inputs.json'
-    inp_file.write_text(json.dumps(manifest(args.root, src_file, std)))
+    if any(not build.startswith('direct-') for build in args.builds):
+        inp_file.write_text(json.dumps(manifest(args.root, src_file, std, compiler=args.compiler)))
 
     per_entry: list[dict[str, dict]] = [{} for _ in batch]
     reds: list[dict] = []
@@ -333,11 +328,20 @@ def execute_accepted(args, batch: list[GeneratedProgram], work: Path,
     grants = ['Stdout', 'Tasks']
     for arm, backend, release, runtime_path, cc, extra_env, entries in native_arms(args, batch):
         binary = work / f'{arm}.bin'
-        built = native_build(
-            args.compiler, runtime_path, inp_file, 'gen@1/main/main', backend,
-            store_root / (f'{arm}-std' if std else arm), binary, limit=ROOT_LIMIT, release=release,
-            grants=grants, cc=cc,
-        )
+        if backend == 'direct':
+            command = [args.compiler, 'build', '.', '--offline',
+                       '--backend', backend, '--set', f'build.root_limit={ROOT_LIMIT}', '-o', binary.name]
+            if release:
+                command.append('--release')
+            if runtime_path:
+                command.extend(['--runtime', runtime_path])
+            built = subprocess.run(command, cwd=work, capture_output=True)
+        else:
+            built = native_build(
+                args.compiler, runtime_path, inp_file, 'gen@1/main/main', backend,
+                store_root / (f'{arm}-std' if std else arm), binary, limit=ROOT_LIMIT, release=release,
+                grants=grants, cc=cc,
+            )
         if built.returncode != 0 or not binary.exists():
             if not single:
                 merged: dict[str, list[int]] = {}
@@ -389,7 +393,7 @@ def shrink_failure(args, prog: GeneratedProgram, target_key: str, out_dir: Path)
         if runs >= SHRINK_MAX_RUNS:
             return False
         runs += 1
-        chk = check_source(args.compiler, args.root, work / 'chk', store, candidate.render_standalone(),
+        chk = check_source(args.compiler, work / 'chk', candidate.render_standalone(),
                            std=candidate.needs_std)
         if target_key.startswith('soundness:unsound-accept:'):
             return chk['status'] == 'ok' and chk['accepted']
@@ -497,24 +501,13 @@ def run_campaign(args, seeds: list[int], cpu_budget: float | None = None) -> dic
         for fail in controls['failed']
     ]
 
-    if args.asan_status['status'] == 'failed':
-        reds.append({'key': 'soundness:asan-runtime-build', 'seed': None, 'surface': 'asan', 'build': 'asan',
-                     'detail': args.asan_status['reason']})
-
     work_dir = out_dir / 'campaign'
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    local_state = threading.local()
-    store_ids = thread_counter()
-
-    def worker_store() -> Path:
-        if not hasattr(local_state, 'store'):
-            local_state.store = work_dir / f'check-store-{next(store_ids)}'
-        return local_state.store
 
     def check_seed(seed: int) -> tuple[GeneratedProgram, dict]:
         prog = args.program_for(seed) if args.program_for else generate_program(seed, forced_surface=args.surface)
-        res = check_source(args.compiler, args.root, work_dir / f's-{seed}', worker_store(), prog.render_standalone(),
+        res = check_source(args.compiler, work_dir / f's-{seed}', prog.render_standalone(),
                            std=prog.needs_std)
         return prog, res
 
@@ -577,9 +570,6 @@ def run_campaign(args, seeds: list[int], cpu_budget: float | None = None) -> dic
                             'seed': prog.seed, 'surface': prog.surface, 'build': 'frontend',
                             'detail': f'expected {sorted(expected_set)}, got {sorted(actual_set)}',
                         })
-
-    for st in work_dir.glob('check-store-*'):
-        shutil.rmtree(st, ignore_errors=True)
 
     if args.asan_runtime and args.asan_sample is not None:
         stride = max(len(accepted_programs) / max(args.asan_sample, 1), 1.0)
@@ -737,14 +727,16 @@ def prepare_asan(args, parser) -> None:
         parser.error('--asan needs cranelift-dev or llvm-dev in --builds')
     if args.asan_sample is not None and args.asan_sample < 1:
         parser.error('--asan-sample takes a positive count')
-    ready, info = asan.toolchain()
-    if not ready:
-        args.asan_status = {'status': 'skipped', 'reason': info}
+    runtime = args.sanitized_runtime
+    if runtime is None:
+        args.asan_status = {'status': 'skipped', 'reason': 'supply an instrumented --sanitized-runtime'}
         return
     try:
-        runtime = args.sanitized_runtime or asan.build_runtime(args.asan_target_dir.resolve(), args.jobs)
-    except RuntimeError as error:
-        args.asan_status = {'status': 'failed', 'reason': str(error)[-1500:]}
+        ready, info = asan.toolchain(args.cc, runtime)
+    except (ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    if not ready:
+        args.asan_status = {'status': 'skipped', 'reason': info}
         return
     args.asan_runtime = runtime
     if args.mode == 'positive-control':
@@ -822,24 +814,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--seeds', help='A..B (end exclusive), comma list, or single integer')
     parser.add_argument('--count', type=int, default=240, help='randomized program count (campaign/nightly)')
     parser.add_argument('--base-seed', type=int, default=1, help='starting seed when --seeds is omitted')
-    parser.add_argument('--builds', default='evaluator,cranelift-dev,llvm-dev')
+    parser.add_argument('--builds', help='comma-separated engines and profiles')
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', '--runtime-archive', dest='runtime', type=Path,
                         help='PIC native runtime archive (libhirsel_core_rt.a)')
     parser.add_argument('--asan', action='store_true',
-                        help='also run the native programs on an AddressSanitizer runtime built with the nightly '
-                             'toolchain of tools/sanitizers/run.py; exits 75 when that toolchain is absent')
+                        help='run with --sanitized-runtime and a C driver supporting -fsanitize=address; '
+                             'exit 75 when either is unavailable')
     parser.add_argument('--asan-sample', type=int, metavar='N',
                         help='run only N evenly spread accepted programs on the ASan arms (default: all)')
-    parser.add_argument('--asan-target-dir', type=Path, default=ROOT / 'target',
-                        help='cargo target root of the ASan runtime build (default: the sweep\'s target/)')
     parser.add_argument('--sanitized-runtime', type=Path,
-                        help='a prebuilt ASan hirsel-core-rt archive to use instead of building one (implies --asan)')
+                        help='prebuilt AddressSanitizer-instrumented runtime archive (implies --asan)')
     parser.add_argument('--evaluator', type=Path)
-    parser.add_argument('--cc', type=Path, default=(
-        Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
-        if 'LLVM_SYS_231_PREFIX' in os.environ else None
-    ))
+    parser.add_argument('--cc', type=Path, default=os.environ.get('CC'))
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--batch-size', type=int, default=DEFAULT_BATCH_SIZE)
@@ -854,10 +841,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.builds is None:
+        args.builds = ('evaluator,cranelift-dev,llvm-dev' if args.evaluator else 'direct-dev,direct-release')
     args.builds = [b.strip() for b in args.builds.split(',') if b.strip()]
     unknown = [b for b in args.builds if b not in BUILDS]
-    if unknown:
+    if not args.builds or unknown:
         parser.error(f'unknown builds {unknown}; choose from {", ".join(BUILDS)}')
+    args.out = args.out.resolve()
     args.root = args.root.resolve()
     args.compiler = args.compiler.resolve()
     args.program_for = args.inject_build = None
@@ -890,7 +880,7 @@ def main(argv=None) -> int:
 
     if 'evaluator' in args.builds and args.evaluator is None:
         parser.error('evaluator build requires --evaluator')
-    if any(b in NATIVE for b in args.builds) and args.runtime is None:
+    if any(b in NATIVE and NATIVE[b][0] != 'direct' for b in args.builds) and args.runtime is None:
         parser.error('native builds require --runtime / --runtime-archive')
     if args.evaluator:
         args.evaluator = args.evaluator.resolve()

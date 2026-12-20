@@ -21,7 +21,7 @@ class OwnershipSoundnessFuzzTests(unittest.TestCase):
             result = fuzz.shrink_failure(args, prog, "soundness:unsound-accept:fixture", Path(work))
             self.assertEqual(result["stmts"], 1)
             self.assertLessEqual(result["runs"], fuzz.SHRINK_MAX_RUNS)
-            self.assertIn(checked.call_args.args[4], Path(result["path"]).read_text())
+            self.assertIn(checked.call_args.args[2], Path(result["path"]).read_text())
 
     def test_deterministic_stream_and_draw_replay(self):
         p1 = gen.generate_program(42)
@@ -93,6 +93,27 @@ class OwnershipSoundnessFuzzTests(unittest.TestCase):
                 fuzz.main(['controls', '--compiler', str(fake_compiler),
                            '--sanitized-runtime', str(Path(tmp) / 'missing.a'), '--out', tmp])
             self.assertNotEqual(ctx2.exception.code, 0)
+
+    def test_asan_requires_instrumented_archive_and_uses_native_linker(self):
+        parser = fuzz.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = parser.parse_args(['once', '--asan', '--compiler', 'hirsel', '--out', tmp])
+            args.builds = ['llvm-dev']
+            fuzz.prepare_asan(args, parser)
+            self.assertEqual(args.asan_status['status'], 'skipped')
+            self.assertIsNone(args.asan_runtime)
+            args.sanitized_runtime = root / 'instrumented.a'
+            args.cc = Path('/tool chain/cc')
+            with patch.object(fuzz.asan.subprocess, 'run') as command:
+                command.return_value.stdout = 'U malloc'
+                with self.assertRaisesRegex(ValueError, 'no AddressSanitizer'):
+                    fuzz.asan.toolchain(args.cc, args.sanitized_runtime)
+                command.return_value.stdout = 'U __asan_report_load8'
+                command.return_value.returncode = 0
+                fuzz.prepare_asan(args, parser)
+            self.assertEqual(args.asan_runtime, args.sanitized_runtime)
+            self.assertIn("exec '/tool chain/cc' -fsanitize=address", args.asan_cc.read_text())
 
     def test_alert_formatting(self):
         with tempfile.TemporaryDirectory() as tmp:

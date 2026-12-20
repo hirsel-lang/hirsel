@@ -41,9 +41,11 @@ strings decode slightly improve in LLVM; f64 decode regresses. These costs remai
 visible; no gate ceiling is raised. Before this change the encode gate's ceilings
 were rows 2.80 and strings 2.20; this sample exceeds both.
 
-`core/tools/codec_encode.py --builder <hirsel> --runtime <release archive>
---rust-src "$TWIN_INPUT" --out <dir> --check` uses the [verified workspace](../README.md)
-and gates the LLVM row and string encode ratios at 2.80 and 2.20.
+`python3 core/tools/codec_encode.py --builder <hirsel> --out <dir> --smoke`
+checks setup and repeated encoding with Direct. For ratios, replace `--smoke`
+with `--rust-src "$TWIN_INPUT" --twin <release-codec> --check` using the
+[verified workspace](../README.md). Direct release runs retain the row and
+string encode ceilings of 2.80 and 2.20. The LLVM numbers above are historical.
 The script defaults to five samples; this lane follows the host's one-sample rule
 and reports the already measured ratios against these unchanged ceilings.
 
