@@ -554,9 +554,47 @@ fn emit_run(
         },
     }
     let mut specs: Option[List[native.Grant]] = None
-    if let Granted(given) = view request.permissions {
-        let (take gs, _) = spec_grants(launcher.workspace, given) ?=> |why| CheckFailed(clone(why))
+    let mut run_cache: Option[(self_host.BuildCache, Bytes, Bytes)] = None
+    if let Granted(given, root) = view request.permissions {
+        let mut installed: Option[native.Grant] = None
+        let mut binding: Option[String] = None
+        for spec in given {
+            if let Some(value) = string.strip_prefix(spec, "InstalledExec=") {
+                let Some(path) = view root else {
+                    return Error(CheckFailed("InstalledExec requires --install-root ABS_PATH"))
+                }
+                if option.is_some(installed) {
+                    return Error(CheckFailed("duplicate InstalledExec grant"))
+                }
+                let (
+                    take grant,
+                    take pin,
+                ) = run_installation(path, value) ?=> |why| CheckFailed(clone(why))
+                installed = Some(take grant)
+                binding = Some(take pin)
+            }
+        }
+        if root != None && binding == None {
+            return Error(CheckFailed("--install-root requires an InstalledExec grant"))
+        }
+        let (
+            take gs,
+            _,
+        ) = resolve_grants(launcher.workspace, given, take installed)
+            ?=> |why| CheckFailed(clone(why))
         program_grants(mut entry, gs) ?=> |why| CheckFailed(clone(why))
+        // Foreign archives are separate build inputs outside the source capture.
+        if let Some(pin) = view binding && list.is_empty(input.foreign) {
+            let cache = self_host.cache_open_default(launcher.workspace, launcher, None, None, true)
+                ?=> |why| CheckFailed(clone(why))
+            let scope = standalone.sha256_bytes(b"hirsel.run.installed.x86_64-linux.v1")
+            let key = installed_run_key(launcher, request, given, pin, scope)
+            let hit = self_host.cache_lookup(cache, scope, key) ?=> |why| CheckFailed(clone(why))
+            if let Some((take image, _)) = take hit {
+                return Ok((entry.streams, take image, None, false))
+            }
+            run_cache = Some((take cache, take scope, take key))
+        }
         specs = Some(take gs)
     }
     let effective_streams = entry.streams
@@ -643,6 +681,9 @@ fn emit_run(
         Error(standalone.ShellMissing(what: why)) => return Error(Compile("target shell missing \(why)")),
         Error(_) => return Error(Refused),
     }
+    if let Some((cache, scope, key)) = view run_cache {
+        let _ = self_host.cache_store(cache, scope, key, image) ?=> |why| CheckFailed(clone(why))
+    }
     Ok((effective_streams, take image, take cases, pure))
 }
 
@@ -721,6 +762,126 @@ pub fn save_baseline(launcher: Launcher, opts: driver.TestOptions, graph: evalua
     Ok(())
 }
 
+// The general Dir opener follows links. Match its descriptor to a held
+// no-symlink open of the entire path before using it as a policy root.
+fn run_directory(path: String) -> Result[(Dir, u64, u64), IoError] waits {
+    let (take held, dev, ino) = open_fixture(string.as_bytes(path))?
+    let opened = readonly_dir(path)
+    let _ = host.close(take held)
+    let (dir, device, inode) = opened?
+    if device != dev || inode != ino {
+        return Error(Other(13))
+    }
+    Ok((dir, dev, ino))
+}
+
+// A run image is anonymous. Its caller supplies the installation explicitly,
+// never through argv[0], the process working directory or a kit-wide default.
+fn run_installation(root: String, value: String) -> Result[(native.Grant, String), String] waits {
+    let Some(relative) = string.strip_prefix(root, "/") else {
+        return Error("--install-root must be absolute")
+    }
+    if relative == "." || !check.valid_installed_dir(relative) {
+        return Error("invalid --install-root")
+    }
+    let Some((path, names)) = string.rsplit_once(value, " ") else {
+        return Error("expected InstalledExec=PATH NAME[,NAME]")
+    }
+    let problem = "Exec[\(names)] policy \(path)"
+    if path == "." || !check.valid_installed_dir(path) {
+        return Error("invalid \(problem)")
+    }
+    let (parent, name) = if let Some((dir, leaf)) = string.rsplit_once(path, "/") {
+        ("\(root)/\(dir)", clone(leaf))
+    } else {
+        (clone(root), clone(path))
+    }
+    let (base, dev, ino) = run_directory(parent) ?=> |_| "cannot open installation for \(problem)"
+    let mut policy = generation_platform.open(base, name) ?=> |_| "cannot open \(problem)"
+    let read = read_installed_all(mut policy, 16777216)
+    let _ = host.close(take policy)
+    let data = read ?=> |_| "cannot read \(problem)"
+    let pin = "\(dev)/\(ino)/\(std.sha256.hex(data))/\(root)"
+    let (
+        take grant,
+        files,
+    ) = native.installed_run_grant(value, root, take data, "x86_64-unknown-linux-gnu")?
+    // The entire record, including non-executable assets, is checked on
+    // every launch. Direct also checks the opened images before main.
+    let mut directories: Map[String, Dir] = map.new()
+    for (file, expected) in files {
+        let (dir, leaf) = if let Some((sub, last)) = string.rsplit_once(file, "/") {
+            if let Some(dir) = map.get(directories, sub) {
+                (dir, clone(last))
+            } else {
+                let (
+                    opened,
+                    _,
+                    _,
+                ) = run_directory("\(parent)/\(sub)")
+                    ?=> |_| "cannot open installed Exec directory for \(file)"
+                map.insert(mut directories, clone(sub), opened)
+                (opened, clone(last))
+            }
+        } else {
+            (base, clone(file))
+        }
+        let mut f = generation_platform.open(dir, leaf)
+            ?=> |_| "cannot open installed Exec file \(file)"
+        let verified = verify_install_file(mut f, file, expected)
+        let _ = host.close(take f)
+        verified?
+    }
+    Ok((take grant, take pin))
+}
+
+fn verify_install_file(mut f: HostFile, path: String, expected: Bytes) -> Result[(), String] waits {
+    let meta = generation_platform.file(mut f) ?=> |_| "cannot inspect installed Exec file \(path)"
+    if meta.mode & 146u32 != 0 {
+        return Error("writable installed Exec file \(path)")
+    }
+    let mut hash = std.sha256.start()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        let n = host.read(mut f, mut chunk) ?=> |_| "cannot read installed Exec file \(path)"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hash, chunk, 0, n)
+    }
+    if std.sha256.hex_of(std.sha256.finish(hash)) != hex_lower(expected) {
+        return Error("installed Exec SHA-256 mismatch for \(path)")
+    }
+    Ok(())
+}
+
+fn installed_run_key(
+    launcher: Launcher,
+    request: Request,
+    specs: List[String],
+    pin: String,
+    scope: Bytes,
+) -> Bytes {
+    let mut fields: List[
+        (String, String),
+    ] = [
+        ("compiler", hex_lower(launcher.compiler)),
+        ("std", hex_lower(standard_pin())),
+        ("shell", hex_lower(shell_pin())),
+        ("descriptor", hex_lower(descriptor_pin())),
+        ("tasks", hex_lower(tasks_shell_pin())),
+        ("installation", clone(pin)),
+        ("member", clone(request.member)),
+        ("sources", std.sha256.hex(request.capture)),
+        ("scope", hex_lower(scope)),
+    ]
+    for i in 0u64 .. list.len(specs) {
+        list.push(mut fields, ("grant/\(i)", clone(specs[i])))
+    }
+    standalone.sha256_bytes(string.as_bytes(evaluator.remote_test_client_plan.digest(take fields)))
+}
+
 // The `Exec` grant for `FILE NAME[,NAME]`, its policy read relative to `cwd`.
 pub fn policy_file_grant(cwd: Dir, value: String) -> Result[native.Grant, String] waits {
     let Some((path, _)) = string.rsplit_once(value, " ") else { return Error("expected Exec=FILE NAME[,NAME]") }
@@ -731,12 +892,26 @@ pub fn policy_file_grant(cwd: Dir, value: String) -> Result[native.Grant, String
 
 // Grant specs as `build` and `run` accept them, and whether any needs the live shell.
 pub fn spec_grants(cwd: Dir, specs: List[String]) -> Result[(List[native.Grant], bool), String] waits {
+    resolve_grants(cwd, specs, None)
+}
+
+fn resolve_grants(
+    cwd: Dir,
+    specs: List[String],
+    take installed: Option[native.Grant],
+) -> Result[(List[native.Grant], bool), String] waits {
     let mut grants: List[native.Grant] = []
     let mut live_shell = false
+    let mut pending = take installed
     for spec in specs {
         let live = compiler_flags_core.needs_live_shell(spec)
         let grant = if let Some(value) = string.strip_prefix(spec, "Exec=") {
             policy_file_grant(cwd, value)?
+        } else if string.starts_with(spec, "InstalledExec=") {
+            let Some(take g) = replace(mut pending, None) else {
+                return Error("InstalledExec requires a run installation")
+            }
+            take g
         } else if spec == "Stdout" || spec == "Stderr" || spec == "Stdin" || spec == "Args" {
             let ty = if spec == "Stdout" { types.STDOUT } else if spec == "Stderr" { types.STDERR }
                 else if spec == "Stdin" { types.STDIN } else { types.ARGS }

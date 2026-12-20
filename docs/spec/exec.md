@@ -248,6 +248,17 @@ the same digest as before. The approval line names the resolved image path.
 
 #### Installed policies
 
+For an anonymous native run image, use
+`hirsel run DIR --install-root ABS_PATH --grant 'InstalledExec=PATH NAME[,NAME]'`.
+The launcher opens the absolute installation directory without following links.
+It reads the policy beneath that directory and resolves any installed files and cwd
+labels relative to the policy's parent. The root grants no directory access to the
+program. Omitting it, supplying a relative root, or naming it without an
+`InstalledExec` grant refuses the run. The working directory never supplies a default.
+The native run cache binds the source capture, toolchain, grants in order, root
+and policy bytes. Every launch verifies the recorded files and the selected image
+pins, including when it reuses a cached executable.
+
 A movable installation also finds its policy wherever it is moved and whatever directory it
 is started from. `InstalledExec("PATH", [NAME])` in a manifest, or
 `--grant 'InstalledExec=PATH NAME[,NAME]'`, names the policy by a path beneath the
