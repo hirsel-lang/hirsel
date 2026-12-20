@@ -1034,6 +1034,21 @@
     jz \timeout
 .endm
 
+# stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
+.section .text.stdin_wait,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+    mov r15, rdi
+    xor eax, eax
+    await_fd 0, 1, .Lstdin_timeout, .Lstdin_done
+    jmp .Lstdin_done
+.Lstdin_timeout:
+    xor eax, eax
+.Lstdin_done:
+    leave
+    finish
+
 # WNOWAIT keeps the session leader's identity reserved until Proc is released.
 .section .text.exec_wait,"ax"
     push rbp

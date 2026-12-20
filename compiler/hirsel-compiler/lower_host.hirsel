@@ -748,6 +748,49 @@ fn stdin_try_read(mut l: Lower, buf: ir.ValueId) -> List[ir.ValueId] {
     [error, select(mut l, error, other, some), select(mut l, error, code, count)]
 }
 
+// Keep the absolute Until across interrupted reads and readiness races.
+// As in the host provider, zero spare capacity wins even over an expired deadline.
+fn stdin_until(mut l: Lower, buf: ir.ValueId, until: List[ir.ValueId]) -> List[ir.ValueId] {
+    let deadline = scratch_words(mut l, 3)
+    store_words(mut l, deadline, 0, until)
+    let zero = constant(mut l, 0)
+    let yes = constant(mut l, 1)
+    let len = read_word(mut l, buf, 1)
+    let cap = read_word(mut l, buf, 2)
+    let spare = compare(mut l, ir.Lt, types.U64, len, cap)
+    let wait = block(mut l, 0)
+    let full = block(mut l, 0)
+    let read = block(mut l, 0)
+    let error = block(mut l, 0)
+    let done = block(mut l, 0)
+    let join = block(mut l, 3)
+    branch(mut l, spare, wait, full)
+    l.cur = Some(full)
+    jump(mut l, join, [zero, zero, zero])
+    l.cur = Some(wait)
+    let ready = one(runtime(mut l, "stdin_wait", [deadline], 1, false))
+    let available = compare(mut l, ir.Gt, types.I64, ready, zero)
+    branch(mut l, available, read, error)
+    l.cur = Some(error)
+    // A zero return means TimedOut. Negative returns encode Other(errno).
+    let other = constant(mut l, 2)
+    let tag = select(mut l, ready, other, yes)
+    let code = wrap(mut l, ir.Sub, zero, ready)
+    jump(mut l, join, [yes, tag, code])
+    l.cur = Some(read)
+    let result = stdin_read(mut l, buf)
+    let intr = constant(mut l, 4)
+    let again = constant(mut l, 11)
+    let interrupted = compare(mut l, ir.Eq, types.U64, result[2], intr)
+    let blocked = compare(mut l, ir.Eq, types.U64, result[2], again)
+    let retry = wrap(mut l, ir.BitOr, interrupted, blocked)
+    branch(mut l, retry, wait, done)
+    l.cur = Some(done)
+    jump(mut l, join, result)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
 fn capability_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -768,7 +811,13 @@ fn capability_call(
             return Ok(None)
         }
         if kind == check.STDIN_TRY_READ { return Ok(Some(stdin_try_read(mut l, buf))) }
-        return Ok(Some(stdin_read(mut l, buf)))
+        let e = m.args[check.low(args) + 2].value
+        let at: u64 = int.widen(e.index)
+        if c.kind[at] == check.VARIANT && c.target[at] == 0 { return Ok(Some(stdin_read(mut l, buf))) }
+        if l.program.clock_root != None { return Error("virtual clock waits require a scheduler") }
+        let until = sub(m, c, mut l, e)?
+        if l.cur == None { return Ok(None) }
+        return Ok(Some(stdin_until(mut l, buf, until)))
     }
     let (values, _) = call_args(m, c, mut l, args, kind, target)?
     if l.cur == None { return Ok(None) }

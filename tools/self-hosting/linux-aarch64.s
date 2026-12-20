@@ -976,6 +976,19 @@
     cbz x0, \timeout
 .endm
 
+// stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
+.section .text.stdin_wait,"ax"
+    sub sp, sp, #32
+    mov x20, x0
+    mov w0, #0
+    await_fd 0, 1, .Lstdin_timeout, .Lstdin_done
+    b .Lstdin_done
+.Lstdin_timeout:
+    mov x0, #0
+.Lstdin_done:
+    add sp, sp, #32
+    finish
+
 .macro pipe_error frame
     mov x9, #1
     str x9, [x19]
