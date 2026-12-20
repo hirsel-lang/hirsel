@@ -1,22 +1,17 @@
 use super::{
-    context::Target,
     finite::{Envelope, Failure},
     pitr::{self, RestorePlan},
     receipt,
-    wait::Wait,
 };
 use crate::operator::{Answer, Ask, Class};
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
 use std::{
     fs::OpenOptions,
-    io::{self, Write},
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
-
-pub(super) use super::receipt::operations_dir;
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -25,12 +20,6 @@ pub(super) enum StorePlan {
     Bucket(super::bucket::BucketPlan),
 }
 impl StorePlan {
-    fn attempt(&self) -> &str {
-        match self {
-            Self::Restore(p) => &p.attempt,
-            Self::Bucket(p) => &p.attempt,
-        }
-    }
     fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(&Sha256::digest(
@@ -50,12 +39,6 @@ impl StorePlan {
         }
     }
 }
-fn path(id: &str) -> Result<PathBuf, Failure> {
-    Ok(operations_dir()?.join(format!("store-{id}.json")))
-}
-pub(super) fn save_plan(plan: &StorePlan) -> Result<(), Failure> {
-    receipt::persist(&path(plan.attempt())?, plan).map_err(Failure::io)
-}
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Failure> {
     let f = match OpenOptions::new()
         .read(true)
@@ -73,16 +56,6 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Failur
     serde_json::from_reader(f)
         .map(Some)
         .map_err(Failure::damaged)
-}
-fn load(op: &str) -> Result<(PathBuf, StorePlan), Failure> {
-    let id = hirsel_cli_args::store_request_id(op).map_err(|e| Failure::input("operation", e))?;
-    let path = path(id)?;
-    let p: StorePlan =
-        read(&path)?.ok_or_else(|| Failure::input("operation", "unknown store operation"))?;
-    if p.attempt() != id {
-        return Err(Failure::damaged("receipt names another attempt"));
-    }
-    Ok((path, p))
 }
 pub(super) fn once<T: Serialize + DeserializeOwned + PartialEq>(
     p: &Path,
@@ -133,33 +106,6 @@ fn observe(path: &Path, plan: &StorePlan, env: &mut Envelope) -> Result<bool, Fa
     }
     Ok(false)
 }
-pub struct LocalDecision {
-    path: PathBuf,
-    plan: StorePlan,
-}
-
-impl LocalDecision {
-    pub fn load(op: &str) -> Result<Self, Failure> {
-        let (path, plan) = load(op)?;
-        Ok(Self { path, plan })
-    }
-
-    pub fn held(&self, env: &mut Envelope) {
-        self.plan.held(env);
-    }
-
-    pub fn observe(&self, env: &mut Envelope) -> Result<bool, Failure> {
-        observe(&self.path, &self.plan, env)
-    }
-
-    pub fn digest(&self) -> String {
-        self.plan.digest()
-    }
-
-    pub fn settle(&self, approved: bool, env: &mut Envelope) -> Result<(), Failure> {
-        settle(&self.path, &self.plan, approved, env)
-    }
-}
 
 fn settle(path: &Path, p: &StorePlan, approved: bool, env: &mut Envelope) -> Result<(), Failure> {
     once(&path.with_extension("decision.json"), &approved)?;
@@ -185,69 +131,6 @@ struct RestoreReply {
     result: Option<serde_json::Value>,
     next: Vec<crate::finite::NextAction>,
     held: serde_json::Value,
-}
-
-pub fn host_exchange(
-    context: &str,
-    ask: &Ask,
-    wait: Option<&Wait>,
-    env: &mut Envelope,
-) -> Result<serde_json::Value, Failure> {
-    let target = Target::resolve(Some(context))?;
-    let authority = target.authority()?;
-    let id = match ask {
-        Ask::RestorePlan(id, ..) | Ask::RestoreGet(id) | Ask::RestoreDecide(id, ..) => {
-            hex::encode(id)
-        }
-        _ => return Err(Failure::damaged("expected a restore request")),
-    };
-    let authority_hex = format!("{authority:032x}");
-    let expected_op_id = format!("store/{id}");
-    env.set_operation(json!({"kind":"store","id":expected_op_id,"request_id":id,
-        "authority":authority_hex}));
-    let observer;
-    let wait = match wait {
-        Some(wait) => wait,
-        None => {
-            observer = Wait::start(None)?;
-            &observer
-        }
-    };
-    let RestoreReply {
-        target,
-        operation,
-        outcome,
-        result,
-        mut next,
-        held,
-    } = match target.query(authority, ask, Some(wait))? {
-        Answer::Restore(bytes) => serde_json::from_slice(&bytes).map_err(Failure::damaged)?,
-        Answer::Error(class, why) => return Err(Failure::authority(class, why)),
-        _ => return Err(Failure::damaged("expected a restore reply")),
-    };
-    let Some(mut operation) = operation else {
-        return Err(Failure::damaged("restore reply omitted operation"));
-    };
-    if operation["request_id"] != id || operation["id"] != expected_op_id {
-        return Err(Failure::damaged("restore reply names another operation"));
-    }
-    for action in &mut next {
-        match action {
-            crate::finite::NextAction::OpDecide { argv, .. }
-            | crate::finite::NextAction::Argv { argv, .. } => {
-                argv.push("--context".into());
-                argv.push(context.to_owned());
-            }
-            _ => {}
-        }
-    }
-    env.target = target;
-    operation["authority"] = json!(authority_hex);
-    env.operation = Some(operation);
-    env.outcome = outcome;
-    env.result = result;
-    env.next = next;
-    Ok(held)
 }
 
 pub(crate) fn host_restore(state: &Path, hi: u64, lo: u64, ask: Ask) -> Answer {
@@ -368,7 +251,7 @@ fn host_reply(state: &Path, operations: &Path, ask: Ask) -> Result<RestoreReply,
     })
 }
 
-pub fn restore_refusal(failure: &Failure) -> Class {
+fn restore_refusal(failure: &Failure) -> Class {
     match failure.refusal.exit_class {
         crate::finite::ExitClass::Invalid | crate::finite::ExitClass::NeedsFlag => Class::Invalid,
         crate::finite::ExitClass::Blocked => Class::Busy,

@@ -1,19 +1,9 @@
-use super::{helper_output, installed};
-use crate::finite::{Effect, Envelope, ExitClass, Failure, RefusalCode, RetryPolicy};
+use super::helper_output;
+use crate::finite::{Effect, Envelope, Failure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hirsel_cli_args::{FleetOption as O, Request};
 use serde_json::Value;
 use std::path::Path;
-
-pub fn run(req: Request<O>) -> i32 {
-    let mut env = helper_output::envelope(req.command.name);
-    if let Err(mut failure) = submit(&req, &mut env) {
-        // A lost witness reply can follow a durable admission.
-        failure.refusal.retry = RetryPolicy::None;
-        env.fail(failure);
-    }
-    env.render(req.options.contains(&O::Json))
-}
 
 fn word(text: &str) -> bool {
     text.len() == 44 && STANDARD.decode(text).is_ok_and(|bytes| bytes.len() == 32)
@@ -104,43 +94,6 @@ fn accept(verb: &str, receipt: Value, env: &mut Envelope) -> Result<(), Failure>
     env.set_result(receipt);
     env.set_outcome(kind, Effect::Committed);
     Ok(())
-}
-
-fn submit(req: &Request<O>, env: &mut Envelope) -> Result<(), Failure> {
-    let (state, args) = arguments(req)?;
-    crate::operator::check_state(state).map_err(Failure::io)?;
-    let image = installed("fleet_ask").map_err(Failure::context)?;
-    let mut command = crate::child_env::command(&image, crate::child_env::Kind::Helper);
-    let mut out = tempfile::tempfile().map_err(Failure::io)?;
-    let mut err = tempfile::tempfile().map_err(Failure::io)?;
-    command
-        .current_dir(state)
-        .args(&args)
-        .stdout(out.try_clone().map_err(Failure::io)?)
-        .stderr(err.try_clone().map_err(Failure::io)?);
-    env.outcome.effect = Effect::Possible;
-    let status = hirsel_host_tools::launch::execute(&mut command, &image).map_err(Failure::io)?;
-    if !status.success() {
-        let detail =
-            helper_output::message(&mut err, &hirsel_host_tools::launch::outcome_text(status))
-                .map_err(Failure::io)?;
-        return Err(match status.code() {
-            Some(64) => {
-                env.outcome.effect = Effect::None;
-                Failure::input("evidence", detail)
-            }
-            Some(1) => Failure::negative(RefusalCode::Conflict, &detail),
-            Some(65) => Failure::damaged(detail),
-            _ => Failure::new(
-                RefusalCode::Unavailable,
-                ExitClass::Blocked,
-                detail,
-                RetryPolicy::None,
-                None,
-            ),
-        });
-    }
-    accept(args[0], helper_output::document(&mut out)?, env)
 }
 
 #[cfg(test)]

@@ -1,17 +1,9 @@
-use super::{Error, fs, read_system_tool, run, unit_exe};
+use super::{Error, fs};
 use crate::launcher::session::{MAX_FRAME, Reader, Writer};
 use hirsel_config_schema::{Config, Limits, PathPart, runner_profile_v1::RunnerProfileV1};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-
-const SUPERVISOR: &str = "hirsel-runner.service";
-const TEST_ATTEMPT: &str = "hirsel-test-attempt.service";
-const BUILD_ATTEMPT: &str = "hirsel-build-attempt.service";
-const VOLUME: &str = "run-hirselwork.mount";
-const CONFIG: &str = "/etc/hirsel-runner";
-const SYSTEMCTL: &str = "/usr/bin/systemctl";
+use std::process::{Child, Stdio};
 
 mod revision;
 
@@ -19,33 +11,18 @@ const STREAM: &[u8] = b"hirsel.runner.install.v1";
 
 #[repr(u32)]
 enum Check {
-    Hello,
-    OtherState,
-    OtherUnit,
-    Limits,
-    PageSize,
-    Rlimits,
-    Slice,
-    Controllers,
-    Roles,
-    Credentials,
-    Permissions,
-    Render,
-    Fence,
-    Idle,
-    Supervisor,
-    Process,
-    FailedUnit,
-    Attempt,
-    Group,
-    Previous,
-    Recovery,
-    Loaded,
+    Hello = 0,
+    Limits = 3,
+    PageSize = 4,
+    Controllers = 7,
+    Credentials = 9,
+    Render = 11,
+    Process = 15,
+    Group = 18,
 }
 
-pub(super) struct Planner {
+struct Planner {
     child: Child,
-    root: PathBuf,
 }
 
 fn toolchain_target(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -79,20 +56,8 @@ impl Drop for Planner {
 }
 
 impl Planner {
-    pub(super) fn open() -> Result<Self, Error> {
-        let exe = hirsel_host_tools::compiler_executable()?;
-        let install = hirsel_code_admission::installation::Installed::discover(&exe)?
-            .ok_or("install the target-native Hirsel toolchain before provisioning a runner")?;
-        let path = toolchain_target(&install.root, &install.libexec("supervisor"))?;
-        for component in path.ancestors() {
-            operator_owned(component)?;
-        }
-        Self::connect(&path, install.root)
-    }
-
-    fn connect(path: &Path, root: PathBuf) -> Result<Self, Error> {
+    fn connect(path: &Path) -> Result<Self, Error> {
         let mut plan = Self {
-            root,
             child: crate::child_env::helper_command(path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -138,10 +103,6 @@ impl Planner {
 
     fn verify(&mut self, kind: Check, write: impl FnOnce(&mut Writer)) -> Result<(), Error> {
         self.request(kind, write, 0, |_| Ok(()))
-    }
-
-    fn answer(&mut self, kind: Check, write: impl FnOnce(&mut Writer)) -> Result<bool, Error> {
-        self.request(kind, write, 2, |r| r.bool())
     }
 
     fn profile(&mut self, path: Option<&Path>) -> Result<RunnerProfileV1, Error> {
@@ -193,139 +154,7 @@ fn put_profile(w: &mut Writer, p: &RunnerProfileV1) {
     }
 }
 
-pub fn load_profile(path: &Path) -> Result<RunnerProfileV1, Error> {
-    Planner::open()?.profile(Some(path))
-}
-
-fn operator_owned(path: &Path) -> Result<(), Error> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.uid() != 0 || meta.mode() & 0o022 != 0 || !(meta.is_dir() || meta.is_file()) {
-        return Err(format!(
-            "expected an operator-owned file or directory at {}",
-            path.display()
-        )
-        .into());
-    }
-    Ok(())
-}
-
-fn provision_users() -> Result<(), Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a fixed system tool, run in the operator's own session"
-    )]
-    let mut add = Command::new("/usr/bin/systemd-sysusers")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let wrote = add.stdin.take().unwrap().write_all(
-        b"u hirsel-test - \"Hirsel test compiler\"\nu hirsel-build - \"Hirsel build compiler\"\nu hirsel-runner - \"Hirsel runner supervisor\"\n",
-    );
-    let status = add.wait()?;
-    wrote?;
-    if !status.success() {
-        return Err("systemd-sysusers could not provision runner identities".into());
-    }
-    Ok(())
-}
-
 impl Planner {
-    pub(super) fn check_role(&mut self, dir: &Path, runner: bool) -> Result<(), Error> {
-        let (state, units): (_, &[&str]) = if runner {
-            (
-                super::STATE,
-                &[
-                    "hirsel.service",
-                    "hirsel-fleet-control.service",
-                    "hirsel-http.socket",
-                    "hirsel-https.socket",
-                    "hirsel-quic.socket",
-                ],
-            )
-        } else {
-            (
-                "/var/lib/hirsel-runner",
-                &[SUPERVISOR, TEST_ATTEMPT, BUILD_ATTEMPT, VOLUME],
-            )
-        };
-        let present = Path::new(state).try_exists()?;
-        self.verify(Check::OtherState, |w| {
-            w.bytes(state.as_bytes());
-            w.bool(present);
-        })?;
-        for unit in units {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a fixed system tool, run in the operator's own session"
-            )]
-            let show = Command::new("/usr/bin/systemctl")
-                .args(["show", "-p", "LoadState", "--value", unit])
-                .output()?;
-            self.verify(Check::OtherUnit, |w| {
-                w.bytes(unit.as_bytes());
-                w.bool(fs::symlink_metadata(dir.join(unit)).is_ok());
-                w.bytes(&show.stdout);
-            })?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn install(
-        &mut self,
-        dir: &Path,
-        exe: &Path,
-        profile_path: Option<&Path>,
-    ) -> Result<(), Error> {
-        let profile = self.profile(profile_path)?;
-        self.host_limits(&profile)?;
-        for path in exe
-            .ancestors()
-            .chain(Path::new("/etc/hirsel-runner").ancestors())
-        {
-            operator_owned(path)?;
-        }
-        let mut directories = vec![self.root.clone()];
-        while let Some(dir) = directories.pop() {
-            for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if fs::symlink_metadata(&path)?.is_symlink() {
-                    toolchain_target(&self.root, &path)?;
-                } else {
-                    operator_owned(&path)?;
-                    if path.is_dir() {
-                        directories.push(path);
-                    }
-                }
-            }
-        }
-        let config = Path::new(CONFIG);
-        let signing = config.join("verdict.hcfg").try_exists()?;
-        let building = config.join("builder.hcfg").try_exists()?;
-        self.verify(Check::Roles, |w| {
-            w.bool(signing);
-            w.bool(building);
-        })?;
-        let token = (signing && config.join("depot-token").try_exists()?)
-            || (building && config.join("builder-depot-token").try_exists()?);
-        let credentials = self.credentials(signing, building, token)?;
-        for name in ["tokens", "tls.pem", "tls.key"]
-            .into_iter()
-            .chain(credentials.iter().map(String::as_str))
-        {
-            let path = config.join(name);
-            let meta =
-                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            self.verify(Check::Permissions, |w| {
-                w.bytes(name.as_bytes());
-                w.bool(meta.is_file());
-                w.u32(meta.uid());
-                w.u32(meta.mode());
-            })?;
-        }
-        let desired = self.render(&profile, &unit_exe(exe)?, building, signing, &credentials)?;
-        revision::install(self, dir, desired)
-    }
-
     fn credentials(
         &mut self,
         signing: bool,
@@ -382,46 +211,6 @@ impl Planner {
             },
         )
     }
-
-    fn host_limits(&mut self, profile: &RunnerProfileV1) -> Result<(), Error> {
-        // SAFETY: sysconf reads the host's fixed page size without pointer arguments.
-        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-        self.verify(Check::PageSize, |w| {
-            w.u64(profile.scratch_bytes);
-            w.u64(page_size);
-        })?;
-        let nr_open = crate::host::system_nofile_limit()?;
-        self.verify(Check::Rlimits, |w| {
-            w.u64(profile.nofile);
-            w.u64(profile.file_bytes);
-            w.u64(nr_open);
-            w.u64(libc::RLIM_INFINITY);
-        })?;
-        let slice = read_system_tool(
-            SYSTEMCTL,
-            &["show", "-p", "ControlGroup", "--value", "system.slice"],
-        )?;
-        self.verify(Check::Slice, |w| w.bytes(slice.trim().as_bytes()))?;
-        let controllers = fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")?;
-        let disabled = read_system_tool(
-            SYSTEMCTL,
-            &[
-                "show",
-                "-p",
-                "DisableControllers",
-                "--value",
-                "system.slice",
-            ],
-        )?;
-        self.verify(Check::Controllers, |w| {
-            for words in [controllers, disabled] {
-                w.len(words.split_whitespace().count());
-                for word in words.split_whitespace() {
-                    w.bytes(word.as_bytes());
-                }
-            }
-        })
-    }
 }
 
 #[test]
@@ -470,7 +259,7 @@ fn runner_install_plan_preserves_units_limits_and_refusals() {
     fs::copy(&helper, &real).unwrap();
     std::os::unix::fs::symlink("native", &link).unwrap();
     let target = toolchain_target(&root, &link).unwrap();
-    let mut plan = Planner::connect(&target, root).unwrap();
+    let mut plan = Planner::connect(&target).unwrap();
     let profile = plan.profile(None).unwrap();
     let plain = plan
         .render(&profile, "/bin/hirsel", false, false, &[])

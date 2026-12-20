@@ -178,8 +178,6 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
         ended: BTreeMap::new(),
         timing: timing(),
         history: BTreeMap::from([("g".into(), history.clone())]),
-        state: dir.path().to_owned(),
-        started: (1, approval.headroom(1).unwrap()),
         approval,
     };
     let send = |packed: &mut Packed, reply| {

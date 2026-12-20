@@ -71,7 +71,6 @@ pub(crate) use cgroup::Lifecycle;
 #[cfg(test)]
 use cli::bind_control;
 pub use cli::run;
-pub use joining::OutcomeUnknown;
 
 pub fn place_key(name: &str) -> Option<&str> {
     let routable = (1..=128).contains(&name.len())

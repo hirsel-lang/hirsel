@@ -201,7 +201,7 @@ fn load_edge_kek_rights(keks: &[u32], state: &Path) -> io::Result<Vec<secret_rig
         return Err(io::Error::new(error.kind(), detail));
     }
     crate::sealed_store::Vault::at(state)
-        .host_status()
+        .check_host()
         .map_err(|error| {
             wrap_error(
                 format!(

@@ -1,8 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hirsel_core_ids::hex;
 use hirsel_core_net::host_envelope::{self as envelope, Key, PrivateBytes};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,11 +12,6 @@ pub(crate) const FLEET_WORKER: &str = "fleet_bucket";
 pub(crate) const FLEET_CONTROL: &str = "fleet_control_write";
 pub(crate) const STORE_BACKUP_PREFIX: &str = "store_backup_";
 pub(crate) const STORE_BACKUP_CHECKPOINT: &str = "store_backup_checkpoint";
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "S3 store_open manifest role constant")
-)]
-pub(crate) const STORE_BACKUP_OPENER_ROLE: &str = "store_backup_opener";
 pub(crate) const STORE_BACKUP_OPENER_PREFIX: &str = "store_backup_opener_";
 pub(crate) const STORE_BACKUP_CHECKPOINT_LEN: usize = 48;
 pub(crate) const STORE_BACKUP_OPENER_LEN: usize = 64;
@@ -44,13 +37,7 @@ pub(crate) fn is_host_reserved(name: &str) -> bool {
     matches!(name, FLEET_WORKER | FLEET_CONTROL) || is_store_backup_reserved(name)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostStatus {
-    pub mode: &'static str,
-    pub recipient: String,
-    pub recovery: String,
-}
-
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SecretMeta {
     pub generation: u64,
@@ -128,19 +115,6 @@ impl Host {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct SealedRoot(Credential);
-
-impl SealedRoot {
-    pub fn seal(root: &[u8], config: &Path) -> io::Result<Self> {
-        Credential::seal(root, Some(config)).map(Self)
-    }
-    pub fn open(&self, config: &Path) -> io::Result<PrivateBytes> {
-        self.0.open(Some(config))
-    }
-}
-
 pub fn public(root: &[u8]) -> io::Result<Key> {
     envelope::public(&envelope::derive(root, b"secret recipient")).map_err(|_| refused())
 }
@@ -161,7 +135,8 @@ impl Vault {
                 .map(|_| PathBuf::from(crate::launcher::up::KEY_CONFIG)),
         }
     }
-    pub fn staging(state: &Path, config: &Path) -> Self {
+    #[cfg(test)]
+    pub(crate) fn staging(state: &Path, config: &Path) -> Self {
         Self {
             config: Some(config.to_owned()),
             ..Self::at(state)
@@ -179,7 +154,7 @@ impl Vault {
         self.init_root(recipient, &envelope::fresh()[..])
     }
 
-    pub(crate) fn init_root(&self, recipient: Key, root: &[u8]) -> io::Result<()> {
+    fn init_root(&self, recipient: Key, root: &[u8]) -> io::Result<()> {
         crate::launcher::private_dir(self.dir.clone())?;
         let _lock = self.lock()?;
         crate::launcher::private_dir(self.dir.join("values"))?;
@@ -199,70 +174,8 @@ impl Vault {
         File::open(self.dir.parent().unwrap())?.sync_all()
     }
 
-    pub fn recover(&self, key: &[u8]) -> io::Result<()> {
-        let _lock = self.lock()?;
-        let mut host = self.host()?;
-        if envelope::public(key).map_err(|_| refused())? != host.recovery {
-            return Err(refused());
-        }
-        let root = envelope::decrypt(key, RECOVERY, &host.escrow).map_err(|_| refused())?;
-        if public(&root)? != host.recipient {
-            return Err(refused());
-        }
-        host.credential = Credential::seal(&root, self.config.as_deref())?;
-        publish(&self.dir.join("host"), &host, |at| {
-            read::<Host>(at)?.open(self.config.as_deref()).map(drop)
-        })
-    }
-    pub(crate) fn host_status(&self) -> io::Result<HostStatus> {
-        let host = self.host()?;
-        host.open(self.config.as_deref())?;
-        Ok(HostStatus {
-            mode: host.credential.mode(),
-            recipient: hex::encode(&host.recipient),
-            recovery: hex::encode(&host.recovery),
-        })
-    }
-
-    pub fn status(&self) -> io::Result<String> {
-        let status = self.host_status()?;
-        Ok(format!(
-            "seal={} recipient={} recovery={}",
-            status.mode, status.recipient, status.recovery
-        ))
-    }
-
-    pub fn inventory(&self) -> io::Result<(HostStatus, BTreeMap<String, SecretMeta>)> {
-        let status = self.host_status()?;
-        let mut secrets = BTreeMap::new();
-        let values_dir = self.dir.join("values");
-        if !values_dir.try_exists()? {
-            return Ok((status, secrets));
-        }
-        for entry in fs::read_dir(&values_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !hirsel_core_net::SecretSource::valid_sealed_name(name) {
-                continue;
-            }
-            let value: Value = read(&entry.path())?;
-            if value.generation == 0 || value.blob.is_empty() {
-                return Err(refused());
-            }
-            secrets.insert(
-                name.to_owned(),
-                SecretMeta {
-                    generation: value.generation,
-                },
-            );
-        }
-        Ok((status, secrets))
+    pub(crate) fn check_host(&self) -> io::Result<()> {
+        self.host()?.open(self.config.as_deref()).map(drop)
     }
 
     fn path(&self, name: &str) -> io::Result<PathBuf> {
@@ -285,14 +198,6 @@ impl Vault {
             name,
             &read(&path)?,
         )
-    }
-    pub(crate) fn edge_export(&self, generation: u32, recipient: &Key) -> io::Result<Vec<u8>> {
-        let name = format!("edge.{generation}");
-        let key = envelope::derive(
-            &self.host()?.open(self.config.as_deref())?,
-            format!("certs@1 edge kek generation {generation}").as_bytes(),
-        );
-        encrypt(&name, 1, recipient, &key)
     }
     pub(crate) fn recovery_recipient(&self) -> io::Result<Key> {
         let host = self.host()?;

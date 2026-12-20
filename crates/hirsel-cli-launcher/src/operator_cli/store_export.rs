@@ -1,18 +1,15 @@
-use crate::operator_cli::{
-    store_process,
-    store_served::{RECORD_DATA, RECORD_FILE, read_record},
-};
 use hirsel_core_ids::hex;
 use serde::Deserialize;
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 type Error = Box<dyn std::error::Error>;
 
+const RECORD_FILE: u8 = 2;
+const RECORD_DATA: u8 = 3;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Default)]
@@ -212,26 +209,6 @@ fn data_name(name: &str, format: &str) -> bool {
                 && ext == format
         })
     })
-}
-
-pub(super) fn run_helper(
-    mut command: Command,
-    rights: Option<store_process::SecretPipe>,
-    export: Export,
-) -> Result<i32, Error> {
-    let mut sink = Sink::new(export)?;
-    command.stdout(Stdio::piped());
-    let mut child = store_process::spawn_with_rights(command, rights)?;
-    let read = (|| {
-        let mut output = BufReader::new(child.stdout.take().ok_or("no Store export pipe")?);
-        while let Some((tag, body)) = read_record(&mut output)? {
-            sink.record(tag, &body)?;
-        }
-        Ok::<(), Error>(())
-    })();
-    let status = child.wait()?.code().unwrap_or(1);
-    read?;
-    sink.finish(status)
 }
 
 #[cfg(test)]

@@ -413,7 +413,6 @@ pub struct Connection {
     pub(crate) peer_evidence: Option<hirsel_tls::PeerEvidence>,
     reply_bytes: u64,
     stream: UnixStream,
-    observer: Option<crate::operator_cli::Observer>,
     relay: Option<Arc<ClientRelay>>,
 }
 
@@ -557,13 +556,12 @@ impl Connection {
         Self {
             stream,
             reply_bytes,
-            observer: None,
             peer_evidence: None,
             relay: None,
         }
     }
 
-    pub fn remote(
+    pub(crate) fn remote(
         stream: UnixStream,
         evidence: hirsel_tls::PeerEvidence,
         relay: ClientRelay,
@@ -582,7 +580,6 @@ impl Connection {
         Ok(Self {
             reply_bytes: self.reply_bytes,
             stream: self.stream.try_clone()?,
-            observer: self.observer,
             peer_evidence: self.peer_evidence.clone(),
             relay: self.relay.clone(),
         })
@@ -592,30 +589,10 @@ impl Connection {
         hirsel_host_tools::socket_option(self.stream.set_read_timeout(timeout))
     }
 
-    pub fn observe(&mut self, observer: crate::operator_cli::Observer) -> io::Result<()> {
-        let interval = Some(std::time::Duration::from_millis(100));
-        self.stream.set_read_timeout(interval)?;
-        self.stream.set_write_timeout(interval)?;
-        self.observer = Some(observer);
-        Ok(())
-    }
-
     fn io<T>(&mut self, mut action: impl FnMut(&mut UnixStream) -> io::Result<T>) -> io::Result<T> {
         loop {
-            if let Some(observer) = self.observer {
-                observer.check()?;
-            }
             match action(&mut self.stream) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if self.observer.is_some()
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                {
-                    continue;
-                }
                 result => return result,
             }
         }

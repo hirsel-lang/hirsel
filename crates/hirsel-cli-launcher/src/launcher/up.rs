@@ -1,22 +1,32 @@
+#[cfg(test)]
 use crate::operator_cli::pairing::Invitation;
-use std::fs;
-use std::io::{self, Write};
-use std::net::SocketAddr;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{
+    fs,
+    io::{self, Write},
+    net::SocketAddr,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 type Error = Box<dyn std::error::Error>;
 pub const STATE: &str = "/var/lib/hirsel";
 pub(crate) const KEY_CONFIG: &str = "/var/lib/hirsel-credentials";
+#[cfg(test)]
 pub(crate) const DEFAULT_UNITS: &str = "/etc/systemd/system";
+#[cfg(test)]
 pub(crate) const FLEET_CONTROL_UNIT: &str = "hirsel-fleet-control.service";
+#[cfg(test)]
 const HOST_UNIT: &str = "hirsel.service";
+#[cfg(test)]
 const HTTP_SOCKET: &str = "hirsel-http.socket";
+#[cfg(test)]
 const MANAGED_HEADER: &str = "# Managed by hirsel up\n";
-const INVITATION_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,12 +87,15 @@ impl Ports {
             _ => Err("--ports expects HTTP[,HTTPS[,QUIC]]".into()),
         }
     }
+}
 
-    pub(crate) fn is_default(self) -> bool {
+#[cfg(test)]
+impl Ports {
+    fn is_default(self) -> bool {
         self == Self::DEFAULT
     }
 
-    pub(crate) fn format_cli(self) -> String {
+    fn format_cli(self) -> String {
         match (self.https, self.quic) {
             (None, None) => self.http.to_string(),
             (Some(https), Some(quic)) if https == quic => format!("{},{https}", self.http),
@@ -92,7 +105,7 @@ impl Ports {
         }
     }
 
-    pub fn sockets(self) -> Vec<(&'static str, &'static str, u16)> {
+    fn sockets(self) -> Vec<(&'static str, &'static str, u16)> {
         let mut result = vec![("http", "Stream", self.http)];
         if let Some(https) = self.https {
             result.push(("https", "Stream", https));
@@ -104,6 +117,7 @@ impl Ports {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UpConfig {
     state: PathBuf,
@@ -116,6 +130,7 @@ struct UpConfig {
     runner_profile: Option<PathBuf>,
 }
 
+#[cfg(test)]
 impl UpConfig {
     fn parse(options: &[hirsel_cli_args::UpOption]) -> Result<Self, Error> {
         use hirsel_cli_args::UpOption;
@@ -189,6 +204,7 @@ impl UpConfig {
     }
 }
 
+#[cfg(test)]
 fn validate_abs_dir(raw: &str, flag: &str, reject_root: bool) -> Result<PathBuf, Error> {
     if !raw.starts_with('/') || raw.chars().any(|c| c.is_control()) {
         return Err(format!("{flag} requires an absolute path without control characters").into());
@@ -203,30 +219,7 @@ fn validate_abs_dir(raw: &str, flag: &str, reject_root: bool) -> Result<PathBuf,
     Ok(path)
 }
 
-fn run(program: &str, args: &[&str]) -> Result<(), Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a fixed system tool, run in the operator's own session"
-    )]
-    let status = Command::new(program).args(args).status()?;
-    if !status.success() {
-        return Err(format!("{program} {} exited {status}", args.join(" ")).into());
-    }
-    Ok(())
-}
-
-fn read_system_tool(program: &str, args: &[&str]) -> Result<String, Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a fixed system tool, run in the operator's own session"
-    )]
-    let output = Command::new(program).args(args).output()?;
-    if !output.status.success() {
-        return Err(format!("{program} {} exited {}", args.join(" "), output.status).into());
-    }
-    Ok(String::from_utf8(output.stdout)?)
-}
-
+#[cfg(test)]
 fn is_hirsel_managed_unit(name: &str, existing: &[u8]) -> bool {
     if existing.starts_with(MANAGED_HEADER.as_bytes()) {
         return true;
@@ -260,6 +253,7 @@ fn is_hirsel_managed_unit(name: &str, existing: &[u8]) -> bool {
     }
 }
 
+#[cfg(test)]
 fn install_file(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
     let path = dir.join(name);
     let replace = match fs::read(&path) {
@@ -281,6 +275,7 @@ fn install_file(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
 fn publish_install_file(
     dir: &Path,
     name: &str,
@@ -303,6 +298,7 @@ fn publish_install_file(
     Ok(())
 }
 
+#[cfg(test)]
 fn unit_exe(exe: &Path) -> Result<String, Error> {
     let exe = exe.to_str().ok_or("installation path must be UTF-8")?;
     if !exe.starts_with('/') || exe.chars().any(|c| c.is_control()) {
@@ -313,6 +309,7 @@ fn unit_exe(exe: &Path) -> Result<String, Error> {
     Ok(escape_systemd_quoted(exe))
 }
 
+#[cfg(test)]
 fn escape_systemd_quoted(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -321,6 +318,7 @@ fn escape_systemd_quoted(value: &str) -> String {
         .replace('$', "$$")
 }
 
+#[cfg(test)]
 fn state_directory_rel(state: &Path) -> Option<String> {
     let rel = state.strip_prefix("/var/lib").ok()?;
     let mut parts = Vec::new();
@@ -346,6 +344,7 @@ fn state_directory_rel(state: &Path) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn unit_working_dir(state: &Path) -> Result<String, Error> {
     let text = state.to_str().ok_or("state path must be UTF-8")?;
     if !text.starts_with('/') || text.chars().any(|c| c.is_control()) {
@@ -361,6 +360,7 @@ fn unit_working_dir(state: &Path) -> Result<String, Error> {
     }
 }
 
+#[cfg(test)]
 fn state_dir_lines(state: &Path) -> Result<String, Error> {
     if let Some(rel) = state_directory_rel(state) {
         Ok(format!("StateDirectory={rel} hirsel-credentials\n"))
@@ -372,6 +372,7 @@ fn state_dir_lines(state: &Path) -> Result<String, Error> {
     }
 }
 
+#[cfg(test)]
 fn units(
     exe: &Path,
     state: &Path,
@@ -503,24 +504,7 @@ WantedBy=multi-user.target
     Ok(result)
 }
 
-fn socket_properties(unit: &str) -> Result<String, Error> {
-    read_system_tool(
-        "/usr/bin/systemctl",
-        &[
-            "show",
-            "-p",
-            "ActiveState",
-            "-p",
-            "FragmentPath",
-            "-p",
-            "Listen",
-            "-p",
-            "BindIPv6Only",
-            unit,
-        ],
-    )
-}
-
+#[cfg(test)]
 fn active_listener(
     properties: &str,
     unit_path: &Path,
@@ -538,6 +522,7 @@ fn active_listener(
     Ok(!loaded.is_empty() && Path::new(loaded).canonicalize()? == unit_path.canonicalize()?)
 }
 
+#[cfg(test)]
 fn check_ports(
     units_dir: &Path,
     ports: Ports,
@@ -569,16 +554,7 @@ fn check_ports(
     Ok(())
 }
 
-fn hirsel_user() -> Result<(u32, u32), Error> {
-    // SAFETY: getpwnam takes a NUL-terminated string and returns a static passwd pointer.
-    let pw = unsafe { libc::getpwnam(c"hirsel".as_ptr()) };
-    if pw.is_null() {
-        return Err("system user hirsel was not created by systemd-sysusers".into());
-    }
-    // SAFETY: pw was checked non-null immediately above.
-    Ok(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
-}
-
+#[cfg(test)]
 fn transfer_joined_state(
     path: &Path,
     device: u64,
@@ -599,6 +575,7 @@ fn transfer_joined_state(
     set_owner(path)
 }
 
+#[cfg(test)]
 fn ensure_custom_state_dir(
     state: &Path,
     joined: bool,
@@ -634,10 +611,12 @@ fn ensure_custom_state_dir(
     Ok(())
 }
 
+#[cfg(test)]
 struct EffectiveUserGuard {
     restore: bool,
 }
 
+#[cfg(test)]
 impl EffectiveUserGuard {
     fn enter(uid: u32, gid: u32) -> io::Result<Self> {
         let current = crate::operator::operator_uid();
@@ -667,6 +646,7 @@ impl EffectiveUserGuard {
     }
 }
 
+#[cfg(test)]
 impl Drop for EffectiveUserGuard {
     fn drop(&mut self) {
         if self.restore {
@@ -679,6 +659,7 @@ impl Drop for EffectiveUserGuard {
     }
 }
 
+#[cfg(test)]
 fn read_invitation(state: &Path, timeout: Duration) -> Result<Invitation, Error> {
     let sock_path = state.join(crate::operator_cli::pairing::LOCAL_SOCKET);
     let deadline = Instant::now() + timeout;
@@ -743,6 +724,7 @@ fn read_invitation(state: &Path, timeout: Duration) -> Result<Invitation, Error>
     }
 }
 
+#[cfg(test)]
 fn wait_for_pairing(deadline: Instant) -> bool {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -752,93 +734,12 @@ fn wait_for_pairing(deadline: Instant) -> bool {
     Instant::now() < deadline
 }
 
+#[cfg(test)]
 mod ready;
+#[cfg(test)]
 mod reconcile;
+#[cfg(test)]
 mod runner;
-
-pub use ready::ready;
-pub use runner::load_profile;
 
 #[cfg(test)]
 mod laws;
-
-pub fn install(options: &[hirsel_cli_args::UpOption]) -> Result<(), Error> {
-    let config = UpConfig::parse(options)?;
-    if config.invitation.is_some() {
-        crate::operator_cli::pairing::require_live()?;
-    }
-    if !Path::new("/run/systemd/system").is_dir() {
-        return Err(
-            "hirsel up requires a systemd system manager; boot Linux with systemd as PID 1".into(),
-        );
-    }
-    if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
-        return Err("hirsel up requires cgroup v2; boot with the unified cgroup hierarchy".into());
-    }
-    if crate::operator::operator_uid() != 0 {
-        return Err("run sudo hirsel up to install the system service".into());
-    }
-    let exe = hirsel_host_tools::compiler_executable()?;
-    let dir = config.units.as_path();
-    let lock = fs::File::open(dir)?;
-    lock.lock()?;
-    let mut plan = runner::Planner::open()?;
-    plan.check_role(dir, config.runner)?;
-    if config.runner {
-        return plan.install(dir, &exe, config.runner_profile.as_deref());
-    }
-    drop(plan);
-    for name in ["fleet_control", "fleet_ask"] {
-        if !crate::operator_cli::installed(name)?.is_file() {
-            return Err(format!("install the complete Hirsel release (missing {name})").into());
-        }
-    }
-    let joined = config.join.is_some() || config.state.join("fleet/enrollment").try_exists()?;
-    if joined && config.fleet_listen.is_some() {
-        return Err("--fleet-listen cannot be used with a joined host state".into());
-    }
-    let desired = units(
-        &exe,
-        &config.state,
-        config.ports,
-        joined,
-        config.fleet_listen,
-    )?;
-    let changes = reconcile::unit_changes(dir, &desired)?;
-    check_ports(dir, config.ports, socket_properties)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a fixed system tool, run in the operator's own session"
-    )]
-    let mut add = Command::new("/usr/bin/systemd-sysusers")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let write = add
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"u hirsel - \"Hirsel host\" /var/lib/hirsel\n");
-    let status = add.wait()?;
-    write?;
-    if !status.success() {
-        return Err(format!("systemd-sysusers exited {status}").into());
-    }
-    if let Some(token) = config.join.as_deref() {
-        super::joining::install(&config.state, token)?;
-    }
-    ensure_custom_state_dir(&config.state, joined, hirsel_user, |path, uid, gid| {
-        std::os::unix::fs::lchown(path, Some(uid), Some(gid))
-    })?;
-    reconcile::reconcile_units(
-        dir,
-        &desired,
-        changes,
-        |args| run("/usr/bin/systemctl", args),
-        read_system_tool,
-    )?;
-    if let Some(path) = &config.invitation {
-        read_invitation(&config.state, INVITATION_WAIT)?.save(path)?;
-    }
-    Ok(())
-}

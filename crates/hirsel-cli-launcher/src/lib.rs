@@ -15,7 +15,6 @@ pub use child_env::compiler_command;
 #[doc(hidden)]
 pub use packed_writer::run_packed_writer;
 pub mod describe;
-pub mod dev_client;
 pub mod dev_telemetry;
 pub mod driver_release;
 pub mod fd_message;
@@ -31,11 +30,12 @@ pub mod native_kit {
 pub mod operator;
 pub mod operator_cli;
 pub mod sealed_store;
-pub mod secret_cli;
+#[cfg(test)]
+mod secret_cli;
 pub mod tape_cli;
 pub mod toolchain;
 
-use hirsel_core_ids::{DefPath, encoding};
+use hirsel_core_ids::encoding;
 use std::io;
 
 #[cfg(test)]
@@ -278,40 +278,6 @@ pub(crate) mod fleet_settings {
             2u8, outbox, history,
         ))?)?)?)
     }
-}
-
-// Definition-miss suggestions use this pinned program. All misses return a message.
-fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {
-    let bytes = crate::plan("suggestions", facts).map_err(io::Error::other)?;
-    match bytes.split_first() {
-        Some((0, _)) => Ok(bytes),
-        Some((1, message)) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            std::str::from_utf8(message)
-                .map_err(io::Error::other)?
-                .to_owned(),
-        )),
-        _ => Err(io::Error::other("invalid suggestion result")),
-    }
-}
-
-pub fn definition_refusal(
-    written: &str,
-    candidates: impl IntoIterator<Item = DefPath>,
-) -> io::Error {
-    let form = hirsel_pkg::package_manifest::name::definition(written)
-        .is_none()
-        .then_some(hirsel_cli_args::DEFINITION_PATH_FORM);
-    let request = || {
-        let mut facts = encoding::encode_fixed(&(0u8, written, format!("{written:?}"), form))?;
-        for path in candidates {
-            encoding::write_fixed_vec(&mut facts, &(path.to_string(), &path.0.name))?;
-        }
-        suggestion(facts)
-    };
-    request()
-        .err()
-        .unwrap_or_else(|| io::Error::other("expected definition refusal"))
 }
 
 pub mod sizing {

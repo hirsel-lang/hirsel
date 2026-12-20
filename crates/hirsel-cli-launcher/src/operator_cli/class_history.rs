@@ -1,25 +1,10 @@
 use super::{context, helper_output, installed, store_process};
-use crate::finite::{Effect, Envelope, Failure, NextAction, RefusalCode};
+use crate::finite::{Effect, Envelope, Failure, RefusalCode};
 use crate::operator::{Answer, Ask};
 use hirsel_cli_args::{FleetOption as O, Request};
 use hirsel_core_ids::hex;
 use serde_json::json;
 use std::{fs::File, io::Read, path::Path};
-
-pub fn run(req: Request<O>) -> i32 {
-    let mut env = helper_output::envelope(req.command.name);
-    if let Err(mut failure) = submit(&req, &mut env) {
-        if env.outcome.effect == Effect::Possible {
-            failure.next.push(NextAction::Argv {
-                argv: req.rerun(),
-                method: Some(req.command.name.into()),
-                summary: Some("retry the identical request against the same Fleet".into()),
-            });
-        }
-        env.fail(failure);
-    }
-    env.render(req.options.contains(&O::Json))
-}
 
 fn decimal<T: std::str::FromStr>(field: &'static str, text: &str) -> Result<T, Failure> {
     text.bytes()

@@ -3,14 +3,13 @@ use super::{
     pitr_decision::StorePlan,
     store_process,
 };
-use crate::{host::wsl_storage, operator::Ask};
-use hirsel_cli_args::{Request, StoreOption as O};
+use crate::host::wsl_storage;
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -98,7 +97,7 @@ fn directory(path: &Path) -> io::Result<File> {
 pub(super) fn source_dir(path: &Path) -> Result<File, Failure> {
     directory(path).map_err(Failure::io)
 }
-pub fn selector(text: &str) -> Result<Vec<String>, Failure> {
+fn selector(text: &str) -> Result<Vec<String>, Failure> {
     fn invalid() -> Failure {
         Failure::input(
             "target",
@@ -239,7 +238,7 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
         Err(e) => Err(e),
     }
 }
-pub fn check_evidence_paths(
+fn check_evidence_paths(
     source: &Path,
     destination: &Path,
     operations: &Path,
@@ -256,78 +255,6 @@ pub fn check_evidence_paths(
     }
     Ok(())
 }
-pub(super) fn attempt() -> Result<String, Failure> {
-    let mut nonce = [0; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut nonce))
-        .map_err(Failure::io)?;
-    Ok(hex::encode(&nonce))
-}
-fn plan(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
-    let (mut src, mut dst, mut selected, mut explicit) = (None, None, None, false);
-    let (mut context, mut custody, mut pointer) = (None, None, None);
-    for o in req.options {
-        match o {
-            O::RestoreFrom(v) => src = Some(v),
-            O::RestoreTo(v) => dst = Some(v),
-            O::RestoreTarget(v) => selected = Some(v),
-            O::StoreCustody(v) => custody = Some(PathBuf::from(v)),
-            O::StorePointer(v) => pointer = Some(v),
-            O::Context(v) => context = Some(v),
-            O::Plan => explicit = true,
-            O::Json => (),
-            _ => return Err(Failure::input("arguments", "duplicate or unrelated option")),
-        }
-    }
-    let input = src.ok_or_else(|| Failure::input("from", "required"))?;
-    let dest = dst.ok_or_else(|| Failure::input("to", "required"))?;
-    let target = selected.ok_or_else(|| Failure::input("target", "required"))?;
-    if let Some(context) = context {
-        if custody.is_some() {
-            return Err(Failure::input(
-                "custody",
-                "--custody cannot be combined with --context; the host uses its state directory",
-            ));
-        }
-        if pointer.is_some() {
-            return Err(Failure::input(
-                "pointer",
-                "--pointer is only supported for local restore",
-            ));
-        }
-        env.contract = if explicit {
-            crate::finite::ContractMode::Plan
-        } else {
-            crate::finite::ContractMode::Submit
-        };
-        let id = hex::decode(&attempt()?).expect("generated restore request ID");
-        super::pitr_decision::host_exchange(
-            &context,
-            &Ask::RestorePlan(id, input, target, dest),
-            None,
-            env,
-        )?;
-        if !explicit {
-            env.fail(Failure::decision_required(
-                "store restore awaits operator decision",
-            ));
-            env.outcome.kind = "AwaitDecision".into();
-        }
-        return Ok(());
-    }
-    let operations = super::pitr_decision::operations_dir()?;
-    let plan = plan_paths(
-        &input,
-        &dest,
-        &target,
-        custody.as_deref(),
-        pointer.as_deref(),
-        &operations,
-        attempt()?,
-    )?;
-    save_plan(plan, explicit, env)
-}
-
 fn plan_place_dir(
     place: &super::bucket::PlaceSourceProfile,
     args: &[String],
@@ -338,7 +265,7 @@ fn plan_place_dir(
         .map_err(Failure::damaged)
 }
 
-pub fn plan_paths(
+pub(super) fn plan_paths(
     input: &str,
     dest: &str,
     target: &str,
@@ -460,23 +387,6 @@ pub fn plan_paths(
     }))
 }
 
-fn save_plan(plan: StorePlan, explicit: bool, env: &mut Envelope) -> Result<(), Failure> {
-    env.contract = if explicit {
-        crate::finite::ContractMode::Plan
-    } else {
-        crate::finite::ContractMode::Submit
-    };
-    super::pitr_decision::save_plan(&plan)?;
-    plan.held(env);
-    if !explicit {
-        env.fail(Failure::decision_required(
-            "store restore awaits operator decision",
-        ));
-        env.outcome.kind = "AwaitDecision".into();
-    }
-    Ok(())
-}
-
 /// `SEQUENCE:DIGEST`: a positive decimal sequence and a 96-digit lowercase hex digest.
 fn valid_pointer(pointer: &str) -> bool {
     let Some((seq, digest)) = pointer.split_once(':') else {
@@ -489,15 +399,6 @@ fn valid_pointer(pointer: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub fn restore(req: Request<O>) -> i32 {
-    let machine = req.options.iter().any(|o| matches!(o, O::Json));
-    let mut envelope = Envelope::read("store restore");
-    if let Err(f) = plan(req, &mut envelope) {
-        envelope.fail(f)
-    }
-    envelope.render(machine)
 }
 
 impl RestorePlan {

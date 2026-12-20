@@ -1,4 +1,3 @@
-use crate::finite::Failure;
 use crate::launcher::session::Wire;
 use hirsel_core_ids::hex;
 use serde::Serialize;
@@ -7,17 +6,11 @@ use std::{
     fs,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 pub fn digest(v: &impl Wire) -> String {
     hex::encode(&Sha256::digest(v.encode()))
-}
-
-pub fn operations_dir() -> Result<PathBuf, Failure> {
-    let state = hirsel_config_schema::dirs::state_home()
-        .ok_or_else(|| Failure::input("receipt", "an absolute state directory is required"))?;
-    Ok(state.join("hirsel/operations"))
 }
 
 fn make_dirs(path: &Path) -> io::Result<()> {

@@ -1,4 +1,4 @@
-use hirsel_tape_format::{self as format, Blocks, Frame, Header, Index, ReadError, Stop};
+use hirsel_tape_format::{self as format, Frame, Index, ReadError, Stop};
 use std::os::unix::fs::FileExt;
 use std::{
     fs::File,
@@ -13,51 +13,6 @@ pub fn block_error(error: ReadError<io::Error>) -> io::Error {
         ReadError::Source(e) => e,
         ReadError::Format(stop) => damaged(stop),
     }
-}
-
-#[derive(Debug)]
-pub struct ReplayDamage(u64);
-
-impl std::fmt::Display for ReplayDamage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "replay: Damaged at block {}", self.0)
-    }
-}
-
-impl std::error::Error for ReplayDamage {}
-
-fn replay_header_error(error: ReadError<io::Error>) -> io::Error {
-    match error {
-        ReadError::Format(Stop::Damaged(block)) => {
-            io::Error::new(io::ErrorKind::InvalidData, ReplayDamage(block))
-        }
-        error => block_error(error),
-    }
-}
-
-pub fn read(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match file.read(buf) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
-}
-
-pub fn header(path: &Path) -> io::Result<Header> {
-    checked_header(path).map_err(replay_header_error)
-}
-
-pub(crate) fn checked_header(path: &Path) -> Result<Header, ReadError<io::Error>> {
-    let mut file = File::open(path).map_err(ReadError::Source)?;
-    Blocks::open(|buf| read(&mut file, buf)).map(|(_, header)| header)
-}
-
-pub(crate) fn run_route(
-    path: &Path,
-) -> io::Result<([u8; 16], Option<hirsel_core_ids::ContentHash>)> {
-    let mut file = File::open(path)?;
-    format::run_route(|buf| read(&mut file, buf)).map_err(replay_header_error)
 }
 
 fn tape_reader(path: &Path) -> io::Result<impl FnMut(u64, &mut [u8]) -> io::Result<usize>> {
@@ -82,7 +37,8 @@ fn positional_reader(file: File) -> impl Fn(u64, &mut [u8]) -> io::Result<usize>
     }
 }
 
-pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+#[cfg(test)]
+fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
     let read_at = tape_reader(path)?;
     let (index, _) = Index::open(read_at).map_err(block_error)?;
     let mut opaque = Vec::new();
@@ -96,9 +52,10 @@ pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
     }
     Ok((opaque, pruned))
 }
-pub mod verdict {
-    pub use crate::operator_cli::desk::execute;
-}
+
+#[cfg(test)]
+#[path = "tape_desk.rs"]
+mod verdict;
 
 #[path = "replay_outputs.rs"]
 pub mod outputs;
@@ -443,6 +400,7 @@ fn write_frame(writer: &mut impl Write, at: u64, frame: Frame) -> io::Result<()>
 mod tests {
     use super::*;
     use hirsel_core_ids::ContentHash;
+    use hirsel_tape_format::Header;
     use std::sync::Mutex;
 
     static TAPE_KEY_ENV: Mutex<()> = Mutex::new(());

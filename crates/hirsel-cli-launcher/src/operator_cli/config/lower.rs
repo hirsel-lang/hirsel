@@ -1,7 +1,7 @@
-//! Lower a checked `app.hirsel` release, or one standalone package, onto host registrations.
+//! Lower a checked `app.hirsel` release onto host registrations.
 //! The checked plan is the only source of hosted roots, classes, sites and policy.
 use super::{
-    Class, Declaration, Error, Failure, Publication, Root, class_line, h, pins, published,
+    Class, Declaration, Error, Publication, Root, class_line, h, pins, published,
     refuse_managed_delegation,
 };
 use crate::operator::ClassLine;
@@ -127,82 +127,6 @@ fn condition(value: &str) -> Result<DeploymentCondition, Error> {
 }
 
 impl Declaration {
-    /// Open a deploy target for a resumed or inspected release with the saved recipe bindings.
-    pub fn open(
-        compiler: hirsel_core_ids::CompilerIdentity,
-        target: &Path,
-        assignments: &[String],
-        recipes: &BTreeMap<String, String>,
-        package_store: Option<&Path>,
-    ) -> Result<Self, Failure> {
-        let input = |why: String| Failure::input("manifest", why);
-        let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
-        let Some((evaluator, mut plan)) =
-            open_release(compiler, &store, target, false, package_store)
-                .map_err(|d| input(d.to_string()))?
-        else {
-            let manifest = if target.is_dir() {
-                target.join("hirsel.hcfg")
-            } else {
-                target.to_owned()
-            };
-            return Self::standalone(&manifest, assignments).map_err(|e| input(e.to_string()));
-        };
-        let pairs = recipes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>();
-        plan.bind_recipes(&pairs).map_err(input)?;
-        settle(&mut plan).map_err(input)?;
-        let capture = evaluator
-            .revalidate(&plan)
-            .map_err(|d| input(d.to_string()))?;
-        Self::from_plan(&plan, &capture, assignments).map_err(|e| input(e.to_string()))
-    }
-
-    /// One package without a composition: its Program's grants and nothing else. Sites,
-    /// classes, limits and readiness belong in an `app.hirsel`.
-    pub fn standalone(manifest: &Path, assignments: &[String]) -> Result<Self, Error> {
-        let bytes = hirsel_config_schema::read_bounded(std::fs::File::open(manifest)?)?;
-        let package = package(&bytes, manifest)?;
-        let grants = package
-            .program
-            .as_ref()
-            .ok_or("a standalone deploy needs the package's Program")?
-            .grants
-            .clone()
-            .unwrap_or_default();
-        hirsel_pkg::package_dir::grants::decode(grants.clone())?;
-        let name = package.name.rsplit('/').next().unwrap_or(&package.name);
-        let root = Root {
-            name: name.to_owned(),
-            job: false,
-            grants,
-            pins: pins(&package)?,
-            recipe: None,
-            memory: None,
-            record: None,
-            spread: None,
-            publications: Vec::new(),
-            classes: Vec::new(),
-            dependencies: Vec::new(),
-            assets: Vec::new(),
-            manifest_digest: sha256(&bytes),
-        };
-        let digest =
-            hirsel_core_ids::ContentHash::of_parts("hirsel.app.standalone.v1", [bytes.as_slice()]);
-        let base = manifest.parent().map(Path::to_owned).unwrap_or_default();
-        Self::new(
-            vec![root],
-            BTreeMap::new(),
-            (bytes, digest.0),
-            None,
-            base,
-            None,
-            assignments,
-        )
-    }
-
     /// Lower each hosted root and job of a checked plan. A fact this host cannot carry
     /// refuses by name rather than deploying a release that differs from its review.
     pub fn from_plan(

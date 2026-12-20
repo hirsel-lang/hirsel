@@ -1,8 +1,8 @@
-use super::{Error, FLEET_CONTROL_UNIT, HOST_UNIT, READY_POLL_INTERVAL, STATE, validate_abs_dir};
+use super::{Error, READY_POLL_INTERVAL};
 use crate::host::{ProcessLiveness, inspect_process};
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::path::Path;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -15,20 +15,6 @@ pub(super) struct MainProcess {
 }
 
 impl MainProcess {
-    fn from_env(unit: &'static str) -> Result<Option<Self>, Error> {
-        let Some(raw) = std::env::var_os("MAINPID") else {
-            return Ok(None);
-        };
-        let text = raw.to_str().ok_or("invalid non-UTF-8 MAINPID")?;
-        let pid: libc::pid_t = text
-            .parse()
-            .map_err(|_| format!("invalid MAINPID value {text:?}"))?;
-        if pid <= 0 {
-            return Err(format!("invalid MAINPID value {text:?}").into());
-        }
-        Self::from_pid(pid, unit).map(Some)
-    }
-
     pub(super) fn from_pid(pid: libc::pid_t, unit: &'static str) -> Result<Self, Error> {
         match inspect_process(pid)? {
             ProcessLiveness::Alive { starttime } => Ok(Self {
@@ -61,23 +47,6 @@ impl MainProcess {
             ProcessLiveness::Exited(state) => Err(Self::exited(self.pid, self.unit, state)),
         }
     }
-}
-
-fn probe_fleet_status(
-    state: &Path,
-    helper: &Path,
-    main_process: Option<&MainProcess>,
-) -> Result<bool, Error> {
-    if !state.join("fleet.sock").exists() {
-        return Ok(false);
-    }
-    let mut cmd = crate::child_env::command(helper, crate::child_env::Kind::Helper);
-    cmd.current_dir(state)
-        .args(["status", "json"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hirsel_host_tools::launch::services(helper)?.designate(&mut cmd)?;
-    wait_for_fleet_status(cmd.spawn()?, main_process)
 }
 
 pub(super) fn wait_for_fleet_status(
@@ -168,47 +137,4 @@ pub(super) fn ready_loop(
         }
         std::thread::sleep(poll_interval);
     }
-}
-
-pub fn ready(options: &[hirsel_cli_args::HostReadyOption]) -> Result<(), Error> {
-    use hirsel_cli_args::HostReadyOption;
-    let mut state = PathBuf::from(STATE);
-    let mut fleet_only = false;
-    for option in options {
-        match option {
-            HostReadyOption::HostState(dir) => state = validate_abs_dir(dir, "--state", true)?,
-            HostReadyOption::FleetOnly => fleet_only = true,
-        }
-    }
-    let unit = if fleet_only {
-        FLEET_CONTROL_UNIT
-    } else {
-        HOST_UNIT
-    };
-    let main_process = MainProcess::from_env(unit)?;
-    let mut helper: Option<PathBuf> = None;
-    let mut fleet_ready = |dir: &Path| {
-        let path = match &helper {
-            Some(path) => path,
-            None => helper.insert(crate::operator_cli::installed("fleet_ask")?),
-        };
-        probe_fleet_status(dir, path, main_process.as_ref())
-    };
-    if fleet_only {
-        loop {
-            if let Some(main) = &main_process {
-                main.check_alive()?;
-            }
-            if fleet_ready(&state)? {
-                return Ok(());
-            }
-            std::thread::sleep(READY_POLL_INTERVAL);
-        }
-    }
-    ready_loop(
-        &state,
-        main_process.as_ref(),
-        READY_POLL_INTERVAL,
-        fleet_ready,
-    )
 }

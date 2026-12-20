@@ -1,4 +1,4 @@
-use super::{Observer, PIN_WAIT, pairing, transport};
+use super::{PIN_WAIT, pairing, transport};
 use crate::finite::Failure;
 use crate::launcher::session::Wire;
 use crate::operator::{self, Answer, Ask, Connection};
@@ -315,34 +315,6 @@ pub fn pair(req: hirsel_cli_args::Request<hirsel_cli_args::HostPairOption>) -> R
         .map_err(Failure::io)
 }
 
-const BUILTIN_VERSIONED_GROUPS: &[&str] = &["certs@1"];
-
-pub fn selection(written: Option<&str>) -> Result<Option<(&str, Option<u64>)>, Failure> {
-    let Some(written) = written else {
-        return Ok(None);
-    };
-    let bad = || Failure::input("group", "expected NAME[@INCARNATION]");
-    for &builtin in BUILTIN_VERSIONED_GROUPS {
-        if let Some(rest) = written.strip_prefix(builtin) {
-            if rest.is_empty() {
-                return Ok(Some((builtin, None)));
-            }
-            if let Some(id) = rest.strip_prefix('@') {
-                let incarnation = id.parse().map_err(|_| bad())?;
-                return Ok(Some((builtin, Some(incarnation))));
-            }
-        }
-    }
-    let (name, incarnation) = match written.split_once('@') {
-        Some((name, id)) => (name, Some(id.parse().map_err(|_| bad())?)),
-        None => (written, None),
-    };
-    if name.is_empty() {
-        return Err(bad());
-    }
-    Ok(Some((name, incarnation)))
-}
-
 fn local_socket(state: &Path, leaf: &str) -> Result<std::os::unix::net::UnixStream, Failure> {
     let uid = operator::operator_uid();
     trusted_path(state, uid)?;
@@ -459,31 +431,14 @@ impl Target {
     }
 
     pub fn exchange(&self, authority: u128, request: &Ask) -> Result<Answer, Failure> {
-        self.query(authority, request, None)
-    }
-
-    pub fn query(
-        &self,
-        authority: u128,
-        request: &Ask,
-        wait: Option<&super::wait::Wait>,
-    ) -> Result<Answer, Failure> {
-        if let Some(w) = wait {
-            w.remaining()?;
-        }
-        let mut conn = self.open(authority, wait.map(super::wait::Wait::observer))?;
+        let mut conn = self.open(authority)?;
         self.send(&mut conn, authority, request)?;
         conn.recv()
             .map_err(Failure::io)?
             .ok_or_else(Failure::disconnected)
     }
 
-    pub fn send(
-        &self,
-        conn: &mut Connection,
-        authority: u128,
-        request: &Ask,
-    ) -> Result<(), Failure> {
+    fn send(&self, conn: &mut Connection, authority: u128, request: &Ask) -> Result<(), Failure> {
         conn.send(&Ask::Pinned(
             (authority >> 64) as u64,
             authority as u64,
@@ -492,22 +447,18 @@ impl Target {
         .map_err(Failure::io)
     }
 
-    pub fn open(&self, authority: u128, observer: Option<Observer>) -> Result<Connection, Failure> {
+    fn open(&self, authority: u128) -> Result<Connection, Failure> {
         if matches!(self.pin.endpoint, Endpoint::Host { .. }) {
-            let bounds = self.bounds(authority, observer)?;
-            let mut conn = self.open_identified(authority, observer)?;
+            let bounds = self.bounds(authority)?;
+            let mut conn = self.open_identified(authority)?;
             conn.limit_replies(bounds.reply_bytes);
             Ok(conn)
         } else {
-            self.open_identified(authority, observer)
+            self.open_identified(authority)
         }
     }
 
-    fn open_identified(
-        &self,
-        authority: u128,
-        observer: Option<Observer>,
-    ) -> Result<Connection, Failure> {
+    fn open_identified(&self, authority: u128) -> Result<Connection, Failure> {
         if self.authority()? != authority {
             return Err(Failure::context(
                 "operation and context must pin the same catalog",
@@ -520,25 +471,17 @@ impl Target {
                     .and_then(|bytes| bytes.try_into().ok())
                     .ok_or_else(|| Failure::context("invalid host Ed25519 pin"))?;
                 let key = identity(&configuration()?).map_err(Failure::io)?;
-                transport::connect(addr, pin, key, observer).map_err(Failure::io)?
+                transport::connect(addr, pin, key).map_err(Failure::io)?
             }
         };
-        if let Some(observer) = observer {
-            conn.observe(observer).map_err(Failure::io)?;
-        } else {
-            conn.set_read_timeout(Some(PIN_WAIT)).map_err(Failure::io)?;
-        }
+        conn.set_read_timeout(Some(PIN_WAIT)).map_err(Failure::io)?;
         if identify(&mut conn)? != authority {
             return Err(Failure::context("catalog identity changed"));
         }
         Ok(conn)
     }
 
-    pub fn bounds(
-        &self,
-        authority: u128,
-        observer: Option<Observer>,
-    ) -> Result<operator::Bounds, Failure> {
+    fn bounds(&self, authority: u128) -> Result<operator::Bounds, Failure> {
         if let Some(bounds) = self.bounds.get() {
             return Ok(bounds.clone());
         }
@@ -549,7 +492,7 @@ impl Target {
                 super::bounds::to_wire(&limits, policy, state).map_err(Failure::io)?
             }
             Endpoint::Host { .. } => {
-                let mut conn = self.open_identified(authority, observer)?;
+                let mut conn = self.open_identified(authority)?;
                 self.send(&mut conn, authority, &Ask::Bounds)?;
                 match conn.recv().map_err(Failure::io)? {
                     Some(Answer::Bounds(bounds)) => bounds,

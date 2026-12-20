@@ -1,43 +1,30 @@
 use crate::finite;
-use crate::launcher::session::Wire;
-use crate::operator::{self, Answer, Ask, Class};
-use hirsel_cli_args::{CompilerOption, HostOption, LauncherOption, ReplayExport, Request};
-use hirsel_code_admission::code_store::CodeStore;
-use hirsel_code_admission::parse_root;
-use hirsel_core_ids::ContentHash;
-use hirsel_core_ids::hex;
-use std::io;
-use std::path::{Path, PathBuf};
+use crate::operator::Class;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub mod bounds;
 pub mod bucket;
-pub mod class_history;
+#[cfg(test)]
+mod class_history;
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
-
-pub fn secret_state(selected: Option<&str>) -> Result<PathBuf, crate::finite::Failure> {
-    Ok(context::Target::resolve(selected)?.state()?.to_owned())
-}
-#[path = "tape_desk.rs"]
-pub mod desk;
-pub mod execution;
-pub mod helper_output;
+#[cfg(test)]
+mod execution;
+#[cfg(test)]
+mod helper_output;
 pub mod operators;
 pub(crate) mod pairing;
 pub mod pitr;
 pub mod pitr_decision;
 pub mod receipt;
-pub mod store_desk;
-pub mod store_horizon;
+#[cfg(test)]
+mod store_desk;
 pub mod store_process;
-pub(crate) mod store_served;
 #[cfg(any(test, feature = "host-test-fixtures"))]
 pub mod test_root;
 pub mod transport;
-pub mod wait;
-pub(crate) use wait::Observer;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -48,48 +35,6 @@ pub fn installed(name: &str) -> Result<PathBuf, Error> {
     let installation = hirsel_code_admission::installation::Installed::discover(&executable)?
         .ok_or("hirsel is not running from an installation")?;
     Ok(installation.libexec(name))
-}
-
-pub fn host(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    invocation: Request<HostOption>,
-) -> Result<std::convert::Infallible, Error> {
-    let mut state = PathBuf::from(crate::launcher::up::STATE);
-    let mut options = Vec::new();
-    let mut explicit_settings = false;
-    for option in invocation.options {
-        match option {
-            HostOption::HostState(value) => state = PathBuf::from(value),
-            HostOption::UpPorts(value) => options.push(LauncherOption::UpPorts(value)),
-            HostOption::Joined => options.push(LauncherOption::Joined),
-            HostOption::ExternalController => options.push(LauncherOption::ExternalController),
-            HostOption::Setting(value) => options.push(LauncherOption::Setting(value)),
-            HostOption::SettingsFile(value) => {
-                explicit_settings = true;
-                options.push(LauncherOption::SettingsFile(value));
-            }
-        }
-    }
-    let default = Path::new("/etc/hirsel/host.hcfg");
-    if !explicit_settings && default.try_exists()? {
-        options.push(LauncherOption::SettingsFile(default.display().to_string()));
-    }
-    let path = |name: &str| state.join(name).to_string_lossy().into_owned();
-    options.extend([
-        LauncherOption::HostState(state.to_string_lossy().into_owned()),
-        LauncherOption::Control(path(hirsel_pkg::bundled::LAUNCHER_SOCKET)),
-        LauncherOption::OperatorListen(path(hirsel_pkg::bundled::OPERATOR_SOCKET)),
-    ]);
-    crate::launcher::run(
-        compiler,
-        Request {
-            command: invocation.command,
-            options,
-            positional: None,
-            arguments: Vec::new(),
-            option_words: Vec::new(),
-        },
-    )
 }
 
 impl From<Class> for hirsel_host_tools::envelope::RefusalCode {
@@ -120,272 +65,5 @@ impl From<Class> for hirsel_host_tools::envelope::RefusalCode {
             Class::Exhausted => R::Exhausted,
             Class::Red => R::Red,
         }
-    }
-}
-
-fn class_name(class: Class) -> &'static str {
-    hirsel_host_tools::envelope::RefusalCode::from(class).as_str()
-}
-
-enum Pin {
-    Found(ContentHash),
-    Gone,
-    Unavailable(String),
-}
-
-fn resolve_pin(state: &Path, id: [u8; 16]) -> Result<Pin, Error> {
-    match operator::connect(state) {
-        Ok(mut connection) => {
-            connection.set_read_timeout(Some(PIN_WAIT))?;
-            connection.send(&Ask::Resolve(id.to_vec()))?;
-            return match connection.recv() {
-                Ok(Some(Answer::Pin(operator::Resolved::Found(assembly)))) => {
-                    Ok(Pin::Found(ContentHash(
-                        assembly
-                            .try_into()
-                            .map_err(|_| "pin names a malformed assembly")?,
-                    )))
-                }
-                Ok(Some(Answer::Pin(operator::Resolved::Gone))) => Ok(Pin::Gone),
-                Ok(Some(Answer::Error(class, detail))) => Err(format!(
-                    "the host could not read the pin: {}: {detail}",
-                    class_name(class)
-                )
-                .into()),
-                Ok(Some(other)) => Err(format!("unexpected reply {other:?}").into()),
-                Ok(None) => Ok(Pin::Unavailable("the host closed the connection".into())),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    Ok(Pin::Unavailable("the host did not answer".into()))
-                }
-                Err(error) => Err(error.into()),
-            };
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) => {}
-        Err(error) => return Err(error.into()),
-    }
-    let held = |path: PathBuf| -> Result<Option<std::fs::File>, Error> {
-        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-        }
-    };
-    let Some(_launcher) = held(state.join("launcher.lock"))? else {
-        return Ok(Pin::Unavailable(
-            "another launcher holds the state directory".into(),
-        ));
-    };
-    let Some(_catalog) = held(state.join("catalog").join("LOCK"))? else {
-        return Ok(Pin::Unavailable("a writer holds the catalog".into()));
-    };
-    let reader = installed("pin_reader")?;
-    let mut command = crate::child_env::command(&reader, crate::child_env::Kind::Helper);
-    hirsel_host_tools::launch::services(&reader)?.direct(&mut command)?;
-    let output = command.arg(hex::encode(&id)).current_dir(state).output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        return Err(format!(
-            "the pin reader failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    match text.trim_end().split_once(' ') {
-        _ if text == "gone\n" => Ok(Pin::Gone),
-        Some(("found", assembly)) => Ok(Pin::Found(parse_root(assembly)?)),
-        _ => Err(format!("the pin reader printed {text:?}").into()),
-    }
-}
-
-struct Replay {
-    state: Option<PathBuf>,
-    tape: PathBuf,
-    diagnose: bool,
-    unit: Option<String>,
-    outputs: Option<ReplayExport>,
-    telemetry: bool,
-}
-
-impl Replay {
-    fn read(mut invocation: Request<CompilerOption>) -> Result<Self, Error> {
-        if invocation.positional.is_some() || !invocation.arguments.is_empty() {
-            return Err(
-                "host recording replay takes its program and arguments from the pin".into(),
-            );
-        }
-        let (mut state, mut tape, mut diagnose, mut unit) = (None, None, false, None);
-        let outputs = ReplayExport::take(&mut invocation.options)?;
-        let mut telemetry = false;
-        use CompilerOption as O;
-        for option in invocation.options {
-            match option {
-                O::Json => (),
-                O::HostState(value) => state = Some(PathBuf::from(value)),
-                O::Tape(value) => tape = Some(PathBuf::from(value)),
-                O::Diagnose => diagnose = true,
-                O::ReplayTelemetry => telemetry = true,
-                O::ReplayUnit(value) => unit = Some(value),
-                _ => return Err("unexpected option for host recording replay".into()),
-            }
-        }
-        Ok(Self {
-            state,
-            tape: tape.ok_or("replay requires --tape TAPE")?,
-            diagnose,
-            unit,
-            outputs,
-            telemetry,
-        })
-    }
-}
-
-pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
-    use crate::finite::{Envelope, Failure};
-    use serde_json::json;
-    let machine = invocation.options.contains(&CompilerOption::Json);
-    let mut env = Envelope::read("tape replay");
-    env.contract = crate::finite::ContractMode::Execute;
-    let action = || -> Result<(), Failure> {
-        let Replay {
-            state,
-            tape,
-            diagnose,
-            unit,
-            outputs,
-            telemetry,
-        } = Replay::read(invocation).map_err(|e| Failure::input("arguments", e))?;
-        let tape = tape.canonicalize().map_err(|e| Failure::input("tape", e))?;
-        let state =
-            state.ok_or_else(|| Failure::input("state", "select the host's state directory"))?;
-        let (tape_id, digest) = crate::tape_cli::run_route(&tape).map_err(|e| {
-            Failure::negative(crate::finite::RefusalCode::TapeUnreadable, &e.to_string())
-        })?;
-        let gone = || {
-            Failure::negative(
-                crate::finite::RefusalCode::ImageGone,
-                "the recording's retained image is unavailable",
-            )
-        };
-        let assembly = match resolve_pin(&state, tape_id).map_err(|e| {
-            Failure::blocked(crate::finite::RefusalCode::PinUnavailable, &e.to_string())
-        })? {
-            Pin::Found(assembly) => assembly,
-            Pin::Gone => return Err(gone()),
-            Pin::Unavailable(why) => {
-                return Err(Failure::blocked(
-                    crate::finite::RefusalCode::PinUnavailable,
-                    &why,
-                ));
-            }
-        };
-        let objects = crate::launcher::objects::Records::read_only(&state.join("objects"))
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    gone()
-                } else {
-                    Failure::io(e)
-                }
-            })?;
-        let image = match pinned_image(&state, &objects, assembly, digest) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Err(Failure::input("image", "the pinned recipe refuses replay")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(gone()),
-            Err(error) => return Err(Failure::input("image", error)),
-        };
-        let image = if telemetry {
-            use std::os::fd::AsFd;
-            crate::tape_cli::telemetry::above_sink(image.as_fd())
-                .map_err(Failure::io)?
-                .into()
-        } else {
-            image
-        };
-        let mut command = crate::child_env::command(
-            hirsel_host_tools::fd_path(&image).map_err(Failure::io)?,
-            crate::child_env::Kind::Inspection,
-        );
-        command
-            .arg("--hirsel-replay-recording")
-            .arg(if diagnose { "diagnose" } else { "same" })
-            .arg(&tape)
-            .args(unit);
-        if telemetry {
-            command.stdout(std::process::Stdio::null());
-            env.set_result(json!({"assembly":assembly.to_string()}));
-            return crate::tape_cli::verdict::execute(
-                &mut command,
-                Some(&tape),
-                outputs.as_ref(),
-                Some(&tape),
-                !diagnose,
-                &mut env,
-            )
-            .map_err(Failure::io);
-        }
-        if machine {
-            command.stdout(std::process::Stdio::null());
-        }
-        let status = crate::tape_cli::outputs::execute(&mut command, outputs.as_ref())
-            .map_err(|e| Failure::input("execution", e))?;
-        use std::os::unix::process::ExitStatusExt;
-        env.set_result(json!({"assembly":assembly.to_string(),"guest":{"exit":status.code(),"signal":status.signal()}}));
-        if !status.success() {
-            return Err(Failure::negative(
-                crate::finite::RefusalCode::ReplayRefused,
-                "the pinned image did not seal the replay",
-            ));
-        }
-        env.set_outcome("Sealed", crate::finite::Effect::None);
-        Ok(())
-    };
-    if let Err(error) = action() {
-        env.fail(error);
-    }
-    if !machine && env.exit == 0 && env.result_ref().get("telemetry").is_none() {
-        println!("Sealed");
-        Ok(0)
-    } else {
-        Ok(env.render(machine))
-    }
-}
-
-fn pinned_image(
-    state: &Path,
-    objects: &crate::launcher::objects::Records,
-    pinned: ContentHash,
-    digest: Option<ContentHash>,
-) -> io::Result<Option<std::fs::File>> {
-    let assembly = objects.assembly(pinned)?;
-    if !assembly.recording {
-        return Ok(None);
-    }
-    let recipe = assembly.read_recipe(&CodeStore::new(state.join("code")))?;
-    if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(&recipe) {
-        eprintln!("replay: refused: {reason}");
-        return Ok(None);
-    }
-    check_pin_digest(digest, assembly.digest)?;
-    objects.open_image(assembly.digest).map(Some)
-}
-
-fn check_pin_digest(recorded: Option<ContentHash>, pinned: ContentHash) -> io::Result<()> {
-    if recorded == Some(pinned) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recording image differs from its pin",
-        ))
     }
 }

@@ -1,22 +1,15 @@
-use crate::dev_client::{self, CONTROL_POLL};
-use crate::finite::Failure;
-use crate::operator_cli::wait::Wait;
 use hirsel_core_ids::{hex, launch::TELEMETRY_SINK_ENV};
 use hirsel_rt_kernel::telemetry::{self, Config, Mapping, Record};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    fs::{self, File},
-    io::{self, Read, Write},
-    os::{
-        fd::{AsFd, AsRawFd, OwnedFd, RawFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
+    collections::VecDeque,
+    io::{self, Write},
+    os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const CONFIG: Config = Config {
@@ -47,7 +40,6 @@ const NAMES: [&str; 12] = [
 
 // Runner's built-in counter block follows the eight wire.calls cells.
 const ADMISSION_FIRST: u32 = 8;
-const ADMISSION_NAME: &str = NAMES[11];
 const ADMISSION_TRANSPORTS: [&str; 3] = ["wire", "local_dial", "managed_http"];
 const ADMISSION_REASONS: [&str; 6] = [
     "rate",
@@ -58,20 +50,6 @@ const ADMISSION_REASONS: [&str; 6] = [
     "transport_slots",
 ];
 type AdmissionCounts = [u64; ADMISSION_TRANSPORTS.len() * ADMISSION_REASONS.len()];
-
-fn admission_counts(
-    counts: &AdmissionCounts,
-) -> impl Iterator<Item = (&'static str, &'static str, u64)> {
-    ADMISSION_TRANSPORTS
-        .into_iter()
-        .flat_map(|transport| {
-            ADMISSION_REASONS
-                .into_iter()
-                .map(move |reason| (transport, reason))
-        })
-        .zip(counts.iter().copied())
-        .map(|((transport, reason), count)| (transport, reason, count))
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Row {
@@ -193,6 +171,27 @@ impl Session {
         Ok(())
     }
 
+    fn write_event(&self, payload: Value) -> io::Result<()> {
+        use hirsel_host_tools::envelope::{SCHEMA_VERSION, StreamKind, StreamRecord};
+
+        let mut stdout = hirsel_guard::output::stdout().lock();
+        let record = StreamRecord {
+            v: SCHEMA_VERSION,
+            kind: StreamKind::Event,
+            subject: json!({"kind":"dev","place":self.0.place}),
+            operation: None,
+            cursor: None,
+            observed_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|v| v.as_millis().to_string()),
+            payload,
+        };
+        serde_json::to_writer(&mut stdout, &record)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()
+    }
+
     fn publish(&self, rows: Vec<Row>, delta: AdmissionCounts) -> io::Result<()> {
         if rows.is_empty() && delta == AdmissionCounts::default() {
             return Ok(());
@@ -216,12 +215,7 @@ impl Session {
                 if self.0.json {
                     let mut payload = row.json();
                     payload["event"] = json!("telemetry");
-                    dev_client::record(
-                        Some(&self.0.place),
-                        hirsel_host_tools::envelope::StreamKind::Event,
-                        None,
-                        payload,
-                    )?;
+                    self.write_event(payload)?;
                 } else {
                     writeln!(people, "hirsel dev {}: {}", self.0.place, row.summary())?;
                 }
@@ -517,233 +511,5 @@ fn correlate<'a>(span: &mut Row, recent: impl Iterator<Item = &'a Row>) {
         )
     {
         span.fields["phases_ns"] = json!({"open":a,"register":b,"serve":c});
-    }
-}
-
-fn read(project: &Path) -> Result<Option<Snapshot>, Failure> {
-    let path = project.join(".hirsel-dev");
-    let owner = crate::operator::operator_uid();
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Failure::io(error)),
-    };
-    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-        return Err(Failure::input(
-            "directory",
-            "dev trace requires an owner-only .hirsel-dev directory",
-        ));
-    }
-    let file = match File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.join(FILE))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Failure::io(error)),
-    };
-    let meta = file.metadata().map_err(Failure::io)?;
-    if !meta.is_file()
-        || meta.uid() != owner
-        || meta.mode() & 0o077 != 0
-        || meta.len() > SNAPSHOT_BYTES
-    {
-        return Err(Failure::damaged("invalid dev trace snapshot"));
-    }
-    let mut bytes = Vec::new();
-    file.take(SNAPSHOT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(Failure::io)?;
-    let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(Failure::damaged)?;
-    if bytes.len() as u64 > SNAPSHOT_BYTES
-        || snapshot.rows.len() > RETAINED
-        || snapshot.through < snapshot.rows.len() as u64
-    {
-        return Err(Failure::damaged("invalid dev trace snapshot bounds"));
-    }
-    Ok(Some(snapshot))
-}
-
-pub fn write_tree(output: &mut (impl Write + ?Sized), rows: &[&Row]) -> io::Result<()> {
-    let spans: BTreeMap<_, _> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, row)| row.span.map(|span| ((row.source, span), i)))
-        .collect();
-    let mut children = vec![Vec::new(); rows.len()];
-    let mut roots = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if let Some(&parent) = row.parent.and_then(|id| spans.get(&(row.source, id)))
-            && parent != i
-            && (row.trace.is_none() || rows[parent].trace == row.trace)
-        {
-            children[parent].push(i);
-        } else {
-            roots.push(i);
-        }
-    }
-    let mut seen = vec![false; rows.len()];
-    for root in roots.into_iter().chain(0..rows.len()) {
-        let mut stack = vec![(root, 0)];
-        while let Some((i, depth)) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            let row = rows[i];
-            if row.kind != "mark"
-                || !matches!(
-                    row.name.as_str(),
-                    "wire.call" | "store.txn" | "trigger.fire"
-                ) && row.fields["value"] != 0
-            {
-                let indent = depth * 2;
-                let trace = row
-                    .trace
-                    .as_deref()
-                    .filter(|_| depth == 0)
-                    .unwrap_or_default();
-                let suffix = if trace.is_empty() {
-                    String::new()
-                } else {
-                    format!(" trace={trace}")
-                };
-                writeln!(output, "{:indent$}{}{suffix}", "", row.summary())?;
-            }
-            stack.extend(children[i].iter().rev().map(|&child| (child, depth + 1)));
-        }
-    }
-    Ok(())
-}
-
-pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> {
-    let wait = follow.then(|| Wait::start(None)).transpose()?;
-    let mut through = 0;
-    let mut admission = AdmissionCounts::default();
-    let mut selected = None;
-    loop {
-        let live = if follow {
-            dev_client::trace_session(project)?
-        } else {
-            None
-        };
-        let Some(snapshot) = read(project)? else {
-            return Err(Failure::blocked(
-                hirsel_host_tools::envelope::RefusalCode::Unavailable,
-                "no dev trace session for this package",
-            ));
-        };
-        if selected.get_or_insert_with(|| snapshot.session.clone()) != &snapshot.session {
-            if json {
-                let subject = json!({"kind":"dev_trace","session":selected,"directory":project});
-                write_trace_end(subject, follow, selected.as_deref().unwrap_or(""), through)
-                    .map_err(Failure::io)?;
-            }
-            return Ok(());
-        }
-        let subject = json!({"kind":"dev_trace","session":snapshot.session,"directory":project});
-        let oldest = snapshot.through - snapshot.rows.len() as u64;
-        let skipped = oldest.saturating_sub(through);
-        let offset = through.saturating_sub(oldest) as usize;
-        let rows: Vec<_> = snapshot.rows.iter().skip(offset).collect();
-        let mut output = hirsel_guard::output::stdout().lock();
-        let mut write = || -> io::Result<()> {
-            if skipped > 0 {
-                if json {
-                    let gap = hirsel_host_tools::envelope::StreamRecord {
-                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
-                        kind: hirsel_host_tools::envelope::StreamKind::Gap,
-                        subject: subject.clone(),
-                        operation: None,
-                        cursor: Some(oldest.to_string()),
-                        observed_at: None,
-                        payload: json!({"dropped": skipped.to_string()}),
-                    };
-                    serde_json::to_writer(&mut output, &gap)?;
-                    output.write_all(b"\n")?;
-                } else {
-                    writeln!(output, "dev trace: {skipped} earlier records expired")?;
-                }
-            }
-            if json {
-                for (index, row) in rows.iter().enumerate() {
-                    let seq = oldest + (offset + index + 1) as u64;
-                    let rec = hirsel_host_tools::envelope::StreamRecord {
-                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
-                        kind: hirsel_host_tools::envelope::StreamKind::Event,
-                        subject: subject.clone(),
-                        operation: None,
-                        cursor: Some(seq.to_string()),
-                        observed_at: None,
-                        payload: row.json(),
-                    };
-                    serde_json::to_writer(&mut output, &rec)?;
-                    output.write_all(b"\n")?;
-                }
-            } else {
-                write_tree(&mut output, &rows)?;
-            }
-            if snapshot.admission != admission {
-                if json {
-                    let counters: Vec<_> = admission_counts(&snapshot.admission)
-                        .map(|(transport, reason, count)| json!({"transport":transport, "reason":reason, "count":count.to_string()}))
-                        .collect();
-                    let record = hirsel_host_tools::envelope::StreamRecord {
-                        v: hirsel_host_tools::envelope::SCHEMA_VERSION,
-                        kind: hirsel_host_tools::envelope::StreamKind::Snapshot,
-                        subject: subject.clone(),
-                        operation: None,
-                        cursor: None,
-                        observed_at: None,
-                        payload: json!({"name":ADMISSION_NAME, "counters":counters}),
-                    };
-                    serde_json::to_writer(&mut output, &record)?;
-                    output.write_all(b"\n")?;
-                } else {
-                    for (transport, reason, count) in admission_counts(&snapshot.admission) {
-                        if count > 0 {
-                            writeln!(output, "{ADMISSION_NAME} {transport} {reason} {count}")?;
-                        }
-                    }
-                }
-            }
-            output.flush()
-        };
-        match write() {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-            Err(error) => return Err(Failure::io(error)),
-        }
-        drop(output);
-        through = snapshot.through;
-        admission = snapshot.admission;
-        if live.as_deref() != Some(snapshot.session.as_str()) {
-            if json {
-                write_trace_end(subject, follow, &snapshot.session, through)
-                    .map_err(Failure::io)?;
-            }
-            return Ok(());
-        }
-        wait.as_ref().unwrap().remaining()?;
-        thread::sleep(CONTROL_POLL);
-    }
-}
-
-fn write_trace_end(subject: Value, follow: bool, session: &str, through: u64) -> io::Result<()> {
-    let mut env = crate::finite::Envelope::read("dev trace");
-    if follow {
-        env.contract = crate::finite::ContractMode::Wait;
-    }
-    env.set_result(json!({"session": session, "through": through.to_string()}));
-    env.inner.normalize();
-    let end = hirsel_host_tools::envelope::StreamRecord::end(subject, &env.inner);
-    let mut output = hirsel_guard::output::stdout().lock();
-    let written = serde_json::to_writer(&mut output, &end)
-        .map_err(io::Error::from)
-        .and_then(|()| output.write_all(b"\n"))
-        .and_then(|()| output.flush());
-    match written {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        result => result,
     }
 }

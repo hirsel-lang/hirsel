@@ -33,7 +33,6 @@ pub(super) fn connect(
     host: &str,
     pin: [u8; 32],
     identity: tls::Identity,
-    observer: Option<super::Observer>,
 ) -> io::Result<operator::Connection> {
     let (client, remote) = UnixStream::pair()?;
     remote.set_nonblocking(true)?;
@@ -78,16 +77,7 @@ pub(super) fn connect(
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.wait_idle()).await;
             });
         })?;
-    let evidence = loop {
-        if let Some(observer) = observer {
-            observer.check()?;
-        }
-        match connected.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => break result?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
-        }
-    };
+    let evidence = connected.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
     Ok(operator::Connection::remote(
         client,
         evidence,

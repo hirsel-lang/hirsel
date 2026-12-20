@@ -1,4 +1,4 @@
-use super::{Error, finite::Failure};
+use super::Error;
 use crate::operator::{
     CeilingBinding, ClassCeiling, ClassLine, ClassRoom, Code, DeploymentDependency, Disposal,
     Forward, Front, FrontChallenge, FrontName, Record, Registration,
@@ -6,13 +6,12 @@ use crate::operator::{
 use hirsel_code_admission::app::{
     ClassOrigin, ClassPolicy, Retire, Room, publication_grants as lines,
 };
-use hirsel_config_schema::{
-    Config,
-    pkg_v1::{self as h, Grant as G},
-};
+#[cfg(test)]
+use hirsel_config_schema::Config;
+use hirsel_config_schema::pkg_v1::{self as h, Grant as G};
 use hirsel_core_ids::hex;
 use hirsel_pkg::package_store::PackageStore;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn cores(grants: &[G]) -> Option<crate::operator::CoreAllowances> {
     grants.iter().find_map(|g| match g {
@@ -319,36 +318,12 @@ pub struct Declaration {
     package_store: Option<PackageStore>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SealedBinding {
     pub name: String,
     pub members: Vec<String>,
     pub policies: Vec<String>,
-}
-
-pub fn group(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    path: &Path,
-    selected: Option<&str>,
-    assignments: &[String],
-    recipes: &std::collections::BTreeMap<String, String>,
-    package_store: Option<&Path>,
-) -> Result<GroupPlan, Failure> {
-    let declaration = Declaration::open(compiler, path, assignments, recipes, package_store)?;
-    let names = declaration.members();
-    let name = match (selected, names.as_slice()) {
-        (Some(name), _) => name,
-        (None, [only]) => only,
-        _ => {
-            return Err(Failure::input(
-                "group",
-                "select a single root of the release",
-            ));
-        }
-    };
-    declaration
-        .group(name)
-        .map_err(|why| Failure::input("manifest", why))
 }
 
 impl Declaration {
@@ -480,63 +455,6 @@ impl Declaration {
             base,
             package_store,
         })
-    }
-
-    pub fn members(&self) -> Vec<&str> {
-        self.roots.iter().map(|r| r.name.as_str()).collect()
-    }
-
-    pub(crate) fn sealed_bindings(&self) -> Result<Vec<SealedBinding>, Error> {
-        type Uses = (
-            std::collections::BTreeSet<String>,
-            std::collections::BTreeSet<String>,
-        );
-        let mut required: std::collections::BTreeMap<String, Uses> =
-            std::collections::BTreeMap::new();
-        let mut record = |name: &str, member: &str, policy: &str| {
-            let entry = required.entry(name.to_owned()).or_default();
-            entry.0.insert(member.to_owned());
-            entry.1.insert(policy.to_owned());
-        };
-        let mut visit = |member: &str, grants: &[G]| {
-            for grant in grants {
-                match grant {
-                    G::Secret {
-                        source: h::Binding::Sealed(name),
-                        policy,
-                        ..
-                    } => record(name, member, policy),
-                    G::Cred { source, policy, .. } => {
-                        if let Some(hirsel_core_net::SecretSource::Sealed(name)) =
-                            hirsel_core_net::SecretSource::parse(source)
-                        {
-                            record(&name, member, policy);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        };
-        for root in &self.roots {
-            visit(&root.name, &root.grants);
-            for class in &root.classes {
-                let grants = class
-                    .package
-                    .program
-                    .as_ref()
-                    .and_then(|p| p.grants.clone())
-                    .unwrap_or_default();
-                visit(&class.template, &grants);
-            }
-        }
-        Ok(required
-            .into_iter()
-            .map(|(name, (members, policies))| SealedBinding {
-                name,
-                members: members.into_iter().collect(),
-                policies: policies.into_iter().collect(),
-            })
-            .collect())
     }
 
     /// Lower one class. `false` marks a Pinned template whose recipe is still unbound; its

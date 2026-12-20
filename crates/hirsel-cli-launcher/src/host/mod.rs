@@ -94,7 +94,6 @@ pub(crate) fn workload_delegation(_: &std::path::Path) -> Option<&std::path::Pat
 }
 
 pub(crate) mod fleet_clock;
-pub(crate) mod secret_prompt;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn current_boot_id() -> std::io::Result<Option<String>> {
@@ -142,36 +141,6 @@ pub(crate) fn host_memory_capacity_bytes() -> u64 {
     0
 }
 
-pub(crate) fn process_start_ticks(pid: u32) -> std::io::Result<Option<u64>> {
-    match inspect_process(pid as libc::pid_t)? {
-        ProcessLiveness::Alive { starttime } => Ok(starttime),
-        ProcessLiveness::Exited(_) => Ok(None),
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn system_nofile_limit() -> std::io::Result<u64> {
-    std::fs::read_to_string("/proc/sys/fs/nr_open")?
-        .trim()
-        .parse()
-        .map_err(std::io::Error::other)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn system_nofile_limit() -> std::io::Result<u64> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_command_line(pid: std::num::NonZeroU32) -> std::io::Result<Vec<u8>> {
-    std::fs::read(format!("/proc/{pid}/cmdline"))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn process_command_line(_: std::num::NonZeroU32) -> std::io::Result<Vec<u8>> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
 #[cfg(target_os = "linux")]
 pub fn kill_with_parent(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
@@ -190,12 +159,14 @@ pub fn kill_with_parent(command: &mut std::process::Command) {
 #[cfg(not(target_os = "linux"))]
 pub fn kill_with_parent(_: &mut std::process::Command) {}
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessLiveness {
     Alive { starttime: Option<u64> },
     Exited(Option<char>),
 }
 
+#[cfg(test)]
 pub(crate) fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
     let after_comm = stat.rsplit_once(')')?.1;
     let mut fields = after_comm.split_ascii_whitespace();
@@ -205,6 +176,7 @@ pub(crate) fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
     Some((state, starttime))
 }
 
+#[cfg(test)]
 fn pid_exists(pid: libc::pid_t) -> bool {
     // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -214,6 +186,7 @@ fn pid_exists(pid: libc::pid_t) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
     let path = format!("/proc/{pid}/stat");
     match std::fs::read_to_string(&path) {
@@ -242,6 +215,7 @@ pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLivene
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(test)]
 pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
     const SZOMB: u32 = 5;
     if !pid_exists(pid) {
@@ -272,6 +246,7 @@ pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLivene
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
     if pid_exists(pid) {
         Ok(ProcessLiveness::Alive { starttime: None })

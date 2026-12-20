@@ -42,12 +42,12 @@ pub(crate) fn command_for(helper: &Path, source: &File, destination: &File) -> i
     with_descriptors(helper, [source, destination])
 }
 
-pub(crate) fn desk_command(source: &File) -> Result<Command, Box<dyn std::error::Error>> {
-    Ok(desk_command_for(&super::installed("store_desk")?, source)?)
-}
-
-pub fn desk_command_for(helper: &Path, source: &File) -> io::Result<Command> {
-    with_descriptors(helper, [source])
+#[cfg(test)]
+pub(super) fn desk_command(source: &File) -> Result<Command, Error> {
+    Ok(with_descriptors(
+        &super::installed("store_desk")?,
+        [source],
+    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,22 +201,6 @@ pub(crate) fn keyed_command_for<const N: usize>(
     let slot = FIRST_INHERITED_FD + N as i32;
     let pipe = attach_backup_right(&mut command, slot, vault, right, recorded_or_replayed)?;
     Ok((command, pipe))
-}
-
-pub(crate) fn store_seal_command(
-    capture: &File,
-    target: &File,
-    root: &File,
-    custody: &Path,
-    recorded_or_replayed: bool,
-) -> Result<(Command, Option<SecretPipe>), Box<dyn std::error::Error>> {
-    Ok(keyed_command_for(
-        &super::installed("store_seal")?,
-        [capture, target, root],
-        &Vault::at(custody),
-        BackupRight::Seal,
-        recorded_or_replayed,
-    )?)
 }
 
 pub(crate) fn store_open_command(
@@ -442,29 +426,6 @@ pub(crate) fn custody_scope(
         })
     })?;
     Ok(scope.filter(|scope| tenant.is_none_or(|tenant| scope.tenant == tenant)))
-}
-
-/// Seals the export of `store_id` at `capture` into the empty `target`.
-pub fn seal(capture: &File, target: &File, store_id: &str, custody: &Path) -> Result<i32, Error> {
-    let root = custody_root(custody)?;
-    let (mut cmd, pipe) = match store_seal_command(capture, target, &root, custody, false) {
-        Ok(pair) => pair,
-        Err(e) => {
-            // Without the key, what sealing refuses before using it is still the answer.
-            let checked = command("store_tool", &root, &root)?
-                .args(["custody-check", store_id])
-                .arg(shown(custody))
-                .status()?;
-            if !checked.success() {
-                return Ok(status_code(checked));
-            }
-            eprintln!("hirsel store: custody {}: {e}", custody.display());
-            return Ok(1);
-        }
-    };
-    cmd.arg(store_id).arg(shown(custody));
-    let mut child = spawn_with_rights(cmd, pipe)?;
-    Ok(status_code(child.wait()?))
 }
 
 /// The epoch whose opener the opening helper needs, and its stdin: the OpenBackupConfig
