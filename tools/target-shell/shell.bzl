@@ -261,6 +261,7 @@ _SIM_FUNCTIONS = {
     "shared_share": "ptr(ptr)",
     "spawn_unit": "SpawnUnit(ctx,u64,u64,ptr,ptr,u64)",
     "static_string": "StaticFrozen(ptr,u64)",
+    "udp_fill_packets": "Outcome(ctx,u64,u64,ptr,u64)",
     "widen": "Resize(ctx,ptr,u64)",
 }
 

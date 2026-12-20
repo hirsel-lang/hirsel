@@ -20,7 +20,7 @@ for kind in network sim; do
     prefix=$d/$kind
     sim=0
     count=160
-    if [[ $kind = sim ]]; then sim=1; count=212; fi
+    if [[ $kind = sim ]]; then sim=1; count=213; fi
     awk -v sim="$sim" -v header="$prefix.header" -f "$here/slots.awk" "$target/shell.bzl" |
         sort > "$prefix.slots"
     test "$(wc -l < "$prefix.slots")" = "$count"

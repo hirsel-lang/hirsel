@@ -22,7 +22,7 @@ test -s scoped.hirsel
 for kind in network sim; do
     sim=0
     count=160
-    if [[ $kind == sim ]]; then sim=1; count=212; fi
+    if [[ $kind == sim ]]; then sim=1; count=213; fi
     awk -v sim="$sim" -v header="$kind.header" -f "$here/slots.awk" "$here/../../tools/target-shell/shell.bzl" | sort > "$kind.slots"
     awk -f "$here/signatures.awk" "$kind.slots" core.hirsel kernel.hirsel capabilities.hirsel
     awk '{print "hirsel_core_" $1}' "$kind.slots" > "$kind.names"
