@@ -5,25 +5,16 @@ come from this producer, so the two differ only in `published_at`. A rolling
 candidate already carries the instant its tag binds, so it equals the record.
 """
 from datetime import datetime, timezone
-import gzip
 import hashlib
 import json
-import os
 import re
-import tarfile
 from hdata import inventory_inputs, release_product, query
 
-DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
-DOCS_PREFIX = 'share/hirsel/docs'
 HOST_INVENTORY = 'hirsel-host.json'
 
 # Keep the release producer within the signed catalog's admission bounds.
 MAX_HOST_ARCHIVE_BYTES = 2 << 30
 MAX_HOST_EXPANDED_BYTES = 8 << 30
-MAX_HOST_MEMBERS = 500_000
-MAX_HOST_MEMBER_BYTES = 1 << 30
-MAX_HOST_HEADER_BYTES = 1 << 20
-MAX_HOST_PATH_BYTES = 64 << 20
 
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?"
 # A tagged candidate has no publication time. Signing replaces this value.
@@ -60,118 +51,14 @@ def checksums(body):
     return query("checksums", body=body.decode("ascii"))
 
 
-class HostMember(tarfile.TarInfo):
-    @classmethod
-    def fromtarfile(cls, archive):
-        # TarFile.next otherwise accepts an invalid header after a valid one as EOF.
-        try:
-            return super().fromtarfile(archive)
-        except tarfile.InvalidHeaderError as error:
-            raise ValueError(f"invalid host tar header: {error}") from error
-
-
-class HostStream:
-    """Bound tarfile's header reads before it allocates extended records."""
-
-    def __init__(self, source):
-        self.source = source
-        self.end = MAX_HOST_HEADER_BYTES
-
-    def read(self, size):
-        limit = min(self.end, MAX_HOST_EXPANDED_BYTES)
-        remaining = limit - self.source.tell()
-        data = self.source.read(min(size, max(1, remaining)))
-        check(self.source.tell() <= MAX_HOST_EXPANDED_BYTES, "expanded host archive exceeds byte limit")
-        check(self.source.tell() <= self.end, "host archive headers exceed byte limit")
-        return data
-
-    def members(self, bundle):
-        count = paths = 0
-        while entry := bundle.next():
-            bundle.members.clear()
-            count += 1
-            check(count <= MAX_HOST_MEMBERS, "host archive exceeds member count limit")
-            check(0 <= entry.size <= MAX_HOST_MEMBER_BYTES, f"host member exceeds byte limit: {entry.name}")
-            check(entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) or ((entry.isdir() or entry.issym()) and not entry.size),
-                  f"unsupported host member: {entry.name}")
-            name = entry.name.removeprefix("./")
-            parts = name.split("/")
-            check((name == "." and entry.isdir()) or (not {"", ".", ".."}.intersection(parts)
-                  and parts[0].lower() not in (".install", "install-receipt.json")),
-                  f"invalid host path: {entry.name}")
-            for path in (entry.name, entry.linkname):
-                raw = path.encode()
-                parts = raw.split(b"/")
-                check(len(parts) <= 128 and len(raw) <= 4095 and all(len(p) <= 255 for p in parts),
-                      f"host path exceeds limit: {path}")
-            paths += len(name.encode()) + len(entry.linkname.encode())
-            check(paths <= MAX_HOST_PATH_BYTES, "host inventory paths exceed byte limit")
-            self.end = bundle.offset + MAX_HOST_HEADER_BYTES
-            yield entry
-        self.end = MAX_HOST_EXPANDED_BYTES
-        check(bundle.fileobj.tell() == bundle.offset + 512, "missing host tar end marker")
-        padding = 0
-        while block := bundle.fileobj.read(1 << 16):
-            check(not block.strip(b"\0"), "data after host tar end marker")
-            padding += len(block)
-        check(padding >= 512 and padding % 512 == 0, "truncated host tar end marker")
-
-
-def host_members(archive):
-    with archive.open("rb") as source, gzip.GzipFile(fileobj=source, mode="rb") as decoded:
-        check(os.fstat(source.fileno()).st_size <= MAX_HOST_ARCHIVE_BYTES, "compressed host archive exceeds byte limit")
-        stream = HostStream(decoded)
-        with tarfile.open(fileobj=stream, mode="r|", bufsize=1 << 16, tarinfo=HostMember) as bundle:
-            for entry in stream.members(bundle):
-                yield bundle, entry
-
-
-def targets(archive, tag, commit, host):
-    files = {}
-    docs = {}
-    docs_sidecar = {}
-    manifest = None
-    link = f"link/{host}.json"
-    product = release_product()
-    identities = {}
-    for bundle, entry in host_members(archive):
-        name = entry.name.removeprefix("./")
-        in_docs = name == DOCS_PREFIX or name.startswith(DOCS_PREFIX + "/")
-        if entry.isfile():
-            check(name not in files, f"duplicate archive member {name}")
-            files[name] = entry.mode
-            if in_docs:
-                check(entry.size <= DOCS_MAX_ENTRY_BYTES, f"oversized {name}")
-                with bundle.extractfile(entry) as stream:
-                    if name == f"{DOCS_PREFIX}/manifest.v1":
-                        raw = stream.read()
-                        manifest = raw.decode()
-                        digest = hashlib.sha256(raw).hexdigest()
-                    else:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    docs_sidecar[name] = dict(size=entry.size, sha256=digest)
-            elif name in ("hirsel-core-toolchain.json", "hirsel-build.json", HOST_INVENTORY, link):
-                check(entry.size <= 4 << 20, f"oversized {name}")
-                body = bundle.extractfile(entry).read()
-                docs[name] = decode(body)
-                if entry.mode & 0o100:
-                    identities[name] = hashlib.sha256(body).hexdigest()
-            elif entry.mode & 0o100:
-                with bundle.extractfile(entry) as stream:
-                    identities[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        elif in_docs and not entry.isdir():
-            raise ValueError(f"{name}: docs sidecar member must be a regular file or directory")
-    inputs = inventory_inputs(product, host, files, docs["hirsel-core-toolchain.json"], docs.get(link))
-    return query("archive-targets", **inputs, build=docs["hirsel-build.json"], declared=docs[HOST_INVENTORY],
-                 commit=commit, tag=tag, identities=identities, sidecar=docs_sidecar, manifest=manifest)
-
-
 def hosts(tag, commit, directory, sums, qualified):
     """Host entries for `qualified` ({host: archive digest}) and the asset names they use."""
     plan = query("qualified-hosts", tag=tag, sums=sums, qualified=qualified)
+    product = release_product()
     for entry in plan["hosts"]:
-        archive = directory / entry["name"]
-        entry.update(size=archive.stat().st_size, targets=targets(archive, tag, commit, entry["host"]))
+        entry.update(query("archive-targets", directory=directory, tag=tag, commit=commit,
+                           path=entry["name"], digest=entry["sha256"],
+                           **inventory_inputs(product, entry["host"])))
     return plan["hosts"], set(plan["used"])
 
 

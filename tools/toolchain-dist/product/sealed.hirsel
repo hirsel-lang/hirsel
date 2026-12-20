@@ -1,0 +1,145 @@
+type Sealed {
+    files: Files,
+    link: String,
+    metadata: List[(String, J)],
+    identities: List[(String, J)],
+    sidecar: List[(String, J)],
+    manifest: J,
+}
+
+fn document(path: String) -> bool {
+    path == DOCS || string.starts_with(path, "\(DOCS)/")
+}
+
+fn metadata_key(path: String, link: String) -> Option[String] {
+    match path {
+        "hirsel-core-toolchain.json" => Some("registration"),
+        "hirsel-build.json" => Some("build"),
+        "hirsel-host.json" => Some("declared"),
+        _ => if path == link {
+            Some("recipe")
+        } else {
+            None
+        },
+    }
+}
+
+fn capture(s: Sealed, e: dist.archive.Entry) -> Result[dist.archive.Capture, String] {
+    let path = view e.path
+    if e.tag == b'5' {
+        return Ok(Skip)
+    }
+    if e.tag == b'2' {
+        if document(path) {
+            return Error("\(path): docs sidecar member must be a regular file or directory")
+        }
+        return Ok(Skip)
+    }
+    if map.contains(s.files.modes, path) {
+        return Error("duplicate archive member \(path)")
+    }
+    if document(path) {
+        if e.size > DOC_LIMIT {
+            return Error("oversized \(path)")
+        }
+        if path == MANIFEST {
+            return Ok(Contents)
+        }
+        return Ok(Digest)
+    }
+    if option.is_some(metadata_key(path, s.link)) {
+        if e.size > 4194304 {
+            return Error("oversized \(path)")
+        }
+        return Ok(Contents)
+    }
+    if e.mode & 64 != 0 {
+        return Ok(Digest)
+    }
+    Ok(Skip)
+}
+
+fn record_member(
+    mut s: Sealed,
+    take e: dist.archive.Entry,
+    take data: Bytes,
+    take digest: String,
+) -> Result[(), String] {
+    if e.tag == b'5' || e.tag == b'2' {
+        return Ok(())
+    }
+    let path = view e.path
+    map.insert(mut s.files.modes, clone(path), e.mode)
+    list.push(mut s.files.paths, clone(path))
+    if document(path) {
+        let hash = if path == MANIFEST {
+            let hash = std.sha256.hex(data)
+            s.manifest = Str(string.from_utf8(take data) ?=> |_| "invalid \(path)")
+            take hash
+        } else {
+            take digest
+        }
+        list.push(
+            mut s.sidecar,
+            (clone(path), Obj([("size", doc.json.num(e.size)), ("sha256", Str(take hash))])),
+        )
+        return Ok(())
+    }
+    let key = metadata_key(path, s.link)
+    if e.mode & 64 != 0 {
+        let hash = if option.is_some(key) {
+            std.sha256.hex(data)
+        } else {
+            take digest
+        }
+        list.push(mut s.identities, (clone(path), Str(take hash)))
+    }
+    if let Some(name) = key {
+        let raw = string.from_utf8(take data) ?=> |_| "invalid \(path)"
+        list.push(mut s.metadata, (clone(name), doc.json.parse(raw)?))
+    }
+    Ok(())
+}
+
+fn qualified_archive(root: Dir, req: J) -> Result[J, String] waits {
+    let path = text(req, "path")?
+    if !std.path.is_name(path) {
+        return Error("expected an archive name")
+    }
+    let mut file = std.file.open(root, path, Read) ?=> |_| "cannot open \(path)"
+    let mut s = Sealed(
+        files: Files(paths: [], modes: map.new()),
+        link: "link/\(text(req,"target")?).json",
+        metadata: [],
+        identities: [],
+        sidecar: [],
+        manifest: Null,
+    )
+    let pin = dist.archive.scan(mut file, dist.archive.DEFAULT, mut s, capture, record_member)?
+    if std.sha256.hex_of(pin.sha256) != text(req, "digest")? {
+        return Error("\(path) differs from its qualification digest")
+    }
+    let Sealed(
+        files: take files,
+        metadata: take rows,
+        identities: take ids,
+        sidecar: take docs_files,
+        manifest: take manifest,
+        ..,
+    ) = s
+    let mut metadata = take rows
+    list.push(mut metadata, ("identities", Obj(take ids)))
+    let info = overlay(req, Obj(take metadata))?
+    let targets = archive_targets(info, files)?
+    let _ = docs(
+        root,
+        Obj([
+            ("files", Obj(take docs_files)),
+            ("manifest", take manifest),
+            ("build", need(info, "build")?),
+            ("tag", need(req, "tag")?),
+            ("compiler", need(need(info, "identities")?, "hirsel")?),
+        ]),
+    )?
+    Ok(Obj([("size", doc.json.num(pin.size)), ("targets", take targets)]))
+}

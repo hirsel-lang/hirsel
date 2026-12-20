@@ -1,0 +1,225 @@
+pub type Entry {
+    path: String,
+    size: u64,
+    mode: u64,
+    tag: u8,
+}
+
+pub type Capture = Skip | Digest | Contents
+
+type Stream {
+    compressed: Bytes,
+    used: u64,
+    decoder: std.flate.Decoder,
+    stop: std.flate.Stop,
+    decoded: Bytes,
+    at: u64,
+    size: u64,
+    expanded: u64,
+    hash: std.sha256.Sha256,
+    limits: Limits,
+}
+
+fn refill(mut s: Stream, mut source: HostFile) -> Result[bool, String] waits {
+    while s.at == list.len(s.decoded) {
+        if s.used == list.len(s.compressed) && s.stop != NeedOutput {
+            list.clear(mut s.compressed)
+            read_file_chunk(mut source, mut s.compressed)?
+            let n = list.len(s.compressed)
+            if n == 0 {
+                if s.stop == Done {
+                    return Ok(false)
+                }
+                return Error("truncated gzip stream")
+            }
+            if n > s.limits.compressed - s.size {
+                return Error("compressed host archive exceeds byte limit")
+            }
+            std.sha256.add(mut s.hash, s.compressed, 0, n)
+            s.size += n
+            s.used = 0
+        }
+        if s.stop == Done {
+            std.flate.next_member(mut s.decoder)
+        }
+        list.clear(mut s.decoded)
+        let step = std.flate.decode_step_bounded(
+            mut s.decoder,
+            mut s.decoded,
+            s.compressed,
+            s.used,
+            list.len(s.compressed),
+            s.limits.expanded - s.expanded,
+        )
+            ?=> |_| "invalid or oversized gzip stream"
+        s.at = 0
+        s.used += step.consumed
+        s.expanded += step.produced
+        s.stop = step.stop
+    }
+    Ok(true)
+}
+
+fn consume(
+    mut s: Stream,
+    mut source: HostFile,
+    size: u64,
+    capture: Capture,
+) -> Result[(Bytes, String), String] waits {
+    let mut body: Bytes = []
+    let mut hash = std.sha256.start()
+    let mut left = size
+    let mut padding = (512 - size % 512) % 512
+    while left + padding > 0 {
+        if !refill(mut s, mut source)? {
+            return Error("truncated tar payload")
+        }
+        let count = order.min(left, list.len(s.decoded) - s.at)
+        match capture {
+            Contents => list.append(mut body, list.slice(s.decoded, s.at, s.at + count)),
+            Digest => std.sha256.add(mut hash, s.decoded, s.at, s.at + count),
+            Skip => {},
+        }
+        s.at += count
+        left -= count
+        if left == 0 {
+            let n = order.min(padding, list.len(s.decoded) - s.at)
+            s.at += n
+            padding -= n
+        }
+    }
+    let digest = match capture {
+        Digest => std.sha256.hex_of(std.sha256.finish(hash)),
+        _ => "",
+    }
+    Ok((take body, take digest))
+}
+
+fn end_marker(mut s: Stream, mut source: HostFile, first: Bytes) -> Result[(), String] waits {
+    for b in first {
+        if b != 0 {
+            return Error("invalid tar end marker")
+        }
+    }
+    let mut padding = 0u64
+    while refill(mut s, mut source)? {
+        for b in list.slice(s.decoded, s.at, list.len(s.decoded)) {
+            if b != 0 {
+                return Error("data after tar end")
+            }
+        }
+        padding += list.len(s.decoded) - s.at
+        s.at = list.len(s.decoded)
+    }
+    if padding < 512 || padding % 512 != 0 {
+        return Error("truncated tar end")
+    }
+    Ok(())
+}
+
+fn checked_name(raw: String, tag: u8) -> Result[String, String] {
+    let name = match string.strip_prefix(raw, "./") {
+        Some(s) => clone(s),
+        None => clone(raw),
+    }
+    let path = normalize(raw)?
+    if name != path && !(tag == b'5' && (name == "\(path)/" || (path == "" && name == "."))) {
+        return Error("invalid host path: \(raw)")
+    }
+    if path == "" && tag != b'5' {
+        return Error("invalid archive root")
+    }
+    Ok(take path)
+}
+
+/// Stream the published GNU/ustar subset. The visitor chooses which bodies to retain.
+pub fn scan[S](
+    mut source: HostFile,
+    limits: Limits,
+    mut state: S,
+    select: scoped fn(S, Entry) -> Result[Capture, String],
+    record: scoped fn(mut S, take Entry, take Bytes, take String) -> Result[(), String],
+) -> Result[Artifact, String] waits {
+    let mut s = Stream(
+        compressed: list.with_capacity(65536),
+        used: 0,
+        decoder: std.flate.decoder(Gzip),
+        stop: NeedInput,
+        decoded: list.with_capacity(65536),
+        at: 0,
+        size: 0,
+        expanded: 0,
+        hash: std.sha256.start(),
+        limits: clone(limits),
+    )
+    let mut count = 0u64
+    let mut paths = 0u64
+    let mut long_name: Option[String] = None
+    let mut long_link: Option[String] = None
+    loop {
+        let (h, _) = consume(mut s, mut source, 512, Contents)?
+        if h[0] == 0 {
+            if option.is_some(long_name) || option.is_some(long_link) {
+                return Error("dangling GNU long name")
+            }
+            end_marker(mut s, mut source, h)?
+            return Ok(Artifact(size: s.size, sha256: std.sha256.finish(s.hash)))
+        }
+        let (size, mode, tag) = header_numbers(h)?
+        if tag == b'L' || tag == b'K' {
+            if size == 0 || size > 4096 {
+                return Error("invalid GNU long name")
+            }
+            let (raw, _) = consume(mut s, mut source, size, Contents)?
+            if raw[size - 1] != 0 {
+                return Error("invalid GNU long name")
+            }
+            if tag == b'L' && option.is_none(long_name) {
+                long_name = Some(field(raw)?)
+            } else if tag == b'K' && option.is_none(long_link) {
+                long_link = Some(field(raw)?)
+            } else {
+                return Error("duplicate GNU long name")
+            }
+            continue
+        }
+        count += 1
+        if count > limits.members || size > limits.member {
+            return Error("archive member limit")
+        }
+        if tag != 0 && tag != b'0' && ((tag != b'5' && tag != b'2') || size != 0) {
+            return Error("unsupported tar member")
+        }
+        if tag != b'2' && option.is_some(long_link) {
+            return Error("unexpected link target")
+        }
+        let name = match replace(mut long_name, None) {
+            Some(take full) => take full,
+            None => header_name(h)?,
+        }
+        let link = match replace(mut long_link, None) {
+            Some(take full) => take full,
+            None => field(list.slice(h, 157, 257))?,
+        }
+        let path = checked_name(name, tag)?
+        for raw in [clone(name), clone(link)] {
+            let mut parts = 0u64
+            let mut i = 0u64
+            while let Some((part, next)) = string.next_split(raw, i, "/") {
+                if parts >= 128 || string.byte_len(part) > 255 {
+                    return Error("host path exceeds limit")
+                }
+                parts += 1
+                i = next
+            }
+        }
+        paths += string.byte_len(path) + string.byte_len(link)
+        if paths > 67108864 {
+            return Error("archive path budget")
+        }
+        let entry = Entry(path: take path, size: size, mode: mode, tag: tag)
+        let capture = select(state, entry)?
+        let (data, hash) = consume(mut s, mut source, size, capture)?
+        record(mut state, take entry, take data, take hash)?
+    }
+}
